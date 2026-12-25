@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
+import time
+from pathlib import Path
 from typing import Any
 
 from . import register_organ_probe
@@ -12,8 +15,59 @@ from ._common import (
     _l3_level_from_shared,
     _make_level,
     _rollup_organ,
-    _syntax_check_file,
 )
+
+
+def _run_cul_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
+    """Execute a real zero-flag TierPolicy + kill-switch smoke check in a temp dir."""
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.cul.tier_policy import ActionTier, TierPolicy
+    except Exception as exc:
+        return False, f"Failed to import fractalpus.cul.tier_policy: {exc}", {"error": str(exc)}
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="fp_probe_cul_") as tmp:
+            tmp_dir = Path(tmp)
+            ks_path = tmp_dir / ".ops" / "cul_kill_switch"
+            policy = TierPolicy(repo_root=tmp_dir, kill_switch_path=ks_path)
+
+            dec_a = policy.evaluate("read_text", "http://localhost:3000/")
+            dec_b = policy.evaluate("checkout", "https://payments.example.com/pay")
+            ks_before = bool(policy.is_kill_switch_engaged())
+            ks_path.parent.mkdir(parents=True, exist_ok=True)
+            ks_path.write_text("engaged", encoding="utf-8")
+            ks_after = bool(policy.is_kill_switch_engaged())
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            ok = (
+                dec_a.tier == ActionTier.TIER_A_AUTONOMOUS.value
+                and dec_a.allowed is True
+                and dec_b.tier == ActionTier.TIER_B_HUMAN_CONFIRM.value
+                and dec_b.requires_human_handoff is True
+                and ks_before is False
+                and ks_after is True
+            )
+            evidence: dict[str, Any] = {
+                "runtime_smoke": "TierPolicy.evaluate + is_kill_switch_engaged",
+                "tier_a_verdict": dec_a.tier,
+                "tier_a_allowed": dec_a.allowed,
+                "tier_b_verdict": dec_b.tier,
+                "tier_b_handoff": dec_b.requires_human_handoff,
+                "kill_switch_before": ks_before,
+                "kill_switch_after": ks_after,
+                "elapsed_ms": elapsed_ms,
+            }
+            if not ok:
+                return False, "TierPolicy runtime smoke assertions failed.", evidence
+            return (
+                True,
+                f"TierPolicy zero-flag runtime smoke passed (TIER_A allowed, TIER_B handoff, kill-switch toggled in {elapsed_ms}ms).",
+                evidence,
+            )
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return False, f"TierPolicy runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
 @register_organ_probe(
@@ -73,22 +127,14 @@ def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
         l2_verdict: str | None = "HALF_WIRED"
         l2 = _make_level("fail", f"Missing CUL runtime file(s): {', '.join(missing)}.", {"missing": missing})
     else:
-        errs: list[str] = []
-        for p in (gh_path, client_path):
-            assert p is not None
-            ok, err = _syntax_check_file(p)
-            if not ok:
-                errs.append(f"{p.name}: {err}")
-        if errs:
+        smoke_ok, smoke_msg, smoke_ev = _run_cul_runtime_smoke()
+        smoke_ev["files"] = [str(gh_path), str(client_path)]
+        if not smoke_ok:
             l2_verdict = "HALF_WIRED"
-            l2 = _make_level("fail", f"CUL syntax check failed: {'; '.join(errs)}.", {"errors": errs})
+            l2 = _make_level("fail", smoke_msg, smoke_ev)
         else:
             l2_verdict = None
-            l2 = _make_level(
-                "pass",
-                "ghost_hands.py and culd_client.py exist and compile cleanly.",
-                {"files": [str(gh_path), str(client_path)]},
-            )
+            l2 = _make_level("pass", smoke_msg, smoke_ev)
 
     def _check_l3(res: dict[str, Any]) -> dict[str, Any]:
         gen = res.get("generated_config") or {}

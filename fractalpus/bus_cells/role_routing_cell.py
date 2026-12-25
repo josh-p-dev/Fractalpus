@@ -17,16 +17,16 @@ from ._shared import (
     get_org_bus,
     normalize_bus_level,
     pcp_engine,
+    record_degraded_organ,
 )
 
-# Optional gear-shifting / economy symbols (resolved via org_bus when available for monkeypatching).
+# Optional gear-shifting / economy / bandit symbols (resolved via org_bus when available for monkeypatching).
 try:
     from fractalpus.gear_shifting import (
         AdaptiveGearController,
         CoDelQueueDetector,
         aimd_concurrency_step,
         resolve_gear,
-        select_transmission_gear_and_model,
         usl_n_peak,
     )
 except Exception:
@@ -34,13 +34,116 @@ except Exception:
     CoDelQueueDetector = None  # type: ignore[assignment]
     aimd_concurrency_step = None  # type: ignore[assignment]
     resolve_gear = None  # type: ignore[assignment]
-    select_transmission_gear_and_model = None  # type: ignore[assignment]
     usl_n_peak = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.auto_transmission import select_transmission_gear_and_model
+except Exception as _exc:
+    record_degraded_organ("auto_transmission", _exc, context="role_routing_cell.import", emit_stderr=False)
+    select_transmission_gear_and_model = None  # type: ignore[assignment]
 
 try:
     from fractalpus.routing_economy import RoutingEconomy
 except Exception:
     RoutingEconomy = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.economics.pareto_bandit import (
+        ArmSpec as _ParetoArmSpec,
+        ParetoBandit as _ParetoBandit,
+        TradeoffVector as _TradeoffVector,
+        parse_tradeoff_vector as _parse_tradeoff_vector,
+    )
+except Exception as _exc:
+    record_degraded_organ("pareto_bandit", _exc, context="role_routing_cell.import", emit_stderr=False)
+    _ParetoArmSpec = None  # type: ignore[assignment]
+    _ParetoBandit = None  # type: ignore[assignment]
+    _TradeoffVector = None  # type: ignore[assignment]
+    _parse_tradeoff_vector = None  # type: ignore[assignment]
+
+
+def _resolve_pareto_tradeoff_vector(cfg: dict[str, Any] | None) -> Any:
+    """Resolve BaRP TradeoffVector from config (routing/economics.tradeoff_vector) or balanced()."""
+    if _TradeoffVector is None:
+        return None
+    if isinstance(cfg, dict):
+        for section_name in ("routing", "economics", "gear_state"):
+            sec = cfg.get(section_name)
+            if not isinstance(sec, dict):
+                continue
+            raw_tv = sec.get("tradeoff_vector")
+            if isinstance(raw_tv, str) and raw_tv.strip() and _parse_tradeoff_vector is not None:
+                try:
+                    return _parse_tradeoff_vector(raw_tv.strip())
+                except Exception as exc:
+                    record_degraded_organ("pareto_bandit", exc, context="parse_tradeoff_vector", emit_stderr=False)
+            elif isinstance(raw_tv, dict):
+                try:
+                    return _TradeoffVector(
+                        w_quality=float(raw_tv.get("w_quality", 0.50)),
+                        w_cost=float(raw_tv.get("w_cost", 0.30)),
+                        w_latency=float(raw_tv.get("w_latency", 0.20)),
+                    )
+                except Exception as exc:
+                    record_degraded_organ("pareto_bandit", exc, context="dict_tradeoff_vector", emit_stderr=False)
+    return _TradeoffVector.balanced()
+
+
+def _evaluate_pareto_bandit_telemetry(
+    *,
+    candidate_models: list[str],
+    cfg: dict[str, Any],
+    allow_l0: bool,
+    cwd: pathlib.Path | None,
+    validate_fn: Any,
+    ops_dir: pathlib.Path | None = None,
+) -> dict[str, Any] | None:
+    """Run lightweight ParetoBandit arm scoring over safe candidate models (fail-open)."""
+    if _ParetoBandit is None or _ParetoArmSpec is None:
+        return None
+    safe_arms: list[str] = []
+    seen: set[str] = set()
+    for raw_m in candidate_models:
+        cand = str(raw_m or "").strip()
+        if not cand or cand in seen:
+            continue
+        try:
+            resolved = config_loader.resolve_model_alias(cand, cfg)
+            validate_fn(resolved, allow_l0=allow_l0, cwd=cwd)
+        except Exception:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            safe_arms.append(resolved)
+    if not safe_arms:
+        return None
+    try:
+        tv = _resolve_pareto_tradeoff_vector(cfg)
+        specs = [
+            _ParetoArmSpec(
+                arm_id=arm_id,
+                initial_cost_usd=0.01 * (idx + 1),
+                initial_latency_ms=400.0 + 150.0 * idx,
+            )
+            for idx, arm_id in enumerate(safe_arms)
+        ]
+        bandit = _ParetoBandit(arms=specs, tradeoff_vector=tv)
+        decision = bandit.select_arm(tradeoff_vector=tv)
+        return {
+            "selected_arm": decision.arm_id,
+            "score": round(float(decision.score), 6),
+            "mixed_reward": round(float(decision.mixed_reward), 6),
+            "alpha": round(float(decision.alpha), 6),
+            "rho": round(float(decision.rho), 6),
+            "lambda_t": round(float(decision.lambda_t), 6),
+            "tradeoff_vector": [round(float(x), 6) for x in decision.tradeoff_vector.as_tuple()],
+            "cpu_route_ms": round(float(decision.cpu_route_ms), 4),
+            "surrogate_fallback_active": bool(decision.surrogate_fallback_active),
+            "candidate_arms": safe_arms,
+        }
+    except Exception as exc:
+        record_degraded_organ("pareto_bandit", exc, context="_evaluate_pareto_bandit_telemetry", ops_dir=ops_dir)
+        return None
 
 
 def resolve_default_model(
@@ -169,6 +272,8 @@ def route_model_for_role(
     is_explicit_pin = bool(explicit_stripped) and explicit_stripped.lower() != "auto"
     if is_explicit_pin and isinstance(_LAST_DISPATCH_POLICY, dict):
         _LAST_DISPATCH_POLICY.pop("auto_transmission", None)
+        _LAST_DISPATCH_POLICY.pop("thompson_bandit", None)
+        _LAST_DISPATCH_POLICY.pop("pareto_bandit", None)
 
     gear_info: dict[str, Any] | None = None
     if _resolve_gear is not None and not is_explicit_pin:
@@ -255,6 +360,7 @@ def route_model_for_role(
                 economy_model = ""
 
     auto_tx_model = ""
+    tx_dict: dict[str, Any] = {}
     if (
         not is_explicit_pin
         and bool((cfg.get("gear_state") if isinstance(cfg.get("gear_state"), dict) else {}).get("auto_transmission", True))
@@ -289,10 +395,29 @@ def route_model_for_role(
                 _validate_child(resolved_at, allow_l0=allow_l0, cwd=cwd)
                 auto_tx_model = resolved_at
                 tx_dict["selected_model"] = resolved_at
+                thompson_summary: dict[str, Any] = {
+                    "context_key": tx_dict.get("context_key"),
+                    "selected_gear": tx_dict.get("selected_gear") or tx_dict.get("gear"),
+                    "posterior_mean": tx_dict.get("posterior_mean"),
+                    "sampled_utility": tx_dict.get("sampled_utility"),
+                    "bandit_source": tx_dict.get("bandit_source"),
+                    "routing_engine": tx_dict.get("routing_engine"),
+                    "selected_model": resolved_at,
+                }
                 if not isinstance(_LAST_DISPATCH_POLICY, dict):
                     _LAST_DISPATCH_POLICY = {}
-                _LAST_DISPATCH_POLICY = {**_LAST_DISPATCH_POLICY, "auto_transmission": tx_dict}
-        except Exception:
+                _LAST_DISPATCH_POLICY = {
+                    **_LAST_DISPATCH_POLICY,
+                    "auto_transmission": tx_dict,
+                    "thompson_bandit": thompson_summary,
+                }
+        except Exception as exc:
+            record_degraded_organ(
+                "auto_transmission",
+                exc,
+                context=f"route_model_for_role:{norm_lvl}/{norm_role}",
+                ops_dir=(cwd / ".ops") if cwd is not None else None,
+            )
             auto_tx_model = ""
 
     gear_model = ""
@@ -351,6 +476,27 @@ def route_model_for_role(
         model = _resolve_default(norm_lvl, cwd=cwd)
 
     _validate_child(model, allow_l0=allow_l0, cwd=cwd)
+
+    if not is_explicit_pin:
+        pareto_candidates: list[str] = []
+        raw_tier_range = tx_dict.get("tier_range") if isinstance(tx_dict, dict) else None
+        if isinstance(raw_tier_range, (list, tuple)):
+            pareto_candidates.extend(str(m) for m in raw_tier_range if str(m).strip())
+        if model not in pareto_candidates:
+            pareto_candidates.append(model)
+        pareto_summary = _evaluate_pareto_bandit_telemetry(
+            candidate_models=pareto_candidates,
+            cfg=cfg,
+            allow_l0=allow_l0,
+            cwd=cwd,
+            validate_fn=_validate_child,
+            ops_dir=(cwd / ".ops") if cwd is not None else None,
+        )
+        if pareto_summary is not None:
+            if not isinstance(_LAST_DISPATCH_POLICY, dict):
+                _LAST_DISPATCH_POLICY = {}
+            _LAST_DISPATCH_POLICY = {**_LAST_DISPATCH_POLICY, "pareto_bandit": pareto_summary}
+
     return model
 
 

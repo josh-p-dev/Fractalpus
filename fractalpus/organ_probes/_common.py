@@ -20,26 +20,35 @@ from pathlib import Path
 from typing import Any
 
 VERDICTS: tuple[str, ...] = (
-    "ACTIVE_LIVE",       # L1+L2+L3+L4 pass
-    "ACTIVE_DEFAULT",    # L1+L2+L3 pass; fresh repo with no L4 receipts yet
-    "SHADOW_ONLY",       # FAIL — config or runtime stuck in shadow/dry-run mode
-    "FLAG_GATED",        # FAIL — only fires when manual CLI flag/env override passed
-    "BYPASSED",          # FAIL — static role_overrides/pin or budget bypasses organ
-    "HALF_WIRED",        # FAIL — imported statically, default path never invokes or throws
-    "DORMANT",           # WARN (FAIL in strict_live=True) — active in config, zero receipts after real waves
-    "OPTIONAL_UNMERGED", # SKIP — optional_until_merged organ not yet on current branch
+    "ACTIVE_LIVE",         # L1+L2+L3+L4 pass
+    "ACTIVE_DEFAULT",      # L1+L2+L3 pass; fresh repo with no L4 receipts yet
+    "SHADOW_ONLY",         # FAIL — config or runtime stuck in shadow/dry-run mode
+    "FLAG_GATED",          # FAIL — only fires when manual CLI flag/env override passed
+    "BYPASSED",            # FAIL — static role_overrides/pin or budget bypasses organ
+    "HALF_WIRED",          # FAIL — imported statically, default path never invokes or throws
+    "CLI_ONLY_SHELFWARE",  # FAIL (strict) — imported only by CLI/scripts, zero runtime/hook/bus callers
+    "UNIT_ONLY_UNWIRED",   # FAIL (strict) — imported only by tests or zero non-test callers
+    "DORMANT",             # WARN (FAIL in strict_live=True) — active in config, zero receipts after real waves
+    "OPTIONAL_UNMERGED",   # SKIP — optional_until_merged organ not yet on current branch
 )
 
 FAILING_VERDICTS: frozenset[str] = frozenset(
     {"SHADOW_ONLY", "FLAG_GATED", "BYPASSED", "HALF_WIRED"}
 )
 
-STRICT_LIVE_FAILING_VERDICTS: frozenset[str] = FAILING_VERDICTS | {"DORMANT"}
+STRICT_FAILING_VERDICTS: frozenset[str] = FAILING_VERDICTS | {
+    "CLI_ONLY_SHELFWARE",
+    "UNIT_ONLY_UNWIRED",
+}
+
+STRICT_LIVE_FAILING_VERDICTS: frozenset[str] = STRICT_FAILING_VERDICTS | {"DORMANT"}
 
 _VERDICT_PRECEDENCE: dict[str, int] = {
-    "BYPASSED": 4,
-    "SHADOW_ONLY": 3,
-    "FLAG_GATED": 2,
+    "BYPASSED": 6,
+    "SHADOW_ONLY": 5,
+    "FLAG_GATED": 4,
+    "UNIT_ONLY_UNWIRED": 3,
+    "CLI_ONLY_SHELFWARE": 2,
     "HALF_WIRED": 1,
 }
 

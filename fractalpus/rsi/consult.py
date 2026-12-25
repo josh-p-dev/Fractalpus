@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -433,7 +434,37 @@ def _index_sig(ops_dir: Path) -> dict[str, Any]:
         "smartscripts": _stat_sig(ops_dir / "smartscripts" / "capability_index.json"),
         "graveyard_jsonl": _stat_sig(ops_dir / "graveyard.jsonl"),
         "smartscripts_fallback": _smartscripts_fallback_sig(ops_dir),
+        "causal_memory": _stat_sig(ops_dir / "causal_memory.jsonl"),
+        "causal_graveyard": _stat_sig(ops_dir / "causal_graveyard.json"),
+        "blackboard_g1": _stat_sig(ops_dir / "blackboard_g1.json"),
+        "prior_art_pyramid": _stat_sig(ops_dir / "research" / "prior_art_pyramid.jsonl"),
     }
+
+
+def _log_degraded_organ(
+    organ: str,
+    exc: BaseException,
+    *,
+    context: str = "",
+    ops_dir: Path | None = None,
+) -> None:
+    """Record a degraded optional organ without failing consult (fail-open)."""
+    try:
+        from fractalpus.bus_cells import _deps as _bus_deps
+
+        rec_fn = getattr(_bus_deps, "record_degraded_organ", None)
+        if callable(rec_fn):
+            rec_fn(organ, exc, context=context, ops_dir=ops_dir)
+            return
+    except Exception:
+        pass
+    if os.environ.get("FRACTALPUS_QUIET_DEGRADED_ORGANS") == "1":
+        return
+    try:
+        ctx = context or "rsi.consult"
+        sys.stderr.write(f"[degraded-organ] {organ} ({ctx}): {type(exc).__name__}: {exc}\n")
+    except Exception:
+        pass
 
 
 def _safe_load_json(path: Path) -> Any:
@@ -496,6 +527,166 @@ def _score_entry(
     return score
 
 
+def _collect_hipporag_scars(
+    ops_dir: Path,
+    query_text: str,
+    owned_globs: list[str],
+    budget: int,
+    deadline: float,
+) -> tuple[list[tuple[float, str, str]], dict[str, Any]]:
+    """Rank active bi-temporal scars & clues via HippoRAG-2 PPR within budget/deadline."""
+    t_start = time.monotonic()
+    meta: dict[str, Any] = {
+        "enabled": True,
+        "count": 0,
+        "ppr_hits": 0,
+        "causal_graph_count": 0,
+        "graveyard_g1_count": 0,
+        "blackboard_g1_count": 0,
+        "pyramid_count": 0,
+        "sources": [],
+        "duration_ms": 0.0,
+        "degraded": [],
+    }
+    if budget <= 0 or time.monotonic() >= deadline or not ops_dir.is_dir():
+        meta["duration_ms"] = round((time.monotonic() - t_start) * 1000.0, 3)
+        return [], meta
+
+    causal_mem_path = ops_dir / "causal_memory.jsonl"
+    graveyard_jsonl_path = ops_dir / "graveyard.jsonl"
+    causal_gy_json = ops_dir / "causal_graveyard.json"
+    bb_g1_json = ops_dir / "blackboard_g1.json"
+    pyramid_jsonl = ops_dir / "research" / "prior_art_pyramid.jsonl"
+
+    has_causal = causal_mem_path.is_file() or graveyard_jsonl_path.is_file()
+    has_gy_g1 = causal_gy_json.is_file()
+    has_bb_g1 = bb_g1_json.is_file()
+    has_pyramid = pyramid_jsonl.is_file()
+
+    if not (has_causal or has_gy_g1 or has_bb_g1 or has_pyramid):
+        meta["duration_ms"] = round((time.monotonic() - t_start) * 1000.0, 3)
+        return [], meta
+
+    try:
+        from fractalpus.research.bitemporal_pyramid import BiTemporalHypergraph
+    except Exception as exc:
+        meta["enabled"] = False
+        meta["degraded"].append(f"bitemporal_pyramid:{type(exc).__name__}")
+        _log_degraded_organ("hipporag_hypergraph", exc, context="consult", ops_dir=ops_dir)
+        meta["duration_ms"] = round((time.monotonic() - t_start) * 1000.0, 3)
+        return [], meta
+
+    graph = BiTemporalHypergraph()
+
+    if has_causal and time.monotonic() < deadline:
+        try:
+            from fractalpus.rsi.causal_memory import query_active_scars
+
+            active_nodes = query_active_scars(ops_dir)
+            for node in active_nodes:
+                tags_combined = list(node.file_scope) + [
+                    str(t) for t in (node.metadata.get("tags") or ()) if t
+                ]
+                graph.add_record(
+                    {
+                        "record_id": node.node_id,
+                        "kind": node.kind,
+                        "summary": node.claim,
+                        "t_valid": node.valid_from_utc,
+                        "t_invalid": node.valid_until_utc,
+                        "t_tx_ingested": node.recorded_utc,
+                        "parent_record_ids": list(node.causal_parent_ids),
+                        "tags": tags_combined,
+                    }
+                )
+            meta["causal_graph_count"] = len(active_nodes)
+            if active_nodes:
+                meta["sources"].append("causal_memory")
+        except Exception as exc:
+            meta["degraded"].append(f"causal_memory:{type(exc).__name__}")
+            _log_degraded_organ("causal_memory", exc, context="consult", ops_dir=ops_dir)
+
+    if has_gy_g1 and time.monotonic() < deadline:
+        try:
+            from fractalpus.blackboard_g1 import CausalGraveyard
+
+            gy = CausalGraveyard.load(causal_gy_json)
+            active_scars = gy.query_active()
+            for scar in active_scars:
+                graph.add_record(scar)
+            meta["graveyard_g1_count"] = len(active_scars)
+            if active_scars:
+                meta["sources"].append("causal_graveyard")
+        except Exception as exc:
+            meta["degraded"].append(f"causal_graveyard:{type(exc).__name__}")
+            _log_degraded_organ("causal_graveyard", exc, context="consult", ops_dir=ops_dir)
+
+    if has_bb_g1 and time.monotonic() < deadline:
+        try:
+            from fractalpus.blackboard_g1 import StigmergicBlackboard
+
+            bb = StigmergicBlackboard.load(bb_g1_json)
+            entries = bb.query_ranked(k=10)
+            for entry in entries:
+                graph.add_record(
+                    {
+                        "record_id": entry.artifact_id,
+                        "kind": entry.kind,
+                        "summary": entry.summary,
+                        "t_valid": entry.created_at,
+                        "t_tx_ingested": entry.created_at,
+                        "tags": list(entry.scope_tags),
+                    }
+                )
+            meta["blackboard_g1_count"] = len(entries)
+            if entries:
+                meta["sources"].append("blackboard_g1")
+        except Exception as exc:
+            meta["degraded"].append(f"blackboard_g1:{type(exc).__name__}")
+            _log_degraded_organ("blackboard_g1", exc, context="consult", ops_dir=ops_dir)
+
+    if has_pyramid and time.monotonic() < deadline:
+        try:
+            loaded_pyr = graph.load_jsonl(pyramid_jsonl)
+            meta["pyramid_count"] = loaded_pyr
+            if loaded_pyr:
+                meta["sources"].append("prior_art_pyramid")
+        except Exception as exc:
+            meta["degraded"].append(f"prior_art_pyramid:{type(exc).__name__}")
+            _log_degraded_organ("prior_art_pyramid", exc, context="consult", ops_dir=ops_dir)
+
+    if not graph.records:
+        meta["duration_ms"] = round((time.monotonic() - t_start) * 1000.0, 3)
+        return [], meta
+
+    effective_query = " ".join(part for part in (query_text, *owned_globs) if part).strip()
+    ranked: list[tuple[float, str, str]] = []
+    try:
+        if effective_query:
+            hits = graph.ppr_recall(effective_query, hops=2, top_k=8)
+            meta["ppr_hits"] = len(hits)
+            for hit in hits:
+                rec = hit.record
+                snippet = " ".join(rec.summary.split())
+                line = _truncate_text(f"- [{rec.record_id}] {snippet}".strip(), 180)
+                # Scale PPR rank into a comparable range so strong PPR hits rank near top
+                ranked.append((float(hit.score) * 100.0 + 4.0, rec.record_id, line))
+        else:
+            active_recs = graph.active_records()
+            active_recs.sort(key=lambda r: (r.t_valid, r.record_id), reverse=True)
+            for idx, rec in enumerate(active_recs[:6]):
+                snippet = " ".join(rec.summary.split())
+                line = _truncate_text(f"- [{rec.record_id}] {snippet}".strip(), 180)
+                ranked.append((float(6 - idx), rec.record_id, line))
+    except Exception as exc:
+        meta["degraded"].append(f"ppr_recall:{type(exc).__name__}")
+        _log_degraded_organ("hipporag_ppr_recall", exc, context="consult", ops_dir=ops_dir)
+
+    meta["count"] = len(ranked)
+    meta["duration_ms"] = round((time.monotonic() - t_start) * 1000.0, 3)
+    return ranked, meta
+
+
 def _collect_scars(
     ops_dir: Path,
     query_tokens: set[str],
@@ -503,9 +694,26 @@ def _collect_scars(
     role: str,
     tags: list[str],
     budget: int,
+    *,
+    query_text: str = "",
+    deadline: float | None = None,
+    hipporag_out: dict[str, Any] | None = None,
 ) -> str:
     if budget <= 0:
         return ""
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_BUDGET_MS / 1000.0)
+    eff_query_text = query_text or " ".join(sorted(query_tokens) + [role] + tags).strip()
+    hippo_ranked, hippo_meta = _collect_hipporag_scars(
+        ops_dir,
+        eff_query_text,
+        owned_globs,
+        budget,
+        eff_deadline,
+    )
+    if hipporag_out is not None:
+        hipporag_out.clear()
+        hipporag_out.update(hippo_meta)
+
     data = _safe_load_json(ops_dir / "graveyard_scars_index.json")
 
     raw_items: list[tuple[str, dict[str, Any]]] = []
@@ -536,11 +744,16 @@ def _collect_scars(
             tail_bytes=_GRAVEYARD_FALLBACK_TAIL_BYTES,
             max_records=_MAX_GRAVEYARD_FALLBACK_RECORDS,
         )
-    if not raw_items:
+    if not raw_items and not hippo_ranked:
         return ""
 
     has_query = bool(query_tokens or owned_globs or role or tags)
-    scored: list[tuple[int, str]] = []
+    by_label: dict[str, tuple[float, str]] = {}
+    for h_score, h_label, h_line in hippo_ranked:
+        prev = by_label.get(h_label)
+        if prev is None or h_score > prev[0]:
+            by_label[h_label] = (h_score, h_line)
+
     for key, entry in raw_items:
         if not _is_active_scar(entry):
             continue
@@ -568,7 +781,7 @@ def _collect_scars(
             str(x) for x in (entry.get("tags") or []) if isinstance(x, str)
         )
         haystack = f"{key} {title} {symptom} {advice} {cmd_regex} {scope} {entry_tags}".strip()
-        score = _score_entry(haystack, query_tokens, owned_globs, role, tags)
+        score = float(_score_entry(haystack, query_tokens, owned_globs, role, tags))
         if has_query and score <= 0:
             continue
         label = str(entry.get("id") or entry.get("scar_id") or key).strip()
@@ -578,12 +791,19 @@ def _collect_scars(
             snippet = title if title else haystack
         line = f"- [{label}] {snippet}".strip()
         line = " ".join(line.split())
-        scored.append((score, _truncate_text(line, 180)))
+        trunc_line = _truncate_text(line, 180)
+        prev = by_label.get(label)
+        if prev is None:
+            by_label[label] = (score, trunc_line)
+        else:
+            # Blend lexical score with HippoRAG-2 PPR rank, keeping richer formatted line
+            best_line = trunc_line if len(trunc_line) >= len(prev[1]) else prev[1]
+            by_label[label] = (prev[0] + score, best_line)
 
-    if not scored:
+    if not by_label:
         return ""
 
-    scored.sort(key=lambda item: (-item[0], item[1]))
+    scored = sorted(by_label.values(), key=lambda item: (-item[0], item[1]))
     lines: list[str] = ["### Active Scars"]
     used = len(lines[0])
     for _, line in scored:
@@ -847,6 +1067,18 @@ def consult_context(
     budget_ms_f = float(budget_ms)
 
     empty_sections = {"scars": "", "smartscripts": "", "prior_art": ""}
+    empty_hipporag: dict[str, Any] = {
+        "enabled": bool(include_scars),
+        "count": 0,
+        "ppr_hits": 0,
+        "causal_graph_count": 0,
+        "graveyard_g1_count": 0,
+        "blackboard_g1_count": 0,
+        "pyramid_count": 0,
+        "sources": [],
+        "duration_ms": 0.0,
+        "degraded": [],
+    }
     if effective_cap <= 0 or budget_ms_f <= 0.0:
         return {
             "prompt_block": "",
@@ -855,6 +1087,7 @@ def consult_context(
             "chars": 0,
             "sections": dict(empty_sections),
             "wave_id": safe_wave_id,
+            "hipporag_scars": dict(empty_hipporag),
         }
     deadline = t0 + max(0.01, budget_ms_f / 1000.0)
     try:
@@ -892,6 +1125,12 @@ def consult_context(
                     sections = cached.get("sections")
                     if not isinstance(sections, dict):
                         sections = dict(empty_sections)
+                    cached_hippo = cached.get("hipporag_scars")
+                    hippo_meta = (
+                        dict(cached_hippo)
+                        if isinstance(cached_hippo, dict)
+                        else dict(empty_hipporag)
+                    )
                     return {
                         "prompt_block": block,
                         "cache_hit": True,
@@ -903,12 +1142,25 @@ def consult_context(
                             "prior_art": str(sections.get("prior_art") or ""),
                         },
                         "wave_id": safe_wave_id,
+                        "hipporag_scars": hippo_meta,
                     }
 
         query_tokens = _tokenize(slot, level, role, *globs_list, *tags_list, brief_text)
+        query_text = " ".join(
+            str(x) for x in (slot, level, role, *globs_list, *tags_list, brief_text) if x
+        ).strip()
+        hipporag_meta: dict[str, Any] = dict(empty_hipporag)
         scars = (
             _collect_scars(
-                ops_path, query_tokens, globs_list, role, tags_list, SCARS_CHAR_BUDGET
+                ops_path,
+                query_tokens,
+                globs_list,
+                role,
+                tags_list,
+                SCARS_CHAR_BUDGET,
+                query_text=query_text,
+                deadline=deadline,
+                hipporag_out=hipporag_meta,
             )
             if include_scars
             else ""
@@ -938,12 +1190,13 @@ def consult_context(
                 atomic_write_json(
                     cache_path,
                     {
-                        "schema_version": "1.0",
+                        "schema_version": "1.1",
                         "wave_id": safe_wave_id,
                         "created_at": time.time(),
                         "index_sig": live_sig,
                         "sections": sections,
                         "prompt_block": prompt_block,
+                        "hipporag_scars": hipporag_meta,
                     },
                 )
             except OSError:
@@ -956,8 +1209,10 @@ def consult_context(
             "chars": len(prompt_block),
             "sections": sections,
             "wave_id": safe_wave_id,
+            "hipporag_scars": hipporag_meta,
         }
-    except Exception:
+    except Exception as exc:
+        _log_degraded_organ("rsi_consult", exc, context="consult_context")
         return {
             "prompt_block": "",
             "cache_hit": False,
@@ -965,6 +1220,7 @@ def consult_context(
             "chars": 0,
             "sections": dict(empty_sections),
             "wave_id": safe_wave_id,
+            "hipporag_scars": dict(empty_hipporag),
         }
 
 

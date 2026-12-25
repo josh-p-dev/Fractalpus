@@ -2,6 +2,12 @@
 from __future__ import annotations
 
 import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import argparse
+    from pathlib import Path
+    from typing import Any
 
 _cli_mod_cache = None
 
@@ -633,6 +639,8 @@ def _add_portals_subparser(parser: argparse.ArgumentParser) -> None:
     portals_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
     portals_parser.add_argument("--max-combos", type=int, default=8, help="Maximum combos to return")
     portals_parser.add_argument("--stale-hours", type=float, default=72.0, help="Staleness threshold in hours")
+    portals_parser.add_argument("--max-chars", type=int, default=1800, help="Max chars for hook_injection_text")
+    portals_parser.add_argument("--use-jev", action="store_true", help="Opt into hosted jev-1.16.0 semantic ranking if configured")
 
 
 def _add_research_swarm_subparser(parser: argparse.ArgumentParser) -> None:
@@ -653,8 +661,6 @@ def _add_research_swarm_subparser(parser: argparse.ArgumentParser) -> None:
         "research-swarm",
         help="Run a parallel Ghost Hands browser research swarm to synthesize a Prior-Art Pyramid.",
     )
-    portals_parser.add_argument("--max-chars", type=int, default=1800, help="Max chars for hook_injection_text")
-    portals_parser.add_argument("--use-jev", action="store_true", help="Opt into hosted jev-1.16.0 semantic ranking if configured")
 
 
 def _add_hands_subparser(parser: argparse.ArgumentParser) -> None:
@@ -1121,7 +1127,7 @@ def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
         profile_dir = _hands_pick([data], "persistent_profile_dir", "profile_dir")
         launch_shortcut = _hands_pick([data], "launch_shortcut", "attach_launch_hint")
         if cdp_live or ws_url or data.get("attached") is True:
-            lines.append(f"  status            : connected")
+            lines.append("  status            : connected")
             if endpoint:
                 lines.append(f"  cdp_endpoint      : {endpoint}")
             if version is not None:
@@ -1131,7 +1137,7 @@ def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
             if ws_url:
                 lines.append(f"  ws_debugger_url   : {ws_url}")
         else:
-            lines.append(f"  status            : not attached")
+            lines.append("  status            : not attached")
             if endpoint:
                 lines.append(f"  cdp_endpoint      : {endpoint}")
             if profile_dir:
@@ -1423,6 +1429,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_hands_subparser(parser)
     _add_portals_subparser(parser)
     _add_research_swarm_subparser(parser)
+    try:
+        from fractalpus.commands.domain_router import enrich_domain_subparsers
+
+        enrich_domain_subparsers(parser)
+    except ImportError:
+        pass
     return parser
 
 
@@ -1815,7 +1827,41 @@ def _handle_evolve(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    effective_argv = sys.argv[1:] if argv is None else argv
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+
+    domain_resolved = False
+    try:
+        from fractalpus.commands.domain_router import (
+            dispatch_stack_profile,
+            enrich_domain_subparsers,
+            format_root_help,
+            is_root_help_request,
+            maybe_emit_deprecation_hint,
+            resolve_domain_argv,
+        )
+    except ImportError:
+        dispatch_stack_profile = None
+        enrich_domain_subparsers = None
+        format_root_help = None
+        is_root_help_request = None
+        maybe_emit_deprecation_hint = None
+        resolve_domain_argv = None
+
+    if callable(is_root_help_request) and callable(format_root_help):
+        is_help, show_all = is_root_help_request(effective_argv)
+        if is_help:
+            sys.stdout.write(format_root_help(show_all=show_all))
+            return 0
+
+    if callable(resolve_domain_argv):
+        effective_argv, legacy_hint = resolve_domain_argv(effective_argv)
+        domain_resolved = True
+        if callable(maybe_emit_deprecation_hint):
+            maybe_emit_deprecation_hint(legacy_hint)
+
+    if effective_argv and effective_argv[0] == "stack-profile" and callable(dispatch_stack_profile):
+        return int(dispatch_stack_profile(effective_argv[1:]))
+
     if effective_argv and effective_argv[0] == "status":
         parsed_status = _parse_status_fast_args(effective_argv[1:])
         if parsed_status is not None:
@@ -1829,6 +1875,8 @@ def main(argv: list[str] | None = None) -> int:
 
         hands_root = argparse.ArgumentParser(prog="fractalpus")
         _add_hands_subparser(hands_root)
+        if callable(enrich_domain_subparsers):
+            enrich_domain_subparsers(hands_root)
         args = hands_root.parse_args(effective_argv)
         return _handle_hands(args)
     if effective_argv and effective_argv[0] == "evolve":
@@ -1894,7 +1942,13 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(asdict(sig), sort_keys=True))
             return 0
         return 2
-    return int(_get_cli_mod().main(argv))
+    cli_mod = _get_cli_mod()
+    if domain_resolved:
+        try:
+            return int(cli_mod.main(effective_argv, _domain_resolved=True))
+        except TypeError:
+            return int(cli_mod.main(effective_argv))
+    return int(cli_mod.main(effective_argv))
 
 
 def __getattr__(name: str) -> Any:

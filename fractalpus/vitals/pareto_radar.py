@@ -21,6 +21,8 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_PRICING_BASIS,
     estimate_hosted_jev_cost_usd,
 )
+from fractalpus.economics.cage_cal import VoterRecord, debias_communication_graph
+from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit, TradeoffVector
 
 SCHEMA_VERSION: str = "pareto_vitals_radar_v1"
 CANONICAL_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
@@ -654,6 +656,77 @@ def compute_pareto_radar(
                 }
             )
 
+    pareto_bandit_summary: dict[str, Any] = {
+        "recommended_gear": None,
+        "score": 0.0,
+        "mixed_reward": 0.0,
+        "lambda_t": 0.0,
+        "frontier": [],
+        "active_arms": [],
+        "quorum_debiased_gear": None,
+        "sycophancy_alert": False,
+    }
+    if active_gears:
+        bandit = ParetoBandit(tradeoff_vector=TradeoffVector.balanced())
+        for g in active_gears:
+            stats = per_gear[g]
+            avg_cost = stats["avg_cost_usd"]
+            avg_wall = stats["avg_wall_seconds"]
+            pass_at_1 = stats["pass_at_1"]
+            bandit.register_arm(
+                ArmSpec(
+                    arm_id=g,
+                    initial_cost_usd=max(0.0, avg_cost or 0.001),
+                    initial_latency_ms=max(1.0, (avg_wall or 1.0) * 1000.0),
+                )
+            )
+            bandit.update(
+                g,
+                direct_reward=pass_at_1 if pass_at_1 is not None else 0.5,
+                cost_usd=avg_cost or 0.0,
+                latency_ms=(avg_wall or 1.0) * 1000.0,
+            )
+        decision = bandit.select_arm()
+        frontier = [p.to_dict() for p in bandit.pareto_frontier()]
+        voters = [
+            VoterRecord(
+                voter_id=f"gear:{g}",
+                pre_vote=decision.arm_id,
+                pre_confidence=max(
+                    0.0,
+                    min(
+                        1.0,
+                        float(per_gear[g]["pass_at_1"])
+                        if per_gear[g]["pass_at_1"] is not None
+                        else 0.5,
+                    ),
+                ),
+                post_vote=decision.arm_id,
+                post_confidence=max(
+                    0.0,
+                    min(
+                        1.0,
+                        float(per_gear[g]["pass_at_1"])
+                        if per_gear[g]["pass_at_1"] is not None
+                        else 0.5,
+                    ),
+                ),
+                model_family=g,
+            )
+            for g in active_gears
+        ]
+        consensus = debias_communication_graph(voters, use_jev=False)
+        pareto_bandit_summary = {
+            "recommended_gear": decision.arm_id,
+            "score": round(decision.score, 6),
+            "mixed_reward": round(decision.mixed_reward, 6),
+            "lambda_t": round(decision.lambda_t, 6),
+            "frontier": frontier,
+            "active_arms": list(active_gears),
+            "quorum_debiased_gear": consensus.debiased_winner,
+            "sycophancy_alert": consensus.sycophancy_alert,
+        }
+
     has_budget_receipts = (
         budget_summary["committed_reservations"] > 0
         or budget_summary["total_spent_usd"] > 0.0
@@ -680,6 +753,7 @@ def compute_pareto_radar(
         "amdahl_concurrency": amdahl_concurrency,
         "routing_summary": routing_summary,
         "pareto_recommendations": recommendations,
+        "pareto_bandit": pareto_bandit_summary,
         "sources_read": sources_read,
     }
 
@@ -690,6 +764,30 @@ def _fmt_opt(value: Any, fmt: str = "") -> str:
     if fmt:
         return format(value, fmt)
     return str(value)
+
+
+def format_session_banner(report: Mapping[str, Any]) -> str:
+    """Render a compact 1-2 line read-only banner suitable for SessionStart."""
+    per_gear = report.get("per_gear") or {}
+    frontier_gears = [
+        g for g in CANONICAL_GEARS if (per_gear.get(g) or {}).get("pareto_frontier")
+    ]
+    frontier_str = ",".join(frontier_gears) if frontier_gears else "none"
+
+    bandit = report.get("pareto_bandit") or {}
+    rec_gear = bandit.get("recommended_gear") or "cold-start"
+
+    jev = report.get("jev_telemetry") or {}
+    jev_calls = jev.get("call_count", 0)
+    jev_cost = _fmt_opt(jev.get("total_cost_usd"), ".6f")
+
+    amdahl = report.get("amdahl_concurrency") or {}
+    amdahl_score = _fmt_opt(amdahl.get("amdahl_efficiency_score"), ".3f")
+
+    return (
+        f"Pareto Vitals | rec={rec_gear} | frontier=[{frontier_str}] | "
+        f"jev={jev_calls} calls (${jev_cost}) | amdahl={amdahl_score}"
+    )
 
 
 def format_pareto_radar_table(report: Mapping[str, Any]) -> str:

@@ -314,13 +314,29 @@ def get_discovery_errors() -> list[dict[str, str]]:
     return [dict(entry) for entry in _DISCOVERY_ERRORS]
 
 
+def get_primary_cli_domains() -> list[dict[str, Any]]:
+    """Return structured metadata for the primary top-level CLI domain verbs."""
+    from fractalpus.commands.domain_router import get_primary_cli_domains as _get_primary
+
+    return _get_primary()
+
+
+def get_all_cli_commands() -> list[dict[str, Any]]:
+    """Return full CLI command catalog merged with live discovered cells."""
+    from fractalpus.commands.domain_router import get_all_cli_commands as _get_all
+
+    return _get_all()
+
+
 __all__ = [
     "CommandSpec",
     "discover_commands",
     "dispatch_passthrough",
+    "get_all_cli_commands",
     "get_command_registry",
     "get_command_spec",
     "get_discovery_errors",
+    "get_primary_cli_domains",
     "register_all_commands",
     "register_command",
 ]

@@ -998,7 +998,7 @@ def mine_smartscript_candidates(
     min_repeats: int = 3,
     window_size: int = 2,
 ) -> list[SmartScriptCandidate]:
-    """Strictly read-only mining of repeated 1..3-step commands from cognitive_traces.jsonl."""
+    """Strictly read-only mining of repeated 1..window_size-step commands from cognitive_traces.jsonl."""
     if traces_path is None:
         return []
     tail_limit = int(max_lines)
@@ -1009,7 +1009,7 @@ def mine_smartscript_candidates(
         return []
 
     repeat_floor = max(1, int(min_repeats))
-    max_seq_len = min(max(int(window_size), 3), 3)
+    max_seq_len = max(1, int(window_size))
 
     tail_lines = _read_tail_lines(path, tail_limit)
 

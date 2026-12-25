@@ -33,6 +33,7 @@ from fractalpus.arena.singularity_arena import (
     ReleaseRunReceipt,
     compare_release_receipts,
 )
+from fractalpus.autophagy.entropy_reaper_bot import run_entropy_reaper_bot
 from fractalpus.consolidation.overlay_evolver import (
     OverlayEvolutionReport,
     OverlayProposal,
@@ -45,6 +46,10 @@ from fractalpus.consolidation.reflex_harvester import (
     harvest_graveyard_antibodies,
 )
 from fractalpus.consolidation.shift_compactor import run_shift_compaction
+from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit, TradeoffVector
+from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
+from fractalpus.immune.immune_loop import run_immune_cycle
+from fractalpus.vitals.pareto_radar import compute_pareto_radar
 
 SCHEMA_VERSION = "1.0"
 VALID_ARENA_MODES: tuple[str, ...] = ("fast", "full", "skip")
@@ -1251,6 +1256,73 @@ def _build_arena_evaluator(
 # ---------------------------------------------------------------------------
 
 
+def _compute_pareto_bandit_fallback(radar_dict: Mapping[str, Any]) -> dict[str, Any]:
+    """Compute a clean ParetoBandit summary from radar per_gear telemetry."""
+    per_gear = radar_dict.get("per_gear")
+    if not isinstance(per_gear, Mapping):
+        return {
+            "recommended_gear": None,
+            "score": 0.0,
+            "mixed_reward": 0.0,
+            "lambda_t": 0.0,
+            "frontier": [],
+            "active_arms": [],
+        }
+
+    active_gears = [
+        gear
+        for gear, stats in per_gear.items()
+        if isinstance(stats, Mapping) and int(stats.get("task_count") or 0) > 0
+    ]
+    if not active_gears:
+        return {
+            "recommended_gear": None,
+            "score": 0.0,
+            "mixed_reward": 0.0,
+            "lambda_t": 0.0,
+            "frontier": [],
+            "active_arms": [],
+        }
+
+    bandit = ParetoBandit(tradeoff_vector=TradeoffVector.balanced())
+    for gear in active_gears:
+        stats = per_gear[gear]
+        avg_cost = float(stats.get("avg_cost_usd") or 0.001)
+        avg_wall = float(stats.get("avg_wall_seconds") or 1.0)
+        pass_at_1 = stats.get("pass_at_1")
+        bandit.register_arm(
+            ArmSpec(
+                arm_id=str(gear),
+                initial_cost_usd=max(0.0, avg_cost),
+                initial_latency_ms=max(1.0, avg_wall * 1000.0),
+            )
+        )
+        bandit.update(
+            str(gear),
+            direct_reward=float(pass_at_1) if pass_at_1 is not None else 0.5,
+            cost_usd=max(0.0, float(stats.get("avg_cost_usd") or 0.0)),
+            latency_ms=max(1.0, avg_wall * 1000.0),
+        )
+    decision = bandit.select_arm()
+    return {
+        "recommended_gear": decision.arm_id,
+        "score": round(decision.score, 6),
+        "mixed_reward": round(decision.mixed_reward, 6),
+        "lambda_t": round(decision.lambda_t, 6),
+        "frontier": [p.to_dict() for p in bandit.pareto_frontier()],
+        "active_arms": [str(g) for g in active_gears],
+    }
+
+
+def _has_nonempty_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        return bool(path.read_text(encoding="utf-8", errors="replace").strip())
+    except OSError:
+        return False
+
+
 def run_sleep_consolidation(
     ops_dir: Path | str,
     shifts_dir: Path | str | None = None,
@@ -1270,8 +1342,13 @@ def run_sleep_consolidation(
     min_trace_occurrences: int = 3,
     max_smartscript_candidates: int = 8,
     max_next_wave_lanes: int = 12,
+    enable_entropy_reaper: bool = True,
+    enable_immune_loop: bool = True,
+    enable_evolution: bool = True,
+    enable_pareto_radar: bool = True,
+    evolution_generations: int = 1,
 ) -> dict[str, Any]:
-    """Run all 4 consolidation loops and emit a SHA-256-sealed unified receipt."""
+    """Run all consolidation loops and emit a SHA-256-sealed unified receipt."""
     if arena_mode not in VALID_ARENA_MODES:
         raise ValueError(
             f"Unsupported arena_mode {arena_mode!r}; expected one of {VALID_ARENA_MODES}"
@@ -1283,6 +1360,7 @@ def run_sleep_consolidation(
         Path(shifts_dir) if shifts_dir is not None else _resolve_default_shifts_dir(ops_path)
     )
     resolved_repo = Path(repo_root) if repo_root is not None else None
+    effective_repo = resolved_repo if resolved_repo is not None else ops_path.parent
 
     # 1. Graveyard antibody harvesting (NC-RSI-1 fail-closed)
     graveyard_report: GraveyardHarvestReport = harvest_graveyard_antibodies(
@@ -1339,6 +1417,173 @@ def run_sleep_consolidation(
         max_lanes=max_next_wave_lanes,
     )
 
+    # 6. Sleep Autophagy Entropy-Reaper PR Bot
+    entropy_reaper_dict: dict[str, Any]
+    if enable_entropy_reaper:
+        try:
+            reaper_plan = run_entropy_reaper_bot(
+                effective_repo,
+                dry_run=dry_run,
+                open_pr=False,
+                ops_dir=ops_path,
+                enable_jev=False,
+            )
+            entropy_reaper_dict = reaper_plan.to_dict()
+        except Exception as exc:  # noqa: BLE001
+            entropy_reaper_dict = {
+                "enabled": True,
+                "status": "warning",
+                "warning": f"entropy_reaper_failed:{type(exc).__name__}:{exc}",
+                "findings": [],
+                "safe_auto_pr_count": 0,
+                "total_estimated_lines_removed": 0,
+            }
+    else:
+        entropy_reaper_dict = {
+            "enabled": False,
+            "status": "disabled",
+            "findings": [],
+            "safe_auto_pr_count": 0,
+            "total_estimated_lines_removed": 0,
+        }
+
+    # 7. Friction-to-PR Immune Engine
+    immune_loop_dict: dict[str, Any]
+    if enable_immune_loop:
+        friction_candidates_path = ops_path / "friction_candidates.jsonl"
+        if not _has_nonempty_file(friction_candidates_path):
+            immune_loop_dict = {
+                "enabled": True,
+                "status": "skipped_no_friction_candidates",
+                "friction_candidates_path": str(friction_candidates_path),
+                "packet_count": 0,
+                "packets": [],
+            }
+        else:
+            try:
+                if dry_run:
+                    with tempfile.TemporaryDirectory(prefix="fp_immune_") as tmp_dir:
+                        immune_loop_dict = run_immune_cycle(
+                            effective_repo,
+                            ops_dir=ops_path,
+                            live_jev=False,
+                            output_path=Path(tmp_dir) / "immune_report.json",
+                        )
+                else:
+                    immune_loop_dict = run_immune_cycle(
+                        effective_repo,
+                        ops_dir=ops_path,
+                        live_jev=False,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                immune_loop_dict = {
+                    "enabled": True,
+                    "status": "warning",
+                    "warning": f"immune_loop_failed:{type(exc).__name__}:{exc}",
+                    "packet_count": 0,
+                    "packets": [],
+                }
+    else:
+        immune_loop_dict = {
+            "enabled": False,
+            "status": "disabled",
+            "packet_count": 0,
+            "packets": [],
+        }
+
+    # 8. Bounded GEPA+DGM Evolution Cycle
+    evolution_dict: dict[str, Any]
+    if enable_evolution:
+        try:
+            bounded_generations = max(0, int(evolution_generations))
+            if dry_run:
+                with tempfile.TemporaryDirectory(prefix="fp_evo_") as tmp_dir:
+                    tmp_path = Path(tmp_dir)
+                    evo_report = run_evolution_daemon(
+                        EvolutionDaemonConfig(
+                            repo_root=effective_repo,
+                            ops_dir=ops_path,
+                            state_dir=tmp_path / "state",
+                            ledger_path=tmp_path / "evolution_daemon_ledger.jsonl",
+                            generations=bounded_generations,
+                            dry_run=True,
+                            open_pr=False,
+                            no_jev=True,
+                        )
+                    )
+                    evolution_dict = evo_report.to_dict()
+            else:
+                evo_report = run_evolution_daemon(
+                    EvolutionDaemonConfig(
+                        repo_root=effective_repo,
+                        ops_dir=ops_path,
+                        state_dir=ops_path / "evolution" / "state",
+                        ledger_path=ops_path / "evolution_daemon_ledger.jsonl",
+                        generations=bounded_generations,
+                        dry_run=False,
+                        open_pr=False,
+                        no_jev=True,
+                    )
+                )
+                evolution_dict = evo_report.to_dict()
+        except Exception as exc:  # noqa: BLE001
+            evolution_dict = {
+                "enabled": True,
+                "status": "warning",
+                "warning": f"evolution_daemon_failed:{type(exc).__name__}:{exc}",
+                "generations_completed": 0,
+                "promoted_count": 0,
+            }
+    else:
+        evolution_dict = {
+            "enabled": False,
+            "status": "disabled",
+            "generations_completed": 0,
+            "promoted_count": 0,
+        }
+
+    # 9. Pareto Vitals Radar + ParetoBandit
+    pareto_radar_dict: dict[str, Any]
+    pareto_bandit_dict: dict[str, Any]
+    if enable_pareto_radar:
+        try:
+            radar_result = compute_pareto_radar(
+                repo_root=effective_repo,
+                ops_dir=ops_path,
+                shifts_dir=resolved_shifts,
+            )
+            pareto_radar_dict = dict(radar_result)
+            raw_bandit = radar_result.get("pareto_bandit")
+            if isinstance(raw_bandit, Mapping):
+                pareto_bandit_dict = dict(raw_bandit)
+            else:
+                pareto_bandit_dict = _compute_pareto_bandit_fallback(radar_result)
+        except Exception as exc:  # noqa: BLE001
+            pareto_radar_dict = {
+                "enabled": True,
+                "status": "warning",
+                "warning": f"pareto_radar_failed:{type(exc).__name__}:{exc}",
+            }
+            pareto_bandit_dict = {
+                "recommended_gear": None,
+                "score": 0.0,
+                "mixed_reward": 0.0,
+                "lambda_t": 0.0,
+                "frontier": [],
+                "active_arms": [],
+                "status": "warning",
+                "warning": f"pareto_bandit_failed:{type(exc).__name__}:{exc}",
+            }
+    else:
+        pareto_radar_dict = {"enabled": False, "status": "disabled"}
+        pareto_bandit_dict = {
+            "enabled": False,
+            "status": "disabled",
+            "recommended_gear": None,
+            "frontier": [],
+            "active_arms": [],
+        }
+
     rails_sc = overlays_dict.get("immutable_rails_self_check") or {}
     rails_ok = bool(rails_sc.get("ok", False))
     approved_rails_ok = all(
@@ -1373,6 +1618,11 @@ def run_sleep_consolidation(
         "overlays": overlays_dict,
         "compaction": compaction_dict,
         "next_wave_plan": next_wave_plan,
+        "entropy_reaper": entropy_reaper_dict,
+        "immune_loop": immune_loop_dict,
+        "evolution": evolution_dict,
+        "pareto_radar": pareto_radar_dict,
+        "pareto_bandit": pareto_bandit_dict,
         "all_gates_ok": all_gates_ok,
     }
     receipt["receipt_sha256"] = _sha256_canonical(receipt)

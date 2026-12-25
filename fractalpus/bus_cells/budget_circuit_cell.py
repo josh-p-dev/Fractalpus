@@ -19,6 +19,7 @@ from ._shared import (
     normalize_bus_level,
     os,
     pathlib,
+    record_degraded_organ,
     urllib,
 )
 
@@ -188,7 +189,13 @@ def get_budget_ledger(
         ob = get_org_bus()
         db_path = ob.resolve_budget_ledger_path(ops_runtime_dir)
         return BudgetLedger(db_path, default_cap_usd=default_cap_usd)
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ(
+            "budget_ledger",
+            exc,
+            context="get_budget_ledger",
+            ops_dir=ops_runtime_dir,
+        )
         return None
 
 
@@ -224,6 +231,12 @@ def budget_reserve_launch(
             or type(exc).__name__ == "InsufficientBudgetError"
         ):
             raise
+        record_degraded_organ(
+            "budget_ledger",
+            exc,
+            context=f"budget_reserve_launch:{agent_id}",
+            ops_dir=ops_runtime_dir,
+        )
         return active_ledger, None
 
 
@@ -272,7 +285,12 @@ def budget_finalize_launch(
             "rolled_back": rolled_back,
             "reason": str(reason or ""),
         }
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ(
+            "budget_ledger",
+            exc,
+            context=f"budget_finalize_launch:{res_id}",
+        )
         return None
 
 
@@ -310,6 +328,12 @@ def get_budget_ledger_summary(
             "available_usd": float(getattr(snap, "available_usd", 0.0)),
         }
     except Exception as exc:
+        record_degraded_organ(
+            "budget_ledger",
+            exc,
+            context=f"get_budget_ledger_summary:{scope_key}",
+            ops_dir=ops_runtime_dir,
+        )
         return {
             "available": False,
             "db_path": str(db_path),
@@ -320,8 +344,13 @@ def get_budget_ledger_summary(
         if owns_ledger and active_ledger is not None:
             try:
                 active_ledger.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                record_degraded_organ(
+                    "budget_ledger",
+                    exc,
+                    context="get_budget_ledger_summary.close",
+                    ops_dir=ops_runtime_dir,
+                )
 
 
 def get_cs_circuit_registry() -> Any | None:
@@ -363,6 +392,11 @@ def get_cs_circuit_summary() -> dict[str, Any]:
             "key_states": dict(getattr(snap, "key_states", {}) or {}),
         }
     except Exception as exc:
+        record_degraded_organ(
+            "cs_circuit_breaker",
+            exc,
+            context="get_cs_circuit_summary",
+        )
         return {
             "available": False,
             "name": _CS_CIRCUIT_NAME,
@@ -377,7 +411,13 @@ def _parse_retry_after_header(exc: urllib.error.HTTPError) -> float | None:
         return None
     try:
         raw = headers.get("Retry-After")
-    except Exception:
+    except Exception as hdr_exc:
+        record_degraded_organ(
+            "http_retry_after",
+            hdr_exc,
+            context="_parse_retry_after_header",
+            emit_stderr=False,
+        )
         return None
     if raw is None:
         return None

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import time
@@ -10,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from ._context import _extract_caller_id, _get_config_loader, _get_pcp_engine
-from ._paths import _strip_extended_length_prefix
 
 
 _DEFAULT_TOPOLOGY: dict[str, Any] = {
@@ -40,7 +38,15 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
     "sprint_max_files": 3,
     "sniper_max_files": 10,
     "direct_l1_cos_ops": True,
-    "readonly_exempt_roles": ["researcher", "investigator", "skeptic", "verifier"],
+    "readonly_exempt_roles": [
+        "researcher",
+        "investigator",
+        "skeptic",
+        "verifier",
+        "architect",
+        "reviewer",
+        "planner",
+    ],
     "high_risk_globs": [
         "hooks/**",
         ".github/workflows/**",
@@ -138,6 +144,7 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
     merged["forbid_direct_code_edits_at"] = list(_DEFAULT_TOPOLOGY["forbid_direct_code_edits_at"])
     merged["allowed_coordinator_edit_globs"] = list(_DEFAULT_TOPOLOGY["allowed_coordinator_edit_globs"])
     merged["high_risk_globs"] = list(_DEFAULT_TOPOLOGY["high_risk_globs"])
+    merged["readonly_exempt_roles"] = list(_DEFAULT_TOPOLOGY["readonly_exempt_roles"])
 
     if isinstance(raw_cfg_topo.get("fanout_law"), dict):
         for k, v in raw_cfg_topo["fanout_law"].items():
@@ -205,6 +212,21 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         merged["high_risk_globs"] = [
             str(g).strip() for g in hr_val if isinstance(g, str) and g.strip()
         ]
+    merged_exempt: list[str] = []
+    seen_exempt: set[str] = set()
+    for role_source in (
+        _DEFAULT_TOPOLOGY["readonly_exempt_roles"],
+        raw_cfg_topo.get("readonly_exempt_roles"),
+        raw.get("readonly_exempt_roles"),
+    ):
+        if isinstance(role_source, (list, tuple)):
+            for role_item in role_source:
+                if isinstance(role_item, str):
+                    norm_role = role_item.strip().lower()
+                    if norm_role and norm_role not in seen_exempt:
+                        seen_exempt.add(norm_role)
+                        merged_exempt.append(norm_role)
+    merged["readonly_exempt_roles"] = merged_exempt
     if len(_TOPOLOGY_CACHE) > 32:
         _TOPOLOGY_CACHE.clear()
     _TOPOLOGY_CACHE[cache_key] = merged

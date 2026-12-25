@@ -16,6 +16,7 @@ from ._shared import (
     get_org_bus,
     normalize_bus_level,
     org_bus_supervisor,
+    record_degraded_organ,
 )
 
 
@@ -32,8 +33,12 @@ def _patch_written_shift_cards(written_cards: list[pathlib.Path], extra: dict[st
                 continue
             data.update(updates)
             _atomic_write_json(cp, data)
-        except Exception:
-            pass
+        except Exception as exc:
+            record_degraded_organ(
+                "shift_card_patch",
+                exc,
+                context=f"_patch_written_shift_cards:{cp.name}",
+            )
 
 
 class PostCreateVerificationError(RuntimeError):
@@ -164,7 +169,13 @@ def create_full_conversation(
         clean_title = format_sidebar_title(title, level=level, prepend_level=False)
     except ValueError:
         raise
-    except Exception:
+    except Exception as exc:
+        record_degraded_organ(
+            "title_guard",
+            exc,
+            context="create_full_conversation",
+            emit_stderr=False,
+        )
         clean_title = str(title or "").strip()
     payload = {
         "projectId": project_id,
@@ -196,8 +207,13 @@ def create_full_conversation(
                 if not getattr(pin_exc, "conversation_id", ""):
                     try:
                         setattr(pin_exc, "conversation_id", cid)
-                    except Exception:
-                        pass
+                    except Exception as attr_exc:
+                        record_degraded_organ(
+                            "conversation_pin",
+                            attr_exc,
+                            context="attach_cid_to_pin_exc",
+                            emit_stderr=False,
+                        )
                 raise
     return conv, model
 
@@ -250,6 +266,11 @@ def ephemeral_conversation(
                         ann = {}
                 if ann:
                     ob.call_cs("UpdateConversation", {"conversationId": cid, "annotations": ann})
-            except Exception:
+            except Exception as teardown_exc:
                 # Teardown must never mask the caller's exception (including 404).
-                pass
+                if not _is_not_found_error(teardown_exc):
+                    record_degraded_organ(
+                        "ephemeral_conversation",
+                        teardown_exc,
+                        context=f"teardown:{cid}",
+                    )

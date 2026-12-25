@@ -1,0 +1,367 @@
+"""Cellular bus subcommands for Comms v2 (`send`, `directory`, `inbox`).
+
+Provides 100% backward compatibility with legacy `org_bus.py` `send` and `inbox`
+invocations while routing v2 structured communication flags through
+`fractalpus.comms.router` and `fractalpus.comms.directory` via lazy imports.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from typing import Any
+
+from fractalpus.bus import register_bus_command, resolve_org_bus
+
+_COLLISION_GUARDED_COMMANDS = frozenset(("send", "inbox"))
+
+
+def _emit_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, default=str), flush=True)
+
+
+def _install_subparser_collision_guard(subparsers: Any) -> None:
+    """Prevent legacy bus_cells from colliding with v2 `send`/`inbox` subparsers.
+
+    On Python 3.11+, calling `subparsers.add_parser(name, ...)` twice for the
+    same `name` raises `argparse.ArgumentError: conflicting subparser`.
+    """
+    if getattr(subparsers, "_comms_v2_collision_guarded", False):
+        return
+
+    original_add_parser = subparsers.add_parser
+
+    def _guarded_add_parser(name: str, *args: Any, **kwargs: Any) -> argparse.ArgumentParser:
+        choices = getattr(subparsers, "choices", None) or {}
+        if name in _COLLISION_GUARDED_COMMANDS and name in choices:
+            return argparse.ArgumentParser(allow_abbrev=False)
+        return original_add_parser(name, *args, **kwargs)
+
+    subparsers.add_parser = _guarded_add_parser
+    setattr(subparsers, "_comms_v2_collision_guarded", True)
+
+
+def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
+    to = str(getattr(args, "to", "") or "").strip()
+    kind = str(getattr(args, "kind", "") or "").strip()
+
+    if not to and not kind:
+        return int(resolve_org_bus(org_bus_mod).cmd_send(args))
+
+    payload: dict[str, Any] = {}
+    raw_payload = str(getattr(args, "payload_json", "") or "").strip()
+    if raw_payload:
+        try:
+            parsed = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            _emit_json({"ok": False, "error": f"Invalid --payload-json: {exc}"})
+            return 2
+        if not isinstance(parsed, dict):
+            _emit_json({"ok": False, "error": "--payload-json must decode to a JSON object"})
+            return 2
+        payload = parsed
+
+    from fractalpus.comms.router import send_comms_message
+
+    ops_dir = str(getattr(args, "ops_dir", "") or "").strip() or None
+    message = str(getattr(args, "message", "") or getattr(args, "msg", "") or "")
+    try:
+        receipt = send_comms_message(
+            to=to,
+            kind=kind,
+            priority=(str(getattr(args, "priority", "") or "").strip() or None),
+            message=message,
+            payload=payload,
+            sender_cid=str(getattr(args, "from_cid", "") or "").strip(),
+            sender_slot=str(getattr(args, "from_slot", "") or "").strip(),
+            sender_role=str(getattr(args, "from_role", "") or "").strip(),
+            correlation_id=str(getattr(args, "correlation_id", "") or "").strip(),
+            idempotency_key=str(getattr(args, "idempotency_key", "") or "").strip(),
+            ttl_s=getattr(args, "ttl_s", None),
+            wave_complete=bool(getattr(args, "wave_complete", False)),
+            ops_dir=ops_dir,
+        )
+    except ValueError as exc:
+        _emit_json({"ok": False, "error": str(exc)})
+        return 2
+
+    if isinstance(receipt, dict):
+        _emit_json(receipt)
+    else:
+        _emit_json({"ok": True, "receipt": receipt})
+    return 0
+
+
+def _handle_directory(args: argparse.Namespace) -> int:
+    from fractalpus.comms.directory import (
+        load_directory,
+        rebind_logical_role,
+        register_entry,
+        resolve_address,
+        subscribe_topic,
+        unregister_entry,
+    )
+
+    action = str(getattr(args, "dir_action", "") or "").strip()
+    ops_dir = str(getattr(args, "ops_dir", "") or "").strip() or None
+
+    try:
+        if action == "list":
+            directory = load_directory(ops_dir=ops_dir)
+            _emit_json({"ok": True, "action": "list", "directory": directory})
+            return 0
+
+        if action == "register":
+            entry = register_entry(
+                role_key=str(getattr(args, "role_key", "") or "").strip(),
+                conversation_id=str(getattr(args, "conversation_id", "") or "").strip(),
+                slot=str(getattr(args, "slot", "") or "").strip(),
+                role=str(getattr(args, "role", "") or "").strip(),
+                level=str(getattr(args, "level", "") or "").strip(),
+                parent_cid=str(getattr(args, "parent_cid", "") or "").strip(),
+                owned_globs=list(getattr(args, "owned_glob", None) or []),
+                ops_dir=ops_dir,
+            )
+            _emit_json({"ok": True, "action": "register", "entry": entry})
+            return 0
+
+        if action == "unregister":
+            role_key = str(getattr(args, "role_key", "") or "").strip()
+            conversation_id = str(getattr(args, "conversation_id", "") or "").strip()
+            key_or_cid = role_key or conversation_id
+            if not key_or_cid:
+                raise ValueError("unregister requires --role-key or --cid")
+            removed = unregister_entry(key_or_cid, ops_dir=ops_dir)
+            _emit_json({"ok": True, "action": "unregister", "removed": removed})
+            return 0
+
+        if action == "resolve":
+            address = str(getattr(args, "address", "") or "").strip()
+            if not address:
+                raise ValueError("Specify --address/--target for directory resolve")
+            resolved = resolve_address(
+                address,
+                sender_cid=str(getattr(args, "sender_cid", "") or "").strip(),
+                ops_dir=ops_dir,
+            )
+            _emit_json({"ok": True, "action": "resolve", "address": address, "resolved": resolved})
+            return 0
+
+        if action == "subscribe":
+            topic = str(getattr(args, "topic", "") or "").strip()
+            subscriber = str(getattr(args, "subscriber", "") or "").strip()
+            if not topic or not subscriber:
+                raise ValueError("Specify both --topic and --subscriber for directory subscribe")
+            subscription = subscribe_topic(
+                topic=topic,
+                subscriber=subscriber,
+                ops_dir=ops_dir,
+            )
+            _emit_json({"ok": True, "action": "subscribe", "subscription": subscription})
+            return 0
+
+        if action == "rebind":
+            role_key = str(getattr(args, "role_key", "") or "").strip()
+            new_cid = str(getattr(args, "new_cid", "") or "").strip()
+            old_cid = str(getattr(args, "old_cid", "") or "").strip()
+            if not role_key or not new_cid:
+                raise ValueError("Specify both --role-key/--key and --new-cid for directory rebind")
+            result = rebind_logical_role(
+                role_key=role_key,
+                new_cid=new_cid,
+                old_cid=(old_cid or None),
+                ops_dir=ops_dir,
+            )
+            _emit_json({"ok": True, "action": "rebind", "result": result})
+            return 0
+
+        raise ValueError(f"Unsupported directory action: {action!r}")
+    except ValueError as exc:
+        _emit_json({"ok": False, "action": action, "error": str(exc)})
+        return 2
+
+
+def _handle_inbox(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
+    inbox_action = str(getattr(args, "inbox_action", "") or "").strip()
+    recipients = [str(r).strip() for r in (getattr(args, "recipient", None) or []) if str(r).strip()]
+    cid = str(getattr(args, "conversation_id", "") or "").strip()
+
+    if inbox_action in ("list", "drain", "ack") or recipients:
+        from fractalpus.comms.directory import drain_inbox, list_inbox
+
+        recipient_keys = list(recipients)
+        if not recipient_keys and cid:
+            recipient_keys.append(cid)
+        if not recipient_keys:
+            _emit_json({"ok": False, "error": "Specify --recipient or --cid/--conversation-id"})
+            return 2
+
+        effective_action = inbox_action or "list"
+        ops_dir = str(getattr(args, "ops_dir", "") or "").strip() or None
+        try:
+            if effective_action == "list":
+                envelopes = list_inbox(recipient_keys, ops_dir=ops_dir)
+            else:
+                envelopes = drain_inbox(recipient_keys, ops_dir=ops_dir, ack=True)
+        except ValueError as exc:
+            _emit_json({"ok": False, "error": str(exc)})
+            return 2
+
+        _emit_json(
+            {
+                "ok": True,
+                "action": effective_action,
+                "recipient_keys": recipient_keys,
+                "count": len(envelopes),
+                "envelopes": envelopes,
+            }
+        )
+        return 0
+
+    if cid:
+        return int(resolve_org_bus(org_bus_mod).cmd_inbox(args))
+
+    _emit_json({"ok": False, "error": "Specify --recipient or --cid/--conversation-id"})
+    return 2
+
+
+@register_bus_command(("send", "directory", "inbox"))
+def register_subcommands(subparsers: Any, *, org_bus_mod: Any = None) -> None:
+    """Register `send`, `directory`, and `inbox` bus subcommands."""
+    p_send = subparsers.add_parser(
+        "send",
+        allow_abbrev=False,
+        help="Send a Comms v2 structured message or legacy direct conversation message",
+    )
+    # Legacy compat flags (matching durable_inbox_cell.py)
+    p_send.add_argument("cid_pos", nargs="?", default="", help="Target conversation ID (legacy)")
+    p_send.add_argument(
+        "--conversation-id",
+        "--cid",
+        dest="conversation_id",
+        default="",
+        help="Target conversation ID (legacy)",
+    )
+    p_send.add_argument("--msg", default="", help="Message text to send (legacy)")
+    p_send.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate arguments and print payload without sending (legacy)",
+    )
+    p_send.add_argument(
+        "--file-inbox",
+        dest="file_inbox",
+        action="store_true",
+        default=None,
+        help="Allow durable file-inbox fallback on HTTP 404 (legacy)",
+    )
+    p_send.add_argument(
+        "--no-file-inbox",
+        dest="file_inbox",
+        action="store_false",
+        help="Disable durable file-inbox fallback on HTTP 404 (legacy)",
+    )
+    # Comms v2 flags
+    p_send.add_argument("--to", default="", help="Comms v2 target address")
+    p_send.add_argument("--kind", default="", help="Comms v2 message kind")
+    p_send.add_argument("--priority", default="", help="Comms v2 message priority")
+    p_send.add_argument("--message", default="", help="Message body text")
+    p_send.add_argument("--payload-json", default="", help="JSON object payload for Comms v2")
+    p_send.add_argument("--from-cid", default="", help="Sender conversation ID")
+    p_send.add_argument("--from-slot", default="", help="Sender slot identifier")
+    p_send.add_argument("--from-role", default="", help="Sender logical role")
+    p_send.add_argument("--correlation-id", default="", help="Correlation ID for request/reply")
+    p_send.add_argument("--idempotency-key", default="", help="Idempotency key for deduplication")
+    p_send.add_argument("--ttl-s", type=int, default=None, help="Time-to-live in seconds")
+    p_send.add_argument("--wave-complete", action="store_true", help="Mark wave completion")
+    p_send.add_argument("--ops-dir", default="", help="Override .ops directory path")
+    p_send.add_argument("--json", action="store_true", help="Output JSON receipt")
+    p_send.set_defaults(func=lambda args: _handle_send(args, org_bus_mod=org_bus_mod))
+
+    p_dir = subparsers.add_parser(
+        "directory",
+        allow_abbrev=False,
+        help="Manage Comms v2 logical directory entries, topics, and bindings",
+    )
+    p_dir.add_argument(
+        "dir_action",
+        choices=["list", "register", "unregister", "resolve", "subscribe", "rebind"],
+        help="Directory action to execute",
+    )
+    p_dir.add_argument("--role-key", "--key", dest="role_key", default="", help="Logical role key")
+    p_dir.add_argument(
+        "--cid",
+        "--conversation-id",
+        dest="conversation_id",
+        default="",
+        help="Conversation ID",
+    )
+    p_dir.add_argument("--new-cid", default="", help="New conversation ID for rebind")
+    p_dir.add_argument("--old-cid", default="", help="Previous conversation ID for rebind")
+    p_dir.add_argument("--slot", default="", help="Slot identifier")
+    p_dir.add_argument("--role", default="", help="Agent role name")
+    p_dir.add_argument("--level", default="", help="Hierarchy level (L0/L1/L2/L3)")
+    p_dir.add_argument("--parent-cid", default="", help="Parent conversation ID")
+    p_dir.add_argument(
+        "--owned-glob",
+        action="append",
+        default=[],
+        help="Owned file glob pattern (repeatable)",
+    )
+    p_dir.add_argument("--topic", default="", help="Topic name for subscribe")
+    p_dir.add_argument("--subscriber", default="", help="Subscriber key/CID for subscribe")
+    p_dir.add_argument(
+        "--address",
+        "--target",
+        dest="address",
+        default="",
+        help="Address to resolve",
+    )
+    p_dir.add_argument("--sender-cid", default="", help="Sender conversation ID for resolution")
+    p_dir.add_argument("--ops-dir", default="", help="Override .ops directory path")
+    p_dir.add_argument("--json", action="store_true", help="Output JSON receipt")
+    p_dir.set_defaults(func=_handle_directory)
+
+    p_inbox = subparsers.add_parser(
+        "inbox",
+        allow_abbrev=False,
+        help="List, drain, or acknowledge Comms v2 or legacy durable inbox messages",
+    )
+    p_inbox.add_argument(
+        "inbox_action",
+        nargs="?",
+        choices=["list", "drain", "ack"],
+        default=None,
+        help="Comms v2 inbox action",
+    )
+    # Comms v2 flags
+    p_inbox.add_argument(
+        "--recipient",
+        action="append",
+        default=[],
+        help="Recipient key or conversation ID (repeatable)",
+    )
+    p_inbox.add_argument("--ops-dir", default="", help="Override .ops directory path")
+    p_inbox.add_argument("--json", action="store_true", help="Output JSON receipt")
+    # Legacy flags
+    p_inbox.add_argument(
+        "--cid",
+        "--conversation-id",
+        dest="conversation_id",
+        default="",
+        help="Target conversation ID (legacy)",
+    )
+    p_inbox.add_argument(
+        "--full",
+        action="store_true",
+        help="Return full message bodies and mark as delivered (legacy)",
+    )
+    p_inbox.add_argument(
+        "--ack",
+        action="store_true",
+        help="Mark queued/delivered entries as acknowledged (legacy)",
+    )
+    p_inbox.add_argument("--inbox-dir", default="", help="Override durable inbox directory (legacy)")
+    p_inbox.set_defaults(func=lambda args: _handle_inbox(args, org_bus_mod=org_bus_mod))
+
+    _install_subparser_collision_guard(subparsers)

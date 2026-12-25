@@ -35,8 +35,127 @@ from fractalpus.commands.cli_cells._shared import (
     _try_load_profiler_module,
     find_plugin_root,
 )
+from fractalpus.stack_profiler import profile_repo as _profile_stack_repo
 
 PRIORITY = 20
+
+
+def _render_stack_pcp_md(
+    project_name: str,
+    mission_text: str,
+    stack_report: Any,
+) -> str:
+    """Render ``.ops/pcp/project.md`` from universal stack auto-profiler findings."""
+    readiness = stack_report.onboarding_hints()
+    gh = readiness["ghost_hands"]
+    at = readiness["automatic_transmission"]
+    mcp = readiness["mcp_server"]
+    exo = readiness["exorcise"]
+
+    lines: list[str] = [
+        f"# Project PCP Overlay — {project_name}",
+        "",
+        "## Mission",
+        mission_text,
+        "",
+        "## Detected Stacks & Commands",
+    ]
+    if stack_report.stacks:
+        stack_names = ", ".join(f"{s.display_name} (`{s.stack_id}`)" for s in stack_report.stacks)
+        lines.append(f"- **Stacks:** {stack_names} (scanned in `{stack_report.elapsed_ms:.1f} ms`)")
+    else:
+        lines.append(f"- **Stacks:** None detected yet (cold repo, scanned in `{stack_report.elapsed_ms:.1f} ms`)")
+
+    for kind in ("build", "test", "verify", "lint"):
+        cmds = stack_report.recommended_commands.get(kind) or []
+        if cmds:
+            lines.append(f"- **{kind.title()}:** " + " ; ".join(f"`{c}`" for c in cmds))
+
+    if stack_report.recommended_specialists or stack_report.domain_cartridges or stack_report.smartscripts:
+        lines.extend(["", "## Specialists, Domain Cartridges & SmartScripts"])
+        if stack_report.recommended_specialists:
+            lines.append(
+                "- **Recommended Specialists:** "
+                + ", ".join(f"`{s}`" for s in stack_report.recommended_specialists)
+            )
+        if stack_report.domain_cartridges:
+            lines.append(
+                "- **Domain Cartridges:** "
+                + ", ".join(f"`{c}`" for c in stack_report.domain_cartridges)
+            )
+        if stack_report.smartscripts:
+            lines.append(
+                "- **SmartScripts:** " + ", ".join(f"`{s}`" for s in stack_report.smartscripts)
+            )
+
+    if stack_report.hotspots:
+        lines.extend(["", "## Top Amdahl Monolith Hotspots"])
+        for h in stack_report.hotspots[:5]:
+            lines.append(f"- `{h['path']}` ({h['loc']} LOC — `{h['risk_reason']}`)")
+
+    lines.extend(
+        [
+            "",
+            "## Onboarding Readiness",
+            (
+                f"- **Ghost Hands:** default-ON (enabled=`{gh['enabled']}`, "
+                f"Tier A autonomous=`{gh['tier_a_autonomous']}`, "
+                f"Tier B confirm=`{gh['tier_b_require_human_confirm']}`, "
+                f"hard privacy rail=`{gh['hard_privacy_rail']}`)"
+            ),
+            (
+                f"- **Automatic Transmission:** JEV_API_KEY configured=`{at['jev_api_key_configured']}` "
+                f"(fallback: `{at['fallback']}`) — {at['roi_note']}"
+            ),
+            f"- **MCP Server:** `{mcp['command']}` (tools: {', '.join(mcp['tools'])})",
+        ]
+    )
+    if exo.get("suggested") and exo.get("hint"):
+        lines.append(f"- **Brownfield `/exorcise`:** {exo['hint']}")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _print_stack_auto_profiler_summary(stack_report: Any) -> None:
+    """Print concise ``[Stack Auto-Profiler]`` onboarding summary during ``fractalpus init``."""
+    readiness = stack_report.onboarding_hints()
+    gh = readiness["ghost_hands"]
+    at = readiness["automatic_transmission"]
+    mcp = readiness["mcp_server"]
+    exo = readiness["exorcise"]
+
+    stack_labels = ", ".join(f"{s.display_name} ({s.stack_id})" for s in stack_report.stacks) or "none (cold repo)"
+    print(
+        f"\n[Stack Auto-Profiler] scanned {stack_report.total_files_scanned} files "
+        f"in {stack_report.elapsed_ms:.1f}ms | stacks: {stack_labels}"
+    )
+    cmd_parts: list[str] = []
+    for kind in ("build", "test", "verify"):
+        cmds = stack_report.recommended_commands.get(kind) or []
+        if cmds:
+            cmd_parts.append(f"{kind}={cmds[0]}")
+    if cmd_parts:
+        print("  commands: " + " | ".join(cmd_parts))
+    if stack_report.recommended_specialists or stack_report.domain_cartridges or stack_report.smartscripts:
+        print(
+            "  archetypes: "
+            f"specialists={', '.join(stack_report.recommended_specialists) or 'none'} | "
+            f"cartridges={', '.join(stack_report.domain_cartridges) or 'none'} | "
+            f"smartscripts={', '.join(stack_report.smartscripts) or 'none'}"
+        )
+    if stack_report.hotspots:
+        hs = ", ".join(f"{h['path']} ({h['loc']} LOC)" for h in stack_report.hotspots[:3])
+        print(f"  hotspots: {hs}")
+    print(
+        f"  ghost-hands: enabled={gh['enabled']} (Tier A autonomous, Tier B confirm, hard privacy rail)"
+    )
+    print(
+        f"  auto-transmission: JEV_API_KEY configured={at['jev_api_key_configured']} "
+        f"(fallback={at['fallback']}) — {at['roi_note']}"
+    )
+    print(f"  mcp: {mcp['hint']}")
+    if exo.get("suggested") and exo.get("hint"):
+        print(f"  exorcise: {exo['hint']}")
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -103,7 +222,16 @@ def cmd_init(args: argparse.Namespace) -> int:
         preset_answer = _prompt_with_default(preset_label, preset_name)
         preset_name = preset_answer
 
-    # 0. Optional repo auto-profiling (--auto)
+    # 0. Universal <3s stack auto-profiling (default-ON; skip only with --no-profile)
+    stack_report: Any | None = None
+    if not getattr(args, "no_profile", False):
+        try:
+            stack_report = _profile_stack_repo(repo_dir)
+        except Exception as exc:
+            print(f"[WARN] universal stack auto-profiler skipped: {exc}", file=sys.stderr)
+            stack_report = None
+
+    # 0b. Optional legacy repo auto-profiling (--auto)
     profiler_mod: Any | None = None
     auto_profile: dict[str, Any] | None = None
     auto_summary: dict[str, Any] | None = None
@@ -212,6 +340,45 @@ def cmd_init(args: argparse.Namespace) -> int:
             if prof_risk_globs and not has_custom_risk_globs:
                 mt_section["high_risk_globs"] = list(prof_risk_globs)
             cfg["merge_train"] = mt_section
+
+        if stack_report is not None:
+            stack_overlay = stack_report.to_init_overlay()
+            cfg["stack_profile"] = stack_overlay["stack_profile"]
+            if auto_summary is None:
+                stack_test_cmds = [
+                    str(c).strip()
+                    for c in (stack_report.recommended_commands.get("test") or [])
+                    if str(c).strip()
+                ]
+                if stack_test_cmds:
+                    mt_section = cfg.get("merge_train")
+                    if not isinstance(mt_section, dict):
+                        mt_section = dict(_FALLBACK_DEFAULT_CONFIG.get("merge_train", {}))
+                    else:
+                        mt_section = dict(mt_section)
+                    existing_test_cmd = existing_mt.get("default_test_cmd")
+                    has_custom_test_cmd = (
+                        existing_test_cmd is not None
+                        and str(existing_test_cmd).strip() not in ("", "python -B -m pytest -q")
+                    )
+                    if not has_custom_test_cmd:
+                        config_loader_mod = _cli_attr("_load_script_module", _load_script_module)(
+                            "config_loader", plugin_root=plugin_root
+                        )
+                        chain_fn = (
+                            getattr(config_loader_mod, "chain_shell_commands", None)
+                            if config_loader_mod is not None
+                            else None
+                        )
+                        if callable(chain_fn):
+                            mt_section["default_test_cmd"] = chain_fn(stack_test_cmds, shell="auto")
+                        else:
+                            mt_section["default_test_cmd"] = (
+                                stack_test_cmds[0]
+                                if len(stack_test_cmds) == 1
+                                else " && ".join(stack_test_cmds)
+                            )
+                    cfg["merge_train"] = mt_section
 
         gh_section = cfg.get("github")
         if not isinstance(gh_section, dict):
@@ -404,13 +571,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     if args.force or not pcp_project_path.is_file():
         if auto_profile is not None and profiler_mod is not None:
             pcp_content = profiler_mod.render_project_pcp_md(auto_profile)
+        elif stack_report is not None:
+            pcp_content = _render_stack_pcp_md(project_name, mission_text, stack_report)
         else:
             pcp_content = (
                 f"# Project PCP Overlay — {project_name}\n\n"
                 "## Mission\n"
                 f"{mission_text}\n\n"
                 "## Project Context\n"
-                "- Run `fractalpus init --auto` to populate stack detection and verification commands.\n"
+                "- Run `fractalpus stack-profile` or `fractalpus init --auto` to populate stack detection and verification commands.\n"
             )
         _atomic_write_text(pcp_project_path, pcp_content)
         print(f"wrote {pcp_project_path}")
@@ -445,6 +614,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         except Exception:
             pass
 
+    if stack_report is not None:
+        _print_stack_auto_profiler_summary(stack_report)
+
     contention_summary = _cli_attr("_run_init_contention_scan", _run_init_contention_scan)(repo_dir, timeout_s=4.5)
     if contention_summary:
         print(f"\n[Amdahl Contention Scan]\n{contention_summary}")
@@ -472,6 +644,7 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
     p_init.add_argument("--ops-runtime-dir", dest="ops_runtime_dir", help="Write machine-local paths.ops_runtime_dir into .ops/fractalpus.local.json.")
     p_init.add_argument("--interactive", action="store_true", help="Run interactive setup prompts (EOF falls back to defaults).")
     p_init.add_argument("--auto", action="store_true", help="Auto-profile the repo and tailor .ops/pcp/project.md, AGENTS.md rules, and .ops/fractalpus.json.")
+    p_init.add_argument("--no-profile", dest="no_profile", action="store_true", help="Skip default universal <3s stack auto-profiling during init.")
     p_init.add_argument("--preset", help="Optional preset name from examples/ to apply to .ops/fractalpus.json.")
     p_init.add_argument("--airgap", action="store_true", help="Configure airgap privacy mode, default-off tablet export, Helium eco gear, and repo-isolated .ops/ paths.")
     p_init.add_argument("--codex-hooks", action="store_true", help="Also stamp .codex/hooks.json and .codex/run_hook.py.")

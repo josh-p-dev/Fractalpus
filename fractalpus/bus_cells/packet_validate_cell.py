@@ -1,7 +1,21 @@
 """Packet validation and best-effort GitHub lifecycle transition helpers."""
 from __future__ import annotations
 
-from ._shared import *  # noqa: F401,F403
+from ._shared import (
+    Any,
+    REQUIRED_DONE_KEYS,
+    REQUIRED_HANDOFF_KEYS,
+    STRICT_REQUIRED_DONE_KEYS,
+    VALID_DONE_STATUSES,
+    VALID_TRIGGER_LEVELS,
+    config_loader,
+    get_org_bus,
+    json,
+    os,
+    pathlib,
+    pcp_engine,
+    record_degraded_organ,
+)
 from org_bus_supervisor import _read_json_dict_quiet
 
 
@@ -95,20 +109,35 @@ def _is_l3_inherited_parent_ticket(
                 sdir = ob._resolve_shifts_dir_for_manifest({}, repo_root=ws_root_str)
                 if sdir is not None:
                     extra_candidates.append(sdir / f"{safe_parent_cid}.json")
-            except Exception:
-                pass
+            except Exception as exc:
+                record_degraded_organ(
+                    "packet_validate",
+                    exc,
+                    context="_resolve_shifts_dir_for_manifest",
+                    emit_stderr=False,
+                )
             try:
                 primary_root = ob._resolve_primary_repo_root(ws_root_path)
                 if primary_root is not None:
                     extra_candidates.append(primary_root / ".ops" / "shifts" / f"{safe_parent_cid}.json")
-            except Exception:
-                pass
+            except Exception as exc:
+                record_degraded_organ(
+                    "packet_validate",
+                    exc,
+                    context="_resolve_primary_repo_root",
+                    emit_stderr=False,
+                )
         try:
             central_sdir = pcp_engine.resolve_shifts_dir(ws_root=ws_root_path)
             if central_sdir is not None:
                 extra_candidates.append(central_sdir / f"{safe_parent_cid}.json")
-        except Exception:
-            pass
+        except Exception as exc:
+            record_degraded_organ(
+                "packet_validate",
+                exc,
+                context="resolve_shifts_dir",
+                emit_stderr=False,
+            )
         for cand in extra_candidates:
             if _matches_parent_card(cand):
                 return True
@@ -146,7 +175,12 @@ def validate_json_packet(
         try:
             loaded_card = json.loads(sibling_card.read_text(encoding="utf-8-sig"))
             card_data = loaded_card if isinstance(loaded_card, dict) else {}
-        except Exception:
+        except Exception as exc:
+            record_degraded_organ(
+                "packet_validate",
+                exc,
+                context=f"read_sibling_card:{sibling_card.name}",
+            )
             card_data = {}
         if card_data.get("no_gh_issue") is True:
             bound_ticket = ""
@@ -264,8 +298,12 @@ def validate_json_packet(
                         sx = str(x).strip()
                         if sx and sx not in exp_delivs:
                             exp_delivs.append(sx)
-            except Exception:
-                pass
+            except Exception as exc:
+                record_degraded_organ(
+                    "packet_validate",
+                    exc,
+                    context=f"expected_deliverables:{sibling_card.name}",
+                )
         if exp_delivs:
             if data.get("no_change_justified") is True:
                 if not ob._is_nonempty_str(data.get("no_change_rationale")):

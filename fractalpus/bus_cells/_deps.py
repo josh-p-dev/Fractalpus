@@ -5,15 +5,127 @@ running standalone or with ``PYTHONPATH=""``.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import importlib
 import importlib.util
+import json
+import os
 import pathlib
 import sys
+import threading
 from typing import Any
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 _REPO_ROOT = _THIS_DIR.parent.parent
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
+
+_DEGRADED_ORGANS_LOCK = threading.Lock()
+_DEGRADED_ORGANS: list[dict[str, Any]] = []
+_DEGRADED_ORGAN_COUNTS: dict[tuple[str, str, str], int] = {}
+_MAX_IN_MEMORY_DEGRADED_ORGANS = 2000
+
+
+def record_degraded_organ(
+    organ: str,
+    exc: BaseException | str,
+    *,
+    context: str = "",
+    ops_dir: pathlib.Path | str | None = None,
+    emit_stderr: bool = True,
+) -> dict[str, Any]:
+    """Record a fail-open organ degradation in memory, JSONL (when ops_dir exists), and stderr."""
+    organ_s = str(organ or "unknown").strip() or "unknown"
+    ctx_s = str(context or "").strip()
+    if isinstance(exc, BaseException):
+        err_type = type(exc).__name__
+        err_msg = str(exc)
+    else:
+        err_type = "DegradedOrganWarning"
+        err_msg = str(exc or "")
+    utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    key = (organ_s, ctx_s, err_type)
+
+    with _DEGRADED_ORGANS_LOCK:
+        count = _DEGRADED_ORGAN_COUNTS.get(key, 0) + 1
+        _DEGRADED_ORGAN_COUNTS[key] = count
+        row: dict[str, Any] = {
+            "utc": utc,
+            "organ": organ_s,
+            "context": ctx_s,
+            "error_type": err_type,
+            "error": err_msg,
+            "count": count,
+        }
+        _DEGRADED_ORGANS.append(row)
+        if len(_DEGRADED_ORGANS) > _MAX_IN_MEMORY_DEGRADED_ORGANS:
+            del _DEGRADED_ORGANS[: len(_DEGRADED_ORGANS) - _MAX_IN_MEMORY_DEGRADED_ORGANS]
+
+    # Best-effort JSONL append ONLY when target ops_dir already exists (never create stray .ops/).
+    target_ops: pathlib.Path | None = None
+    if ops_dir is not None:
+        cand = pathlib.Path(ops_dir)
+        if cand.is_dir():
+            target_ops = cand
+    else:
+        try:
+            cwd_ops = pathlib.Path.cwd() / ".ops"
+            if cwd_ops.is_dir():
+                target_ops = cwd_ops
+        except OSError:
+            target_ops = None
+
+    if target_ops is not None:
+        try:
+            jsonl_path = target_ops / "degraded_organs.jsonl"
+            line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+            with jsonl_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+
+    if emit_stderr and os.environ.get("FRACTALPUS_QUIET_DEGRADED_ORGANS", "").strip() != "1":
+        ctx_part = f" ({ctx_s})" if ctx_s else ""
+        try:
+            print(
+                f"[degraded-organ] {organ_s}{ctx_part}: {err_type}: {err_msg}",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception:
+            pass
+
+    return dict(row)
+
+
+def get_degraded_organs(*, ops_dir: pathlib.Path | str | None = None) -> list[dict[str, Any]]:
+    """Return recorded degraded-organ events from ops_dir/degraded_organs.jsonl (if present) or memory."""
+    if ops_dir is not None:
+        jsonl_path = pathlib.Path(ops_dir) / "degraded_organs.jsonl"
+        if jsonl_path.is_file():
+            rows: list[dict[str, Any]] = []
+            try:
+                for raw in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                        if isinstance(parsed, dict):
+                            rows.append(parsed)
+                    except json.JSONDecodeError:
+                        continue
+                return rows
+            except OSError:
+                pass
+    with _DEGRADED_ORGANS_LOCK:
+        return [dict(r) for r in _DEGRADED_ORGANS]
+
+
+def reset_degraded_organs() -> None:
+    """Clear in-memory degraded-organ telemetry (intended for test isolation)."""
+    with _DEGRADED_ORGANS_LOCK:
+        _DEGRADED_ORGANS.clear()
+        _DEGRADED_ORGAN_COUNTS.clear()
 
 try:
     from scripts._sibling_loader import load_sibling_module
@@ -63,7 +175,8 @@ def _load_sibling_module(name: str) -> Any:
 
 try:
     from fractalpus.budget.ledger import BudgetLedger, InsufficientBudgetError
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("budget_ledger", _exc, context="import", emit_stderr=False)
     BudgetLedger = None  # type: ignore[assignment]
     InsufficientBudgetError = None  # type: ignore[assignment]
 
@@ -72,18 +185,21 @@ try:
         BridgeLaunchResult,
         StigmergicBusBridge,
     )
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("stigmergic_bus_bridge", _exc, context="import", emit_stderr=False)
     BridgeLaunchResult = None  # type: ignore[assignment]
     StigmergicBusBridge = None  # type: ignore[assignment]
 
 try:
     from fractalpus.stigmergic_bus_bridge import LeakageError as _BridgeLeakageError
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("stigmergic_bus_bridge.LeakageError", _exc, context="import", emit_stderr=False)
     _BridgeLeakageError = None  # type: ignore[assignment]
 
 try:
     from fractalpus.auto_transmission import select_transmission_gear_and_model
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("auto_transmission", _exc, context="import", emit_stderr=False)
     select_transmission_gear_and_model = None  # type: ignore[assignment]
 
 try:
@@ -111,7 +227,8 @@ except Exception:
                 _disk_guard = _dg_mod
             else:
                 _disk_guard = None  # type: ignore[assignment]
-    except Exception:
+    except Exception as _exc:
+        record_degraded_organ("disk_guard", _exc, context="import", emit_stderr=False)
         _disk_guard = None  # type: ignore[assignment]
 
 
@@ -141,6 +258,7 @@ def _make_stigmergic_bridge(
             telemetry_path=None,
         )
     except Exception as exc:
+        record_degraded_organ("stigmergic_bridge", exc, context="init", ops_dir=target_ops, emit_stderr=True)
         print(f"[stigmergic-bridge] warn: init failed ({exc})", file=sys.stderr, flush=True)
         return None
 
@@ -153,7 +271,8 @@ try:
         emit_routing_decision_receipt,
         emit_tier_outcome_entry,
     )
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("routing_economy", _exc, context="import", emit_stderr=False)
     RoutingDecisionReceiptV1 = None  # type: ignore[assignment]
     RoutingEconomy = None  # type: ignore[assignment]
     TierOutcomeLedgerEntryV1 = None  # type: ignore[assignment]
@@ -177,7 +296,8 @@ except Exception:
             resolve_gear,
             usl_n_peak,
         )
-    except Exception:
+    except Exception as _exc:
+        record_degraded_organ("gear_shifting", _exc, context="import", emit_stderr=False)
         AdaptiveGearController = None  # type: ignore[assignment]
         CoDelQueueDetector = None  # type: ignore[assignment]
         aimd_concurrency_step = None  # type: ignore[assignment]
@@ -193,7 +313,8 @@ try:
         normalize_task_family,
         select_specialist,
     )
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("specialization_selector", _exc, context="import", emit_stderr=False)
     SPECIALIZATION_DEFAULT_STORE_DIR = pathlib.Path(".ops") / "specialization"  # type: ignore[assignment]
     RoleOutcomeEventV1 = None  # type: ignore[assignment]
     SelectionReceiptV1 = None  # type: ignore[assignment]
@@ -217,7 +338,8 @@ try:
         save_shift_capsule,
         verify_shift_capsule,
     )
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("shift_capsule", _exc, context="import", emit_stderr=False)
     MAX_CAPSULE_CHARS = 2400  # type: ignore[assignment]
     ShiftCapsuleV1 = None  # type: ignore[assignment]
     build_shift_capsule = None  # type: ignore[assignment]
@@ -234,7 +356,8 @@ try:
         ErrorClass,
         classify_error,
     )
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("infra.resilience", _exc, context="import", emit_stderr=False)
     CircuitConfig = None  # type: ignore[assignment]
     CircuitOpenError = None  # type: ignore[assignment]
     CircuitRegistry = None  # type: ignore[assignment]
@@ -254,7 +377,8 @@ except Exception:
             compact_incremental as _mr_compact_incremental,
             recall_budgeted as _mr_recall_budgeted,
         )
-    except Exception:
+    except Exception as _exc:
+        record_degraded_organ("memory_rollup", _exc, context="import", emit_stderr=False)
         _mr_append_episode = None  # type: ignore[assignment]
         _mr_compact_incremental = None  # type: ignore[assignment]
         _mr_recall_budgeted = None  # type: ignore[assignment]
@@ -264,7 +388,8 @@ try:
 except Exception:
     try:
         from blind_excerpt import create_blind_excerpt as _be_create_blind_excerpt  # type: ignore[import-not-found]
-    except Exception:
+    except Exception as _exc:
+        record_degraded_organ("blind_excerpt", _exc, context="import", emit_stderr=False)
         _be_create_blind_excerpt = None  # type: ignore[assignment]
 
 try:
@@ -274,7 +399,8 @@ try:
         file_lock as _bus_file_lock,
         has_active_background_task as _has_active_background_task,
     )
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("bus_io", _exc, context="import", emit_stderr=False)
     class BusUserError(ValueError):  # type: ignore[no-redef]
         def __init__(self, message: str, *, exit_code: int = 2, hint: str = "") -> None:
             super().__init__(message)
@@ -292,7 +418,8 @@ try:
         parallel_map_rpc,
         parallel_retire_tree,
     )
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("bus_parallel", _exc, context="import", emit_stderr=False)
     RpcResult = None  # type: ignore[assignment]
     parallel_fetch_status = None  # type: ignore[assignment]
     parallel_map_rpc = None  # type: ignore[assignment]
@@ -300,17 +427,20 @@ except Exception:
 
 try:
     from fractalpus import worktree_ops
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("worktree_ops", _exc, context="import", emit_stderr=False)
     worktree_ops = None  # type: ignore[assignment]
 
 try:
     from fractalpus.rsi.consult import enrich_launch_brief as _rsi_enrich_launch_brief
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("rsi.consult", _exc, context="import", emit_stderr=False)
     _rsi_enrich_launch_brief = None  # type: ignore[assignment]
 
 try:
     from fractalpus.rsi.adapter import on_retire_closeout as _rsi_on_retire_closeout
-except Exception:
+except Exception as _exc:
+    record_degraded_organ("rsi.adapter", _exc, context="import", emit_stderr=False)
     _rsi_on_retire_closeout = None  # type: ignore[assignment]
 
 config_loader = _load_sibling_module("config_loader")

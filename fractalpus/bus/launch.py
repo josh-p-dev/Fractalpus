@@ -14,11 +14,31 @@ from typing import Any
 from fractalpus.bus import register_bus_command, resolve_org_bus
 
 __all__ = [
+    "_append_push_closeout_mandate",
     "_enforce_prelaunch_disk_guard",
     "cmd_launch",
     "cmd_launch_one",
     "register_launch_commands",
 ]
+
+_PUSH_CLOSEOUT_MARKER = "## Closeout Protocol (PUSH — NEVER POLL)"
+
+
+def _append_push_closeout_mandate(brief_text: str, *, parent_cid: str = "") -> str:
+    """Append the PUSH-DON'T-POLL closeout mandate idempotently to a launch brief."""
+    if _PUSH_CLOSEOUT_MARKER in brief_text:
+        return brief_text
+    clean_parent = str(parent_cid or "").strip()
+    if clean_parent and clean_parent.lower() != "human":
+        recipient_expr = f'Recipient="{clean_parent}"'
+    else:
+        recipient_expr = "Recipient=<parent_cid>"
+    mandate = (
+        f"{_PUSH_CLOSEOUT_MARKER}\n"
+        f"- On completion or blocker, immediately PUSH your receipt via `send_message({recipient_expr}, Message=...)` after writing `DONE.json`.\n"
+        "- NEVER run polling `fractalpus bus watch` loops; parents end their turn cleanly with zero polling processes and wake reactively on `send_message`."
+    )
+    return f"{brief_text.rstrip()}\n\n{mandate}\n"
 
 
 def _enforce_prelaunch_disk_guard(
@@ -312,6 +332,14 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 brief_text=brief_text,
                 wave_id=str(snap_manifest.get("wave_id") or "") or None,
             )
+            _lane_parent_cid = str(
+                entry.get("parent_conversation_id")
+                or entry.get("parent_cid")
+                or cli_parent_cid
+                or snap_parent_cid
+                or ob._resolve_env_parent_cid()
+            ).strip()
+            brief_text = _append_push_closeout_mandate(brief_text, parent_cid=_lane_parent_cid)
 
             resolved_model = ob.route_model_for_role(
                 pcp_level,
@@ -411,7 +439,16 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 # Build fresh entry from latest live_entry merged with validated preflight fields.
                 entry = copy.deepcopy(live_entry)
                 pf_entry = pf["entry"]
-                for k in ("done_sentinel", "deliverable_path", "tags", "sniper_files", "owned_globs", "model"):
+                for k in (
+                    "done_sentinel",
+                    "deliverable_path",
+                    "tags",
+                    "sniper_files",
+                    "owned_globs",
+                    "model",
+                    "dispatch_policy",
+                    "effective_concurrency_cap",
+                ):
                     if k in pf_entry:
                         entry[k] = copy.deepcopy(pf_entry[k])
 
@@ -543,6 +580,18 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     for slot_name, cid_val in skipped_slots:
         print(f"[skip] {slot_name} already active -> {cid_val}", flush=True)
 
+    budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
+    prepared_lanes, auction_warnings = ob._plan_manifest_launch_order_with_auction(
+        prepared_lanes,
+        repo_root=resolved_cwd,
+        ops_dir=budget_ops_dir,
+    )
+    voi_summary = ob._apply_voi_scout_allocation(
+        prepared_lanes,
+        repo_root=resolved_cwd,
+        ops_dir=budget_ops_dir,
+    )
+
     def _run_lane_rpc(lane: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, str, BaseException | None]:
         entry = lane["entry"]
         try:
@@ -605,7 +654,6 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     succeeded: list[tuple[dict[str, Any], dict[str, Any], str]] = []
     failures: list[tuple[str, str, BaseException]] = []
 
-    budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)
     try:
         # Reserve each lane's budget lease inside _run_lane_rpc immediately before dispatch
@@ -789,7 +837,17 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 tags=lane["tags"],
                 explicit_overlay=entry.get("overlay"),
                 disabled=bool(getattr(args, "no_auto_overlay", False)),
+                repo_root=resolved_cwd,
+                task_title=str(entry.get("title") or ""),
+                owned_globs=list(entry.get("owned_globs") or []),
             )
+            if isinstance(effective_overlay, dict):
+                if effective_overlay.get("cartridge_overlay"):
+                    card_extra["cartridge_overlay"] = effective_overlay["cartridge_overlay"]
+                    entry["cartridge_overlay"] = effective_overlay["cartridge_overlay"]
+                if effective_overlay.get("squad_overlay"):
+                    card_extra["squad_overlay"] = effective_overlay["squad_overlay"]
+                    entry["squad_overlay"] = effective_overlay["squad_overlay"]
             pcp_hashes = ob._render_launch_pcp_hashes(
                 card=card_obj,
                 workspace_root=resolved_cwd,
@@ -819,6 +877,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 role=pcp_role,
                 model=used_model or resolved_model,
                 tags=lane["tags"],
+                dispatch_policy=entry.get("dispatch_policy"),
             )
             if isinstance(rdr, dict) and rdr.get("receipt_id"):
                 card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
@@ -878,7 +937,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         {"slot": s, "conversation_id": fcid, "status": "failed", "error": str(e)}
         for s, fcid, e in failures
     ]
-    summary_payload = {
+    summary_payload: dict[str, Any] = {
         "ok": not failures,
         "manifest": str(spec_path),
         "launched_count": launched,
@@ -888,6 +947,10 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         "skipped": skipped_records,
         "failed": failed_records,
     }
+    if auction_warnings:
+        summary_payload["conflict_cone_warnings"] = auction_warnings
+    if voi_summary is not None:
+        summary_payload["voi_allocation"] = voi_summary
     registry_out = str(getattr(args, "registry_out", "") or "").strip()
     if registry_out:
         reg_out_path = pathlib.Path(registry_out).resolve()
@@ -1027,6 +1090,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         brief_text=brief_text,
         wave_id=str(getattr(args, "wave_id", "") or "") or None,
     )
+    _one_parent_cid = str(args.parent_cid or ob._resolve_env_parent_cid()).strip()
+    brief_text = _append_push_closeout_mandate(brief_text, parent_cid=_one_parent_cid)
 
     parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
     standalone_issue = str(getattr(args, "standalone_issue", "") or "").strip()
@@ -1050,7 +1115,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         slot=args.slot,
         epic=epic_val,
     )
-    at_info = (ob.get_last_dispatch_policy() or {}).get("auto_transmission")
+    launch_dispatch_policy = ob.get_last_dispatch_policy()
+    at_info = (launch_dispatch_policy or {}).get("auto_transmission")
     if isinstance(at_info, dict):
         print(
             f"[auto-transmission] gear={at_info.get('gear')} model={at_info.get('selected_model')} via {at_info.get('source')}",
@@ -1234,6 +1300,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         "deliverable_path": str(out_dir / "deliverable.md"),
         "launch_utc": launch_utc,
     }
+    if launch_dispatch_policy:
+        rec["dispatch_policy"] = launch_dispatch_policy
     if budget_receipt and budget_receipt.get("reservation_id"):
         rec["budget_reservation_id"] = budget_receipt["reservation_id"]
     if pcp_parent:
@@ -1313,7 +1381,17 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         tags=tags,
         explicit_overlay=getattr(args, "overlay", None),
         disabled=bool(getattr(args, "no_auto_overlay", False)),
+        repo_root=resolved_cwd,
+        task_title=str(getattr(args, "title", "") or ""),
+        owned_globs=owned_globs,
     )
+    if isinstance(effective_overlay, dict):
+        if effective_overlay.get("cartridge_overlay"):
+            card_extra["cartridge_overlay"] = effective_overlay["cartridge_overlay"]
+            rec["cartridge_overlay"] = effective_overlay["cartridge_overlay"]
+        if effective_overlay.get("squad_overlay"):
+            card_extra["squad_overlay"] = effective_overlay["squad_overlay"]
+            rec["squad_overlay"] = effective_overlay["squad_overlay"]
     pcp_hashes = ob._render_launch_pcp_hashes(
         card=card_obj,
         workspace_root=resolved_cwd,
@@ -1343,6 +1421,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         role=pcp_role,
         model=used_model or resolved_model,
         tags=tags,
+        dispatch_policy=launch_dispatch_policy,
     )
     if isinstance(rdr, dict) and rdr.get("receipt_id"):
         card_extra["routing_receipt_id"] = str(rdr["receipt_id"])

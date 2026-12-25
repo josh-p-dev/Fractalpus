@@ -118,40 +118,118 @@ _DEFAULT_JEV: dict[str, Any] = {
 _DEFAULT_GEARS: dict[str, dict[str, Any]] = {
     "eco": {
         "fanout_cap": None,
-        "l0": ["gemini-4-neon-high"],
-        "l1": ["gemini-helium-medium"],
-        "l2": ["gemini-helium-low"],
-        "l3": ["gemini-helium-low"],
-        "worker": ["gemini-helium-low"],
-        "peer_sniper": ["gpt-6.3-astra"],
+        "models": {
+            "l0": ["gemini-4-neon-xhigh"],
+            "l1": ["gemini-4-neon-high", "gemini-helium-high"],
+            "l2": ["gemini-helium-medium"],
+            "l3": ["gemini-helium-medium"],
+            "worker": ["gemini-helium-medium"],
+            "peer_sniper": ["gemini-4-neon-medium"],
+            "native_verifier": ["gemini-4-neon-high"],
+        },
+        "intelligence_range": ["medium", "high"],
     },
     "cruise": {
         "fanout_cap": None,
-        "l0": ["gemini-4-neon-high"],
-        "l1": ["gemini-helium-high", "gemini-helium-medium"],
-        "l2": ["gemini-helium-medium", "gemini-helium-low"],
-        "l3": ["gemini-helium-low", "gemini-helium-medium"],
-        "worker": ["gemini-helium-low"],
-        "peer_sniper": ["gpt-6.3-astra"],
+        "models": {
+            "l0": ["gemini-4-neon-xhigh"],
+            "l1": ["gemini-4-neon-high"],
+            "l2": ["gemini-4-neon-medium", "gemini-helium-high"],
+            "l3": ["gemini-helium-high", "gemini-helium-medium"],
+            "worker": ["gemini-helium-medium"],
+            "peer_sniper": ["gemini-4-neon-medium"],
+            "native_verifier": ["gemini-4-neon-high"],
+        },
+        "intelligence_range": ["medium", "high"],
     },
     "high": {
         "fanout_cap": None,
-        "l0": ["gemini-4-neon-high"],
-        "l1": ["gemini-4-neon-high", "gemini-helium-high"],
-        "l2": ["gemini-4-neon-low", "gemini-helium-medium"],
-        "l3": ["gemini-helium-medium"],
-        "worker": ["gemini-helium-low"],
-        "peer_sniper": ["gpt-6.3-astra"],
+        "models": {
+            "l0": ["gemini-4-neon-xhigh"],
+            "l1": ["gemini-4-neon-high"],
+            "l2": ["gemini-4-neon-medium", "gemini-4-neon-high"],
+            "l3": ["gemini-4-neon-low", "gemini-helium-high"],
+            "worker": ["gemini-helium-high", "gemini-helium-medium"],
+            "peer_sniper": ["gemini-4-neon-high"],
+            "native_verifier": ["gemini-4-neon-high"],
+        },
+        "intelligence_range": ["high", "xhigh"],
     },
     "overdrive": {
         "fanout_cap": None,
-        "l0": ["gemini-4-neon-high"],
-        "l1": ["gemini-4-neon-high"],
-        "l2": ["gemini-4-neon-low"],
-        "l3": ["gemini-helium-medium"],
-        "worker": ["gemini-helium-low"],
-        "peer_sniper": ["gpt-6.3-astra"],
+        "models": {
+            "l0": ["gemini-4-neon-xhigh"],
+            "l1": ["gemini-4-neon-high"],
+            "l2": ["gemini-4-neon-high"],
+            "l3": ["gemini-4-neon-medium"],
+            "worker": ["gemini-helium-high"],
+            "peer_sniper": ["gemini-4-neon-high"],
+            "native_verifier": ["gemini-4-neon-high"],
+        },
+        "intelligence_range": ["high", "xhigh"],
     },
+}
+
+_REV40_LEGACY_MODEL_UPGRADES: dict[str, tuple[str, str]] = {
+    "l0": ("gemini-4-neon-high", "gemini-4-neon-xhigh"),
+    "l1": ("gemini-helium-high", "gemini-4-neon-high"),
+    "l2": ("gemini-helium-medium", "gemini-4-neon-medium"),
+    "l3": ("gemini-helium-medium", "gemini-helium-high"),
+    "l3_subagent": ("gemini-helium-low", "gemini-helium-medium"),
+    "worker": ("gemini-helium-low", "gemini-helium-medium"),
+    "subagent": ("gemini-helium-low", "gemini-helium-medium"),
+    "peer_sniper": ("gpt-6.3-astra", "gemini-4-neon-medium"),
+}
+
+_REV40_LEGACY_ALLOWED_PEER_SNIPER_MODELS: list[str] = ["gpt-6.3-astra"]
+_REV40_ALLOWED_PEER_SNIPER_MODELS: list[str] = [
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gpt-6.3-astra",
+]
+
+_REV40_LEGACY_GEAR_MODEL_UPGRADES: dict[str, dict[str, tuple[list[str], list[str]]]] = {
+    "eco": {
+        "l0": (["gemini-4-neon-high"], ["gemini-4-neon-xhigh"]),
+        "l1": (["gemini-helium-medium"], ["gemini-4-neon-high", "gemini-helium-high"]),
+        "l2": (["gemini-helium-low"], ["gemini-helium-medium"]),
+        "l3": (["gemini-helium-low"], ["gemini-helium-medium"]),
+        "worker": (["gemini-helium-low"], ["gemini-helium-medium"]),
+        "native_verifier": (["gemini-helium-medium"], ["gemini-4-neon-high"]),
+        "peer_sniper": (["gpt-6.3-astra"], ["gemini-4-neon-medium"]),
+    },
+    "cruise": {
+        "l0": (["gemini-4-neon-high"], ["gemini-4-neon-xhigh"]),
+        "l1": (["gemini-helium-high", "gemini-helium-medium"], ["gemini-4-neon-high"]),
+        "l2": (["gemini-helium-medium", "gemini-helium-low"], ["gemini-4-neon-medium", "gemini-helium-high"]),
+        "l3": (["gemini-helium-low", "gemini-helium-medium"], ["gemini-helium-high", "gemini-helium-medium"]),
+        "worker": (["gemini-helium-low"], ["gemini-helium-medium"]),
+        "native_verifier": (["gemini-helium-high"], ["gemini-4-neon-high"]),
+        "peer_sniper": (["gpt-6.3-astra"], ["gemini-4-neon-medium"]),
+    },
+    "high": {
+        "l0": (["gemini-4-neon-high"], ["gemini-4-neon-xhigh"]),
+        "l1": (["gemini-4-neon-high", "gemini-helium-high"], ["gemini-4-neon-high"]),
+        "l2": (["gemini-4-neon-low", "gemini-helium-medium"], ["gemini-4-neon-medium", "gemini-4-neon-high"]),
+        "l3": (["gemini-helium-medium"], ["gemini-4-neon-low", "gemini-helium-high"]),
+        "worker": (["gemini-helium-low"], ["gemini-helium-high", "gemini-helium-medium"]),
+        "peer_sniper": (["gpt-6.3-astra"], ["gemini-4-neon-high"]),
+    },
+    "overdrive": {
+        "l0": (["gemini-4-neon-high"], ["gemini-4-neon-xhigh"]),
+        "l2": (["gemini-4-neon-low"], ["gemini-4-neon-high"]),
+        "l3": (["gemini-helium-medium"], ["gemini-4-neon-medium"]),
+        "worker": (["gemini-helium-low"], ["gemini-helium-high"]),
+        "peer_sniper": (["gpt-6.3-astra"], ["gemini-4-neon-high"]),
+    },
+}
+
+_REV40_LEGACY_GEAR_INTELLIGENCE_RANGES: dict[str, tuple[list[str], list[str]]] = {
+    "eco": (["low", "medium"], ["medium", "high"]),
+    "cruise": (["low", "medium"], ["medium", "high"]),
+    "high": (["medium", "high"], ["high", "xhigh"]),
+    "overdrive": (["high", "high"], ["high", "xhigh"]),
 }
 
 _LEGACY_FANOUT_CAPS: dict[str, int] = {
@@ -515,6 +593,53 @@ def _migrate_repo_config_impl(
                 gear_cfg["fanout_cap"] = None
                 changes.append(f"updated:gears.{gear_name}.fanout_cap:{legacy_cap}->null")
                 config_needs_write = True
+
+    # Apply Rev 40 QualityMaxx model tier & gear upgrades (replace untouched prior shipped
+    # defaults only; preserve any explicit user custom overrides).
+    models_obj = working.get("models")
+    if isinstance(models_obj, dict):
+        for tier_key, (old_slug, new_slug) in _REV40_LEGACY_MODEL_UPGRADES.items():
+            if models_obj.get(tier_key) == old_slug:
+                models_obj[tier_key] = new_slug
+                changes.append(f"updated:models.{tier_key}:{old_slug}->{new_slug}")
+                config_needs_write = True
+        allowed_l0 = models_obj.get("allowed_l0_models")
+        if (
+            isinstance(allowed_l0, list)
+            and models_obj.get("l0") == "gemini-4-neon-xhigh"
+            and "gemini-4-neon-xhigh" not in allowed_l0
+        ):
+            allowed_l0.append("gemini-4-neon-xhigh")
+            changes.append("updated:models.allowed_l0_models:+gemini-4-neon-xhigh")
+            config_needs_write = True
+        if models_obj.get("allowed_peer_sniper_models") == _REV40_LEGACY_ALLOWED_PEER_SNIPER_MODELS:
+            models_obj["allowed_peer_sniper_models"] = list(_REV40_ALLOWED_PEER_SNIPER_MODELS)
+            changes.append("updated:models.allowed_peer_sniper_models:rev40_qualitymaxx")
+            config_needs_write = True
+
+    if isinstance(gears_obj, dict):
+        for gear_name, tier_upgrades in _REV40_LEGACY_GEAR_MODEL_UPGRADES.items():
+            gear_cfg = gears_obj.get(gear_name)
+            if not isinstance(gear_cfg, dict):
+                continue
+            gear_models = gear_cfg.get("models")
+            if isinstance(gear_models, dict):
+                for tier_key, (old_list, new_list) in tier_upgrades.items():
+                    if gear_models.get(tier_key) == old_list:
+                        gear_models[tier_key] = list(new_list)
+                        changes.append(
+                            f"updated:gears.{gear_name}.models.{tier_key}:{old_list}->{new_list}"
+                        )
+                        config_needs_write = True
+            range_pair = _REV40_LEGACY_GEAR_INTELLIGENCE_RANGES.get(gear_name)
+            if range_pair is not None:
+                old_range, new_range = range_pair
+                if gear_cfg.get("intelligence_range") == old_range:
+                    gear_cfg["intelligence_range"] = list(new_range)
+                    changes.append(
+                        f"updated:gears.{gear_name}.intelligence_range:{old_range}->{new_range}"
+                    )
+                    config_needs_write = True
 
     # Apply Rev 32 halved shift_budgets: fill missing keys or replace untouched legacy defaults.
     sb_obj = working.get("shift_budgets")

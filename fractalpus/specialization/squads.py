@@ -1,0 +1,699 @@
+"""Emergent specialist squad evolution, selection, and manifest injection.
+
+Extracted from ``fractalpus.specialization_selector`` with unlimited strictly
+disjoint domain builders (no artificial domain slice caps) and normalized core
+roles grounded in ``fractalpus.specialization.domain_synthesis``.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from fractalpus.topology_ledger import canonical_json_sha256
+
+from ._helpers import (
+    _as_float,
+    _as_int,
+    _as_str_tuple,
+    _bump_minor_version,
+    _globs_overlap,
+    _normalize_glob_for_overlap,
+    _report_get,
+    _verify_disjoint_globs,
+)
+from ._storage import _locked_append_jsonl
+from .constants import DEFAULT_STORE_DIR, _MIN_OVERLAY_CHARS
+from .domain_synthesis import (
+    normalize_core_role,
+    synthesize_domain_instructions,
+)
+from .firewall import _check_overlay_boundary_firewall
+from .models import SquadBlueprintV1, SquadMemberV1
+from .overlays import (
+    _is_expired_utc,
+    _sanitize_domain_token,
+    discover_repo_domains,
+    resolve_auto_overlay,
+)
+from .policy import (
+    _normalize_tier_key,
+    is_model_or_tier_banned,
+    load_banned_models_from_config,
+)
+from .store import SpecializationStore
+
+
+__all__ = [
+    "_build_member_delta",
+    "evolve_and_select_squad",
+    "inject_squad_into_manifest",
+]
+
+
+def _build_member_delta(
+    base_role: str,
+    domain_focus: str,
+    *,
+    overlay_instructions: str = "",
+    banned_tokens: Sequence[str] = (),
+) -> str:
+    """Build a firewall-safe, domain-grounded member delta for a squad slot."""
+    if overlay_instructions and _MIN_OVERLAY_CHARS <= len(overlay_instructions) <= 800:
+        return overlay_instructions
+    role = normalize_core_role(base_role)
+    safe_focus = (
+        _sanitize_domain_token(domain_focus.replace(" ", "_"), banned_tokens=banned_tokens)
+        or "scoped"
+    )
+    return synthesize_domain_instructions(
+        safe_focus,
+        role,
+        max_chars=800,
+    )
+
+
+def evolve_and_select_squad(
+    task_title: str,
+    brief_text: str,
+    owned_globs: Sequence[str] = (),
+    repo_stack: Sequence[str] = (),
+    store_dir: Path | str = DEFAULT_STORE_DIR,
+    *,
+    outcomes: Sequence[Any] | None = None,
+    causal_synergy_report: Any = None,
+    persist: bool = True,
+    min_synergy_lift: float = 0.05,
+    min_evidence: int = 3,
+    firewall: Any = None,
+    config: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Birth, select, refine, promote, or retire an emergent specialist squad.
+
+    Supports unlimited strictly disjoint domain builders (bounded only by
+    disjoint ``owned_globs`` and real discovered domains).
+    """
+    store = SpecializationStore(store_dir)
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    policy = load_banned_models_from_config(config=config, is_child=True)
+    banned_tokens = tuple(policy["banned_substrings"])
+    active_outcomes = list(outcomes) if outcomes is not None else store.load_outcomes()
+
+    domains = discover_repo_domains(
+        task_title=task_title,
+        brief_text=brief_text,
+        owned_globs=owned_globs,
+        repo_stack=repo_stack,
+        outcomes=active_outcomes,
+        repo_root=repo_root,
+    )
+    all_globs = list(dict.fromkeys(str(g).strip() for g in owned_globs if str(g).strip()))
+    task_fams = tuple(dict.fromkeys(d["domain_id"] for d in domains)) or ("general",)
+    dom_sig = canonical_json_sha256(
+        {
+            "task_families": list(task_fams),
+            "stack": sorted(set(str(s).strip().lower() for s in repo_stack if str(s).strip())),
+        }
+    )[:16]
+
+    existing_squads = store.load_squads_jsonl()
+    matching_idx: int | None = None
+    for idx, sq in enumerate(existing_squads):
+        if sq.state == "RETIRED":
+            continue
+        if sq.domain_signature == dom_sig:
+            matching_idx = idx
+            break
+        if set(sq.task_families) & set(task_fams):
+            matching_idx = idx
+            break
+
+    # Partition globs strictly disjointly across all discovered builder facets (unlimited)
+    builder_domains = (
+        list(domains)
+        if domains
+        else [
+            {
+                "domain_id": "core",
+                "label": "Core",
+                "tokens": [],
+                "extensions": [],
+                "globs": list(all_globs),
+                "stack_signals": list(repo_stack),
+                "failure_modes": [],
+                "score": 0.5,
+            }
+        ]
+    )
+
+    assigned_globs_set: set[str] = set()
+    domain_glob_buckets: dict[str, list[str]] = {}
+    for dom in builder_domains:
+        bucket: list[str] = []
+        for g in dom.get("globs") or ():
+            gs = str(g).strip()
+            norm = _normalize_glob_for_overlap(gs)
+            if not gs or norm in assigned_globs_set:
+                continue
+            if any(_globs_overlap(norm, prev) for prev in assigned_globs_set):
+                continue
+            bucket.append(gs)
+            assigned_globs_set.add(norm)
+        domain_glob_buckets[dom["domain_id"]] = bucket
+
+    unassigned = [
+        g for g in all_globs if not any(_globs_overlap(g, prev) for prev in assigned_globs_set)
+    ]
+    if unassigned:
+        first_id = builder_domains[0]["domain_id"]
+        for g in unassigned:
+            norm = _normalize_glob_for_overlap(g)
+            if not any(_globs_overlap(norm, prev) for prev in assigned_globs_set):
+                domain_glob_buckets.setdefault(first_id, []).append(g)
+                assigned_globs_set.add(norm)
+
+    def _validate_members_fail_closed(members: Sequence[SquadMemberV1]) -> str:
+        last_sha = ""
+        glob_sets: list[tuple[str, Sequence[str]]] = []
+        tier_models = policy["tier_models"]
+        for m in members:
+            allowed, violations, fw_sha = _check_overlay_boundary_firewall(
+                f"{m.slot_suffix}:{m.overlay_id or m.base_role}",
+                m.instructions_delta,
+                metadata={"role": normalize_core_role(m.base_role), "max_chars": 800},
+                banned_models=banned_tokens,
+                firewall=firewall,
+            )
+            if not allowed:
+                raise ValueError(
+                    f"Squad member {m.slot_suffix!r} rejected by boundary firewall: "
+                    + "; ".join(violations)
+                )
+            lvl_key = _normalize_tier_key(m.level) or "worker"
+            model_name = tier_models.get(lvl_key, "")
+            if model_name:
+                is_bad, bad_reason = is_model_or_tier_banned(
+                    model_name,
+                    banned_tokens,
+                    is_child=True,
+                    config=config,
+                )
+                if is_bad:
+                    raise ValueError(
+                        f"Squad member {m.slot_suffix!r} resolved to banned model: {bad_reason}"
+                    )
+            if m.owned_globs:
+                glob_sets.append((m.slot_suffix, m.owned_globs))
+            last_sha = fw_sha
+        ok, err = _verify_disjoint_globs(glob_sets)
+        if not ok:
+            raise ValueError(err)
+        return last_sha
+
+    action = "selected"
+    blueprint: SquadBlueprintV1
+
+    if matching_idx is None:
+        members_list: list[SquadMemberV1] = []
+        arch_ov = resolve_auto_overlay(
+            task_title=task_title,
+            brief_text=brief_text,
+            owned_globs=(),
+            repo_stack=repo_stack,
+            store_dir=store_dir,
+            base_role="architect",
+            auto_synthesize=False,
+            persist=False,
+            firewall=firewall,
+            repo_root=repo_root,
+        )
+        arch_delta = _build_member_delta(
+            "architect",
+            task_fams[0],
+            overlay_instructions=arch_ov.instructions,
+            banned_tokens=banned_tokens,
+        )
+        members_list.append(
+            SquadMemberV1(
+                slot_suffix="architect",
+                base_role="architect",
+                overlay_id=arch_ov.overlay_id,
+                domain_focus=task_fams[0],
+                owned_globs=(),
+                level="L3",
+                instructions_delta=arch_delta,
+            )
+        )
+
+        for idx, dom in enumerate(builder_domains, start=1):
+            d_id = dom["domain_id"]
+            b_globs = tuple(domain_glob_buckets.get(d_id, ()))
+            if all_globs and not b_globs and idx > 1:
+                continue
+            ov_res = resolve_auto_overlay(
+                task_title=f"{task_title} {dom['label']}",
+                brief_text=f"{brief_text} {' '.join(dom['tokens'])}",
+                owned_globs=b_globs,
+                repo_stack=repo_stack,
+                store_dir=store_dir,
+                base_role="builder",
+                auto_synthesize=True,
+                persist=persist,
+                firewall=firewall,
+                repo_root=repo_root,
+            )
+            slot_name = (
+                _sanitize_domain_token(f"build_{d_id}", banned_tokens=banned_tokens)
+                or f"build_{idx}"
+            )
+            delta = _build_member_delta(
+                "builder",
+                d_id,
+                overlay_instructions=ov_res.instructions,
+                banned_tokens=banned_tokens,
+            )
+            members_list.append(
+                SquadMemberV1(
+                    slot_suffix=slot_name,
+                    base_role="builder",
+                    overlay_id=ov_res.overlay_id,
+                    domain_focus=d_id,
+                    owned_globs=b_globs,
+                    level="worker",
+                    instructions_delta=delta,
+                )
+            )
+
+        ver_ov = resolve_auto_overlay(
+            task_title=task_title,
+            brief_text=brief_text,
+            owned_globs=(),
+            repo_stack=repo_stack,
+            store_dir=store_dir,
+            base_role="verifier",
+            auto_synthesize=False,
+            persist=False,
+            firewall=firewall,
+            repo_root=repo_root,
+        )
+        ver_delta = _build_member_delta(
+            "verifier",
+            task_fams[0],
+            overlay_instructions=ver_ov.instructions,
+            banned_tokens=banned_tokens,
+        )
+        members_list.append(
+            SquadMemberV1(
+                slot_suffix="verifier",
+                base_role="verifier",
+                overlay_id=ver_ov.overlay_id,
+                domain_focus=task_fams[0],
+                owned_globs=(),
+                level="worker",
+                instructions_delta=ver_delta,
+            )
+        )
+
+        fw_receipt = _validate_members_fail_closed(members_list)
+        topology = (
+            "horizontal_vertical" if len(members_list) >= 3 else "architect_build_verify"
+        )
+        squad_id = (
+            _sanitize_domain_token(f"squad_{task_fams[0]}_{dom_sig[:6]}", banned_tokens=banned_tokens)
+            or f"squad_{dom_sig[:8]}"
+        )
+        blueprint = SquadBlueprintV1(
+            squad_id=squad_id,
+            version="1.0",
+            domain_signature=dom_sig,
+            task_families=task_fams,
+            state="SHADOW_EVAL",
+            topology_mode=topology,
+            members=tuple(members_list),
+            parent_squad_sha256="",
+            causal_synergy_score=round(
+                _as_float(
+                    _report_get(causal_synergy_report, "synergy_delta")
+                    if _report_get(causal_synergy_report, "synergy_delta") is not None
+                    else _report_get(causal_synergy_report, "causal_synergy_score"),
+                    0.0,
+                ),
+                6,
+            ),
+            solo_baseline_pass_rate=round(
+                _as_float(
+                    _report_get(causal_synergy_report, "best_solo_pass_rate")
+                    if _report_get(causal_synergy_report, "best_solo_pass_rate") is not None
+                    else _report_get(causal_synergy_report, "solo_baseline_pass_rate"),
+                    0.0,
+                ),
+                6,
+            ),
+            squad_pass_rate=round(_as_float(_report_get(causal_synergy_report, "squad_pass_rate"), 0.0), 6),
+            evidence_count=max(0, _as_int(_report_get(causal_synergy_report, "evidence_count"), 0)),
+            firewall_receipt_sha256=fw_receipt,
+            reason=str(_report_get(causal_synergy_report, "reason") or f"Birthed for domains: {', '.join(task_fams)}"),
+            expiry_utc=str(_report_get(causal_synergy_report, "expiry_utc") or ""),
+            created_utc=now_iso,
+            updated_utc=now_iso,
+        )
+        existing_squads.append(blueprint)
+        action = "birthed"
+    else:
+        cur = existing_squads[matching_idx]
+        raw_syn = _report_get(causal_synergy_report, "synergy_delta")
+        if raw_syn is None:
+            raw_syn = _report_get(causal_synergy_report, "causal_synergy_score")
+        syn_score = _as_float(raw_syn, cur.causal_synergy_score)
+        raw_solo = _report_get(causal_synergy_report, "best_solo_pass_rate")
+        if raw_solo is None:
+            raw_solo = _report_get(causal_synergy_report, "solo_baseline_pass_rate")
+        solo_rate = _as_float(raw_solo, cur.solo_baseline_pass_rate)
+        sq_rate = _as_float(
+            _report_get(causal_synergy_report, "squad_pass_rate"),
+            cur.squad_pass_rate,
+        )
+        ev_count = max(
+            0,
+            _as_int(_report_get(causal_synergy_report, "evidence_count"), cur.evidence_count),
+        )
+        expiry_utc = str(_report_get(causal_synergy_report, "expiry_utc") or cur.expiry_utc)
+        reason_override = str(_report_get(causal_synergy_report, "reason") or "")
+        recommendation = str(_report_get(causal_synergy_report, "recommendation") or "").strip().lower()
+
+        retire_flag = recommendation == "retire_squad" or bool(_report_get(causal_synergy_report, "retire_squad", False))
+        expand_flag = recommendation == "expand_squad" or bool(_report_get(causal_synergy_report, "expand_squad", False))
+        prune_flag = recommendation == "prune_member" or bool(_report_get(causal_synergy_report, "prune_member", False))
+        promote_flag = recommendation == "promote_squad" or bool(_report_get(causal_synergy_report, "promote_squad", False))
+
+        cur_focuses = {m.domain_focus for m in cur.members if normalize_core_role(m.base_role) == "builder"}
+        cur_globs_norm = {
+            _normalize_glob_for_overlap(g) for m in cur.members for g in m.owned_globs
+        }
+        uncovered_domains = [
+            d
+            for d in domains
+            if d["domain_id"] not in cur_focuses
+            and any(
+                not any(_globs_overlap(g, cg) for cg in cur_globs_norm)
+                for g in (d.get("globs") or ())
+            )
+        ]
+
+        if (
+            retire_flag
+            or (ev_count >= min_evidence and sq_rate < solo_rate)
+            or _is_expired_utc(expiry_utc, now_dt)
+        ):
+            ret_reason = (
+                reason_override
+                or ("expired" if _is_expired_utc(expiry_utc, now_dt) else "underperformed_solo_baseline")
+            )
+            fw_receipt = _validate_members_fail_closed(cur.members)
+            blueprint = SquadBlueprintV1(
+                squad_id=cur.squad_id,
+                version=cur.version,
+                domain_signature=cur.domain_signature,
+                task_families=cur.task_families,
+                state="RETIRED",
+                topology_mode=cur.topology_mode,
+                members=cur.members,
+                parent_squad_sha256=cur.blueprint_sha256,
+                causal_synergy_score=round(syn_score, 6),
+                solo_baseline_pass_rate=round(solo_rate, 6),
+                squad_pass_rate=round(sq_rate, 6),
+                evidence_count=ev_count,
+                firewall_receipt_sha256=fw_receipt,
+                reason=ret_reason,
+                expiry_utc=expiry_utc,
+                created_utc=cur.created_utc,
+                updated_utc=now_iso,
+            )
+            existing_squads[matching_idx] = blueprint
+            action = "retired"
+            if persist:
+                _locked_append_jsonl(
+                    store.negative_ledger_path,
+                    {
+                        "kind": "squad_retired",
+                        "squad_id": cur.squad_id,
+                        "version": cur.version,
+                        "reason": ret_reason,
+                        "causal_synergy_score": round(syn_score, 6),
+                        "solo_baseline_pass_rate": round(solo_rate, 6),
+                        "squad_pass_rate": round(sq_rate, 6),
+                        "evidence_count": ev_count,
+                        "recorded_utc": now_iso,
+                    },
+                )
+        elif expand_flag or uncovered_domains:
+            new_members = list(cur.members)
+            add_doms = uncovered_domains or [d for d in domains if d["domain_id"] not in cur_focuses][:1]
+            existing_slots = {m.slot_suffix for m in new_members}
+            used_norms = set(cur_globs_norm)
+            added_any = False
+            for dom in add_doms:
+                d_id = dom["domain_id"]
+                new_globs: list[str] = []
+                for g in dom.get("globs") or ():
+                    norm = _normalize_glob_for_overlap(g)
+                    if norm and not any(_globs_overlap(norm, prev) for prev in used_norms):
+                        new_globs.append(str(g).strip())
+                        used_norms.add(norm)
+                slot = (
+                    _sanitize_domain_token(f"build_{d_id}", banned_tokens=banned_tokens)
+                    or f"build_{len(new_members)}"
+                )
+                if slot in existing_slots:
+                    slot = f"{slot}_{len(new_members)}"
+                existing_slots.add(slot)
+                ov_res = resolve_auto_overlay(
+                    task_title=f"{task_title} {dom['label']}",
+                    brief_text=f"{brief_text} {' '.join(dom['tokens'])}",
+                    owned_globs=new_globs,
+                    repo_stack=repo_stack,
+                    store_dir=store_dir,
+                    base_role="builder",
+                    auto_synthesize=True,
+                    persist=persist,
+                    firewall=firewall,
+                    repo_root=repo_root,
+                )
+                delta = _build_member_delta(
+                    "builder",
+                    d_id,
+                    overlay_instructions=ov_res.instructions,
+                    banned_tokens=banned_tokens,
+                )
+                new_members.append(
+                    SquadMemberV1(
+                        slot_suffix=slot,
+                        base_role="builder",
+                        overlay_id=ov_res.overlay_id,
+                        domain_focus=d_id,
+                        owned_globs=tuple(new_globs),
+                        level="worker",
+                        instructions_delta=delta,
+                    )
+                )
+                added_any = True
+            fw_receipt = _validate_members_fail_closed(new_members)
+            new_fams = tuple(dict.fromkeys(cur.task_families + tuple(d["domain_id"] for d in add_doms)))
+            blueprint = SquadBlueprintV1(
+                squad_id=cur.squad_id,
+                version=_bump_minor_version(cur.version) if added_any else cur.version,
+                domain_signature=cur.domain_signature,
+                task_families=new_fams,
+                state="REFINED" if added_any else cur.state,
+                topology_mode="horizontal_vertical" if len(new_members) >= 3 else cur.topology_mode,
+                members=tuple(new_members),
+                parent_squad_sha256=cur.blueprint_sha256,
+                causal_synergy_score=round(syn_score, 6),
+                solo_baseline_pass_rate=round(solo_rate, 6),
+                squad_pass_rate=round(sq_rate, 6),
+                evidence_count=ev_count,
+                firewall_receipt_sha256=fw_receipt,
+                reason=reason_override or f"Expanded squad with {len(add_doms)} domain slot(s)",
+                expiry_utc=expiry_utc,
+                created_utc=cur.created_utc,
+                updated_utc=now_iso,
+            )
+            existing_squads[matching_idx] = blueprint
+            action = "expanded" if added_any else "selected"
+        elif prune_flag and len(cur.members) > 2:
+            prune_slot = str(
+                _report_get(causal_synergy_report, "prune_member_slot")
+                or _report_get(causal_synergy_report, "pruned_slot")
+                or ""
+            ).strip()
+            kept = list(cur.members)
+            removed = False
+            if prune_slot:
+                filtered = [m for m in kept if m.slot_suffix != prune_slot]
+                if len(filtered) >= 2 and len(filtered) < len(kept):
+                    kept = filtered
+                    removed = True
+            if not removed and len(kept) > 2:
+                for i in range(len(kept) - 1, -1, -1):
+                    if normalize_core_role(kept[i].base_role) == "builder":
+                        kept.pop(i)
+                        removed = True
+                        break
+            fw_receipt = _validate_members_fail_closed(kept)
+            blueprint = SquadBlueprintV1(
+                squad_id=cur.squad_id,
+                version=_bump_minor_version(cur.version) if removed else cur.version,
+                domain_signature=cur.domain_signature,
+                task_families=cur.task_families,
+                state="REFINED" if removed else cur.state,
+                topology_mode="horizontal_vertical" if len(kept) >= 3 else "architect_build_verify",
+                members=tuple(kept),
+                parent_squad_sha256=cur.blueprint_sha256,
+                causal_synergy_score=round(syn_score, 6),
+                solo_baseline_pass_rate=round(solo_rate, 6),
+                squad_pass_rate=round(sq_rate, 6),
+                evidence_count=ev_count,
+                firewall_receipt_sha256=fw_receipt,
+                reason=reason_override or "Pruned redundant or regressing member slot",
+                expiry_utc=expiry_utc,
+                created_utc=cur.created_utc,
+                updated_utc=now_iso,
+            )
+            existing_squads[matching_idx] = blueprint
+            action = "polished" if removed else "selected"
+        elif promote_flag or (
+            syn_score >= min_synergy_lift
+            and sq_rate > solo_rate + min_synergy_lift
+            and ev_count >= min_evidence
+        ):
+            fw_receipt = _validate_members_fail_closed(cur.members)
+            blueprint = SquadBlueprintV1(
+                squad_id=cur.squad_id,
+                version=cur.version,
+                domain_signature=cur.domain_signature,
+                task_families=cur.task_families,
+                state="ACTIVE",
+                topology_mode=cur.topology_mode,
+                members=cur.members,
+                parent_squad_sha256=cur.blueprint_sha256,
+                causal_synergy_score=round(syn_score, 6),
+                solo_baseline_pass_rate=round(solo_rate, 6),
+                squad_pass_rate=round(sq_rate, 6),
+                evidence_count=ev_count,
+                firewall_receipt_sha256=fw_receipt,
+                reason=reason_override or f"Promoted with synergy={syn_score:.4f}",
+                expiry_utc=expiry_utc,
+                created_utc=cur.created_utc,
+                updated_utc=now_iso,
+            )
+            existing_squads[matching_idx] = blueprint
+            action = "promoted"
+        else:
+            fw_receipt = _validate_members_fail_closed(cur.members)
+            blueprint = SquadBlueprintV1(
+                squad_id=cur.squad_id,
+                version=cur.version,
+                domain_signature=cur.domain_signature,
+                task_families=cur.task_families,
+                state=cur.state,
+                topology_mode=cur.topology_mode,
+                members=cur.members,
+                parent_squad_sha256=cur.parent_squad_sha256,
+                causal_synergy_score=round(syn_score, 6),
+                solo_baseline_pass_rate=round(solo_rate, 6),
+                squad_pass_rate=round(sq_rate, 6),
+                evidence_count=ev_count,
+                firewall_receipt_sha256=fw_receipt,
+                reason=reason_override or cur.reason,
+                expiry_utc=expiry_utc,
+                created_utc=cur.created_utc,
+                updated_utc=now_iso,
+            )
+            existing_squads[matching_idx] = blueprint
+            action = "selected"
+
+    if persist:
+        store.save_squads_jsonl(existing_squads)
+
+    return {
+        "squad": blueprint,
+        "squad_dict": blueprint.to_dict(),
+        "action": action,
+        "discovered_domains": domains,
+        "squads_jsonl_path": str(store.squads_path),
+        "overlays_jsonl_path": str(store.overlays_path),
+        "disjoint_globs_verified": True,
+        "firewall_verified": True,
+        "persisted": bool(persist),
+    }
+
+
+def inject_squad_into_manifest(
+    manifest: Mapping[str, Any],
+    squad_blueprint: SquadBlueprintV1 | Mapping[str, Any],
+    *,
+    epic_issue: str | int = "",
+    ticket_issues: Sequence[str | int] = (),
+    base_output_dir: str = "",
+    parent_cid: str = "",
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return a new manifest with squad entries appended, enforcing disjoint globs and banned models."""
+    bp = (
+        squad_blueprint
+        if isinstance(squad_blueprint, SquadBlueprintV1)
+        else SquadBlueprintV1.from_dict(squad_blueprint)
+    )
+    policy = load_banned_models_from_config(config=config, is_child=True)
+    tier_models: dict[str, str] = {
+        k.lower(): str(v) for k, v in policy["tier_models"].items()
+    }
+
+    existing_convs_raw = manifest.get("conversations") or ()
+    existing_convs: list[dict[str, Any]] = [
+        dict(c) for c in existing_convs_raw if isinstance(c, Mapping)
+    ]
+
+    new_entries = bp.to_manifest_entries(
+        epic_issue=epic_issue,
+        ticket_issues=ticket_issues,
+        base_output_dir=base_output_dir,
+        parent_cid=parent_cid,
+        model_by_level=tier_models,
+    )
+
+    combined_convs = existing_convs + new_entries
+
+    for entry in new_entries:
+        model_name = str(entry.get("model") or "").strip()
+        if model_name:
+            is_bad, bad_reason = is_model_or_tier_banned(
+                model_name,
+                policy["banned_substrings"],
+                is_child=True,
+                config=config,
+            )
+            if is_bad:
+                raise ValueError(
+                    f"Manifest entry {entry.get('slot_suffix')!r} uses banned model: {bad_reason}"
+                )
+
+    glob_sets: list[tuple[str, Sequence[str]]] = []
+    for idx, entry in enumerate(combined_convs):
+        if bool(entry.get("read_only", False)):
+            continue
+        globs = _as_str_tuple(entry.get("owned_globs"))
+        if globs:
+            owner = str(entry.get("slot_suffix") or entry.get("role") or f"entry_{idx}")
+            glob_sets.append((owner, globs))
+    ok, err = _verify_disjoint_globs(glob_sets)
+    if not ok:
+        raise ValueError(err)
+
+    result = dict(manifest)
+    result["conversations"] = combined_convs
+    return result

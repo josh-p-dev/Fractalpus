@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pillar 3 Specialization Eval Arena (#1458).
 
-Stdlib-only 4-Arm x 3-Family specialization evaluation harness with:
+Stdlib-only 5-Arm x 3-Family specialization evaluation harness with:
 - Canonical JSON & SHA-256 integrity hashing
 - Holdout pack verification (program_sha256 & contamination_canary dedup)
 - Recursive zero-leakage prompt sanitization
@@ -17,12 +17,14 @@ import argparse
 import copy
 import dataclasses
 import datetime as dt
+import fnmatch
 import hashlib
 import importlib.util
 import json
 import math
 import re
 import sys
+import tempfile
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Sequence
@@ -1340,20 +1342,70 @@ def _member_is_read_only(member: Any) -> bool:
     )
 
 
+def _normalize_glob_for_overlap(glob_str: str) -> str:
+    """Normalize a glob pattern for segment-aware overlap checking."""
+    return str(glob_str or "").strip().replace("\\", "/").lstrip("./").lower()
+
+
+def _globs_overlap(glob_a: str, glob_b: str) -> bool:
+    """Return True if two normalized glob patterns overlap."""
+    a = _normalize_glob_for_overlap(glob_a)
+    b = _normalize_glob_for_overlap(glob_b)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    a_dir = a.rstrip("/")
+    b_dir = b.rstrip("/")
+    if a_dir == "**" or b_dir == "**":
+        return True
+    if a_dir.endswith("/**"):
+        prefix = a_dir[:-3].rstrip("/")
+        if not prefix or b_dir == prefix or b_dir.startswith(prefix + "/"):
+            return True
+    if b_dir.endswith("/**"):
+        prefix = b_dir[:-3].rstrip("/")
+        if not prefix or a_dir == prefix or a_dir.startswith(prefix + "/"):
+            return True
+    if a.endswith("/") and b.startswith(a):
+        return True
+    if b.endswith("/") and a.startswith(b):
+        return True
+    if any(ch in a for ch in "*?[") and fnmatch.fnmatchcase(b, a):
+        return True
+    if any(ch in b for ch in "*?[") and fnmatch.fnmatchcase(a, b):
+        return True
+    return False
+
+
+def _member_identifier(member: Any, idx: int) -> str:
+    """Extract a stable human-readable identifier for a squad member."""
+    for key in ("member_id", "slot_suffix", "role"):
+        val = _extract_mapping_or_attr(member, key, None)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return f"member[{idx}]"
+
+
 def _check_disjoint_member_globs(members: Sequence[Any]) -> tuple[bool, list[str]]:
-    """Verify no two distinct write-capable members share an exact normalized glob."""
-    glob_owners: dict[str, int] = {}
-    overlapping: list[str] = []
+    """Verify no two distinct write-capable members have overlapping owned_globs."""
+    seen: list[tuple[int, str, str]] = []
+    conflicts: list[str] = []
     for idx, member in enumerate(members):
         if _member_is_read_only(member):
             continue
+        owner = _member_identifier(member, idx)
         raw_globs = _extract_mapping_or_attr(member, "owned_globs", None)
         if raw_globs is None:
             raw_globs = _extract_mapping_or_attr(member, "globs", ())
         if raw_globs is None:
             globs_iter: Sequence[Any] = ()
         elif isinstance(raw_globs, (str, bytes)):
-            globs_iter = (raw_globs.decode("utf-8") if isinstance(raw_globs, bytes) else raw_globs,)
+            globs_iter = (
+                raw_globs.decode("utf-8")
+                if isinstance(raw_globs, bytes)
+                else raw_globs,
+            )
         elif isinstance(raw_globs, Sequence):
             globs_iter = raw_globs
         else:
@@ -1364,16 +1416,294 @@ def _check_disjoint_member_globs(members: Sequence[Any]) -> tuple[bool, list[str
         for raw_glob in globs_iter:
             if not isinstance(raw_glob, str):
                 continue
-            norm = raw_glob.strip().replace("\\", "/")
+            norm = _normalize_glob_for_overlap(raw_glob)
             if norm:
                 member_globs.add(norm)
         for norm in sorted(member_globs):
-            prev_owner = glob_owners.get(norm)
-            if prev_owner is not None and prev_owner != idx:
-                overlapping.append(norm)
-            else:
-                glob_owners[norm] = idx
-    return len(overlapping) == 0, sorted(set(overlapping))
+            for prev_idx, prev_owner, prev_g in seen:
+                if prev_idx == idx:
+                    continue
+                if _globs_overlap(norm, prev_g):
+                    conflicts.append(
+                        f"Overlapping owned_globs between {prev_owner!r} ({prev_g!r}) and {owner!r} ({norm!r})"
+                    )
+            seen.append((idx, owner, norm))
+    return len(conflicts) == 0, sorted(set(conflicts))
+
+
+_OVERLAY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_STUB_INSTRUCTION_RE = re.compile(
+    r"^(?:todo|tbd|placeholder|stub|mock|fake|fixme|lorem ipsum|n/a|none|test)(?:\s*[:\-].*)?$"
+)
+_GENERAL_ROLES = frozenset({"", "general", "generalist", "unknown", "none"})
+
+
+def _parse_iso_utc(raw: Any) -> dt.datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _load_jsonl_readonly(
+    path: Path, label: str, issues: list[str]
+) -> list[dict[str, Any]]:
+    if not path.is_file():
+        issues.append(f"Missing store file: {label} ({path})")
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        issues.append(f"Failed to read {label} ({path}): {exc}")
+        return []
+    for line_no, raw_line in enumerate(content.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            issues.append(f"Malformed JSONL in {label} line {line_no}: {exc.msg}")
+            continue
+        if not isinstance(obj, dict):
+            issues.append(
+                f"Expected JSON object in {label} line {line_no}, got {type(obj).__name__}"
+            )
+            continue
+        rows.append(obj)
+    return rows
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value.strip()))
+
+
+def _is_non_boilerplate_instructions(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if len(text) < 20:
+        return False
+    if _STUB_INSTRUCTION_RE.fullmatch(text.lower()):
+        return False
+    return True
+
+
+def evaluate_live_store_health(store_dir: Path) -> dict[str, Any]:
+    """Read-only health audit of a live specialization JSONL store directory."""
+    store_path = Path(store_dir)
+    issues: list[str] = []
+
+    overlays = _load_jsonl_readonly(
+        store_path / "overlays.jsonl", "overlays.jsonl", issues
+    )
+    squads = _load_jsonl_readonly(store_path / "squads.jsonl", "squads.jsonl", issues)
+    receipts = _load_jsonl_readonly(
+        store_path / "selection_receipts.jsonl", "selection_receipts.jsonl", issues
+    )
+    outcomes = _load_jsonl_readonly(
+        store_path / "role_outcomes.jsonl", "role_outcomes.jsonl", issues
+    )
+
+    latest_artifact_ts: dt.datetime | None = None
+
+    # 1. Overlays hygiene
+    overlays_active = 0
+    overlays_hygiene_valid = 0
+    overlays_hygiene_errors: list[str] = []
+    for idx, row in enumerate(overlays):
+        overlay_id_raw = row.get("overlay_id")
+        overlay_label = (
+            str(overlay_id_raw).strip()
+            if isinstance(overlay_id_raw, str) and overlay_id_raw.strip()
+            else f"overlay[{idx}]"
+        )
+        state = str(row.get("state") or "").strip().upper()
+        if state == "ACTIVE":
+            overlays_active += 1
+
+        ts = _parse_iso_utc(row.get("updated_utc") or row.get("created_utc"))
+        if ts is not None and (latest_artifact_ts is None or ts > latest_artifact_ts):
+            latest_artifact_ts = ts
+
+        row_errors: list[str] = []
+        if not isinstance(overlay_id_raw, str) or not _OVERLAY_ID_RE.fullmatch(
+            overlay_id_raw.strip()
+        ):
+            row_errors.append(f"{overlay_label}: invalid overlay_id {overlay_id_raw!r}")
+
+        base_role = row.get("base_role_affinity")
+        if not isinstance(base_role, str) or not base_role.strip():
+            row_errors.append(f"{overlay_label}: missing/empty base_role_affinity")
+
+        if not _is_valid_sha256_hex(row.get("instructions_sha256")):
+            row_errors.append(f"{overlay_label}: invalid instructions_sha256")
+
+        if not _is_valid_sha256_hex(row.get("boundary_firewall_receipt_sha256")):
+            row_errors.append(
+                f"{overlay_label}: invalid boundary_firewall_receipt_sha256"
+            )
+
+        bounds = row.get("non_applicability_bounds")
+        if (
+            not isinstance(bounds, list)
+            or not bounds
+            or not all(isinstance(b, str) and b.strip() for b in bounds)
+        ):
+            row_errors.append(
+                f"{overlay_label}: non_applicability_bounds must be a non-empty list of non-empty strings"
+            )
+
+        if not _is_non_boilerplate_instructions(row.get("instructions")):
+            row_errors.append(
+                f"{overlay_label}: instructions must be non-empty, non-boilerplate, and >= 20 chars"
+            )
+
+        if row_errors:
+            overlays_hygiene_errors.extend(row_errors)
+        else:
+            overlays_hygiene_valid += 1
+
+    # 2. Squads disjointness
+    squads_active = 0
+    squads_disjoint_valid = 0
+    squads_overlap_errors: list[str] = []
+    for idx, row in enumerate(squads):
+        squad_id = str(row.get("squad_id") or "").strip() or f"squad[{idx}]"
+        state = str(row.get("state") or "").strip().upper()
+        if state == "ACTIVE":
+            squads_active += 1
+
+        ts = _parse_iso_utc(row.get("updated_utc") or row.get("created_utc"))
+        if ts is not None and (latest_artifact_ts is None or ts > latest_artifact_ts):
+            latest_artifact_ts = ts
+
+        members = row.get("members")
+        if not isinstance(members, Sequence) or isinstance(members, (str, bytes)):
+            squads_overlap_errors.append(
+                f"{squad_id}: members must be a sequence"
+            )
+            continue
+        ok, conflicts = _check_disjoint_member_globs(members)
+        if ok:
+            squads_disjoint_valid += 1
+        else:
+            for conflict in conflicts:
+                squads_overlap_errors.append(f"{squad_id}: {conflict}")
+
+    # 3. Selection receipts honesty
+    receipts_hosted_jev = 0
+    receipts_with_jev_call_id = 0
+    receipts_local_fallback = 0
+    jev_local_honesty_violations = 0
+    for idx, row in enumerate(receipts):
+        backend = str(row.get("scorer_backend") or row.get("backend") or "").strip().lower()
+        jev_call_id = row.get("jev_call_id")
+        if isinstance(jev_call_id, str) and jev_call_id.strip():
+            receipts_with_jev_call_id += 1
+        if backend == "jev_local":
+            jev_local_honesty_violations += 1
+            issues.append(
+                f"Honesty violation in selection_receipts.jsonl[{idx}]: forbidden backend 'jev_local'"
+            )
+        elif backend == "local_fallback":
+            receipts_local_fallback += 1
+        elif "jev" in backend:
+            receipts_hosted_jev += 1
+
+    # 4. Role outcomes ratio & freshness
+    non_general_count = 0
+    latest_outcome_ts: dt.datetime | None = None
+    for row in outcomes:
+        role_raw = (
+            row.get("role_id")
+            if row.get("role_id") is not None
+            else (
+                row.get("role")
+                if row.get("role") is not None
+                else row.get("selected_role")
+            )
+        )
+        role = str(role_raw or "").strip().lower()
+        if role not in _GENERAL_ROLES:
+            non_general_count += 1
+        ts = _parse_iso_utc(
+            row.get("recorded_utc")
+            or row.get("timestamp_utc")
+            or row.get("updated_utc")
+            or row.get("created_utc")
+        )
+        if ts is not None and (latest_outcome_ts is None or ts > latest_outcome_ts):
+            latest_outcome_ts = ts
+
+    outcomes_total = len(outcomes)
+    outcomes_non_general_ratio = (
+        round(non_general_count / outcomes_total, 6) if outcomes_total > 0 else 0.0
+    )
+
+    if latest_artifact_ts is not None and latest_outcome_ts is not None:
+        freshness_ok = latest_artifact_ts <= latest_outcome_ts
+        if not freshness_ok:
+            issues.append(
+                f"Freshness check failed: latest overlay/squad update ({latest_artifact_ts.isoformat()}) "
+                f"is newer than latest outcome ({latest_outcome_ts.isoformat()})"
+            )
+    else:
+        freshness_ok = True
+
+    if overlays_hygiene_errors:
+        issues.append(
+            f"{len(overlays_hygiene_errors)} overlay hygiene error(s) detected"
+        )
+    if squads_overlap_errors:
+        issues.append(
+            f"{len(squads_overlap_errors)} squad glob overlap error(s) detected"
+        )
+    if outcomes_total >= 10 and overlays_active == 0:
+        issues.append(
+            f"Store has {outcomes_total} outcomes but 0 active overlays (stale/inactive store)"
+        )
+
+    passed = (
+        not issues
+        and not overlays_hygiene_errors
+        and not squads_overlap_errors
+        and jev_local_honesty_violations == 0
+        and freshness_ok
+    )
+
+    return {
+        "store_dir": str(store_dir),
+        "overlays_total": len(overlays),
+        "overlays_active": overlays_active,
+        "overlays_hygiene_valid": overlays_hygiene_valid,
+        "overlays_hygiene_errors": overlays_hygiene_errors,
+        "squads_total": len(squads),
+        "squads_active": squads_active,
+        "squads_disjoint_valid": squads_disjoint_valid,
+        "squads_overlap_errors": squads_overlap_errors,
+        "receipts_total": len(receipts),
+        "receipts_hosted_jev": receipts_hosted_jev,
+        "receipts_with_jev_call_id": receipts_with_jev_call_id,
+        "receipts_local_fallback": receipts_local_fallback,
+        "jev_local_honesty_violations": jev_local_honesty_violations,
+        "outcomes_total": outcomes_total,
+        "outcomes_non_general_ratio": outcomes_non_general_ratio,
+        "freshness_ok": freshness_ok,
+        "passed": passed,
+        "issues": issues,
+    }
 
 
 def _coerce_trial_record(item: Any, idx: int) -> TrialRecord:
@@ -1965,6 +2295,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Shorthand to run deterministic offline self-test and emit receipt",
     )
+    parser.add_argument(
+        "--audit-live-store",
+        default=None,
+        help="Read-only health audit of a live specialization JSONL store directory",
+    )
     return parser.parse_args(argv)
 
 
@@ -2121,6 +2456,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(shift_compactor.main(effective_argv[1:]))
     args = _parse_args(argv)
     try:
+        if args.audit_live_store:
+            report = evaluate_live_store_health(Path(args.audit_live_store))
+            _write_output(report, args.out)
+            return 0 if report["passed"] else 1
+
         if args.self_test or args.mode == "self-test":
             pack_path = Path(args.pack)
             pack = (
@@ -2130,8 +2470,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             trials = build_self_test_trials(pack)
             votes = [
-                VerifierVote(model="gemini-2.5-pro", verdict="pass"),
-                VerifierVote(model="gpt-5", verdict="pass"),
+                VerifierVote(model="alpha-verifier", verdict="pass"),
+                VerifierVote(model="beta-verifier", verdict="pass"),
             ]
             receipt = evaluate_specialization_arena(
                 suite_id=f"{pack['pack_id']}-self-test",
@@ -2223,6 +2563,213 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verifier_votes_external=False,
             )
             receipt["squad_vs_solo_self_test"] = squad_self_test
+
+            # Glob overlap self-test
+            glob_cases: dict[str, bool] = {}
+            ok_prefix, c_prefix = _check_disjoint_member_globs(
+                [
+                    {"member_id": "m-wide", "owned_globs": ["src/**"]},
+                    {"member_id": "m-file", "owned_globs": ["src/main.rs"]},
+                ]
+            )
+            glob_cases["rejects_src_glob_vs_file"] = (
+                not ok_prefix
+                and bool(c_prefix)
+                and "m-wide" in c_prefix[0]
+                and "m-file" in c_prefix[0]
+            )
+            ok_wild, c_wild = _check_disjoint_member_globs(
+                [
+                    {"slot_suffix": "slot-a", "owned_globs": ["fractalpus/*"]},
+                    {
+                        "slot_suffix": "slot-b",
+                        "owned_globs": ["fractalpus/specialization/models.py"],
+                    },
+                ]
+            )
+            glob_cases["rejects_star_vs_nested_file"] = (
+                not ok_wild
+                and bool(c_wild)
+                and "slot-a" in c_wild[0]
+                and "slot-b" in c_wild[0]
+            )
+            ok_exact, c_exact = _check_disjoint_member_globs(
+                [
+                    {"role": "builder", "owned_globs": ["src/app.py"]},
+                    {"role": "reviewer", "owned_globs": ["./src/app.py"]},
+                ]
+            )
+            glob_cases["rejects_exact_match"] = not ok_exact and bool(c_exact)
+            ok_siblings, c_siblings = _check_disjoint_member_globs(
+                [
+                    {"member_id": "sib-a", "owned_globs": ["src/a/**"]},
+                    {"member_id": "sib-b", "owned_globs": ["src/b/**"]},
+                ]
+            )
+            glob_cases["allows_disjoint_siblings"] = ok_siblings and not c_siblings
+            ok_seg, c_seg = _check_disjoint_member_globs(
+                [
+                    {"member_id": "seg-foo", "owned_globs": ["src/foo"]},
+                    {"member_id": "seg-foobar", "owned_globs": ["src/foobar"]},
+                ]
+            )
+            glob_cases["allows_segment_boundary_siblings"] = ok_seg and not c_seg
+            ok_ro, c_ro = _check_disjoint_member_globs(
+                [
+                    {"member_id": "writer", "owned_globs": ["src/**"]},
+                    {
+                        "member_id": "reader",
+                        "owned_globs": ["src/main.rs"],
+                        "read_only": True,
+                    },
+                ]
+            )
+            glob_cases["exempts_read_only_member"] = ok_ro and not c_ro
+            glob_overlap_self_test = {
+                "passed": all(glob_cases.values()),
+                "cases": glob_cases,
+            }
+            receipt["glob_overlap_self_test"] = glob_overlap_self_test
+
+            # Live store health self-test
+            with tempfile.TemporaryDirectory() as tmp_clean, tempfile.TemporaryDirectory() as tmp_bad:
+                clean_dir = Path(tmp_clean)
+                valid_sha = "a" * 64
+                (clean_dir / "overlays.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "overlay_id": "ov_debugger_v1",
+                            "base_role_affinity": "debugger",
+                            "state": "ACTIVE",
+                            "instructions": "Focus on reproducing root cause with minimal deterministic regression tests.",
+                            "instructions_sha256": valid_sha,
+                            "boundary_firewall_receipt_sha256": "b" * 64,
+                            "non_applicability_bounds": ["ui_only_styling"],
+                            "updated_utc": "2026-12-25T10:00:00Z",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (clean_dir / "squads.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "squad_id": "squad_clean_v1",
+                            "state": "ACTIVE",
+                            "members": [
+                                {"member_id": "m1", "owned_globs": ["src/a/**"]},
+                                {"member_id": "m2", "owned_globs": ["src/b/**"]},
+                                {
+                                    "member_id": "m3",
+                                    "owned_globs": ["src/a/**"],
+                                    "read_only": True,
+                                },
+                            ],
+                            "updated_utc": "2026-12-25T10:05:00Z",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (clean_dir / "selection_receipts.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "scorer_backend": "hosted_jev",
+                            "jev_call_id": "jev-call-12345678",
+                            "created_utc": "2026-12-25T10:10:00Z",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (clean_dir / "role_outcomes.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "role_id": "debugger",
+                            "recorded_utc": "2026-12-25T10:20:00Z",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                clean_report = evaluate_live_store_health(clean_dir)
+
+                bad_dir = Path(tmp_bad)
+                (bad_dir / "overlays.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "overlay_id": "INVALID ID!",
+                            "base_role_affinity": "",
+                            "state": "ACTIVE",
+                            "instructions": "todo",
+                            "instructions_sha256": "not-a-sha",
+                            "boundary_firewall_receipt_sha256": "",
+                            "non_applicability_bounds": [],
+                            "updated_utc": "2026-12-25T12:00:00Z",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (bad_dir / "squads.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "squad_id": "squad_bad_v1",
+                            "state": "ACTIVE",
+                            "members": [
+                                {"member_id": "m1", "owned_globs": ["src/**"]},
+                                {"member_id": "m2", "owned_globs": ["src/main.rs"]},
+                            ],
+                            "updated_utc": "2026-12-25T12:00:00Z",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (bad_dir / "selection_receipts.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "scorer_backend": "jev_local",
+                            "created_utc": "2026-12-25T12:00:00Z",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (bad_dir / "role_outcomes.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "role_id": "general",
+                            "recorded_utc": "2026-12-25T11:00:00Z",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                bad_report = evaluate_live_store_health(bad_dir)
+
+            live_store_cases = {
+                "clean_store_passes": bool(clean_report["passed"])
+                and clean_report["jev_local_honesty_violations"] == 0
+                and clean_report["outcomes_non_general_ratio"] == 1.0
+                and clean_report["freshness_ok"] is True,
+                "bad_store_fails": not bool(bad_report["passed"]),
+                "bad_store_flags_jev_local": bad_report["jev_local_honesty_violations"]
+                == 1,
+                "bad_store_flags_overlap": len(bad_report["squads_overlap_errors"])
+                >= 1,
+                "bad_store_flags_overlay_hygiene": len(
+                    bad_report["overlays_hygiene_errors"]
+                )
+                >= 5,
+                "bad_store_flags_staleness": bad_report["freshness_ok"] is False,
+            }
+            live_store_health_self_test = {
+                "passed": all(live_store_cases.values()),
+                "cases": live_store_cases,
+            }
+            receipt["live_store_health_self_test"] = live_store_health_self_test
+
             _write_output(receipt, args.out)
             return (
                 0
@@ -2230,6 +2777,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     receipt["non_ceiling_ok"]
                     and receipt["monotonic_ok"]
                     and squad_self_test["decision"] == "PROMOTE"
+                    and glob_overlap_self_test["passed"]
+                    and live_store_health_self_test["passed"]
                 )
                 else 1
             )

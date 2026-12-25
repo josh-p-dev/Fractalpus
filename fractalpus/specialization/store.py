@@ -1,0 +1,270 @@
+"""Atomic JSONL persistence store for specialization receipts, outcomes, overlays, and squads.
+
+Layer 4 (store) in the ``fractalpus.specialization`` acyclic DAG.
+May import from stdlib, L0, L1, L2, and L3. Imports ``auto_evolver`` lazily
+inside mutating telemetry methods to keep the DAG strictly acyclic.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from ._helpers import _clamp, _utc_now_iso
+from ._storage import (
+    _locked_append_jsonl,
+    _locked_read_jsonl,
+    _locked_rewrite_jsonl,
+    _strict_locked_read_jsonl,
+)
+from .bandit import ContextualSpecializationBandit
+from .calibration import (
+    compute_brier_score,
+    compute_dylan_importance,
+    compute_ece_10bin,
+    wilson_ci_95,
+)
+from .constants import DEFAULT_BASELINE_COST_USD, DEFAULT_STORE_DIR
+from .models import (
+    RoleOutcomeEventV1,
+    RoleScorecardV1,
+    SelectionReceiptV1,
+    SquadBlueprintV1,
+)
+from .worktree_store import (
+    detect_repo_root_from_store_dir,
+    resolve_shared_specialization_dir,
+)
+
+
+__all__ = [
+    "_recompute_scorecard",
+    "SpecializationStore",
+]
+
+
+def _recompute_scorecard(
+    key: tuple[str, str, str],
+    events: Sequence[RoleOutcomeEventV1],
+    *,
+    baseline_pass_rate: float = 0.5,
+    baseline_cost_usd: float = DEFAULT_BASELINE_COST_USD,
+) -> RoleScorecardV1:
+    role_id, prompt_sha256, task_family = key
+    n_attempts = len(events)
+    if n_attempts == 0:
+        return RoleScorecardV1(
+            role_id=role_id,
+            prompt_sha256=prompt_sha256,
+            task_family=task_family,
+            updated_utc=_utc_now_iso(),
+        )
+
+    n_verified = sum(1 for e in events if e.verified_pass)
+    first_pass_merge_rate = sum(1 for e in events if e.first_pass_merge) / n_attempts
+    ci_pass_rate = sum(1 for e in events if e.ci_passed) / n_attempts
+    independent_verifier_pass_rate = (
+        sum(1 for e in events if e.independent_verifier_passed) / n_attempts
+    )
+    mean_rework_cycles = sum(e.rework_cycles for e in events) / n_attempts
+    mean_coordination_overhead_steps = (
+        sum(e.coordination_overhead_steps for e in events) / n_attempts
+    )
+    mean_token_cost = sum(e.token_cost_usd for e in events) / n_attempts
+    mean_latency_sec = sum(e.latency_sec for e in events) / n_attempts
+
+    ci_low, ci_high = wilson_ci_95(n_verified, n_attempts)
+    pairs = [
+        (_clamp(e.predicted_confidence, 0.0, 1.0), bool(e.verified_pass)) for e in events
+    ]
+    brier = compute_brier_score(pairs)
+    ece = compute_ece_10bin(pairs)
+    epistemic_uncertainty = _clamp(ci_high - ci_low, 0.0, 1.0)
+    utilized_verified = all(e.utilized_behavior_verified for e in events)
+    saturation_flagged = n_attempts >= 10 and ci_low >= 0.90
+
+    temp_card = RoleScorecardV1(
+        role_id=role_id,
+        prompt_sha256=prompt_sha256,
+        task_family=task_family,
+        n_attempts=n_attempts,
+        n_verified=n_verified,
+        mean_token_cost=mean_token_cost,
+    )
+    dylan_imp = compute_dylan_importance(temp_card, baseline_pass_rate, baseline_cost_usd)
+
+    return RoleScorecardV1(
+        schema_version="1.0",
+        role_id=role_id,
+        prompt_sha256=prompt_sha256,
+        task_family=task_family,
+        n_attempts=n_attempts,
+        n_verified=n_verified,
+        first_pass_merge_rate=round(first_pass_merge_rate, 6),
+        ci_pass_rate=round(ci_pass_rate, 6),
+        independent_verifier_pass_rate=round(independent_verifier_pass_rate, 6),
+        mean_rework_cycles=round(mean_rework_cycles, 6),
+        mean_coordination_overhead_steps=round(mean_coordination_overhead_steps, 6),
+        mean_token_cost=round(mean_token_cost, 6),
+        mean_latency_sec=round(mean_latency_sec, 6),
+        wilson_ci_low=round(ci_low, 6),
+        wilson_ci_high=round(ci_high, 6),
+        brier_score=round(brier, 6),
+        ece_10bin=round(ece, 6),
+        epistemic_uncertainty=round(epistemic_uncertainty, 6),
+        dylan_importance=round(dylan_imp, 6),
+        utilized_behavior_verified=utilized_verified,
+        saturation_flagged=saturation_flagged,
+        updated_utc=_utc_now_iso(),
+    )
+
+
+class SpecializationStore:
+    """Atomic JSONL store for selection receipts, outcome events, scorecards, overlays, and squads."""
+
+    def __init__(
+        self,
+        store_dir: Path | str = DEFAULT_STORE_DIR,
+        *,
+        resolve_worktree: bool = True,
+        auto_evolve: bool = True,
+        repo_root: Path | None = None,
+    ) -> None:
+        self.store_dir = resolve_shared_specialization_dir(
+            store_dir,
+            resolve_worktree=resolve_worktree,
+        )
+        self.repo_root: Path | None = (
+            Path(repo_root)
+            if repo_root is not None
+            else detect_repo_root_from_store_dir(self.store_dir)
+        )
+        self.auto_evolve: bool = bool(auto_evolve)
+        self.receipts_path = self.store_dir / "selection_receipts.jsonl"
+        self.outcomes_path = self.store_dir / "role_outcomes.jsonl"
+        self.scorecards_path = self.store_dir / "role_scorecards.jsonl"
+        self.overlays_path = self.store_dir / "overlays.jsonl"
+        self.squads_path = self.store_dir / "squads.jsonl"
+        self.negative_ledger_path = self.store_dir / "negative_ledger.jsonl"
+
+    def _trigger_auto_evolve_fail_open(self) -> None:
+        """Lazily invoke incremental store auto-evolution without ever failing writes."""
+        if not self.auto_evolve:
+            return
+        try:
+            from .auto_evolver import maybe_auto_evolve_store
+
+            maybe_auto_evolve_store(self)
+        except Exception:
+            # Telemetry writes must never fail due to auto-evolution errors.
+            return
+
+    def record_selection_receipt(self, receipt: SelectionReceiptV1) -> Path:
+        _locked_append_jsonl(self.receipts_path, receipt.to_dict())
+        self._trigger_auto_evolve_fail_open()
+        return self.receipts_path
+
+    def load_receipts(self) -> list[SelectionReceiptV1]:
+        rows = _strict_locked_read_jsonl(self.receipts_path)
+        return [SelectionReceiptV1.from_dict(r) for r in rows]
+
+    def load_outcomes(self) -> list[RoleOutcomeEventV1]:
+        rows = _locked_read_jsonl(self.outcomes_path)
+        return [RoleOutcomeEventV1.from_dict(r) for r in rows]
+
+    def load_scorecards(self) -> dict[tuple[str, str, str], RoleScorecardV1]:
+        rows = _locked_read_jsonl(self.scorecards_path)
+        result: dict[tuple[str, str, str], RoleScorecardV1] = {}
+        for row in rows:
+            sc = RoleScorecardV1.from_dict(row)
+            result[(sc.role_id, sc.prompt_sha256, sc.task_family)] = sc
+        return result
+
+    def load_overlays_jsonl(self) -> list[dict[str, Any]]:
+        """Load raw overlay records from overlays.jsonl (empty list if absent)."""
+        return _locked_read_jsonl(self.overlays_path)
+
+    def save_overlays_jsonl(self, records: Sequence[Mapping[str, Any]]) -> Path:
+        """Atomically persist overlay records to overlays.jsonl."""
+        _locked_rewrite_jsonl(self.overlays_path, [dict(r) for r in records])
+        return self.overlays_path
+
+    def load_squads_jsonl(self) -> list[SquadBlueprintV1]:
+        """Load SquadBlueprintV1 entries from squads.jsonl (empty list if absent)."""
+        rows = _locked_read_jsonl(self.squads_path)
+        return [SquadBlueprintV1.from_dict(r) for r in rows]
+
+    def save_squads_jsonl(
+        self, squads: Sequence[SquadBlueprintV1 | Mapping[str, Any]]
+    ) -> Path:
+        """Atomically persist squad blueprints to squads.jsonl."""
+        payload = [
+            s.to_dict() if isinstance(s, SquadBlueprintV1) else dict(s) for s in squads
+        ]
+        _locked_rewrite_jsonl(self.squads_path, payload)
+        return self.squads_path
+
+    def load_negative_ledger(self) -> list[dict[str, Any]]:
+        """Load rejection records from negative_ledger.jsonl (empty list if absent)."""
+        return _locked_read_jsonl(self.negative_ledger_path)
+
+    def append_negative_ledger(self, record: Mapping[str, Any]) -> Path:
+        """Append a single rejection record to negative_ledger.jsonl."""
+        _locked_append_jsonl(self.negative_ledger_path, dict(record))
+        return self.negative_ledger_path
+
+    def ingest_outcome_event(
+        self,
+        event: RoleOutcomeEventV1,
+        *,
+        baseline_pass_rate: float = 0.5,
+        baseline_cost_usd: float = DEFAULT_BASELINE_COST_USD,
+    ) -> RoleScorecardV1:
+        _locked_append_jsonl(self.outcomes_path, event.to_dict())
+
+        target_key = (event.role_id, event.prompt_sha256, event.task_family)
+        all_outcomes = self.load_outcomes()
+        matching = [
+            e
+            for e in all_outcomes
+            if (e.role_id, e.prompt_sha256, e.task_family) == target_key
+        ]
+
+        updated = _recompute_scorecard(
+            target_key,
+            matching,
+            baseline_pass_rate=baseline_pass_rate,
+            baseline_cost_usd=baseline_cost_usd,
+        )
+
+        scorecards = self.load_scorecards()
+        scorecards[target_key] = updated
+        ordered = [scorecards[k].to_dict() for k in sorted(scorecards.keys())]
+        _locked_rewrite_jsonl(self.scorecards_path, ordered)
+        self._trigger_auto_evolve_fail_open()
+        return updated
+
+    def build_contextual_bandit(
+        self,
+        *,
+        routing_ledger_path: str | Path | None = None,
+        decay_gamma: float = 0.96,
+        release_decay: float = 0.85,
+        algorithm: str = "thompson",
+        seed: int | None = 42,
+        config: Mapping[str, Any] | None = None,
+        is_child: bool = True,
+    ) -> ContextualSpecializationBandit:
+        """Build a ContextualSpecializationBandit warmed from stored outcomes and optional ledger."""
+        bandit = ContextualSpecializationBandit(
+            decay_gamma=decay_gamma,
+            release_decay=release_decay,
+            algorithm=algorithm,
+            seed=seed,
+            config=config,
+            is_child=is_child,
+        )
+        bandit.ingest_role_outcomes_jsonl(self.outcomes_path)
+        if routing_ledger_path is not None:
+            bandit.ingest_routing_ledger_jsonl(routing_ledger_path)
+        return bandit

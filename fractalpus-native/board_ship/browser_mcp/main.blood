@@ -1,0 +1,180 @@
+namespace board_ship_browser_mcp
+
+priv fn format_cli_error_json(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 32)
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_byte(125)
+    out.to_str() ?? "{\"error\":\"cli error\"}"
+}
+
+priv fn write_out_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn run_check_url(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let url: str = ""
+    let has_url = false
+    let n = args.len()
+    loop (i: u64 = 1) {
+        if i >= n {
+            break
+        }
+        let a = args[i]
+        if a == "--url" && i + 1 < n {
+            url = args[i + 1].clone()
+            has_url = true
+            continue(i + 2)
+        }
+        continue(i + 1)
+    }
+    if !has_url {
+        write_out_line(format_cli_error_json("missing required --url argument"))?
+        return 1u8
+    }
+    let res = check_url_ssrf(url)
+    write_out_line(format_url_check_json(res))?
+    if res.allowed { 0u8 } else { 2u8 }
+}
+
+priv fn run_strip_headers(
+    args: [str],
+) -> u8 needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let headers_json: str = ""
+    let has_headers = false
+    let n = args.len()
+    loop (i: u64 = 1) {
+        if i >= n {
+            break
+        }
+        let a = args[i]
+        if a == "--headers-json" && i + 1 < n {
+            headers_json = args[i + 1].clone()
+            has_headers = true
+            continue(i + 2)
+        }
+        continue(i + 1)
+    }
+    if !has_headers {
+        write_out_line(format_cli_error_json("missing required --headers-json argument"))?
+        return 1u8
+    }
+    try {
+        let res = strip_auth_headers_from_json(headers_json)?
+        write_out_line(format_strip_headers_json(res))?
+        0u8
+    } catch {
+        std.json.Bad { .. } => {
+            write_out_line(format_cli_error_json("invalid headers JSON"))?
+            1u8
+        }
+        std.sys.IoError { .. } => {
+            write_out_line(format_cli_error_json("strip-headers I/O error"))?
+            1u8
+        }
+    }
+}
+
+priv fn run_fetch(
+    args: [str],
+) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let url: str = ""
+    let has_url = false
+    let tool: str = ""
+    let headers_json: str = ""
+    let mcp_cmd: str = ""
+    let mcp_args: Vec<str> = []
+
+    let n = args.len()
+    loop (i: u64 = 1) {
+        if i >= n {
+            break
+        }
+        let a = args[i]
+        if a == "--url" && i + 1 < n {
+            url = args[i + 1].clone()
+            has_url = true
+            continue(i + 2)
+        }
+        if a == "--tool" && i + 1 < n {
+            tool = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if a == "--headers-json" && i + 1 < n {
+            headers_json = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if a == "--mcp-cmd" && i + 1 < n {
+            mcp_cmd = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if a == "--mcp-arg" && i + 1 < n {
+            mcp_args.push(args[i + 1].clone())
+            continue(i + 2)
+        }
+        continue(i + 1)
+    }
+
+    if !has_url {
+        write_out_line(format_cli_error_json("missing required --url argument"))?
+        return 1u8
+    }
+
+    let opts = FetchOptions {
+        url: url,
+        tool: tool,
+        headers_json: headers_json,
+        mcp_cmd: mcp_cmd,
+        mcp_args: mcp_args,
+    }
+
+    try {
+        let outcome = execute_guarded_fetch(opts)?
+        write_out_line(outcome.output_json)?
+        outcome.exit_code
+    } catch {
+        std.json.Bad { .. } => {
+            write_out_line(format_cli_error_json("invalid JSON payload"))?
+            1u8
+        }
+        std.sys.IoError { .. } => {
+            write_out_line(format_cli_error_json("MCP fetch I/O error"))?
+            1u8
+        }
+    }
+}
+
+priv fn run_cli(
+    args: [str],
+) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    if args.is_empty() {
+        write_out_line(format_cli_error_json("missing subcommand; expected check-url, strip-headers, or fetch"))?
+        return 1u8
+    }
+    let sub = args[0]
+    if sub == "check-url" {
+        return run_check_url(args)?
+    }
+    if sub == "strip-headers" {
+        return run_strip_headers(args)?
+    }
+    if sub == "fetch" {
+        return run_fetch(args)?
+    }
+    write_out_line(format_cli_error_json("unknown subcommand; expected check-url, strip-headers, or fetch"))?
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            run_cli(args.view_of())?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("{\"error\":\"stdio error\"}")
+                1u8
+            }
+        }
+    }
+}

@@ -24,12 +24,14 @@ from fractalpus.autopilot.daemon_supervisor import (
 )
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
+EXPECTED_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 EXPECTED_PRIMARY_FLAGS = (
     WIN32_CREATE_BREAKAWAY_FROM_JOB
     | WIN32_DETACHED_PROCESS
     | WIN32_CREATE_NEW_PROCESS_GROUP
+    | EXPECTED_NO_WINDOW
 )
-EXPECTED_FALLBACK_FLAGS = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP
+EXPECTED_FALLBACK_FLAGS = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP | EXPECTED_NO_WINDOW
 
 
 class _FakeProc:
@@ -75,7 +77,7 @@ def test_win32_primary_breakaway_flags_and_telemetry(
     assert WIN32_CREATE_BREAKAWAY_FROM_JOB == 0x01000000
     assert WIN32_DETACHED_PROCESS == 0x00000008
     assert WIN32_CREATE_NEW_PROCESS_GROUP == 0x00000200
-    assert EXPECTED_PRIMARY_FLAGS == 0x01000208
+    assert EXPECTED_PRIMARY_FLAGS == (0x01000208 | EXPECTED_NO_WINDOW)
 
     monkeypatch.setattr(sys, "platform", "win32")
 
@@ -99,7 +101,7 @@ def test_win32_primary_breakaway_flags_and_telemetry(
 
     assert len(calls) == 1
     kwargs = calls[0]["kwargs"]
-    assert kwargs["creationflags"] == 0x01000208
+    assert kwargs["creationflags"] == EXPECTED_PRIMARY_FLAGS
     assert "start_new_session" not in kwargs
 
     assert receipt["ok"] is True
@@ -110,7 +112,7 @@ def test_win32_primary_breakaway_flags_and_telemetry(
     assert receipt["breakaway_applied"] is False
     assert receipt["breakaway_fallback_used"] is False
     assert receipt["breakaway_fallback_reason"] is None
-    assert receipt["creationflags"] == 0x01000208
+    assert receipt["creationflags"] == EXPECTED_PRIMARY_FLAGS
 
     assert len(captured_stderrs) == 1
     assert captured_stderrs[0] is not None
@@ -223,9 +225,9 @@ def test_win32_breakaway_graceful_fallback(
     receipt = sup.start(background=True, dry_run=True)
 
     assert len(calls) == 2
-    assert calls[0]["kwargs"]["creationflags"] == 0x01000208
+    assert calls[0]["kwargs"]["creationflags"] == EXPECTED_PRIMARY_FLAGS
     assert calls[1]["kwargs"]["creationflags"] == EXPECTED_FALLBACK_FLAGS
-    assert calls[1]["kwargs"]["creationflags"] == 0x00000208
+    assert calls[1]["kwargs"]["creationflags"] == (0x00000208 | EXPECTED_NO_WINDOW)
 
     assert receipt["ok"] is True
     assert receipt["pid"] == 61616
@@ -304,7 +306,7 @@ def test_non_win32_linux_spawn_contract(
     assert len(calls) == 1
     kwargs = calls[0]["kwargs"]
     assert kwargs.get("start_new_session") is True
-    assert "creationflags" not in kwargs
+    assert kwargs["creationflags"] == 0
 
     assert receipt["ok"] is True
     assert receipt["pid"] == 71717

@@ -57,6 +57,8 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "cerebellum": 120.0,
 }
 
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
 WIN32_CREATE_BREAKAWAY_FROM_JOB: int = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
 WIN32_DETACHED_PROCESS: int = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
 WIN32_CREATE_NEW_PROCESS_GROUP: int = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
@@ -97,7 +99,7 @@ def _spawn_background_daemon(
         "stderr": stderr_fh,
     }
     if target_platform == "win32":
-        fallback_flags = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP
+        fallback_flags = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP | _NO_WINDOW_FLAGS
         flags = fallback_flags | WIN32_CREATE_BREAKAWAY_FROM_JOB
         fallback_reason = None
         try:
@@ -123,7 +125,7 @@ def _spawn_background_daemon(
             "creationflags": flags,
         }
 
-    proc = subprocess.Popen(cmd, **base_kwargs, start_new_session=True)
+    proc = subprocess.Popen(cmd, **base_kwargs, start_new_session=True, creationflags=0)
     return proc, {
         "breakaway_requested": False,
         "breakaway_applied": False,
@@ -364,6 +366,7 @@ class AutopilotDaemonSupervisor:
                 try:
                     proc = subprocess.run(
                         ["git", "-C", str(self.repo_dir), "worktree", "list", "--porcelain"],
+                        creationflags=_NO_WINDOW_FLAGS,
                         capture_output=True,
                         text=True,
                         timeout=1.5,

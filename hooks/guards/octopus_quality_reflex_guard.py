@@ -13,7 +13,7 @@ import os
 import re
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from . import GuardContext, register_guard
@@ -45,11 +45,13 @@ _FORBIDDEN_NAMES = {
 
 
 def _forbidden_path(path: str) -> bool:
-    name = path.replace("\\", "/").rstrip("/ .").rsplit("/", 1)[-1].lower()
-    return (
+    # Check external targets lexically, including Windows stream aliases.
+    basename = PureWindowsPath(path).name.lower().rstrip(" .")
+    return any(
         name in _FORBIDDEN_NAMES
         or (name.startswith(".env.") and name not in _ENV_TEMPLATES)
         or name.endswith((".pem", ".key", ".p12", ".pfx"))
+        for name in (basename, basename.partition(":")[0].rstrip(" ."))
     )
 
 

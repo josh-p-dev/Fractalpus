@@ -11,6 +11,8 @@ import sys
 import tempfile
 from typing import Any
 
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
 
 def _handles_import_error(handler: ast.ExceptHandler) -> bool:
     types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
@@ -60,6 +62,7 @@ def _probe(name: str, expected: str, argv: list[str], payload: dict[str, Any],
     try:
         proc = subprocess.run(
             argv, cwd=workspace, env=env, input=json.dumps(payload).encode(),
+            creationflags=_NO_WINDOW_FLAGS,
             capture_output=True, timeout=5, check=False,
         )
         result["exit_code"] = proc.returncode

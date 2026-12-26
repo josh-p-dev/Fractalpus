@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import threading
+from unittest.mock import patch
 
 import pytest
 
 from fractalpus.autopilot.daemon_supervisor import AutopilotDaemonSupervisor
+from fractalpus.autopilot.heartbeat_supervisor import _count_active_worktrees
 from fractalpus.commands.cli_cells._upgrade_helpers import _refresh_plugin_install
 from fractalpus.hook_isolation_canary import audit_hooks_pure_stdlib, run_hook_isolation_canary
 from fractalpus.plugin_recovery import backup_path, plugin_lock, quarantine_and_restore
@@ -39,13 +43,60 @@ def test_audit_checks_nested_files_and_executed_class_bodies(tmp_path):
 
 
 def test_real_isolated_hook_contract():
-    result = run_hook_isolation_canary(REPO_ROOT, isolated=True)
+    with patch.object(subprocess, "run", wraps=subprocess.run) as launch:
+        result = run_hook_isolation_canary(REPO_ROOT, isolated=True)
+    expected = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    assert [call.kwargs["creationflags"] for call in launch.call_args_list] == [expected] * 5
     assert result["ok"], result
     assert {p["name"]: (p["exit_code"], p["blocked"]) for p in result["probes"]} == {
         "benign_command": (0, False), "benign_edit": (0, False),
         "secret_command": (0, True), "forbidden_write": (0, True),
         "session_start": (0, False),
     }
+
+
+def test_background_worktree_probes_do_not_open_consoles(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    daemon = AutopilotDaemonSupervisor(repo_dir=tmp_path)
+    with patch.object(subprocess, "run", wraps=subprocess.run) as launch:
+        assert daemon.governor._worktree_probe() == 1
+        assert _count_active_worktrees(tmp_path) == 1
+    expected = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    assert [call.kwargs["creationflags"] for call in launch.call_args_list] == [expected, expected]
+
+
+@pytest.mark.parametrize(("name", "content", "rule"), [
+    ("DONE.json", "{}", None),
+    (".env", "NAME=value", "SEC-PATH"),
+    ("credentials.json:stream", "{}", "SEC-PATH"),
+    ("archive:cert.pem", "plain", "SEC-PATH"),
+    ("note.txt", "ghp_" + "x" * 36, "SEC-GHP"),
+], ids=["done", "env", "stream", "pem", "secret"])
+def test_isolated_cross_drive_write(tmp_path, name, content, rule):
+    shutil.copytree(REPO_ROOT / "hooks", tmp_path / "hooks", ignore=shutil.ignore_patterns("__pycache__"))
+    payload = {
+        "cwd": r"D:\Fractalpus", "tool_name": "write_file",
+        "tool_input": {"TargetFile": rf"C:\Temp\artifact\{name}", "CodeContent": content},
+    }
+    script = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from hooks.guards.octopus_quality_reflex_guard import evaluate_pre_tool_use\n"
+        "print(json.dumps(evaluate_pre_tool_use(json.load(sys.stdin))))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", script, str(tmp_path)],
+        input=json.dumps(payload), text=True, capture_output=True, cwd=tmp_path,
+        timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    assert result["reflex"]["enrichment_skipped_stdlib_mode"] is True
+    assert result["decision"] == ("block" if rule else "allow")
+    if rule:
+        assert rule in result["reason"]
+        assert content not in proc.stdout
 
 
 @pytest.fixture

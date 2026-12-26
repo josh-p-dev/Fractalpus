@@ -1003,7 +1003,7 @@ def run_arrival_tablets(
     )
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.epistemic.arrival_tablets",
         description="Run <5ms C5 Executable Arrival Tablets against target files.",
@@ -1043,7 +1043,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    return run_cli(build_parser().parse_args(argv))
+
+
+def run_cli(args: argparse.Namespace) -> int:
     report = run_arrival_tablets(
         args.repo_root,
         target_paths=args.files,

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -101,20 +102,43 @@ def test_unified_epistemic_package_exports_all_submodules_and_symbols() -> None:
         _ = epistemic.nonexistent_epistemic_symbol
 
 
-def test_session_start_turn0_epistemic_hint_silent_when_clean_and_fast(tmp_path: Path) -> None:
+def test_session_start_turn0_epistemic_hint_silent_when_clean_and_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ss = _load_session_start_module()
     _init_minimal_ops_workspace(tmp_path)
 
-    # Empty temp workspace has no hot-path files and no radar/active_lane files.
+    scans = []
+    monkeypatch.setattr(epistemic.arrival_tablets, "run_arrival_tablets", scans.append)
     assert ss.build_epistemic_turn0_hint(tmp_path) == ""
-
-    # Clean real repository produces zero false alerts and warm execution stays <5ms.
-    _ = ss.build_epistemic_turn0_hint(REPO_ROOT, budget_ms=250.0)
     t0 = time.perf_counter()
-    hint_repo = ss.build_epistemic_turn0_hint(REPO_ROOT, budget_ms=50.0)
+    hint = ss.build_epistemic_turn0_hint(tmp_path)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert hint_repo == ""
-    assert elapsed_ms < 25.0  # generous CI ceiling; local warm is ~1.5ms
+    assert hint == ""
+    assert scans == []
+    assert elapsed_ms <= 5.0
+
+
+def test_session_start_does_not_wait_for_slow_radar(tmp_path: Path, monkeypatch) -> None:
+    ss = _load_session_start_module()
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_reader(*args):
+        started.set()
+        release.wait(0.1)
+        return "late ping"
+
+    monkeypatch.setattr(ss, "_collect_epistemic_hint", slow_reader)
+    try:
+        before = time.perf_counter()
+        hint = ss.build_epistemic_turn0_hint(tmp_path)
+        elapsed = time.perf_counter() - before
+        assert started.is_set()
+        assert hint == ""
+        assert elapsed <= 0.005
+    finally:
+        release.set()
 
 
 def test_session_start_turn0_epistemic_hint_emits_radar_ping_only_for_matching_lane(
@@ -186,7 +210,7 @@ def test_session_start_turn0_epistemic_hint_emits_falsification_diff_and_fails_o
     fake_mod = SimpleNamespace(run_arrival_tablets=lambda _root: fake_report)
     monkeypatch.setitem(sys.modules, "fractalpus.epistemic.arrival_tablets", fake_mod)
 
-    hint = ss.build_epistemic_turn0_hint(tmp_path, budget_ms=200.0)
+    hint = ss.build_epistemic_turn0_hint(tmp_path, budget_ms=200.0, scan_tablets=True)
     assert "[EPISTEMIC-TABLET]" in hint
     assert "T-P0-FAKE-TEST" in hint
     assert "FALSIFIED" in hint
@@ -200,11 +224,11 @@ def test_session_start_turn0_epistemic_hint_emits_falsification_diff_and_fails_o
         "fractalpus.epistemic.arrival_tablets",
         SimpleNamespace(run_arrival_tablets=_boom),
     )
-    assert ss.build_epistemic_turn0_hint(tmp_path, budget_ms=200.0) == ""
+    assert ss.build_epistemic_turn0_hint(tmp_path, budget_ms=200.0, scan_tablets=True) == ""
 
     # Fail-open when fractalpus.epistemic is absent (setting sys.modules entry to None triggers ImportError).
     monkeypatch.setitem(sys.modules, "fractalpus.epistemic.arrival_tablets", None)
-    assert ss.build_epistemic_turn0_hint(tmp_path, budget_ms=200.0) == ""
+    assert ss.build_epistemic_turn0_hint(tmp_path, budget_ms=200.0, scan_tablets=True) == ""
 
 
 def test_session_start_isolated_python_self_test_passes() -> None:
@@ -250,9 +274,93 @@ def test_ci_local_runs_null_work_probe_before_pytest(tmp_path: Path) -> None:
     assert payload["verdict"] == "CONFIRMED"
 
 
+@pytest.mark.parametrize("parity", [False, True])
+def test_failed_null_work_probe_stops_before_any_pytest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parity: bool,
+) -> None:
+    (tmp_path / "tests").mkdir()
+    monkeypatch.setattr(ci_local, "resolve_base_ref", lambda root, ref: ref)
+    monkeypatch.setattr(ci_local, "collect_changed_files", lambda root, ref: [])
+    monkeypatch.setenv("FRACTALPUS_PYTEST_WORKERS", "2")
+    executed = []
+
+    def run(cmd, **kwargs):
+        executed.append(cmd)
+        code = 2 if "fractalpus.epistemic.null_work_probe" in cmd else 0
+        return subprocess.CompletedProcess(cmd, code)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(ci_local, "run_changed_unit_tests",
+                        lambda *a, **kw: pytest.fail("changed tests ran after failed probe"))
+    receipt = ci_local.run_fast_gate(tmp_path, force_all=True, pre_pr_parity=parity, run_tests=True)
+    assert receipt["status"] == "fail"
+    assert receipt["passed"] is False
+    last = receipt["steps"][-1]
+    assert last["name"] == "null_work_probe"
+    assert last["exit_code"] == 2
+    assert last["passed"] is False
+    assert executed[-1] == last["command"]
+    assert all("pytest" not in cmd for cmd in executed)
+
+
+@pytest.mark.parametrize("argv", [
+    ["radar", "list", "--store", "../missing.jsonl"],
+    ["radar", "match", "--file", "nested/../file.py"],
+    ["reopen", "--store=../outside.jsonl"],
+    ["p3", "--ledger", "../outside.jsonl"],
+    ["tournament", "replay", "--events", "../events.json"],
+    ["extinction", "--beliefs", "../beliefs.json"],
+    ["extinction", "--beliefs", "missing.json"],
+    ["extinction", "--now-s", "nan"],
+    ["extinction", "--now-s", "1e999"],
+    ["extinction", "--min-exposure-trials", "0"],
+    ["tablets", "--repo-root", ".."],
+    ["tablets", "--files", "one.py", "../two.py"],
+    ["tablets", "--stats-path", "../stats.json"],
+    ["null-work", "--work-dir", "../probe"],
+])
+def test_epistemic_rejects_invalid_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, argv: list[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    spec = cli_commands.get_command_spec("epistemic")
+    with pytest.raises(SystemExit) as exc:
+        spec.dispatch(argv)
+    assert exc.value.code == 2
+    assert "error:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("via_link", [False, True])
+def test_epistemic_rejects_absolute_and_resolved_escapes(tmp_path: Path, monkeypatch, via_link) -> None:
+    root = tmp_path / "repo"
+    (root / ".git").mkdir(parents=True)
+    monkeypatch.chdir(root)
+    spec = cli_commands.get_command_spec("epistemic")
+    external = tmp_path / "external"
+    external.mkdir()
+    outside = external / "outside.json"
+    outside.write_text("[]", encoding="utf-8")
+    target = outside
+    if via_link:
+        link = root / "inside"
+        if os.name == "nt":
+            # Junctions exercise real resolution without symlink privileges.
+            import _winapi
+
+            _winapi.CreateJunction(str(external), str(link))
+        else:
+            link.symlink_to(external, target_is_directory=True)
+        target = link / outside.name
+        assert target.samefile(outside)
+    with pytest.raises(SystemExit) as exc:
+        spec.dispatch(["extinction", "--beliefs", str(target)])
+    assert exc.value.code == 2
+
+
 def test_epistemic_cli_cell_discovery_help_and_live_subcommands(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     spec = cli_commands.get_command_spec("epistemic")
     assert spec is not None
@@ -294,6 +402,7 @@ def test_epistemic_cli_cell_discovery_help_and_live_subcommands(
     assert radar_data["passed"] is True
     assert radar_data["effective_count"] == 0
 
+    monkeypatch.chdir(tmp_path)
     radar_store = tmp_path / "radar.jsonl"
     CapabilityRadar(radar_store).publish(
         CapabilityBroadcastCard(

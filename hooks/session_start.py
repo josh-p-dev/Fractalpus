@@ -24,6 +24,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import types
 from datetime import datetime, timezone
@@ -248,7 +249,6 @@ def _load_script_module(module_name: str) -> Any:
 
 
 config_loader = _load_script_module("config_loader")
-pcp_engine = _load_script_module("pcp_engine")
 
 _DEGRADED_ORGAN_RECORDER_LOADED = False
 _DEGRADED_ORGAN_RECORDER_FN: Any = None
@@ -805,61 +805,109 @@ def build_epistemic_turn0_hint(
     budget_ms: float = 5.0,
     max_chars: int = 480,
     lane_context: dict[str, Any] | None = None,
+    scan_tablets: bool = False,
 ) -> str:
-    """Return concise Turn-0 epistemic diffs/capability pings (<5ms warm, fail-open).
+    """Wait at most the hint budget for optional Turn-0 alerts.
 
-    Strictly optional under ``python -I`` (pure-stdlib safe): if ``fractalpus.epistemic``
-    is unavailable on ``sys.path``, returns ``""`` without crashing or blocking SessionStart.
-    Emits output ONLY when non-empty ``FalsificationDiff`` alerts or matched radar pings exist.
+    SessionStart only requests radar pings. Full source inspections are reserved
+    for explicit diagnostics. A slow optional reader must never hold up exit.
     """
+    deadline = time.perf_counter() + budget_ms / 1000
     if ws_root is None or budget_ms <= 0.0 or max_chars <= 0:
         return ""
     if os.environ.get("FRACTALPUS_DISABLE_EPISTEMIC_HINT") == "1":
         return ""
     ops_dir = Path(ws_root) / ".ops"
-    if not ops_dir.is_dir():
-        return ""
-
-    t0 = time.perf_counter()
-    lines: list[str] = []
-
-    # 1. C5 Arrival Tablets — emit only non-CONFIRMED FalsificationDiff alerts.
-    try:
-        from fractalpus.epistemic.arrival_tablets import run_arrival_tablets
-    except ImportError:
-        return ""
-
-    try:
-        is_fractalpus_repo = (Path(ws_root) / "fractalpus" / "smartscripts").is_dir() or (
-            Path(ws_root) / "fractalpus" / "epistemic"
-        ).is_dir()
-        report = run_arrival_tablets(ws_root)
-        if getattr(report, "checked", 0) > 0:
-            for diff in getattr(report, "diffs", ()):
-                verdict = str(getattr(diff, "verdict", ""))
-                if verdict and verdict != "CONFIRMED":
-                    evidence = getattr(diff, "evidence", ()) or ()
-                    if (
-                        not is_fractalpus_repo
-                        and verdict == "BLOCKED_P0"
-                        and evidence
-                        and all(
-                            "Cannot inspect source:" in str(e)
-                            and "No such file or directory" in str(e)
-                            for e in evidence
-                        )
-                    ):
-                        continue
-                    tid = str(getattr(diff, "tablet_id", "unknown"))
-                    assumption = " ".join(str(getattr(diff, "falsifies_assumption", "")).split())
-                    lines.append(f"[EPISTEMIC-TABLET] {tid} ({verdict}): {assumption}"[:200])
-    except Exception as exc:  # noqa: BLE001
-        _record_degraded_organ("epistemic_arrival_tablets", exc, context="turn0_hint", ops_dir=ops_dir)
-
-    # 2. Stigmergic Capability Radar — emit matched pings only within remaining budget.
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     radar_path = ops_dir / "capability_radar.jsonl"
-    if elapsed_ms < float(budget_ms) and radar_path.is_file():
+    hint = ""
+
+    def collect() -> None:
+        nonlocal hint
+        try:
+            hint = _collect_epistemic_hint(
+                ops_dir, radar_path, lane_context, scan_tablets, deadline, max_chars
+            )
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("epistemic_turn0_hint", exc, context="turn0_hint", ops_dir=ops_dir)
+
+    # Reserve a millisecond for scheduling and returning to the hook.
+    if time.perf_counter() >= deadline - 0.001:
+        return ""
+    worker = threading.Thread(target=collect, daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        return ""
+    # Windows timed thread joins can round a 4ms wait up to a ~16ms tick.
+    # Python's high-resolution sleep keeps these brief checks sub-millisecond.
+    while worker.is_alive():
+        remaining = deadline - time.perf_counter() - 0.001
+        if remaining <= 0:
+            return ""
+        time.sleep(min(remaining, 0.00025))
+    return hint if time.perf_counter() < deadline else ""
+
+
+def _collect_epistemic_hint(
+    ops_dir: Path,
+    radar_path: Path,
+    lane_context: dict[str, Any] | None,
+    scan_tablets: bool,
+    deadline: float,
+    max_chars: int,
+) -> str:
+    lines: list[str] = []
+    if scan_tablets:
+        ws_root = ops_dir.parent
+        # 1. C5 Arrival Tablets — emit only non-CONFIRMED FalsificationDiff alerts.
+        try:
+            from fractalpus.epistemic.arrival_tablets import run_arrival_tablets
+        except ImportError:
+            return ""
+
+        try:
+            is_fractalpus_repo = (Path(ws_root) / "fractalpus" / "smartscripts").is_dir() or (
+                Path(ws_root) / "fractalpus" / "epistemic"
+            ).is_dir()
+            report = run_arrival_tablets(ws_root)
+            if getattr(report, "checked", 0) > 0:
+                for diff in getattr(report, "diffs", ()):
+                    verdict = str(getattr(diff, "verdict", ""))
+                    if verdict and verdict != "CONFIRMED":
+                        evidence = getattr(diff, "evidence", ()) or ()
+                        if (
+                            not is_fractalpus_repo
+                            and verdict == "BLOCKED_P0"
+                            and evidence
+                            and all(
+                                "Cannot inspect source:" in str(e)
+                                and "No such file or directory" in str(e)
+                                for e in evidence
+                            )
+                        ):
+                            continue
+                        tid = str(getattr(diff, "tablet_id", "unknown"))
+                        assumption = " ".join(str(getattr(diff, "falsifies_assumption", "")).split())
+                        lines.append(f"[EPISTEMIC-TABLET] {tid} ({verdict}): {assumption}"[:200])
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("epistemic_arrival_tablets", exc, context="turn0_hint", ops_dir=ops_dir)
+
+    if time.perf_counter() < deadline and radar_path.is_file():
+        # Radar construction also reads the consequence ledger. Skip oversized
+        # inputs before any parser can occupy the GIL past the deadline.
+        for name in (
+            "active_lane.json",
+            "capability_radar.jsonl",
+            "capability_radar_consequences.jsonl",
+            "reopen_triggers.jsonl",
+        ):
+            try:
+                if (ops_dir / name).stat().st_size > 16 * 1024:
+                    return "\n".join(lines)[:max_chars]
+            except FileNotFoundError:
+                continue
+        if time.perf_counter() >= deadline:
+            return "\n".join(lines)[:max_chars]
         lane_data = lane_context
         if lane_data is None:
             lane_file = ops_dir / "active_lane.json"
@@ -1807,6 +1855,7 @@ def build_strategic_portfolio_digest(
 
 
 def validate_mission_authority(mission: Any, workspace_root: Path) -> tuple[bool, str]:
+    pcp_engine = _load_script_module("pcp_engine")
     return pcp_engine.validate_mission_authority(mission, workspace_root)
 
 
@@ -2165,6 +2214,8 @@ def _build_session_injection_with_pending(
     if not cid:
         cid = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "").strip()
 
+    # pcp_engine reads user config on import. Keep it inside main()'s error boundary.
+    pcp_engine = _load_script_module("pcp_engine")
     ws_root = pcp_engine.resolve_workspace_root(cwd, ws_paths)
     if ws_root is None:
         return {}, pending_inbox_writes

@@ -7,6 +7,7 @@ from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
 import json
+import math
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -30,6 +31,37 @@ subcommands:
 
 Run `fractalpus epistemic <subcommand> --help` for subcommand options.
 """
+
+
+def _repo_root() -> Path:
+    cwd = Path.cwd().resolve()
+    return next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+
+
+def _repo_path(raw: str, *, base: Path | None = None) -> Path:
+    root = _repo_root()
+    path = Path(raw)
+    if not raw or ".." in path.parts:
+        raise argparse.ArgumentTypeError(f"expected a repository path without traversal: {raw!r}")
+    try:
+        resolved = ((base or Path.cwd()) / path).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(f"cannot resolve {raw!r}: {exc}") from exc
+    if not resolved.is_relative_to(root):
+        raise argparse.ArgumentTypeError(f"path outside repository: {raw!r}")
+    return resolved
+
+
+def _lane_file(raw: str) -> str:
+    # Radar globs match repository-relative names.
+    return _repo_path(raw).relative_to(_repo_root()).as_posix()
+
+
+def _timestamp(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError("expected finite, nonnegative seconds")
+    return value
 
 
 def _to_jsonable(value: Any) -> Any:
@@ -60,13 +92,24 @@ def _emit(payload: Any, *, as_json: bool, summary: str) -> None:
 def _cmd_tablets(argv: list[str]) -> int:
     from fractalpus.epistemic import arrival_tablets
 
-    return int(arrival_tablets.main(argv))
+    args = arrival_tablets.build_parser().parse_args(argv)
+    args.repo_root = _repo_path(args.repo_root)
+    if not args.repo_root.is_dir():
+        raise argparse.ArgumentTypeError("--repo-root must be an existing directory")
+    if args.files is not None:
+        args.files = [_repo_path(f, base=args.repo_root) for f in args.files]
+    if args.stats_path is not None:
+        args.stats_path = _repo_path(args.stats_path)
+    return arrival_tablets.run_cli(args)
 
 
 def _cmd_null_work(argv: list[str]) -> int:
     from fractalpus.epistemic import null_work_probe
 
-    return int(null_work_probe.main(argv))
+    args = null_work_probe.build_parser().parse_args(argv)
+    if args.work_dir is not None:
+        args.work_dir = _repo_path(args.work_dir)
+    return null_work_probe.run_cli(args)
 
 
 def _cmd_radar(argv: list[str]) -> int:
@@ -83,11 +126,12 @@ def _cmd_radar(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--store",
+        type=_repo_path,
         default=".ops/capability_radar.jsonl",
         help="Path to capability radar JSONL store.",
     )
     parser.add_argument("--lane-id", default="cli", help="Lane ID for match action.")
-    parser.add_argument("--file", dest="files", action="append", default=[], help="Open file path.")
+    parser.add_argument("--file", dest="files", type=_lane_file, action="append", default=[], help="Open file path.")
     parser.add_argument("--domain", dest="domains", action="append", default=[], help="Open domain.")
     parser.add_argument("--tag", dest="tags", action="append", default=[], help="Abstraction tag.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -147,6 +191,7 @@ def _cmd_reopen(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--store",
+        type=_repo_path,
         default=".ops/reopen_triggers.jsonl",
         help="Path to reopen triggers JSONL store.",
     )
@@ -196,6 +241,7 @@ def _cmd_p3(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--ledger",
+        type=_repo_path,
         default=".ops/p3_trial_ledger.jsonl",
         help="Path to P3 trial ledger JSONL.",
     )
@@ -323,6 +369,7 @@ def _cmd_tournament(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--events",
+        type=_repo_path,
         default=None,
         help="Optional JSON file containing OrgEvent records for replay.",
     )
@@ -413,10 +460,11 @@ def _cmd_extinction(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--beliefs",
+        type=_repo_path,
         default=None,
         help="Optional JSON file containing BeliefRecord objects.",
     )
-    parser.add_argument("--now-s", type=float, default=86400.0, help="Evaluation timestamp (seconds).")
+    parser.add_argument("--now-s", type=_timestamp, default=86400.0, help="Evaluation timestamp (seconds).")
     parser.add_argument(
         "--min-exposure-trials",
         type=int,
@@ -470,7 +518,10 @@ def _dispatch_epistemic(forwarded: list[str]) -> int:
     if handler is None:
         print(f"Unknown epistemic subcommand: {subcmd!r}\n{_UNIFIED_HELP}", end="")
         return 2
-    return int(handler(forwarded[1:]))
+    try:
+        return int(handler(forwarded[1:]))
+    except (argparse.ArgumentTypeError, OSError, ValueError, OverflowError) as exc:
+        argparse.ArgumentParser(prog=f"fractalpus epistemic {subcmd}").error(str(exc))
 
 
 def cmd_epistemic(args: argparse.Namespace) -> int:

@@ -1183,6 +1183,7 @@ def run_fast_gate(
     total_start = time.monotonic()
     step_results: list[dict[str, Any]] = []
     all_passed = True
+    probe_failed = False
 
     for step in steps:
         cmd: list[str] = step["command"]
@@ -1218,9 +1219,12 @@ def run_fast_gate(
                 "dry_run": False,
             }
         )
+        if step["name"] == "null_work_probe" and proc.returncode != 0:
+            probe_failed = True
+            break
 
     elegance_summary: dict[str, Any] | None = None
-    if elegance or elegance_strict:
+    if not probe_failed and (elegance or elegance_strict):
         cmd = [sys.executable, "-m", "fractalpus.elegance_gate"]
         if elegance_strict:
             cmd.append("--strict")
@@ -1268,7 +1272,7 @@ def run_fast_gate(
             )
 
     run_tests_summary: dict[str, Any] | None = None
-    if run_tests and not dry_run:
+    if run_tests and not dry_run and not probe_failed:
         run_tests_summary = run_changed_unit_tests(
             repo_root,
             changed_files,

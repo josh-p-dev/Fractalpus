@@ -392,7 +392,7 @@ def run_null_work_probe(work_dir: Path | str | None = None) -> FalsificationDiff
     return probe_custom_runtime(_default_runtime_factory, work_dir=work_dir)
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.epistemic.null_work_probe",
         description="Run the Null-Work Counterexample Gate.",
@@ -416,7 +416,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    return run_cli(build_parser().parse_args(argv))
+
+
+def run_cli(args: argparse.Namespace) -> int:
     diff = run_null_work_probe(work_dir=args.work_dir)
     if args.json:
         print(json.dumps(diff.to_dict(), indent=2, sort_keys=True))

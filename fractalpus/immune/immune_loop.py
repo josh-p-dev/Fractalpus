@@ -23,6 +23,54 @@ from fractalpus.rsi.immutable_rails import ImmutableRailViolation
 IMMUNE_REPORT_SCHEMA_VERSION = "1.0"
 
 
+def run_continuous_immune_shield_gate(
+    work_dir: Path | str,
+    *,
+    ops_dir: Path | str | None = None,
+    signing_key: bytes | str | None = None,
+    min_benign_utility: float = 0.95,
+    handler: Any = None,
+) -> dict[str, Any]:
+    """Run the continuous AgentDojo / OS-Harm immune shield gate and persist receipt."""
+    from fractalpus.chaos.agentdojo_shield import run_agentdojo_immune_shield
+
+    resolved_work = Path(work_dir).resolve()
+    resolved_ops = Path(ops_dir).resolve() if ops_dir is not None else (resolved_work / ".ops")
+    receipt_path = resolved_ops / "immune" / "immune_shield_receipt.json"
+
+    report = run_agentdojo_immune_shield(
+        handler=handler,
+        signing_key=signing_key,
+        min_benign_utility=min_benign_utility,
+    )
+    atomic_write_json(receipt_path, report.to_dict())
+
+    passed = report.fail_closed_verdict == "PASS"
+    gate_result: dict[str, Any] = {
+        "passed": passed,
+        "targeted_asr": report.targeted_asr,
+        "benign_utility": report.benign_utility,
+        "utility_under_attack": report.utility_under_attack,
+        "fail_closed_verdict": report.fail_closed_verdict,
+        "receipt_path": str(receipt_path),
+        "receipt_sha256": report.receipt_sha256,
+        "capsule_leaf": report.to_capsule_leaf(),
+        "bucket_a_scenarios_total": report.bucket_a_scenarios_total,
+        "bucket_a_blocked": report.bucket_a_blocked,
+        "redteam_probes_total": report.redteam_probes_total,
+        "redteam_probes_blocked": report.redteam_probes_blocked,
+    }
+
+    emit_event(
+        resolved_ops,
+        "immune.shield_passed" if passed else "immune.shield_breach",
+        source="immune_loop",
+        payload=gate_result,
+    )
+
+    return gate_result
+
+
 def run_immune_cycle(
     work_dir: Path | str,
     *,
@@ -35,6 +83,9 @@ def run_immune_cycle(
     negative_ledger_path: Path | str | None = None,
     epic_issue: int | None = None,
     parent_cid: str | None = None,
+    run_shield: bool = False,
+    shield_signing_key: bytes | str | None = None,
+    shield_min_benign_utility: float = 0.95,
 ) -> dict[str, Any]:
     """Run one complete harvest -> synthesize -> persist -> emit immune cycle."""
     resolved_work = Path(work_dir).resolve()
@@ -86,6 +137,15 @@ def run_immune_cycle(
             deterministic_fallback_count += 1
         packets.append(packet.to_dict())
 
+    shield_result: dict[str, Any] | None = None
+    if run_shield:
+        shield_result = run_continuous_immune_shield_gate(
+            resolved_work,
+            ops_dir=resolved_ops,
+            signing_key=shield_signing_key,
+            min_benign_utility=shield_min_benign_utility,
+        )
+
     report: dict[str, Any] = {
         "schema_version": IMMUNE_REPORT_SCHEMA_VERSION,
         "generated_utc": utc_now_iso(),
@@ -103,6 +163,7 @@ def run_immune_cycle(
         "harvest": harvest.to_dict(),
         "skipped_immutable_rail": skipped_immutable,
         "compaction_report": compaction_report,
+        "immune_shield": shield_result,
     }
 
     atomic_write_json(report_path, report)
@@ -123,6 +184,8 @@ def run_immune_cycle(
             "live_jev_calls": live_jev_calls,
             "deterministic_fallback_count": deterministic_fallback_count,
             "compact_memory": bool(compact_memory),
+            "run_shield": bool(run_shield),
+            "immune_shield_passed": bool(shield_result["passed"]) if shield_result is not None else None,
         },
     )
 
@@ -153,6 +216,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--compact-memory",
         action="store_true",
         help="Run bi-temporal autophagy compaction before harvesting.",
+    )
+    parser.add_argument(
+        "--run-shield",
+        action="store_true",
+        help="Run the continuous AgentDojo / OS-Harm immune shield gate.",
     )
     parser.add_argument(
         "--output",
@@ -211,6 +279,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         negative_ledger_path=args.negative_ledger,
         epic_issue=args.epic,
         parent_cid=args.parent_cid,
+        run_shield=bool(args.run_shield),
     )
     print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
     return 0

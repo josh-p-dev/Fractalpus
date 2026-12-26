@@ -21,10 +21,12 @@ from fractalpus.merkle_provenance.ledger import (
     ConsistencyProof,
     InclusionProof,
     LedgerEntry,
+    ReleaseMerkleBundle,
     compute_entry_hash,
     compute_merkle_root,
     hash_leaf,
     hash_node,
+    scan_hard_privacy_rail,
 )
 
 
@@ -442,5 +444,163 @@ def verify_slsa_bundle(bundle: Mapping[str, Any]) -> VerificationResult:
             "verified_entries": len(entries),
             "tree_size": tree_size,
             "merkle_root": bundle_root,
+        },
+    )
+
+
+def verify_release_merkle_bundle(
+    bundle: ReleaseMerkleBundle | Mapping[str, Any],
+) -> VerificationResult:
+    """Verify a self-contained RFC 6962 ReleaseMerkleBundle offline.
+
+    Fail-closed on any tamper in leaf payloads, hashes, proofs, ordering, size,
+    root, or Hard Privacy Rail violations.
+    """
+    if isinstance(bundle, Mapping):
+        try:
+            parsed = ReleaseMerkleBundle.from_dict(bundle)
+        except Exception as exc:
+            return VerificationResult(
+                valid=False,
+                reason=f"malformed release merkle bundle: {exc}",
+            )
+    elif isinstance(bundle, ReleaseMerkleBundle):
+        parsed = bundle
+    else:
+        return VerificationResult(
+            valid=False,
+            reason=f"expected ReleaseMerkleBundle or mapping, got {type(bundle).__name__}",
+        )
+
+    if parsed.schema_version != SCHEMA_VERSION:
+        return VerificationResult(
+            valid=False,
+            reason=f"unsupported schema_version: {parsed.schema_version!r}",
+        )
+
+    if (
+        isinstance(parsed.tree_size, bool)
+        or not isinstance(parsed.tree_size, int)
+        or parsed.tree_size <= 0
+    ):
+        return VerificationResult(
+            valid=False,
+            reason="tree_size must be a positive integer",
+            details={"tree_size": parsed.tree_size},
+        )
+
+    if not isinstance(parsed.leaf_order, (list, tuple)):
+        return VerificationResult(valid=False, reason="leaf_order must be a sequence")
+
+    if len(parsed.leaf_order) != parsed.tree_size:
+        return VerificationResult(
+            valid=False,
+            reason="tree_size does not match len(leaf_order)",
+            details={"tree_size": parsed.tree_size, "leaf_order_len": len(parsed.leaf_order)},
+        )
+
+    if any(not isinstance(name, str) or not name.strip() for name in parsed.leaf_order):
+        return VerificationResult(valid=False, reason="leaf_order contains invalid leaf name")
+
+    expected_order = sorted(set(parsed.leaf_order))
+    if list(parsed.leaf_order) != expected_order:
+        return VerificationResult(
+            valid=False,
+            reason="leaf_order must be strictly lexicographically sorted with no duplicates",
+        )
+
+    order_set = set(parsed.leaf_order)
+    if (
+        set(parsed.leaves.keys()) != order_set
+        or set(parsed.leaf_hashes.keys()) != order_set
+        or set(parsed.inclusion_proofs.keys()) != order_set
+    ):
+        return VerificationResult(
+            valid=False,
+            reason="key mismatch across leaf_order, leaves, leaf_hashes, and inclusion_proofs",
+        )
+
+    if not _is_valid_sha256_hex(parsed.merkle_root):
+        return VerificationResult(valid=False, reason="invalid bundle merkle_root")
+
+    ordered_hashes: list[str] = []
+    for idx, name in enumerate(parsed.leaf_order):
+        payload = parsed.leaves[name]
+        if not isinstance(payload, Mapping):
+            return VerificationResult(
+                valid=False,
+                reason=f"leaf payload for {name!r} must be a mapping",
+                details={"leaf": name},
+            )
+
+        name_violations = scan_hard_privacy_rail(name)
+        payload_violations = scan_hard_privacy_rail(payload)
+        if name_violations or payload_violations:
+            return VerificationResult(
+                valid=False,
+                reason=f"Hard Privacy Rail violation in leaf {name!r}",
+                details={"leaf": name, "violations": list(name_violations + payload_violations)},
+            )
+
+        recomputed_leaf_hash = hash_leaf({"name": name, "payload": payload})
+        stored_leaf_hash = parsed.leaf_hashes[name]
+        if stored_leaf_hash != recomputed_leaf_hash:
+            return VerificationResult(
+                valid=False,
+                reason=f"leaf_hash mismatch for leaf {name!r}",
+                details={
+                    "leaf": name,
+                    "expected_leaf_hash": recomputed_leaf_hash,
+                    "stored_leaf_hash": stored_leaf_hash,
+                },
+            )
+
+        proof = parsed.inclusion_proofs[name]
+        if not isinstance(proof, InclusionProof):
+            return VerificationResult(
+                valid=False,
+                reason=f"invalid inclusion proof type for leaf {name!r}",
+                details={"leaf": name},
+            )
+        if (
+            proof.seq != idx
+            or proof.tree_size != parsed.tree_size
+            or proof.leaf_hash != recomputed_leaf_hash
+            or proof.merkle_root != parsed.merkle_root
+        ):
+            return VerificationResult(
+                valid=False,
+                reason=f"inclusion proof metadata mismatch for leaf {name!r}",
+                details={"leaf": name, "seq": idx},
+            )
+
+        proof_result = verify_inclusion_proof(proof)
+        if not proof_result.valid:
+            return VerificationResult(
+                valid=False,
+                reason=f"inclusion proof failed for leaf {name!r}: {proof_result.reason}",
+                details={"leaf": name, "seq": idx},
+            )
+
+        ordered_hashes.append(recomputed_leaf_hash)
+
+    recomputed_root = compute_merkle_root(ordered_hashes)
+    if recomputed_root != parsed.merkle_root:
+        return VerificationResult(
+            valid=False,
+            reason="recomputed Merkle root does not match bundle merkle_root",
+            details={
+                "expected_root": parsed.merkle_root,
+                "computed_root": recomputed_root,
+            },
+        )
+
+    return VerificationResult(
+        valid=True,
+        reason="ok",
+        details={
+            "tree_size": parsed.tree_size,
+            "leaf_count": len(parsed.leaf_order),
+            "merkle_root": recomputed_root,
         },
     )

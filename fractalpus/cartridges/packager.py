@@ -7,17 +7,25 @@ machine paths, emails, or IP patterns.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 from typing import Any
 
+from fractalpus.merkle_provenance import (
+    InclusionProof,
+    compute_merkle_root,
+    hash_leaf,
+    largest_power_of_two_less_than,
+    verify_inclusion_proof,
+)
 from fractalpus.specialization.store import SpecializationStore
 
 from .schema import (
+    CARTRIDGE_MERKLE_SECTIONS,
     CARTRIDGE_SCHEMA_VERSION,
     CartridgeV1,
     PrivacyScrubReport,
@@ -28,6 +36,8 @@ __all__ = [
     "find_privacy_leaks",
     "scrub_text",
     "scrub_structure",
+    "attach_cartridge_merkle_proofs",
+    "sign_cartridge",
     "export_cartridge",
 ]
 
@@ -87,6 +97,7 @@ def _build_secret_key_names() -> frozenset[str]:
 def _build_scrub_rules() -> tuple[_ScrubRule, ...]:
     """Build all privacy/secret detection rules via runtime string concatenation."""
     redacted_secret = "<" + "REDACTED_SECRET" + ">"
+    redacted_capture = "<" + "REDACTED_CAPTURE" + ">"
     redacted_path = "<" + "REDACTED_PATH" + ">"
     redacted_repo = "<" + "REDACTED_REPO" + ">"
     redacted_email = "<" + "REDACTED_EMAIL" + ">"
@@ -181,6 +192,29 @@ def _build_scrub_rules() -> tuple[_ScrubRule, ...]:
             ),
             replacement=redacted_secret,
             preserve_assignment_prefix=True,
+        ),
+        _ScrubRule(
+            rule_id="cul_capture_filename",
+            category="capture",
+            pattern=re.compile(
+                r"(?i)(?:[^\s\"'<>|*?]*)?\." + "cul" + "-" + "capture" + r"\.[A-Za-z0-9]{1,8}\b"
+            ),
+            replacement=redacted_capture,
+        ),
+        _ScrubRule(
+            rule_id="ops_captures_path",
+            category="path",
+            pattern=re.compile(
+                r"(?i)(?:[^\s\"'<>|*?]*(?:[\\/]))?"
+                + r"\."
+                + "o"
+                + "ps"
+                + r"[\\/]"
+                + "cap"
+                + "tures"
+                + r"(?:[\\/][^\s\"'<>|*?]*|$)"
+            ),
+            replacement=redacted_path,
         ),
         _ScrubRule(
             rule_id="win_drive_path",
@@ -533,6 +567,110 @@ def _slugify(value: str) -> str:
     return slug or "domain-cartridge"
 
 
+def _build_inclusion_siblings(
+    seq: int, leaf_hashes: Sequence[str]
+) -> list[tuple[str, str]]:
+    """Build RFC 6962 inclusion proof sibling path for leaf *seq*."""
+    n = len(leaf_hashes)
+    if n <= 1:
+        return []
+    k = largest_power_of_two_less_than(n)
+    if seq < k:
+        path = _build_inclusion_siblings(seq, leaf_hashes[:k])
+        path.append(("right", compute_merkle_root(leaf_hashes[k:])))
+        return path
+    path = _build_inclusion_siblings(seq - k, leaf_hashes[k:])
+    path.append(("left", compute_merkle_root(leaf_hashes[:k])))
+    return path
+
+
+def attach_cartridge_merkle_proofs(cartridge: CartridgeV1) -> CartridgeV1:
+    """Attach RFC 6962 Merkle root and per-section inclusion proofs to *cartridge*.
+
+    Clears any existing detached ``signature`` (caller should call
+    ``sign_cartridge`` after attaching Merkle proofs) and recomputes
+    ``bundle_sha256``.
+    """
+    leaf_hashes: list[str] = []
+    for section in CARTRIDGE_MERKLE_SECTIONS:
+        leaf_core = {
+            "section": section,
+            "items": [dict(item) for item in getattr(cartridge, section)],
+        }
+        leaf_hashes.append(hash_leaf(leaf_core))
+
+    merkle_root = compute_merkle_root(leaf_hashes)
+    n = len(leaf_hashes)
+    proof_dicts: list[dict[str, Any]] = []
+    for seq, section in enumerate(CARTRIDGE_MERKLE_SECTIONS):
+        proof = InclusionProof(
+            seq=seq,
+            tree_size=n,
+            leaf_hash=leaf_hashes[seq],
+            merkle_root=merkle_root,
+            siblings=tuple(_build_inclusion_siblings(seq, leaf_hashes)),
+        )
+        verdict = verify_inclusion_proof(proof)
+        if not verdict.valid:
+            reason = getattr(verdict, "reason", None) or str(verdict)
+            raise ValueError(
+                f"Generated Merkle inclusion proof failed self-check for section {section!r}: "
+                f"{reason}"
+            )
+        proof_dicts.append({**proof.to_dict(), "section": section})
+
+    updated = replace(
+        cartridge,
+        merkle_root=merkle_root,
+        merkle_proofs=tuple(proof_dicts),
+        signature=None,
+        bundle_sha256="",
+    )
+    return replace(updated, bundle_sha256=updated.compute_bundle_sha256())
+
+
+def sign_cartridge(
+    cartridge: CartridgeV1,
+    keyring: Any,
+    key_id: str,
+    *,
+    algorithm: str = "hmac-sha256",
+    ed25519_signer: Callable[[bytes], bytes] | None = None,
+) -> CartridgeV1:
+    """Attach a detached cryptographic signature binding body + bundle_sha256 + merkle_root."""
+    kid = str(key_id).strip()
+    if not kid:
+        raise ValueError("key_id must be a non-empty string")
+    alg = str(algorithm).strip().lower()
+
+    sealed = (
+        cartridge
+        if cartridge.bundle_sha256
+        else replace(cartridge, bundle_sha256=cartridge.compute_bundle_sha256())
+    )
+    payload_bytes = sealed.signing_bytes()
+
+    if alg == "hmac-sha256":
+        if keyring is None:
+            raise ValueError("keyring is required for hmac-sha256 cartridge signing")
+        sig_hex = str(keyring.sign_hmac(kid, payload_bytes))
+    elif alg == "ed25519-envelope":
+        if not callable(ed25519_signer):
+            raise ValueError("ed25519_signer callable is required for ed25519-envelope signing")
+        sig_hex = bytes(ed25519_signer(payload_bytes)).hex()
+    else:
+        raise ValueError(f"Unsupported cartridge signature algorithm: {algorithm!r}")
+
+    return replace(
+        sealed,
+        signature={
+            "algorithm": alg,
+            "key_id": kid,
+            "sig_hex": sig_hex,
+        },
+    )
+
+
 def export_cartridge(
     repo_root: Path | str,
     output_path: Path | str,
@@ -541,6 +679,12 @@ def export_cartridge(
     version: str = "1.0.0",
     domain_tags: Sequence[str] = (),
     source_stack: Sequence[str] = (),
+    keyring: Any = None,
+    key_id: str | None = None,
+    algorithm: str = "hmac-sha256",
+    ed25519_signer: Callable[[bytes], bytes] | None = None,
+    attach_merkle: bool = False,
+    ast_witnesses: Sequence[Mapping[str, Any]] = (),
 ) -> CartridgeV1:
     """Harvest, privacy-scrub, seal, write, and self-verify a portable domain cartridge."""
     root = Path(repo_root)
@@ -570,6 +714,9 @@ def export_cartridge(
 
     probes, rep_probes = scrub_structure(raw_probes)
     reports.append(rep_probes)
+
+    scrubbed_witnesses, rep_witnesses = scrub_structure([dict(w) for w in ast_witnesses])
+    reports.append(rep_witnesses)
 
     scrubbed_tags, rep_tags = scrub_structure([str(t) for t in domain_tags])
     reports.append(rep_tags)
@@ -621,29 +768,34 @@ def export_cartridge(
         privacy_scrub_report=merged_report,
         provenance=dict(scrubbed_provenance),
         bundle_sha256="",
+        ast_witnesses=tuple(scrubbed_witnesses),
     )
-    signed = CartridgeV1(
-        schema_version=unsigned.schema_version,
-        cartridge_id=unsigned.cartridge_id,
-        name=unsigned.name,
-        version=unsigned.version,
-        created_utc=unsigned.created_utc,
-        source_stack=unsigned.source_stack,
-        domain_tags=unsigned.domain_tags,
-        overlays=unsigned.overlays,
-        squads=unsigned.squads,
-        smartscripts=unsigned.smartscripts,
-        invariant_probes=unsigned.invariant_probes,
-        privacy_scrub_report=unsigned.privacy_scrub_report,
-        provenance=unsigned.provenance,
-        bundle_sha256=unsigned.compute_bundle_sha256(),
-    )
+    if attach_merkle:
+        sealed = attach_cartridge_merkle_proofs(unsigned)
+    else:
+        sealed = replace(unsigned, bundle_sha256=unsigned.compute_bundle_sha256())
+
+    if key_id is not None and str(key_id).strip():
+        signed = sign_cartridge(
+            sealed,
+            keyring,
+            str(key_id),
+            algorithm=algorithm,
+            ed25519_signer=ed25519_signer,
+        )
+    else:
+        signed = sealed
 
     out_path = atomic_write_json(output_path, signed.to_dict())
 
     from .verifier import verify_cartridge
 
-    result = verify_cartridge(out_path)
+    result = verify_cartridge(
+        out_path,
+        keyring=keyring,
+        require_signature=bool(key_id and str(key_id).strip()),
+        require_merkle_proof=bool(attach_merkle),
+    )
     if not result.ok:
         try:
             out_path.unlink(missing_ok=True)

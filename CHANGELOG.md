@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.2] - 2026-12-26
+
+Patch release **Fractalpus v3.9.2** (append-only immutable SemVer release landing 17 merged PRs since `v3.9.1`: Blood Wave 1, Frontier Mega-Tracks M1–M6, first 3 Blood Wave 2 native crates, and Rev-47 Living MCP/Memory heavy-lifting).
+
+### Added, Changed & Fixed
+- **Blood Wave 1 (`5/5` Complete, Epic `#2292`):** 1A Effect Kernel & `culd` Tier-A/B (`#2337`), 1B `<5ms` 1-process Native Hooks & 128-vector Bucket A parity (`#2341`), 1C Native `status`/Bus/Push-Comms v2 (`#2342`), 1D Singleton Autopilot Heartbeat & `pkg/verify` proofs (`#2347`), 1E Pinned `v0.0.23` SHA-256 Toolchain, `skills/blood/` PCP, Unified CLI & Dual-Mode Dispatcher (`#2345`).
+- **Frontier Mega-Tracks (`M1–M6` Complete, Epic `#2292`):** M1 Zero-Latency Reactive Nervous Mesh & Multi-Repo MCP Federation (`#2404`), M2 Lights-Out PR Factory (`#2338`), M3 Nocturnal Shadow-RSI & Python-vs-Blood Pareto Oracle (`#2343`), M4 Proof-Carrying Releases & Dual-Mode Native Blood Auto-Upgrade (`#2346`), M5 Self-Compiling Ghost Hands v3 (`#2335`), M6 Epistemic Compute Router & VoI Allocator (`#2351`), plus CI baseline fixes (`#2340`).
+- **Blood Wave 2 (First 3 Native Crates, Epic `#2376`):** 2A Native Blood SmartScripts CLI/Packs/WAL Miner (`#2441`), 2B Native Blood Polyglot Architect Scanner/Wave Compiler/VoI Allocator (`#2424`), 2D Native Blood Living MCP Stdio Server & Compile-Time `FederationConsent` Gate (`#2446`).
+- **Rev-47 Heavy-Lifting (Epic `#2352`):** Rev47-10 Default-ON Living MCP Mount, `<10ms` Per-Cone PPR Memory & Consent-Gated Cross-Project Federation (`#2445`), plus living-docs autogen resync (`#2442`).
+
 ## [3.9.1] - 2026-12-25
 
 Patch release **Fractalpus v3.9.1** (append-only immutable SemVer patch release completing Epic `#2209` on top of `v3.9.0` `7ef3a39`; immutable tag `v3.9.0` was never rewritten).

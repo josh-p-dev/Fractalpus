@@ -239,7 +239,29 @@ pub fn handle_jsonrpc_line(
         std.sys.IoError { .. } => return .Some(encode_rpc_error("null", JSONRPC_PARSE_ERROR, "Parse error")),
     }
 
+    match root.get_view_str("id") {
+        .Some(iv) => match iv {
+            .Null => {},
+            .Str { .. } => {},
+            .Number { .. } => {},
+            _ => return .Some(encode_rpc_error("null", JSONRPC_INVALID_REQUEST, "Invalid 'id' type")),
+        },
+        .None => {},
+    }
+
     let (has_id, id_json) = extract_id_json(root)
+
+    match root.get_view_str("jsonrpc") {
+        .Some(jv) => match jv.as_str_view() {
+            .Some(sv) => {
+                if sv.to_owned() != "2.0" {
+                    return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Invalid 'jsonrpc' version; expected '2.0'"))
+                }
+            },
+            .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Invalid 'jsonrpc' version; expected '2.0'")),
+        },
+        .None => {},
+    }
 
     let method = match root.get_view_str("method") {
         .Some(mv) => match mv.as_str_view() {

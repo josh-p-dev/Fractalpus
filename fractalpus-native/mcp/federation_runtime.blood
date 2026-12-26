@@ -113,20 +113,6 @@ priv fn fed_match_at_cs(s: str, pos: u64, needle: str) -> bool {
     }
 }
 
-priv fn fed_find_from(s: str, start: u64, needle: str) -> Option<u64> {
-    let slen = s.len()
-    let nlen = needle.len()
-    if nlen == 0u64 || start + nlen > slen { return .None }
-    let limit = slen - nlen
-    loop (i: u64 = start) {
-        if i > limit { break .None }
-        if fed_match_at_cs(s, i, needle) {
-            break .Some(i)
-        }
-        continue(i + 1)
-    }
-}
-
 priv fn fed_find_from_ci(s: str, start: u64, needle_lower: str) -> Option<u64> {
     let slen = s.len()
     let nlen = needle_lower.len()
@@ -412,10 +398,68 @@ priv fn fed_has_forbidden_ext(low: str) -> bool {
         || low.ends_with(".cul-capture.mp4")
 }
 
+priv fn fed_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn canonicalize_path_lex(path: str) -> str {
+    if path.is_empty() { return "" }
+    let norm = fed_normalize_slashes(path)
+    let n = norm.len()
+    let has_trailing_slash = norm.byte(n - 1u64) == 47u8
+    let out = std.bytes.Bytes.with_capacity(n)
+    let has_root_prefix = false
+    let start_idx: u64 = 0
+    if n >= 3u64 && fed_is_ascii_alpha(norm.byte(0u64))
+        && norm.byte(1u64) == 58u8 && norm.byte(2u64) == 47u8 {
+        out.push_byte(norm.byte(0u64))
+        out.push_byte(58u8)
+        out.push_byte(47u8)
+        has_root_prefix = true
+        start_idx = 3u64
+    } else if norm.byte(0u64) == 47u8 {
+        out.push_byte(47u8)
+        has_root_prefix = true
+        start_idx = 1u64
+    }
+    let wrote_seg = false
+    let i: u64 = start_idx
+    while i < n {
+        while i < n && norm.byte(i) == 47u8 {
+            i = i + 1u64
+        }
+        if i >= n { break }
+        let seg_start = i
+        while i < n && norm.byte(i) != 47u8 {
+            i = i + 1u64
+        }
+        let seg_len = i - seg_start
+        if seg_len == 1u64 && norm.byte(seg_start) == 46u8 {
+            continue
+        }
+        if wrote_seg {
+            out.push_byte(47u8)
+        }
+        let seg_view: view str = norm[seg_start..i]
+        out.push_str(seg_view.to_owned())
+        wrote_seg = true
+    }
+    if !wrote_seg {
+        if has_root_prefix {
+            return out.to_str() ?? norm
+        }
+        return "."
+    }
+    if has_trailing_slash {
+        out.push_byte(47u8)
+    }
+    out.to_str() ?? norm
+}
+
 pub fn is_forbidden_capture_or_secret_path(path: str) -> bool {
     let trimmed = path.trim()
     if trimmed.is_empty() { return false }
-    let norm = fed_ascii_lower(fed_normalize_slashes(trimmed))
+    let norm = fed_ascii_lower(canonicalize_path_lex(trimmed))
     if norm.contains(".ops/captures/") || norm.ends_with(".ops/captures") {
         return true
     }
@@ -490,6 +534,12 @@ priv fn fed_match_kv_secret_end(input: str, pos: u64) -> Option<u64> {
         return .None
     }
     let cur = end
+    if cur + 1u64 < n && input.byte(cur) == 92u8
+        && (input.byte(cur + 1u64) == 34u8 || input.byte(cur + 1u64) == 39u8) {
+        cur = cur + 2u64
+    } else if cur < n && (input.byte(cur) == 34u8 || input.byte(cur) == 39u8) {
+        cur = cur + 1u64
+    }
     loop (k: u64 = cur) {
         if k >= n { cur = k; break }
         if !fed_is_space(input.byte(k)) {
@@ -518,10 +568,38 @@ priv fn fed_match_kv_secret_end(input: str, pos: u64) -> Option<u64> {
 }
 
 priv fn fed_match_capture_marker_at(input: str, pos: u64) -> bool {
-    fed_match_at_ci(input, pos, ".ops/captures/")
-        || fed_match_at_ci(input, pos, ".ops\\captures\\")
-        || fed_match_at_ci(input, pos, ".cul-capture.png")
-        || fed_match_at_ci(input, pos, ".cul-capture.mp4")
+    if fed_match_at_ci(input, pos, ".cul-capture.png")
+        || fed_match_at_ci(input, pos, ".cul-capture.mp4") {
+        return true
+    }
+    if !fed_match_at_ci(input, pos, ".ops") {
+        return false
+    }
+    let n = input.len()
+    let cur = pos + 4u64
+    if cur >= n || (input.byte(cur) != 47u8 && input.byte(cur) != 92u8) {
+        return false
+    }
+    while cur < n {
+        let b = input.byte(cur)
+        if b == 47u8 || b == 92u8 {
+            cur = cur + 1u64
+        } else if b == 46u8 && cur + 1u64 < n
+            && (input.byte(cur + 1u64) == 47u8 || input.byte(cur + 1u64) == 92u8) {
+            cur = cur + 2u64
+        } else {
+            break
+        }
+    }
+    if !fed_match_at_ci(input, cur, "captures") {
+        return false
+    }
+    let end = cur + 8u64
+    if end >= n {
+        return true
+    }
+    let after = input.byte(end)
+    after == 47u8 || after == 92u8 || !fed_is_path_char(after)
 }
 
 pub fn redact_sensitive_text(input: str) -> (str, u64) {
@@ -530,14 +608,14 @@ pub fn redact_sensitive_text(input: str) -> (str, u64) {
     let count: u64 = 0
     let i: u64 = 0
     while i < n {
-        // 1. PEM private key blocks
-        if fed_match_at_cs(input, i, "-----BEGIN ") {
-            if fed_find_from(input, i, "PRIVATE KEY-----") is .Some(pk_pos) {
+        // 1. PEM private key blocks (case-insensitive)
+        if fed_match_at_ci(input, i, "-----begin ") {
+            if fed_find_from_ci(input, i, "private key-----") is .Some(pk_pos) {
                 let block_start = i
                 let after_hdr = pk_pos + 16u64
                 let block_end = n
-                if fed_find_from(input, after_hdr, "-----END ") is .Some(end_pos) {
-                    if fed_find_from(input, end_pos, "PRIVATE KEY-----") is .Some(end_pk) {
+                if fed_find_from_ci(input, after_hdr, "-----end ") is .Some(end_pos) {
+                    if fed_find_from_ci(input, end_pos, "private key-----") is .Some(end_pk) {
                         block_end = end_pk + 16u64
                     } else {
                         block_end = end_pos
@@ -589,7 +667,34 @@ pub fn redact_sensitive_text(input: str) -> (str, u64) {
                 let prefix_view: view str = input[i..val_start]
                 out.push_str(prefix_view.to_owned())
                 let quote = input.byte(val_start)
-                if quote == 34u8 || quote == 39u8 {
+                if quote == 92u8 && val_start + 1u64 < n
+                    && (input.byte(val_start + 1u64) == 34u8 || input.byte(val_start + 1u64) == 39u8) {
+                    let qchar = input.byte(val_start + 1u64)
+                    out.push_byte(92u8)
+                    out.push_byte(qchar)
+                    let v_end = val_start + 2u64
+                    loop (k: u64 = val_start + 2u64) {
+                        if k >= n || fed_is_eol(input.byte(k)) {
+                            v_end = k
+                            break
+                        }
+                        if k + 1u64 < n && input.byte(k) == 92u8 && input.byte(k + 1u64) == qchar {
+                            v_end = k
+                            break
+                        }
+                        continue(k + 1u64)
+                    }
+                    out.push_str("[REDACTED]")
+                    count = count + 1u64
+                    if v_end + 1u64 < n && input.byte(v_end) == 92u8 && input.byte(v_end + 1u64) == qchar {
+                        out.push_byte(92u8)
+                        out.push_byte(qchar)
+                        i = v_end + 2u64
+                    } else {
+                        i = v_end
+                    }
+                    continue
+                } else if quote == 34u8 || quote == 39u8 {
                     out.push_byte(quote)
                     let v_end = val_start + 1u64
                     loop (k: u64 = val_start + 1u64) {
@@ -612,7 +717,9 @@ pub fn redact_sensitive_text(input: str) -> (str, u64) {
                     let v_end = val_start
                     loop (k: u64 = val_start) {
                         if k >= n || fed_is_space(input.byte(k)) || fed_is_eol(input.byte(k))
-                            || input.byte(k) == 44u8 || input.byte(k) == 59u8 || input.byte(k) == 125u8 {
+                            || input.byte(k) == 44u8 || input.byte(k) == 59u8 || input.byte(k) == 125u8
+                            || input.byte(k) == 93u8 || input.byte(k) == 41u8
+                            || input.byte(k) == 34u8 || input.byte(k) == 39u8 {
                             v_end = k
                             break
                         }

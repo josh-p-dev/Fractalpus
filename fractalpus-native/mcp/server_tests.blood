@@ -92,6 +92,60 @@ priv fn expect_none(opt: Option<str>) {
     }
 }
 
+priv fn has_nonempty_mcp_suffix(name: str) -> bool {
+    let n = name.len()
+    if n < 12u64 {
+        return false
+    }
+    // Must end with ".json"
+    if name.byte(n - 5u64) != 46u8 ||
+       name.byte(n - 4u64) != 106u8 ||
+       name.byte(n - 3u64) != 115u8 ||
+       name.byte(n - 2u64) != 111u8 ||
+       name.byte(n - 1u64) != 110u8 {
+        return false
+    }
+    let body_end = n - 5u64
+    let mcp_start: u64 = body_end
+    loop (i: u64 = 0) {
+        if i + 4u64 > body_end { break }
+        if name.byte(i) == 109u8 &&
+           name.byte(i + 1u64) == 99u8 &&
+           name.byte(i + 2u64) == 112u8 &&
+           name.byte(i + 3u64) == 45u8 {
+            mcp_start = i
+            break
+        }
+        continue(i + 1)
+    }
+    if mcp_start >= body_end {
+        return false
+    }
+    let cur = mcp_start + 4u64
+    // Expect epoch_ms (at least one digit)
+    let ts_start = cur
+    loop (j: u64 = cur) {
+        if j >= body_end {
+            cur = j
+            break
+        }
+        let b = name.byte(j)
+        if b >= 48u8 && b <= 57u8 {
+            continue(j + 1)
+        }
+        cur = j
+        break
+    }
+    if cur == ts_start || cur >= body_end {
+        return false
+    }
+    // Expect '-' separator followed by non-empty random suffix before ".json"
+    if name.byte(cur) != 45u8 {
+        return false
+    }
+    cur + 1u64 < body_end
+}
+
 // =========================================================================
 // 1. Handshake, notifications, ping, and ID preservation
 // =========================================================================
@@ -181,6 +235,32 @@ test "mcp jsonrpc error responses" {
             ))
             assert strip_spaces(bad_params_2).contains("\"code\":-32602")
             assert JSONRPC_INVALID_PARAMS == -32602i64
+
+            // Invalid jsonrpc version ("1.0") -> -32600
+            let bad_ver = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"1.0\",\"id\":6,\"method\":\"ping\"}",
+            ))
+            assert strip_spaces(bad_ver).contains("\"code\":-32600")
+
+            // Invalid id types (bool, object, array) -> -32600
+            let bad_id_bool = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}",
+            ))
+            assert strip_spaces(bad_id_bool).contains("\"code\":-32600")
+
+            let bad_id_obj = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}",
+            ))
+            assert strip_spaces(bad_id_obj).contains("\"code\":-32600")
+
+            let bad_id_arr = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":[],\"method\":\"ping\"}",
+            ))
+            assert strip_spaces(bad_id_arr).contains("\"code\":-32600")
         }
     }
 }
@@ -296,9 +376,12 @@ test "mcp tools end-to-end against MemFs and path traversal rejection" {
                 "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_comms_send\",\"arguments\":{\"topic\":\"wave-2d\",\"priority\":\"HIGH\",\"sender\":\"mcp-tests\",\"payload\":\"hello\"}}}",
             ))
             assert comms_resp.contains("spooled")
+            assert comms_resp.contains("mcp-")
             let inbox_dir = std.path.join(std.path.join(root, ".ops"), "bus_inbox")
             let inbox_entries = std.sys.Fs.list(inbox_dir)?
             assert inbox_entries.len() == 1u64
+            let spool_name = inbox_entries[0u64].name.clone()
+            assert has_nonempty_mcp_suffix(spool_name)
 
             // 6. Path traversal and secret path rejections
             match validate_safe_repo_path(root, "../etc/passwd") {
@@ -454,5 +537,150 @@ test "mcp run_stdio_server handles multi-line stdio session end-to-end" {
             assert compact.contains("\"id\":3")
             assert compact.contains("fractalpus_federation_status")
         }
+    }
+}
+
+// =========================================================================
+// 8. Path canonicalization bypass regressions (.ops/./captures, .ops//captures)
+// =========================================================================
+
+test "mcp path canonicalization bypass regressions" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-canon-repo"
+            seed_mcp_repo(root)?
+
+            let trace_path = std.path.join(std.path.join(std.path.join(root, ".ops"), "captures"), "trace.json")
+            std.sys.write_text(trace_path, "{\"marker\":\"CAPTURE_TRACE_MARKER_DO_NOT_LEAK\"}")?
+
+            assert is_forbidden_capture_or_secret_path(".ops/./captures/trace.json")
+            assert is_forbidden_capture_or_secret_path(".ops//captures/trace.json")
+            assert is_forbidden_capture_or_secret_path(".ops/./captures")
+            assert is_forbidden_capture_or_secret_path(".ops//captures")
+
+            match validate_safe_repo_path(root, ".ops/./captures") {
+                .Some(_) => assert false,
+                .None => assert true,
+            }
+            match validate_safe_repo_path(root, ".ops//captures") {
+                .Some(_) => assert false,
+                .None => assert true,
+            }
+
+            let mem_dot = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_memory_query\",\"arguments\":{\"query\":\"CAPTURE_TRACE_MARKER\",\"ops_dir\":\".ops/./captures\"}}}",
+            ))
+            assert strip_spaces(mem_dot).contains("\"isError\":true")
+            assert !mem_dot.contains("CAPTURE_TRACE_MARKER_DO_NOT_LEAK")
+
+            let mem_dbl = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_memory_query\",\"arguments\":{\"query\":\"CAPTURE_TRACE_MARKER\",\"ops_dir\":\".ops//captures\"}}}",
+            ))
+            assert strip_spaces(mem_dbl).contains("\"isError\":true")
+            assert !mem_dbl.contains("CAPTURE_TRACE_MARKER_DO_NOT_LEAK")
+
+            let arch_dot = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_architect_scan\",\"arguments\":{\"subpath\":\".ops/./captures\"}}}",
+            ))
+            assert strip_spaces(arch_dot).contains("\"isError\":true")
+
+            let arch_dbl = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_architect_scan\",\"arguments\":{\"subpath\":\".ops//captures\"}}}",
+            ))
+            assert strip_spaces(arch_dbl).contains("\"isError\":true")
+
+            let _gr = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":64,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":true}}}",
+            ))
+
+            let prev_dot = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".ops/./captures/trace.json\"}}}",
+            ))
+            let prev_dot_c = strip_spaces(prev_dot)
+            assert prev_dot_c.contains("\\\"allowed\\\":false")
+            assert prev_dot_c.contains("\\\"source_blocked\\\":true")
+
+            let prev_dbl = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":66,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".ops//captures/trace.json\"}}}",
+            ))
+            let prev_dbl_c = strip_spaces(prev_dbl)
+            assert prev_dbl_c.contains("\\\"allowed\\\":false")
+            assert prev_dbl_c.contains("\\\"source_blocked\\\":true")
+
+            let (red_dot, cnt_dot) = redact_sensitive_text(".ops/./captures/trace.json")
+            assert cnt_dot >= 1u64
+            assert red_dot.contains("[REDACTED]")
+            assert !red_dot.contains("captures")
+
+            let (red_dbl, cnt_dbl) = redact_sensitive_text(".ops//captures/trace.json")
+            assert cnt_dbl >= 1u64
+            assert red_dbl.contains("[REDACTED]")
+            assert !red_dbl.contains("captures")
+        }
+    }
+}
+
+// =========================================================================
+// 9. Secret redaction bypass regressions (JSON-quoted, escaped, lowercase PEM)
+// =========================================================================
+
+test "mcp secret redaction bypass regressions" {
+    provide { std.sys.Host } {
+        let k_api = "api_key"
+        let v_api = "supersecretval123"
+        let k_tok = "token"
+        let v_tok = "tokval999"
+        let k_sec = "secret"
+        let v_sec = "secval888"
+        let k_pw = "password"
+        let v_pw = "pwval777"
+
+        let j_api = "{\"${k_api}\": \"${v_api}\"}"
+        let (r_api, c_api) = redact_sensitive_text(j_api)
+        assert c_api == 1u64
+        assert r_api.contains("[REDACTED]")
+        assert !r_api.contains(v_api)
+
+        let j_tok = "{\"${k_tok}\": \"${v_tok}\"}"
+        let (r_tok, c_tok) = redact_sensitive_text(j_tok)
+        assert c_tok == 1u64
+        assert r_tok.contains("[REDACTED]")
+        assert !r_tok.contains(v_tok)
+
+        let j_sec = "{\"${k_sec}\": \"${v_sec}\"}"
+        let (r_sec, c_sec) = redact_sensitive_text(j_sec)
+        assert c_sec == 1u64
+        assert r_sec.contains("[REDACTED]")
+        assert !r_sec.contains(v_sec)
+
+        let j_pw = "{\"${k_pw}\": \"${v_pw}\"}"
+        let (r_pw, c_pw) = redact_sensitive_text(j_pw)
+        assert c_pw == 1u64
+        assert r_pw.contains("[REDACTED]")
+        assert !r_pw.contains(v_pw)
+
+        let j_esc = "\\\"${k_api}\\\": \\\"${v_api}\\\""
+        let (r_esc, c_esc) = redact_sensitive_text(j_esc)
+        assert c_esc == 1u64
+        assert r_esc.contains("[REDACTED]")
+        assert !r_esc.contains(v_api)
+
+        let p_beg = "-----begin ec "
+        let p_mid = "private key-----"
+        let p_end = "-----end ec "
+        let v_ec = "MHcCAQEE"
+        let pem_lo = "${p_beg}${p_mid}\n${v_ec}\n${p_end}${p_mid}"
+        let (r_pem, c_pem) = redact_sensitive_text(pem_lo)
+        assert c_pem == 1u64
+        assert r_pem.contains("[REDACTED]")
+        assert !r_pem.contains(v_ec)
+        assert !r_pem.contains("private key")
     }
 }

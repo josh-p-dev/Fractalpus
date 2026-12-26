@@ -48,19 +48,6 @@ priv fn contains_null_byte(s: str) -> bool {
     false
 }
 
-priv fn normalize_slashes(s: str) -> str {
-    let b: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(b.len)
-    for i in 0u64..b.len {
-        if b[i] == 92u8 {
-            out.push_byte(47u8)
-        } else {
-            out.push_byte(b[i])
-        }
-    }
-    out.to_str() ?? ""
-}
-
 priv fn strip_trailing_slashes(s: str) -> str {
     let b: [u8] = s
     let end: u64 = b.len
@@ -120,7 +107,7 @@ priv fn is_unsafe_path_syntax(candidate: str) -> bool {
     if contains_null_byte(candidate) {
         return true
     }
-    let norm = normalize_slashes(candidate)
+    let norm = canonicalize_path_lex(candidate)
     if has_drive_relative_prefix(norm) {
         return true
     }
@@ -187,7 +174,7 @@ pub fn is_forbidden_secret_path(path: str) -> bool {
     if contains_null_byte(path) {
         return true
     }
-    is_forbidden_capture_or_secret_path(path)
+    is_forbidden_capture_or_secret_path(canonicalize_path_lex(path))
 }
 
 pub fn validate_safe_repo_path(repo_root: str, candidate: str) -> Option<str> {
@@ -197,7 +184,7 @@ pub fn validate_safe_repo_path(repo_root: str, candidate: str) -> Option<str> {
     if candidate.is_empty() {
         return .Some(repo_root.clone())
     }
-    let norm = normalize_slashes(candidate)
+    let norm = canonicalize_path_lex(candidate)
     if has_drive_relative_prefix(norm) {
         return .None
     }
@@ -207,19 +194,18 @@ pub fn validate_safe_repo_path(repo_root: str, candidate: str) -> Option<str> {
     if has_dotdot_component(norm) {
         return .None
     }
-    if is_forbidden_secret_path(candidate) {
+    if is_forbidden_secret_path(norm) {
         return .None
     }
     let is_abs = starts_with_str(norm, "/") || has_windows_drive_prefix(norm)
     if is_abs {
-        let norm_root = normalize_slashes(repo_root)
+        let norm_root = canonicalize_path_lex(repo_root)
         if is_abs_under_root(norm_root, norm) {
             return .Some(norm)
         }
         return .None
     }
-    let joined = std.path.join(repo_root, candidate)
-    let norm_joined = normalize_slashes(joined)
+    let norm_joined = canonicalize_path_lex(std.path.join(repo_root, candidate))
     if has_dotdot_component(norm_joined) || is_forbidden_secret_path(norm_joined) {
         return .None
     }
@@ -521,7 +507,7 @@ priv fn walk_memory_dir(
         if name == "." || name == ".." {
             continue
         }
-        let child_abs = normalize_slashes(std.path.join(abs_dir, name))
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
         let child_rel = join_rel(rel_dir, name)
         if is_forbidden_secret_path(child_rel) || is_forbidden_secret_path(child_abs) {
             continue
@@ -587,7 +573,7 @@ priv fn walk_architect_dir(
         if name == "." || name == ".." || is_scan_skip_dir(name) {
             continue
         }
-        let child_abs = normalize_slashes(std.path.join(abs_dir, name))
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
         let child_rel = join_rel(rel_dir, name)
         if is_forbidden_secret_path(child_rel) || is_forbidden_secret_path(child_abs) {
             continue
@@ -638,7 +624,7 @@ priv fn walk_scripts_dir(
         if name == "." || name == ".." {
             continue
         }
-        let child_abs = normalize_slashes(std.path.join(abs_dir, name))
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
         let child_rel = join_rel(rel_dir, name)
         if is_forbidden_secret_path(child_rel) || is_forbidden_secret_path(child_abs) {
             continue
@@ -693,10 +679,10 @@ priv fn sort_hotspots_desc(mut items: Vec<HotspotEntry>) {
 
 priv fn tool_status(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs } {
     let include_excerpt = secure_get_bool(args, "include_excerpt", true)
-    let ops_dir = normalize_slashes(std.path.join(repo_root, ".ops"))
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
     let ops_present = path_exists_safe(ops_dir)
-    let current_path = normalize_slashes(std.path.join(ops_dir, "CURRENT.md"))
-    let mission_path = normalize_slashes(std.path.join(ops_dir, "MISSION.json"))
+    let current_path = canonicalize_path_lex(std.path.join(ops_dir, "CURRENT.md"))
+    let mission_path = canonicalize_path_lex(std.path.join(ops_dir, "MISSION.json"))
 
     let current_opt = read_file_text_opt(current_path)
     let current_present = match current_opt { .Some(_) => true, .None => false }
@@ -866,7 +852,11 @@ priv fn tool_smartscripts_run(repo_root: str, args: std.SecureMap<str, std.json.
     ToolCallOutcome { ok: true, payload_json: out.to_str() ?? "{\"ok\":true,\"scripts\":[]}" }
 }
 
-priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock } {
+priv fn comms_hex_nibble_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let topic = secure_get_str(args, "topic", "")
     if topic.trim().is_empty() {
         return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"missing_topic\"}" }
@@ -879,9 +869,21 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     let now_ns = std.sys.Clock.wall().ns
     let epoch_sec = now_ns / 1_000_000_000
     let epoch_ms = now_ns / 1_000_000
-    let id = "mcp-$epoch_ms"
+    let fallback_ns = now_ns % 1_000_000_000
+    let rand_suffix = try {
+        let raw = std.sys.Random.bytes(8u64)?
+        let hex_buf = std.bytes.Bytes.with_capacity(16u64)
+        for b in raw {
+            hex_buf.push_byte(comms_hex_nibble_lower((b >> 4u8) & 0x0Fu8))
+            hex_buf.push_byte(comms_hex_nibble_lower(b & 0x0Fu8))
+        }
+        hex_buf.to_str() ?? "$fallback_ns"
+    } catch {
+        std.os.Errno { .. } => "$fallback_ns",
+    }
+    let id = "mcp-$epoch_ms-$rand_suffix"
 
-    let inbox_dir = normalize_slashes(std.path.join(repo_root, ".ops/bus_inbox"))
+    let inbox_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops/bus_inbox"))
     try {
         std.sys.Fs.make_dir_all(inbox_dir)?
     } catch {
@@ -896,7 +898,7 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     fname_buf.push_str(id)
     fname_buf.push_str(".json")
     let fname = fname_buf.to_str() ?? "msg.json"
-    let target_path = normalize_slashes(std.path.join(inbox_dir, fname))
+    let target_path = canonicalize_path_lex(std.path.join(inbox_dir, fname))
 
     let env = std.bytes.Bytes.new()
     env.push_str("{\"schema_version\":\"comms_envelope.v1\",\"topic\":")

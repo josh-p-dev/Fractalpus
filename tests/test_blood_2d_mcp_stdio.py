@@ -83,6 +83,10 @@ def _seed_tmp_repo(tmp_repo: Path) -> None:
         encoding="utf-8",
     )
     (ops / "captures" / "shot.cul-capture.png").write_bytes(b"synthetic-png-placeholder")
+    (ops / "captures" / "trace.json").write_text(
+        json.dumps({"marker": "CAPTURE_TRACE_MARKER_DO_NOT_LEAK"}),
+        encoding="utf-8",
+    )
     (tmp_repo / ".env").write_text(
         "SUPER_SECRET_KEY=do_not_expose_env_marker\n",
         encoding="utf-8",
@@ -145,9 +149,10 @@ def built_mcp_exe(blood_env: dict[str, Any]) -> Path:
 
     lnt = _run_blood(blood_bin, db_dir, "lint")
     assert lnt.returncode == 0, f"blood lint failed:\nSTDOUT:\n{lnt.stdout}\nSTDERR:\n{lnt.stderr}"
-    assert "0 findings" in (lnt.stdout + lnt.stderr).lower() or lnt.stdout.strip() == "" or "error" not in (
-        lnt.stdout + lnt.stderr
-    ).lower(), f"blood lint reported findings:\nSTDOUT:\n{lnt.stdout}\nSTDERR:\n{lnt.stderr}"
+    lint_out = (lnt.stdout + lnt.stderr).strip()
+    assert lint_out == "" or "0 lint findings" in lint_out.lower() or "0 findings" in lint_out.lower(), (
+        f"blood lint reported findings:\nSTDOUT:\n{lnt.stdout}\nSTDERR:\n{lnt.stderr}"
+    )
 
     tst = _run_blood(blood_bin, db_dir, "test")
     assert tst.returncode == 0, f"blood test failed:\nSTDOUT:\n{tst.stdout}\nSTDERR:\n{tst.stderr}"
@@ -508,6 +513,212 @@ def test_native_mcp_stdio_end_to_end(built_mcp_exe: Path, tmp_path: Path) -> Non
             )
         )
         assert trav_err
+
+        assert proc.stdin is not None
+        proc.stdin.close()
+        rc = proc.wait(timeout=10)
+        assert rc == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_security_blocker_regressions(built_mcp_exe: Path, tmp_path: Path) -> None:
+    tmp_repo = tmp_path / "sec_repo"
+    _seed_tmp_repo(tmp_repo)
+
+    proc = subprocess.Popen(
+        [str(built_mcp_exe), "--repo-root", str(tmp_repo)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    try:
+        # Initialize session and grant peer-alpha for publish_preview checks
+        init_resp = _send_rpc(
+            proc,
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        )
+        assert init_resp["id"] == 1
+
+        is_err, gr = _parse_tool_payload(
+            _send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fractalpus_federation_status",
+                        "arguments": {
+                            "action": "grant",
+                            "peers": ["peer-alpha"],
+                            "allow_read": True,
+                            "allow_publish": True,
+                        },
+                    },
+                },
+            )
+        )
+        assert not is_err
+        assert gr["state"] == "granted"
+
+        # 1. JSON-quoted, JSON-escaped, and lowercase PEM secret redaction (dynamically assembled)
+        sec_cases = [
+            ('{"' + 'api_key' + '": "' + 'supersecretval123' + '"}', "supersecretval123"),
+            ('{"' + 'token' + '": "' + 'tokval999' + '"}', "tokval999"),
+            ('{"' + 'secret' + '": "' + 'secval888' + '"}', "secval888"),
+            ('{"' + 'password' + '": "' + 'pwval777' + '"}', "pwval777"),
+            ('\\"' + 'api_key' + '\\": \\"' + 'supersecretval123' + '\\"', "supersecretval123"),
+            (
+                "-----begin ec " + "private key-----\nMHcCAQEE\n-----end ec " + "private key-----",
+                "private key",
+            ),
+        ]
+        rpc_id = 10
+        for content, raw_leak in sec_cases:
+            is_err, prev = _parse_tool_payload(
+                _send_rpc(
+                    proc,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "fractalpus_federation_status",
+                            "arguments": {"action": "publish_preview", "peer": "peer-alpha", "content": content},
+                        },
+                    },
+                )
+            )
+            rpc_id += 1
+            assert not is_err
+            assert prev["allowed"] is True
+            assert prev["redaction_count"] >= 1
+            redacted = prev["redacted_content"]
+            assert "[REDACTED]" in redacted
+            assert raw_leak not in redacted.lower()
+
+        # 2. .ops/./captures and .ops//captures path normalization bypass tests
+        for bypass_dir in (".ops/./captures", ".ops//captures"):
+            mem_resp = _send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fractalpus_memory_query",
+                        "arguments": {"query": "CAPTURE", "ops_dir": bypass_dir},
+                    },
+                },
+            )
+            rpc_id += 1
+            mem_err, _mem_payload = _parse_tool_payload(mem_resp)
+            assert mem_err is True
+            assert "CAPTURE_TRACE_MARKER_DO_NOT_LEAK" not in json.dumps(mem_resp)
+
+            scan_err, _scan_payload = _parse_tool_payload(
+                _send_rpc(
+                    proc,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "fractalpus_architect_scan",
+                            "arguments": {"subpath": bypass_dir},
+                        },
+                    },
+                )
+            )
+            rpc_id += 1
+            assert scan_err is True
+
+            bypass_file = f"{bypass_dir}/trace.json"
+            is_err, prev_src = _parse_tool_payload(
+                _send_rpc(
+                    proc,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "fractalpus_federation_status",
+                            "arguments": {
+                                "action": "publish_preview",
+                                "peer": "peer-alpha",
+                                "content": "note",
+                                "source_path": bypass_file,
+                            },
+                        },
+                    },
+                )
+            )
+            rpc_id += 1
+            assert not is_err
+            assert prev_src["allowed"] is False
+            assert prev_src["source_blocked"] is True
+
+            is_err, prev_txt = _parse_tool_payload(
+                _send_rpc(
+                    proc,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "fractalpus_federation_status",
+                            "arguments": {
+                                "action": "publish_preview",
+                                "peer": "peer-alpha",
+                                "content": bypass_file,
+                            },
+                        },
+                    },
+                )
+            )
+            rpc_id += 1
+            assert not is_err
+            assert prev_txt["redaction_count"] >= 1
+            assert bypass_file not in prev_txt["redacted_content"]
+
+        # 3. JSON-RPC protocol hardening tests
+        assert _send_rpc(proc, {"jsonrpc": "1.0", "id": 100, "method": "ping"})["error"]["code"] == -32600
+        assert _send_rpc(proc, {"jsonrpc": "2.0", "id": True, "method": "ping"})["error"]["code"] == -32600
+        assert _send_rpc(proc, {"jsonrpc": "2.0", "id": {}, "method": "ping"})["error"]["code"] == -32600
+        assert _send_rpc(proc, {"jsonrpc": "2.0", "id": [], "method": "ping"})["error"]["code"] == -32600
+
+        # 4. Rapid-fire same-topic fractalpus_comms_send spool uniqueness
+        for i in range(5):
+            is_err, comm = _parse_tool_payload(
+                _send_rpc(
+                    proc,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 200 + i,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "fractalpus_comms_send",
+                            "arguments": {
+                                "topic": "rapid-fire",
+                                "priority": "HIGH",
+                                "sender": "pytest",
+                                "payload": {"seq": i},
+                            },
+                        },
+                    },
+                )
+            )
+            assert not is_err
+            assert comm["spooled"] is True
+
+        inbox_files = list((tmp_repo / ".ops" / "bus_inbox").glob("*.json"))
+        assert len(inbox_files) == 5
 
         assert proc.stdin is not None
         proc.stdin.close()

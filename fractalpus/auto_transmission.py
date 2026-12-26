@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -44,6 +45,7 @@ VALID_LEVELS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "worker", "peer_sniper"
 DEFAULT_JEV_MODEL: str = HOSTED_JEV_MODEL_ID
 DEFAULT_TIMEOUT_S: float = 1.4
 LEDGER_SCHEMA: str = "transmission_decision_v1"
+OUTCOME_LEDGER_SCHEMA: str = "routing_outcome_v1"
 
 _SENSITIVE_GLOB_PATTERNS: tuple[str, ...] = (
     "hooks/**",
@@ -149,6 +151,9 @@ class TransmissionDecision:
     selected_gear: str = ""
     bandit_source: str | None = None
     routing_engine: str | None = None
+    epistemic_uncertainty: float | None = None
+    speculative_fork_k: int = 1
+    routing_ledger_samples: int = 0
 
     def __post_init__(self) -> None:
         if not self.selected_gear:
@@ -161,6 +166,63 @@ class TransmissionDecision:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _clamp_unit_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval):
+        return None
+    return max(0.0, min(1.0, fval))
+
+
+def _compute_speculative_fork_k(epistemic_uncertainty: float | None) -> int:
+    """Compute algorithmic search-tree branching factor ``k`` in ``{1, 2, 3}``."""
+    u = _clamp_unit_float(epistemic_uncertainty)
+    if u is None or u < 0.35:
+        return 1
+    if u < 0.65:
+        return 2
+    return 3
+
+
+def _derive_epistemic_uncertainty(
+    epistemic_uncertainty: float | None,
+    calibration_outcomes_path: str | Path | None,
+    eff_ops_dir: Path,
+) -> float | None:
+    """Return clamped epistemic uncertainty from explicit input or brier tracker."""
+    explicit = _clamp_unit_float(epistemic_uncertainty)
+    if explicit is not None:
+        return explicit
+
+    outcomes_file = (
+        Path(calibration_outcomes_path)
+        if calibration_outcomes_path is not None
+        else (eff_ops_dir / "calibration_outcomes.jsonl")
+    )
+    if not outcomes_file.is_file():
+        return None
+
+    try:
+        from fractalpus.calibration import brier_tracker
+
+        load_fn = getattr(brier_tracker, "load_outcomes", None)
+        assess_fn = getattr(brier_tracker, "assess_epistemic_uncertainty", None)
+        if not callable(load_fn) or not callable(assess_fn):
+            return None
+        outcomes = load_fn(outcomes_file)
+        result = assess_fn(outcomes=outcomes)
+        if isinstance(result, Mapping):
+            raw = result.get("epistemic_uncertainty", result.get("uncertainty"))
+        elif isinstance(result, (int, float)) and not isinstance(result, bool):
+            raw = result
+        else:
+            raw = getattr(result, "epistemic_uncertainty", getattr(result, "uncertainty", None))
+        return _clamp_unit_float(raw)
+    except Exception:
+        return None
 
 
 def _normalize_level(level: str | None) -> str:
@@ -615,6 +677,78 @@ def _append_routing_ledger(
         pass
 
 
+def record_routing_outcome(
+    ledger_path: str | Path,
+    *,
+    gear: str,
+    level: str,
+    role: str,
+    passed: bool,
+    selected_model: str = "",
+    actual_usd: float | None = None,
+    latency_ms: float | None = None,
+    epistemic_uncertainty: float | None = None,
+    slot: str | None = None,
+    epic: str | int | None = None,
+    complexity_bucket: str | None = None,
+    repo_stack: str | None = None,
+) -> dict[str, Any]:
+    """Append a normalized ``routing_outcome_v1`` receipt to ``ledger_path``."""
+    norm_gear = str(gear or "").strip().lower()
+    if norm_gear not in GEAR_ORDER:
+        raise ValueError(f"gear must be one of {GEAR_ORDER}, got {gear!r}")
+
+    norm_level = _normalize_level(level)
+    norm_role = str(role or "").strip().lower() or "worker"
+    norm_passed = bool(passed)
+    norm_uncertainty = _clamp_unit_float(epistemic_uncertainty)
+
+    def _finite_float_or_none(value: float | None) -> float | None:
+        if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+
+    norm_complexity = (
+        str(complexity_bucket).strip().lower()
+        if complexity_bucket is not None and str(complexity_bucket).strip()
+        else None
+    )
+    norm_repo_stack = (
+        str(repo_stack).strip().lower()
+        if repo_stack is not None and str(repo_stack).strip()
+        else None
+    )
+
+    record: dict[str, Any] = {
+        "schema": OUTCOME_LEDGER_SCHEMA,
+        "timestamp_utc": _utc_now_iso(),
+        "gear": norm_gear,
+        "selected_gear": norm_gear,
+        "level": norm_level,
+        "role": norm_role,
+        "selected_model": str(selected_model or "").strip(),
+        "passed": norm_passed,
+        "first_pass_ci": norm_passed,
+        "verified_pass": norm_passed,
+        "outcome": "pass" if norm_passed else "fail",
+        "actual_usd": _finite_float_or_none(actual_usd),
+        "latency_ms": _finite_float_or_none(latency_ms),
+        "epistemic_uncertainty": norm_uncertainty,
+        "slot": slot,
+        "epic": epic,
+        "complexity_bucket": norm_complexity,
+        "repo_stack": norm_repo_stack,
+    }
+    _append_routing_ledger(
+        record,
+        ledger_path=ledger_path,
+        cwd=None,
+        emit_ledger=True,
+    )
+    return record
+
+
 def _select_model_for_gear(
     gear: str,
     *,
@@ -649,10 +783,16 @@ def _select_model_for_gear(
         pos = min(len(tier_range) - 1, int(round(g_idx * (len(tier_range) - 1) / 3.0)))
         return tier_range[pos], True
 
-    # Absolute last-resort safe default from config
+    # Absolute last-resort safe default from config (fail-closed against banned models)
     models_cfg = cfg.get("models") or {}
     fallback = str(models_cfg.get(level) or models_cfg.get("worker") or "").strip()
-    return fallback, True
+    if fallback:
+        allowed, _reason = _is_model_allowed(fallback, level=level, cfg=cfg)
+        if allowed:
+            return fallback, True
+        if fallback not in dropped_banned:
+            dropped_banned.append(fallback)
+    return "", True
 
 
 def _resolve_gear_envelope(cfg: dict[str, Any]) -> tuple[str, str]:
@@ -708,6 +848,9 @@ def select_transmission_gear_and_model(
     cost_weight: float = 1.0,
     latency_weight: float = 0.01,
     ops_dir: str | Path | None = None,
+    epistemic_uncertainty: float | None = None,
+    calibration_outcomes_path: str | Path | None = None,
+    ledger_in_path: str | Path | None = None,
 ) -> TransmissionDecision:
     """Select the optimal gear and safe model for a task launch."""
     loaded_cfg = cfg if cfg is not None else _config_loader.load_config(cwd)
@@ -736,6 +879,19 @@ def select_transmission_gear_and_model(
     sampled_utility: float | None = None
     bandit_source: str | None = None
     routing_engine: str | None = None
+    routing_ledger_samples = 0
+
+    eff_ops_dir = (
+        Path(ops_dir)
+        if ops_dir is not None
+        else (Path(cwd) / ".ops" if cwd is not None else Path.cwd() / ".ops")
+    )
+    eff_uncertainty = _derive_epistemic_uncertainty(
+        epistemic_uncertainty,
+        calibration_outcomes_path,
+        eff_ops_dir,
+    )
+    speculative_fork_k = _compute_speculative_fork_k(eff_uncertainty)
 
     pin = str(explicit_model or "").strip()
     if pin and pin.lower() != "auto":
@@ -817,12 +973,18 @@ def select_transmission_gear_and_model(
 
             bandit_sel: Any = None
             if use_bandit:
-                eff_ops_dir = (
-                    Path(ops_dir)
-                    if ops_dir is not None
-                    else (Path(cwd) / ".ops" if cwd is not None else Path.cwd() / ".ops")
-                )
                 bandit = ContextualThompsonBandit.from_ops_dir(eff_ops_dir)
+                if ledger_in_path is not None:
+                    try:
+                        same_ledger = (
+                            Path(ledger_in_path).resolve()
+                            == (eff_ops_dir / "routing_ledger.jsonl").resolve()
+                        )
+                    except OSError:
+                        same_ledger = Path(ledger_in_path) == (eff_ops_dir / "routing_ledger.jsonl")
+                    if not same_ledger:
+                        bandit.ingest_routing_ledger(ledger_in_path)
+                routing_ledger_samples = int(getattr(bandit, "routing_ledger_samples", 0))
                 bandit_sel = bandit.select(
                     level=norm_level,
                     role=norm_role,
@@ -834,6 +996,7 @@ def select_transmission_gear_and_model(
                     cost_weight=cost_weight,
                     latency_weight=latency_weight,
                     cfg=loaded_cfg,
+                    epistemic_uncertainty=eff_uncertainty,
                 )
                 context_key = bandit_sel.context_key
                 posterior_mean = bandit_sel.posterior_mean
@@ -845,7 +1008,12 @@ def select_transmission_gear_and_model(
                 )
                 routing_engine = bandit_source
 
-            if bandit_sel is not None and bandit_sel.has_empirical_evidence:
+            shifted_for_uncertainty = bool(
+                bandit_sel is not None and getattr(bandit_sel, "shifted_for_uncertainty", False)
+            )
+            if bandit_sel is not None and (
+                bandit_sel.has_empirical_evidence or shifted_for_uncertainty
+            ):
                 raw_gear = str(bandit_sel.selected_gear)
                 safety_floor_clamped = False
                 if det_gear == "overdrive" and GEAR_ORDER.index(raw_gear) < GEAR_ORDER.index(
@@ -872,13 +1040,20 @@ def select_transmission_gear_and_model(
                     source = "deterministic_fallback"
                     latency_ms = int((jev_res or {}).get("latency_ms") or 0)
                     jev_reason = str((jev_res or {}).get("reason") or "")
+                    label = (
+                        "thompson_empirical"
+                        if bandit_sel.has_empirical_evidence
+                        else "thompson_uncertainty_shift"
+                    )
                     rationale = (
-                        f"thompson_empirical: bandit={bandit_sel.selected_gear} "
+                        f"{label}: bandit={bandit_sel.selected_gear} "
                         f"(ctx={context_key}, obs={bandit_sel.observations}, "
                         f"post_mean={posterior_mean})"
                     )
                     if jev_reason:
                         rationale = f"{rationale} [jev={jev_reason}]"
+                if shifted_for_uncertainty:
+                    rationale = f"{rationale} [epistemic_uncertainty={eff_uncertainty}]"
                 if safety_floor_clamped:
                     rationale = f"{rationale} [safety_floor=overdrive]"
                 if gear_clamped:
@@ -939,6 +1114,9 @@ def select_transmission_gear_and_model(
         selected_gear=chosen_gear,
         bandit_source=bandit_source,
         routing_engine=routing_engine,
+        epistemic_uncertainty=eff_uncertainty,
+        speculative_fork_k=speculative_fork_k,
+        routing_ledger_samples=routing_ledger_samples,
     )
 
     ledger_record: dict[str, Any] = {
@@ -956,6 +1134,9 @@ def select_transmission_gear_and_model(
         "context_key": context_key,
         "posterior_mean": posterior_mean,
         "sampled_utility": sampled_utility,
+        "epistemic_uncertainty": eff_uncertainty,
+        "speculative_fork_k": speculative_fork_k,
+        "routing_ledger_samples": routing_ledger_samples,
         "jev_call_id": jev_call_id,
         "latency_ms": latency_ms,
         "rationale": rationale,

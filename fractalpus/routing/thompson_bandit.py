@@ -10,7 +10,7 @@ Pure Python 3.10+ stdlib implementation with:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 import math
@@ -245,6 +245,7 @@ class BanditObservation:
     pass_at_1: bool
     cost_usd: float | None = None
     latency_s: float | None = None
+    epistemic_uncertainty: float | None = None
     source: str = "manual"
     conversation_id: str | None = None
     budget_reservation_id: str | None = None
@@ -268,6 +269,8 @@ class BanditSelection:
     gear_posteriors: dict[str, dict[str, Any]]
     source: str
     resolved_backoff_key: str
+    epistemic_uncertainty: float | None = None
+    shifted_for_uncertainty: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -285,6 +288,12 @@ class BanditSelection:
             "gear_posteriors": {k: dict(v) for k, v in self.gear_posteriors.items()},
             "source": self.source,
             "resolved_backoff_key": self.resolved_backoff_key,
+            "epistemic_uncertainty": (
+                round(self.epistemic_uncertainty, 6)
+                if self.epistemic_uncertainty is not None
+                else None
+            ),
+            "shifted_for_uncertainty": bool(self.shifted_for_uncertainty),
         }
 
 
@@ -298,6 +307,36 @@ def _safe_float(value: Any) -> float | None:
     if not math.isfinite(out) or out < 0.0:
         return None
     return out
+
+
+def _clamp_unit_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out):
+        return None
+    return min(1.0, max(0.0, out))
+
+
+def _parse_strict_outcome_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in {"pass", "passed", "ok", "success", "true"}:
+            return True
+        if norm in {"fail", "failed", "error", "false"}:
+            return False
+    return None
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -385,6 +424,7 @@ class ContextualThompsonBandit:
         self.default_gears: tuple[str, ...] = tuple(str(g).strip().lower() for g in default_gears)
         self._posteriors: dict[BanditContextKey, dict[str, GearPosterior]] = {}
         self._total_observations: int = 0
+        self.routing_ledger_samples: int = 0
 
     def _gear_prior(self, gear: str) -> tuple[float, float]:
         if gear in _DEFAULT_GEAR_PRIORS:
@@ -417,6 +457,123 @@ class ContextualThompsonBandit:
             post = self._get_or_create_posterior(key, gear)
             post.update(pass_at_1=bool(obs.pass_at_1), cost_usd=cost_usd, latency_s=latency_s)
         self._total_observations += 1
+
+    def ingest_routing_ledger(
+        self,
+        ledger_path: str | Path,
+        *,
+        budget_actuals: Mapping[str, float] | None = None,
+    ) -> int:
+        """Ingest outcome-bearing receipts from a ``routing_ledger.jsonl`` file.
+
+        Supports ``transmission_decision_v1``, ``routing_outcome_v1``, and
+        ``RoutingDecisionReceiptV1``-style rows while gracefully skipping
+        decision-only rows, unknown gears, and malformed/blank lines.
+        """
+        ingested = 0
+        for row in _read_jsonl(Path(ledger_path)):
+            input_features = (
+                row.get("input_features")
+                if isinstance(row.get("input_features"), Mapping)
+                else {}
+            )
+            selected = (
+                row.get("selected")
+                if isinstance(row.get("selected"), Mapping)
+                else {}
+            )
+
+            pass_at_1: bool | None = None
+            for outcome_key in (
+                "passed",
+                "pass_at_1",
+                "first_pass_ci",
+                "verified_pass",
+                "outcome",
+            ):
+                if outcome_key in row and row[outcome_key] is not None:
+                    parsed = _parse_strict_outcome_bool(row[outcome_key])
+                    if parsed is not None:
+                        pass_at_1 = parsed
+                        break
+            if pass_at_1 is None:
+                continue
+
+            gear = (
+                str(
+                    row.get("gear")
+                    or row.get("selected_gear")
+                    or row.get("active_gear")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+            if gear not in self.default_gears:
+                continue
+
+            level = str(
+                row.get("level")
+                or input_features.get("level")
+                or selected.get("level")
+                or "worker"
+            )
+            role = str(
+                row.get("role")
+                or row.get("role_id")
+                or input_features.get("role")
+                or selected.get("role")
+                or "worker"
+            )
+            complexity_bucket = normalize_complexity_bucket(
+                row.get("complexity_bucket") or row.get("risk_tier") or gear
+            )
+            repo_stack = str(row.get("repo_stack") or "unknown")
+
+            res_id = row.get("budget_reservation_id")
+            cost_usd: float | None = None
+            if budget_actuals and res_id is not None and str(res_id) in budget_actuals:
+                cost_usd = _safe_float(budget_actuals.get(str(res_id)))
+            if cost_usd is None:
+                for cost_key in ("actual_usd", "cost_usd", "token_cost_usd"):
+                    if row.get(cost_key) is not None:
+                        cost_usd = _safe_float(row.get(cost_key))
+                        if cost_usd is not None:
+                            break
+
+            latency_s: float | None = None
+            for lat_key in ("latency_s", "wall_seconds"):
+                if row.get(lat_key) is not None:
+                    latency_s = _safe_float(row.get(lat_key))
+                    if latency_s is not None:
+                        break
+            if latency_s is None and row.get("latency_ms") is not None:
+                lat_ms = _safe_float(row.get("latency_ms"))
+                if lat_ms is not None:
+                    latency_s = lat_ms / 1000.0
+
+            epistemic_uncertainty = _clamp_unit_float(row.get("epistemic_uncertainty"))
+            conv_id = row.get("conversation_id")
+
+            self.observe(
+                BanditObservation(
+                    gear=gear,
+                    level=level,
+                    role=role,
+                    complexity_bucket=complexity_bucket,
+                    repo_stack=repo_stack,
+                    pass_at_1=pass_at_1,
+                    cost_usd=cost_usd,
+                    latency_s=latency_s,
+                    epistemic_uncertainty=epistemic_uncertainty,
+                    source=str(row.get("schema_version") or "routing_ledger"),
+                    conversation_id=str(conv_id) if conv_id else None,
+                    budget_reservation_id=str(res_id) if res_id is not None else None,
+                )
+            )
+            self.routing_ledger_samples += 1
+            ingested += 1
+        return ingested
 
     def ingest_ops_dir(self, ops_dir: str | Path) -> int:
         """Ingest outcomes from an ``.ops`` directory, gracefully skipping missing/corrupt data."""
@@ -546,6 +703,12 @@ class ContextualThompsonBandit:
             )
             ingested += 1
 
+        # 4. .ops/routing_ledger.jsonl
+        ingested += self.ingest_routing_ledger(
+            root / "routing_ledger.jsonl",
+            budget_actuals=budget_actuals,
+        )
+
         return ingested
 
     @classmethod
@@ -613,6 +776,7 @@ class ContextualThompsonBandit:
         role: str,
         complexity_bucket: str,
         repo_stack: str = "unknown",
+        epistemic_uncertainty: float | None = None,
         min_gear: str = "eco",
         max_gear: str = "overdrive",
         seed: int | None = None,
@@ -622,6 +786,7 @@ class ContextualThompsonBandit:
         cfg: dict[str, Any] | None = None,
     ) -> BanditSelection:
         _ = cfg  # Reserved for future catalog-driven overrides.
+        clamped_u = _clamp_unit_float(epistemic_uncertainty)
         candidates = self._candidate_gears(
             min_gear=min_gear,
             max_gear=max_gear,
@@ -664,8 +829,6 @@ class ContextualThompsonBandit:
         best_gear = frontier[0]
         best_utility = -1.0
         best_sampled_p = 0.0
-        best_est_cost = 0.0
-        best_est_lat = 0.0
 
         for gear in frontier:
             post = posteriors[gear]
@@ -681,10 +844,50 @@ class ContextualThompsonBandit:
                 best_utility = utility
                 best_gear = gear
                 best_sampled_p = p_hat
-                best_est_cost = est_cost
-                best_est_lat = est_lat
+
+        pre_shift_gear = best_gear
+        shifted_for_uncertainty = False
+
+        if clamped_u is not None:
+            cur_idx = candidates.index(best_gear)
+            if clamped_u >= 0.45:
+                step = 2 if clamped_u >= 0.75 else 1
+                target_idx = min(len(candidates) - 1, cur_idx + step)
+                if (
+                    has_empirical
+                    and posteriors[best_gear].mean_pass_prob < 0.60
+                    and target_idx < len(candidates) - 1
+                ):
+                    stronger = [
+                        i
+                        for i in range(cur_idx + 1, len(candidates))
+                        if posteriors[candidates[i]].mean_pass_prob >= 0.60
+                    ]
+                    if stronger:
+                        target_idx = max(target_idx, stronger[0])
+                best_gear = candidates[target_idx]
+                shifted_for_uncertainty = best_gear != pre_shift_gear
+            elif clamped_u < 0.30 and has_empirical:
+                best_cost_cur, _ = self._est_cost_latency(posteriors[best_gear])
+                qualifying: list[tuple[float, int, str]] = []
+                for g in frontier:
+                    if g == best_gear:
+                        continue
+                    g_idx = candidates.index(g)
+                    if g_idx >= cur_idx:
+                        continue
+                    gp = posteriors[g]
+                    if gp.observations >= 2 and gp.mean_pass_prob >= 0.75:
+                        g_cost, _ = self._est_cost_latency(gp)
+                        if g_cost < best_cost_cur:
+                            qualifying.append((g_cost, g_idx, g))
+                if qualifying:
+                    qualifying.sort(key=lambda item: (item[0], item[1]))
+                    best_gear = qualifying[0][2]
+                shifted_for_uncertainty = best_gear != pre_shift_gear
 
         best_post = posteriors[best_gear]
+        best_est_cost, best_est_lat = self._est_cost_latency(best_post)
         return BanditSelection(
             context_key=ctx.as_str(),
             selected_gear=best_gear,
@@ -700,6 +903,40 @@ class ContextualThompsonBandit:
             gear_posteriors={g: posteriors[g].to_dict() for g in candidates},
             source="thompson_empirical" if has_empirical else "thompson_prior",
             resolved_backoff_key=resolved_key.as_str() if has_empirical else "prior",
+            epistemic_uncertainty=clamped_u,
+            shifted_for_uncertainty=shifted_for_uncertainty,
+        )
+
+    def recommend_calibrated_gear(
+        self,
+        *,
+        level: str,
+        role: str,
+        complexity_bucket: str = "medium",
+        repo_stack: str = "unknown",
+        epistemic_uncertainty: float | None = None,
+        min_gear: str = "eco",
+        max_gear: str = "overdrive",
+        seed: int | None = None,
+        cost_weight: float | None = None,
+        latency_weight: float | None = None,
+        gear_order: Sequence[str] | None = None,
+        cfg: dict[str, Any] | None = None,
+    ) -> BanditSelection:
+        """Select a gear calibrated by empirical posteriors and epistemic uncertainty."""
+        return self.select(
+            level=level,
+            role=role,
+            complexity_bucket=complexity_bucket,
+            repo_stack=repo_stack,
+            epistemic_uncertainty=epistemic_uncertainty,
+            min_gear=min_gear,
+            max_gear=max_gear,
+            seed=seed,
+            cost_weight=cost_weight,
+            latency_weight=latency_weight,
+            gear_order=gear_order,
+            cfg=cfg,
         )
 
 

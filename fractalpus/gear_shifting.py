@@ -39,6 +39,8 @@ def resolve_gear_with_bandit(
     repo_stack: str = "unknown",
     bandit: ContextualThompsonBandit | None = None,
     ops_dir: str | Path | None = None,
+    routing_ledger_path: str | Path | None = None,
+    epistemic_uncertainty: float | None = None,
     seed: int | None = None,
     cost_weight: float = 1.0,
     latency_weight: float = 0.01,
@@ -67,6 +69,9 @@ def resolve_gear_with_bandit(
         else:
             active_bandit = ContextualThompsonBandit()
 
+    if routing_ledger_path is not None:
+        active_bandit.ingest_routing_ledger(routing_ledger_path)
+
     min_gear = str(resolved.get("min_gear") or "eco")
     max_gear = str(resolved.get("max_gear") or "overdrive")
     bandit_sel = active_bandit.select(
@@ -74,6 +79,7 @@ def resolve_gear_with_bandit(
         role=role,
         complexity_bucket=complexity_bucket,
         repo_stack=repo_stack,
+        epistemic_uncertainty=epistemic_uncertainty,
         min_gear=min_gear,
         max_gear=max_gear,
         seed=seed,
@@ -83,7 +89,7 @@ def resolve_gear_with_bandit(
         cfg=cfg,
     )
 
-    if bandit_sel.has_empirical_evidence:
+    if bandit_sel.has_empirical_evidence or bandit_sel.shifted_for_uncertainty:
         clamped = clamp_gear(bandit_sel.selected_gear, min_gear, max_gear, cfg=cfg)
         refined = dict(
             resolve_gear(

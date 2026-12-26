@@ -645,18 +645,9 @@ def run_preflight(
                 isolated_db = temp_db_dir / "preflight"
             isolated_db.parent.mkdir(parents=True, exist_ok=True)
 
-            use_workspace = False
             if workspace is not None:
-                ws_resolved = workspace.resolve()
-                has_blood_sources = any(
-                    p.name not in ("workspace.blood", "package.blood")
-                    for p in ws_resolved.rglob("*.blood")
-                )
-                if has_blood_sources:
-                    check_cwd = ws_resolved
-                    use_workspace = True
-
-            if not use_workspace:
+                check_cwd = workspace.resolve()
+            else:
                 temp_ws_dir = Path(tempfile.mkdtemp(prefix="blood-preflight-ws-"))
                 (temp_ws_dir / "package.blood").write_text(
                     'Package { name: "preflight_probe", version: "0.1.0", caps: [] }\n',
@@ -738,8 +729,26 @@ def run_cache_prune(
 
 
 def _strip_blood_line_comment(line: str) -> str:
-    idx = line.find("//")
-    return line if idx == -1 else line[:idx]
+    in_string = False
+    escaped = False
+    i = 0
+    length = len(line)
+    while i < length:
+        ch = line[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "/" and i + 1 < length and line[i + 1] == "/":
+                return line[:i]
+        i += 1
+    return line
 
 
 def _scan_python_for_blood_doctor(path: Path) -> list[dict[str, Any]]:

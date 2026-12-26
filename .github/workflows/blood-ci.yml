@@ -132,7 +132,7 @@ jobs:
 
           blood_bin = None
           try:
-              payload = json.loads(proc.stdout.strip().splitlines()[-1])
+              payload = json.loads(proc.stdout)
               if isinstance(payload, dict) and payload.get("blood_bin"):
                   blood_bin = pathlib.Path(payload["blood_bin"])
           except Exception:
@@ -185,18 +185,12 @@ jobs:
           db_root = pathlib.Path(os.environ["BLOOD_DB_ROOT"])
           workspace = pathlib.Path("fractalpus-native").resolve()
 
-          members = []
           root_manifest = workspace / "package.blood"
-          if root_manifest.is_file():
-              members.append(("root", workspace, root_manifest))
+          members = [("root", workspace, root_manifest if root_manifest.is_file() else None)]
 
           for manifest in sorted(workspace.glob("*/package.blood")):
               member_dir = manifest.parent
               members.append((member_dir.name, member_dir, manifest))
-
-          if not members:
-              print("No package.blood manifests found under fractalpus-native/; checking root directory.")
-              members.append(("root", workspace, None))
 
           entry_re = re.compile(r"^\s*entry\s*:", re.MULTILINE)
 

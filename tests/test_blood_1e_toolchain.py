@@ -508,6 +508,39 @@ def test_preflight_platform_checks_and_live_blood(tmp_path: Path) -> None:
         assert "doctor" not in serialized.lower() or "never" in serialized.lower()
 
 
+def test_live_blood_check_and_test_on_real_workspace(tmp_path: Path) -> None:
+    """When BLOOD_BIN or blood on PATH is available, blood check and blood test exit 0 on fractalpus-native/."""
+    blood_bin = os.environ.get("BLOOD_BIN") or shutil.which("blood")
+    if not blood_bin or not Path(blood_bin).is_file():
+        pytest.skip("BLOOD_BIN not set and blood not found on PATH")
+
+    db_dir = tmp_path / "live-blood-db"
+
+    check_res = subprocess.run(
+        [blood_bin, "check", "--db", str(db_dir)],
+        capture_output=True,
+        text=True,
+        cwd=str(NATIVE_ROOT),
+        check=False,
+    )
+    assert check_res.returncode == 0, (
+        f"blood check --db {db_dir} failed (exit {check_res.returncode}):\n"
+        f"stdout: {check_res.stdout}\nstderr: {check_res.stderr}"
+    )
+
+    test_res = subprocess.run(
+        [blood_bin, "test", "--db", str(db_dir)],
+        capture_output=True,
+        text=True,
+        cwd=str(NATIVE_ROOT),
+        check=False,
+    )
+    assert test_res.returncode == 0, (
+        f"blood test --db {db_dir} failed (exit {test_res.returncode}):\n"
+        f"stdout: {test_res.stdout}\nstderr: {test_res.stderr}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 6. Real hazard-scan behavioral tests
 # ---------------------------------------------------------------------------
@@ -599,6 +632,44 @@ def test_hazard_scan_fails_closed_on_hazards(
 
     res = run_cli(*args)
     assert res.returncode == 1, f"Expected exit 1 for {case_name}, got {res.returncode}: {res.stdout}"
+    payload = json.loads(res.stdout)
+    findings = payload.get("findings", [])
+    assert len(findings) >= 1, f"Expected >=1 finding for {case_name}, got: {payload}"
+
+
+@pytest.mark.parametrize(
+    ("case_name", "rel_path", "bad_line"),
+    [
+        (
+            "std_unsafe_after_url_literal",
+            "kernel/src/main.blood",
+            'let url = "https://example.com"; let u = std.Unsafe.ptr()\n',
+        ),
+        (
+            "std_map_after_url_literal",
+            "cli/src/main.blood",
+            'let url = "https://example.com"; let m = std.Map.new()\n',
+        ),
+    ],
+)
+def test_hazard_scan_catches_hazard_after_url_string_literal(
+    tmp_path: Path,
+    case_name: str,
+    rel_path: str,
+    bad_line: str,
+) -> None:
+    """Hazard tokens after a URL string literal containing '//' must still be caught by hazard-scan."""
+    ws = tmp_path / case_name
+    _write_clean_workspace(ws)
+
+    target = ws / rel_path
+    target.write_text(bad_line, encoding="utf-8")
+
+    res = run_cli("hazard-scan", "--root", str(ws), "--json")
+    assert res.returncode == 1, (
+        f"Expected exit 1 for {case_name} (URL literal '//' must not mask trailing hazard), "
+        f"got {res.returncode}: {res.stdout}\n{res.stderr}"
+    )
     payload = json.loads(res.stdout)
     findings = payload.get("findings", [])
     assert len(findings) >= 1, f"Expected >=1 finding for {case_name}, got: {payload}"

@@ -1,5 +1,6 @@
 Package {
   name: "fractalpus_native",
   version: "0.1.0",
+  src: "toolchain",
   caps: [],
 }

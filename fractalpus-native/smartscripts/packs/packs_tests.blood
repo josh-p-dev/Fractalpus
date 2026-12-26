@@ -1,5 +1,5 @@
 /// Zero-mock unit tests for `smartscripts_packs`.
-/// Covers fleet packs (6/6), CLI template invariants, `ci-unblock` schema,
+/// Covers fleet packs (6/6), native CLI argv invariants, `ci-unblock` schema,
 /// JSON round-trip via `std.json.decode` / `std.json.Cursor`, stack packs (5/5),
 /// and HashDoS-safe `std.SecureMap` indexing.
 namespace smartscripts_packs
@@ -55,23 +55,34 @@ test "fleet pack ids contain exact 6 packs and nonexistent returns None" {
     assert get_fleet_pack("nonexistent") is .None
 }
 
-test "retire-and-prune command template uses explicit flags and no positional cid" {
+test "retire-and-prune uses native bus-comms directory unregister and zero python" {
     let maybe_pack: Option<PackManifest> = get_fleet_pack("retire-and-prune")
     assert maybe_pack is .Some(_)
     if maybe_pack is .Some(p) {
-        let found_retire_step: bool = false
+        let found_done_step: bool = false
+        let found_native_retire_step: bool = false
         for i in 0..p.steps.len() {
-            let cmd: str = p.steps[i].command_template.clone()
-            assert !cmd.contains("<cid>")
-            if cmd.contains("fractalpus bus retire") {
-                found_retire_step = true
-                assert cmd.contains("--conversation-id")
-                assert cmd.contains("--archive")
-                assert cmd.contains("--no-recursive")
-                assert cmd.contains("--no-reap-orphans")
+            let st: StepSpec = p.steps[i].clone()
+            assert !st.command_template.contains("<cid>")
+            assert !st.command_template.contains("fractalpus bus retire")
+            if st.step_kind == "fs_read" && st.output_kind == "validate_done_json" {
+                found_done_step = true
+                assert st.fs_path == "{{done_json_path}}"
+            }
+            if st.step_kind == "native_command" && st.command_argv.len() >= 5 {
+                if st.command_argv[0] == "fractalpus-native"
+                    && st.command_argv[1] == "bus-comms"
+                    && st.command_argv[2] == "directory"
+                    && st.command_argv[3] == "unregister"
+                {
+                    found_native_retire_step = true
+                    assert st.command_argv[4] == "--target"
+                    assert st.command_argv[5] == "{{lane_id}}"
+                }
             }
         }
-        assert found_retire_step
+        assert found_done_step
+        assert found_native_retire_step
     }
 }
 
@@ -90,7 +101,7 @@ test "ci-unblock input_schema declares run_id as str" {
     }
 }
 
-test "all 6 fleet packs render valid JSON and decode back with matching skill_id" {
+test "all 6 fleet packs render valid JSON with canonical default key and decode back" {
     let ids: Vec<str> = list_fleet_pack_ids()
     assert ids.len() == 6
     for i in 0..ids.len() {
@@ -100,6 +111,8 @@ test "all 6 fleet packs render valid JSON and decode back with matching skill_id
         if maybe_pack is .Some(p) {
             let raw: str = render_pack_json(p)
             assert raw.len() > 0
+            assert raw.contains("\"default\":")
+            assert !raw.contains("\"default_value\":")
             assert cursor_skill_id(raw) is .Some(cid) && cid == id
             assert decode_pack_ok(raw) is .Some(decoded) && decoded.skill_id == id
         }

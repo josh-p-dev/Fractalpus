@@ -21,6 +21,24 @@ pub enum ExecError {
     EffectErr(EffectError),
 }
 
+priv fn exec_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
 priv fn exec_ascii_lower_norm_slash(s: str) -> str {
     let n = s.len()
     let out = std.bytes.Bytes.with_capacity(n)
@@ -39,6 +57,154 @@ priv fn exec_ascii_lower_norm_slash(s: str) -> str {
         continue(i + 1)
     }
     out.to_str() ?? s.clone()
+}
+
+priv fn is_safe_identifier(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_no_path_traversal(path: str) fails { ExecError } {
+    let norm = exec_ascii_lower_norm_slash(path.trim())
+    if norm == ".." || norm.starts_with("../") || norm.ends_with("/..") || norm.contains("/../") {
+        fail .ForbiddenPath("rejected path traversal segment '..' in '${path}'")
+    }
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") {
+        return true
+    }
+    p.len() >= 2 && p.byte(1) == ':'
+}
+
+priv fn strip_utf8_bom_exec(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+// Pure-Blood FIPS 180-4 SHA-256 (zero std.crypto, zero std.Unsafe) used only for
+// non-secret file-freshness checks (expected_ci_status_sha256 parity).
+@overflow(wrap)
+priv fn sha256_hex(input: str) -> str {
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let msg = std.bytes.Bytes.with_capacity(input.len() + 72)
+    msg.push_str(input)
+    let bit_len: u64 = input.len() * 8
+    msg.push_byte(0x80u8)
+    while (msg.len() % 64) != 56 {
+        msg.push_byte(0u8)
+    }
+    msg.push_u64_be(bit_len)
+
+    let raw = msg.view_of()
+    let blocks = raw.len() / 64
+    let w: [u32; 64] = [0u32; 64]
+
+    for blk in 0..blocks {
+        let base = blk * 64
+        for i in 0..16 {
+            let off = base + i * 4
+            w[i] = (raw[off].to_u32() << 24)
+                | (raw[off + 1].to_u32() << 16)
+                | (raw[off + 2].to_u32() << 8)
+                | raw[off + 3].to_u32()
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3)
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
+            let ch = (e & f) ^ ((e ^ 0xffff_ffffu32) & g)
+            let temp1 = h + s1 + ch + k[i] + w[i]
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0 + maj
+
+            h = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+        }
+
+        h0 += a
+        h1 += b
+        h2 += c
+        h3 += d
+        h4 += e
+        h5 += f
+        h6 += g
+        h7 += h
+    }
+
+    let state: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for word in state {
+        loop (shift: i64 = 28) {
+            if shift < 0 {
+                break
+            }
+            let nibble = ((word >> shift.to_u32()) & 0xfu32).to_u64()
+            out.push_byte(hex_digits.byte(nibble))
+            continue(shift - 4)
+        }
+    }
+    out.to_str() ?? ""
 }
 
 pub fn check_bucket_a_safe(value: str) fails { ExecError } {
@@ -105,6 +271,73 @@ pub fn check_bucket_a_safe(value: str) fails { ExecError } {
     }
 }
 
+priv fn interpolate_with_context(
+    tmpl: str,
+    inputs: std.SecureMap<str, TypedValue>,
+    ctx: std.SecureMap<str, str>,
+    item_opt: Option<str>,
+    strict_unresolved: bool,
+) -> str fails { ExecError } {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len())
+    let tlen = tmpl.len()
+    loop (pos: u64 = 0) {
+        if pos >= tlen {
+            break
+        }
+        let open_opt: Option<u64> = (try { tmpl.find_from("{{", pos)? }).ok()
+        let .Some(open_idx) = open_opt else {
+            let rest: view str = tmpl[pos..]
+            out.push_str(rest)
+            break
+        }
+        if open_idx > pos {
+            let prefix: view str = tmpl[pos..open_idx]
+            out.push_str(prefix)
+        }
+        let close_opt: Option<u64> = (try { tmpl.find_from("}}", open_idx + 2)? }).ok()
+        let .Some(close_idx) = close_opt else {
+            if strict_unresolved {
+                fail .StepFailed("unclosed template placeholder in '${tmpl}'")
+            }
+            let rest: view str = tmpl[open_idx..]
+            out.push_str(rest)
+            break
+        }
+        let key_view: view str = tmpl[open_idx + 2..close_idx]
+        let key = key_view.trim()
+        if key == "item" && item_opt is .Some(it) {
+            check_bucket_a_safe(it)?
+            out.push_str(it)
+        } else if inputs.get_view_str(key) is .Some(tv) {
+            let rendered = typed_value_to_str(tv)
+            check_bucket_a_safe(rendered)?
+            out.push_str(rendered)
+        } else if ctx.get_view_str(key) is .Some(cv) {
+            check_bucket_a_safe(cv)?
+            out.push_str(cv)
+        } else if key.starts_with("inputs.") {
+            let stripped: view str = key[7..]
+            if inputs.get_view_str(stripped) is .Some(tv2) {
+                let rendered2 = typed_value_to_str(tv2)
+                check_bucket_a_safe(rendered2)?
+                out.push_str(rendered2)
+            } else if strict_unresolved {
+                fail .StepFailed("unresolved template placeholder '{{${key}}}'")
+            } else {
+                let raw_ph: view str = tmpl[open_idx..close_idx + 2]
+                out.push_str(raw_ph)
+            }
+        } else if strict_unresolved {
+            fail .StepFailed("unresolved template placeholder '{{${key}}}'")
+        } else {
+            let raw_ph: view str = tmpl[open_idx..close_idx + 2]
+            out.push_str(raw_ph)
+        }
+        continue(close_idx + 2)
+    }
+    out.to_str() ?? tmpl.clone()
+}
+
 pub fn interpolate_template(tmpl: str, inputs: std.SecureMap<str, TypedValue>) -> str fails { ExecError } {
     let out = std.bytes.Bytes.with_capacity(tmpl.len())
     let tlen = tmpl.len()
@@ -163,6 +396,26 @@ priv fn lookup_condition_value(values: std.SecureMap<str, str>, field_path: str)
 }
 
 pub fn eval_condition(cond: ConditionSpec, values: std.SecureMap<str, str>) -> bool {
+    if cond.operator == "empty" {
+        let .Some(actual) = lookup_condition_value(values, cond.field_path) else {
+            return true
+        }
+        return actual.trim().is_empty()
+    }
+    if cond.operator == "any_non_empty" {
+        let paths = cond.field_path.split(",")
+        for raw_p in paths {
+            let p = raw_p.trim()
+            if !p.is_empty() {
+                if lookup_condition_value(values, p) is .Some(v) {
+                    if !v.trim().is_empty() {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
     let actual_opt = lookup_condition_value(values, cond.field_path)
     let .Some(actual) = actual_opt else {
         return false
@@ -170,11 +423,36 @@ pub fn eval_condition(cond: ConditionSpec, values: std.SecureMap<str, str>) -> b
     if cond.operator == "non_empty" {
         return !actual.trim().is_empty()
     }
+    if cond.operator == "gt_zero" {
+        let parsed = std.num.parse_i64(actual.trim()) catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        return parsed > 0
+    }
+    if cond.operator == "safe_identifier" {
+        return is_safe_identifier(actual)
+    }
     if cond.operator == "equals" {
         let .Some(exp) = cond.expected else {
             return false
         }
         return actual == exp
+    }
+    if cond.operator == "not_equals" {
+        let .Some(exp) = cond.expected else {
+            return false
+        }
+        return actual != exp
+    }
+    if cond.operator == "not_equals_field" {
+        let .Some(other_path) = cond.expected else {
+            return false
+        }
+        let .Some(other_val) = lookup_condition_value(values, other_path) else {
+            return false
+        }
+        return exec_ascii_lower(actual.trim()) != exec_ascii_lower(other_val.trim())
     }
     if cond.operator == "contains" {
         let .Some(exp) = cond.expected else {
@@ -185,6 +463,15 @@ pub fn eval_condition(cond: ConditionSpec, values: std.SecureMap<str, str>) -> b
     false
 }
 
+priv fn eval_all_conditions(conds: Vec<ConditionSpec>, values: std.SecureMap<str, str>) -> bool {
+    for c in conds {
+        if !eval_condition(c, values) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn new_secure_str_map() -> std.SecureMap<str, str> needs { std.sys.Random } fails { ExecError } {
     std.SecureMap.new<str, str>() catch {
         std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
@@ -193,7 +480,461 @@ priv fn new_secure_str_map() -> std.SecureMap<str, str> needs { std.sys.Random }
 
 priv fn is_forbidden_shell_launcher(program: str) -> bool {
     let low = exec_ascii_lower_norm_slash(program.trim())
-    low == "sh" || low == "bash" || low == "cmd" || low == "cmd.exe" || low == "powershell" || low == "pwsh"
+    low == "sh"
+        || low == "bash"
+        || low == "cmd"
+        || low == "cmd.exe"
+        || low == "powershell"
+        || low == "pwsh"
+        || low.ends_with("/sh")
+        || low.ends_with("/bash")
+        || low.ends_with("/cmd.exe")
+        || low.ends_with("/powershell.exe")
+        || low.ends_with("/pwsh.exe")
+}
+
+priv fn record_output(
+    mut outputs: std.SecureMap<str, str>,
+    mut cond_values: std.SecureMap<str, str>,
+    key: str,
+    val: str,
+) {
+    outputs.insert(key.clone(), val.clone())
+    cond_values.insert("outputs.${key}", val.clone())
+    cond_values.insert(key.clone(), val.clone())
+}
+
+priv fn extract_param_key_from_ref(raw_ref: str) -> str {
+    let t = raw_ref.trim()
+    if t.starts_with("{{") && t.ends_with("}}") && t.len() >= 4 {
+        let inner: view str = t[2..t.len() - 2]
+        return inner.trim()
+    }
+    t
+}
+
+priv fn expand_native_command_argv(
+    step: StepSpec,
+    inputs: std.SecureMap<str, TypedValue>,
+    cond_values: std.SecureMap<str, str>,
+    item_opt: Option<str>,
+) -> (str, Vec<str>) fails { ExecError } {
+    if step.command_argv.is_empty() {
+        fail .StepFailed("step ${step.step_index} ('${step.action}') missing structured command_argv")
+    }
+    let program = interpolate_with_context(step.command_argv[0], inputs, cond_values, item_opt, true)?
+    let prog_trimmed = program.trim()
+    if prog_trimmed.is_empty() {
+        fail .StepFailed("step ${step.step_index} ('${step.action}') resolved to empty executable")
+    }
+    if prog_trimmed.contains(" ") || prog_trimmed.contains("\t") {
+        fail .ShellInjection("executable '${prog_trimmed}' must not contain whitespace — use command_argv elements")
+    }
+    check_bucket_a_safe(prog_trimmed)?
+    if is_forbidden_shell_launcher(prog_trimmed) {
+        fail .ShellInjection("refusing direct shell launcher '${prog_trimmed}' — use argv arrays")
+    }
+
+    let args: Vec<str> = []
+    for i in 1..step.command_argv.len() {
+        let token = step.command_argv[i]
+        if token.starts_with("@repeat_flag:") {
+            let rest: view str = token[13..]
+            let sep = rest.find(":") catch {
+                NotFound { .. } => fail .StepFailed("malformed @repeat_flag directive '${token}'"),
+            }
+            let flag_v: view str = rest[..sep]
+            let ref_v: view str = rest[sep + 1..]
+            let flag = flag_v.to_owned()
+            let param_key = extract_param_key_from_ref(ref_v.to_owned())
+            if inputs.get_view_str(param_key) is .Some(tv) {
+                let items = decode_list_items(typed_value_to_str(tv))
+                for it in items {
+                    let clean_it = it.trim()
+                    if !clean_it.is_empty() {
+                        check_bucket_a_safe(clean_it)?
+                        args.push(flag.clone())
+                        args.push(move clean_it)
+                    }
+                }
+            }
+        } else if token.starts_with("@opt_flag:") {
+            let rest: view str = token[10..]
+            let sep = rest.find(":") catch {
+                NotFound { .. } => fail .StepFailed("malformed @opt_flag directive '${token}'"),
+            }
+            let flag_v: view str = rest[..sep]
+            let ref_v: view str = rest[sep + 1..]
+            let flag = flag_v.to_owned()
+            let param_key = extract_param_key_from_ref(ref_v.to_owned())
+            let opt_val: Option<str> = if inputs.get_view_str(param_key) is .Some(tv) {
+                .Some(typed_value_to_str(tv))
+            } else {
+                lookup_condition_value(cond_values, param_key)
+            }
+            if opt_val is .Some(v) {
+                let clean_v = v.trim()
+                if !clean_v.is_empty() {
+                    check_bucket_a_safe(clean_v)?
+                    args.push(flag)
+                    args.push(move clean_v)
+                }
+            }
+        } else {
+            let rendered = interpolate_with_context(token, inputs, cond_values, item_opt, true)?
+            check_bucket_a_safe(rendered)?
+            args.push(move rendered)
+        }
+    }
+
+    (prog_trimmed, args)
+}
+
+priv fn is_flaky_ci_log(log_text: str) -> bool {
+    let low = exec_ascii_lower(log_text)
+    low.contains("timeout")
+        || low.contains("timed out")
+        || low.contains("rate limit")
+        || low.contains("econnreset")
+        || low.contains("connection reset")
+        || low.contains("temporarily unavailable")
+}
+
+priv fn is_allowed_ci_conclusion(conclusion_upper: str) -> bool {
+    conclusion_upper == "success" || conclusion_upper == "skipped" || conclusion_upper == "neutral"
+}
+
+priv fn parse_non_neg_int_json(v: std.json.Value, field_name: str) -> i64 fails { ExecError } {
+    if v.as_bool() is .Some(_) {
+        fail .StepFailed("invalid '${field_name}' (must be non-negative integer, got bool)")
+    }
+    if v.as_i64() is .Some(n) {
+        if n < 0 {
+            fail .StepFailed("invalid '${field_name}' (must be non-negative integer)")
+        }
+        return n
+    }
+    if v.as_u64() is .Some(u) {
+        return u.to_i64()
+    }
+    fail .StepFailed("invalid '${field_name}' (must be non-negative integer)")
+}
+
+priv fn apply_step_output_kind(
+    step: StepSpec,
+    payload: str,
+    inputs: std.SecureMap<str, TypedValue>,
+    mut outputs: std.SecureMap<str, str>,
+    mut cond_values: std.SecureMap<str, str>,
+    exit_code: i64,
+) needs { std.sys.Random } fails { ExecError } {
+    let kind = step.output_kind.trim()
+    if kind.is_empty() {
+        return
+    }
+
+    if kind == "set_checks_passed" {
+        let passed = if exit_code == 0 { "true" } else { "false" }
+        record_output(mut outputs, mut cond_values, "checks_passed", passed)
+        return
+    }
+
+    if kind == "classify_ci_log" {
+        let flaky = is_flaky_ci_log(payload)
+        let cls = if flaky { "flaky" } else { "deterministic" }
+        let rec = if flaky { "gh run rerun --failed" } else { "fix_code_and_push" }
+        record_output(mut outputs, mut cond_values, "classification", cls)
+        record_output(mut outputs, mut cond_values, "recommended_action", rec)
+        cond_values.insert("steps.${step.step_index}.outputs.classification", cls)
+        return
+    }
+
+    if kind == "validate_non_empty_file" {
+        if payload.trim().is_empty() {
+            fail .StepFailed("step ${step.step_index} ('${step.action}') file content is empty")
+        }
+        return
+    }
+
+    if kind == "capture_merged_sha" {
+        let sha = payload.trim()
+        if sha.is_empty() {
+            fail .StepFailed("step ${step.step_index} ('${step.action}') failed to resolve HEAD SHA")
+        }
+        check_bucket_a_safe(sha)?
+        record_output(mut outputs, mut cond_values, "merged_sha", sha)
+        cond_values.insert("steps.${step.step_index}.outputs.merged_sha", sha)
+        return
+    }
+
+    if kind == "capture_epic_url" {
+        let url = payload.trim()
+        if url.is_empty() {
+            fail .StepFailed("step ${step.step_index} ('${step.action}') gh issue create returned empty URL")
+        }
+        check_bucket_a_safe(url)?
+        record_output(mut outputs, mut cond_values, "epic_url", url)
+        return
+    }
+
+    if kind == "validate_ci_status_json" {
+        if inputs.get_view_str("expected_ci_status_sha256") is .Some(tv) {
+            let exp_sha = exec_ascii_lower(typed_value_to_str(tv).trim())
+            if !exp_sha.is_empty() {
+                let actual_sha = sha256_hex(payload)
+                if actual_sha != exp_sha {
+                    fail .StepFailed("ci_status_file freshness check failed: expected=${exp_sha}, actual=${actual_sha}")
+                }
+            }
+        }
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON in ci_status_file"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let .Some(ci_val) = root.get_view_str("ci_green") else {
+            fail .StepFailed("ci_status_file missing required boolean 'ci_green'")
+        }
+        let .Some(ci_green) = ci_val.as_bool() else {
+            fail .StepFailed("invalid 'ci_green' in ci_status_file: must be bool")
+        }
+        if !ci_green {
+            record_output(mut outputs, mut cond_values, "ci_green", "false")
+            fail .StepFailed("ci_status_file reports ci_green=false")
+        }
+        record_output(mut outputs, mut cond_values, "ci_green", "true")
+        return
+    }
+
+    if kind == "validate_pr_ci_and_head" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        if cleaned.is_empty() {
+            fail .StepFailed("empty response from gh pr view")
+        }
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON from gh pr view"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let .Some(head_v) = root.get_view_str("headRefOid") else {
+            fail .StepFailed("missing headRefOid in gh pr view response")
+        }
+        let .Some(head_sv) = head_v.as_str_view() else {
+            fail .StepFailed("invalid headRefOid in gh pr view response")
+        }
+        let head_oid = head_sv.to_owned().trim()
+        if head_oid.is_empty() {
+            fail .StepFailed("empty headRefOid in gh pr view response")
+        }
+        check_bucket_a_safe(head_oid)?
+
+        if inputs.get_view_str("expected_head_sha") is .Some(tv) {
+            let exp = typed_value_to_str(tv).trim()
+            if !exp.is_empty() && exec_ascii_lower(head_oid) != exec_ascii_lower(exp) {
+                fail .StepFailed("headRefOid_mismatch: expected ${exp}, got ${head_oid}")
+            }
+        }
+
+        let .Some(rollup) = root.get_view_str("statusCheckRollup") else {
+            fail .StepFailed("missing statusCheckRollup in gh pr view response")
+        }
+        if !rollup.is_array() {
+            fail .StepFailed("invalid statusCheckRollup in gh pr view response")
+        }
+        for i in 0..rollup.len() {
+            if rollup.at_view(i) is .Some(entry) {
+                if !entry.is_object() {
+                    fail .StepFailed("invalid statusCheckRollup entry at index ${i}")
+                }
+                let st_raw = match entry.get_view("status") {
+                    .Some(sv) => match sv.as_str_view() {
+                        .Some(s) => s.to_owned(),
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                let conc_raw = match entry.get_view("conclusion") {
+                    .Some(cv) => match cv.as_str_view() {
+                        .Some(s) => s.to_owned(),
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                let st_low = exec_ascii_lower(st_raw.trim())
+                let conc_low = exec_ascii_lower(conc_raw.trim())
+                if st_low != "completed" || !is_allowed_ci_conclusion(conc_low) {
+                    fail .StepFailed("stale_or_failing_ci_check at index ${i}: status=${st_raw} conclusion=${conc_raw}")
+                }
+            }
+        }
+
+        record_output(mut outputs, mut cond_values, "head_ref_oid", head_oid)
+        record_output(mut outputs, mut cond_values, "ci_green", "true")
+        return
+    }
+
+    if kind == "validate_done_json" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid DONE.json"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let .Some(st_v) = root.get_view_str("status") else {
+            fail .StepFailed("DONE.json missing required 'status' field")
+        }
+        let .Some(st_sv) = st_v.as_str_view() else {
+            fail .StepFailed("DONE.json 'status' must be a string")
+        }
+        let status_str = st_sv.to_owned()
+        let status_low = exec_ascii_lower(status_str.trim())
+        if status_low != "completed" && status_low != "done" && status_low != "success" {
+            fail .StepFailed("DONE.json status '${status_str}' is not an approved terminal status")
+        }
+        if root.get_view_str("conversation_id") is .Some(cid_v) {
+            if cid_v.as_str_view() is .Some(cid_sv) {
+                let done_cid = cid_sv.to_owned().trim()
+                if !done_cid.is_empty() {
+                    if inputs.get_view_str("lane_id") is .Some(lane_tv) {
+                        let lane_id = typed_value_to_str(lane_tv).trim()
+                        if !lane_id.is_empty() && done_cid != lane_id {
+                            fail .StepFailed("DONE.json conversation_id '${done_cid}' does not match lane_id '${lane_id}'")
+                        }
+                    }
+                }
+            }
+        }
+        record_output(mut outputs, mut cond_values, "done_valid", "true")
+        record_output(mut outputs, mut cond_values, "done_status", status_str)
+        return
+    }
+
+    if kind == "extract_p0_count" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid audit JSON"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let found_count: Option<i64> = .None
+        if root.get_view_str("p0_count") is .Some(p0_v) {
+            let n = parse_non_neg_int_json(p0_v, "p0_count")?
+            found_count = .Some(n)
+        }
+        if root.get_view_str("summary") is .Some(sum_v) {
+            if sum_v.is_object() {
+                if sum_v.get_view("by_severity") is .Some(by_sev) {
+                    if by_sev.is_object() {
+                        if by_sev.get_view("P0") is .Some(sev_p0) {
+                            let n2 = parse_non_neg_int_json(sev_p0, "summary.by_severity.P0")?
+                            if found_count is .Some(prev) && prev != n2 {
+                                fail .StepFailed("conflicting audit counts for 'p0_count' and 'summary.by_severity.P0'")
+                            }
+                            found_count = .Some(n2)
+                        }
+                    }
+                }
+            }
+        }
+        let .Some(p0_count) = found_count else {
+            fail .StepFailed("audit JSON missing required 'p0_count' or 'summary.by_severity.P0' field")
+        }
+        record_output(mut outputs, mut cond_values, "p0_count", "${p0_count}")
+        if p0_count != 0 {
+            fail .StepFailed("board audit reported ${p0_count} P0 findings")
+        }
+        return
+    }
+
+    if kind == "board_health_p0_zero" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON from fractalpus-native board health"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        let .Some(ok_v) = root.get_view_str("ok") else {
+            fail .StepFailed("board health missing 'ok' field")
+        }
+        let .Some(ok_b) = ok_v.as_bool() else {
+            fail .StepFailed("board health 'ok' field is not bool")
+        }
+        if !ok_b {
+            record_output(mut outputs, mut cond_values, "p0_count", "1")
+            fail .StepFailed("board health reported ok=false")
+        }
+        record_output(mut outputs, mut cond_values, "p0_count", "0")
+        return
+    }
+
+    if kind == "validate_handoff_json" {
+        let cleaned = strip_utf8_bom_exec(payload).trim()
+        let _root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid SHIFT_HANDOFF.json"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        record_output(mut outputs, mut cond_values, "handoff_valid", "true")
+        return
+    }
+
+    fail .StepFailed("unknown output_kind '${kind}' on step ${step.step_index}")
+}
+
+priv fn apply_dry_run_output_kind(
+    step: StepSpec,
+    inputs: std.SecureMap<str, TypedValue>,
+    mut outputs: std.SecureMap<str, str>,
+    mut cond_values: std.SecureMap<str, str>,
+) {
+    let kind = step.output_kind.trim()
+    if kind == "set_checks_passed" {
+        record_output(mut outputs, mut cond_values, "checks_passed", "true")
+    } else if kind == "extract_p0_count" || kind == "board_health_p0_zero" {
+        record_output(mut outputs, mut cond_values, "p0_count", "0")
+    } else if kind == "validate_pr_ci_and_head" {
+        let sha = if inputs.get_view_str("expected_head_sha") is .Some(tv) {
+            let s = typed_value_to_str(tv).trim()
+            if s.is_empty() { "dry-run-sha" } else { s }
+        } else {
+            "dry-run-sha"
+        }
+        record_output(mut outputs, mut cond_values, "head_ref_oid", sha)
+        record_output(mut outputs, mut cond_values, "ci_green", "true")
+    } else if kind == "capture_merged_sha" {
+        record_output(mut outputs, mut cond_values, "merged_sha", "dry-run-sha")
+    } else if kind == "capture_epic_url" {
+        record_output(mut outputs, mut cond_values, "epic_url", "https://example.invalid/dry-run/epic")
+    } else if kind == "validate_done_json" {
+        record_output(mut outputs, mut cond_values, "done_valid", "true")
+    } else if kind == "validate_handoff_json" {
+        record_output(mut outputs, mut cond_values, "handoff_valid", "true")
+    }
+}
+
+priv fn resolve_fs_step_path(
+    step: StepSpec,
+    inputs: std.SecureMap<str, TypedValue>,
+    cond_values: std.SecureMap<str, str>,
+) -> str needs { SmartFs } fails { ExecError } {
+    let raw_path = if !step.fs_path.is_empty() {
+        step.fs_path.clone()
+    } else {
+        step.params.get_cloned_str("path") ?? step.action.clone()
+    }
+    let interpolated = interpolate_with_context(raw_path, inputs, cond_values, .None, true)?
+    let trimmed = interpolated.trim()
+    if trimmed.is_empty() {
+        fail .StepFailed("step ${step.step_index} ('${step.action}') resolved to empty file path")
+    }
+    check_bucket_a_safe(trimmed)?
+    check_no_path_traversal(trimmed)?
+    if !is_abs_path(trimmed) && !SmartFs.exists(trimmed) {
+        if inputs.get_view_str("repo_root") is .Some(tv) {
+            let root = typed_value_to_str(tv).trim()
+            if !root.is_empty() {
+                let joined = std.path.join(root, trimmed)
+                check_bucket_a_safe(joined)?
+                return joined
+            }
+        }
+    }
+    trimmed
 }
 
 pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str, TypedValue>, dry_run: bool) -> ExecutionResult needs { SmartProcess, SmartFs, SmartLedger, std.sys.Random } fails { ExecError } {
@@ -230,28 +971,29 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
     let exit_code: i64 = 0
 
     for step in manifest.steps {
-        if is_forbidden_shell_launcher(step.action) {
-            fail .ShellInjection("refusing direct shell launcher '${step.action}' — use argv arrays")
-        }
-
-        // Build argv array via safe template interpolation (never sh -c / cmd /c).
-        let argv: Vec<str> = []
-        let pkeys = step.params.keys()
-        for pk in pkeys {
-            if step.params.get_cloned_str(pk) is .Some(pv) {
-                let interpolated = interpolate_template(pv, inputs)?
-                check_bucket_a_safe(interpolated)?
-                argv.push("${pk}=${interpolated}")
-            }
+        // Evaluate optional step-level `when` guard conditions.
+        if !step.when.is_empty() && !eval_all_conditions(step.when, cond_values) {
+            let skip_key = "step_${step.step_index}_status"
+            outputs.insert(move skip_key, "skipped")
+            continue
         }
 
         if dry_run {
+            // Still validate argv / safety in dry_run so forbidden launchers or
+            // broken templates fail closed even during dry runs.
+            if step.step_kind == "native_command" && step.repeat_for_input.is_empty() {
+                let (_prog, _args) = expand_native_command_argv(step, inputs, cond_values, .None)?
+            } else if step.step_kind != "fs_read" && is_forbidden_shell_launcher(step.action) {
+                fail .ShellInjection("refusing direct shell launcher '${step.action}' — use argv arrays")
+            }
             let status_key = "step_${step.step_index}_status"
             outputs.insert(move status_key, "dry_run")
-        } else if step.step_kind == "fs_read" {
-            let raw_path = step.params.get_cloned_str("path") ?? step.action.clone()
-            let target_path = interpolate_template(raw_path, inputs)?
-            check_bucket_a_safe(target_path)?
+            apply_dry_run_output_kind(step, inputs, mut outputs, mut cond_values)
+            continue
+        }
+
+        if step.step_kind == "fs_read" {
+            let target_path = resolve_fs_step_path(step, inputs, cond_values)?
             if !SmartFs.exists(target_path) {
                 if !step.optional {
                     fail .StepFailed("step ${step.step_index} ('${step.action}') missing file '${target_path}'")
@@ -266,11 +1008,88 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                 let out_key = "step_${step.step_index}_stdout"
                 outputs.insert(move out_key, content.clone())
                 let cond_out_key = "steps.${step.step_index}.outputs.stdout"
-                cond_values.insert(move cond_out_key, content)
+                cond_values.insert(move cond_out_key, content.clone())
+                apply_step_output_kind(step, content, inputs, mut outputs, mut cond_values, exit_code)?
                 tokens_saved += step.avg_tokens_used
             }
             steps_executed += 1
+        } else if step.step_kind == "native_command" {
+            if !step.repeat_for_input.is_empty() {
+                let items: Vec<str> = match inputs.get_view_str(step.repeat_for_input) {
+                    .Some(tv) => decode_list_items(typed_value_to_str(tv)),
+                    .None => [],
+                }
+                if items.is_empty() {
+                    let skip_key = "step_${step.step_index}_status"
+                    outputs.insert(move skip_key, "skipped_empty_list")
+                    continue
+                }
+                let last_stdout: str = ""
+                for item in items {
+                    let clean_item = item.trim()
+                    if clean_item.is_empty() {
+                        continue
+                    }
+                    let (program, argv) = expand_native_command_argv(step, inputs, cond_values, .Some(clean_item))?
+                    let step_out = SmartProcess.run_argv(program, argv) catch {
+                        e => fail .EffectErr(e),
+                    }
+                    steps_executed += 1
+                    last_stdout = step_out.stdout.clone()
+                    if step_out.exit_code != step.expected_exit_code {
+                        if !step.optional {
+                            fail .StepFailed("step ${step.step_index} ('${step.action}') exited with ${step_out.exit_code}, expected ${step.expected_exit_code}")
+                        }
+                        if exit_code == 0 {
+                            exit_code = if step_out.exit_code == 0 { 1 } else { step_out.exit_code }
+                        }
+                    } else {
+                        tokens_saved += step.avg_tokens_used
+                    }
+                }
+                let out_key = "step_${step.step_index}_stdout"
+                outputs.insert(move out_key, last_stdout.clone())
+                let cond_out_key = "steps.${step.step_index}.outputs.stdout"
+                cond_values.insert(move cond_out_key, last_stdout.clone())
+                apply_step_output_kind(step, last_stdout, inputs, mut outputs, mut cond_values, exit_code)?
+            } else {
+                let (program, argv) = expand_native_command_argv(step, inputs, cond_values, .None)?
+                let step_out = SmartProcess.run_argv(program, argv) catch {
+                    e => fail .EffectErr(e),
+                }
+                steps_executed += 1
+                let out_key = "step_${step.step_index}_stdout"
+                outputs.insert(move out_key, step_out.stdout.clone())
+                let cond_out_key = "steps.${step.step_index}.outputs.stdout"
+                cond_values.insert(move cond_out_key, step_out.stdout.clone())
+                if step_out.exit_code != step.expected_exit_code {
+                    if !step.optional {
+                        fail .StepFailed("step ${step.step_index} ('${step.action}') exited with ${step_out.exit_code}, expected ${step.expected_exit_code}")
+                    }
+                    if exit_code == 0 {
+                        exit_code = if step_out.exit_code == 0 { 1 } else { step_out.exit_code }
+                    }
+                } else {
+                    apply_step_output_kind(step, step_out.stdout, inputs, mut outputs, mut cond_values, exit_code)?
+                    tokens_saved += step.avg_tokens_used
+                }
+            }
         } else {
+            if is_forbidden_shell_launcher(step.action) {
+                fail .ShellInjection("refusing direct shell launcher '${step.action}' — use argv arrays")
+            }
+
+            // Legacy command / python_callable step dispatch via key=value argv.
+            let argv: Vec<str> = []
+            let pkeys = step.params.keys()
+            for pk in pkeys {
+                if step.params.get_cloned_str(pk) is .Some(pv) {
+                    let interpolated = interpolate_template(pv, inputs)?
+                    check_bucket_a_safe(interpolated)?
+                    argv.push("${pk}=${interpolated}")
+                }
+            }
+
             let step_out = SmartProcess.run_argv(step.action, argv) catch {
                 e => fail .EffectErr(e),
             }
@@ -278,7 +1097,7 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
             let out_key = "step_${step.step_index}_stdout"
             outputs.insert(move out_key, step_out.stdout.clone())
             let cond_out_key = "steps.${step.step_index}.outputs.stdout"
-            cond_values.insert(move cond_out_key, step_out.stdout)
+            cond_values.insert(move cond_out_key, step_out.stdout.clone())
             if step_out.exit_code != step.expected_exit_code {
                 if !step.optional {
                     fail .StepFailed("step ${step.step_index} ('${step.action}') exited with ${step_out.exit_code}, expected ${step.expected_exit_code}")
@@ -289,15 +1108,14 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                     exit_code = if step_out.exit_code == 0 { 1 } else { step_out.exit_code }
                 }
             } else {
+                apply_step_output_kind(step, step_out.stdout, inputs, mut outputs, mut cond_values, exit_code)?
                 tokens_saved += step.avg_tokens_used
             }
         }
     }
 
     let exit_str = "${exit_code}"
-    outputs.insert("exit_code", exit_str.clone())
-    cond_values.insert("outputs.exit_code", exit_str.clone())
-    cond_values.insert("exit_code", exit_str)
+    record_output(mut outputs, mut cond_values, "exit_code", exit_str)
 
     // Evaluate postconditions.
     for post in manifest.postconditions {

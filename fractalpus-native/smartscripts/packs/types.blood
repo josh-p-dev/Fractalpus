@@ -7,7 +7,16 @@ pub struct ParamSpec {
     pub name: str,
     pub param_type: str,
     pub required: bool,
+    @std.Json(rename: "default", alias: "default_value")
     pub default_value: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConditionSpec {
+    pub name: str,
+    pub field_path: str,
+    pub operator: str,
+    pub expected: str,
 }
 
 @derive(Eq, Show, std.Json)
@@ -17,17 +26,19 @@ pub struct StepSpec {
     pub step_kind: str,
     pub modality: str,
     pub command_template: str,
+    @std.Json(omit_empty)
+    pub command_argv: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub fs_path: str = "",
+    @std.Json(omit_empty)
+    pub when: Vec<ConditionSpec> = [],
+    @std.Json(omit_empty)
+    pub repeat_for_input: str = "",
+    @std.Json(omit_empty)
+    pub output_kind: str = "",
     pub expected_exit_code: i64,
     pub timeout_s: u64,
     pub optional: bool,
-}
-
-@derive(Eq, Show, std.Json)
-pub struct ConditionSpec {
-    pub name: str,
-    pub field_path: str,
-    pub operator: str,
-    pub expected: str,
 }
 
 @derive(Copy, Eq, Show, std.Json)

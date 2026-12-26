@@ -65,6 +65,66 @@ priv fn is_allowed(raw: str, coerced_str: str, allowed: Vec<str>) -> bool {
     false
 }
 
+priv fn json_scalar_to_list_item(v: std.json.Value, param_name: str) -> str fails { SchemaError } {
+    if v.as_str_view() is .Some(sv) {
+        return sv.to_owned()
+    }
+    if v.as_bool() is .Some(b) {
+        return if b { "true" } else { "false" }
+    }
+    if v.as_i64() is .Some(n) {
+        return "${n}"
+    }
+    if v.as_u64() is .Some(u) {
+        return "${u}"
+    }
+    if v.as_f64() is .Some(f) {
+        return "${f}"
+    }
+    fail .TypeMismatch("param '${param_name}' list elements must be scalar values")
+}
+
+/// Parses a list input expressed either as a JSON array (e.g. `["a","b"]`) or
+/// comma-separated values (e.g. `a,b`). Rejects objects and malformed JSON arrays.
+pub fn parse_list_items(raw: str, param_name: str) -> Vec<str> fails { SchemaError } {
+    let trimmed = raw.trim()
+    let items: Vec<str> = []
+    if trimmed.is_empty() {
+        return items
+    }
+    if trimmed.starts_with("{") {
+        fail .TypeMismatch("param '${param_name}' expected list, got JSON object")
+    }
+    if trimmed.starts_with("[") {
+        let parsed = std.json.Value.parse(trimmed) catch {
+            std.json.Bad { .. } => fail .TypeMismatch("param '${param_name}' expected valid JSON array, got '${raw}'"),
+        }
+        if !parsed.is_array() {
+            fail .TypeMismatch("param '${param_name}' expected list, got '${raw}'")
+        }
+        let n = parsed.len()
+        for i in 0..n {
+            if parsed.at_view(i) is .Some(elem) {
+                items.push(json_scalar_to_list_item(elem, param_name)?)
+            }
+        }
+        return items
+    }
+    let parts = trimmed.split(",")
+    for p in parts {
+        let cleaned = p.trim()
+        if !cleaned.is_empty() {
+            items.push(move cleaned)
+        }
+    }
+    items
+}
+
+/// Decodes a coerced canonical list string (JSON array or CSV) into owned items.
+pub fn decode_list_items(raw: str) -> Vec<str> {
+    parse_list_items(raw, "list") ?? []
+}
+
 pub fn coerce_value(raw: str, param: InputParam) -> TypedValue fails { SchemaError } {
     let ptype = ascii_lower_str(param.param_type.trim())
     let val: TypedValue = if ptype == "str" || ptype == "string" {
@@ -92,6 +152,17 @@ pub fn coerce_value(raw: str, param: InputParam) -> TypedValue fails { SchemaErr
         } else {
             fail .TypeMismatch("param '${param.name}' expected bool, got '${raw}'")
         }
+    } else if ptype == "list" || ptype == "array" {
+        let items = parse_list_items(raw, param.name)?
+        if !param.allowed_values.is_empty() {
+            for item in items {
+                if !is_allowed(item, item, param.allowed_values) {
+                    fail .DisallowedValue("param '${param.name}' element '${item}' is not in allowed_values")
+                }
+            }
+        }
+        let encoded = std.json.encode(items)
+        return .Str(encoded)
     } else {
         fail .TypeMismatch("param '${param.name}' has unsupported type '${param.param_type}'")
     }
@@ -137,12 +208,13 @@ pub fn parse_input_pairs(raw_pairs: Vec<str>, schema: Vec<InputParam>) -> std.Se
 
     for param in schema {
         if !out.contains_str(param.name) {
+            if param.required {
+                fail .MissingRequired("missing required parameter '${param.name}'")
+            }
             if param.default_val is .Some(dv) {
                 let coerced = coerce_value(dv, param)?
                 let pname = param.name.clone()
                 out.insert(move pname, move coerced)
-            } else if param.required {
-                fail .MissingRequired("missing required parameter '${param.name}'")
             }
         }
     }

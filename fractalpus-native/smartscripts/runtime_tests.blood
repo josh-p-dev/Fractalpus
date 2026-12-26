@@ -2,6 +2,7 @@ namespace smartscripts
 
 // Comprehensive zero-mock Blood runtime tests for smartscripts (Blood v0.0.23).
 // ZERO std.Unsafe; uses std.SecureMap and in-memory effect handlers.
+// Includes full end-to-end production round-trips for ALL 6 native fleet packs.
 
 priv fn test_param(name: str, param_type: str, required: bool, default_val: Option<str>, allowed_values: Vec<str>) -> InputParam {
     InputParam {
@@ -11,6 +12,14 @@ priv fn test_param(name: str, param_type: str, required: bool, default_val: Opti
         default_val: default_val.clone(),
         allowed_values: allowed_values.clone(),
     }
+}
+
+priv fn load_real_fleet_pack_manifest(skill_id: str) -> SmartScriptManifest needs { std.sys.Random } fails { ManifestError } {
+    let .Some(pack) = smartscripts_packs.get_fleet_pack(skill_id) else {
+        fail .MissingField("unknown built-in fleet pack: ${skill_id}")
+    }
+    let raw = smartscripts_packs.render_pack_json(pack)
+    parse_manifest_json(raw)?
 }
 
 priv fn make_ci_unblock_json() -> str {
@@ -136,7 +145,7 @@ priv fn make_retire_and_prune_json() -> str {
 }
 
 // =========================================================================
-// 1. Schema-Aware Coercion
+// 1. Schema-Aware Coercion (Including List Coercion)
 // =========================================================================
 
 test "schema: numeric-looking str values preserve Str type and leading zeros" {
@@ -162,25 +171,47 @@ test "schema: numeric-looking str values preserve Str type and leading zeros" {
     }
 }
 
-test "schema: int float bool coercion and defaults" {
+test "schema: int float bool list coercion and defaults" {
     provide { std.sys.Random.Fixed } {
         let schema: Vec<InputParam> = [
             test_param("count", "int", true, .None, []),
             test_param("ratio", "float", true, .None, []),
             test_param("dry_run", "bool", false, .Some("false"), []),
             test_param("env", "str", false, .Some("dev"), ["dev", "prod"]),
+            test_param("labels", "list", false, .Some("[]"), []),
+            test_param("sub_issues", "list", false, .Some("[]"), []),
         ]
-        let parsed = parse_input_pairs(["count=42", "ratio=3.5"], schema)?
+        let parsed = parse_input_pairs(
+            ["count=42", "ratio=3.5", "labels=[\"stage3\",\"blood\"]", "sub_issues=101, 102"],
+            schema,
+        )?
         let .Some(c) = parsed.get_view_str("count") else { assert false; return }
         let .Some(r) = parsed.get_view_str("ratio") else { assert false; return }
         let .Some(d) = parsed.get_view_str("dry_run") else { assert false; return }
         let .Some(e) = parsed.get_view_str("env") else { assert false; return }
+        let .Some(lbl) = parsed.get_view_str("labels") else { assert false; return }
+        let .Some(subs) = parsed.get_view_str("sub_issues") else { assert false; return }
 
         assert c is .Int(42)
         assert r is .Float(_)
         assert d is .Bool(false)
         assert e is .Str("dev")
         assert typed_value_to_str(d) == "false"
+        let lbl_items = decode_list_items(typed_value_to_str(lbl))
+        assert lbl_items.len() == 2 && lbl_items[0] == "stage3" && lbl_items[1] == "blood"
+        let sub_items = decode_list_items(typed_value_to_str(subs))
+        assert sub_items.len() == 2 && sub_items[0] == "101" && sub_items[1] == "102"
+    }
+}
+
+test "schema: malformed list JSON and object inputs fail closed" {
+    provide { std.sys.Random.Fixed } {
+        let schema: Vec<InputParam> = [
+            test_param("labels", "list", false, .Some("[]"), []),
+        ]
+        assert (try parse_input_pairs(["labels={\"a\":1}"], schema)).is_err()
+        assert (try parse_input_pairs(["labels=[\"unterminated"], schema)).is_err()
+        assert (try parse_input_pairs(["labels=[{\"nested\":true}]"], schema)).is_err()
     }
 }
 
@@ -277,24 +308,39 @@ test "interpolate_template: interpolates known keys and rejects unsafe values" {
 // 3. Conditions (Preconditions & Postconditions)
 // =========================================================================
 
-test "conditions: non_empty, equals, contains" {
+test "conditions: non_empty, empty, any_non_empty, gt_zero, safe_identifier, equals, not_equals_field, contains" {
     provide { std.sys.Random.Fixed } {
         let vals = std.SecureMap.new<str, str>()?
         vals.insert("inputs.repo_root", "D:/Fractalpus")
+        vals.insert("inputs.pr_number", "2584")
+        vals.insert("inputs.zero_pr", "0")
+        vals.insert("inputs.old_shift_id", "shift-35")
+        vals.insert("inputs.new_shift_id", "shift-36")
+        vals.insert("inputs.bad_id", "../escape")
         vals.insert("outputs.exit_code", "0")
         vals.insert("steps.0.outputs.stdout", "classified=flaky_network")
 
         assert eval_condition(ConditionSpec { name: "ne_ok", field_path: "inputs.repo_root", operator: "non_empty", expected: .None }, vals)
         assert !eval_condition(ConditionSpec { name: "ne_missing", field_path: "inputs.missing", operator: "non_empty", expected: .None }, vals)
+        assert eval_condition(ConditionSpec { name: "emp_missing", field_path: "inputs.missing", operator: "empty", expected: .None }, vals)
+        assert !eval_condition(ConditionSpec { name: "emp_present", field_path: "inputs.repo_root", operator: "empty", expected: .None }, vals)
+        assert eval_condition(ConditionSpec { name: "any_ok", field_path: "inputs.missing,inputs.repo_root", operator: "any_non_empty", expected: .None }, vals)
+        assert !eval_condition(ConditionSpec { name: "any_none", field_path: "inputs.missing,inputs.also_missing", operator: "any_non_empty", expected: .None }, vals)
+        assert eval_condition(ConditionSpec { name: "gt_ok", field_path: "inputs.pr_number", operator: "gt_zero", expected: .None }, vals)
+        assert !eval_condition(ConditionSpec { name: "gt_zero", field_path: "inputs.zero_pr", operator: "gt_zero", expected: .None }, vals)
+        assert eval_condition(ConditionSpec { name: "id_ok", field_path: "inputs.old_shift_id", operator: "safe_identifier", expected: .None }, vals)
+        assert !eval_condition(ConditionSpec { name: "id_bad", field_path: "inputs.bad_id", operator: "safe_identifier", expected: .None }, vals)
         assert eval_condition(ConditionSpec { name: "eq_ok", field_path: "outputs.exit_code", operator: "equals", expected: .Some("0") }, vals)
         assert !eval_condition(ConditionSpec { name: "eq_bad", field_path: "outputs.exit_code", operator: "equals", expected: .Some("1") }, vals)
+        assert eval_condition(ConditionSpec { name: "nef_ok", field_path: "inputs.old_shift_id", operator: "not_equals_field", expected: .Some("inputs.new_shift_id") }, vals)
+        assert !eval_condition(ConditionSpec { name: "nef_same", field_path: "inputs.old_shift_id", operator: "not_equals_field", expected: .Some("inputs.old_shift_id") }, vals)
         assert eval_condition(ConditionSpec { name: "ct_ok", field_path: "steps.0.outputs.stdout", operator: "contains", expected: .Some("flaky_network") }, vals)
         assert !eval_condition(ConditionSpec { name: "ct_bad", field_path: "steps.0.outputs.stdout", operator: "contains", expected: .Some("syntax_error") }, vals)
     }
 }
 
 // =========================================================================
-// 4. Real Manifest Parsing & Zero-Mock Effect Execution
+// 4. Legacy Manifest Parsing & Zero-Mock Effect Execution
 // =========================================================================
 
 test "manifest: parses real ci-unblock and retire-and-prune JSON formats" {
@@ -581,5 +627,610 @@ test "execute_manifest: empty steps null-work records zero executed and zero tok
         })
         assert ledger_tokens == 0
         assert ledger_steps == 0
+    }
+}
+
+// =========================================================================
+// 5. Production End-to-End Round-Trip Tests for ALL 6 Built-In Fleet Packs
+// =========================================================================
+
+test "fleet pack e2e [1/6]: retire-and-prune validates DONE.json before native unregister and worktree cleanup" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = load_real_fleet_pack_manifest("retire-and-prune")?
+
+        // (A) Invalid/non-terminal DONE.json MUST fail BEFORE unregister is ever called.
+        let bad_inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus", "lane_id=lane-s3", "done_json_path=D:/Fractalpus/.ops/runs/DONE.json"],
+            manifest.input_schema,
+        )?
+        let bad_fs = MemFsState.new()
+        bad_fs.with_file("D:/Fractalpus/.ops/runs/DONE.json", "{\"status\":\"running\",\"conversation_id\":\"lane-s3\"}")
+        let bad_proc = MemProcessState.new().into_shared()
+        let bad_proc_check = bad_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move bad_proc_check)
+        let bad_res = provide {
+            SmartProcess.MemShared(move bad_proc),
+            SmartFs.MemWith(bad_fs),
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, bad_inputs, false)
+        }
+        assert bad_res is .Err(.StepFailed(_))
+        let bad_calls = std.sync.Shared.with_mutex<MemProcessState, u64>(bad_proc_check, { mut st: MemProcessState =>
+            st.calls.len()
+        })
+        assert bad_calls == 0
+
+        // (B) Mismatched conversation_id in DONE.json fails closed before retirement.
+        let mismatch_fs = MemFsState.new()
+        mismatch_fs.with_file("D:/Fractalpus/.ops/runs/DONE.json", "{\"status\":\"completed\",\"conversation_id\":\"other-lane\"}")
+        let mismatch_res = provide {
+            SmartProcess.Mem,
+            SmartFs.MemWith(mismatch_fs),
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, bad_inputs, false)
+        }
+        assert mismatch_res is .Err(.StepFailed(_))
+
+        // (C) Happy path with worktree_path executes native unregister + worktree remove + prune.
+        let ok_inputs = parse_input_pairs(
+            [
+                "repo_root=D:/Fractalpus",
+                "lane_id=lane-s3",
+                "done_json_path=D:/Fractalpus/.ops/runs/DONE.json",
+                "worktree_path=C:/Fractalpus-worktrees/wt-s3",
+            ],
+            manifest.input_schema,
+        )?
+        let ok_fs = MemFsState.new()
+        ok_fs.with_file("D:/Fractalpus/.ops/runs/DONE.json", "{\"status\":\"completed\",\"conversation_id\":\"lane-s3\"}")
+        let ok_proc = MemProcessState.new().into_shared()
+        let ok_proc_check = ok_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move ok_proc_check)
+        let result = provide {
+            SmartProcess.MemShared(move ok_proc),
+            SmartFs.MemWith(ok_fs),
+            SmartLedger.Mem,
+        } {
+            execute_manifest(manifest, ok_inputs, false)?
+        }
+        assert result.exit_code == 0
+        assert result.outputs.get_view_str("done_valid") is .Some("true")
+        let calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(ok_proc_check, { mut st: MemProcessState =>
+            st.calls.clone()
+        })
+        assert calls.len() == 3
+        assert calls[0] == "fractalpus-native bus-comms directory unregister --target lane-s3"
+        assert calls[1] == "git -C D:/Fractalpus worktree remove C:/Fractalpus-worktrees/wt-s3"
+        assert calls[2] == "git -C D:/Fractalpus worktree prune"
+
+        // (D) Omitted optional worktree_path skips git worktree steps cleanly.
+        let no_wt_inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus", "lane_id=lane-s3", "done_json_path=D:/Fractalpus/.ops/runs/DONE.json"],
+            manifest.input_schema,
+        )?
+        let no_wt_proc = MemProcessState.new().into_shared()
+        let no_wt_check = no_wt_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move no_wt_check)
+        let no_wt_res = provide {
+            SmartProcess.MemShared(move no_wt_proc),
+            SmartFs.MemWith(ok_fs),
+            SmartLedger.Mem,
+        } {
+            execute_manifest(manifest, no_wt_inputs, false)?
+        }
+        assert no_wt_res.exit_code == 0
+        let no_wt_calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(no_wt_check, { mut st: MemProcessState =>
+            st.calls.clone()
+        })
+        assert no_wt_calls.len() == 1
+        assert no_wt_calls[0] == "fractalpus-native bus-comms directory unregister --target lane-s3"
+    }
+}
+
+test "fleet pack e2e [2/6]: pre-pr-verify runs real native commands and populates checks_passed" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = load_real_fleet_pack_manifest("pre-pr-verify")?
+        let inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus", "base_ref=origin/main", "pytest_targets=[\"tests/a.py\"]"],
+            manifest.input_schema,
+        )?
+
+        let proc_state = MemProcessState.new().into_shared()
+        let proc_check = proc_state.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move proc_check)
+
+        let result = provide {
+            SmartProcess.MemShared(move proc_state),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            execute_manifest(manifest, inputs, false)?
+        }
+
+        assert result.exit_code == 0
+        assert result.steps_executed == 6
+        assert result.outputs.get_view_str("checks_passed") is .Some("true")
+        let calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(proc_check, { mut st: MemProcessState =>
+            st.calls.clone()
+        })
+        assert calls.len() == 6
+        assert calls[0] == "fractalpus-native self-test --json"
+        assert calls[1] == "fractalpus-native kernel --json"
+        assert calls[2] == "fractalpus-native quality-gates bench"
+        assert calls[3] == "fractalpus-native architect scan D:/Fractalpus --json"
+        assert calls[4] == "git -C D:/Fractalpus diff --check"
+        assert calls[5] == "git -C D:/Fractalpus diff --stat origin/main"
+
+        // Failure propagation: non-zero exit on quality-gates bench aborts before git diff steps.
+        let fail_pstate = MemProcessState.new()
+        fail_pstate.with_response("fractalpus-native quality-gates bench", ExecOutput { exit_code: 1, stdout: "{\"ok\":false}", stderr: "" })
+        let fail_proc = fail_pstate.into_shared()
+        let fail_check = fail_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move fail_check)
+        let fail_res = provide {
+            SmartProcess.MemShared(move fail_proc),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, inputs, false)
+        }
+        assert fail_res is .Err(.StepFailed(_))
+        let fail_calls = std.sync.Shared.with_mutex<MemProcessState, u64>(fail_check, { mut st: MemProcessState =>
+            st.calls.len()
+        })
+        assert fail_calls == 3
+    }
+}
+
+test "fleet pack e2e [3/6]: ci-unblock classifies flaky vs deterministic and guards optional inputs" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = load_real_fleet_pack_manifest("ci-unblock")?
+
+        // (A) Omitting both run_id and log_path fails closed at precondition.
+        let empty_inputs = parse_input_pairs(["repo_root=D:/Fractalpus"], manifest.input_schema)?
+        let empty_res = provide {
+            SmartProcess.Mem,
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, empty_inputs, false)
+        }
+        assert empty_res is .Err(.PreconditionFailed(_))
+
+        // (B) Deterministic local log skips gh run view AND skips gh run rerun (0 process calls!).
+        let det_inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus", "run_id=51884702668", "log_path=D:/Fractalpus/fail.log"],
+            manifest.input_schema,
+        )?
+        let det_fs = MemFsState.new()
+        det_fs.with_file("D:/Fractalpus/fail.log", "FAILED tests/test_core.py::test_x - AssertionError: 1 != 2")
+        let det_proc = MemProcessState.new().into_shared()
+        let det_check = det_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move det_check)
+        let det_res = provide {
+            SmartProcess.MemShared(move det_proc),
+            SmartFs.MemWith(det_fs),
+            SmartLedger.Mem,
+        } {
+            execute_manifest(manifest, det_inputs, false)?
+        }
+        assert det_res.exit_code == 0
+        assert det_res.outputs.get_view_str("classification") is .Some("deterministic")
+        let det_calls = std.sync.Shared.with_mutex<MemProcessState, u64>(det_check, { mut st: MemProcessState =>
+            st.calls.len()
+        })
+        assert det_calls == 0
+
+        // (C) Live run_id with flaky log output triggers gh run view then gh run rerun.
+        let flaky_inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus", "run_id=51884702668"],
+            manifest.input_schema,
+        )?
+        let flaky_pstate = MemProcessState.new()
+        flaky_pstate.with_response(
+            "gh run view 51884702668 --log-failed",
+            ExecOutput { exit_code: 0, stdout: "Error: HTTP 503 connection reset by peer (timed out)", stderr: "" },
+        )
+        let flaky_proc = flaky_pstate.into_shared()
+        let flaky_check = flaky_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move flaky_check)
+        let flaky_res = provide {
+            SmartProcess.MemShared(move flaky_proc),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            execute_manifest(manifest, flaky_inputs, false)?
+        }
+        assert flaky_res.exit_code == 0
+        assert flaky_res.outputs.get_view_str("classification") is .Some("flaky")
+        let flaky_calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(flaky_check, { mut st: MemProcessState =>
+            st.calls.clone()
+        })
+        assert flaky_calls.len() == 2
+        assert flaky_calls[0] == "gh run view 51884702668 --log-failed"
+        assert flaky_calls[1] == "gh run rerun 51884702668 --failed"
+    }
+}
+
+test "fleet pack e2e [4/6]: merge-closeout pins headRefOid, guards CI/HEAD mismatch, and orders cleanup" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = load_real_fleet_pack_manifest("merge-closeout")?
+
+        // (A) Omitted pr_number (0) fails closed at precondition.
+        let zero_pr = parse_input_pairs(["repo_root=D:/Fractalpus"], manifest.input_schema)?
+        let zero_res = provide {
+            SmartProcess.Mem,
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, zero_pr, false)
+        }
+        assert zero_res is .Err(.PreconditionFailed(_))
+
+        // (B) headRefOid mismatch MUST fail BEFORE gh pr merge is ever called!
+        let bad_head_inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus", "pr_number=2584", "expected_head_sha=e7797d3a"],
+            manifest.input_schema,
+        )?
+        let bad_head_ps = MemProcessState.new()
+        bad_head_ps.with_response(
+            "gh pr view 2584 --json headRefOid,statusCheckRollup",
+            ExecOutput {
+                exit_code: 0,
+                stdout: "{\"headRefOid\":\"deadbeef1234\",\"statusCheckRollup\":[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}",
+                stderr: "",
+            },
+        )
+        let bad_head_proc = bad_head_ps.into_shared()
+        let bad_head_check = bad_head_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move bad_head_check)
+        let bad_head_res = provide {
+            SmartProcess.MemShared(move bad_head_proc),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, bad_head_inputs, false)
+        }
+        assert bad_head_res is .Err(.StepFailed(_))
+        let bad_head_calls = std.sync.Shared.with_mutex<MemProcessState, u64>(bad_head_check, { mut st: MemProcessState =>
+            st.calls.len()
+        })
+        assert bad_head_calls == 1
+
+        // (C) Failing CI check in statusCheckRollup fails BEFORE merge.
+        let bad_ci_ps = MemProcessState.new()
+        bad_ci_ps.with_response(
+            "gh pr view 2584 --json headRefOid,statusCheckRollup",
+            ExecOutput {
+                exit_code: 0,
+                stdout: "{\"headRefOid\":\"e7797d3a\",\"statusCheckRollup\":[{\"name\":\"tests\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"}]}",
+                stderr: "",
+            },
+        )
+        let bad_ci_res = provide {
+            SmartProcess.MemWith(bad_ci_ps),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, bad_head_inputs, false)
+        }
+        assert bad_ci_res is .Err(.StepFailed(_))
+
+        // (D) Full happy path executes pinned merge, checkout, ff-pull, rev-parse, sub-issue comments, worktree remove, native unregister.
+        let ok_inputs = parse_input_pairs(
+            [
+                "repo_root=D:/Fractalpus",
+                "pr_number=2584",
+                "base_branch=main",
+                "expected_head_sha=e7797d3a",
+                "sub_issues=[\"2522\",\"2580\"]",
+                "worktree_path=C:/Fractalpus-worktrees/stage3-native-fleet-packs",
+                "lane_id=lane-s3",
+            ],
+            manifest.input_schema,
+        )?
+        let ok_ps = MemProcessState.new()
+        ok_ps.with_response(
+            "gh pr view 2584 --json headRefOid,statusCheckRollup",
+            ExecOutput {
+                exit_code: 0,
+                stdout: "{\"headRefOid\":\"e7797d3a\",\"statusCheckRollup\":[{\"name\":\"blood\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}",
+                stderr: "",
+            },
+        )
+        ok_ps.with_response(
+            "git -C D:/Fractalpus rev-parse HEAD",
+            ExecOutput { exit_code: 0, stdout: "99aabbcc\n", stderr: "" },
+        )
+        let ok_proc = ok_ps.into_shared()
+        let ok_check = ok_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move ok_check)
+        let ok_res = provide {
+            SmartProcess.MemShared(move ok_proc),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            execute_manifest(manifest, ok_inputs, false)?
+        }
+        assert ok_res.exit_code == 0
+        assert ok_res.outputs.get_view_str("head_ref_oid") is .Some("e7797d3a")
+        assert ok_res.outputs.get_view_str("merged_sha") is .Some("99aabbcc")
+        let calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(ok_check, { mut st: MemProcessState =>
+            st.calls.clone()
+        })
+        assert calls.len() == 9
+        assert calls[0] == "gh pr view 2584 --json headRefOid,statusCheckRollup"
+        assert calls[1] == "gh pr merge 2584 --squash --delete-branch --match-head-commit e7797d3a"
+        assert calls[2] == "git -C D:/Fractalpus checkout main"
+        assert calls[3] == "git -C D:/Fractalpus pull --ff-only origin main"
+        assert calls[4] == "git -C D:/Fractalpus rev-parse HEAD"
+        assert calls[5] == "gh issue comment 2522 --body Merged in 99aabbcc"
+        assert calls[6] == "gh issue comment 2580 --body Merged in 99aabbcc"
+        assert calls[7] == "git -C D:/Fractalpus worktree remove C:/Fractalpus-worktrees/stage3-native-fleet-packs"
+        assert calls[8] == "fractalpus-native bus-comms directory unregister --target lane-s3"
+    }
+}
+
+test "fleet pack e2e [5/6]: seed-epic-tree creates epic+body+labels+sub-issues and enforces p0_count==0" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = load_real_fleet_pack_manifest("seed-epic-tree")?
+
+        // (A) Happy path with audit_json_path (p0_count=0), labels, and sub_issue_titles.
+        let inputs = parse_input_pairs(
+            [
+                "repo_root=D:/Fractalpus",
+                "epic_title=Stage 3 Native",
+                "labels=[\"stage3\",\"blood\"]",
+                "sub_issue_titles=[\"Wire argv\",\"Add e2e tests\"]",
+                "audit_json_path=D:/Fractalpus/.ops/audit.json",
+            ],
+            manifest.input_schema,
+        )?
+        let ps = MemProcessState.new()
+        ps.with_response(
+            "gh issue create --title Stage 3 Native --body Epic: Stage 3 Native --label stage3 --label blood",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/josh-p-dev/Fractalpus/issues/2600\n", stderr: "" },
+        )
+        let proc_state = ps.into_shared()
+        let proc_check = proc_state.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move proc_check)
+
+        let ok_fs = MemFsState.new()
+        ok_fs.with_file("D:/Fractalpus/.ops/audit.json", "{\"p0_count\":0,\"summary\":{\"by_severity\":{\"P0\":0}}}")
+        let res = provide {
+            SmartProcess.MemShared(move proc_state),
+            SmartFs.MemWith(ok_fs),
+            SmartLedger.Mem,
+        } {
+            execute_manifest(manifest, inputs, false)?
+        }
+        assert res.exit_code == 0
+        assert res.outputs.get_view_str("p0_count") is .Some("0")
+        assert res.outputs.get_view_str("epic_url") is .Some("https://github.com/josh-p-dev/Fractalpus/issues/2600")
+        let calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(proc_check, { mut st: MemProcessState =>
+            st.calls.clone()
+        })
+        assert calls.len() == 3
+        assert calls[0] == "gh issue create --title Stage 3 Native --body Epic: Stage 3 Native --label stage3 --label blood"
+        assert calls[1] == "gh issue create --title Wire argv --body Sub-issue of https://github.com/josh-p-dev/Fractalpus/issues/2600"
+        assert calls[2] == "gh issue create --title Add e2e tests --body Sub-issue of https://github.com/josh-p-dev/Fractalpus/issues/2600"
+
+        // (B) Non-zero p0_count fails closed.
+        let bad_fs = MemFsState.new()
+        bad_fs.with_file("D:/Fractalpus/.ops/audit.json", "{\"p0_count\":2}")
+        let bad_ps = MemProcessState.new()
+        bad_ps.with_response("gh", ExecOutput { exit_code: 0, stdout: "https://github.com/josh-p-dev/Fractalpus/issues/2601\n", stderr: "" })
+        let bad_res = provide {
+            SmartProcess.MemWith(bad_ps),
+            SmartFs.MemWith(bad_fs),
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, inputs, false)
+        }
+        assert bad_res is .Err(.StepFailed(_))
+
+        // (C) Omitted audit_json_path routes cleanly to native `fractalpus-native board health` (no empty flag!).
+        let no_audit_inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus", "epic_title=Stage 3 Native"],
+            manifest.input_schema,
+        )?
+        let native_ps = MemProcessState.new()
+        native_ps.with_response("gh", ExecOutput { exit_code: 0, stdout: "https://github.com/josh-p-dev/Fractalpus/issues/2602\n", stderr: "" })
+        native_ps.with_response("fractalpus-native board health", ExecOutput { exit_code: 0, stdout: "{\"ok\":true,\"crate\":\"board_ship\"}", stderr: "" })
+        let native_proc = native_ps.into_shared()
+        let native_check = native_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move native_check)
+        let native_res = provide {
+            SmartProcess.MemShared(move native_proc),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            execute_manifest(manifest, no_audit_inputs, false)?
+        }
+        assert native_res.exit_code == 0
+        assert native_res.outputs.get_view_str("p0_count") is .Some("0")
+        let native_calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(native_check, { mut st: MemProcessState =>
+            st.calls.clone()
+        })
+        assert native_calls.len() == 2
+        assert native_calls[0] == "gh issue create --title Stage 3 Native --body Epic: Stage 3 Native"
+        assert native_calls[1] == "fractalpus-native board health"
+    }
+}
+
+test "fleet pack e2e [6/6]: shift-rotate validates handoff, rebinds successor, and retires predecessor" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = load_real_fleet_pack_manifest("shift-rotate")?
+
+        // (A) Identical old_shift_id and new_shift_id fail closed at precondition.
+        let same_inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus", "old_shift_id=shift-35", "new_shift_id=shift-35"],
+            manifest.input_schema,
+        )?
+        let same_res = provide {
+            SmartProcess.Mem,
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, same_inputs, false)
+        }
+        assert same_res is .Err(.PreconditionFailed(_))
+
+        // (B) Invalid SHIFT_HANDOFF.json fails BEFORE resolve/rebind/unregister (0 process calls!).
+        let ok_inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus", "old_shift_id=shift-35", "new_shift_id=shift-36"],
+            manifest.input_schema,
+        )?
+        let bad_fs = MemFsState.new()
+        bad_fs.with_file("D:/Fractalpus/SHIFT_HANDOFF.md", "# Handoff 35->36")
+        bad_fs.with_file("D:/Fractalpus/SHIFT_HANDOFF.json", "{not-json")
+        let bad_proc = MemProcessState.new().into_shared()
+        let bad_check = bad_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move bad_check)
+        let bad_res = provide {
+            SmartProcess.MemShared(move bad_proc),
+            SmartFs.MemWith(bad_fs),
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, ok_inputs, false)
+        }
+        assert bad_res is .Err(.StepFailed(_))
+        let bad_calls = std.sync.Shared.with_mutex<MemProcessState, u64>(bad_check, { mut st: MemProcessState =>
+            st.calls.len()
+        })
+        assert bad_calls == 0
+
+        // (C) Happy path runs resolve(new) -> rebind(@l0, new, old) -> resolve(new) -> unregister(old).
+        let ok_fs = MemFsState.new()
+        ok_fs.with_file("D:/Fractalpus/SHIFT_HANDOFF.md", "# Handoff 35->36")
+        ok_fs.with_file("D:/Fractalpus/SHIFT_HANDOFF.json", "{\"old_shift\":\"shift-35\",\"new_shift\":\"shift-36\"}")
+        let ok_proc = MemProcessState.new().into_shared()
+        let ok_check = ok_proc.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move ok_check)
+        let res = provide {
+            SmartProcess.MemShared(move ok_proc),
+            SmartFs.MemWith(ok_fs),
+            SmartLedger.Mem,
+        } {
+            execute_manifest(manifest, ok_inputs, false)?
+        }
+        assert res.exit_code == 0
+        assert res.outputs.get_view_str("handoff_valid") is .Some("true")
+        let calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(ok_check, { mut st: MemProcessState =>
+            st.calls.clone()
+        })
+        assert calls.len() == 4
+        assert calls[0] == "fractalpus-native bus-comms directory resolve --address shift-36"
+        assert calls[1] == "fractalpus-native bus-comms directory rebind --role-key @l0 --new-cid shift-36 --old-cid shift-35"
+        assert calls[2] == "fractalpus-native bus-comms directory resolve --address shift-36"
+        assert calls[3] == "fractalpus-native bus-comms directory unregister --target shift-35"
+    }
+}
+
+test "fleet pack e2e security: injection, forbidden paths, missing command_argv, and shell launchers fail closed" {
+    provide { std.sys.Random.Fixed } {
+        // Shell injection rejected before any process runs
+        let rp = load_real_fleet_pack_manifest("retire-and-prune")?
+        let evil_inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus;whoami", "lane_id=lane-1", "done_json_path=DONE.json"],
+            rp.input_schema,
+        )?
+        let proc_state = MemProcessState.new().into_shared()
+        let proc_check = proc_state.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move proc_check)
+        let inj_res = provide {
+            SmartProcess.MemShared(move proc_state),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(rp, evil_inputs, false)
+        }
+        assert inj_res is .Err(.ShellInjection(_))
+        let inj_calls = std.sync.Shared.with_mutex<MemProcessState, u64>(proc_check, { mut st: MemProcessState =>
+            st.calls.len()
+        })
+        assert inj_calls == 0
+
+        // Forbidden secret path rejected before any process runs
+        let secret_inputs = parse_input_pairs(
+            ["repo_root=D:/Fractalpus", "lane_id=lane-1", "done_json_path=/home/user/.ssh/id_rsa"],
+            rp.input_schema,
+        )?
+        let sec_res = provide {
+            SmartProcess.Mem,
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(rp, secret_inputs, false)
+        }
+        assert sec_res is .Err(.ForbiddenPath(_))
+
+        // native_command missing command_argv fails closed (zero unsafe shell splitting!)
+        let no_argv_m = parse_manifest_json("""
+        {
+          "skill_id": "no-argv",
+          "workflow_name": "Missing Argv",
+          "steps": [
+            { "step_index": 0, "action": "bad", "step_kind": "native_command", "command_template": "echo hi" }
+          ]
+        }
+        """)?
+        let empty_in = parse_input_pairs([], no_argv_m.input_schema)?
+        let no_argv_res = provide { SmartProcess.Mem, SmartFs.Mem, SmartLedger.Mem } {
+            try execute_manifest(no_argv_m, empty_in, false)
+        }
+        assert no_argv_res is .Err(.StepFailed(_))
+
+        // native_command with sh/bash/cmd launcher fails closed with ShellInjection
+        let shell_m = parse_manifest_json("""
+        {
+          "skill_id": "shell-launcher",
+          "workflow_name": "Shell Launcher",
+          "steps": [
+            { "step_index": 0, "action": "bad", "step_kind": "native_command", "command_argv": ["bash", "-c", "id"] }
+          ]
+        }
+        """)?
+        let shell_res = provide { SmartProcess.Mem, SmartFs.Mem, SmartLedger.Mem } {
+            try execute_manifest(shell_m, empty_in, false)
+        }
+        assert shell_res is .Err(.ShellInjection(_))
+    }
+}
+
+test "fleet packs e2e dry_run: all 6 built-in fleet packs pass dry_run with zero SmartProcess calls" {
+    provide { std.sys.Random.Fixed } {
+        let cases: Vec<(str, Vec<str>)> = [
+            ("pre-pr-verify", ["repo_root=D:/Fractalpus", "dry_run=true"]),
+            ("ci-unblock", ["repo_root=D:/Fractalpus", "run_id=51884702668", "dry_run=true"]),
+            ("merge-closeout", ["repo_root=D:/Fractalpus", "pr_number=2584", "expected_head_sha=e7797d3a", "dry_run=true"]),
+            ("retire-and-prune", ["repo_root=D:/Fractalpus", "lane_id=lane-1", "done_json_path=DONE.json", "dry_run=true"]),
+            ("seed-epic-tree", ["repo_root=D:/Fractalpus", "epic_title=Stage 3", "dry_run=true"]),
+            ("shift-rotate", ["repo_root=D:/Fractalpus", "old_shift_id=shift-35", "new_shift_id=shift-36", "dry_run=true"]),
+        ]
+        for pair in cases {
+            let skill_id = pair.0
+            let raw_in = pair.1
+            let m = load_real_fleet_pack_manifest(skill_id)?
+            let parsed_in = parse_input_pairs(raw_in, m.input_schema)?
+            let proc_state = MemProcessState.new().into_shared()
+            let proc_check = proc_state.share()
+            defer std.sync.Shared.release_mutex<MemProcessState>(move proc_check)
+            let res = provide {
+                SmartProcess.MemShared(move proc_state),
+                SmartFs.Mem,
+                SmartLedger.Mem,
+            } {
+                execute_manifest(m, parsed_in, true)?
+            }
+            assert res.exit_code == 0
+            assert res.dry_run
+            let ncalls = std.sync.Shared.with_mutex<MemProcessState, u64>(proc_check, { mut st: MemProcessState =>
+                st.calls.len()
+            })
+            assert ncalls == 0
+        }
     }
 }

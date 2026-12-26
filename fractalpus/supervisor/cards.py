@@ -16,9 +16,11 @@ from fractalpus.supervisor.common import (
     _atomic_write_json,
     _bus_io_canonical_path_key,
     _card_file_lock,
+    _import_config_loader,
     _is_nonempty_str,
     _normalize_bus_level,
     _read_json_dict_quiet,
+    _resolve_path_against,
     _safe_dict,
     _safe_list,
     _utc_now_iso,
@@ -56,7 +58,7 @@ def _resolve_shifts_dir_for_manifest(
     repo_root_hint = str(repo_root or manifest_d.get("repo_root") or "").strip()
     ws_hint = pathlib.Path(repo_root_hint) if repo_root_hint else None
     if raw_shifts_dir:
-        return pathlib.Path(raw_shifts_dir).resolve()
+        return _resolve_path_against(raw_shifts_dir, ws_hint)
     primary_root = (
         resolve_primary_repo_root_fn(ws_hint if ws_hint is not None else pathlib.Path.cwd())
         if resolve_primary_repo_root_fn is not None
@@ -64,15 +66,14 @@ def _resolve_shifts_dir_for_manifest(
     )
     effective_hint = primary_root if primary_root is not None else ws_hint
     try:
-        import config_loader  # type: ignore
-
+        config_loader = _import_config_loader()
         paths_cfg = config_loader.resolve_paths(effective_hint)
         sdir_cfg = str(paths_cfg.get("shifts_dir") or "").strip()
         if sdir_cfg:
-            return pathlib.Path(sdir_cfg).resolve()
+            return _resolve_path_against(sdir_cfg, effective_hint)
         raw_ops = str(paths_cfg.get("ops_runtime_dir") or "").strip()
         if raw_ops:
-            return (pathlib.Path(raw_ops) / "shifts").resolve()
+            return (_resolve_path_against(raw_ops, effective_hint) / "shifts").resolve()
     except Exception:
         pass
     if resolve_shifts_dir_fn is not None:

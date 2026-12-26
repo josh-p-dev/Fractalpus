@@ -18,11 +18,15 @@ from fractalpus.supervisor.common import (
     OrgPhysicsContract,
     TERMINAL_SHIFT_STATUSES,
     _default_brain_roots,
+    _import_config_loader,
+    _load_shift_cards_map,
     _parse_iso_utc_ts,
     _read_json_dict_quiet,
+    _resolve_path_against,
     _safe_cid,
     classify_terminal_status,
     is_retired_entry,
+    is_waiting_parent_entry,
 )
 
 _BG_TASK_START_RE = re.compile(
@@ -402,14 +406,16 @@ def _default_check_done_minimal(dp: pathlib.Path, *, expected_cid: str, expected
 
 
 def _resolve_global_runtime_shifts_dir(ws_hint: pathlib.Path | None = None) -> pathlib.Path | None:
-    """Resolve global `paths.ops_runtime_dir/shifts` via `config_loader`, if available."""
+    """Resolve global `paths.shifts_dir` or `paths.ops_runtime_dir/shifts` via `config_loader`, if available."""
     try:
-        import config_loader  # type: ignore
-
+        config_loader = _import_config_loader()
         paths_cfg = config_loader.resolve_paths(ws_hint)
+        sdir_cfg = str(paths_cfg.get("shifts_dir") or "").strip()
+        if sdir_cfg:
+            return _resolve_path_against(sdir_cfg, ws_hint)
         raw_ops = str(paths_cfg.get("ops_runtime_dir") or "").strip()
         if raw_ops:
-            return pathlib.Path(raw_ops).resolve() / "shifts"
+            return (_resolve_path_against(raw_ops, ws_hint) / "shifts").resolve()
     except Exception:
         pass
     return None
@@ -526,7 +532,7 @@ def _active_children_from_manifests(
                 continue
 
     for rec in records:
-        rec_pcid = str(rec.get("parent_conversation_id") or "").strip()
+        rec_pcid = str(rec.get("parent_conversation_id") or rec.get("parent_cid") or "").strip()
         if rec_pcid and rec_pcid != parent_cid:
             continue
         status = str(rec.get("status") or "").strip().lower()
@@ -616,12 +622,16 @@ def has_active_descendants(
         return []
     contract_max_depth = OrgPhysicsContract().max_depth
     effective_max_depth = min(max(0, int(max_depth)), contract_max_depth)
+    cards_by_cid: dict[str, dict[str, Any]] = {}
+    if active_children_fn is None:
+        for sd in _collect_candidate_shifts_dirs(shifts_dir, entry=entry):
+            cards_by_cid.update(_load_shift_cards_map(sd))
     get_kids = active_children_fn or (
         lambda cid, sd: _active_child_conversations(
             cid,
             sd,
             check_done_fn=check_done_fn,
-            entry=entry if cid == root_cid else None,
+            entry=entry if cid == root_cid else cards_by_cid.get(cid),
         )
     )
     visited: set[str] = {root_cid}
@@ -685,19 +695,32 @@ def check_child_liveness(
             entry=entry,
         )
         children_busy = bool(active_descendants)
+    card_for_cid: dict[str, Any] | None = None
+    if cid and shifts_dir is not None and not is_waiting_parent_entry(entry):
+        card_for_cid = _load_shift_cards_map(shifts_dir).get(cid)
+    waiting_parent = is_waiting_parent_entry(entry, card_for_cid)
     reason = (
         "active_background_task"
         if background_task_busy
-        else ("swarm_active" if swarm_busy else ("children_active" if children_busy else "idle"))
+        else (
+            "swarm_active"
+            if swarm_busy
+            else (
+                "children_active"
+                if children_busy
+                else ("waiting_parent" if waiting_parent else "idle")
+            )
+        )
     )
     out: dict[str, Any] = {
         "background_task_busy": background_task_busy,
         "swarm_busy": swarm_busy,
         "children_busy": children_busy,
+        "waiting_parent": waiting_parent,
         "has_active_descendants": children_busy,
         "active_descendants": active_descendants,
         "active_children": active_descendants,
-        "busy": swarm_busy or children_busy,
+        "busy": swarm_busy or children_busy or waiting_parent,
         "reason": reason,
     }
     if background_task_busy and background_task_info:

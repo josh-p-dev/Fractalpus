@@ -1,0 +1,189 @@
+namespace fractalpus.kernel
+
+/// One deterministic causal event recorded during a multi-effect replayable run.
+@derive(Eq, Show)
+pub struct CausalEvent {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub actor: str,
+    pub effect: str,
+    pub op: str,
+    pub input_summary: str,
+    pub outcome: str,
+}
+
+/// Complete deterministic snapshot of a recorded or replayed causal run.
+@derive(Eq, Show)
+pub struct ReplaySnapshot {
+    pub suite: str,
+    pub seed: u64,
+    pub token: str,
+    pub event_count: u64,
+    pub state_digest: u64,
+    pub events: Vec<CausalEvent>,
+}
+
+priv struct ReplayRunResult {
+    events: Vec<CausalEvent>,
+    state_digest: u64,
+}
+
+priv fn mix_u64(acc: u64, v: u64) -> u64 {
+    std.hash.mix64(acc ^ v)
+}
+
+priv fn mix_str(acc: u64, text: str) -> u64 {
+    std.hash.mix64(acc ^ std.hash.fnv1a(std.bytes.of_str(text)))
+}
+
+priv fn digest_event(acc: u64, ev: CausalEvent) -> u64 {
+    let h = mix_u64(acc, ev.seq)
+    let h = mix_u64(h, ev.timestamp_ms)
+    let h = mix_str(h, ev.actor)
+    let h = mix_str(h, ev.effect)
+    let h = mix_str(h, ev.op)
+    let h = mix_str(h, ev.input_summary)
+    mix_str(h, ev.outcome)
+}
+
+priv fn run_memfs_step(step: u64, payload_val: u64) -> str needs { std.sys.Fs } {
+    let path = "/causal/step_${step}.txt"
+    let content = "v=${payload_val}"
+    try {
+        std.sys.write_text(path, content)?
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "io_error",
+        std.Malformed { .. } => "utf8_error",
+    }
+}
+
+priv fn execute_causal_steps(mut t: std.Tape, steps: u64) -> ReplayRunResult {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let events: Vec<CausalEvent> = Vec.with_capacity<CausalEvent>(steps)
+        let digest: u64 = 0x9E37_79B9_7F4A_7C15u64
+        for step in 0..steps {
+            let op_kind: u64 = t.pick(3u64)
+            let advance_ms: u64 = t.uint_span(1u64, 50u64)
+            std.sys.Clock.Test.advance(std.time.nanos(advance_ms * 1_000_000u64))
+            let ts_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+
+            let ev: CausalEvent = if op_kind == 0u64 {
+                let payload_val: u64 = t.uint_span(100u64, 999u64)
+                let outcome = run_memfs_step(step, payload_val)
+                CausalEvent {
+                    seq: step,
+                    timestamp_ms: ts_ms,
+                    actor: "kernel.replay",
+                    effect: "std.sys.MemFs",
+                    op: "write_read",
+                    input_summary: "/causal/step_${step}.txt:v=${payload_val}",
+                    outcome,
+                }
+            } else if op_kind == 1u64 {
+                let msg_id: u64 = t.uint_span(1u64, 1000u64)
+                let line = "evt:${step}:${msg_id}\n"
+                let outcome = try {
+                    std.sys.Stdio.write_out(line)?
+                    let captured = std.sys.Stdio.Capture.stdout_text()?
+                    "stdout_bytes=${captured.len()}"
+                } catch {
+                    std.sys.IoError { .. } => "io_error",
+                    std.Malformed { .. } => "utf8_error",
+                }
+                CausalEvent {
+                    seq: step,
+                    timestamp_ms: ts_ms,
+                    actor: "kernel.replay",
+                    effect: "std.sys.Stdio.Capture",
+                    op: "write_out",
+                    input_summary: "msg=${msg_id}",
+                    outcome,
+                }
+            } else {
+                let delay_a: u64 = t.uint_span(10u64, 100u64)
+                let delay_b: u64 = t.uint_span(10u64, 100u64)
+                let winner: u64 = race {
+                    {
+                        std.tasks.fiber_sleep(delay_a * 1_000u64)
+                        1u64
+                    },
+                    {
+                        std.tasks.fiber_sleep(delay_b * 1_000u64)
+                        2u64
+                    },
+                }
+                CausalEvent {
+                    seq: step,
+                    timestamp_ms: ts_ms,
+                    actor: "kernel.replay",
+                    effect: "std.tasks.Tasks.Deterministic",
+                    op: "race",
+                    input_summary: "a=${delay_a},b=${delay_b}",
+                    outcome: "winner=${winner}",
+                }
+            }
+
+            digest = digest_event(digest, ev)
+            events.push(ev)
+        }
+        ReplayRunResult { events, state_digest: digest }
+    }
+}
+
+/// Records a deterministic multi-effect causal run and encodes its `bt1_` replay token.
+pub fn record_causal_run(suite: str, seed: u64, steps: u64) -> ReplaySnapshot {
+    let t = std.tape.fresh(seed)
+    let res = execute_causal_steps(mut t, steps)
+    let token = std.tape.replay_token(suite, seed, t.used_draws())
+    let count = res.events.len()
+    ReplaySnapshot {
+        suite: suite.clone(),
+        seed,
+        token,
+        event_count: count,
+        state_digest: res.state_digest,
+        events: res.events,
+    }
+}
+
+/// Strictly replays a `bt1_` token and fails `ReplayDrift` on any token error or draw mismatch.
+pub fn replay_from_token(token: str, steps: u64) -> ReplaySnapshot fails { ReplayDrift } {
+    let decoded = try {
+        std.tape.decode_token(token)?
+    } catch {
+        std.Malformed { at } => fail ReplayDrift {
+            at_seq: at,
+            detail: "malformed bt1_ replay token at byte ${at}",
+        },
+        std.Overflow {} => fail ReplayDrift {
+            at_seq: 0u64,
+            detail: "bt1_ replay token overflow",
+        },
+    }
+
+    let t = std.Tape.replaying_strict(decoded.draws)
+    let res = execute_causal_steps(mut t, steps)
+    if std.tape.check_exact(t) is .Some(msg) {
+        fail ReplayDrift {
+            at_seq: res.events.len(),
+            detail: msg,
+        }
+    }
+
+    let re_token = std.tape.replay_token(decoded.suite, decoded.seed, t.used_draws())
+    let count = res.events.len()
+    ReplaySnapshot {
+        suite: decoded.suite,
+        seed: decoded.seed,
+        token: re_token,
+        event_count: count,
+        state_digest: res.state_digest,
+        events: res.events,
+    }
+}

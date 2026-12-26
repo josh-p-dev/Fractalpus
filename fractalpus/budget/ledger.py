@@ -167,8 +167,12 @@ class LeaseContext:
     def reservation_id(self) -> str:
         return self._handle.reservation_id
 
-    def commit(self, actual_usd: float) -> CommitReceipt:
-        receipt = self._ledger.commit(self._handle.reservation_id, actual_usd)
+    def commit(self, actual_usd: float, *, allow_expired: bool = True) -> CommitReceipt:
+        receipt = self._ledger.commit(
+            self._handle.reservation_id,
+            actual_usd,
+            allow_expired=allow_expired,
+        )
         self._committed = True
         return receipt
 
@@ -695,12 +699,212 @@ class BudgetLedger:
 
         return self._run_write_txn(_op)
 
+    def _commit_reservation_in_txn(
+        self,
+        conn: sqlite3.Connection,
+        reservation_id: str,
+        actual: Decimal,
+        now_ts: float,
+        *,
+        allow_expired: bool,
+    ) -> CommitReceipt | None:
+        row = conn.execute(
+            """
+            SELECT reservation_id, scope_key, window_id, estimated_usd,
+                   actual_usd, overage_usd, refund_usd, state, expires_at, expired_at
+            FROM reservations
+            WHERE reservation_id = ?
+            """,
+            (reservation_id,),
+        ).fetchone()
+        if row is None:
+            raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
+
+        state = row["state"]
+        if state == "ROLLED_BACK":
+            raise ReservationStateError(
+                f"Cannot commit reservation {reservation_id!r} in state 'ROLLED_BACK'"
+            )
+
+        scope_key = row["scope_key"]
+        window_id = row["window_id"]
+        est = Decimal(row["estimated_usd"])
+
+        if state == "COMMITTED":
+            persisted_actual = Decimal(row["actual_usd"])
+            if persisted_actual == actual:
+                persisted_overage = (
+                    Decimal(row["overage_usd"])
+                    if row["overage_usd"] is not None
+                    else max(_ZERO, persisted_actual - est)
+                )
+                persisted_refund = (
+                    Decimal(row["refund_usd"])
+                    if row["refund_usd"] is not None
+                    else max(_ZERO, est - persisted_actual)
+                )
+                current_spent = self._get_window_spend(conn, scope_key, window_id)
+                return CommitReceipt(
+                    reservation_id=reservation_id,
+                    scope_key=scope_key,
+                    estimated_usd=float(est),
+                    actual_usd=float(persisted_actual),
+                    overage_usd=float(persisted_overage),
+                    refund_usd=float(persisted_refund),
+                    spent_usd_after=float(current_spent),
+                    window_id=window_id,
+                )
+            raise ReservationStateError(
+                f"Reservation {reservation_id!r} already committed with different "
+                f"actual_usd={row['actual_usd']} (got {_format_decimal(actual)})"
+            )
+
+        is_expired = (state == "EXPIRED") or (
+            state == "RESERVED" and float(row["expires_at"]) <= now_ts
+        )
+        if is_expired:
+            if not allow_expired:
+                if state == "RESERVED":
+                    conn.execute(
+                        """
+                        UPDATE reservations
+                        SET state = 'EXPIRED', expired_at = ?
+                        WHERE reservation_id = ? AND state = 'RESERVED'
+                        """,
+                        (now_ts, reservation_id),
+                    )
+                    return None
+                raise ReservationStateError(
+                    f"Cannot commit reservation {reservation_id!r} in state 'EXPIRED'"
+                )
+
+            existing = self._get_window_spend(conn, scope_key, window_id)
+            new_spent = existing + actual
+            if actual > _ZERO:
+                eff_cap, _ = self._resolve_scope_config(conn, scope_key, None)
+                if eff_cap is not None and new_spent > eff_cap:
+                    raise InsufficientBudgetError(
+                        f"Late commit would exceed cap for {scope_key!r}: "
+                        f"new_spent={_format_decimal(new_spent)} > cap={_format_decimal(eff_cap)}"
+                    )
+
+            overage = max(_ZERO, actual - est)
+            refund = max(_ZERO, est - actual)
+            cur = conn.execute(
+                """
+                UPDATE reservations
+                SET state = 'COMMITTED',
+                    actual_usd = ?,
+                    overage_usd = ?,
+                    refund_usd = ?,
+                    committed_at = ?,
+                    expired_at = COALESCE(expired_at, ?)
+                WHERE reservation_id = ? AND state IN ('RESERVED', 'EXPIRED')
+                """,
+                (
+                    _format_decimal(actual),
+                    _format_decimal(overage),
+                    _format_decimal(refund),
+                    now_ts,
+                    now_ts,
+                    reservation_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise ReservationStateError(
+                    f"Concurrent state change while committing reservation {reservation_id!r}"
+                )
+
+            conn.execute(
+                """
+                INSERT INTO window_spend (scope_key, window_id, spent_usd)
+                VALUES (?, ?, ?)
+                ON CONFLICT(scope_key, window_id) DO UPDATE SET
+                    spent_usd = excluded.spent_usd
+                """,
+                (scope_key, window_id, _format_decimal(new_spent)),
+            )
+            return CommitReceipt(
+                reservation_id=reservation_id,
+                scope_key=scope_key,
+                estimated_usd=float(est),
+                actual_usd=float(actual),
+                overage_usd=float(overage),
+                refund_usd=float(refund),
+                spent_usd_after=float(new_spent),
+                window_id=window_id,
+            )
+
+        if state != "RESERVED":
+            raise ReservationStateError(
+                f"Cannot commit reservation {reservation_id!r} in state {state!r}"
+            )
+
+        overage = max(_ZERO, actual - est)
+        refund = max(_ZERO, est - actual)
+        if overage > _ZERO:
+            eff_cap, _ = self._resolve_scope_config(conn, scope_key, None)
+            existing = self._get_window_spend(conn, scope_key, window_id)
+            new_spent = existing + actual
+            if eff_cap is not None and new_spent > eff_cap:
+                raise InsufficientBudgetError(
+                    f"Commit overage would exceed cap for {scope_key!r}: "
+                    f"new_spent={_format_decimal(new_spent)} > cap={_format_decimal(eff_cap)}"
+                )
+
+        cur = conn.execute(
+            """
+            UPDATE reservations
+            SET state = 'COMMITTED',
+                actual_usd = ?,
+                overage_usd = ?,
+                refund_usd = ?,
+                committed_at = ?
+            WHERE reservation_id = ? AND state = 'RESERVED' AND expires_at > ?
+            """,
+            (
+                _format_decimal(actual),
+                _format_decimal(overage),
+                _format_decimal(refund),
+                now_ts,
+                reservation_id,
+                now_ts,
+            ),
+        )
+        if cur.rowcount != 1:
+            raise ReservationStateError(
+                f"Concurrent state change while committing reservation {reservation_id!r}"
+            )
+
+        existing = self._get_window_spend(conn, scope_key, window_id)
+        new_spent = existing + actual
+        conn.execute(
+            """
+            INSERT INTO window_spend (scope_key, window_id, spent_usd)
+            VALUES (?, ?, ?)
+            ON CONFLICT(scope_key, window_id) DO UPDATE SET
+                spent_usd = excluded.spent_usd
+            """,
+            (scope_key, window_id, _format_decimal(new_spent)),
+        )
+        return CommitReceipt(
+            reservation_id=reservation_id,
+            scope_key=scope_key,
+            estimated_usd=float(est),
+            actual_usd=float(actual),
+            overage_usd=float(overage),
+            refund_usd=float(refund),
+            spent_usd_after=float(new_spent),
+            window_id=window_id,
+        )
+
     def commit_scopes(
         self,
         handles: Sequence[ReservationHandle | str],
         actual_usd: float,
         *,
         now: float | None = None,
+        allow_expired: bool = True,
     ) -> list[CommitReceipt]:
         """Atomically commit multiple reservations in a single transaction."""
         actual = _to_decimal("actual_usd", actual_usd)
@@ -716,85 +920,18 @@ class BudgetLedger:
             now_ts = time.time() if fixed_now is None else fixed_now
             receipts: list[CommitReceipt] = []
             for reservation_id in res_ids:
-                row = conn.execute(
-                    """
-                    SELECT reservation_id, scope_key, window_id, estimated_usd, state, expires_at
-                    FROM reservations
-                    WHERE reservation_id = ?
-                    """,
-                    (reservation_id,),
-                ).fetchone()
-                if row is None:
-                    raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
-                state = row["state"]
-                if state != "RESERVED":
-                    raise ReservationStateError(
-                        f"Cannot commit reservation {reservation_id!r} in state {state!r}"
-                    )
-                if float(row["expires_at"]) <= now_ts:
+                receipt = self._commit_reservation_in_txn(
+                    conn,
+                    reservation_id,
+                    actual,
+                    now_ts,
+                    allow_expired=allow_expired,
+                )
+                if receipt is None:
                     raise ReservationStateError(
                         f"Cannot commit expired reservation {reservation_id!r}"
                     )
-                scope_key = row["scope_key"]
-                window_id = row["window_id"]
-                est = Decimal(row["estimated_usd"])
-                overage = max(_ZERO, actual - est)
-                refund = max(_ZERO, est - actual)
-                if overage > _ZERO:
-                    eff_cap, _ = self._resolve_scope_config(conn, scope_key, None)
-                    existing = self._get_window_spend(conn, scope_key, window_id)
-                    new_spent = existing + actual
-                    if eff_cap is not None and new_spent > eff_cap:
-                        raise InsufficientBudgetError(
-                            f"Commit overage would exceed cap for {scope_key!r}: "
-                            f"new_spent={_format_decimal(new_spent)} > cap={_format_decimal(eff_cap)}"
-                        )
-                cur = conn.execute(
-                    """
-                    UPDATE reservations
-                    SET state = 'COMMITTED',
-                        actual_usd = ?,
-                        overage_usd = ?,
-                        refund_usd = ?,
-                        committed_at = ?
-                    WHERE reservation_id = ? AND state = 'RESERVED' AND expires_at > ?
-                    """,
-                    (
-                        _format_decimal(actual),
-                        _format_decimal(overage),
-                        _format_decimal(refund),
-                        now_ts,
-                        reservation_id,
-                        now_ts,
-                    ),
-                )
-                if cur.rowcount != 1:
-                    raise ReservationStateError(
-                        f"Concurrent state change while committing reservation {reservation_id!r}"
-                    )
-                existing = self._get_window_spend(conn, scope_key, window_id)
-                new_spent = existing + actual
-                conn.execute(
-                    """
-                    INSERT INTO window_spend (scope_key, window_id, spent_usd)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(scope_key, window_id) DO UPDATE SET
-                        spent_usd = excluded.spent_usd
-                    """,
-                    (scope_key, window_id, _format_decimal(new_spent)),
-                )
-                receipts.append(
-                    CommitReceipt(
-                        reservation_id=reservation_id,
-                        scope_key=scope_key,
-                        estimated_usd=float(est),
-                        actual_usd=float(actual),
-                        overage_usd=float(overage),
-                        refund_usd=float(refund),
-                        spent_usd_after=float(new_spent),
-                        window_id=window_id,
-                    )
-                )
+                receipts.append(receipt)
             return receipts
 
         return self._run_write_txn(_op)
@@ -850,6 +987,7 @@ class BudgetLedger:
         actual_usd: float,
         *,
         now: float | None = None,
+        allow_expired: bool = True,
     ) -> CommitReceipt:
         _validate_non_empty_str("reservation_id", reservation_id)
         actual = _to_decimal("actual_usd", actual_usd)
@@ -857,99 +995,49 @@ class BudgetLedger:
 
         def _op(conn: sqlite3.Connection) -> CommitReceipt | None:
             now_ts = time.time() if fixed_now is None else fixed_now
-            row = conn.execute(
-                """
-                SELECT reservation_id, scope_key, window_id, estimated_usd, state, expires_at
-                FROM reservations
-                WHERE reservation_id = ?
-                """,
-                (reservation_id,),
-            ).fetchone()
-            if row is None:
-                raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
-            state = row["state"]
-            if state != "RESERVED":
-                raise ReservationStateError(
-                    f"Cannot commit reservation {reservation_id!r} in state {state!r}"
-                )
-            if float(row["expires_at"]) <= now_ts:
-                conn.execute(
-                    """
-                    UPDATE reservations
-                    SET state = 'EXPIRED', expired_at = ?
-                    WHERE reservation_id = ? AND state = 'RESERVED'
-                    """,
-                    (now_ts, reservation_id),
-                )
-                return None
-
-            scope_key = row["scope_key"]
-            window_id = row["window_id"]
-            est = Decimal(row["estimated_usd"])
-            overage = max(_ZERO, actual - est)
-            refund = max(_ZERO, est - actual)
-
-            if overage > _ZERO:
-                eff_cap, _ = self._resolve_scope_config(conn, scope_key, None)
-                existing = self._get_window_spend(conn, scope_key, window_id)
-                new_spent = existing + actual
-                if eff_cap is not None and new_spent > eff_cap:
-                    raise InsufficientBudgetError(
-                        f"Commit overage would exceed cap for {scope_key!r}: "
-                        f"new_spent={_format_decimal(new_spent)} > cap={_format_decimal(eff_cap)}"
-                    )
-
-            cur = conn.execute(
-                """
-                UPDATE reservations
-                SET state = 'COMMITTED',
-                    actual_usd = ?,
-                    overage_usd = ?,
-                    refund_usd = ?,
-                    committed_at = ?
-                WHERE reservation_id = ? AND state = 'RESERVED' AND expires_at > ?
-                """,
-                (
-                    _format_decimal(actual),
-                    _format_decimal(overage),
-                    _format_decimal(refund),
-                    now_ts,
-                    reservation_id,
-                    now_ts,
-                ),
-            )
-            if cur.rowcount != 1:
-                raise ReservationStateError(
-                    f"Concurrent state change while committing reservation {reservation_id!r}"
-                )
-
-            existing = self._get_window_spend(conn, scope_key, window_id)
-            new_spent = existing + actual
-            conn.execute(
-                """
-                INSERT INTO window_spend (scope_key, window_id, spent_usd)
-                VALUES (?, ?, ?)
-                ON CONFLICT(scope_key, window_id) DO UPDATE SET
-                    spent_usd = excluded.spent_usd
-                """,
-                (scope_key, window_id, _format_decimal(new_spent)),
-            )
-
-            return CommitReceipt(
-                reservation_id=reservation_id,
-                scope_key=scope_key,
-                estimated_usd=float(est),
-                actual_usd=float(actual),
-                overage_usd=float(overage),
-                refund_usd=float(refund),
-                spent_usd_after=float(new_spent),
-                window_id=window_id,
+            return self._commit_reservation_in_txn(
+                conn,
+                reservation_id,
+                actual,
+                now_ts,
+                allow_expired=allow_expired,
             )
 
         result = self._run_write_txn(_op)
         if result is None:
             raise ReservationStateError(f"Cannot commit expired reservation {reservation_id!r}")
         return result
+
+    def settle_reservation(
+        self,
+        reservation_id: str,
+        actual_usd: float,
+        *,
+        now: float | None = None,
+        allow_expired: bool = True,
+    ) -> CommitReceipt:
+        """Idempotently settle a reservation (including expired leases when allow_expired=True)."""
+        return self.commit(
+            reservation_id,
+            actual_usd,
+            now=now,
+            allow_expired=allow_expired,
+        )
+
+    def settle_expired(
+        self,
+        reservation_id: str,
+        actual_usd: float,
+        *,
+        now: float | None = None,
+    ) -> CommitReceipt:
+        """Idempotently settle a reservation whose lease expired."""
+        return self.commit(
+            reservation_id,
+            actual_usd,
+            now=now,
+            allow_expired=True,
+        )
 
     def rollback(self, reservation_id: str, reason: str = "") -> bool:
         _validate_non_empty_str("reservation_id", reservation_id)
@@ -1195,3 +1283,31 @@ class BudgetLedger:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
+
+
+def settle_reservation(
+    ledger: BudgetLedger,
+    reservation_id: str,
+    actual_usd: float,
+    *,
+    now: float | None = None,
+    allow_expired: bool = True,
+) -> CommitReceipt:
+    """Module-level helper delegating to BudgetLedger.settle_reservation()."""
+    return ledger.settle_reservation(
+        reservation_id,
+        actual_usd,
+        now=now,
+        allow_expired=allow_expired,
+    )
+
+
+def settle_expired(
+    ledger: BudgetLedger,
+    reservation_id: str,
+    actual_usd: float,
+    *,
+    now: float | None = None,
+) -> CommitReceipt:
+    """Module-level helper delegating to BudgetLedger.settle_expired()."""
+    return ledger.settle_expired(reservation_id, actual_usd, now=now)

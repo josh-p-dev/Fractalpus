@@ -24,10 +24,12 @@ from fractalpus.supervisor.common import (
     _default_run_cmd_capture,
     _extract_normalized_levels,
     _format_level_display,
+    _import_config_loader,
     _is_nonempty_str,
     _is_not_found_error,
     _normalize_bus_level,
     _read_json_dict_quiet,
+    _resolve_path_against,
     _safe_dict,
     _safe_list,
     _sanitize_scope_segment,
@@ -1310,8 +1312,7 @@ def _run_lifecycle_action(
     repo_root = pathlib.Path(repo_root_arg).resolve() if repo_root_arg else pathlib.Path.cwd().resolve()
 
     if load_config_fn is None or resolve_paths_fn is None or resolve_shift_budgets_fn is None:
-        import config_loader  # type: ignore
-
+        config_loader = _import_config_loader()
         load_config_fn = load_config_fn or config_loader.load_config
         resolve_paths_fn = resolve_paths_fn or config_loader.resolve_paths
         resolve_shift_budgets_fn = resolve_shift_budgets_fn or config_loader.resolve_shift_budgets
@@ -1319,9 +1320,9 @@ def _run_lifecycle_action(
     cfg = load_config_fn(repo_root)
     paths = resolve_paths_fn(repo_root, cfg=cfg)
     ops_dir = (
-        pathlib.Path(ops_dir_arg).resolve()
+        _resolve_path_against(ops_dir_arg, repo_root)
         if str(ops_dir_arg or "").strip()
-        else pathlib.Path(paths["ops_runtime_dir"]).resolve()
+        else _resolve_path_against(str(paths["ops_runtime_dir"]), repo_root)
         if str(paths.get("ops_runtime_dir") or "").strip()
         else repo_root / ".ops"
     )

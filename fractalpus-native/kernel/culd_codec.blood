@@ -1,0 +1,934 @@
+namespace fractalpus.kernel
+
+pub const CULD_IPC_VERSION: u64 = 1
+pub const TIER_B_TOKEN_TTL_MAX_MS: u64 = 60000
+
+@derive(Eq, Show)
+pub struct CuldRequest {
+    pub v: u64,
+    pub id: str,
+    pub op: str,
+    pub params_json: str,
+}
+
+@derive(Eq, Show)
+pub struct CuldResponse {
+    pub v: u64,
+    pub id: str,
+    pub ok: bool,
+    pub result_json: str,
+    pub error: str,
+}
+
+pub service CuldTransport {
+    fn roundtrip(req_line: str) -> str fails { TransportError };
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn trim_and_lower(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let start: u64 = 0
+    while start < n && is_ascii_ws(bs[start]) {
+        start += 1
+    }
+    let end: u64 = n
+    while end > start && is_ascii_ws(bs[end - 1]) {
+        end -= 1
+    }
+    let out: str = ""
+    let i: u64 = start
+    while i < end {
+        let lb: u8 = ascii_lower_byte(bs[i])
+        if lb < 128u8 { out.push_byte(lb) }
+        i += 1
+    }
+    out
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    let norm: str = trim_and_lower(host)
+    norm == "127.0.0.1" || norm == "localhost" || norm == "::1" || norm == "[::1]"
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == 0u8 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn is_unc_path(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() < 2 { return false }
+    (bs[0] == '\\' && bs[1] == '\\') || (bs[0] == '/' && bs[1] == '/')
+}
+
+priv fn normalize_path_slashes_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out: str = ""
+    let i: u64 = 0
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b == '\\' {
+            out.push("/")
+        } else {
+            let lb: u8 = ascii_lower_byte(b)
+            if lb < 128u8 { out.push_byte(lb) }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let bs: [u8] = s
+    let end: u64 = bs.len()
+    while end > 1 && bs[end - 1] == '/' {
+        end -= 1
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i < end {
+        let b: u8 = bs[i]
+        if b < 128u8 { out.push_byte(b) }
+        i += 1
+    }
+    out
+}
+
+priv fn is_absolute_normalized_path(p: str) -> bool {
+    let bs: [u8] = p
+    if bs.len() == 0 { return false }
+    if bs[0] == '/' { return true }
+    if bs.len() >= 3 {
+        let drive: u8 = bs[0]
+        if drive >= 'a' && drive <= 'z' && bs[1] == ':' && bs[2] == '/' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_str(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let hn: u64 = hb.len()
+    let nn: u64 = nb.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    let i: u64 = 0
+    while i + nn <= hn {
+        let j: u64 = 0
+        let matched: bool = true
+        while j < nn {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn starts_with_str(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if pb.len() > sb.len() { return false }
+    let i: u64 = 0
+    while i < pb.len() {
+        if sb[i] != pb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn validate_capture_path(path: str, allowed_root: str) -> bool {
+    if path.len() == 0 || allowed_root.len() == 0 { return false }
+    if has_nul_byte(path) || has_nul_byte(allowed_root) { return false }
+    if is_unc_path(path) || is_unc_path(allowed_root) { return false }
+    let np: str = normalize_path_slashes_lower(path)
+    let nr: str = strip_trailing_slashes(normalize_path_slashes_lower(allowed_root))
+    if contains_str(np, "..") || contains_str(nr, "..") { return false }
+    if !is_absolute_normalized_path(np) || !is_absolute_normalized_path(nr) { return false }
+    if np == nr { return true }
+    if !starts_with_str(np, nr) { return false }
+    let npb: [u8] = np
+    let nrb: [u8] = nr
+    if nrb[nrb.len() - 1] == '/' { return true }
+    npb.len() > nrb.len() && npb[nrb.len()] == '/'
+}
+
+priv fn json_escape_str(s: str) -> str {
+    let bs: [u8] = s
+    let out: str = ""
+    let i: u64 = 0
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 32u8 {
+            out.push(" ")
+        } else if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push("?")
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn bytes_to_str_lossy(bs: [u8]) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b < 128u8 { out.push_byte(b) } else { out.push("?") }
+        i += 1
+    }
+    out
+}
+
+priv fn compact_single_line(s: str) -> str {
+    let bs: [u8] = s
+    let out: str = ""
+    let i: u64 = 0
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b == '\n' || b == '\r' {
+            out.push(" ")
+        } else if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push("?")
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn opt_json_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { .Some(c.field(key)?.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn opt_json_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { .Some(c.field(key)?.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn opt_json_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { .Some(c.field(key)?.as_u64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn encode_culd_request(req: CuldRequest) -> str fails { ProtocolError } {
+    if req.v != CULD_IPC_VERSION {
+        fail ProtocolError { detail: "unsupported_ipc_version" }
+    }
+    if req.id.len() == 0 {
+        fail ProtocolError { detail: "empty_request_id" }
+    }
+    if req.op.len() == 0 {
+        fail ProtocolError { detail: "empty_request_op" }
+    }
+    let params_src: str = if req.params_json.len() == 0 { "{}" } else { req.params_json }
+    let c: std.json.Cursor = std.json.Cursor.new(params_src)
+    let k: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        _ => fail ProtocolError { detail: "invalid_params_json" }
+    }
+    if !(k is .Object) {
+        fail ProtocolError { detail: "params_must_be_json_object" }
+    }
+    try {
+        c.skip_value()?
+    } catch {
+        _ => fail ProtocolError { detail: "malformed_params_json" }
+    }
+    if !c.at_end() {
+        fail ProtocolError { detail: "trailing_garbage_in_params_json" }
+    }
+    let esc_id: str = json_escape_str(req.id)
+    let esc_op: str = json_escape_str(req.op)
+    let clean_params: str = compact_single_line(params_src)
+    let out: str = "{\"v\":1,\"id\":\""
+    out.push(esc_id)
+    out.push("\",\"op\":\"")
+    out.push(esc_op)
+    out.push("\",\"params\":")
+    out.push(clean_params)
+    out.push("}\n")
+    out
+}
+
+pub fn decode_culd_response(line: str) -> CuldResponse fails { ProtocolError } {
+    let c: std.json.Cursor = std.json.Cursor.new(line)
+    let k: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        _ => fail ProtocolError { detail: "invalid_response_json" }
+    }
+    if !(k is .Object) {
+        fail ProtocolError { detail: "response_must_be_json_object" }
+    }
+    let v: u64 = try {
+        c.field("v")?.as_u64()?
+    } catch {
+        _ => fail ProtocolError { detail: "missing_or_invalid_version" }
+    }
+    if v != CULD_IPC_VERSION {
+        fail ProtocolError { detail: "unsupported_response_version" }
+    }
+    let id: str = try {
+        c.field("id")?.as_str()?
+    } catch {
+        _ => fail ProtocolError { detail: "missing_or_invalid_id" }
+    }
+    if id.len() == 0 {
+        fail ProtocolError { detail: "empty_response_id" }
+    }
+    let ok: bool = try {
+        c.field("ok")?.as_bool()?
+    } catch {
+        _ => fail ProtocolError { detail: "missing_or_invalid_ok" }
+    }
+    let result_json: str = try {
+        match c.opt_field("result")? {
+            .Some(rc) => bytes_to_str_lossy(rc.raw()?),
+            .None => "{}",
+        }
+    } catch {
+        _ => fail ProtocolError { detail: "invalid_result_field" }
+    }
+    let error: str = try {
+        c.str_or("error", "")?
+    } catch {
+        _ => fail ProtocolError { detail: "invalid_error_field" }
+    }
+    let check_c: std.json.Cursor = std.json.Cursor.new(line)
+    try {
+        check_c.skip_value()?
+    } catch {
+        _ => fail ProtocolError { detail: "malformed_response_json" }
+    }
+    if !check_c.at_end() {
+        fail ProtocolError { detail: "trailing_garbage_in_response" }
+    }
+    CuldResponse {
+        v: v,
+        id: id,
+        ok: ok,
+        result_json: result_json,
+        error: error,
+    }
+}
+
+priv struct InMemTokenRecord {
+    action: str,
+    target: str,
+    scope_hash: str,
+    expires_at_ms: u64,
+    used: bool,
+    revoked: bool,
+}
+
+priv struct InMemoryCuldState {
+    surfaces: std.SecureMap<str, str>,
+    desktops: std.SecureMap<str, str>,
+    tokens: std.SecureMap<str, InMemTokenRecord>,
+    seq: u64,
+    now_ms: u64,
+    kill_switch: bool,
+    shutdown_requested: bool,
+}
+
+priv fn make_ok_frame(id: str, result_json: str) -> str {
+    let out: str = "{\"v\":1,\"id\":\""
+    out.push(json_escape_str(id))
+    out.push("\",\"ok\":true,\"result\":")
+    out.push(result_json)
+    out.push("}\n")
+    out
+}
+
+priv fn make_err_frame(id: str, err_msg: str) -> str {
+    let out: str = "{\"v\":1,\"id\":\""
+    out.push(json_escape_str(id))
+    out.push("\",\"ok\":false,\"error\":\"")
+    out.push(json_escape_str(err_msg))
+    out.push("\"}\n")
+    out
+}
+
+priv fn compute_scope_hash(action: str, target: str) -> str {
+    let s: str = "sh1_"
+    s.push(json_escape_str(action))
+    s.push("_")
+    s.push(json_escape_str(target))
+    s
+}
+
+priv fn handle_in_memory_op(mut st: InMemoryCuldState, req_line: str) -> str {
+    let c: std.json.Cursor = std.json.Cursor.new(req_line)
+    let v: u64 = try {
+        c.field("v")?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => return make_err_frame("err", "bad_args")
+    }
+    if v != CULD_IPC_VERSION {
+        return make_err_frame("err", "bad_args")
+    }
+    let id: str = try {
+        c.field("id")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return make_err_frame("err", "bad_args")
+    }
+    let op: str = try {
+        c.field("op")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return make_err_frame(id, "bad_args")
+    }
+    let params: std.json.Cursor = try {
+        c.field("params")?
+    } catch {
+        std.json.Bad { .. } => return make_err_frame(id, "bad_args")
+    }
+    st.seq += 1
+    st.now_ms += 10
+
+    if op == "ping" {
+        return make_ok_frame(id, "{\"pong\":true,\"v\":1}")
+    }
+    if op == "status" {
+        let res: str = "{\"running\":true,\"seq\":"
+        res.push_u64(st.seq)
+        res.push(",\"kill_switch\":")
+        res.push(if st.kill_switch { "true" } else { "false" })
+        res.push("}")
+        return make_ok_frame(id, res)
+    }
+    if op == "snapshot" {
+        return make_ok_frame(id, "{\"surfaces\":[],\"desktops\":[]}")
+    }
+    if op == "upsert_surface" {
+        let sid: str = opt_json_str(params, "surface_id") ?? ""
+        if sid.len() == 0 { return make_err_frame(id, "bad_args") }
+        let kind: str = opt_json_str(params, "kind") ?? "browser"
+        st.surfaces.insert(sid.clone(), kind)
+        let res: str = "{\"surface_id\":\""
+        res.push(json_escape_str(sid))
+        res.push("\",\"upserted\":true}")
+        return make_ok_frame(id, res)
+    }
+    if op == "router_status" {
+        return make_ok_frame(id, "{\"ready\":true,\"active_routes\":1}")
+    }
+    if op == "route_action" {
+        let action: str = opt_json_str(params, "action") ?? "click"
+        let res: str = "{\"routed\":true,\"action\":\""
+        res.push(json_escape_str(action))
+        res.push("\"}")
+        return make_ok_frame(id, res)
+    }
+    if op == "desktop_capabilities" {
+        return make_ok_frame(id, "{\"virtual_desktop\":true,\"uia\":true,\"capture\":true}")
+    }
+    if op == "desktop_create" {
+        let did: str = "desk_"
+        did.push_u64(st.seq)
+        st.desktops.insert(did.clone(), "active")
+        let res: str = "{\"desktop_id\":\""
+        res.push(did)
+        res.push("\",\"created\":true}")
+        return make_ok_frame(id, res)
+    }
+    if op == "desktop_spawn" {
+        let did: str = opt_json_str(params, "desktop_id") ?? "desk_1"
+        let res: str = "{\"desktop_id\":\""
+        res.push(json_escape_str(did))
+        res.push("\",\"pid\":1001}")
+        return make_ok_frame(id, res)
+    }
+    if op == "desktop_windows" {
+        return make_ok_frame(id, "{\"windows\":[]}")
+    }
+    if op == "desktop_capture" {
+        let cap_path: str = opt_json_str(params, "capture_path") ?? ""
+        if cap_path.len() > 0 && (contains_str(cap_path, "..") || is_unc_path(cap_path)) {
+            return make_err_frame(id, "privacy_violation:forbidden_capture_path")
+        }
+        return make_ok_frame(id, "{\"captured\":true,\"width\":1280,\"height\":720}")
+    }
+    if op == "desktop_uia_probe" {
+        return make_ok_frame(id, "{\"nodes\":[]}")
+    }
+    if op == "input_dispatch" {
+        return make_ok_frame(id, "{\"dispatched\":true}")
+    }
+    if op == "desktop_close" {
+        let did: str = opt_json_str(params, "desktop_id") ?? ""
+        if did.len() > 0 {
+            let _ = st.desktops.remove(did)
+        }
+        return make_ok_frame(id, "{\"closed\":true}")
+    }
+    if op == "shutdown" {
+        st.shutdown_requested = true
+        return make_ok_frame(id, "{\"shutdown\":true}")
+    }
+
+    if op == "tier_contract_info" {
+        return make_ok_frame(id, "{\"contract_version\":\"1.0\",\"protocol\":\"culd-ipc\",\"v\":1,\"fail_closed\":true,\"tier_b_token_ttl_max_ms\":60000,\"ops\":[\"tier_contract_info\",\"tier_a_actuate\",\"tier_b_confirm\",\"tier_b_actuate\",\"tier_b_revoke\",\"perception_batch_diff\",\"axtree_delta\"]}")
+    }
+    if op == "tier_a_actuate" {
+        let action: str = opt_json_str(params, "action") ?? ""
+        let target: str = opt_json_str(params, "target") ?? ""
+        let surface: str = opt_json_str(params, "surface") ?? "browser"
+        let desktop_tier: str = opt_json_str(params, "desktop_tier") ?? "tier_a"
+        let capture_path: str = opt_json_str(params, "capture_path") ?? ""
+        let req_ks: bool = opt_json_bool(params, "kill_switch") ?? false
+        if action.len() == 0 {
+            return make_err_frame(id, "bad_args")
+        }
+        let ks: bool = st.kill_switch || req_ks
+        let verdict: TierVerdict = classify_ghost_hands_tier(action, target, surface, desktop_tier, ks, capture_path)
+        if verdict.rule_id == "kill_switch_engaged" {
+            return make_err_frame(id, "kill_switch_engaged")
+        }
+        if verdict.rule_id == "anti_bot_bypass_forbidden" {
+            return make_err_frame(id, "anti_bot_bypass_forbidden")
+        }
+        if verdict.rule_id == "privacy_violation" {
+            let em: str = "privacy_violation:"
+            em.push(verdict.reason)
+            return make_err_frame(id, em)
+        }
+        if !verdict.allowed_tier_a {
+            let em: str = "tier_b_required:"
+            em.push(verdict.rule_id)
+            return make_err_frame(id, em)
+        }
+        let res: str = "{\"tier\":\"TIER_A\",\"authorized\":true,\"executed\":true,\"rule_id\":\""
+        res.push(json_escape_str(verdict.rule_id))
+        res.push("\",\"execution_kind\":\"local_zero_cost\",\"latency_ms\":0,\"receipt\":{\"action\":\"")
+        res.push(json_escape_str(action))
+        res.push("\",\"surface\":\"")
+        res.push(json_escape_str(surface))
+        res.push("\",\"target\":\"")
+        res.push(json_escape_str(target))
+        res.push("\"}}")
+        return make_ok_frame(id, res)
+    }
+    if op == "tier_b_confirm" {
+        let action: str = opt_json_str(params, "action") ?? ""
+        let target: str = opt_json_str(params, "target") ?? ""
+        let surface: str = opt_json_str(params, "surface") ?? "browser"
+        let desktop_tier: str = opt_json_str(params, "desktop_tier") ?? "tier_b"
+        let capture_path: str = opt_json_str(params, "capture_path") ?? ""
+        let human_approved: bool = opt_json_bool(params, "human_approved") ?? false
+        let ttl_ms: u64 = opt_json_u64(params, "ttl_ms") ?? TIER_B_TOKEN_TTL_MAX_MS
+        let challenge_type: str = opt_json_str(params, "challenge_type") ?? ""
+        if action.len() == 0 {
+            return make_err_frame(id, "bad_args")
+        }
+        if st.kill_switch {
+            return make_err_frame(id, "kill_switch_engaged")
+        }
+        let verdict: TierVerdict = classify_ghost_hands_tier(action, target, surface, desktop_tier, st.kill_switch, capture_path)
+        if verdict.rule_id == "anti_bot_bypass_forbidden" || challenge_type.len() > 0 {
+            return make_err_frame(id, "anti_bot_bypass_forbidden")
+        }
+        if verdict.rule_id == "privacy_violation" {
+            let em: str = "privacy_violation:"
+            em.push(verdict.reason)
+            return make_err_frame(id, em)
+        }
+        if !human_approved {
+            return make_err_frame(id, "human_denied:explicit_confirmation_required")
+        }
+        let eff_ttl: u64 = if ttl_ms == 0 || ttl_ms > TIER_B_TOKEN_TTL_MAX_MS { TIER_B_TOKEN_TTL_MAX_MS } else { ttl_ms }
+        let tok: str = "tb1_mem_"
+        tok.push_u64(st.seq)
+        let sh: str = compute_scope_hash(action, target)
+        let exp: u64 = st.now_ms + eff_ttl
+        st.tokens.insert(tok.clone(), InMemTokenRecord {
+            action: action,
+            target: target,
+            scope_hash: sh.clone(),
+            expires_at_ms: exp,
+            used: false,
+            revoked: false,
+        })
+        let res: str = "{\"tier\":\"TIER_B\",\"authorized\":true,\"token\":\""
+        res.push(tok)
+        res.push("\",\"scope_hash\":\"")
+        res.push(sh)
+        res.push("\",\"expires_at_ms\":")
+        res.push_u64(exp)
+        res.push(",\"single_use\":true}")
+        return make_ok_frame(id, res)
+    }
+    if op == "tier_b_actuate" {
+        let tok: str = opt_json_str(params, "token") ?? ""
+        let action: str = opt_json_str(params, "action") ?? ""
+        let target: str = opt_json_str(params, "target") ?? ""
+        let scope_hash: str = opt_json_str(params, "scope_hash") ?? ""
+        if tok.len() == 0 {
+            return make_err_frame(id, "tier_b_token_invalid")
+        }
+        let rec_opt: Option<InMemTokenRecord> = st.tokens.get_cloned(tok)
+        match rec_opt {
+            .None => return make_err_frame(id, "tier_b_token_invalid"),
+            .Some(rec) => {
+                if rec.revoked {
+                    return make_err_frame(id, "tier_b_token_invalid")
+                }
+                if rec.used {
+                    return make_err_frame(id, "tier_b_token_replayed")
+                }
+                if st.now_ms > rec.expires_at_ms {
+                    return make_err_frame(id, "tier_b_token_expired")
+                }
+                if (action.len() > 0 && action != rec.action)
+                    || (target.len() > 0 && target != rec.target)
+                    || (scope_hash.len() > 0 && scope_hash != rec.scope_hash)
+                {
+                    return make_err_frame(id, "tier_b_scope_mismatch")
+                }
+                st.tokens.insert(tok, InMemTokenRecord {
+                    action: rec.action.clone(),
+                    target: rec.target.clone(),
+                    scope_hash: rec.scope_hash.clone(),
+                    expires_at_ms: rec.expires_at_ms,
+                    used: true,
+                    revoked: false,
+                })
+                let res: str = "{\"actuated\":true,\"tier\":\"tier_b\",\"action\":\""
+                res.push(json_escape_str(rec.action))
+                res.push("\"}")
+                return make_ok_frame(id, res)
+            }
+        }
+    }
+    if op == "tier_b_revoke" {
+        let tok: str = opt_json_str(params, "token") ?? ""
+        if tok.len() == 0 {
+            return make_err_frame(id, "tier_b_token_invalid")
+        }
+        let rec_opt: Option<InMemTokenRecord> = st.tokens.get_cloned(tok)
+        match rec_opt {
+            .None => return make_err_frame(id, "tier_b_token_invalid"),
+            .Some(rec) => {
+                st.tokens.insert(tok, InMemTokenRecord {
+                    action: rec.action,
+                    target: rec.target,
+                    scope_hash: rec.scope_hash,
+                    expires_at_ms: rec.expires_at_ms,
+                    used: rec.used,
+                    revoked: true,
+                })
+                return make_ok_frame(id, "{\"revoked\":true}")
+            }
+        }
+    }
+    if op == "perception_batch_diff" {
+        return make_ok_frame(id, "{\"changed\":true,\"delta_count\":1}")
+    }
+    if op == "axtree_delta" {
+        return make_ok_frame(id, "{\"added\":1,\"removed\":0,\"updated\":0}")
+    }
+
+    make_err_frame(id, "bad_args")
+}
+
+pub layer CuldTransport.InMemory: CuldTransport {
+    let state: Shared<Mutex<InMemoryCuldState>> = Shared.new_mutex(InMemoryCuldState {
+        surfaces: new_secure_map<str>(0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64),
+        desktops: new_secure_map<str>(0x2222_3333_4444_5555u64, 0x6666_7777_8888_9999u64),
+        tokens: new_secure_map<InMemTokenRecord>(0x3333_4444_5555_6666u64, 0x7777_8888_9999_aaaau64),
+        seq: 0u64,
+        now_ms: 1000u64,
+        kill_switch: false,
+        shutdown_requested: false,
+    })
+
+    fn roundtrip(req_line: str) -> str fails { TransportError } {
+        Shared.with_mutex(state, { mut st =>
+            handle_in_memory_op(mut st, req_line)
+        })
+    }
+}
+
+priv fn resolve_loopback_addr(host: str, port: u16) -> std.sys.SocketAddr {
+    let norm: str = trim_and_lower(host)
+    if norm == "::1" || norm == "[::1]" {
+        std.sys.SocketAddr.localhost_v6(port)
+    } else {
+        std.sys.SocketAddr.localhost(port)
+    }
+}
+
+priv fn bytes_contains_newline(bs: [u8]) -> bool {
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == '\n' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn validate_and_resolve_loopback(host: str, port: u16) -> std.sys.SocketAddr fails { TransportError } {
+    if !is_loopback_host(host) {
+        fail TransportError { detail: "non_loopback_host_rejected: $host" }
+    }
+    resolve_loopback_addr(host, port)
+}
+
+pub layer CuldTransport.Tcp(host: str, port: u16): CuldTransport needs { std.sys.Net } fails { TransportError } {
+    let validated_addr: std.sys.SocketAddr = validate_and_resolve_loopback(host, port)?
+
+    fn roundtrip(req_line: str) -> str fails { TransportError } {
+        let wire: str = req_line.clone()
+        let wb: [u8] = wire
+        if wb.len() == 0 || wb[wb.len() - 1] != '\n' {
+            wire.push("\n")
+        }
+        let fd: std.os.Fd = try {
+            std.sys.Net.connect(validated_addr, .None)?
+        } catch {
+            std.sys.IoError { .. } => fail TransportError { detail: "tcp_connect_failed" }
+        }
+        defer {
+            let _ = try std.sys.Net.close(move fd)
+        }
+        try {
+            std.sys.Net.send(fd, wire)?
+        } catch {
+            std.sys.IoError { .. } => fail TransportError { detail: "tcp_send_failed" }
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        loop {
+            let got: u64 = try {
+                std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+            } catch {
+                std.sys.IoError { .. } => fail TransportError { detail: "tcp_recv_failed" }
+            }
+            if got == 0u64 { break }
+            if bytes_contains_newline(buf.view_of()) { break }
+        }
+        bytes_to_str_lossy(buf.view_of())
+    }
+}
+
+pub layer TierA_Actuate.Culd: TierA_Actuate needs { CuldTransport, PolicyAudit } {
+    fn actuate(req: TierARequest) -> ActuationOutcome fails { PolicyDenied, PrivacyViolation, TransportError, ProtocolError } {
+        let verdict: TierVerdict = classify_ghost_hands_tier(
+            req.op,
+            req.target,
+            req.surface,
+            req.desktop_tier,
+            req.kill_switch,
+            req.capture_path,
+        )
+        PolicyAudit.record_decision(verdict.rule_id, req.op, verdict.allowed_tier_a, verdict.reason)
+        if verdict.rule_id == "privacy_violation" {
+            fail PrivacyViolation { path: req.capture_path.clone(), reason: verdict.reason }
+        }
+        if !verdict.allowed_tier_a {
+            fail PolicyDenied { rule_id: verdict.rule_id, reason: verdict.reason }
+        }
+        let params: str = if req.params_json.len() == 0 { "{}" } else { req.params_json.clone() }
+        let culd_req: CuldRequest = CuldRequest {
+            v: CULD_IPC_VERSION,
+            id: "ta_1",
+            op: req.op.clone(),
+            params_json: params,
+        }
+        let wire: str = encode_culd_request(culd_req)?
+        let resp_line: str = CuldTransport.roundtrip(wire)?
+        let resp: CuldResponse = decode_culd_response(resp_line)?
+        if !resp.ok {
+            if starts_with_str(resp.error, "privacy_violation") {
+                fail PrivacyViolation { path: req.capture_path.clone(), reason: resp.error }
+            }
+            if resp.error == "kill_switch_engaged"
+                || resp.error == "anti_bot_bypass_forbidden"
+                || starts_with_str(resp.error, "tier_b_required")
+            {
+                fail PolicyDenied { rule_id: resp.error.clone(), reason: resp.error }
+            }
+            fail ProtocolError { detail: resp.error }
+        }
+        ActuationOutcome {
+            ok: true,
+            op: req.op.clone(),
+            response_json: resp.result_json,
+            audit_rule: verdict.rule_id,
+        }
+    }
+}
+
+pub layer TierB_Confirm.Culd: TierB_Confirm needs { CuldTransport, PolicyAudit } {
+    fn authorize(req: TierBRequest) -> TierBToken fails { HumanDenied, PrivacyViolation } {
+        let params: str = "{\"action\":\""
+        params.push(json_escape_str(req.action))
+        params.push("\",\"target\":\"")
+        params.push(json_escape_str(req.target))
+        params.push("\",\"surface\":\"")
+        params.push(json_escape_str(req.surface))
+        params.push("\",\"reason\":\"")
+        params.push(json_escape_str(req.reason))
+        params.push("\",\"desktop_tier\":\"")
+        params.push(json_escape_str(req.desktop_tier))
+        params.push("\",\"capture_path\":\"")
+        params.push(json_escape_str(req.capture_path))
+        params.push("\",\"human_approved\":")
+        params.push(if req.human_approved { "true" } else { "false" })
+        params.push(",\"ttl_ms\":")
+        params.push_u64(req.ttl_ms)
+        params.push(",\"challenge_type\":\"")
+        params.push(json_escape_str(req.challenge_type))
+        params.push("\"}")
+
+        let wire: str = try {
+            encode_culd_request(CuldRequest {
+                v: CULD_IPC_VERSION,
+                id: "tb_confirm_1",
+                op: "tier_b_confirm",
+                params_json: params,
+            })?
+        } catch {
+            ProtocolError { detail } => fail HumanDenied { action: req.action.clone(), reason: detail }
+        }
+        let resp_line: str = try {
+            CuldTransport.roundtrip(wire)?
+        } catch {
+            TransportError { detail } => fail HumanDenied { action: req.action.clone(), reason: detail }
+        }
+        let resp: CuldResponse = try {
+            decode_culd_response(resp_line)?
+        } catch {
+            ProtocolError { detail } => fail HumanDenied { action: req.action.clone(), reason: detail }
+        }
+        if !resp.ok {
+            PolicyAudit.record_decision("tier_b_confirm_denied", req.action, false, resp.error)
+            if starts_with_str(resp.error, "privacy_violation:") {
+                fail PrivacyViolation { path: req.capture_path.clone(), reason: resp.error }
+            }
+            fail HumanDenied { action: req.action.clone(), reason: resp.error }
+        }
+        let rc: std.json.Cursor = std.json.Cursor.new(resp.result_json)
+        let tok: str = try {
+            rc.field("token")?.as_str()?
+        } catch {
+            _ => fail HumanDenied { action: req.action.clone(), reason: "missing_tier_b_token" }
+        }
+        let scope_hash: str = opt_json_str(rc, "scope_hash") ?? ""
+        let expires_at_ms: u64 = opt_json_u64(rc, "expires_at_ms") ?? 0u64
+        PolicyAudit.record_decision("tier_b_confirm_approved", req.action, true, "culd_tier_b_token_minted")
+        TierBToken {
+            token: tok,
+            scope_hash: scope_hash,
+            expires_at_ms: expires_at_ms,
+            request_id: resp.id,
+            action: req.action.clone(),
+            target: req.target.clone(),
+            approved_by: "human_via_culd",
+            issued_at_ms: 0u64,
+        }
+    }
+}
+
+pub fn execute_tier_b_over_culd(
+    move token: TierBToken,
+    surface: str,
+    desktop_tier: str,
+) -> ActuationOutcome needs { CuldTransport, PolicyAudit } fails { PolicyDenied, TransportError, ProtocolError } {
+    let TierBToken {
+        token: tok,
+        scope_hash: sh,
+        expires_at_ms: _,
+        request_id: _,
+        action: act,
+        target: tgt,
+        approved_by: _,
+        issued_at_ms: _,
+    } = move token
+    let params: str = "{\"token\":\""
+    params.push(json_escape_str(tok))
+    params.push("\",\"action\":\"")
+    params.push(json_escape_str(act))
+    params.push("\",\"target\":\"")
+    params.push(json_escape_str(tgt))
+    params.push("\",\"scope_hash\":\"")
+    params.push(json_escape_str(sh))
+    params.push("\",\"surface\":\"")
+    params.push(json_escape_str(surface))
+    params.push("\",\"desktop_tier\":\"")
+    params.push(json_escape_str(desktop_tier))
+    params.push("\"}")
+    let wire: str = encode_culd_request(CuldRequest {
+        v: CULD_IPC_VERSION,
+        id: "tb_act_1",
+        op: "tier_b_actuate",
+        params_json: params,
+    })?
+    let resp_line: str = CuldTransport.roundtrip(wire)?
+    let resp: CuldResponse = decode_culd_response(resp_line)?
+    PolicyAudit.record_decision("tier_b_actuate", act, resp.ok, resp.error)
+    if !resp.ok {
+        fail PolicyDenied { rule_id: resp.error.clone(), reason: resp.error }
+    }
+    ActuationOutcome {
+        ok: true,
+        op: act,
+        response_json: resp.result_json,
+        audit_rule: "tier_b_actuated",
+    }
+}
+
+pub fn revoke_tier_b_over_culd(move token: TierBToken) -> bool needs { CuldTransport } fails { TransportError, ProtocolError } {
+    let TierBToken {
+        token: tok,
+        scope_hash: _,
+        expires_at_ms: _,
+        request_id: _,
+        action: _,
+        target: _,
+        approved_by: _,
+        issued_at_ms: _,
+    } = move token
+    let params: str = "{\"token\":\""
+    params.push(json_escape_str(tok))
+    params.push("\"}")
+    let wire: str = encode_culd_request(CuldRequest {
+        v: CULD_IPC_VERSION,
+        id: "tb_rev_1",
+        op: "tier_b_revoke",
+        params_json: params,
+    })?
+    let resp_line: str = CuldTransport.roundtrip(wire)?
+    let resp: CuldResponse = decode_culd_response(resp_line)?
+    resp.ok
+}

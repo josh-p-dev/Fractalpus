@@ -241,7 +241,11 @@ def test_org_bus_launch_one_happy_path_and_repo_root_project_id(
     assert isinstance(payload["model"], str) and payload["model"]
     org_bus.validate_child_model(payload["model"], allow_l0=False, cwd=repo)
     assert payload["tags"] == ["l2", "qa"]
-    assert payload["prompt"] == [{"text": "/swarm\n# Task\nDo work.\n"}]
+    assert isinstance(payload["prompt"], list) and len(payload["prompt"]) == 1
+    prompt_text = payload["prompt"][0]["text"]
+    assert prompt_text.startswith("/swarm\n# Task\nDo work.\n")
+    assert "## Closeout Protocol (PUSH — NEVER POLL)" in prompt_text
+    assert 'Recipient="cid-l1-parent"' in prompt_text
     pin_calls = [(m, p) for m, p in calls if m == "UpdateConversation"]
     assert len(pin_calls) == 1
     assert pin_calls[0][1]["annotations"]["pinned"] is False

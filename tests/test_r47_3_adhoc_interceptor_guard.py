@@ -444,7 +444,7 @@ def test_zero_false_positives_on_benign_and_canonical_commands(
 @pytest.mark.parametrize("separator", [";", "&&", "||", "|", "&", "\n"])
 @pytest.mark.parametrize("suffix", [
     r"Get-Content .ops\shifts\DONE.json | ConvertFrom-Json",
-    r"Get-ChildItem .ops\shifts",
+    r"Get-Content .ops\shifts\active.json | ConvertFrom-Json",
 ])
 def test_canonical_prefix_does_not_exempt_chain(
     smartscript_ws: Path, separator: str, suffix: str,

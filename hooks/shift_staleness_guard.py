@@ -664,7 +664,7 @@ _GIT_COMMIT_SAFE_BOOL_FLAGS = frozenset({
 
 
 def _is_safe_explicit_pathspec(pathspec: str) -> bool:
-    """Return True when pathspec is an explicit non-wildcard file/dir path (blocks `.`, `*`, `:(top)`)."""
+    """Return True when pathspec is an explicit non-wildcard file/dir path (blocks `.`, `*`, `foo/..`, `:(top)`)."""
     cleaned = pathspec.strip()
     if not cleaned:
         return False
@@ -674,8 +674,20 @@ def _is_safe_explicit_pathspec(pathspec: str) -> bool:
         return False
     if any(ch in cleaned for ch in ("*", "?", "[")):
         return False
-    norm_slashes = cleaned.replace("\\", "/").rstrip("/")
-    if norm_slashes in ("", ".", ".."):
+    norm_slashes = cleaned.replace("\\", "/")
+    if norm_slashes.startswith("/") or re.match(r"^[A-Za-z]:[/\\]?$", cleaned):
+        return False
+    if re.match(r"^[A-Za-z]:", norm_slashes):
+        drive_rest = [p for p in norm_slashes[2:].split("/") if p]
+        if not drive_rest or any(p == ".." for p in drive_rest):
+            return False
+        if not [p for p in drive_rest if p != "."]:
+            return False
+    parts = [p for p in norm_slashes.split("/") if p]
+    if not parts or any(p == ".." for p in parts):
+        return False
+    collapsed = [p for p in parts if p != "."]
+    if not collapsed:
         return False
     return True
 
@@ -695,8 +707,6 @@ def _is_allowed_closeout_git_segment(tokens: list[str]) -> bool:
         raw = tokens[idx]
         unq = _shell_split.strip_shell_quotes(raw)
         low = unq.lower()
-        if raw.startswith(('"', "'")):
-            return False
         if low in ("--no-pager", "--no-optional-locks"):
             idx += 1
             continue
@@ -722,10 +732,10 @@ def _is_allowed_closeout_git_segment(tokens: list[str]) -> bool:
         after_double_dash = False
         for raw in args:
             unq = _shell_split.strip_shell_quotes(raw)
-            if not after_double_dash and raw == "--":
+            if not after_double_dash and unq == "--":
                 after_double_dash = True
                 continue
-            if not after_double_dash and not raw.startswith(('"', "'")) and unq.startswith("-"):
+            if not after_double_dash and unq.startswith("-"):
                 flag_head = unq.split("=", 1)[0]
                 if flag_head in _GIT_ADD_FORBIDDEN_FLAGS or flag_head.lower() in _GIT_ADD_FORBIDDEN_FLAGS:
                     return False
@@ -753,11 +763,11 @@ def _is_allowed_closeout_git_segment(tokens: list[str]) -> bool:
         while j < m:
             raw = args[j]
             unq = _shell_split.strip_shell_quotes(raw)
-            if not after_double_dash and raw == "--":
+            if not after_double_dash and unq == "--":
                 after_double_dash = True
                 j += 1
                 continue
-            if not after_double_dash and not raw.startswith(('"', "'")) and unq.startswith("-"):
+            if not after_double_dash and unq.startswith("-"):
                 flag_head = unq.split("=", 1)[0]
                 if flag_head in _GIT_COMMIT_FORBIDDEN_FLAGS or flag_head.lower() in _GIT_COMMIT_FORBIDDEN_FLAGS:
                     return False

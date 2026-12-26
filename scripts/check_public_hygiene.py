@@ -500,11 +500,12 @@ def _discover_repo_files(repo_root: Path) -> list[str]:
         except (OSError, subprocess.SubprocessError):
             pass
 
+    walk_exclude_dirs = _FALLBACK_EXCLUDE_DIRS - {".ops"}
     discovered: list[str] = []
     for dirpath, dirnames, filenames in os.walk(repo_root):
         dirnames[:] = sorted(
             d for d in dirnames
-            if d not in _FALLBACK_EXCLUDE_DIRS and not d.endswith(".egg-info")
+            if d not in walk_exclude_dirs and not d.endswith(".egg-info")
         )
         base = Path(dirpath)
         for name in sorted(filenames):
@@ -512,16 +513,8 @@ def _discover_repo_files(repo_root: Path) -> list[str]:
             if not file_path.is_file():
                 continue
             rel = file_path.relative_to(repo_root).as_posix()
-            discovered.append(rel)
-    captures_dir = repo_root / ".ops" / "captures"
-    if captures_dir.is_dir():
-        for dirpath, dirnames, filenames in os.walk(captures_dir):
-            dirnames[:] = sorted(dirnames)
-            base = Path(dirpath)
-            for name in sorted(filenames):
-                file_path = base / name
-                if file_path.is_file():
-                    discovered.append(file_path.relative_to(repo_root).as_posix())
+            if not _is_excluded_repo_path(rel) or _is_hard_privacy_rail_path(rel):
+                discovered.append(rel)
     return sorted(set(discovered))
 
 

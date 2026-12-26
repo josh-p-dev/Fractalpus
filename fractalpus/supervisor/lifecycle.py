@@ -715,9 +715,32 @@ def retire_conversation_tree(
     effective_repo_root = str(repo_root or "").strip()
     if not effective_repo_root and isinstance(manifest, dict):
         effective_repo_root = str(manifest.get("repo_root") or "").strip()
-    effective_shifts_dir = str(shifts_dir or "").strip()
-    if not effective_shifts_dir and isinstance(manifest, dict):
-        effective_shifts_dir = str(manifest.get("shifts_dir") or "").strip()
+    if not effective_repo_root and str(manifest_path or "").strip():
+        mp_meta = pathlib.Path(str(manifest_path)).resolve()
+        if mp_meta.is_file():
+            loaded_meta = _read_json_dict_quiet(mp_meta)
+            if isinstance(loaded_meta, dict):
+                effective_repo_root = str(loaded_meta.get("repo_root") or "").strip()
+    repo_root_hint: pathlib.Path | None = (
+        pathlib.Path(effective_repo_root) if effective_repo_root else None
+    )
+    raw_effective_shifts_dir = str(shifts_dir or "").strip()
+    if not raw_effective_shifts_dir and isinstance(manifest, dict):
+        raw_effective_shifts_dir = str(manifest.get("shifts_dir") or "").strip()
+    if not raw_effective_shifts_dir and str(manifest_path or "").strip():
+        mp_meta = pathlib.Path(str(manifest_path)).resolve()
+        if mp_meta.is_file():
+            loaded_meta = _read_json_dict_quiet(mp_meta)
+            if isinstance(loaded_meta, dict):
+                raw_effective_shifts_dir = str(loaded_meta.get("shifts_dir") or "").strip()
+    resolved_explicit_sdir: pathlib.Path | None = (
+        _resolve_path_against(raw_effective_shifts_dir, repo_root_hint)
+        if raw_effective_shifts_dir
+        else None
+    )
+    effective_shifts_dir = (
+        str(resolved_explicit_sdir) if resolved_explicit_sdir is not None else ""
+    )
     excluded_set = {str(x or "").strip() for x in (exclude_cids or ()) if str(x or "").strip()}
     if str(root_cid or "").strip() in excluded_set:
         excluded_res: dict[str, Any] = {
@@ -736,7 +759,7 @@ def retire_conversation_tree(
 
     if not force and (bool(str(drain_custodian_cid or "").strip()) or drain_if_busy):
         liveness_fn = check_child_liveness_fn or check_child_liveness
-        sdir_arg: pathlib.Path | None = pathlib.Path(effective_shifts_dir) if effective_shifts_dir else None
+        sdir_arg: pathlib.Path | None = resolved_explicit_sdir
         liveness = liveness_fn(root_cid, sdir_arg)
         if isinstance(liveness, dict) and liveness.get("busy"):
             cards_updated = _stamp_retired_shift_cards(
@@ -775,8 +798,8 @@ def retire_conversation_tree(
         skipped_shift_successors: list[str] = []
         desc_cids = discover_descendant_cids(
             root_cid,
-            shifts_dir=shifts_dir,
-            repo_root=repo_root,
+            shifts_dir=effective_shifts_dir,
+            repo_root=effective_repo_root,
             manifest_path=manifest_path,
             manifest=manifest,
             resolve_shifts_dir_fn=resolve_shifts_dir_fn,
@@ -787,17 +810,22 @@ def retire_conversation_tree(
         target_desc_cids = [cid for cid in desc_cids if cid not in excluded_set]
 
         resolved_sdir: pathlib.Path | None = None
-        if shifts_dir:
-            sdir_path = pathlib.Path(shifts_dir)
-            if sdir_path.is_dir():
-                resolved_sdir = sdir_path
+        if resolved_explicit_sdir is not None:
+            if resolved_explicit_sdir.is_dir():
+                resolved_sdir = resolved_explicit_sdir
         elif resolve_shifts_dir_fn is not None:
             try:
-                resolved_sdir = resolve_shifts_dir_fn(manifest, shifts_dir=shifts_dir, repo_root=repo_root)
+                resolved_sdir = resolve_shifts_dir_fn(
+                    manifest,
+                    shifts_dir=effective_shifts_dir,
+                    repo_root=effective_repo_root,
+                )
             except TypeError:
                 try:
-                    ws = pathlib.Path(repo_root) if repo_root else None
-                    resolved_sdir = resolve_shifts_dir_fn(ws_root=ws, explicit_shifts_dir=shifts_dir or None)
+                    resolved_sdir = resolve_shifts_dir_fn(
+                        ws_root=repo_root_hint,
+                        explicit_shifts_dir=effective_shifts_dir or None,
+                    )
                 except Exception:
                     resolved_sdir = None
             except Exception:

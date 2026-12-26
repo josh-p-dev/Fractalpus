@@ -564,7 +564,7 @@ _STATUS_ARTIFACT_RE = re.compile(
     r"(?i)(?:\.ops[/\\]shifts|\bshifts\b|CURRENT\.md|MISSION\.json|DONE\.json|pcp_card)"
 )
 _PS_STATUS_INSPECT_RE = re.compile(
-    r"(?i)(?:Get-Content\b.*(?:shifts|DONE\.json|CURRENT\.md|MISSION\.json|pcp_card).*ConvertFrom-Json|(?:shifts|DONE\.json|CURRENT\.md|MISSION\.json|pcp_card).*Get-Content\b.*ConvertFrom-Json)"
+    r"(?i)(?:\b(?:Get-Content|gc)\b.*(?:shifts|DONE\.json|CURRENT\.md|MISSION\.json|pcp_card).*ConvertFrom-Json|(?:shifts|DONE\.json|CURRENT\.md|MISSION\.json|pcp_card).*\b(?:Get-Content|gc)\b.*ConvertFrom-Json)"
 )
 _POLL_STATUS_TARGET_RE = re.compile(r"(?i)(?:DONE\.json|\.ops[/\\]shifts)")
 
@@ -572,7 +572,7 @@ _POLL_STATUS_TARGET_RE = re.compile(r"(?i)(?:DONE\.json|\.ops[/\\]shifts)")
 _LINE_COUNT_RE = re.compile(r"(?i)\b(?:Measure-Object\s+-Line|wc\s+-l)\b")
 _ARCH_SCAN_TOOL_RE = re.compile(r"(?i)\b(?:ast\.parse\b|os\.walk\b|rglob\s*\()")
 _ARCH_SCAN_INTENT_RE = re.compile(
-    r"(?i)(?:\bmonolith|\bgod[-_ ]?file|\bloc\b|\blines\b|\bimports\b|\bimport\s+ast\b|\bast\.parse\b|\bsymbol|\bcoupling)"
+    r"(?i)(?:\bmonolith|\bgod[-_ ]?file|\bloc\b|\blines\b|\bsplitlines\b|\bimports\b|\bimport\s+ast\b|\bast\.parse\b|\bsymbol|\bcoupling)"
 )
 _CODE_GLOB_RE = re.compile(r"(?i)\*\.(?:py|ts|tsx|js|jsx|rs|go|blood)\b")
 

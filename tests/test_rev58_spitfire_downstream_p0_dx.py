@@ -509,11 +509,20 @@ def test_red_shift_staleness_allows_safe_closeout_git_and_blocks_unsafe_mutation
     ):
         assert run_cmd_decision(allowed_cmd) == {}, f"Expected ALLOW on RED for: {allowed_cmd}"
 
-    # Unsafe git commands, wildcards, bypass flags, and non-rotation launches MUST stay HARD-BLOCKED:
+    # Unsafe git commands, wildcards, quoted flags, normalized-dot paths, bypass flags,
+    # and non-rotation launches MUST stay HARD-BLOCKED:
     for blocked_cmd in (
         "git add -A",
         "git add --all",
+        'git add "--all"',
+        'git add "-A"',
         "git add .",
+        "git add ./",
+        "git add ././",
+        "git add src/..",
+        "git add foo/../bar",
+        "git add C:.",
+        "git add C:./",
         "git add -- .",
         "git add -u",
         "git add -f .env",
@@ -521,11 +530,14 @@ def test_red_shift_staleness_allows_safe_closeout_git_and_blocks_unsafe_mutation
         "git add src/*.py",
         "git add",
         'git commit --no-verify -m "done"',
+        'git commit "--no-verify" -m "done"',
         'git commit -n -m "done"',
         'git commit -nm "done"',
         'git commit --amend -m "done"',
+        'git commit "--amend" -m "done"',
         'git commit -a -m "done"',
         'git commit -am "done"',
+        'git commit -m "done" .',
         'git -c core.hooksPath=/dev/null commit -m "done"',
         "git push --force origin main",
         "fractalpus bus launch-sniper --role builder",
@@ -607,13 +619,20 @@ def test_adhoc_interceptor_allows_readonly_dir_and_grep_but_blocks_parsers_and_a
         dec = evaluate_shell_command(benign_cmd, ws_root=ws)
         assert dec.action == "allow", f"Unexpected intercept on {benign_cmd!r}: {dec}"
 
-    # Status JSON parsers, polling loops, AST monolith scans, and LOC scans MUST still be blocked:
+    # Status JSON parsers (including `gc` alias), polling loops, AST monolith scans,
+    # and LOC / `splitlines()` scans MUST still be blocked:
     for intercepted_cmd, expected_rule in (
         ("Get-Content .ops/shifts/x.json | ConvertFrom-Json", "fractalpus-status"),
+        ("gc .ops/shifts/x.json | ConvertFrom-Json", "fractalpus-status"),
         ("Get-ChildItem .ops/shifts | Get-Content | ConvertFrom-Json", "fractalpus-status"),
+        ("gci .ops/shifts | gc | ConvertFrom-Json", "fractalpus-status"),
         ("while ($true) { Get-ChildItem .ops/shifts; Start-Sleep 5 }", "fractalpus-status"),
         (
             "python -c \"import ast, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('.').rglob('*.py')]\"",
+            "fractalpus-architect-scan",
+        ),
+        (
+            "python -c \"from pathlib import Path; [print(len(p.read_text().splitlines()), p) for p in Path('.').rglob('*.py')]\"",
             "fractalpus-architect-scan",
         ),
         ("wc -l src/*.py", "fractalpus-architect-scan"),
@@ -698,3 +717,300 @@ def test_init_writes_and_idempotently_updates_ops_gitignore(tmp_path: Path) -> N
     rc2 = init_cell.cmd_init(args)
     assert rc2 == 0
     assert ops_gi.read_text(encoding="utf-8") == first_content
+
+
+# ---------------------------------------------------------------------------
+# 7. Shift-2 Astra Regression Suite (P1 #1-#4 & P2 #6)
+# ---------------------------------------------------------------------------
+
+
+def test_rebind_never_steals_already_adopted_successor_and_deduplicates_notifications(
+    tmp_path: Path,
+) -> None:
+    # 7a. Already-adopted successor B under `other` must NOT be stolen by rebinding `old` -> `new`.
+    shifts_a = tmp_path / "shifts_adopted"
+    shifts_a.mkdir(parents=True, exist_ok=True)
+    (shifts_a / "child-a.json").write_text(
+        json.dumps(
+            {
+                "conversation_id": "child-a",
+                "parent_conversation_id": "parent-old",
+                "slot": "l1-video",
+                "status": "retired",
+                "retired": True,
+                "active": False,
+                "successor_cid": "child-b",
+            }
+        ),
+        encoding="utf-8",
+    )
+    b_card = shifts_a / "child-b.json"
+    b_card.write_text(
+        json.dumps(
+            {
+                "conversation_id": "child-b",
+                "predecessor_cid": "child-a",
+                "parent_conversation_id": "parent-other",
+                "slot": "l1-video",
+                "status": "active",
+                "active": True,
+                "retired": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    notified_a: list[str] = []
+    res_a, rc_a = sup_cards.rebind_children(
+        from_parent_cid="parent-old",
+        new_parent_cid="parent-new",
+        shifts_dir=str(shifts_a),
+        send_msg_fn=lambda cid, _msg: (notified_a.append(cid) or {"ok": True}),
+    )
+    assert rc_a == 0, res_a
+    assert res_a["rebound"] == []
+    assert notified_a == []
+    assert any(
+        s["conversation_id"] == "child-b" and s["reason"] == "already_adopted"
+        for s in res_a["skipped"]
+    ), res_a["skipped"]
+    assert json.loads(b_card.read_text(encoding="utf-8"))["parent_conversation_id"] == "parent-other"
+
+    # 7b. Both retired A->B and live B under `parent-old` -> deduplicated to 1 notification.
+    shifts_dup = tmp_path / "shifts_dup"
+    shifts_dup.mkdir(parents=True, exist_ok=True)
+    (shifts_dup / "child-a.json").write_text(
+        json.dumps(
+            {
+                "conversation_id": "child-a",
+                "parent_conversation_id": "parent-old",
+                "slot": "l1-video",
+                "status": "retired",
+                "retired": True,
+                "active": False,
+                "successor_cid": "child-b",
+            }
+        ),
+        encoding="utf-8",
+    )
+    dup_b_card = shifts_dup / "child-b.json"
+    dup_b_card.write_text(
+        json.dumps(
+            {
+                "conversation_id": "child-b",
+                "predecessor_cid": "child-a",
+                "parent_conversation_id": "parent-old",
+                "slot": "l1-video",
+                "status": "active",
+                "active": True,
+                "retired": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    dry_res, dry_rc = sup_cards.rebind_children(
+        from_parent_cid="parent-old",
+        new_parent_cid="parent-new",
+        shifts_dir=str(shifts_dup),
+        dry_run=True,
+    )
+    assert dry_rc == 0, dry_res
+    assert dry_res["would_notify"] == ["child-b"]
+    assert len(dry_res["rebound"]) == 1
+
+    notified_dup: list[str] = []
+    live_res, live_rc = sup_cards.rebind_children(
+        from_parent_cid="parent-old",
+        new_parent_cid="parent-new",
+        shifts_dir=str(shifts_dup),
+        send_msg_fn=lambda cid, _msg: (notified_dup.append(cid) or {"ok": True}),
+    )
+    assert live_rc == 0, live_res
+    assert notified_dup == ["child-b"]
+    assert json.loads(dup_b_card.read_text(encoding="utf-8"))["parent_conversation_id"] == "parent-new"
+
+
+def test_rebind_rebuilds_live_state_from_retired_predecessor_for_repeated_rebinds_and_predecessor_cid(
+    tmp_path: Path,
+) -> None:
+    shifts_dir = tmp_path / "shifts"
+    shifts_dir.mkdir(parents=True, exist_ok=True)
+    lane_dir = tmp_path / "lane_video"
+    lane_dir.mkdir(parents=True, exist_ok=True)
+
+    cid_s1 = "l1-vid-s1"
+    cid_s2 = "l1-vid-s2"
+    # Predecessor index `<shifts_dir>/<cid_s1>.json` is intentionally ABSENT (Astra P1 #3):
+    # live Shift 2 declares canonical `predecessor_cid` matching `scripts/pcp_engine.py`.
+    s2_payload = {
+        "conversation_id": cid_s2,
+        "predecessor_cid": cid_s1,
+        "parent_conversation_id": "l0-s1",
+        "slot": "l1-video",
+        "title": "[L1] Video Engine Shift 2",
+        "status": "active",
+        "active": True,
+        "retired": False,
+        "output_dir": str(lane_dir),
+    }
+    shared_card = lane_dir / "pcp_card.json"
+    shared_card.write_text(json.dumps(s2_payload), encoding="utf-8")
+    s2_index = shifts_dir / f"{cid_s2}.json"
+    s2_index.write_text(json.dumps(s2_payload), encoding="utf-8")
+
+    # Manifest entry carries retired predecessor metadata (Astra P1 #2).
+    manifest_path = tmp_path / "manifest.json"
+    out_manifest_path = tmp_path / "out_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "parent_conversation_id": "l0-s1",
+                "conversations": [
+                    {
+                        "slot": "l1-video",
+                        "conversation_id": cid_s1,
+                        "parent_conversation_id": "l0-s1",
+                        "title": "[SHIFT-ENDED] [L1] Video Engine Shift 1",
+                        "status": "retired",
+                        "retired": True,
+                        "retired_utc": "2026-12-26T20:00:00Z",
+                        "archived": True,
+                        "active": False,
+                        "retired_by": "l0-s1",
+                        "retire_reason": "shift_rotation",
+                        "output_dir": str(lane_dir),
+                        "pcp_card_path": str(shared_card),
+                        "pcp_card_indices": [str(shifts_dir / f"{cid_s1}.json")],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    notified_1: list[str] = []
+    res1, rc1 = sup_cards.rebind_children(
+        manifest_path=manifest_path,
+        out_manifest_path=out_manifest_path,
+        new_parent_cid="l0-s2",
+        shifts_dir=str(shifts_dir),
+        send_msg_fn=lambda cid, _msg: (notified_1.append(cid) or {"ok": True}),
+    )
+    assert rc1 == 0, res1
+    assert notified_1 == [cid_s2]
+    assert res1["warnings"] == [], res1["warnings"]
+
+    for mpath in (manifest_path, out_manifest_path):
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        entry = mdata["conversations"][0]
+        assert entry["conversation_id"] == cid_s2
+        assert entry["parent_conversation_id"] == "l0-s2"
+        assert entry["status"] == "active"
+        assert entry["active"] is True
+        for stale_key in ("retired", "retired_utc", "archived", "successor_cid", "retired_by", "retire_reason"):
+            assert stale_key not in entry, (mpath.name, stale_key, entry)
+        assert all(cid_s1 not in p for p in entry.get("pcp_card_indices", [])), entry
+
+    # Second rebind (`l0-s2` -> `l0-s3`) MUST succeed on the updated manifest (never `inactive_status`).
+    notified_2: list[str] = []
+    res2, rc2 = sup_cards.rebind_children(
+        manifest_path=manifest_path,
+        new_parent_cid="l0-s3",
+        shifts_dir=str(shifts_dir),
+        send_msg_fn=lambda cid, _msg: (notified_2.append(cid) or {"ok": True}),
+    )
+    assert rc2 == 0, res2
+    assert notified_2 == [cid_s2]
+    assert res2["skipped"] == [], res2["skipped"]
+    assert json.loads(s2_index.read_text(encoding="utf-8"))["parent_conversation_id"] == "l0-s3"
+
+
+def test_relative_shifts_dir_retire_isolated_to_repo_root_not_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_cwd = tmp_path / "wt_cwd"
+    wt_target = tmp_path / "wt_target"
+    cid = "cid-two-worktrees-2588"
+    for wt in (wt_cwd, wt_target):
+        sdir = wt / ".ops" / "shifts"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / f"{cid}.json").write_text(
+            json.dumps(
+                {
+                    "conversation_id": cid,
+                    "status": "active",
+                    "active": True,
+                    "retired": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    monkeypatch.chdir(wt_cwd)
+    seen_liveness_dirs: list[Path | None] = []
+
+    def fake_liveness(_cid: str, sdir: Path | None) -> dict[str, Any]:
+        seen_liveness_dirs.append(sdir)
+        return {"busy": False}
+
+    def fake_cs(method: str, _payload: dict[str, Any]) -> dict[str, Any]:
+        if method == "GetConversation":
+            return {"conversation": {"annotations": {"title": "Target Shift"}}}
+        return {"ok": True}
+
+    res = sup_lifecycle.retire_conversation_tree(
+        cid,
+        archive=True,
+        recursive=True,
+        shifts_dir=".ops/shifts",
+        repo_root=str(wt_target),
+        drain_if_busy=True,
+        check_child_liveness_fn=fake_liveness,
+        call_cs_fn=fake_cs,
+    )
+    target_card = (wt_target / ".ops" / "shifts" / f"{cid}.json").resolve()
+    cwd_card = (wt_cwd / ".ops" / "shifts" / f"{cid}.json").resolve()
+
+    assert seen_liveness_dirs == [(wt_target / ".ops" / "shifts").resolve()]
+    updated_resolved = {Path(p).resolve() for p in res["cards_updated"]}
+    assert updated_resolved == {target_card}
+    assert json.loads(target_card.read_text(encoding="utf-8"))["retired"] is True
+    assert json.loads(cwd_card.read_text(encoding="utf-8"))["retired"] is False
+    assert json.loads(cwd_card.read_text(encoding="utf-8"))["active"] is True
+
+
+def test_public_hygiene_non_git_fallback_discovers_all_hard_privacy_rail_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_downstream_git_repo(tmp_path / "spitfire_git_fail", is_self_flag=False)
+    protected_paths = (
+        ".ops/captures/root_leak.png",
+        "nested/.ops/captures/sub_leak.png",
+        ".ops/tmp/frame.cul-capture.png",
+        ".ops/DevToolsActivePort",
+        ".ops/browser-profile/Cookies",
+    )
+    for rel in protected_paths:
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"private-artifact")
+    # Normal `.ops` runtime file must remain excluded from scanning.
+    synthetic_local_path = "C:" + "\\Users\\" + "alice_local\\should_be_ignored\n"
+    (repo / ".ops" / "CURRENT.md").write_text(synthetic_local_path, encoding="utf-8")
+
+    # Simulate git ls-files failure to force the filesystem-walk fallback.
+    def fail_check_output(*_args: Any, **_kwargs: Any) -> bytes:
+        raise OSError("simulated git failure")
+
+    monkeypatch.setattr(check_public_hygiene.subprocess, "check_output", fail_check_output)
+
+    discovered = set(check_public_hygiene._discover_repo_files(repo))
+    assert set(protected_paths).issubset(discovered), discovered
+    assert ".ops/CURRENT.md" not in discovered
+
+    report = check_public_hygiene.scan_repo(repo)
+    assert report["ok"] is False
+    flagged = {f["path"] for f in report["findings"]}
+    assert set(protected_paths).issubset(flagged), report["findings"]
+    assert ".ops/CURRENT.md" not in flagged

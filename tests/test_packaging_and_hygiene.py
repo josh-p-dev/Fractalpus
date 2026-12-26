@@ -470,6 +470,9 @@ def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
         legacy_licenses = [n for n in names if n.endswith(".data/data/share/fractalpus/LICENSE")]
         assert len(legacy_licenses) == 1, legacy_licenses
         assert zf.read(legacy_licenses[0]) == license_bytes
+        mcp_config = (REPO_ROOT / "mcp_config.json").read_bytes()
+        assert zf.read("fractalpus/_plugin_root/mcp_config.json") == mcp_config
+        assert zf.read(legacy_licenses[0].removesuffix("LICENSE") + "mcp_config.json") == mcp_config
         for hook_name in expected_hooks:
             assert f"fractalpus/_plugin_root/hooks/{hook_name}" in names
             assert any(
@@ -501,6 +504,8 @@ def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
 
     with tarfile.open(sdists[0], "r:gz") as tf:
         sdist_names = tf.getnames()
+        member = tf.extractfile(f"{sdists[0].name.removesuffix('.tar.gz')}/mcp_config.json")
+        assert member is not None and member.read() == mcp_config
         leaked_sdist = [n for n in sdist_names if any(m in n for m in forbidden)]
         assert leaked_sdist == [], leaked_sdist
         assert any(n.endswith("/scripts/fractalpus_cli.py") for n in sdist_names)

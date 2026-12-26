@@ -1,0 +1,782 @@
+// Fractalpus Lifecycle — deterministic unit & integration tests.
+// Pure safe Blood v0.0.23. Zero mocks/TDD_THEATER: uses real MemFs, Stdio.Capture,
+// Random.Fixed, Env.Test, Process.Test, and crate effect layers.
+namespace fractalpus_lifecycle
+
+// --- Test constants & small helpers ---
+
+const TEST_SHA_GOOD: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const TEST_SHA_POISON: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+const TEST_REPO: str = "josh-p-dev/Fractalpus"
+const TEST_TAG: str = "v0.2.0"
+
+priv fn t_write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+}
+
+priv fn t_read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn t_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn t_str_vec_contains(items: Vec<str>, target: str) -> bool {
+    let n = items.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if items[i] == target {
+            return true
+        }
+        continue(i + 1u64)
+    }
+    false
+}
+
+priv fn t_find_check(checks: Vec<DoctorCheck>, name: str) -> Option<DoctorCheck> {
+    let n = checks.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if checks[i].name == name {
+            return .Some(checks[i].clone())
+        }
+        continue(i + 1u64)
+    }
+    .None
+}
+
+priv fn t_asset_name() -> str {
+    default_asset_name(TEST_TAG, detect_os_name())
+}
+
+priv fn t_upgrade_opts(check_only: bool, dry_run: bool) -> UpgradeOptions {
+    UpgradeOptions {
+        repo: TEST_REPO,
+        tag: TEST_TAG,
+        current_version: "v0.1.0",
+        install_root: "bin",
+        bin_name: "fractalpus.exe",
+        check_only: check_only,
+        dry_run: dry_run,
+        json_out: false,
+    }
+}
+
+priv fn t_make_https_map(sums_body: str, asset_body: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let asset = t_asset_name()
+    let m: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
+    m.insert("https://api.github.com/repos/${TEST_REPO}/releases/latest", "{\"tag_name\":\"${TEST_TAG}\"}")
+    m.insert("https://github.com/${TEST_REPO}/releases/download/${TEST_TAG}/SHA256SUMS.txt", sums_body.clone())
+    m.insert("https://github.com/${TEST_REPO}/releases/download/${TEST_TAG}/${asset}", asset_body.clone())
+    m
+}
+
+priv fn t_make_hash_map(path: str, digest: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
+    m.insert(path.clone(), digest.clone())
+    m
+}
+
+priv fn t_seed_healthy_repo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/.ops/smartscripts")?
+    t_write_text(
+        "${root}/.ops/fractalpus.json",
+        "{\n  \"schema_version\": \"1.0\",\n  \"models\": { \"l0\": \"gemini-4-neon-xhigh\", \"l1\": \"gemini-4-neon-medium\", \"worker\": \"gemini-helium-medium\" },\n  \"federation\": { \"consent_state\": \"unasked\" }\n}\n",
+    )?
+    t_write_text(
+        "${root}/.ops/MISSION.json",
+        "{\n  \"schema_version\": \"1.0\",\n  \"status\": \"active\",\n  \"scope_repo\": \"josh-p-dev/Fractalpus\",\n  \"superseded_by\": null\n}\n",
+    )?
+    t_write_text(
+        "${root}/hooks.json",
+        "{\n  \"fractalpus-pre-tool-use\": { \"enabled\": true, \"PreToolUse\": [{ \"type\": \"command\", \"command\": \"fractalpus hook pre-tool-use\" }] }\n}\n",
+    )?
+}
+
+// ============================================================================
+// 1. Poisoned SHA-256 rejection
+// ============================================================================
+
+test "upgrade_rejects_poisoned_sha256" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("bin")?
+        t_write_text("bin/fractalpus.exe", "LIVE_V1_BYTES")?
+
+        let asset = t_asset_name()
+        let sums = "${TEST_SHA_GOOD}  ${asset}\n"
+        let https_map = t_make_https_map(sums, "POISONED_V2_BYTES")?
+        let hash_map = t_make_hash_map("bin/.staging/fractalpus.exe", TEST_SHA_POISON)?
+        let empty_fails: Vec<str> = []
+
+        provide {
+            ExternalHttps.Mock(https_map),
+            AuditedCrypto.Fixed(hash_map),
+            CanaryRunner.Fixed(true, empty_fails, true),
+        } {
+            let got_integrity = false
+            try {
+                let _r = run_upgrade(t_upgrade_opts(false, false))?
+            } catch {
+                LifecycleError.IntegrityMismatch { .. } => {
+                    got_integrity = true
+                },
+                LifecycleError.IoError { .. }
+                | LifecycleError.CryptoError { .. }
+                | LifecycleError.NetworkError { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => {
+                    got_integrity = false
+                },
+            }
+            assert got_integrity
+        }
+
+        // Staged file must be deleted and live binary untouched byte-for-byte.
+        assert !t_exists("bin/.staging/fractalpus.exe")
+        assert t_read_text("bin/fractalpus.exe")? == "LIVE_V1_BYTES"
+    }
+}
+
+// ============================================================================
+// 2. Missing SHA-256 entry rejection
+// ============================================================================
+
+test "upgrade_rejects_missing_sha256_entry" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("bin")?
+        t_write_text("bin/fractalpus.exe", "LIVE_V1_ORIGINAL")?
+
+        let sums = "${TEST_SHA_GOOD}  some-other-platform.bin\n"
+        let https_map = t_make_https_map(sums, "NEW_V2_BYTES")?
+        let hash_map = t_make_hash_map("bin/.staging/fractalpus.exe", TEST_SHA_GOOD)?
+        let empty_fails: Vec<str> = []
+
+        provide {
+            ExternalHttps.Mock(https_map),
+            AuditedCrypto.Fixed(hash_map),
+            CanaryRunner.Fixed(true, empty_fails, true),
+        } {
+            let got_integrity = false
+            try {
+                let _r = run_upgrade(t_upgrade_opts(false, false))?
+            } catch {
+                LifecycleError.IntegrityMismatch { .. } => {
+                    got_integrity = true
+                },
+                LifecycleError.IoError { .. }
+                | LifecycleError.CryptoError { .. }
+                | LifecycleError.NetworkError { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => {
+                    got_integrity = false
+                },
+            }
+            assert got_integrity
+        }
+
+        assert t_read_text("bin/fractalpus.exe")? == "LIVE_V1_ORIGINAL"
+    }
+}
+
+// ============================================================================
+// 3. Malformed SHA-256 hex rejection
+// ============================================================================
+
+test "parse_sha256sums_ignores_malformed_hex" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let asset = t_asset_name()
+        let bad_sums = "not-hex-at-all  ${asset}\nzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  ${asset}\n012345  short.bin\n# comment line\n"
+        let parsed = parse_sha256sums(bad_sums)?
+        assert std.SecureMap.get_view_str<str>(parsed, asset).is_none()
+        assert std.SecureMap.get_view_str<str>(parsed, "short.bin").is_none()
+
+        // Full upgrade pipeline must fail closed on malformed SHA256SUMS.txt.
+        std.sys.Fs.make_dir_all("bin")?
+        t_write_text("bin/fractalpus.exe", "LIVE_SAFE")?
+        let https_map = t_make_https_map(bad_sums, "NEW_V2")?
+        let hash_map = t_make_hash_map("bin/.staging/fractalpus.exe", TEST_SHA_GOOD)?
+        let empty_fails: Vec<str> = []
+
+        provide {
+            ExternalHttps.Mock(https_map),
+            AuditedCrypto.Fixed(hash_map),
+            CanaryRunner.Fixed(true, empty_fails, true),
+        } {
+            let got_integrity = false
+            try {
+                let _r = run_upgrade(t_upgrade_opts(false, false))?
+            } catch {
+                LifecycleError.IntegrityMismatch { .. } => {
+                    got_integrity = true
+                },
+                LifecycleError.IoError { .. }
+                | LifecycleError.CryptoError { .. }
+                | LifecycleError.NetworkError { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => {
+                    got_integrity = false
+                },
+            }
+            assert got_integrity
+        }
+        assert t_read_text("bin/fractalpus.exe")? == "LIVE_SAFE"
+    }
+}
+
+// ============================================================================
+// 4. Pre-swap canary failure rejection (self-test false AND failed_canaries)
+// ============================================================================
+
+test "upgrade_rejects_preswap_canary_failures" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("bin")?
+        t_write_text("bin/fractalpus.exe", "LIVE_CANARY_GUARD")?
+
+        let asset = t_asset_name()
+        let sums = "${TEST_SHA_GOOD}  ${asset}\n"
+        let https_map = t_make_https_map(sums, "NEW_V2_BAD_CANARY")?
+        let hash_map = t_make_hash_map("bin/.staging/fractalpus.exe", TEST_SHA_GOOD)?
+        let empty_fails: Vec<str> = []
+
+        // Case A: self-test returns false
+        provide {
+            ExternalHttps.Mock(https_map.clone()),
+            AuditedCrypto.Fixed(hash_map.clone()),
+            CanaryRunner.Fixed(false, empty_fails, true),
+        } {
+            let got_canary = false
+            try {
+                let _r = run_upgrade(t_upgrade_opts(false, false))?
+            } catch {
+                LifecycleError.CanaryFailed { check, .. } => {
+                    got_canary = check == "self-test"
+                },
+                LifecycleError.IoError { .. }
+                | LifecycleError.CryptoError { .. }
+                | LifecycleError.NetworkError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => {
+                    got_canary = false
+                },
+            }
+            assert got_canary
+        }
+        assert !t_exists("bin/.staging/fractalpus.exe")
+        assert t_read_text("bin/fractalpus.exe")? == "LIVE_CANARY_GUARD"
+
+        // Case B: self-test passes, hook canaries fail
+        let bad_hooks: Vec<str> = ["hook_deny_force_push"]
+        provide {
+            ExternalHttps.Mock(https_map),
+            AuditedCrypto.Fixed(hash_map),
+            CanaryRunner.Fixed(true, bad_hooks, true),
+        } {
+            let got_hook_canary = false
+            try {
+                let _r = run_upgrade(t_upgrade_opts(false, false))?
+            } catch {
+                LifecycleError.CanaryFailed { check, .. } => {
+                    got_hook_canary = check == "hook-canaries"
+                },
+                LifecycleError.IoError { .. }
+                | LifecycleError.CryptoError { .. }
+                | LifecycleError.NetworkError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => {
+                    got_hook_canary = false
+                },
+            }
+            assert got_hook_canary
+        }
+        assert !t_exists("bin/.staging/fractalpus.exe")
+        assert t_read_text("bin/fractalpus.exe")? == "LIVE_CANARY_GUARD"
+    }
+}
+
+// ============================================================================
+// 5. Post-swap doctor failure -> automatic rollback
+// ============================================================================
+
+test "upgrade_rolls_back_on_post_swap_doctor_failure" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("bin")?
+        t_write_text("bin/fractalpus.exe", "KNOWN_GOOD_V1")?
+
+        let asset = t_asset_name()
+        let sums = "${TEST_SHA_GOOD}  ${asset}\n"
+        let https_map = t_make_https_map(sums, "BROKEN_DOCTOR_V2")?
+        let hash_map = t_make_hash_map("bin/.staging/fractalpus.exe", TEST_SHA_GOOD)?
+        let empty_fails: Vec<str> = []
+
+        provide {
+            ExternalHttps.Mock(https_map),
+            AuditedCrypto.Fixed(hash_map),
+            CanaryRunner.Fixed(true, empty_fails, false),
+        } {
+            let report = run_upgrade(t_upgrade_opts(false, false))?
+            assert !report.ok
+            assert report.swapped
+            assert report.rolled_back
+            assert report.sha256_verified
+            assert !report.canary_passed
+        }
+
+        // Restored byte-for-byte from .prev_known_good/
+        assert t_read_text("bin/fractalpus.exe")? == "KNOWN_GOOD_V1"
+        assert t_read_text("bin/.prev_known_good/fractalpus.exe")? == "KNOWN_GOOD_V1"
+    }
+}
+
+// ============================================================================
+// 6. Successful Windows-safe .exe -> .exe.old A/B swap
+// ============================================================================
+
+test "upgrade_ab_swap_preserves_old_and_prev_known_good" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("bin")?
+        t_write_text("bin/fractalpus.exe", "PREV_V1_BIN")?
+
+        let asset = t_asset_name()
+        let sums = "${TEST_SHA_GOOD}  ${asset}\n"
+        let https_map = t_make_https_map(sums, "NEW_V2_BIN")?
+        let hash_map = t_make_hash_map("bin/.staging/fractalpus.exe", TEST_SHA_GOOD)?
+        let empty_fails: Vec<str> = []
+
+        provide {
+            ExternalHttps.Mock(https_map),
+            AuditedCrypto.Fixed(hash_map),
+            CanaryRunner.Fixed(true, empty_fails, true),
+        } {
+            let report = run_upgrade(t_upgrade_opts(false, false))?
+            assert report.ok
+            assert report.swapped
+            assert !report.rolled_back
+            assert report.sha256_verified
+            assert report.canary_passed
+            assert report.target_tag == TEST_TAG
+        }
+
+        assert t_read_text("bin/fractalpus.exe")? == "NEW_V2_BIN"
+        assert t_read_text("bin/fractalpus.exe.old")? == "PREV_V1_BIN"
+        assert t_read_text("bin/.prev_known_good/fractalpus.exe")? == "PREV_V1_BIN"
+    }
+}
+
+// ============================================================================
+// 7. Upgrade --check and --dry-run (zero disk mutation)
+// ============================================================================
+
+test "upgrade_check_and_dry_run_make_zero_disk_mutations" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let https_map = t_make_https_map("", "")?
+        let hash_map: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
+        let empty_fails: Vec<str> = []
+
+        // Resolve latest tag from mock API (tag == "")
+        let check_opts = UpgradeOptions {
+            repo: TEST_REPO,
+            tag: "",
+            current_version: "v0.1.0",
+            install_root: "bin",
+            bin_name: "fractalpus.exe",
+            check_only: true,
+            dry_run: false,
+            json_out: false,
+        }
+        let dry_opts = UpgradeOptions {
+            repo: TEST_REPO,
+            tag: "",
+            current_version: "v0.1.0",
+            install_root: "bin",
+            bin_name: "fractalpus.exe",
+            check_only: false,
+            dry_run: true,
+            json_out: false,
+        }
+
+        provide {
+            ExternalHttps.Mock(https_map),
+            AuditedCrypto.Fixed(hash_map),
+            CanaryRunner.Fixed(true, empty_fails, true),
+        } {
+            let check_rep = run_upgrade(check_opts)?
+            assert check_rep.ok
+            assert check_rep.mode == "check"
+            assert check_rep.target_tag == TEST_TAG
+            assert !check_rep.swapped
+
+            let dry_rep = run_upgrade(dry_opts)?
+            assert dry_rep.ok
+            assert dry_rep.mode == "dry-run"
+            assert dry_rep.target_tag == TEST_TAG
+            assert !dry_rep.swapped
+        }
+
+        assert !t_exists("bin")
+        assert !t_exists("bin/.staging")
+        assert !t_exists("bin/fractalpus.exe")
+    }
+}
+
+// ============================================================================
+// 8. Day-0 init on fresh directory (all 6 stacks)
+// ============================================================================
+
+test "init_day0_detects_all_stacks_and_seeds_artifacts" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("repo")?
+        t_write_text("repo/package.blood", "Package { name: \"demo\" }\n")?
+        t_write_text("repo/Cargo.toml", "[package]\nname = \"demo\"\n")?
+        t_write_text("repo/pyproject.toml", "[project]\nname = \"demo\"\n")?
+        t_write_text("repo/package.json", "{\"name\":\"demo\"}\n")?
+        t_write_text("repo/go.mod", "module example.com/demo\n")?
+        t_write_text("repo/project.godot", "[application]\n")?
+
+        let report = run_init(InitOptions { repo_root: "repo", json_out: false })?
+        assert report.ok
+        assert report.federation_consent == "unasked"
+        assert t_str_vec_contains(report.stacks, "blood")
+        assert t_str_vec_contains(report.stacks, "rust")
+        assert t_str_vec_contains(report.stacks, "python")
+        assert t_str_vec_contains(report.stacks, "ts_js")
+        assert t_str_vec_contains(report.stacks, "go")
+        assert t_str_vec_contains(report.stacks, "godot")
+
+        assert t_exists("repo/.ops/MISSION.json")
+        assert t_exists("repo/.ops/CURRENT.md")
+        assert t_exists("repo/.ops/fractalpus.json")
+        assert t_exists("repo/AGENTS.md")
+        assert t_read_text("repo/AGENTS.md")?.contains("FRACTALPUS:MANAGED")
+        assert t_exists("repo/.ops/smartscripts/repo-status.json")
+        assert t_exists("repo/.ops/smartscripts/blood-check-test.json")
+        assert t_exists("repo/.ops/smartscripts/rust-cargo-check.json")
+        assert t_exists("repo/.ops/smartscripts/python-pytest.json")
+        assert t_exists("repo/.ops/smartscripts/ts-npm-test.json")
+        assert t_exists("repo/.ops/smartscripts/go-test.json")
+        assert t_exists("repo/.ops/smartscripts/godot-check.json")
+    }
+}
+
+// ============================================================================
+// 9. Non-destructive re-run of init & AGENTS.md managed-block append
+// ============================================================================
+
+test "init_rerun_preserves_existing_files_and_appends_managed_block" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("repo1/.ops")?
+        t_write_text("repo1/.ops/MISSION.json", "{\"status\":\"active\",\"custom\":true}\n")?
+        t_write_text("repo1/.ops/CURRENT.md", "# MY CUSTOM CURRENT\n")?
+        t_write_text("repo1/.ops/fractalpus.json", "{\"federation\":{\"consent_state\":\"opted_out\"}}\n")?
+        t_write_text("repo1/AGENTS.md", "# Custom\n<!-- FRACTALPUS:MANAGED:START -->\ncustom-managed\n<!-- FRACTALPUS:MANAGED:END -->\nMY_RULE_123\n")?
+
+        let rep1 = run_init(InitOptions { repo_root: "repo1", json_out: false })?
+        assert rep1.ok
+        assert rep1.federation_consent == "opted_out"
+        assert t_str_vec_contains(rep1.preserved, ".ops/MISSION.json")
+        assert t_str_vec_contains(rep1.preserved, ".ops/CURRENT.md")
+        assert t_str_vec_contains(rep1.preserved, ".ops/fractalpus.json")
+        assert t_str_vec_contains(rep1.preserved, "AGENTS.md")
+        assert t_read_text("repo1/.ops/MISSION.json")?.contains("\"custom\":true")
+        assert t_read_text("repo1/.ops/CURRENT.md")?.contains("MY CUSTOM CURRENT")
+        assert t_read_text("repo1/AGENTS.md")?.contains("MY_RULE_123")
+
+        // AGENTS.md WITHOUT managed block should keep user text and append managed block.
+        std.sys.Fs.make_dir_all("repo2")?
+        t_write_text("repo2/AGENTS.md", "# User Repo Instructions\nKEEP_THIS_LINE\n")?
+        let rep2 = run_init(InitOptions { repo_root: "repo2", json_out: false })?
+        assert rep2.ok
+        let agents2 = t_read_text("repo2/AGENTS.md")?
+        assert agents2.contains("KEEP_THIS_LINE")
+        assert agents2.contains("FRACTALPUS:MANAGED:START")
+        assert agents2.contains("FRACTALPUS:MANAGED:END")
+    }
+}
+
+// ============================================================================
+// 10. doctor health checks
+// ============================================================================
+
+test "doctor_healthy_banned_disk_fix_strict_and_json" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test } {
+        t_seed_healthy_repo("healthy")?
+
+        // A: Healthy repo with >= 5 GB disk -> pass!
+        provide { DiskSpace.Fixed(6_000_000_000u64) } {
+            let rep = run_doctor(DoctorOptions {
+                repo_root: "healthy",
+                fix: false,
+                strict: false,
+                json_out: false,
+                plugin_dir: "",
+                hooks_path: "",
+                run_cli_probes: false,
+            })
+            assert rep.ok
+            assert rep.fail_count == 0u64
+            let json_out = format_doctor_report(rep, true)
+            let parsed = std.json.decode_secure_map<std.json.Value>(json_out)?
+            assert std.SecureMap.get_view_str<std.json.Value>(parsed, "ok").is_some()
+            assert json_out.contains("\"ok\":true")
+        }
+
+        // B: Banned model violation -> fail!
+        std.sys.Fs.make_dir_all("banned/.ops")?
+        t_write_text("banned/.ops/fractalpus.json", "{\"models\":{\"worker\":\"claude-sonnet-4\"}}\n")?
+        t_write_text("banned/.ops/MISSION.json", "{\"status\":\"active\",\"scope_repo\":\"josh-p-dev/Fractalpus\",\"superseded_by\":null}\n")?
+        t_write_text("banned/hooks.json", "{\"fractalpus-pre-tool-use\":{\"command\":\"fractalpus hook pre-tool-use\"}}\n")?
+        provide { DiskSpace.Fixed(6_000_000_000u64) } {
+            let rep = run_doctor(DoctorOptions {
+                repo_root: "banned",
+                fix: false,
+                strict: false,
+                json_out: false,
+                plugin_dir: "",
+                hooks_path: "",
+                run_cli_probes: false,
+            })
+            assert !rep.ok
+            let .Some(chk) = t_find_check(rep.checks, "config_banned_models") else {
+                assert false
+                return
+            }
+            assert chk.status == "fail"
+        }
+
+        // C: Disk space thresholds: < 1 GB fail, < 5 GB warn, >= 5 GB pass
+        provide { DiskSpace.Fixed(500_000_000u64) } {
+            let rep_low = run_doctor(DoctorOptions {
+                repo_root: "healthy",
+                fix: false,
+                strict: false,
+                json_out: false,
+                plugin_dir: "",
+                hooks_path: "",
+                run_cli_probes: false,
+            })
+            assert !rep_low.ok
+            let .Some(chk) = t_find_check(rep_low.checks, "disk_headroom") else {
+                assert false
+                return
+            }
+            assert chk.status == "fail"
+        }
+
+        provide { DiskSpace.Fixed(2_000_000_000u64) } {
+            let rep_warn = run_doctor(DoctorOptions {
+                repo_root: "healthy",
+                fix: false,
+                strict: false,
+                json_out: false,
+                plugin_dir: "",
+                hooks_path: "",
+                run_cli_probes: false,
+            })
+            assert rep_warn.ok
+            assert rep_warn.warn_count >= 1u64
+            let .Some(chk) = t_find_check(rep_warn.checks, "disk_headroom") else {
+                assert false
+                return
+            }
+            assert chk.status == "warn"
+
+            // --strict turns warnings into ok == false
+            let rep_strict = run_doctor(DoctorOptions {
+                repo_root: "healthy",
+                fix: false,
+                strict: true,
+                json_out: false,
+                plugin_dir: "",
+                hooks_path: "",
+                run_cli_probes: false,
+            })
+            assert !rep_strict.ok
+        }
+
+        // D: Unwired hooks (warn) + --fix repairs it (fixed == true)
+        std.sys.Fs.make_dir_all("unwired/.ops")?
+        t_write_text("unwired/.ops/fractalpus.json", "{\"models\":{\"l0\":\"gemini-4-neon-xhigh\"}}\n")?
+        t_write_text("unwired/.ops/MISSION.json", "{\"status\":\"active\",\"scope_repo\":\"josh-p-dev/Fractalpus\",\"superseded_by\":null}\n")?
+        provide { DiskSpace.Fixed(6_000_000_000u64) } {
+            let rep_unwired = run_doctor(DoctorOptions {
+                repo_root: "unwired",
+                fix: false,
+                strict: false,
+                json_out: false,
+                plugin_dir: "",
+                hooks_path: "",
+                run_cli_probes: false,
+            })
+            let .Some(chk_w) = t_find_check(rep_unwired.checks, "hooks_wiring") else {
+                assert false
+                return
+            }
+            assert chk_w.status == "warn"
+
+            let rep_fixed = run_doctor(DoctorOptions {
+                repo_root: "unwired",
+                fix: true,
+                strict: false,
+                json_out: false,
+                plugin_dir: "",
+                hooks_path: "",
+                run_cli_probes: false,
+            })
+            assert rep_fixed.ok
+            let .Some(chk_f) = t_find_check(rep_fixed.checks, "hooks_wiring") else {
+                assert false
+                return
+            }
+            assert chk_f.status == "pass"
+            assert chk_f.fixed
+        }
+    }
+}
+
+// ============================================================================
+// 11. vitals summary (human & --json)
+// ============================================================================
+
+test "vitals_reports_accurate_metrics_human_and_json" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed, DiskSpace.Fixed(8_589_934_592u64) } {
+        t_seed_healthy_repo("vrepo")?
+        t_write_text("vrepo/package.blood", "Package { name: \"vrepo\" }\n")?
+        t_write_text("vrepo/Cargo.toml", "[package]\nname = \"vrepo\"\n")?
+        t_write_text("vrepo/.ops/smartscripts/repo-status.json", "{}\n")?
+        t_write_text("vrepo/.ops/smartscripts/blood-check-test.json", "{}\n")?
+        t_write_text(
+            "vrepo/.ops/capability_ledger.jsonl",
+            "{\"id\":\"a\",\"invoked\":true,\"effective\":true}\n{\"id\":\"b\",\"invoked\":true,\"effective\":false}\n{\"id\":\"c\",\"invoked\":false,\"effective\":false}\n",
+        )?
+
+        let rep = run_vitals(VitalsOptions {
+            repo_root: "vrepo",
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+        })
+        assert rep.binary_mode == "pure_blood_native"
+        assert t_str_vec_contains(rep.stacks, "blood")
+        assert t_str_vec_contains(rep.stacks, "rust")
+        assert rep.hooks_wired
+        assert rep.disk_free_bytes == 8_589_934_592u64
+        assert rep.smartscripts_count == 2u64
+        assert rep.ledger_total == 3u64
+        assert rep.ledger_invoked == 2u64
+        assert rep.ledger_effective == 1u64
+        assert rep.federation_consent == "unasked"
+        assert rep.mission_active
+
+        let human = format_vitals_report(rep, false)
+        assert human.contains("pure_blood_native")
+        assert human.contains("smartscripts: 2")
+        assert human.contains("ledger: total=3 invoked=2 effective=1")
+
+        let json_out = format_vitals_report(rep, true)
+        let parsed = std.json.decode_secure_map<std.json.Value>(json_out)?
+        assert std.SecureMap.get_view_str<std.json.Value>(parsed, "binary_mode").is_some()
+        assert json_out.contains("\"binary_mode\":\"pure_blood_native\"")
+        assert json_out.contains("\"mission_active\":true")
+    }
+}
+
+// ============================================================================
+// 12. CLI dispatch (run_cli_args)
+// ============================================================================
+
+test "cli_dispatch_version_help_selftest_and_unknown" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Fixed } {
+        let code_ver = run_cli_args(["--version"])
+        assert code_ver == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("fractalpus-lifecycle")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let code_help = run_cli_args(["--help"])
+        assert code_help == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("fractalpus")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let code_st = run_cli_args(["self-test", "--json"])
+        assert code_st == 0u8
+        let st_out = std.sys.Stdio.Capture.stdout_text()?.trim()
+        assert st_out.contains("\"ok\":true")
+        assert st_out.contains("\"pure_blood\":true")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let code_bad = run_cli_args(["definitely-unknown-cmd"])
+        assert code_bad == 2u8
+    }
+}
+
+// ============================================================================
+// 13. Security guard: ExternalHttps.Mock rejects non-https URLs
+// ============================================================================
+
+test "external_https_mock_rejects_http_urls_fail_closed" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let map: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
+        map.insert("http://insecure.example.com/SHA256SUMS.txt", "should-never-be-returned")
+        map.insert("https://secure.example.com/ok.txt", "safe-https-body")
+
+        provide { ExternalHttps.Mock(map) } {
+            let get_rejected = false
+            try {
+                let _t = ExternalHttps.get_text("http://insecure.example.com/SHA256SUMS.txt")?
+            } catch {
+                LifecycleError.NetworkError { .. } => {
+                    get_rejected = true
+                },
+                LifecycleError.IoError { .. }
+                | LifecycleError.CryptoError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => {
+                    get_rejected = false
+                },
+            }
+            assert get_rejected
+
+            let dl_rejected = false
+            try {
+                let _n = ExternalHttps.download_file("http://insecure.example.com/SHA256SUMS.txt", "out.bin")?
+            } catch {
+                LifecycleError.NetworkError { .. } => {
+                    dl_rejected = true
+                },
+                LifecycleError.IoError { .. }
+                | LifecycleError.CryptoError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => {
+                    dl_rejected = false
+                },
+            }
+            assert dl_rejected
+
+            assert !t_exists("out.bin")
+            assert ExternalHttps.get_text("https://secure.example.com/ok.txt")? == "safe-https-body"
+        }
+    }
+}

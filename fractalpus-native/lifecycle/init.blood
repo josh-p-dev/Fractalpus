@@ -1,0 +1,467 @@
+// Fractalpus Lifecycle — `fractalpus init [--repo PATH] [--json]`
+// Pure safe Blood v0.0.23. Zero std.Unsafe, zero std.crypto, zero pkg/tls.
+// Uses std.SecureMap via std.json.decode_secure_map for untrusted JSON.
+namespace fractalpus_lifecycle
+
+pub struct InitOptions {
+    pub repo_root: str,
+    pub json_out: bool,
+}
+
+pub struct InitReport {
+    pub ok: bool,
+    pub repo_root: str,
+    pub stacks: Vec<str>,
+    pub created: Vec<str>,
+    pub preserved: Vec<str>,
+    pub smartscripts_seeded: Vec<str>,
+    pub federation_consent: str,
+}
+
+priv fn init_str_contains(haystack: str, needle: str) -> bool {
+    let h_len = haystack.len()
+    let n_len = needle.len()
+    if n_len == 0u64 {
+        return true
+    }
+    if n_len > h_len {
+        return false
+    }
+    let limit = h_len - n_len + 1u64
+    loop (i: u64 = 0u64) {
+        if i >= limit {
+            break
+        }
+        let matched = true
+        loop (j: u64 = 0u64) {
+            if j >= n_len {
+                break
+            }
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            continue(j + 1u64)
+        }
+        if matched {
+            return true
+        }
+        continue(i + 1u64)
+    }
+    false
+}
+
+priv fn vec_contains(items: Vec<str>, target: str) -> bool {
+    let n = items.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if items[i] == target {
+            return true
+        }
+        continue(i + 1u64)
+    }
+    false
+}
+
+priv fn format_json_string_array(items: Vec<str>) -> str {
+    let out = "["
+    let n = items.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"")
+        out.push(json_escape(items[i]))
+        out.push("\"")
+        continue(i + 1u64)
+    }
+    out.push("]")
+    out
+}
+
+priv fn join_str_list(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let n = items.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(items[i])
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn path_exists(repo_root: str, rel_path: str) -> bool needs { std.sys.Fs } {
+    fs_exists(std.path.join(repo_root, rel_path))
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { LifecycleError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), msg: "failed to create directory" },
+    }
+}
+
+priv fn write_file_checked(path: str, content: str) needs { std.sys.Fs } fails { LifecycleError } {
+    try {
+        std.sys.write_text(path, content)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), msg: "failed to write file" },
+    }
+}
+
+priv fn read_file_checked(path: str) -> str needs { std.sys.Fs } fails { LifecycleError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), msg: "failed to read file" },
+        std.Malformed { .. } => fail .IoError { path: path.clone(), msg: "file contains invalid UTF-8" },
+    }
+}
+
+priv fn read_federation_consent(config_text: str) -> str needs { std.sys.Random } {
+    let trimmed = config_text.trim()
+    let root = std.json.decode_secure_map<std.json.Value>(trimmed) catch {
+        std.json.Bad { .. } => return "unasked",
+        std.sys.IoError { .. } => return "unasked",
+    }
+    let .Some(fed_val) = root.get_view_str("federation") else { return "unasked" }
+    if !fed_val.is_object() {
+        return "unasked"
+    }
+    let .Some(state_val) = fed_val.get_view("consent_state") else { return "unasked" }
+    match state_val.as_str_view() {
+        .Some(sv) => {
+            let s = sv.to_owned()
+            if s.is_empty() { "unasked" } else { s }
+        },
+        .None => "unasked",
+    }
+}
+
+priv fn default_mission_json(stacks: Vec<str>) -> str {
+    let stacks_json = format_json_string_array(stacks)
+    "{\n  \"schema_version\": \"1.0\",\n  \"status\": \"initialized\",\n  \"active_objective\": \"Configure first Fractalpus mission\",\n  \"stacks\": ${stacks_json},\n  \"milestones\": []\n}\n"
+}
+
+priv fn default_current_md(stacks: Vec<str>) -> str {
+    let stack_text = if stacks.is_empty() { "none detected" } else { join_str_list(stacks, ", ") }
+    let os_name = detect_os_name()
+    "# CURRENT\n\n- **Status:** Initialized via `fractalpus init`\n- **OS:** ${os_name}\n- **Detected stacks:** ${stack_text}\n- **Org mode:** `unlimited` (bounded only by disjoint file ownership and real coupling)\n- **Next step:** Define active workstreams in `.ops/MISSION.json`.\n"
+}
+
+priv fn default_fractalpus_config_json(stacks: Vec<str>) -> str {
+    let stacks_json = format_json_string_array(stacks)
+    "{\n  \"schema_version\": \"1.0\",\n  \"org_mode\": \"unlimited\",\n  \"stacks\": ${stacks_json},\n  \"federation\": {\n    \"consent_state\": \"unasked\"\n  },\n  \"ghost_hands\": {\n    \"enabled\": true\n  }\n}\n"
+}
+
+priv fn managed_agents_block() -> str {
+    "<!-- FRACTALPUS:MANAGED:START -->\n> **Layer 1 Org OS:** Powered by **Fractalpus** (`.ops/fractalpus.json`).\n> **Live State:** Read `.ops/CURRENT.md` and `.ops/MISSION.json` at session start before editing or dispatching work.\n\n### Core Engineering Laws\n- **Honesty Ladder:** Never conflate *Intended*, *Implemented*, *Tested*, *Merged*, and *Verified Live*.\n- **Small Real PRs:** Land changes on feature branches with independent review.\n- **Disjoint Ownership:** One writer per file.\n- **Zero Secrets:** Never commit API keys, tokens, credentials, or machine-local paths.\n- **Federation Consent:** Defaults to `unasked`; never transmit telemetry without explicit opt-in.\n<!-- FRACTALPUS:MANAGED:END -->"
+}
+
+priv fn default_agents_md() -> str {
+    let block = managed_agents_block()
+    "# Project Instructions (`AGENTS.md`)\n\n${block}\n\n## Project-Specific Rules\n- *(Add your build/test commands, architecture invariants, and domain constraints here.)*\n"
+}
+
+priv fn smartscript_repo_status_json() -> str {
+    "{\n  \"skill_id\": \"repo-status\",\n  \"workflow_name\": \"Universal Repo Status ($0)\",\n  \"enabled\": true,\n  \"cost_tier\": \"zero\",\n  \"steps\": [\n    {\n      \"step_index\": 0,\n      \"action\": \"git status --short\",\n      \"step_kind\": \"command\",\n      \"modality\": \"cli\",\n      \"expected_exit_code\": 0,\n      \"optional\": false\n    }\n  ]\n}\n"
+}
+
+priv fn smartscript_blood_json() -> str {
+    "{\n  \"skill_id\": \"blood-check-test\",\n  \"workflow_name\": \"Blood Check & Test ($0)\",\n  \"enabled\": true,\n  \"cost_tier\": \"zero\",\n  \"steps\": [\n    {\n      \"step_index\": 0,\n      \"action\": \"blood test\",\n      \"step_kind\": \"command\",\n      \"modality\": \"cli\",\n      \"expected_exit_code\": 0,\n      \"optional\": false\n    }\n  ]\n}\n"
+}
+
+priv fn smartscript_rust_json() -> str {
+    "{\n  \"skill_id\": \"rust-cargo-check\",\n  \"workflow_name\": \"Rust Cargo Check ($0)\",\n  \"enabled\": true,\n  \"cost_tier\": \"zero\",\n  \"steps\": [\n    {\n      \"step_index\": 0,\n      \"action\": \"cargo check\",\n      \"step_kind\": \"command\",\n      \"modality\": \"cli\",\n      \"expected_exit_code\": 0,\n      \"optional\": false\n    }\n  ]\n}\n"
+}
+
+priv fn smartscript_python_json() -> str {
+    "{\n  \"skill_id\": \"python-pytest\",\n  \"workflow_name\": \"Python Pytest ($0)\",\n  \"enabled\": true,\n  \"cost_tier\": \"zero\",\n  \"steps\": [\n    {\n      \"step_index\": 0,\n      \"action\": \"pytest\",\n      \"step_kind\": \"command\",\n      \"modality\": \"cli\",\n      \"expected_exit_code\": 0,\n      \"optional\": false\n    }\n  ]\n}\n"
+}
+
+priv fn smartscript_ts_json() -> str {
+    "{\n  \"skill_id\": \"ts-npm-test\",\n  \"workflow_name\": \"TypeScript/JS Test ($0)\",\n  \"enabled\": true,\n  \"cost_tier\": \"zero\",\n  \"steps\": [\n    {\n      \"step_index\": 0,\n      \"action\": \"npm test\",\n      \"step_kind\": \"command\",\n      \"modality\": \"cli\",\n      \"expected_exit_code\": 0,\n      \"optional\": false\n    }\n  ]\n}\n"
+}
+
+priv fn smartscript_go_json() -> str {
+    "{\n  \"skill_id\": \"go-test\",\n  \"workflow_name\": \"Go Test ($0)\",\n  \"enabled\": true,\n  \"cost_tier\": \"zero\",\n  \"steps\": [\n    {\n      \"step_index\": 0,\n      \"action\": \"go test ./...\",\n      \"step_kind\": \"command\",\n      \"modality\": \"cli\",\n      \"expected_exit_code\": 0,\n      \"optional\": false\n    }\n  ]\n}\n"
+}
+
+priv fn smartscript_godot_json() -> str {
+    "{\n  \"skill_id\": \"godot-check\",\n  \"workflow_name\": \"Godot Check ($0)\",\n  \"enabled\": true,\n  \"cost_tier\": \"zero\",\n  \"steps\": [\n    {\n      \"step_index\": 0,\n      \"action\": \"godot --headless --quit\",\n      \"step_kind\": \"command\",\n      \"modality\": \"cli\",\n      \"expected_exit_code\": 0,\n      \"optional\": false\n    }\n  ]\n}\n"
+}
+
+priv fn seed_smartscript(
+    smartscripts_dir: str,
+    filename: str,
+    content: str,
+) -> bool needs { std.sys.Fs } fails { LifecycleError } {
+    let full_path = std.path.join(smartscripts_dir, filename)
+    if fs_exists(full_path) {
+        return false
+    }
+    write_file_checked(full_path, content)?
+    true
+}
+
+pub fn detect_stacks(repo_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let stacks: Vec<str> = []
+    if path_exists(repo_root, "package.blood") || path_exists(repo_root, "workspace.blood") || path_exists(repo_root, "fractalpus-native/workspace.blood") {
+        stacks.push("blood")
+    }
+    if path_exists(repo_root, "Cargo.toml") {
+        stacks.push("rust")
+    }
+    if path_exists(repo_root, "pyproject.toml") || path_exists(repo_root, "requirements.txt") {
+        stacks.push("python")
+    }
+    if path_exists(repo_root, "package.json") {
+        stacks.push("ts_js")
+    }
+    if path_exists(repo_root, "go.mod") {
+        stacks.push("go")
+    }
+    if path_exists(repo_root, "project.godot") {
+        stacks.push("godot")
+    }
+    stacks
+}
+
+pub fn parse_init_args(args: [str]) -> InitOptions fails { LifecycleError } {
+    let repo_root: str = "."
+    let json_out: bool = false
+    let n = args.len()
+    let i: u64 = 0u64
+    loop (idx: u64 = i) {
+        if idx >= n {
+            break
+        }
+        let arg = args[idx]
+        if arg == "--repo" {
+            if idx + 1u64 >= n {
+                fail .InvalidArgs { msg: "missing value for --repo" }
+            }
+            repo_root = args[idx + 1u64].clone()
+            continue(idx + 2u64)
+        } else if arg == "--json" {
+            json_out = true
+            continue(idx + 1u64)
+        } else {
+            fail .InvalidArgs { msg: "unknown flag: ${arg}" }
+        }
+    }
+    InitOptions {
+        repo_root: repo_root,
+        json_out: json_out,
+    }
+}
+
+pub fn run_init(opts: InitOptions) -> InitReport needs { std.sys.Fs, std.sys.Random } fails { LifecycleError } {
+    let root = opts.repo_root
+    let ops_dir = std.path.join(root, ".ops")
+    let smartscripts_dir = std.path.join(ops_dir, "smartscripts")
+
+    ensure_dir(ops_dir)?
+    ensure_dir(smartscripts_dir)?
+
+    let stacks = detect_stacks(root)
+    let created: Vec<str> = []
+    let preserved: Vec<str> = []
+    let smartscripts_seeded: Vec<str> = []
+    let federation_consent: str = "unasked"
+
+    let mission_path = std.path.join(ops_dir, "MISSION.json")
+    if fs_exists(mission_path) {
+        preserved.push(".ops/MISSION.json")
+    } else {
+        write_file_checked(mission_path, default_mission_json(stacks))?
+        created.push(".ops/MISSION.json")
+    }
+
+    let current_path = std.path.join(ops_dir, "CURRENT.md")
+    if fs_exists(current_path) {
+        preserved.push(".ops/CURRENT.md")
+    } else {
+        write_file_checked(current_path, default_current_md(stacks))?
+        created.push(".ops/CURRENT.md")
+    }
+
+    let config_path = std.path.join(ops_dir, "fractalpus.json")
+    if fs_exists(config_path) {
+        preserved.push(".ops/fractalpus.json")
+        let existing_cfg = read_file_checked(config_path)?
+        federation_consent = read_federation_consent(existing_cfg)
+    } else {
+        write_file_checked(config_path, default_fractalpus_config_json(stacks))?
+        created.push(".ops/fractalpus.json")
+        federation_consent = "unasked"
+    }
+
+    let agents_path = std.path.join(root, "AGENTS.md")
+    if fs_exists(agents_path) {
+        let existing_agents = read_file_checked(agents_path)?
+        if init_str_contains(existing_agents, "FRACTALPUS:MANAGED:START") {
+            preserved.push("AGENTS.md")
+        } else {
+            let block = managed_agents_block()
+            let updated = "${existing_agents}\n\n${block}\n"
+            write_file_checked(agents_path, updated)?
+            created.push("AGENTS.md")
+        }
+    } else {
+        write_file_checked(agents_path, default_agents_md())?
+        created.push("AGENTS.md")
+    }
+
+    let ss_rel_base = ".ops/smartscripts"
+    if seed_smartscript(smartscripts_dir, "repo-status.json", smartscript_repo_status_json())? {
+        created.push(std.path.join(ss_rel_base, "repo-status.json"))
+        smartscripts_seeded.push("repo-status.json")
+    } else {
+        preserved.push(std.path.join(ss_rel_base, "repo-status.json"))
+    }
+
+    if vec_contains(stacks, "blood") {
+        if seed_smartscript(smartscripts_dir, "blood-check-test.json", smartscript_blood_json())? {
+            created.push(std.path.join(ss_rel_base, "blood-check-test.json"))
+            smartscripts_seeded.push("blood-check-test.json")
+        } else {
+            preserved.push(std.path.join(ss_rel_base, "blood-check-test.json"))
+        }
+    }
+    if vec_contains(stacks, "rust") {
+        if seed_smartscript(smartscripts_dir, "rust-cargo-check.json", smartscript_rust_json())? {
+            created.push(std.path.join(ss_rel_base, "rust-cargo-check.json"))
+            smartscripts_seeded.push("rust-cargo-check.json")
+        } else {
+            preserved.push(std.path.join(ss_rel_base, "rust-cargo-check.json"))
+        }
+    }
+    if vec_contains(stacks, "python") {
+        if seed_smartscript(smartscripts_dir, "python-pytest.json", smartscript_python_json())? {
+            created.push(std.path.join(ss_rel_base, "python-pytest.json"))
+            smartscripts_seeded.push("python-pytest.json")
+        } else {
+            preserved.push(std.path.join(ss_rel_base, "python-pytest.json"))
+        }
+    }
+    if vec_contains(stacks, "ts_js") {
+        if seed_smartscript(smartscripts_dir, "ts-npm-test.json", smartscript_ts_json())? {
+            created.push(std.path.join(ss_rel_base, "ts-npm-test.json"))
+            smartscripts_seeded.push("ts-npm-test.json")
+        } else {
+            preserved.push(std.path.join(ss_rel_base, "ts-npm-test.json"))
+        }
+    }
+    if vec_contains(stacks, "go") {
+        if seed_smartscript(smartscripts_dir, "go-test.json", smartscript_go_json())? {
+            created.push(std.path.join(ss_rel_base, "go-test.json"))
+            smartscripts_seeded.push("go-test.json")
+        } else {
+            preserved.push(std.path.join(ss_rel_base, "go-test.json"))
+        }
+    }
+    if vec_contains(stacks, "godot") {
+        if seed_smartscript(smartscripts_dir, "godot-check.json", smartscript_godot_json())? {
+            created.push(std.path.join(ss_rel_base, "godot-check.json"))
+            smartscripts_seeded.push("godot-check.json")
+        } else {
+            preserved.push(std.path.join(ss_rel_base, "godot-check.json"))
+        }
+    }
+
+    InitReport {
+        ok: true,
+        repo_root: root.clone(),
+        stacks: stacks,
+        created: created,
+        preserved: preserved,
+        smartscripts_seeded: smartscripts_seeded,
+        federation_consent: federation_consent,
+    }
+}
+
+pub fn format_init_report(report: InitReport, json_out: bool) -> str {
+    if json_out {
+        let ok_str = if report.ok { "true" } else { "false" }
+        let root_esc = json_escape(report.repo_root)
+        let consent_esc = json_escape(report.federation_consent)
+        let stacks_json = format_json_string_array(report.stacks)
+        let created_json = format_json_string_array(report.created)
+        let preserved_json = format_json_string_array(report.preserved)
+        let seeded_json = format_json_string_array(report.smartscripts_seeded)
+        return "{\"ok\":${ok_str},\"repo_root\":\"${root_esc}\",\"stacks\":${stacks_json},\"created\":${created_json},\"preserved\":${preserved_json},\"smartscripts_seeded\":${seeded_json},\"federation_consent\":\"${consent_esc}\"}"
+    }
+    let stacks_line = if report.stacks.is_empty() { "none" } else { join_str_list(report.stacks, ", ") }
+    let created_line = if report.created.is_empty() { "none" } else { join_str_list(report.created, ", ") }
+    let preserved_line = if report.preserved.is_empty() { "none" } else { join_str_list(report.preserved, ", ") }
+    let seeded_line = if report.smartscripts_seeded.is_empty() { "none" } else { join_str_list(report.smartscripts_seeded, ", ") }
+    "Fractalpus initialized: ${report.repo_root}\n  Stacks: ${stacks_line}\n  Created: ${created_line}\n  Preserved: ${preserved_line}\n  SmartScripts seeded: ${seeded_line}\n  Federation consent: ${report.federation_consent}\n"
+}
+
+priv fn format_error_msg(err: LifecycleError) -> str {
+    match err {
+        .IoError { path, msg } => "io_error (${path}): ${msg}",
+        .CryptoError { msg } => "crypto_error: ${msg}",
+        .NetworkError { url, msg } => "network_error (${url}): ${msg}",
+        .IntegrityMismatch { path, expected, actual } => "integrity_mismatch (${path}): expected ${expected}, got ${actual}",
+        .CanaryFailed { check, msg } => "canary_failed (${check}): ${msg}",
+        .RollbackFailed { msg } => "rollback_failed: ${msg}",
+        .InvalidArgs { msg } => "invalid_args: ${msg}",
+        .ConfigError { msg } => "config_error: ${msg}",
+    }
+}
+
+priv fn write_stdout_checked(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: failed to write to stdout"),
+    }
+}
+
+pub fn run_init_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let opts = parse_init_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${format_error_msg(e)}")
+            return 2u8
+        },
+    }
+    let report = run_init(opts) catch {
+        e => {
+            if opts.json_out {
+                let err_esc = json_escape(format_error_msg(e))
+                write_stdout_checked("{\"ok\":false,\"error\":\"${err_esc}\"}\n")
+            } else {
+                std.sys.Stdio.eprintln("error: ${format_error_msg(e)}")
+            }
+            return 1u8
+        },
+    }
+    let rendered = format_init_report(report, opts.json_out)
+    if opts.json_out {
+        write_stdout_checked("${rendered}\n")
+    } else {
+        write_stdout_checked(rendered)
+    }
+    0u8
+}

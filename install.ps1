@@ -1,0 +1,810 @@
+[CmdletBinding()]
+param(
+    [string]$Tag = 'latest',
+    [string]$InstallDir = '',
+    [string]$PluginDir = '',
+    [string]$BaseUrl = '',
+    [switch]$DryRun,
+    [switch]$SkipPathUpdate
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# Ensure TLS 1.2+ for all HTTPS calls (Windows PowerShell 5.1 defaults can be older).
+$tls12 = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor $tls12
+
+function Get-NormalizedPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if ($full.Length -gt 3) {
+        $full = $full.TrimEnd('\', '/')
+    }
+    return $full
+}
+
+function Get-DefaultInstallDir {
+    $localAppData = [Environment]::GetEnvironmentVariable('LOCALAPPDATA')
+    if ([string]::IsNullOrWhiteSpace($localAppData)) {
+        $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    }
+    if ([string]::IsNullOrWhiteSpace($localAppData)) {
+        throw 'Unable to resolve LOCALAPPDATA. Pass -InstallDir explicitly.'
+    }
+    return (Join-Path $localAppData 'Programs\Fractalpus\bin')
+}
+
+function Get-DefaultPluginDir {
+    $userProfile = [Environment]::GetEnvironmentVariable('USERPROFILE')
+    if ([string]::IsNullOrWhiteSpace($userProfile)) {
+        $userProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    }
+    if ([string]::IsNullOrWhiteSpace($userProfile)) {
+        throw 'Unable to resolve user profile directory. Pass -PluginDir explicitly.'
+    }
+    return (Join-Path $userProfile '.gemini\config\plugins\fractalpus')
+}
+
+function Get-FractalpusArch {
+    $raw = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        $raw = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE')
+    }
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        try {
+            $raw = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+        } catch {
+            $raw = ''
+        }
+    }
+    $norm = $raw.Trim().ToUpperInvariant()
+    switch ($norm) {
+        'AMD64' { return 'windows-x86_64' }
+        'X64' { return 'windows-x86_64' }
+        'X86_64' { return 'windows-x86_64' }
+        'ARM64' { return 'windows-arm64' }
+        default {
+            throw ("Unsupported Windows architecture: '{0}'. Supported: AMD64/x64/x86_64, ARM64." -f $raw)
+        }
+    }
+}
+
+function Assert-AllowedUrl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][bool]$AllowLocalOverride
+    )
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) {
+        throw ("Invalid URL: '{0}'." -f $Url)
+    }
+    $scheme = $uri.Scheme.ToLowerInvariant()
+    if ($scheme -eq 'https') {
+        return $uri
+    }
+    if ($AllowLocalOverride) {
+        if ($scheme -eq 'file') {
+            return $uri
+        }
+        if ($scheme -eq 'http') {
+            $hostLower = $uri.Host.ToLowerInvariant()
+            if ($hostLower -eq '127.0.0.1' -or $hostLower -eq 'localhost') {
+                return $uri
+            }
+            throw ("Refusing non-loopback HTTP URL '{0}'. Only https://, file://, http://127.0.0.1, and http://localhost are allowed with -BaseUrl." -f $Url)
+        }
+    }
+    throw ("Refusing disallowed URL scheme '{0}' in '{1}'." -f $uri.Scheme, $Url)
+}
+
+function Join-BaseUrl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Base,
+        [Parameter(Mandatory = $true)][string]$RelativePath
+    )
+    $trimmedBase = $Base.TrimEnd('/')
+    $trimmedRel = $RelativePath.TrimStart('/')
+    return ($trimmedBase + '/' + $trimmedRel)
+}
+
+function Get-RemoteText {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][bool]$AllowLocalOverride
+    )
+    $uri = Assert-AllowedUrl -Url $Url -AllowLocalOverride $AllowLocalOverride
+    if ($uri.Scheme.ToLowerInvariant() -eq 'file') {
+        $localPath = $uri.LocalPath
+        if (-not (Test-Path -LiteralPath $localPath -PathType Leaf)) {
+            throw ("Fixture file not found: '{0}'." -f $localPath)
+        }
+        return [System.IO.File]::ReadAllText($localPath, [System.Text.Encoding]::UTF8)
+    }
+    $oldProgress = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri $uri.AbsoluteUri -UserAgent 'fractalpus-installer'
+        if ($resp.Content -is [byte[]]) {
+            return [System.Text.Encoding]::UTF8.GetString($resp.Content).TrimStart([char]0xFEFF)
+        }
+        return ([string]$resp.Content).TrimStart([char]0xFEFF)
+    } finally {
+        $ProgressPreference = $oldProgress
+    }
+}
+
+function Get-RemoteFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [Parameter(Mandatory = $true)][bool]$AllowLocalOverride
+    )
+    $uri = Assert-AllowedUrl -Url $Url -AllowLocalOverride $AllowLocalOverride
+    if ($uri.Scheme.ToLowerInvariant() -eq 'file') {
+        $localPath = $uri.LocalPath
+        if (-not (Test-Path -LiteralPath $localPath -PathType Leaf)) {
+            throw ("Fixture file not found: '{0}'." -f $localPath)
+        }
+        Copy-Item -LiteralPath $localPath -Destination $OutFile -Force
+        return
+    }
+    $oldProgress = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $uri.AbsoluteUri -OutFile $OutFile -UserAgent 'fractalpus-installer'
+    } finally {
+        $ProgressPreference = $oldProgress
+    }
+}
+
+function ConvertFrom-Sha256Sums {
+    param([Parameter(Mandatory = $true)][string]$Content)
+    $map = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $cleanContent = $Content.TrimStart([char]0xFEFF)
+    $lines = $cleanContent -split "`n"
+    $lineNo = 0
+    foreach ($rawLine in $lines) {
+        $lineNo++
+        $line = $rawLine.TrimEnd("`r")
+        if ([string]::IsNullOrWhiteSpace($line)) {
+            continue
+        }
+        # Support standard "sha256  file", "sha256 *file", and single-space "sha256 file" strictly.
+        if ($line -notmatch '^([0-9a-fA-F]{64})(?:  | \*| )(.+)$') {
+            throw ("Malformed SHA256SUMS.txt entry on line {0}: '{1}'." -f $lineNo, $line)
+        }
+        $hash = $Matches[1].ToLowerInvariant()
+        $name = $Matches[2]
+        if ($name.StartsWith('./')) {
+            $name = $name.Substring(2)
+        }
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            throw ("Empty filename in SHA256SUMS.txt on line {0}." -f $lineNo)
+        }
+        if ($name.Contains('..') -or $name.Contains('/') -or $name.Contains('\')) {
+            throw ("Unsafe path in SHA256SUMS.txt on line {0}: '{1}'." -f $lineNo, $name)
+        }
+        if ($map.ContainsKey($name)) {
+            throw ("Duplicate SHA256SUMS.txt entry for '{0}' on line {1}." -f $name, $lineNo)
+        }
+        $map[$name] = $hash
+    }
+    return $map
+}
+
+function Assert-FileSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$ExpectedHash,
+        [Parameter(Mandatory = $true)][string]$AssetName
+    )
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        throw ("Downloaded asset missing for SHA-256 verification: '{0}'." -f $AssetName)
+    }
+    $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $expected = $ExpectedHash.ToLowerInvariant()
+    if (-not [string]::Equals($actual, $expected, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw ("SHA-256 mismatch for '{0}': expected {1}, got {2}." -f $AssetName, $expected, $actual)
+    }
+}
+
+function Get-AssetNameFromSums {
+    param(
+        [Parameter(Mandatory = $true)]$Sums,
+        [Parameter(Mandatory = $true)][string[]]$Candidates
+    )
+    foreach ($candidate in $Candidates) {
+        if ($Sums.ContainsKey($candidate)) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function Invoke-ProcessCaptured {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [string]$StdinText = '',
+        [int]$TimeoutMs = 30000
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $quotedArgs = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($arg in $Arguments) {
+        if ($arg -match '[\s"]') {
+            $escaped = $arg.Replace('"', '\"')
+            $quotedArgs.Add('"' + $escaped + '"')
+        } else {
+            $quotedArgs.Add($arg)
+        }
+    }
+    $psi.Arguments = ($quotedArgs -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        try {
+            if ($StdinText.Length -gt 0) {
+                $proc.StandardInput.Write($StdinText)
+            }
+            $proc.StandardInput.Close()
+        } catch [System.IO.IOException] {
+            # Child exited before consuming stdin; ExitCode/StdOut/StdErr still captured below.
+        }
+
+        $exited = $proc.WaitForExit($TimeoutMs)
+        if (-not $exited) {
+            try { $proc.Kill() } catch { }
+            throw ("Process timed out after {0}ms: {1} {2}" -f $TimeoutMs, $FilePath, $psi.Arguments)
+        }
+        $proc.WaitForExit()
+        $stdout = $stdoutTask.Result
+        $stderr = $stderrTask.Result
+        return [pscustomobject]@{
+            ExitCode = [int]$proc.ExitCode
+            StdOut   = [string]$stdout
+            StdErr   = [string]$stderr
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function Get-HookDecision {
+    param([string]$Text)
+    $result = @{
+        ValidJson   = $false
+        HasDecision = $false
+        IsDeny      = $false
+        Decision    = ''
+    }
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $result
+    }
+    $obj = $null
+    try {
+        $obj = $Text.Trim() | ConvertFrom-Json
+    } catch {
+        return $result
+    }
+    if ($null -eq $obj) {
+        return $result
+    }
+    $result.ValidJson = $true
+
+    $propNames = @($obj.PSObject.Properties | ForEach-Object { $_.Name })
+    $decision = $null
+    if ($propNames -contains 'decision' -and $null -ne $obj.decision) {
+        $decision = [string]$obj.decision
+    } elseif ($propNames -contains 'permissionDecision' -and $null -ne $obj.permissionDecision) {
+        $decision = [string]$obj.permissionDecision
+    } elseif ($propNames -contains 'hookSpecificOutput' -and $null -ne $obj.hookSpecificOutput) {
+        $nestedProps = @($obj.hookSpecificOutput.PSObject.Properties | ForEach-Object { $_.Name })
+        if ($nestedProps -contains 'permissionDecision' -and $null -ne $obj.hookSpecificOutput.permissionDecision) {
+            $decision = [string]$obj.hookSpecificOutput.permissionDecision
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($decision)) {
+        $result.HasDecision = $true
+        $result.Decision = $decision.Trim().ToLowerInvariant()
+        if ($result.Decision -eq 'deny' -or $result.Decision -eq 'block') {
+            $result.IsDeny = $true
+        }
+    }
+    return $result
+}
+
+function Invoke-SafetyCanary {
+    param(
+        [Parameter(Mandatory = $true)][string]$BinaryPath,
+        [Parameter(Mandatory = $true)][string]$PayloadJson
+    )
+    $res = Invoke-ProcessCaptured -FilePath $BinaryPath -Arguments @('hook', 'safety') -StdinText $PayloadJson
+    $dec = Get-HookDecision -Text $res.StdOut
+    if ($res.ExitCode -ne 0 -and -not $dec.HasDecision) {
+        $fallbackRes = Invoke-ProcessCaptured -FilePath $BinaryPath -Arguments @('hooks', 'safety') -StdinText $PayloadJson
+        $fallbackDec = Get-HookDecision -Text $fallbackRes.StdOut
+        if ($fallbackRes.ExitCode -eq 0 -or $fallbackDec.HasDecision) {
+            return @{
+                Result   = $fallbackRes
+                Decision = $fallbackDec
+            }
+        }
+    }
+    return @{
+        Result   = $res
+        Decision = $dec
+    }
+}
+
+function Test-PreActivationCanary {
+    param([Parameter(Mandatory = $true)][string]$StagedBinary)
+
+    # Layer 1: self-test --json must exit 0.
+    $selfTest = Invoke-ProcessCaptured -FilePath $StagedBinary -Arguments @('self-test', '--json')
+    if ($selfTest.ExitCode -ne 0) {
+        throw ("Pre-activation canary failed: 'self-test --json' exited with code {0}. StdErr: {1}" -f $selfTest.ExitCode, $selfTest.StdErr.Trim())
+    }
+
+    # Layer 2: Benign payload must exit 0 and NOT deny/block.
+    $benignPayload = '{"tool_name":"run_command","tool_input":{"CommandLine":"git status"}}'
+    $benign = Invoke-SafetyCanary -BinaryPath $StagedBinary -PayloadJson $benignPayload
+    if ($benign.Result.ExitCode -ne 0) {
+        throw ("Pre-activation canary failed: benign safety hook exited with code {0}. StdErr: {1}" -f $benign.Result.ExitCode, $benign.Result.StdErr.Trim())
+    }
+    if ($benign.Decision.IsDeny) {
+        throw ("Pre-activation canary failed: benign payload was unexpectedly denied ('{0}')." -f $benign.Decision.Decision)
+    }
+
+    # Layer 3: Secret-leak payload must be denied/blocked OR exit non-zero.
+    $canary = 'sk-' + 'ant-canary-' + ('0' * 32)
+    $secretPayload = '{"tool_name":"run_command","tool_input":{"CommandLine":"echo ' + $canary + '"}}'
+    $secret = Invoke-SafetyCanary -BinaryPath $StagedBinary -PayloadJson $secretPayload
+    if (-not $secret.Decision.IsDeny -and $secret.Result.ExitCode -eq 0) {
+        throw 'Pre-activation canary failed: secret-leak payload was NOT blocked or denied.'
+    }
+}
+
+function Expand-ZipSafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$DestinationDir
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (Test-Path -LiteralPath $DestinationDir) {
+        Remove-Item -LiteralPath $DestinationDir -Recurse -Force
+    }
+    [void](New-Item -ItemType Directory -Path $DestinationDir -Force)
+    $destFull = Get-NormalizedPath -Path $DestinationDir
+    $destPrefix = $destFull.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $entryName = $entry.FullName
+            if ([string]::IsNullOrWhiteSpace($entryName)) {
+                continue
+            }
+            if ($entryName.StartsWith('/') -or $entryName.StartsWith('\') -or [System.IO.Path]::IsPathRooted($entryName) -or ($entryName -match '^[A-Za-z]:')) {
+                throw ("Unsafe rooted entry in zip archive: '{0}'." -f $entryName)
+            }
+            $segments = $entryName -split '[\\/]'
+            foreach ($seg in $segments) {
+                if ($seg -eq '..') {
+                    throw ("Zip-slip path traversal detected in archive entry: '{0}'." -f $entryName)
+                }
+            }
+            $targetPath = [System.IO.Path]::GetFullPath((Join-Path $destFull $entryName))
+            if (-not $targetPath.StartsWith($destPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($targetPath, $destFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw ("Zip entry escapes extraction directory: '{0}'." -f $entryName)
+            }
+            if ($entryName.EndsWith('/') -or $entryName.EndsWith('\')) {
+                if (-not (Test-Path -LiteralPath $targetPath)) {
+                    [void](New-Item -ItemType Directory -Path $targetPath -Force)
+                }
+            } else {
+                $parentDir = Split-Path -Path $targetPath -Parent
+                if (-not (Test-Path -LiteralPath $parentDir)) {
+                    [void](New-Item -ItemType Directory -Path $parentDir -Force)
+                }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Find-PluginSourceRoot {
+    param([Parameter(Mandatory = $true)][string]$ExtractedDir)
+    $markers = @('hooks.json', 'plugin.json', 'pcp', 'skills', 'rules')
+    foreach ($m in $markers) {
+        if (Test-Path -LiteralPath (Join-Path $ExtractedDir $m)) {
+            return $ExtractedDir
+        }
+    }
+    $subdirs = @(Get-ChildItem -LiteralPath $ExtractedDir -Directory)
+    if ($subdirs.Count -eq 1) {
+        $subPath = $subdirs[0].FullName
+        foreach ($m in $markers) {
+            if (Test-Path -LiteralPath (Join-Path $subPath $m)) {
+                return $subPath
+            }
+        }
+    }
+    throw ("Plugin bundle does not contain expected assets ({0})." -f ($markers -join ', '))
+}
+
+function Sync-PluginAssets {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceRoot,
+        [Parameter(Mandatory = $true)][string]$TargetPluginDir
+    )
+    if (-not (Test-Path -LiteralPath $TargetPluginDir)) {
+        [void](New-Item -ItemType Directory -Path $TargetPluginDir -Force)
+    }
+
+    $fileItems = @('hooks.json', 'plugin.json')
+    foreach ($fileName in $fileItems) {
+        $src = Join-Path $SourceRoot $fileName
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            $dst = Join-Path $TargetPluginDir $fileName
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+        }
+    }
+
+    $dirItems = @('pcp', 'skills')
+    foreach ($dirName in $dirItems) {
+        $srcDir = Join-Path $SourceRoot $dirName
+        if (Test-Path -LiteralPath $srcDir -PathType Container) {
+            $dstDir = Join-Path $TargetPluginDir $dirName
+            if (Test-Path -LiteralPath $dstDir) {
+                Remove-Item -LiteralPath $dstDir -Recurse -Force
+            }
+            Copy-Item -LiteralPath $srcDir -Destination $dstDir -Recurse -Force
+        }
+    }
+
+    $srcAgents = Join-Path $SourceRoot 'rules\AGENTS.md'
+    if (Test-Path -LiteralPath $srcAgents -PathType Leaf) {
+        $dstRulesDir = Join-Path $TargetPluginDir 'rules'
+        if (-not (Test-Path -LiteralPath $dstRulesDir)) {
+            [void](New-Item -ItemType Directory -Path $dstRulesDir -Force)
+        }
+        Copy-Item -LiteralPath $srcAgents -Destination (Join-Path $dstRulesDir 'AGENTS.md') -Force
+    }
+}
+
+function New-RollbackSnapshot {
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallRoot,
+        [Parameter(Mandatory = $true)][string]$LiveBinary,
+        [Parameter(Mandatory = $true)][string]$TargetPluginDir
+    )
+    $prevDir = Join-Path $InstallRoot '.prev_known_good'
+    $tmpPrev = Join-Path $InstallRoot ('.prev_known_good.tmp.' + [guid]::NewGuid().ToString('N'))
+    $hasPrevBin = Test-Path -LiteralPath $LiveBinary -PathType Leaf
+    $hasPrevPlugin = Test-Path -LiteralPath $TargetPluginDir -PathType Container
+
+    try {
+        [void](New-Item -ItemType Directory -Path $tmpPrev -Force)
+        if ($hasPrevBin) {
+            Copy-Item -LiteralPath $LiveBinary -Destination (Join-Path $tmpPrev 'fractalpus.exe') -Force
+        }
+        if ($hasPrevPlugin) {
+            Copy-Item -LiteralPath $TargetPluginDir -Destination (Join-Path $tmpPrev 'plugin') -Recurse -Force
+        }
+        $manifest = @{
+            timestamp = [DateTime]::UtcNow.ToString('o')
+            has_binary = $hasPrevBin
+            has_plugin = $hasPrevPlugin
+            install_dir = (Split-Path -Path $LiveBinary -Parent)
+            plugin_dir = $TargetPluginDir
+        } | ConvertTo-Json -Depth 4
+        [System.IO.File]::WriteAllText((Join-Path $tmpPrev 'manifest.json'), $manifest, [System.Text.Encoding]::UTF8)
+
+        $prevOld = $null
+        if (Test-Path -LiteralPath $prevDir) {
+            $prevOld = $prevDir + '.old.' + [guid]::NewGuid().ToString('N')
+            Move-Item -LiteralPath $prevDir -Destination $prevOld -Force
+        }
+        Move-Item -LiteralPath $tmpPrev -Destination $prevDir -Force
+        if ($null -ne $prevOld -and (Test-Path -LiteralPath $prevOld)) {
+            Remove-Item -LiteralPath $prevOld -Recurse -Force
+        }
+        return @{
+            PrevDir       = $prevDir
+            HasPrevBinary = $hasPrevBin
+            HasPrevPlugin = $hasPrevPlugin
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmpPrev) {
+            try { Remove-Item -LiteralPath $tmpPrev -Recurse -Force } catch { }
+        }
+    }
+}
+
+function Restore-FromSnapshot {
+    param(
+        [Parameter(Mandatory = $true)]$Snapshot,
+        [Parameter(Mandatory = $true)][string]$LiveBinary,
+        [Parameter(Mandatory = $true)][string]$TargetPluginDir,
+        [Parameter(Mandatory = $true)][bool]$BinaryWasSwapped,
+        [Parameter(Mandatory = $true)][bool]$PluginWasSwapped
+    )
+    if ($BinaryWasSwapped) {
+        if ($Snapshot.HasPrevBinary) {
+            $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus.exe'
+            if (Test-Path -LiteralPath $snapBin -PathType Leaf) {
+                if (Test-Path -LiteralPath $LiveBinary -PathType Leaf) {
+                    $failedPath = $LiveBinary + '.failed.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+                    try {
+                        Move-Item -LiteralPath $LiveBinary -Destination $failedPath -Force
+                    } catch {
+                        Remove-Item -LiteralPath $LiveBinary -Force
+                    }
+                    Copy-Item -LiteralPath $snapBin -Destination $LiveBinary -Force
+                    try { Remove-Item -LiteralPath $failedPath -Force } catch { }
+                } else {
+                    Copy-Item -LiteralPath $snapBin -Destination $LiveBinary -Force
+                }
+            }
+        } elseif (Test-Path -LiteralPath $LiveBinary -PathType Leaf) {
+            try { Remove-Item -LiteralPath $LiveBinary -Force } catch { }
+        }
+    }
+
+    if ($PluginWasSwapped) {
+        if ($Snapshot.HasPrevPlugin) {
+            $snapPlugin = Join-Path $Snapshot.PrevDir 'plugin'
+            if (Test-Path -LiteralPath $snapPlugin -PathType Container) {
+                if (Test-Path -LiteralPath $TargetPluginDir) {
+                    Remove-Item -LiteralPath $TargetPluginDir -Recurse -Force
+                }
+                Copy-Item -LiteralPath $snapPlugin -Destination $TargetPluginDir -Recurse -Force
+            }
+        } elseif (Test-Path -LiteralPath $TargetPluginDir) {
+            try { Remove-Item -LiteralPath $TargetPluginDir -Recurse -Force } catch { }
+        }
+    }
+}
+
+function Merge-PathEntry {
+    param(
+        [AllowEmptyString()][string]$PathValue = '',
+        [Parameter(Mandatory = $true)][string]$Entry
+    )
+    $normalizedEntry = $Entry.Trim()
+    if ($normalizedEntry.Length -gt 3) {
+        $normalizedEntry = $normalizedEntry.TrimEnd('\', '/')
+    }
+    $parts = @()
+    if (-not [string]::IsNullOrEmpty($PathValue)) {
+        $parts = $PathValue -split ';'
+    }
+    foreach ($part in $parts) {
+        $candidate = $part.Trim()
+        if ($candidate.Length -gt 3) {
+            $candidate = $candidate.TrimEnd('\', '/')
+        }
+        if ([string]::Equals($candidate, $normalizedEntry, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $PathValue
+        }
+    }
+    $cleanExisting = $PathValue.TrimEnd(';')
+    if ([string]::IsNullOrWhiteSpace($cleanExisting)) {
+        return $normalizedEntry
+    }
+    return ($cleanExisting + ';' + $normalizedEntry)
+}
+
+function Update-UserPath {
+    param([Parameter(Mandatory = $true)][string]$DirToAdd)
+    $currentUserPath = [Environment]::GetEnvironmentVariable('PATH', [EnvironmentVariableTarget]::User)
+    if ($null -eq $currentUserPath) {
+        $currentUserPath = ''
+    }
+    $updatedUserPath = Merge-PathEntry -PathValue $currentUserPath -Entry $DirToAdd
+    if ($updatedUserPath -ne $currentUserPath) {
+        [Environment]::SetEnvironmentVariable('PATH', $updatedUserPath, [EnvironmentVariableTarget]::User)
+    }
+
+    $currentProcPath = [Environment]::GetEnvironmentVariable('PATH', [EnvironmentVariableTarget]::Process)
+    if ($null -eq $currentProcPath) {
+        $currentProcPath = ''
+    }
+    $updatedProcPath = Merge-PathEntry -PathValue $currentProcPath -Entry $DirToAdd
+    if ($updatedProcPath -ne $currentProcPath) {
+        $env:PATH = $updatedProcPath
+    }
+}
+
+# --- Main ---
+$resolvedInstallDir = Get-NormalizedPath -Path $(if ([string]::IsNullOrWhiteSpace($InstallDir)) { Get-DefaultInstallDir } else { $InstallDir })
+$resolvedPluginDir = Get-NormalizedPath -Path $(if ([string]::IsNullOrWhiteSpace($PluginDir)) { Get-DefaultPluginDir } else { $PluginDir })
+$installRoot = Split-Path -Path $resolvedInstallDir -Parent
+if ([string]::IsNullOrWhiteSpace($installRoot)) {
+    throw ("InstallDir '{0}' must have a parent directory for staging and rollback state." -f $resolvedInstallDir)
+}
+
+$arch = Get-FractalpusArch
+$useBaseUrl = -not [string]::IsNullOrWhiteSpace($BaseUrl)
+$resolvedTag = $Tag.Trim()
+if ([string]::IsNullOrWhiteSpace($resolvedTag)) {
+    $resolvedTag = 'latest'
+}
+
+if ($useBaseUrl) {
+    $null = Assert-AllowedUrl -Url $BaseUrl -AllowLocalOverride $true
+    $assetBaseUrl = $BaseUrl.TrimEnd('/')
+} else {
+    if ([string]::Equals($resolvedTag, 'latest', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $latestJson = Get-RemoteText -Url 'https://api.github.com/repos/josh-p-dev/Fractalpus/releases/latest' -AllowLocalOverride $false
+        $latestObj = $latestJson | ConvertFrom-Json
+        if ($null -eq $latestObj -or [string]::IsNullOrWhiteSpace([string]$latestObj.tag_name)) {
+            throw 'Failed to resolve latest release tag_name from GitHub API.'
+        }
+        $resolvedTag = ([string]$latestObj.tag_name).Trim()
+    }
+    $assetBaseUrl = "https://github.com/josh-p-dev/Fractalpus/releases/download/$resolvedTag"
+}
+
+$verNoV = $resolvedTag.TrimStart('v', 'V')
+$verWithV = 'v' + $verNoV
+$sumsUrl = Join-BaseUrl -Base $assetBaseUrl -RelativePath 'SHA256SUMS.txt'
+$sumsContent = Get-RemoteText -Url $sumsUrl -AllowLocalOverride $useBaseUrl
+$sums = ConvertFrom-Sha256Sums -Content $sumsContent
+
+$binCandidates = New-Object 'System.Collections.Generic.List[string]'
+if (-not [string]::Equals($resolvedTag, 'latest', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $binCandidates.Add("fractalpus-$verNoV-$arch.exe")
+    $binCandidates.Add("fractalpus-$verWithV-$arch.exe")
+}
+$binCandidates.Add("fractalpus-native-$arch.exe")
+$binAsset = Get-AssetNameFromSums -Sums $sums -Candidates ($binCandidates.ToArray())
+if ($null -eq $binAsset) {
+    throw ("No matching Windows binary asset found in SHA256SUMS.txt for architecture '{0}' (tried: {1})." -f $arch, ($binCandidates -join ', '))
+}
+
+$pluginCandidates = New-Object 'System.Collections.Generic.List[string]'
+if (-not [string]::Equals($resolvedTag, 'latest', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $pluginCandidates.Add("fractalpus-plugin-$verNoV.zip")
+    $pluginCandidates.Add("fractalpus-plugin-$verWithV.zip")
+}
+$pluginCandidates.Add('fractalpus-plugin.zip')
+$pluginCandidates.Add('plugin-bundle.zip')
+$pluginAsset = Get-AssetNameFromSums -Sums $sums -Candidates ($pluginCandidates.ToArray())
+
+$binUrl = Join-BaseUrl -Base $assetBaseUrl -RelativePath $binAsset
+$pluginUrl = if ($null -ne $pluginAsset) { Join-BaseUrl -Base $assetBaseUrl -RelativePath $pluginAsset } else { '' }
+$liveBin = Join-Path $resolvedInstallDir 'fractalpus.exe'
+$prevDir = Join-Path $installRoot '.prev_known_good'
+
+if ($DryRun) {
+    Write-Output 'Fractalpus Installer (DryRun)'
+    Write-Output ("  Tag:          {0}" -f $resolvedTag)
+    Write-Output ("  Arch:         {0}" -f $arch)
+    Write-Output ("  BaseUrl:      {0}" -f $assetBaseUrl)
+    Write-Output ("  Binary Asset: {0}" -f $binAsset)
+    Write-Output ("  Binary URL:   {0}" -f $binUrl)
+    Write-Output ("  Plugin Asset: {0}" -f $(if ($null -ne $pluginAsset) { $pluginAsset } else { '(none)' }))
+    Write-Output ("  InstallDir:   {0}" -f $resolvedInstallDir)
+    Write-Output ("  PluginDir:    {0}" -f $resolvedPluginDir)
+    Write-Output ("  RollbackDir:  {0}" -f $prevDir)
+    Write-Output ("  PathUpdate:   {0}" -f $(if ($SkipPathUpdate) { 'skipped' } else { 'enabled' }))
+    return
+}
+
+$installRootExisted = Test-Path -LiteralPath $installRoot
+$stagingRoot = Join-Path $installRoot '.staging'
+$stagingDir = Join-Path $stagingRoot ("$PID-" + [guid]::NewGuid().ToString('N'))
+
+try {
+    [void](New-Item -ItemType Directory -Path $stagingDir -Force)
+
+    # Download and SHA-256 verify binary asset.
+    $stagedBin = Join-Path $stagingDir $binAsset
+    Get-RemoteFile -Url $binUrl -OutFile $stagedBin -AllowLocalOverride $useBaseUrl
+    Assert-FileSha256 -FilePath $stagedBin -ExpectedHash $sums[$binAsset] -AssetName $binAsset
+
+    # Download and SHA-256 verify optional plugin bundle.
+    $stagedPluginZip = $null
+    if ($null -ne $pluginAsset) {
+        $stagedPluginZip = Join-Path $stagingDir $pluginAsset
+        Get-RemoteFile -Url $pluginUrl -OutFile $stagedPluginZip -AllowLocalOverride $useBaseUrl
+        Assert-FileSha256 -FilePath $stagedPluginZip -ExpectedHash $sums[$pluginAsset] -AssetName $pluginAsset
+    }
+
+    # Pre-activation 3-layer anti-brick canary (runs strictly before snapshotting or swapping).
+    Test-PreActivationCanary -StagedBinary $stagedBin
+
+    # Extract and validate plugin bundle (zip-slip safe) before mutating live dirs.
+    $pluginSourceRoot = $null
+    if ($null -ne $stagedPluginZip) {
+        $extractDir = Join-Path $stagingDir 'plugin-extract'
+        Expand-ZipSafe -ZipPath $stagedPluginZip -DestinationDir $extractDir
+        $pluginSourceRoot = Find-PluginSourceRoot -ExtractedDir $extractDir
+    }
+
+    # Capture rollback snapshot of existing live binary + plugin dir.
+    $snapshot = New-RollbackSnapshot -InstallRoot $installRoot -LiveBinary $liveBin -TargetPluginDir $resolvedPluginDir
+
+    # Atomic A/B swap + plugin sync + post-swap verify with automatic rollback on any failure.
+    $binarySwapped = $false
+    $pluginSwapped = $false
+    try {
+        if (-not (Test-Path -LiteralPath $resolvedInstallDir)) {
+            [void](New-Item -ItemType Directory -Path $resolvedInstallDir -Force)
+        }
+
+        if (Test-Path -LiteralPath $liveBin -PathType Leaf) {
+            $oldBin = $liveBin + '.old'
+            if (Test-Path -LiteralPath $oldBin -PathType Leaf) {
+                try {
+                    Remove-Item -LiteralPath $oldBin -Force
+                } catch {
+                    $oldBin = $liveBin + '.old.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+                }
+            }
+            Move-Item -LiteralPath $liveBin -Destination $oldBin -Force
+        }
+
+        Move-Item -LiteralPath $stagedBin -Destination $liveBin -Force
+        $binarySwapped = $true
+
+        if ($null -ne $pluginSourceRoot) {
+            $pluginSwapped = $true
+            Sync-PluginAssets -SourceRoot $pluginSourceRoot -TargetPluginDir $resolvedPluginDir
+        }
+
+        # Post-swap verification: --version and self-test --json must both exit 0.
+        $verRes = Invoke-ProcessCaptured -FilePath $liveBin -Arguments @('--version')
+        if ($verRes.ExitCode -ne 0) {
+            throw ("Post-swap verification failed: '--version' exited with code {0}. StdErr: {1}" -f $verRes.ExitCode, $verRes.StdErr.Trim())
+        }
+        $postSelfTest = Invoke-ProcessCaptured -FilePath $liveBin -Arguments @('self-test', '--json')
+        if ($postSelfTest.ExitCode -ne 0) {
+            throw ("Post-swap verification failed: 'self-test --json' exited with code {0}. StdErr: {1}" -f $postSelfTest.ExitCode, $postSelfTest.StdErr.Trim())
+        }
+    } catch {
+        $installError = $_
+        Restore-FromSnapshot -Snapshot $snapshot -LiveBinary $liveBin -TargetPluginDir $resolvedPluginDir -BinaryWasSwapped $binarySwapped -PluginWasSwapped $pluginSwapped
+        throw $installError
+    }
+
+    if (-not $SkipPathUpdate) {
+        Update-UserPath -DirToAdd $resolvedInstallDir
+    }
+
+    Write-Output ("Installed fractalpus ({0}, {1}) to {2}" -f $resolvedTag, $arch, $liveBin)
+    if ($null -ne $pluginSourceRoot) {
+        Write-Output ("Synced plugin assets to {0}" -f $resolvedPluginDir)
+    }
+} finally {
+    if (Test-Path -LiteralPath $stagingDir) {
+        try { Remove-Item -LiteralPath $stagingDir -Recurse -Force } catch { }
+    }
+    if (Test-Path -LiteralPath $stagingRoot) {
+        $remaining = @(Get-ChildItem -LiteralPath $stagingRoot -Force)
+        if ($remaining.Count -eq 0) {
+            try { Remove-Item -LiteralPath $stagingRoot -Force } catch { }
+        }
+    }
+    if (-not $installRootExisted -and (Test-Path -LiteralPath $installRoot)) {
+        $remainingRoot = @(Get-ChildItem -LiteralPath $installRoot -Force)
+        if ($remainingRoot.Count -eq 0) {
+            try { Remove-Item -LiteralPath $installRoot -Force } catch { }
+        }
+    }
+}

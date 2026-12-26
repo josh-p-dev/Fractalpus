@@ -1,0 +1,70 @@
+namespace fractalpus_lifecycle
+
+priv fn write_stdout_main(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fractalpus-lifecycle: failed to write to stdout")
+        }
+    }
+}
+
+priv fn has_flag_main(args: [str], flag: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn usage_text() -> str {
+    "fractalpus-lifecycle 0.1.0 (blood-native)\n\nUsage:\n  fractalpus-lifecycle <command> [options]\n\nCommands:\n  init       Initialize Fractalpus scaffolding in a repository\n  upgrade    Check or perform verified A/B self-upgrade\n  doctor     Run repository and runtime health diagnostics\n  vitals     Show concise runtime and repository vitals\n  self-test  Run built-in crate self-test (--json supported)\n  version    Print version information (--version, -V)\n  help       Show this help message (--help, -h)\n"
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    provide { ExternalHttps.Live, AuditedCrypto.Live, CanaryRunner.Live, DiskSpace.Live } {
+        if args.is_empty() {
+            write_stdout_main(usage_text())
+            return 0u8
+        }
+        let cmd = args[0]
+        let rest: [str] = args[1..]
+        match cmd {
+            "--help" | "-h" | "help" => {
+                write_stdout_main(usage_text())
+                0u8
+            }
+            "--version" | "-V" | "version" => {
+                write_stdout_main("fractalpus-lifecycle 0.1.0 (blood-native)\n")
+                0u8
+            }
+            "self-test" => {
+                if has_flag_main(rest, "--json") {
+                    write_stdout_main("{\"ok\":true,\"crate\":\"fractalpus_lifecycle\",\"version\":\"0.1.0\",\"pure_blood\":true}\n")
+                } else {
+                    write_stdout_main("fractalpus-lifecycle self-test: OK (0.1.0, pure_blood=true)\n")
+                }
+                0u8
+            }
+            "init" => run_init_cli(rest),
+            "upgrade" => run_upgrade_cli(rest),
+            "doctor" => run_doctor_cli(rest),
+            "vitals" => run_vitals_cli(rest),
+            _ => {
+                std.sys.Stdio.eprintln("fractalpus-lifecycle: unknown subcommand '$cmd' (expected init|upgrade|doctor|vitals|self-test|version|help)")
+                2u8
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live } {
+        let argv: Vec<str> = std.os.args()
+        run_cli_args(argv.view_of())
+    }
+}

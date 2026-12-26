@@ -26,6 +26,8 @@ from typing import Any
 
 from fractalpus.comms.coalescer import DEFAULT_MILESTONE_BATCH_SIZE, DigestCoalescer
 from fractalpus.comms.directory import (
+    is_idempotency_key_acked,
+    record_acked_idempotency_key,
     resolve_address,
     resolve_comms_ops_dir,
     spool_to_inbox,
@@ -163,6 +165,20 @@ def default_live_transport(
     }
 
 
+def _compute_delivery_state(
+    deliveries: list[dict[str, Any]],
+    pushed_count: int,
+    spooled_count: int,
+) -> str:
+    if pushed_count > 0:
+        return "pushed_live"
+    if spooled_count > 0:
+        return "spooled_inbox"
+    if any(d.get("state") == "duplicate_suppressed" for d in deliveries):
+        return "duplicate_suppressed"
+    return "spooled_inbox"
+
+
 def _deliver_to_recipients(
     envelope: CommsEnvelopeV1,
     recipients: list[dict[str, Any]],
@@ -185,6 +201,7 @@ def _deliver_to_recipients(
             envelope,
             ops_dir=ops_dir,
             reason="unresolved_recipient",
+            logical_key=spool_key,
         )
         deliveries.append(
             {
@@ -208,6 +225,7 @@ def _deliver_to_recipients(
                 envelope,
                 ops_dir=ops_dir,
                 reason="unresolved_cid",
+                logical_key=logical_key,
             )
             spooled_count += 1
             deliveries.append(
@@ -217,6 +235,17 @@ def _deliver_to_recipients(
                     "state": "spooled_inbox",
                     "reason": "unresolved_cid",
                     "spool": redact_payload(spool_res),
+                }
+            )
+            continue
+
+        if is_idempotency_key_acked(cid, envelope.idempotency_key, ops_dir=ops_dir):
+            deliveries.append(
+                {
+                    "recipient_key": logical_key,
+                    "conversation_id": cid,
+                    "state": "duplicate_suppressed",
+                    "duplicate": True,
                 }
             )
             continue
@@ -231,6 +260,7 @@ def _deliver_to_recipients(
             }
 
         if isinstance(transport_res, dict) and transport_res.get("ok") is True:
+            record_acked_idempotency_key(cid, envelope.idempotency_key, ops_dir=ops_dir)
             pushed_count += 1
             if is_l0:
                 woke_l0 = True
@@ -254,6 +284,7 @@ def _deliver_to_recipients(
                 envelope,
                 ops_dir=ops_dir,
                 reason="transport_failed",
+                logical_key=logical_key,
             )
             spooled_count += 1
             deliveries.append(
@@ -345,7 +376,7 @@ def route_envelope(
             ops_dir=resolved_ops_dir,
             transport=active_transport,
         )
-        delivery_state = "pushed_live" if pushed_count > 0 else "spooled_inbox"
+        delivery_state = _compute_delivery_state(deliveries, pushed_count, spooled_count)
         return {
             "ok": True,
             "envelope_id": env.envelope_id,
@@ -395,7 +426,7 @@ def route_envelope(
             ops_dir=resolved_ops_dir,
             transport=active_transport,
         )
-        delivery_state = "pushed_live" if pushed_count > 0 else "spooled_inbox"
+        delivery_state = _compute_delivery_state(deliveries, pushed_count, spooled_count)
         return {
             "ok": True,
             "envelope_id": env.envelope_id,
@@ -438,7 +469,7 @@ def route_envelope(
             ops_dir=resolved_ops_dir,
             transport=active_transport,
         )
-        delivery_state = "pushed_live" if pushed_count > 0 else "spooled_inbox"
+        delivery_state = _compute_delivery_state(deliveries, pushed_count, spooled_count)
         return {
             "ok": True,
             "envelope_id": env.envelope_id,
@@ -469,7 +500,7 @@ def route_envelope(
         ops_dir=resolved_ops_dir,
         transport=active_transport,
     )
-    delivery_state = "pushed_live" if pushed_count > 0 else "spooled_inbox"
+    delivery_state = _compute_delivery_state(deliveries, pushed_count, spooled_count)
     return {
         "ok": True,
         "envelope_id": env.envelope_id,

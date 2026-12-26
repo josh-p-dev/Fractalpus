@@ -14,13 +14,11 @@ from typing import Any
 
 import pytest
 
-from fractalpus.autopilot import daemon_supervisor as ds
 from fractalpus.autopilot.daemon_supervisor import (
     AutopilotDaemonSupervisor,
     WIN32_CREATE_BREAKAWAY_FROM_JOB,
     WIN32_CREATE_NEW_PROCESS_GROUP,
     WIN32_DETACHED_PROCESS,
-    _spawn_background_daemon,
     is_pid_alive,
 )
 

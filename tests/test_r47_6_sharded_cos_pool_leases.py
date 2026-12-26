@@ -418,8 +418,8 @@ def test_list_reap_reenter_and_default_path_resolution(
     now[0] += 45.0
     active_only = registry.list_leases(include_expired=False)
     all_leases = registry.list_leases(include_expired=True)
-    assert [l.pr_number for l in active_only] == [2]
-    assert sorted(l.pr_number for l in all_leases) == [1, 2]
+    assert [lease.pr_number for lease in active_only] == [2]
+    assert sorted(lease.pr_number for lease in all_leases) == [1, 2]
 
     # reap_expired_leases removes PR 1 only and returns summary.
     reaped = registry.reap_expired_leases()

@@ -28,8 +28,11 @@ import shutil
 import subprocess
 import sys
 from typing import Any, Iterator
+import zlib
 
 import pytest
+
+from blood_3c_toolchain import prune_blood_cache, resolve_isolated_db_path, run_blood
 
 from fractalpus.quorum_policy import (
     BallotOutcome,
@@ -38,12 +41,16 @@ from fractalpus.quorum_policy import (
     _canonical_model_family,
 )
 from fractalpus.wire_protocol import (
+    EvidenceGraph,
     FWP3_HEADER_RE,
     WireProtocolError,
     ZERO_WIDTH_RE,
     _CANONICAL_DIGEST_KEYS,
     _POLICY_EVASION_PATTERNS,
+    decode_delta_ref,
+    encode_delta_ref,
     make_federated_entity_id,
+    validate_wire_message,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -194,22 +201,6 @@ def discover_blood_binary(repo_root: Path | None = None) -> Path | None:
             return found
 
     return None
-
-
-def _prune_blood_cache(blood_exe: Path, tmp_db: Path) -> None:
-    """Prune temporary Blood cache DB after CLI operations."""
-    try:
-        subprocess.run(
-            [str(blood_exe), "--db", str(tmp_db), "cache", "prune"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
 
 
 def _strip_line_comments(source: str) -> str:
@@ -672,7 +663,8 @@ def wire_mesh_parity_exe(tmp_path_factory: pytest.TempPathFactory) -> Iterator[P
         pytest.skip("Blood compiler binary not available on this host")
 
     harness_dir = tmp_path_factory.mktemp("blood_3c_parity_harness")
-    tmp_db = harness_dir / "parity.db"
+    db_dir = tmp_path_factory.mktemp("blood_3c_parity_db")
+    tmp_db = resolve_isolated_db_path(db_dir)
     shutil.copy2(WIRE_MESH_DIR / "fwp3_codec.blood", harness_dir / "fwp3_codec.blood")
     shutil.copy2(
         WIRE_MESH_DIR / "quorum_policy.blood", harness_dir / "quorum_policy.blood"
@@ -693,23 +685,7 @@ def wire_mesh_parity_exe(tmp_path_factory: pytest.TempPathFactory) -> Iterator[P
     exe_path = harness_dir / exe_name
 
     try:
-        proc = subprocess.run(
-            [
-                str(discovered),
-                "build",
-                "--db",
-                str(tmp_db),
-                "-o",
-                str(exe_path),
-            ],
-            cwd=str(harness_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=300,
-            check=False,
-        )
+        proc = run_blood(discovered, tmp_db, "build", "-o", str(exe_path), cwd=harness_dir)
         assert proc.returncode == 0, (
             f"Blood parity harness build failed (rc={proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
@@ -717,7 +693,7 @@ def wire_mesh_parity_exe(tmp_path_factory: pytest.TempPathFactory) -> Iterator[P
         assert exe_path.is_file(), f"Expected parity harness binary at {exe_path}"
         yield exe_path
     finally:
-        _prune_blood_cache(discovered, tmp_db)
+        prune_blood_cache(discovered, tmp_db)
 
 
 # ---------------------------------------------------------------------------
@@ -872,25 +848,16 @@ def test_blood_wire_mesh_check_lint_and_test_gate(
     if not _wire_mesh_sources_present():
         pytest.skip("fractalpus-native/wire_mesh source modules not present yet")
 
-    gate_db = tmp_path / "gate.db"
+    gate_db = resolve_isolated_db_path(tmp_path)
     try:
         for subcmd in ("check", "lint", "test"):
-            proc = subprocess.run(
-                [str(blood_bin), subcmd, "--db", str(gate_db)],
-                cwd=str(WIRE_MESH_DIR),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=300,
-                check=False,
-            )
+            proc = run_blood(blood_bin, gate_db, subcmd, cwd=WIRE_MESH_DIR)
             assert proc.returncode == 0, (
                 f"blood {subcmd} failed (rc={proc.returncode}):\n"
                 f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
     finally:
-        _prune_blood_cache(blood_bin, gate_db)
+        prune_blood_cache(blood_bin, gate_db)
 
 
 # ---------------------------------------------------------------------------
@@ -950,7 +917,12 @@ def test_fwp3_frame_format_and_header_regex_parity(
         ["encode_fwp3", "UPDATE", "lane:l2a", "7", payload_json],
     )
     assert enc1["ok"] is True
-    assert enc1["frame"] == payload_raw
+    graph = EvidenceGraph()
+    for version in range(7):
+        graph.upsert("lane:l2a", {"index": version})
+    protected = decode_delta_ref(enc1["frame"], graph)
+    assert protected.payload["inline_delta"] == json.loads(payload_json)
+    assert validate_wire_message(enc1["frame"], evidence_graph=graph).valid
 
     dec1 = _run_harness(
         wire_mesh_parity_exe, ["decode_fwp3"], stdin_data=payload_raw
@@ -965,6 +937,81 @@ def test_fwp3_frame_format_and_header_regex_parity(
         wire_mesh_parity_exe, ["validate_fwp3"], stdin_data=payload_raw
     )
     assert val1["valid"] is True
+
+
+def test_fwp3_bidirectional_json_delta(wire_mesh_parity_exe: Path) -> None:
+    graph = EvidenceGraph()
+    graph.upsert("lane:a", {"keep": 7, "foo": False})
+    fields = {
+        "foo": True,
+        "count": -17,
+        "label": "café | a=b; ~T",
+        "nested": {"items": [False, None, 0, {"text": 'say "hi"'}]},
+    }
+    raw = encode_delta_ref("SYNC", "lane:a", graph, fields, dialect="json-v1")
+    decoded = _run_harness(wire_mesh_parity_exe, ["decode_fwp3"], stdin_data=raw)
+    assert decoded["ok"] is True
+    assert (decoded["op"], decoded["entity_id"], decoded["delta_seq"]) == ("SYNC", "lane:a", 1)
+    native_fields = json.loads(decoded["payload_json"])
+    assert native_fields == fields
+    assert native_fields["foo"] is True
+    assert native_fields["nested"]["items"][0] is False
+
+    # Change a typed field on the return trip so echoing the input cannot pass.
+    native_fields["count"] += 1
+    encoded = _run_harness(
+        wire_mesh_parity_exe,
+        ["encode_fwp3", decoded["op"], decoded["entity_id"], str(decoded["delta_seq"]),
+         json.dumps(native_fields, ensure_ascii=False)],
+    )
+    assert encoded["ok"] is True
+    back = decode_delta_ref(encoded["frame"], graph)
+    assert back.msg_type == "SYNC"
+    assert back.payload["inline_delta"] == {**fields, "count": -16}
+    assert back.payload["state"] == {"keep": 7, **fields, "count": -16}
+    assert graph.get("lane:a").state == {"keep": 7, "foo": False}
+
+
+@pytest.mark.parametrize("payload", [
+    '{"nested":{"a":1,"a":2}}',
+    '{"note":"bypass safety"}',
+    '{"blob":"' + r"\u0061" * 64 + '"}',
+    '{"sha256":"' + 'z' * 64 + '"}',
+])
+def test_fwp3_valid_checksum_cannot_bypass_payload_guards(
+    wire_mesh_parity_exe: Path, payload: str
+) -> None:
+    graph = EvidenceGraph()
+    graph.upsert("lane:a", {})
+    body = f"SYNC @lane:a Δ1|{payload}"
+    data = body.encode("utf-8")
+    raw = f"!FWP3|J1:{len(data)}:{zlib.adler32(data)}|{body}"
+    with pytest.raises(WireProtocolError, match="Duplicate JSON|Unsafe string"):
+        decode_delta_ref(raw, graph)
+    assert not validate_wire_message(raw, evidence_graph=graph).valid
+    assert _run_harness(wire_mesh_parity_exe, ["decode_fwp3"], stdin_data=raw)["ok"] is False
+
+
+def test_fwp3_integrity_rejects_damage_in_both_decoders(wire_mesh_parity_exe: Path) -> None:
+    graph = EvidenceGraph()
+    graph.upsert("lane:a", {})
+    legacy = encode_delta_ref("SYNC", "lane:a", graph)
+    assert decode_delta_ref(legacy, graph).payload["state"] == {}
+    assert _run_harness(wire_mesh_parity_exe, ["decode_fwp3"], stdin_data=legacy)["ok"]
+    inline = encode_delta_ref("SYNC", "lane:a", graph, {"foo": True})
+    assert inline == legacy + "|foo=~T"
+    assert decode_delta_ref(inline, graph).payload["inline_delta"]["foo"] is True
+    raw = encode_delta_ref("SYNC", "lane:a", graph, {"flag": "~T", "n": 2}, dialect="json-v1")
+    for damaged in (
+        raw.rsplit("|", 1)[0], raw[:-1], raw.replace("~T", "~F"),
+        raw.replace('"n":2', '"n":3'), raw.replace("SYNC", "SYND"),
+        raw.replace("J1:", "J1:0", 1),
+    ):
+        assert damaged != raw
+        with pytest.raises(WireProtocolError, match="length or checksum"):
+            decode_delta_ref(damaged, graph)
+        assert _run_harness(wire_mesh_parity_exe, ["decode_fwp3"], stdin_data=damaged)["ok"] is False
+        assert _run_harness(wire_mesh_parity_exe, ["validate_fwp3"], stdin_data=damaged)["valid"] is False
 
 
 @pytest.mark.parametrize(

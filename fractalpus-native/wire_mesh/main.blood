@@ -6,7 +6,7 @@ namespace wire_mesh
 priv const VERSION_STR: str = "fractalpus-wire-mesh 0.1.0 (blood 0.0.23)"
 
 priv fn usage_str() -> str {
-    "usage: fractalpus-wire-mesh <command> [args]\ncommands:\n  fwp3-validate <frame>\n  fwp3-decode <frame>\n  fwp3-encode <op> <repo_id> <topic> <delta_seq> [payload_json]\n  quorum-eval [--min-voters N] [--quorum-ratio F] [--require-diverse-models] [--bft] [--vote id|family|choice|weight ...]  (or JSON on stdin)\n  route --tier <L0..L4> --gear <eco|cruise|high|overdrive> --files <N> --subsystems <N> [--model <slug>] [--allow-system2-fallback] [--shared-contracts] [--risk-high] [--sniper-max-files <N>]\n  ledger-append <path> <organ> <status> <tokens_saved_est> <ms_saved> <timestamp_utc> <detail>\n  ledger-rollup <path>\n  ledger-bench <path> <iterations>\n  version | --version | -V | --help | -h"
+    "usage: fractalpus-wire-mesh <command> [args]\ncommands:\n  fwp3-validate <frame>\n  fwp3-decode <frame>\n  fwp3-encode <op> <repo_id> <topic> <delta_seq> [payload_json]\n  quorum-eval [--min-voters N] [--quorum-ratio F] [--require-diverse-models] [--bft] [--vote id|family|choice|weight ...]  (or JSON on stdin)\n  route --tier <L0..L4> --gear <eco|cruise|high|overdrive> --files <N> --subsystems <N> [--model <slug>] [--allow-system2-fallback] [--shared-contracts] [--risk-high] [--sniper-max-files <N>]\n  ledger-append <path> <organ> <status> <tokens_saved_est> <ms_saved> <timestamp_utc> <detail> [rotate_bytes]\n  ledger-rollup <path>\n  ledger-bench <path> <iterations>\n  version | --version | -V | --help | -h"
 }
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
@@ -722,9 +722,18 @@ priv fn format_ledger_summary_json(s: wire_mesh.capability_ledger.LedgerSummary)
     std.bytes.Bytes.into_str(move out) ?? "{}"
 }
 
-priv fn cmd_ledger_append(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if args.len() < 8u64 {
-        write_err("usage: ledger-append <path> <organ> <status> <tokens_saved_est> <ms_saved> <timestamp_utc> <detail>")
+priv fn cmd_ledger_append(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if args.len() < 8u64 || args.len() > 9u64 {
+        write_err("usage: ledger-append <path> <organ> <status> <tokens_saved_est> <ms_saved> <timestamp_utc> <detail> [rotate_bytes]")
+        return 2u8
+    }
+    let rotate_bytes = if args.len() == 9u64 {
+        std.num.parse_u64(args[8u64]) ?? 0u64
+    } else {
+        wire_mesh.capability_ledger.DEFAULT_ROTATE_BYTES
+    }
+    if rotate_bytes == 0u64 {
+        write_err("ledger-append: rotate_bytes must be a positive integer")
         return 2u8
     }
     let path = args[1u64]
@@ -760,7 +769,7 @@ priv fn cmd_ledger_append(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdi
         timestamp_utc: timestamp_utc.clone(),
         detail: detail.clone(),
     }
-    let res = try wire_mesh.capability_ledger.append_event(path, ev)
+    let res = try wire_mesh.capability_ledger.append_event(path, ev, rotate_bytes)
     match res {
         .Ok(_) => {
             write_line("{\"ok\":true}")
@@ -773,7 +782,7 @@ priv fn cmd_ledger_append(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdi
     }
 }
 
-priv fn cmd_ledger_rollup(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn cmd_ledger_rollup(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     if args.len() < 2u64 {
         write_err("usage: ledger-rollup <path>")
         return 2u8
@@ -813,23 +822,8 @@ priv fn cmd_ledger_bench(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs
         return 2u8
     }
 
-    let sample_ev = wire_mesh.capability_ledger.CapabilityEvent {
-        organ: "wire_mesh",
-        status: "effective",
-        tokens_saved_est: 100i64,
-        ms_saved: 1.0,
-        timestamp_utc: "2026-12-26T00:00:00Z",
-        detail: "bench",
-    }
-    let sample_line = match try wire_mesh.capability_ledger.serialize_event_jsonl(sample_ev) {
-        .Ok(line) => line,
-        .Err(err) => {
-            write_err("ledger-bench serialize failed: ${ledger_error_msg(err)}")
-            return 1u8
-        },
-    }
-
     let t_append_0: u64 = std.sys.Clock.now()
+    let writer = wire_mesh.capability_ledger.writer(path)
     for i in 0u64..iterations {
         let organ = if (i % 2u64) == 0u64 { "wire_mesh" } else { "bus_comms" }
         let status = match i % 4u64 {
@@ -846,35 +840,36 @@ priv fn cmd_ledger_bench(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs
             timestamp_utc: "2026-12-26T00:00:00Z",
             detail: "bench",
         }
-        let app_res = try wire_mesh.capability_ledger.append_event(path, ev)
+        let app_res = try wire_mesh.capability_ledger.append(mut writer, ev)
         match app_res {
             .Ok(_) => (),
             .Err(err) => {
                 write_err("ledger-bench append failed: ${ledger_error_msg(err)}")
+                wire_mesh.capability_ledger.close_writer(move writer) ?? ()
                 return 1u8
             },
         }
+    }
+    wire_mesh.capability_ledger.close_writer(move writer) catch {
+        err => {
+            write_err("ledger-bench close failed: ${ledger_error_msg(err)}")
+            return 1u8
+        },
     }
     let t_append_1: u64 = std.sys.Clock.now()
     let append_ns: u64 = if t_append_1 >= t_append_0 { t_append_1 - t_append_0 } else { 0u64 }
 
     let t_rollup_0: u64 = std.sys.Clock.now()
-    for _j in 0u64..iterations {
-        let r_res = try wire_mesh.capability_ledger.rollup_jsonl_text(sample_line)
-        match r_res {
-            .Ok(_) => (),
-            .Err(err) => {
-                write_err("ledger-bench rollup failed: ${ledger_error_msg(err)}")
-                return 1u8
-            },
-        }
+    let summary = match try wire_mesh.capability_ledger.rollup_ledger(path) {
+        .Ok(s) => s,
+        .Err(err) => {
+            write_err("ledger-bench rollup failed: ${ledger_error_msg(err)}")
+            return 1u8
+        },
     }
-    let t_rollup_1: u64 = std.sys.Clock.now()
-    let rollup_ns: u64 = if t_rollup_1 >= t_rollup_0 { t_rollup_1 - t_rollup_0 } else { 0u64 }
-
-    let append_ms: f64 = append_ns.to_f64() / 1000000.0
-    let rollup_ms: f64 = rollup_ns.to_f64() / 1000000.0
-    let per_op_ms: f64 = (append_ms + rollup_ms) / (2.0 * iterations.to_f64())
+    let rollup_ns = std.sys.Clock.now() - t_rollup_0
+    let append_ms = append_ns.to_f64() / 1000000.0
+    let rollup_ms = rollup_ns.to_f64() / 1000000.0
 
     let out = std.bytes.Bytes.with_capacity(128u64)
     out.push_str("{\"iterations\":${iterations}")
@@ -882,8 +877,7 @@ priv fn cmd_ledger_bench(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs
     out.push_str(std.json.encode(append_ms))
     out.push_str(",\"rollup_ms\":")
     out.push_str(std.json.encode(rollup_ms))
-    out.push_str(",\"per_op_ms\":")
-    out.push_str(std.json.encode(per_op_ms))
+    out.push_str(",\"rollup_events\":${summary.total_events}")
     out.push_byte('}')
     write_line(std.bytes.Bytes.into_str(move out) ?? "{}")
     0u8

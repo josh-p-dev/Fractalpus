@@ -13,7 +13,7 @@ Covers:
    and modality escalation order/budgets (5.0/1.0, 50.0/10.0, 250.0/50.0,
    15000.0/500.0).
 5. Release benchmark receipt via `blood test --release --show-output` checking
-   `<0.5ms` capability ledger latency.
+   `<0.5ms` in-memory rollup latency for 20 events.
 """
 from __future__ import annotations
 
@@ -30,6 +30,13 @@ import time
 from typing import Any, Iterator
 
 import pytest
+
+from blood_3c_toolchain import (
+    compiler_environment,
+    prune_blood_cache,
+    resolve_isolated_db_path,
+    run_blood,
+)
 
 from fractalpus.capability_discovery import DEFAULT_BANNED_MODEL_SUBSTRINGS
 from fractalpus.modality_router import (
@@ -101,10 +108,7 @@ _EXPECTED_MODALITY_BUDGETS: tuple[tuple[ModalityTier, str, float, float], ...] =
     (ModalityTier.SYSTEM2_LLM, "System2Llm", 15000.0, 500.0),
 )
 
-_LATENCY_MS_RE = re.compile(
-    r"(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>ms|us|µs|ns)\s*(?:per[_\s-]*op|/op|op|avg|mean|p50|p95)?",
-    re.IGNORECASE,
-)
+_ROLLUP_NS_RE = re.compile(r"bench rollup_jsonl_text \(20 events\): avg=\d+us \((\d+)ns\)")
 
 
 # ---------------------------------------------------------------------------
@@ -248,40 +252,6 @@ def discover_blood_binary(repo_root: Path | None = None) -> Path | None:
             return found
 
     return None
-
-
-def _prune_blood_cache(blood_exe: Path, tmp_db: Path) -> None:
-    """Best-effort cache prune after Blood CLI operations."""
-    attempts = (
-        [str(blood_exe), "--db", str(tmp_db), "cache", "prune"],
-        [str(blood_exe), "cache", "prune", "--db", str(tmp_db)],
-        [str(blood_exe), "cache", "prune"],
-    )
-    for cmd in attempts:
-        try:
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                check=False,
-            )
-            if res.returncode == 0:
-                return
-        except (OSError, subprocess.SubprocessError):
-            continue
-
-
-def _resolve_isolated_db_path(tmp_path: Path) -> Path:
-    """Return an isolated Blood DB path from env override or pytest tmp_path."""
-    env_db = os.environ.get("FRACTALPUS_BLOOD_DB", "").strip()
-    if env_db:
-        db_path = Path(env_db).expanduser()
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        return db_path
-    return tmp_path / "wire_mesh_blood.db"
 
 
 def _strip_line_comments(source: str) -> str:
@@ -531,6 +501,48 @@ def test_temporary_package_blood_context_manager_cleans_up_only_when_created(
 # Section 2: Real `blood check` + `blood test` Gate
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("override", ["FRACTALPUS_BLOOD_DB", "BLOOD_DB"])
+def test_compiler_stores_stay_private_under_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str
+) -> None:
+    root = tmp_path / "compiler"
+    template = root / "shared.db"
+    monkeypatch.delenv("FRACTALPUS_BLOOD_DB", raising=False)
+    monkeypatch.setenv(override, str(root if override == "BLOOD_DB" else template))
+    for name in ("BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE"):
+        monkeypatch.setenv(name, str(tmp_path / "shared-cache"))
+    first = resolve_isolated_db_path(tmp_path / "worker-a")
+    second = resolve_isolated_db_path(tmp_path / "worker-b")
+    stores = set()
+    for db in (first, second):
+        env = compiler_environment(db)
+        cache = Path(env["BLOOD_CACHE_DIR"])
+        assert db.parent == cache.parent == root
+        assert Path(env["BLOOD_DB"]) == db
+        assert "BLOOD_OBJ_CACHE" not in env and "BLOOD_PKG_CACHE" not in env
+        stores.update((db, cache))
+    assert len(stores) == 4
+    assert not template.exists()
+    assert template not in stores
+
+
+def test_failed_compiler_prune_never_retries_on_shared_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Python rejects --db. A bare "cache prune" fallback would execute this
+    # script and leave observable evidence even if its exit code were ignored.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "cache").write_text(
+        "from pathlib import Path\nPath('shared-store-touched').touch()\n",
+        encoding="utf-8",
+    )
+    db = tmp_path / "isolated.db"
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        prune_blood_cache(Path(sys.executable), db)
+    assert failure.value.cmd[1:] == ["--db", str(db), "cache", "prune"]
+    assert not (tmp_path / "shared-store-touched").exists()
+
+
 def test_blood_native_check_and_test_gate(
     blood_bin: Path | None,
     wire_mesh_package_manifest: Path,
@@ -550,17 +562,9 @@ def test_blood_native_check_and_test_gate(
         pytest.skip(f"wire_mesh .blood source/test files not present yet: {missing}")
 
     assert wire_mesh_package_manifest.is_file()
-    tmp_db = _resolve_isolated_db_path(tmp_path)
+    tmp_db = resolve_isolated_db_path(tmp_path)
     try:
-        ver = subprocess.run(
-            [str(blood_bin), "--version"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
+        ver = run_blood(blood_bin, tmp_db, "--version", timeout=30)
         assert ver.returncode == 0, f"blood --version failed: {ver.stderr}"
 
         commands = [
@@ -570,22 +574,13 @@ def test_blood_native_check_and_test_gate(
             ("test", LEDGER_TESTS_BLOOD_FILE.name),
         ]
         for subcmd, filename in commands:
-            proc = subprocess.run(
-                [str(blood_bin), "--db", str(tmp_db), subcmd, filename],
-                cwd=str(WIRE_MESH_DIR),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=300,
-                check=False,
-            )
+            proc = run_blood(blood_bin, tmp_db, subcmd, filename, cwd=WIRE_MESH_DIR)
             assert proc.returncode == 0, (
                 f"blood {subcmd} {filename} failed (rc={proc.returncode}):\n"
                 f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
     finally:
-        _prune_blood_cache(blood_bin, tmp_db)
+        prune_blood_cache(blood_bin, tmp_db)
 
 
 # ---------------------------------------------------------------------------
@@ -697,21 +692,6 @@ def test_parity_modality_escalation_order_and_budgets() -> None:
         )
 
 
-def _extract_reported_latencies_ms(output: str) -> list[float]:
-    """Parse explicit latency receipts (ms/us/ns) emitted by `--show-output`."""
-    values_ms: list[float] = []
-    for match in _LATENCY_MS_RE.finditer(output):
-        val = float(match.group("val"))
-        unit = match.group("unit").lower()
-        if unit == "ms":
-            values_ms.append(val)
-        elif unit in ("us", "µs"):
-            values_ms.append(val / 1000.0)
-        elif unit == "ns":
-            values_ms.append(val / 1_000_000.0)
-    return values_ms
-
-
 def test_parity_capability_ledger_release_benchmark_under_half_ms(
     blood_bin: Path | None,
     wire_mesh_package_manifest: Path,
@@ -723,26 +703,12 @@ def test_parity_capability_ledger_release_benchmark_under_half_ms(
         pytest.skip("capability_ledger_tests.blood not present yet")
 
     assert wire_mesh_package_manifest.is_file()
-    tmp_db = _resolve_isolated_db_path(tmp_path)
+    tmp_db = resolve_isolated_db_path(tmp_path)
     try:
         t0 = time.perf_counter()
-        proc = subprocess.run(
-            [
-                str(blood_bin),
-                "--db",
-                str(tmp_db),
-                "test",
-                "--release",
-                LEDGER_TESTS_BLOOD_FILE.name,
-                "--show-output",
-            ],
-            cwd=str(WIRE_MESH_DIR),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=300,
-            check=False,
+        proc = run_blood(
+            blood_bin, tmp_db, "test", "--release", LEDGER_TESTS_BLOOD_FILE.name,
+            "--show-output", cwd=WIRE_MESH_DIR,
         )
         wall_ms = (time.perf_counter() - t0) * 1000.0
         assert proc.returncode == 0, (
@@ -752,15 +718,10 @@ def test_parity_capability_ledger_release_benchmark_under_half_ms(
         )
 
         combined = f"{proc.stdout}\n{proc.stderr}"
-        reported_ms = _extract_reported_latencies_ms(combined)
-        assert reported_ms, (
-            f"Expected explicit latency receipt in --show-output for "
-            f"{LEDGER_TESTS_BLOOD_FILE.name} (wall={wall_ms:.1f}ms)\nOUTPUT:\n{combined}"
-        )
-        min_ms = min(reported_ms)
-        assert min_ms < 0.5, (
-            f"Expected capability_ledger latency <0.5ms, got reported={reported_ms} "
+        reported_ms = [int(ns) / 1_000_000 for ns in _ROLLUP_NS_RE.findall(combined)]
+        assert reported_ms and all(0 < ms < 0.5 for ms in reported_ms), (
+            f"Expected 20-event memory rollup below 0.5 ms, got {reported_ms} "
             f"(wall={wall_ms:.1f}ms)\nOUTPUT:\n{combined}"
         )
     finally:
-        _prune_blood_cache(blood_bin, tmp_db)
+        prune_blood_cache(blood_bin, tmp_db)

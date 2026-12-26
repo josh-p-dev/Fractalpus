@@ -139,6 +139,31 @@ test "append_event and rollup_ledger round-trip with TempDir" {
     }
 }
 
+test "reused writer follows rotation by another writer and never reopens an archive" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cap_rotate_")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "events.jsonl")
+        let w = wire_mesh.capability_ledger.writer(path)
+        let result: Result<(), wire_mesh.capability_ledger.LedgerError> = try {
+            wire_mesh.capability_ledger.append(mut w, make_event("first", "enabled", 1, 0.0, "", ""))?
+            wire_mesh.capability_ledger.append_event(path, make_event("second", "invoked", 2, 0.0, "", ""), 1u64)?
+            wire_mesh.capability_ledger.append(mut w, make_event("third", "effective", 4, 0.0, "", ""))?
+        }
+        wire_mesh.capability_ledger.close_writer(move w)?
+        result?
+        let archive = std.sys.Fs.read_text("$path.1")?
+        assert archive.contains("first")
+        assert !archive.contains("third")
+        let active = std.sys.Fs.read_text(path)?
+        assert active.contains("second")
+        assert active.contains("third")
+        let summary = wire_mesh.capability_ledger.rollup_ledger(path)?
+        assert summary.total_events == 3u64
+        assert summary.tokens_saved_est == 7i64
+    }
+}
+
 test "rollup_jsonl_text skips blank lines, sorts organs, and supports Python alias keys" {
     provide { std.sys.Host } {
         let content = "\n   \n{\"capability_id\":\"wire_mesh\",\"state\":\"effective\",\"tokens_saved_est\":300,\"ms_saved\":2.5}\n\t\n{\"organ\":\"alpha\",\"status\":\"available\",\"tokens_saved_est\":5,\"ms_saved\":0.5}\n{\"capability_id\":\"wire_mesh\",\"state\":\"invoked\",\"tokens_saved_est\":50,\"ms_saved\":1.0}\n\n"

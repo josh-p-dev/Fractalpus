@@ -40,6 +40,26 @@ test "fwp3 roundtrip with json payload and canonical digests" {
     }
 }
 
+test "fwp3 json-v1 rejects damaged frames before legacy fallback" {
+    provide { std.sys.Random.Live } {
+        // Independent reference from Python zlib.adler32 over the UTF-8 body.
+        let frame = "!FWP3|J1:22:1391396648|SYNC @n Δ1|{\"a\":\"~T\"}"
+        let decoded = wire_mesh.fwp3_codec.decode_fwp3(frame)?
+        assert(wire_mesh.fwp3_codec.encode_fwp3(decoded)? == frame)
+        let damaged = [
+            "!FWP3|J1:22:1391396648|SYNC @n Δ1",
+            "!FWP3|J1:22:1391396648|SYNC @n Δ1|{\"a\":\"~F\"}",
+            "!FWP3|J1:22:1391396648|SYNC @n Δ3|{\"a\":\"~T\"}",
+            "!FWP3|J1:21:1391396648|SYNC @n Δ1|{\"a\":\"~T\"}",
+            "!FWP3|J1:22:1391396649|SYNC @n Δ1|{\"a\":\"~T\"}",
+            "!FWP3|J1:22:1391396648",
+        ]
+        for raw in damaged {
+            assert(!wire_mesh.fwp3_codec.validate_fwp3(raw))
+        }
+    }
+}
+
 test "fwp3 federated entity id" {
     let eid = wire_mesh.fwp3_codec.make_federated_entity_id("  Fractalpus  ", " ###Wire-Mesh ")?
     assert(eid == "repo:Fractalpus#wire-mesh")

@@ -20,7 +20,8 @@ Covers:
    - `ledger-append` + `ledger-rollup` (exact rollup counts, `tokens_saved_est`,
      `ms_saved`, and `organs`)
 4. Real end-to-end latency benchmark receipt via `wire_mesh.exe ledger-bench`
-   proving `<0.5ms` per `capability_ledger` operation in native Blood.
+   gating median per-append latency below 0.5 ms with a reusable writer and
+   measuring one separate file-backed rollup of all records in each run.
 """
 from __future__ import annotations
 
@@ -36,6 +37,8 @@ import sys
 from typing import Any, Iterator
 
 import pytest
+
+from blood_3c_toolchain import prune_blood_cache, resolve_isolated_db_path, run_blood
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WIRE_MESH_DIR = REPO_ROOT / "fractalpus-native" / "wire_mesh"
@@ -184,20 +187,6 @@ def discover_blood_binary(repo_root: Path | None = None) -> Path | None:
             return found
 
     return None
-
-
-def _prune_blood_cache(blood_exe: Path, db_path: Path) -> None:
-    """Prune an isolated Blood compiler DB cache on teardown."""
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(
-            [str(blood_exe), "--db", str(db_path), "cache", "prune"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
 
 
 def _snapshot_entries(directory: Path) -> set[Path]:
@@ -368,28 +357,13 @@ def wire_mesh_release_exe(
         pytest.skip("fractalpus-native/wire_mesh/main.blood not present yet")
 
     build_dir = tmp_path_factory.mktemp("wire_mesh_release_build")
-    tmp_db = build_dir / "release_build.db"
+    tmp_db = resolve_isolated_db_path(build_dir)
     exe_path = build_dir / _WIRE_MESH_EXE_NAME
     before_entries = _snapshot_entries(WIRE_MESH_DIR)
 
     try:
-        proc = subprocess.run(
-            [
-                str(blood_bin),
-                "--db",
-                str(tmp_db),
-                "build",
-                "--release",
-                "-o",
-                str(exe_path),
-            ],
-            cwd=str(WIRE_MESH_DIR),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=300,
-            check=False,
+        proc = run_blood(
+            blood_bin, tmp_db, "build", "--release", "-o", str(exe_path), cwd=WIRE_MESH_DIR
         )
         assert proc.returncode == 0, (
             f"blood build --release failed (rc={proc.returncode}):\n"
@@ -398,8 +372,10 @@ def wire_mesh_release_exe(
         assert exe_path.is_file(), f"Expected release binary at {exe_path}"
         yield exe_path
     finally:
-        _prune_blood_cache(blood_bin, tmp_db)
-        _cleanup_new_build_artifacts(WIRE_MESH_DIR, before_entries)
+        try:
+            prune_blood_cache(blood_bin, tmp_db)
+        finally:
+            _cleanup_new_build_artifacts(WIRE_MESH_DIR, before_entries)
 
 
 # ---------------------------------------------------------------------------
@@ -425,27 +401,20 @@ def test_full_crate_static_hazard_and_hygiene_guard() -> None:
 # ---------------------------------------------------------------------------
 
 def test_full_crate_blood_check_lint_test(blood_bin: Path, tmp_path: Path) -> None:
-    tmp_db = tmp_path / "full_crate.db"
+    tmp_db = resolve_isolated_db_path(tmp_path)
     before_entries = _snapshot_entries(WIRE_MESH_DIR)
     try:
         for subcmd in ("check", "lint", "test"):
-            proc = subprocess.run(
-                [str(blood_bin), "--db", str(tmp_db), subcmd],
-                cwd=str(WIRE_MESH_DIR),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=300,
-                check=False,
-            )
+            proc = run_blood(blood_bin, tmp_db, subcmd, cwd=WIRE_MESH_DIR)
             assert proc.returncode == 0, (
                 f"blood {subcmd} failed (rc={proc.returncode}):\n"
                 f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
     finally:
-        _prune_blood_cache(blood_bin, tmp_db)
-        _cleanup_new_build_artifacts(WIRE_MESH_DIR, before_entries)
+        try:
+            prune_blood_cache(blood_bin, tmp_db)
+        finally:
+            _cleanup_new_build_artifacts(WIRE_MESH_DIR, before_entries)
 
 
 # ---------------------------------------------------------------------------
@@ -677,8 +646,82 @@ def test_cli_ledger_append_and_rollup(
 
 
 # ---------------------------------------------------------------------------
-# 4. Real Native Blood Latency Benchmark Receipt (`<0.5ms` per op)
+# 4. Cross-process rotation, crash recovery and release append latency
 # ---------------------------------------------------------------------------
+
+def test_cli_ledger_concurrent_append_and_rotation(
+    wire_mesh_release_exe: Path, tmp_path: Path
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / "stress.jsonl"
+    writers = 16
+    records_per_writer = 8
+    start = Barrier(writers, timeout=30)
+
+    def write_records(worker: int) -> None:
+        start.wait()
+        for seq in range(records_per_writer):
+            record = worker * records_per_writer + seq
+            proc = _run_cli(
+                wire_mesh_release_exe,
+                ["ledger-append", str(path), f"writer-{worker}", "effective", str(record),
+                 "1", "2026-12-26T00:00:00Z", f"event-{record}\nend", "1024"],
+            )
+            assert proc.returncode == 0, (worker, seq, proc.stderr)
+            assert _parse_json_stdout(proc, "concurrent append")["ok"] is True
+
+    with ThreadPoolExecutor(max_workers=writers) as pool:
+        list(pool.map(write_records, range(writers)))
+
+    segments = list(tmp_path.glob("stress.jsonl.[0-9]*"))
+    assert len(segments) > 1
+    rows = []
+    for part in [*segments, path]:
+        data = part.read_bytes()
+        assert data.endswith(b"\n") and len(data) <= 1024
+        rows.extend(json.loads(line) for line in data.splitlines())
+    expected = range(writers * records_per_writer)
+    assert sorted(row["tokens_saved_est"] for row in rows) == list(expected)
+    assert {(row["organ"], row["detail"]) for row in rows} == {
+        (f"writer-{n // records_per_writer}", f"event-{n}\nend") for n in expected
+    }
+    rollup = _run_cli(wire_mesh_release_exe, ["ledger-rollup", str(path)])
+    assert rollup.returncode == 0, rollup.stderr
+    summary = _parse_json_stdout(rollup, "concurrent rollup")
+    assert summary["total_events"] == summary["effective"] == 128
+    assert summary["tokens_saved_est"] == sum(expected)
+    print(f"Reconciled {len(rows)} unique records from {writers} writers, {len(segments)} rotations")
+
+
+@pytest.mark.parametrize("tail", [b'{"organ":"partial', b'{"detail":"' + b'x' * 5000 + b'\xe2\x82'])
+def test_cli_ledger_recovers_torn_tail_but_rejects_interior_damage(
+    wire_mesh_release_exe: Path, tmp_path: Path, tail: bytes
+) -> None:
+    path = tmp_path / "recover.jsonl"
+    good = b'{"organ":"first","status":"enabled"}\n'
+    path.write_bytes(good + tail)
+    # An abandoned sentinel does not require a timestamp guess or manual deletion.
+    (tmp_path / "recover.jsonl.lock").write_bytes(b"abandoned")
+    rollup = ["ledger-rollup", str(path)]
+    before = _run_cli(wire_mesh_release_exe, rollup)
+    assert before.returncode == 0, before.stderr
+    assert _parse_json_stdout(before, "read torn tail")["total_events"] == 1
+    assert path.read_bytes() == good + tail
+    append = ["ledger-append", str(path), "next", "invoked", "3", "1", "now", "ready"]
+    result = _run_cli(wire_mesh_release_exe, append)
+    assert result.returncode == 0, result.stderr
+    rows = path.read_bytes().splitlines()
+    assert [json.loads(row)["organ"] for row in rows] == ["first", "next"]
+
+    # A complete object missing only its LF must survive the next append.
+    path.write_bytes(good.rstrip(b"\n"))
+    assert _run_cli(wire_mesh_release_exe, append).returncode == 0
+    assert _parse_json_stdout(_run_cli(wire_mesh_release_exe, rollup), "repair LF")["total_events"] == 2
+    path.write_bytes(good + b"{broken\n" + good)
+    assert _run_cli(wire_mesh_release_exe, rollup).returncode != 0
+
 
 def test_cli_ledger_bench_under_half_ms(
     wire_mesh_release_exe: Path, tmp_path: Path
@@ -699,8 +742,8 @@ def test_cli_ledger_bench_under_half_ms(
 
     iterations = 200
     receipts: list[dict[str, Any]] = []
-    per_op_samples: list[float] = []
-    rollup_per_op_samples: list[float] = []
+    append_samples: list[float] = []
+    rollup_samples: list[float] = []
     for run_idx in range(5):
         bench_path = tmp_path / f"bench_{run_idx}.jsonl"
         proc = _run_cli(
@@ -714,27 +757,20 @@ def test_cli_ledger_bench_under_half_ms(
         )
         receipt = _parse_json_stdout(proc, f"ledger-bench run {run_idx}")
         assert receipt["iterations"] == iterations
-        rollup_per_op_ms = float(receipt["rollup_ms"]) / float(iterations)
-        assert rollup_per_op_ms < 0.5, (
-            f"Expected capability_ledger rollup_per_op_ms < 0.5ms on run {run_idx}, "
-            f"got rollup_per_op_ms={rollup_per_op_ms:.6f}ms receipt={receipt}"
-        )
+        assert receipt["rollup_events"] == iterations
+        assert len(bench_path.read_bytes().splitlines()) == iterations
+        assert receipt["append_ms"] > 0 and receipt["rollup_ms"] > 0
         receipts.append(receipt)
-        per_op_samples.append(float(receipt["per_op_ms"]))
-        rollup_per_op_samples.append(rollup_per_op_ms)
+        append_samples.append(receipt["append_ms"] / receipt["iterations"])
+        rollup_samples.append(receipt["rollup_ms"])
 
-    best_per_op_ms = min(per_op_samples)
-    median_per_op_ms = statistics.median(per_op_samples)
-    max_rollup_per_op_ms = max(rollup_per_op_samples)
+    median_append_ms = statistics.median(append_samples)
     print(
-        f"\n[wire_mesh.exe ledger-bench receipts] samples={per_op_samples} "
-        f"best_per_op_ms={best_per_op_ms:.6f} median_per_op_ms={median_per_op_ms:.6f} "
-        f"rollup_per_op_ms={rollup_per_op_samples} max_rollup_per_op_ms={max_rollup_per_op_ms:.6f} "
-        f"details={json.dumps(receipts)}"
+        f"\n[ledger-bench] median_append_ms={median_append_ms:.6f} "
+        f"median_file_rollup_ms={statistics.median(rollup_samples):.6f} "
+        f"rows={iterations} receipts={json.dumps(receipts)}"
     )
-    assert best_per_op_ms < 0.5, (
-        f"Expected best capability_ledger per_op_ms < 0.5ms in native Blood "
-        f"(min of {len(per_op_samples)} samples to isolate uncontended latency from OS/AV spikes), "
-        f"got best={best_per_op_ms:.6f}ms median={median_per_op_ms:.6f}ms "
-        f"samples={per_op_samples} receipts={receipts}"
+    assert median_append_ms < 0.5, (
+        f"Median append took {median_append_ms:.6f} ms, expected <0.5 ms. "
+        f"Samples in ms per append were {append_samples}"
     )

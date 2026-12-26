@@ -1,0 +1,430 @@
+"""Unified 80-file polyglot end-to-end integration test for R47.4 (#2356).
+
+Exercises ALL 4 Rev47-4 lanes live together (zero mocks, zero monkeypatches,
+zero fallbacks) on a realistic 80-file polyglot repository fixture:
+- Lane 1: Polyglot AST conflict cones, contention radar, and Strangler-Fig
+- Lane 2: Polyglot VoI scout allocator & Stage-1 wave compiler bridge
+- Lane 3: 20/20 Speciated squad catalog, Godot/Blood stack synthesis, and
+  nested ``docs/**`` + ``docs/archive/**`` disjoint builder globs
+- Lane 4: Unified 3-stage ``compile_parallel_wave`` engine, dual emitters,
+  and ``.ops/capability_ledger.jsonl`` receipts
+"""
+
+from __future__ import annotations
+
+import json
+import warnings
+from pathlib import Path
+from typing import Any
+
+from fractalpus.architect import (
+    compile_parallel_wave,
+    format_wave_compile_summary,
+)
+from fractalpus.architect.wave_compiler import _discover_polyglot_files
+from fractalpus.squads import (
+    SPECIATED_SQUAD_CATALOG,
+    SpeciationEngine,
+    match_lane_to_speciated_squad,
+    run_speciation_cycle,
+    scan_repo_stack_telemetry,
+)
+from fractalpus.voi_planner import run_stage1_voi_scouting, scan_repo_targets
+from scripts.gh_board import find_epic_glob_overlaps, validate_wave_plan
+from scripts.org_bus import _validate_launch_manifest_schema
+
+
+def _write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def _build_3000_loc_god_file(line_target: int = 3020) -> str:
+    """Build a valid >= 3,000-LOC Python god-file with multiple classes & methods."""
+    lines: list[str] = [
+        '"""Oversized polyglot monolith core slated for Stage-0 Strangler-Fig."""',
+        "",
+        "from __future__ import annotations",
+        "",
+        "",
+        "class MonolithCore:",
+        '    """Central hub combining dispatch, telemetry, and transforms."""',
+        "",
+        "    def __init__(self, seed: int = 0) -> None:",
+        "        self.seed = seed",
+        "",
+    ]
+    idx = 0
+    while len(lines) < line_target - 30:
+        lines.extend(
+            [
+                f"    def dispatch_unit_{idx}(self, value: int) -> int:",
+                f'        """Dispatch unit {idx}."""',
+                f"        base = value + {idx}",
+                f"        mixed = (base * 7) ^ {idx % 31}",
+                "        return mixed + self.seed",
+                "",
+            ]
+        )
+        idx += 1
+
+    lines.extend(
+        [
+            "class MonolithFacade:",
+            '    """Secondary class exposing convenience helpers."""',
+            "",
+            "    def __init__(self) -> None:",
+            "        self.core = MonolithCore(seed=3)",
+            "",
+            "    def run(self, value: int) -> int:",
+            "        return self.core.dispatch_unit_0(value)",
+            "",
+            "",
+            "def run_core_entry(value: int) -> int:",
+            "    return MonolithFacade().run(value)",
+            "",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _build_80_file_polyglot_repo(root: Path) -> tuple[Path, int]:
+    """Create an exact 80-file polyglot repository fixture in ``root``.
+
+    Breakdown:
+    - Python (.py): 1 god-file + 2 dependents + 14 leaves + 1 __init__.py = 18
+    - Rust (.rs + Cargo.toml): 12 .rs + 1 Cargo.toml = 13
+    - TypeScript (.ts + package.json): 12 .ts + 1 package.json = 13
+    - GDScript (.gd, .tscn + project.godot): 10 .gd + 4 .tscn + 1 project.godot = 15
+    - Blood (.blood + package.blood): 10 .blood + 1 package.blood = 11
+    - Docs (docs/ + docs/archive/): 5 + 5 .md = 10
+    Total = 80 files.
+    """
+    repo = root / "polyglot_80_repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    count = 0
+
+    def add(rel: str, content: str) -> None:
+        nonlocal count
+        _write_text(repo / rel, content)
+        count += 1
+
+    # --- Python (18 files) ---
+    god_content = _build_3000_loc_god_file(3020)
+    assert len(god_content.splitlines()) >= 3000
+    add("src/core/monolith_core.py", god_content)
+    add(
+        "src/py_consumers/core_driver.py",
+        (
+            "from src.core.monolith_core import MonolithCore\n\n"
+            "def drive_core(x: int) -> int:\n"
+            "    return MonolithCore(seed=2).dispatch_unit_0(x)\n"
+        ),
+    )
+    add(
+        "src/py_consumers/core_metrics.py",
+        (
+            "from src.core.monolith_core import run_core_entry\n\n"
+            "def record_metric(x: int) -> int:\n"
+            "    return run_core_entry(x)\n"
+        ),
+    )
+    py_exports: list[str] = []
+    for i in range(1, 15):
+        name = f"worker_{i:02d}"
+        add(
+            f"src/py_services/{name}.py",
+            f"def compute_{name}(x: int) -> int:\n    return x + {i}\n",
+        )
+        py_exports.append(f"from .{name} import compute_{name}")
+    add("src/py_services/__init__.py", "\n".join(py_exports) + "\n")
+
+    # --- Rust (13 files) ---
+    add(
+        "crates/core_rs/Cargo.toml",
+        '[package]\nname = "core_rs"\nversion = "0.1.0"\nedition = "2021"\n',
+    )
+    for i in range(1, 13):
+        add(
+            f"crates/core_rs/src/task_{i:02d}.rs",
+            f"pub fn task_{i:02d}(v: i32) -> i32 {{\n    v + {i}\n}}\n",
+        )
+
+    # --- TypeScript (13 files) ---
+    add(
+        "frontend/package.json",
+        json.dumps({"name": "polyglot-web", "version": "0.1.0", "private": True}, indent=2) + "\n",
+    )
+    for i in range(1, 13):
+        add(
+            f"frontend/src/module_{i:02d}.ts",
+            f"export function transform_{i:02d}(v: number): number {{\n  return v + {i};\n}}\n",
+        )
+
+    # --- GDScript + Scenes (15 files) ---
+    add(
+        "godot/project.godot",
+        'config_version=5\n\n[application]\nconfig/name="PolyglotGame"\n',
+    )
+    for i in range(1, 11):
+        add(
+            f"godot/scripts/actor_{i:02d}.gd",
+            (
+                f"class_name Actor{i:02d}\n"
+                "extends Node\n\n"
+                f"func tick_{i:02d}(delta: float) -> float:\n"
+                f"\treturn delta * {i}.0\n"
+            ),
+        )
+    for i in range(1, 5):
+        add(
+            f"godot/scenes/level_{i:02d}.tscn",
+            (
+                "[gd_scene format=3]\n"
+                f'[ext_resource type="Script" path="res://godot/scripts/actor_{i:02d}.gd" id="1"]\n'
+                f'[node name="Level{i:02d}" type="Node"]\n'
+                'script = ExtResource("1")\n'
+            ),
+        )
+
+    # --- Blood (11 files) ---
+    add(
+        "blood_pkg/package.blood",
+        'package polyglot_blood\nversion = "0.1.0"\n',
+    )
+    for i in range(1, 11):
+        add(
+            f"blood_pkg/src/effect_{i:02d}.blood",
+            (
+                f"module effect_{i:02d}\n"
+                f"fn handle_{i:02d}(x: Int) -> Int:\n"
+                f"    return x + {i}\n"
+            ),
+        )
+
+    # --- Docs & Nested Archive (10 files) ---
+    for i in range(1, 6):
+        add(
+            f"docs/guide_{i:02d}.md",
+            f"# Guide {i:02d}\n\nArchitecture note {i:02d}.\n",
+        )
+        add(
+            f"docs/archive/legacy_{i:02d}.md",
+            f"# Legacy Note {i:02d}\n\nHistorical record {i:02d}.\n",
+        )
+
+    assert count == 80, f"Expected exactly 80 fixture files, created {count}"
+    return repo, count
+
+
+def _collect_lane_files(lane: dict[str, Any]) -> set[str]:
+    files = lane.get("files") or lane.get("owned_files") or []
+    return {str(f).replace("\\", "/") for f in files}
+
+
+def test_r47_4_80_file_polyglot_e2e_all_four_lanes(tmp_path: Path) -> None:
+    """Live E2E integration test across all 4 Rev47-4 lanes with zero mocks."""
+    repo, total_files = _build_80_file_polyglot_repo(tmp_path)
+    assert total_files == 80
+
+    # Verify all 80 files exist on disk
+    disk_files = sorted(
+        p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file()
+    )
+    assert len(disk_files) == 80
+
+    # Lane 2: Direct polyglot VoI scanner & Stage-1 scouting check
+    voi_targets = scan_repo_targets(repo, epic_description="polyglot monolith wave")
+    assert len(voi_targets) >= 50
+    voi_exts = {Path(t.target_id).suffix.lower() for t in voi_targets}
+    assert {".py", ".rs", ".ts", ".gd", ".tscn", ".blood"}.issubset(voi_exts)
+
+    stage1 = run_stage1_voi_scouting(
+        repo,
+        epic_description="Auto-shatter 80-file polyglot monolith into disjoint micro-lanes",
+    )
+    assert stage1["selected_count"] >= 1
+    assert isinstance(stage1["priority_risk_map"], dict)
+
+    # Lane 3: Speciated 20/20 catalog & nested docs/** + docs/archive/** zero warnings
+    assert len(SPECIATED_SQUAD_CATALOG) == 20
+    telemetry = scan_repo_stack_telemetry(repo)
+    assert telemetry.file_count >= 50
+    assert {"python", "rust", "typescript", "gdscript", "blood"}.issubset(
+        set(telemetry.detected_languages)
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cycle_report = run_speciation_cycle(repo, persist=False)
+    degraded_warnings = [
+        w for w in caught if w.category.__name__ == "DegradedOrganWarning"
+    ]
+    assert degraded_warnings == [], f"Unexpected DegradedOrganWarning: {degraded_warnings}"
+    assert cycle_report is not None
+
+    # Direct lane-to-squad checks for required canonical bindings
+    gd_match = match_lane_to_speciated_squad(
+        repo,
+        lane_title="Update Godot actor",
+        lane_files=["godot/scripts/actor_01.gd"],
+    )
+    blood_match = match_lane_to_speciated_squad(
+        repo,
+        lane_title="Update Blood effect",
+        lane_files=["blood_pkg/src/effect_01.blood"],
+    )
+    s0_match = match_lane_to_speciated_squad(
+        repo,
+        lane_title="Stage-0 Strangler-Fig pre-split monolith_core.py",
+        lane_files=["src/core/monolith_core.py"],
+        is_stage0_strangler=True,
+    )
+    assert gd_match["squad_id"] == "godot-gdscript-squad"
+    assert blood_match["squad_id"] == "blood-native-squad"
+    assert s0_match["squad_id"] == "brownfield-exorcist-squad"
+
+    # Also exercise SpeciationEngine directly on nested docs/** + docs/archive/**
+    docs_files = sorted(
+        p.relative_to(repo).as_posix() for p in (repo / "docs").rglob("*.md")
+    )
+    assert any(f.startswith("docs/archive/") for f in docs_files)
+    assert any(f.startswith("docs/guide_") for f in docs_files)
+    with warnings.catch_warnings(record=True) as doc_caught:
+        warnings.simplefilter("always")
+        engine = SpeciationEngine()
+        docs_squad = engine.birth_squad(
+            "docs-nested-squad",
+            domain_signature="docs-nested",
+            domain_files=docs_files,
+        )
+    assert [
+        w for w in doc_caught if w.category.__name__ == "DegradedOrganWarning"
+    ] == []
+    assert docs_squad is not None
+
+    # Lane 1 + 2 + 3 + 4 Unified: compile_parallel_wave
+    output_dir = tmp_path / "e2e_wave_out"
+    discovered, lang_counts = _discover_polyglot_files(repo, None, include_tests=False)
+    assert len(discovered) >= 60
+    assert {"python", "rust", "typescript", "gdscript", "godot_scene", "blood"}.issubset(
+        set(lang_counts.keys())
+    )
+
+    report = compile_parallel_wave(
+        repo,
+        epic_description="R47.4 80-file polyglot auto-shatter wave compile E2E",
+        granularity="micro",
+        output_dir=output_dir,
+        emit_ledger=True,
+    )
+
+    assert report["ok"] is True
+    assert report["disjoint_verified"] is True
+    assert report["overlap_count"] == 0
+    assert report["file_count"] >= 60
+
+    # 1. Stage-0 Strangler lane emitted FIRST for the 3,000-LOC god-file
+    stage0_lanes = report["stage0_strangler_lanes"]
+    assert len(stage0_lanes) >= 1
+    god_stage0 = [
+        lane
+        for lane in stage0_lanes
+        if "src/core/monolith_core.py" in _collect_lane_files(lane)
+        or str(lane.get("target_file", "")).replace("\\", "/") == "src/core/monolith_core.py"
+    ]
+    assert len(god_stage0) == 1
+    s0 = god_stage0[0]
+    assert s0["stage"] == 0
+    assert s0["is_stage0_strangler_lane"] is True
+    apply_cmd = str(s0.get("architect_apply_command", "")).strip()
+    assert apply_cmd != ""
+    assert "fractalpus architect apply" in apply_cmd
+    assert "monolith_core.py" in apply_cmd
+
+    # 2. >= 30 strictly pairwise-disjoint micro-lanes emitted
+    micro_lanes = report["micro_lanes"]
+    assert report["micro_lane_count"] >= 30
+    assert len(micro_lanes) >= 30
+
+    all_lanes = list(stage0_lanes) + list(micro_lanes)
+    seen_files: dict[str, str] = {}
+    for lane in all_lanes:
+        slot = lane["slot"]
+        for rel_file in _collect_lane_files(lane):
+            assert rel_file not in seen_files, (
+                f"Overlap: {rel_file} owned by both {seen_files[rel_file]} and {slot}"
+            )
+            seen_files[rel_file] = slot
+
+    # Dependents of the god-file wait on Stage-0
+    s0_slot = s0["slot"]
+    dep_targets = {
+        "src/py_consumers/core_driver.py",
+        "src/py_consumers/core_metrics.py",
+    }
+    found_deps: set[str] = set()
+    for lane in micro_lanes:
+        hit = _collect_lane_files(lane) & dep_targets
+        if hit:
+            found_deps.update(hit)
+            assert s0_slot in (lane.get("depends_on") or [])
+    assert found_deps == dep_targets
+
+    # 3. Valid 20/20 Speciated Squad bindings (0 warnings, exact domain squads)
+    squad_summary = report["squad_binding_summary"]
+    assert squad_summary["warning_count"] == 0
+    assert squad_summary["total_bound"] == report["lane_count"]
+
+    def _bound_squad_id(lane: dict[str, Any]) -> str:
+        sq = lane.get("squad_binding")
+        if isinstance(sq, dict):
+            return str(sq.get("squad_id", ""))
+        return str(lane.get("squad_id", ""))
+
+    assert _bound_squad_id(s0) == "brownfield-exorcist-squad"
+    gd_lane = next(
+        lane
+        for lane in micro_lanes
+        if any(f.endswith(".gd") for f in _collect_lane_files(lane))
+    )
+    blood_lane = next(
+        lane
+        for lane in micro_lanes
+        if any(f.endswith(".blood") for f in _collect_lane_files(lane))
+    )
+    assert _bound_squad_id(gd_lane) == "godot-gdscript-squad"
+    assert _bound_squad_id(blood_lane) == "blood-native-squad"
+
+    # 4. Dual emitters pass gh_board & org_bus schema validators
+    board_plan = report["board_apply_plan"]
+    assert validate_wave_plan(board_plan) == []
+    assert find_epic_glob_overlaps(board_plan) == []
+
+    bus_manifest = report["bus_launch_manifest"]
+    assert _validate_launch_manifest_schema(bus_manifest) is None
+    assert bus_manifest["metadata"]["parallelism_mode"] == "unlimited"
+
+    conversations = bus_manifest.get("conversations") or []
+    assert len(conversations) == len(all_lanes)
+    assert conversations[0]["is_stage0_strangler_lane"] is True
+    assert conversations[0].get("slot") == s0_slot
+
+    summary = format_wave_compile_summary(report)
+    assert "Disjoint: OK" in summary
+
+    # 5. Real .ops/capability_ledger.jsonl records invoked + effective events
+    ledger_path = repo / ".ops" / "capability_ledger.jsonl"
+    assert ledger_path.is_file()
+    events = [
+        json.loads(line)
+        for line in ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    wc_events = [e for e in events if e.get("capability_id") == "architect.wave_compile"]
+    invoked = [e for e in wc_events if e.get("state") == "invoked"]
+    effective = [e for e in wc_events if e.get("state") == "effective"]
+    assert len(invoked) >= 1
+    assert len(effective) >= 1
+    assert effective[-1].get("execution_id") == invoked[-1].get("execution_id")
+    assert effective[-1].get("parent_event_id") == invoked[-1].get("event_id")

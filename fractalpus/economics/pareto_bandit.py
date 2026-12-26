@@ -653,6 +653,99 @@ class ParetoBandit:
         frontier.sort(key=lambda pt: pt.cost_usd)
         return frontier
 
+    def identify_dominated_arms(
+        self,
+        *,
+        eligible_arms: Sequence[str] | None = None,
+        min_pulls: int = 2,
+        quality_margin: float = 0.03,
+        cost_tolerance: float = 1.0,
+    ) -> list[dict[str, Any]]:
+        """Identify arms dominated on (quality, cost, latency) after ``min_pulls``.
+
+        Returns a deterministic list of dicts sorted by ``arm_id``, pairing each
+        dominated arm with its strongest dominator (highest quality, then
+        lowest cost, then ``arm_id``).
+        """
+        if min_pulls < 0:
+            raise ValueError("min_pulls must be non-negative")
+        if quality_margin < 0.0:
+            raise ValueError("quality_margin must be non-negative")
+        if cost_tolerance <= 0.0:
+            raise ValueError("cost_tolerance must be positive")
+
+        if eligible_arms is not None:
+            seen: set[str] = set()
+            candidates: list[ArmMetrics] = []
+            for arm_id in eligible_arms:
+                if arm_id in seen or arm_id not in self._arms:
+                    continue
+                seen.add(arm_id)
+                arm = self._arms[arm_id]
+                if arm.n_pulls >= min_pulls:
+                    candidates.append(arm)
+        else:
+            candidates = [a for a in self._arms.values() if a.n_pulls >= min_pulls]
+
+        if len(candidates) < 2:
+            return []
+
+        qualities: dict[str, float] = {
+            a.arm_id: a.estimate_mixed_reward(self._global_corr)[0] for a in candidates
+        }
+
+        dominated: list[dict[str, Any]] = []
+        for p in candidates:
+            p_q = qualities[p.arm_id]
+            dominators: list[tuple[ArmMetrics, float, str]] = []
+            for q in candidates:
+                if q.arm_id == p.arm_id:
+                    continue
+                q_q = qualities[q.arm_id]
+                strict_pareto = (
+                    q_q >= p_q
+                    and q.cost_mean_usd <= p.cost_mean_usd
+                    and q.latency_mean_ms <= p.latency_mean_ms
+                    and (q_q - p_q) >= quality_margin
+                )
+                tolerant_dom = (
+                    q_q >= p_q + quality_margin
+                    and q.cost_mean_usd <= p.cost_mean_usd * cost_tolerance
+                    and q.latency_mean_ms <= p.latency_mean_ms * 1.10
+                )
+                if strict_pareto or tolerant_dom:
+                    reason = (
+                        "strict_pareto_dominated"
+                        if strict_pareto
+                        else "quality_cost_latency_dominated"
+                    )
+                    dominators.append((q, q_q, reason))
+
+            if not dominators:
+                continue
+
+            best_q_arm, best_q_val, best_reason = min(
+                dominators,
+                key=lambda item: (-item[1], item[0].cost_mean_usd, item[0].arm_id),
+            )
+            dominated.append(
+                {
+                    "arm_id": p.arm_id,
+                    "dominated_by": best_q_arm.arm_id,
+                    "arm_quality": round(p_q, 6),
+                    "dominator_quality": round(best_q_val, 6),
+                    "quality_gap": round(best_q_val - p_q, 6),
+                    "arm_cost_usd": round(p.cost_mean_usd, 8),
+                    "dominator_cost_usd": round(best_q_arm.cost_mean_usd, 8),
+                    "arm_latency_ms": round(p.latency_mean_ms, 3),
+                    "dominator_latency_ms": round(best_q_arm.latency_mean_ms, 3),
+                    "reason": best_reason,
+                }
+            )
+
+        dominated.sort(key=lambda item: item["arm_id"])
+        return dominated
+
 
 @dataclass(frozen=True, slots=True)
 class ParetoPoint:

@@ -344,8 +344,8 @@ test "execute_manifest: dry_run skips SmartProcess and records ledger entry" {
 
         assert result.exit_code == 0
         assert result.dry_run
-        assert result.steps_executed == 2
-        assert result.tokens_saved == 200
+        assert result.steps_executed == 0
+        assert result.tokens_saved == 0
         assert !result.degraded_triggered
         assert result.outputs.get_view_str("step_0_status") is .Some("dry_run")
         assert result.outputs.get_view_str("step_1_status") is .Some("dry_run")
@@ -397,6 +397,7 @@ test "execute_manifest: live in-memory execution runs argv steps and records led
         assert !result.dry_run
         assert result.steps_executed == 2
         assert result.tokens_saved == 125
+        assert result.latency_us > 0
         assert result.degraded_triggered
         assert result.outputs.get_view_str("step_0_stdout") is .Some("verified")
         assert result.outputs.get_view_str("step_1_stdout") is .Some("pruned")
@@ -497,6 +498,50 @@ test "execute_manifest: fs_read step uses SmartFs.MemWith" {
         assert result.exit_code == 0
         assert result.steps_executed == 1
         assert result.tokens_saved == 40
+        assert result.latency_us > 0
         assert result.outputs.get_view_str("step_0_stdout") is .Some("status=healthy")
+    }
+}
+
+test "execute_manifest: empty steps null-work records zero executed and zero tokens_saved" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = SmartScriptManifest {
+            skill_id: "null-work-empty",
+            workflow_name: "Empty Steps Null Work",
+            enabled: true,
+            degraded: false,
+            consecutive_failures: 0,
+            deopt_policy: DeoptPolicy { degrade_after: 1, max_consecutive_failures: 3, rollback_to_previous: true },
+            input_schema: [test_param("repo_root", "str", true, .None, [])],
+            preconditions: [],
+            steps: [],
+            postconditions: [ConditionSpec { name: "exit_zero", field_path: "outputs.exit_code", operator: "equals", expected: .Some("0") }],
+        }
+        let inputs = parse_input_pairs(["repo_root=D:/Fractalpus"], manifest.input_schema)?
+        let ledger_state = MemLedgerState.new().into_shared()
+        let ledger_check = ledger_state.share()
+        defer std.sync.Shared.release_mutex<MemLedgerState>(move ledger_check)
+
+        let result = provide {
+            SmartProcess.Mem,
+            SmartFs.Mem,
+            SmartLedger.MemShared(move ledger_state),
+        } {
+            execute_manifest(manifest, inputs, false)?
+        }
+
+        assert result.exit_code == 0
+        assert !result.dry_run
+        assert result.steps_executed == 0
+        assert result.tokens_saved == 0
+
+        let ledger_tokens = std.sync.Shared.with_mutex<MemLedgerState, u64>(ledger_check, { mut st: MemLedgerState =>
+            st.entries[0].tokens_saved
+        })
+        let ledger_steps = std.sync.Shared.with_mutex<MemLedgerState, u64>(ledger_check, { mut st: MemLedgerState =>
+            st.entries[0].steps_executed
+        })
+        assert ledger_tokens == 0
+        assert ledger_steps == 0
     }
 }

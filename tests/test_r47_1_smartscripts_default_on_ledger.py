@@ -272,7 +272,7 @@ def test_real_runtime_execution_updates_ledger_and_does_not_double_count(
     assert summary1["counts"]["effective"] == 1
     assert receipt.tokens_used == used
     assert receipt.baseline_tokens_saved == net
-    assert receipt.tokens_saved_est == max(1, net)
+    assert receipt.tokens_saved_est == max(0, net)
     assert summary1["savings"]["tokens_saved"] == net
     assert summary1["per_skill"]["real-exec-skill"]["tokens_saved"] == net
     assert summary1["savings"]["ms_saved"] > 0

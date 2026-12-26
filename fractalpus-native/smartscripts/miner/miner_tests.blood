@@ -295,3 +295,35 @@ test "ledger emits invoked+executed+effective on exit_code 0 and skips effective
         assert sum_mixed.skipped_lines == 1
     }
 }
+
+test "ledger record_smartscript_run_with_mode enforces null-work and dry_run honesty" {
+    provide { std.sys.MemFs } {
+        let ledger_dry = "/ledger/dry_run.jsonl"
+        record_smartscript_run_with_mode(ledger_dry, "smartscripts", "skill_ci", 12, 450, 0, 2, true, "2026-12-26T04:20:00Z")?
+        let sum_dry = summarize_ledger(ledger_dry)?
+        assert sum_dry.invoked == 1
+        assert sum_dry.executed == 0
+        assert sum_dry.effective == 0
+        assert sum_dry.total_tokens_saved == 0
+        assert sum_dry.skipped_lines == 0
+
+        let ledger_empty = "/ledger/empty_steps.jsonl"
+        record_smartscript_run_with_mode(ledger_empty, "smartscripts", "skill_empty", 5, 300, 0, 0, false, "2026-12-26T04:21:00Z")?
+        let sum_empty = summarize_ledger(ledger_empty)?
+        assert sum_empty.invoked == 1
+        assert sum_empty.executed == 0
+        assert sum_empty.effective == 0
+        assert sum_empty.total_tokens_saved == 0
+        assert sum_empty.skipped_lines == 0
+
+        let ledger_live = "/ledger/live.jsonl"
+        record_smartscript_run_with_mode(ledger_live, "smartscripts", "skill_live", 18, 320, 0, 1, false, "2026-12-26T04:22:00Z")?
+        let sum_live = summarize_ledger(ledger_live)?
+        assert sum_live.invoked == 1
+        assert sum_live.executed == 1
+        assert sum_live.effective == 1
+        assert sum_live.total_ms == 18
+        assert sum_live.total_tokens_saved == 320
+        assert sum_live.skipped_lines == 0
+    }
+}

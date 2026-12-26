@@ -495,6 +495,11 @@ def test_cli_run_preserves_run_id_str_and_writes_ledger(
     assert inputs["run_id"] == "51884702668", f"Unexpected run_id: {inputs['run_id']!r}"
     for key in ("latency_us", "tokens_saved", "invoked", "executed", "effective"):
         assert key in data, f"Missing {key!r} in run JSON: {data}"
+    assert data["invoked"] == 1, f"Expected invoked==1 on dry-run: {data}"
+    assert data["executed"] == 0, f"Expected executed==0 on dry-run: {data}"
+    assert data["effective"] == 0, f"Expected effective==0 on dry-run: {data}"
+    assert data["tokens_saved"] == 0, f"Expected tokens_saved==0 on dry-run: {data}"
+    assert data["steps_executed"] == 0, f"Expected steps_executed==0 on dry-run: {data}"
 
     assert ledger_path.is_file(), f"Expected ledger file at {ledger_path}"
     ledger_res = subprocess.run(
@@ -514,11 +519,207 @@ def test_cli_run_preserves_run_id_str_and_writes_ledger(
         f"STDOUT:\n{ledger_res.stdout}\nSTDERR:\n{ledger_res.stderr}"
     )
     summary = _parse_json_stdout(ledger_res, "ledger summary")
-    assert summary["invoked"] > 0, f"Expected invoked > 0: {summary}"
-    assert summary["executed"] > 0, f"Expected executed > 0: {summary}"
-    assert summary["effective"] > 0, f"Expected effective > 0: {summary}"
+    assert summary["invoked"] == 1, f"Expected invoked == 1 on dry-run: {summary}"
+    assert summary["executed"] == 0, f"Expected executed == 0 on dry-run: {summary}"
+    assert summary["effective"] == 0, f"Expected effective == 0 on dry-run: {summary}"
     assert "total_ms" in summary, f"Missing total_ms: {summary}"
-    assert "total_tokens_saved" in summary, f"Missing total_tokens_saved: {summary}"
+    assert summary["total_tokens_saved"] == 0, (
+        f"Expected total_tokens_saved == 0 on dry-run: {summary}"
+    )
+
+
+def test_cli_run_live_fs_read_step_records_effective_and_tokens_saved(
+    built_cli: BuiltCli, tmp_path: Path
+) -> None:
+    target_file = tmp_path / "health.txt"
+    target_file.write_text("status=healthy\n", encoding="utf-8")
+    manifest = {
+        "skill_id": "live-fs-read-check",
+        "workflow_name": "Live FS Read Check",
+        "enabled": True,
+        "degraded": False,
+        "consecutive_failures": 0,
+        "deopt_policy": {
+            "degrade_after": 1,
+            "max_consecutive_failures": 3,
+            "rollback_to_previous": True,
+        },
+        "input_schema": [
+            {
+                "name": "target_path",
+                "param_type": "str",
+                "required": True,
+            }
+        ],
+        "preconditions": [
+            {
+                "name": "target_non_empty",
+                "field_path": "inputs.target_path",
+                "operator": "non_empty",
+            }
+        ],
+        "steps": [
+            {
+                "step_index": 0,
+                "action": "fs.read_health",
+                "step_kind": "fs_read",
+                "modality": "fs",
+                "expected_exit_code": 0,
+                "optional": False,
+                "avg_tokens_used": 320,
+                "params": {
+                    "path": "{{target_path}}",
+                },
+            }
+        ],
+        "postconditions": [
+            {
+                "name": "has_healthy",
+                "field_path": "steps.0.outputs.stdout",
+                "operator": "contains",
+                "expected": "healthy",
+            }
+        ],
+    }
+    manifest_path = tmp_path / "live_fs_read.manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    ledger_path = tmp_path / "live_ledger.jsonl"
+
+    run_res = subprocess.run(
+        [
+            str(built_cli.exe_path),
+            "run",
+            "--manifest",
+            str(manifest_path),
+            "--input",
+            f"target_path={target_file.as_posix()}",
+            "--ledger",
+            str(ledger_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run_res.returncode == 0, (
+        f"live fs_read run failed (rc={run_res.returncode}):\n"
+        f"STDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
+    )
+    data = _parse_json_stdout(run_res, "live fs_read run")
+    assert data["ok"] is True
+    assert data["dry_run"] is False
+    assert data["steps_executed"] == 1
+    assert data["executed"] == 1
+    assert data["effective"] == 1
+    assert data["tokens_saved"] == 320
+    assert data["latency_us"] > 0
+
+    ledger_res = subprocess.run(
+        [
+            str(built_cli.exe_path),
+            "ledger",
+            "summary",
+            "--path",
+            str(ledger_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert ledger_res.returncode == 0, (
+        f"live ledger summary failed (rc={ledger_res.returncode}):\n"
+        f"STDOUT:\n{ledger_res.stdout}\nSTDERR:\n{ledger_res.stderr}"
+    )
+    summary = _parse_json_stdout(ledger_res, "live ledger summary")
+    assert summary["invoked"] == 1
+    assert summary["executed"] == 1
+    assert summary["effective"] == 1
+    assert summary["total_tokens_saved"] == 320
+
+
+def test_cli_run_empty_steps_null_work_records_zero_effective(
+    built_cli: BuiltCli, tmp_path: Path
+) -> None:
+    manifest = {
+        "skill_id": "empty-steps-null-work",
+        "workflow_name": "Empty Steps Null Work",
+        "enabled": True,
+        "degraded": False,
+        "consecutive_failures": 0,
+        "deopt_policy": {
+            "degrade_after": 1,
+            "max_consecutive_failures": 3,
+            "rollback_to_previous": True,
+        },
+        "input_schema": [
+            {
+                "name": "repo_root",
+                "param_type": "str",
+                "required": True,
+            }
+        ],
+        "preconditions": [],
+        "steps": [],
+        "postconditions": [
+            {
+                "name": "exit_zero",
+                "field_path": "outputs.exit_code",
+                "operator": "equals",
+                "expected": "0",
+            }
+        ],
+    }
+    manifest_path = tmp_path / "empty_steps.manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    ledger_path = tmp_path / "empty_ledger.jsonl"
+
+    run_res = subprocess.run(
+        [
+            str(built_cli.exe_path),
+            "run",
+            "--manifest",
+            str(manifest_path),
+            "--input",
+            "repo_root=.",
+            "--ledger",
+            str(ledger_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run_res.returncode == 0, (
+        f"empty steps run failed (rc={run_res.returncode}):\n"
+        f"STDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
+    )
+    data = _parse_json_stdout(run_res, "empty steps run")
+    assert data["ok"] is True
+    assert data["dry_run"] is False
+    assert data["steps_executed"] == 0
+    assert data["executed"] == 0
+    assert data["effective"] == 0
+    assert data["tokens_saved"] == 0
+
+    ledger_res = subprocess.run(
+        [
+            str(built_cli.exe_path),
+            "ledger",
+            "summary",
+            "--path",
+            str(ledger_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert ledger_res.returncode == 0, (
+        f"empty ledger summary failed (rc={ledger_res.returncode}):\n"
+        f"STDOUT:\n{ledger_res.stdout}\nSTDERR:\n{ledger_res.stderr}"
+    )
+    summary = _parse_json_stdout(ledger_res, "empty ledger summary")
+    assert summary["invoked"] == 1
+    assert summary["executed"] == 0
+    assert summary["effective"] == 0
+    assert summary["total_tokens_saved"] == 0
 
 
 def test_cli_run_rejects_shell_injection_fail_closed(

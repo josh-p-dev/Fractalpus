@@ -189,20 +189,30 @@ priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys
 
     let t1 = now_ns()
     let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
-    let latency_us: u64 = elapsed_ns / 1000u64
+    let latency_us: u64 = if res.latency_us > 0u64 {
+        res.latency_us
+    } else if elapsed_ns > 0u64 && elapsed_ns < 1000u64 {
+        1u64
+    } else {
+        elapsed_ns / 1000u64
+    }
     let latency_ms: u64 = latency_us / 1000u64
-    let effective: u64 = if res.exit_code == 0 { 1u64 } else { 0u64 }
+    let executed: u64 = if !res.dry_run && res.steps_executed > 0u64 { 1u64 } else { 0u64 }
+    let effective: u64 = if !res.dry_run && res.exit_code == 0 && res.steps_executed > 0u64 { 1u64 } else { 0u64 }
+    let tokens_saved: u64 = if effective == 1u64 { res.tokens_saved } else { 0u64 }
 
     if !ledger_path.is_empty() {
         let ts = now_iso_utc()
         try {
-            record_smartscript_run(
+            record_smartscript_run_with_mode(
                 ledger_path,
                 "smartscripts",
                 skill_id,
                 latency_ms,
-                res.tokens_saved,
+                tokens_saved,
                 res.exit_code,
+                res.steps_executed,
+                res.dry_run,
                 ts,
             )?
         } catch {
@@ -221,7 +231,7 @@ priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys
     let deg_str = if res.degraded_triggered { "true" } else { "false" }
     let skill_json = std.json.encode(skill_id)
     write_stdout_line(
-        "{\"ok\":true,\"skill_id\":${skill_json},\"dry_run\":${dry_str},\"exit_code\":${res.exit_code},\"steps_executed\":${res.steps_executed},\"degraded_triggered\":${deg_str},\"inputs\":${inputs_json},\"latency_us\":${latency_us},\"tokens_saved\":${res.tokens_saved},\"invoked\":1,\"executed\":1,\"effective\":${effective}}"
+        "{\"ok\":true,\"skill_id\":${skill_json},\"dry_run\":${dry_str},\"exit_code\":${res.exit_code},\"steps_executed\":${res.steps_executed},\"degraded_triggered\":${deg_str},\"inputs\":${inputs_json},\"latency_us\":${latency_us},\"tokens_saved\":${tokens_saved},\"invoked\":1,\"executed\":${executed},\"effective\":${effective}}"
     )
     if res.exit_code == 0 { 0 } else { 1 }
 }

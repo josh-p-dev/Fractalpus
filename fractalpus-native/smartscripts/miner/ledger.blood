@@ -78,13 +78,15 @@ pub fn record_receipt(ledger_path: str, receipt: CapabilityReceipt) needs { std.
     append_lines_atomic(ledger_path, line)?
 }
 
-pub fn record_smartscript_run(
+pub fn record_smartscript_run_with_mode(
     ledger_path: str,
     organ: str,
     skill_id: str,
     latency_ms: u64,
     tokens_saved: u64,
     exit_code: i64,
+    steps_executed: u64,
+    dry_run: bool,
     timestamp_utc: str,
 ) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let buf = ""
@@ -101,35 +103,59 @@ pub fn record_smartscript_run(
     buf.push(std.json.encode(invoked_receipt))
     buf.push("\n")
 
-    let executed_receipt = CapabilityReceipt {
-        organ: organ.clone()
-        skill_id: skill_id.clone()
-        event: "executed"
-        latency_ms: latency_ms
-        tokens_saved: 0
-        exit_code: exit_code
-        engine: "blood-native"
-        timestamp_utc: timestamp_utc.clone()
-    }
-    buf.push(std.json.encode(executed_receipt))
-    buf.push("\n")
-
-    if (exit_code == 0) {
-        let effective_receipt = CapabilityReceipt {
+    if (!dry_run && steps_executed > 0) {
+        let executed_receipt = CapabilityReceipt {
             organ: organ.clone()
             skill_id: skill_id.clone()
-            event: "effective"
+            event: "executed"
             latency_ms: latency_ms
-            tokens_saved: tokens_saved
-            exit_code: 0
+            tokens_saved: 0
+            exit_code: exit_code
             engine: "blood-native"
             timestamp_utc: timestamp_utc.clone()
         }
-        buf.push(std.json.encode(effective_receipt))
+        buf.push(std.json.encode(executed_receipt))
         buf.push("\n")
+
+        if (exit_code == 0) {
+            let effective_receipt = CapabilityReceipt {
+                organ: organ.clone()
+                skill_id: skill_id.clone()
+                event: "effective"
+                latency_ms: latency_ms
+                tokens_saved: tokens_saved
+                exit_code: 0
+                engine: "blood-native"
+                timestamp_utc: timestamp_utc.clone()
+            }
+            buf.push(std.json.encode(effective_receipt))
+            buf.push("\n")
+        }
     }
 
     append_lines_atomic(ledger_path, buf)?
+}
+
+pub fn record_smartscript_run(
+    ledger_path: str,
+    organ: str,
+    skill_id: str,
+    latency_ms: u64,
+    tokens_saved: u64,
+    exit_code: i64,
+    timestamp_utc: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    record_smartscript_run_with_mode(
+        ledger_path,
+        organ,
+        skill_id,
+        latency_ms,
+        tokens_saved,
+        exit_code,
+        1,
+        false,
+        timestamp_utc,
+    )?
 }
 
 pub fn summarize_ledger(ledger_path: str) -> LedgerSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {

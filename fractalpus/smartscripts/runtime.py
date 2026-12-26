@@ -176,8 +176,18 @@ def _read_health_file(skill_dir: Path) -> dict[str, Any]:
         return {}
 
 
+def _has_non_skipped_live_step(step_outputs: Sequence[Any]) -> bool:
+    """Return True iff at least one step output executed (non-skipped) and succeeded."""
+    return any(
+        isinstance(entry, dict)
+        and not entry.get("skipped", False)
+        and bool(entry.get("succeeded", False))
+        for entry in step_outputs
+    )
+
+
 def _is_trivial_noop_step(step: SmartScriptStep) -> bool:
-    """Return True if a step is a trivial no-op command (`echo`, `true`, `pass`, `:`, `nop`)."""
+    """Return True if a step is a trivial no-op command (`echo`, `true`, `pass`, `:`, `nop`) or conditionless assertion."""
     if step.step_kind == "shell":
         argv = step.params.get("argv") if isinstance(step.params, dict) else None
         if isinstance(argv, list) and argv:
@@ -190,6 +200,10 @@ def _is_trivial_noop_step(step: SmartScriptStep) -> bool:
     elif step.step_kind == "python_callable":
         action = str(step.action or "").strip().lower()
         if action in _TRIVIAL_NOOP_COMMANDS:
+            return True
+    elif step.step_kind == "assertion":
+        params = step.params if isinstance(step.params, dict) else {}
+        if params.get("condition") is None:
             return True
     return False
 
@@ -981,14 +995,20 @@ class SmartScriptRuntime:
             receipt.provenance = provenance
         if receipt.ledger_path is None:
             receipt.ledger_path = str(target_ledger)
-        if receipt.tokens_saved_est <= 0 and receipt.baseline_tokens_saved > 0:
-            receipt.tokens_saved_est = int(receipt.baseline_tokens_saved)
-        elif receipt.tokens_saved_est <= 0 and receipt.success:
-            receipt.tokens_saved_est = max(1, int(receipt.baseline_tokens_saved))
+        is_live_effective = (
+            receipt.execution_mode != "dry_run"
+            and receipt.success
+            and _has_non_skipped_live_step(receipt.step_outputs)
+        )
+        if not is_live_effective:
+            receipt.baseline_tokens_saved = 0
+            receipt.tokens_saved_est = 0
+        elif receipt.tokens_saved_est <= 0:
+            receipt.tokens_saved_est = max(0, int(receipt.baseline_tokens_saved))
 
         self.receipt_log_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_append_jsonl(self.receipt_log_path, receipt.to_dict())
-        if receipt.execution_mode != "dry_run" and receipt.success:
+        if is_live_effective:
             detail: dict[str, Any] = {
                 "receipt_id": receipt.receipt_id,
                 "execution_mode": receipt.execution_mode,
@@ -1106,6 +1126,99 @@ class SmartScriptRuntime:
             )
 
         return health_transition, consecutive, auto_rolled_back
+
+    def _update_health_on_success(
+        self,
+        skill_id: str,
+        version: int,
+        *,
+        manifest: SmartScriptManifest | None = None,
+        manifest_path: Path | None = None,
+    ) -> bool:
+        """Clear sticky ``degraded`` state on a verified non-null live success.
+
+        Never clears ``quarantined`` or ``retired`` states. Returns ``True`` if
+        recovery state was written.
+        """
+        sdir = self.store.skill_dir(skill_id)
+        if not sdir.is_dir():
+            return False
+
+        active_path = sdir / "active.json"
+        active_data: dict[str, Any] = {}
+        if active_path.is_file():
+            try:
+                active_data = json.loads(active_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                active_data = {}
+
+        health_path = sdir / "health.json"
+        health = _read_health_file(sdir)
+        health_state = str(
+            health.get("health_state")
+            or active_data.get("health_state")
+            or "healthy"
+        )
+        active_state = str(active_data.get("health_state") or "")
+        if health_state in ("quarantined", "retired") or active_state in ("quarantined", "retired"):
+            return False
+
+        consecutive = int(
+            health.get("consecutive_failures", active_data.get("consecutive_failures", 0)) or 0
+        )
+        manifest_degraded = bool(getattr(manifest, "degraded", False)) if manifest is not None else False
+        manifest_failures = (
+            int(getattr(manifest, "consecutive_failures", 0) or 0) if manifest is not None else 0
+        )
+        needs_recovery = (
+            health_state == "degraded"
+            or bool(health.get("degraded"))
+            or consecutive > 0
+            or manifest_degraded
+            or manifest_failures > 0
+        )
+        if not needs_recovery:
+            return False
+
+        health_payload: dict[str, Any] = {
+            **health,
+            "skill_id": skill_id,
+            "version": version,
+            "health_state": "healthy",
+            "degraded": False,
+            "consecutive_failures": 0,
+            "last_recovery_utc": _utc_now_iso(),
+        }
+        _atomic_write_json(health_path, health_payload)
+
+        if active_path.is_file():
+            active_data["health_state"] = "healthy"
+            active_data["consecutive_failures"] = 0
+            _atomic_write_json(active_path, active_data)
+
+        if manifest is not None:
+            manifest.degraded = False
+            if hasattr(manifest, "consecutive_failures"):
+                setattr(manifest, "consecutive_failures", 0)
+        if manifest_path is not None and manifest_path.is_file():
+            try:
+                manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest_raw["degraded"] = False
+                manifest_raw["consecutive_failures"] = 0
+                _atomic_write_json(manifest_path, manifest_raw)
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        try:
+            update_capability_index(self.store.store_dir)
+        except Exception as exc:
+            logger.warning(
+                "Failed to update capability index at %s: %s",
+                self.store.store_dir,
+                exc,
+            )
+
+        return True
 
     def _emit_deopt_bailout(
         self,
@@ -1462,14 +1575,31 @@ class SmartScriptRuntime:
                 outputs={"dry_run": True, "planned_steps": planned_steps},
                 latency_ms=(time.perf_counter() - t_start) * 1000.0,
                 tokens_used=0,
-                baseline_tokens_saved=baseline_tokens,
+                baseline_tokens_saved=0,
+                tokens_saved_est=0,
             )
             return self._record_receipt(dry_receipt)
+
+        # 5b. Enforce AG-RSI-1 non-empty steps before live execution
+        if not manifest.steps:
+            return self._make_failure_receipt(
+                skill_id=manifest.skill_id,
+                version=manifest.version,
+                workflow_name=manifest.workflow_name,
+                fallback_reason="empty_steps_rejected",
+                t_start=t_start,
+                error_details={"policy": "AG-RSI-1", "reason": "manifest has zero steps"},
+                execution_id=exec_id,
+                parent_event_id=invoked_event_id,
+                provenance=effective_provenance,
+                ledger_path=target_ledger,
+            )
 
         # 6. Execute steps in order
         step_outputs: list[dict[str, Any]] = []
         aggregate_outputs: dict[str, Any] = {}
         total_tokens = 0
+        non_trivial_live_steps = 0
 
         for step_pos, step in enumerate(manifest.steps):
             context: dict[str, Any] = {
@@ -1513,6 +1643,8 @@ class SmartScriptRuntime:
             rendered_step.params = resolved_params
             result = self.execute_step(rendered_step, resolved_params, context)
             step_outputs.append(result)
+            if result.get("succeeded") and not _is_trivial_noop_step(rendered_step):
+                non_trivial_live_steps += 1
             total_tokens += int(result.get("tokens_used", 0))
             if isinstance(result.get("outputs"), dict):
                 aggregate_outputs.update(result["outputs"])
@@ -1542,6 +1674,13 @@ class SmartScriptRuntime:
                     if getattr(heal_result, "healed", False):
                         heal_step_outputs = list(getattr(heal_result, "step_outputs", []) or [])
                         combined_outputs = heal_step_outputs if heal_step_outputs else list(step_outputs)
+                        if not dry_run and _has_non_skipped_live_step(combined_outputs):
+                            self._update_health_on_success(
+                                manifest.skill_id,
+                                manifest.version,
+                                manifest=manifest,
+                                manifest_path=manifest_path,
+                            )
                         healed_receipt = SmartScriptExecutionReceipt(
                             receipt_id=uuid.uuid4().hex,
                             timestamp_utc=_utc_now_iso(),
@@ -1637,6 +1776,38 @@ class SmartScriptRuntime:
                     ),
                 )
 
+        if not _has_non_skipped_live_step(step_outputs):
+            return self._make_failure_receipt(
+                skill_id=manifest.skill_id,
+                version=manifest.version,
+                workflow_name=manifest.workflow_name,
+                fallback_reason="no_live_steps_executed",
+                t_start=t_start,
+                step_outputs=step_outputs,
+                outputs=aggregate_outputs,
+                tokens_used=total_tokens,
+                execution_id=exec_id,
+                parent_event_id=invoked_event_id,
+                provenance=effective_provenance,
+                ledger_path=target_ledger,
+            )
+        if non_trivial_live_steps <= 0:
+            return self._make_failure_receipt(
+                skill_id=manifest.skill_id,
+                version=manifest.version,
+                workflow_name=manifest.workflow_name,
+                fallback_reason="trivial_noop_step_rejected",
+                t_start=t_start,
+                error_details={"policy": "AG-RSI-1"},
+                step_outputs=step_outputs,
+                outputs=aggregate_outputs,
+                tokens_used=total_tokens,
+                execution_id=exec_id,
+                parent_event_id=invoked_event_id,
+                provenance=effective_provenance,
+                ledger_path=target_ledger,
+            )
+
         executed_event_id: str | None = None
         if not dry_run:
             exec_kwargs: dict[str, Any] = {
@@ -1688,6 +1859,14 @@ class SmartScriptRuntime:
                 )
                 total_tokens += int(getattr(heal_result, "tokens_used", 0) or 0)
                 if getattr(heal_result, "healed", False):
+                    healed_step_outputs = list(getattr(heal_result, "step_outputs", step_outputs))
+                    if not dry_run and _has_non_skipped_live_step(healed_step_outputs):
+                        self._update_health_on_success(
+                            manifest.skill_id,
+                            manifest.version,
+                            manifest=manifest,
+                            manifest_path=manifest_path,
+                        )
                     healed_receipt = SmartScriptExecutionReceipt(
                         receipt_id=uuid.uuid4().hex,
                         timestamp_utc=_utc_now_iso(),
@@ -1703,7 +1882,7 @@ class SmartScriptRuntime:
                         fallback_reason=None,
                         failed_step_index=None,
                         error_details=None,
-                        step_outputs=list(getattr(heal_result, "step_outputs", step_outputs)),
+                        step_outputs=healed_step_outputs,
                         outputs=copy.deepcopy(getattr(heal_result, "outputs", aggregate_outputs)),
                         latency_ms=(time.perf_counter() - t_start) * 1000.0,
                         tokens_used=total_tokens,
@@ -1761,6 +1940,12 @@ class SmartScriptRuntime:
             )
 
         # 8. Success receipt
+        self._update_health_on_success(
+            manifest.skill_id,
+            manifest.version,
+            manifest=manifest,
+            manifest_path=manifest_path,
+        )
         receipt = SmartScriptExecutionReceipt(
             receipt_id=uuid.uuid4().hex,
             timestamp_utc=_utc_now_iso(),
@@ -1822,6 +2007,8 @@ class SmartScriptRuntime:
                 if not line:
                     continue
                 data = json.loads(line)
+                if data.get("execution_mode") == "dry_run" or data.get("hit_or_miss") == "dry_run":
+                    continue
                 total_runs += 1
                 if data.get("success"):
                     successful_runs += 1

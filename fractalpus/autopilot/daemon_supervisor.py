@@ -13,12 +13,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
 import json
+import logging
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -29,6 +31,8 @@ from fractalpus.autopilot.heartbeat_supervisor import (
     resolve_default_shifts_dir,
 )
 from fractalpus.autopilot.merge_train_v2 import MergeTrainDaemonV2
+from fractalpus.hook_isolation_canary import run_hook_isolation_canary
+from fractalpus.plugin_recovery import backup_path, is_link, plugin_lock, quarantine_and_restore
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -387,6 +391,78 @@ class AutopilotDaemonSupervisor:
         self._last_run_ts: dict[str, float] = {}
         self._last_receipts: dict[str, dict[str, Any]] = {}
         self._stop_requested: bool = False
+        self._hook_watchdog: threading.Thread | None = None
+        self._next_hook_check = 0.0
+
+    def check_and_heal_plugin_hooks(
+        self, installed_plugin_dir: Path | str | None = None
+    ) -> dict[str, Any]:
+        """Restore a verified copy only on an explicit denial of a benign tool call."""
+        event: dict[str, Any] = {"ts_utc": _utc_iso(self._clock()), "pid": os.getpid()}
+        try:
+            live = (
+                Path(installed_plugin_dir).expanduser()
+                if installed_plugin_dir is not None
+                else Path.home() / ".gemini" / "config" / "plugins" / "fractalpus"
+            )
+            if not live.is_dir() or is_link(live):
+                return {"status": "skipped"}
+            event["plugin"] = str(live)
+            # Hold the same lock as upgrade from diagnosis through promotion.
+            with plugin_lock(live):
+                if not live.is_dir() or is_link(live):
+                    return {"status": "skipped"}
+                result = run_hook_isolation_canary(live, isolated=True)
+                if result["ok"]:
+                    return {"status": "healthy"}
+                failed = [p for p in result["probes"] if not p["ok"]]
+                event["failed_probes"] = [p["name"] for p in failed]
+                event["blocked_benign"] = [
+                    p["name"]
+                    for p in failed
+                    if p["name"] in ("benign_command", "benign_edit") and p["blocked"] is True
+                ]
+                backup = backup_path(live)
+                if not event["blocked_benign"]:
+                    event["status"] = "not_bricked"
+                elif not backup.is_dir() or is_link(backup):
+                    event["status"] = "no_backup"
+                else:
+                    event["backup"] = str(backup)
+                    checked = run_hook_isolation_canary(backup, isolated=True)
+                    event["backup_verified"] = checked["ok"] is True
+                    if event["backup_verified"]:
+                        event["quarantine"] = str(quarantine_and_restore(live, backup))
+                        event["status"] = "rolled_back"
+                    else:
+                        event["status"] = "backup_failed"
+        except Exception as exc:
+            event.update(status="error", error=f"{type(exc).__name__}: {exc}")
+
+        # Keep canary payloads and hook output out of durable incident records.
+        path = self.repo_dir / ".ops" / "hook_watchdog_events.jsonl"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event, sort_keys=True) + "\n")
+        except OSError as exc:
+            event["receipt_error"] = str(exc)
+            logging.getLogger(__name__).warning("Hook watchdog receipt failed: %s", event)
+        return event
+
+    def _schedule_hook_watchdog(self, now_ts: float) -> None:
+        """Keep isolated subprocesses off the tick path and never queue overlapping probes."""
+        if now_ts < self._next_hook_check or (self._hook_watchdog and self._hook_watchdog.is_alive()):
+            return
+        self._next_hook_check = now_ts + 60.0
+        # Let a bounded check finish on shutdown, including any pending directory swap.
+        self._hook_watchdog = threading.Thread(
+            target=self.check_and_heal_plugin_hooks, name="hook-watchdog", daemon=False
+        )
+        try:
+            self._hook_watchdog.start()
+        except RuntimeError:
+            logging.getLogger(__name__).exception("Could not start hook watchdog")
 
     # ------------------------------------------------------------------
     # PID Lock management
@@ -667,6 +743,8 @@ class AutopilotDaemonSupervisor:
         now_ts = self._clock()
         now_iso = _utc_iso(now_ts)
         self._tick_count += 1
+        if not dry_run:
+            self._schedule_hook_watchdog(now_ts)
 
         backpressure = self.evaluate_backpressure()
         subsystems_out: dict[str, dict[str, Any]] = {}

@@ -508,7 +508,10 @@ def test_paired_merge_verify_and_smartscripts_pending_review_and_approved_merge(
             return subprocess.CompletedProcess(
                 cmd, 0, json.dumps({"headRefOid": "abc123", "statusCheckRollup": []}), ""
             )
-        if cmd[-4:] == ["bus", "retire", "lane-1", "--archive"]:
+        if cmd == [
+            sys.executable, "-m", "fractalpus", "bus", "retire", "--conversation-id",
+            "lane-1", "--archive", "--no-recursive", "--no-reap-orphans",
+        ]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
         pytest.fail(f"unexpected unguarded Fleet command: {cmd}")
 

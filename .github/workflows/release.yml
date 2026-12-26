@@ -284,6 +284,9 @@ jobs:
       - name: Run runtime organ-activation audit
         run: python -B -m fractalpus.organ_activation_audit --strict --json
 
+      - name: Verify isolated hook decisions and imports
+        run: python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json
+
       - name: Build sdist and wheel
         run: python -m build --sdist --wheel --outdir dist
 

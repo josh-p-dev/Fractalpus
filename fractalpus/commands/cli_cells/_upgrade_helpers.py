@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +56,52 @@ def _cli_entrypoint_path() -> Path:
         if cand.is_file():
             return cand
     return (_repo_root() / "scripts" / "fractalpus_cli.py").resolve()
+
+
+def _stage_plugin_upgrade(
+    plugin_root: Path,
+    live: Path,
+    mode: str,
+    install_target: Callable[..., tuple[bool, str, str]],
+) -> tuple[bool, str, str]:
+    """Use the durable installer on a private sibling, never on the live copy."""
+    from fractalpus.commands.cli_cells._install_helpers import (
+        _is_managed_install_target, _remove_install_target, _rmtree_safe,
+    )
+    from fractalpus.hook_isolation_canary import run_hook_isolation_canary
+    from fractalpus.plugin_recovery import activate_staged_plugin, backup_path, is_link
+
+    # The installer's own overlap check now sees only the staging destination.
+    source = plugin_root.resolve()
+    backup = backup_path(live)
+    if backup.exists() and not _is_managed_install_target(backup):
+        raise OSError(f"refusing to replace unmanaged recovery directory: {backup}")
+    for slot in (live.resolve(), backup.resolve()):
+        if source.is_relative_to(slot) or slot.is_relative_to(source):
+            raise OSError(f"plugin source root {source} overlaps install or recovery path {slot}")
+
+    def verify(path: Path) -> bool:
+        try:
+            return run_hook_isolation_canary(path, isolated=True).get("ok") is True
+        except Exception as exc:
+            raise OSError(f"isolated hook canary failed at {path}: {type(exc).__name__}") from exc
+
+    staged = live.with_name(f".fractalpus.staging-{os.urandom(8).hex()}")
+    if staged.exists() or is_link(staged):
+        raise FileExistsError(f"refusing to reuse staging path: {staged}")
+    try:
+        ok, actual_mode, msg = install_target(source, staged, mode, force=False)
+        if not ok:
+            return False, actual_mode, msg
+        if not verify(staged):
+            raise OSError("staged plugin failed isolated hook canary, activation aborted")
+        activate_staged_plugin(staged, live, verify)
+        return True, actual_mode, msg.replace(str(staged), str(live))
+    finally:
+        if is_link(staged):
+            _remove_install_target(staged)
+        elif staged.is_dir():
+            _rmtree_safe(staged)
 
 
 def _refresh_plugin_install(
@@ -155,7 +203,25 @@ def _refresh_plugin_install(
         report["reason"] = "plugin install helper _install_plugin_target is unavailable"
         return report
 
-    ok, actual_mode, msg = install_target_fn(plugin_root, installed_path, mode, force=True)
+    from fractalpus.plugin_recovery import plugin_lock
+
+    try:
+        plugins_dir.mkdir(parents=True, exist_ok=True)
+        with plugin_lock(installed_path):
+            if detect_mode_fn(installed_path) != mode_before:
+                raise OSError("plugin install mode changed during upgrade; retry")
+            if mode_before == "copy" or (is_missing and mode == "copy"):
+                if not is_missing and not is_managed_fn(installed_path):
+                    raise OSError(f"refusing to replace unmanaged target: {installed_path}")
+                ok, actual_mode, msg = _stage_plugin_upgrade(
+                    plugin_root, installed_path, mode, install_target_fn
+                )
+            else:
+                # Retain the installer's no-follow semantics for development links.
+                ok, actual_mode, msg = install_target_fn(plugin_root, installed_path, mode, force=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        report.update(status="error", reason=f"plugin activation failed: {exc}")
+        return report
     if not ok:
         report["status"] = "error"
         report["changed"] = False

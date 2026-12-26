@@ -32,7 +32,17 @@ import re
 import sys
 import threading
 import time
+import types
 from typing import Any, Callable, Iterator
+
+# A directly executed isolated script has no checkout on its import path.
+# Bind the same sibling namespace as the PreToolUse dispatcher so the saved
+# source advisory and the envelope both come from this plugin copy.
+if not __package__ and "hooks" not in sys.modules:
+    _package = types.ModuleType("hooks")
+    _package.__path__ = [str(Path(__file__).resolve().parent)]
+    _package.__package__ = "hooks"
+    sys.modules["hooks"] = _package
 
 try:
     from hooks import _hook_envelope as _env

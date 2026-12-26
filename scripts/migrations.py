@@ -1079,8 +1079,11 @@ def detect_legacy_plugins(plugins_dir: str | Path | None = None) -> list[dict[st
         return []
 
     for entry in entries:
-        # Skip the canonical Fractalpus install slot itself.
-        if entry.name.lower() == "fractalpus":
+        # Recovery copies are inactive. Never recommend removing a rollback target.
+        name = entry.name.lower()
+        if name in ("fractalpus", ".fractalpus.prev_known_good") or name.startswith(
+            (".fractalpus.quarantined.", ".fractalpus.staging-")
+        ):
             continue
 
         kind = _detect_path_kind(entry)

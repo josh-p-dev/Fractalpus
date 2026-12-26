@@ -3,11 +3,8 @@
 Pure-stdlib, zero-side-effect-on-import guard cell that:
 1. Extracts target file paths, edited content, and shell commands from
    PreToolUse hook payloads (supporting both camelCase and snake_case keys).
-2. Delegates lazily to `fractalpus.octopus_reflexes.fast_reflex.run_fast_edit_reflex(...)`.
-3. Fails closed (`decision="block"`) on Bucket-A `oss_shield` violations.
-4. Emits crisp non-blocking advisories (`decision="allow"`) on
-   `elegance_gate`, `anti_sandbag_auditor`, and `eval_firewall` contamination
-   indicators.
+2. Enforces Bucket-A with the standard library, even in a standalone plugin.
+3. Runs additional security, advisory and ledger checks when installed.
 """
 
 from __future__ import annotations
@@ -20,8 +17,62 @@ from pathlib import Path
 from typing import Any
 
 from . import GuardContext, register_guard
-from ._context import _extract_command_text, _extract_target_paths, _extract_written_text, _is_command_tool
+from ._context import (
+    _extract_command_text,
+    _extract_patch_texts,
+    _extract_target_paths,
+    _extract_written_text,
+    _is_command_tool,
+)
 from ._responses import _deny_response
+
+# Keep these thresholds in sync with octopus_reflexes.fast_reflex. This copy
+# must work when the host interpreter cannot import any Fractalpus package.
+_SECRET_RULES = (
+    ("SEC-GHP", "ghp_", re.compile(r"\bghp_[A-Za-z0-9]{20,}")),
+    ("SEC-GHPAT", "github_pat_", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")),
+    ("SEC-SK", "sk-", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")),
+    ("SEC-AIZA", "AIza", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}")),
+    ("SEC-AKIA", "AKIA", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("SEC-XOX", "xox", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("SEC-PRIVKEY", "-----BEGIN ", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
+)
+_REDIRECT_RE = re.compile(r""">[>|&]?\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|<>()'"]+))""")
+_ENV_TEMPLATES = {".env.example", ".env.template", ".env.sample", ".env.dist"}
+_FORBIDDEN_NAMES = {
+    ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials.json", "secrets.json",
+}
+
+
+def _forbidden_path(path: str) -> bool:
+    name = path.replace("\\", "/").rstrip("/ .").rsplit("/", 1)[-1].lower()
+    return (
+        name in _FORBIDDEN_NAMES
+        or (name.startswith(".env.") and name not in _ENV_TEMPLATES)
+        or name.endswith((".pem", ".key", ".p12", ".pfx"))
+    )
+
+
+def _scan_bucket_a(
+    changed_files: list[str], file_contents: dict[str, str], diff_text: str, command: str,
+) -> str | None:
+    """Return only a rule ID. Never log the input or open a shell redirect."""
+    for text in (command, diff_text, *file_contents.values()):
+        for rule, prefix, pattern in _SECRET_RULES:
+            # Check the word boundary only at candidate prefixes, avoiding
+            # seven complete regex passes over large edits.
+            pos = text.find(prefix)
+            while pos >= 0:
+                if pattern.match(text, pos):
+                    return rule
+                pos = text.find(prefix, pos + 1)
+    paths = [*changed_files, *file_contents]
+    if diff_text:
+        paths.extend(_extract_target_paths("apply_patch", {"patch": diff_text}))
+    for match in _REDIRECT_RE.finditer(command):
+        paths.append(next(value for value in match.groups() if value))
+    return "SEC-PATH" if any(map(_forbidden_path, paths)) else None
+
 
 # Pre-compiled pure-stdlib eval firewall contamination patterns (<1ms scan).
 _EVAL_PATH_SEGMENT_RE = re.compile(
@@ -86,7 +137,7 @@ def _extract_tool_args(payload: dict[str, Any]) -> dict[str, Any]:
     tool_call = payload.get("toolCall")
     if isinstance(tool_call, dict) and isinstance(tool_call.get("args"), dict):
         return tool_call["args"]
-    for key in ("tool_input", "toolInput", "args", "arguments", "input"):
+    for key in ("tool_input", "toolInput", "args", "arguments", "input", "parameters"):
         candidate = payload.get(key)
         if isinstance(candidate, dict):
             return candidate
@@ -150,29 +201,33 @@ def _extract_targets_and_contents(
     changed_files: list[str] = []
     file_contents: dict[str, str] = {}
 
-    target_path = _get_first_str(tool_args, _PATH_KEYS)
-    if not target_path:
-        target_path = _get_first_str(payload, _PATH_KEYS)
-    if target_path:
-        changed_files.append(target_path)
-
-    # Optional explicit changed_files list in payload/args.
+    snippets: list[str] = []
+    diffs: list[str] = []
     for mapping in (tool_args, payload):
+        for key in _PATH_KEYS:
+            path = mapping.get(key)
+            if isinstance(path, str) and path and path not in changed_files:
+                changed_files.append(path)
         raw_files = mapping.get("changed_files") or mapping.get("changedFiles")
         if isinstance(raw_files, list):
             for item in raw_files:
                 if isinstance(item, str) and item and item not in changed_files:
                     changed_files.append(item)
+        contents = mapping.get("file_contents") or mapping.get("fileContents")
+        if isinstance(contents, dict):
+            for path, text in contents.items():
+                if isinstance(path, str) and isinstance(text, str):
+                    file_contents[path] = "\n".join(filter(None, (file_contents.get(path), text)))
+        snippets.extend(_collect_text_snippets(mapping))
+        for key in ("diff_text", "diffText", "diff"):
+            diff = mapping.get(key)
+            if isinstance(diff, str) and diff:
+                diffs.append(diff)
 
-    snippets = _collect_text_snippets(tool_args) or _collect_text_snippets(payload)
-    joined_content = "\n".join(snippets)
-    if joined_content:
-        file_contents[target_path or "inline"] = joined_content
-
-    raw_diff = _get_first_str(tool_args, ("diff_text", "diffText")) or _get_first_str(
-        payload, ("diff_text", "diffText")
-    )
-    return changed_files, file_contents, raw_diff
+    if snippets:
+        target = changed_files[0] if changed_files else "inline"
+        file_contents[target] = "\n".join(filter(None, (file_contents.get(target), *snippets)))
+    return changed_files, file_contents, "\n".join(diffs)
 
 
 def _check_eval_firewall(
@@ -223,10 +278,21 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             "elapsed_ms": elapsed_ms,
         }
 
+    try:
+        return _evaluate(payload, t0)
+    except Exception as exc:
+        # A failed extraction, scan or enrichment may contain secrets.
+        return {
+            "decision": "block",
+            "reason": f"Mandatory Bucket-A scan failed ({type(exc).__name__}).",
+            "advisory": "",
+            "reflex": {"blocked": True, "error": type(exc).__name__},
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+
+def _evaluate(payload: dict[str, Any], t0: float) -> dict[str, Any]:
     tool_args = _extract_tool_args(payload)
-    repo_root = _extract_repo_root(payload, tool_args)
-    ledger_path = _extract_ledger_path(payload, tool_args)
-    execution_id = _extract_execution_id(payload, tool_args)
     changed_files, file_contents, diff_text = _extract_targets_and_contents(payload, tool_args)
 
     command = (
@@ -237,11 +303,17 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     name = _get_first_str(payload, ("tool_name", "toolName", "tool"))
     if isinstance(tool_call, dict):
         name = _get_first_str(tool_call, ("name",)) or name
+    raw_input = _get_first_str(payload, ("tool_input", "toolInput", "input", "args", "arguments"))
+    if isinstance(tool_call, dict) and isinstance(tool_call.get("args"), str):
+        raw_input = tool_call["args"]
     if not command and (_is_command_tool(name) or name.lower() == "execute_command"):
-        command = _get_first_str(payload, ("tool_input", "toolInput", "input", "args"))
+        command = raw_input
     if name.lower() == "apply_patch":
+        if not tool_args:
+            tool_args = {"patch": raw_input or _get_first_str(payload, ("patch",))}
         changed_files.extend(_extract_target_paths("apply_patch", tool_args))
-        file_contents = {"inline": _extract_written_text("apply_patch", tool_args)}
+        diff_text = "\n".join(filter(None, (diff_text, *_extract_patch_texts(tool_args))))
+        file_contents.setdefault("inline", _extract_written_text("apply_patch", tool_args))
 
     if not (changed_files or file_contents or diff_text or command):
         return {
@@ -252,32 +324,40 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         }
 
+    violation = _scan_bucket_a(changed_files, file_contents, diff_text, command)
     try:
         from fractalpus.octopus_reflexes.fast_reflex import run_fast_edit_reflex
-
+    except ImportError as exc:
+        # Missing third-party dependencies inside an installed package are
+        # genuine failures. Only the optional package itself may be absent.
+        if exc.name and exc.name.split(".")[0] != "fractalpus":
+            raise
+        blocked = bool(violation)
+        reflex_dict = {"blocked": blocked, "enrichment_skipped_stdlib_mode": True}
+        block_reasons = [f"Enrichment unavailable ({type(exc).__name__})."] if blocked else []
+        advisories = []
+    else:
         result = run_fast_edit_reflex(
-            repo_root=repo_root,
+            repo_root=_extract_repo_root(payload, tool_args),
             changed_files=changed_files,
             diff_text=diff_text or None,
             file_contents=file_contents,
             command=command or None,
-            ledger_path=ledger_path,
-            execution_id=execution_id,
+            ledger_path=_extract_ledger_path(payload, tool_args),
+            execution_id=_extract_execution_id(payload, tool_args),
             pre_tool_use=True,
         )
         reflex_dict = result.to_dict()
         blocked = result.blocked or not result.passed or result.oss_shield["blocked"]
-        block_reasons = result.block_reasons
+        block_reasons = list(result.block_reasons)
         advisories = [*result.advisories, *result.ledger_warnings]
-    except Exception as exc:
-        # The scanner may have failed on secret input. Never echo the exception text.
-        return {
-            "decision": "block",
-            "reason": f"Mandatory Bucket-A scan failed ({type(exc).__name__}).",
-            "advisory": "",
-            "reflex": {"blocked": True, "error": type(exc).__name__},
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
-        }
+
+    if violation:
+        blocked = True
+        reflex_dict["blocked"] = True
+        reflex_dict["passed"] = False
+        if not any(f"[{violation}]" in reason for reason in block_reasons):
+            block_reasons.insert(0, f"[{violation}] Bucket-A violation")
 
     eval_advisories = _check_eval_firewall(
         changed_files, "\n".join(filter(None, (diff_text, command, *file_contents.values())))
@@ -317,6 +397,8 @@ def check_octopus_quality_reflex(ctx: GuardContext) -> dict[str, Any] | None:
     if ctx.args:
         payload["tool_input"] = ctx.args
     result = evaluate_pre_tool_use(payload)
+    if result["reflex"].get("enrichment_skipped_stdlib_mode"):
+        print("[octopus_quality_reflex] enrichment_skipped_stdlib_mode: True", file=sys.stderr)
     for message in result["reflex"].get("ledger_warnings", ()):
         print(f"[octopus_quality_reflex] {message}", file=sys.stderr)
     if result.get("decision") == "block":

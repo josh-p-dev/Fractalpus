@@ -837,12 +837,19 @@ def test_cli_upgrade_migration_note_local_and_from_github(
 def test_cli_upgrade_from_github_force_reinstall_and_copy_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # Keep pip debris cleanup inside this fake installation.
+    monkeypatch.setattr("site.getsitepackages", lambda: [str(tmp_path)])
+    monkeypatch.setattr("site.getusersitepackages", lambda: str(tmp_path))
+    real_run = fractalpus_cli.subprocess.run
+
     class _FakeProc:
         returncode = 0
         stdout = "ok"
         stderr = ""
 
     def _fake_run(cmd: list[str], **_kwargs: object) -> _FakeProc:
+        if "-I" in cmd:
+            return real_run(cmd, **_kwargs)
         proc = _FakeProc()
         if "doctor" in cmd and "--json" in cmd:
             proc.stdout = json.dumps({"ok": True, "checks": []})

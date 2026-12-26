@@ -369,6 +369,7 @@ COMPOSABLE_ROLES: tuple[str, ...] = (
     "researcher",
     "mutation_verifier",
     "architect",
+    "blood_worker",
     "builder",
     "verifier",
     "integrator",
@@ -392,6 +393,7 @@ _PCP_ENGINE_ROLE_FALLBACKS: dict[str, str] = {
     "architect": "researcher",
     "verifier": "skeptic",
     "mutation_verifier": "skeptic",
+    "blood_worker": "builder",
 }
 DEFAULT_SNIPER_MAX_FILES = 10
 MAX_SNIPER_FILES = DEFAULT_SNIPER_MAX_FILES

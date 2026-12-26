@@ -11,6 +11,7 @@ Covers:
 """
 from __future__ import annotations
 
+from itertools import product
 import json
 import math
 import os
@@ -342,6 +343,7 @@ def _py_reference_verdict(
     receipts: list[dict[str, Any]],
     *,
     threshold: float = 20.0,
+    alpha: float = 0.05,
     min_samples: int = 1,
     require_strict_pareto: bool = True,
     require_zero_regression: bool = True,
@@ -390,7 +392,7 @@ def _py_reference_verdict(
 
     e_lat = lat_m.e_promote
     e_rss = rss_m.e_promote
-    combined = max(e_lat, e_rss)
+    combined = statistics.fmean((e_lat, e_rss))
     e_reg_lat = lat_m.e_regress
     e_reg_rss = rss_m.e_regress
 
@@ -455,7 +457,7 @@ def _py_reference_verdict(
         decision = "HOLD"
     elif require_strict_pareto and not pareto_dom:
         decision = "HOLD"
-    elif combined < threshold:
+    elif combined < max(threshold, 1.0 / alpha):
         decision = "HOLD"
     else:
         decision = "PROMOTE"
@@ -496,8 +498,6 @@ def test_oracle_rsi_live_python_cross_verification(tmp_path: Path) -> None:
     driver_dir = tmp_path / "oracle_xver_driver"
     iso_db.mkdir(parents=True, exist_ok=True)
     driver_dir.mkdir(parents=True, exist_ok=True)
-
-    oracle_posix = ORACLE_RSI_DIR.resolve().as_posix()
 
     cases: list[tuple[str, list[dict[str, Any]]]] = [
         (
@@ -562,10 +562,40 @@ def test_oracle_rsi_live_python_cross_verification(tmp_path: Path) -> None:
         ),
     ]
 
-    blood_payloads = [
-        json.dumps({"receipts": receipts}, separators=(",", ":"))
-        for _, receipts in cases
-    ]
+    # Two independent fair rounds per axis. Taking the larger e-value
+    # instead of a fixed mixture would raise the null mean to 1.28125.
+    def receipt(lat: int, rss: int) -> dict[str, Any]:
+        return {
+            "latency_baseline_ms": 1 + lat,
+            "latency_candidate_ms": 1 - lat,
+            "rss_baseline_mb": 1 + rss,
+            "rss_candidate_mb": 1 - rss,
+            "correctness_baseline": True,
+            "correctness_candidate": True,
+            "parity_match": True,
+        }
+
+    for i, (a, b, c, d) in enumerate(product((-1, 1), repeat=4)):
+        cases.append((f"null_{i}", [receipt(a, b), receipt(c, d)]))
+
+    # With flat RSS the mean crosses 20 at round 8, and 100 at round 11.
+    gates = {
+        "single_axis": (7, 20.0, 0.05, "HOLD"),
+        "default_pass": (8, 20.0, 0.05, "PROMOTE"),
+        "strict_alpha": (8, 20.0, 0.01, "HOLD"),
+        "strict_threshold": (8, 100.0, 0.05, "HOLD"),
+        "strict_pass": (11, 20.0, 0.01, "PROMOTE"),
+    }
+    for name, (n, _, _, _) in gates.items():
+        cases.append((name, [receipt(1, 0)] * n))
+
+    blood_payloads = []
+    for name, receipts in cases:
+        payload: dict[str, Any] = {"receipts": receipts}
+        if name in gates:
+            _, threshold, alpha, _ = gates[name]
+            payload["config"] = {"evalue_promote_threshold": threshold, "alpha": alpha}
+        blood_payloads.append(json.dumps(payload, separators=(",", ":")))
 
     shutil.copy2(
         ORACLE_RSI_DIR / "evalue_oracle.blood",
@@ -586,8 +616,8 @@ def test_oracle_rsi_live_python_cross_verification(tmp_path: Path) -> None:
         "",
         "pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {",
     ]
-    for idx, payload in enumerate(blood_payloads):
-        escaped = json.dumps(payload)
+    for idx, payload_text in enumerate(blood_payloads):
+        escaped = json.dumps(payload_text)
         lines.append(f"    let r{idx} = evaluate_oracle_json({escaped})")
         lines.append(f'    std.sys.Stdio.write_out("$r{idx}\\n")?')
     lines.append("    0u8")
@@ -610,9 +640,17 @@ def test_oracle_rsi_live_python_cross_verification(tmp_path: Path) -> None:
             f"Expected {len(cases)} JSON verdict lines, got {len(out_lines)}:\n{proc.stdout}"
         )
 
+        null_values = []
         for (name, receipts), raw_line in zip(cases, out_lines):
             blood_v = json.loads(raw_line)
-            py_v = _py_reference_verdict(receipts)
+            if name.startswith("null_"):
+                null_values.append(blood_v["e_value"])
+            if name in gates:
+                _, threshold, alpha, expected = gates[name]
+                assert blood_v["decision"] == expected, name
+                py_v = _py_reference_verdict(receipts, threshold=threshold, alpha=alpha)
+            else:
+                py_v = _py_reference_verdict(receipts)
 
             assert blood_v["decision"] == py_v["decision"], f"{name}: {blood_v} vs {py_v}"
             assert blood_v["samples"] == py_v["samples"], f"{name}: samples mismatch"
@@ -635,5 +673,6 @@ def test_oracle_rsi_live_python_cross_verification(tmp_path: Path) -> None:
                     rel_tol=1e-6,
                     abs_tol=1e-9,
                 ), f"{name}.{key}: blood={blood_v[key]} py={py_v[key]}"
+        assert statistics.fmean(null_values) == pytest.approx(1.0, abs=1e-12)
     finally:
         _prune_blood_cache(blood_exe, iso_db)

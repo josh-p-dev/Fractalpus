@@ -880,3 +880,26 @@ class SpeculativePolicyReplayEngine:
             total_events=len(events),
             total_tasks=total_tasks,
         )
+
+
+__all__ = [
+    "BUCKET_A_FORBIDDEN_ACTIONS",
+    "DEFAULT_LEASE_TTL_S",
+    "InvariantViolation",
+    "LiveObservation",
+    "NULL_BASELINE_NAME",
+    "NullNoOpPolicy",
+    "OrgEvent",
+    "PolicyAction",
+    "PolicyOutcome",
+    "ReopenCondition",
+    "ReplayPolicy",
+    "ReplayState",
+    "SimulationDivergence",
+    "SpeculativePolicyReplayEngine",
+    "TournamentReport",
+    "VALID_EVENT_TYPES",
+    "check_action_invariants",
+    "globs_overlap",
+    "normalize_glob",
+]

@@ -20,6 +20,17 @@ import tempfile
 import time
 from typing import Sequence
 
+__all__ = [
+    "AccessAuditEvent",
+    "BlindDecompProtocol",
+    "BlindDecompReport",
+    "DisagreementDiff",
+    "LaneProposal",
+    "MindSubmission",
+    "SealLeakError",
+    "SealedDraft",
+]
+
 
 class SealLeakError(ValueError):
     """Raised when seal integrity fails or pre-completion leakage is detected."""

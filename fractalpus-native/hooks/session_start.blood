@@ -1,0 +1,536 @@
+namespace fractalpus_hooks
+
+// Native SessionStart hook evaluator (Blood v0.0.23).
+// Effect row bounded to Fs, Clock, and Random (zero Net, Process, Stdio, or std.Unsafe).
+// Uses std.SecureMap for all untrusted JSON payloads and UTF-8-safe clamping after redaction.
+
+priv fn ss_clamp_utf8(s: str, max_bytes: u64, suffix: str) -> str {
+    if max_bytes == 0 || s.len() <= max_bytes {
+        return s.clone()
+    }
+    let suf_len = suffix.len()
+    if suf_len > 0 && max_bytes > suf_len {
+        let budget = max_bytes - suf_len
+        let cut = std.text.floor_char_boundary(s, budget)
+        let head: view str = s[0..cut]
+        let out = std.bytes.Bytes.with_capacity(cut + suf_len)
+        out.push_str(head)
+        out.push_str(suffix)
+        return out.to_str() ?? head.to_owned()
+    }
+    let cut = std.text.floor_char_boundary(s, max_bytes)
+    let head: view str = s[0..cut]
+    head.to_owned()
+}
+
+priv fn ss_redact_and_clamp(raw: str, max_bytes: u64, suffix: str) -> str {
+    let redacted = redact_secrets(raw, 0)
+    ss_clamp_utf8(redacted, max_bytes, suffix)
+}
+
+priv fn ss_normalize_repo(raw: str) -> str {
+    let s = ascii_lower(raw.trim())
+    if s.is_empty() {
+        return ""
+    }
+    let after_prefix: str = if s.starts_with("https://github.com/") {
+        let tail: view str = s[19..]
+        tail.to_owned()
+    } else if s.starts_with("http://github.com/") {
+        let tail: view str = s[18..]
+        tail.to_owned()
+    } else {
+        s
+    }
+    let end1: u64 = loop (j: u64 = after_prefix.len()) {
+        if j == 0 { break 0 }
+        let b = after_prefix.byte(j - 1)
+        if b == 47 || b == 92 { continue(j - 1) }
+        break j
+    }
+    let trimmed_slash: view str = after_prefix[0..end1]
+    let clean = trimmed_slash.to_owned()
+    if clean.ends_with(".git") && clean.len() > 4 {
+        let no_git: view str = clean[0..(clean.len() - 4)]
+        let end2: u64 = loop (k: u64 = no_git.len()) {
+            if k == 0 { break 0 }
+            let b = no_git.byte(k - 1)
+            if b == 47 || b == 92 { continue(k - 1) }
+            break k
+        }
+        let final_view: view str = no_git[0..end2]
+        return final_view.to_owned()
+    }
+    clean
+}
+
+priv fn ss_is_superseded_value(v: std.json.Value) -> bool {
+    if v.is_null() {
+        return false
+    }
+    match v.as_str_view() {
+        .Some(sv) => !sv.trim().is_empty(),
+        .None => true,
+    }
+}
+
+priv fn ss_extract_config_repo(cfg_opt: Option<std.SecureMap<str, std.json.Value>>) -> str {
+    let .Some(cfg) = cfg_opt else { return "" }
+    if cfg.get_view_str("github") is .Some(gh) {
+        if gh.is_object() {
+            return ss_normalize_repo(val_get_str(gh, "repo"))
+        }
+    }
+    ""
+}
+
+priv fn ss_extract_federation_consent(cfg_opt: Option<std.SecureMap<str, std.json.Value>>) -> str {
+    let .Some(cfg) = cfg_opt else { return "unasked" }
+    if cfg.get_view_str("federation") is .Some(fed) {
+        if fed.is_object() {
+            let st = ascii_lower(val_get_str(fed, "consent_state").trim())
+            if st == "granted" || st == "declined" || st == "unasked" {
+                return st
+            }
+        }
+    }
+    "unasked"
+}
+
+priv fn ss_validate_mission(
+    mission_path: str,
+    config_repo: str,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    let .Some(raw) = fs_read_text(mission_path) else {
+        return "[MISSION-AUTHORITY-SKIPPED] unreadable MISSION.json"
+    }
+    let .Some(m) = parse_json_opt(raw) else {
+        return "[MISSION-AUTHORITY-SKIPPED] malformed MISSION.json"
+    }
+
+    // status MUST be a string equal to "active" (case-insensitive trimmed).
+    let status_ok: bool = match m.get_view_str("status") {
+        .Some(sv) => match sv.as_str_view() {
+            .Some(s) => ascii_lower(s.trim()) == "active",
+            .None => false,
+        },
+        .None => false,
+    }
+    if !status_ok {
+        return "[MISSION-AUTHORITY-SKIPPED] status is not active"
+    }
+
+    // superseded_by MUST be absent, null, or empty trimmed string; non-string fails closed.
+    if m.get_view_str("superseded_by") is .Some(sup_v) {
+        if ss_is_superseded_value(sup_v) {
+            return "[MISSION-AUTHORITY-SKIPPED] superseded"
+        }
+    }
+
+    // scope_repo (or fallback repo) MUST be a non-empty string.
+    let raw_scope = ""
+    let has_scope_key = false
+    if m.get_view_str("scope_repo") is .Some(sc_v) {
+        if !sc_v.is_null() {
+            match sc_v.as_str_view() {
+                .Some(sv) => {
+                    let trimmed = sv.trim()
+                    if !trimmed.is_empty() {
+                        raw_scope = trimmed.clone()
+                        has_scope_key = true
+                    }
+                },
+                .None => {
+                    return "[MISSION-AUTHORITY-SKIPPED] invalid scope_repo type"
+                },
+            }
+        }
+    }
+    if !has_scope_key {
+        if m.get_view_str("repo") is .Some(repo_v) {
+            if !repo_v.is_null() {
+                match repo_v.as_str_view() {
+                    .Some(sv) => {
+                        raw_scope = sv.trim()
+                    },
+                    .None => {
+                        return "[MISSION-AUTHORITY-SKIPPED] invalid repo type"
+                    },
+                }
+            }
+        }
+    }
+
+    let canon_scope = ss_normalize_repo(raw_scope)
+    if canon_scope.is_empty() {
+        return "[MISSION-AUTHORITY-SKIPPED] missing scope_repo"
+    }
+
+    if !config_repo.is_empty() && canon_scope != config_repo {
+        return "[MISSION-AUTHORITY-SKIPPED] scope_repo mismatch ($canon_scope != $config_repo)"
+    }
+
+    let title = ss_redact_and_clamp(map_get_str(m, "title").trim(), 160, "...")
+    let objective = ss_redact_and_clamp(map_get_str(m, "objective").trim(), 240, "...")
+    let out = std.bytes.Bytes.with_capacity(128 + title.len() + objective.len())
+    out.push_str("[MISSION-ACTIVE] repo=")
+    out.push_str(canon_scope)
+    if !title.is_empty() {
+        out.push_str(" | title=")
+        out.push_str(title)
+    }
+    if !objective.is_empty() {
+        out.push_str(" | objective=")
+        out.push_str(objective)
+    }
+    out.to_str() ?? "[MISSION-ACTIVE]"
+}
+
+priv fn ss_last_non_empty_lines(raw: str, max_lines: u64) -> Vec<str> {
+    let all = raw.lines()
+    let kept: Vec<str> = []
+    for line in all {
+        let t = line.trim()
+        if !t.is_empty() {
+            kept.push(t.clone())
+        }
+    }
+    let total = kept.len()
+    if total <= max_lines {
+        return kept
+    }
+    kept.slice(total - max_lines, total)
+}
+
+priv fn ss_extract_owned_globs(root: std.SecureMap<str, std.json.Value>) -> Vec<str> {
+    if root.get_view_str("owned_globs") is .Some(v) {
+        return extract_str_list_from_val(v)
+    }
+    []
+}
+
+priv fn ss_glob_core(glob: str) -> str {
+    let low = ascii_lower(glob.trim())
+    let n = low.len()
+    let cut: u64 = loop (i: u64 = 0) {
+        if i >= n { break n }
+        let b = low.byte(i)
+        if b == 42 || b == 63 || b == 91 { break i }
+        continue(i + 1)
+    }
+    let sub: view str = low[0..cut]
+    sub.trim()
+}
+
+priv fn ss_scar_matches_globs(haystack_lower: str, globs: Vec<str>) -> bool {
+    if globs.is_empty() {
+        return true
+    }
+    for g in globs {
+        let core = ss_glob_core(g)
+        if !core.is_empty() && haystack_lower.contains(core) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ss_build_workspace_root_binding(
+    event: HookEvent,
+    has_ops_file: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + event.cwd.len())
+    out.push_str("- workspace_root_binding: cwd=")
+    out.push_str(event.cwd)
+    if !event.workspace_paths.is_empty() {
+        let wp0 = event.workspace_paths[0].clone()
+        if !wp0.is_empty() && wp0 != event.cwd {
+            out.push_str(" | primary_workspace=")
+            out.push_str(wp0)
+        }
+    }
+    if has_ops_file {
+        out.push_str(" | ops=active")
+    } else {
+        out.push_str(" | ops=inactive")
+    }
+    out.to_str() ?? "- workspace_root_binding: unknown"
+}
+
+priv fn ss_build_native_blood_health(
+    cwd: str,
+    cfg_opt: Option<std.SecureMap<str, std.json.Value>>,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    let ws_path = join_path(cwd, "fractalpus-native/workspace.blood")
+    let status_path = join_path(cwd, ".ops/native_blood_status.json")
+    let has_ws = fs_exists(ws_path)
+    let has_status = fs_exists(status_path)
+    let status_label = if has_status {
+        match fs_read_text(status_path) {
+            .Some(raw) => match parse_json_opt(raw) {
+                .Some(sm) => {
+                    let st = map_get_str(sm, "status").trim()
+                    if !st.is_empty() { st } else { "present" }
+                },
+                .None => "malformed",
+            },
+            .None => "unreadable",
+        }
+    } else {
+        "absent"
+    }
+    let cfg_enabled = false
+    if cfg_opt is .Some(cfg) {
+        if cfg.get_view_str("native_blood") is .Some(nb) {
+            if nb.is_object() {
+                cfg_enabled = val_get_bool_or(nb, "enabled", false)
+            }
+        }
+    }
+    let state: str = if has_ws || status_label == "healthy" || status_label == "ok" || cfg_enabled {
+        "ready"
+    } else {
+        "unavailable"
+    }
+    "- native_blood_health: state=$state workspace_blood=$has_ws status_file=$status_label config_enabled=$cfg_enabled"
+}
+
+priv fn ss_build_owned_glob_active_scars(
+    cwd: str,
+    owned_globs: Vec<str>,
+) -> str needs { std.sys.Fs } {
+    let gy_path = join_path(cwd, ".ops/graveyard.jsonl")
+    if !fs_exists(gy_path) {
+        return "- owned_glob_active_scars: 0 active (no graveyard.jsonl)"
+    }
+    let .Some(raw) = fs_read_text(gy_path) else {
+        return "- owned_glob_active_scars: unreadable graveyard.jsonl"
+    }
+    let lines = ss_last_non_empty_lines(raw, 200)
+    let active_total: u64 = 0
+    let matched_bullets: Vec<str> = []
+    let fallback_bullets: Vec<str> = []
+
+    for line in lines {
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(line)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(obj) = parsed_opt else { continue }
+        if !obj.is_object() {
+            continue
+        }
+        let st = ascii_lower(val_get_str(obj, "status").trim())
+        if st == "retired" || st == "superseded" || st == "closed" {
+            continue
+        }
+        if obj.get_view("superseded_by") is .Some(sup_v) {
+            if ss_is_superseded_value(sup_v) {
+                continue
+            }
+        }
+        active_total += 1
+
+        let id = val_get_str(obj, "id").trim()
+        let title = val_get_str(obj, "title").trim()
+        let summary = val_get_str(obj, "summary").trim()
+        let reason = val_get_str(obj, "reason").trim()
+        let path = val_get_str(obj, "path").trim()
+        let file = val_get_str(obj, "file").trim()
+        let glob = val_get_str(obj, "glob").trim()
+        let scope = val_get_str(obj, "scope").trim()
+        let pattern = val_get_str(obj, "pattern").trim()
+
+        let label_raw: str = if !title.is_empty() {
+            title.clone()
+        } else if !summary.is_empty() {
+            summary.clone()
+        } else if !reason.is_empty() {
+            reason.clone()
+        } else if !id.is_empty() {
+            id.clone()
+        } else {
+            "active-scar"
+        }
+        let safe_label = ss_redact_and_clamp(label_raw, 140, "...")
+        let bullet = if !id.is_empty() && !title.is_empty() {
+            "  * [$id] $safe_label"
+        } else {
+            "  * $safe_label"
+        }
+
+        let hay = ascii_lower("$id $title $summary $path $file $glob $scope $pattern")
+        if ss_scar_matches_globs(hay, owned_globs) {
+            if matched_bullets.len() < 5 {
+                matched_bullets.push(bullet.clone())
+            }
+        }
+        if fallback_bullets.len() < 3 {
+            fallback_bullets.push(move bullet)
+        }
+    }
+
+    if active_total == 0 {
+        return "- owned_glob_active_scars: 0 active"
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("- owned_glob_active_scars: active=")
+    out.push_u64(active_total)
+    if !owned_globs.is_empty() {
+        out.push_str(" matched=")
+        out.push_u64(matched_bullets.len())
+    }
+    let chosen: Vec<str> = if !matched_bullets.is_empty() {
+        matched_bullets
+    } else {
+        fallback_bullets
+    }
+    for b in chosen {
+        out.push_byte(10)
+        out.push_str(b)
+    }
+    out.to_str() ?? "- owned_glob_active_scars: active"
+}
+
+priv fn ss_build_smartscript_vitals(cwd: str) -> str needs { std.sys.Fs } {
+    let dir_path = join_path(cwd, ".ops/smartscripts")
+    let dir_count: u64 = 0
+    if fs_exists(dir_path) {
+        let entries = try {
+            std.sys.Fs.list(dir_path)?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        for e in entries {
+            if !e.hidden && !e.name.starts_with(".") {
+                dir_count += 1
+            }
+        }
+    }
+
+    let ledger_path = join_path(cwd, ".ops/capability_ledger.jsonl")
+    let active_count: u64 = 0
+    let degraded_count: u64 = 0
+    if fs_exists(ledger_path) {
+        if fs_read_text(ledger_path) is .Some(raw) {
+            let lines = ss_last_non_empty_lines(raw, 200)
+            for line in lines {
+                let parsed_opt: Option<std.json.Value> = try {
+                    .Some(std.json.Value.parse(line)?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                let .Some(obj) = parsed_opt else { continue }
+                if !obj.is_object() {
+                    continue
+                }
+                let st = ascii_lower(val_get_str(obj, "status").trim())
+                let is_degraded = val_get_bool_or(obj, "degraded", false)
+                    || st == "degraded"
+                    || st == "failing"
+                    || st == "quarantined"
+                    || st == "disabled"
+                    || st == "retired"
+                if is_degraded {
+                    degraded_count += 1
+                } else {
+                    active_count += 1
+                }
+            }
+        }
+    }
+
+    if active_count == 0 && degraded_count == 0 {
+        active_count = dir_count
+    }
+    "- smartscript_vitals: files=$dir_count active=$active_count degraded=$degraded_count"
+}
+
+priv fn ss_format_session_start_response(msg: str, harness: Harness) -> str {
+    if msg.is_empty() {
+        return "{}"
+    }
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 160)
+    out.push_byte(123)
+    if harness == .Antigravity {
+        out.push_str("\"injectSteps\":[{\"systemMessage\":{")
+        push_json_str_field(mut out, true, "systemMessage", msg)
+        out.push_str("}}],\"terminationBehavior\":\"\"")
+    } else if is_codex_or_claude(harness) {
+        out.push_str("\"hookSpecificOutput\":{")
+        push_json_str_field(mut out, true, "hookEventName", "SessionStart")
+        push_json_str_field(mut out, false, "additionalContext", msg)
+        out.push_byte(125)
+        push_json_str_field(mut out, false, "systemMessage", msg)
+        push_json_str_field(mut out, false, "additionalContext", msg)
+    } else {
+        push_json_str_field(mut out, true, "additionalContext", msg)
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+pub fn evaluate_session_start(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if event.cwd.is_empty() {
+        return "{}"
+    }
+    let mission_path = join_path(event.cwd, ".ops/MISSION.json")
+    let current_path = join_path(event.cwd, ".ops/CURRENT.md")
+    let config_path = join_path(event.cwd, ".ops/fractalpus.json")
+    let has_mission = fs_exists(mission_path)
+    let has_current = fs_exists(current_path)
+    let has_config = fs_exists(config_path)
+    if !has_mission && !has_current && !has_config {
+        return "{}"
+    }
+
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    let epoch_s: i64 = if wall_ns >= 0 { wall_ns / 1_000_000_000 } else { 0 }
+
+    let cfg_opt: Option<std.SecureMap<str, std.json.Value>> = if has_config {
+        match fs_read_text(config_path) {
+            .Some(raw) => parse_json_opt(raw),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let config_repo = ss_extract_config_repo(cfg_opt)
+    let consent_state = ss_extract_federation_consent(cfg_opt)
+    let owned_globs = ss_extract_owned_globs(root)
+
+    let sections: Vec<str> = []
+    sections.push("[SESSION-START epoch=$epoch_s]")
+    sections.push("[FEDERATION-CONSENT] state=$consent_state")
+
+    if has_mission {
+        sections.push(ss_validate_mission(mission_path, config_repo))
+    }
+
+    sections.push(ss_build_workspace_root_binding(event, true))
+    sections.push(ss_build_native_blood_health(event.cwd, cfg_opt))
+    sections.push(ss_build_owned_glob_active_scars(event.cwd, owned_globs))
+    sections.push(ss_build_smartscript_vitals(event.cwd))
+
+    if has_current {
+        if fs_read_text(current_path) is .Some(raw_current) {
+            let cleaned_current = strip_utf8_bom(raw_current)
+            let clamped = ss_redact_and_clamp(cleaned_current, 4096, "... [truncated]")
+            if !clamped.trim().is_empty() {
+                sections.push("[CURRENT-BOARD]\n$clamped")
+            }
+        }
+    }
+
+    let inbox_ctx = drain_urgent_inbox(event)
+    if !inbox_ctx.is_empty() {
+        sections.push(inbox_ctx)
+    }
+
+    let full_msg = join_lines(sections, false)
+    ss_format_session_start_response(full_msg, event.harness)
+}

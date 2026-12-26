@@ -1,0 +1,972 @@
+namespace fractalpus_hooks
+
+// Stop-time trajectory consolidation, Tier-A/Tier-B SmartScript compression,
+// redacted scar harvesting, consent-gated local rollup, and honest capability ledger.
+// Effect row strictly bounded to Fs, Clock, and Random (zero Net, Process, or Unsafe).
+
+priv const SC_DEADLINE_NS: i64 = 140_000_000
+priv const SC_MAX_WAL_BYTES: u64 = 262_144
+priv const SC_MAX_WAL_LINES: u64 = 256
+priv const SC_MAX_CMD_LEN: u64 = 512
+priv const SC_MAX_SCAR_LEN: u64 = 512
+priv const SC_MAX_SLUG_BASE: u64 = 40
+
+@derive(Copy)
+priv struct ScCounts {
+    promoted_count: u64,
+    tier_b_queued_count: u64,
+    scars_written_count: u64,
+    scanned_lines: u64,
+    budget_exceeded: bool,
+    rollup_written: bool,
+}
+
+priv struct ScConsentInfo {
+    consent_state: str,
+    federation_allowed: bool,
+}
+
+priv fn sc_deadline_exceeded(deadline_ns: i64) -> bool needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    now_ns >= deadline_ns
+}
+
+priv fn sc_new_secure_str_bool() -> Option<std.SecureMap<str, bool>> needs { std.sys.Random } {
+    try {
+        let m = std.SecureMap.new<str, bool>()?
+        .Some(m)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn sc_new_secure_str_u64() -> Option<std.SecureMap<str, u64>> needs { std.sys.Random } {
+    try {
+        let m = std.SecureMap.new<str, u64>()?
+        .Some(m)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+@overflow(wrap)
+priv fn sc_fnv1a_32_step(h: u32, b: u8) -> u32 {
+    let x: u32 = h ^ b.to_u32()
+    x * 16777619u32
+}
+
+priv fn sc_fnv1a_32(s: str) -> u32 {
+    let n = s.len()
+    loop (i: u64 = 0, h: u32 = 2166136261u32) {
+        if i >= n {
+            break h
+        }
+        let next_h = sc_fnv1a_32_step(h, s.byte(i))
+        continue(i + 1, next_h)
+    }
+}
+
+priv fn sc_hex_nibble(n: u32) -> u8 {
+    let v = n & 15u32
+    if v < 10u32 {
+        (48u32 + v).to_u8()
+    } else {
+        (87u32 + v).to_u8()
+    }
+}
+
+priv fn sc_fnv1a_32_hex(s: str) -> str {
+    let h = sc_fnv1a_32(s)
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_byte(sc_hex_nibble(h >> 28))
+    out.push_byte(sc_hex_nibble(h >> 24))
+    out.push_byte(sc_hex_nibble(h >> 20))
+    out.push_byte(sc_hex_nibble(h >> 16))
+    out.push_byte(sc_hex_nibble(h >> 12))
+    out.push_byte(sc_hex_nibble(h >> 8))
+    out.push_byte(sc_hex_nibble(h >> 4))
+    out.push_byte(sc_hex_nibble(h))
+    out.to_str() ?? "00000000"
+}
+
+priv fn sc_slugify(s: str) -> str {
+    let hash_hex = sc_fnv1a_32_hex(s)
+    let n = s.len()
+    let base = std.bytes.Bytes.with_capacity(SC_MAX_SLUG_BASE + 9)
+    let prev_dash = true
+    loop (i: u64 = 0) {
+        if i >= n || base.len() >= SC_MAX_SLUG_BASE {
+            break
+        }
+        let b = ascii_lower_byte(s.byte(i))
+        if is_ascii_alnum(b) {
+            base.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash {
+            base.push_byte(45)
+            prev_dash = true
+        }
+        continue(i + 1)
+    }
+    let raw_base = base.to_str() ?? ""
+    let b_end: u64 = loop (j: u64 = raw_base.len()) {
+        if j == 0 {
+            break 0
+        }
+        if raw_base.byte(j - 1) == 45 {
+            continue(j - 1)
+        }
+        break j
+    }
+    let clean_base: str = if b_end == 0 {
+        "cmd"
+    } else {
+        let v: view str = raw_base[0..b_end]
+        v.to_owned()
+    }
+    "$clean_base-$hash_hex"
+}
+
+priv fn sc_push_json_bool(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    if val {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn sc_push_json_u64(mut out: std.bytes.Bytes, first: bool, key: str, val: u64) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    out.push_str("$val")
+}
+
+priv fn sc_bounded_tail_lines(raw: str) -> Vec<str> {
+    let no_bom = strip_utf8_bom(raw)
+    let total = no_bom.len()
+    let slice_start: u64 = if total > SC_MAX_WAL_BYTES {
+        let cut = total - SC_MAX_WAL_BYTES
+        let nl_pos: Option<u64> = loop (k: u64 = cut) {
+            if k >= total {
+                break .None
+            }
+            if no_bom.byte(k) == 10 {
+                break .Some(k + 1)
+            }
+            continue(k + 1)
+        }
+        match nl_pos {
+            .Some(pos) => pos,
+            .None => {
+                // Advance past any leading UTF-8 continuation bytes (0b10xxxxxx).
+                loop (c: u64 = cut) {
+                    if c >= total {
+                        break total
+                    }
+                    let b = no_bom.byte(c)
+                    if (b & 192u8) != 128u8 {
+                        break c
+                    }
+                    continue(c + 1)
+                }
+            }
+        }
+    } else {
+        0
+    }
+    let tail_view: view str = if slice_start < total {
+        no_bom[slice_start..total]
+    } else {
+        ""
+    }
+    let all_lines: Vec<str> = []
+    for line in tail_view.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            all_lines.push(move t)
+        }
+    }
+    let n = all_lines.len()
+    if n <= SC_MAX_WAL_LINES {
+        return all_lines
+    }
+    let start_idx = n - SC_MAX_WAL_LINES
+    let out: Vec<str> = []
+    loop (i: u64 = start_idx) {
+        if i >= n {
+            break
+        }
+        out.push(all_lines[i].clone())
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn sc_normalize_command(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_ws = false
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = trimmed.byte(i)
+        if is_ascii_space(b) {
+            if !in_ws && out.len() > 0 {
+                out.push_byte(32)
+            }
+            in_ws = true
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+        continue(i + 1)
+    }
+    let collapsed = out.to_str() ?? ""
+    let end: u64 = loop (j: u64 = collapsed.len()) {
+        if j == 0 {
+            break 0
+        }
+        let b = collapsed.byte(j - 1)
+        if b == 59 || is_ascii_space(b) {
+            continue(j - 1)
+        }
+        break j
+    }
+    if end == 0 {
+        return ""
+    }
+    let sub: view str = collapsed[0..end]
+    sub.to_owned()
+}
+
+priv fn sc_has_shell_metachar(cmd: str) -> bool {
+    let n = cmd.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break false
+        }
+        let b = cmd.byte(i)
+        if b == 59 || b == 38 || b == 124 || b == 96 || b == 60 || b == 62 || b == 13 || b == 10 {
+            break true
+        }
+        if b == 36 && i + 1 < n {
+            let b1 = cmd.byte(i + 1)
+            if b1 == 40 || b1 == 123 {
+                break true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn sc_contains_word_ci(hay_lower: str, word_lower: str) -> bool {
+    let hlen = hay_lower.len()
+    let wlen = word_lower.len()
+    if wlen == 0 || wlen > hlen {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + wlen > hlen {
+            break false
+        }
+        let before_ok = i == 0 || !is_word_byte(hay_lower.byte(i - 1))
+        let after_pos = i + wlen
+        let after_ok = after_pos >= hlen || !is_word_byte(hay_lower.byte(after_pos))
+        if before_ok && after_ok && post_match_at(hay_lower, i, word_lower) {
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn sc_has_secret_adjacent(cmd_lower: str) -> bool {
+    let patterns = [
+        ".env", "secret", "token", "password", "passwd",
+        "api_key", "api-key", "private_key", "private-key",
+        "credentials", "id_rsa", "id_ed25519",
+    ]
+    for pat in patterns {
+        if cmd_lower.contains(pat) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_has_forbidden_action(cmd_lower: str) -> bool {
+    let phrases = [
+        "reset --hard", "clean -f", "branch -d", "invoke-expression",
+        "docker push", "npm publish", "drop ", "delete ", "truncate ",
+    ]
+    for ph in phrases {
+        if cmd_lower.contains(ph) {
+            return true
+        }
+    }
+    let words = [
+        "rm", "del", "rmdir", "erase", "rd", "shred", "push",
+        "rebase", "delete", "curl", "wget", "ssh", "scp", "sftp",
+        "rsync", "sudo", "chmod", "chown", "iex", "eval",
+    ]
+    for w in words {
+        if sc_contains_word_ci(cmd_lower, w) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_starts_with_cmd_prefix(cmd_lower: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if cmd_lower.len() < plen {
+        return false
+    }
+    if !cmd_lower.starts_with(prefix) {
+        return false
+    }
+    cmd_lower.len() == plen || cmd_lower.byte(plen) == 32
+}
+
+priv fn sc_is_tier_a_command(cmd: str) -> bool {
+    if cmd.is_empty() || sc_has_shell_metachar(cmd) {
+        return false
+    }
+    let lo = ascii_lower(cmd)
+    if sc_has_secret_adjacent(lo) || sc_has_forbidden_action(lo) {
+        return false
+    }
+    let allowlist = [
+        "git status", "git diff", "git log", "git branch", "git rev-parse", "git show",
+        "blood check", "blood test", "blood lint",
+        "pytest",
+        "cargo test", "cargo check", "cargo clippy",
+        "npm test",
+        "fractalpus status", "fractalpus doctor",
+        "go test",
+        "ruff", "mypy", "flake8",
+    ]
+    for prefix in allowlist {
+        if sc_starts_with_cmd_prefix(lo, prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_extract_cmd_from_map(m: std.SecureMap<str, std.json.Value>) -> str {
+    let direct_keys = ["command", "command_line", "CommandLine", "cmd"]
+    for dk in direct_keys {
+        let s = map_get_str(m, dk)
+        if !s.is_empty() {
+            return s
+        }
+    }
+    let nested_keys = ["tool_input", "input", "args", "parameters"]
+    for nk in nested_keys {
+        if m.get_view_str(nk) is .Some(nv) {
+            if nv.is_object() {
+                let s = extract_cmd_from_object(nv)
+                if !s.is_empty() {
+                    return s
+                }
+                let cl = val_get_str(nv, "command_line")
+                if !cl.is_empty() {
+                    return cl
+                }
+            }
+        }
+    }
+    if m.get_view_str("toolCall") is .Some(tc) {
+        if tc.is_object() {
+            if tc.get_view("args") is .Some(av) {
+                if av.is_object() {
+                    let s = extract_cmd_from_object(av)
+                    if !s.is_empty() {
+                        return s
+                    }
+                    let cl = val_get_str(av, "command_line")
+                    if !cl.is_empty() {
+                        return cl
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn sc_extract_cmd_from_val(v: std.json.Value) -> str {
+    if v.as_str_view() is .Some(sv) {
+        return sv.to_owned()
+    }
+    if v.is_object() {
+        let s = extract_cmd_from_object(v)
+        if !s.is_empty() {
+            return s
+        }
+        let cl = val_get_str(v, "command_line")
+        if !cl.is_empty() {
+            return cl
+        }
+        let nested_keys = ["tool_input", "input", "args", "parameters"]
+        for nk in nested_keys {
+            if v.get_view(nk) is .Some(nv) {
+                if nv.is_object() {
+                    let ns = extract_cmd_from_object(nv)
+                    if !ns.is_empty() {
+                        return ns
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn sc_record_command(
+    raw_cmd: str,
+    mut counts: std.SecureMap<str, u64>,
+    mut order: Vec<str>,
+) {
+    let norm = sc_normalize_command(raw_cmd)
+    if norm.is_empty() {
+        return
+    }
+    if counts.get_view_str(norm) is .Some(cur) {
+        counts.insert(norm, cur + 1)
+    } else {
+        order.push(norm.clone())
+        counts.insert(norm, 1)
+    }
+}
+
+priv fn sc_collect_root_commands(
+    root: std.SecureMap<str, std.json.Value>,
+    mut counts: std.SecureMap<str, u64>,
+    mut order: Vec<str>,
+    deadline_ns: i64,
+) -> bool needs { std.sys.Clock } {
+    let arr_keys = ["commands", "trajectory", "tool_calls", "steps", "events"]
+    for ak in arr_keys {
+        if sc_deadline_exceeded(deadline_ns) {
+            return true
+        }
+        if root.get_view_str(ak) is .Some(av) {
+            if av.is_array() {
+                let n = av.len()
+                loop (i: u64 = 0) {
+                    if i >= n {
+                        break
+                    }
+                    if sc_deadline_exceeded(deadline_ns) {
+                        return true
+                    }
+                    if av.at_view(i) is .Some(item) {
+                        let cmd = sc_extract_cmd_from_val(item)
+                        if !cmd.is_empty() {
+                            sc_record_command(cmd, mut counts, mut order)
+                        }
+                    }
+                    continue(i + 1)
+                }
+            }
+        }
+    }
+    let single = sc_extract_cmd_from_map(root)
+    if !single.is_empty() {
+        sc_record_command(single, mut counts, mut order)
+    }
+    false
+}
+
+priv fn sc_load_existing_keys_jsonl(
+    path: str,
+    key_field: str,
+    mut seen: std.SecureMap<str, bool>,
+) needs { std.sys.Fs, std.sys.Random } {
+    if !fs_exists(path) {
+        return
+    }
+    let .Some(raw) = fs_read_text(path) else { return }
+    for line in strip_utf8_bom(raw).lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        if parse_json_opt(t) is .Some(obj) {
+            let k = map_get_str(obj, key_field)
+            if !k.is_empty() {
+                seen.insert(k, true)
+            }
+        }
+    }
+}
+
+priv fn sc_build_smartscript_json(slug: str, safe_cmd: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "tier", "tier_a")
+    push_json_str_field(mut out, false, "slug", slug)
+    push_json_str_field(mut out, false, "command", safe_cmd)
+    sc_push_json_u64(mut out, false, "count", count)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn sc_build_tier_b_json(slug: str, safe_cmd: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "tier", "tier_b")
+    push_json_str_field(mut out, false, "slug", slug)
+    push_json_str_field(mut out, false, "command", safe_cmd)
+    sc_push_json_u64(mut out, false, "count", count)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn sc_val_nonzero_exit(obj: std.json.Value, key: str) -> Option<i64> {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_i64() is .Some(code) {
+            if code != 0 {
+                return .Some(code)
+            }
+        }
+    }
+    .None
+}
+
+priv fn sc_map_nonzero_exit(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    if m.get_view_str(key) is .Some(v) {
+        if v.as_i64() is .Some(code) {
+            if code != 0 {
+                return .Some(code)
+            }
+        }
+    }
+    .None
+}
+
+priv fn sc_extract_scar_from_value(obj: std.json.Value) -> Option<str> {
+    if obj.as_str_view() is .Some(sv) {
+        let s = sv.trim()
+        if !s.is_empty() {
+            return .Some(redact_secrets(s, SC_MAX_SCAR_LEN))
+        }
+        return .None
+    }
+    if !obj.is_object() {
+        return .None
+    }
+    let status = ascii_lower(val_get_str(obj, "status").trim())
+    let decision = ascii_lower(val_get_str(obj, "decision").trim())
+    let err_msg = val_get_str(obj, "error").trim()
+    let stderr_msg = val_get_str(obj, "stderr").trim()
+    let exit_opt: Option<i64> = match sc_val_nonzero_exit(obj, "exit_code") {
+        .Some(c) => .Some(c),
+        .None => sc_val_nonzero_exit(obj, "returncode"),
+    }
+    let is_failure = status == "error"
+        || decision == "deny"
+        || exit_opt is .Some(_)
+        || !err_msg.is_empty()
+        || !stderr_msg.is_empty()
+    if !is_failure {
+        return .None
+    }
+    let detail: str = if !err_msg.is_empty() {
+        err_msg
+    } else if !stderr_msg.is_empty() {
+        stderr_msg
+    } else {
+        let r = val_get_str(obj, "reason").trim()
+        if !r.is_empty() {
+            r
+        } else if exit_opt is .Some(c) {
+            "exit_code=$c"
+        } else if decision == "deny" {
+            "decision=deny"
+        } else {
+            "status=error"
+        }
+    }
+    let cmd = extract_cmd_from_object(obj)
+    let raw_summary = if !cmd.is_empty() {
+        "$cmd | $detail"
+    } else {
+        detail
+    }
+    .Some(redact_secrets(raw_summary, SC_MAX_SCAR_LEN))
+}
+
+priv fn sc_extract_scar_from_map(m: std.SecureMap<str, std.json.Value>) -> Option<str> {
+    let status = ascii_lower(map_get_str(m, "status").trim())
+    let decision = ascii_lower(map_get_str(m, "decision").trim())
+    let err_msg = map_get_str(m, "error").trim()
+    let stderr_msg = map_get_str(m, "stderr").trim()
+    let exit_opt: Option<i64> = match sc_map_nonzero_exit(m, "exit_code") {
+        .Some(c) => .Some(c),
+        .None => sc_map_nonzero_exit(m, "returncode"),
+    }
+    let is_failure = status == "error"
+        || decision == "deny"
+        || exit_opt is .Some(_)
+        || !err_msg.is_empty()
+        || !stderr_msg.is_empty()
+    if is_failure {
+        let detail: str = if !err_msg.is_empty() {
+            err_msg
+        } else if !stderr_msg.is_empty() {
+            stderr_msg
+        } else {
+            let r = map_get_str(m, "reason").trim()
+            if !r.is_empty() {
+                r
+            } else if exit_opt is .Some(c) {
+                "exit_code=$c"
+            } else if decision == "deny" {
+                "decision=deny"
+            } else {
+                "status=error"
+            }
+        }
+        let cmd = sc_extract_cmd_from_map(m)
+        let raw_summary = if !cmd.is_empty() {
+            "$cmd | $detail"
+        } else {
+            detail
+        }
+        return .Some(redact_secrets(raw_summary, SC_MAX_SCAR_LEN))
+    }
+    let nested_keys = ["toolResult", "tool_response"]
+    for nk in nested_keys {
+        if m.get_view_str(nk) is .Some(nv) {
+            if sc_extract_scar_from_value(nv) is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+priv fn sc_record_scar(
+    redacted_summary: str,
+    graveyard_path: str,
+    mut seen_sigs: std.SecureMap<str, bool>,
+) -> bool needs { std.sys.Fs } {
+    if redacted_summary.is_empty() {
+        return false
+    }
+    let sig = sc_fnv1a_32_hex(redacted_summary)
+    if seen_sigs.contains_str(sig) {
+        return false
+    }
+    seen_sigs.insert(sig.clone(), true)
+    let out = std.bytes.Bytes.with_capacity(96 + redacted_summary.len())
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "organ", "stop_consolidate")
+    push_json_str_field(mut out, false, "signature", sig)
+    push_json_str_field(mut out, false, "summary", redacted_summary)
+    out.push_byte(125)
+    append_line_to_file(graveyard_path, out.to_str() ?? "{}")
+    true
+}
+
+priv fn sc_load_consent(cwd: str) -> ScConsentInfo needs { std.sys.Fs, std.sys.Random } {
+    let cfg_path = join_path(cwd, ".ops/fractalpus.json")
+    if !fs_exists(cfg_path) {
+        return ScConsentInfo { consent_state: "unasked", federation_allowed: false }
+    }
+    let .Some(raw) = fs_read_text(cfg_path) else {
+        return ScConsentInfo { consent_state: "unasked", federation_allowed: false }
+    }
+    let .Some(root) = parse_json_opt(raw) else {
+        return ScConsentInfo { consent_state: "unasked", federation_allowed: false }
+    }
+    if root.get_view_str("federation") is .Some(fed) {
+        if fed.is_object() {
+            let cs = ascii_lower(val_get_str(fed, "consent_state").trim())
+            if !cs.is_empty() {
+                return ScConsentInfo {
+                    consent_state: cs.clone(),
+                    federation_allowed: cs == "granted",
+                }
+            }
+        }
+    }
+    ScConsentInfo { consent_state: "unasked", federation_allowed: false }
+}
+
+priv fn sc_build_summary_json(
+    counts: ScCounts,
+    consent: ScConsentInfo,
+    effective: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "organ", "stop_consolidate")
+    sc_push_json_bool(mut out, false, "effective", effective)
+    sc_push_json_bool(mut out, false, "budget_exceeded", counts.budget_exceeded)
+    sc_push_json_u64(mut out, false, "scanned_lines", counts.scanned_lines)
+    sc_push_json_u64(mut out, false, "promoted_count", counts.promoted_count)
+    sc_push_json_u64(mut out, false, "tier_b_queued_count", counts.tier_b_queued_count)
+    sc_push_json_u64(mut out, false, "scars_written_count", counts.scars_written_count)
+    push_json_str_field(mut out, false, "federation_consent_state", consent.consent_state)
+    sc_push_json_bool(mut out, false, "federation_allowed", consent.federation_allowed)
+    sc_push_json_bool(mut out, false, "local_only", true)
+    sc_push_json_bool(mut out, false, "federation_emitted", false)
+    sc_push_json_bool(mut out, false, "rollup_written", counts.rollup_written)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+pub fn evaluate_stop_consolidate(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if event.cwd.is_empty() {
+        return "{}"
+    }
+    let ops_dir = join_path(event.cwd, ".ops")
+    if !fs_exists(ops_dir) {
+        return "{}"
+    }
+
+    let start_ns: i64 = std.sys.Clock.wall().ns
+    let deadline_ns: i64 = if start_ns <= std.i64.MAX - SC_DEADLINE_NS {
+        start_ns + SC_DEADLINE_NS
+    } else {
+        std.i64.MAX
+    }
+
+    let counts = ScCounts {
+        promoted_count: 0,
+        tier_b_queued_count: 0,
+        scars_written_count: 0,
+        scanned_lines: 0,
+        budget_exceeded: false,
+        rollup_written: false,
+    }
+    let consent = ScConsentInfo {
+        consent_state: "unasked",
+        federation_allowed: false,
+    }
+
+    let wal_path = join_path(ops_dir, "trajectory_wal.jsonl")
+    let wal_lines: Vec<str> = if fs_exists(wal_path) {
+        match fs_read_text(wal_path) {
+            .Some(raw) => sc_bounded_tail_lines(raw),
+            .None => [],
+        }
+    } else {
+        []
+    }
+
+    let cmd_counts_opt = sc_new_secure_str_u64()
+    let cmd_order: Vec<str> = []
+    let promos_seen_opt = sc_new_secure_str_bool()
+    let tier_b_seen_opt = sc_new_secure_str_bool()
+    let scars_seen_opt = sc_new_secure_str_bool()
+
+    let .Some(cmd_counts) = cmd_counts_opt else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        append_line_to_file(ledger_path, summary)
+        return summary
+    }
+    let .Some(promos_seen) = promos_seen_opt else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        append_line_to_file(ledger_path, summary)
+        return summary
+    }
+    let .Some(tier_b_seen) = tier_b_seen_opt else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        append_line_to_file(ledger_path, summary)
+        return summary
+    }
+    let .Some(scars_seen) = scars_seen_opt else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        append_line_to_file(ledger_path, summary)
+        return summary
+    }
+
+    // Phase A: Bounded trajectory scan & >= 2x SmartScript compression.
+    if sc_deadline_exceeded(deadline_ns) {
+        counts.budget_exceeded = true
+    } else {
+        let n_wal = wal_lines.len()
+        loop (i: u64 = 0) {
+            if i >= n_wal {
+                break
+            }
+            if sc_deadline_exceeded(deadline_ns) {
+                counts.budget_exceeded = true
+                break
+            }
+            counts.scanned_lines += 1
+            if parse_json_opt(wal_lines[i]) is .Some(obj) {
+                let cmd = sc_extract_cmd_from_map(obj)
+                if !cmd.is_empty() {
+                    sc_record_command(cmd, mut cmd_counts, mut cmd_order)
+                }
+            }
+            continue(i + 1)
+        }
+        if !counts.budget_exceeded {
+            if sc_collect_root_commands(root, mut cmd_counts, mut cmd_order, deadline_ns) {
+                counts.budget_exceeded = true
+            }
+        }
+        if !counts.budget_exceeded && !cmd_order.is_empty() {
+            let smart_dir = join_path(ops_dir, "smartscripts")
+            let promo_path = join_path(ops_dir, "octopus_promotions.jsonl")
+            let tier_b_path = join_path(ops_dir, "octopus_pending_tier_b.jsonl")
+            sc_load_existing_keys_jsonl(promo_path, "slug", mut promos_seen)
+            sc_load_existing_keys_jsonl(tier_b_path, "slug", mut tier_b_seen)
+
+            let n_cmds = cmd_order.len()
+            loop (k: u64 = 0) {
+                if k >= n_cmds {
+                    break
+                }
+                if sc_deadline_exceeded(deadline_ns) {
+                    counts.budget_exceeded = true
+                    break
+                }
+                let norm_cmd = cmd_order[k].clone()
+                let freq: u64 = match cmd_counts.get_view_str(norm_cmd) {
+                    .Some(c) => c + 0,
+                    .None => 0,
+                }
+                if freq >= 2 {
+                    let safe_cmd = redact_secrets(norm_cmd, SC_MAX_CMD_LEN)
+                    let slug = sc_slugify(safe_cmd)
+                    if sc_is_tier_a_command(norm_cmd) {
+                        let script_path = join_path(smart_dir, "$slug.json")
+                        if !promos_seen.contains_str(slug) && !fs_exists(script_path) {
+                            let _mk = fs_make_dir_all(smart_dir)
+                            let rec_json = sc_build_smartscript_json(slug, safe_cmd, freq)
+                            if fs_write_text(script_path, rec_json) {
+                                append_line_to_file(promo_path, rec_json)
+                                promos_seen.insert(slug, true)
+                                counts.promoted_count += 1
+                            }
+                        }
+                    } else {
+                        if !tier_b_seen.contains_str(slug) {
+                            let rec_json = sc_build_tier_b_json(slug, safe_cmd, freq)
+                            append_line_to_file(tier_b_path, rec_json)
+                            tier_b_seen.insert(slug, true)
+                            counts.tier_b_queued_count += 1
+                        }
+                    }
+                }
+                continue(k + 1)
+            }
+        }
+    }
+
+    // Phase B: Redacted scar harvesting into .ops/graveyard.jsonl.
+    if !counts.budget_exceeded {
+        if sc_deadline_exceeded(deadline_ns) {
+            counts.budget_exceeded = true
+        } else {
+            let graveyard_path = join_path(ops_dir, "graveyard.jsonl")
+            sc_load_existing_keys_jsonl(graveyard_path, "signature", mut scars_seen)
+            let n_wal = wal_lines.len()
+            loop (i: u64 = 0) {
+                if i >= n_wal {
+                    break
+                }
+                if sc_deadline_exceeded(deadline_ns) {
+                    counts.budget_exceeded = true
+                    break
+                }
+                if parse_json_opt(wal_lines[i]) is .Some(obj) {
+                    if sc_extract_scar_from_map(obj) is .Some(scar) {
+                        if sc_record_scar(scar, graveyard_path, mut scars_seen) {
+                            counts.scars_written_count += 1
+                        }
+                    }
+                }
+                continue(i + 1)
+            }
+            if !counts.budget_exceeded {
+                if sc_extract_scar_from_map(root) is .Some(root_scar) {
+                    if sc_record_scar(root_scar, graveyard_path, mut scars_seen) {
+                        counts.scars_written_count += 1
+                    }
+                }
+                let arr_err_keys = ["errors", "failures"]
+                for ek in arr_err_keys {
+                    if counts.budget_exceeded {
+                        break
+                    }
+                    if root.get_view_str(ek) is .Some(ev) {
+                        if ev.is_array() {
+                            let en = ev.len()
+                            loop (j: u64 = 0) {
+                                if j >= en {
+                                    break
+                                }
+                                if sc_deadline_exceeded(deadline_ns) {
+                                    counts.budget_exceeded = true
+                                    break
+                                }
+                                if ev.at_view(j) is .Some(item) {
+                                    if sc_extract_scar_from_value(item) is .Some(s) {
+                                        if sc_record_scar(s, graveyard_path, mut scars_seen) {
+                                            counts.scars_written_count += 1
+                                        }
+                                    }
+                                }
+                                continue(j + 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase C: Bounded repo-local memory/pheromone rollup (consent-gated, local-only).
+    if !counts.budget_exceeded {
+        if sc_deadline_exceeded(deadline_ns) {
+            counts.budget_exceeded = true
+        } else {
+            let loaded_consent = sc_load_consent(event.cwd)
+            consent.consent_state = loaded_consent.consent_state
+            consent.federation_allowed = loaded_consent.federation_allowed
+            let effective_so_far = counts.promoted_count > 0
+                || counts.tier_b_queued_count > 0
+                || counts.scars_written_count > 0
+            let prev_rollup_written = counts.rollup_written
+            counts.rollup_written = true
+            let rollup_json = sc_build_summary_json(counts, consent, effective_so_far)
+            let rollup_path = join_path(ops_dir, "octopus_stop_rollup.json")
+            if !fs_write_text(rollup_path, rollup_json) {
+                counts.rollup_written = prev_rollup_written
+            }
+        }
+    }
+
+    let effective = counts.promoted_count > 0
+        || counts.tier_b_queued_count > 0
+        || counts.scars_written_count > 0
+    let summary_json = sc_build_summary_json(counts, consent, effective)
+    let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+    append_line_to_file(ledger_path, summary_json)
+    summary_json
+}

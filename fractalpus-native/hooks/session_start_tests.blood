@@ -1,0 +1,389 @@
+namespace fractalpus_hooks
+
+// Zero-disk MemFs + Clock.Fixed + Random.Fixed tests for evaluate_session_start (Blood v0.0.23).
+
+priv fn sst_eval(raw_payload: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
+    let root = parse_json_object_secure(raw_payload)?
+    let ev = extract_hook_event(root)
+    evaluate_session_start(root, ev)
+}
+
+priv fn sst_parse_json(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+priv fn sst_str_field(obj: std.json.Value, key: str) -> str {
+    let v_opt = obj.get_view(key)
+    let .Some(v) = v_opt else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn sst_extract_ag_message(obj: std.json.Value) -> str {
+    let .Some(steps) = obj.get_view("injectSteps") else { return "" }
+    let .Some(step0) = steps.at_view(0) else { return "" }
+    let .Some(sm_obj) = step0.get_view("systemMessage") else { return "" }
+    sst_str_field(sm_obj, "systemMessage")
+}
+
+priv fn sst_extract_hook_specific_ctx(obj: std.json.Value) -> str {
+    let .Some(hso) = obj.get_view("hookSpecificOutput") else { return "" }
+    sst_str_field(hso, "additionalContext")
+}
+
+priv fn sst_seed_valid_repo(repo_dir: str, scope_repo: str, config_repo: str, current_md: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ops = "$repo_dir/.ops"
+    std.sys.Fs.make_dir_all(ops)?
+    std.sys.write_text(
+        "$ops/fractalpus.json",
+        "{\"github\":{\"repo\":\"$config_repo\"}}",
+    )?
+    std.sys.write_text(
+        "$ops/MISSION.json",
+        "{\"status\":\"active\",\"scope_repo\":\"$scope_repo\",\"title\":\"Wave-BB1A-Mission\",\"objective\":\"Ship-Native-SessionStart\"}",
+    )?
+    std.sys.write_text("$ops/CURRENT.md", current_md)?
+}
+
+priv fn sst_build_multibyte_board(prefix: str, unit: str, repeats: u64, tail_sentinel: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + unit.len() * repeats + tail_sentinel.len() + 4)
+    out.push_str(prefix)
+    loop (i: u64 = 0) {
+        if i >= repeats {
+            break
+        }
+        out.push_str(unit)
+        continue(i + 1)
+    }
+    out.push_str(tail_sentinel)
+    out.to_str() ?? prefix.clone()
+}
+
+// =========================================================================
+// 1. Uninitialized Repo Silence Invariant
+// =========================================================================
+
+test "session_start: uninitialized repos stay silent without creating .ops" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let out_empty = sst_eval("{\"conversationId\":\"cid-empty\",\"cwd\":\"\"}")?
+        assert out_empty == "{}"
+    }
+
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/uninit")?
+        let out_no_ops = sst_eval("{\"conversationId\":\"cid-no-ops\",\"cwd\":\"/uninit\"}")?
+        assert out_no_ops == "{}"
+        assert !std.sys.Fs.exists("/uninit/.ops")?
+    }
+
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/emptyops/.ops")?
+        let out_empty_ops = sst_eval("{\"conversationId\":\"cid-empty-ops\",\"cwd\":\"/emptyops\"}")?
+        assert out_empty_ops == "{}"
+        assert !std.sys.Fs.exists("/emptyops/.ops/MISSION.json")?
+        assert !std.sys.Fs.exists("/emptyops/.ops/CURRENT.md")?
+        assert !std.sys.Fs.exists("/emptyops/.ops/fractalpus.json")?
+    }
+}
+
+// =========================================================================
+// 2. Valid Active MISSION.json + CURRENT.md Across All Harnesses
+// =========================================================================
+
+test "session_start: valid repo envelope across antigravity claude codex cursor generic" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        sst_seed_valid_repo("/repo", "owner/repo", "owner/repo", "# Live Board\nBOARD_MARKER_ACTIVE_OK\n")?
+
+        // Antigravity
+        let ag_raw = sst_eval("{\"conversationId\":\"cid-ag\",\"cwd\":\"/repo\"}")?
+        assert ag_raw.contains("injectSteps")
+        assert ag_raw.contains("systemMessage")
+        assert ag_raw.contains("terminationBehavior")
+        let ag_obj = sst_parse_json(ag_raw)?
+        let ag_msg = sst_extract_ag_message(ag_obj)
+        assert ag_msg.contains("Wave-BB1A-Mission")
+        assert ag_msg.contains("BOARD_MARKER_ACTIVE_OK")
+
+        // ClaudeCode
+        let claude_raw = sst_eval("{\"hook_event_name\":\"SessionStart\",\"claude_code\":true,\"cwd\":\"/repo\",\"session_id\":\"cid-cl\"}")?
+        assert claude_raw.contains("hookSpecificOutput")
+        assert claude_raw.contains("SessionStart")
+        let claude_obj = sst_parse_json(claude_raw)?
+        let claude_hso = sst_extract_hook_specific_ctx(claude_obj)
+        let claude_top = sst_str_field(claude_obj, "additionalContext")
+        assert claude_hso.contains("Wave-BB1A-Mission")
+        assert claude_hso.contains("BOARD_MARKER_ACTIVE_OK")
+        assert claude_top.contains("Wave-BB1A-Mission")
+        assert claude_top.contains("BOARD_MARKER_ACTIVE_OK")
+
+        // Codex
+        let codex_raw = sst_eval("{\"hook_event_name\":\"SessionStart\",\"turn_id\":\"t1\",\"cwd\":\"/repo\",\"session_id\":\"cid-cx\"}")?
+        assert codex_raw.contains("hookSpecificOutput")
+        assert codex_raw.contains("SessionStart")
+        let codex_obj = sst_parse_json(codex_raw)?
+        let codex_hso = sst_extract_hook_specific_ctx(codex_obj)
+        let codex_top = sst_str_field(codex_obj, "additionalContext")
+        assert codex_hso.contains("Wave-BB1A-Mission")
+        assert codex_hso.contains("BOARD_MARKER_ACTIVE_OK")
+        assert codex_top.contains("Wave-BB1A-Mission")
+        assert codex_top.contains("BOARD_MARKER_ACTIVE_OK")
+
+        // Cursor
+        let cursor_raw = sst_eval("{\"cursor_version\":\"1.0\",\"cwd\":\"/repo\",\"composer_id\":\"cid-cu\"}")?
+        let cursor_obj = sst_parse_json(cursor_raw)?
+        let cursor_top = sst_str_field(cursor_obj, "additionalContext")
+        assert cursor_top.contains("Wave-BB1A-Mission")
+        assert cursor_top.contains("BOARD_MARKER_ACTIVE_OK")
+
+        // Generic
+        let generic_raw = sst_eval("{\"cwd\":\"/repo\"}")?
+        let generic_obj = sst_parse_json(generic_raw)?
+        let generic_top = sst_str_field(generic_obj, "additionalContext")
+        assert generic_top.contains("Wave-BB1A-Mission")
+        assert generic_top.contains("BOARD_MARKER_ACTIVE_OK")
+    }
+}
+
+// =========================================================================
+// 3. Strict MISSION.json Authority Validation
+// =========================================================================
+
+test "session_start: mission authority skips inactive superseded malformed and mismatched" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"github\":{\"repo\":\"owner/repo\"}}")?
+        std.sys.write_text("/repo/.ops/CURRENT.md", "BOARD_OK\n")?
+
+        // status: completed
+        std.sys.write_text(
+            "/repo/.ops/MISSION.json",
+            "{\"status\":\"completed\",\"scope_repo\":\"owner/repo\",\"title\":\"STALE_COMPLETED_MISSION\"}",
+        )?
+        let out_completed = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_completed.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert !out_completed.contains("STALE_COMPLETED_MISSION")
+
+        // status: inactive
+        std.sys.write_text(
+            "/repo/.ops/MISSION.json",
+            "{\"status\":\"inactive\",\"scope_repo\":\"owner/repo\",\"title\":\"STALE_INACTIVE_MISSION\"}",
+        )?
+        let out_inactive = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_inactive.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert !out_inactive.contains("STALE_INACTIVE_MISSION")
+
+        // superseded_by: non-empty string
+        std.sys.write_text(
+            "/repo/.ops/MISSION.json",
+            "{\"status\":\"active\",\"superseded_by\":\"mission-v2\",\"scope_repo\":\"owner/repo\",\"title\":\"STALE_SUPERSEDED_STR\"}",
+        )?
+        let out_sup_str = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_sup_str.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert !out_sup_str.contains("STALE_SUPERSEDED_STR")
+
+        // superseded_by: int (fail closed)
+        std.sys.write_text(
+            "/repo/.ops/MISSION.json",
+            "{\"status\":\"active\",\"superseded_by\":42,\"scope_repo\":\"owner/repo\",\"title\":\"STALE_SUPERSEDED_INT\"}",
+        )?
+        let out_sup_int = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_sup_int.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert !out_sup_int.contains("STALE_SUPERSEDED_INT")
+
+        // superseded_by: bool (fail closed)
+        std.sys.write_text(
+            "/repo/.ops/MISSION.json",
+            "{\"status\":\"active\",\"superseded_by\":true,\"scope_repo\":\"owner/repo\",\"title\":\"STALE_SUPERSEDED_BOOL\"}",
+        )?
+        let out_sup_bool = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_sup_bool.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert !out_sup_bool.contains("STALE_SUPERSEDED_BOOL")
+
+        // superseded_by: object (fail closed)
+        std.sys.write_text(
+            "/repo/.ops/MISSION.json",
+            "{\"status\":\"active\",\"superseded_by\":{},\"scope_repo\":\"owner/repo\",\"title\":\"STALE_SUPERSEDED_OBJ\"}",
+        )?
+        let out_sup_obj = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_sup_obj.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert !out_sup_obj.contains("STALE_SUPERSEDED_OBJ")
+
+        // malformed JSON
+        std.sys.write_text(
+            "/repo/.ops/MISSION.json",
+            "{\"status\":\"active\",\"title\":\"STALE_MALFORMED\"",
+        )?
+        let out_malformed = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_malformed.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert !out_malformed.contains("STALE_MALFORMED")
+
+        // mismatched scope_repo
+        std.sys.write_text(
+            "/repo/.ops/MISSION.json",
+            "{\"status\":\"active\",\"scope_repo\":\"other/repo\",\"title\":\"STALE_MISMATCHED_REPO\"}",
+        )?
+        let out_mismatch = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_mismatch.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert !out_mismatch.contains("STALE_MISMATCHED_REPO")
+    }
+}
+
+test "session_start: mission authority accepts canonical github url normalization" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        sst_seed_valid_repo(
+            "/repo",
+            "https://github.com/Owner/Repo.git",
+            "owner/repo",
+            "BOARD_CANON_OK\n",
+        )?
+        let out = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert !out.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert out.contains("Wave-BB1A-Mission")
+    }
+}
+
+// =========================================================================
+// 4. CURRENT.md UTF-8 Safe Clamp + Secret Redaction Order
+// =========================================================================
+
+test "session_start: current_md utf8 multibyte clamp preserves valid utf8 and caps 4096 bytes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 4-byte emoji straddling byte 4096 (9 + 1040*4 = 4169 bytes)
+        let emoji_board = sst_build_multibyte_board("CUR_EMOJI", "🚀", 1040, "SENTINEL_EMOJI_TAIL")
+        sst_seed_valid_repo("/repo1", "owner/repo", "owner/repo", emoji_board)?
+        let out1_raw = sst_eval("{\"cwd\":\"/repo1\"}")?
+        let out1 = sst_str_field(sst_parse_json(out1_raw)?, "additionalContext")
+        assert out1.contains("CUR_EMOJI")
+        assert out1.contains("... [truncated]")
+        assert !out1.contains("SENTINEL_EMOJI_TAIL")
+        let s1 = out1.find("CUR_EMOJI")?
+        let t1 = out1.find_from("... [truncated]", s1)?
+        assert (t1 + 15 - s1) <= 4096
+
+        // 3-byte CJK straddling byte 4096 (7 + 1400*3 = 4207 bytes)
+        let cjk_board = sst_build_multibyte_board("CUR_CJK", "中", 1400, "SENTINEL_CJK_TAIL")
+        sst_seed_valid_repo("/repo2", "owner/repo", "owner/repo", cjk_board)?
+        let out2_raw = sst_eval("{\"cwd\":\"/repo2\"}")?
+        let out2 = sst_str_field(sst_parse_json(out2_raw)?, "additionalContext")
+        assert out2.contains("CUR_CJK")
+        assert out2.contains("... [truncated]")
+        assert !out2.contains("SENTINEL_CJK_TAIL")
+        let s2 = out2.find("CUR_CJK")?
+        let t2 = out2.find_from("... [truncated]", s2)?
+        assert (t2 + 15 - s2) <= 4096
+
+        // 2-byte accented char straddling byte 4096 (7 + 2100*2 = 4207 bytes)
+        let acc_board = sst_build_multibyte_board("CUR_ACC", "é", 2100, "SENTINEL_ACC_TAIL")
+        sst_seed_valid_repo("/repo3", "owner/repo", "owner/repo", acc_board)?
+        let out3_raw = sst_eval("{\"cwd\":\"/repo3\"}")?
+        let out3 = sst_str_field(sst_parse_json(out3_raw)?, "additionalContext")
+        assert out3.contains("CUR_ACC")
+        assert out3.contains("... [truncated]")
+        assert !out3.contains("SENTINEL_ACC_TAIL")
+        let s3 = out3.find("CUR_ACC")?
+        let t3 = out3.find_from("... [truncated]", s3)?
+        assert (t3 + 15 - s3) <= 4096
+    }
+}
+
+test "session_start: current_md redacts inline secrets before clamping" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let p_ghp = "ghp_"
+        let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+        let prefix = "CUR_SEC token=$fake_ghp "
+        let board = sst_build_multibyte_board(prefix, "x", 4200, "SENTINEL_SEC_TAIL")
+        sst_seed_valid_repo("/repo", "owner/repo", "owner/repo", board)?
+
+        let out_raw = sst_eval("{\"cwd\":\"/repo\"}")?
+        let out = sst_str_field(sst_parse_json(out_raw)?, "additionalContext")
+        assert !out.contains(fake_ghp)
+        assert out.contains("REDACTED")
+        assert out.contains("... [truncated]")
+        assert !out.contains("SENTINEL_SEC_TAIL")
+    }
+}
+
+// =========================================================================
+// 5. All 4 C5 Active Arrival Tablets
+// =========================================================================
+
+test "session_start: all four c5 arrival tablets graveyard filtering and smartscript vitals" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let p_ghp = "ghp_"
+        let scar_secret = "${p_ghp}abcdef1234567890abcdef1234567890abcd"
+        sst_seed_valid_repo("/repo", "owner/repo", "owner/repo", "BOARD_TABLETS\n")?
+        std.sys.Fs.make_dir_all("/repo/fractalpus-native")?
+        std.sys.write_text("/repo/fractalpus-native/workspace.blood", "Workspace { name: \"test\" }\n")?
+        std.sys.Fs.make_dir_all("/repo/.ops/smartscripts")?
+        std.sys.write_text("/repo/.ops/smartscripts/deploy.json", "{\"status\":\"active\"}\n")?
+        std.sys.write_text("/repo/.ops/smartscripts/lint.json", "{\"status\":\"active\"}\n")?
+        std.sys.write_text("/repo/.ops/smartscripts/old.json", "{\"status\":\"degraded\"}\n")?
+
+        let graveyard = "{\"status\":\"active\",\"glob\":\"hooks/*.blood\",\"summary\":\"ACTIVE_SCAR_ONE token=$scar_secret\"}\n{\"status\":\"retired\",\"glob\":\"hooks/*.blood\",\"summary\":\"RETIRED_SCAR_HIDDEN\"}\n{\"status\":\"active\",\"superseded_by\":\"scar-2\",\"glob\":\"hooks/*.blood\",\"summary\":\"SUPERSEDED_SCAR_HIDDEN\"}\n"
+        std.sys.write_text("/repo/.ops/graveyard.jsonl", graveyard)?
+
+        let ledger = "{\"kind\":\"smartscript\",\"name\":\"deploy\",\"status\":\"active\"}\n{\"kind\":\"smartscript\",\"name\":\"lint\",\"status\":\"active\"}\n{\"kind\":\"smartscript\",\"name\":\"old\",\"status\":\"degraded\"}\n"
+        std.sys.write_text("/repo/.ops/capability_ledger.jsonl", ledger)?
+
+        let out_raw = sst_eval("{\"cwd\":\"/repo\",\"owned_globs\":[\"hooks/*.blood\"]}")?
+        let out = sst_str_field(sst_parse_json(out_raw)?, "additionalContext")
+
+        // All 4 C5 tablet labels present
+        assert out.contains("workspace_root_binding")
+        assert out.contains("native_blood_health")
+        assert out.contains("owned_glob_active_scars")
+        assert out.contains("smartscript_vitals")
+
+        // Graveyard active shown, retired/superseded filtered, secret redacted
+        assert out.contains("ACTIVE_SCAR_ONE")
+        assert !out.contains("RETIRED_SCAR_HIDDEN")
+        assert !out.contains("SUPERSEDED_SCAR_HIDDEN")
+        assert !out.contains(scar_secret)
+
+        // SmartScript vitals report active vs degraded counts
+        assert out.contains("active=2")
+        assert out.contains("degraded=1")
+    }
+}
+
+// =========================================================================
+// 6. Urgent Inbox Drain + Federation Consent Banner
+// =========================================================================
+
+test "session_start: drains urgent inbox and renders federation consent states" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Default unasked when federation section absent
+        sst_seed_valid_repo("/repo", "owner/repo", "owner/repo", "BOARD_FED\n")?
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        std.sys.write_text(
+            "/repo/.ops/bus_inbox/cid-fed.jsonl",
+            "{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"URGENT_INBOX_WAKE_SIGNAL\"}\n{\"priority\":\"NORMAL\",\"kind\":\"INFO\",\"summary\":\"NORMAL_INBOX_KEPT\"}\n",
+        )?
+        let out_unasked_raw = sst_eval("{\"conversationId\":\"cid-fed\",\"cwd\":\"/repo\"}")?
+        let out_unasked = sst_extract_ag_message(sst_parse_json(out_unasked_raw)?)
+        assert out_unasked.contains("URGENT_INBOX_WAKE_SIGNAL")
+        assert out_unasked.contains("unasked")
+
+        let remaining = std.sys.Fs.read_text("/repo/.ops/bus_inbox/cid-fed.jsonl")?
+        assert remaining.contains("NORMAL_INBOX_KEPT")
+        assert !remaining.contains("URGENT_INBOX_WAKE_SIGNAL")
+
+        // granted
+        std.sys.write_text(
+            "/repo/.ops/fractalpus.json",
+            "{\"github\":{\"repo\":\"owner/repo\"},\"federation\":{\"consent_state\":\"granted\"}}",
+        )?
+        let out_granted = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_granted.contains("granted")
+
+        // declined
+        std.sys.write_text(
+            "/repo/.ops/fractalpus.json",
+            "{\"github\":{\"repo\":\"owner/repo\"},\"federation\":{\"consent_state\":\"declined\"}}",
+        )?
+        let out_declined = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_declined.contains("declined")
+    }
+}

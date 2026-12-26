@@ -1,0 +1,308 @@
+namespace fractalpus_hooks
+
+// Zero-mock tests for BB-1D native PostToolUse JIT SmartScript WAL & distiller.
+// Uses std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, and std.Tape.
+
+priv fn jw_test_root(raw_json: str) -> std.SecureMap<str, std.json.Value> needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
+    parse_json_object_secure(raw_json)?
+}
+
+priv fn jw_test_cmd_event(cwd: str, tool: str, cmd: str, cid: str) -> HookEvent {
+    let ev = empty_hook_event()
+    ev.cwd = cwd.clone()
+    ev.tool_name = tool.clone()
+    ev.command_line = cmd.clone()
+    ev.conversation_id = cid.clone()
+    ev.has_tool = true
+    ev
+}
+
+priv fn jw_test_count_lines(text: str) -> u64 {
+    let count: u64 = 0
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn jw_test_gen_token(mut tape: std.Tape, min_len: u64, max_len: u64) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
+    let alpha_len = alphabet.len()
+    let span: u64 = if max_len > min_len { max_len - min_len + 1 } else { 1 }
+    let target_len: u64 = min_len + tape.pick(span)
+    let out = std.bytes.Bytes.with_capacity(target_len)
+    loop (i: u64 = 0) {
+        if i >= target_len { break }
+        out.push_byte(alphabet.byte(tape.pick(alpha_len)))
+        continue(i + 1)
+    }
+    out.to_str() ?? "ABC1234567890XYZ"
+}
+
+priv fn jw_test_gen_upper_alnum(mut tape: std.Tape, length: u64) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let alpha_len = alphabet.len()
+    let out = std.bytes.Bytes.with_capacity(length)
+    loop (i: u64 = 0) {
+        if i >= length { break }
+        out.push_byte(alphabet.byte(tape.pick(alpha_len)))
+        continue(i + 1)
+    }
+    out.to_str() ?? "0123456789ABCDEF"
+}
+
+// 1. Uninitialized repo guard
+test "jit_wal_post: uninitialized repo returns empty and never creates .ops" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = jw_test_root("{}")?
+        let ev_empty = jw_test_cmd_event("", "run_command", "git status", "cid-1")
+        let res1 = run_post_tool_jit_wal(root, ev_empty)
+        assert res1.is_empty()
+        assert !std.sys.Fs.exists(".ops")?
+
+        let ev_no_ops = jw_test_cmd_event("/repo", "run_command", "git status", "cid-1")
+        let res2 = run_post_tool_jit_wal(root, ev_no_ops)
+        assert res2.is_empty()
+        assert !std.sys.Fs.exists("/repo/.ops")?
+    }
+}
+
+// 2. Single event writes WAL with zero fake effective:true credit
+test "jit_wal_post: single event appends WAL without fake effective credit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let root = jw_test_root("{\"exit_code\":0}")?
+        let ev = jw_test_cmd_event("/repo", "run_command", "git status", "cid-single")
+        let notice = run_post_tool_jit_wal(root, ev)
+        assert notice.is_empty()
+
+        let wal = std.sys.Fs.read_text("/repo/.ops/trajectory_wal.jsonl")?
+        assert jw_test_count_lines(wal) == 1
+        assert wal.contains("\"tool\":\"run_command\"")
+        assert wal.contains("git status")
+        assert wal.contains("\"conversation_id\":\"cid-single\"")
+        assert !std.sys.Fs.exists("/repo/.ops/capability_ledger.jsonl")?
+    }
+}
+
+// 3. Secret redaction before WAL AND secret-bearing commands blocked from Tier-A
+test "jit_wal_post: secret tokens redacted before WAL and never auto-distilled" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let p_ghp = "ghp_"
+        let p_sk = "sk-"
+        let p_bearer = "Bea"
+        let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+        let fake_sk = "${p_sk}proj-abcdefghijklmnop12345678"
+        let fake_bearer_val = "tok1234567890abcdef"
+        let fake_bearer = "${p_bearer}rer $fake_bearer_val"
+        let p_akia = "AK"
+        let fake_aws = "${p_akia}IAIOSFODNN7EXAMPLE"
+        let p_xox = "xo"
+        let fake_slack = "${p_xox}xb-1234567890-abcdef"
+
+        let root = jw_test_root("{\"exit_code\":0}")?
+        let cmd1 = "git status $fake_ghp $fake_sk $fake_bearer $fake_aws $fake_slack"
+        let ev1 = jw_test_cmd_event("/repo", "run_command", cmd1, "cid-sec")
+        let n1 = run_post_tool_jit_wal(root, ev1)
+        assert n1.is_empty()
+
+        let n2 = run_post_tool_jit_wal(root, ev1)
+        assert n2.is_empty()
+
+        let wal = std.sys.Fs.read_text("/repo/.ops/trajectory_wal.jsonl")?
+        assert !wal.contains(fake_ghp)
+        assert !wal.contains(fake_sk)
+        assert !wal.contains(fake_bearer_val)
+        assert !wal.contains(fake_aws)
+        assert !wal.contains(fake_slack)
+        assert wal.contains("\"had_secret\":true")
+
+        // Never auto-promoted to Tier-A smartscripts
+        let ss_exists = std.sys.Fs.exists("/repo/.ops/smartscripts")?
+        assert !ss_exists
+        let cands = std.sys.Fs.read_text("/repo/.ops/jit_candidates.jsonl")?
+        assert !cands.contains(fake_ghp)
+        assert !cands.contains(fake_aws)
+        assert !cands.contains(fake_slack)
+
+        let ledger = std.sys.Fs.read_text("/repo/.ops/capability_ledger.jsonl")?
+        assert !ledger.contains("\"effective\":true")
+        assert ledger.contains("\"effective\":false")
+    }
+}
+
+// 4. >=2x identical AND normalized safe Tier-A commands distill idempotently
+test "jit_wal_post: safe tier-a motif distills on 2x and is idempotent on 3x" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let root = jw_test_root("{\"exit_code\":0}")?
+
+        let cmd1 = "pytest tests/unit/test_a.py:12 2026-01-01T12:00:00Z 11111111-2222-3333-4444-555555555555"
+        let cmd2 = "pytest tests/unit/test_a.py:99 2026-05-09T23:59:59Z aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        let cmd3 = "pytest tests/unit/test_a.py:42 2026-12-26T00:00:01Z 99999999-8888-7777-6666-555555555555"
+
+        let n1 = run_post_tool_jit_wal(root, jw_test_cmd_event("/repo", "run_command", cmd1, "cid-a"))
+        assert n1.is_empty()
+
+        let n2 = run_post_tool_jit_wal(root, jw_test_cmd_event("/repo", "run_command", cmd2, "cid-a"))
+        assert n2.starts_with("[JIT-SMARTSCRIPT]")
+        assert n2.contains("2x motif")
+
+        let motif = jw_normalize_motif_key(cmd1)
+        let slug = jw_slug_from_motif(motif)
+        assert motif == jw_normalize_motif_key(cmd2)
+
+        let ss = std.sys.Fs.read_text("/repo/.ops/smartscripts/$slug.json")?
+        assert ss.contains("\"tier\":\"A\"")
+        assert ss.contains("\"status\":\"active\"")
+        assert ss.contains("\"occurrences\":2")
+
+        let ledger = std.sys.Fs.read_text("/repo/.ops/capability_ledger.jsonl")?
+        assert ledger.contains("\"organ\":\"jit_wal_post\"")
+        assert ledger.contains("\"event\":\"jit_smartscript_distilled\"")
+        assert ledger.contains("\"effective\":true")
+
+        // 3rd occurrence is idempotent (no duplicate notice, no duplicate ledger entry)
+        let n3 = run_post_tool_jit_wal(root, jw_test_cmd_event("/repo", "run_command", cmd3, "cid-a"))
+        assert n3.is_empty()
+        let ledger_after = std.sys.Fs.read_text("/repo/.ops/capability_ledger.jsonl")?
+        assert jw_test_count_lines(ledger_after) == 1
+    }
+}
+
+// 5. >=2x mutating / Tier-B / errored commands queue to jit_candidates.jsonl
+test "jit_wal_post: tier-b and errored commands queue to candidates without smartscript" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let ok_root = jw_test_root("{\"exit_code\":0}")?
+        let err_root = jw_test_root("{\"toolResult\":{\"exit_code\":1}}")?
+
+        let cmds = ["rm -rf build", "git push origin feat/x", "curl https://example.com"]
+        for c in cmds {
+            assert run_post_tool_jit_wal(ok_root, jw_test_cmd_event("/repo", "run_command", c, "cid-b")).is_empty()
+            assert run_post_tool_jit_wal(ok_root, jw_test_cmd_event("/repo", "run_command", c, "cid-b")).is_empty()
+            // Idempotent on 3rd occurrence
+            assert run_post_tool_jit_wal(ok_root, jw_test_cmd_event("/repo", "run_command", c, "cid-b")).is_empty()
+        }
+
+        // Errored Tier-A command must NOT auto-distill
+        let err_cmd = "git status"
+        assert run_post_tool_jit_wal(err_root, jw_test_cmd_event("/repo", "run_command", err_cmd, "cid-b")).is_empty()
+        assert run_post_tool_jit_wal(err_root, jw_test_cmd_event("/repo", "run_command", err_cmd, "cid-b")).is_empty()
+        assert run_post_tool_jit_wal(err_root, jw_test_cmd_event("/repo", "run_command", err_cmd, "cid-b")).is_empty()
+
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+        let cands = std.sys.Fs.read_text("/repo/.ops/jit_candidates.jsonl")?
+        assert jw_test_count_lines(cands) == 4
+        assert cands.contains("rm -rf build")
+        assert cands.contains("git push origin feat/x")
+        assert cands.contains("curl https://example.com")
+        assert cands.contains("git status")
+
+        let ledger = std.sys.Fs.read_text("/repo/.ops/capability_ledger.jsonl")?
+        assert jw_test_count_lines(ledger) == 4
+        assert !ledger.contains("\"effective\":true")
+        assert ledger.contains("\"queued\":true")
+    }
+}
+
+// 6. 100 consecutive events -> 100/100 WAL entries captured (0 dropped)
+test "jit_wal_post: 100 consecutive events capture 100 WAL lines" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let root = jw_test_root("{\"exit_code\":0}")?
+        loop (i: u64 = 0) {
+            if i >= 100 { break }
+            let ev = jw_test_cmd_event("/repo", "read_file", "file_$i.txt", "cid-bulk")
+            let _res = run_post_tool_jit_wal(root, ev)
+            continue(i + 1)
+        }
+        let wal = std.sys.Fs.read_text("/repo/.ops/trajectory_wal.jsonl")?
+        assert jw_test_count_lines(wal) == 100
+    }
+}
+
+// 7. Bounded WAL trim (> 2 MB trims cleanly on newline boundary)
+test "jit_wal_post: bounded WAL trims oldest lines when exceeding 2MB" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let pad = std.bytes.Bytes.with_capacity(200)
+        loop (p: u64 = 0) {
+            if p >= 180 { break }
+            pad.push_byte(120)
+            continue(p + 1)
+        }
+        let pad_s = pad.to_str() ?? "x"
+        let big = std.bytes.Bytes.with_capacity(2200000)
+        loop (i: u64 = 0) {
+            if big.len() > 2150000 { break }
+            big.push_str("{\"motif_key\":\"old_")
+            big.push_u64(i)
+            big.push_str("\",\"pad\":\"")
+            big.push_str(pad_s)
+            big.push_str("\"}\n")
+            continue(i + 1)
+        }
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", big.to_str() ?? "")?
+
+        let root = jw_test_root("{\"exit_code\":0}")?
+        let ev = jw_test_cmd_event("/repo", "read_file", "fresh_after_trim.txt", "cid-trim")
+        let _res = run_post_tool_jit_wal(root, ev)
+
+        let after = std.sys.Fs.read_text("/repo/.ops/trajectory_wal.jsonl")?
+        assert after.len() < 1200000
+        assert after.contains("fresh_after_trim.txt")
+        assert !after.contains("\"motif_key\":\"old_0\"")
+        assert after.byte(0) == 123
+        let lines = after.lines()
+        let checked: u64 = 0
+        for line in lines {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            assert trimmed.byte(0) == 123
+            assert trimmed.byte(trimmed.len() - 1) == 125
+            checked += 1
+        }
+        assert checked > 100
+    }
+}
+
+// 8. std.Tape property test (120 trials): random secrets ALWAYS redacted before WAL
+test "jit_wal_post prop: random secrets always redacted before WAL (120 trials)" {
+    let p_ghp = "ghp_"
+    let p_sk = "sk-"
+    let p_akia = "AK"
+    let p_bearer = "Bea"
+    let verified: u64 = 0
+
+    loop (trial: u64 = 0) {
+        if trial >= 120 { break }
+        let tape = std.tape.fresh(9000 + trial)
+        let secret: str = match trial % 4 {
+            0 => "${p_ghp}${jw_test_gen_token(mut tape, 20, 32)}",
+            1 => "${p_sk}${jw_test_gen_token(mut tape, 12, 24)}",
+            2 => "${p_akia}IA${jw_test_gen_upper_alnum(mut tape, 16)}",
+            _ => jw_test_gen_token(mut tape, 12, 24),
+        }
+        let cmd: str = if trial % 4 == 3 {
+            "git status ${p_bearer}rer $secret"
+        } else {
+            "git status $secret"
+        }
+
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            std.sys.Fs.make_dir_all("/repo/.ops")?
+            let root = jw_test_root("{\"exit_code\":0}")?
+            let _n1 = run_post_tool_jit_wal(root, jw_test_cmd_event("/repo", "run_command", cmd, "cid-prop"))
+            let wal = std.sys.Fs.read_text("/repo/.ops/trajectory_wal.jsonl")?
+            assert !wal.contains(secret)
+            assert wal.contains("\"had_secret\":true")
+        }
+        verified += 1
+        continue(trial + 1)
+    }
+    assert verified == 120
+}

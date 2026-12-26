@@ -1,0 +1,295 @@
+namespace fractalpus_hooks
+
+// Comprehensive tests for staleness_guard.blood (Ticket #2547, Lane BB-1C).
+// Covers all 10 required scenarios using both std.r#test.TempDir and std.sys.MemFs().
+
+priv fn sg_test_parse_event(json: str) -> (std.SecureMap<str, std.json.Value>, HookEvent) needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
+    let root = parse_json_object_secure(json)?
+    let ev = extract_hook_event(root)
+    (root, ev)
+}
+
+// =========================================================================
+// 1. GREEN -> YELLOW -> RED via initialNumSteps (300, 400)
+// =========================================================================
+
+test "staleness: green yellow red step thresholds" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"s1\",\"initialNumSteps\":100}")?
+        assert evaluate_staleness_banner(r1, e1) == ""
+
+        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"s2\",\"initialNumSteps\":300}")?
+        let b2 = evaluate_staleness_banner(r2, e2)
+        assert b2.contains("[SHIFT_STALENESS_YELLOW]")
+        assert b2.contains("steps=300 >= 300")
+
+        let (r3, e3) = sg_test_parse_event("{\"conversationId\":\"s3\",\"initialNumSteps\":400}")?
+        let b3 = evaluate_staleness_banner(r3, e3)
+        assert b3.contains("[SHIFT_ROTATION_TRIGGER]")
+        assert b3.contains("steps=400 >= 400")
+    }
+}
+
+// =========================================================================
+// 2. JSONL SYSTEM CHECKPOINT DONE counting, L0/L1 threshold, post_compact
+// =========================================================================
+
+test "staleness: checkpoint done counting and post_compact" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/ws")?
+        // Ignore prose mentioning CHECKPOINT, USER source, non-CHECKPOINT, RUNNING status
+        let tr_noise = "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"CHECKPOINT DONE\"}\n{\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"content\":\"CHECKPOINT\"}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"RUNNING\",\"step_index\":10}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n"
+        std.sys.write_text("/ws/tr_noise.jsonl", tr_noise)?
+        let (r0, e0) = sg_test_parse_event("{\"conversationId\":\"cp0\",\"level\":\"L0\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_noise.jsonl\"}")?
+        assert evaluate_staleness_banner(r0, e0) == ""
+
+        // 2 unique DONE checkpoints escalate L0/L1 to RED (pcp_rotation_compactions=2), while L2 stays GREEN
+        let tr_2 = "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":10}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n"
+        std.sys.write_text("/ws/tr_2.jsonl", tr_2)?
+        let (r_l0, e_l0) = sg_test_parse_event("{\"conversationId\":\"cp_l0\",\"level\":\"L0\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_2.jsonl\"}")?
+        assert evaluate_staleness_banner(r_l0, e_l0).contains("[SHIFT_ROTATION_TRIGGER]")
+
+        let (r_l2, e_l2) = sg_test_parse_event("{\"conversationId\":\"cp_l2\",\"level\":\"L2\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_2.jsonl\"}")?
+        assert evaluate_staleness_banner(r_l2, e_l2) == ""
+
+        // 4 unique DONE checkpoints escalate ALL tiers (including L2) to RED
+        let tr_4 = "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":1}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":2}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":3}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":4}\n"
+        std.sys.write_text("/ws/tr_4.jsonl", tr_4)?
+        let (r_all, e_all) = sg_test_parse_event("{\"conversationId\":\"cp_all\",\"level\":\"L2\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_4.jsonl\"}")?
+        let b_all = evaluate_staleness_banner(r_all, e_all)
+        assert b_all.contains("[SHIFT_ROTATION_TRIGGER]")
+        assert b_all.contains("compactions=4 >= 4")
+
+        // post_compact monotonic increment: 1 -> 2 triggers RED for L1
+        let (rp1, ep1) = sg_test_parse_event("{\"conversationId\":\"pc1\",\"level\":\"L1\",\"artifactDirectoryPath\":\"/art_pc\",\"postCompact\":true}")?
+        assert evaluate_staleness_banner(rp1, ep1) == ""
+        let (rp2, ep2) = sg_test_parse_event("{\"conversationId\":\"pc1\",\"level\":\"L1\",\"artifactDirectoryPath\":\"/art_pc\",\"postCompact\":true}")?
+        assert evaluate_staleness_banner(rp2, ep2).contains("[SHIFT_ROTATION_TRIGGER]")
+    }
+}
+
+// =========================================================================
+// 3. Monotonic persistence (RED never regresses)
+// =========================================================================
+
+test "staleness: monotonic red persistence" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"mono1\",\"artifactDirectoryPath\":\"/art_mono\",\"initialNumSteps\":405}")?
+        assert evaluate_staleness_banner(r1, e1).contains("[SHIFT_ROTATION_TRIGGER]")
+
+        // Subsequent call with low steps (5) and missing transcript STILL stays RED
+        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"mono1\",\"artifactDirectoryPath\":\"/art_mono\",\"initialNumSteps\":5}")?
+        let b2 = evaluate_staleness_banner(r2, e2)
+        assert b2.contains("[SHIFT_ROTATION_TRIGGER]")
+        assert b2.contains("steps=405 >= 400")
+    }
+}
+
+// =========================================================================
+// 4. RED-zone hard denial of non-handoff edits, commands, smuggling
+// =========================================================================
+
+test "staleness: red zone hard denials" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let (r_edit, e_edit) = sg_test_parse_event("{\"conversationId\":\"d1\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"src/foo.blood\"}}}")?
+        let dec_edit = evaluate_staleness_pre_tool(r_edit, e_edit, "L1")
+        assert !dec_edit.allow
+        assert dec_edit.rule == "shift_staleness_red_hard_gate"
+
+        let (r_cmd, e_cmd) = sg_test_parse_event("{\"conversationId\":\"d2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"cargo build\"}}}")?
+        assert !evaluate_staleness_pre_tool(r_cmd, e_cmd, "L1").allow
+
+        // Chained smuggling
+        let (r_smug1, e_smug1) = sg_test_parse_event("{\"conversationId\":\"d3\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"fractalpus bus launch-one --handoff-file SHIFT_HANDOFF.md; rm foo\"}}}")?
+        assert !evaluate_staleness_pre_tool(r_smug1, e_smug1, "L1").allow
+
+        // Pipeline smuggling
+        let (r_smug2, e_smug2) = sg_test_parse_event("{\"conversationId\":\"d4\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"fractalpus bus status | cat\"}}}")?
+        assert !evaluate_staleness_pre_tool(r_smug2, e_smug2, "L1").allow
+
+        // Non-handoff launch-one --brief-file feature.md
+        let (r_brief, e_brief) = sg_test_parse_event("{\"conversationId\":\"d5\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"fractalpus bus launch-one --brief-file feature.md\"}}}")?
+        assert !evaluate_staleness_pre_tool(r_brief, e_brief, "L1").allow
+
+        // Double-quoted backtick command substitution smuggling
+        let (r_bt, e_bt) = sg_test_parse_event("{\"conversationId\":\"d6\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"fractalpus bus send --msg \\\"`id`\\\"\"}}}")?
+        assert !evaluate_staleness_pre_tool(r_bt, e_bt, "L1").allow
+
+        // Double-quoted $(...) command substitution smuggling
+        let (r_sub, e_sub) = sg_test_parse_event("{\"conversationId\":\"d7\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"fractalpus bus send --msg \\\"$(id)\\\"\"}}}")?
+        assert !evaluate_staleness_pre_tool(r_sub, e_sub, "L1").allow
+    }
+}
+
+// =========================================================================
+// 5. RED-zone allowlist permits handoff files, read-only, coordination, CLI
+// =========================================================================
+
+test "staleness: red zone allowlist permits handoff and drain" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let allowed_files = [
+            "CURRENT.md",
+            "MISSION.json",
+            "SHIFT_HANDOFF.md",
+            "SHIFT_HANDOFF.json",
+            "DONE.json",
+            "deliverable.md",
+        ]
+        for f in allowed_files {
+            let (rf, ef) = sg_test_parse_event("{\"conversationId\":\"a1\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\".ops/$f\"}}}")?
+            assert evaluate_staleness_pre_tool(rf, ef, "L0").allow
+        }
+
+        let ro_tools = ["read_file", "grep_search", "find_by_name", "list_dir", "view_file", "send_message"]
+        for t in ro_tools {
+            let (rt, et) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"$t\",\"args\":{}}}")?
+            assert evaluate_staleness_pre_tool(rt, et, "L0").allow
+        }
+
+        let (rmt1, emt1) = sg_test_parse_event("{\"conversationId\":\"a3\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"manage_task\",\"args\":{\"Action\":\"list\"}}}")?
+        assert evaluate_staleness_pre_tool(rmt1, emt1, "L0").allow
+
+        let (rmt2, emt2) = sg_test_parse_event("{\"conversationId\":\"a4\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"manage_task\",\"args\":{\"Action\":\"status\"}}}")?
+        assert evaluate_staleness_pre_tool(rmt2, emt2, "L0").allow
+
+        let (rms, ems) = sg_test_parse_event("{\"conversationId\":\"a5\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"manage_subagents\",\"args\":{\"Action\":\"list\"}}}")?
+        assert evaluate_staleness_pre_tool(rms, ems, "L0").allow
+
+        let (rsw1, esw1) = sg_test_parse_event("{\"conversationId\":\"a6\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"swarm\",\"args\":{\"action\":\"status\"}}}")?
+        assert evaluate_staleness_pre_tool(rsw1, esw1, "L0").allow
+
+        let (rsw2, esw2) = sg_test_parse_event("{\"conversationId\":\"a7\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"swarm\",\"args\":{\"action\":\"kill\"}}}")?
+        assert evaluate_staleness_pre_tool(rsw2, esw2, "L0").allow
+
+        let allowed_cmds = [
+            "fractalpus bus launch-one --handoff-file SHIFT_HANDOFF.md",
+            "fractalpus bus rebind --old-cid a --new-cid b",
+            "fractalpus bus retire --cid a",
+            "fractalpus bus validate",
+            "fractalpus bus done --slot l3",
+            "fractalpus bus send --to l0 --msg hi",
+            "fractalpus board transition 2547 in-review",
+        ]
+        for cmd in allowed_cmds {
+            let (rc, ec) = sg_test_parse_event("{\"conversationId\":\"a8\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"$cmd\"}}}")?
+            assert evaluate_staleness_pre_tool(rc, ec, "L0").allow
+        }
+    }
+}
+
+// =========================================================================
+// 6. Configurable thresholds from <cwd>/.ops/fractalpus.json + by_level
+// =========================================================================
+
+test "staleness: config thresholds and by_level override" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/cfg/.ops")?
+        std.sys.write_text(
+            "/cfg/.ops/fractalpus.json",
+            "{\"shift_budgets\":{\"yellow_steps\":50,\"red_steps\":100,\"by_level\":{\"l0\":{\"yellow_steps\":200,\"red_steps\":350}}}}",
+        )?
+
+        // L0 uses by_level override (200/350) -> 60 steps is GREEN
+        let (r_l0, e_l0) = sg_test_parse_event("{\"cwd\":\"/cfg\",\"conversationId\":\"c0\",\"level\":\"L0\",\"initialNumSteps\":60}")?
+        assert evaluate_staleness_banner(r_l0, e_l0) == ""
+
+        // L1 uses base config (50/100) -> 60 steps is YELLOW, 100 steps is RED
+        let (r_l1y, e_l1y) = sg_test_parse_event("{\"cwd\":\"/cfg\",\"conversationId\":\"c1y\",\"level\":\"L1\",\"initialNumSteps\":60}")?
+        assert evaluate_staleness_banner(r_l1y, e_l1y).contains("[SHIFT_STALENESS_YELLOW]")
+
+        let (r_l1r, e_l1r) = sg_test_parse_event("{\"cwd\":\"/cfg\",\"conversationId\":\"c1r\",\"level\":\"L1\",\"initialNumSteps\":100}")?
+        assert evaluate_staleness_banner(r_l1r, e_l1r).contains("[SHIFT_ROTATION_TRIGGER]")
+    }
+}
+
+// =========================================================================
+// 7. Real TempDir lock + atomic state persistence + lock release
+// =========================================================================
+
+test "staleness: real tempdir lock and atomic state persistence" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sg_lock")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let art_dir = td.path()
+        let art_dir_json = art_dir.replace("\\", "/")
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"td1\",\"artifactDirectoryPath\":\"$art_dir_json\",\"initialNumSteps\":410}")?
+        let b1 = evaluate_staleness_banner(r1, e1)
+        assert b1.contains("[SHIFT_ROTATION_TRIGGER]")
+
+        let state_file = join_path(art_dir, "scratch/.fractalpus_shift_state.json")
+        assert fs_exists(state_file)
+        let saved = fs_read_text(state_file) ?? ""
+        assert saved.contains("\"zone\":\"red\"")
+        assert saved.contains("\"max_steps\":410")
+
+        // Second call acquires lock cleanly (proving first call released lock) and stays RED
+        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"td1\",\"artifactDirectoryPath\":\"$art_dir_json\",\"initialNumSteps\":3}")?
+        assert evaluate_staleness_banner(r2, e2).contains("[SHIFT_ROTATION_TRIGGER]")
+    }
+}
+
+// =========================================================================
+// 8. MemFs graceful behavior without real filesystem
+// =========================================================================
+
+test "staleness: memfs graceful state persistence" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"mem1\",\"artifactDirectoryPath\":\"/virtual_art\",\"initialNumSteps\":310}")?
+        assert evaluate_staleness_banner(r1, e1).contains("[SHIFT_STALENESS_YELLOW]")
+
+        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"mem1\",\"artifactDirectoryPath\":\"/virtual_art\",\"initialNumSteps\":5}")?
+        assert evaluate_staleness_banner(r2, e2).contains("[SHIFT_STALENESS_YELLOW]")
+    }
+}
+
+// =========================================================================
+// 9. Transcript byte-size threshold (yellow_transcript_mb / red_transcript_mb)
+// =========================================================================
+
+test "staleness: transcript byte size thresholds" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/sz/.ops")?
+        std.sys.write_text(
+            "/sz/.ops/fractalpus.json",
+            "{\"shift_budgets\":{\"yellow_transcript_mb\":0.001,\"red_transcript_mb\":0.005}}",
+        )?
+        // ~1500 bytes -> >= 0.001 MB (YELLOW), < 0.005 MB
+        let small = std.bytes.Bytes.with_capacity(1600)
+        loop (i: u64 = 0) {
+            if i >= 1500 { break }
+            small.push_byte(97)
+            continue(i + 1)
+        }
+        std.sys.write_text("/sz/small.jsonl", small.to_str() ?? "")?
+        let (r_y, e_y) = sg_test_parse_event("{\"cwd\":\"/sz\",\"conversationId\":\"sz_y\",\"initialNumSteps\":1,\"transcriptPath\":\"/sz/small.jsonl\"}")?
+        assert evaluate_staleness_banner(r_y, e_y).contains("[SHIFT_STALENESS_YELLOW]")
+
+        // ~6000 bytes -> >= 0.005 MB (RED)
+        let big = std.bytes.Bytes.with_capacity(6200)
+        loop (i: u64 = 0) {
+            if i >= 6000 { break }
+            big.push_byte(98)
+            continue(i + 1)
+        }
+        std.sys.write_text("/sz/big.jsonl", big.to_str() ?? "")?
+        let (r_r, e_r) = sg_test_parse_event("{\"cwd\":\"/sz\",\"conversationId\":\"sz_r\",\"initialNumSteps\":1,\"transcriptPath\":\"/sz/big.jsonl\"}")?
+        assert evaluate_staleness_banner(r_r, e_r).contains("[SHIFT_ROTATION_TRIGGER]")
+    }
+}
+
+// =========================================================================
+// 10. Banner assertions: GREEN -> "", YELLOW -> tag, RED -> tag
+// =========================================================================
+
+test "staleness: banner exact tags" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let (rg, eg) = sg_test_parse_event("{\"conversationId\":\"bn_g\",\"initialNumSteps\":10}")?
+        assert evaluate_staleness_banner(rg, eg) == ""
+
+        let (ry, ey) = sg_test_parse_event("{\"conversationId\":\"bn_y\",\"initialNumSteps\":320}")?
+        assert evaluate_staleness_banner(ry, ey).contains("[SHIFT_STALENESS_YELLOW]")
+
+        let (rr, er) = sg_test_parse_event("{\"conversationId\":\"bn_r\",\"initialNumSteps\":420}")?
+        assert evaluate_staleness_banner(rr, er).contains("[SHIFT_ROTATION_TRIGGER]")
+    }
+}

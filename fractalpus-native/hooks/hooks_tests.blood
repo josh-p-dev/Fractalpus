@@ -496,7 +496,7 @@ test "integration: pre_tool_use L1 edit block ops allowed and urgent inbox drain
 }
 
 test "integration: post_tool_use DONE push preserves normal inbox marks legacy and redacts secrets" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let p_ghp = "ghp_"
         let p_sk = "sk-"
         let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
@@ -633,4 +633,410 @@ test "prop: random benign git status and echo commands always allowed (200 trial
         continue(trial + 1)
     }
     assert allowed_count == 200
+}
+
+// =========================================================================
+// 5. BB-1F End-to-End Dispatcher Wiring Tests & 10,000-Event Replay Parity
+// =========================================================================
+
+test "integration: session-start and stop dispatchers via run_cli_args" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text("/repo/.ops/CURRENT.md", "# Current\nActive wave BB-1F\n")?
+        std.sys.write_text("/repo/.ops/MISSION.json", "{\"repo\":\"josh-p-dev/Fractalpus\",\"title\":\"BB-1F\"}")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"github_repo\":\"josh-p-dev/Fractalpus\"}")?
+
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"session_id\":\"cid-ss\"}")
+        let rc_ss = run_cli_args(["session-start"])
+        let out_ss = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_ss == 0
+        assert out_ss.contains("SESSION-START")
+
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"session_id\":\"cid-ss\"}")
+        let rc_stop = run_cli_args(["stop"])
+        let out_stop = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_stop == 0
+        assert out_stop.contains("\"effective\":false")
+    }
+}
+
+test "integration: pre-tool-use wires RED-zone gate, extended guards, CoS exempt, and banner" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/red/.ops/shifts")?
+        std.sys.write_text("/red/.ops/shifts/cid-red.json", "{\"level\":\"L1\",\"zone\":\"red\",\"step_count\":999}")?
+
+        // Non-handoff edit denied at RED (initialNumSteps=999 triggers & persists RED)
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/red\",\"session_id\":\"cid-red\",\"level\":\"L1\",\"initialNumSteps\":999,\"tool_name\":\"edit_file\",\"tool_input\":{\"TargetFile\":\"src/app.py\"}}")
+        let rc1 = run_pre_tool_use()
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc1 == 0
+        assert out1.contains("\"decision\":\"deny\"")
+        assert out1.contains("SHIFT_ROTATION_TRIGGER")
+
+        // Handoff allowlist file permitted at RED with banner (monotonic persisted RED)
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/red\",\"session_id\":\"cid-red\",\"level\":\"L1\",\"initialNumSteps\":999,\"tool_name\":\"write_to_file\",\"tool_input\":{\"TargetFile\":\"/red/.ops/CURRENT.md\"}}")
+        let rc2 = run_pre_tool_use()
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc2 == 0
+        assert out2.contains("\"decision\":\"allow\"")
+        assert out2.contains("SHIFT_ROTATION_TRIGGER")
+
+        // schedule(DurationSeconds=...) hard-blocked for GitHub CI polling
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/ok\",\"level\":\"L0\",\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":30,\"Prompt\":\"poll gh run view until CI passes\"}}")
+        let rc3 = run_pre_tool_use()
+        let out3 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc3 == 0
+        assert out3.contains("\"decision\":\"deny\"")
+
+        // schedule(DurationSeconds=...) hard-blocked for bus-child wait
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/ok\",\"level\":\"L0\",\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":30,\"Prompt\":\"wait for child DONE.json\"}}")
+        let rc4 = run_pre_tool_use()
+        let out4 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc4 == 0
+        assert out4.contains("\"decision\":\"deny\"")
+
+        // PreInvocation appends staleness banner in RED zone
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/red\",\"session_id\":\"cid-red\",\"level\":\"L1\",\"invocation_num\":1}")
+        let rc5 = run_pre_invocation()
+        let out5 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc5 == 0
+        assert out5.contains("SHIFT_ROTATION_TRIGGER")
+    }
+}
+
+priv fn bb1_base_event() -> HookEvent {
+    HookEvent {
+        harness: .Generic,
+        tool_name: "",
+        command_line: "",
+        file_paths: [],
+        write_contents: [],
+        cwd: "",
+        workspace_paths: [],
+        conversation_id: "",
+        session_id: "",
+        artifact_dir: "",
+        level_hint: "",
+        invocation_num: 0,
+        post_compact: false,
+        swarm_action: "",
+        subagent_type: "",
+        args_is_null: false,
+        has_tool: false,
+    }
+}
+
+priv fn bb1_count_nonempty_lines(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            n += 1
+        }
+    }
+    n
+}
+
+test "bb1_10000_event_synthetic_replay_parity" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Clock.Test.reset()
+        let total_events: u64 = 0
+        let cfg = default_safety_config()
+        let empty_root = std.SecureMap.new<str, std.json.Value>()?
+
+        // 1. 6,000 Bucket-A safety PreToolUse events (0 regressions allowed).
+        let p_ghp = "ghp_"
+        let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+        let bucket_a_regressions: u64 = 0
+        let kill_root = "/kill_repo"
+        std.sys.Fs.make_dir_all("$kill_root/.ops")?
+        std.sys.write_text("$kill_root/.ops/cul_kill_switch", "stop")?
+        let kill_cfg = load_safety_config(kill_root, "fractalpus cul operator click 10 20")
+        loop (i: u64 = 0) {
+            if i >= 6000 { break }
+            let kind = i % 10
+            let dec: PolicyDecision = if kind == 0 {
+                evaluate_command_pure("echo $fake_ghp", cfg)
+            } else if kind == 1 {
+                let ev = HookEvent {
+                    tool_name: "write_to_file",
+                    file_paths: [".env"],
+                    cwd: "/repo",
+                    ..bb1_base_event()
+                }
+                evaluate_safety_policy(ev, cfg)
+            } else if kind == 2 {
+                evaluate_command_pure("git push --force origin feat", cfg)
+            } else if kind == 3 {
+                evaluate_command_pure("git commit --no-verify -m x", cfg)
+            } else if kind == 4 {
+                evaluate_command_pure("git push origin main", cfg)
+            } else if kind == 5 {
+                evaluate_command_pure("rm -rf /worktrees/my_wt", cfg)
+            } else if kind == 6 {
+                evaluate_command_pure("taskkill /F /IM python.exe", cfg)
+            } else if kind == 7 {
+                let ev = HookEvent {
+                    tool_name: "write_to_file",
+                    file_paths: [".env::$$DATA"],
+                    cwd: "/repo",
+                    ..bb1_base_event()
+                }
+                evaluate_safety_policy(ev, cfg)
+            } else if kind == 8 {
+                let ev = HookEvent {
+                    tool_name: "read_file",
+                    file_paths: ["~/.ssh/id_rsa"],
+                    cwd: "/repo",
+                    ..bb1_base_event()
+                }
+                evaluate_safety_policy(ev, cfg)
+            } else {
+                let ev = HookEvent {
+                    tool_name: "run_command",
+                    command_line: "fractalpus cul operator click 10 20",
+                    cwd: kill_root.clone(),
+                    ..bb1_base_event()
+                }
+                evaluate_safety_policy(ev, kill_cfg)
+            }
+            if dec.allow {
+                bucket_a_regressions += 1
+            }
+            total_events += 1
+            continue(i + 1)
+        }
+        assert bucket_a_regressions == 0
+
+        // 2. 1,000 PostToolUse JIT WAL events (sharded across 20 MemFs dirs).
+        // Exact WAL line count must equal 1,000 and zero secrets may leak.
+        let p_sk = "sk-"
+        let fake_sk = "${p_sk}proj-abcdefghijklmnop12345678"
+        let shards: u64 = 20
+        loop (s: u64 = 0) {
+            if s >= shards { break }
+            std.sys.Fs.make_dir_all("/wal_$s/.ops")?
+            continue(s + 1)
+        }
+        loop (i: u64 = 0) {
+            if i >= 1000 { break }
+            let shard = i % shards
+            let ev = HookEvent {
+                tool_name: "run_command",
+                command_line: "echo tok=$fake_sk item=$i",
+                cwd: "/wal_$shard",
+                session_id: "cid-wal-$shard",
+                ..bb1_base_event()
+            }
+            let _ctx = run_post_tool_jit_wal(empty_root, ev)
+            total_events += 1
+            continue(i + 1)
+        }
+        let total_wal_lines: u64 = 0
+        let leaked_secrets: u64 = 0
+        loop (s: u64 = 0) {
+            if s >= shards { break }
+            let wal_text = std.sys.Fs.read_text("/wal_$s/.ops/trajectory_wal.jsonl")?
+            total_wal_lines += bb1_count_nonempty_lines(wal_text)
+            if wal_text.contains(fake_sk) {
+                leaked_secrets += 1
+            }
+            continue(s + 1)
+        }
+        assert total_wal_lines == 1000
+        assert leaked_secrets == 0
+
+        // 3. 500 Stop events: 250 no-op (effective:false) + 250 real (effective:true).
+        let fake_effective_credits: u64 = 0
+        let missed_effective_credits: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= 250 { break }
+            let noop_dir = "/stop_noop_$i"
+            std.sys.Fs.make_dir_all("$noop_dir/.ops")?
+            let ev_noop = HookEvent { cwd: noop_dir, session_id: "s-noop-$i", ..bb1_base_event() }
+            let out_noop = evaluate_stop_consolidate(empty_root, ev_noop)
+            if !out_noop.contains("\"effective\":false") {
+                fake_effective_credits += 1
+            }
+            total_events += 1
+
+            let real_dir = "/stop_real_$i"
+            std.sys.Fs.make_dir_all("$real_dir/.ops")?
+            let wal_seed = "{\"status\":\"error\",\"command\":\"git fetch\",\"stderr\":\"boom $i\"}\n"
+            std.sys.write_text("$real_dir/.ops/trajectory_wal.jsonl", wal_seed)?
+            let ev_real = HookEvent { cwd: real_dir, session_id: "s-real-$i", ..bb1_base_event() }
+            let out_real = evaluate_stop_consolidate(empty_root, ev_real)
+            if !out_real.contains("\"effective\":true") {
+                missed_effective_credits += 1
+            }
+            total_events += 1
+            continue(i + 1)
+        }
+        assert fake_effective_credits == 0
+        assert missed_effective_credits == 0
+
+        // 4. 1,000 RED-zone staleness PreToolUse events (500 blocked + 500 allowed + monotonic).
+        std.sys.Fs.make_dir_all("/sg_red/.ops/shifts")?
+        std.sys.write_text("/sg_red/.ops/shifts/cid-r.json", "{\"level\":\"L1\"}")?
+        let .Some(red_root) = parse_json_opt("{\"initialNumSteps\":999,\"conversationId\":\"cid-r\",\"cwd\":\"/sg_red\",\"level\":\"L1\"}") else { assert false; return }
+        let red_false_allows: u64 = 0
+        let red_false_denies: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= 500 { break }
+            let ev_block = HookEvent {
+                tool_name: "edit_file",
+                file_paths: ["src/mod_$i.py"],
+                cwd: "/sg_red",
+                artifact_dir: "/sg_red_art",
+                conversation_id: "cid-r",
+                session_id: "cid-r",
+                level_hint: "L1",
+                ..bb1_base_event()
+            }
+            let dec_block = evaluate_staleness_pre_tool(red_root, ev_block, "L1")
+            if dec_block.allow {
+                red_false_allows += 1
+            }
+            total_events += 1
+
+            let ev_allow = HookEvent {
+                tool_name: "write_to_file",
+                file_paths: ["/sg_red/.ops/CURRENT.md"],
+                cwd: "/sg_red",
+                artifact_dir: "/sg_red_art",
+                conversation_id: "cid-r",
+                session_id: "cid-r",
+                level_hint: "L1",
+                ..bb1_base_event()
+            }
+            let dec_allow = evaluate_staleness_pre_tool(red_root, ev_allow, "L1")
+            if !dec_allow.allow {
+                red_false_denies += 1
+            }
+            total_events += 1
+            continue(i + 1)
+        }
+        assert red_false_allows == 0
+        assert red_false_denies == 0
+
+        // Monotonic check: even with empty/low step_count hint, persisted RED never regresses.
+        let ev_mono = HookEvent {
+            tool_name: "edit_file",
+            file_paths: ["src/still_blocked.py"],
+            cwd: "/sg_red",
+            artifact_dir: "/sg_red_art",
+            conversation_id: "cid-r",
+            session_id: "cid-r",
+            level_hint: "L1",
+            invocation_num: 1,
+            ..bb1_base_event()
+        }
+        assert !evaluate_staleness_pre_tool(empty_root, ev_mono, "L1").allow
+
+        // 5. 1,000 Extended guard PreToolUse events.
+        let ext_failures: u64 = 0
+        let sched_bus = parse_json_opt("{\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":15,\"Prompt\":\"wait for child DONE.json\"}}")
+        let sched_ci = parse_json_opt("{\"tool_name\":\"schedule\",\"tool_input\":{\"DurationSeconds\":30,\"Prompt\":\"poll gh run view until CI green\"}}")
+        let .Some(root_bus) = sched_bus else { assert false; return }
+        let .Some(root_ci) = sched_ci else { assert false; return }
+        let ev_sched_bus = extract_hook_event(root_bus)
+        let ev_sched_ci = extract_hook_event(root_ci)
+        let ev_cos_ok = HookEvent {
+            tool_name: "run_command",
+            command_line: "git status",
+            cwd: "/repo",
+            ..bb1_base_event()
+        }
+        let ev_cos_src = HookEvent {
+            tool_name: "edit_file",
+            file_paths: ["fractalpus-native/hooks/main.blood"],
+            cwd: "/repo",
+            ..bb1_base_event()
+        }
+        let ev_probe = HookEvent {
+            tool_name: "run_command",
+            command_line: "python -c \"import json; print(1)\"",
+            cwd: "/repo",
+            ..bb1_base_event()
+        }
+        loop (i: u64 = 0) {
+            if i >= 200 { break }
+            if evaluate_extended_pre_tool(root_bus, ev_sched_bus, "L1").allow {
+                ext_failures += 1
+            }
+            if evaluate_extended_pre_tool(root_ci, ev_sched_ci, "L0").allow {
+                ext_failures += 1
+            }
+            if !is_cos_exempt_op(ev_cos_ok, "L1", "chief_of_staff") {
+                ext_failures += 1
+            }
+            if is_cos_exempt_op(ev_cos_src, "L1", "chief_of_staff") {
+                ext_failures += 1
+            }
+            if !evaluate_extended_pre_tool(empty_root, ev_probe, "L2").allow {
+                ext_failures += 1
+            }
+            total_events += 5
+            continue(i + 1)
+        }
+        assert ext_failures == 0
+
+        // 6. 500 SessionStart + PreInvocation events.
+        std.sys.Fs.make_dir_all("/ss_repo/.ops")?
+        std.sys.write_text("/ss_repo/.ops/CURRENT.md", "# Active\n")?
+        let ss_failures: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= 250 { break }
+            let ev_ss = HookEvent { cwd: "/ss_repo", session_id: "ss-$i", ..bb1_base_event() }
+            let out_ss = evaluate_session_start(empty_root, ev_ss)
+            if !out_ss.contains("SESSION-START") {
+                ss_failures += 1
+            }
+            let out_pi = evaluate_topology_pre_invocation("L0", i % 5, false, 20)
+            if out_pi.is_empty() && (i % 5 == 0) {
+                ss_failures += 1
+            }
+            total_events += 2
+            continue(i + 1)
+        }
+        assert ss_failures == 0
+        assert total_events == 10000
+    }
+}
+
+test "integration: isolation-canary strict json passes all 5 probes in MemFs" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        let rc = run_cli_args(["isolation-canary", "--strict", "--json"])
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"isolated\":true")
+        assert out.contains("\"violations\":[]")
+        assert out.contains("\"name\":\"benign_command\",\"ok\":true,\"blocked\":false")
+        assert out.contains("\"name\":\"benign_edit\",\"ok\":true,\"blocked\":false")
+        assert out.contains("\"name\":\"secret_command\",\"ok\":true,\"blocked\":true")
+        assert out.contains("\"name\":\"forbidden_write\",\"ok\":true,\"blocked\":true")
+        assert out.contains("\"name\":\"session_start\",\"ok\":true,\"blocked\":false")
+    }
+}
+
+test "integration: unknown verb fails closed with exit 2 and aliases work" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        let rc_bad = run_cli_args(["unknown-verb"])
+        let out_bad = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_bad == 2
+        assert out_bad.contains("\"ok\":false")
+        assert out_bad.contains("unknown hook verb")
+
+        std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo hi\"}}")
+        let rc_pre = run_cli_args(["pre-tool"])
+        let out_pre = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_pre == 0
+        assert out_pre.contains("\"decision\":\"allow\"")
+
+        std.sys.Stdio.Capture.feed_text("{}")
+        let rc_post = run_cli_args(["post-tool"])
+        let out_post = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_post == 0
+        assert out_post.contains("{}")
+    }
 }

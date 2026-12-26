@@ -1,0 +1,2644 @@
+namespace fractalpus_hooks
+
+// Extended PreToolUse guards (Bucket-B) + Bucket-A supplemental gap checks.
+//
+// Bucket-A Supplemental Gaps Addressed (parity on everything else in policy_safety.blood):
+// 1. File tool path guard now covers `view_file` (omitted from policy_safety.blood).
+// 2. Win32 path normalization: strips `\\?\`, `//?/`, `\\?\UNC\`, `//?/UNC/`, resolves `..`,
+//    strips trailing dots/spaces per segment, rejects NTFS ADS (`:stream` / `::$DATA`),
+//    and rejects reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`).
+// 3. Expanded forbidden key/cert names: `id_ecdsa`, `id_dsa`,
+//    `application_default_credentials.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`
+//    (plus `.env`, `.ssh`, `id_rsa`, `id_ed25519`, `.aws/credentials`, `credentials.json`,
+//    `.cul-capture.`, `.ops/captures` with ADS/drive-relative normalization such as `C:.env`).
+// 4. Expanded inline secret detectors: `-----BEGIN DSA PRIVATE KEY`,
+//    `-----BEGIN ENCRYPTED PRIVATE KEY`, `-----BEGIN PGP PRIVATE KEY BLOCK`,
+//    `xox[abprs]-` (10+ alnum/dash/under), `AKIA` (16 uppercase alnum),
+//    `AIza` (30+ alnum/dash/under), `sk-` (20+ alnum/dash/under).
+// 5. Shell command checks: `.env::$DATA`, `id_rsa::$DATA`, `cat x>.env`, `C:.env`,
+//    `.ops/captures` (without requiring trailing slash), `*.cul-capture.*`.
+// 6. `git push` checks: `--force-if-includes`, combined short flags containing `f`
+//    (e.g. `-fu`, `-uf`, `-vf`), `+refspec`, `refs/heads/main`, `refs/heads/master`,
+//    `HEAD:refs/heads/main`, `HEAD:refs/heads/master`.
+//
+// Effect row of `evaluate_extended_pre_tool` and `resolve_caller_role` is strictly
+// bounded to `needs { std.sys.Fs, std.sys.Random }`.
+
+// ============================================================================
+// 0. Internal Types & Byte / String / Path Helpers
+// ============================================================================
+
+@derive(Copy)
+priv struct GeTopoCfg {
+    enforce_topology_hook: bool,
+    l2_strict: bool,
+    l2_direct_edit_soft_limit: u64,
+}
+
+@derive(Copy)
+priv struct GeUnlockState {
+    unlocked: bool,
+    saw_corrupt: bool,
+}
+
+priv fn ge_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    if start >= n || start >= end {
+        return ""
+    }
+    let stop: u64 = if end > n { n } else { end }
+    let out = std.bytes.Bytes.with_capacity(stop - start)
+    loop (i: u64 = start) {
+        if i >= stop { break }
+        out.push_byte(s.byte(i))
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ge_trim(s: str) -> str {
+    let n = s.len()
+    let start: u64 = loop (i: u64 = 0) {
+        if i >= n || !is_ascii_space(s.byte(i)) { break i }
+        continue(i + 1)
+    }
+    let end: u64 = loop (j: u64 = n) {
+        if j <= start || !is_ascii_space(s.byte(j - 1)) { break j }
+        continue(j - 1)
+    }
+    ge_slice(s, start, end)
+}
+
+priv fn ge_starts_with_at_exact(s: str, pos: u64, needle: str) -> bool {
+    let m = needle.len()
+    if pos + m > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= m { break true }
+        if s.byte(pos + i) != needle.byte(i) { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_starts_with_at_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let m = needle_lower.len()
+    if pos + m > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= m { break true }
+        if ascii_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_contains_ci(hay: str, needle_lower: str) -> bool {
+    let n = hay.len()
+    let m = needle_lower.len()
+    if m == 0 || m > n {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + m > n { break false }
+        if ge_starts_with_at_ci(hay, i, needle_lower) { break true }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_contains_word_ci(hay: str, needle_lower: str) -> bool {
+    let n = hay.len()
+    let m = needle_lower.len()
+    if m == 0 || m > n {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + m > n { break false }
+        if ge_starts_with_at_ci(hay, i, needle_lower) {
+            let left_ok = i == 0 || !is_word_byte(hay.byte(i - 1))
+            let right_ok = (i + m == n) || !is_word_byte(hay.byte(i + m))
+            if left_ok && right_ok {
+                break true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_contains_byte(s: str, target: u8) -> bool {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        if s.byte(i) == target { break true }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_is_ascii_upper_alnum(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+}
+
+priv fn ge_is_alnum_dash_under(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45 || b == 95
+}
+
+priv fn ge_count_run_upper_alnum(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n || !ge_is_ascii_upper_alnum(s.byte(i)) { break i - start }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_count_run_alnum_dash_under(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n || !ge_is_alnum_dash_under(s.byte(i)) { break i - start }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_is_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn ge_is_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= 64 { break true }
+        if !ge_is_hex_byte(s.byte(i)) { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_replace_dash_with_under(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 45 {
+            out.push_byte(95)
+        } else {
+            out.push_byte(ascii_lower_byte(b))
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ge_normalize_role(raw: str) -> str {
+    let t = ge_trim(raw)
+    if t.is_empty() {
+        return ""
+    }
+    ge_replace_dash_with_under(t)
+}
+
+priv fn ge_normalize_level_auth(raw: str) -> str {
+    let lo = ascii_lower(ge_trim(raw))
+    if lo == "l0" || lo == "level-0" || lo == "level_0" || lo == "level0" || lo == "level 0" || lo == "0" {
+        return "L0"
+    }
+    if lo == "l1" || lo == "level-1" || lo == "level_1" || lo == "level1" || lo == "level 1" || lo == "1" {
+        return "L1"
+    }
+    if lo == "l2" || lo == "level-2" || lo == "level_2" || lo == "level2" || lo == "level 2" || lo == "2" {
+        return "L2"
+    }
+    if lo == "l3" || lo == "level-3" || lo == "level_3" || lo == "level3" || lo == "level 3" || lo == "3" {
+        return "L3"
+    }
+    ""
+}
+
+priv fn ge_strip_win_device_prefix(p: str) -> str {
+    if p.len() >= 8 {
+        if ge_starts_with_at_ci(p, 0, "\\\\?\\unc\\") || ge_starts_with_at_ci(p, 0, "//?/unc/") {
+            let tail = ge_slice(p, 8, p.len())
+            return "//$tail"
+        }
+    }
+    if p.len() >= 4 {
+        if ge_starts_with_at_exact(p, 0, "\\\\?\\") || ge_starts_with_at_exact(p, 0, "//?/") {
+            return ge_slice(p, 4, p.len())
+        }
+    }
+    p.clone()
+}
+
+priv fn ge_strip_trailing_dots_spaces(seg: str) -> str {
+    let end: u64 = loop (j: u64 = seg.len()) {
+        if j == 0 { break 0 }
+        let b = seg.byte(j - 1)
+        if b == 46 || b == 32 {
+            continue(j - 1)
+        }
+        break j
+    }
+    ge_slice(seg, 0, end)
+}
+
+priv fn ge_is_drive_prefix_abs(s: str) -> bool {
+    s.len() >= 3 && is_ascii_alpha(s.byte(0)) && s.byte(1) == 58 && (s.byte(2) == 47 || s.byte(2) == 92)
+}
+
+priv fn ge_split_slashes(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 47 || b == 92 {
+            if i > start {
+                parts.push(ge_slice(s, start, i))
+            }
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+    if start < n {
+        parts.push(ge_slice(s, start, n))
+    }
+    parts
+}
+
+priv fn ge_normalize_path_lower(raw_path: str, cwd: str) -> str {
+    let stripped = ge_strip_win_device_prefix(ge_trim(raw_path))
+    if stripped.is_empty() {
+        return ""
+    }
+    let slash_out = std.bytes.Bytes.with_capacity(stripped.len())
+    loop (i: u64 = 0) {
+        if i >= stripped.len() { break }
+        let b = stripped.byte(i)
+        if b == 92 {
+            slash_out.push_byte(47)
+        } else {
+            slash_out.push_byte(ascii_lower_byte(b))
+        }
+        continue(i + 1)
+    }
+    let s0 = slash_out.to_str() ?? ""
+    let combined: str = if !cwd.is_empty() && !is_abs_path(s0) && !s0.starts_with("/") {
+        let cwd_clean = ge_strip_win_device_prefix(ge_trim(cwd))
+        let cb = std.bytes.Bytes.with_capacity(cwd_clean.len())
+        loop (j: u64 = 0) {
+            if j >= cwd_clean.len() { break }
+            let ch = cwd_clean.byte(j)
+            cb.push_byte(if ch == 92 { 47 } else { ascii_lower_byte(ch) })
+            continue(j + 1)
+        }
+        let cstr = cb.to_str() ?? ""
+        "$cstr/$s0"
+    } else {
+        s0
+    }
+
+    let leading_slash = combined.starts_with("/")
+    let leading_unc = combined.starts_with("//")
+    let raw_segs = ge_split_slashes(combined)
+    let stack: Vec<str> = []
+    loop (idx: u64 = 0) {
+        if idx >= raw_segs.len() { break }
+        let seg = ge_strip_trailing_dots_spaces(raw_segs[idx])
+        if seg.is_empty() || seg == "." {
+            continue(idx + 1)
+        }
+        if seg == ".." {
+            if !stack.is_empty() {
+                let last_idx = stack.len() - 1
+                let last_seg = stack[last_idx]
+                let is_drive = last_seg.len() == 2 && is_ascii_alpha(last_seg.byte(0)) && last_seg.byte(1) == 58
+                if !is_drive {
+                    stack.truncate(last_idx)
+                }
+            }
+            continue(idx + 1)
+        }
+        stack.push(move seg)
+        continue(idx + 1)
+    }
+    let out = std.bytes.Bytes.new()
+    if leading_unc {
+        out.push_str("//")
+    } else if leading_slash {
+        out.push_byte(47)
+    }
+    loop (k: u64 = 0) {
+        if k >= stack.len() { break }
+        if k > 0 {
+            out.push_byte(47)
+        }
+        out.push_str(stack[k])
+        continue(k + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ge_rel_to_cwd(norm_path: str, norm_cwd: str) -> str {
+    if norm_cwd.is_empty() {
+        return norm_path.clone()
+    }
+    let prefix = if norm_cwd.ends_with("/") {
+        norm_cwd.clone()
+    } else {
+        "$norm_cwd/"
+    }
+    if norm_path.starts_with(prefix) {
+        return ge_slice(norm_path, prefix.len(), norm_path.len())
+    }
+    norm_path.clone()
+}
+
+priv fn ge_path_basename(norm_path: str) -> str {
+    let n = norm_path.len()
+    let end: u64 = loop (j: u64 = n) {
+        if j == 0 { break 0 }
+        if norm_path.byte(j - 1) == 47 || norm_path.byte(j - 1) == 92 {
+            continue(j - 1)
+        }
+        break j
+    }
+    let start: u64 = loop (k: u64 = end) {
+        if k == 0 { break 0 }
+        if norm_path.byte(k - 1) == 47 || norm_path.byte(k - 1) == 92 {
+            break k
+        }
+        continue(k - 1)
+    }
+    ge_slice(norm_path, start, end)
+}
+
+priv fn ge_is_win32_reserved_name(seg_lower: str) -> bool {
+    let clean = ge_strip_trailing_dots_spaces(seg_lower)
+    if clean.is_empty() {
+        return false
+    }
+    let stem: str = loop (i: u64 = 0) {
+        if i >= clean.len() { break clean }
+        let b = clean.byte(i)
+        if b == 46 || b == 58 {
+            break ge_slice(clean, 0, i)
+        }
+        continue(i + 1)
+    }
+    let base = ge_strip_trailing_dots_spaces(stem)
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" {
+        return true
+    }
+    if base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) {
+        let d = base.byte(3)
+        if d >= 49 && d <= 57 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ge_find_args_object(root: std.SecureMap<str, std.json.Value>) -> Option<std.json.Value> {
+    if root.get_view_str("toolCall") is .Some(tc) {
+        if tc.is_object() {
+            if tc.get_view("args") is .Some(av) {
+                if av.is_object() {
+                    return .Some(av.to_owned())
+                }
+            }
+        }
+    }
+    let keys = ["tool_input", "input", "parameters", "args"]
+    for k in keys {
+        if root.get_view_str(k) is .Some(v) {
+            if v.is_object() {
+                return .Some(v.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn ge_val_get_key_ci(obj: std.json.Value, key1: str, key2: str) -> Option<std.json.Value> {
+    if obj.get_view(key1) is .Some(v1) {
+        return .Some(v1.to_owned())
+    }
+    if !key2.is_empty() {
+        if obj.get_view(key2) is .Some(v2) {
+            return .Some(v2.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn ge_parse_u64_digits(s: str) -> Option<u64> {
+    let t = ge_trim(s)
+    if t.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= t.len() { break .Some(acc) }
+        let b = t.byte(i)
+        if !is_ascii_digit(b) {
+            break .None
+        }
+        if acc > 1000000000000000 {
+            break .None
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+        continue(i + 1)
+    }
+}
+
+priv fn ge_read_json_file_map(path: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Fs, std.sys.Random } {
+    if !fs_exists(path) {
+        return .None
+    }
+    if fs_read_text(path) is .Some(raw) {
+        return parse_json_opt(raw)
+    }
+    .None
+}
+
+priv fn ge_parse_json_value_opt(raw: str) -> Option<std.json.Value> {
+    try {
+        let no_bom = strip_utf8_bom(raw)
+        let cleaned = ge_trim(no_bom)
+        let v: std.json.Value = std.json.decode<std.json.Value>(cleaned)?
+        .Some(v)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn ge_is_non_exec_segment(seg_tokens: Vec<str>) -> bool {
+    if seg_tokens.is_empty() {
+        return true
+    }
+    let first_raw = ge_trim(seg_tokens[0])
+    if first_raw.starts_with("#") {
+        return true
+    }
+    let base = cmd_basename(first_raw)
+    base == "echo"
+        || base == "write-output"
+        || base == "write-host"
+        || base == "git"
+        || base == "rg"
+        || base == "grep"
+        || base == "select-string"
+        || base == "pytest"
+}
+
+priv fn ge_skip_leading_env_and_call_op(tokens: Vec<str>) -> u64 {
+    let n = tokens.len()
+    let i: u64 = 0
+    while i < n {
+        let t = ge_trim(tokens[i])
+        if t == "&" || t == "." {
+            i += 1
+            continue
+        }
+        if t.starts_with("$$env:") || (ge_contains_byte(t, 61) && !t.starts_with("-") && !t.starts_with("/") && !t.starts_with("\\")) {
+            let eq_pos: u64 = loop (k: u64 = 0) {
+                if k >= t.len() { break 0 }
+                if t.byte(k) == 61 { break k }
+                continue(k + 1)
+            }
+            if eq_pos > 0 {
+                let lhs = ge_slice(t, 0, eq_pos)
+                let lhs_ok: bool = loop (j: u64 = 0) {
+                    if j >= lhs.len() { break true }
+                    let ch = lhs.byte(j)
+                    if !is_word_byte(ch) && ch != 36 && ch != 58 {
+                        break false
+                    }
+                    continue(j + 1)
+                }
+                if lhs_ok {
+                    i += 1
+                    continue
+                }
+            }
+        }
+        break
+    }
+    i
+}
+
+// Quote-aware segment splitter that splits on `;`, `&&`, `||`, `|`, `\n`, `\r\n`
+// while preserving parens/braces inside segments (does NOT split on `(`/`)`/`{`/`}`).
+priv fn ge_split_cmd_segments(command: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let n = command.len()
+    let cur = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < n {
+        let ch = command.byte(i)
+        if in_single {
+            cur.push_byte(ch)
+            if ch == 39 {
+                if i + 1 < n && command.byte(i + 1) == 39 {
+                    cur.push_byte(39)
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            cur.push_byte(ch)
+            if (ch == 92 || ch == 96) && i + 1 < n {
+                cur.push_byte(command.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == 34 {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if ch == 39 {
+            in_single = true
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            in_double = true
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 59 || ch == 10 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(move s)
+            }
+            cur.clear()
+            i += 1
+            continue
+        }
+        if ch == 13 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(move s)
+            }
+            cur.clear()
+            if i + 1 < n && command.byte(i + 1) == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if ch == 38 && i + 1 < n && command.byte(i + 1) == 38 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(move s)
+            }
+            cur.clear()
+            i += 2
+            continue
+        }
+        if ch == 124 {
+            let s = ge_trim(cur.to_str() ?? "")
+            if !s.is_empty() {
+                segs.push(move s)
+            }
+            cur.clear()
+            if i + 1 < n && command.byte(i + 1) == 124 {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        cur.push_byte(ch)
+        i += 1
+    }
+    let tail = ge_trim(cur.to_str() ?? "")
+    if !tail.is_empty() {
+        segs.push(move tail)
+    }
+    segs
+}
+
+// Scrub quoted values attached to message flags (`--body`, `--title`, `--message`, `-m`, `-b`, `-t`)
+// so quoted PR/commit text never triggers false-positive command keyword matches.
+priv fn ge_scrub_msg_flags(cmd: str) -> str {
+    let segs = ge_split_cmd_segments(cmd)
+    let out = std.bytes.Bytes.new()
+    loop (si: u64 = 0) {
+        if si >= segs.len() { break }
+        if si > 0 {
+            out.push_str(" ; ")
+        }
+        let tk = tokenize_shell_segment(segs[si])
+        if !tk.ok {
+            out.push_str(segs[si])
+            continue(si + 1)
+        }
+        let skip_next = false
+        loop (ti: u64 = 0) {
+            if ti >= tk.tokens.len() { break }
+            if skip_next {
+                skip_next = false
+                out.push_str(" \"\"")
+                continue(ti + 1)
+            }
+            let raw_tok = tk.tokens[ti]
+            let low = ascii_lower(strip_shell_quotes(raw_tok))
+            if ti > 0 {
+                out.push_byte(32)
+            }
+            if low == "--body" || low == "--title" || low == "--message" || low == "-m" || low == "-b" || low == "-t" {
+                out.push_str(raw_tok)
+                skip_next = true
+                continue(ti + 1)
+            }
+            if low.starts_with("--body=") || low.starts_with("--title=") || low.starts_with("--message=") {
+                out.push_str("--body=\"\"")
+                continue(ti + 1)
+            }
+            out.push_str(raw_tok)
+            continue(ti + 1)
+        }
+        continue(si + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ge_check_balanced_and_no_subshell(cmd: str) -> bool {
+    let n = cmd.len()
+    let in_single = false
+    let in_double = false
+    let paren_depth: u64 = 0
+    let brace_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = cmd.byte(i)
+        if in_single {
+            if ch == 39 {
+                if i + 1 < n && cmd.byte(i + 1) == 39 {
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if ch == 36 && i + 1 < n && cmd.byte(i + 1) == 40 {
+                return false
+            }
+            if ch == 96 {
+                if i + 1 < n && cmd.byte(i + 1) == 34 {
+                    i += 2
+                    continue
+                }
+                return false
+            }
+            if ch == 92 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == 34 {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if ch == 39 {
+            in_single = true
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            in_double = true
+            i += 1
+            continue
+        }
+        if ch == 36 && i + 1 < n && cmd.byte(i + 1) == 40 {
+            return false
+        }
+        if ch == 96 {
+            return false
+        }
+        if ch == 40 {
+            paren_depth += 1
+        } else if ch == 41 {
+            if paren_depth == 0 {
+                return false
+            }
+            paren_depth -= 1
+        } else if ch == 123 {
+            brace_depth += 1
+        } else if ch == 125 {
+            if brace_depth == 0 {
+                return false
+            }
+            brace_depth -= 1
+        }
+        i += 1
+    }
+    !in_single && !in_double && paren_depth == 0 && brace_depth == 0
+}
+
+priv fn ge_has_unquoted_dangerous_redirect(cmd: str) -> bool {
+    let n = cmd.len()
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < n {
+        let ch = cmd.byte(i)
+        if in_single {
+            if ch == 39 {
+                if i + 1 < n && cmd.byte(i + 1) == 39 {
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if (ch == 92 || ch == 96) && i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == 34 {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if ch == 39 {
+            in_single = true
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            in_double = true
+            i += 1
+            continue
+        }
+        if ch == 62 {
+            // Allow `2>&1` stream merge (and only `2>&1`)
+            if i >= 1 && cmd.byte(i - 1) == 50 && i + 2 < n && cmd.byte(i + 1) == 38 && cmd.byte(i + 2) == 49 {
+                let after_ok = i + 3 >= n || is_ascii_space(cmd.byte(i + 3)) || cmd.byte(i + 3) == 59 || cmd.byte(i + 3) == 124 || cmd.byte(i + 3) == 38
+                if after_ok {
+                    i += 3
+                    continue
+                }
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// ============================================================================
+// 1. Exported: resolve_caller_role
+// ============================================================================
+
+priv fn ge_read_role_from_file(path: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    if ge_read_json_file_map(path) is .Some(m) {
+        let src = ascii_lower(ge_trim(map_get_str(m, "source")))
+        if src == "interactive_default" {
+            return ""
+        }
+        let r1 = ge_normalize_role(map_get_str(m, "role"))
+        if !r1.is_empty() {
+            return r1
+        }
+        let r2 = ge_normalize_role(map_get_str(m, "composable_role"))
+        if !r2.is_empty() {
+            return r2
+        }
+    }
+    ""
+}
+
+pub fn resolve_caller_role(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    let keys = ["role", "caller_role", "composable_role"]
+    for k in keys {
+        let r = ge_normalize_role(map_get_str(root, k))
+        if !r.is_empty() {
+            return r
+        }
+    }
+    let cid: str = if !event.conversation_id.is_empty() {
+        event.conversation_id.clone()
+    } else {
+        event.session_id.clone()
+    }
+    if !cid.is_empty() && !event.cwd.is_empty() {
+        let safe = safe_cid(cid)
+        if !safe.is_empty() {
+            let shift_path = join_path(event.cwd, ".ops/shifts/$safe.json")
+            let found = ge_read_role_from_file(shift_path)
+            if !found.is_empty() {
+                return found
+            }
+        }
+    }
+    if !event.artifact_dir.is_empty() {
+        let card_path = join_path(event.artifact_dir, "pcp_card.json")
+        let found = ge_read_role_from_file(card_path)
+        if !found.is_empty() {
+            return found
+        }
+    }
+    ""
+}
+
+// ============================================================================
+// 2. Exported: is_cos_exempt_op
+// ============================================================================
+
+priv fn ge_is_dangerous_cmdlet(base: str) -> bool {
+    base == "iex"
+        || base == "invoke-expression"
+        || base == "set-content"
+        || base == "add-content"
+        || base == "out-file"
+        || base == "new-item"
+        || base == "remove-item"
+        || base == "clear-content"
+        || base == "copy-item"
+        || base == "move-item"
+        || base == "rename-item"
+        || base == "set-item"
+        || base == "tee-object"
+}
+
+priv fn ge_is_protected_branch_ref(ref_raw: str) -> bool {
+    let r = ascii_lower(ge_trim(strip_shell_quotes(ref_raw)))
+    if r == "main" || r == "master" || r == "refs/heads/main" || r == "refs/heads/master" {
+        return true
+    }
+    if r.starts_with("+") {
+        let rest = ge_slice(r, 1, r.len())
+        if ge_is_protected_branch_ref(rest) {
+            return true
+        }
+    }
+    let colon_pos: u64 = loop (i: u64 = 0) {
+        if i >= r.len() { break 0 }
+        if r.byte(i) == 58 { break i }
+        continue(i + 1)
+    }
+    if colon_pos > 0 {
+        let dst = ge_slice(r, colon_pos + 1, r.len())
+        if dst == "main" || dst == "master" || dst == "refs/heads/main" || dst == "refs/heads/master" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ge_is_short_flag_with_f(tok: str) -> bool {
+    if tok.len() < 2 || tok.byte(0) != 45 || tok.byte(1) == 45 {
+        return false
+    }
+    loop (i: u64 = 1) {
+        if i >= tok.len() { break false }
+        let b = tok.byte(i)
+        if b == 102 {
+            break true
+        }
+        if !is_ascii_alpha(b) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_check_git_push_safe(args: Vec<str>, start_idx: u64) -> Option<str> {
+    let n = args.len()
+    let after_dd = false
+    loop (i: u64 = start_idx) {
+        if i >= n { break .None }
+        let raw = strip_shell_quotes(args[i])
+        let low = ascii_lower(ge_trim(raw))
+        if !after_dd && low == "--" {
+            after_dd = true
+            continue(i + 1)
+        }
+        if !after_dd {
+            if low == "--force" || low == "--force-with-lease" || low == "--force-if-includes"
+                || low.starts_with("--force-with-lease=") || low.starts_with("--force-if-includes=")
+                || low == "-f" || ge_is_short_flag_with_f(low)
+            {
+                break .Some("force push flag is forbidden ($raw)")
+            }
+            if low == "--no-verify" {
+                break .Some("--no-verify is forbidden")
+            }
+        }
+        if !low.starts_with("-") {
+            if low.starts_with("+") {
+                break .Some("force refspec (+ref) is forbidden ($raw)")
+            }
+            if ge_is_protected_branch_ref(low) {
+                break .Some("direct push to protected branch is forbidden ($raw)")
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_is_allowed_cos_git_push(args: Vec<str>, start_idx: u64) -> bool {
+    if ge_check_git_push_safe(args, start_idx) is .Some(_) {
+        return false
+    }
+    let pos_args: Vec<str> = []
+    let has_delete = false
+    loop (i: u64 = start_idx) {
+        if i >= args.len() { break }
+        let low = ascii_lower(ge_trim(strip_shell_quotes(args[i])))
+        if low == "--delete" || low == "-d" {
+            has_delete = true
+            continue(i + 1)
+        }
+        if low.starts_with("-") {
+            continue(i + 1)
+        }
+        pos_args.push(move low)
+        continue(i + 1)
+    }
+    if pos_args.len() < 2 {
+        return false
+    }
+    let refspec = pos_args[1]
+    if refspec.starts_with("v") || refspec.starts_with("refs/tags/v") {
+        return true
+    }
+    if refspec.starts_with("release/") || refspec.starts_with("chore/release-") {
+        return true
+    }
+    if has_delete && !ge_is_protected_branch_ref(refspec) {
+        return true
+    }
+    false
+}
+
+priv fn ge_is_cos_nav_or_read_cmd(base: str) -> bool {
+    base == "cd"
+        || base == "set-location"
+        || base == "pushd"
+        || base == "popd"
+        || base == "pwd"
+        || base == "ls"
+        || base == "dir"
+        || base == "get-childitem"
+        || base == "get-content"
+        || base == "get-item"
+        || base == "cat"
+        || base == "type"
+        || base == "test-path"
+        || base == "echo"
+        || base == "write-output"
+        || base == "write-host"
+        || base == "select-string"
+        || base == "select-object"
+        || base == "sort-object"
+        || base == "measure-object"
+        || base == "format-table"
+        || base == "format-list"
+        || base == "convertfrom-json"
+        || base == "convertto-json"
+        || base == "out-string"
+        || base == "rg"
+        || base == "head"
+        || base == "tail"
+        || base == "whoami"
+}
+
+priv fn ge_is_cos_fractalpus_sub(sub: str) -> bool {
+    sub == "upgrade" || sub == "board" || sub == "bus" || sub == "train"
+        || sub == "status" || sub == "doctor" || sub == "vitals" || sub == "metrics"
+        || sub == "version" || sub == "--version" || sub == "models" || sub == "config"
+        || sub == "gear" || sub == "release" || sub == "ship" || sub == "capabilities"
+        || sub == "fleet" || sub == "crosscheck" || sub == "watch" || sub == "top"
+        || sub == "peer-review" || sub == "rsi" || sub == "evolve" || sub == "smartscripts"
+        || sub == "script" || sub == "architect" || sub == "memory" || sub == "hands"
+        || sub == "borax"
+}
+
+priv fn ge_is_cos_segment_allowed(seg: str) -> bool {
+    let tk = tokenize_shell_segment(seg)
+    if !tk.ok || tk.tokens.is_empty() {
+        return false
+    }
+    let start = ge_skip_leading_env_and_call_op(tk.tokens)
+    if start >= tk.tokens.len() {
+        return false
+    }
+    // Check no token outside quotes is a dangerous cmdlet
+    loop (ti: u64 = 0) {
+        if ti >= tk.tokens.len() { break }
+        let b = cmd_basename(tk.tokens[ti])
+        if ge_is_dangerous_cmdlet(b) {
+            return false
+        }
+        continue(ti + 1)
+    }
+    let base = cmd_basename(tk.tokens[start])
+    if ge_is_cos_nav_or_read_cmd(base) {
+        return true
+    }
+    if base == "borax_stub_audit" || base == "anti_theater_guard" || base == "check_public_hygiene" {
+        return true
+    }
+    if base == "gh" {
+        if start + 2 >= tk.tokens.len() {
+            return false
+        }
+        let g1 = ascii_lower(strip_shell_quotes(tk.tokens[start + 1]))
+        let g2 = ascii_lower(strip_shell_quotes(tk.tokens[start + 2]))
+        if g1 == "pr" {
+            return g2 == "merge" || g2 == "view" || g2 == "list" || g2 == "status" || g2 == "checks"
+        }
+        if g1 == "issue" {
+            return g2 == "view" || g2 == "list" || g2 == "status" || g2 == "create"
+                || g2 == "close" || g2 == "edit" || g2 == "comment"
+        }
+        if g1 == "run" {
+            return g2 == "list" || g2 == "view"
+        }
+        if g1 == "release" {
+            return g2 == "list" || g2 == "view" || g2 == "create" || g2 == "upload"
+        }
+        return false
+    }
+    if base == "git" {
+        let gi = start + 1
+        while gi < tk.tokens.len() {
+            let gt = ascii_lower(strip_shell_quotes(tk.tokens[gi]))
+            if gt == "-c" || gt == "-C" {
+                gi += 2
+                continue
+            }
+            if tk.tokens[gi] == "-C" || tk.tokens[gi] == "-c" {
+                gi += 2
+                continue
+            }
+            break
+        }
+        if gi >= tk.tokens.len() {
+            return false
+        }
+        let sub = ascii_lower(strip_shell_quotes(tk.tokens[gi]))
+        if sub == "tag" {
+            return true
+        }
+        if sub == "pull" {
+            let has_ff = false
+            loop (k: u64 = gi + 1) {
+                if k >= tk.tokens.len() { break }
+                if ascii_lower(strip_shell_quotes(tk.tokens[k])) == "--ff-only" {
+                    has_ff = true
+                }
+                continue(k + 1)
+            }
+            return has_ff
+        }
+        if sub == "push" {
+            return ge_is_allowed_cos_git_push(tk.tokens, gi + 1)
+        }
+        if sub == "worktree" {
+            if gi + 1 >= tk.tokens.len() {
+                return false
+            }
+            let wsub = ascii_lower(strip_shell_quotes(tk.tokens[gi + 1]))
+            return wsub == "remove" || wsub == "prune" || wsub == "list"
+        }
+        if sub == "diff" {
+            loop (k: u64 = gi + 1) {
+                if k >= tk.tokens.len() { break }
+                let dt = ascii_lower(strip_shell_quotes(tk.tokens[k]))
+                if dt == "--output" || dt.starts_with("--output=") {
+                    return false
+                }
+                continue(k + 1)
+            }
+            return true
+        }
+        if sub == "branch" {
+            let is_del = false
+            loop (k: u64 = gi + 1) {
+                if k >= tk.tokens.len() { break }
+                let bt = ascii_lower(strip_shell_quotes(tk.tokens[k]))
+                if bt == "-d" || bt == "--delete" {
+                    is_del = true
+                } else if is_del && (bt == "main" || bt == "master") {
+                    return false
+                }
+                continue(k + 1)
+            }
+            return true
+        }
+        return sub == "status" || sub == "log" || sub == "show" || sub == "rev-parse"
+            || sub == "fetch" || sub == "remote"
+    }
+    if base == "fractalpus" {
+        if start + 1 >= tk.tokens.len() {
+            return false
+        }
+        let sub = ascii_lower(strip_shell_quotes(tk.tokens[start + 1]))
+        if !ge_is_cos_fractalpus_sub(sub) {
+            return false
+        }
+        if sub == "doctor" {
+            loop (k: u64 = start + 2) {
+                if k >= tk.tokens.len() { break }
+                let dt = ascii_lower(strip_shell_quotes(tk.tokens[k]))
+                if dt == "--fix" || dt == "--repair" || dt == "--apply" || dt == "--write" || dt == "-f" {
+                    return false
+                }
+                continue(k + 1)
+            }
+        }
+        return true
+    }
+    false
+}
+
+pub fn is_cos_exempt_op(
+    event: HookEvent,
+    level: str,
+    role: str,
+) -> bool {
+    if topo_normalize_level(level) != "L1" {
+        return false
+    }
+    let nr = ge_normalize_role(role)
+    if nr != "chief_of_staff" && nr != "cos" {
+        return false
+    }
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if !topo_is_shell_tool(tool) {
+        return false
+    }
+    let cmd = ge_trim(event.command_line)
+    if cmd.is_empty() {
+        return false
+    }
+    if !ge_check_balanced_and_no_subshell(cmd) {
+        return false
+    }
+    if ge_has_unquoted_dangerous_redirect(cmd) {
+        return false
+    }
+    let segs = ge_split_cmd_segments(cmd)
+    if segs.is_empty() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= segs.len() { break true }
+        if !ge_is_cos_segment_allowed(segs[i]) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+// ============================================================================
+// 3. Guard 2: Schedule Guard (Rev-55 HARD BLOCK Blind Polling Timers)
+// ============================================================================
+
+priv fn ge_prompt_looks_like_polling(prompt: str) -> bool {
+    let lo = ascii_lower(prompt)
+    let kws = [
+        "done.json", "bus child", "child shift", "org_bus", "fractalpus bus",
+        "launch-one", "launch-sniper", "gh run watch", "polling", "poll",
+        "check child", "wait for", "deliverable.md", "l1_", "l2_", "l3_",
+        "ci", "release", "status", "watch", "merge",
+    ]
+    for kw in kws {
+        if ge_contains_word_ci(lo, kw) || (ge_contains_byte(kw, 46) && lo.contains(kw)) || (ge_contains_byte(kw, 95) && lo.contains(kw)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ge_has_nonzero_duration(v: std.json.Value) -> bool {
+    if v.is_null() {
+        return false
+    }
+    if v.as_u64() is .Some(n) {
+        return n > 0
+    }
+    if v.as_str_view() is .Some(sv) {
+        let s = ge_trim(sv.to_owned())
+        return !s.is_empty() && s != "0"
+    }
+    false
+}
+
+priv fn ge_check_schedule_guard(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    level: str,
+) -> PolicyDecision {
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if tool != "schedule" {
+        return allow_decision()
+    }
+    let lvl = topo_normalize_level(level)
+    if lvl != "L0" && lvl != "L1" && lvl != "L2" {
+        return allow_decision()
+    }
+    let args_opt = ge_find_args_object(root)
+    let .Some(args) = args_opt else {
+        return deny_decision(
+            "schedule_polling_blocked",
+            "[SCHEDULE-GUARD] Blocked schedule call at $lvl (missing args). Use event-driven send_message + BB-5 autopilot push notifications instead of blind polling timers.",
+        )
+    }
+    let has_dur = false
+    if ge_val_get_key_ci(args, "DurationSeconds", "duration_seconds") is .Some(dv) {
+        if ge_has_nonzero_duration(dv) {
+            has_dur = true
+        }
+    }
+    let timer_cond = ""
+    if ge_val_get_key_ci(args, "TimerCondition", "timer_condition") is .Some(tv) {
+        if tv.as_str_view() is .Some(sv) {
+            timer_cond = ge_trim(sv.to_owned())
+        }
+    }
+    if has_dur || (!timer_cond.is_empty() && has_dur) {
+        return deny_decision(
+            "schedule_polling_blocked",
+            "[SCHEDULE-GUARD] Blind DurationSeconds polling timers are hard-blocked at $lvl. Rely on event-driven send_message + BB-5 autopilot push notifications.",
+        )
+    }
+    let cron_expr = ""
+    if ge_val_get_key_ci(args, "CronExpression", "cron_expression") is .Some(cv) {
+        if cv.as_str_view() is .Some(sv) {
+            cron_expr = ge_trim(sv.to_owned())
+        }
+    }
+    let prompt_txt = ""
+    if ge_val_get_key_ci(args, "Prompt", "prompt") is .Some(pv) {
+        if pv.as_str_view() is .Some(sv) {
+            prompt_txt = sv.to_owned()
+        }
+    }
+    let is_daemon = false
+    if ge_val_get_key_ci(args, "IsDaemon", "is_daemon") is .Some(iv) {
+        if iv.as_bool() is .Some(b) {
+            is_daemon = b
+        }
+    }
+    if !cron_expr.is_empty() {
+        if is_daemon && !ge_prompt_looks_like_polling(prompt_txt) {
+            return allow_decision()
+        }
+        return deny_decision(
+            "schedule_cron_blocked",
+            "[SCHEDULE-GUARD] Non-daemon or polling cron schedule blocked at $lvl. Use event-driven send_message + BB-5 autopilot push notifications.",
+        )
+    }
+    deny_decision(
+        "schedule_polling_blocked",
+        "[SCHEDULE-GUARD] schedule timer without daemon non-polling CronExpression blocked at $lvl. Use event-driven send_message + BB-5 autopilot push notifications.",
+    )
+}
+
+// ============================================================================
+// 4. Guard 3: Contract Lock (CID Locks + SHA-256 Manifest + Unlock Tokens)
+// ============================================================================
+
+priv fn ge_lock_owner_from_val(v: std.json.Value) -> str {
+    if v.as_str_view() is .Some(sv) {
+        return ge_trim(sv.to_owned())
+    }
+    if v.is_object() {
+        let keys = ["owner", "owner_cid", "conversation_id", "slot"]
+        for k in keys {
+            let s = ge_trim(val_get_str(v, k))
+            if !s.is_empty() {
+                return s
+            }
+        }
+    }
+    ""
+}
+
+priv fn ge_lock_path_matches(lock_key: str, norm_target: str, norm_cwd: str) -> bool {
+    let lk_norm = ge_normalize_path_lower(lock_key, norm_cwd)
+    if lk_norm.is_empty() {
+        return false
+    }
+    if lk_norm == norm_target {
+        return true
+    }
+    let rel_target = ge_rel_to_cwd(norm_target, norm_cwd)
+    let rel_lk = ge_rel_to_cwd(lk_norm, norm_cwd)
+    rel_target == rel_lk || lk_norm == rel_target
+}
+
+priv fn ge_check_cid_lock_entry(
+    lock_key: str,
+    owner_cid: str,
+    norm_target: str,
+    norm_cwd: str,
+    caller_cid: str,
+    caller_sid: str,
+) -> Option<PolicyDecision> {
+    if owner_cid.is_empty() {
+        return .None
+    }
+    if !ge_lock_path_matches(lock_key, norm_target, norm_cwd) {
+        return .None
+    }
+    if (!caller_cid.is_empty() && owner_cid == caller_cid)
+        || (!caller_sid.is_empty() && owner_cid == caller_sid)
+    {
+        return .None
+    }
+    .Some(deny_decision(
+        "contract_lock_cid",
+        "[CONTRACT-LOCK] Path '$norm_target' is locked by owner CID '$owner_cid'.",
+    ))
+}
+
+priv fn ge_check_contract_locks_json(event: HookEvent, norm_cwd: str) -> Option<PolicyDecision> needs { std.sys.Fs } {
+    if event.cwd.is_empty() {
+        return .None
+    }
+    let lock_file = join_path(event.cwd, ".ops/contract_locks.json")
+    if !fs_exists(lock_file) {
+        return .None
+    }
+    let raw_opt = fs_read_text(lock_file)
+    let .Some(raw) = raw_opt else {
+        return .Some(deny_decision(
+            "contract_lock_corrupt",
+            "[CONTRACT-LOCK] Corrupt or unreadable .ops/contract_locks.json (fail-closed).",
+        ))
+    }
+    let val_opt = ge_parse_json_value_opt(raw)
+    let .Some(root_val) = val_opt else {
+        return .Some(deny_decision(
+            "contract_lock_corrupt",
+            "[CONTRACT-LOCK] Invalid JSON in .ops/contract_locks.json (fail-closed).",
+        ))
+    }
+    if !root_val.is_object() && !root_val.is_array() {
+        return .Some(deny_decision(
+            "contract_lock_corrupt",
+            "[CONTRACT-LOCK] .ops/contract_locks.json must be an object or array (fail-closed).",
+        ))
+    }
+    for fp in event.file_paths {
+        let norm_t = ge_normalize_path_lower(fp, event.cwd)
+        if norm_t.is_empty() {
+            continue
+        }
+        if root_val.is_array() {
+            loop (j: u64 = 0) {
+                if j >= root_val.len() { break }
+                if root_val.at_view(j) is .Some(item) {
+                    if item.is_object() {
+                        let lpath = val_get_str(item, "path")
+                        let owner = ge_lock_owner_from_val(item)
+                        if ge_check_cid_lock_entry(lpath, owner, norm_t, norm_cwd, event.conversation_id, event.session_id) is .Some(dec) {
+                            return .Some(dec)
+                        }
+                    }
+                }
+                continue(j + 1)
+            }
+        } else {
+            match root_val {
+                .Object { keys, values } => {
+                    loop (i: u64 = 0) {
+                        if i >= keys.len() { break }
+                        let k = keys.get(i)
+                        let v = values.get(i)
+                        if k == "locks" && v.is_array() {
+                            loop (j: u64 = 0) {
+                                if j >= v.len() { break }
+                                if v.at_view(j) is .Some(item) {
+                                    if item.is_object() {
+                                        let lpath = val_get_str(item, "path")
+                                        let owner = ge_lock_owner_from_val(item)
+                                        if ge_check_cid_lock_entry(lpath, owner, norm_t, norm_cwd, event.conversation_id, event.session_id) is .Some(dec) {
+                                            return .Some(dec)
+                                        }
+                                    }
+                                }
+                                continue(j + 1)
+                            }
+                        } else {
+                            let owner = ge_lock_owner_from_val(v)
+                            if ge_check_cid_lock_entry(k, owner, norm_t, norm_cwd, event.conversation_id, event.session_id) is .Some(dec) {
+                                return .Some(dec)
+                            }
+                        }
+                        continue(i + 1)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn ge_manifest_pins_target(manifest_path: str, manifest_dir: str, norm_target: str, norm_cwd: str) -> bool needs { std.sys.Fs } {
+    if !fs_exists(manifest_path) {
+        return false
+    }
+    let .Some(raw) = fs_read_text(manifest_path) else {
+        return false
+    }
+    let lines = raw.lines()
+    for line in lines {
+        let t = ge_trim(line)
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        if t.len() < 66 {
+            continue
+        }
+        let hex = ge_slice(t, 0, 64)
+        if !ge_is_hex64(hex) {
+            continue
+        }
+        let sep = t.byte(64)
+        if sep != 32 && sep != 9 {
+            continue
+        }
+        let p_start: u64 = loop (k: u64 = 64) {
+            if k >= t.len() { break k }
+            let b = t.byte(k)
+            if b == 32 || b == 9 {
+                continue(k + 1)
+            }
+            break k
+        }
+        let entry_start: u64 = if p_start < t.len() && t.byte(p_start) == 42 {
+            p_start + 1
+        } else {
+            p_start
+        }
+        let entry = ge_trim(ge_slice(t, entry_start, t.len()))
+        if entry.is_empty() {
+            continue
+        }
+        let entry_norm = ge_normalize_path_lower(entry, manifest_dir)
+        let entry_rel = ge_rel_to_cwd(entry_norm, norm_cwd)
+        let target_rel = ge_rel_to_cwd(norm_target, norm_cwd)
+        if entry_norm == norm_target || entry_rel == target_rel || ascii_lower(entry) == target_rel {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ge_is_tz_aware_rfc3339(s: str) -> bool {
+    let t = ge_trim(s)
+    if t.len() < 20 {
+        return false
+    }
+    let last = t.byte(t.len() - 1)
+    if last == 90 || last == 122 {
+        return true
+    }
+    if t.len() >= 25 {
+        let sign = t.byte(t.len() - 6)
+        let colon = t.byte(t.len() - 3)
+        if (sign == 43 || sign == 45) && colon == 58 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ge_unlock_token_matches(
+    tok: std.json.Value,
+    norm_target: str,
+    norm_cwd: str,
+    has_now: bool,
+    now_ts: std.time.Timestamp,
+) -> bool {
+    if !tok.is_object() {
+        return false
+    }
+    // 1. Target match
+    let target_ok = false
+    let target_keys = ["path", "target", "file", "contract_path"]
+    for tk in target_keys {
+        let tv = ge_trim(val_get_str(tok, tk))
+        if tv == "*" {
+            target_ok = true
+            break
+        }
+        if !tv.is_empty() && ge_lock_path_matches(tv, norm_target, norm_cwd) {
+            target_ok = true
+            break
+        }
+    }
+    if !target_ok {
+        if tok.get_view("paths") is .Some(pv) {
+            if pv.is_array() {
+                loop (i: u64 = 0) {
+                    if i >= pv.len() { break }
+                    if pv.at_view(i) is .Some(item) {
+                        if item.as_str_view() is .Some(sv) {
+                            let ps = ge_trim(sv.to_owned())
+                            if ps == "*" || ge_lock_path_matches(ps, norm_target, norm_cwd) {
+                                target_ok = true
+                                break
+                            }
+                        }
+                    }
+                    continue(i + 1)
+                }
+            }
+        }
+    }
+    if !target_ok {
+        return false
+    }
+    // 2. Authority L0 or L1
+    let auth_ok = false
+    let auth_keys = ["unlocked_by", "level", "authorized_by"]
+    for ak in auth_keys {
+        let av = ge_normalize_level_auth(val_get_str(tok, ak))
+        if av == "L0" || av == "L1" {
+            auth_ok = true
+            break
+        }
+    }
+    if !auth_ok {
+        return false
+    }
+    // 3. Non-empty reason
+    let r1 = ge_trim(val_get_str(tok, "reason"))
+    let r2 = ge_trim(val_get_str(tok, "Reason"))
+    if r1.is_empty() && r2.is_empty() {
+        return false
+    }
+    // 4. Valid timezone-aware RFC3339 expiry (+ future check when now_utc supplied)
+    let exp1 = ge_trim(val_get_str(tok, "expiry"))
+    let exp_raw = if !exp1.is_empty() { exp1 } else { ge_trim(val_get_str(tok, "Expiry")) }
+    if !ge_is_tz_aware_rfc3339(exp_raw) {
+        return false
+    }
+    let exp_opt: Option<std.time.Timestamp> = try {
+        let ts = std.time.parse_rfc3339(exp_raw)?
+        .Some(ts)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(exp_ts) = exp_opt else {
+        return false
+    }
+    if has_now && !(exp_ts > now_ts) {
+        return false
+    }
+    true
+}
+
+priv fn ge_eval_unlock_value(
+    v: std.json.Value,
+    norm_target: str,
+    norm_cwd: str,
+    has_now: bool,
+    now_ts: std.time.Timestamp,
+) -> GeUnlockState {
+    if v.is_object() {
+        if ge_unlock_token_matches(v, norm_target, norm_cwd, has_now, now_ts) {
+            return GeUnlockState { unlocked: true, saw_corrupt: false }
+        }
+        return GeUnlockState { unlocked: false, saw_corrupt: false }
+    }
+    if v.is_array() {
+        loop (i: u64 = 0) {
+            if i >= v.len() { break }
+            if v.at_view(i) is .Some(item) {
+                if ge_unlock_token_matches(item, norm_target, norm_cwd, has_now, now_ts) {
+                    return GeUnlockState { unlocked: true, saw_corrupt: false }
+                }
+            }
+            continue(i + 1)
+        }
+        return GeUnlockState { unlocked: false, saw_corrupt: false }
+    }
+    GeUnlockState { unlocked: false, saw_corrupt: true }
+}
+
+priv fn ge_target_has_valid_unlock(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    norm_target: str,
+    norm_cwd: str,
+) -> GeUnlockState needs { std.sys.Fs } {
+    let now_raw = ge_trim(map_get_str(root, "now_utc"))
+    let has_now = false
+    let now_ts: std.time.Timestamp = try {
+        if !now_raw.is_empty() && ge_is_tz_aware_rfc3339(now_raw) {
+            let parsed = std.time.parse_rfc3339(now_raw)?
+            has_now = true
+            parsed
+        } else {
+            std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
+        }
+    } catch {
+        std.Malformed { .. } => {
+            has_now = false
+            // Fallback epoch timestamp (unused because has_now == false)
+            try {
+                std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
+            } catch {
+                std.Malformed { .. } => {
+                    return GeUnlockState { unlocked: false, saw_corrupt: true }
+                }
+            }
+        }
+    }
+    let saw_corrupt = false
+    let root_keys = ["contractUnlock", "contract_unlock"]
+    for rk in root_keys {
+        if root.get_view_str(rk) is .Some(rv) {
+            let st = ge_eval_unlock_value(rv, norm_target, norm_cwd, has_now, now_ts)
+            if st.unlocked {
+                return GeUnlockState { unlocked: true, saw_corrupt: false }
+            }
+            if st.saw_corrupt {
+                saw_corrupt = true
+            }
+        }
+    }
+    let unlock_paths: Vec<str> = []
+    if !event.cwd.is_empty() {
+        unlock_paths.push(join_path(event.cwd, ".ops/contract_unlock.json"))
+    }
+    if !event.artifact_dir.is_empty() {
+        unlock_paths.push(join_path(event.artifact_dir, "scratch/contract_unlock.json"))
+    }
+    for up in unlock_paths {
+        if fs_exists(up) {
+            if fs_read_text(up) is .Some(raw) {
+                if ge_parse_json_value_opt(raw) is .Some(uv) {
+                    let st = ge_eval_unlock_value(uv, norm_target, norm_cwd, has_now, now_ts)
+                    if st.unlocked {
+                        return GeUnlockState { unlocked: true, saw_corrupt: false }
+                    }
+                    if st.saw_corrupt {
+                        saw_corrupt = true
+                    }
+                } else {
+                    saw_corrupt = true
+                }
+            } else {
+                saw_corrupt = true
+            }
+        }
+    }
+    GeUnlockState { unlocked: false, saw_corrupt: saw_corrupt }
+}
+
+priv fn ge_is_pinned_by_any_manifest(target_raw: str, norm_target: str, cwd: str, norm_cwd: str) -> bool needs { std.sys.Fs } {
+    if !cwd.is_empty() {
+        let m1 = join_path(cwd, "contract.sha256")
+        if ge_manifest_pins_target(m1, cwd, norm_target, norm_cwd) {
+            return true
+        }
+        let m2 = join_path(cwd, ".ops/contract.sha256")
+        if ge_manifest_pins_target(m2, cwd, norm_target, norm_cwd) {
+            return true
+        }
+    }
+    let full_target = if is_abs_path(target_raw) { target_raw.clone() } else { join_path(cwd, target_raw) }
+    let cur_dir = parent_dir(full_target)
+    loop (depth: u64 = 0) {
+        if depth >= 32 || cur_dir.is_empty() {
+            break false
+        }
+        let norm_dir = ge_normalize_path_lower(cur_dir, cwd)
+        if !norm_cwd.is_empty() && !norm_dir.starts_with(norm_cwd) {
+            break false
+        }
+        let cand = join_path(cur_dir, "contract.sha256")
+        if ge_manifest_pins_target(cand, cur_dir, norm_target, norm_cwd) {
+            break true
+        }
+        let next_dir = parent_dir(cur_dir)
+        if next_dir == cur_dir {
+            break false
+        }
+        cur_dir = next_dir
+        continue(depth + 1)
+    }
+}
+
+priv fn ge_check_contract_lock(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> PolicyDecision needs { std.sys.Fs } {
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if !topo_is_direct_edit_tool(tool) || event.file_paths.is_empty() {
+        return allow_decision()
+    }
+    let norm_cwd = ge_normalize_path_lower(event.cwd, "")
+    if ge_check_contract_locks_json(event, norm_cwd) is .Some(dec) {
+        return dec
+    }
+    for fp in event.file_paths {
+        let norm_t = ge_normalize_path_lower(fp, event.cwd)
+        if norm_t.is_empty() {
+            continue
+        }
+        if ge_is_pinned_by_any_manifest(fp, norm_t, event.cwd, norm_cwd) {
+            let st = ge_target_has_valid_unlock(root, event, norm_t, norm_cwd)
+            if !st.unlocked {
+                let extra = if st.saw_corrupt { " (unlock file corrupt/invalid)" } else { "" }
+                return deny_decision(
+                    "contract_lock_sha256",
+                    "[CONTRACT-LOCK] '$norm_t' is pinned by contract.sha256; valid L0/L1 unlock token with reason and future tz-aware expiry required$extra.",
+                )
+            }
+        }
+    }
+    allow_decision()
+}
+
+// ============================================================================
+// 5. Guard 4: PR Verify Gate
+// ============================================================================
+
+priv fn ge_load_fractalpus_cfg(cwd: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Fs, std.sys.Random } {
+    if cwd.is_empty() {
+        return .None
+    }
+    let p1 = join_path(cwd, ".ops/fractalpus.json")
+    if ge_read_json_file_map(p1) is .Some(m1) {
+        return .Some(m1)
+    }
+    let p2 = join_path(cwd, "fractalpus.config.json")
+    ge_read_json_file_map(p2)
+}
+
+priv fn ge_check_pr_verify_gate(
+    _root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if !topo_is_shell_tool(tool) || event.command_line.is_empty() {
+        return allow_decision()
+    }
+    let scrubbed = ascii_lower(ge_scrub_msg_flags(event.command_line))
+    let is_pr_create = ge_contains_word_ci(scrubbed, "gh") && scrubbed.contains("pr create")
+    let is_pr_merge = ge_contains_word_ci(scrubbed, "gh") && scrubbed.contains("pr merge")
+    if !is_pr_create && !is_pr_merge {
+        return allow_decision()
+    }
+    let require_merge_receipt = false
+    if ge_load_fractalpus_cfg(event.cwd) is .Some(cfg) {
+        if cfg.get_view_str("pr_verify_gate") is .Some(pg) {
+            if pg.is_object() {
+                if !val_get_bool_or(pg, "enabled", true) {
+                    return allow_decision()
+                }
+                if val_get_bool_or(pg, "require_merge_receipt", false)
+                    || val_get_bool_or(pg, "block_unverified_merge", false)
+                    || val_get_bool_or(pg, "require_receipt", false)
+                {
+                    require_merge_receipt = true
+                }
+            }
+        }
+        if cfg.get_view_str("bon_mav") is .Some(bm) {
+            if bm.is_object() {
+                if !val_get_bool_or(bm, "enabled", true) {
+                    return allow_decision()
+                }
+                if val_get_bool_or(bm, "require_merge_receipt", false)
+                    || val_get_bool_or(bm, "block_unverified_merge", false)
+                    || val_get_bool_or(bm, "require_receipt", false)
+                {
+                    require_merge_receipt = true
+                }
+            }
+        }
+    }
+    let receipt_path = join_path(event.cwd, ".ops/pr_verify_receipt.json")
+    if is_pr_create {
+        if !event.cwd.is_empty() {
+            let head_path = join_path(event.cwd, ".git/HEAD")
+            if fs_read_text(head_path) is .Some(head_raw) {
+                let ht = ge_trim(head_raw)
+                if ht == "ref: refs/heads/main" || ht == "ref: refs/heads/master" {
+                    return deny_decision(
+                        "pr_verify_gate_main_branch",
+                        "[PR-VERIFY-GATE] Cannot run `gh pr create` directly from main/master branch.",
+                    )
+                }
+            }
+        }
+        let cmd_lo = ascii_lower(event.command_line)
+        if cmd_lo.contains("forbidden_script_tag") || cmd_lo.contains("unexpected_script_tag_added") {
+            return deny_decision(
+                "pr_verify_gate_p0_violation",
+                "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
+            )
+        }
+        if fs_exists(receipt_path) {
+            let .Some(rec) = ge_read_json_file_map(receipt_path) else {
+                return deny_decision(
+                    "pr_verify_gate_receipt",
+                    "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json (fail-closed).",
+                )
+            }
+            let dec_lo = ascii_lower(ge_trim(map_get_str(rec, "decision")))
+            let passed_false = if rec.get_view_str("passed") is .Some(pv) {
+                match pv.as_bool() { .Some(b) => !b, .None => false }
+            } else { false }
+            if map_get_bool(rec, "blocked") || dec_lo == "block" || dec_lo == "deny" || passed_false {
+                return deny_decision(
+                    "pr_verify_gate_receipt",
+                    "[PR-VERIFY-GATE] .ops/pr_verify_receipt.json indicates blocked/failed verification.",
+                )
+            }
+        }
+    }
+    if is_pr_merge {
+        if fs_exists(receipt_path) {
+            let .Some(rec) = ge_read_json_file_map(receipt_path) else {
+                return deny_decision(
+                    "pr_verify_gate_merge",
+                    "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json blocks `gh pr merge`.",
+                )
+            }
+            let dec_lo = ascii_lower(ge_trim(map_get_str(rec, "decision")))
+            let passed_false = if rec.get_view_str("passed") is .Some(pv) {
+                match pv.as_bool() { .Some(b) => !b, .None => false }
+            } else { false }
+            let verified_false = if rec.get_view_str("verified") is .Some(vv) {
+                match vv.as_bool() { .Some(b) => !b, .None => false }
+            } else { false }
+            if map_get_bool(rec, "blocked") || dec_lo == "block" || dec_lo == "deny" || passed_false || verified_false {
+                return deny_decision(
+                    "pr_verify_gate_merge",
+                    "[PR-VERIFY-GATE] .ops/pr_verify_receipt.json indicates blocked/unverified PR; `gh pr merge` denied.",
+                )
+            }
+        } else if require_merge_receipt {
+            return deny_decision(
+                "pr_verify_gate_merge_missing",
+                "[PR-VERIFY-GATE] Missing .ops/pr_verify_receipt.json required for `gh pr merge`.",
+            )
+        }
+    }
+    allow_decision()
+}
+
+// ============================================================================
+// 6. Guard 5: Narrowed SmartScript Ad-Hoc Guard
+// ============================================================================
+
+priv fn ge_is_readonly_probe_segment(seg: str) -> bool {
+    let tk = tokenize_shell_segment(seg)
+    if !tk.ok || tk.tokens.is_empty() {
+        return false
+    }
+    let start = ge_skip_leading_env_and_call_op(tk.tokens)
+    if start >= tk.tokens.len() {
+        return true
+    }
+    let base = cmd_basename(tk.tokens[start])
+    if base == "get-childitem" || base == "gci" || base == "ls" || base == "dir"
+        || base == "select-string" || base == "sls" || base == "get-content" || base == "gc"
+        || base == "cat" || base == "type" || base == "test-path" || base == "measure-object"
+        || base == "echo" || base == "write-output" || base == "pwd" || base == "get-location"
+        || base == "set-location" || base == "cd" || base == "wc"
+    {
+        return true
+    }
+    if base == "git" && start + 1 < tk.tokens.len() {
+        let sub = ascii_lower(strip_shell_quotes(tk.tokens[start + 1]))
+        return sub == "status" || sub == "log" || sub == "diff"
+            || sub == "show" || sub == "rev-parse" || sub == "branch"
+    }
+    if base == "blood" && start + 1 < tk.tokens.len() {
+        let sub = ascii_lower(strip_shell_quotes(tk.tokens[start + 1]))
+        return sub == "check" || sub == "lint" || sub == "test"
+            || sub == "map" || sub == "show" || sub == "guide"
+    }
+    false
+}
+
+priv fn ge_matches_builtin_smartscript(slug: str, scrubbed_lo: str) -> bool {
+    if slug == "merge-closeout" {
+        return scrubbed_lo.contains("gh pr merge") && (scrubbed_lo.contains("git pull") || scrubbed_lo.contains("worktree remove"))
+    }
+    if slug == "retire-and-prune" {
+        return scrubbed_lo.contains("git worktree remove") && scrubbed_lo.contains("git worktree prune")
+    }
+    if slug == "seed-epic-tree" {
+        return scrubbed_lo.contains("gh issue create") && scrubbed_lo.contains("sub-issue")
+    }
+    if slug == "pre-pr-verify" {
+        return scrubbed_lo.contains("pytest") && scrubbed_lo.contains("check_public_hygiene")
+    }
+    if slug == "ci-unblock" {
+        return scrubbed_lo.contains("gh run rerun") || (scrubbed_lo.contains("gh run list") && scrubbed_lo.contains("rerun"))
+    }
+    if slug == "shift-rotate" {
+        return scrubbed_lo.contains("rotate-shift")
+    }
+    false
+}
+
+priv fn ge_val_array_matches_cmd(arr: std.json.Value, scrubbed_lo: str) -> bool {
+    if !arr.is_array() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= arr.len() { break false }
+        if arr.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(sv) {
+                let pat = ascii_lower(ge_trim(sv.to_owned()))
+                if !pat.is_empty() && scrubbed_lo.contains(pat) {
+                    break true
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_check_smartscript_adhoc_guard(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if !topo_is_shell_tool(tool) || event.command_line.is_empty() {
+        return allow_decision()
+    }
+    // 1. Escape hatch
+    let cmd_lo = ascii_lower(event.command_line)
+    if cmd_lo.contains("# allow-adhoc")
+        || cmd_lo.contains("# fractalpus:allow-adhoc")
+        || cmd_lo.contains("--allow-adhoc")
+        || event.command_line.contains("FRACTALPUS_ALLOW_ADHOC=1")
+        || map_get_bool(root, "allow_adhoc")
+        || map_get_bool(root, "emergency_debug")
+    {
+        return allow_decision()
+    }
+    // 2. Read-only probe exclusion
+    let segs = ge_split_cmd_segments(event.command_line)
+    if !segs.is_empty() {
+        let all_ro = loop (i: u64 = 0) {
+            if i >= segs.len() { break true }
+            if !ge_is_readonly_probe_segment(segs[i]) {
+                break false
+            }
+            continue(i + 1)
+        }
+        if all_ro {
+            return allow_decision()
+        }
+    }
+    // 3. Config mode check
+    if ge_load_fractalpus_cfg(event.cwd) is .Some(cfg) {
+        if cfg.get_view_str("smartscripts") is .Some(ss) {
+            if ss.is_object() {
+                if ss.get_view("adhoc_interceptor") is .Some(ai) {
+                    if ai.is_object() {
+                        let mode = ascii_lower(ge_trim(val_get_str(ai, "mode")))
+                        if mode == "off" || mode == "advisory" {
+                            return allow_decision()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if event.cwd.is_empty() {
+        return allow_decision()
+    }
+    let ss_dir = join_path(event.cwd, ".ops/smartscripts")
+    if !fs_exists(ss_dir) {
+        return allow_decision()
+    }
+    let scrubbed_lo = ascii_lower(ge_scrub_msg_flags(event.command_line))
+
+    // 4A. Real SmartScript layout: capability_index.json + <slug>/active.json + <slug>/v<N>.manifest.json
+    let idx_path = join_path(ss_dir, "capability_index.json")
+    if ge_read_json_file_map(idx_path) is .Some(idx_map) {
+        if idx_map.get_view_str("skills") is .Some(skills_val) {
+            if skills_val.is_array() {
+                loop (i: u64 = 0) {
+                    if i >= skills_val.len() { break }
+                    if skills_val.at_view(i) is .Some(sk) {
+                        if sk.is_object() {
+                            let slug_raw = val_get_str(sk, "slug")
+                            let slug = ascii_lower(ge_trim(if !slug_raw.is_empty() { slug_raw } else { val_get_str(sk, "skill_id") }))
+                            let health = ascii_lower(ge_trim(val_get_str(sk, "health_state")))
+                            let act_ver_s = val_get_str(sk, "active_version")
+                            let act_ver = if !act_ver_s.is_empty() {
+                                ge_trim(act_ver_s)
+                            } else if sk.get_view("active_version") is .Some(av_v) {
+                                match av_v.as_u64() { .Some(n) => topo_u64_to_str(n), .None => "" }
+                            } else { "" }
+                            if !slug.is_empty() && health == "healthy" && !act_ver.is_empty() {
+                                let act_path = join_path(ss_dir, "$slug/active.json")
+                                if ge_read_json_file_map(act_path) is .Some(act_map) {
+                                    let file_ver_s = map_get_str(act_map, "active_version")
+                                    let file_ver = if !file_ver_s.is_empty() {
+                                        ge_trim(file_ver_s)
+                                    } else if act_map.get_view_str("active_version") is .Some(fv_v) {
+                                        match fv_v.as_u64() { .Some(n) => topo_u64_to_str(n), .None => "" }
+                                    } else { "" }
+                                    let ver_ok = !file_ver.is_empty() && file_ver == act_ver
+                                    if ver_ok {
+                                        let m_path = join_path(ss_dir, "$slug/v$act_ver.manifest.json")
+                                        if ge_read_json_file_map(m_path) is .Some(m_map) {
+                                            let enabled = map_get_bool(m_map, "enabled")
+                                            let degraded = map_get_bool(m_map, "degraded")
+                                            let rb_dis = map_get_bool(m_map, "rollback_disabled")
+                                            let fails = map_get_u64(m_map, "consecutive_failures")
+                                            let mh = ascii_lower(ge_trim(map_get_str(m_map, "health_state")))
+                                            let mh_ok = mh.is_empty() || mh == "healthy"
+                                            if enabled && !degraded && !rb_dis && fails == 0 && mh_ok {
+                                                if ge_matches_builtin_smartscript(slug, scrubbed_lo) {
+                                                    return deny_decision(
+                                                        "smartscript_adhoc_intercept",
+                                                        "[SMARTSCRIPT-GUARD] Ad-hoc command matches healthy SmartScript '$slug'. Invoke it instead, or bypass with `# allow-adhoc` / `FRACTALPUS_ALLOW_ADHOC=1`.",
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue(i + 1)
+                }
+            }
+        }
+    }
+
+    // 4B. Direct *.json SmartScript spec files (skipping capability_index.json)
+    let entries = try {
+        std.sys.Fs.list(ss_dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    for ent in entries {
+        let fname = ent.name.clone()
+        if !fname.ends_with(".json") || fname == "capability_index.json" {
+            continue
+        }
+        let fpath = join_path(ss_dir, fname)
+        if ge_read_json_file_map(fpath) is .Some(sm) {
+            let status = ascii_lower(ge_trim(map_get_str(sm, "status")))
+            if status != "active" {
+                continue
+            }
+            if map_get_bool(sm, "degraded") || map_get_bool(sm, "rollback_disabled") || map_get_u64(sm, "consecutive_failures") > 0 {
+                continue
+            }
+            let matched = false
+            let arr_keys = ["match_commands", "patterns", "triggers", "adhoc_patterns"]
+            for ak in arr_keys {
+                if sm.get_view_str(ak) is .Some(av) {
+                    if ge_val_array_matches_cmd(av, scrubbed_lo) {
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if !matched {
+                let cp = ascii_lower(ge_trim(map_get_str(sm, "command_prefix")))
+                if !cp.is_empty() && scrubbed_lo.contains(cp) {
+                    matched = true
+                }
+            }
+            if matched {
+                let s1 = ge_trim(map_get_str(sm, "slug"))
+                let s2 = ge_trim(map_get_str(sm, "name"))
+                let label = if !s1.is_empty() {
+                    s1
+                } else if !s2.is_empty() {
+                    s2
+                } else {
+                    ge_slice(fname, 0, fname.len() - 5)
+                }
+                return deny_decision(
+                    "smartscript_adhoc_intercept",
+                    "[SMARTSCRIPT-GUARD] Ad-hoc command matches active SmartScript '$label'. Invoke it instead, or bypass with `# allow-adhoc` / `FRACTALPUS_ALLOW_ADHOC=1`.",
+                )
+            }
+        }
+    }
+    allow_decision()
+}
+
+// ============================================================================
+// 7. Guard 6: L2 Delegation & Topology Ceiling + Tier-Skipping
+// ============================================================================
+
+priv fn ge_load_topo_cfg(cwd: str) -> GeTopoCfg needs { std.sys.Fs, std.sys.Random } {
+    let base = default_topo_config()
+    let cfg = GeTopoCfg {
+        enforce_topology_hook: base.enforce_topology_hook,
+        l2_strict: base.l2_strict,
+        l2_direct_edit_soft_limit: 0,
+    }
+    if ge_load_fractalpus_cfg(cwd) is .Some(root_cfg) {
+        if root_cfg.get_view_str("topology") is .Some(t) {
+            if t.is_object() {
+                cfg.enforce_topology_hook = val_get_bool_or(t, "enforce_topology_hook", cfg.enforce_topology_hook)
+                let mode = ascii_lower(ge_trim(val_get_str(t, "l2_enforce_mode")))
+                if mode == "soft" || mode == "advisory" || mode == "off" {
+                    cfg.l2_strict = false
+                } else if mode == "strict" {
+                    cfg.l2_strict = true
+                }
+                if t.get_view("l2_direct_edit_soft_limit") is .Some(sv) {
+                    if sv.as_u64() is .Some(lim) {
+                        cfg.l2_direct_edit_soft_limit = lim
+                    }
+                }
+            }
+        }
+    }
+    cfg
+}
+
+priv fn ge_is_readonly_exempt_role(role: str) -> bool {
+    let nr = ge_normalize_role(role)
+    nr == "architect" || nr == "reviewer" || nr == "planner"
+}
+
+priv fn ge_extract_level_flag_value(tokens: Vec<str>, start_idx: u64) -> str {
+    loop (i: u64 = start_idx) {
+        if i >= tokens.len() { break "" }
+        let raw = ascii_lower(ge_trim(strip_shell_quotes(tokens[i])))
+        if raw == "--level" || raw == "--leve" || raw == "--lev" {
+            if i + 1 < tokens.len() {
+                break ge_trim(strip_shell_quotes(tokens[i + 1]))
+            }
+            break ""
+        }
+        if raw.starts_with("--level=") {
+            break ge_trim(ge_slice(raw, 8, raw.len()))
+        }
+        if raw.starts_with("--leve=") {
+            break ge_trim(ge_slice(raw, 7, raw.len()))
+        }
+        if raw.starts_with("--lev=") {
+            break ge_trim(ge_slice(raw, 6, raw.len()))
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_is_l4_plus_value(raw_val: str) -> bool {
+    let lo = ascii_lower(ge_trim(raw_val))
+    if lo.is_empty() {
+        return false
+    }
+    let digits_str: str = if lo.starts_with("level-") || lo.starts_with("level_") || lo.starts_with("level ") {
+        ge_slice(lo, 6, lo.len())
+    } else if lo.starts_with("level") {
+        ge_slice(lo, 5, lo.len())
+    } else if lo.starts_with("l") {
+        ge_slice(lo, 1, lo.len())
+    } else {
+        lo
+    }
+    if ge_parse_u64_digits(digits_str) is .Some(n) {
+        return n >= 4
+    }
+    false
+}
+
+priv fn ge_check_l2_delegation_and_topology(
+    _root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    level: str,
+    role: str,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let cfg = ge_load_topo_cfg(event.cwd)
+    if !cfg.enforce_topology_hook {
+        return allow_decision()
+    }
+    let lvl = topo_normalize_level(level)
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    let nr = ge_normalize_role(role)
+
+    // 1. Hard L4+ ceiling FIRST at ALL levels (including L3!)
+    if topo_is_shell_tool(tool) && !event.command_line.is_empty() {
+        let segs = ge_split_cmd_segments(event.command_line)
+        loop (si: u64 = 0) {
+            if si >= segs.len() { break }
+            let tk = tokenize_shell_segment(segs[si])
+            if tk.ok && !tk.tokens.is_empty() && !ge_is_non_exec_segment(tk.tokens) {
+                if topo_has_forbidden_l4_plus_flag(segs[si]) {
+                    return deny_decision(
+                        "topology_l4_plus_ceiling",
+                        "[FRACTAL-TOPOLOGY GUARD] Hard L4+ ceiling violated (--level L4+ is forbidden).",
+                    )
+                }
+                let lv = ge_extract_level_flag_value(tk.tokens, 0)
+                if ge_is_l4_plus_value(lv) {
+                    return deny_decision(
+                        "topology_l4_plus_ceiling",
+                        "[FRACTAL-TOPOLOGY GUARD] Hard L4+ ceiling violated (--level '$lv' is forbidden).",
+                    )
+                }
+            }
+            continue(si + 1)
+        }
+    }
+
+    // 2. Direct edit tools (CoS & readonly roles are NOT exempt!)
+    if topo_is_direct_edit_tool(tool) {
+        let block_edits = lvl == "L0" || lvl == "L1" || (lvl == "L2" && cfg.l2_strict && cfg.l2_direct_edit_soft_limit == 0)
+        if block_edits {
+            for fp in event.file_paths {
+                if !topo_is_coordinator_allowed_path(fp) {
+                    return deny_decision(
+                        "topology_coordinator_direct_edit",
+                        "[FRACTAL-TOPOLOGY GUARD] Direct source edit on '$fp' is blocked at $lvl; delegate via fractalpus bus.",
+                    )
+                }
+            }
+        }
+    }
+
+    // 3. invoke_subagent restrictions at L0/L1/L2
+    if tool == "invoke_subagent" {
+        if lvl == "L0" || lvl == "L1" || lvl == "L2" {
+            let st = ascii_lower(ge_trim(event.subagent_type))
+            if st != "browser" && st != "image-generator" {
+                return deny_decision(
+                    "topology_subagent_restricted",
+                    "[FRACTAL-TOPOLOGY GUARD] invoke_subagent at $lvl allows only browser and image-generator (got '$st').",
+                )
+            }
+        }
+    }
+
+    // 4. swarm restrictions at L0/L1 and strict L2
+    if tool == "swarm" {
+        let act = ascii_lower(ge_trim(event.swarm_action))
+        if act == "add" || act == "title" || act == "status" || act == "models" {
+            if lvl == "L0" || lvl == "L1" || (lvl == "L2" && cfg.l2_strict) {
+                return deny_decision(
+                    "topology_swarm_restricted_to_l3",
+                    "[FRACTAL-TOPOLOGY GUARD] swarm($act) is restricted to L3; delegate via fractalpus bus.",
+                )
+            }
+        }
+    }
+
+    // 5. Shell tool tier-skipping on `fractalpus bus launch*` / `org_bus.py launch*`
+    if topo_is_shell_tool(tool) && !event.command_line.is_empty() {
+        let segs = ge_split_cmd_segments(event.command_line)
+        loop (si: u64 = 0) {
+            if si >= segs.len() { break }
+            let tk = tokenize_shell_segment(segs[si])
+            if tk.ok && !tk.tokens.is_empty() && !ge_is_non_exec_segment(tk.tokens) {
+                let start = ge_skip_leading_env_and_call_op(tk.tokens)
+                if start < tk.tokens.len() {
+                    let b = cmd_basename(tk.tokens[start])
+                    let seg_lo = ascii_lower(segs[si])
+                    let is_bus_launch = (b == "fractalpus" && seg_lo.contains(" bus "))
+                        || (seg_lo.contains("org_bus.py"))
+                    if is_bus_launch {
+                        let is_launch_op = seg_lo.contains("launch-one")
+                            || seg_lo.contains("launch-sniper")
+                            || seg_lo.contains("launch ")
+                            || seg_lo.contains("rotate-shift")
+                        let is_rotate = seg_lo.contains("rotate-shift")
+                        if is_launch_op {
+                            if lvl == "L3" || nr == "worker" {
+                                return deny_decision(
+                                    "topology_tier_skip",
+                                    "[FRACTAL-TOPOLOGY GUARD] L3/worker cannot launch bus shifts or rotate-shift.",
+                                )
+                            }
+                            let target_lvl = ge_normalize_level_auth(ge_extract_level_flag_value(tk.tokens, start))
+                            if lvl == "L0" && (target_lvl == "L2" || target_lvl == "L3") {
+                                return deny_decision(
+                                    "topology_tier_skip",
+                                    "[FRACTAL-TOPOLOGY GUARD] L0 cannot skip tiers to launch --level $target_lvl (launch L1).",
+                                )
+                            }
+                            if lvl == "L1" {
+                                if target_lvl == "L0" || target_lvl == "L3" {
+                                    return deny_decision(
+                                        "topology_tier_skip",
+                                        "[FRACTAL-TOPOLOGY GUARD] L1 cannot launch --level $target_lvl (launch L2).",
+                                    )
+                                }
+                                if target_lvl == "L1" && !is_rotate {
+                                    return deny_decision(
+                                        "topology_tier_skip",
+                                        "[FRACTAL-TOPOLOGY GUARD] L1 launching --level L1 requires rotate-shift.",
+                                    )
+                                }
+                            }
+                            if lvl == "L2" {
+                                if target_lvl == "L0" || target_lvl == "L1" {
+                                    return deny_decision(
+                                        "topology_tier_skip",
+                                        "[FRACTAL-TOPOLOGY GUARD] L2 cannot launch --level $target_lvl (launch L3).",
+                                    )
+                                }
+                                if target_lvl == "L2" && !is_rotate {
+                                    return deny_decision(
+                                        "topology_tier_skip",
+                                        "[FRACTAL-TOPOLOGY GUARD] L2 launching --level L2 requires rotate-shift.",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue(si + 1)
+        }
+    }
+
+    // 6. Honor CoS and read-only role exemptions on remaining checks (never bypasses above)
+    if is_cos_exempt_op(event, level, role) {
+        return allow_decision()
+    }
+    if ge_is_readonly_exempt_role(role) && topo_is_shell_tool(tool) {
+        return allow_decision()
+    }
+    allow_decision()
+}
+
+// ============================================================================
+// 8. Bucket-A Supplemental Gap Checks (NEVER bypassed by CoS/readonly!)
+// ============================================================================
+
+priv fn ge_is_file_tool_including_view(tool_lower: str) -> bool {
+    topo_is_direct_edit_tool(tool_lower)
+        || tool_lower == "view_file"
+        || tool_lower == "read_file"
+        || tool_lower == "read"
+        || tool_lower == "cat"
+        || tool_lower == "delete_file"
+}
+
+priv fn ge_bucket_a_supplement_check_path(raw_path: str, cwd: str) -> Option<PolicyDecision> {
+    let trimmed = ge_trim(raw_path)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let stripped = ge_strip_win_device_prefix(trimmed)
+    let after_drive: str = if stripped.len() >= 2 && is_ascii_alpha(stripped.byte(0)) && stripped.byte(1) == 58 {
+        ge_slice(stripped, 2, stripped.len())
+    } else {
+        stripped.clone()
+    }
+    // Check NTFS ADS (`:`) and Win32 reserved device names in every path segment
+    let segs = ge_split_slashes(after_drive)
+    for raw_seg in segs {
+        let seg_lo = ascii_lower(ge_trim(raw_seg))
+        if ge_contains_byte(seg_lo, 58) {
+            return .Some(deny_decision(
+                "safety_ads_path",
+                "[SAFETY-SUPPLEMENT] NTFS Alternate Data Stream path denied: '$raw_path'.",
+            ))
+        }
+        if ge_is_win32_reserved_name(seg_lo) {
+            return .Some(deny_decision(
+                "safety_win32_reserved_device",
+                "[SAFETY-SUPPLEMENT] Win32 reserved device name denied: '$raw_path'.",
+            ))
+        }
+    }
+    let norm = ge_normalize_path_lower(raw_path, cwd)
+    let base = ge_path_basename(norm)
+    let base_clean = ge_strip_trailing_dots_spaces(base)
+    if base_clean == ".env"
+        || base_clean == "id_rsa"
+        || base_clean == "id_ed25519"
+        || base_clean == "id_ecdsa"
+        || base_clean == "id_dsa"
+        || base_clean == "application_default_credentials.json"
+        || base_clean == "credentials.json"
+        || base_clean.ends_with(".pem")
+        || base_clean.ends_with(".key")
+        || base_clean.ends_with(".p12")
+        || base_clean.ends_with(".pfx")
+    {
+        return .Some(deny_decision(
+            "safety_forbidden_path_supplement",
+            "[SAFETY-SUPPLEMENT] Access to sensitive credential/key file denied: '$raw_path'.",
+        ))
+    }
+    if norm.contains("/.ssh/") || norm.ends_with("/.ssh") || norm == ".ssh" || norm.starts_with(".ssh/")
+        || norm.contains(".aws/credentials")
+        || norm.contains(".cul-capture.")
+        || norm.contains(".ops/captures")
+    {
+        return .Some(deny_decision(
+            "safety_forbidden_path_supplement",
+            "[SAFETY-SUPPLEMENT] Access to forbidden path denied: '$raw_path'.",
+        ))
+    }
+    .None
+}
+
+priv fn ge_bucket_a_supplement_contains_secret(text: str) -> bool {
+    let n = text.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        let b = text.byte(i)
+        if b == 45 {
+            if ge_starts_with_at_exact(text, i, "-----BEGIN ") {
+                let after = i + 11
+                if ge_starts_with_at_exact(text, after, "DSA PRIVATE KEY")
+                    || ge_starts_with_at_exact(text, after, "ENCRYPTED PRIVATE KEY")
+                    || ge_starts_with_at_exact(text, after, "PGP PRIVATE KEY BLOCK")
+                {
+                    break true
+                }
+            }
+        } else if b == 120 {
+            if ge_starts_with_at_exact(text, i, "xoxb-")
+                || ge_starts_with_at_exact(text, i, "xoxa-")
+                || ge_starts_with_at_exact(text, i, "xoxp-")
+                || ge_starts_with_at_exact(text, i, "xoxr-")
+                || ge_starts_with_at_exact(text, i, "xoxs-")
+            {
+                if ge_count_run_alnum_dash_under(text, i + 5) >= 10 {
+                    break true
+                }
+            }
+        } else if b == 65 {
+            if ge_starts_with_at_exact(text, i, "AKIA") {
+                if ge_count_run_upper_alnum(text, i + 4) >= 16 {
+                    break true
+                }
+            } else if ge_starts_with_at_exact(text, i, "AIza") {
+                if ge_count_run_alnum_dash_under(text, i + 4) >= 30 {
+                    break true
+                }
+            }
+        } else if b == 115 {
+            if ge_starts_with_at_exact(text, i, "sk-") {
+                if ge_count_run_alnum_dash_under(text, i + 3) >= 20 {
+                    break true
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_bucket_a_supplement_check_cmd(cmd: str) -> Option<PolicyDecision> {
+    if ge_bucket_a_supplement_contains_secret(cmd) {
+        return .Some(deny_decision(
+            "safety_inline_secret_supplement",
+            "[SAFETY-SUPPLEMENT] Inline secret/private key material detected in command.",
+        ))
+    }
+    let lo = ascii_lower(cmd)
+    if lo.contains(".env::$$data")
+        || lo.contains("id_rsa::$$data")
+        || lo.contains(".ops/captures")
+        || lo.contains(".ops\\captures")
+        || lo.contains(".cul-capture.")
+        || lo.contains(">.env")
+        || lo.contains("> .env")
+        || lo.contains("c:.env")
+    {
+        return .Some(deny_decision(
+            "safety_shell_sensitive_target",
+            "[SAFETY-SUPPLEMENT] Shell command accesses forbidden sensitive/capture target.",
+        ))
+    }
+    // Check `git push` safety across segments
+    let segs = ge_split_cmd_segments(cmd)
+    for seg in segs {
+        let tk = tokenize_shell_segment(seg)
+        if !tk.ok || tk.tokens.is_empty() {
+            continue
+        }
+        let start = ge_skip_leading_env_and_call_op(tk.tokens)
+        if start >= tk.tokens.len() {
+            continue
+        }
+        if cmd_basename(tk.tokens[start]) == "git" {
+            let gi = start + 1
+            while gi < tk.tokens.len() {
+                if tk.tokens[gi] == "-C" || tk.tokens[gi] == "-c" {
+                    gi += 2
+                    continue
+                }
+                break
+            }
+            if gi + 1 <= tk.tokens.len() && ascii_lower(strip_shell_quotes(tk.tokens[gi])) == "push" {
+                if ge_check_git_push_safe(tk.tokens, gi + 1) is .Some(why) {
+                    return .Some(deny_decision(
+                        "safety_git_push_supplement",
+                        "[SAFETY-SUPPLEMENT] Unsafe git push blocked: $why.",
+                    ))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ge_bucket_a_supplement_check(event: HookEvent) -> PolicyDecision {
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if ge_is_file_tool_including_view(tool) {
+        for fp in event.file_paths {
+            if ge_bucket_a_supplement_check_path(fp, event.cwd) is .Some(dec) {
+                return dec
+            }
+        }
+    }
+    for wc in event.write_contents {
+        if ge_bucket_a_supplement_contains_secret(wc) {
+            return deny_decision(
+                "safety_inline_secret_supplement",
+                "[SAFETY-SUPPLEMENT] Inline secret/private key material detected in write content.",
+            )
+        }
+    }
+    if topo_is_shell_tool(tool) && !event.command_line.is_empty() {
+        if ge_bucket_a_supplement_check_cmd(event.command_line) is .Some(dec) {
+            return dec
+        }
+    }
+    allow_decision()
+}
+
+// ============================================================================
+// 9. Exported: evaluate_extended_pre_tool (STRICT EVALUATION ORDER)
+// ============================================================================
+
+pub fn evaluate_extended_pre_tool(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    level: str,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    // 1. Bucket-A supplement (NEVER bypassed by CoS or readonly exemptions!)
+    let sup = ge_bucket_a_supplement_check(event)
+    if !sup.allow {
+        return sup
+    }
+    // 2. Schedule guard (Rev-55 hard block polling timers)
+    let sched = ge_check_schedule_guard(root, event, level)
+    if !sched.allow {
+        return sched
+    }
+    // 3. Contract lock (CID locks + SHA-256 manifest + unlock tokens)
+    let cl = ge_check_contract_lock(root, event)
+    if !cl.allow {
+        return cl
+    }
+    // 4. PR verify gate
+    let pr = ge_check_pr_verify_gate(root, event)
+    if !pr.allow {
+        return pr
+    }
+    // 5. L2 delegation & topology ceiling + tier-skipping
+    let role = resolve_caller_role(root, event)
+    let topo = ge_check_l2_delegation_and_topology(root, event, level, role)
+    if !topo.allow {
+        return topo
+    }
+    // 6. Narrowed SmartScript ad-hoc guard
+    let ss = ge_check_smartscript_adhoc_guard(root, event)
+    if !ss.allow {
+        return ss
+    }
+    allow_decision()
+}

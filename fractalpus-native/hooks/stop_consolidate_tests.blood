@@ -1,0 +1,232 @@
+namespace fractalpus_hooks
+
+// Zero-mock tests for stop_consolidate.blood using MemFs, Clock.Test, and Random.Fixed.
+
+priv fn sc_test_event(cwd: str) -> HookEvent {
+    let ev = empty_hook_event()
+    ev.cwd = cwd.clone()
+    ev
+}
+
+test "stop_consolidate: uninitialized repo returns empty object without creating .ops" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out_empty = evaluate_stop_consolidate(root, sc_test_event(""))
+        assert out_empty == "{}"
+
+        let out_missing = evaluate_stop_consolidate(root, sc_test_event("/uninit"))
+        assert out_missing == "{}"
+        assert !std.sys.Fs.exists("/uninit/.ops")?
+    }
+}
+
+test "stop_consolidate: no-op WAL emits effective false in capability ledger" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text(
+            "/repo/.ops/trajectory_wal.jsonl",
+            "{\"command\":\"git status\"}\n{\"command\":\"blood check\"}\n",
+        )?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"effective\":false")
+        assert out.contains("\"budget_exceeded\":false")
+        assert out.contains("\"promoted_count\":0")
+        assert out.contains("\"tier_b_queued_count\":0")
+        assert out.contains("\"scars_written_count\":0")
+
+        let ledger = std.sys.Fs.read_text("/repo/.ops/capability_ledger.jsonl")?
+        assert ledger.contains("\"organ\":\"stop_consolidate\"")
+        assert ledger.contains("\"effective\":false")
+    }
+}
+
+test "stop_consolidate: repeated tier_a commands promote idempotently" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text(
+            "/repo/.ops/trajectory_wal.jsonl",
+            "{\"command\":\"git status\"}\n{\"command\":\"  git   status;  \"}\n{\"command\":\"blood test\"}\n{\"command\":\"blood test\"}\n",
+        )?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out1 = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out1.contains("\"effective\":true")
+        assert out1.contains("\"promoted_count\":2")
+        assert out1.contains("\"tier_b_queued_count\":0")
+
+        let promos = std.sys.Fs.read_text("/repo/.ops/octopus_promotions.jsonl")?
+        assert promos.contains("\"tier\":\"tier_a\"")
+        assert promos.contains("git status")
+        assert promos.contains("blood test")
+
+        let listed = std.sys.Fs.list("/repo/.ops/smartscripts")?
+        assert listed.len() == 2
+
+        let out2 = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out2.contains("\"effective\":false")
+        assert out2.contains("\"promoted_count\":0")
+        let promos2 = std.sys.Fs.read_text("/repo/.ops/octopus_promotions.jsonl")?
+        let promo_lines: u64 = 0
+        for line in promos2.lines() {
+            if !line.trim().is_empty() {
+                promo_lines += 1
+            }
+        }
+        assert promo_lines == 2
+    }
+}
+
+test "stop_consolidate: unsafe repeated commands queue to tier_b deduplicated" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let lines = "{\"command\":\"git push origin main\"}\n{\"command\":\"git push origin main\"}\n{\"command\":\"rm -rf foo\"}\n{\"command\":\"rm -rf foo\"}\n{\"command\":\"git status; whoami\"}\n{\"command\":\"git status; whoami\"}\n{\"command\":\"curl https://example.com\"}\n{\"command\":\"curl https://example.com\"}\n"
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", lines)?
+
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out1 = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out1.contains("\"effective\":true")
+        assert out1.contains("\"promoted_count\":0")
+        assert out1.contains("\"tier_b_queued_count\":4")
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+
+        let queue1 = std.sys.Fs.read_text("/repo/.ops/octopus_pending_tier_b.jsonl")?
+        assert queue1.contains("git push origin main")
+        assert queue1.contains("rm -rf foo")
+        assert queue1.contains("git status; whoami")
+        assert queue1.contains("curl https://example.com")
+
+        let out2 = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out2.contains("\"effective\":false")
+        assert out2.contains("\"tier_b_queued_count\":0")
+        let queue2 = std.sys.Fs.read_text("/repo/.ops/octopus_pending_tier_b.jsonl")?
+        let q_lines: u64 = 0
+        for line in queue2.lines() {
+            if !line.trim().is_empty() {
+                q_lines += 1
+            }
+        }
+        assert q_lines == 4
+    }
+}
+
+test "stop_consolidate: redacted scars written to graveyard and deduplicated" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let p_ghp = "ghp_"
+        let p_sk = "sk-"
+        let p_pw = "password="
+        let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+        let fake_sk = "${p_sk}proj-abcdefghijklmnop12345678"
+        let fake_pw = "${p_pw}supersecret99"
+        let wal = "{\"status\":\"error\",\"command\":\"git fetch\",\"stderr\":\"auth failed $fake_ghp\"}\n{\"decision\":\"deny\",\"reason\":\"blocked token $fake_sk\"}\n{\"exit_code\":2,\"error\":\"bad login $fake_pw\"}\n"
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", wal)?
+
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out1 = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out1.contains("\"effective\":true")
+        assert out1.contains("\"scars_written_count\":3")
+
+        let graveyard = std.sys.Fs.read_text("/repo/.ops/graveyard.jsonl")?
+        assert !graveyard.contains(fake_ghp)
+        assert !graveyard.contains(fake_sk)
+        assert !graveyard.contains("supersecret99")
+        assert graveyard.contains("[REDACTED")
+
+        let out2 = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out2.contains("\"effective\":false")
+        assert out2.contains("\"scars_written_count\":0")
+    }
+}
+
+test "stop_consolidate: deterministic deadline aborts cleanly with budget_exceeded true" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 200_000_000 })
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text(
+            "/repo/.ops/trajectory_wal.jsonl",
+            "{\"command\":\"git status\"}\n{\"command\":\"git status\"}\n{\"status\":\"error\",\"error\":\"boom\"}\n",
+        )?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"budget_exceeded\":true")
+        assert out.contains("\"rollup_written\":false")
+        assert !std.sys.Fs.exists("/repo/.ops/octopus_stop_rollup.json")?
+        assert !std.sys.Fs.exists("/repo/.ops/graveyard.jsonl")?
+    }
+}
+
+test "stop_consolidate: consent gating unasked declined and granted" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+
+        let out_missing = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out_missing.contains("\"federation_consent_state\":\"unasked\"")
+        assert out_missing.contains("\"federation_allowed\":false")
+        assert out_missing.contains("\"federation_emitted\":false")
+        assert out_missing.contains("\"local_only\":true")
+
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"federation\":{\"consent_state\":\"declined\"}}")?
+        let out_declined = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out_declined.contains("\"federation_consent_state\":\"declined\"")
+        assert out_declined.contains("\"federation_allowed\":false")
+        assert out_declined.contains("\"federation_emitted\":false")
+
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"federation\":{\"consent_state\":\"granted\"}}")?
+        let out_granted = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out_granted.contains("\"federation_consent_state\":\"granted\"")
+        assert out_granted.contains("\"federation_allowed\":true")
+        assert out_granted.contains("\"federation_emitted\":false")
+        assert out_granted.contains("\"local_only\":true")
+    }
+}
+
+test "stop_consolidate: bounded WAL handles BOM CRLF malformed and oversized tail safely" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let buf = std.bytes.Bytes.new()
+        // UTF-8 BOM
+        buf.push_byte(239)
+        buf.push_byte(187)
+        buf.push_byte(191)
+        // Old repeated commands that should be truncated out by >256 lines bound
+        loop (i: u64 = 0) {
+            if i >= 270 {
+                break
+            }
+            buf.push_str("{\"command\":\"git diff\"}\r\n")
+            continue(i + 1)
+        }
+        // Oversized padding to exceed 256 KB
+        let pad_line = "{\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\r\n"
+        loop (j: u64 = 0) {
+            if buf.len() > 270_000 {
+                break
+            }
+            buf.push_str(pad_line)
+            continue(j + 1)
+        }
+        buf.push_str("{malformed-json\r\n")
+        buf.push_str("{\"command\":\"git status\"}\r\n")
+        buf.push_str("{\"command\":\"git status\"}\r\n")
+
+        let wal_str = buf.to_str() ?? ""
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", wal_str)?
+
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"budget_exceeded\":false")
+        assert out.contains("\"effective\":true")
+        assert out.contains("\"promoted_count\":1")
+        let promos = std.sys.Fs.read_text("/repo/.ops/octopus_promotions.jsonl")?
+        assert promos.contains("git status")
+        assert !promos.contains("git diff")
+    }
+}

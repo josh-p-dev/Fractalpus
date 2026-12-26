@@ -1,0 +1,1121 @@
+namespace fractalpus_hooks
+
+// Native Blood PostToolUse JIT SmartScript WAL capture & >=2x motif distiller (BB-1D).
+// Bounded strictly to Fs, Clock, and Random (zero Net, Process, Stdio, Unsafe, or FFI).
+// Uses std.SecureMap for all untrusted keys and FNV-1a 64-bit for deterministic slugs.
+
+const JW_WAL_MAX_BYTES: u64 = 2097152
+const JW_WAL_KEEP_BYTES: u64 = 1048576
+const JW_TAIL_MAX_BYTES: u64 = 65536
+const JW_TAIL_MAX_LINES: u64 = 250
+const JW_CMD_MAX_LEN: u64 = 512
+const JW_MOTIF_MAX_LEN: u64 = 240
+const JW_SLUG_PREFIX_MAX: u64 = 48
+
+@derive(Copy)
+priv struct JwErrorInfo {
+    is_error: bool,
+    exit_code: i64,
+}
+
+priv struct JwRedacted {
+    text: str,
+    had_secret: bool,
+}
+
+priv fn jw_is_shell_tool(tool_name: str) -> bool {
+    let lo = ascii_lower(tool_name.trim())
+    lo == "run_command"
+        || lo == "bash"
+        || lo == "execute_command"
+        || lo == "shell"
+        || lo == "powershell"
+        || lo == "pwsh"
+        || lo == "cmd"
+        || lo == "exec_command"
+        || lo == "terminal"
+}
+
+priv fn jw_is_hex_byte(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn jw_is_aws_key_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || is_ascii_digit(b)
+}
+
+priv fn jw_is_slack_token_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45
+}
+
+priv fn jw_is_hf_token_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95
+}
+
+priv fn jw_is_path_stop(b: u8) -> bool {
+    is_ascii_space(b) || b == 34 || b == 39 || b == 59 || b == 44
+        || b == 41 || b == 93 || b == 125 || b == 60 || b == 62 || b == 124
+}
+
+priv fn jw_is_num_delim(b: u8) -> bool {
+    is_ascii_space(b) || b == 61 || b == 47 || b == 92 || b == 44
+        || b == 58 || b == 59 || b == 40 || b == 41 || b == 91 || b == 93
+        || b == 123 || b == 125 || b == 34 || b == 39 || b == 45 || b == 46
+}
+
+priv fn jw_try_match_aws_key(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
+        return .None
+    }
+    let n = s.len()
+    if pos + 20 > n {
+        return .None
+    }
+    if !post_match_at(s, pos, "AKIA") && !post_match_at(s, pos, "ASIA") {
+        return .None
+    }
+    let start = pos + 4
+    let end: u64 = loop (i: u64 = start) {
+        if i >= n { break i }
+        if !jw_is_aws_key_char(s.byte(i)) { break i }
+        continue(i + 1)
+    }
+    if end >= pos + 20 {
+        return .Some(end)
+    }
+    .None
+}
+
+priv fn jw_try_match_slack_token(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
+        return .None
+    }
+    let prefixes = ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"]
+    let n = s.len()
+    for pref in prefixes {
+        if post_match_at(s, pos, pref) {
+            let after = pos + pref.len()
+            let end: u64 = loop (i: u64 = after) {
+                if i >= n { break i }
+                if !jw_is_slack_token_char(s.byte(i)) { break i }
+                continue(i + 1)
+            }
+            if end >= after + 8 {
+                return .Some(end)
+            }
+        }
+    }
+    .None
+}
+
+priv fn jw_try_match_hf_token(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
+        return .None
+    }
+    if !post_match_at(s, pos, "hf_") {
+        return .None
+    }
+    let after = pos + 3
+    let n = s.len()
+    let end: u64 = loop (i: u64 = after) {
+        if i >= n { break i }
+        if !jw_is_hf_token_char(s.byte(i)) { break i }
+        continue(i + 1)
+    }
+    if end >= after + 16 {
+        return .Some(end)
+    }
+    .None
+}
+
+/// Belt-and-suspenders secret redaction wrapper calling existing `redact_secrets`
+/// and additionally redacting AWS (`AKIA`/`ASIA`), Slack (`xox[baprs]-`), and
+/// HuggingFace (`hf_`) tokens while tracking `had_secret: bool`.
+priv fn jw_redact_secrets(text: str, max_len: u64) -> JwRedacted {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let matched_extra = false
+
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if jw_try_match_aws_key(text, i) is .Some(next_i) {
+            out.push_str("[REDACTED_AWS_KEY]")
+            matched_extra = true
+            continue(next_i)
+        }
+        if jw_try_match_slack_token(text, i) is .Some(next_i) {
+            out.push_str("[REDACTED_SLACK_TOKEN]")
+            matched_extra = true
+            continue(next_i)
+        }
+        if jw_try_match_hf_token(text, i) is .Some(next_i) {
+            out.push_str("[REDACTED_HF_TOKEN]")
+            matched_extra = true
+            continue(next_i)
+        }
+        out.push_byte(text.byte(i))
+        continue(i + 1)
+    }
+
+    let pass1 = out.to_str() ?? ""
+    let pass2_untrunc = redact_secrets(pass1, 0)
+    let had_secret = matched_extra || pass2_untrunc != pass1
+
+    let final_text: str = if max_len > 0 && pass2_untrunc.len() > max_len {
+        if max_len > 3 {
+            let cut = pass2_untrunc.floor_char_boundary(max_len - 3)
+            let head: view str = pass2_untrunc[0..cut]
+            let trunc = std.bytes.Bytes.with_capacity(max_len)
+            trunc.push_str(head)
+            trunc.push_str("...")
+            trunc.to_str() ?? ""
+        } else {
+            let cut = pass2_untrunc.floor_char_boundary(max_len)
+            let head: view str = pass2_untrunc[0..cut]
+            head.to_owned()
+        }
+    } else {
+        pass2_untrunc
+    }
+
+    JwRedacted {
+        text: final_text,
+        had_secret: had_secret,
+    }
+}
+
+priv fn jw_try_match_uuid(s: str, pos: u64) -> Option<u64> {
+    if pos + 36 > s.len() {
+        return .None
+    }
+    if pos > 0 && is_ascii_alnum(s.byte(pos - 1)) {
+        return .None
+    }
+    if pos + 36 < s.len() && is_ascii_alnum(s.byte(pos + 36)) {
+        return .None
+    }
+    loop (i: u64 = 0) {
+        if i >= 36 { break .Some(pos + 36) }
+        let b = s.byte(pos + i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { break .None }
+        } else {
+            if !jw_is_hex_byte(b) { break .None }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn jw_try_match_iso_ts(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos + 19 > n {
+        return .None
+    }
+    if pos > 0 && is_ascii_digit(s.byte(pos - 1)) {
+        return .None
+    }
+    // YYYY-MM-DD[T ]HH:MM:SS
+    let ok_head = is_ascii_digit(s.byte(pos))
+        && is_ascii_digit(s.byte(pos + 1))
+        && is_ascii_digit(s.byte(pos + 2))
+        && is_ascii_digit(s.byte(pos + 3))
+        && s.byte(pos + 4) == 45
+        && is_ascii_digit(s.byte(pos + 5))
+        && is_ascii_digit(s.byte(pos + 6))
+        && s.byte(pos + 7) == 45
+        && is_ascii_digit(s.byte(pos + 8))
+        && is_ascii_digit(s.byte(pos + 9))
+        && (s.byte(pos + 10) == 84 || s.byte(pos + 10) == 116 || s.byte(pos + 10) == 32)
+        && is_ascii_digit(s.byte(pos + 11))
+        && is_ascii_digit(s.byte(pos + 12))
+        && s.byte(pos + 13) == 58
+        && is_ascii_digit(s.byte(pos + 14))
+        && is_ascii_digit(s.byte(pos + 15))
+        && s.byte(pos + 16) == 58
+        && is_ascii_digit(s.byte(pos + 17))
+        && is_ascii_digit(s.byte(pos + 18))
+    if !ok_head {
+        return .None
+    }
+    let idx: u64 = pos + 19
+    if idx < n && s.byte(idx) == 46 {
+        idx = loop (j: u64 = idx + 1) {
+            if j >= n { break j }
+            if !is_ascii_digit(s.byte(j)) { break j }
+            continue(j + 1)
+        }
+    }
+    if idx < n && (s.byte(idx) == 90 || s.byte(idx) == 122) {
+        return .Some(idx + 1)
+    }
+    if idx + 6 <= n && (s.byte(idx) == 43 || s.byte(idx) == 45)
+        && is_ascii_digit(s.byte(idx + 1)) && is_ascii_digit(s.byte(idx + 2))
+        && s.byte(idx + 3) == 58
+        && is_ascii_digit(s.byte(idx + 4)) && is_ascii_digit(s.byte(idx + 5)) {
+        return .Some(idx + 6)
+    }
+    .Some(idx)
+}
+
+priv fn jw_try_match_temp_path(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos > 0 && !jw_is_path_stop(s.byte(pos - 1)) && s.byte(pos - 1) != 61 {
+        return .None
+    }
+    if post_match_at_ci(s, pos, "/tmp/") {
+        let end: u64 = loop (j: u64 = pos + 5) {
+            if j >= n || jw_is_path_stop(s.byte(j)) { break j }
+            continue(j + 1)
+        }
+        return .Some(end)
+    }
+    if pos + 3 < n && is_ascii_alpha(s.byte(pos)) && s.byte(pos + 1) == 58
+        && (s.byte(pos + 2) == 92 || s.byte(pos + 2) == 47) {
+        let scan_end: u64 = loop (j: u64 = pos + 3) {
+            if j >= n || jw_is_path_stop(s.byte(j)) { break j }
+            continue(j + 1)
+        }
+        let seg: view str = s[pos..scan_end]
+        let seg_lo = ascii_lower(seg.to_owned())
+        if seg_lo.contains("\\temp\\") || seg_lo.contains("/temp/") {
+            return .Some(scan_end)
+        }
+    }
+    if post_match_at_ci(s, pos, "appdata\\local\\temp\\")
+        || post_match_at_ci(s, pos, "appdata/local/temp/") {
+        let end: u64 = loop (j: u64 = pos + 19) {
+            if j >= n || jw_is_path_stop(s.byte(j)) { break j }
+            continue(j + 1)
+        }
+        return .Some(end)
+    }
+    .None
+}
+
+priv fn jw_try_match_hex_hash(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 && is_ascii_alnum(s.byte(pos - 1)) {
+        return .None
+    }
+    let n = s.len()
+    let end: u64 = loop (j: u64 = pos) {
+        if j >= n || !jw_is_hex_byte(s.byte(j)) { break j }
+        continue(j + 1)
+    }
+    if end - pos >= 8 && (end >= n || !is_ascii_alnum(s.byte(end))) {
+        return .Some(end)
+    }
+    .None
+}
+
+priv fn jw_try_match_hash_line(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos + 3 > n || s.byte(pos) != 35 {
+        return .None
+    }
+    let ch = s.byte(pos + 1)
+    if ch != 76 && ch != 108 {
+        return .None
+    }
+    if !is_ascii_digit(s.byte(pos + 2)) {
+        return .None
+    }
+    let end: u64 = loop (j: u64 = pos + 2) {
+        if j >= n || !is_ascii_digit(s.byte(j)) { break j }
+        continue(j + 1)
+    }
+    .Some(end)
+}
+
+priv fn jw_try_match_word_line(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos > 0 && is_word_byte(s.byte(pos - 1)) {
+        return .None
+    }
+    if !post_match_at_ci(s, pos, "line ") {
+        return .None
+    }
+    let dstart = pos + 5
+    if dstart >= n || !is_ascii_digit(s.byte(dstart)) {
+        return .None
+    }
+    let end: u64 = loop (j: u64 = dstart) {
+        if j >= n || !is_ascii_digit(s.byte(j)) { break j }
+        continue(j + 1)
+    }
+    if end < n && is_ascii_alpha(s.byte(end)) {
+        return .None
+    }
+    .Some(end)
+}
+
+priv fn jw_try_match_colon_line(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos == 0 || pos + 1 >= n || s.byte(pos) != 58 {
+        return .None
+    }
+    if is_ascii_space(s.byte(pos - 1)) || !is_ascii_digit(s.byte(pos + 1)) {
+        return .None
+    }
+    let end: u64 = loop (j: u64 = pos + 1) {
+        if j >= n || !is_ascii_digit(s.byte(j)) { break j }
+        continue(j + 1)
+    }
+    if end < n && is_ascii_alpha(s.byte(end)) {
+        return .None
+    }
+    .Some(end)
+}
+
+priv fn jw_try_match_num_id(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos >= n || !is_ascii_digit(s.byte(pos)) {
+        return .None
+    }
+    if pos > 0 && !jw_is_num_delim(s.byte(pos - 1)) {
+        return .None
+    }
+    let end: u64 = loop (j: u64 = pos) {
+        if j >= n || !is_ascii_digit(s.byte(j)) { break j }
+        continue(j + 1)
+    }
+    if end < n && !jw_is_num_delim(s.byte(end)) {
+        return .None
+    }
+    .Some(end)
+}
+
+/// Deterministically normalize volatile arguments (ISO timestamps, UUIDs, long hex hashes,
+/// temp paths, line numbers, standalone numeric IDs, whitespace) into a stable motif key.
+priv fn jw_normalize_motif_key(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let n = trimmed.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_space = true
+
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = trimmed.byte(i)
+        if is_ascii_space(b) {
+            if !prev_space {
+                out.push_byte(32)
+                prev_space = true
+            }
+            continue(i + 1)
+        }
+        if jw_try_match_iso_ts(trimmed, i) is .Some(next_i) {
+            out.push_str("<TS>")
+            prev_space = false
+            continue(next_i)
+        }
+        if jw_try_match_uuid(trimmed, i) is .Some(next_i) {
+            out.push_str("<UUID>")
+            prev_space = false
+            continue(next_i)
+        }
+        if jw_try_match_temp_path(trimmed, i) is .Some(next_i) {
+            out.push_str("<TMP>")
+            prev_space = false
+            continue(next_i)
+        }
+        if jw_try_match_hash_line(trimmed, i) is .Some(next_i) {
+            out.push_str("#L<N>")
+            prev_space = false
+            continue(next_i)
+        }
+        if jw_try_match_word_line(trimmed, i) is .Some(next_i) {
+            out.push_str("line <N>")
+            prev_space = false
+            continue(next_i)
+        }
+        if jw_try_match_colon_line(trimmed, i) is .Some(next_i) {
+            out.push_str(":<N>")
+            prev_space = false
+            continue(next_i)
+        }
+        if jw_try_match_hex_hash(trimmed, i) is .Some(next_i) {
+            out.push_str("<HEX>")
+            prev_space = false
+            continue(next_i)
+        }
+        if jw_try_match_num_id(trimmed, i) is .Some(next_i) {
+            out.push_str("<N>")
+            prev_space = false
+            continue(next_i)
+        }
+        out.push_byte(ascii_lower_byte(b))
+        prev_space = false
+        continue(i + 1)
+    }
+
+    let s = (out.to_str() ?? "").trim()
+    if s.len() > JW_MOTIF_MAX_LEN {
+        let cut = s.floor_char_boundary(JW_MOTIF_MAX_LEN)
+        let head: view str = s[0..cut]
+        return head.to_owned()
+    }
+    s
+}
+
+@overflow(wrap)
+priv fn jw_fnv1a_64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    let n = s.len()
+    loop (i: u64 = 0, acc: u64 = h) {
+        if i >= n { break acc }
+        let x: u64 = acc ^ s.byte(i).to_u64()
+        continue(i + 1, x * prime)
+    }
+}
+
+priv fn jw_hex_nibble(v: u8) -> u8 {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+priv fn jw_u64_to_hex12(val: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(12)
+    loop (i: u64 = 0) {
+        if i >= 12 { break }
+        let shift: u64 = (11 - i) * 4
+        let nib: u8 = ((val >> shift) & 15).to_u8()
+        out.push_byte(jw_hex_nibble(nib))
+        continue(i + 1)
+    }
+    out.to_str() ?? "000000000000"
+}
+
+/// Safe deterministic slug: `[a-z0-9_-]`, up to 48-char prefix + `-<12-hex-fnv1a>`.
+priv fn jw_slug_from_motif(motif: str) -> str {
+    let n = motif.len()
+    let pref = std.bytes.Bytes.with_capacity(JW_SLUG_PREFIX_MAX)
+    let prev_dash = true
+
+    loop (i: u64 = 0) {
+        if i >= n || pref.len() >= JW_SLUG_PREFIX_MAX { break }
+        let b = ascii_lower_byte(motif.byte(i))
+        if is_ascii_alnum(b) || b == 95 {
+            pref.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash {
+            pref.push_byte(45)
+            prev_dash = true
+        }
+        continue(i + 1)
+    }
+
+    let raw_pref = pref.to_str() ?? ""
+    let p_end: u64 = loop (j: u64 = raw_pref.len()) {
+        if j == 0 { break 0 }
+        let b = raw_pref.byte(j - 1)
+        if b == 45 || b == 95 { continue(j - 1) }
+        break j
+    }
+    let clean_pref: view str = raw_pref[0..p_end]
+    let hash_hex = jw_u64_to_hex12(jw_fnv1a_64(motif))
+    if clean_pref.is_empty() {
+        return "motif-$hash_hex"
+    }
+    "$clean_pref-$hash_hex"
+}
+
+priv fn jw_check_error_obj(obj: std.json.Value) -> JwErrorInfo {
+    let err_flag = false
+    let code: i64 = 0
+
+    if obj.get_view("is_error") is .Some(v) {
+        if v.as_bool() ?? false {
+            err_flag = true
+        }
+    }
+    let code_keys = ["exit_code", "returncode", "exitCode"]
+    for ck in code_keys {
+        if obj.get_view(ck) is .Some(v) {
+            if v.as_i64() is .Some(iv) {
+                code = iv
+                if iv != 0 {
+                    err_flag = true
+                }
+                break
+            }
+            if v.as_u64() is .Some(uv) {
+                code = uv.to_i64()
+                if uv != 0 {
+                    err_flag = true
+                }
+                break
+            }
+        }
+    }
+    if obj.get_view("status") is .Some(v) {
+        if v.as_str_view() is .Some(sv) {
+            let st = ascii_lower(sv.trim())
+            if st == "error" || st == "failed" || st == "failure" || st == "err" || st == "nonzero" {
+                err_flag = true
+            }
+        }
+    }
+    if obj.get_view("error") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if b {
+                err_flag = true
+            }
+        } else if v.as_str_view() is .Some(sv) {
+            if !sv.trim().is_empty() {
+                err_flag = true
+            }
+        } else if v.is_object() {
+            err_flag = true
+        }
+    }
+    JwErrorInfo {
+        is_error: err_flag,
+        exit_code: code,
+    }
+}
+
+priv fn jw_detect_error(root: std.SecureMap<str, std.json.Value>) -> JwErrorInfo {
+    let err_flag = false
+    let code: i64 = 0
+
+    if root.get_view_str("is_error") is .Some(v) {
+        if v.as_bool() ?? false {
+            err_flag = true
+        }
+    }
+    let code_keys = ["exit_code", "returncode", "exitCode"]
+    for ck in code_keys {
+        if root.get_view_str(ck) is .Some(v) {
+            if v.as_i64() is .Some(iv) {
+                code = iv
+                if iv != 0 {
+                    err_flag = true
+                }
+                break
+            }
+            if v.as_u64() is .Some(uv) {
+                code = uv.to_i64()
+                if uv != 0 {
+                    err_flag = true
+                }
+                break
+            }
+        }
+    }
+    if root.get_view_str("status") is .Some(v) {
+        if v.as_str_view() is .Some(sv) {
+            let st = ascii_lower(sv.trim())
+            if st == "error" || st == "failed" || st == "failure" || st == "err" || st == "nonzero" {
+                err_flag = true
+            }
+        }
+    }
+    if root.get_view_str("error") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if b {
+                err_flag = true
+            }
+        } else if v.as_str_view() is .Some(sv) {
+            if !sv.trim().is_empty() {
+                err_flag = true
+            }
+        } else if v.is_object() {
+            err_flag = true
+        }
+    }
+
+    let result_keys = [
+        "toolResult", "tool_result", "tool_response", "tool_output", "response", "result", "output",
+    ]
+    for rk in result_keys {
+        if root.get_view_str(rk) is .Some(rv) {
+            if rv.is_object() {
+                let sub = jw_check_error_obj(rv)
+                if sub.is_error {
+                    err_flag = true
+                }
+                if code == 0 && sub.exit_code != 0 {
+                    code = sub.exit_code
+                }
+            }
+        }
+    }
+
+    JwErrorInfo {
+        is_error: err_flag,
+        exit_code: code,
+    }
+}
+
+priv fn jw_extract_raw_summary(event: HookEvent) -> str {
+    let cmd = event.command_line.trim()
+    if !cmd.is_empty() {
+        return cmd
+    }
+    if !event.file_paths.is_empty() {
+        let out = std.bytes.Bytes.new()
+        let n = event.file_paths.len()
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            if i > 0 {
+                out.push_str(", ")
+            }
+            out.push_str(event.file_paths[i])
+            continue(i + 1)
+        }
+        let joined = (out.to_str() ?? "").trim()
+        if !joined.is_empty() {
+            return joined
+        }
+    }
+    event.tool_name.trim()
+}
+
+priv fn jw_has_word_token(lo: str, tok: str) -> bool {
+    let n = lo.len()
+    let tlen = tok.len()
+    if tlen == 0 || tlen > n {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + tlen > n { break false }
+        if post_match_at(lo, i, tok) {
+            let left_ok = i == 0 || !is_word_byte(lo.byte(i - 1))
+            let right_idx = i + tlen
+            let right_ok = right_idx >= n || !is_word_byte(lo.byte(right_idx))
+            if left_ok && right_ok {
+                break true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn jw_matches_allowlist_prefix(lo: str) -> bool {
+    let prefixes = [
+        "git status", "git diff", "git log", "pytest",
+        "blood check", "blood lint", "blood test", "blood build",
+        "cargo check", "cargo test", "cargo clippy",
+        "npm test", "pnpm test", "go test",
+        "ruff check", "mypy",
+        "ls", "dir", "get-childitem", "get-content",
+        "cat", "head", "tail", "rg", "grep", "select-string",
+    ]
+    let n = lo.len()
+    for p in prefixes {
+        if lo.starts_with(p) {
+            let plen = p.len()
+            if n == plen || is_ascii_space(lo.byte(plen)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Fail-closed Tier-A safety check. Returns true ONLY when every single safety law holds.
+priv fn jw_is_tier_a_safe(
+    is_shell_tool: bool,
+    cmd: str,
+    is_error: bool,
+    had_secret: bool,
+) -> bool {
+    if !is_shell_tool || is_error || had_secret {
+        return false
+    }
+    let trimmed = cmd.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let lo = ascii_lower(trimmed)
+
+    // Shell redirects or pipe-to-shell
+    if lo.contains(">") || lo.contains("| sh") || lo.contains("|sh")
+        || lo.contains("| bash") || lo.contains("|bash")
+        || lo.contains("| iex") || lo.contains("|iex") {
+        return false
+    }
+
+    // Forbidden paths
+    let forbidden_paths = [
+        ".env", ".ssh", "id_rsa", "id_ed25519", "credentials.json",
+        "secrets/", "secrets\\", ".aws", ".netrc", ".npmrc", ".pypirc",
+        ".pem", ".key",
+    ]
+    for fp in forbidden_paths {
+        if lo.contains(fp) {
+            return false
+        }
+    }
+
+    // Destructive / mutating / external / network phrases
+    let bad_phrases = [
+        "git push", "git reset", "git clean", "git rebase", "git commit", "git merge",
+        "npm publish", "pip install", "cargo publish",
+        "drop ", "delete ",
+        "remove-item", "invoke-expression", "invoke-webrequest",
+    ]
+    for bp in bad_phrases {
+        if lo.contains(bp) {
+            return false
+        }
+    }
+
+    // Destructive / mutating / network single-word commands
+    let bad_words = [
+        "rm", "del", "rd", "rmdir", "mv", "cp",
+        "curl", "wget", "iwr", "iex",
+        "eval", "exec", "chmod", "chown", "sudo",
+        "aws", "gcloud", "az",
+    ]
+    for bw in bad_words {
+        if jw_has_word_token(lo, bw) {
+            return false
+        }
+    }
+
+    jw_matches_allowlist_prefix(lo)
+}
+
+priv fn jw_trim_wal_if_needed(existing: str) -> str {
+    let n = existing.len()
+    if n <= JW_WAL_MAX_BYTES {
+        return existing.clone()
+    }
+    let target_start = n - JW_WAL_KEEP_BYTES
+    let safe_start = existing.floor_char_boundary(target_start)
+    let cut: u64 = loop (i: u64 = safe_start) {
+        if i >= n { break n }
+        if existing.byte(i) == 10 {
+            break i + 1
+        }
+        continue(i + 1)
+    }
+    if cut >= n {
+        return ""
+    }
+    let tail: view str = existing[cut..n]
+    tail.to_owned()
+}
+
+priv fn jw_tail_slice(wal: str) -> view str {
+    let n = wal.len()
+    if n <= JW_TAIL_MAX_BYTES {
+        return wal[0..n]
+    }
+    let target_start = n - JW_TAIL_MAX_BYTES
+    let safe_start = wal.floor_char_boundary(target_start)
+    let cut: u64 = loop (i: u64 = safe_start) {
+        if i >= n { break n }
+        if wal.byte(i) == 10 {
+            break i + 1
+        }
+        continue(i + 1)
+    }
+    if cut >= n {
+        return wal[n..n]
+    }
+    wal[cut..n]
+}
+
+priv fn jw_count_motif_in_wal(wal: str, target_motif: str) -> u64 needs { std.sys.Random } {
+    if target_motif.is_empty() {
+        return 0
+    }
+    let counts_res: Option<std.SecureMap<str, u64>> = try {
+        .Some(std.SecureMap.new<str, u64>()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(counts) = counts_res else { return 0 }
+
+    let tail_v: view str = jw_tail_slice(wal)
+    let lines = tail_v.to_owned().lines()
+    let total_lines = lines.len()
+    let start_idx: u64 = if total_lines > JW_TAIL_MAX_LINES {
+        total_lines - JW_TAIL_MAX_LINES
+    } else {
+        0
+    }
+
+    loop (i: u64 = start_idx) {
+        if i >= total_lines { break }
+        let trimmed = lines[i].trim()
+        if !trimmed.is_empty() {
+            let parsed: Option<std.json.Value> = try {
+                .Some(std.json.Value.parse(trimmed)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if parsed is .Some(obj) {
+                if obj.is_object() {
+                    let mk = val_get_str(obj, "motif_key")
+                    if !mk.is_empty() {
+                        let prev = counts.get_cloned_str(mk) ?? 0
+                        counts.insert(move mk, prev + 1)
+                    }
+                }
+            }
+        }
+        continue(i + 1)
+    }
+
+    counts.get_cloned_str(target_motif) ?? 0
+}
+
+priv fn jw_candidates_contains(path: str, slug: str, motif_key: str) -> bool needs { std.sys.Fs } {
+    if !fs_exists(path) {
+        return false
+    }
+    let raw_opt = fs_read_text(path)
+    let .Some(raw) = raw_opt else { return false }
+    let lines = raw.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed is .Some(obj) {
+            if obj.is_object() {
+                if val_get_str(obj, "slug") == slug || val_get_str(obj, "motif_key") == motif_key {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn jw_append_line_raw(existing: str, line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(existing.len() + line.len() + 2)
+    if !existing.is_empty() {
+        out.push_str(existing)
+        if existing.byte(existing.len() - 1) != 10 {
+            out.push_byte(10)
+        }
+    }
+    out.push_str(line)
+    out.push_byte(10)
+    out.to_str() ?? ""
+}
+
+priv fn jw_build_wal_line(
+    ts_ns: u64,
+    tool: str,
+    command: str,
+    motif_key: str,
+    slug: str,
+    is_error: bool,
+    exit_code: i64,
+    had_secret: bool,
+    conversation_id: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + command.len() + motif_key.len())
+    out.push_str("{\"ts_ns\":")
+    out.push_u64(ts_ns)
+    push_json_str_field(mut out, false, "tool", tool)
+    push_json_str_field(mut out, false, "command", command)
+    push_json_str_field(mut out, false, "motif_key", motif_key)
+    push_json_str_field(mut out, false, "slug", slug)
+    out.push_str(",\"is_error\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_str(",\"exit_code\":")
+    out.push_i64(exit_code)
+    out.push_str(",\"had_secret\":")
+    out.push_str(if had_secret { "true" } else { "false" })
+    push_json_str_field(mut out, false, "conversation_id", conversation_id)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn jw_build_smartscript_json(
+    slug: str,
+    motif_key: str,
+    command_template: str,
+    occurrences: u64,
+    created_ts_ns: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + command_template.len() + motif_key.len())
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "slug", slug)
+    push_json_str_field(mut out, false, "motif_key", motif_key)
+    push_json_str_field(mut out, false, "command_template", command_template)
+    push_json_str_field(mut out, false, "tier", "A")
+    out.push_str(",\"occurrences\":")
+    out.push_u64(occurrences)
+    push_json_str_field(mut out, false, "status", "active")
+    push_json_str_field(mut out, false, "source", "jit_wal_post")
+    out.push_str(",\"created_ts_ns\":")
+    out.push_u64(created_ts_ns)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn jw_build_candidate_jsonl(
+    slug: str,
+    motif_key: str,
+    command_template: str,
+    occurrences: u64,
+    had_secret: bool,
+    is_error: bool,
+    ts_ns: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + command_template.len() + motif_key.len())
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "slug", slug)
+    push_json_str_field(mut out, false, "motif_key", motif_key)
+    push_json_str_field(mut out, false, "command_template", command_template)
+    push_json_str_field(mut out, false, "tier", "B")
+    out.push_str(",\"occurrences\":")
+    out.push_u64(occurrences)
+    out.push_str(",\"had_secret\":")
+    out.push_str(if had_secret { "true" } else { "false" })
+    out.push_str(",\"is_error\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    push_json_str_field(mut out, false, "source", "jit_wal_post")
+    out.push_str(",\"ts_ns\":")
+    out.push_u64(ts_ns)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn jw_build_ledger_distilled(
+    slug: str,
+    motif_key: str,
+    occurrences: u64,
+    ts_ns: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + motif_key.len())
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "organ", "jit_wal_post")
+    push_json_str_field(mut out, false, "event", "jit_smartscript_distilled")
+    out.push_str(",\"invoked\":true,\"effective\":true")
+    push_json_str_field(mut out, false, "slug", slug)
+    push_json_str_field(mut out, false, "motif_key", motif_key)
+    out.push_str(",\"occurrences\":")
+    out.push_u64(occurrences)
+    out.push_str(",\"ts_ns\":")
+    out.push_u64(ts_ns)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn jw_build_ledger_queued(
+    slug: str,
+    motif_key: str,
+    occurrences: u64,
+    ts_ns: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + motif_key.len())
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "organ", "jit_wal_post")
+    push_json_str_field(mut out, false, "event", "jit_candidate_queued")
+    out.push_str(",\"invoked\":true,\"effective\":false,\"queued\":true")
+    push_json_str_field(mut out, false, "slug", slug)
+    push_json_str_field(mut out, false, "motif_key", motif_key)
+    out.push_str(",\"occurrences\":")
+    out.push_u64(occurrences)
+    out.push_str(",\"ts_ns\":")
+    out.push_u64(ts_ns)
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+/// Exported PostToolUse JIT SmartScript WAL capture and >=2x motif distiller.
+pub fn run_post_tool_jit_wal(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if event.cwd.is_empty() || event.tool_name.trim().is_empty() {
+        return ""
+    }
+    let ops_dir = join_path(event.cwd, ".ops")
+    if !fs_exists(ops_dir) {
+        return ""
+    }
+
+    let ts_ns: u64 = std.sys.Clock.now()
+    let err_info = jw_detect_error(root)
+    let is_shell = jw_is_shell_tool(event.tool_name)
+    let raw_summary = jw_extract_raw_summary(event)
+    let red_cmd = jw_redact_secrets(raw_summary, JW_CMD_MAX_LEN)
+    let red_tool = jw_redact_secrets(event.tool_name.trim(), 128)
+    let raw_cid: str = if !event.conversation_id.is_empty() {
+        event.conversation_id.clone()
+    } else {
+        event.session_id.clone()
+    }
+    let red_cid = jw_redact_secrets(raw_cid, 128)
+    let motif_raw = jw_normalize_motif_key(red_cmd.text)
+    let red_motif = jw_redact_secrets(motif_raw, JW_MOTIF_MAX_LEN)
+    let motif_key = red_motif.text
+    let had_secret = red_cmd.had_secret || red_motif.had_secret || red_tool.had_secret || red_cid.had_secret
+    let slug = jw_slug_from_motif(motif_key)
+
+    let wal_path = join_path(ops_dir, "trajectory_wal.jsonl")
+    let existing_wal: str = match fs_read_text(wal_path) {
+        .Some(s) => s,
+        .None => "",
+    }
+    let trimmed_wal = jw_trim_wal_if_needed(existing_wal)
+    let wal_line = jw_build_wal_line(
+        ts_ns,
+        red_tool.text,
+        red_cmd.text,
+        motif_key,
+        slug,
+        err_info.is_error,
+        err_info.exit_code,
+        had_secret,
+        red_cid.text,
+    )
+    let updated_wal = jw_append_line_raw(trimmed_wal, wal_line)
+    let _wal_ok = fs_write_text(wal_path, updated_wal)
+
+    if motif_key.is_empty() {
+        return ""
+    }
+    let count = jw_count_motif_in_wal(updated_wal, motif_key)
+    if count < 2 {
+        return ""
+    }
+
+    let smartscripts_dir = join_path(ops_dir, "smartscripts")
+    let smartscript_path = join_path(smartscripts_dir, "$slug.json")
+    let candidates_path = join_path(ops_dir, "jit_candidates.jsonl")
+    let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+
+    if fs_exists(smartscript_path) || jw_candidates_contains(candidates_path, slug, motif_key) {
+        return ""
+    }
+
+    if jw_is_tier_a_safe(is_shell, red_cmd.text, err_info.is_error, had_secret) {
+        let _mk = fs_make_dir_all(smartscripts_dir)
+        let ss_json = jw_build_smartscript_json(slug, motif_key, red_cmd.text, count, ts_ns)
+        let _ss_ok = fs_write_text(smartscript_path, ss_json)
+        let ledger_line = jw_build_ledger_distilled(slug, motif_key, count, ts_ns)
+        append_line_to_file(ledger_path, ledger_line)
+        return "[JIT-SMARTSCRIPT] Distilled '$slug' (${count}x motif)"
+    }
+
+    let cand_line = jw_build_candidate_jsonl(
+        slug,
+        motif_key,
+        red_cmd.text,
+        count,
+        had_secret,
+        err_info.is_error,
+        ts_ns,
+    )
+    append_line_to_file(candidates_path, cand_line)
+    let ledger_line = jw_build_ledger_queued(slug, motif_key, count, ts_ns)
+    append_line_to_file(ledger_path, ledger_line)
+    ""
+}

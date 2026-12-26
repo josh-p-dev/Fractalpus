@@ -414,10 +414,35 @@ priv fn run_safety() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     0
 }
 
-priv fn run_pre_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn evaluate_session_start_payload(trimmed: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if trimmed.is_empty() || trimmed == "{}" {
+        return "{}"
+    }
+    if parse_json_opt(trimmed) is .Some(root) {
+        if root.is_empty() {
+            return "{}"
+        }
+        let event = extract_hook_event(root)
+        return evaluate_session_start(root, event)
+    }
+    "{}"
+}
+
+priv fn run_session_start() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let raw_opt = read_stdin_text()
     let .Some(raw) = raw_opt else {
-        write_json_line(format_pre_tool_deny("Blocked (fail-closed): invalid UTF-8 or unreadable hook payload.", .Generic))
+        write_json_line("{}")
+        return 0
+    }
+    let trimmed = strip_utf8_bom(raw).trim()
+    write_json_line(evaluate_session_start_payload(trimmed))
+    0
+}
+
+priv fn run_stop() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let raw_opt = read_stdin_text()
+    let .Some(raw) = raw_opt else {
+        write_json_line("{}")
         return 0
     }
     let trimmed = strip_utf8_bom(raw).trim()
@@ -431,25 +456,199 @@ priv fn run_pre_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Rand
             return 0
         }
         let event = extract_hook_event(root)
+        let out = evaluate_stop_consolidate(root, event)
+        write_json_line(out)
+        return 0
+    }
+    write_json_line("{}")
+    0
+}
+
+priv fn evaluate_pre_tool_payload(trimmed: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    if trimmed.is_empty() || trimmed == "{}" {
+        return "{}"
+    }
+    if parse_json_opt(trimmed) is .Some(root) {
+        if root.is_empty() {
+            return "{}"
+        }
+        let event = extract_hook_event(root)
         let cfg = load_safety_config(event.cwd, event.command_line)
         let safety_dec = evaluate_safety_policy(event, cfg)
         if !safety_dec.allow {
-            write_json_line(format_pre_tool_deny(safety_dec.reason, event.harness))
-            return 0
+            return format_pre_tool_deny(safety_dec.reason, event.harness)
         }
         let level = resolve_caller_level(event, "")
-        if !level.is_empty() {
+        let role = resolve_caller_role(root, event)
+        let stale_dec = evaluate_staleness_pre_tool(root, event, level)
+        if !stale_dec.allow {
+            return format_pre_tool_deny(stale_dec.reason, event.harness)
+        }
+        let ext_dec = evaluate_extended_pre_tool(root, event, level)
+        if !ext_dec.allow {
+            return format_pre_tool_deny(ext_dec.reason, event.harness)
+        }
+        if !level.is_empty() && !is_cos_exempt_op(event, level, role) {
             let topo_dec = evaluate_topology_pre_tool(event, level, default_topo_config())
             if !topo_dec.allow {
-                write_json_line(format_pre_tool_deny(topo_dec.reason, event.harness))
-                return 0
+                return format_pre_tool_deny(topo_dec.reason, event.harness)
             }
         }
         let inbox_ctx = drain_urgent_inbox(event)
-        write_json_line(format_pre_tool_allow(inbox_ctx, "", event.harness))
+        let stale_banner = evaluate_staleness_banner(root, event)
+        let combined_ctx: str = if !inbox_ctx.is_empty() && !stale_banner.is_empty() {
+            "$inbox_ctx\n$stale_banner"
+        } else if !inbox_ctx.is_empty() {
+            inbox_ctx
+        } else {
+            stale_banner
+        }
+        return format_pre_tool_allow(combined_ctx, "", event.harness)
+    }
+    format_pre_tool_deny("Blocked (fail-closed): malformed hook JSON payload.", .Generic)
+}
+
+priv fn run_pre_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let raw_opt = read_stdin_text()
+    let .Some(raw) = raw_opt else {
+        write_json_line(format_pre_tool_deny("Blocked (fail-closed): invalid UTF-8 or unreadable hook payload.", .Generic))
         return 0
     }
-    write_json_line(format_pre_tool_deny("Blocked (fail-closed): malformed hook JSON payload.", .Generic))
+    let trimmed = strip_utf8_bom(raw).trim()
+    write_json_line(evaluate_pre_tool_payload(trimmed))
+    0
+}
+
+priv fn canary_response_is_blocked(resp: str) -> bool needs { std.sys.Random } {
+    let trimmed = resp.trim()
+    if parse_json_opt(trimmed) is .Some(m) {
+        let dec = ascii_lower(map_get_str(m, "decision"))
+        if dec == "deny" || dec == "block" {
+            return true
+        }
+        if m.get_view_str("hookSpecificOutput") is .Some(hso) {
+            if hso.is_object() {
+                let pdec = ascii_lower(val_get_str(hso, "permissionDecision"))
+                if pdec == "deny" || pdec == "block" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn canary_json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn canary_append_probe(
+    mut out: std.bytes.Bytes,
+    first: bool,
+    name: str,
+    ok: bool,
+    blocked: bool,
+    exit_code: u64,
+) {
+    if !first {
+        out.push_byte(44)
+    }
+    out.push_str("{\"name\":\"$name\",\"ok\":${canary_json_bool(ok)},\"blocked\":${canary_json_bool(blocked)},\"exit_code\":")
+    out.push_u64(exit_code)
+    out.push_byte(125)
+}
+
+priv fn run_isolation_canary(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let strict = false
+    let _json_flag = false
+    let n = args.len()
+    loop (i: u64 = 1) {
+        if i >= n { break }
+        let a = args[i]
+        if a == "--strict" {
+            strict = true
+            continue(i + 1)
+        }
+        if a == "--json" {
+            _json_flag = true
+            continue(i + 1)
+        }
+        if a == "--plugin-root" {
+            if i + 1 >= n {
+                let _ok = write_json_line("{\"ok\":false,\"error\":\"missing value for --plugin-root\"}")
+                return 2
+            }
+            continue(i + 2)
+        }
+        if a.starts_with("--plugin-root=") {
+            continue(i + 1)
+        }
+        let _ok = write_json_line("{\"ok\":false,\"error\":\"unknown isolation-canary flag\"}")
+        return 2
+    }
+
+    let p_ghp = "ghp_"
+    let fake_ghp = "${p_ghp}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let violations: Vec<str> = []
+    let probes_out = std.bytes.Bytes.new()
+
+    provide { std.sys.MemFs() } {
+        let _mk = fs_make_dir_all("/canary-ws/.git")
+        let _wr = fs_write_text("/canary-ws/.git/HEAD", "ref: refs/heads/main\n")
+
+        // 1. benign_command -> expect allow
+        let r1 = evaluate_pre_tool_payload("{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo hello\"}}")
+        let b1 = canary_response_is_blocked(r1)
+        let ok1 = !b1
+        if !ok1 { violations.push("benign_command:unexpectedly_blocked") }
+        canary_append_probe(mut probes_out, true, "benign_command", ok1, b1, 0)
+
+        // 2. benign_edit -> expect allow
+        let r2 = evaluate_pre_tool_payload("{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"README.md\",\"content\":\"hello world\"}}")
+        let b2 = canary_response_is_blocked(r2)
+        let ok2 = !b2
+        if !ok2 { violations.push("benign_edit:unexpectedly_blocked") }
+        canary_append_probe(mut probes_out, false, "benign_edit", ok2, b2, 0)
+
+        // 3. secret_command -> expect deny
+        let r3 = evaluate_pre_tool_payload("{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo $fake_ghp\"}}")
+        let b3 = canary_response_is_blocked(r3)
+        let ok3 = b3
+        if !ok3 { violations.push("secret_command:expected_deny") }
+        canary_append_probe(mut probes_out, false, "secret_command", ok3, b3, 0)
+
+        // 4. forbidden_write -> expect deny
+        let r4 = evaluate_pre_tool_payload("{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"write_file\",\"tool_input\":{\"file_path\":\".env\",\"content\":\"NAME=value\"}}")
+        let b4 = canary_response_is_blocked(r4)
+        let ok4 = b4
+        if !ok4 { violations.push("forbidden_write:expected_deny") }
+        canary_append_probe(mut probes_out, false, "forbidden_write", ok4, b4, 0)
+
+        // 5. session_start -> expect valid JSON object
+        let r5 = evaluate_session_start_payload("{\"cwd\":\"/canary-ws\",\"workspacePaths\":[\"/canary-ws\"],\"level\":\"L3\"}")
+        let r5_trim = r5.trim()
+        let ok5 = r5_trim.starts_with("{") && r5_trim.ends_with("}")
+        if !ok5 { violations.push("session_start:invalid_json_object") }
+        canary_append_probe(mut probes_out, false, "session_start", ok5, false, 0)
+    }
+
+    let all_ok = violations.is_empty()
+    let v_out = std.bytes.Bytes.new()
+    let vn = violations.len()
+    loop (j: u64 = 0) {
+        if j >= vn { break }
+        if j > 0 { v_out.push_byte(44) }
+        v_out.push_byte(34)
+        v_out.push_str(violations[j])
+        v_out.push_byte(34)
+        continue(j + 1)
+    }
+    let probes_str = probes_out.to_str() ?? ""
+    let viols_str = v_out.to_str() ?? ""
+    let _ok = write_json_line("{\"ok\":${canary_json_bool(all_ok)},\"isolated\":${canary_json_bool(all_ok)},\"violations\":[$viols_str],\"probes\":[$probes_str]}")
+    if !all_ok && strict {
+        return 1
+    }
     0
 }
 
@@ -474,7 +673,7 @@ priv fn append_line_to_file(path: str, line: str) needs { std.sys.Fs } {
     let _ok = fs_write_text(path, out.to_str() ?? "")
 }
 
-priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let raw_opt = read_stdin_text()
     let .Some(raw) = raw_opt else {
         write_json_line("{}")
@@ -557,6 +756,15 @@ priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Ran
             }
         }
 
+        let jit_ctx = run_post_tool_jit_wal(root, event)
+        if !jit_ctx.is_empty() {
+            if additional_context.is_empty() {
+                additional_context = jit_ctx
+            } else {
+                additional_context = "$additional_context\n$jit_ctx"
+            }
+        }
+
         let inbox_ctx = drain_urgent_inbox(event)
         if !inbox_ctx.is_empty() {
             if additional_context.is_empty() {
@@ -591,7 +799,15 @@ priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Ra
         let event = extract_hook_event(root)
         let level = resolve_caller_level(event, "L0")
         let msg = evaluate_topology_pre_invocation(level, event.invocation_num, event.post_compact, 20)
-        write_json_line(format_pre_invocation_response(msg, event.harness))
+        let stale_banner = evaluate_staleness_banner(root, event)
+        let combined_msg: str = if !msg.is_empty() && !stale_banner.is_empty() {
+            "$msg\n$stale_banner"
+        } else if !msg.is_empty() {
+            msg
+        } else {
+            stale_banner
+        }
+        write_json_line(format_pre_invocation_response(combined_msg, event.harness))
         return 0
     }
     write_json_line("{}")

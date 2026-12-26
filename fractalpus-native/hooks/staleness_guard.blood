@@ -1,0 +1,1236 @@
+namespace fractalpus_hooks
+
+// Quantitative shift-staleness watchdog (parity port of hooks/shift_staleness_guard.py).
+// Zero std.Unsafe; mandatory std.SecureMap on all untrusted JSON payloads.
+// Effect row strictly bounded to { std.sys.Fs, std.sys.Clock, std.sys.Random }.
+
+priv struct SgThresholds {
+    yellow_steps: u64,
+    red_steps: u64,
+    yellow_transcript_mb: f64,
+    red_transcript_mb: f64,
+    yellow_compactions: u64,
+    red_compactions: u64,
+    yellow_turns: u64,
+    red_turns: u64,
+    yellow_context_pct: f64,
+    red_context_pct: f64,
+    context_window_tokens: f64,
+}
+
+@derive(Copy)
+priv struct SgTranscriptStats {
+    has_transcript: bool,
+    size_bytes: u64,
+    compactions: u64,
+    planner_responses: u64,
+    user_inputs: u64,
+    has_token_total: bool,
+    latest_token_total: f64,
+    total_text_bytes: u64,
+}
+
+priv struct SgEvalResult {
+    zone: str,
+    reasons: Vec<str>,
+    level: str,
+}
+
+priv struct SgPersistedState {
+    max_steps: u64,
+    max_transcript_bytes: u64,
+    max_compactions: u64,
+    zone: str,
+    reasons: Vec<str>,
+}
+
+priv fn sg_default_thresholds() -> SgThresholds {
+    SgThresholds {
+        yellow_steps: 300,
+        red_steps: 400,
+        yellow_transcript_mb: 4.0,
+        red_transcript_mb: 10.0,
+        yellow_compactions: 2,
+        red_compactions: 4,
+        yellow_turns: 150,
+        red_turns: 240,
+        yellow_context_pct: 0.65,
+        red_context_pct: 0.85,
+        context_window_tokens: 1000000.0,
+    }
+}
+
+priv fn sg_empty_transcript_stats() -> SgTranscriptStats {
+    SgTranscriptStats {
+        has_transcript: false,
+        size_bytes: 0,
+        compactions: 0,
+        planner_responses: 0,
+        user_inputs: 0,
+        has_token_total: false,
+        latest_token_total: 0.0,
+        total_text_bytes: 0,
+    }
+}
+
+priv fn sg_empty_persisted_state() -> SgPersistedState {
+    SgPersistedState {
+        max_steps: 0,
+        max_transcript_bytes: 0,
+        max_compactions: 0,
+        zone: "green",
+        reasons: [],
+    }
+}
+
+priv fn sg_zone_rank(zone: str) -> u64 {
+    let lo = ascii_lower(zone.trim())
+    if lo == "red" {
+        return 2
+    }
+    if lo == "yellow" {
+        return 1
+    }
+    0
+}
+
+priv fn sg_max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn sg_join_reasons(reasons: Vec<str>) -> str {
+    let n = reasons.len()
+    if n == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(reasons[i])
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sg_format_mb_tenths(size_bytes: u64) -> str {
+    let mb_x10: u64 = (size_bytes * 10) / 1048576
+    let whole: u64 = mb_x10 / 10
+    let frac: u64 = mb_x10 % 10
+    let ws = topo_u64_to_str(whole)
+    let fs = topo_u64_to_str(frac)
+    "${ws}.${fs}"
+}
+
+priv fn sg_format_f64_tenths(val: f64) -> str {
+    if val <= 0.0 {
+        return "0.0"
+    }
+    let scaled: u64 = (val * 10.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 10
+    let frac: u64 = scaled % 10
+    let ws = topo_u64_to_str(whole)
+    let fs = topo_u64_to_str(frac)
+    "${ws}.${fs}"
+}
+
+priv fn sg_val_as_nonneg_u64(v: std.json.Value) -> Option<u64> {
+    if v.as_bool() is .Some(_) {
+        return .None
+    }
+    if v.as_u64() is .Some(u) {
+        return .Some(u)
+    }
+    if v.as_f64() is .Some(f) {
+        if f >= 0.0 && f < 18446744073709551615.0 {
+            return .Some(f.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn sg_val_as_nonneg_f64(v: std.json.Value) -> Option<f64> {
+    if v.as_bool() is .Some(_) {
+        return .None
+    }
+    if v.as_f64() is .Some(f) {
+        if f >= 0.0 {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+priv fn sg_apply_budget_object(mut th: SgThresholds, obj: std.json.Value) {
+    if obj.get_view("yellow_steps") is .Some(v) {
+        if sg_val_as_nonneg_u64(v) is .Some(u) { th.yellow_steps = u }
+    }
+    if obj.get_view("red_steps") is .Some(v) {
+        if sg_val_as_nonneg_u64(v) is .Some(u) { th.red_steps = u }
+    }
+    if obj.get_view("yellow_transcript_mb") is .Some(v) {
+        if sg_val_as_nonneg_f64(v) is .Some(f) { th.yellow_transcript_mb = f }
+    }
+    if obj.get_view("red_transcript_mb") is .Some(v) {
+        if sg_val_as_nonneg_f64(v) is .Some(f) { th.red_transcript_mb = f }
+    }
+    if obj.get_view("pcp_rotation_compactions") is .Some(v) {
+        if sg_val_as_nonneg_u64(v) is .Some(u) { th.yellow_compactions = u }
+    }
+    if obj.get_view("yellow_compactions") is .Some(v) {
+        if sg_val_as_nonneg_u64(v) is .Some(u) { th.yellow_compactions = u }
+    }
+    if obj.get_view("red_compactions") is .Some(v) {
+        if sg_val_as_nonneg_u64(v) is .Some(u) { th.red_compactions = u }
+    }
+    if obj.get_view("yellow_turns") is .Some(v) {
+        if sg_val_as_nonneg_u64(v) is .Some(u) { th.yellow_turns = u }
+    }
+    if obj.get_view("red_turns") is .Some(v) {
+        if sg_val_as_nonneg_u64(v) is .Some(u) { th.red_turns = u }
+    }
+    if obj.get_view("yellow_context_pct") is .Some(v) {
+        if sg_val_as_nonneg_f64(v) is .Some(f) { th.yellow_context_pct = f }
+    }
+    if obj.get_view("red_context_pct") is .Some(v) {
+        if sg_val_as_nonneg_f64(v) is .Some(f) { th.red_context_pct = f }
+    }
+    if obj.get_view("context_window_tokens") is .Some(v) {
+        if sg_val_as_nonneg_f64(v) is .Some(f) {
+            if f > 0.0 {
+                th.context_window_tokens = f
+            }
+        }
+    }
+}
+
+priv fn sg_load_thresholds(cwd: str, level: str) -> SgThresholds needs { std.sys.Fs, std.sys.Random } {
+    let th = sg_default_thresholds()
+    if cwd.is_empty() {
+        return th
+    }
+    let cfg_path = join_path(cwd, ".ops/fractalpus.json")
+    if !fs_exists(cfg_path) {
+        return th
+    }
+    let .Some(raw) = fs_read_text(cfg_path) else { return th }
+    let .Some(cfg_root) = parse_json_opt(raw) else { return th }
+    let .Some(sb) = cfg_root.get_view_str("shift_budgets") else { return th }
+    if !sb.is_object() {
+        return th
+    }
+    sg_apply_budget_object(mut th, sb)
+    let want_lvl = ascii_upper(level.trim())
+    if !want_lvl.is_empty() {
+        if sb.get_view("by_level") is .Some(by_lvl) {
+            match by_lvl {
+                .Object { keys, values } => {
+                    let n = keys.len()
+                    loop (i: u64 = 0) {
+                        if i >= n { break }
+                        let k = keys.get(i)
+                        if ascii_upper(k.trim()) == want_lvl {
+                            let v = values.get(i)
+                            if v.is_object() {
+                                sg_apply_budget_object(mut th, v)
+                            }
+                            break
+                        }
+                        continue(i + 1)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    th
+}
+
+priv fn sg_extract_step_count(root: std.SecureMap<str, std.json.Value>) -> u64 {
+    let keys = ["initialNumSteps", "initial_num_steps", "step_count", "stepCount"]
+    let best: u64 = 0
+    for k in keys {
+        if root.get_view_str(k) is .Some(v) {
+            if sg_val_as_nonneg_u64(v) is .Some(u) {
+                best = sg_max_u64(best, u)
+            }
+        }
+    }
+    best
+}
+
+priv fn sg_find_transcript_path(
+    root: std.SecureMap<str, std.json.Value>,
+    artifact_dir: str,
+) -> str needs { std.sys.Fs } {
+    let tp1 = map_get_str(root, "transcriptPath").trim()
+    if !tp1.is_empty() && fs_exists(tp1) {
+        return tp1
+    }
+    let tp2 = map_get_str(root, "transcript_path").trim()
+    if !tp2.is_empty() && fs_exists(tp2) {
+        return tp2
+    }
+    if !artifact_dir.is_empty() {
+        let c1 = join_path(artifact_dir, "transcript.jsonl")
+        if fs_exists(c1) {
+            return c1
+        }
+        let c2 = join_path(artifact_dir, ".system_generated/logs/transcript.jsonl")
+        if fs_exists(c2) {
+            return c2
+        }
+    }
+    ""
+}
+
+priv fn sg_file_size_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let st_opt: Option<u64> = try {
+        let st = std.sys.Fs.lstat(path)?
+        .Some(st.len)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if st_opt is .Some(sz) {
+        return sz
+    }
+    if fs_read_text(path) is .Some(txt) {
+        return txt.len()
+    }
+    0
+}
+
+priv fn sg_inspect_transcript(path: str) -> SgTranscriptStats needs { std.sys.Fs, std.sys.Random } {
+    let stats = sg_empty_transcript_stats()
+    if path.is_empty() || !fs_exists(path) {
+        return stats
+    }
+    stats.has_transcript = true
+    stats.size_bytes = sg_file_size_bytes(path)
+
+    let .Some(raw) = fs_read_text(path) else { return stats }
+    if stats.size_bytes == 0 && !raw.is_empty() {
+        stats.size_bytes = raw.len()
+    }
+
+    let seen_res: Option<std.SecureMap<str, bool>> = try {
+        let m = std.SecureMap.new<str, bool>()?
+        .Some(m)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(seen_cp) = seen_res else { return stats }
+
+    let lines = raw.lines()
+    let line_offset: u64 = 0
+    for raw_line in lines {
+        let cleaned = strip_utf8_bom(raw_line)
+        let line_len = cleaned.len()
+        let trimmed = cleaned.trim()
+        if !trimmed.is_empty() {
+            stats.total_text_bytes += line_len
+            let wants_parse = trimmed.contains("CHECKPOINT")
+                || trimmed.contains("PLANNER_RESPONSE")
+                || trimmed.contains("USER_INPUT")
+                || trimmed.contains("\"role\"")
+            if wants_parse {
+                if parse_json_opt(trimmed) is .Some(rec) {
+                    let src = map_get_str(rec, "source")
+                    let rtype = map_get_str(rec, "type")
+                    let role = map_get_str(rec, "role")
+
+                    if src == "SYSTEM" && rtype == "CHECKPOINT" {
+                        let status = ascii_upper(map_get_str(rec, "status").trim())
+                        if status == "DONE" {
+                            let cp_key = if rec.get_view_str("step_index") is .Some(sv) {
+                                if sv.as_bool() is .None {
+                                    if sv.as_i64() is .Some(si) {
+                                        if si >= 0 {
+                                            "step:${topo_u64_to_str(si.to_u64())}"
+                                        } else {
+                                            "step:${si}"
+                                        }
+                                    } else {
+                                        "off:${topo_u64_to_str(line_offset)}:${topo_u64_to_str(line_len)}"
+                                    }
+                                } else {
+                                    "off:${topo_u64_to_str(line_offset)}:${topo_u64_to_str(line_len)}"
+                                }
+                            } else {
+                                "off:${topo_u64_to_str(line_offset)}:${topo_u64_to_str(line_len)}"
+                            }
+                            if !seen_cp.contains_str(cp_key) {
+                                seen_cp.insert(move cp_key, true)
+                                stats.compactions += 1
+                            }
+                        }
+                    }
+
+                    let is_planner = (src == "MODEL" && rtype == "PLANNER_RESPONSE") || role == "assistant"
+                    let is_user = ((src == "USER" || src == "USER_EXPLICIT") && rtype == "USER_INPUT") || role == "user"
+                    if is_planner {
+                        stats.planner_responses += 1
+                        let has_any_tok = false
+                        let tok_sum: f64 = 0.0
+                        let tok_keys = ["input_tokens", "cache_read_tokens", "output_tokens"]
+                        for tk in tok_keys {
+                            if rec.get_view_str(tk) is .Some(tv) {
+                                if sg_val_as_nonneg_f64(tv) is .Some(fv) {
+                                    has_any_tok = true
+                                    tok_sum += fv
+                                }
+                            }
+                        }
+                        if has_any_tok {
+                            stats.has_token_total = true
+                            stats.latest_token_total = tok_sum
+                        }
+                    } else if is_user {
+                        stats.user_inputs += 1
+                    }
+                }
+            }
+        }
+        line_offset += line_len + 1
+    }
+    stats
+}
+
+priv fn sg_eval_zone_pure(
+    steps: u64,
+    size_bytes: u64,
+    compactions: u64,
+    stats: SgTranscriptStats,
+    th: SgThresholds,
+    level: str,
+) -> SgEvalResult {
+    let red_reasons: Vec<str> = []
+    let yellow_reasons: Vec<str> = []
+
+    let real_turns: u64 = if stats.planner_responses > 0 {
+        stats.planner_responses
+    } else {
+        stats.user_inputs
+    }
+    let has_real_turns = stats.has_transcript && real_turns > 0
+
+    if has_real_turns {
+        if real_turns >= th.red_turns {
+            red_reasons.push("turns=${topo_u64_to_str(real_turns)} >= ${topo_u64_to_str(th.red_turns)}")
+        } else if real_turns >= th.yellow_turns {
+            yellow_reasons.push("turns=${topo_u64_to_str(real_turns)} >= ${topo_u64_to_str(th.yellow_turns)}")
+        }
+
+        let approx_tokens: f64 = if stats.has_token_total {
+            stats.latest_token_total
+        } else {
+            stats.total_text_bytes.to_f64() / 4.0
+        }
+        if th.context_window_tokens > 0.0 {
+            let ctx_pct: f64 = approx_tokens / th.context_window_tokens
+            if ctx_pct >= th.red_context_pct {
+                let pct_i = (ctx_pct * 100.0 + 0.5).to_u64()
+                let lim_i = (th.red_context_pct * 100.0 + 0.5).to_u64()
+                red_reasons.push("context=${topo_u64_to_str(pct_i)}% >= ${topo_u64_to_str(lim_i)}%")
+            } else if ctx_pct >= th.yellow_context_pct {
+                let pct_i = (ctx_pct * 100.0 + 0.5).to_u64()
+                let lim_i = (th.yellow_context_pct * 100.0 + 0.5).to_u64()
+                yellow_reasons.push("context=${topo_u64_to_str(pct_i)}% >= ${topo_u64_to_str(lim_i)}%")
+            }
+        }
+    }
+
+    let eff_red_steps: u64 = if has_real_turns { sg_max_u64(th.red_steps, 400) } else { th.red_steps }
+    let eff_yellow_steps: u64 = if has_real_turns { sg_max_u64(th.yellow_steps, 300) } else { th.yellow_steps }
+    if steps >= eff_red_steps {
+        red_reasons.push("steps=${topo_u64_to_str(steps)} >= ${topo_u64_to_str(eff_red_steps)}")
+    } else if steps >= eff_yellow_steps {
+        yellow_reasons.push("steps=${topo_u64_to_str(steps)} >= ${topo_u64_to_str(eff_yellow_steps)}")
+    }
+
+    let size_mb: f64 = size_bytes.to_f64() / 1048576.0
+    if size_mb >= th.red_transcript_mb {
+        red_reasons.push("transcript=${sg_format_mb_tenths(size_bytes)}MB >= ${sg_format_f64_tenths(th.red_transcript_mb)}MB")
+    } else if size_mb >= th.yellow_transcript_mb {
+        yellow_reasons.push("transcript=${sg_format_mb_tenths(size_bytes)}MB >= ${sg_format_f64_tenths(th.yellow_transcript_mb)}MB")
+    }
+
+    if compactions >= th.red_compactions {
+        red_reasons.push("compactions=${topo_u64_to_str(compactions)} >= ${topo_u64_to_str(th.red_compactions)}")
+    } else if (level == "L0" || level == "L1") && compactions >= th.yellow_compactions {
+        red_reasons.push("compactions=${topo_u64_to_str(compactions)} >= ${topo_u64_to_str(th.yellow_compactions)}")
+    }
+
+    if !red_reasons.is_empty() {
+        let combined: Vec<str> = []
+        for r in red_reasons { combined.push(r.clone()) }
+        for y in yellow_reasons { combined.push(y.clone()) }
+        return SgEvalResult { zone: "red", reasons: combined, level: level.clone() }
+    }
+    if !yellow_reasons.is_empty() {
+        return SgEvalResult { zone: "yellow", reasons: yellow_reasons, level: level.clone() }
+    }
+    SgEvalResult { zone: "green", reasons: [], level: level.clone() }
+}
+
+priv fn sg_parse_persisted_entry(entry: std.json.Value) -> SgPersistedState {
+    let st = sg_empty_persisted_state()
+    if !entry.is_object() {
+        return st
+    }
+    if entry.get_view("max_steps") is .Some(v) {
+        if sg_val_as_nonneg_u64(v) is .Some(u) { st.max_steps = u }
+    }
+    if entry.get_view("max_transcript_bytes") is .Some(v) {
+        if sg_val_as_nonneg_u64(v) is .Some(u) { st.max_transcript_bytes = u }
+    }
+    if entry.get_view("max_compactions") is .Some(v) {
+        if sg_val_as_nonneg_u64(v) is .Some(u) { st.max_compactions = u }
+    }
+    let z = ascii_lower(val_get_str(entry, "zone").trim())
+    if z == "red" || z == "yellow" || z == "green" {
+        st.zone = z
+    }
+    if entry.get_view("reasons") is .Some(rv) {
+        st.reasons = extract_str_list_from_val(rv)
+    }
+    st
+}
+
+priv fn sg_encode_state_entry(st: SgPersistedState) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"max_steps\":")
+    out.push_str(topo_u64_to_str(st.max_steps))
+    out.push_str(",\"max_transcript_bytes\":")
+    out.push_str(topo_u64_to_str(st.max_transcript_bytes))
+    out.push_str(",\"max_compactions\":")
+    out.push_str(topo_u64_to_str(st.max_compactions))
+    out.push_str(",\"zone\":")
+    std.json.push_str(mut out, st.zone)
+    out.push_str(",\"reasons\":[")
+    let n = st.reasons.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        std.json.push_str(mut out, st.reasons[i])
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn sg_encode_state_file(
+    existing_root: Option<std.SecureMap<str, std.json.Value>>,
+    cid_key: str,
+    updated: SgPersistedState,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    let first = true
+    if existing_root is .Some(m) {
+        let ks = m.keys_view()
+        for k in ks {
+            if k == cid_key {
+                continue
+            }
+            if m.get_view_str(k) is .Some(ev) {
+                let parsed = sg_parse_persisted_entry(ev)
+                if !first {
+                    out.push_byte(44)
+                }
+                std.json.push_str(mut out, k)
+                out.push_byte(58)
+                out.push_str(sg_encode_state_entry(parsed))
+                first = false
+            }
+        }
+    }
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, cid_key)
+    out.push_byte(58)
+    out.push_str(sg_encode_state_entry(updated))
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn sg_write_state_atomic(state_path: str, json: str) needs { std.sys.Fs } {
+    let fallback_memfs = false
+    try {
+        let data = std.bytes.of_str(json)
+        std.sys.Fs.write_atomic(state_path, data.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .Invalid => {
+                    fallback_memfs = true
+                }
+                _ => {}
+            }
+        }
+    }
+    if fallback_memfs {
+        let _ok = fs_write_text(state_path, json)
+    }
+}
+
+priv fn sg_resolve_cid_key(event: HookEvent) -> str {
+    let raw: str = if !event.conversation_id.is_empty() {
+        event.conversation_id.clone()
+    } else if !event.session_id.is_empty() {
+        event.session_id.clone()
+    } else {
+        "default"
+    }
+    let safe = safe_cid(raw)
+    if safe.is_empty() { "default" } else { safe }
+}
+
+priv fn sg_update_state_body(
+    state_path: str,
+    cid_key: str,
+    steps: u64,
+    stats: SgTranscriptStats,
+    th: SgThresholds,
+    eff_level: str,
+    post_compact: bool,
+) -> SgEvalResult needs { std.sys.Fs, std.sys.Random } {
+    let existing_root: Option<std.SecureMap<str, std.json.Value>> = .None
+    if fs_exists(state_path) {
+        if fs_read_text(state_path) is .Some(raw_state) {
+            existing_root = parse_json_opt(raw_state)
+        }
+    }
+
+    let prev = sg_empty_persisted_state()
+    if existing_root is .Some(m) {
+        if m.get_view_str(cid_key) is .Some(ev) {
+            prev = sg_parse_persisted_entry(ev)
+        }
+    }
+
+    let eff_steps = sg_max_u64(steps, prev.max_steps)
+    let eff_bytes = sg_max_u64(stats.size_bytes, prev.max_transcript_bytes)
+    let cur_comp: u64 = if post_compact {
+        sg_max_u64(stats.compactions, prev.max_compactions + 1)
+    } else {
+        sg_max_u64(stats.compactions, prev.max_compactions)
+    }
+
+    let evaluated = sg_eval_zone_pure(eff_steps, eff_bytes, cur_comp, stats, th, eff_level)
+    let final_zone = evaluated.zone.clone()
+    let final_reasons: Vec<str> = []
+    if sg_zone_rank(prev.zone) > sg_zone_rank(final_zone) {
+        final_zone = prev.zone.clone()
+        if !prev.reasons.is_empty() {
+            for pr in prev.reasons {
+                final_reasons.push(pr.clone())
+            }
+        } else {
+            final_reasons.push("persisted_state=${prev.zone}")
+        }
+    } else {
+        for r in evaluated.reasons {
+            final_reasons.push(r.clone())
+        }
+    }
+
+    let updated_entry = SgPersistedState {
+        max_steps: eff_steps,
+        max_transcript_bytes: eff_bytes,
+        max_compactions: cur_comp,
+        zone: final_zone.clone(),
+        reasons: [],
+    }
+    for r in final_reasons {
+        updated_entry.reasons.push(r.clone())
+    }
+
+    let encoded = sg_encode_state_file(existing_root, cid_key, updated_entry)
+    sg_write_state_atomic(state_path, encoded)
+
+    SgEvalResult {
+        zone: final_zone,
+        reasons: final_reasons,
+        level: eff_level.clone(),
+    }
+}
+
+priv fn sg_eval_with_state(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    level: str,
+) -> SgEvalResult needs { std.sys.Fs, std.sys.Random } {
+    let norm_level = topo_normalize_level(level)
+    let eff_level = if norm_level.is_empty() { "L0" } else { norm_level }
+    let th = sg_load_thresholds(event.cwd, eff_level)
+    let steps = sg_extract_step_count(root)
+    let tr_path = sg_find_transcript_path(root, event.artifact_dir)
+    let stats = sg_inspect_transcript(tr_path)
+
+    if event.artifact_dir.is_empty() {
+        let cur_comp: u64 = if event.post_compact {
+            sg_max_u64(stats.compactions, 1)
+        } else {
+            stats.compactions
+        }
+        return sg_eval_zone_pure(steps, stats.size_bytes, cur_comp, stats, th, eff_level)
+    }
+
+    let scratch_dir = join_path(event.artifact_dir, "scratch")
+    let _mk = fs_make_dir_all(scratch_dir)
+    let state_path = join_path(scratch_dir, ".fractalpus_shift_state.json")
+    let lock_path = join_path(scratch_dir, ".fractalpus_shift_state.lock")
+    let cid_key = sg_resolve_cid_key(event)
+
+    let lock_busy: bool = false
+    let lock_fatal: bool = false
+
+    let lock_attempt: Option<Option<std.sys.Fs.Lock>> = try {
+        let ml = std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
+        .Some(ml)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .Invalid => .None
+                .WouldBlock => {
+                    lock_busy = true
+                    .None
+                }
+                _ => {
+                    lock_fatal = true
+                    .None
+                }
+            }
+        }
+    }
+
+    match move lock_attempt {
+        .Some(ml) => {
+            match move ml {
+                .Some(lock) => {
+                    let res = sg_update_state_body(state_path, cid_key, steps, stats, th, eff_level, event.post_compact)
+                    std.sys.Fs.Lock.release(move lock)
+                    res
+                }
+                .None => {
+                    SgEvalResult {
+                        zone: "red",
+                        reasons: ["shift state lock busy"],
+                        level: eff_level,
+                    }
+                }
+            }
+        }
+        .None => {
+            if lock_busy || lock_fatal {
+                SgEvalResult {
+                    zone: "red",
+                    reasons: ["shift state unavailable"],
+                    level: eff_level,
+                }
+            } else {
+                sg_update_state_body(state_path, cid_key, steps, stats, th, eff_level, event.post_compact)
+            }
+        }
+    }
+}
+
+priv fn sg_get_tool_action(root: std.SecureMap<str, std.json.Value>) -> str {
+    if root.get_view_str("toolCall") is .Some(tc) {
+        if tc.get_view("args") is .Some(args_v) {
+            if args_v.is_object() {
+                let a1 = val_get_str(args_v, "Action").trim()
+                if !a1.is_empty() { return ascii_lower(a1) }
+                let a2 = val_get_str(args_v, "action").trim()
+                if !a2.is_empty() { return ascii_lower(a2) }
+            }
+        }
+    }
+    let input_keys = ["tool_input", "input", "parameters", "args"]
+    for ik in input_keys {
+        if root.get_view_str(ik) is .Some(iv) {
+            if iv.is_object() {
+                let a1 = val_get_str(iv, "Action").trim()
+                if !a1.is_empty() { return ascii_lower(a1) }
+                let a2 = val_get_str(iv, "action").trim()
+                if !a2.is_empty() { return ascii_lower(a2) }
+            }
+        }
+    }
+    ""
+}
+
+priv fn sg_is_allowed_handoff_file(path: str) -> bool {
+    let norm = topo_normalize_path_lower(path.trim())
+    if norm.is_empty() {
+        return false
+    }
+    let base = topo_path_basename_from_norm(norm)
+    if base.is_empty() {
+        return false
+    }
+    if base == "current.md"
+        || base == "mission.json"
+        || base == "bus_directory.json"
+        || base == "shift_handoff.md"
+        || base == "shift_handoff.json"
+        || base == "shift_handoff.txt"
+        || base == "handoff_ack.json"
+        || base == "brief.md"
+        || base == "done.json"
+        || base == "deliverable.md"
+        || base == ".fractalpus_shift_state.json"
+    {
+        return true
+    }
+    base.ends_with("_brief.md") && base.len() > 9
+}
+
+priv fn sg_has_unquoted_forbidden_shell_meta(s: str) -> bool {
+    let n = s.len()
+    // Match shift_staleness_guard.py: reject backtick anywhere in the segment.
+    loop (b: u64 = 0) {
+        if b >= n { break }
+        if s.byte(b) == 96 {
+            return true
+        }
+        continue(b + 1)
+    }
+    let in_single = false
+    let in_double = false
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        let ch = s.byte(i)
+        if in_single {
+            if ch == 39 {
+                if i + 1 < n && s.byte(i + 1) == 39 {
+                    continue(i + 2)
+                }
+                in_single = false
+            }
+            continue(i + 1)
+        }
+        if in_double {
+            if ch == 92 && i + 1 < n {
+                continue(i + 2)
+            }
+            if ch == 36 && i + 1 < n && s.byte(i + 1) == 40 {
+                break true
+            }
+            if ch == 34 {
+                in_double = false
+            }
+            continue(i + 1)
+        }
+        if ch == 92 && i + 1 < n {
+            continue(i + 2)
+        }
+        if ch == 39 {
+            in_single = true
+            continue(i + 1)
+        }
+        if ch == 34 {
+            in_double = true
+            continue(i + 1)
+        }
+        // Single pipe '|' (not '||')
+        if ch == 124 {
+            if i + 1 < n && s.byte(i + 1) == 124 {
+                continue(i + 2)
+            }
+            break true
+        }
+        // Redirection '<' or '>'
+        if ch == 60 || ch == 62 {
+            break true
+        }
+        // Command substitution '$('
+        if ch == 36 && i + 1 < n && s.byte(i + 1) == 40 {
+            break true
+        }
+        // Single '&' (not '&&')
+        if ch == 38 {
+            if i + 1 < n && s.byte(i + 1) == 38 {
+                continue(i + 2)
+            }
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn sg_is_python_exe(base_lower: str) -> bool {
+    let b = if base_lower.ends_with(".exe") {
+        let sub: view str = base_lower[0..(base_lower.len() - 4)]
+        sub.to_owned()
+    } else {
+        base_lower.clone()
+    }
+    if b == "python" || b == "py" {
+        return true
+    }
+    if b.starts_with("python") && b.len() > 6 {
+        let i: u64 = 6
+        let n = b.len()
+        loop (j: u64 = i) {
+            if j >= n { break true }
+            let ch = b.byte(j)
+            if !is_ascii_digit(ch) && ch != 46 {
+                break false
+            }
+            continue(j + 1)
+        }
+    } else {
+        false
+    }
+}
+
+priv fn sg_is_python_safe_flag(tok: str) -> bool {
+    let n = tok.len()
+    if n < 2 || tok.byte(0) != 45 {
+        return false
+    }
+    loop (i: u64 = 1) {
+        if i >= n { break true }
+        let b = tok.byte(i)
+        let ok = b == 66 || b == 117 || b == 115 || b == 83 || b == 69 || b == 73 || b == 79 || b == 113 || b == 118
+        if !ok {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn sg_python_target_index(tokens: Vec<str>) -> u64 {
+    if tokens.is_empty() {
+        return 0
+    }
+    let exe_unq = strip_shell_quotes(tokens[0])
+    let exe_base = topo_path_basename_from_norm(topo_normalize_path_lower(exe_unq))
+    if !sg_is_python_exe(exe_base) {
+        return 0
+    }
+    let n = tokens.len()
+    let idx: u64 = 1
+    if (exe_base == "py" || exe_base == "py.exe") && idx < n && tokens[idx].starts_with("-3") {
+        idx += 1
+    }
+    loop (k: u64 = idx) {
+        if k >= n { break k }
+        if sg_is_python_safe_flag(tokens[k]) {
+            continue(k + 1)
+        }
+        break k
+    }
+}
+
+priv fn sg_is_launch_one_bool_flag(raw_tok: str) -> bool {
+    raw_tok == "--dry-run"
+        || raw_tok == "--auto-role-layer"
+        || raw_tok == "--no-auto-role-layer"
+        || raw_tok == "--pin"
+        || raw_tok == "--no-pin"
+        || raw_tok == "--sniper"
+        || raw_tok == "--allow-dirty"
+        || raw_tok == "--json"
+        || raw_tok == "--quiet"
+        || raw_tok == "--verbose"
+        || raw_tok == "--help"
+        || raw_tok == "-h"
+}
+
+priv fn sg_is_valid_handoff_brief_path(val: str) -> bool {
+    let base = topo_path_basename_from_norm(topo_normalize_path_lower(val))
+    base.ends_with(".md") && base.contains("shift_handoff")
+}
+
+priv fn sg_is_valid_launch_one_rotation_args(raw_tokens: Vec<str>, start_idx: u64) -> bool {
+    let has_valid_handoff_flag = false
+    let has_any_brief = false
+    let has_bad_brief = false
+    let n = raw_tokens.len()
+
+    loop (i: u64 = start_idx) {
+        if i >= n { break }
+        let raw_tok = raw_tokens[i].clone()
+        if raw_tok == "--" {
+            break
+        }
+        // Quoted tokens are always values, never option flags.
+        if !raw_tok.is_empty() && (raw_tok.byte(0) == 34 || raw_tok.byte(0) == 39) {
+            continue(i + 1)
+        }
+        let eq_opt: Option<u64> = try {
+            .Some(raw_tok.find("=")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if eq_opt is .Some(eq_pos) {
+            let f_view: view str = raw_tok[0..eq_pos]
+            let flag = f_view.to_owned()
+            let v_view: view str = raw_tok[(eq_pos + 1)..]
+            let val = strip_shell_quotes(v_view.to_owned()).trim()
+            if flag == "--handoff-file" || flag == "--retire-old-cid" {
+                if !val.is_empty() && !val.starts_with("-") {
+                    has_valid_handoff_flag = true
+                }
+            } else if flag == "--brief-file" {
+                has_any_brief = true
+                if !sg_is_valid_handoff_brief_path(val) {
+                    has_bad_brief = true
+                }
+            }
+            continue(i + 1)
+        }
+        if raw_tok == "--handoff-file" || raw_tok == "--retire-old-cid" {
+            if i + 1 < n {
+                let val = strip_shell_quotes(raw_tokens[i + 1]).trim()
+                if !val.is_empty() && !val.starts_with("-") {
+                    has_valid_handoff_flag = true
+                }
+            }
+            continue(i + 2)
+        }
+        if raw_tok == "--brief-file" {
+            has_any_brief = true
+            if i + 1 < n {
+                let val = strip_shell_quotes(raw_tokens[i + 1]).trim()
+                if !sg_is_valid_handoff_brief_path(val) {
+                    has_bad_brief = true
+                }
+            } else {
+                has_bad_brief = true
+            }
+            continue(i + 2)
+        }
+        if sg_is_launch_one_bool_flag(raw_tok) {
+            continue(i + 1)
+        }
+        if raw_tok.starts_with("-") {
+            // Unknown option flag consumes its value token.
+            continue(i + 2)
+        }
+        continue(i + 1)
+    }
+
+    if has_bad_brief {
+        return false
+    }
+    has_valid_handoff_flag || has_any_brief
+}
+
+priv fn sg_is_allowed_command_segment(seg: str) -> bool {
+    let trimmed = seg.trim()
+    if trimmed.is_empty() || sg_has_unquoted_forbidden_shell_meta(trimmed) {
+        return false
+    }
+    let tok_res = tokenize_shell_segment(trimmed)
+    if !tok_res.ok || tok_res.tokens.is_empty() {
+        return false
+    }
+    let tokens = tok_res.tokens
+    let n = tokens.len()
+    let exe_base = topo_path_basename_from_norm(topo_normalize_path_lower(strip_shell_quotes(tokens[0])))
+
+    // 1. git[.exe] [--no-pager|--no-optional-locks]* (status|diff|rev-parse|branch|log)
+    if exe_base == "git" || exe_base == "git.exe" {
+        let idx: u64 = loop (i: u64 = 1) {
+            if i >= n { break i }
+            let t = ascii_lower(strip_shell_quotes(tokens[i]))
+            if t == "--no-pager" || t == "--no-optional-locks" {
+                continue(i + 1)
+            }
+            break i
+        }
+        if idx < n {
+            let sub = ascii_lower(strip_shell_quotes(tokens[idx]))
+            if sub == "status" || sub == "diff" || sub == "rev-parse" || sub == "branch" || sub == "log" {
+                let bad_flag = loop (j: u64 = 0) {
+                    if j >= n { break false }
+                    let tl = ascii_lower(strip_shell_quotes(tokens[j]))
+                    if tl.starts_with("--out") || tl.starts_with("--ext-diff") {
+                        break true
+                    }
+                    continue(j + 1)
+                }
+                return !bad_flag
+            }
+        }
+        return false
+    }
+
+    // 2. python ... sync_github_board_status.py
+    let py_idx = sg_python_target_index(tokens)
+    if py_idx > 0 && py_idx < n {
+        let target_base = topo_path_basename_from_norm(topo_normalize_path_lower(strip_shell_quotes(tokens[py_idx])))
+        if target_base == "sync_github_board_status.py" {
+            return true
+        }
+    }
+
+    // 3. gh[.exe] issue (list|view|comment)
+    if exe_base == "gh" || exe_base == "gh.exe" {
+        if n >= 3 {
+            let a1 = ascii_lower(strip_shell_quotes(tokens[1]))
+            let a2 = ascii_lower(strip_shell_quotes(tokens[2]))
+            if a1 == "issue" && (a2 == "list" || a2 == "view" || a2 == "comment") {
+                return true
+            }
+        }
+        return false
+    }
+
+    // 4-6. fractalpus[.exe] or python -m fractalpus[.cli]
+    let cli_start: u64 = 0
+    let is_fp = false
+    if exe_base == "fractalpus" || exe_base == "fractalpus.exe" {
+        cli_start = 1
+        is_fp = true
+    } else if py_idx > 0 && py_idx + 1 < n {
+        if tokens[py_idx] == "-m" {
+            let mod_name = ascii_lower(strip_shell_quotes(tokens[py_idx + 1]))
+            if mod_name == "fractalpus" || mod_name == "fractalpus.cli" {
+                cli_start = py_idx + 2
+                is_fp = true
+            }
+        }
+    }
+    if is_fp && cli_start + 1 < n {
+        let subcmd = ascii_lower(strip_shell_quotes(tokens[cli_start]))
+        let verb = ascii_lower(strip_shell_quotes(tokens[cli_start + 1]))
+        if subcmd == "board" && (verb == "comment" || verb == "transition") {
+            return true
+        }
+        if subcmd == "bus" {
+            if verb == "status"
+                || verb == "watch"
+                || verb == "inbox"
+                || verb == "rotate"
+                || verb == "rotate-shift"
+                || verb == "retire"
+                || verb == "rebind"
+                || verb == "validate"
+                || verb == "done"
+                || verb == "send"
+            {
+                return true
+            }
+            if verb == "launch-one" {
+                return sg_is_valid_launch_one_rotation_args(tokens, cli_start + 2)
+            }
+        }
+    }
+
+    false
+}
+
+priv fn sg_is_allowed_command(command: str) -> bool {
+    let trimmed = command.trim()
+    if trimmed.is_empty() || sg_has_unquoted_forbidden_shell_meta(trimmed) {
+        return false
+    }
+    let parts = split_shell_segments(trimmed)
+    if parts.is_empty() {
+        return false
+    }
+    for part in parts {
+        if !sg_is_allowed_command_segment(part) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sg_is_tool_allowed_in_red(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> bool {
+    let tool = ascii_lower(event.tool_name.trim())
+    if tool == "read_file"
+        || tool == "grep_search"
+        || tool == "find_by_name"
+        || tool == "list_dir"
+        || tool == "view_file"
+        || tool == "send_message"
+    {
+        return true
+    }
+    if tool == "manage_task" {
+        let action = sg_get_tool_action(root)
+        return action == "list" || action == "status"
+    }
+    if tool == "manage_subagents" {
+        let action = sg_get_tool_action(root)
+        return action == "list"
+    }
+    if tool == "swarm" {
+        let sw_action = ascii_lower(event.swarm_action.trim())
+        let eff_action = if !sw_action.is_empty() { sw_action } else { sg_get_tool_action(root) }
+        return eff_action == "status" || eff_action == "kill"
+    }
+    if topo_is_direct_edit_tool(tool) {
+        if event.file_paths.is_empty() {
+            return false
+        }
+        for fp in event.file_paths {
+            if !sg_is_allowed_handoff_file(fp) {
+                return false
+            }
+        }
+        return true
+    }
+    if topo_is_shell_tool(tool) {
+        if event.command_line.trim().is_empty() {
+            return false
+        }
+        return sg_is_allowed_command(event.command_line)
+    }
+    false
+}
+
+// =========================================================================
+// Public Exported Entrypoints (Stage-2 Wiring Contract)
+// =========================================================================
+
+pub fn evaluate_staleness_pre_tool(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    level: str,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    if event.tool_name.trim().is_empty() {
+        return allow_decision()
+    }
+    let res = sg_eval_with_state(root, event, level)
+    if res.zone != "red" {
+        return allow_decision()
+    }
+    if sg_is_tool_allowed_in_red(root, event) {
+        return allow_decision()
+    }
+    let reason_str = sg_join_reasons(res.reasons)
+    deny_decision(
+        "shift_staleness_red_hard_gate",
+        "[SHIFT_ROTATION_TRIGGER] RED — SHIFT ROTATION REQUIRED (level=${res.level}, ${reason_str}). Tool '${event.tool_name}' is blocked at RED staleness; only handoff/read-only/drain operations are allowed.",
+    )
+}
+
+pub fn evaluate_staleness_banner(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    let res = sg_eval_with_state(root, event, event.level_hint)
+    let reason_str = sg_join_reasons(res.reasons)
+    if res.zone == "red" {
+        return "[SHIFT_ROTATION_TRIGGER] RED — SHIFT ROTATION REQUIRED | level=${res.level} | ${reason_str}"
+    }
+    if res.zone == "yellow" {
+        return "[SHIFT_STALENESS_YELLOW] YELLOW — PREPARE SHIFT HANDOFF | level=${res.level} | ${reason_str}"
+    }
+    ""
+}

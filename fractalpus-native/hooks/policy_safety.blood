@@ -12,7 +12,7 @@ priv fn ps_is_path_left_boundary(b: u8) -> bool {
 }
 
 priv fn ps_is_path_right_boundary(b: u8) -> bool {
-    is_ascii_space(b) || b == 39 || b == 34 || b == 59 || b == 124 || b == 38 || b == 40 || b == 41 || b == 123 || b == 125
+    is_ascii_space(b) || b == 39 || b == 34 || b == 58 || b == 59 || b == 124 || b == 38 || b == 40 || b == 41 || b == 123 || b == 125
 }
 
 priv fn ps_is_ssh_right_boundary(b: u8) -> bool {

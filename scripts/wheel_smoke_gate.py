@@ -50,6 +50,7 @@ _PACKAGING_ROOT_FILES: tuple[str, ...] = (
     "README.md",
     "LICENSE",
     "plugin.json",
+    "mcp_config.json",
     "fractalpus.config.json",
     "fractalpus.config.schema.json",
     "hooks.json",

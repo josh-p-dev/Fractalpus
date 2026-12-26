@@ -745,7 +745,10 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     ap.add_argument("--trust-repo-hooks", action="store_true", help="Pass --dangerously-bypass-hook-trust ONLY on already-vetted repos so .codex/hooks.json runs non-interactively")
     ap.add_argument("--pcp-level", default="", help="Optional DRY PCP level (e.g. worker|l2) to prepend via pcp_engine")
     ap.add_argument("--pcp-role", default="", help="Optional DRY PCP role (e.g. skeptic|researcher) to prepend via pcp_engine")
-    ap.add_argument("--no-strict-config", action="store_true")
+    ap.add_argument(
+        "--strict-config", action=argparse.BooleanOptionalAction, default=False,
+        help="Fail on ignored Codex configuration keys (opt in on codex-cli 0.180.0).",
+    )
     ap.add_argument("--codex-exe", default=None)
     ap.add_argument("--base", dest="review_base", default=None)
     ap.add_argument("--commit", dest="review_commit", default=None)
@@ -891,7 +894,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
 
     cmd = build_codex_argv(
         codex_exe=codex_exe, mode=args.mode, cwd=cwd, model=args.model, effort=args.effort,
-        output_path=staged_out, images=args.images, strict_config=not args.no_strict_config,
+        output_path=staged_out, images=args.images, strict_config=args.strict_config,
         ephemeral=args.ephemeral, trust_repo_hooks=args.trust_repo_hooks,
         skip_git_repo_check=not (cwd / ".git").exists(),
         no_worktree=args.no_worktree,

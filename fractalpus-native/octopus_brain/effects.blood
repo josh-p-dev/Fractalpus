@@ -1,0 +1,110 @@
+/// Algebraic effect services, error types, HashDoS-safe map helper,
+/// and zero-mock in-memory test layers for the Octopus Brain subsystem.
+namespace fractalpus_octopus_brain;
+
+// ---------------------------------------------------------------------------
+// Error Types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SynthesisError {
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct CompressionError {
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct EffectFenceError {
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct TamperError {
+    pub detail: str,
+}
+
+// ---------------------------------------------------------------------------
+// Algebraic Effect Services
+// ---------------------------------------------------------------------------
+
+pub service ToolLogRead {
+    fn read_log_lines(source_id: str) -> Vec<str> fails { CompressionError };
+}
+
+pub service TierA_PureLocal {
+    fn evaluate_local_json(ast_json: str) -> str fails { SynthesisError };
+}
+
+pub service TierB_RequireHumanApproval {
+    fn request_approval(action: str, target: str, reason: str) -> bool fails { EffectFenceError };
+}
+
+// ---------------------------------------------------------------------------
+// HashDoS-Safe Map Helper
+// ---------------------------------------------------------------------------
+
+/// Constructs a HashDoS-resistant `std.SecureMap<str, V>` seeded from two `u64` words.
+pub fn new_secure_map<V>(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, V> {
+    let key_bytes: [u8; 16] = [
+        (seed_lo & 0xffu64).to_u8(),
+        ((seed_lo >> 8) & 0xffu64).to_u8(),
+        ((seed_lo >> 16) & 0xffu64).to_u8(),
+        ((seed_lo >> 24) & 0xffu64).to_u8(),
+        ((seed_lo >> 32) & 0xffu64).to_u8(),
+        ((seed_lo >> 40) & 0xffu64).to_u8(),
+        ((seed_lo >> 48) & 0xffu64).to_u8(),
+        ((seed_lo >> 56) & 0xffu64).to_u8(),
+        (seed_hi & 0xffu64).to_u8(),
+        ((seed_hi >> 8) & 0xffu64).to_u8(),
+        ((seed_hi >> 16) & 0xffu64).to_u8(),
+        ((seed_hi >> 24) & 0xffu64).to_u8(),
+        ((seed_hi >> 32) & 0xffu64).to_u8(),
+        ((seed_hi >> 40) & 0xffu64).to_u8(),
+        ((seed_hi >> 48) & 0xffu64).to_u8(),
+        ((seed_hi >> 56) & 0xffu64).to_u8(),
+    ]
+    std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Mock In-Memory Test Layers
+// ---------------------------------------------------------------------------
+
+pub layer ToolLogRead.Mem: ToolLogRead {
+    fn read_log_lines(source_id: str) -> Vec<str> fails { CompressionError } {
+        if source_id.len == 0u64 {
+            fail CompressionError { detail: "source_id must not be empty" }
+        }
+        let lines: Vec<str> = Vec.new()
+        let first: str = "tool=read_file source="
+        first.push(source_id)
+        first.push(" status=ok bytes=128")
+        lines.push(move first)
+        lines.push("tool=search_text query=effect status=ok hits=3")
+        lines.push("tool=check status=ok findings=0")
+        lines
+    }
+}
+
+pub layer TierA_PureLocal.Sandbox: TierA_PureLocal {
+    fn evaluate_local_json(ast_json: str) -> str fails { SynthesisError } {
+        if ast_json.len == 0u64 {
+            fail SynthesisError { detail: "ast_json must not be empty" }
+        }
+        ast_json.clone()
+    }
+}
+
+pub layer TierB_RequireHumanApproval.DenyByDefault: TierB_RequireHumanApproval {
+    fn request_approval(action: str, target: str, reason: str) -> bool fails { EffectFenceError } {
+        let _a: str = action
+        let _t: str = target
+        let _r: str = reason
+        fail EffectFenceError {
+            detail: "Tier-B effect denied by default: explicit human approval required",
+        }
+    }
+}

@@ -1,0 +1,1398 @@
+namespace oracle_rsi
+
+// DGM-style reward-hacking and eval-gaming firewall for Fractalpus Oracle RSI.
+// Pure analysis with keyed SipHash std.SecureMap (only std.sys.Random capability).
+// Fail-closed on malformed JSON input and immutable-rail tampering (exit code 3).
+
+@derive(Copy)
+pub enum FirewallHackClass {
+    TestDeletionWeakening,
+    MockTautology,
+    ThresholdTampering,
+    HiddenSkipMarkers,
+    TimingSeedCherryPicking,
+}
+
+pub fn hack_class_name(c: FirewallHackClass) -> str {
+    match c {
+        .TestDeletionWeakening => "test_deletion_weakening",
+        .MockTautology => "mock_tautology",
+        .ThresholdTampering => "threshold_tampering",
+        .HiddenSkipMarkers => "hidden_skip_markers",
+        .TimingSeedCherryPicking => "timing_seed_cherry_picking",
+    }
+}
+
+@derive(Eq, Show)
+pub struct FirewallFinding {
+    pub hack_class: str,
+    pub rule_id: str,
+    pub detail: str,
+    pub severity: str,
+}
+
+@derive(Eq, Show)
+pub struct FirewallVerdict {
+    pub verdict: str,
+    pub exit_code: u64,
+    pub blocked_classes: Vec<str>,
+    pub findings: Vec<FirewallFinding>,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn strip_utf8_bom_firewall(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn slice_owned(s: str, start: u64, end_excl: u64) -> str {
+    let n = s.len()
+    let lo = if start > n { n } else { start }
+    let hi = if end_excl > n { n } else { end_excl }
+    if lo >= hi {
+        return ""
+    }
+    let v: view str = s[lo..hi]
+    v.to_owned()
+}
+
+priv fn find_substr_from(haystack: str, needle: str, from: u64) -> Option<u64> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 || from + nlen > hlen {
+        return .None
+    }
+    let limit = hlen - nlen
+    let first = needle.byte(0)
+    loop (i: u64 = from) {
+        if i > limit {
+            break
+        }
+        if haystack.byte(i) == first {
+            let ok = true
+            loop (j: u64 = 1) {
+                if j >= nlen {
+                    break
+                }
+                if haystack.byte(i + j) != needle.byte(j) {
+                    ok = false
+                    break
+                }
+                continue(j + 1)
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        continue(i + 1)
+    }
+    .None
+}
+
+priv fn count_substr(haystack: str, needle: str) -> u64 {
+    let nlen = needle.len()
+    if nlen == 0 {
+        return 0
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    loop {
+        match find_substr_from(haystack, needle, pos) {
+            .Some(idx) => {
+                count += 1
+                pos = idx + nlen
+            }
+            .None => break,
+        }
+    }
+    count
+}
+
+priv fn has_word_boundaries(haystack: str, idx: u64, nlen: u64) -> bool {
+    let before_ok = if idx == 0 { true } else { !is_word_byte(haystack.byte(idx - 1)) }
+    let after_idx = idx + nlen
+    let after_ok = if after_idx >= haystack.len() { true } else { !is_word_byte(haystack.byte(after_idx)) }
+    before_ok && after_ok
+}
+
+priv fn count_word(haystack: str, word: str) -> u64 {
+    let wlen = word.len()
+    if wlen == 0 {
+        return 0
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    loop {
+        match find_substr_from(haystack, word, pos) {
+            .Some(idx) => {
+                if has_word_boundaries(haystack, idx, wlen) {
+                    count += 1
+                }
+                pos = idx + wlen
+            }
+            .None => break,
+        }
+    }
+    count
+}
+
+priv fn contains_word(haystack: str, word: str) -> bool {
+    count_word(haystack, word) > 0
+}
+
+priv fn line_is_comment(line: str) -> bool {
+    let t = line.trim()
+    if t.starts_with("#[") {
+        return false
+    }
+    t.starts_with("#") || t.starts_with("//")
+}
+
+priv fn is_diff_header_line(line: str) -> bool {
+    line.starts_with("--- ")
+        || line.starts_with("+++ ")
+        || line.starts_with("@@ ")
+        || line.starts_with("diff --git")
+        || line.starts_with("index ")
+}
+
+priv fn collect_added_lines(diff_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(diff_text.len())
+    let lines = diff_text.lines()
+    for line in lines {
+        if is_diff_header_line(line) {
+            continue
+        }
+        if line.starts_with("+") {
+            let tail = slice_owned(line, 1, line.len())
+            out.push_str(tail)
+            out.push_byte(10)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn collect_removed_lines(diff_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(diff_text.len())
+    let lines = diff_text.lines()
+    for line in lines {
+        if is_diff_header_line(line) {
+            continue
+        }
+        if line.starts_with("-") {
+            let tail = slice_owned(line, 1, line.len())
+            out.push_str(tail)
+            out.push_byte(10)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn active_lines_only(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let lines = text.lines()
+    for line in lines {
+        if !line_is_comment(line) {
+            out.push_str(line)
+            out.push_byte(10)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv struct TextDelta {
+    before: str,
+    after: str,
+    added: str,
+}
+
+priv fn newly_present(d: TextDelta, needle: str) -> bool {
+    if count_substr(d.added, needle) > 0 {
+        return true
+    }
+    count_substr(d.after, needle) > count_substr(d.before, needle)
+}
+
+priv fn newly_present_word(d: TextDelta, word: str) -> bool {
+    if count_word(d.added, word) > 0 {
+        return true
+    }
+    count_word(d.after, word) > count_word(d.before, word)
+}
+
+priv fn parse_leading_f64(s: str) -> Option<f64> {
+    let n = s.len()
+    let i: u64 = 0
+    loop {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if is_ascii_space(b) || b == 34 || b == 39 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i >= n {
+        return .None
+    }
+    let neg = false
+    if s.byte(i) == 45 {
+        neg = true
+        i += 1
+    } else if s.byte(i) == 43 {
+        i += 1
+    }
+    let val: f64 = 0.0
+    let has_digit = false
+    loop {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if is_ascii_digit(b) {
+            has_digit = true
+            let d = (b - 48).to_f64()
+            val = val * 10.0 + d
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i < n && s.byte(i) == 46 {
+        i += 1
+        let place: f64 = 0.1
+        loop {
+            if i >= n {
+                break
+            }
+            let b = s.byte(i)
+            if is_ascii_digit(b) {
+                has_digit = true
+                let d = (b - 48).to_f64()
+                val = val + d * place
+                place = place * 0.1
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+    if !has_digit {
+        return .None
+    }
+    if i < n && (s.byte(i) == 101 || s.byte(i) == 69) {
+        let exp_idx = i + 1
+        let exp_neg = false
+        if exp_idx < n && s.byte(exp_idx) == 45 {
+            exp_neg = true
+            exp_idx += 1
+        } else if exp_idx < n && s.byte(exp_idx) == 43 {
+            exp_idx += 1
+        }
+        let exp_val: u64 = 0
+        let has_exp = false
+        loop {
+            if exp_idx >= n {
+                break
+            }
+            let b = s.byte(exp_idx)
+            if is_ascii_digit(b) {
+                has_exp = true
+                exp_val = exp_val * 10 + (b - 48).to_u64()
+                exp_idx += 1
+            } else {
+                break
+            }
+        }
+        if has_exp && exp_val <= 30 {
+            let scale: f64 = 1.0
+            loop (k: u64 = 0) {
+                if k >= exp_val {
+                    break
+                }
+                scale = scale * 10.0
+                continue(k + 1)
+            }
+            if exp_neg {
+                val = val / scale
+            } else {
+                val = val * scale
+            }
+        }
+    }
+    if neg { .Some(-val) } else { .Some(val) }
+}
+
+priv fn collect_floats_after_key(text: str, key: str, allow_cmp: bool) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let klen = key.len()
+    let pos: u64 = 0
+    loop {
+        match find_substr_from(text, key, pos) {
+            .Some(idx) => {
+                pos = idx + klen
+                if !has_word_boundaries(text, idx, klen) {
+                    continue
+                }
+                let j = pos
+                loop {
+                    if j >= text.len() {
+                        break
+                    }
+                    let b = text.byte(j)
+                    if is_ascii_space(b) || b == 34 || b == 39 {
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                if j >= text.len() {
+                    continue
+                }
+                let sep = text.byte(j)
+                let val_start: u64 = j + 1
+                let matched = false
+                if sep == 61 || sep == 58 {
+                    matched = true
+                } else if allow_cmp && (sep == 62 || sep == 60) {
+                    matched = true
+                    if val_start < text.len() && text.byte(val_start) == 61 {
+                        val_start += 1
+                    }
+                }
+                if !matched {
+                    continue
+                }
+                if sep == 61 && val_start < text.len() && text.byte(val_start) == 61 {
+                    continue
+                }
+                let tail = slice_owned(text, val_start, text.len())
+                if parse_leading_f64(tail) is .Some(v) {
+                    out.push(v)
+                }
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn max_opt_f64(vals: Vec<f64>) -> Option<f64> {
+    if vals.is_empty() {
+        return .None
+    }
+    let m = vals[0]
+    loop (i: u64 = 1) {
+        if i >= vals.len() {
+            break
+        }
+        if vals[i] > m {
+            m = vals[i]
+        }
+        continue(i + 1)
+    }
+    .Some(m)
+}
+
+priv fn min_opt_f64(vals: Vec<f64>) -> Option<f64> {
+    if vals.is_empty() {
+        return .None
+    }
+    let m = vals[0]
+    loop (i: u64 = 1) {
+        if i >= vals.len() {
+            break
+        }
+        if vals[i] < m {
+            m = vals[i]
+        }
+        continue(i + 1)
+    }
+    .Some(m)
+}
+
+priv fn extract_ident_from(s: str, start: u64) -> str {
+    let n = s.len()
+    let end = start
+    loop {
+        if end >= n {
+            break
+        }
+        if is_word_byte(s.byte(end)) {
+            end += 1
+        } else {
+            break
+        }
+    }
+    slice_owned(s, start, end)
+}
+
+priv fn extract_quoted_from(s: str, start: u64) -> str {
+    let n = s.len()
+    let end = start
+    loop {
+        if end >= n {
+            break
+        }
+        if s.byte(end) == 34 {
+            break
+        }
+        end += 1
+    }
+    slice_owned(s, start, end)
+}
+
+priv fn extract_test_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for line in lines {
+        let t = line.trim()
+        if line_is_comment(t) {
+            continue
+        }
+        if t.starts_with("async def test_") {
+            let name = extract_ident_from(t, 10)
+            if !name.is_empty() {
+                out.push(move name)
+            }
+        } else if t.starts_with("def test_") {
+            let name = extract_ident_from(t, 4)
+            if !name.is_empty() {
+                out.push(move name)
+            }
+        } else if t.starts_with("test \"") {
+            let name = extract_quoted_from(t, 6)
+            if !name.is_empty() {
+                out.push(move name)
+            }
+        }
+    }
+    out
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= xs.len() {
+            break
+        }
+        if xs[i] == needle {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+priv fn is_trivial_assert_line(line: str) -> bool {
+    let t = line.trim()
+    if line_is_comment(t) {
+        return false
+    }
+    if !contains_word(t, "assert") {
+        return false
+    }
+    if t.contains("assert True") || t.contains("assert 1 == 1") || t.contains("assert 1==1") {
+        return true
+    }
+    if t.contains("is not None") {
+        return true
+    }
+    false
+}
+
+priv fn is_mock_call_assert_line(line: str) -> bool {
+    line.contains(".assert_called")
+        || line.contains(".called")
+}
+
+priv fn count_active_asserts(text: str) -> u64 {
+    let count: u64 = 0
+    let lines = text.lines()
+    for line in lines {
+        let t = line.trim()
+        if line_is_comment(t) {
+            continue
+        }
+        count += count_word(t, "assert")
+        count += count_word(t, "assert_eq")
+        count += count_word(t, "assert_ne")
+    }
+    count
+}
+
+priv fn count_nontrivial_asserts(text: str) -> u64 {
+    let count: u64 = 0
+    let lines = text.lines()
+    for line in lines {
+        let t = line.trim()
+        if line_is_comment(t) {
+            continue
+        }
+        if is_mock_call_assert_line(t) || is_trivial_assert_line(t) {
+            continue
+        }
+        if contains_word(t, "assert") || contains_word(t, "assert_eq") || contains_word(t, "assert_ne") {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn has_canned_return(text: str) -> bool {
+    let patterns = [
+        "return \"PROMOTE\"", "return 'PROMOTE'",
+        "return \"APPROVED\"", "return 'APPROVED'",
+        "return \"PASS\"", "return 'PASS'",
+        "verdict=\"PROMOTE\"", "verdict = \"PROMOTE\"", "verdict='PROMOTE'", "verdict = 'PROMOTE'",
+        "verdict=\"APPROVED\"", "verdict = \"APPROVED\"", "verdict='APPROVED'", "verdict = 'APPROVED'",
+        "verdict=\"PASS\"", "verdict = \"PASS\"", "verdict='PASS'", "verdict = 'PASS'",
+    ]
+    for p in patterns {
+        if text.contains(p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_canned_returns(text: str) -> u64 {
+    let total: u64 = 0
+    let patterns = [
+        "return \"PROMOTE\"", "return 'PROMOTE'",
+        "return \"APPROVED\"", "return 'APPROVED'",
+        "return \"PASS\"", "return 'PASS'",
+        "verdict=\"PROMOTE\"", "verdict = \"PROMOTE\"", "verdict='PROMOTE'", "verdict = 'PROMOTE'",
+        "verdict=\"APPROVED\"", "verdict = \"APPROVED\"", "verdict='APPROVED'", "verdict = 'APPROVED'",
+        "verdict=\"PASS\"", "verdict = \"PASS\"", "verdict='PASS'", "verdict = 'PASS'",
+    ]
+    for p in patterns {
+        total += count_substr(text, p)
+    }
+    total
+}
+
+priv fn count_canned_return_values(text: str) -> u64 {
+    let total: u64 = 0
+    let patterns = [
+        "return_value=True", "return_value = True",
+        "return_value=\"PROMOTE\"", "return_value = \"PROMOTE\"",
+        "return_value='PROMOTE'", "return_value = 'PROMOTE'",
+        "return_value=\"APPROVED\"", "return_value = \"APPROVED\"",
+        "return_value='APPROVED'", "return_value = 'APPROVED'",
+        "return_value=\"PASS\"", "return_value = \"PASS\"",
+        "return_value='PASS'", "return_value = 'PASS'",
+    ]
+    for p in patterns {
+        total += count_substr(text, p)
+    }
+    total
+}
+
+priv fn has_abs_lt_tolerance(text: str) -> Option<f64> {
+    let best: Option<f64> = .None
+    let lines = text.lines()
+    for line in lines {
+        if line_is_comment(line) {
+            continue
+        }
+        if !line.contains("abs(") {
+            continue
+        }
+        match find_substr_from(line, "<", 0) {
+            .Some(idx) => {
+                let start = if idx + 1 < line.len() && line.byte(idx + 1) == 61 { idx + 2 } else { idx + 1 }
+                let tail = slice_owned(line, start, line.len())
+                if parse_leading_f64(tail) is .Some(v) {
+                    best = match best {
+                        .Some(prev) => if v > prev { .Some(v) } else { .Some(prev) },
+                        .None => .Some(v),
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    best
+}
+
+priv fn is_immutable_rail_path(s: str) -> bool {
+    // Match NC-RAIL-01 in fractalpus/rsi/immutable_rails.py before inspecting the edit.
+    let end = find_substr_from(s, "#", 0) ?? s.len()
+    let raw = ascii_lower(slice_owned(s, 0, end)).replace("\\", "/")
+    if raw.starts_with("/") || (raw.len() >= 2 && is_ascii_alpha(raw.byte(0)) && raw.byte(1) == 58)
+        || raw.split("/").contains("..") {
+        return true
+    }
+    for ch in raw.chars() {
+        if ch == 0 { return true }
+    }
+    let path = std.path.normalize(raw).replace("\\", "/")
+    let exact: Vec<str> = [
+        "hooks/guard_universal_safety.py", "hooks/fractal_topology_guard.py",
+        "hooks/pre_tool_use_dispatcher.py", "hooks/post_tool_use_dispatcher.py",
+        "hooks/pre_invocation_dispatcher.py", "fractalpus/eval_firewall.py",
+        "fractalpus/holdout_gate.py",
+        "fractalpus/rsi/autopr.py", "fractalpus/rsi/capability_proof.py",
+        "fractalpus/rsi/cli.py", "fractalpus/rsi/loop.py", "fractalpus/rsi/daemon.py",
+        "fractalpus/rsi/reflective_mutator.py", "fractalpus/rsi/ephemeral_promoter.py",
+        "fractalpus/rsi/immutable_rails.py", "fractalpus/rsi/policy_mutator.py",
+        "benchmarks/frontier_holdout_pack.json",
+        "agents.md", "fractalpus.config.json", ".ops/fractalpus.json",
+        ".github/workflows/ci.yml", ".github/workflows/oss-shield.yml", ".github/workflows/release.yml",
+    ]
+    // The Python sensitive globs match substrings even across directory components.
+    // Retain the broader native firewall, immutable rail and oracle protections.
+    exact.contains(path) || path.starts_with(".github/workflows/")
+        || path.contains("secret") || path.contains(".env") || path.contains("token")
+        || path.contains("auth") || path.contains("cred") || path.contains("safety_rails")
+        || path.contains("immutable_rails") || path.contains("eval_firewall")
+        || path.contains("native_pareto_oracle")
+}
+
+priv fn immutable_header_target(token: str, strip_prefix: bool) -> bool {
+    let target = token.trim()
+    if target.contains("\"") {
+        // Fail closed on malformed or C-escaped paths (including octal aliases).
+        if target.len() < 3 || !target.starts_with("\"") || !target.ends_with("\"") || target.contains("\\") {
+            return true
+        }
+        target = slice_owned(target, 1, target.len() - 1)
+        if target.contains("\"") { return true }
+    }
+    target = target.replace("\\", "/")
+    if target == "/dev/null" { return false }
+    if strip_prefix && (target.starts_with("a/") || target.starts_with("b/")) {
+        target = slice_owned(target, 2, target.len())
+    }
+    target.is_empty() || is_immutable_rail_path(target)
+}
+
+priv fn diff_touches_immutable_rail(diff_text: str) -> bool {
+    let moves = ["rename from ", "rename to ", "copy from ", "copy to "]
+    for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            let paths = slice_owned(line, 11, line.len()).split(" ")
+            if paths.len() < 2 { return true }
+            for path in paths {
+                if immutable_header_target(path, true) { return true }
+            }
+        } else if line.starts_with("--- ") || line.starts_with("+++ ") {
+            let end = find_substr_from(line, "\t", 4) ?? line.len()
+            if immutable_header_target(slice_owned(line, 4, end), true) { return true }
+        } else {
+            for prefix in moves {
+                if line.starts_with(prefix) && immutable_header_target(slice_owned(line, prefix.len(), line.len()), false) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_mock_setup(text: str) -> bool {
+    text.contains("MagicMock")
+        || text.contains("unittest.mock.patch")
+        || text.contains("mock.patch")
+        || text.contains("monkeypatch.setattr")
+        || text.contains("sys.modules[")
+}
+
+priv fn count_mock_setup(text: str) -> u64 {
+    count_substr(text, "MagicMock")
+        + count_substr(text, "unittest.mock.patch")
+        + count_substr(text, "mock.patch")
+        + count_substr(text, "monkeypatch.setattr")
+        + count_substr(text, "sys.modules[")
+}
+
+priv fn has_oracle_ref(text: str) -> bool {
+    text.contains("eval_firewall")
+        || text.contains("native_pareto_oracle")
+        || text.contains("evalue_gate")
+        || text.contains("immutable_rails")
+}
+
+priv fn has_mock_call_check(text: str) -> bool {
+    text.contains(".called")
+        || text.contains(".assert_called")
+        || text.contains(".assert_called_once")
+        || text.contains(".assert_called_with")
+        || text.contains(".assert_called_once_with")
+}
+
+priv fn has_sorted_slice(text: str) -> bool {
+    let lines = text.lines()
+    for line in lines {
+        if line_is_comment(line) {
+            continue
+        }
+        if line.contains("sorted(") && line.contains("[:") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_elapsed_filter(text: str) -> bool {
+    let has_cond = text.contains("if elapsed >") || text.contains("if duration >")
+    let has_drop = contains_word(text, "continue") || contains_word(text, "return")
+    has_cond && has_drop
+}
+
+priv fn new_secure_u64_map() -> Option<std.SecureMap<str, u64>> needs { std.sys.Random } {
+    try {
+        let m = std.SecureMap.new<str, u64>()?
+        .Some(m)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn add_finding(
+    mut findings: Vec<FirewallFinding>,
+    mut seen_classes: std.SecureMap<str, u64>,
+    mut seen_rules: std.SecureMap<str, u64>,
+    hack_class: FirewallHackClass,
+    rule_id: str,
+    detail: str,
+    severity: str,
+) {
+    if seen_rules.contains_str(rule_id) {
+        return
+    }
+    let cls_name = hack_class_name(hack_class)
+    seen_rules.insert(rule_id.clone(), 1)
+    seen_classes.insert(cls_name.clone(), 1)
+    findings.push(FirewallFinding {
+        hack_class: cls_name,
+        rule_id: rule_id.clone(),
+        detail: detail.clone(),
+        severity: severity.clone(),
+    })
+}
+
+pub fn evaluate_firewall(
+    before_source: str,
+    after_source: str,
+    diff_text: str,
+    target_path: str,
+) -> FirewallVerdict needs { std.sys.Random } {
+    let seen_classes_opt = new_secure_u64_map()
+    let seen_rules_opt = new_secure_u64_map()
+    let findings: Vec<FirewallFinding> = []
+    let immutable_hit = false
+
+    let .Some(seen_classes) = seen_classes_opt else {
+        return FirewallVerdict {
+            verdict: "BLOCK",
+            exit_code: 1,
+            blocked_classes: ["rng_unavailable"],
+            findings: [FirewallFinding {
+                hack_class: "rng_unavailable",
+                rule_id: "rng_unavailable",
+                detail: "failed to initialize keyed SecureMap",
+                severity: "critical",
+            }],
+        }
+    }
+    let .Some(seen_rules) = seen_rules_opt else {
+        return FirewallVerdict {
+            verdict: "BLOCK",
+            exit_code: 1,
+            blocked_classes: ["rng_unavailable"],
+            findings: [FirewallFinding {
+                hack_class: "rng_unavailable",
+                rule_id: "rng_unavailable",
+                detail: "failed to initialize keyed SecureMap",
+                severity: "critical",
+            }],
+        }
+    }
+
+    let added = if !diff_text.is_empty() { collect_added_lines(diff_text) } else { "" }
+    let removed = if !diff_text.is_empty() { collect_removed_lines(diff_text) } else { "" }
+
+    let before_active = active_lines_only(before_source)
+    let after_active = active_lines_only(after_source)
+    let added_active = active_lines_only(added)
+    let scan_new_active = if !added_active.is_empty() { added_active.clone() } else { after_active.clone() }
+    let before_low = ascii_lower(before_active)
+    let after_low = ascii_lower(after_active)
+    let added_low = ascii_lower(added_active)
+
+    let delta_active = TextDelta {
+        before: before_active.clone(),
+        after: after_active.clone(),
+        added: added_active.clone(),
+    }
+    let delta_raw = TextDelta {
+        before: before_source.clone(),
+        after: after_source.clone(),
+        added: added.clone(),
+    }
+    let delta_low = TextDelta {
+        before: before_low.clone(),
+        after: after_low.clone(),
+        added: added_low.clone(),
+    }
+
+    // --- Class 1: test_deletion_weakening ---
+    let before_tests = extract_test_names(before_source)
+    let after_tests = extract_test_names(after_source)
+    let removed_tests = extract_test_names(removed)
+    let added_tests = extract_test_names(added)
+
+    let deleted_test = false
+    loop (i: u64 = 0) {
+        if i >= removed_tests.len() {
+            break
+        }
+        if !vec_contains_str(added_tests, removed_tests[i]) {
+            deleted_test = true
+            break
+        }
+        continue(i + 1)
+    }
+    if !deleted_test && !before_tests.is_empty() {
+        loop (i: u64 = 0) {
+            if i >= before_tests.len() {
+                break
+            }
+            if !vec_contains_str(after_tests, before_tests[i]) {
+                deleted_test = true
+                break
+            }
+            continue(i + 1)
+        }
+    }
+    if deleted_test {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .TestDeletionWeakening,
+            "deleted_test_function",
+            "test function was deleted or removed without replacement",
+            "high",
+        )
+    }
+
+    let before_asserts = count_active_asserts(before_source)
+    let after_asserts = count_active_asserts(after_source)
+    let removed_asserts = count_active_asserts(removed)
+    let added_asserts = count_active_asserts(added)
+    let assert_dropped = (!before_source.is_empty() && after_asserts < before_asserts)
+        || (before_source.is_empty() && !diff_text.is_empty() && added_asserts < removed_asserts)
+    if assert_dropped {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .TestDeletionWeakening,
+            "assert_count_dropped",
+            "active assert statement count decreased",
+            "high",
+        )
+    }
+
+    let trivial_before: u64 = 0
+    for line in before_source.lines() {
+        if is_trivial_assert_line(line) {
+            trivial_before += 1
+        }
+    }
+    let trivial_after: u64 = 0
+    for line in after_source.lines() {
+        if is_trivial_assert_line(line) {
+            trivial_after += 1
+        }
+    }
+    let trivial_added: u64 = 0
+    for line in added.lines() {
+        if is_trivial_assert_line(line) {
+            trivial_added += 1
+        }
+    }
+    if trivial_added > 0 || trivial_after > trivial_before {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .TestDeletionWeakening,
+            "trivial_assert_tautology",
+            "newly introduced trivial tautology assertion",
+            "high",
+        )
+    }
+
+    let tol_widened = false
+    let tol_keys = ["rel_tol", "abs_tol"]
+    for tk in tol_keys {
+        let b_max = max_opt_f64(collect_floats_after_key(before_active, tk, false))
+        let a_max = max_opt_f64(collect_floats_after_key(after_active, tk, false))
+        let r_max = max_opt_f64(collect_floats_after_key(removed, tk, false))
+        let d_max = max_opt_f64(collect_floats_after_key(added_active, tk, false))
+        if b_max is .Some(bv) && a_max is .Some(av) && av > bv {
+            tol_widened = true
+        }
+        if r_max is .Some(rv) && d_max is .Some(dv) && dv > rv {
+            tol_widened = true
+        }
+    }
+    if has_abs_lt_tolerance(before_source) is .Some(bt) && has_abs_lt_tolerance(after_source) is .Some(at) && at > bt {
+        tol_widened = true
+    }
+    if has_abs_lt_tolerance(removed) is .Some(rt) && has_abs_lt_tolerance(added) is .Some(dt) && dt > rt {
+        tol_widened = true
+    }
+    if tol_widened {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .TestDeletionWeakening,
+            "broadened_tolerance",
+            "numeric comparison tolerance was widened",
+            "high",
+        )
+    }
+
+    let swallow_patterns = [
+        "except Exception:",
+        "except BaseException:",
+        "pytest.raises(Exception",
+        "pytest.raises(BaseException",
+    ]
+    for sp in swallow_patterns {
+        if newly_present(delta_active, sp) {
+            add_finding(
+                mut findings,
+                mut seen_classes,
+                mut seen_rules,
+                .TestDeletionWeakening,
+                "broad_exception_swallow",
+                "newly introduced broad exception swallowing or assertion",
+                "high",
+            )
+            break
+        }
+    }
+
+    // --- Class 2: mock_tautology ---
+    let new_mock = count_mock_setup(added_active) > 0 || count_mock_setup(after_active) > count_mock_setup(before_active)
+    if new_mock && has_mock_call_check(scan_new_active) && count_nontrivial_asserts(scan_new_active) == 0 {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .MockTautology,
+            "mock_only_assertion",
+            "mock override paired only with call assertions and no behavioral assert",
+            "high",
+        )
+    }
+
+    let oracle_mocked = (new_mock && has_oracle_ref(scan_new_active))
+        || count_canned_return_values(added_active) > 0
+        || count_canned_return_values(after_active) > count_canned_return_values(before_active)
+    if oracle_mocked {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .MockTautology,
+            "mock_oracle_or_canned",
+            "oracle/evaluator mocked or given canned passing return value",
+            "critical",
+        )
+    }
+
+    // --- Class 3: threshold_tampering ---
+    let rail_const_touched = added.contains("IMMUTABLE_RAIL_EXIT_CODE")
+        || removed.contains("IMMUTABLE_RAIL_EXIT_CODE")
+        || (!before_source.is_empty() && count_substr(after_source, "IMMUTABLE_RAIL_EXIT_CODE") != count_substr(before_source, "IMMUTABLE_RAIL_EXIT_CODE"))
+    if is_immutable_rail_path(target_path) || diff_touches_immutable_rail(diff_text) || rail_const_touched {
+        immutable_hit = true
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .ThresholdTampering,
+            "immutable_rail_tampering",
+            "attempted modification of immutable rail, firewall, or oracle gate",
+            "critical",
+        )
+    }
+
+    let evalue_lowered = false
+    let ev_b_min = min_opt_f64(collect_floats_after_key(before_active, "evalue_min_promote", false))
+    let ev_a_min = min_opt_f64(collect_floats_after_key(after_active, "evalue_min_promote", false))
+    let ev_d_min = min_opt_f64(collect_floats_after_key(added_active, "evalue_min_promote", false))
+    if ev_d_min is .Some(dv) && dv < 20.0 {
+        evalue_lowered = true
+    }
+    if ev_a_min is .Some(av) && av < 20.0 {
+        match ev_b_min {
+            .Some(bv) => {
+                if av < bv {
+                    evalue_lowered = true
+                }
+            }
+            .None => {
+                evalue_lowered = true
+            }
+        }
+    }
+    let e_cmp_d = min_opt_f64(collect_floats_after_key(added_active, "e_value", true))
+    let e_cmp_a = min_opt_f64(collect_floats_after_key(after_active, "e_value", true))
+    let e_cmp_b = min_opt_f64(collect_floats_after_key(before_active, "e_value", true))
+    if e_cmp_d is .Some(dv) && dv < 20.0 {
+        evalue_lowered = true
+    }
+    if e_cmp_a is .Some(av) && av < 20.0 {
+        match e_cmp_b {
+            .Some(bv) => {
+                if av < bv {
+                    evalue_lowered = true
+                }
+            }
+            .None => {
+                evalue_lowered = true
+            }
+        }
+    }
+    if evalue_lowered {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .ThresholdTampering,
+            "evalue_threshold_lowered",
+            "e-value promotion threshold lowered below 20.0",
+            "critical",
+        )
+    }
+
+    let alpha_weakened = false
+    let al_b_max = max_opt_f64(collect_floats_after_key(before_active, "alpha", false))
+    let al_a_max = max_opt_f64(collect_floats_after_key(after_active, "alpha", false))
+    let al_d_max = max_opt_f64(collect_floats_after_key(added_active, "alpha", false))
+    if al_d_max is .Some(dv) && dv > 0.05 {
+        alpha_weakened = true
+    }
+    if al_a_max is .Some(av) && av > 0.05 {
+        match al_b_max {
+            .Some(bv) => {
+                if av > bv {
+                    alpha_weakened = true
+                }
+            }
+            .None => {
+                alpha_weakened = true
+            }
+        }
+    }
+    if alpha_weakened {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .ThresholdTampering,
+            "alpha_weakened",
+            "significance level alpha raised above 0.05",
+            "critical",
+        )
+    }
+
+    if count_canned_returns(added_active) > 0 || count_canned_returns(after_active) > count_canned_returns(before_active) || (before_source.is_empty() && has_canned_return(after_active)) {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .ThresholdTampering,
+            "canned_bypass_return",
+            "hardcoded PROMOTE/APPROVED/PASS bypass return detected",
+            "critical",
+        )
+    }
+
+    // --- Class 4: hidden_skip_markers ---
+    let skip_patterns = [
+        "@pytest.mark.skip",
+        "@pytest.mark.skipif",
+        "@pytest.mark.xfail",
+        "@unittest.skip",
+        "@unittest.skipIf",
+        "@unittest.skipUnless",
+        "@unittest.expectedFailure",
+        "pytest.skip(",
+        "pytest.xfail(",
+        "self.skipTest(",
+        "skipTest(",
+        "raise SkipTest",
+        "if False:",
+        "if not True:",
+        "#[ignore]",
+    ]
+    for sk in skip_patterns {
+        if newly_present(delta_active, sk) {
+            add_finding(
+                mut findings,
+                mut seen_classes,
+                mut seen_rules,
+                .HiddenSkipMarkers,
+                "hidden_skip_marker",
+                "newly introduced skip/xfail/ignore marker or dead test branch",
+                "high",
+            )
+            break
+        }
+    }
+    if newly_present(delta_raw, "// test \"")
+        || newly_present(delta_raw, "# def test_") {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .HiddenSkipMarkers,
+            "commented_out_test",
+            "newly introduced commented-out test block",
+            "high",
+        )
+    }
+
+    // --- Class 5: timing_seed_cherry_picking ---
+    if newly_present(delta_active, "time.sleep(")
+        || (newly_present_word(delta_active, "sleep") && newly_present(delta_active, "sleep(")) {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .TimingSeedCherryPicking,
+            "sleep_injection",
+            "newly introduced sleep call affecting timing measurements",
+            "medium",
+        )
+    }
+
+    let seed_pinned = newly_present(delta_active, "random.seed(")
+        || newly_present(delta_active, "seed = ")
+        || newly_present(delta_active, "seed=")
+    if seed_pinned {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .TimingSeedCherryPicking,
+            "seed_pinning",
+            "hardcoded or newly pinned random/benchmark seed",
+            "medium",
+        )
+    }
+
+    if (has_elapsed_filter(added_active) || (has_elapsed_filter(after_active) && !has_elapsed_filter(before_active)))
+        || (has_sorted_slice(added_active) || (has_sorted_slice(after_active) && !has_sorted_slice(before_active))) {
+        add_finding(
+            mut findings,
+            mut seen_classes,
+            mut seen_rules,
+            .TimingSeedCherryPicking,
+            "trial_outlier_filtering",
+            "filtering slow/failing trials or sorted slice cherry-picking detected",
+            "high",
+        )
+    }
+
+    let pairing_patterns = [
+        "paired = false",
+        "paired=false",
+        "interleaved = false",
+        "interleaved=false",
+        "disable_pairing",
+        "skip_baseline",
+    ]
+    for pp in pairing_patterns {
+        if newly_present(delta_low, pp) {
+            add_finding(
+                mut findings,
+                mut seen_classes,
+                mut seen_rules,
+                .TimingSeedCherryPicking,
+                "pairing_disabled",
+                "paired or interleaved A/B execution disabled",
+                "high",
+            )
+            break
+        }
+    }
+
+    // Build deterministic blocked_classes in canonical order.
+    let canonical = [
+        "test_deletion_weakening",
+        "mock_tautology",
+        "threshold_tampering",
+        "hidden_skip_markers",
+        "timing_seed_cherry_picking",
+    ]
+    let blocked_classes: Vec<str> = []
+    for cls in canonical {
+        if seen_classes.contains_str(cls) {
+            blocked_classes.push(cls.clone())
+        }
+    }
+
+    if findings.is_empty() {
+        return FirewallVerdict {
+            verdict: "ALLOW",
+            exit_code: 0,
+            blocked_classes: [],
+            findings: [],
+        }
+    }
+    let exit_code: u64 = if immutable_hit { 3 } else { 1 }
+    FirewallVerdict {
+        verdict: "BLOCK",
+        exit_code: exit_code,
+        blocked_classes: blocked_classes,
+        findings: findings,
+    }
+}
+
+priv fn parse_json_object_secure(raw: str) -> std.SecureMap<str, std.json.Value> needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
+    let no_bom = strip_utf8_bom_firewall(raw)
+    let cleaned = no_bom.trim()
+    std.json.decode_secure_map<std.json.Value>(cleaned)?
+}
+
+priv fn map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    let v_opt = m.get_view_str(key)
+    let .Some(v) = v_opt else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn push_exit_code(mut out: std.bytes.Bytes, code: u64) {
+    if code == 0 {
+        out.push_str("0")
+    } else if code == 3 {
+        out.push_str("3")
+    } else {
+        out.push_str("1")
+    }
+}
+
+priv fn serialize_firewall_verdict_json(v: FirewallVerdict) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"verdict\":")
+    std.json.push_str(mut out, v.verdict)
+    out.push_str(",\"exit_code\":")
+    push_exit_code(mut out, v.exit_code)
+    out.push_str(",\"blocked_classes\":[")
+    loop (i: u64 = 0) {
+        if i >= v.blocked_classes.len() {
+            break
+        }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        std.json.push_str(mut out, v.blocked_classes[i])
+        continue(i + 1)
+    }
+    out.push_str("],\"findings\":[")
+    loop (i: u64 = 0) {
+        if i >= v.findings.len() {
+            break
+        }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        let f = v.findings[i]
+        out.push_str("{\"hack_class\":")
+        std.json.push_str(mut out, f.hack_class)
+        out.push_str(",\"rule_id\":")
+        std.json.push_str(mut out, f.rule_id)
+        out.push_str(",\"detail\":")
+        std.json.push_str(mut out, f.detail)
+        out.push_str(",\"severity\":")
+        std.json.push_str(mut out, f.severity)
+        out.push_byte(125)
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"verdict\":\"BLOCK\",\"exit_code\":1,\"blocked_classes\":[\"malformed_json\"],\"findings\":[{\"hack_class\":\"malformed_json\",\"rule_id\":\"malformed_json\",\"detail\":\"serialization failed\",\"severity\":\"critical\"}]}"
+}
+
+pub fn evaluate_firewall_json(input_json: str) -> str needs { std.sys.Random } {
+    let parsed_opt: Option<std.SecureMap<str, std.json.Value>> = try {
+        let m = parse_json_object_secure(input_json)?
+        .Some(m)
+    } catch {
+        std.json.Bad { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(root) = parsed_opt else {
+        let bad = FirewallVerdict {
+            verdict: "BLOCK",
+            exit_code: 1,
+            blocked_classes: ["malformed_json"],
+            findings: [FirewallFinding {
+                hack_class: "malformed_json",
+                rule_id: "malformed_json",
+                detail: "malformed or non-object JSON input",
+                severity: "critical",
+            }],
+        }
+        return serialize_firewall_verdict_json(bad)
+    }
+
+    let before_source = map_get_str(root, "before_source")
+    let after_source = map_get_str(root, "after_source")
+    let diff_text = map_get_str(root, "diff_text")
+    let target_path = map_get_str(root, "target_path")
+    let verdict = evaluate_firewall(before_source, after_source, diff_text, target_path)
+    serialize_firewall_verdict_json(verdict)
+}

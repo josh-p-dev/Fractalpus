@@ -1,0 +1,740 @@
+namespace oracle_rsi
+
+@derive(Copy, Eq, Show)
+pub enum OracleDecision {
+    Promote,
+    Hold,
+    Reject,
+}
+
+pub fn decision_to_str(d: OracleDecision) -> str {
+    match d {
+        .Promote => "PROMOTE",
+        .Hold => "HOLD",
+        .Reject => "REJECT",
+    }
+}
+
+@derive(Copy)
+pub struct PairedReceipt {
+    pub latency_baseline_ms: f64,
+    pub latency_candidate_ms: f64,
+    pub rss_baseline_mb: f64,
+    pub rss_candidate_mb: f64,
+    pub correctness_baseline: bool,
+    pub correctness_candidate: bool,
+    pub parity_match: bool,
+}
+
+@derive(Copy)
+pub struct OracleConfig {
+    pub evalue_promote_threshold: f64,
+    pub alpha: f64,
+    pub min_samples: u64,
+    pub require_strict_pareto: bool,
+    pub require_zero_regression: bool,
+}
+
+pub fn default_oracle_config() -> OracleConfig {
+    OracleConfig {
+        evalue_promote_threshold: 20.0,
+        alpha: 0.05,
+        min_samples: 1u64,
+        require_strict_pareto: true,
+        require_zero_regression: true,
+    }
+}
+
+pub struct OracleVerdict {
+    pub decision: OracleDecision,
+    pub e_value_latency: f64,
+    pub e_value_rss: f64,
+    pub combined_e_value: f64,
+    pub e_regress_latency: f64,
+    pub e_regress_rss: f64,
+    pub pareto_dominates: bool,
+    pub zero_regression_ok: bool,
+    pub parity_failures: u64,
+    pub correctness_regressions: u64,
+    pub samples: u64,
+    pub reason: str,
+    pub verdict_json: str,
+}
+
+const LOG_EXP_CAP: f64 = 700.0
+const BET_CAP_FRACTION: f64 = 0.75
+const PARETO_EPS: f64 = 1e-9
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn ons_step_coeff() -> f64 {
+    2.0 / (2.0 - std.f64.ln(3.0))
+}
+
+/// Normalize a lower-is-better paired observation `(baseline, candidate)` into `[-1, 1]`.
+/// Positive delta means the candidate improved (lower value than baseline).
+pub fn normalize_lower_is_better(baseline: f64, candidate: f64) -> f64 {
+    let raw_diff = baseline - candidate
+    let scaled = if 0.0 <= baseline && baseline <= 1.0 && 0.0 <= candidate && candidate <= 1.0 {
+        raw_diff
+    } else {
+        let denom = abs_f64(baseline) + abs_f64(candidate)
+        if denom <= 1e-12 { 0.0 } else { raw_diff / denom }
+    }
+    std.f64.clamp(scaled, -1.0, 1.0)
+}
+
+@derive(Copy)
+pub struct OneSidedONSMartingale {
+    pub mu_0: f64,
+    pub lambda_max: f64,
+    pub lambda: f64,
+    pub a: f64,
+    pub log_e: f64,
+    pub max_log_e: f64,
+    pub n: u64,
+}
+
+pub fn OneSidedONSMartingale.new(mu_0: f64) -> OneSidedONSMartingale {
+    OneSidedONSMartingale {
+        mu_0: mu_0,
+        lambda_max: BET_CAP_FRACTION / (1.0 + abs_f64(mu_0)),
+        lambda: 0.0,
+        a: 1.0,
+        log_e: 0.0,
+        max_log_e: 0.0,
+        n: 0u64,
+    }
+}
+
+pub fn OneSidedONSMartingale.update(mut m: OneSidedONSMartingale, x_t: f64) -> f64 {
+    let x_f = std.f64.clamp(x_t, -1.0, 1.0)
+    let g_t = x_f - m.mu_0
+    let wealth_factor = std.f64.max(1e-12, 1.0 + m.lambda * g_t)
+    m.log_e = m.log_e + std.f64.ln(wealth_factor)
+    if m.log_e > m.max_log_e {
+        m.max_log_e = m.log_e
+    }
+    let z_t = g_t / wealth_factor
+    m.a = m.a + z_t * z_t
+    let next_lam = m.lambda + (ons_step_coeff() * z_t) / m.a
+    m.lambda = std.f64.clamp(next_lam, 0.0, m.lambda_max)
+    m.n = m.n + 1u64
+    std.f64.exp(std.f64.min(m.log_e, LOG_EXP_CAP))
+}
+
+pub fn OneSidedONSMartingale.e_value(m: OneSidedONSMartingale) -> f64 {
+    std.f64.exp(std.f64.min(m.log_e, LOG_EXP_CAP))
+}
+
+pub fn OneSidedONSMartingale.max_e_value(m: OneSidedONSMartingale) -> f64 {
+    std.f64.exp(std.f64.min(m.max_log_e, LOG_EXP_CAP))
+}
+
+pub struct PairedBettingMartingale {
+    pub promote: OneSidedONSMartingale,
+    pub regress: OneSidedONSMartingale,
+    pub n: u64,
+    pub sum_delta: f64,
+}
+
+pub fn PairedBettingMartingale.new() -> PairedBettingMartingale {
+    PairedBettingMartingale {
+        promote: OneSidedONSMartingale.new(0.0),
+        regress: OneSidedONSMartingale.new(0.0),
+        n: 0u64,
+        sum_delta: 0.0,
+    }
+}
+
+pub fn PairedBettingMartingale.update_delta(mut p: PairedBettingMartingale, delta: f64) -> f64 {
+    let d_f = std.f64.clamp(delta, -1.0, 1.0)
+    let _ep = p.promote.update(d_f)
+    let _er = p.regress.update(-d_f)
+    p.n = p.n + 1u64
+    p.sum_delta = p.sum_delta + d_f
+    d_f
+}
+
+pub fn PairedBettingMartingale.update_pair(mut p: PairedBettingMartingale, baseline: f64, candidate: f64) -> f64 {
+    let d = normalize_lower_is_better(baseline, candidate)
+    p.update_delta(d)
+}
+
+pub fn PairedBettingMartingale.e_promote(p: PairedBettingMartingale) -> f64 {
+    p.promote.e_value()
+}
+
+pub fn PairedBettingMartingale.e_regress(p: PairedBettingMartingale) -> f64 {
+    p.regress.e_value()
+}
+
+pub fn PairedBettingMartingale.mean_delta(p: PairedBettingMartingale) -> f64 {
+    if p.n == 0u64 {
+        0.0
+    } else {
+        p.sum_delta / p.n.to_f64()
+    }
+}
+
+priv fn serialize_oracle_verdict_json(
+    decision: OracleDecision,
+    e_value_latency: f64,
+    e_value_rss: f64,
+    combined_e_value: f64,
+    e_regress_latency: f64,
+    e_regress_rss: f64,
+    pareto_dominates: bool,
+    zero_regression_ok: bool,
+    parity_failures: u64,
+    correctness_regressions: u64,
+    samples: u64,
+    reason: str,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("decision")
+    w.str(decision_to_str(decision))
+    w.key("e_value")
+    w.f64(combined_e_value)
+    w.key("e_value_latency")
+    w.f64(e_value_latency)
+    w.key("e_value_rss")
+    w.f64(e_value_rss)
+    w.key("e_regress_latency")
+    w.f64(e_regress_latency)
+    w.key("e_regress_rss")
+    w.f64(e_regress_rss)
+    w.key("pareto_dominates")
+    w.bool(pareto_dominates)
+    w.key("zero_regression_ok")
+    w.bool(zero_regression_ok)
+    w.key("parity_failures")
+    w.u64(parity_failures)
+    w.key("correctness_regressions")
+    w.u64(correctness_regressions)
+    w.key("samples")
+    w.u64(samples)
+    w.key("reason")
+    w.str(reason)
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_verdict(
+    decision: OracleDecision,
+    e_value_latency: f64,
+    e_value_rss: f64,
+    combined_e_value: f64,
+    e_regress_latency: f64,
+    e_regress_rss: f64,
+    pareto_dominates: bool,
+    zero_regression_ok: bool,
+    parity_failures: u64,
+    correctness_regressions: u64,
+    samples: u64,
+    reason: str,
+) -> OracleVerdict {
+    let json = serialize_oracle_verdict_json(
+        decision,
+        e_value_latency,
+        e_value_rss,
+        combined_e_value,
+        e_regress_latency,
+        e_regress_rss,
+        pareto_dominates,
+        zero_regression_ok,
+        parity_failures,
+        correctness_regressions,
+        samples,
+        reason,
+    )
+    OracleVerdict {
+        decision: decision,
+        e_value_latency: e_value_latency,
+        e_value_rss: e_value_rss,
+        combined_e_value: combined_e_value,
+        e_regress_latency: e_regress_latency,
+        e_regress_rss: e_regress_rss,
+        pareto_dominates: pareto_dominates,
+        zero_regression_ok: zero_regression_ok,
+        parity_failures: parity_failures,
+        correctness_regressions: correctness_regressions,
+        samples: samples,
+        reason: reason.clone(),
+        verdict_json: json,
+    }
+}
+
+priv fn reject_json(reason: str) -> str {
+    serialize_oracle_verdict_json(
+        .Reject,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        false,
+        false,
+        0u64,
+        0u64,
+        0u64,
+        reason,
+    )
+}
+
+priv fn mean_f64(values: Vec<f64>) -> f64 {
+    let n = values.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let sum = 0.0
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        sum = sum + values[i]
+        continue(i + 1u64)
+    }
+    sum / n.to_f64()
+}
+
+priv fn median_f64(mut values: Vec<f64>) -> f64 {
+    let n = values.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    values.sort_by(|a: f64, b: f64| -> std.Ordering {
+        if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    let mid = n / 2u64
+    if n % 2u64 == 1u64 {
+        values[mid]
+    } else {
+        0.5 * (values[mid - 1u64] + values[mid])
+    }
+}
+
+priv fn valid_config(config: OracleConfig) -> bool {
+    std.f64.is_finite(config.evalue_promote_threshold)
+        && config.evalue_promote_threshold > 0.0
+        && std.f64.is_finite(config.alpha)
+        && config.alpha > 0.0
+        && config.alpha < 1.0
+}
+
+priv fn receipt_all_finite(r: PairedReceipt) -> bool {
+    std.f64.is_finite(r.latency_baseline_ms)
+        && std.f64.is_finite(r.latency_candidate_ms)
+        && std.f64.is_finite(r.rss_baseline_mb)
+        && std.f64.is_finite(r.rss_candidate_mb)
+}
+
+pub fn evaluate_oracle(receipts: Vec<PairedReceipt>, config: OracleConfig) -> OracleVerdict {
+    if !valid_config(config) {
+        return build_verdict(
+            .Reject,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            false,
+            false,
+            0u64,
+            0u64,
+            0u64,
+            "invalid_oracle_config",
+        )
+    }
+
+    if receipts.is_empty() {
+        return build_verdict(
+            .Hold,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            false,
+            true,
+            0u64,
+            0u64,
+            0u64,
+            "no_samples",
+        )
+    }
+
+    let samples = receipts.len()
+    let parity_failures = 0u64
+    let correctness_regressions = 0u64
+    let lat = PairedBettingMartingale.new()
+    let rss = PairedBettingMartingale.new()
+    let base_lats: Vec<f64> = []
+    let cand_lats: Vec<f64> = []
+    let base_rsss: Vec<f64> = []
+    let cand_rsss: Vec<f64> = []
+
+    loop (i: u64 = 0u64) {
+        if i >= samples {
+            break
+        }
+        let r = receipts[i]
+        if !receipt_all_finite(r) {
+            return build_verdict(
+                .Reject,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                false,
+                false,
+                parity_failures,
+                correctness_regressions,
+                samples,
+                "non_finite_receipt_metric",
+            )
+        }
+        if !r.parity_match {
+            parity_failures = parity_failures + 1u64
+        }
+        if r.correctness_baseline && !r.correctness_candidate {
+            correctness_regressions = correctness_regressions + 1u64
+        }
+        let _dl = lat.update_pair(r.latency_baseline_ms, r.latency_candidate_ms)
+        let _dr = rss.update_pair(r.rss_baseline_mb, r.rss_candidate_mb)
+        base_lats.push(r.latency_baseline_ms)
+        cand_lats.push(r.latency_candidate_ms)
+        base_rsss.push(r.rss_baseline_mb)
+        cand_rsss.push(r.rss_candidate_mb)
+        continue(i + 1u64)
+    }
+
+    let e_value_latency = lat.e_promote()
+    let e_value_rss = rss.e_promote()
+    let e_regress_latency = lat.e_regress()
+    let e_regress_rss = rss.e_regress()
+    // Fixed weights preserve the null expectation bound even for dependent axes.
+    let combined_e_value = 0.5 * (e_value_latency + e_value_rss)
+    let promote_threshold = std.f64.max(config.evalue_promote_threshold, 1.0 / config.alpha)
+
+    let base_lat_mean = mean_f64(base_lats)
+    let cand_lat_mean = mean_f64(cand_lats)
+    let base_rss_mean = mean_f64(base_rsss)
+    let cand_rss_mean = mean_f64(cand_rsss)
+
+    let base_lat_med = median_f64(mut base_lats)
+    let cand_lat_med = median_f64(mut cand_lats)
+    let base_rss_med = median_f64(mut base_rsss)
+    let cand_rss_med = median_f64(mut cand_rsss)
+
+    let cand_all_le = cand_lat_med <= base_lat_med + PARETO_EPS
+        && cand_lat_mean <= base_lat_mean + PARETO_EPS
+        && cand_rss_med <= base_rss_med + PARETO_EPS
+        && cand_rss_mean <= base_rss_mean + PARETO_EPS
+    let cand_any_lt = cand_lat_med < base_lat_med - PARETO_EPS
+        || cand_lat_mean < base_lat_mean - PARETO_EPS
+        || cand_rss_med < base_rss_med - PARETO_EPS
+        || cand_rss_mean < base_rss_mean - PARETO_EPS
+    let pareto_dominates = cand_all_le && cand_any_lt
+
+    let base_all_le = base_lat_med <= cand_lat_med + PARETO_EPS
+        && base_lat_mean <= cand_lat_mean + PARETO_EPS
+        && base_rss_med <= cand_rss_med + PARETO_EPS
+        && base_rss_mean <= cand_rss_mean + PARETO_EPS
+    let any_axis_regressed = cand_lat_med > base_lat_med + PARETO_EPS
+        || cand_lat_mean > base_lat_mean + PARETO_EPS
+        || cand_rss_med > base_rss_med + PARETO_EPS
+        || cand_rss_mean > base_rss_mean + PARETO_EPS
+    let baseline_dominates = base_all_le && any_axis_regressed
+
+    let zero_regression_ok = parity_failures == 0u64
+        && correctness_regressions == 0u64
+        && e_regress_latency < config.evalue_promote_threshold
+        && e_regress_rss < config.evalue_promote_threshold
+        && !baseline_dominates
+        && (!config.require_zero_regression || !any_axis_regressed)
+
+    let decision: OracleDecision = .Hold
+    let reason: str = "evalue_below_promote_threshold"
+
+    if parity_failures > 0u64 {
+        decision = .Reject
+        reason = "parity_failure_veto"
+    } else if correctness_regressions > 0u64 {
+        decision = .Reject
+        reason = "correctness_regression_veto"
+    } else if e_regress_latency >= config.evalue_promote_threshold
+        || e_regress_rss >= config.evalue_promote_threshold {
+        decision = .Reject
+        reason = "evalue_regression_veto"
+    } else if baseline_dominates {
+        decision = .Reject
+        reason = "pareto_dominated_by_baseline"
+    } else if samples < config.min_samples {
+        decision = .Hold
+        reason = "insufficient_samples"
+    } else if config.require_zero_regression && any_axis_regressed {
+        decision = .Hold
+        reason = "axis_regression_blocks_promotion"
+    } else if config.require_strict_pareto && !pareto_dominates {
+        decision = .Hold
+        reason = "strict_pareto_not_satisfied"
+    } else if combined_e_value < promote_threshold {
+        decision = .Hold
+        reason = "evalue_below_promote_threshold"
+    } else {
+        decision = .Promote
+        reason = "pareto_dominance_and_evalue_verified"
+    }
+
+    build_verdict(
+        decision,
+        e_value_latency,
+        e_value_rss,
+        combined_e_value,
+        e_regress_latency,
+        e_regress_rss,
+        pareto_dominates,
+        zero_regression_ok,
+        parity_failures,
+        correctness_regressions,
+        samples,
+        reason,
+    )
+}
+
+priv fn strip_utf8_bom_oracle(s: str) -> str {
+    if s.len() >= 3u64 && s.byte(0u64) == 239 && s.byte(1u64) == 187 && s.byte(2u64) == 191 {
+        let tail: view str = s[3u64..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn value_object_to_secure_map(
+    obj: std.json.Value,
+) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } fails { std.sys.IoError } {
+    let out = std.SecureMap.new<str, std.json.Value>()?
+    match obj {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break
+                }
+                let k = keys.get(i).clone()
+                let v = values.get(i).clone()
+                out.insert(k, v)
+                continue(i + 1u64)
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn parse_f64_value(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) {
+            return .Some(f)
+        }
+        return .None
+    }
+    if v.as_i64() is .Some(i) {
+        let f = i.to_f64()
+        if std.f64.is_finite(f) {
+            return .Some(f)
+        }
+        return .None
+    }
+    if v.as_u64() is .Some(u) {
+        let f = u.to_f64()
+        if std.f64.is_finite(f) {
+            return .Some(f)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break true
+        }
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn parse_bool_or_bit(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        .Number { value } => {
+            if value.text == "1" {
+                .Some(true)
+            } else if value.text == "0" {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn parse_u64_value(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            if !is_ascii_digits(value.text) {
+                return .None
+            }
+            v.as_u64()
+        }
+        _ => .None,
+    }
+}
+
+priv fn map_get_required_f64(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<f64> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    parse_f64_value(v)
+}
+
+priv fn map_get_required_bool(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<bool> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    parse_bool_or_bit(v)
+}
+
+priv fn parse_config_map(
+    m: std.SecureMap<str, std.json.Value>,
+) -> Option<OracleConfig> {
+    let cfg = default_oracle_config()
+
+    if m.get_view_str("evalue_promote_threshold") is .Some(v) {
+        let .Some(f) = parse_f64_value(v) else { return .None }
+        cfg.evalue_promote_threshold = f
+    }
+    if m.get_view_str("alpha") is .Some(v) {
+        let .Some(f) = parse_f64_value(v) else { return .None }
+        cfg.alpha = f
+    }
+    if m.get_view_str("min_samples") is .Some(v) {
+        let .Some(u) = parse_u64_value(v) else { return .None }
+        cfg.min_samples = u
+    }
+    if m.get_view_str("require_strict_pareto") is .Some(v) {
+        let .Some(b) = parse_bool_or_bit(v) else { return .None }
+        cfg.require_strict_pareto = b
+    }
+    if m.get_view_str("require_zero_regression") is .Some(v) {
+        let .Some(b) = parse_bool_or_bit(v) else { return .None }
+        cfg.require_zero_regression = b
+    }
+
+    if !valid_config(cfg) {
+        return .None
+    }
+    .Some(cfg)
+}
+
+priv fn parse_receipt_map(m: std.SecureMap<str, std.json.Value>) -> Option<PairedReceipt> {
+    let .Some(lb) = map_get_required_f64(m, "latency_baseline_ms") else { return .None }
+    let .Some(lc) = map_get_required_f64(m, "latency_candidate_ms") else { return .None }
+    let .Some(rb) = map_get_required_f64(m, "rss_baseline_mb") else { return .None }
+    let .Some(rc) = map_get_required_f64(m, "rss_candidate_mb") else { return .None }
+    let .Some(cb) = map_get_required_bool(m, "correctness_baseline") else { return .None }
+    let .Some(cc) = map_get_required_bool(m, "correctness_candidate") else { return .None }
+    let .Some(pm) = map_get_required_bool(m, "parity_match") else { return .None }
+
+    .Some(PairedReceipt {
+        latency_baseline_ms: lb,
+        latency_candidate_ms: lc,
+        rss_baseline_mb: rb,
+        rss_candidate_mb: rc,
+        correctness_baseline: cb,
+        correctness_candidate: cc,
+        parity_match: pm,
+    })
+}
+
+pub fn evaluate_oracle_json(input_json: str) -> str needs { std.sys.Random } {
+    let no_bom = strip_utf8_bom_oracle(input_json)
+    let cleaned = no_bom.trim()
+    if cleaned.is_empty() {
+        return reject_json("empty_input_json")
+    }
+
+    let root = try {
+        std.json.decode_secure_map<std.json.Value>(cleaned)?
+    } catch {
+        std.json.Bad { .. } => return reject_json("invalid_json"),
+        std.sys.IoError { .. } => return reject_json("secure_map_io_error"),
+    }
+
+    let config = default_oracle_config()
+    if root.get_view_str("config") is .Some(cfg_val) {
+        let cfg_map_opt = try {
+            value_object_to_secure_map(cfg_val)?
+        } catch {
+            std.sys.IoError { .. } => return reject_json("secure_map_io_error"),
+        }
+        let .Some(cfg_map) = cfg_map_opt else {
+            return reject_json("invalid_config_object")
+        }
+        let .Some(parsed_cfg) = parse_config_map(cfg_map) else {
+            return reject_json("invalid_oracle_config")
+        }
+        config = parsed_cfg
+    }
+
+    let .Some(receipts_val) = root.get_view_str("receipts") else {
+        return reject_json("missing_receipts_array")
+    }
+    if !receipts_val.is_array() {
+        return reject_json("invalid_receipts_array")
+    }
+
+    let n = receipts_val.len()
+    let receipts: Vec<PairedReceipt> = []
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let .Some(item) = receipts_val.at_view(i) else {
+            return reject_json("invalid_receipt_entry")
+        }
+        let item_map_opt = try {
+            value_object_to_secure_map(item)?
+        } catch {
+            std.sys.IoError { .. } => return reject_json("secure_map_io_error"),
+        }
+        let .Some(item_map) = item_map_opt else {
+            return reject_json("invalid_receipt_object")
+        }
+        let .Some(rec) = parse_receipt_map(item_map) else {
+            return reject_json("invalid_receipt_fields")
+        }
+        receipts.push(rec)
+        continue(i + 1u64)
+    }
+
+    let verdict = evaluate_oracle(receipts, config)
+    verdict.verdict_json
+}

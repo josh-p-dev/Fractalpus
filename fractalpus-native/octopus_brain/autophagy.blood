@@ -1,0 +1,502 @@
+/// Pure, fail-closed Autophagy organ ROI profiler for the Fractalpus octopus brain.
+/// Scores JSONL capability/organ telemetry using integer-only u64 arithmetic,
+/// HashDoS-safe std.SecureMap aggregation, and mandatory immutable-rail protection.
+namespace fractalpus_octopus_brain;
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Default minimum wave count before an organ may be flagged for composting.
+pub fn ap_default_min_waves() -> u64 needs {} {
+    3u64
+}
+
+/// Default minimum age in days before an organ may be flagged for composting.
+pub fn ap_default_min_days() -> u64 needs {} {
+    14u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal Types & Numeric/String Helpers
+// ---------------------------------------------------------------------------
+
+priv struct ApOrganStats {
+    organ_id: str,
+    path: str,
+    available: u64,
+    enabled: u64,
+    invoked: u64,
+    effective: u64,
+    cost_microusd: u64,
+    latency_ms: u64,
+    wave_count: u64,
+    age_days: u64,
+}
+
+priv struct ApParsedLine {
+    organ_id: str,
+    path: str,
+    available: u64,
+    enabled: u64,
+    invoked: u64,
+    effective: u64,
+    cost_microusd: u64,
+    latency_ms: u64,
+    wave_count: u64,
+    age_days: u64,
+}
+
+priv fn ap_new_secure_map<V>(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, V> needs {} {
+    let key_bytes: [u8; 16] = [
+        (seed_lo & 0xffu64).to_u8(),
+        ((seed_lo >> 8) & 0xffu64).to_u8(),
+        ((seed_lo >> 16) & 0xffu64).to_u8(),
+        ((seed_lo >> 24) & 0xffu64).to_u8(),
+        ((seed_lo >> 32) & 0xffu64).to_u8(),
+        ((seed_lo >> 40) & 0xffu64).to_u8(),
+        ((seed_lo >> 48) & 0xffu64).to_u8(),
+        ((seed_lo >> 56) & 0xffu64).to_u8(),
+        (seed_hi & 0xffu64).to_u8(),
+        ((seed_hi >> 8) & 0xffu64).to_u8(),
+        ((seed_hi >> 16) & 0xffu64).to_u8(),
+        ((seed_hi >> 24) & 0xffu64).to_u8(),
+        ((seed_hi >> 32) & 0xffu64).to_u8(),
+        ((seed_hi >> 40) & 0xffu64).to_u8(),
+        ((seed_hi >> 48) & 0xffu64).to_u8(),
+        ((seed_hi >> 56) & 0xffu64).to_u8(),
+    ]
+    std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+priv fn ap_sat_add(a: u64, b: u64) -> u64 needs {} {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn ap_max_u64(a: u64, b: u64) -> u64 needs {} {
+    if a >= b { a } else { b }
+}
+
+priv fn ap_gt_scaled(lhs: u64, eff: u64, factor: u64) -> bool needs {} {
+    if factor == 0u64 {
+        lhs > 0u64
+    } else if eff > std.u64.MAX / factor {
+        false
+    } else {
+        lhs > eff * factor
+    }
+}
+
+priv fn ap_ascii_lower(s: str) -> str needs {} {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            bytes.push_byte(b + 32u8)
+        } else {
+            bytes.push_byte(b)
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn ap_hex_nibble(v: u8) -> u8 needs {} {
+    if v < 10u8 {
+        48u8 + v
+    } else {
+        87u8 + v
+    }
+}
+
+priv fn ap_escape_json(s: str) -> str needs {} {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(ap_hex_nibble((b >> 4) & 0x0fu8))
+            out.push_byte(ap_hex_nibble(b & 0x0fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn ap_push_json_str(mut out: std.bytes.Bytes, s: str) needs {} {
+    out.push_byte(34u8)
+    let escaped: str = ap_escape_json(s)
+    out.push_str(escaped)
+    out.push_byte(34u8)
+}
+
+priv fn ap_push_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) needs {} {
+    if comma {
+        out.push_byte(44u8)
+    }
+    ap_push_json_str(mut out, key)
+    out.push_byte(58u8)
+    ap_push_json_str(mut out, val)
+}
+
+priv fn ap_push_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64, comma: bool) needs {} {
+    if comma {
+        out.push_byte(44u8)
+    }
+    ap_push_json_str(mut out, key)
+    out.push_byte(58u8)
+    out.push_u64(val)
+}
+
+priv fn ap_push_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool, comma: bool) needs {} {
+    if comma {
+        out.push_byte(44u8)
+    }
+    ap_push_json_str(mut out, key)
+    out.push_byte(58u8)
+    if val {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Immutable Rail Protection (Fail-Closed)
+// ---------------------------------------------------------------------------
+
+/// Returns true if the path is empty/whitespace (fail-closed) or matches any
+/// immutable safety rail, governance config, workflow, credential, or privacy artifact.
+pub fn ap_is_immutable_rail(path: str) -> bool needs {} {
+    let trimmed: str = path.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+
+    // Exact/case-sensitive checks on original trimmed path
+    if trimmed.contains("guard_universal_safety")
+        || trimmed.contains("fractal_topology_guard")
+        || trimmed.contains("pre_tool_use_dispatcher")
+        || trimmed.contains("post_tool_use_dispatcher")
+        || trimmed.contains("pre_invocation_dispatcher")
+        || trimmed.contains("eval_firewall")
+        || trimmed.contains("holdout_gate")
+        || trimmed.contains("immutable_rails")
+        || trimmed.contains("capability_proof")
+        || trimmed.contains("AGENTS.md")
+        || trimmed.contains("fractalpus.config.json")
+        || trimmed.contains(".ops/fractalpus.json")
+        || trimmed.contains(".github/workflows/")
+        || trimmed.contains("safety_rails")
+        || trimmed.contains("secret")
+        || trimmed.contains(".env")
+        || trimmed.contains("token")
+        || trimmed.contains("auth")
+        || trimmed.contains("cred")
+        || trimmed.contains(".ssh")
+        || trimmed.contains("id_rsa")
+        || trimmed.contains("id_ed25519")
+        || trimmed.contains(".cul-capture")
+        || trimmed.contains("IMMUTABLE_RAIL")
+    {
+        return true
+    }
+
+    // Case-insensitive checks for mixed-case variants and Windows backslashes
+    let lower: str = ap_ascii_lower(trimmed)
+    let norm: str = lower.replace("\\", "/")
+    norm.contains("guard_universal_safety")
+        || norm.contains("fractal_topology_guard")
+        || norm.contains("pre_tool_use_dispatcher")
+        || norm.contains("post_tool_use_dispatcher")
+        || norm.contains("pre_invocation_dispatcher")
+        || norm.contains("eval_firewall")
+        || norm.contains("holdout_gate")
+        || norm.contains("immutable_rails")
+        || norm.contains("capability_proof")
+        || norm.contains("agents.md")
+        || norm.contains("fractalpus.config.json")
+        || norm.contains(".ops/fractalpus.json")
+        || norm.contains(".github/workflows/")
+        || norm.contains("safety_rails")
+        || norm.contains("secret")
+        || norm.contains(".env")
+        || norm.contains("token")
+        || norm.contains("auth")
+        || norm.contains("cred")
+        || norm.contains(".ssh")
+        || norm.contains("id_rsa")
+        || norm.contains("id_ed25519")
+        || norm.contains(".cul-capture")
+        || norm.contains("immutable_rail")
+}
+
+// ---------------------------------------------------------------------------
+// Per-Organ ROI Verdict
+// ---------------------------------------------------------------------------
+
+/// Computes the deterministic ROI verdict for a single organ using integer u64 math.
+pub fn ap_score_organ_verdict(
+    path: str,
+    available: u64,
+    enabled: u64,
+    invoked: u64,
+    effective: u64,
+    cost_microusd: u64,
+    latency_ms: u64,
+    wave_count: u64,
+    age_days: u64,
+    min_waves: u64,
+    min_days: u64,
+) -> str needs {} {
+    if ap_is_immutable_rail(path) {
+        return "keep_immutable_rail"
+    }
+    if wave_count < min_waves || age_days < min_days {
+        return "observe_more"
+    }
+    if effective == 0u64 {
+        return "flag_zero_effect_bloat"
+    }
+    if (invoked > 0u64 && ap_gt_scaled(cost_microusd, effective, 1_000_000u64))
+        || ap_gt_scaled(latency_ms, effective, 10_000u64)
+    {
+        return "flag_negative_roi"
+    }
+    let _avail: u64 = available
+    let _enab: u64 = enabled
+    "keep_effective"
+}
+
+// ---------------------------------------------------------------------------
+// JSONL Line Parsing
+// ---------------------------------------------------------------------------
+
+priv fn ap_opt_str_field(raw: [u8], field: str) -> Option<str> needs {} {
+    let cur: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        let f: std.json.Cursor = cur.field(field)?
+        .Some(f.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn ap_opt_u64_field(raw: [u8], field: str) -> u64 needs {} {
+    let cur: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        let f: std.json.Cursor = cur.field(field)?
+        f.as_u64()?
+    } catch {
+        std.json.Bad { .. } => 0u64,
+    }
+}
+
+priv fn ap_parse_line(line: str) -> Option<ApParsedLine> needs {} {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return .None
+    }
+    let raw_vec: Vec<u8> = std.bytes.of_str(trimmed)
+    let raw: [u8] = raw_vec.view_of()
+
+    // Validate top-level JSON structure is well-formed by checking object parse
+    let check_ok: bool = try {
+        let _pretty: str = std.json.format_pretty(trimmed)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !check_ok {
+        return .None
+    }
+
+    let id_primary: str = ap_opt_str_field(raw, "organ_id") ?? ""
+    let organ_id: str = if !id_primary.trim().is_empty() {
+        id_primary.trim()
+    } else {
+        let id_alt: str = ap_opt_str_field(raw, "capability_id") ?? ""
+        if !id_alt.trim().is_empty() {
+            id_alt.trim()
+        } else {
+            return .None
+        }
+    }
+
+    let path: str = ap_opt_str_field(raw, "path") ?? ""
+    let available: u64 = ap_opt_u64_field(raw, "available")
+    let enabled: u64 = ap_opt_u64_field(raw, "enabled")
+    let invoked: u64 = ap_opt_u64_field(raw, "invoked")
+    let effective: u64 = ap_opt_u64_field(raw, "effective")
+    let cost_microusd: u64 = ap_opt_u64_field(raw, "cost_microusd")
+    let latency_ms: u64 = ap_opt_u64_field(raw, "latency_ms")
+    let wave_count: u64 = ap_opt_u64_field(raw, "wave_count")
+    let age_days: u64 = ap_opt_u64_field(raw, "age_days")
+
+    .Some(ApParsedLine {
+        organ_id: organ_id.clone(),
+        path: path.clone(),
+        available: available,
+        enabled: enabled,
+        invoked: invoked,
+        effective: effective,
+        cost_microusd: cost_microusd,
+        latency_ms: latency_ms,
+        wave_count: wave_count,
+        age_days: age_days,
+    })
+}
+
+priv fn ap_is_compostable(immutable_rail: bool, verdict: str) -> bool needs {} {
+    !immutable_rail
+        && (verdict == "flag_zero_effect_bloat" || verdict == "flag_negative_roi")
+}
+
+// ---------------------------------------------------------------------------
+// Public Ledger Scorer
+// ---------------------------------------------------------------------------
+
+/// Scores a JSONL slice of organ telemetry lines into a deterministic JSON report.
+/// Uses HashDoS-safe std.SecureMap keyed by organ_id/capability_id with SipKey seeding.
+pub fn ap_score_ledger_jsonl(lines: [str], min_waves: u64, min_days: u64) -> str needs {} {
+    let organs: std.SecureMap<str, ApOrganStats> =
+        ap_new_secure_map<ApOrganStats>(0x4155_544f_5048_4147u64, 0x595f_4c45_4447_4552u64)
+    let keys: Vec<str> = Vec.new()
+
+    let total_lines: u64 = lines.len()
+    let valid_lines: u64 = 0u64
+    let malformed_lines: u64 = 0u64
+
+    for i: u64 in 0u64..total_lines {
+        match ap_parse_line(lines[i]) {
+            .None => {
+                malformed_lines = ap_sat_add(malformed_lines, 1u64)
+            },
+            .Some(rec) => {
+                valid_lines = ap_sat_add(valid_lines, 1u64)
+                match organs.index_of_str_opt(rec.organ_id) {
+                    .None => {
+                        let key_copy: str = rec.organ_id.clone()
+                        let entry: ApOrganStats = ApOrganStats {
+                            organ_id: rec.organ_id.clone(),
+                            path: rec.path.clone(),
+                            available: rec.available,
+                            enabled: rec.enabled,
+                            invoked: rec.invoked,
+                            effective: rec.effective,
+                            cost_microusd: rec.cost_microusd,
+                            latency_ms: rec.latency_ms,
+                            wave_count: rec.wave_count,
+                            age_days: rec.age_days,
+                        }
+                        organs.insert(move key_copy, move entry)
+                        keys.push(rec.organ_id.clone())
+                    },
+                    .Some(idx) => {
+                        let vals: [ApOrganStats] = organs.values_view_mut()
+                        let cur_path: str = vals[idx].path.clone()
+                        let cur_imm: bool = !cur_path.trim().is_empty() && ap_is_immutable_rail(cur_path)
+                        let new_imm: bool = !rec.path.trim().is_empty() && ap_is_immutable_rail(rec.path)
+                        if cur_path.trim().is_empty() || (!cur_imm && new_imm) {
+                            vals[idx].path = rec.path.clone()
+                        }
+                        vals[idx].available = ap_sat_add(vals[idx].available, rec.available)
+                        vals[idx].enabled = ap_sat_add(vals[idx].enabled, rec.enabled)
+                        vals[idx].invoked = ap_sat_add(vals[idx].invoked, rec.invoked)
+                        vals[idx].effective = ap_sat_add(vals[idx].effective, rec.effective)
+                        vals[idx].cost_microusd = ap_sat_add(vals[idx].cost_microusd, rec.cost_microusd)
+                        vals[idx].latency_ms = ap_sat_add(vals[idx].latency_ms, rec.latency_ms)
+                        vals[idx].wave_count = ap_max_u64(vals[idx].wave_count, rec.wave_count)
+                        vals[idx].age_days = ap_max_u64(vals[idx].age_days, rec.age_days)
+                    },
+                }
+            },
+        }
+    }
+
+    keys.sort()
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    ap_push_kv_u64(mut out, "total_lines", total_lines, false)
+    ap_push_kv_u64(mut out, "valid_lines", valid_lines, true)
+    ap_push_kv_u64(mut out, "malformed_lines", malformed_lines, true)
+    ap_push_kv_u64(mut out, "min_waves", min_waves, true)
+    ap_push_kv_u64(mut out, "min_days", min_days, true)
+    out.push_str(",\"organs\":[")
+
+    let vals_ro: [ApOrganStats] = organs.values_view()
+    for k: u64 in 0u64..keys.len() {
+        if k > 0u64 {
+            out.push_byte(44u8)
+        }
+        let oid: str = keys[k].clone()
+        match organs.index_of_str_opt(oid) {
+            .None => {},
+            .Some(idx) => {
+                let st: view ApOrganStats = vals_ro[idx]
+                let imm: bool = ap_is_immutable_rail(st.path)
+                let verdict: str = ap_score_organ_verdict(
+                    st.path,
+                    st.available,
+                    st.enabled,
+                    st.invoked,
+                    st.effective,
+                    st.cost_microusd,
+                    st.latency_ms,
+                    st.wave_count,
+                    st.age_days,
+                    min_waves,
+                    min_days,
+                )
+                let comp: bool = ap_is_compostable(imm, verdict)
+
+                out.push_byte(123u8)
+                ap_push_kv_str(mut out, "organ_id", st.organ_id, false)
+                ap_push_kv_str(mut out, "path", st.path, true)
+                ap_push_kv_u64(mut out, "available", st.available, true)
+                ap_push_kv_u64(mut out, "enabled", st.enabled, true)
+                ap_push_kv_u64(mut out, "invoked", st.invoked, true)
+                ap_push_kv_u64(mut out, "effective", st.effective, true)
+                ap_push_kv_u64(mut out, "cost_microusd", st.cost_microusd, true)
+                ap_push_kv_u64(mut out, "latency_ms", st.latency_ms, true)
+                ap_push_kv_u64(mut out, "wave_count", st.wave_count, true)
+                ap_push_kv_u64(mut out, "age_days", st.age_days, true)
+                ap_push_kv_bool(mut out, "immutable_rail", imm, true)
+                ap_push_kv_bool(mut out, "compostable", comp, true)
+                ap_push_kv_str(mut out, "verdict", verdict, true)
+                out.push_byte(125u8)
+            },
+        }
+    }
+
+    out.push_str("]}")
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch {
+        std.Malformed { .. } => "{\"total_lines\":0,\"valid_lines\":0,\"malformed_lines\":0,\"min_waves\":0,\"min_days\":0,\"organs\":[]}",
+    }
+}

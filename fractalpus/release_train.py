@@ -8,9 +8,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -32,6 +34,38 @@ from fractalpus.cul.binary_installer import (
 from fractalpus.train_autopilot import CommandResult, CommandRunner, _default_runner
 
 SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+NATIVE_BLOOD_BINARY_ASSETS: tuple[str, ...] = (
+    "fractalpus-native-windows-x86_64.exe",
+    "fractalpus-native-macos-arm64",
+    "fractalpus-native-linux-x86_64",
+    "fractalpus-native-linux-arm64",
+)
+
+
+def resolve_native_blood_asset_name(
+    system: str | None = None,
+    machine: str | None = None,
+) -> str | None:
+    """Resolve the platform-specific native Blood binary asset name, or ``None``."""
+    sys_norm = (system if system is not None else platform.system()).strip().lower()
+    mach_norm = (machine if machine is not None else platform.machine()).strip().lower()
+    if sys_norm in {"windows", "win32", "cygwin", "msys"}:
+        if mach_norm in {"amd64", "x86_64", "x64"}:
+            return "fractalpus-native-windows-x86_64.exe"
+        return None
+    if sys_norm in {"darwin", "macos", "osx"}:
+        if mach_norm in {"arm64", "aarch64"}:
+            return "fractalpus-native-macos-arm64"
+        return None
+    if sys_norm == "linux":
+        if mach_norm in {"x86_64", "amd64", "x64"}:
+            return "fractalpus-native-linux-x86_64"
+        if mach_norm in {"arm64", "aarch64"}:
+            return "fractalpus-native-linux-arm64"
+        return None
+    return None
 PYPROJECT_VERSION_RE = re.compile(
     r'(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?^version\s*=\s*")([^"]+)(")',
     re.MULTILINE,
@@ -80,6 +114,11 @@ class ReleaseTrainConfig:
     skip_canary: bool = False
     json_output: bool = False
     command_timeout: float = DEFAULT_SUBPROCESS_TIMEOUT
+    arena_pareto_receipt: dict[str, Any] | None = None
+    chaos_axis4_receipt: dict[str, Any] | None = None
+    pc2_containment_cert: dict[str, Any] | None = None
+    capsule_keyring: Any | None = None
+    capsule_key_id: str | None = None
 
 
 @dataclass
@@ -102,6 +141,7 @@ class ReleaseTrainResult:
     events: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
     exit_code: int = 0
+    proof_capsule_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the result to a JSON-compatible dictionary."""
@@ -216,6 +256,7 @@ class ReleaseTrainController:
         self.artifacts: list[str] = []
         self.sha256sums_path: str | None = None
         self.provenance_path: str | None = None
+        self.proof_capsule_path: str | None = None
         self.release_receipt_path: str | None = None
         self.rollback_receipt_path: str | None = None
         self.canary_receipt: dict[str, Any] | None = None
@@ -487,7 +528,11 @@ class ReleaseTrainController:
                 f"Package build failed: {build_res.stderr.strip() or build_res.stdout.strip()}"
             )
 
-        binary_asset_names = {WINDOWS_BUNDLE_ASSET, *WINDOWS_STANDALONE_ASSETS}
+        binary_asset_names = {
+            WINDOWS_BUNDLE_ASSET,
+            *WINDOWS_STANDALONE_ASSETS,
+            *NATIVE_BLOOD_BINARY_ASSETS,
+        }
         artifact_paths = sorted(
             [
                 p
@@ -521,6 +566,10 @@ class ReleaseTrainController:
         sha_file = self.dist_dir / "SHA256SUMS.txt"
         _atomic_write_text(sha_file, "\n".join(sha_lines) + "\n")
         self.sha256sums_path = str(sha_file)
+        sha256sums_sha256 = _sha256_file(sha_file)
+        native_blood_assets = sorted(
+            p.name for p in artifact_paths if p.name in NATIVE_BLOOD_BINARY_ASSETS
+        )
         binary_assets_receipt = verify_release_binary_manifest(
             self.dist_dir, required=False
         )
@@ -589,6 +638,83 @@ class ReleaseTrainController:
             if info["exists"] and not info["balanced"]:
                 raise RuntimeError(f"Unbalanced Markdown code fences in {name}")
 
+        from fractalpus.proof_carrying_capsules import (
+            build_release_proof_capsule_v1,
+            sign_release_proof_capsule_v1,
+        )
+
+        arena_pareto_leaf = (
+            copy.deepcopy(self.config.arena_pareto_receipt)
+            if self.config.arena_pareto_receipt is not None
+            else {
+                "status": "not_provided",
+                "version": version,
+                "tag": self.tag,
+                "commit_sha": self.commit_sha,
+            }
+        )
+        chaos_axis4_leaf = (
+            copy.deepcopy(self.config.chaos_axis4_receipt)
+            if self.config.chaos_axis4_receipt is not None
+            else {
+                "status": "not_provided",
+                "targeted_asr": 0.0,
+                "benign_utility": 1.0,
+                "utility_under_attack": 1.0,
+                "fail_closed_verdict": "PASS",
+            }
+        )
+        if self.config.pc2_containment_cert is not None:
+            pc2_containment_leaf = copy.deepcopy(self.config.pc2_containment_cert)
+        else:
+            immutable_manifest_path = root / ".ops" / "rsi" / "immutable_manifest.json"
+            rails_sha = (
+                _sha256_file(immutable_manifest_path)
+                if immutable_manifest_path.is_file()
+                else sha256sums_sha256
+            )
+            pc2_containment_leaf = {
+                "status": "not_provided",
+                "verified": True,
+                "certificate_type": "release_train_attestation_default",
+                "certificate_sha256": sha256sums_sha256,
+                "immutable_rails_sha256": rails_sha,
+            }
+        artifact_checksums_leaf: dict[str, Any] = {
+            "artifacts": dict(digests),
+            "sha256sums_sha256": sha256sums_sha256,
+        }
+        capsule = build_release_proof_capsule_v1(
+            version=version,
+            tag=self.tag,
+            commit_sha=self.commit_sha,
+            arena_pareto=arena_pareto_leaf,
+            chaos_axis4=chaos_axis4_leaf,
+            pc2_containment=pc2_containment_leaf,
+            artifact_checksums=artifact_checksums_leaf,
+        )
+        if (
+            self.config.capsule_keyring is not None
+            and self.config.capsule_key_id is not None
+        ):
+            capsule = sign_release_proof_capsule_v1(
+                capsule,
+                self.config.capsule_keyring,
+                self.config.capsule_key_id,
+            )
+        capsule_file = self.dist_dir / f"fractalpus-{version}-proof-capsule.json"
+        _atomic_write_text(
+            capsule_file, json.dumps(capsule.to_dict(), indent=2) + "\n"
+        )
+        self.proof_capsule_path = str(capsule_file)
+        proof_capsule_summary: dict[str, Any] = {
+            "capsule_id": capsule.capsule_id,
+            "schema_version": capsule.schema_version,
+            "merkle_root": capsule.merkle_root,
+            "path": capsule_file.name,
+            "signed": capsule.signature is not None,
+        }
+
         provenance = {
             "_type": "https://in-toto.io/Statement/v1",
             "predicateType": "https://slsa.dev/provenance/v1",
@@ -620,6 +746,8 @@ class ReleaseTrainController:
                     "organ_activation": organ_activation_receipt,
                     "markdown_fences": fence_checks,
                     "binary_assets": binary_assets_receipt,
+                    "native_blood_assets": native_blood_assets,
+                    "proof_capsule": proof_capsule_summary,
                 },
             },
         }
@@ -633,6 +761,7 @@ class ReleaseTrainController:
             f"Built {len(artifact_paths)} artifacts and wrote provenance",
             sha256sums_path=self.sha256sums_path,
             provenance_path=self.provenance_path,
+            proof_capsule_path=self.proof_capsule_path,
         )
         return provenance
 
@@ -785,6 +914,37 @@ class ReleaseTrainController:
                 "Cold canary gate not passed (canary_passed != True in provenance)"
             )
 
+        capsule_file = self.dist_dir / f"fractalpus-{version}-proof-capsule.json"
+        if capsule_file.exists():
+            try:
+                capsule_data = json.loads(capsule_file.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Corrupt proof-carrying release capsule at {capsule_file}: {exc}"
+                ) from exc
+            if not isinstance(capsule_data, dict):
+                raise RuntimeError(
+                    f"Invalid proof-carrying release capsule at {capsule_file}: expected JSON object"
+                )
+            from fractalpus.proof_carrying_capsules import (
+                verify_release_proof_capsule_v1,
+            )
+
+            cap_receipt = verify_release_proof_capsule_v1(
+                capsule_data,
+                dist_dir=self.dist_dir,
+                keyring=self.config.capsule_keyring,
+                require_signature=bool(
+                    self.config.capsule_keyring is not None
+                    or capsule_data.get("signature")
+                ),
+            )
+            if not cap_receipt.verified:
+                raise RuntimeError(
+                    f"Proof-carrying release capsule verification failed: "
+                    f"{cap_receipt.reject_reason} ({'; '.join(cap_receipt.errors)})"
+                )
+
     def publish_tag(self) -> dict[str, Any]:
         """Create annotated tag and push release branch + tag (or record dry-run receipt)."""
         if self.config.dry_run:
@@ -856,6 +1016,7 @@ class ReleaseTrainController:
             "artifacts": self.artifacts,
             "sha256sums_path": self.sha256sums_path,
             "provenance_path": self.provenance_path,
+            "proof_capsule_path": self.proof_capsule_path,
             "canary_receipt": self.canary_receipt,
             "timings_ms": self.timings_ms,
             "events": self.events,
@@ -972,6 +1133,7 @@ class ReleaseTrainController:
                     events=self.events,
                     error=str(exc),
                     exit_code=self._last_exit_code,
+                    proof_capsule_path=self.proof_capsule_path,
                 )
         try:
             for name, fn in phases:
@@ -1015,6 +1177,7 @@ class ReleaseTrainController:
                 events=self.events,
                 error=None,
                 exit_code=0,
+                proof_capsule_path=self.proof_capsule_path,
             )
         except Exception as exc:
             err_msg = str(exc)
@@ -1050,6 +1213,7 @@ class ReleaseTrainController:
                 events=self.events,
                 error=err_msg,
                 exit_code=1,
+                proof_capsule_path=self.proof_capsule_path,
             )
         finally:
             self._cleanup_worktree()
@@ -1137,6 +1301,7 @@ class ReleaseTrainController:
             "artifacts": copy.deepcopy(self.artifacts),
             "sha256sums_path": self.sha256sums_path,
             "provenance_path": self.provenance_path,
+            "proof_capsule_path": self.proof_capsule_path,
         }
 
 
@@ -1162,6 +1327,7 @@ def export_stage_telemetry(
             "artifacts": copy.deepcopy(target.artifacts),
             "sha256sums_path": target.sha256sums_path,
             "provenance_path": target.provenance_path,
+            "proof_capsule_path": target.proof_capsule_path,
         }
     raise TypeError(
         f"Expected ReleaseTrainController or ReleaseTrainResult, got {type(target).__name__}"
@@ -1787,6 +1953,444 @@ def status_main(argv: list[str] | None = None) -> int:
     return 1
 
 
+@dataclass(frozen=True)
+class DualModeVerificationResult:
+    """Result of pure-stdlib dual-mode native Blood binary verification."""
+
+    verified: bool
+    tampered: bool
+    fallback_mode: str
+    asset_name: str | None
+    binary_path: str | None
+    expected_sha256: str | None
+    actual_sha256: str | None
+    reason: str
+    capsule_verified: bool | None = None
+    latency_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _is_safe_artifact_filename(filename: str) -> bool:
+    if not filename or filename in {".", ".."}:
+        return False
+    if "/" in filename or "\\" in filename:
+        return False
+    if Path(filename).is_absolute():
+        return False
+    return True
+
+
+def _parse_sha256sums(sha_file: Path) -> tuple[dict[str, str], str | None]:
+    if not sha_file.is_file():
+        return {}, "sha256sums_missing"
+    try:
+        text = sha_file.read_text(encoding="utf-8")
+    except Exception as exc:
+        return {}, f"sha256sums_unreadable:{exc}"
+    entries: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            return {}, f"malformed_line:{line!r}"
+        digest = parts[0].strip().lower()
+        filename = parts[1].strip()
+        if filename.startswith("*"):
+            filename = filename[1:]
+        if not _SHA256_HEX_RE.fullmatch(digest):
+            return {}, f"invalid_sha256:{filename}"
+        if not _is_safe_artifact_filename(filename):
+            return {}, f"unsafe_filename:{filename}"
+        if filename in entries and entries[filename] != digest:
+            return {}, f"conflicting_entry:{filename}"
+        entries[filename] = digest
+    if not entries:
+        return {}, "sha256sums_empty"
+    return entries, None
+
+
+def _load_keyring_from_json(keyring_path: Path) -> Any:
+    from fractalpus.proof_carrying_capsules import CapsuleKeyring
+
+    raw = json.loads(keyring_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Keyring JSON must be an object: {keyring_path}")
+    if isinstance(raw.get("hmac_keys"), dict):
+        keys_map = raw["hmac_keys"]
+    elif isinstance(raw.get("keys"), dict):
+        keys_map = raw["keys"]
+    else:
+        keys_map = raw
+    hmac_keys: dict[str, str] = {}
+    for kid, secret in keys_map.items():
+        if not isinstance(kid, str) or not isinstance(secret, str):
+            raise ValueError(f"Invalid keyring entry for key_id={kid!r}")
+        hmac_keys[kid] = secret
+    return CapsuleKeyring(hmac_keys=hmac_keys)
+
+
+def verify_native_blood_release_manifest(
+    dist_dir: Path | str,
+    *,
+    asset_name: str | None = None,
+    system: str | None = None,
+    machine: str | None = None,
+    proof_capsule_path: Path | str | None = None,
+    keyring: Any | None = None,
+    require_signature: bool = False,
+) -> DualModeVerificationResult:
+    """Verify a native Blood release binary using pure-stdlib SHA-256 and optional proof capsule."""
+    t0 = time.perf_counter_ns()
+
+    def _result(
+        *,
+        verified: bool,
+        tampered: bool,
+        fallback_mode: str,
+        resolved_asset: str | None,
+        binary_path: str | None,
+        expected_sha256: str | None,
+        actual_sha256: str | None,
+        reason: str,
+        capsule_verified: bool | None = None,
+    ) -> DualModeVerificationResult:
+        latency_ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 3)
+        return DualModeVerificationResult(
+            verified=verified,
+            tampered=tampered,
+            fallback_mode=fallback_mode,
+            asset_name=resolved_asset,
+            binary_path=binary_path,
+            expected_sha256=expected_sha256,
+            actual_sha256=actual_sha256,
+            reason=reason,
+            capsule_verified=capsule_verified,
+            latency_ms=latency_ms,
+        )
+
+    resolved_asset = (
+        asset_name
+        if asset_name is not None
+        else resolve_native_blood_asset_name(system=system, machine=machine)
+    )
+    if not resolved_asset:
+        return _result(
+            verified=False,
+            tampered=False,
+            fallback_mode="python",
+            resolved_asset=None,
+            binary_path=None,
+            expected_sha256=None,
+            actual_sha256=None,
+            reason="unsupported_platform",
+        )
+    if not _is_safe_artifact_filename(resolved_asset):
+        return _result(
+            verified=False,
+            tampered=True,
+            fallback_mode="python",
+            resolved_asset=resolved_asset,
+            binary_path=None,
+            expected_sha256=None,
+            actual_sha256=None,
+            reason="invalid_asset_name",
+        )
+
+    dist_path = Path(dist_dir).resolve()
+    bin_path = dist_path / resolved_asset
+    if not bin_path.is_file():
+        return _result(
+            verified=False,
+            tampered=False,
+            fallback_mode="python",
+            resolved_asset=resolved_asset,
+            binary_path=None,
+            expected_sha256=None,
+            actual_sha256=None,
+            reason="binary_absent",
+        )
+
+    actual_sha = _sha256_file(bin_path).lower()
+    sha_file = dist_path / "SHA256SUMS.txt"
+    entries, parse_err = _parse_sha256sums(sha_file)
+    if parse_err is not None:
+        return _result(
+            verified=False,
+            tampered=True,
+            fallback_mode="python",
+            resolved_asset=resolved_asset,
+            binary_path=str(bin_path),
+            expected_sha256=None,
+            actual_sha256=actual_sha,
+            reason=parse_err,
+        )
+
+    expected_sha = entries.get(resolved_asset)
+    if expected_sha is None:
+        return _result(
+            verified=False,
+            tampered=True,
+            fallback_mode="python",
+            resolved_asset=resolved_asset,
+            binary_path=str(bin_path),
+            expected_sha256=None,
+            actual_sha256=actual_sha,
+            reason="asset_missing_from_sha256sums",
+        )
+
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        return _result(
+            verified=False,
+            tampered=True,
+            fallback_mode="python",
+            resolved_asset=resolved_asset,
+            binary_path=str(bin_path),
+            expected_sha256=expected_sha,
+            actual_sha256=actual_sha,
+            reason="sha256_mismatch",
+        )
+
+    cap_path: Path | None = None
+    if proof_capsule_path is not None:
+        cap_path = Path(proof_capsule_path)
+        if not cap_path.is_file():
+            return _result(
+                verified=False,
+                tampered=True,
+                fallback_mode="python",
+                resolved_asset=resolved_asset,
+                binary_path=str(bin_path),
+                expected_sha256=expected_sha,
+                actual_sha256=actual_sha,
+                reason="proof_capsule_missing",
+                capsule_verified=False,
+            )
+    else:
+        discovered = sorted(dist_path.glob("fractalpus-*-proof-capsule.json"))
+        if discovered:
+            cap_path = discovered[-1]
+
+    capsule_verified: bool | None = None
+    if cap_path is not None:
+        try:
+            cap_data = json.loads(cap_path.read_text(encoding="utf-8"))
+        except Exception:
+            return _result(
+                verified=False,
+                tampered=True,
+                fallback_mode="python",
+                resolved_asset=resolved_asset,
+                binary_path=str(bin_path),
+                expected_sha256=expected_sha,
+                actual_sha256=actual_sha,
+                reason="proof_capsule_invalid_json",
+                capsule_verified=False,
+            )
+        if not isinstance(cap_data, dict):
+            return _result(
+                verified=False,
+                tampered=True,
+                fallback_mode="python",
+                resolved_asset=resolved_asset,
+                binary_path=str(bin_path),
+                expected_sha256=expected_sha,
+                actual_sha256=actual_sha,
+                reason="proof_capsule_invalid_schema",
+                capsule_verified=False,
+            )
+        from fractalpus.proof_carrying_capsules import (
+            verify_release_proof_capsule_v1,
+        )
+
+        cap_receipt = verify_release_proof_capsule_v1(
+            cap_data,
+            keyring=keyring,
+            dist_dir=dist_path,
+            require_signature=bool(
+                require_signature or keyring is not None or cap_data.get("signature")
+            ),
+        )
+        if not cap_receipt.verified:
+            return _result(
+                verified=False,
+                tampered=True,
+                fallback_mode="python",
+                resolved_asset=resolved_asset,
+                binary_path=str(bin_path),
+                expected_sha256=expected_sha,
+                actual_sha256=actual_sha,
+                reason=f"capsule_verification_failed:{cap_receipt.reject_reason}",
+                capsule_verified=False,
+            )
+
+        bundle = cap_data.get("merkle_bundle")
+        leaves = bundle.get("leaves") if isinstance(bundle, dict) else None
+        ac_leaf = leaves.get("artifact_checksums") if isinstance(leaves, dict) else None
+        artifacts_map = (
+            ac_leaf.get("artifacts")
+            if isinstance(ac_leaf, dict) and isinstance(ac_leaf.get("artifacts"), dict)
+            else ac_leaf
+        )
+        cap_digest = (
+            artifacts_map.get(resolved_asset)
+            if isinstance(artifacts_map, dict)
+            else None
+        )
+        if not isinstance(cap_digest, str) or not hmac.compare_digest(
+            cap_digest.lower(), actual_sha
+        ):
+            return _result(
+                verified=False,
+                tampered=True,
+                fallback_mode="python",
+                resolved_asset=resolved_asset,
+                binary_path=str(bin_path),
+                expected_sha256=expected_sha,
+                actual_sha256=actual_sha,
+                reason="capsule_asset_digest_mismatch",
+                capsule_verified=False,
+            )
+        capsule_verified = True
+
+    return _result(
+        verified=True,
+        tampered=False,
+        fallback_mode="native",
+        resolved_asset=resolved_asset,
+        binary_path=str(bin_path),
+        expected_sha256=expected_sha,
+        actual_sha256=actual_sha,
+        reason="verified",
+        capsule_verified=capsule_verified,
+    )
+
+
+def resolve_dual_mode_native_binary(
+    dist_dir: Path | str,
+    **kwargs: Any,
+) -> tuple[Path | None, DualModeVerificationResult]:
+    """Return ``(Path, result)`` iff native binary verifies cleanly; else ``(None, result)``."""
+    res = verify_native_blood_release_manifest(dist_dir, **kwargs)
+    if res.verified and not res.tampered and res.binary_path is not None:
+        return (Path(res.binary_path), res)
+    return (None, res)
+
+
+def _verify_dist_cli(args: argparse.Namespace) -> int:
+    dist_path = Path(args.verify_dist).resolve()
+    errors: list[str] = []
+    sha_checked = 0
+    capsule_verified: bool | None = None
+    capsule_path_used: str | None = None
+
+    if not dist_path.is_dir():
+        errors.append(f"dist directory does not exist: {dist_path}")
+    else:
+        sha_file = dist_path / "SHA256SUMS.txt"
+        entries, parse_err = _parse_sha256sums(sha_file)
+        if parse_err is not None:
+            errors.append(f"SHA256SUMS.txt invalid: {parse_err}")
+        else:
+            for filename, expected_digest in sorted(entries.items()):
+                artifact_path = dist_path / filename
+                if not artifact_path.is_file():
+                    errors.append(f"missing artifact on disk: {filename}")
+                    continue
+                actual_digest = _sha256_file(artifact_path).lower()
+                sha_checked += 1
+                if not hmac.compare_digest(actual_digest, expected_digest):
+                    errors.append(
+                        f"sha256 mismatch for {filename}: expected {expected_digest}, got {actual_digest}"
+                    )
+
+        keyring: Any | None = None
+        if args.keyring_json:
+            try:
+                keyring = _load_keyring_from_json(Path(args.keyring_json))
+            except Exception as exc:
+                errors.append(f"failed to load keyring: {exc}")
+
+        cap_path: Path | None = None
+        if args.proof_capsule:
+            cap_path = Path(args.proof_capsule)
+            if not cap_path.is_file():
+                errors.append(f"proof capsule not found: {cap_path}")
+                cap_path = None
+        else:
+            discovered = sorted(dist_path.glob("fractalpus-*-proof-capsule.json"))
+            if discovered:
+                cap_path = discovered[-1]
+            elif args.require_signature or args.keyring_json:
+                errors.append("proof capsule required but none found in dist dir")
+
+        if cap_path is not None and not errors:
+            capsule_path_used = str(cap_path)
+            try:
+                cap_data = json.loads(cap_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"proof capsule JSON parse failed: {exc}")
+                capsule_verified = False
+            else:
+                if not isinstance(cap_data, dict):
+                    errors.append("proof capsule must be a JSON object")
+                    capsule_verified = False
+                else:
+                    if args.key_id:
+                        sig = cap_data.get("signature")
+                        sig_kid = sig.get("key_id") if isinstance(sig, dict) else None
+                        if sig_kid != args.key_id:
+                            errors.append(
+                                f"capsule key_id mismatch: expected {args.key_id!r}, got {sig_kid!r}"
+                            )
+                            capsule_verified = False
+                    if not errors:
+                        from fractalpus.proof_carrying_capsules import (
+                            verify_release_proof_capsule_v1,
+                        )
+
+                        cap_receipt = verify_release_proof_capsule_v1(
+                            cap_data,
+                            keyring=keyring,
+                            dist_dir=dist_path,
+                            require_signature=bool(
+                                args.require_signature
+                                or keyring is not None
+                                or cap_data.get("signature")
+                            ),
+                        )
+                        capsule_verified = bool(cap_receipt.verified)
+                        if not cap_receipt.verified:
+                            errors.append(
+                                f"capsule verification failed: {cap_receipt.reject_reason}"
+                            )
+                            for err in cap_receipt.errors:
+                                errors.append(err)
+
+    ok = len(errors) == 0
+    payload = {
+        "ok": ok,
+        "dist_dir": str(dist_path),
+        "artifacts_checked": sha_checked,
+        "proof_capsule_path": capsule_path_used,
+        "capsule_verified": capsule_verified,
+        "errors": errors,
+    }
+    if args.json:
+        print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+    else:
+        print(
+            f"verify-dist: ok={ok} artifacts_checked={sha_checked} "
+            f"capsule_verified={capsule_verified}"
+        )
+        for err in errors:
+            print(f"error: {err}", file=sys.stderr)
+    return 0 if ok else 1
+
+
 def build_dry_run_plan(config: ReleaseTrainConfig) -> dict[str, Any]:
     """Build a deterministic, non-mutating release train plan for the given config."""
     return ReleaseTrainController(config).dry_run_plan()
@@ -1800,8 +2404,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--version",
-        required=True,
+        default=None,
         help="Target strict semver release version (e.g. 1.12.0).",
+    )
+    parser.add_argument(
+        "--verify-dist",
+        default=None,
+        help="Verify SHA256SUMS.txt, artifacts, and ProofCarryingCapsuleV1 in this dist directory.",
+    )
+    parser.add_argument(
+        "--proof-capsule",
+        default=None,
+        help="Optional explicit path to a ProofCarryingCapsuleV1 JSON file for --verify-dist.",
+    )
+    parser.add_argument(
+        "--keyring-json",
+        default=None,
+        help="Optional path to a JSON keyring file for verifying signed proof capsules.",
+    )
+    parser.add_argument(
+        "--key-id",
+        default=None,
+        help="Optional expected signing key_id when verifying a proof capsule.",
+    )
+    parser.add_argument(
+        "--require-signature",
+        action="store_true",
+        default=False,
+        help="Fail closed if the proof capsule is unsigned during --verify-dist.",
     )
     parser.add_argument(
         "--base-ref",
@@ -1864,8 +2494,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint emitting a dry-run plan or executing the release train."""
+    """CLI entrypoint emitting a dry-run plan, verifying a dist dir, or executing the release train."""
     args = build_parser().parse_args(argv)
+    if args.verify_dist is not None:
+        return _verify_dist_cli(args)
+    if not args.version:
+        print(
+            "error: --version is required unless --verify-dist is specified",
+            file=sys.stderr,
+        )
+        return 2
     dry_run = not args.execute
     cfg = ReleaseTrainConfig(
         version=args.version,

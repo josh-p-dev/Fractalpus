@@ -1,0 +1,759 @@
+namespace autopilot;
+
+@derive(Eq, Show, std.Json)
+pub struct ScanAction {
+    pub cid: str,
+    pub parent_cid: str,
+    pub role: str,
+    pub level: str,
+    pub status: str,
+    pub action: str,
+    pub silence_age_sec: i64,
+    pub effective_silence_sec: i64,
+    pub latest_child_done_ts: i64,
+    pub canceled: bool,
+    pub active_child_cids: Vec<str>,
+    pub alert_path: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScanReceipt {
+    pub ok: bool,
+    pub scanned_cards: u64,
+    pub waiting_parents_protected: u64,
+    pub post_child_done_grace_protected: u64,
+    pub standing_by_protected: u64,
+    pub nudged_120s: u64,
+    pub alerted_240s: u64,
+    pub false_reaps: u64,
+    pub actions: Vec<ScanAction>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct HeartbeatAlertEnvelope {
+    pub envelope_type: str,
+    pub priority: str,
+    pub child_cid: str,
+    pub parent_cid: str,
+    pub role: str,
+    pub level: str,
+    pub silence_age_sec: i64,
+    pub canceled: bool,
+    pub reason: str,
+    pub epoch_sec: i64,
+}
+
+priv struct ShiftCard {
+    cid: str,
+    parent_cid: str,
+    status: str,
+    run_state: str,
+    role: str,
+    level: str,
+    title: str,
+    retired_utc: str,
+    done_sentinel: str,
+    output_dir: str,
+    retired: bool,
+    archived: bool,
+    done: bool,
+    active: bool,
+    standing_by: bool,
+    canceled: bool,
+    silence_age_sec: i64,
+    done_ts: i64,
+    explicit_child_done_ts: i64,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push(c + 32u8)
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn str_ends_with(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let kb: [u8] = suffix
+    if kb.len > sb.len { return false }
+    let off = sb.len - kb.len
+    for i in 0u64..kb.len {
+        if sb[off + i] != kb[i] { return false }
+    }
+    true
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let kb: [u8] = prefix
+    if kb.len > sb.len { return false }
+    for i in 0u64..kb.len {
+        if sb[i] != kb[i] { return false }
+    }
+    true
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    xs.sort()
+}
+
+priv fn map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn map_get_bool(m: std.SecureMap<str, std.json.Value>, key: str, default_val: bool) -> bool {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => default_val,
+        },
+        .None => default_val,
+    }
+}
+
+priv fn map_get_i64(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Number { value } => {
+                let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(value.text)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+                match parsed {
+                    .Some(n) => .Some(n),
+                    .None => try { Option.Some(std.num.parse_f64(value.text)?.to_i64()) } catch { std.Malformed { .. } => Option.None },
+                }
+            },
+            .Str { value } => try { Option.Some(std.num.parse_i64(value)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_uint_slice(b: [u8], start: u64, count: u64) -> Option<i64> {
+    if start + count > b.len { return .None }
+    let acc: i64 = 0
+    for i in 0u64..count {
+        let c = b[start + i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let digit: i64 = (c - 48u8).to_i64()
+        acc = acc * 10 + digit
+    }
+    .Some(acc)
+}
+
+priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn parse_rfc3339_epoch(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len < 19u64 { return .None }
+    if b[4u64] != 45u8 || b[7u64] != 45u8 { return .None }
+    let sep = b[10u64]
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 { return .None }
+    if b[13u64] != 58u8 || b[16u64] != 58u8 { return .None }
+
+    let year = match parse_uint_slice(b, 0u64, 4u64) { .Some(v) => v, .None => return .None }
+    let month = match parse_uint_slice(b, 5u64, 2u64) { .Some(v) => v, .None => return .None }
+    let day = match parse_uint_slice(b, 8u64, 2u64) { .Some(v) => v, .None => return .None }
+    let hour = match parse_uint_slice(b, 11u64, 2u64) { .Some(v) => v, .None => return .None }
+    let minute = match parse_uint_slice(b, 14u64, 2u64) { .Some(v) => v, .None => return .None }
+    let second = match parse_uint_slice(b, 17u64, 2u64) { .Some(v) => v, .None => return .None }
+
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 { return .None }
+
+    let idx: u64 = 19u64
+    if idx < b.len && b[idx] == 46u8 {
+        idx = idx + 1u64
+        while idx < b.len && b[idx] >= 48u8 && b[idx] <= 57u8 {
+            idx = idx + 1u64
+        }
+    }
+
+    let tz_offset_sec: i64 = 0
+    if idx < b.len {
+        let tz = b[idx]
+        if tz == 90u8 || tz == 122u8 {
+            tz_offset_sec = 0
+        } else if tz == 43u8 || tz == 45u8 {
+            let sign: i64 = if tz == 43u8 { 1 } else { -1 }
+            let tz_h = match parse_uint_slice(b, idx + 1u64, 2u64) { .Some(v) => v, .None => return .None }
+            let tz_m = if idx + 3u64 < b.len && b[idx + 3u64] == 58u8 {
+                match parse_uint_slice(b, idx + 4u64, 2u64) { .Some(v) => v, .None => return .None }
+            } else {
+                match parse_uint_slice(b, idx + 3u64, 2u64) { .Some(v) => v, .None => return .None }
+            }
+            tz_offset_sec = sign * (tz_h * 3600 + tz_m * 60)
+        }
+    }
+
+    let days = days_from_civil(year, month, day)
+    .Some(days * 86400 + hour * 3600 + minute * 60 + second - tz_offset_sec)
+}
+
+priv fn map_get_ts(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    match map_get_i64(m, key) {
+        .Some(n) => if n > 0 { .Some(n) } else { .None },
+        .None => {
+            let s = map_get_str(m, key)
+            if s == "" {
+                .None
+            } else {
+                match parse_rfc3339_epoch(s) {
+                    .Some(ep) => if ep > 0 { .Some(ep) } else { .None },
+                    .None => .None,
+                }
+            }
+        },
+    }
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn is_card_self_inactive(card: ShiftCard) -> bool needs { std.sys.Fs } {
+    if card.retired || card.archived || card.done || !card.active {
+        return true
+    }
+    if card.retired_utc != "" {
+        return true
+    }
+    if str_starts_with(card.title, "[SHIFT-ENDED]") {
+        return true
+    }
+    let st = ascii_lower(card.status)
+    if st == "done" || st == "retired" || st == "archived" || st == "completed" || st == "closed" {
+        return true
+    }
+    let lv = ascii_lower(card.level)
+    if lv == "l0" {
+        return true
+    }
+    if card.done_sentinel != "" {
+        let ex = try { std.sys.Fs.exists(card.done_sentinel)? } catch { std.sys.IoError { .. } => false }
+        if ex { return true }
+    }
+    if card.output_dir != "" {
+        let done_path = std.path.join(card.output_dir, "DONE.json")
+        let ex = try { std.sys.Fs.exists(done_path)? } catch { std.sys.IoError { .. } => false }
+        if ex { return true }
+    }
+    false
+}
+
+priv fn is_standing_by_card(card: ShiftCard) -> bool {
+    if card.standing_by { return true }
+    let r = ascii_lower(card.role)
+    if r == "chief_of_staff" || r == "cos" { return true }
+    let st = ascii_lower(card.status)
+    if st == "standing_by" || st == "standby" { return true }
+    false
+}
+
+priv fn load_nudge_state(state_file: str) -> std.SecureMap<str, bool> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let out = std.SecureMap.new<str, bool>()?
+    if state_file == "" { return out }
+    let exists = try { std.sys.Fs.exists(state_file)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return out }
+    let text = try { std.sys.Fs.read_text(state_file)? } catch { std.sys.IoError { .. } => return out, std.Malformed { .. } => return out }
+    let parsed = try { std.json.decode_secure_map<std.json.Value>(text)? } catch { std.json.Bad { .. } => return out, std.sys.IoError { .. } => return out }
+    let keys = parsed.keys()
+    for i in 0u64..keys.len() {
+        let k = keys[i].clone()
+        match parsed.get_view_str(k) {
+            .Some(v) => match v {
+                .Bool { value } => if value { out.insert(k, true) },
+                _ => (),
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn save_nudge_state(state_file: str, nudged: std.SecureMap<str, bool>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if state_file == "" { return }
+    let parent_dir = std.path.parent(state_file) ?? "."
+    if parent_dir != "" {
+        std.sys.Fs.make_dir_all(parent_dir)?
+    }
+    let keys = nudged.keys()
+    sort_strings(mut keys)
+    let json = std.text.with_capacity(64)
+    json.push("{")
+    let first = true
+    for i in 0u64..keys.len() {
+        let k = keys[i].clone()
+        let is_set = nudged.get_cloned_str(k) ?? false
+        if is_set {
+            if !first { json.push(",") }
+            first = false
+            json.push(std.json.encode(k))
+            json.push(":true")
+        }
+    }
+    json.push("}")
+    std.sys.Fs.write_atomic(state_file, std.bytes.of_str(json).view_of())?
+}
+
+pub fn scan_shifts(
+    shifts_dir: str,
+    inbox_dir: str,
+    now_sec: i64,
+    nudge_sec: i64,
+    rescue_sec: i64,
+    state_file: str,
+) -> ScanReceipt needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let actions: Vec<ScanAction> = Vec.new()
+    let dir_exists = try { std.sys.Fs.exists(shifts_dir)? } catch { std.sys.IoError { .. } => false }
+    if !dir_exists {
+        return ScanReceipt {
+            ok: true,
+            scanned_cards: 0,
+            waiting_parents_protected: 0,
+            post_child_done_grace_protected: 0,
+            standing_by_protected: 0,
+            nudged_120s: 0,
+            alerted_240s: 0,
+            false_reaps: 0,
+            actions,
+        }
+    }
+
+    let entries = std.sys.Fs.list(shifts_dir)?
+    let json_files: Vec<str> = Vec.new()
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if str_ends_with(name, ".json") {
+            json_files.push(name)
+        }
+    }
+    sort_strings(mut json_files)
+
+    let cards = std.SecureMap.new<str, ShiftCard>()?
+    let card_order: Vec<str> = Vec.new()
+    let children_by_parent = std.SecureMap.new<str, Vec<str>>()?
+
+    for i in 0u64..json_files.len() {
+        let fname = json_files[i].clone()
+        let fpath = std.path.join(shifts_dir, fname)
+        let text = try { std.sys.Fs.read_text(fpath)? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        let raw = try { std.json.decode_secure_map<std.json.Value>(text)? } catch { std.json.Bad { .. } => continue, std.sys.IoError { .. } => continue }
+
+        let cid = map_get_str(raw, "cid")
+        if cid == "" { cid = map_get_str(raw, "conversation_id") }
+        if cid == "" { continue }
+
+        let parent_cid = map_get_str(raw, "parent_cid")
+        if parent_cid == "" { parent_cid = map_get_str(raw, "parent_conversation_id") }
+
+        let status = map_get_str(raw, "status")
+        let run_state = map_get_str(raw, "run_state")
+        let role = map_get_str(raw, "role")
+        let level = map_get_str(raw, "level")
+        let title = map_get_str(raw, "title")
+        let retired_utc = map_get_str(raw, "retired_utc")
+        let done_sentinel = map_get_str(raw, "done_sentinel")
+        let output_dir = map_get_str(raw, "output_dir")
+        let retired = map_get_bool(raw, "retired", false)
+        let archived = map_get_bool(raw, "archived", false)
+        let done = map_get_bool(raw, "done", false)
+        let active = map_get_bool(raw, "active", true)
+        let standing_by = map_get_bool(raw, "standing_by", false)
+        let canceled = map_get_bool(raw, "canceled", false)
+
+        let explicit_silence_opt = map_get_i64(raw, "silence_age_sec")
+        let has_explicit_silence = match explicit_silence_opt { .Some(_) => true, .None => false }
+
+        let silence_age_sec: i64 = match explicit_silence_opt {
+            .Some(age) => if age < 0 { 0 } else { age },
+            .None => match map_get_i64(raw, "last_activity_epoch") {
+                .Some(ep) => {
+                    let diff = now_sec - ep
+                    if diff < 0 { 0 } else { diff }
+                },
+                .None => {
+                    let mtime_sec = try { std.sys.Fs.stat(fpath)?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => now_sec }
+                    let diff = now_sec - mtime_sec
+                    if diff < 0 { 0 } else { diff }
+                },
+            },
+        }
+
+        let explicit_child_done_ts: i64 = 0
+        match map_get_ts(raw, "latest_child_done_ts") {
+            .Some(ts) => { explicit_child_done_ts = max_i64(explicit_child_done_ts, ts) },
+            .None => (),
+        }
+        match map_get_i64(raw, "child_done_age_sec") {
+            .Some(age) => {
+                let clamped = if age < 0 { 0 } else { age }
+                let ts = now_sec - clamped
+                if ts > 0 { explicit_child_done_ts = max_i64(explicit_child_done_ts, ts) }
+            },
+            .None => (),
+        }
+
+        let done_ts: i64 = explicit_child_done_ts
+        match map_get_ts(raw, "completed_epoch") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "done_epoch") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "retired_epoch") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "completed_at") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "done_at") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "retired_at") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "completed_utc") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "done_utc") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "retired_utc") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        if done_ts == 0 {
+            match map_get_ts(raw, "last_activity_epoch") { .Some(ts) => { done_ts = ts }, .None => () }
+        }
+        if done_ts == 0 {
+            if has_explicit_silence {
+                let ts = now_sec - silence_age_sec
+                if ts > 0 { done_ts = ts }
+            } else {
+                let sentinel_ts: i64 = 0
+                if done_sentinel != "" {
+                    let ex = try { std.sys.Fs.exists(done_sentinel)? } catch { std.sys.IoError { .. } => false }
+                    if ex {
+                        sentinel_ts = try { std.sys.Fs.stat(done_sentinel)?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => 0 }
+                    }
+                }
+                if sentinel_ts == 0 && output_dir != "" {
+                    let done_path = std.path.join(output_dir, "DONE.json")
+                    let ex = try { std.sys.Fs.exists(done_path)? } catch { std.sys.IoError { .. } => false }
+                    if ex {
+                        sentinel_ts = try { std.sys.Fs.stat(done_path)?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => 0 }
+                    }
+                }
+                if sentinel_ts > 0 {
+                    done_ts = sentinel_ts
+                } else {
+                    done_ts = try { std.sys.Fs.stat(fpath)?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => 0 }
+                }
+            }
+        }
+
+        let card = ShiftCard {
+            cid: cid.clone(),
+            parent_cid: parent_cid.clone(),
+            status,
+            run_state,
+            role,
+            level,
+            title,
+            retired_utc,
+            done_sentinel,
+            output_dir,
+            retired,
+            archived,
+            done,
+            active,
+            standing_by,
+            canceled,
+            silence_age_sec,
+            done_ts,
+            explicit_child_done_ts,
+        }
+
+        if !cards.contains_str(cid) {
+            card_order.push(cid.clone())
+        }
+        cards.insert(cid.clone(), card)
+
+        if parent_cid != "" {
+            let kids = match children_by_parent.get_cloned_str(parent_cid) {
+                .Some(v) => v,
+                .None => Vec.new(),
+            }
+            kids.push(cid.clone())
+            children_by_parent.insert(parent_cid, kids)
+        }
+    }
+
+    let self_inactive = std.SecureMap.new<str, bool>()?
+    for i in 0u64..card_order.len() {
+        let cid = card_order[i].clone()
+        match cards.get_cloned_str(cid) {
+            .Some(card) => {
+                let inact = is_card_self_inactive(card)
+                self_inactive.insert(cid, inact)
+            },
+            .None => (),
+        }
+    }
+
+    let active_map = std.SecureMap.new<str, bool>()?
+    for i in 0u64..card_order.len() {
+        let cid = card_order[i].clone()
+        match cards.get_cloned_str(cid) {
+            .Some(card) => {
+                let own_inact = self_inactive.get_cloned_str(cid) ?? false
+                let parent_inact = if card.parent_cid != "" {
+                    self_inactive.get_cloned_str(card.parent_cid) ?? false
+                } else {
+                    false
+                }
+                active_map.insert(cid, !own_inact && !parent_inact)
+            },
+            .None => (),
+        }
+    }
+
+    let nudged = load_nudge_state(state_file)?
+    let state_dirty = false
+    let scanned_cards: u64 = 0
+    let waiting_parents_protected: u64 = 0
+    let post_child_done_grace_protected: u64 = 0
+    let standing_by_protected: u64 = 0
+    let nudged_120s: u64 = 0
+    let alerted_240s: u64 = 0
+
+    for i in 0u64..card_order.len() {
+        let cid = card_order[i].clone()
+        let is_act = active_map.get_cloned_str(cid) ?? false
+        if !is_act { continue }
+
+        let card = match cards.get_cloned_str(cid) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        scanned_cards = scanned_cards + 1
+
+        if card.silence_age_sec < nudge_sec {
+            if nudged.contains_str(cid) {
+                let _ = nudged.remove(cid)
+                state_dirty = true
+            }
+            continue
+        }
+
+        if is_standing_by_card(card) {
+            standing_by_protected = standing_by_protected + 1
+            actions.push(ScanAction {
+                cid: card.cid.clone(),
+                parent_cid: card.parent_cid.clone(),
+                role: card.role.clone(),
+                level: card.level.clone(),
+                status: "standing_by",
+                action: "skip_standing_by",
+                silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: card.silence_age_sec,
+                latest_child_done_ts: 0,
+                canceled: card.canceled,
+                active_child_cids: Vec.new(),
+                alert_path: "",
+            })
+            continue
+        }
+
+        // Cycle-safe BFS over transitive descendants
+        let visited = std.SecureMap.new<str, bool>()?
+        visited.insert(cid.clone(), true)
+        let queue: Vec<str> = Vec.new()
+        let q_head: u64 = 0
+        match children_by_parent.get_cloned_str(cid) {
+            .Some(direct) => {
+                for k in 0u64..direct.len() {
+                    let child_id = direct[k].clone()
+                    if !visited.contains_str(child_id) {
+                        visited.insert(child_id.clone(), true)
+                        queue.push(child_id)
+                    }
+                }
+            },
+            .None => (),
+        }
+
+        let live_children: Vec<str> = Vec.new()
+        let latest_child_done_ts: i64 = card.explicit_child_done_ts
+        while q_head < queue.len() {
+            let desc_cid = queue[q_head].clone()
+            q_head = q_head + 1
+
+            let desc_active = active_map.get_cloned_str(desc_cid) ?? false
+            if desc_active {
+                match cards.get_cloned_str(desc_cid) {
+                    .Some(dc) => {
+                        let rs_lower = ascii_lower(dc.run_state)
+                        let st_lower = ascii_lower(dc.status)
+                        let is_idle = rs_lower == "idle" || rs_lower == "run_state_idle" || st_lower == "idle" || st_lower == "run_state_idle"
+                        let idle_silent = is_idle && dc.silence_age_sec >= nudge_sec
+                        let is_live = !dc.canceled && (dc.silence_age_sec < nudge_sec || (dc.silence_age_sec < rescue_sec && !idle_silent))
+                        if is_live {
+                            live_children.push(desc_cid.clone())
+                        }
+                    },
+                    .None => (),
+                }
+            } else {
+                match cards.get_cloned_str(desc_cid) {
+                    .Some(dc) => {
+                        if dc.done_ts > latest_child_done_ts {
+                            latest_child_done_ts = dc.done_ts
+                        }
+                    },
+                    .None => (),
+                }
+            }
+
+            match children_by_parent.get_cloned_str(desc_cid) {
+                .Some(next_kids) => {
+                    for k in 0u64..next_kids.len() {
+                        let nk = next_kids[k].clone()
+                        if !visited.contains_str(nk) {
+                            visited.insert(nk.clone(), true)
+                            queue.push(nk)
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+
+        let parent_last_activity = now_sec - card.silence_age_sec
+        let effective_last_activity = if latest_child_done_ts > parent_last_activity { latest_child_done_ts } else { parent_last_activity }
+        let effective_silence = if now_sec > effective_last_activity { now_sec - effective_last_activity } else { 0 }
+
+        if live_children.len() > 0 {
+            sort_strings(mut live_children)
+            waiting_parents_protected = waiting_parents_protected + 1
+            actions.push(ScanAction {
+                cid: card.cid.clone(),
+                parent_cid: card.parent_cid.clone(),
+                role: card.role.clone(),
+                level: card.level.clone(),
+                status: "waiting_on_active_child",
+                action: "skip_waiting_on_active_child",
+                silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: effective_silence,
+                latest_child_done_ts,
+                canceled: card.canceled,
+                active_child_cids: live_children,
+                alert_path: "",
+            })
+            continue
+        }
+
+        if latest_child_done_ts > 0 && effective_silence < nudge_sec {
+            post_child_done_grace_protected = post_child_done_grace_protected + 1
+            waiting_parents_protected = waiting_parents_protected + 1
+            actions.push(ScanAction {
+                cid: card.cid.clone(),
+                parent_cid: card.parent_cid.clone(),
+                role: card.role.clone(),
+                level: card.level.clone(),
+                status: "post_child_done_grace",
+                action: "skip_post_child_done_grace",
+                silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: effective_silence,
+                latest_child_done_ts,
+                canceled: card.canceled,
+                active_child_cids: Vec.new(),
+                alert_path: "",
+            })
+            continue
+        }
+
+        let already_nudged = nudged.get_cloned_str(cid) ?? false
+
+        if effective_silence >= rescue_sec || (card.canceled && already_nudged) {
+            alerted_240s = alerted_240s + 1
+            let target_parent = if card.parent_cid != "" { card.parent_cid.clone() } else { "orphan" }
+            let parent_inbox = std.path.join(inbox_dir, target_parent)
+            std.sys.Fs.make_dir_all(parent_inbox)?
+            let alert_fname = std.text.concat("heartbeat_", std.text.concat(card.cid, ".json"))
+            let alert_path = std.path.join(parent_inbox, alert_fname)
+
+            let reason = if card.canceled && already_nudged {
+                "canceled_after_nudge"
+            } else {
+                "silence_threshold_240s"
+            }
+
+            let env = HeartbeatAlertEnvelope {
+                envelope_type: "HEARTBEAT_ALERT",
+                priority: "URGENT",
+                child_cid: card.cid.clone(),
+                parent_cid: card.parent_cid.clone(),
+                role: card.role.clone(),
+                level: card.level.clone(),
+                silence_age_sec: card.silence_age_sec,
+                canceled: card.canceled,
+                reason,
+                epoch_sec: now_sec,
+            }
+            let env_json = std.json.encode(env)
+            std.sys.Fs.write_atomic(alert_path, std.bytes.of_str(env_json).view_of())?
+
+            actions.push(ScanAction {
+                cid: card.cid.clone(),
+                parent_cid: card.parent_cid.clone(),
+                role: card.role.clone(),
+                level: card.level.clone(),
+                status: card.status.clone(),
+                action: "alert_parent_240s",
+                silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: effective_silence,
+                latest_child_done_ts,
+                canceled: card.canceled,
+                active_child_cids: Vec.new(),
+                alert_path,
+            })
+        } else if !already_nudged {
+            nudged.insert(cid.clone(), true)
+            state_dirty = true
+            nudged_120s = nudged_120s + 1
+            actions.push(ScanAction {
+                cid: card.cid.clone(),
+                parent_cid: card.parent_cid.clone(),
+                role: card.role.clone(),
+                level: card.level.clone(),
+                status: card.status.clone(),
+                action: "nudge",
+                silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: effective_silence,
+                latest_child_done_ts,
+                canceled: card.canceled,
+                active_child_cids: Vec.new(),
+                alert_path: "",
+            })
+        }
+    }
+
+    if state_dirty && state_file != "" {
+        save_nudge_state(state_file, nudged)?
+    }
+
+    ScanReceipt {
+        ok: true,
+        scanned_cards,
+        waiting_parents_protected,
+        post_child_done_grace_protected,
+        standing_by_protected,
+        nudged_120s,
+        alerted_240s,
+        false_reaps: 0,
+        actions,
+    }
+}

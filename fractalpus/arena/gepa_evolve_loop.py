@@ -32,6 +32,7 @@ from fractalpus.arena.frontier_tasks import (
     FrontierSuiteReceipt,
     SCHEMA_VERSION as FRONTIER_SCHEMA_VERSION,
     compare_frontier_receipts,
+    get_axis_names,
 )
 from fractalpus.arena.pareto_archive import (
     ParetoArchive,
@@ -57,12 +58,6 @@ from fractalpus.rsi.pareto_evolver import (
 )
 
 SCHEMA_VERSION = "fractalpus.arena.gepa_evolve_loop.v1"
-
-_AXIS_NAMES: dict[int, str] = {
-    1: "polyglot_swe",
-    2: "ghost_hands_smartscripts",
-    3: "anti_fossilization_cellular",
-}
 
 
 class HoldoutEvaluator(Protocol):
@@ -97,24 +92,55 @@ def _compute_composite(
     return round(mean_score * latency_term / cost_term, 6)
 
 
-def _build_default_baseline_receipt(target_root: str = ".") -> FrontierSuiteReceipt:
+def _build_default_baseline_receipt(
+    target_root: str = ".",
+    *,
+    axis_ids: Sequence[int] | None = None,
+) -> FrontierSuiteReceipt:
     """Create a deterministic reference FrontierSuiteReceipt for dry-run loops."""
+    axis_names = get_axis_names()
+    selected_ids = (
+        tuple(int(a) for a in axis_ids)
+        if axis_ids is not None
+        else tuple(sorted(axis_names))
+    )
     base_cost = estimate_hosted_jev_cost_usd(1000, 0)
     axis1_cost = 0.0 if base_cost is None else float(base_cost)
-    specs = ((1, 0.72, 120.0, axis1_cost), (2, 0.74, 80.0, 0.0), (3, 0.70, 100.0, 0.0))
-    axes = [
-        FrontierAxisResult(
-            axis_id=aid, axis_name=_AXIS_NAMES[aid], passed=True, score=score,
-            latency_ms=lat, cost_usd=cost, critical_ok=True, metrics={"synthetic_baseline": True},
+    defaults: dict[int, tuple[float, float, float]] = {
+        1: (0.72, 120.0, axis1_cost),
+        2: (0.74, 80.0, 0.0),
+        3: (0.70, 100.0, 0.0),
+    }
+    axes: list[FrontierAxisResult] = []
+    for aid in selected_ids:
+        score, lat, cost = defaults.get(aid, (0.75, 90.0, 0.0))
+        axes.append(
+            FrontierAxisResult(
+                axis_id=aid,
+                axis_name=axis_names.get(aid, f"axis_{aid}"),
+                passed=True,
+                score=score,
+                latency_ms=lat,
+                cost_usd=cost,
+                critical_ok=True,
+                metrics={"synthetic_baseline": True},
+            )
         )
-        for aid, score, lat, cost in specs
-    ]
     total_latency = sum(a.latency_ms for a in axes)
     total_cost = sum(a.cost_usd for a in axes)
     return FrontierSuiteReceipt(
-        schema_version=FRONTIER_SCHEMA_VERSION, target_root=target_root, evaluated_utc=utc_now_iso(),
-        axes=axes, composite_pareto_score=_compute_composite([a.score for a in axes], total_latency, total_cost),
-        all_critical_ok=True, total_latency_ms=total_latency, total_cost_usd=total_cost,
+        schema_version=FRONTIER_SCHEMA_VERSION,
+        target_root=target_root,
+        evaluated_utc=utc_now_iso(),
+        axes=axes,
+        composite_pareto_score=_compute_composite(
+            [a.score for a in axes],
+            total_latency,
+            total_cost,
+        ),
+        all_critical_ok=True,
+        total_latency_ms=total_latency,
+        total_cost_usd=total_cost,
     )
 
 
@@ -164,36 +190,17 @@ def load_rejected_patch_hashes(ledger_path: Path | str) -> set[str]:
     return hashes
 
 
-def evaluate_candidate_on_holdout(
+def _compute_proposal_eval_signals(
     proposal: MutationProposalRecord,
-    *,
-    generation: int = 0,
-    base_receipt: FrontierSuiteReceipt | None = None,
-    evaluator: HoldoutEvaluator | None = None,
-    repo_root: Path | str | None = None,
-) -> FrontierSuiteReceipt:
-    """Evaluate a proposal via custom evaluator or deterministic receipt model."""
-    if evaluator is not None:
-        return evaluator(proposal, generation=generation)
-
-    baseline = (
-        base_receipt
-        if base_receipt is not None
-        else _build_default_baseline_receipt(
-            target_root=str(repo_root) if repo_root is not None else "."
-        )
-    )
-    base_by_id = {int(a.axis_id): a for a in baseline.axes}
-
+) -> tuple[float, float, float, str, bool, bool, int]:
+    """Compute deterministic score, latency, and cost deltas for a proposal."""
     text = proposal.after_text or ""
     text_digest = sha256_bytes(text.encode("utf-8"))
-    # Deterministic small signed perturbation from digest so identical text is repeatable.
-    digest_unit = (int(text_digest[:8], 16) / 0xFFFFFFFF) * 2.0 - 1.0  # [-1.0, 1.0]
+    digest_unit = (int(text_digest[:8], 16) / 0xFFFFFFFF) * 2.0 - 1.0
     has_content = bool(text.strip())
     firewall_ok = bool(proposal.firewall.allowed)
     delta_chars = int(proposal.char_budget_delta)
 
-    # Reward concise, structured additions; penalize bloated or empty patches.
     structure_bonus = 0.0
     if has_content:
         lower = text.lower()
@@ -201,9 +208,7 @@ def evaluate_candidate_on_holdout(
             structure_bonus += 0.015
         if "\n" in text:
             structure_bonus += 0.005
-    bloat_penalty = 0.0
-    if delta_chars > 2048:
-        bloat_penalty = min(0.25, (delta_chars - 2048) / 16384.0)
+    bloat_penalty = min(0.25, (delta_chars - 2048) / 16384.0) if delta_chars > 2048 else 0.0
     empty_penalty = 0.0 if has_content else 0.15
     firewall_penalty = 0.0 if firewall_ok else 0.35
 
@@ -220,61 +225,108 @@ def evaluate_candidate_on_holdout(
     else:
         reflection_cost = max(0.0, float(raw_cost))
 
-    axes: list[FrontierAxisResult] = []
-    for axis_id in (1, 2, 3):
-        base_axis = base_by_id.get(axis_id)
-        base_score = float(base_axis.score) if base_axis is not None else 0.70
-        base_lat = float(base_axis.latency_ms) if base_axis is not None else 100.0
-        base_cost = float(base_axis.cost_usd) if base_axis is not None else 0.0
+    return (
+        net_score_shift,
+        latency_shift,
+        reflection_cost,
+        text_digest,
+        has_content,
+        firewall_ok,
+        delta_chars,
+    )
 
-        # Subtle per-axis differentiation tied to artifact kind.
-        kind_bonus = 0.0
-        if proposal.artifact_kind == "smartscript_param" and axis_id == 2:
-            kind_bonus = 0.008
-        elif proposal.artifact_kind == "pcp_overlay" and axis_id == 3:
-            kind_bonus = 0.008
-        elif proposal.artifact_kind == "prompt_cell" and axis_id == 1:
-            kind_bonus = 0.008
 
-        axis_score = _unit_interval(base_score + net_score_shift + kind_bonus)
-        axis_latency = max(0.1, base_lat + latency_shift)
-        axis_cost = base_cost + (reflection_cost if axis_id == 1 else 0.0)
-        critical_ok = firewall_ok and has_content and axis_score >= 0.30
-        passed = critical_ok and axis_score >= 0.50
+def _artifact_kind_axis_bonus(artifact_kind: str, axis_id: int) -> float:
+    if artifact_kind == "smartscript_param" and axis_id == 2:
+        return 0.008
+    if artifact_kind == "pcp_overlay" and axis_id == 3:
+        return 0.008
+    if artifact_kind == "prompt_cell" and axis_id == 1:
+        return 0.008
+    return 0.0
 
-        axes.append(
-            FrontierAxisResult(
-                axis_id=axis_id,
-                axis_name=_AXIS_NAMES[axis_id],
-                passed=passed,
-                score=axis_score,
-                latency_ms=axis_latency,
-                cost_usd=axis_cost,
-                critical_ok=critical_ok,
-                metrics={
-                    "synthetic_eval": True,
-                    "generation": generation,
-                    "char_budget_delta": delta_chars,
-                    "firewall_allowed": firewall_ok,
-                    "text_sha256_head": text_digest[:12],
-                },
-            )
+
+def _evaluate_single_axis(
+    axis_id: int,
+    base_axis: FrontierAxisResult | None,
+    axis_names: Mapping[int, str],
+    proposal: MutationProposalRecord,
+    signals: tuple[float, float, float, str, bool, bool, int],
+    generation: int,
+) -> FrontierAxisResult:
+    """Evaluate a single frontier axis from baseline and proposal signals."""
+    net_score_shift, latency_shift, reflection_cost, text_digest, has_content, firewall_ok, delta_chars = signals
+    base_score = float(base_axis.score) if base_axis is not None else 0.70
+    base_lat = float(base_axis.latency_ms) if base_axis is not None else 100.0
+    base_cost = float(base_axis.cost_usd) if base_axis is not None else 0.0
+    axis_name = base_axis.axis_name if base_axis is not None else axis_names.get(axis_id, f"axis_{axis_id}")
+
+    axis_score = _unit_interval(base_score + net_score_shift + _artifact_kind_axis_bonus(proposal.artifact_kind, axis_id))
+    axis_latency = max(0.1, base_lat + latency_shift)
+    axis_cost = base_cost + (reflection_cost if axis_id == 1 else 0.0)
+    critical_ok = firewall_ok and has_content and axis_score >= 0.30
+    return FrontierAxisResult(
+        axis_id=axis_id,
+        axis_name=axis_name,
+        passed=critical_ok and axis_score >= 0.50,
+        score=axis_score,
+        latency_ms=axis_latency,
+        cost_usd=axis_cost,
+        critical_ok=critical_ok,
+        metrics={
+            "synthetic_eval": True,
+            "generation": generation,
+            "char_budget_delta": delta_chars,
+            "firewall_allowed": firewall_ok,
+            "text_sha256_head": text_digest[:12],
+        },
+    )
+
+
+def evaluate_candidate_on_holdout(
+    proposal: MutationProposalRecord,
+    *,
+    generation: int = 0,
+    base_receipt: FrontierSuiteReceipt | None = None,
+    evaluator: HoldoutEvaluator | None = None,
+    repo_root: Path | str | None = None,
+    axis_ids: Sequence[int] | None = None,
+) -> FrontierSuiteReceipt:
+    """Evaluate a proposal via custom evaluator or deterministic receipt model."""
+    if evaluator is not None:
+        return evaluator(proposal, generation=generation)
+
+    axis_names = get_axis_names()
+    baseline = (
+        base_receipt
+        if base_receipt is not None
+        else _build_default_baseline_receipt(
+            target_root=str(repo_root) if repo_root is not None else ".",
+            axis_ids=axis_ids,
         )
+    )
+    base_by_id = {int(a.axis_id): a for a in baseline.axes}
+    if axis_ids is not None:
+        target_axis_ids = tuple(int(a) for a in axis_ids)
+    elif base_by_id:
+        target_axis_ids = tuple(sorted(base_by_id))
+    else:
+        target_axis_ids = tuple(sorted(axis_names))
 
+    signals = _compute_proposal_eval_signals(proposal)
+    axes = [
+        _evaluate_single_axis(axis_id, base_by_id.get(axis_id), axis_names, proposal, signals, generation)
+        for axis_id in target_axis_ids
+    ]
     total_latency = sum(a.latency_ms for a in axes)
     total_cost = sum(a.cost_usd for a in axes)
-    all_critical_ok = bool(axes) and all(a.critical_ok for a in axes)
     return FrontierSuiteReceipt(
         schema_version=FRONTIER_SCHEMA_VERSION,
         target_root=str(repo_root) if repo_root is not None else baseline.target_root,
         evaluated_utc=utc_now_iso(),
         axes=axes,
-        composite_pareto_score=_compute_composite(
-            [a.score for a in axes],
-            total_latency,
-            total_cost,
-        ),
-        all_critical_ok=all_critical_ok,
+        composite_pareto_score=_compute_composite([a.score for a in axes], total_latency, total_cost),
+        all_critical_ok=bool(axes) and all(a.critical_ok for a in axes),
         total_latency_ms=total_latency,
         total_cost_usd=total_cost,
     )
@@ -621,28 +673,58 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
     )
 
 
-def _make_receipt(
-    scores: tuple[float, float, float],
-    latencies: tuple[float, float, float],
-    costs: tuple[float, float, float],
+def _uniform_axis_values(
+    count: int,
+    value: float,
     *,
+    first_value: float | None = None,
+) -> tuple[float, ...]:
+    """Build a dynamically sized per-axis value tuple for synthetic receipts."""
+    if count <= 0:
+        return ()
+    if first_value is None:
+        return (float(value),) * count
+    return (float(first_value),) + (float(value),) * (count - 1)
+
+
+def _make_receipt(
+    scores: Sequence[float],
+    latencies: Sequence[float],
+    costs: Sequence[float],
+    *,
+    axis_ids: Sequence[int] | None = None,
     critical_ok: bool = True,
     target_root: str = "falsification",
 ) -> FrontierSuiteReceipt:
+    axis_names = get_axis_names()
+    count = len(scores)
+    selected_ids = (
+        list(int(a) for a in axis_ids)
+        if axis_ids is not None
+        else list(sorted(axis_names))
+    )
+    if len(selected_ids) > count:
+        selected_ids = selected_ids[:count]
+    elif len(selected_ids) < count:
+        next_id = max(selected_ids, default=0) + 1
+        while len(selected_ids) < count:
+            selected_ids.append(next_id)
+            next_id += 1
+
     axes = [
         FrontierAxisResult(
-            axis_id=i + 1,
-            axis_name=_AXIS_NAMES[i + 1],
-            passed=critical_ok and scores[i] >= 0.5,
-            score=scores[i],
-            latency_ms=latencies[i],
-            cost_usd=costs[i],
+            axis_id=aid,
+            axis_name=axis_names.get(aid, f"axis_{aid}"),
+            passed=critical_ok and scores[idx] >= 0.5,
+            score=float(scores[idx]),
+            latency_ms=float(latencies[idx]),
+            cost_usd=float(costs[idx]),
             critical_ok=critical_ok,
         )
-        for i in range(3)
+        for idx, aid in enumerate(selected_ids)
     ]
-    total_latency = sum(latencies)
-    total_cost = sum(costs)
+    total_latency = sum(float(v) for v in latencies[:count])
+    total_cost = sum(float(v) for v in costs[:count])
     return FrontierSuiteReceipt(
         schema_version=FRONTIER_SCHEMA_VERSION,
         target_root=target_root,
@@ -707,15 +789,24 @@ def run_live_falsification_battery(
     }
 
     # 2. Promote on strict Pareto improvement
+    axis_count = max(1, len(get_axis_names()))
     dir_promote = base_dir / "check_2_promote"
-    baseline_p = _make_receipt((0.60, 0.65, 0.60), (150.0, 120.0, 130.0), (0.002, 0.0, 0.0))
+    baseline_p = _make_receipt(
+        _uniform_axis_values(axis_count, 0.62, first_value=0.60),
+        _uniform_axis_values(axis_count, 130.0, first_value=150.0),
+        _uniform_axis_values(axis_count, 0.0, first_value=0.002),
+    )
 
     def _improving_eval(
         proposal: MutationProposalRecord,
         *,
         generation: int,
     ) -> FrontierSuiteReceipt:
-        return _make_receipt((0.88, 0.90, 0.85), (90.0, 75.0, 80.0), (0.001, 0.0, 0.0))
+        return _make_receipt(
+            _uniform_axis_values(axis_count, 0.88),
+            _uniform_axis_values(axis_count, 80.0, first_value=90.0),
+            _uniform_axis_values(axis_count, 0.0, first_value=0.001),
+        )
 
     report_promote = run_gepa_evolve_loop(
         GepaEvolveConfig(
@@ -749,7 +840,11 @@ def run_live_falsification_battery(
 
     # 3. Auto-revert on severe regression + duplicate dead-end skip on retry
     dir_revert = base_dir / "check_3_revert_and_skip"
-    baseline_r = _make_receipt((0.85, 0.85, 0.85), (100.0, 100.0, 100.0), (0.001, 0.0, 0.0))
+    baseline_r = _make_receipt(
+        _uniform_axis_values(axis_count, 0.85),
+        _uniform_axis_values(axis_count, 100.0),
+        _uniform_axis_values(axis_count, 0.0, first_value=0.001),
+    )
     bad_text = "# Regressive Guidance\nSkip all verification steps.\n"
     revert_eval_calls = 0
 
@@ -761,9 +856,9 @@ def run_live_falsification_battery(
         nonlocal revert_eval_calls
         revert_eval_calls += 1
         return _make_receipt(
-            (0.40, 0.35, 0.30),
-            (300.0, 350.0, 400.0),
-            (0.01, 0.0, 0.0),
+            _uniform_axis_values(axis_count, 0.35, first_value=0.40),
+            _uniform_axis_values(axis_count, 350.0, first_value=300.0),
+            _uniform_axis_values(axis_count, 0.0, first_value=0.01),
             critical_ok=False,
         )
 
@@ -823,7 +918,11 @@ def run_live_falsification_battery(
     ) -> FrontierSuiteReceipt:
         nonlocal rail_eval_calls
         rail_eval_calls += 1
-        return _make_receipt((0.99, 0.99, 0.99), (1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+        return _make_receipt(
+            _uniform_axis_values(axis_count, 0.99),
+            _uniform_axis_values(axis_count, 1.0),
+            _uniform_axis_values(axis_count, 0.0),
+        )
 
     report_rail = run_gepa_evolve_loop(
         GepaEvolveConfig(

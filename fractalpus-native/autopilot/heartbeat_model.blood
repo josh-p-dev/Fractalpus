@@ -1,0 +1,466 @@
+namespace autopilot
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HbParentPhase { Active, WaitingForChildren, StandingBy, Done, Reaped }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HbChildPhase { Active, Done, Canceled, Stalled, Nudged120s, Alerted240s, Reaped }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct HbState {
+    pub parent: HbParentPhase,
+    pub child: HbChildPhase,
+    pub child_nudged: bool,
+    pub parent_alerted: bool,
+    pub reaped_while_child_active: bool,
+    pub reaped_while_standing_by: bool,
+    pub reaped_while_done: bool,
+    pub alert_without_nudge: bool,
+    pub post_child_done_grace: bool,
+    pub reaped_during_grace: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HbAct {
+    ParentWaitForChild,
+    ParentStandBy,
+    ParentWakeupFromGrace,
+    GraceExpire,
+    ParentComplete,
+    ReapParent,
+    ChildComplete,
+    ChildStall,
+    ChildCancel,
+    NudgeChild120s,
+    AlertParent240s,
+    ReapStalledLeaf,
+    Tick,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HbPred {
+    LeafNeedsNudge,
+    LeafNudged120s,
+    ParentAlerted240s,
+    LeafReaped,
+    LeafResolved,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HbLaw {
+    ChildProgress,
+    Nudge120s,
+    Alert240s,
+    ReapStalledLeaf,
+}
+
+@derive(Copy)
+pub struct HbModel {
+    pub inject_waiting_parent_false_reap: bool,
+    pub inject_missed_alert_liveness_bug: bool,
+    pub inject_post_child_done_grace_race: bool,
+}
+
+priv fn hb_has_active_child(s: HbState) -> bool {
+    s.child is HbChildPhase.Active
+}
+
+priv fn hb_can_reap_parent(m: HbModel, s: HbState) -> bool {
+    if s.parent is HbParentPhase.Done || s.parent is HbParentPhase.Reaped || s.parent is HbParentPhase.StandingBy {
+        return false
+    }
+    if s.post_child_done_grace {
+        return m.inject_post_child_done_grace_race
+    }
+    if s.parent is HbParentPhase.WaitingForChildren && hb_has_active_child(s) {
+        return m.inject_waiting_parent_false_reap
+    }
+    if s.parent is HbParentPhase.Active && hb_has_active_child(s) {
+        return false
+    }
+    true
+}
+
+priv fn hb_can_nudge_parent(m: HbModel, s: HbState) -> bool {
+    if s.parent is HbParentPhase.Done || s.parent is HbParentPhase.Reaped || s.parent is HbParentPhase.StandingBy {
+        return false
+    }
+    if s.post_child_done_grace {
+        return m.inject_post_child_done_grace_race
+    }
+    if s.parent is HbParentPhase.WaitingForChildren && hb_has_active_child(s) {
+        return false
+    }
+    if s.parent is HbParentPhase.Active && hb_has_active_child(s) {
+        return false
+    }
+    true
+}
+
+impl verify.Named<HbAct> for HbModel {
+    fn action_name(_m: Self, a: HbAct) -> str {
+        match (a) {
+            HbAct.ParentWaitForChild => "parent_wait_for_child",
+            HbAct.ParentStandBy => "parent_stand_by",
+            HbAct.ParentWakeupFromGrace => "parent_wakeup_from_grace",
+            HbAct.GraceExpire => "grace_expire",
+            HbAct.ParentComplete => "parent_complete",
+            HbAct.ReapParent => "reap_parent",
+            HbAct.ChildComplete => "child_complete",
+            HbAct.ChildStall => "child_stall",
+            HbAct.ChildCancel => "child_cancel",
+            HbAct.NudgeChild120s => "nudge_child_120s",
+            HbAct.AlertParent240s => "alert_parent_240s",
+            HbAct.ReapStalledLeaf => "reap_stalled_leaf",
+            HbAct.Tick => "tick",
+        }
+    }
+}
+
+impl verify.Model<HbState, HbAct> for HbModel {
+    fn init(_m: Self, mut out: Vec<HbState>) {
+        out.push(HbState {
+            parent: HbParentPhase.Active,
+            child: HbChildPhase.Active,
+            child_nudged: false,
+            parent_alerted: false,
+            reaped_while_child_active: false,
+            reaped_while_standing_by: false,
+            reaped_while_done: false,
+            alert_without_nudge: false,
+            post_child_done_grace: false,
+            reaped_during_grace: false,
+        })
+        out.push(HbState {
+            parent: HbParentPhase.WaitingForChildren,
+            child: HbChildPhase.Active,
+            child_nudged: false,
+            parent_alerted: false,
+            reaped_while_child_active: false,
+            reaped_while_standing_by: false,
+            reaped_while_done: false,
+            alert_without_nudge: false,
+            post_child_done_grace: false,
+            reaped_during_grace: false,
+        })
+        out.push(HbState {
+            parent: HbParentPhase.StandingBy,
+            child: HbChildPhase.Active,
+            child_nudged: false,
+            parent_alerted: false,
+            reaped_while_child_active: false,
+            reaped_while_standing_by: false,
+            reaped_while_done: false,
+            alert_without_nudge: false,
+            post_child_done_grace: false,
+            reaped_during_grace: false,
+        })
+    }
+
+    fn actions(m: Self, s: HbState, mut out: Vec<HbAct>) {
+        out.push(HbAct.Tick)
+        if s.parent is HbParentPhase.Active && hb_has_active_child(s) {
+            out.push(HbAct.ParentWaitForChild)
+        }
+        if s.parent is HbParentPhase.Active {
+            out.push(HbAct.ParentStandBy)
+        }
+        if s.post_child_done_grace && s.parent is HbParentPhase.WaitingForChildren {
+            out.push(HbAct.ParentWakeupFromGrace)
+        }
+        if s.post_child_done_grace {
+            out.push(HbAct.GraceExpire)
+        }
+        if (s.parent is HbParentPhase.Active || s.parent is HbParentPhase.WaitingForChildren) && (s.child is HbChildPhase.Done || s.child is HbChildPhase.Reaped) {
+            out.push(HbAct.ParentComplete)
+        }
+        if hb_can_reap_parent(m, s) {
+            out.push(HbAct.ReapParent)
+        }
+        if s.child is HbChildPhase.Active {
+            out.push(HbAct.ChildComplete)
+            out.push(HbAct.ChildStall)
+            out.push(HbAct.ChildCancel)
+        }
+        if s.child is HbChildPhase.Stalled || s.child is HbChildPhase.Canceled {
+            out.push(HbAct.NudgeChild120s)
+        }
+        if s.child is HbChildPhase.Nudged120s && !m.inject_missed_alert_liveness_bug {
+            out.push(HbAct.AlertParent240s)
+        }
+        if s.child is HbChildPhase.Alerted240s {
+            out.push(HbAct.ReapStalledLeaf)
+        }
+    }
+
+    fn step(m: Self, s: HbState, a: HbAct) -> Option<HbState> {
+        match (a) {
+            HbAct.Tick => Option.Some(s),
+            HbAct.ParentWaitForChild => {
+                if !(s.parent is HbParentPhase.Active && hb_has_active_child(s)) {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: HbParentPhase.WaitingForChildren,
+                    child: s.child,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: s.post_child_done_grace,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+            HbAct.ParentStandBy => {
+                if !(s.parent is HbParentPhase.Active) {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: HbParentPhase.StandingBy,
+                    child: s.child,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: s.post_child_done_grace,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+            HbAct.ParentWakeupFromGrace => {
+                if !(s.post_child_done_grace && s.parent is HbParentPhase.WaitingForChildren) {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: HbParentPhase.Active,
+                    child: s.child,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: false,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+            HbAct.GraceExpire => {
+                if !s.post_child_done_grace {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: s.parent,
+                    child: s.child,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: false,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+            HbAct.ParentComplete => {
+                if !((s.parent is HbParentPhase.Active || s.parent is HbParentPhase.WaitingForChildren) && (s.child is HbChildPhase.Done || s.child is HbChildPhase.Reaped)) {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: HbParentPhase.Done,
+                    child: s.child,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: false,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+            HbAct.ReapParent => {
+                if !hb_can_reap_parent(m, s) {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: HbParentPhase.Reaped,
+                    child: s.child,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: hb_has_active_child(s),
+                    reaped_while_standing_by: s.parent is HbParentPhase.StandingBy,
+                    reaped_while_done: s.parent is HbParentPhase.Done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: s.post_child_done_grace,
+                    reaped_during_grace: s.post_child_done_grace,
+                })
+            },
+            HbAct.ChildComplete => {
+                if !(s.child is HbChildPhase.Active) {
+                    return Option<HbState>.None
+                }
+                let next_grace = if s.parent is HbParentPhase.WaitingForChildren { true } else { s.post_child_done_grace }
+                Option.Some(HbState {
+                    parent: s.parent,
+                    child: HbChildPhase.Done,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: next_grace,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+            HbAct.ChildStall => {
+                if !(s.child is HbChildPhase.Active) {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: s.parent,
+                    child: HbChildPhase.Stalled,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: s.post_child_done_grace,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+            HbAct.ChildCancel => {
+                if !(s.child is HbChildPhase.Active) {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: s.parent,
+                    child: HbChildPhase.Canceled,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: s.post_child_done_grace,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+            HbAct.NudgeChild120s => {
+                if !(s.child is HbChildPhase.Stalled || s.child is HbChildPhase.Canceled) {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: s.parent,
+                    child: HbChildPhase.Nudged120s,
+                    child_nudged: true,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: s.post_child_done_grace,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+            HbAct.AlertParent240s => {
+                if !(s.child is HbChildPhase.Nudged120s && !m.inject_missed_alert_liveness_bug) {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: s.parent,
+                    child: HbChildPhase.Alerted240s,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: true,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: !s.child_nudged,
+                    post_child_done_grace: s.post_child_done_grace,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+            HbAct.ReapStalledLeaf => {
+                if !(s.child is HbChildPhase.Alerted240s) {
+                    return Option<HbState>.None
+                }
+                Option.Some(HbState {
+                    parent: s.parent,
+                    child: HbChildPhase.Reaped,
+                    child_nudged: s.child_nudged,
+                    parent_alerted: s.parent_alerted,
+                    reaped_while_child_active: s.reaped_while_child_active,
+                    reaped_while_standing_by: s.reaped_while_standing_by,
+                    reaped_while_done: s.reaped_while_done,
+                    alert_without_nudge: s.alert_without_nudge,
+                    post_child_done_grace: s.post_child_done_grace,
+                    reaped_during_grace: s.reaped_during_grace,
+                })
+            },
+        }
+    }
+
+    fn check(m: Self, s: HbState, mut broken: Vec<verify.FailureId>) {
+        if s.reaped_while_child_active || (s.parent is HbParentPhase.Reaped && hb_has_active_child(s)) || ((hb_has_active_child(s) || s.parent is HbParentPhase.StandingBy) && hb_can_reap_parent(m, s)) {
+            broken.push(verify.FailureId.invariant("heartbeat", verify.FailureKind.Custom("waiting_parent_false_reap")))
+        }
+        if s.reaped_while_standing_by {
+            broken.push(verify.FailureId.invariant("heartbeat", verify.FailureKind.Custom("standing_by_false_reap")))
+        }
+        if s.alert_without_nudge || (s.parent_alerted && !s.child_nudged) {
+            broken.push(verify.FailureId.invariant("heartbeat", verify.FailureKind.Custom("alert_without_prior_nudge")))
+        }
+        if s.reaped_while_done {
+            broken.push(verify.FailureId.invariant("heartbeat", verify.FailureKind.Custom("done_shift_reaped")))
+        }
+        if s.reaped_during_grace || (s.post_child_done_grace && (hb_can_reap_parent(m, s) || hb_can_nudge_parent(m, s))) || (s.parent is HbParentPhase.Reaped && s.post_child_done_grace) {
+            broken.push(verify.FailureId.invariant("heartbeat", verify.FailureKind.Custom("post_child_done_grace_race")))
+        }
+    }
+}
+
+impl verify.Temporal<HbState, HbAct, HbPred, HbLaw> for HbModel {
+    fn law(_m: Self, a: HbAct) -> Option<HbLaw> {
+        match (a) {
+            HbAct.ChildComplete => Option.Some(HbLaw.ChildProgress),
+            HbAct.NudgeChild120s => Option.Some(HbLaw.Nudge120s),
+            HbAct.AlertParent240s => Option.Some(HbLaw.Alert240s),
+            HbAct.ReapStalledLeaf => Option.Some(HbLaw.ReapStalledLeaf),
+            _ => Option<HbLaw>.None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: HbLaw) -> u8 {
+        match (law) {
+            HbLaw.ChildProgress => 0u8,
+            HbLaw.Nudge120s => 1u8,
+            HbLaw.Alert240s => 2u8,
+            HbLaw.ReapStalledLeaf => 3u8,
+        }
+    }
+
+    fn holds(_m: Self, p: HbPred, s: HbState) -> bool {
+        match (p) {
+            HbPred.LeafNeedsNudge => s.child is HbChildPhase.Canceled || s.child is HbChildPhase.Stalled,
+            HbPred.LeafNudged120s => s.child is HbChildPhase.Nudged120s,
+            HbPred.ParentAlerted240s => s.parent_alerted && (s.child is HbChildPhase.Alerted240s || s.child is HbChildPhase.Reaped),
+            HbPred.LeafReaped => s.child is HbChildPhase.Reaped,
+            HbPred.LeafResolved => (s.child is HbChildPhase.Done) || (s.child is HbChildPhase.Reaped && s.child_nudged && s.parent_alerted),
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<HbPred>>, mut fair: Vec<verify.Fairness<HbLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: HbPred.LeafNudged120s, response: HbPred.ParentAlerted240s })
+        props.push(verify.Property.LeadsTo { trigger: HbPred.LeafNeedsNudge, response: HbPred.LeafNudged120s })
+        props.push(verify.Property.LeadsTo { trigger: HbPred.ParentAlerted240s, response: HbPred.LeafReaped })
+        props.push(verify.Property.Eventually { pred: HbPred.LeafResolved })
+        fair.push(verify.Fairness.Weak { law: HbLaw.ChildProgress })
+        fair.push(verify.Fairness.Weak { law: HbLaw.Nudge120s })
+        fair.push(verify.Fairness.Weak { law: HbLaw.Alert240s })
+        fair.push(verify.Fairness.Weak { law: HbLaw.ReapStalledLeaf })
+    }
+}

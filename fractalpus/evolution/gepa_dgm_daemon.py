@@ -41,6 +41,7 @@ from fractalpus.arena.gepa_evolve_loop import (
 from fractalpus.arena_v2.evalue_gate_v2 import GateDecision, MultiMetricEValueGateV2
 from fractalpus.arena_v2.procedural_mutator import (
     ContaminationAuditor,
+    MutatedHoldoutInstance,
     derive_release_seed,
 )
 from fractalpus.arena_v2.signed_leaderboard import (
@@ -96,6 +97,8 @@ class TraceIngestionSummary:
     role_outcome_records: int
     missing_sources: tuple[str, ...]
     degraded: bool
+    graveyard_path: str = ""
+    graveyard_scar_records: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -106,6 +109,8 @@ class TraceIngestionSummary:
             "role_outcome_records": self.role_outcome_records,
             "missing_sources": list(self.missing_sources),
             "degraded": self.degraded,
+            "graveyard_path": self.graveyard_path,
+            "graveyard_scar_records": self.graveyard_scar_records,
         }
 
 
@@ -258,6 +263,14 @@ class EvolutionDaemonConfig:
     auto_revert_hook: AutoRevertHook | None = None
     pr_opener: PrOpener | None = None
     rails_checker: Callable[[], Mapping[str, Any]] | None = None
+    shadow_mode: bool = False
+    use_shadow_worktree: bool = False
+    require_evalue_promote: bool | None = None
+    holdout_instances: tuple[Any, ...] = ()
+    holdout_texts: tuple[str, ...] = ()
+    contamination_threshold: float = 0.35
+    eval_firewall_hook: Callable[..., Any] | None = None
+    candidate_paired_samples: tuple[tuple[Mapping[str, Any], ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -317,31 +330,50 @@ class EvolutionDaemonReport:
 
 
 def ingest_production_traces(ops_dir: Path | str) -> TraceIngestionSummary:
-    """Inspect ``.ops/cognitive_traces`` and ``.ops/role_outcomes.jsonl`` gracefully."""
+    """Inspect cognitive traces, role outcomes, and graveyard scars gracefully."""
     ops_path = Path(ops_dir).resolve()
-    cog_path = ops_path / "cognitive_traces"
-    outcomes_path = ops_path / "role_outcomes.jsonl"
+    cog_flat = ops_path / "cognitive_traces.jsonl"
+    cog_dir = ops_path / "cognitive_traces"
+    spec_outcomes = ops_path / "specialization" / "role_outcomes.jsonl"
+    flat_outcomes = ops_path / "role_outcomes.jsonl"
+    graveyard_flat = ops_path / "graveyard.jsonl"
+    graveyard_dir = ops_path / "graveyard"
 
     missing_sources: list[str] = []
     cog_files = 0
     cog_records = 0
+    cog_path = cog_flat if cog_flat.is_file() else cog_dir
 
-    if cog_path.is_dir():
-        jsonl_files = sorted(cog_path.rglob("*.jsonl"))
-        cog_files = len(jsonl_files)
+    if cog_flat.is_file():
+        cog_files += 1
+        cog_records += len(read_jsonl_safe(cog_flat))
+    if cog_dir.is_dir():
+        jsonl_files = sorted(cog_dir.rglob("*.jsonl"))
+        cog_files += len(jsonl_files)
         for jf in jsonl_files:
             cog_records += len(read_jsonl_safe(jf))
-    elif cog_path.is_file():
-        cog_files = 1
-        cog_records = len(read_jsonl_safe(cog_path))
-    else:
+    elif cog_dir.is_file():
+        cog_files += 1
+        cog_records += len(read_jsonl_safe(cog_dir))
+    if not cog_flat.is_file() and not cog_dir.exists():
         missing_sources.append("cognitive_traces")
 
+    outcomes_path = spec_outcomes if spec_outcomes.is_file() else flat_outcomes
     outcome_records = 0
     if outcomes_path.is_file():
         outcome_records = len(read_jsonl_safe(outcomes_path))
     else:
         missing_sources.append("role_outcomes.jsonl")
+
+    graveyard_path = ""
+    graveyard_records = 0
+    if graveyard_flat.is_file():
+        graveyard_path = str(graveyard_flat)
+        graveyard_records = len(read_jsonl_safe(graveyard_flat))
+    elif graveyard_dir.is_dir():
+        graveyard_path = str(graveyard_dir)
+        for jf in sorted(graveyard_dir.rglob("*.jsonl")):
+            graveyard_records += len(read_jsonl_safe(jf))
 
     return TraceIngestionSummary(
         cognitive_traces_path=str(cog_path),
@@ -351,6 +383,8 @@ def ingest_production_traces(ops_dir: Path | str) -> TraceIngestionSummary:
         role_outcome_records=outcome_records,
         missing_sources=tuple(missing_sources),
         degraded=bool(missing_sources or (cog_records == 0 and outcome_records == 0)),
+        graveyard_path=graveyard_path,
+        graveyard_scar_records=graveyard_records,
     )
 
 
@@ -554,6 +588,8 @@ def _default_gh_pr_opener(receipt: EvolutionLedgerReceipt, packet_path: Path) ->
             ["gh", "pr", "create", "--title", title, "--body", body],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=30,
         )
@@ -621,6 +657,192 @@ def trigger_auto_revert(
     return revert_receipt
 
 
+def _build_holdout_instances(
+    config: EvolutionDaemonConfig,
+    ops_dir: Path,
+    release_seed: int,
+) -> list[MutatedHoldoutInstance]:
+    instances: list[MutatedHoldoutInstance] = []
+    for idx, item in enumerate(config.holdout_instances):
+        if isinstance(item, MutatedHoldoutInstance):
+            instances.append(item)
+        elif isinstance(item, Mapping):
+            files = dict(item.get("files") or {})
+            instances.append(
+                MutatedHoldoutInstance(
+                    instance_id=str(item.get("instance_id", f"holdout_{idx}")),
+                    family=str(item.get("family", "holdout")),
+                    seed=int(item.get("seed", release_seed)),
+                    files=files,
+                    oracle_spec=dict(item.get("oracle_spec") or {}),
+                    contamination_fingerprint=str(
+                        item.get("contamination_fingerprint", sha256_canonical_json(files))
+                    ),
+                    difficulty_profile=dict(item.get("difficulty_profile") or {}),
+                )
+            )
+    for idx, text in enumerate(config.holdout_texts):
+        if isinstance(text, str) and text.strip():
+            files = {f"holdout_text_{idx}.txt": text}
+            instances.append(
+                MutatedHoldoutInstance(
+                    instance_id=f"holdout_text_{idx}",
+                    family="holdout_text",
+                    seed=release_seed,
+                    files=files,
+                    oracle_spec={},
+                    contamination_fingerprint=sha256_canonical_json(files),
+                    difficulty_profile={},
+                )
+            )
+    holdout_dir = ops_dir / "arena" / "holdouts"
+    if holdout_dir.is_dir():
+        for hfile in sorted(holdout_dir.rglob("*")):
+            if hfile.is_file() and hfile.suffix.lower() in {".json", ".py", ".txt", ".md"}:
+                try:
+                    content = hfile.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if content.strip():
+                    rel = hfile.relative_to(holdout_dir).as_posix()
+                    files = {rel: content}
+                    instances.append(
+                        MutatedHoldoutInstance(
+                            instance_id=f"holdout_file:{rel}",
+                            family="holdout_file",
+                            seed=release_seed,
+                            files=files,
+                            oracle_spec={},
+                            contamination_fingerprint=sha256_canonical_json(files),
+                            difficulty_profile={},
+                        )
+                    )
+    return instances
+
+
+def _run_contamination_audit(
+    auditor: ContaminationAuditor,
+    holdout_list: list[MutatedHoldoutInstance],
+    *,
+    candidate_id: str,
+    target_path: str,
+    candidate_text: str,
+    release_seed: int,
+    threshold: float,
+) -> tuple[bool, bool, float, str]:
+    """Return ``(audit_ran, contamination_clean, max_jaccard, reason)``."""
+    if not holdout_list:
+        return (False, True, 0.0, "")
+    target_suffix = Path(target_path).suffix
+    holdout_suffixes = {Path(p).suffix for h in holdout_list for p in h.files}
+    files: dict[str, str] = {target_path: candidate_text}
+    for sfx in sorted(holdout_suffixes):
+        if sfx != target_suffix:
+            files[f"candidate_audit{sfx}"] = candidate_text
+    fingerprint = sha256_canonical_json(files)
+    try:
+        max_j = 0.0
+        for fam in sorted({h.family for h in holdout_list}):
+            fam_holdouts = [h for h in holdout_list if h.family == fam]
+            cand_instance = MutatedHoldoutInstance(
+                instance_id=candidate_id,
+                family=fam,
+                seed=release_seed,
+                files=files,
+                oracle_spec={},
+                contamination_fingerprint=fingerprint,
+                difficulty_profile={},
+            )
+            overlap = auditor.measure_overlap(fam_holdouts, [cand_instance], threshold=threshold)
+            max_j = max(max_j, float(overlap.max_jaccard))
+            if not bool(overlap.novel):
+                return (
+                    True,
+                    False,
+                    max_j,
+                    f"contamination_overlap_detected:max_jaccard={max_j:.4f}>={threshold:.4f}",
+                )
+        return (True, True, max_j, "")
+    except Exception as exc:
+        return (True, False, 1.0, f"contamination_audit_error:{type(exc).__name__}")
+
+
+def _run_shadow_worktree_check(
+    config: EvolutionDaemonConfig,
+    repo_root: Path,
+    ops_dir: Path,
+    target_path: str,
+    cand_text: str,
+) -> tuple[bool, str, str]:
+    """Apply mutation in an ephemeral ShadowWorktree and run optional EvalFirewall hook."""
+    if not ((config.use_shadow_worktree or config.shadow_mode) and not config.dry_run):
+        return (True, "", "")
+    if not (repo_root / ".git").exists():
+        return (True, "", "")
+    from fractalpus.evolution.shadow_worktree import ShadowWorktree, ShadowWorktreeError
+
+    try:
+        with ShadowWorktree(repo_root, ops_dir=ops_dir) as sw:
+            sw.apply_tier2_mutation(target_path, cand_text)
+            if config.eval_firewall_hook is not None:
+                hook_res = config.eval_firewall_hook(sw.worktree_path, target_path, cand_text)
+                if hook_res is False:
+                    return (False, "eval_firewall_rejected", "eval_firewall_hook_rejected")
+                if isinstance(hook_res, Mapping) and not bool(
+                    hook_res.get("allowed", hook_res.get("ok", True))
+                ):
+                    msg = str(hook_res.get("reason", "eval_firewall_hook_rejected"))
+                    return (False, "eval_firewall_rejected", msg)
+        return (True, "", "")
+    except ImmutableRailViolation as exc:
+        return (False, "immutable_rail_violation", f"immutable_rail_violation:{exc.violation_code}")
+    except ShadowWorktreeError as exc:
+        return (False, "shadow_worktree_error", f"shadow_worktree_error:{exc}")
+    except Exception as exc:
+        return (False, "shadow_worktree_error", f"shadow_worktree_error:{type(exc).__name__}")
+
+
+def _record_negative_ledger_v2(
+    ledger_path: Path | str,
+    *,
+    outcome: GenerationOutcome,
+    daemon_verdict: str,
+    violation_type: str,
+    reason: str,
+    evidence: Mapping[str, Any],
+) -> None:
+    """Append a v2.0 negative ledger entry for every REJECT or AUTO_REVERT."""
+    patch_sha = outcome.patch_sha256 or sha256_canonical_json(
+        {"candidate_id": outcome.candidate_id, "target_path": outcome.target_path, "reason": reason}
+    )
+    ts = utc_now_iso()
+    compat_verdict = "AUTO_REVERT" if daemon_verdict == "AUTO_REVERT" else "REJECTED"
+    payload: dict[str, Any] = {
+        "schema_version": "2.0",
+        "event_type": "dgm_rejected",
+        "mutant_id": outcome.candidate_id,
+        "proposal_id": outcome.candidate_id,
+        "candidate_id": outcome.candidate_id,
+        "patch_sha256": patch_sha,
+        "target_path": outcome.target_path,
+        "verdict": compat_verdict,
+        "daemon_verdict": daemon_verdict,
+        "violation_type": violation_type,
+        "reason": reason,
+        "shrunk_counterexample": None,
+        "evidence": dict(evidence),
+        "e_value": None if outcome.e_value is None else round(float(outcome.e_value), 6),
+        "e_value_trajectory": [],
+        "timestamp_utc": ts,
+    }
+    payload["entry_sha256"] = sha256_canonical_json(payload)
+    append_jsonl_locked(
+        ledger_path,
+        payload,
+        idempotency_key=f"neg:{patch_sha}:{daemon_verdict}",
+    )
+
+
 def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport:
     """Execute a full closed-loop GEPA + DGM production evolution daemon cycle."""
     if config.generations < 0:
@@ -650,13 +872,15 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     jev_receipts_path = state_dir / "jev_receipts.jsonl"
     negative_ledger_path = state_dir / "negative_ledger.jsonl"
 
-    # Subsystem 1: 4D MAP-Elites stepping-stone archive
+    # Subsystem 1: 4D MAP-Elites stepping-stone archive (fail-closed on corruption/tamper)
     archive_path = state_dir / "map_elites_archive.json"
     if archive_path.is_file():
         try:
             archive = MapElitesArchive.load(archive_path)
-        except Exception:
-            archive = MapElitesArchive()
+        except Exception as exc:
+            raise ValueError(
+                f"Fail-closed: corrupted or tampered MAP-Elites archive at {archive_path}: {exc}"
+            ) from exc
     else:
         archive = MapElitesArchive()
 
@@ -670,6 +894,16 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     gate_v2 = MultiMetricEValueGateV2(alpha=config.alpha)
     contamination_auditor = ContaminationAuditor()
     release_seed = derive_release_seed(f"v0.0.{max(1, config.generations)}")
+    holdout_list = _build_holdout_instances(config, ops_dir, release_seed)
+    effective_require_evalue_promote = (
+        bool(config.require_evalue_promote)
+        if config.require_evalue_promote is not None
+        else bool(
+            config.shadow_mode
+            or (not config.dry_run and config.e_value_threshold >= DEFAULT_E_VALUE_THRESHOLD)
+        )
+    )
+    effective_allow_backfill = not effective_require_evalue_promote
 
     # Subsystem 3: Signed Release-over-Release Pareto Leaderboard
     leaderboard_path = state_dir / "pareto_leaderboard.jsonl"
@@ -735,7 +969,7 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     auto_reverted_count = 0
     total_cost_usd = float(loop_report.total_est_cost_usd)
 
-    for outcome in loop_report.outcomes:
+    for idx, outcome in enumerate(loop_report.outcomes):
         jev_score = score_candidate_with_jev(
             outcome,
             live_jev=config.live_jev and not config.dry_run,
@@ -803,9 +1037,19 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
             target_rail_ok = False
             target_rail_reason = f"immutable_rail_error:{type(exc).__name__}"
 
-        # 2. Sequential Betting-Martingale E-Value Gate v2 + Contamination Audit
+        # 2. Sequential Betting-Martingale E-Value Gate v2 + Contamination Audit + ShadowWorktree
         e_val = outcome.e_value
-        effective_rails_ok = rails_summary.ok and target_rail_ok and not outcome.firewall_violations
+        cand_text = (
+            config.candidate_after_texts[idx]
+            if idx < len(config.candidate_after_texts)
+            else (outcome.rationale or "")
+        )
+        sw_ok, sw_vtype, sw_reason = _run_shadow_worktree_check(
+            config, repo_root, ops_dir, outcome.target_path, cand_text
+        )
+        effective_rails_ok = (
+            rails_summary.ok and target_rail_ok and sw_ok and not outcome.firewall_violations
+        )
         candidate_metrics_v2: dict[str, float] = {
             "quality": cand_quality,
             "latency": cand_latency,
@@ -813,24 +1057,54 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
             "anti_fossilization": cand_af,
             "visual_grounding": cand_vg,
         }
-        gate_v2.update_pair(baseline_metrics_v2, candidate_metrics_v2)
-        verdict_v2 = gate_v2.evaluate(
-            critical_checks_ok=effective_rails_ok,
-            metadata={"release_seed": release_seed, "candidate_id": outcome.candidate_id},
+        paired_samples = metrics.get("paired_samples")
+        if not paired_samples and idx < len(config.candidate_paired_samples):
+            paired_samples = config.candidate_paired_samples[idx]
+        if isinstance(paired_samples, (list, tuple)) and paired_samples:
+            cand_gate = MultiMetricEValueGateV2(alpha=config.alpha)
+            for sample in paired_samples:
+                if isinstance(sample, Mapping) and "baseline" in sample and "candidate" in sample:
+                    cand_gate.update_pair(sample["baseline"], sample["candidate"])
+            verdict_v2 = cand_gate.evaluate(
+                critical_checks_ok=effective_rails_ok,
+                metadata={"release_seed": release_seed, "candidate_id": outcome.candidate_id},
+            )
+        else:
+            gate_v2.update_pair(baseline_metrics_v2, candidate_metrics_v2)
+            verdict_v2 = gate_v2.evaluate(
+                critical_checks_ok=effective_rails_ok,
+                metadata={"release_seed": release_seed, "candidate_id": outcome.candidate_id},
+            )
+        audit_ran, contamination_clean, max_jaccard, contam_reason = _run_contamination_audit(
+            contamination_auditor,
+            holdout_list,
+            candidate_id=outcome.candidate_id,
+            target_path=outcome.target_path,
+            candidate_text=cand_text,
+            release_seed=release_seed,
+            threshold=config.contamination_threshold,
         )
-        contamination_clean = True
 
         # Determine final daemon verdict
+        violation_type = "none"
         if outcome.verdict == "IMMUTABLE_RAIL_BLOCK" or not effective_rails_ok:
             verdict = "REJECT"
+            violation_type = sw_vtype or "immutable_rail_violation"
             reason = (
                 target_rail_reason
+                or sw_reason
                 or (",".join(outcome.firewall_violations) if outcome.firewall_violations else "")
                 or "immutable_rails_failed"
             )
             rejected_count += 1
+        elif not contamination_clean:
+            verdict = "REJECT"
+            violation_type = "contamination_overlap"
+            reason = contam_reason or "contamination_overlap_detected"
+            rejected_count += 1
         elif outcome.verdict == "AUTO_REVERT" or verdict_v2.decision == GateDecision.AUTO_REVERT:
             verdict = "AUTO_REVERT"
+            violation_type = "frontier_regression"
             reason = (
                 "evalue_gate_v2_auto_revert:" + ",".join(verdict_v2.reasons)
                 if verdict_v2.decision == GateDecision.AUTO_REVERT
@@ -839,11 +1113,17 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
             auto_reverted_count += 1
         elif outcome.verdict == "DUPLICATE_REJECTED_SKIP":
             verdict = "REJECT"
+            violation_type = "duplicate_rejected_patch"
             reason = "duplicate_rejected_patch_hash"
             rejected_count += 1
         elif contamination_clean and (
             verdict_v2.decision == GateDecision.PROMOTE
-            or (e_val is not None and e_val >= config.e_value_threshold and outcome.evaluated)
+            or (
+                not effective_require_evalue_promote
+                and e_val is not None
+                and e_val >= config.e_value_threshold
+                and outcome.evaluated
+            )
         ):
             verdict = "PROMOTE"
             reason = (
@@ -887,8 +1167,8 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                         evalue_verdict=verdict_v2,
                         contamination_auditor=contamination_auditor,
                         critical_checks_ok=effective_rails_ok,
-                        require_evalue_promote=False,
-                        allow_backfill=True,
+                        require_evalue_promote=effective_require_evalue_promote,
+                        allow_backfill=effective_allow_backfill,
                     )
                     lb_approved = bool(lb_report.get("approved", False))
                     lb_reason = str(lb_report.get("reason", "leaderboard_rejected"))
@@ -936,7 +1216,7 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
             )
             else ("AUTO_REVERT" if verdict_v2.decision == GateDecision.AUTO_REVERT else "DEFER")
         )
-        voters = (
+        voter_list = [
             VoterRecord(
                 voter_id="evalue_gate_v2",
                 pre_vote=ev_vote,
@@ -964,16 +1244,23 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                 model_family="jev_system1",
                 rationale=f"jev_score={jev_score.score:.4f}",
             ),
-            VoterRecord(
-                voter_id="contamination_auditor",
-                pre_vote="PROMOTE" if contamination_clean else "REJECT",
-                pre_confidence=0.9,
-                post_vote="PROMOTE" if contamination_clean else "REJECT",
-                post_confidence=0.9,
-                model_family="contamination_auditor",
-                rationale=f"release_seed={release_seed}",
-            ),
-        )
+        ]
+        if audit_ran:
+            contam_conf = max(
+                0.5, min(0.95, (1.0 - max_jaccard) if contamination_clean else max_jaccard)
+            )
+            voter_list.append(
+                VoterRecord(
+                    voter_id="contamination_auditor",
+                    pre_vote="PROMOTE" if contamination_clean else "REJECT",
+                    pre_confidence=contam_conf,
+                    post_vote="PROMOTE" if contamination_clean else "REJECT",
+                    post_confidence=contam_conf,
+                    model_family="contamination_auditor",
+                    rationale=f"release_seed={release_seed};max_jaccard={max_jaccard:.4f}",
+                )
+            )
+        voters = tuple(voter_list)
         debiased = debias_communication_graph(voters)
         apsm_report = evaluate_apsm_round(voters, outcome_choice=verdict)
         cage_cal_rounds.append(
@@ -1089,16 +1376,19 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                 auto_revert_hook=config.auto_revert_hook,
             )
         elif verdict in ("REJECT", "AUTO_REVERT"):
-            if outcome.patch_sha256:
-                record_negative_ledger_entry(
-                    negative_ledger_path,
-                    patch_sha256=outcome.patch_sha256,
-                    target_path=outcome.target_path,
-                    reason=reason,
-                    verdict=verdict,
-                    e_value=e_val,
-                    candidate_id=outcome.candidate_id,
-                )
+            _record_negative_ledger_v2(
+                negative_ledger_path,
+                outcome=outcome,
+                daemon_verdict=verdict,
+                violation_type=violation_type,
+                reason=reason,
+                evidence={
+                    "immutable_rails_ok": effective_rails_ok,
+                    "contamination_clean": contamination_clean,
+                    "max_jaccard": round(max_jaccard, 6),
+                    "e_value": e_val,
+                },
+            )
             if verdict == "AUTO_REVERT" and config.auto_revert_hook is not None:
                 config.auto_revert_hook(receipt)
         receipts.append(receipt)

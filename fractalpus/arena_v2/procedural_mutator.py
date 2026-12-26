@@ -22,6 +22,7 @@ import os
 from pathlib import Path, PurePosixPath
 import random
 import re
+import secrets
 from typing import Any, Sequence
 
 __all__ = [
@@ -30,10 +31,12 @@ __all__ = [
     "MutatedHoldoutInstance",
     "NoveltyViolationError",
     "OverlapReport",
+    "compute_salt_commitment",
     "derive_release_seed",
     "generate_bug_topology",
     "generate_dom_layout",
     "generate_monolith_graph",
+    "generate_release_salt",
     "generate_rule_slop_trap",
     "materialize_instance",
 ]
@@ -164,6 +167,31 @@ def derive_release_seed(
     return int.from_bytes(digest[:8], byteorder="big", signed=False)
 
 
+def generate_release_salt() -> str:
+    """Return a fresh 256-bit CSPRNG release salt encoded as 64 hex chars."""
+    return secrets.token_hex(32)
+
+
+def compute_salt_commitment(
+    release_salt: str,
+    *,
+    require_non_empty: bool = True,
+) -> str:
+    """Return the SHA-256 hex commitment for a release salt (never the raw salt)."""
+    if not isinstance(release_salt, str):
+        raise TypeError("release_salt must be a string")
+    if require_non_empty and not release_salt.strip():
+        raise ValueError("release_salt must be a non-empty string")
+    return hashlib.sha256(release_salt.encode("utf-8")).hexdigest()
+
+
+def _strip_bug_hint_comments(source: str) -> str:
+    """Remove ``# BUG(...)`` spoiler comment lines from generated Python source."""
+    lines = source.splitlines(keepends=True)
+    filtered = [line for line in lines if not re.match(r"^\s*#\s*BUG\([^)]*\)", line)]
+    return "".join(filtered)
+
+
 def _compute_fingerprint(family: str, seed: int, files: dict[str, str]) -> str:
     hasher = hashlib.sha256()
     hasher.update(f"{family}:{seed}\n".encode("utf-8"))
@@ -206,6 +234,7 @@ def generate_bug_topology(
     num_modules: int = 4,
     coupling_density: float = 0.5,
     bug_kind: str | None = None,
+    strip_bug_hints: bool = False,
 ) -> MutatedHoldoutInstance:
     """Procedurally generate a multi-module Python dependency DAG with a real bug.
 
@@ -471,6 +500,8 @@ def generate_bug_topology(
             f"    unittest.main()\n"
         )
 
+    if strip_bug_hints:
+        buggy_sink = _strip_bug_hint_comments(buggy_sink)
     files[sink_path] = buggy_sink
     files["test_oracle.py"] = oracle_code
 
@@ -903,11 +934,64 @@ def generate_dom_layout(
 # ---------------------------------------------------------------------------
 
 
-def _extract_python_tokens(source: str) -> list[str]:
+def _constant_type_tag(value: Any) -> str:
+    if isinstance(value, bool):
+        return "CONST_BOOL"
+    if isinstance(value, int):
+        return "CONST_INT"
+    if isinstance(value, float):
+        return "CONST_FLOAT"
+    if isinstance(value, str):
+        return "CONST_STR"
+    if isinstance(value, bytes):
+        return "CONST_BYTES"
+    if value is None:
+        return "CONST_NONE"
+    return f"CONST_{type(value).__name__.upper()}"
+
+
+def _assign_slot(table: dict[str, str], name: str, prefix: str) -> str:
+    slot = table.get(name)
+    if slot is None:
+        slot = f"{prefix}_{len(table)}"
+        table[name] = slot
+    return slot
+
+
+def _normalize_ast_node(
+    node: ast.AST,
+    slots: tuple[dict[str, str], dict[str, str], dict[str, str]],
+) -> str:
+    var_slots, func_slots, cls_slots = slots
+    if isinstance(node, ast.Name):
+        return _assign_slot(var_slots, node.id, "VAR")
+    if isinstance(node, ast.arg):
+        return _assign_slot(var_slots, node.arg, "VAR")
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return _assign_slot(func_slots, node.name, "FUNC")
+    if isinstance(node, ast.ClassDef):
+        return _assign_slot(cls_slots, node.name, "CLS")
+    if isinstance(node, ast.Constant):
+        return _constant_type_tag(node.value)
+    return type(node).__name__
+
+
+def _extract_alpha_normalized_tokens(tree: ast.AST) -> list[str]:
+    slots: tuple[dict[str, str], dict[str, str], dict[str, str]] = ({}, {}, {})
+    return [_normalize_ast_node(node, slots) for node in ast.walk(tree)]
+
+
+def _extract_python_tokens(
+    source: str,
+    *,
+    alpha_normalize: bool = False,
+) -> list[str]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", source)
+    if alpha_normalize:
+        return _extract_alpha_normalized_tokens(tree)
     tokens: list[str] = []
     for node in ast.walk(tree):
         kind = type(node).__name__
@@ -939,17 +1023,29 @@ def _shingle(tokens: Sequence[str], n: int = 3) -> set[str]:
 class ContaminationAuditor:
     """Audits structural AST/n-gram overlap across holdout instances and releases."""
 
-    def __init__(self, *, shingle_size: int = 3) -> None:
+    def __init__(
+        self,
+        *,
+        shingle_size: int = 3,
+        alpha_normalize: bool = False,
+    ) -> None:
         if shingle_size < 1:
             raise ValueError("shingle_size must be at least 1")
         self.shingle_size = shingle_size
+        self.alpha_normalize = alpha_normalize
 
-    def compute_shingles(self, instance: MutatedHoldoutInstance) -> frozenset[str]:
+    def compute_shingles(
+        self,
+        instance: MutatedHoldoutInstance,
+        *,
+        alpha_normalize: bool | None = None,
+    ) -> frozenset[str]:
         """Compute structural AST/lexical n-gram shingles for an instance."""
+        use_alpha = self.alpha_normalize if alpha_normalize is None else alpha_normalize
         combined: set[str] = set()
         for rel_path, content in sorted(instance.files.items()):
             if rel_path.endswith(".py"):
-                tokens = _extract_python_tokens(content)
+                tokens = _extract_python_tokens(content, alpha_normalize=use_alpha)
             else:
                 tokens = _extract_text_tokens(content)
             for s in _shingle(tokens, n=self.shingle_size):
@@ -1023,10 +1119,17 @@ class ContaminationAuditor:
         *,
         threshold: float = 0.35,
         use_jev_semantic: bool = False,
+        alpha_normalize: bool | None = None,
     ) -> OverlapReport:
         """Measure pairwise Jaccard shingle overlap between previous and new instances."""
-        prev_shingles = [(inst.instance_id, self.compute_shingles(inst)) for inst in prev_instances]
-        new_shingles = [(inst.instance_id, self.compute_shingles(inst)) for inst in new_instances]
+        prev_shingles = [
+            (inst.instance_id, self.compute_shingles(inst, alpha_normalize=alpha_normalize))
+            for inst in prev_instances
+        ]
+        new_shingles = [
+            (inst.instance_id, self.compute_shingles(inst, alpha_normalize=alpha_normalize))
+            for inst in new_instances
+        ]
 
         pair_scores: list[tuple[str, str, float]] = []
         flagged: list[tuple[str, str, float]] = []
@@ -1068,6 +1171,7 @@ class ContaminationAuditor:
         *,
         threshold: float = 0.35,
         use_jev_semantic: bool = False,
+        alpha_normalize: bool | None = None,
     ) -> OverlapReport:
         """Fail-closed novelty gate: raises ``NoveltyViolationError`` if overlap exceeds threshold."""
         report = self.measure_overlap(
@@ -1075,6 +1179,7 @@ class ContaminationAuditor:
             new_instances,
             threshold=threshold,
             use_jev_semantic=use_jev_semantic,
+            alpha_normalize=alpha_normalize,
         )
         if not report.novel:
             sample = ", ".join(
@@ -1090,6 +1195,8 @@ class ContaminationAuditor:
 def materialize_instance(
     instance: MutatedHoldoutInstance,
     dest_dir: str | Path,
+    *,
+    write_manifest: bool = True,
 ) -> Path:
     """Safely write an instance's files to ``dest_dir``, rejecting path traversal."""
     root = Path(dest_dir).resolve()
@@ -1111,14 +1218,15 @@ def materialize_instance(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
 
-    # Also write a compact manifest for reproducibility inspection
-    manifest_path = root / ".holdout_manifest.json"
-    manifest_payload = {
-        "instance_id": instance.instance_id,
-        "family": instance.family,
-        "seed": instance.seed,
-        "contamination_fingerprint": instance.contamination_fingerprint,
-        "difficulty_profile": instance.difficulty_profile,
-    }
-    manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+    # Also write a compact manifest for reproducibility inspection unless suppressed
+    if write_manifest:
+        manifest_path = root / ".holdout_manifest.json"
+        manifest_payload = {
+            "instance_id": instance.instance_id,
+            "family": instance.family,
+            "seed": instance.seed,
+            "contamination_fingerprint": instance.contamination_fingerprint,
+            "difficulty_profile": instance.difficulty_profile,
+        }
+        manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
     return root

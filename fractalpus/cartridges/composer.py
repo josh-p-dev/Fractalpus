@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ from fractalpus.specialization.models import SquadBlueprintV1
 from fractalpus.specialization.store import SpecializationStore
 from fractalpus.topology_ledger import canonical_json_sha256
 
-from .packager import scrub_structure
+from .packager import attach_cartridge_merkle_proofs, scrub_structure, sign_cartridge
 from .schema import (
     CARTRIDGE_FILE_SUFFIX,
     CARTRIDGE_SCHEMA_VERSION,
@@ -216,6 +217,11 @@ def import_cartridge(
     strategy: str = "union",
     verify_first: bool = True,
     config: Mapping[str, Any] | None = None,
+    keyring: Any = None,
+    require_signature: bool = False,
+    require_merkle_proof: bool = False,
+    max_verification_ms: float | None = None,
+    max_replay_steps: int = 250,
 ) -> CartridgeImportReport:
     """Import a verified portable domain cartridge into a target repository."""
     norm_strategy = _validate_strategy(strategy)
@@ -223,7 +229,15 @@ def import_cartridge(
     target = Path(target_repo_root).resolve()
 
     if verify_first:
-        result = verify_cartridge(bpath, config=config)
+        result = verify_cartridge(
+            bpath,
+            config=config,
+            keyring=keyring,
+            require_signature=require_signature,
+            require_merkle_proof=require_merkle_proof,
+            max_verification_ms=max_verification_ms,
+            max_replay_steps=max_replay_steps,
+        )
         if not result.ok:
             raise ValueError(
                 f"Cartridge verification failed for {bpath}: "
@@ -355,6 +369,12 @@ def compose_cartridges(
     version: str = "1.0.0",
     strategy: str = "prefer_higher_score",
     config: Mapping[str, Any] | None = None,
+    keyring: Any = None,
+    key_id: str | None = None,
+    algorithm: str = "hmac-sha256",
+    ed25519_signer: Callable[[bytes], bytes] | None = None,
+    attach_merkle: bool = False,
+    ast_witnesses: Sequence[Mapping[str, Any]] = (),
 ) -> CartridgeV1:
     """Verify and compose multiple portable cartridges into a single signed cartridge."""
     norm_strategy = _validate_strategy(strategy)
@@ -364,7 +384,7 @@ def compose_cartridges(
 
     # Verify ALL input bundles fail-closed first
     for p in paths:
-        result = verify_cartridge(p, config=config)
+        result = verify_cartridge(p, config=config, keyring=keyring)
         if not result.ok:
             raise ValueError(
                 f"Input cartridge verification failed for {p}: "
@@ -417,6 +437,7 @@ def compose_cartridges(
             "squads": squads,
             "smartscripts": smartscripts,
             "invariant_probes": probes,
+            "ast_witnesses": [dict(w) for w in ast_witnesses],
             "provenance": raw_provenance,
         }
     )
@@ -436,29 +457,34 @@ def compose_cartridges(
         privacy_scrub_report=scrub_report,
         provenance=dict(scrubbed_payload["provenance"]),
         bundle_sha256="",
+        ast_witnesses=tuple(scrubbed_payload["ast_witnesses"]),
     )
-    bundle_sha = unsigned.compute_bundle_sha256()
-    signed = CartridgeV1(
-        schema_version=unsigned.schema_version,
-        cartridge_id=unsigned.cartridge_id,
-        name=unsigned.name,
-        version=unsigned.version,
-        created_utc=unsigned.created_utc,
-        source_stack=unsigned.source_stack,
-        domain_tags=unsigned.domain_tags,
-        overlays=unsigned.overlays,
-        squads=unsigned.squads,
-        smartscripts=unsigned.smartscripts,
-        invariant_probes=unsigned.invariant_probes,
-        privacy_scrub_report=unsigned.privacy_scrub_report,
-        provenance=unsigned.provenance,
-        bundle_sha256=bundle_sha,
-    )
+    if attach_merkle:
+        sealed = attach_cartridge_merkle_proofs(unsigned)
+    else:
+        sealed = replace(unsigned, bundle_sha256=unsigned.compute_bundle_sha256())
+
+    if key_id is not None and str(key_id).strip():
+        signed = sign_cartridge(
+            sealed,
+            keyring,
+            str(key_id),
+            algorithm=algorithm,
+            ed25519_signer=ed25519_signer,
+        )
+    else:
+        signed = sealed
 
     out_path = Path(output_path)
     atomic_write_json(out_path, signed.to_dict())
 
-    self_check = verify_cartridge(out_path, config=config)
+    self_check = verify_cartridge(
+        out_path,
+        config=config,
+        keyring=keyring,
+        require_signature=bool(key_id and str(key_id).strip()),
+        require_merkle_proof=bool(attach_merkle),
+    )
     if not self_check.ok:
         try:
             out_path.unlink(missing_ok=True)

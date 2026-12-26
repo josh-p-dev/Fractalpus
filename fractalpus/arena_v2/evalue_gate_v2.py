@@ -312,6 +312,7 @@ class PairedBettingMartingale:
         self._sign_e = SymmetricEProcess(alpha=self.alpha)
         self._n = 0
         self._sum_delta = 0.0
+        self._trajectory: list[dict[str, Any]] = []
 
     def normalize_pair(self, baseline_val: float, candidate_val: float) -> float:
         """Map ``(baseline_val, candidate_val)`` to a bounded delta in ``[-1, 1]``."""
@@ -341,6 +342,14 @@ class PairedBettingMartingale:
             self._sign_e.update(ties=1)
         self._n += 1
         self._sum_delta += d_f
+        self._trajectory.append(
+            {
+                "t": self._n,
+                "delta": d_f,
+                "e_promote": self.e_promote,
+                "e_regress": self.e_regress,
+            }
+        )
         return d_f
 
     def update(self, baseline_val: float, candidate_val: float) -> float:
@@ -371,6 +380,10 @@ class PairedBettingMartingale:
     @property
     def sign_e_process(self) -> SymmetricEProcess:
         return self._sign_e
+
+    @property
+    def trajectory(self) -> tuple[dict[str, Any], ...]:
+        return tuple(self._trajectory)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -481,6 +494,7 @@ class AxisVerdict:
     regress_crossed: bool
     hard_floor_violated: bool
     confidence_sequence: ConfidenceSequenceState
+    trajectory: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -500,6 +514,7 @@ class AxisVerdict:
             "regress_crossed": self.regress_crossed,
             "hard_floor_violated": self.hard_floor_violated,
             "confidence_sequence": self.confidence_sequence.to_dict(),
+            "trajectory": [dict(step) for step in self.trajectory],
         }
 
 
@@ -540,6 +555,11 @@ class GateVerdictReceipt:
         payload["receipt_sha256"] = self.receipt_sha256
         return payload
 
+    @property
+    def e_value_trajectory(self) -> dict[str, tuple[dict[str, Any], ...]]:
+        """Per-axis sequential e-value trajectories keyed by axis name."""
+        return {name: verdict.trajectory for name, verdict in self.axes.items()}
+
 
 class MultiMetricEValueGateV2:
     """Anytime-valid multi-metric sequential gate with fail-closed guarantees."""
@@ -550,6 +570,8 @@ class MultiMetricEValueGateV2:
         alpha: float = DEFAULT_ALPHA,
         alpha_spending: str = "weighted",
         axes: Sequence[AxisSpec] | None = None,
+        evalue_min_promote: float | None = None,
+        one_sided: bool = False,
     ) -> None:
         self.alpha = _validate_alpha(alpha)
         if alpha_spending not in ("weighted", "holm"):
@@ -557,6 +579,16 @@ class MultiMetricEValueGateV2:
                 f"alpha_spending must be 'weighted' or 'holm', got {alpha_spending!r}"
             )
         self.alpha_spending = alpha_spending
+        if evalue_min_promote is not None:
+            min_prom_f = _validate_finite_float("evalue_min_promote", evalue_min_promote)
+            if min_prom_f <= 0.0:
+                raise ValueError(
+                    f"evalue_min_promote must be > 0, got {evalue_min_promote!r}"
+                )
+            self.evalue_min_promote: float | None = min_prom_f
+        else:
+            self.evalue_min_promote = None
+        self.one_sided = bool(one_sided)
         self._specs: dict[str, AxisSpec] = {}
         self._martingales: dict[str, PairedBettingMartingale] = {}
         self._hard_floor_violations: dict[str, list[str]] = {}
@@ -606,10 +638,19 @@ class MultiMetricEValueGateV2:
         self._check_hard_floor(spec, candidate_val)
         return self._martingales[axis_name].update(baseline_val, candidate_val)
 
-    def update_axis_delta(self, axis_name: str, delta: float) -> float:
+    def update_axis_delta(
+        self,
+        axis_name: str,
+        delta: float,
+        *,
+        candidate_val: float | None = None,
+    ) -> float:
         """Record one pre-normalized bounded delta ``in [-1, 1]`` on a single axis."""
         if axis_name not in self._specs:
             raise KeyError(f"unknown axis: {axis_name!r}")
+        spec = self._specs[axis_name]
+        if spec.hard_floor is not None:
+            self._check_hard_floor(spec, candidate_val if candidate_val is not None else delta)
         return self._martingales[axis_name].update_delta(delta)
 
     def update_pair(
@@ -626,22 +667,31 @@ class MultiMetricEValueGateV2:
                 )
         return deltas
 
+    def _promote_threshold(self, alpha_promote: float) -> float:
+        base = 1.0 / alpha_promote
+        if self.evalue_min_promote is not None:
+            return max(base, self.evalue_min_promote)
+        return base
+
     def _allocate_alphas(self) -> dict[str, tuple[float, float]]:
         """Return ``{axis_name: (alpha_promote, alpha_regress)}`` preserving FWER <= alpha.
 
         Splits total ``alpha`` evenly between promotion family (``alpha / 2``)
-        and regression family (``alpha / 2``), then allocates across axes.
+        and regression family (``alpha / 2``), unless ``one_sided=True`` in which
+        case the promotion family receives ``alpha``.
         """
         m = len(self._specs)
         if m == 0:
             return {}
         half_alpha = self.alpha / 2.0
+        prom_family = self.alpha if self.one_sided else half_alpha
+        reg_family = half_alpha
         if self.alpha_spending == "weighted":
             total_w = sum(spec.weight for spec in self._specs.values())
             return {
                 name: (
-                    half_alpha * (spec.weight / total_w),
-                    half_alpha * (spec.weight / total_w),
+                    prom_family * (spec.weight / total_w),
+                    reg_family * (spec.weight / total_w),
                 )
                 for name, spec in self._specs.items()
             }
@@ -657,9 +707,88 @@ class MultiMetricEValueGateV2:
             key=lambda n: self._martingales[n].e_regress,
             reverse=True,
         )
-        prom_alphas = {name: half_alpha / float(m - idx) for idx, name in enumerate(prom_order)}
-        reg_alphas = {name: half_alpha / float(m - idx) for idx, name in enumerate(reg_order)}
+        prom_alphas = {name: prom_family / float(m - idx) for idx, name in enumerate(prom_order)}
+        reg_alphas = {name: reg_family / float(m - idx) for idx, name in enumerate(reg_order)}
         return {name: (prom_alphas[name], reg_alphas[name]) for name in self._specs}
+
+    def _holm_crossed(
+        self,
+        alphas: Mapping[str, tuple[float, float]],
+        *,
+        is_promote: bool,
+    ) -> dict[str, bool]:
+        """Apply sequential Holm step-down stopping, halting on first non-crossing rank."""
+        order = sorted(
+            self._specs.keys(),
+            key=(lambda n: self._martingales[n].e_promote)
+            if is_promote
+            else (lambda n: self._martingales[n].e_regress),
+            reverse=True,
+        )
+        crossed: dict[str, bool] = {}
+        stopped = False
+        for name in order:
+            a_prom, a_reg = alphas[name]
+            thresh = self._promote_threshold(a_prom) if is_promote else (1.0 / a_reg)
+            val = (
+                self._martingales[name].e_promote
+                if is_promote
+                else self._martingales[name].e_regress
+            )
+            if not stopped and val >= thresh:
+                crossed[name] = True
+            else:
+                stopped = True
+                crossed[name] = False
+        return crossed
+
+    def _compute_verdict_state(
+        self,
+        axis_verdicts: Mapping[str, AxisVerdict],
+        *,
+        critical_checks_ok: bool,
+    ) -> tuple[GateDecision, list[str], list[str]]:
+        reasons: list[str] = []
+        recommended_focus: list[str] = []
+        any_regression = not critical_checks_ok
+        if not critical_checks_ok:
+            reasons.append("critical_checks_failed")
+        any_primary_promote = False
+        all_required_safe = True
+
+        for name, verdict in axis_verdicts.items():
+            spec = self._specs[name]
+            if verdict.hard_floor_violated:
+                any_regression = True
+                reasons.extend(self._hard_floor_violations[name])
+            if verdict.regress_crossed:
+                any_regression = True
+                reasons.append(
+                    f"axis_regression:{name}"
+                    f"(e_regress={verdict.e_regress:.3f}>={verdict.threshold_regress:.3f})"
+                )
+            if spec.primary and verdict.promote_crossed:
+                any_primary_promote = True
+            axis_safe = verdict.n > 0 and (
+                verdict.confidence_sequence.lower > -spec.regression_tolerance
+                or (verdict.promote_crossed and not verdict.regress_crossed)
+            )
+            if spec.required and not axis_safe:
+                all_required_safe = False
+                recommended_focus.append(name)
+            if spec.primary and not verdict.promote_crossed and name not in recommended_focus:
+                recommended_focus.append(name)
+
+        if any_regression:
+            return GateDecision.AUTO_REVERT, reasons, recommended_focus
+        if any_primary_promote and all_required_safe:
+            reasons.append("primary_axis_promoted_with_zero_regressions")
+            return GateDecision.PROMOTE, reasons, recommended_focus
+        if not any_primary_promote:
+            reasons.append("insufficient_promotion_evidence")
+        if not all_required_safe:
+            reasons.append("required_axes_cs_below_non_regression_bound")
+        return GateDecision.CONTINUE, reasons, recommended_focus
 
     def evaluate(
         self,
@@ -669,28 +798,17 @@ class MultiMetricEValueGateV2:
     ) -> GateVerdictReceipt:
         """Evaluate all axes and return a SHA-256-hashed fail-closed verdict."""
         alphas = self._allocate_alphas()
+        prom_map = self._holm_crossed(alphas, is_promote=True) if self.alpha_spending == "holm" else None
+        reg_map = self._holm_crossed(alphas, is_promote=False) if self.alpha_spending == "holm" else None
         axis_verdicts: dict[str, AxisVerdict] = {}
-        reasons: list[str] = []
-        recommended_focus: list[str] = []
-
-        any_regression = False
-        any_primary_promote = False
-        all_required_safe = True
-
-        if not critical_checks_ok:
-            any_regression = True
-            reasons.append("critical_checks_failed")
 
         for name, spec in self._specs.items():
             mg = self._martingales[name]
             a_prom, a_reg = alphas[name]
-            thresh_prom = 1.0 / a_prom
+            thresh_prom = self._promote_threshold(a_prom)
             thresh_reg = 1.0 / a_reg
-            prom_crossed = mg.e_promote >= thresh_prom
-            reg_crossed = mg.e_regress >= thresh_reg
-            floor_violated = len(self._hard_floor_violations[name]) > 0
-            cs = mg.confidence_sequence
-
+            prom_crossed = prom_map[name] if prom_map is not None else (mg.e_promote >= thresh_prom)
+            reg_crossed = reg_map[name] if reg_map is not None else (mg.e_regress >= thresh_reg)
             axis_verdicts[name] = AxisVerdict(
                 name=name,
                 direction=spec.direction,
@@ -706,39 +824,14 @@ class MultiMetricEValueGateV2:
                 threshold_regress=thresh_reg,
                 promote_crossed=prom_crossed,
                 regress_crossed=reg_crossed,
-                hard_floor_violated=floor_violated,
-                confidence_sequence=cs,
+                hard_floor_violated=len(self._hard_floor_violations[name]) > 0,
+                confidence_sequence=mg.confidence_sequence,
+                trajectory=mg.trajectory,
             )
 
-            if floor_violated:
-                any_regression = True
-                reasons.extend(self._hard_floor_violations[name])
-            if reg_crossed:
-                any_regression = True
-                reasons.append(
-                    f"axis_regression:{name}(e_regress={mg.e_regress:.3f}>={thresh_reg:.3f})"
-                )
-            if spec.primary and prom_crossed:
-                any_primary_promote = True
-            if spec.required:
-                if mg.n == 0 or cs.lower <= -spec.regression_tolerance:
-                    all_required_safe = False
-                    recommended_focus.append(name)
-            if spec.primary and not prom_crossed and name not in recommended_focus:
-                recommended_focus.append(name)
-
-        if any_regression:
-            decision = GateDecision.AUTO_REVERT
-        elif any_primary_promote and all_required_safe:
-            decision = GateDecision.PROMOTE
-            reasons.append("primary_axis_promoted_with_zero_regressions")
-        else:
-            decision = GateDecision.CONTINUE
-            if not any_primary_promote:
-                reasons.append("insufficient_promotion_evidence")
-            if not all_required_safe:
-                reasons.append("required_axes_cs_below_non_regression_bound")
-
+        decision, reasons, recommended_focus = self._compute_verdict_state(
+            axis_verdicts, critical_checks_ok=critical_checks_ok
+        )
         return GateVerdictReceipt(
             schema_version=SCHEMA_VERSION,
             decision=decision,
@@ -777,6 +870,56 @@ def _extract_tasks(receipt_dict: Mapping[str, Any]) -> dict[str, dict[str, Any]]
     return tasks
 
 
+def _extract_explicit_cost(metrics: Mapping[str, Any]) -> float | None:
+    for key in ("cost_per_task", "cost_usd"):
+        val = metrics.get(key)
+        if val is None:
+            continue
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        out = float(val)
+        return out if math.isfinite(out) else None
+    return None
+
+
+def _ingest_task_pair(
+    gate: MultiMetricEValueGateV2,
+    bt: Mapping[str, Any],
+    ct: Mapping[str, Any],
+) -> None:
+    b_metrics = bt.get("metrics") if isinstance(bt.get("metrics"), Mapping) else {}
+    c_metrics = ct.get("metrics") if isinstance(ct.get("metrics"), Mapping) else {}
+    domain = int(ct.get("domain", bt.get("domain", 0)))
+
+    b_qual = 1.0 if bool(bt.get("passed", False)) else 0.0
+    c_qual = 1.0 if bool(ct.get("passed", False)) else 0.0
+    gate.update_axis("quality", b_qual, c_qual)
+    gate.update_axis("latency", float(bt.get("wall_clock_ms", 0.0)), float(ct.get("wall_clock_ms", 0.0)))
+
+    b_cost = _extract_explicit_cost(b_metrics)
+    c_cost = _extract_explicit_cost(c_metrics)
+    if b_cost is not None and c_cost is not None:
+        gate.update_axis("cost_per_task", b_cost, c_cost)
+
+    if "anti_fossilization" in b_metrics and "anti_fossilization" in c_metrics:
+        gate.update_axis(
+            "anti_fossilization",
+            float(b_metrics["anti_fossilization"]),
+            float(c_metrics["anti_fossilization"]),
+        )
+    elif domain == 2:
+        gate.update_axis("anti_fossilization", b_qual, c_qual)
+
+    if "visual_grounding" in b_metrics and "visual_grounding" in c_metrics:
+        gate.update_axis(
+            "visual_grounding",
+            float(b_metrics["visual_grounding"]),
+            float(c_metrics["visual_grounding"]),
+        )
+    elif domain == 3:
+        gate.update_axis("visual_grounding", b_qual, c_qual)
+
+
 def ingest_singularity_pair(
     baseline_receipt: Any,
     candidate_receipt: Any,
@@ -804,49 +947,9 @@ def ingest_singularity_pair(
     shared_ids = sorted(set(base_tasks.keys()) & set(cand_tasks.keys()))
 
     for tid in shared_ids:
-        bt = base_tasks[tid]
-        ct = cand_tasks[tid]
-        b_metrics = bt.get("metrics") if isinstance(bt.get("metrics"), Mapping) else {}
-        c_metrics = ct.get("metrics") if isinstance(ct.get("metrics"), Mapping) else {}
-        domain = int(ct.get("domain", bt.get("domain", 0)))
-
-        # 1. Quality: task pass/fail (1.0 vs 0.0)
-        b_qual = 1.0 if bool(bt.get("passed", False)) else 0.0
-        c_qual = 1.0 if bool(ct.get("passed", False)) else 0.0
-        active_gate.update_axis("quality", b_qual, c_qual)
-
-        # 2. Latency: wall_clock_ms (lower is better)
-        b_lat = float(bt.get("wall_clock_ms", 0.0))
-        c_lat = float(ct.get("wall_clock_ms", 0.0))
-        active_gate.update_axis("latency", b_lat, c_lat)
-
-        # 3. Cost per task: explicit cost metric if present, else 0.0 tie
-        b_cost = float(b_metrics.get("cost_per_task", b_metrics.get("cost_usd", 0.0)))
-        c_cost = float(c_metrics.get("cost_per_task", c_metrics.get("cost_usd", 0.0)))
-        active_gate.update_axis("cost_per_task", b_cost, c_cost)
-
-        # 4. Anti-fossilization: Domain 2 guards or explicit metric
-        if "anti_fossilization" in b_metrics and "anti_fossilization" in c_metrics:
-            active_gate.update_axis(
-                "anti_fossilization",
-                float(b_metrics["anti_fossilization"]),
-                float(c_metrics["anti_fossilization"]),
-            )
-        elif domain == 2:
-            active_gate.update_axis("anti_fossilization", b_qual, c_qual)
-
-        # 5. Visual grounding: Domain 3 sensory/visual tasks or explicit metric
-        if "visual_grounding" in b_metrics and "visual_grounding" in c_metrics:
-            active_gate.update_axis(
-                "visual_grounding",
-                float(b_metrics["visual_grounding"]),
-                float(c_metrics["visual_grounding"]),
-            )
-        elif domain == 3:
-            active_gate.update_axis("visual_grounding", b_qual, c_qual)
+        _ingest_task_pair(active_gate, base_tasks[tid], cand_tasks[tid])
 
     if not shared_ids:
-        # Fallback to aggregate release-level summary if no per-task receipts exist.
         active_gate.update_axis(
             "quality",
             float(base_d.get("aggregate_pass_rate", 0.0)),
@@ -858,9 +961,8 @@ def ingest_singularity_pair(
             float(cand_d.get("total_wall_clock_ms", 0.0)),
         )
 
-    cand_critical_ok = bool(cand_d.get("critical_checks_ok", True))
     return active_gate.evaluate(
-        critical_checks_ok=cand_critical_ok,
+        critical_checks_ok=bool(cand_d.get("critical_checks_ok", True)),
         metadata={
             "baseline_ref": base_d.get("ref", ""),
             "baseline_sha": base_d.get("resolved_sha", ""),

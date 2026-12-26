@@ -17,10 +17,17 @@ from fractalpus.topology_ledger import canonical_json_sha256
 
 CARTRIDGE_SCHEMA_VERSION: str = "1.0"
 CARTRIDGE_FILE_SUFFIX: str = ".fractalpus-cartridge.json"
+CARTRIDGE_MERKLE_SECTIONS: tuple[str, ...] = (
+    "overlays",
+    "squads",
+    "smartscripts",
+    "invariant_probes",
+)
 
 __all__ = [
     "CARTRIDGE_SCHEMA_VERSION",
     "CARTRIDGE_FILE_SUFFIX",
+    "CARTRIDGE_MERKLE_SECTIONS",
     "PrivacyScrubReport",
     "CartridgeVerificationViolation",
     "CartridgeVerificationResult",
@@ -118,6 +125,11 @@ class CartridgeVerificationResult:
     expected_sha256: str = ""
     violations: tuple[CartridgeVerificationViolation | dict[str, str], ...] = ()
     checked_counts: dict[str, int] = field(default_factory=dict)
+    latency_ms: float = 0.0
+    signature_valid: bool | None = None
+    merkle_valid: bool | None = None
+    witness_replay_ok: bool | None = None
+    privacy_clean: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         serialized_violations: list[dict[str, str]] = []
@@ -142,6 +154,13 @@ class CartridgeVerificationResult:
             "expected_sha256": str(self.expected_sha256),
             "violations": serialized_violations,
             "checked_counts": dict(sorted(self.checked_counts.items())),
+            "latency_ms": float(self.latency_ms),
+            "signature_valid": None if self.signature_valid is None else bool(self.signature_valid),
+            "merkle_valid": None if self.merkle_valid is None else bool(self.merkle_valid),
+            "witness_replay_ok": (
+                None if self.witness_replay_ok is None else bool(self.witness_replay_ok)
+            ),
+            "privacy_clean": bool(self.privacy_clean),
         }
 
     @classmethod
@@ -154,12 +173,20 @@ class CartridgeVerificationResult:
                     parsed_violations.append(item)
                 elif isinstance(item, Mapping):
                     parsed_violations.append(CartridgeVerificationViolation.from_dict(item))
+        sig_valid = data.get("signature_valid")
+        merkle_valid = data.get("merkle_valid")
+        witness_ok = data.get("witness_replay_ok")
         return cls(
             ok=bool(data.get("ok", False)),
             bundle_sha256=str(data.get("bundle_sha256", "")),
             expected_sha256=str(data.get("expected_sha256", "")),
             violations=tuple(parsed_violations),
             checked_counts=_coerce_str_int_dict(data.get("checked_counts")),
+            latency_ms=float(data.get("latency_ms", 0.0)),
+            signature_valid=None if sig_valid is None else bool(sig_valid),
+            merkle_valid=None if merkle_valid is None else bool(merkle_valid),
+            witness_replay_ok=None if witness_ok is None else bool(witness_ok),
+            privacy_clean=bool(data.get("privacy_clean", True)),
         )
 
 
@@ -268,9 +295,13 @@ class CartridgeV1:
     privacy_scrub_report: PrivacyScrubReport = field(default_factory=PrivacyScrubReport)
     provenance: dict[str, Any] = field(default_factory=dict)
     bundle_sha256: str = ""
+    merkle_root: str = ""
+    merkle_proofs: tuple[dict[str, Any], ...] = ()
+    ast_witnesses: tuple[dict[str, Any], ...] = ()
+    signature: dict[str, Any] | None = None
 
     def _payload_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": str(self.schema_version),
             "cartridge_id": str(self.cartridge_id),
             "name": str(self.name),
@@ -285,6 +316,13 @@ class CartridgeV1:
             "privacy_scrub_report": self.privacy_scrub_report.to_dict(),
             "provenance": dict(self.provenance),
         }
+        if self.merkle_root:
+            payload["merkle_root"] = str(self.merkle_root)
+        if self.merkle_proofs:
+            payload["merkle_proofs"] = [dict(item) for item in self.merkle_proofs]
+        if self.ast_witnesses:
+            payload["ast_witnesses"] = [dict(item) for item in self.ast_witnesses]
+        return payload
 
     def compute_bundle_sha256(self) -> str:
         return canonical_json_sha256(self._payload_dict())
@@ -292,9 +330,25 @@ class CartridgeV1:
     def verify_bundle_sha256(self) -> bool:
         return bool(self.bundle_sha256) and self.bundle_sha256 == self.compute_bundle_sha256()
 
+    def signing_bytes(self) -> bytes:
+        """Canonical UTF-8 JSON bytes bound by detached cartridge signatures."""
+        signing_obj = {
+            **self._payload_dict(),
+            "bundle_sha256": str(self.bundle_sha256),
+            "merkle_root": str(self.merkle_root),
+        }
+        return json.dumps(
+            signing_obj,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+
     def to_dict(self) -> dict[str, Any]:
         payload = self._payload_dict()
         payload["bundle_sha256"] = str(self.bundle_sha256)
+        if self.signature is not None:
+            payload["signature"] = dict(self.signature)
         return payload
 
     @classmethod
@@ -307,6 +361,8 @@ class CartridgeV1:
         )
         raw_provenance = data.get("provenance")
         provenance = dict(raw_provenance) if isinstance(raw_provenance, Mapping) else {}
+        raw_sig = data.get("signature")
+        signature = dict(raw_sig) if isinstance(raw_sig, Mapping) else None
         return cls(
             schema_version=str(data.get("schema_version", CARTRIDGE_SCHEMA_VERSION)),
             cartridge_id=str(data.get("cartridge_id", "")),
@@ -322,6 +378,10 @@ class CartridgeV1:
             privacy_scrub_report=scrub_report,
             provenance=provenance,
             bundle_sha256=str(data.get("bundle_sha256", "")),
+            merkle_root=str(data.get("merkle_root", "")),
+            merkle_proofs=_coerce_dict_tuple(data.get("merkle_proofs")),
+            ast_witnesses=_coerce_dict_tuple(data.get("ast_witnesses")),
+            signature=signature,
         )
 
 

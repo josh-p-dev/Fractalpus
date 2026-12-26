@@ -1,0 +1,414 @@
+namespace autopilot
+
+// Formal budget conservation, slot lifecycle, and linearizability model for autopilot slots.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BudgetSlotPhase {
+    Empty,
+    Reserved,
+    Committed,
+    RolledBack,
+    Expired,
+    ExpiredSettled,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BudgetModelState {
+    pub total_budget: u64,
+    pub spent: u64,
+    pub reserved: u64,
+    pub remaining: u64,
+    pub slot0: BudgetSlotPhase,
+    pub slot1: BudgetSlotPhase,
+    pub slot0_amt: u64,
+    pub slot1_amt: u64,
+    pub expired_double_commit_violated: bool,
+    pub expired_settle_mutated_budget: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BudgetModelAct {
+    Reserve { slot: u8, amount: u64 },
+    Commit { slot: u8 },
+    Rollback { slot: u8 },
+    Expire { slot: u8 },
+    ExpireSettle { slot: u8 },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BudgetLinOp {
+    ReserveOk { slot: u8, amount: u64 },
+    ReserveFail { slot: u8, amount: u64 },
+    CommitOk { slot: u8 },
+    CommitRejected { slot: u8 },
+    RollbackOk { slot: u8 },
+    ExpireOk { slot: u8 },
+    ExpireSettleOk { slot: u8, remaining_after: u64 },
+    ReadRemaining { got: u64 },
+}
+
+@derive(Copy)
+pub struct BudgetModel {
+    pub inject_budget_leak: bool,
+    pub inject_expired_double_commit: bool,
+}
+
+@derive(Copy)
+pub struct BudgetLinModel {}
+
+priv fn budget_init_state() -> BudgetModelState {
+    BudgetModelState {
+        total_budget: 3u64,
+        spent: 0u64,
+        reserved: 0u64,
+        remaining: 3u64,
+        slot0: BudgetSlotPhase.Empty,
+        slot1: BudgetSlotPhase.Empty,
+        slot0_amt: 0u64,
+        slot1_amt: 0u64,
+        expired_double_commit_violated: false,
+        expired_settle_mutated_budget: false,
+    }
+}
+
+priv fn slot_phase(s: BudgetModelState, slot: u8) -> Option<BudgetSlotPhase> {
+    if slot == 0u8 {
+        Option.Some(s.slot0)
+    } else if slot == 1u8 {
+        Option.Some(s.slot1)
+    } else {
+        Option<BudgetSlotPhase>.None
+    }
+}
+
+priv fn slot_amount(s: BudgetModelState, slot: u8) -> Option<u64> {
+    if slot == 0u8 {
+        Option.Some(s.slot0_amt)
+    } else if slot == 1u8 {
+        Option.Some(s.slot1_amt)
+    } else {
+        Option<u64>.None
+    }
+}
+
+priv fn set_slot(s: BudgetModelState, slot: u8, phase: BudgetSlotPhase, amt: u64) -> Option<BudgetModelState> {
+    if slot == 0u8 {
+        Option.Some(BudgetModelState {
+            total_budget: s.total_budget,
+            spent: s.spent,
+            reserved: s.reserved,
+            remaining: s.remaining,
+            slot0: phase,
+            slot1: s.slot1,
+            slot0_amt: amt,
+            slot1_amt: s.slot1_amt,
+            expired_double_commit_violated: s.expired_double_commit_violated,
+            expired_settle_mutated_budget: s.expired_settle_mutated_budget,
+        })
+    } else if slot == 1u8 {
+        Option.Some(BudgetModelState {
+            total_budget: s.total_budget,
+            spent: s.spent,
+            reserved: s.reserved,
+            remaining: s.remaining,
+            slot0: s.slot0,
+            slot1: phase,
+            slot0_amt: s.slot0_amt,
+            slot1_amt: amt,
+            expired_double_commit_violated: s.expired_double_commit_violated,
+            expired_settle_mutated_budget: s.expired_settle_mutated_budget,
+        })
+    } else {
+        Option<BudgetModelState>.None
+    }
+}
+
+priv fn is_expired_phase(p: BudgetSlotPhase) -> bool {
+    (p is BudgetSlotPhase.Expired) || (p is BudgetSlotPhase.ExpiredSettled)
+}
+
+priv fn push_slot_actions(m: BudgetModel, s: BudgetModelState, slot: u8, mut out: Vec<BudgetModelAct>) {
+    let .Some(phase) = slot_phase(s, slot) else { return }
+    if phase is BudgetSlotPhase.Empty {
+        if s.remaining >= 1u64 {
+            out.push(BudgetModelAct.Reserve { slot, amount: 1u64 })
+        }
+        if s.remaining >= 2u64 {
+            out.push(BudgetModelAct.Reserve { slot, amount: 2u64 })
+        }
+    } else if phase is BudgetSlotPhase.Reserved {
+        out.push(BudgetModelAct.Commit { slot })
+        out.push(BudgetModelAct.Rollback { slot })
+        out.push(BudgetModelAct.Expire { slot })
+    } else if is_expired_phase(phase) {
+        out.push(BudgetModelAct.ExpireSettle { slot })
+        if m.inject_expired_double_commit {
+            out.push(BudgetModelAct.Commit { slot })
+        }
+    }
+}
+
+priv fn step_budget(m: BudgetModel, s: BudgetModelState, a: BudgetModelAct) -> Option<BudgetModelState> {
+    match a {
+        BudgetModelAct.Reserve { slot, amount } => {
+            let .Some(phase) = slot_phase(s, slot) else { return Option<BudgetModelState>.None }
+            if !(phase is BudgetSlotPhase.Empty) || s.remaining < amount {
+                return Option<BudgetModelState>.None
+            }
+            let .Some(updated) = set_slot(s, slot, BudgetSlotPhase.Reserved, amount) else {
+                return Option<BudgetModelState>.None
+            }
+            let next_remaining: u64 = if m.inject_budget_leak { s.remaining } else { s.remaining - amount }
+            Option.Some(BudgetModelState {
+                total_budget: updated.total_budget,
+                spent: updated.spent,
+                reserved: updated.reserved + amount,
+                remaining: next_remaining,
+                slot0: updated.slot0,
+                slot1: updated.slot1,
+                slot0_amt: updated.slot0_amt,
+                slot1_amt: updated.slot1_amt,
+                expired_double_commit_violated: updated.expired_double_commit_violated,
+                expired_settle_mutated_budget: updated.expired_settle_mutated_budget,
+            })
+        },
+        BudgetModelAct.Commit { slot } => {
+            let .Some(phase) = slot_phase(s, slot) else { return Option<BudgetModelState>.None }
+            let .Some(amt) = slot_amount(s, slot) else { return Option<BudgetModelState>.None }
+            if phase is BudgetSlotPhase.Reserved {
+                let .Some(updated) = set_slot(s, slot, BudgetSlotPhase.Committed, amt) else {
+                    return Option<BudgetModelState>.None
+                }
+                Option.Some(BudgetModelState {
+                    total_budget: updated.total_budget,
+                    spent: updated.spent + amt,
+                    reserved: updated.reserved - amt,
+                    remaining: updated.remaining,
+                    slot0: updated.slot0,
+                    slot1: updated.slot1,
+                    slot0_amt: updated.slot0_amt,
+                    slot1_amt: updated.slot1_amt,
+                    expired_double_commit_violated: updated.expired_double_commit_violated,
+                    expired_settle_mutated_budget: updated.expired_settle_mutated_budget,
+                })
+            } else if is_expired_phase(phase) {
+                if !m.inject_expired_double_commit {
+                    return Option<BudgetModelState>.None
+                }
+                let .Some(updated) = set_slot(s, slot, BudgetSlotPhase.Committed, amt) else {
+                    return Option<BudgetModelState>.None
+                }
+                Option.Some(BudgetModelState {
+                    total_budget: updated.total_budget,
+                    spent: updated.spent + amt,
+                    reserved: updated.reserved,
+                    remaining: updated.remaining,
+                    slot0: updated.slot0,
+                    slot1: updated.slot1,
+                    slot0_amt: updated.slot0_amt,
+                    slot1_amt: updated.slot1_amt,
+                    expired_double_commit_violated: true,
+                    expired_settle_mutated_budget: updated.expired_settle_mutated_budget,
+                })
+            } else {
+                Option<BudgetModelState>.None
+            }
+        },
+        BudgetModelAct.Rollback { slot } => {
+            let .Some(phase) = slot_phase(s, slot) else { return Option<BudgetModelState>.None }
+            let .Some(amt) = slot_amount(s, slot) else { return Option<BudgetModelState>.None }
+            if !(phase is BudgetSlotPhase.Reserved) {
+                return Option<BudgetModelState>.None
+            }
+            let .Some(updated) = set_slot(s, slot, BudgetSlotPhase.RolledBack, amt) else {
+                return Option<BudgetModelState>.None
+            }
+            Option.Some(BudgetModelState {
+                total_budget: updated.total_budget,
+                spent: updated.spent,
+                reserved: updated.reserved - amt,
+                remaining: updated.remaining + amt,
+                slot0: updated.slot0,
+                slot1: updated.slot1,
+                slot0_amt: updated.slot0_amt,
+                slot1_amt: updated.slot1_amt,
+                expired_double_commit_violated: updated.expired_double_commit_violated,
+                expired_settle_mutated_budget: updated.expired_settle_mutated_budget,
+            })
+        },
+        BudgetModelAct.Expire { slot } => {
+            let .Some(phase) = slot_phase(s, slot) else { return Option<BudgetModelState>.None }
+            let .Some(amt) = slot_amount(s, slot) else { return Option<BudgetModelState>.None }
+            if !(phase is BudgetSlotPhase.Reserved) {
+                return Option<BudgetModelState>.None
+            }
+            let .Some(updated) = set_slot(s, slot, BudgetSlotPhase.Expired, amt) else {
+                return Option<BudgetModelState>.None
+            }
+            Option.Some(BudgetModelState {
+                total_budget: updated.total_budget,
+                spent: updated.spent,
+                reserved: updated.reserved - amt,
+                remaining: updated.remaining + amt,
+                slot0: updated.slot0,
+                slot1: updated.slot1,
+                slot0_amt: updated.slot0_amt,
+                slot1_amt: updated.slot1_amt,
+                expired_double_commit_violated: updated.expired_double_commit_violated,
+                expired_settle_mutated_budget: updated.expired_settle_mutated_budget,
+            })
+        },
+        BudgetModelAct.ExpireSettle { slot } => {
+            let .Some(phase) = slot_phase(s, slot) else { return Option<BudgetModelState>.None }
+            let .Some(amt) = slot_amount(s, slot) else { return Option<BudgetModelState>.None }
+            if !is_expired_phase(phase) {
+                return Option<BudgetModelState>.None
+            }
+            set_slot(s, slot, BudgetSlotPhase.ExpiredSettled, amt)
+        },
+    }
+}
+
+impl verify.Named<BudgetModelAct> for BudgetModel {
+    fn action_name(_m: Self, a: BudgetModelAct) -> str {
+        match a {
+            BudgetModelAct.Reserve { slot, amount } => "reserve s${slot} amt=${amount}",
+            BudgetModelAct.Commit { slot } => "commit s${slot}",
+            BudgetModelAct.Rollback { slot } => "rollback s${slot}",
+            BudgetModelAct.Expire { slot } => "expire s${slot}",
+            BudgetModelAct.ExpireSettle { slot } => "expire_settle s${slot}",
+        }
+    }
+}
+
+impl verify.Model<BudgetModelState, BudgetModelAct> for BudgetModel {
+    fn init(_m: Self, mut out: Vec<BudgetModelState>) {
+        out.push(budget_init_state())
+    }
+
+    fn actions(m: Self, s: BudgetModelState, mut out: Vec<BudgetModelAct>) {
+        push_slot_actions(m, s, 0u8, mut out)
+        push_slot_actions(m, s, 1u8, mut out)
+    }
+
+    fn step(m: Self, s: BudgetModelState, a: BudgetModelAct) -> Option<BudgetModelState> {
+        step_budget(m, s, a)
+    }
+
+    fn check(_m: Self, s: BudgetModelState, mut broken: Vec<verify.FailureId>) {
+        if s.expired_double_commit_violated {
+            broken.push(verify.FailureId.invariant("budget", .Custom("expired_double_commit")))
+        }
+        let allocated: u64 = s.spent + s.reserved
+        let r0: u64 = if s.slot0 is BudgetSlotPhase.Reserved { s.slot0_amt } else { 0u64 }
+        let r1: u64 = if s.slot1 is BudgetSlotPhase.Reserved { s.slot1_amt } else { 0u64 }
+        if allocated + s.remaining != s.total_budget || s.spent > s.total_budget || s.reserved > s.total_budget || s.remaining > s.total_budget || (r0 + r1) != s.reserved {
+            broken.push(verify.FailureId.invariant("budget", .Custom("conservation_violated")))
+        }
+        if s.expired_settle_mutated_budget {
+            broken.push(verify.FailureId.invariant("budget", .Custom("expired_settle_mutated_budget")))
+        }
+    }
+}
+
+impl verify.Named<BudgetLinOp> for BudgetLinModel {
+    fn action_name(_m: Self, a: BudgetLinOp) -> str {
+        match a {
+            BudgetLinOp.ReserveOk { slot, amount } => "reserve_ok s${slot} amt=${amount}",
+            BudgetLinOp.ReserveFail { slot, amount } => "reserve_fail s${slot} amt=${amount}",
+            BudgetLinOp.CommitOk { slot } => "commit_ok s${slot}",
+            BudgetLinOp.CommitRejected { slot } => "commit_rejected s${slot}",
+            BudgetLinOp.RollbackOk { slot } => "rollback_ok s${slot}",
+            BudgetLinOp.ExpireOk { slot } => "expire_ok s${slot}",
+            BudgetLinOp.ExpireSettleOk { slot, remaining_after } => "expire_settle_ok s${slot} rem=${remaining_after}",
+            BudgetLinOp.ReadRemaining { got } => "read_remaining -> ${got}",
+        }
+    }
+}
+
+impl verify.Model<BudgetModelState, BudgetLinOp> for BudgetLinModel {
+    fn init(_m: Self, mut out: Vec<BudgetModelState>) {
+        out.push(budget_init_state())
+    }
+
+    fn actions(_m: Self, s: BudgetModelState, mut out: Vec<BudgetLinOp>) {
+        out.push(BudgetLinOp.ReadRemaining { got: s.remaining })
+    }
+
+    fn step(_m: Self, s: BudgetModelState, a: BudgetLinOp) -> Option<BudgetModelState> {
+        let clean: BudgetModel = BudgetModel {
+            inject_budget_leak: false,
+            inject_expired_double_commit: false,
+        }
+        match a {
+            BudgetLinOp.ReserveOk { slot, amount } => {
+                step_budget(clean, s, BudgetModelAct.Reserve { slot, amount })
+            },
+            BudgetLinOp.ReserveFail { slot, amount } => {
+                let .Some(phase) = slot_phase(s, slot) else { return Option<BudgetModelState>.None }
+                if !(phase is BudgetSlotPhase.Empty) || s.remaining < amount {
+                    Option.Some(s)
+                } else {
+                    Option<BudgetModelState>.None
+                }
+            },
+            BudgetLinOp.CommitOk { slot } => {
+                step_budget(clean, s, BudgetModelAct.Commit { slot })
+            },
+            BudgetLinOp.CommitRejected { slot } => {
+                let .Some(phase) = slot_phase(s, slot) else { return Option<BudgetModelState>.None }
+                if !(phase is BudgetSlotPhase.Reserved) {
+                    Option.Some(s)
+                } else {
+                    Option<BudgetModelState>.None
+                }
+            },
+            BudgetLinOp.RollbackOk { slot } => {
+                step_budget(clean, s, BudgetModelAct.Rollback { slot })
+            },
+            BudgetLinOp.ExpireOk { slot } => {
+                step_budget(clean, s, BudgetModelAct.Expire { slot })
+            },
+            BudgetLinOp.ExpireSettleOk { slot, remaining_after } => {
+                let .Some(next) = step_budget(clean, s, BudgetModelAct.ExpireSettle { slot }) else {
+                    return Option<BudgetModelState>.None
+                }
+                if next.remaining == remaining_after {
+                    Option.Some(next)
+                } else {
+                    Option<BudgetModelState>.None
+                }
+            },
+            BudgetLinOp.ReadRemaining { got } => {
+                if s.remaining == got {
+                    Option.Some(s)
+                } else {
+                    Option<BudgetModelState>.None
+                }
+            },
+        }
+    }
+}
+
+priv fn budget_linearizable_history() -> Vec<verify.Call<BudgetLinOp>> {
+    let out: Vec<verify.Call<BudgetLinOp>> = []
+    out.push(verify.Call.completed<BudgetLinOp>(0u16, 0u64, 20u64, 0u64, BudgetLinOp.ReserveOk { slot: 0u8, amount: 1u64 }))
+    out.push(verify.Call.completed<BudgetLinOp>(1u16, 10u64, 30u64, 0u64, BudgetLinOp.ReserveOk { slot: 1u8, amount: 2u64 }))
+    out.push(verify.Call.completed<BudgetLinOp>(2u16, 12u64, 35u64, 0u64, BudgetLinOp.ReadRemaining { got: 2u64 }))
+    out.push(verify.Call.completed<BudgetLinOp>(0u16, 25u64, 45u64, 0u64, BudgetLinOp.CommitOk { slot: 0u8 }))
+    out.push(verify.Call.completed<BudgetLinOp>(3u16, 32u64, 50u64, 0u64, BudgetLinOp.ReadRemaining { got: 0u64 }))
+    out.push(verify.Call.completed<BudgetLinOp>(1u16, 40u64, 60u64, 0u64, BudgetLinOp.ExpireOk { slot: 1u8 }))
+    out.push(verify.Call.completed<BudgetLinOp>(2u16, 55u64, 80u64, 0u64, BudgetLinOp.ExpireSettleOk { slot: 1u8, remaining_after: 2u64 }))
+    out.push(verify.Call.completed<BudgetLinOp>(3u16, 58u64, 82u64, 0u64, BudgetLinOp.ExpireSettleOk { slot: 1u8, remaining_after: 2u64 }))
+    out.push(verify.Call.completed<BudgetLinOp>(0u16, 65u64, 85u64, 0u64, BudgetLinOp.CommitRejected { slot: 1u8 }))
+    out.push(verify.Call.indeterminate<BudgetLinOp>(1u16, 70u64, 0u64, BudgetLinOp.ExpireSettleOk { slot: 1u8, remaining_after: 2u64 }))
+    out
+}
+
+priv fn budget_non_linearizable_history() -> Vec<verify.Call<BudgetLinOp>> {
+    let out: Vec<verify.Call<BudgetLinOp>> = []
+    out.push(verify.Call.completed<BudgetLinOp>(0u16, 0u64, 10u64, 0u64, BudgetLinOp.ReserveOk { slot: 0u8, amount: 1u64 }))
+    out.push(verify.Call.completed<BudgetLinOp>(0u16, 15u64, 25u64, 0u64, BudgetLinOp.ExpireOk { slot: 0u8 }))
+    out.push(verify.Call.completed<BudgetLinOp>(1u16, 30u64, 40u64, 0u64, BudgetLinOp.CommitOk { slot: 0u8 }))
+    out
+}

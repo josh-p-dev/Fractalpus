@@ -247,19 +247,23 @@ _DEFAULT_GENERIC_DIRS: frozenset[str] = frozenset({
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
-def _normalize_glob_for_overlap(glob_str: str) -> str:
+def _normalize_owned_glob(glob_str: str) -> str:
+    """Preserve path case and reject syntax the segment matcher cannot model."""
     s = str(glob_str or "").strip().replace("\\", "/")
+    if "{" in s or "}" in s:
+        raise ValueError(f"Unsupported brace syntax in ownership glob {glob_str!r}")
     while s.startswith("./") or s.startswith("/"):
         if s.startswith("./"):
             s = s[2:]
         else:
             s = s[1:]
-    had_trailing_slash = s.endswith("/")
     while "//" in s:
         s = s.replace("//", "/")
-    if had_trailing_slash and s and not s.endswith("/"):
-        s += "/"
-    return s.lower()
+    return s
+
+
+def _normalize_glob_for_overlap(glob_str: str) -> str:
+    return _normalize_owned_glob(glob_str).lower()
 
 
 @lru_cache(maxsize=4096)
@@ -631,6 +635,7 @@ def validate_squad_blueprint_disjointness(
     if not raw_members:
         return (True, [])
 
+    errors: list[str] = []
     write_members: list[tuple[str, tuple[str, ...]]] = []
     for idx, member in enumerate(raw_members):
         if isinstance(member, Mapping):
@@ -652,9 +657,13 @@ def validate_squad_blueprint_disjointness(
             )
         if read_only or not globs:
             continue
-        write_members.append((label, globs))
+        try:
+            normalized = tuple(_normalize_owned_glob(g) for g in globs)
+        except ValueError as exc:
+            errors.append(f"Invalid owned_globs for member {label!r}: {exc}")
+            continue
+        write_members.append((label, normalized))
 
-    errors: list[str] = []
     for i in range(len(write_members)):
         label_a, globs_a = write_members[i]
         for j in range(i + 1, len(write_members)):
@@ -708,7 +717,10 @@ def _verify_disjoint_globs(
     seen: list[tuple[str, str]] = []
     for owner, globs in glob_sets:
         for g in globs:
-            norm = _normalize_glob_for_overlap(g)
+            try:
+                norm = _normalize_glob_for_overlap(g)
+            except ValueError as exc:
+                return False, f"Invalid owned_globs for {owner!r}: {exc}"
             if not norm:
                 continue
             for prev_owner, prev_g in seen:

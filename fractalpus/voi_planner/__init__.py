@@ -20,7 +20,7 @@ from .benchmark import (
     VoIBenchmarkTaskResult,
     run_voi_compute_benchmark,
 )
-from .manifest_compiler import compile_voi_scout_manifest
+from .manifest_compiler import compile_voi_scout_manifest, run_stage1_voi_scouting
 from .token_accounting import count_tokens_exact
 
 __all__ = [
@@ -37,6 +37,7 @@ __all__ = [
     "count_tokens_exact",
     "expected_information_gain",
     "expected_value_of_sample_information",
+    "run_stage1_voi_scouting",
     "run_voi_compute_benchmark",
     "scan_repo_targets",
     "shannon_entropy",

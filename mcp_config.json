@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "fractalpus": {
+      "command": "fractalpus",
+      "args": ["mcp", "serve"],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

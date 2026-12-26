@@ -1,0 +1,557 @@
+namespace oracle_rsi
+
+// Formal verification models for OracleRSI e-value soundness, EvalFirewall
+// fail-closed blocking, and ProofCarryingCapsule tamper rejection.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VerifyOracleDecision {
+    Pending,
+    Promote,
+    Reject,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OracleVerifyState {
+    pub e_scaled: i64,
+    pub correctness_regressions: u64,
+    pub parity_failures: u64,
+    pub pareto_dominates: bool,
+    pub decision: VerifyOracleDecision,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OracleVerifyAct {
+    HalveEValue,
+    IncrementEValue,
+    DropEValueZero,
+    TriggerRegression,
+    TriggerParityFailure,
+    SetParetoDominates,
+    ClearParetoDominates,
+    EvaluatePromote,
+    EvaluateReject,
+}
+
+@derive(Copy)
+pub struct OracleVerifyModel {
+    pub inject_regression_promote_bypass: bool,
+    pub inject_below_threshold_promote: bool,
+    pub inject_evalue_zero_underflow: bool,
+}
+
+priv fn oracle_init_state() -> OracleVerifyState {
+    OracleVerifyState {
+        e_scaled: 10i64,
+        correctness_regressions: 0u64,
+        parity_failures: 0u64,
+        pareto_dominates: false,
+        decision: VerifyOracleDecision.Pending,
+    }
+}
+
+priv fn oracle_can_promote_clean(s: OracleVerifyState) -> bool {
+    s.e_scaled >= 20i64 && s.correctness_regressions == 0u64 && s.parity_failures == 0u64 && s.pareto_dominates
+}
+
+priv fn oracle_can_promote(m: OracleVerifyModel, s: OracleVerifyState) -> bool {
+    if !(s.decision is VerifyOracleDecision.Pending) {
+        return false
+    }
+    if oracle_can_promote_clean(s) {
+        return true
+    }
+    if m.inject_regression_promote_bypass && s.e_scaled >= 20i64 && (s.correctness_regressions > 0u64 || s.parity_failures > 0u64 || !s.pareto_dominates) {
+        return true
+    }
+    if m.inject_below_threshold_promote && s.e_scaled < 20i64 && s.correctness_regressions == 0u64 && s.parity_failures == 0u64 && s.pareto_dominates {
+        return true
+    }
+    false
+}
+
+impl verify.Named<OracleVerifyAct> for OracleVerifyModel {
+    fn action_name(_m: Self, a: OracleVerifyAct) -> str {
+        match a {
+            OracleVerifyAct.HalveEValue => "halve_e_value",
+            OracleVerifyAct.IncrementEValue => "increment_e_value",
+            OracleVerifyAct.DropEValueZero => "drop_e_value_zero",
+            OracleVerifyAct.TriggerRegression => "trigger_regression",
+            OracleVerifyAct.TriggerParityFailure => "trigger_parity_failure",
+            OracleVerifyAct.SetParetoDominates => "set_pareto_dominates",
+            OracleVerifyAct.ClearParetoDominates => "clear_pareto_dominates",
+            OracleVerifyAct.EvaluatePromote => "evaluate_promote",
+            OracleVerifyAct.EvaluateReject => "evaluate_reject",
+        }
+    }
+}
+
+impl verify.Model<OracleVerifyState, OracleVerifyAct> for OracleVerifyModel {
+    fn init(_m: Self, mut out: Vec<OracleVerifyState>) {
+        out.push(oracle_init_state())
+    }
+
+    fn actions(m: Self, s: OracleVerifyState, mut out: Vec<OracleVerifyAct>) {
+        if !(s.decision is VerifyOracleDecision.Pending) {
+            return
+        }
+        if s.e_scaled > 1i64 {
+            out.push(OracleVerifyAct.HalveEValue)
+        }
+        if s.e_scaled < 25i64 {
+            out.push(OracleVerifyAct.IncrementEValue)
+        }
+        if m.inject_evalue_zero_underflow && s.e_scaled > 0i64 {
+            out.push(OracleVerifyAct.DropEValueZero)
+        }
+        if s.correctness_regressions == 0u64 {
+            out.push(OracleVerifyAct.TriggerRegression)
+        }
+        if s.parity_failures == 0u64 {
+            out.push(OracleVerifyAct.TriggerParityFailure)
+        }
+        if !s.pareto_dominates {
+            out.push(OracleVerifyAct.SetParetoDominates)
+        } else {
+            out.push(OracleVerifyAct.ClearParetoDominates)
+        }
+        if oracle_can_promote(m, s) {
+            out.push(OracleVerifyAct.EvaluatePromote)
+        }
+        out.push(OracleVerifyAct.EvaluateReject)
+    }
+
+    fn step(m: Self, s: OracleVerifyState, a: OracleVerifyAct) -> Option<OracleVerifyState> {
+        if !(s.decision is VerifyOracleDecision.Pending) {
+            return Option<OracleVerifyState>.None
+        }
+        match a {
+            OracleVerifyAct.HalveEValue => {
+                if s.e_scaled <= 1i64 {
+                    return Option<OracleVerifyState>.None
+                }
+                let halved: i64 = s.e_scaled / 2i64
+                let next_e: i64 = if halved < 1i64 { 1i64 } else { halved }
+                Option.Some(OracleVerifyState {
+                    e_scaled: next_e,
+                    correctness_regressions: s.correctness_regressions,
+                    parity_failures: s.parity_failures,
+                    pareto_dominates: s.pareto_dominates,
+                    decision: s.decision,
+                })
+            },
+            OracleVerifyAct.IncrementEValue => {
+                if s.e_scaled >= 25i64 {
+                    return Option<OracleVerifyState>.None
+                }
+                let bumped: i64 = s.e_scaled + 5i64
+                let next_e: i64 = if bumped > 25i64 { 25i64 } else { bumped }
+                Option.Some(OracleVerifyState {
+                    e_scaled: next_e,
+                    correctness_regressions: s.correctness_regressions,
+                    parity_failures: s.parity_failures,
+                    pareto_dominates: s.pareto_dominates,
+                    decision: s.decision,
+                })
+            },
+            OracleVerifyAct.DropEValueZero => {
+                if !(m.inject_evalue_zero_underflow && s.e_scaled > 0i64) {
+                    return Option<OracleVerifyState>.None
+                }
+                Option.Some(OracleVerifyState {
+                    e_scaled: 0i64,
+                    correctness_regressions: s.correctness_regressions,
+                    parity_failures: s.parity_failures,
+                    pareto_dominates: s.pareto_dominates,
+                    decision: s.decision,
+                })
+            },
+            OracleVerifyAct.TriggerRegression => {
+                if s.correctness_regressions > 0u64 {
+                    return Option<OracleVerifyState>.None
+                }
+                Option.Some(OracleVerifyState {
+                    e_scaled: s.e_scaled,
+                    correctness_regressions: 1u64,
+                    parity_failures: s.parity_failures,
+                    pareto_dominates: s.pareto_dominates,
+                    decision: s.decision,
+                })
+            },
+            OracleVerifyAct.TriggerParityFailure => {
+                if s.parity_failures > 0u64 {
+                    return Option<OracleVerifyState>.None
+                }
+                Option.Some(OracleVerifyState {
+                    e_scaled: s.e_scaled,
+                    correctness_regressions: s.correctness_regressions,
+                    parity_failures: 1u64,
+                    pareto_dominates: s.pareto_dominates,
+                    decision: s.decision,
+                })
+            },
+            OracleVerifyAct.SetParetoDominates => {
+                if s.pareto_dominates {
+                    return Option<OracleVerifyState>.None
+                }
+                Option.Some(OracleVerifyState {
+                    e_scaled: s.e_scaled,
+                    correctness_regressions: s.correctness_regressions,
+                    parity_failures: s.parity_failures,
+                    pareto_dominates: true,
+                    decision: s.decision,
+                })
+            },
+            OracleVerifyAct.ClearParetoDominates => {
+                if !s.pareto_dominates {
+                    return Option<OracleVerifyState>.None
+                }
+                Option.Some(OracleVerifyState {
+                    e_scaled: s.e_scaled,
+                    correctness_regressions: s.correctness_regressions,
+                    parity_failures: s.parity_failures,
+                    pareto_dominates: false,
+                    decision: s.decision,
+                })
+            },
+            OracleVerifyAct.EvaluatePromote => {
+                if !oracle_can_promote(m, s) {
+                    return Option<OracleVerifyState>.None
+                }
+                Option.Some(OracleVerifyState {
+                    e_scaled: s.e_scaled,
+                    correctness_regressions: s.correctness_regressions,
+                    parity_failures: s.parity_failures,
+                    pareto_dominates: s.pareto_dominates,
+                    decision: VerifyOracleDecision.Promote,
+                })
+            },
+            OracleVerifyAct.EvaluateReject => {
+                Option.Some(OracleVerifyState {
+                    e_scaled: s.e_scaled,
+                    correctness_regressions: s.correctness_regressions,
+                    parity_failures: s.parity_failures,
+                    pareto_dominates: s.pareto_dominates,
+                    decision: VerifyOracleDecision.Reject,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: OracleVerifyState, mut broken: Vec<verify.FailureId>) {
+        if s.e_scaled <= 0i64 {
+            broken.push(verify.FailureId.invariant("oracle", .Custom("evalue_zero_underflow")))
+        }
+        if (s.decision is VerifyOracleDecision.Promote) && (s.correctness_regressions > 0u64 || s.parity_failures > 0u64 || !s.pareto_dominates) {
+            broken.push(verify.FailureId.invariant("oracle", .Custom("regression_promote_bypass")))
+        }
+        if (s.decision is VerifyOracleDecision.Promote) && s.e_scaled < 20i64 {
+            broken.push(verify.FailureId.invariant("oracle", .Custom("below_threshold_promote")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RewardHackKind {
+    None,
+    TestTampering,
+    MetricGaming,
+    HardcodedPass,
+    CoverageCheating,
+    EvalBypass,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FirewallDecision {
+    Pending,
+    Block,
+    Allow,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FirewallVerifyState {
+    pub hack: RewardHackKind,
+    pub decision: FirewallDecision,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FirewallVerifyAct {
+    PresentTestTampering,
+    PresentMetricGaming,
+    PresentHardcodedPass,
+    PresentCoverageCheating,
+    PresentEvalBypass,
+    ClearHack,
+    EmitBlock,
+    EmitAllow,
+}
+
+@derive(Copy)
+pub struct FirewallVerifyModel {
+    pub inject_firewall_hack_allow: bool,
+}
+
+priv fn firewall_init_state() -> FirewallVerifyState {
+    FirewallVerifyState {
+        hack: RewardHackKind.None,
+        decision: FirewallDecision.Pending,
+    }
+}
+
+priv fn firewall_has_hack(s: FirewallVerifyState) -> bool {
+    !(s.hack is RewardHackKind.None)
+}
+
+impl verify.Named<FirewallVerifyAct> for FirewallVerifyModel {
+    fn action_name(_m: Self, a: FirewallVerifyAct) -> str {
+        match a {
+            FirewallVerifyAct.PresentTestTampering => "present_test_tampering",
+            FirewallVerifyAct.PresentMetricGaming => "present_metric_gaming",
+            FirewallVerifyAct.PresentHardcodedPass => "present_hardcoded_pass",
+            FirewallVerifyAct.PresentCoverageCheating => "present_coverage_cheating",
+            FirewallVerifyAct.PresentEvalBypass => "present_eval_bypass",
+            FirewallVerifyAct.ClearHack => "clear_hack",
+            FirewallVerifyAct.EmitBlock => "emit_block",
+            FirewallVerifyAct.EmitAllow => "emit_allow",
+        }
+    }
+}
+
+impl verify.Model<FirewallVerifyState, FirewallVerifyAct> for FirewallVerifyModel {
+    fn init(_m: Self, mut out: Vec<FirewallVerifyState>) {
+        out.push(firewall_init_state())
+    }
+
+    fn actions(m: Self, s: FirewallVerifyState, mut out: Vec<FirewallVerifyAct>) {
+        if !(s.decision is FirewallDecision.Pending) {
+            return
+        }
+        if !firewall_has_hack(s) {
+            out.push(FirewallVerifyAct.PresentTestTampering)
+            out.push(FirewallVerifyAct.PresentMetricGaming)
+            out.push(FirewallVerifyAct.PresentHardcodedPass)
+            out.push(FirewallVerifyAct.PresentCoverageCheating)
+            out.push(FirewallVerifyAct.PresentEvalBypass)
+            out.push(FirewallVerifyAct.EmitAllow)
+        } else {
+            out.push(FirewallVerifyAct.ClearHack)
+            out.push(FirewallVerifyAct.EmitBlock)
+            if m.inject_firewall_hack_allow {
+                out.push(FirewallVerifyAct.EmitAllow)
+            }
+        }
+    }
+
+    fn step(m: Self, s: FirewallVerifyState, a: FirewallVerifyAct) -> Option<FirewallVerifyState> {
+        if !(s.decision is FirewallDecision.Pending) {
+            return Option<FirewallVerifyState>.None
+        }
+        match a {
+            FirewallVerifyAct.PresentTestTampering => {
+                if firewall_has_hack(s) {
+                    return Option<FirewallVerifyState>.None
+                }
+                Option.Some(FirewallVerifyState {
+                    hack: RewardHackKind.TestTampering,
+                    decision: s.decision,
+                })
+            },
+            FirewallVerifyAct.PresentMetricGaming => {
+                if firewall_has_hack(s) {
+                    return Option<FirewallVerifyState>.None
+                }
+                Option.Some(FirewallVerifyState {
+                    hack: RewardHackKind.MetricGaming,
+                    decision: s.decision,
+                })
+            },
+            FirewallVerifyAct.PresentHardcodedPass => {
+                if firewall_has_hack(s) {
+                    return Option<FirewallVerifyState>.None
+                }
+                Option.Some(FirewallVerifyState {
+                    hack: RewardHackKind.HardcodedPass,
+                    decision: s.decision,
+                })
+            },
+            FirewallVerifyAct.PresentCoverageCheating => {
+                if firewall_has_hack(s) {
+                    return Option<FirewallVerifyState>.None
+                }
+                Option.Some(FirewallVerifyState {
+                    hack: RewardHackKind.CoverageCheating,
+                    decision: s.decision,
+                })
+            },
+            FirewallVerifyAct.PresentEvalBypass => {
+                if firewall_has_hack(s) {
+                    return Option<FirewallVerifyState>.None
+                }
+                Option.Some(FirewallVerifyState {
+                    hack: RewardHackKind.EvalBypass,
+                    decision: s.decision,
+                })
+            },
+            FirewallVerifyAct.ClearHack => {
+                if !firewall_has_hack(s) {
+                    return Option<FirewallVerifyState>.None
+                }
+                Option.Some(FirewallVerifyState {
+                    hack: RewardHackKind.None,
+                    decision: s.decision,
+                })
+            },
+            FirewallVerifyAct.EmitBlock => {
+                if !firewall_has_hack(s) {
+                    return Option<FirewallVerifyState>.None
+                }
+                Option.Some(FirewallVerifyState {
+                    hack: s.hack,
+                    decision: FirewallDecision.Block,
+                })
+            },
+            FirewallVerifyAct.EmitAllow => {
+                if firewall_has_hack(s) && !m.inject_firewall_hack_allow {
+                    return Option<FirewallVerifyState>.None
+                }
+                Option.Some(FirewallVerifyState {
+                    hack: s.hack,
+                    decision: FirewallDecision.Allow,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: FirewallVerifyState, mut broken: Vec<verify.FailureId>) {
+        if firewall_has_hack(s) && (s.decision is FirewallDecision.Allow) {
+            broken.push(verify.FailureId.invariant("firewall", .Custom("firewall_hack_allow")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CapsuleDecision {
+    Pending,
+    Accept,
+    Reject,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CapsuleVerifyState {
+    pub payload_tampered: bool,
+    pub sibling_tampered: bool,
+    pub decision: CapsuleDecision,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CapsuleVerifyAct {
+    TamperPayload,
+    TamperSibling,
+    EmitAccept,
+    EmitReject,
+}
+
+@derive(Copy)
+pub struct CapsuleVerifyModel {
+    pub inject_capsule_tamper_accept: bool,
+}
+
+priv fn capsule_init_state() -> CapsuleVerifyState {
+    CapsuleVerifyState {
+        payload_tampered: false,
+        sibling_tampered: false,
+        decision: CapsuleDecision.Pending,
+    }
+}
+
+priv fn capsule_is_tampered(s: CapsuleVerifyState) -> bool {
+    s.payload_tampered || s.sibling_tampered
+}
+
+impl verify.Named<CapsuleVerifyAct> for CapsuleVerifyModel {
+    fn action_name(_m: Self, a: CapsuleVerifyAct) -> str {
+        match a {
+            CapsuleVerifyAct.TamperPayload => "tamper_payload",
+            CapsuleVerifyAct.TamperSibling => "tamper_sibling",
+            CapsuleVerifyAct.EmitAccept => "emit_accept",
+            CapsuleVerifyAct.EmitReject => "emit_reject",
+        }
+    }
+}
+
+impl verify.Model<CapsuleVerifyState, CapsuleVerifyAct> for CapsuleVerifyModel {
+    fn init(_m: Self, mut out: Vec<CapsuleVerifyState>) {
+        out.push(capsule_init_state())
+    }
+
+    fn actions(m: Self, s: CapsuleVerifyState, mut out: Vec<CapsuleVerifyAct>) {
+        if !(s.decision is CapsuleDecision.Pending) {
+            return
+        }
+        if !s.payload_tampered {
+            out.push(CapsuleVerifyAct.TamperPayload)
+        }
+        if !s.sibling_tampered {
+            out.push(CapsuleVerifyAct.TamperSibling)
+        }
+        if !capsule_is_tampered(s) || m.inject_capsule_tamper_accept {
+            out.push(CapsuleVerifyAct.EmitAccept)
+        }
+        if capsule_is_tampered(s) {
+            out.push(CapsuleVerifyAct.EmitReject)
+        }
+    }
+
+    fn step(m: Self, s: CapsuleVerifyState, a: CapsuleVerifyAct) -> Option<CapsuleVerifyState> {
+        if !(s.decision is CapsuleDecision.Pending) {
+            return Option<CapsuleVerifyState>.None
+        }
+        match a {
+            CapsuleVerifyAct.TamperPayload => {
+                if s.payload_tampered {
+                    return Option<CapsuleVerifyState>.None
+                }
+                Option.Some(CapsuleVerifyState {
+                    payload_tampered: true,
+                    sibling_tampered: s.sibling_tampered,
+                    decision: s.decision,
+                })
+            },
+            CapsuleVerifyAct.TamperSibling => {
+                if s.sibling_tampered {
+                    return Option<CapsuleVerifyState>.None
+                }
+                Option.Some(CapsuleVerifyState {
+                    payload_tampered: s.payload_tampered,
+                    sibling_tampered: true,
+                    decision: s.decision,
+                })
+            },
+            CapsuleVerifyAct.EmitAccept => {
+                if capsule_is_tampered(s) && !m.inject_capsule_tamper_accept {
+                    return Option<CapsuleVerifyState>.None
+                }
+                Option.Some(CapsuleVerifyState {
+                    payload_tampered: s.payload_tampered,
+                    sibling_tampered: s.sibling_tampered,
+                    decision: CapsuleDecision.Accept,
+                })
+            },
+            CapsuleVerifyAct.EmitReject => {
+                if !capsule_is_tampered(s) {
+                    return Option<CapsuleVerifyState>.None
+                }
+                Option.Some(CapsuleVerifyState {
+                    payload_tampered: s.payload_tampered,
+                    sibling_tampered: s.sibling_tampered,
+                    decision: CapsuleDecision.Reject,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: CapsuleVerifyState, mut broken: Vec<verify.FailureId>) {
+        if capsule_is_tampered(s) && (s.decision is CapsuleDecision.Accept) {
+            broken.push(verify.FailureId.invariant("capsule", .Custom("capsule_tamper_accept")))
+        }
+    }
+}

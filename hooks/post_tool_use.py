@@ -344,6 +344,8 @@ _EDIT_TOOL_NAMES: frozenset[str] = frozenset({
     "update_file",
     "patch_file",
     "multi_edit",
+    "multiedit",
+    "notebookedit",
 })
 
 _SHELL_TOOL_NAMES: frozenset[str] = frozenset({
@@ -1102,6 +1104,13 @@ def handle_post_tool_use(
     has_conflict = bool(_CONFLICT_HAZARD_RE.search(diag_text))
 
     if tool_lower in _EDIT_TOOL_NAMES:
+        if not is_error and not has_conflict:
+            try:
+                from hooks.guards.octopus_quality_reflex_guard import report_post_edit_advisories
+
+                report_post_edit_advisories(payload, tool_lower, tool_input)
+            except Exception as exc:
+                print(f"[post_tool_use] advisory scan failed ({type(exc).__name__})", file=sys.stderr)
         target_str = _extract_target_path(tool_input)
         target_path: Path | None = None
         if target_str:

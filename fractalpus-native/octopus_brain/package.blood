@@ -1,0 +1,7 @@
+Package {
+    name: "fractalpus_octopus_brain"
+    version: "0.1.0"
+    entry: "fractalpus_octopus_brain.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Fs]
+}

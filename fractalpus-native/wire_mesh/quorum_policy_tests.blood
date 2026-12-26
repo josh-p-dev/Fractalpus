@@ -1,0 +1,337 @@
+namespace wire_mesh.quorum_policy_tests
+
+priv fn default_cfg() -> wire_mesh.quorum_policy.QuorumConfig {
+    wire_mesh.quorum_policy.QuorumConfig {
+        min_voters: 2u64,
+        require_diverse_models: true,
+        quorum_ratio: 0.5,
+        byzantine_fault_tolerance: false,
+    }
+}
+
+priv fn vote(voter_id: str, model_family: str, choice: str, weight: f64) -> wire_mesh.quorum_policy.WeightedVote {
+    wire_mesh.quorum_policy.WeightedVote {
+        voter_id: voter_id.clone(),
+        model_family: model_family.clone(),
+        choice: choice.clone(),
+        weight: weight,
+        rationale: "",
+    }
+}
+
+// ============================================================================
+// 1. Canonical Model Family Parity Tests
+// ============================================================================
+
+test "canonical_model_family known prefixes and case folding" {
+    assert wire_mesh.quorum_policy.canonical_model_family("  Gemini-2.5-Pro ") == "gemini"
+    assert wire_mesh.quorum_policy.canonical_model_family("GEMINI_ULTRA") == "gemini"
+    assert wire_mesh.quorum_policy.canonical_model_family("gpt-4o") == "gpt"
+    assert wire_mesh.quorum_policy.canonical_model_family("GPT5:high") == "gpt"
+    assert wire_mesh.quorum_policy.canonical_model_family("claude-3-7-sonnet") == "claude"
+    assert wire_mesh.quorum_policy.canonical_model_family("Anthropic/claude-opus") == "claude"
+    assert wire_mesh.quorum_policy.canonical_model_family("Llama-3.3-70B") == "llama"
+    assert wire_mesh.quorum_policy.canonical_model_family("Mistral-Large-2") == "mistral"
+    assert wire_mesh.quorum_policy.canonical_model_family("qwen2.5-coder") == "qwen"
+    assert wire_mesh.quorum_policy.canonical_model_family("DeepSeek-R1") == "deepseek"
+}
+
+test "canonical_model_family delimiter fallback" {
+    assert wire_mesh.quorum_policy.canonical_model_family("custom-model-v1") == "custom"
+    assert wire_mesh.quorum_policy.canonical_model_family("my_model_2") == "my"
+    assert wire_mesh.quorum_policy.canonical_model_family("provider:tag") == "provider"
+    assert wire_mesh.quorum_policy.canonical_model_family("org/model") == "org"
+    assert wire_mesh.quorum_policy.canonical_model_family("alpha beta") == "alpha"
+    assert wire_mesh.quorum_policy.canonical_model_family("  COHERE  ") == "cohere"
+    assert wire_mesh.quorum_policy.canonical_model_family("   ") == ""
+}
+
+// ============================================================================
+// 2. Consensus & Escalation Tests
+// ============================================================================
+
+test "standard diverse consensus reached" {
+    provide { std.sys.Random.Fixed } {
+        let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini-2.5", "APPROVE", 1.0),
+            vote("v2", "gpt-5", "APPROVE", 1.0),
+            vote("v3", "deepseek-r1", "REJECT", 1.0),
+        ]
+        let r = wire_mesh.quorum_policy.evaluate_quorum(votes.view_of(), default_cfg())?
+        assert r.outcome == wire_mesh.quorum_policy.BallotOutcome.Consensus
+        assert r.winner == .Some("APPROVE")
+        assert r.voter_count == 3u64
+        assert r.distinct_families == 3u64
+        assert r.total_weight == 3.0
+        assert r.winning_weight == 2.0
+        assert r.reason.starts_with("consensus_reached:")
+    }
+}
+
+test "tie escalates with no winner" {
+    provide { std.sys.Random.Fixed } {
+        let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", 1.0),
+            vote("v2", "gpt", "REJECT", 1.0),
+        ]
+        let r = wire_mesh.quorum_policy.evaluate_quorum(votes.view_of(), default_cfg())?
+        assert r.outcome == wire_mesh.quorum_policy.BallotOutcome.Escalate
+        assert r.winner.is_none()
+        assert r.reason.starts_with("tie_escalated:")
+    }
+}
+
+test "floating-point near-equal tie escalates" {
+    provide { std.sys.Random.Fixed } {
+        let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", 0.1),
+            vote("v2", "qwen", "APPROVE", 0.2),
+            vote("v3", "gpt", "REJECT", 0.3),
+        ]
+        let r = wire_mesh.quorum_policy.evaluate_quorum(votes.view_of(), default_cfg())?
+        assert r.outcome == wire_mesh.quorum_policy.BallotOutcome.Escalate
+        assert r.winner.is_none()
+        assert r.reason.starts_with("tie_escalated:")
+    }
+}
+
+test "insufficient voters escalates" {
+    provide { std.sys.Random.Fixed } {
+        let empty: Vec<wire_mesh.quorum_policy.WeightedVote> = []
+        let r0 = wire_mesh.quorum_policy.evaluate_quorum(empty.view_of(), default_cfg())?
+        assert r0.outcome == wire_mesh.quorum_policy.BallotOutcome.Escalate
+        assert r0.winner.is_none()
+        assert r0.voter_count == 0u64
+        assert r0.reason.starts_with("insufficient_voters:")
+
+        let one: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", 1.0),
+        ]
+        let r1 = wire_mesh.quorum_policy.evaluate_quorum(one.view_of(), default_cfg())?
+        assert r1.outcome == wire_mesh.quorum_policy.BallotOutcome.Escalate
+        assert r1.winner.is_none()
+        assert r1.voter_count == 1u64
+        assert r1.reason.starts_with("insufficient_voters:")
+    }
+}
+
+test "homogeneous model panel rejected when diversity required" {
+    provide { std.sys.Random.Fixed } {
+        let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini-2.5-pro", "APPROVE", 1.0),
+            vote("v2", "GEMINI_FLASH", "APPROVE", 1.0),
+        ]
+        let r = wire_mesh.quorum_policy.evaluate_quorum(votes.view_of(), default_cfg())?
+        assert r.outcome == wire_mesh.quorum_policy.BallotOutcome.Escalate
+        assert r.winner.is_none()
+        assert r.distinct_families == 1u64
+        assert r.reason.starts_with("homogeneous_model_panel_rejected:")
+    }
+}
+
+test "homogeneous model panel allowed when diversity disabled" {
+    provide { std.sys.Random.Fixed } {
+        let cfg = wire_mesh.quorum_policy.QuorumConfig {
+            min_voters: 2u64,
+            require_diverse_models: false,
+            quorum_ratio: 0.5,
+            byzantine_fault_tolerance: false,
+        }
+        let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini-pro", "APPROVE", 1.0),
+            vote("v2", "gemini-flash", "APPROVE", 1.0),
+        ]
+        let r = wire_mesh.quorum_policy.evaluate_quorum(votes.view_of(), cfg)?
+        assert r.outcome == wire_mesh.quorum_policy.BallotOutcome.Consensus
+        assert r.winner == .Some("APPROVE")
+        assert r.distinct_families == 1u64
+    }
+}
+
+test "weighted votes override unweighted count" {
+    provide { std.sys.Random.Fixed } {
+        let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", 5.0),
+            vote("v2", "gpt", "REJECT", 1.0),
+            vote("v3", "qwen", "REJECT", 1.0),
+        ]
+        let r = wire_mesh.quorum_policy.evaluate_quorum(votes.view_of(), default_cfg())?
+        assert r.outcome == wire_mesh.quorum_policy.BallotOutcome.Consensus
+        assert r.winner == .Some("APPROVE")
+        assert r.total_weight == 7.0
+        assert r.winning_weight == 5.0
+    }
+}
+
+test "quorum ratio boundary is strictly greater" {
+    provide { std.sys.Random.Fixed } {
+        let cfg = wire_mesh.quorum_policy.QuorumConfig {
+            min_voters: 2u64,
+            require_diverse_models: true,
+            quorum_ratio: 0.75,
+            byzantine_fault_tolerance: false,
+        }
+        let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", 3.0),
+            vote("v2", "gpt", "REJECT", 1.0),
+        ]
+        let r = wire_mesh.quorum_policy.evaluate_quorum(votes.view_of(), cfg)?
+        assert r.outcome == wire_mesh.quorum_policy.BallotOutcome.Escalate
+        assert r.winner.is_none()
+        assert r.reason.starts_with("quorum_ratio_not_met:")
+    }
+}
+
+// ============================================================================
+// 3. Sybil & Validation Fail-Closed Tests
+// ============================================================================
+
+test "duplicate voter id fails closed (Sybil defense)" {
+    provide { std.sys.Random.Fixed } {
+        let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", 1.0),
+            vote(" v1 ", "gpt", "APPROVE", 1.0),
+        ]
+        let res = try wire_mesh.quorum_policy.evaluate_quorum(votes.view_of(), default_cfg())
+        match res {
+            .Err(wire_mesh.quorum_policy.QuorumError.DuplicateVoter) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "invalid config fails closed" {
+    provide { std.sys.Random.Fixed } {
+        let empty: Vec<wire_mesh.quorum_policy.WeightedVote> = []
+        let bad_min = wire_mesh.quorum_policy.QuorumConfig {
+            min_voters: 0u64,
+            require_diverse_models: true,
+            quorum_ratio: 0.5,
+            byzantine_fault_tolerance: false,
+        }
+        match (try wire_mesh.quorum_policy.evaluate_quorum(empty.view_of(), bad_min)) {
+            .Err(wire_mesh.quorum_policy.QuorumError.InvalidConfig) => assert true,
+            _ => assert false,
+        }
+
+        let bad_nan = wire_mesh.quorum_policy.QuorumConfig {
+            min_voters: 2u64,
+            require_diverse_models: true,
+            quorum_ratio: std.f64.NAN,
+            byzantine_fault_tolerance: false,
+        }
+        match (try wire_mesh.quorum_policy.evaluate_quorum(empty.view_of(), bad_nan)) {
+            .Err(wire_mesh.quorum_policy.QuorumError.InvalidConfig) => assert true,
+            _ => assert false,
+        }
+
+        let bad_ratio = wire_mesh.quorum_policy.QuorumConfig {
+            min_voters: 2u64,
+            require_diverse_models: true,
+            quorum_ratio: 1.01,
+            byzantine_fault_tolerance: false,
+        }
+        match (try wire_mesh.quorum_policy.evaluate_quorum(empty.view_of(), bad_ratio)) {
+            .Err(wire_mesh.quorum_policy.QuorumError.InvalidConfig) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "invalid vote fields and weights fail closed" {
+    provide { std.sys.Random.Fixed } {
+        let blank_id: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("   ", "gemini", "APPROVE", 1.0),
+        ]
+        match (try wire_mesh.quorum_policy.evaluate_quorum(blank_id.view_of(), default_cfg())) {
+            .Err(wire_mesh.quorum_policy.QuorumError.InvalidVote) => assert true,
+            _ => assert false,
+        }
+
+        let zero_w: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", 0.0),
+        ]
+        match (try wire_mesh.quorum_policy.evaluate_quorum(zero_w.view_of(), default_cfg())) {
+            .Err(wire_mesh.quorum_policy.QuorumError.InvalidVote) => assert true,
+            _ => assert false,
+        }
+
+        let nan_w: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", std.f64.NAN),
+        ]
+        match (try wire_mesh.quorum_policy.evaluate_quorum(nan_w.view_of(), default_cfg())) {
+            .Err(wire_mesh.quorum_policy.QuorumError.InvalidVote) => assert true,
+            _ => assert false,
+        }
+
+        let inf_w: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", std.f64.INFINITY),
+        ]
+        match (try wire_mesh.quorum_policy.evaluate_quorum(inf_w.view_of(), default_cfg())) {
+            .Err(wire_mesh.quorum_policy.QuorumError.InvalidVote) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// 4. Byzantine Fault Tolerance (3f+1 >= 4 and > 2/3 supermajority) Tests
+// ============================================================================
+
+test "byzantine mode rejects fewer than 4 voters" {
+    provide { std.sys.Random.Fixed } {
+        let cfg = wire_mesh.quorum_policy.QuorumConfig {
+            min_voters: 2u64,
+            require_diverse_models: true,
+            quorum_ratio: 0.5,
+            byzantine_fault_tolerance: true,
+        }
+        let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", 1.0),
+            vote("v2", "gpt", "APPROVE", 1.0),
+            vote("v3", "deepseek", "APPROVE", 1.0),
+        ]
+        let r = wire_mesh.quorum_policy.evaluate_quorum(votes.view_of(), cfg)?
+        assert r.outcome == wire_mesh.quorum_policy.BallotOutcome.Escalate
+        assert r.winner.is_none()
+        assert r.voter_count == 3u64
+        assert r.reason.starts_with("byzantine_insufficient_voters:")
+    }
+}
+
+test "byzantine mode requires strict > 2/3 supermajority" {
+    provide { std.sys.Random.Fixed } {
+        let cfg = wire_mesh.quorum_policy.QuorumConfig {
+            min_voters: 4u64,
+            require_diverse_models: true,
+            quorum_ratio: 0.5,
+            byzantine_fault_tolerance: true,
+        }
+        // Exactly 2/3 (4 vs 2) must escalate
+        let exact_two_thirds: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", 2.0),
+            vote("v2", "gpt", "APPROVE", 2.0),
+            vote("v3", "qwen", "REJECT", 1.0),
+            vote("v4", "deepseek", "REJECT", 1.0),
+        ]
+        let r_eq = wire_mesh.quorum_policy.evaluate_quorum(exact_two_thirds.view_of(), cfg)?
+        assert r_eq.outcome == wire_mesh.quorum_policy.BallotOutcome.Escalate
+        assert r_eq.winner.is_none()
+        assert r_eq.reason.starts_with("byzantine_supermajority_not_met:")
+
+        // 3 out of 4 (0.75 > 2/3) reaches consensus
+        let three_of_four: Vec<wire_mesh.quorum_policy.WeightedVote> = [
+            vote("v1", "gemini", "APPROVE", 1.0),
+            vote("v2", "gpt", "APPROVE", 1.0),
+            vote("v3", "qwen", "APPROVE", 1.0),
+            vote("v4", "deepseek", "REJECT", 1.0),
+        ]
+        let r_ok = wire_mesh.quorum_policy.evaluate_quorum(three_of_four.view_of(), cfg)?
+        assert r_ok.outcome == wire_mesh.quorum_policy.BallotOutcome.Consensus
+        assert r_ok.winner == .Some("APPROVE")
+        assert r_ok.total_weight == 4.0
+        assert r_ok.winning_weight == 3.0
+        assert r_ok.voter_count == 4u64
+        assert r_ok.distinct_families == 4u64
+    }
+}

@@ -1,0 +1,420 @@
+/// Universal Capability Ledger (`#2413`, Epic `#2405`).
+///
+/// Append-only JSONL ledger and sub-millisecond in-memory rollup using
+/// HashDoS-safe `std.SecureMap` for both untrusted JSON decoding and per-organ
+/// aggregation. Zero unseeded `std.Map` / `std.OrderedMap`, zero `std.Unsafe`.
+namespace wire_mesh.capability_ledger;
+
+pub enum LedgerError {
+    InvalidStatus { status: str },
+    InvalidOrgan { reason: str },
+    MalformedJsonl { line: u64, reason: str },
+    IoFailed { detail: str },
+}
+
+pub struct CapabilityEvent {
+    pub organ: str,
+    pub status: str,
+    pub tokens_saved_est: i64,
+    pub ms_saved: f64,
+    pub timestamp_utc: str,
+    pub detail: str,
+}
+
+pub struct OrganRollup {
+    pub organ: str,
+    pub available: u64,
+    pub enabled: u64,
+    pub invoked: u64,
+    pub effective: u64,
+    pub tokens_saved_est: i64,
+    pub ms_saved: f64,
+}
+
+pub struct LedgerSummary {
+    pub total_events: u64,
+    pub available: u64,
+    pub enabled: u64,
+    pub invoked: u64,
+    pub effective: u64,
+    pub tokens_saved_est: i64,
+    pub ms_saved: f64,
+    pub organs: Vec<OrganRollup>,
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_organ(organ: str) -> str fails { LedgerError } {
+    let trimmed: str = organ.trim()
+    if trimmed.is_empty() {
+        fail LedgerError.InvalidOrgan { reason: "organ must not be empty or whitespace-only" }
+    }
+    trimmed
+}
+
+priv fn validate_status_code(status: str) -> u8 fails { LedgerError } {
+    if status == "available" { return 0u8 }
+    if status == "enabled" { return 1u8 }
+    if status == "invoked" { return 2u8 }
+    if status == "effective" { return 3u8 }
+    fail LedgerError.InvalidStatus { status: status.clone() }
+}
+
+priv fn empty_summary() -> LedgerSummary {
+    LedgerSummary {
+        total_events: 0u64,
+        available: 0u64,
+        enabled: 0u64,
+        invoked: 0u64,
+        effective: 0u64,
+        tokens_saved_est: 0i64,
+        ms_saved: 0.0,
+        organs: [],
+    }
+}
+
+priv fn empty_organ_rollup(organ: str) -> OrganRollup {
+    OrganRollup {
+        organ: organ.clone(),
+        available: 0u64,
+        enabled: 0u64,
+        invoked: 0u64,
+        effective: 0u64,
+        tokens_saved_est: 0i64,
+        ms_saved: 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON field extraction helpers (over HashDoS-safe std.SecureMap)
+// ---------------------------------------------------------------------------
+
+priv fn extract_required_str(
+    m: view std.SecureMap<str, std.json.Value>,
+    primary_key: str,
+    alias_key: str,
+    line_no: u64,
+) -> str fails { LedgerError } {
+    let found: Option<view std.json.Value> = match m.get_view_str(primary_key) {
+        .Some(v) => .Some(v),
+        .None => m.get_view_str(alias_key),
+    }
+    let .Some(v) = found else {
+        fail LedgerError.MalformedJsonl {
+            line: line_no,
+            reason: "missing required string field '${primary_key}' (or alias '${alias_key}')",
+        }
+    }
+    match v {
+        .Str { value } => value.clone(),
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+            fail LedgerError.MalformedJsonl {
+                line: line_no,
+                reason: "field '${primary_key}' must be a JSON string",
+            }
+        },
+    }
+}
+
+priv fn extract_i64_or_zero(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+    line_no: u64,
+) -> i64 fails { LedgerError } {
+    let .Some(v) = m.get_view_str(key) else { return 0i64 }
+    match v {
+        .Null => 0i64,
+        .Number { value } => {
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(value.text)?)
+            } catch {
+                std.Malformed => .None,
+                std.Overflow => .None,
+            }
+            match parsed {
+                .Some(n) => n,
+                .None => {
+                    fail LedgerError.MalformedJsonl {
+                        line: line_no,
+                        reason: "field '${key}' is not a valid i64",
+                    }
+                },
+            }
+        },
+        .Str { value } => {
+            let t: str = value.trim()
+            if t.is_empty() { return 0i64 }
+            try {
+                std.num.parse_i64(t)?
+            } catch {
+                std.Malformed => {
+                    fail LedgerError.MalformedJsonl {
+                        line: line_no,
+                        reason: "field '${key}' string is not a valid i64",
+                    }
+                },
+                std.Overflow => {
+                    fail LedgerError.MalformedJsonl {
+                        line: line_no,
+                        reason: "field '${key}' string overflows i64",
+                    }
+                },
+            }
+        },
+        .Bool { .. } | .List { .. } | .Object { .. } => {
+            fail LedgerError.MalformedJsonl {
+                line: line_no,
+                reason: "field '${key}' must be a JSON integer",
+            }
+        },
+    }
+}
+
+priv fn extract_f64_or_zero(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+    line_no: u64,
+) -> f64 fails { LedgerError } {
+    let .Some(v) = m.get_view_str(key) else { return 0.0 }
+    match v {
+        .Null => 0.0,
+        .Number { value } => {
+            let fv: f64 = try {
+                std.num.parse_f64(value.text)?
+            } catch {
+                std.Malformed => {
+                    fail LedgerError.MalformedJsonl {
+                        line: line_no,
+                        reason: "field '${key}' is not a valid f64",
+                    }
+                },
+            }
+            if std.f64.is_finite(fv) { fv } else {
+                fail LedgerError.MalformedJsonl {
+                    line: line_no,
+                    reason: "field '${key}' must be finite",
+                }
+            }
+        },
+        .Str { value } => {
+            let t: str = value.trim()
+            if t.is_empty() { return 0.0 }
+            let fv: f64 = try {
+                std.num.parse_f64(t)?
+            } catch {
+                std.Malformed => {
+                    fail LedgerError.MalformedJsonl {
+                        line: line_no,
+                        reason: "field '${key}' string is not a valid f64",
+                    }
+                },
+            }
+            if std.f64.is_finite(fv) { fv } else {
+                fail LedgerError.MalformedJsonl {
+                    line: line_no,
+                    reason: "field '${key}' must be finite",
+                }
+            }
+        },
+        .Bool { .. } | .List { .. } | .Object { .. } => {
+            fail LedgerError.MalformedJsonl {
+                line: line_no,
+                reason: "field '${key}' must be a JSON number",
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Validates `event` and encodes it as a single-line JSON object suitable for JSONL.
+pub fn serialize_event_jsonl(event: CapabilityEvent) -> str fails { LedgerError } {
+    let organ: str = validate_organ(event.organ)?
+    let _code: u8 = validate_status_code(event.status)?
+    let ms: f64 = if std.f64.is_finite(event.ms_saved) { event.ms_saved } else { 0.0 }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"organ\":")
+    out.push_str(std.json.encode(organ))
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode(event.status))
+    out.push_str(",\"tokens_saved_est\":")
+    out.push_str(std.json.encode(event.tokens_saved_est))
+    out.push_str(",\"ms_saved\":")
+    out.push_str(std.json.encode(ms))
+    out.push_str(",\"timestamp_utc\":")
+    out.push_str(std.json.encode(event.timestamp_utc))
+    out.push_str(",\"detail\":")
+    out.push_str(std.json.encode(event.detail))
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Validates, serializes, and appends `event` as one JSONL line to `path`.
+/// Creates parent directories if they do not exist.
+pub fn append_event(path: str, event: CapabilityEvent) needs { std.sys.Fs } fails { LedgerError } {
+    let line: str = serialize_event_jsonl(event)?
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    payload.push_str(line)
+    payload.push_byte('\n')
+
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound => .None,
+    }
+    if parent_opt is .Some(parent_dir) {
+        if !parent_dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent_dir)?
+            } catch {
+                err => {
+                    fail LedgerError.IoFailed { detail: "make_dir_all failed for '${parent_dir}': ${err.path}" }
+                },
+            }
+        }
+    }
+
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .Append)?
+    } catch {
+        err => {
+            fail LedgerError.IoFailed { detail: "open append failed for '${path}': ${err.path}" }
+        },
+    }
+
+    let write_res: Option<str> = try {
+        std.sys.Fs.write_all(fd, payload.view_of())?
+        .None
+    } catch {
+        err => .Some("write_all failed for '${path}': ${err.path}"),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_res is .Some(detail) {
+        fail LedgerError.IoFailed { detail }
+    }
+}
+
+/// Pure in-memory JSONL rollup using `std.SecureMap` for both parsing and aggregation.
+/// Supports both `organ`/`status` and Python's `capability_id`/`state` alias keys.
+pub fn rollup_jsonl_text(content: str) -> LedgerSummary needs { std.sys.Random } fails { LedgerError } {
+    if content.is_empty() {
+        return empty_summary()
+    }
+
+    let per_organ: std.SecureMap<str, OrganRollup> = try {
+        std.SecureMap.new<str, OrganRollup>()?
+    } catch {
+        err => {
+            fail LedgerError.IoFailed { detail: "failed to seed SecureMap: ${err.path}" }
+        },
+    }
+
+    let total_events: u64 = 0u64
+    let total_available: u64 = 0u64
+    let total_enabled: u64 = 0u64
+    let total_invoked: u64 = 0u64
+    let total_effective: u64 = 0u64
+    let total_tokens: i64 = 0i64
+    let total_ms: f64 = 0.0
+
+    let lines: Vec<str> = content.lines()
+    for i in 0u64..lines.len() {
+        let line_no: u64 = i + 1u64
+        let trimmed: str = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+
+        let obj: std.SecureMap<str, std.json.Value> = try {
+            std.json.decode_secure_map<std.json.Value>(trimmed)?
+        } catch {
+            std.json.Bad { .. } => {
+                fail LedgerError.MalformedJsonl {
+                    line: line_no,
+                    reason: "invalid JSON object",
+                }
+            },
+            std.sys.IoError { .. } => {
+                fail LedgerError.IoFailed {
+                    detail: "failed to seed JSON decode SecureMap at line ${line_no}",
+                }
+            },
+        }
+
+        let obj_v: view std.SecureMap<str, std.json.Value> = obj
+        let raw_organ: str = extract_required_str(obj_v, "organ", "capability_id", line_no)?
+        let organ: str = validate_organ(raw_organ)?
+        let status: str = extract_required_str(obj_v, "status", "state", line_no)?
+        let code: u8 = validate_status_code(status)?
+        let tokens: i64 = extract_i64_or_zero(obj_v, "tokens_saved_est", line_no)?
+        let ms: f64 = extract_f64_or_zero(obj_v, "ms_saved", line_no)?
+
+        total_events += 1u64
+        if code == 0u8 {
+            total_available += 1u64
+        } else if code == 1u8 {
+            total_enabled += 1u64
+        } else if code == 2u8 {
+            total_invoked += 1u64
+        } else {
+            total_effective += 1u64
+        }
+        total_tokens += tokens
+        total_ms += ms
+
+        let idx: u64 = per_organ.ensure_str(organ, empty_organ_rollup(organ))
+        per_organ.with_value_mut(idx, |mut r: OrganRollup| {
+            if code == 0u8 {
+                r.available += 1u64
+            } else if code == 1u8 {
+                r.enabled += 1u64
+            } else if code == 2u8 {
+                r.invoked += 1u64
+            } else {
+                r.effective += 1u64
+            }
+            r.tokens_saved_est += tokens
+            r.ms_saved += ms
+        })
+    }
+
+    let organs: Vec<OrganRollup> = per_organ.values()
+    organs.sort_by(|a: OrganRollup, b: OrganRollup| -> std.Ordering {
+        a.organ.cmp(b.organ)
+    })
+
+    LedgerSummary {
+        total_events,
+        available: total_available,
+        enabled: total_enabled,
+        invoked: total_invoked,
+        effective: total_effective,
+        tokens_saved_est: total_tokens,
+        ms_saved: total_ms,
+        organs,
+    }
+}
+
+/// Reads the JSONL ledger file at `path` and aggregates it via `rollup_jsonl_text`.
+/// Returns an empty `LedgerSummary` if the file does not exist.
+pub fn rollup_ledger(path: str) -> LedgerSummary needs { std.sys.Fs, std.sys.Random } fails { LedgerError } {
+    let content: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep, .. } => {
+            if kind is .NotFound {
+                return empty_summary()
+            }
+            fail LedgerError.IoFailed { detail: "read_text failed for '${path}': ${ep}" }
+        },
+        std.Malformed => {
+            fail LedgerError.IoFailed { detail: "ledger file '${path}' is not valid UTF-8" }
+        },
+    }
+    rollup_jsonl_text(content)?
+}

@@ -15,6 +15,7 @@ from fractalpus.vitals.calibration import (
 )
 from fractalpus.vitals.checks_astra import (
     _is_ephemeral_worktree,
+    inspect_astra_coverage,
 )
 from fractalpus.vitals.checks_core import (
     _check_backlog_queue,
@@ -37,7 +38,6 @@ from fractalpus.vitals.checks_topology import (
 )
 from fractalpus.vitals.common import (
     HUMAN_INTERVENTION_LEDGER,
-    SEMVER_3_0_0,
     _is_cold_day1_repo,
     _resolve_active_gear,
     _safe_int,
@@ -144,6 +144,15 @@ def run_vitals(
     )
     alarms.extend(hygiene_check.get("alarms", []))
 
+    astra_coverage_check, astra_coverage_alarms = inspect_astra_coverage(
+        root,
+        ops_dir,
+        active_gear=active_gear,
+        overlay=overlay,
+        cold_day1_repo=cold_day1_repo,
+    )
+    alarms.extend(astra_coverage_alarms)
+
     observer = reconcile_observer_events(ops_dir=ops_dir)
     if observer["health_state"] == "degraded" and observer["missed_count"] > 0:
         alarms.append(
@@ -204,6 +213,7 @@ def run_vitals(
     health_state = _derive_health_state(
         jev_cfg=jev_cfg,
         jev_live_check=jev_live_check,
+        astra_check=astra_coverage_check,
         config_keys_check=config_keys_check,
         observer=observer,
         topology_check=topo_check,
@@ -244,12 +254,7 @@ def run_vitals(
             "borax_stub_audit": borax_stub_audit_check,
             "organ_activation": organ_activation_check,
             "registry_worktree_hygiene": hygiene_check,
-            "astra_coverage": {
-                "status": "disabled",
-                "required": False,
-                "retired": True,
-                "reason": f"v{SEMVER_3_0_0}_external_astra_purged",
-            },
+            "astra_coverage": astra_coverage_check,
         },
         "jev_calibration": jev_calibration_check,
         "borax_stub_audit": borax_stub_audit_check,

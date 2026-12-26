@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote, urlparse
 
 _WIN_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -82,6 +86,8 @@ class MCPToolSpec:
 _TOOL_REGISTRY: dict[str, MCPToolSpec] = {}
 _COMMS_TOOLS_BOOTSTRAPPED: bool = False
 _FEDERATION_TOOLS_BOOTSTRAPPED: bool = False
+_OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED: bool = False
+_WORKSPACE_ROOT_ENV = "FRACTALPUS_WORKSPACE_ROOT"
 
 
 def _ensure_comms_tools_registered() -> None:
@@ -109,6 +115,322 @@ def _ensure_federation_tools_registered() -> None:
 
         register_federation_tools()
     except Exception:
+        pass
+
+
+def _ensure_octopus_unified_tools_registered() -> None:
+    """Lazily, idempotently, and fail-open register curated Octopus unified MCP tools."""
+    global _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED
+    if _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED:
+        return
+    _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED = True
+    try:
+        from fractalpus.mcp_server.octopus_unified_tools import (
+            register_octopus_unified_tools,
+        )
+
+        register_octopus_unified_tools()
+    except Exception:
+        pass
+
+
+def _ensure_default_tools_registered() -> None:
+    _ensure_comms_tools_registered()
+    _ensure_federation_tools_registered()
+    _ensure_octopus_unified_tools_registered()
+
+
+def _is_plugin_install_dir(path: Path) -> bool:
+    """Return True when ``path`` looks like a Fractalpus plugin install dir rather than a user repo."""
+    norm = path.as_posix().lower().rstrip("/")
+    if "/.gemini/config/plugins/fractalpus/" in norm + "/" or "/_plugin_root/" in norm + "/":
+        return True
+    if (path / "_plugin_root").is_dir():
+        return True
+    if (path / "fractalpus" / "_plugin_root").is_dir():
+        return True
+    return False
+
+
+def parse_root_uri_or_path(raw: str | Path | None) -> Path | None:
+    """Parse a ``file://`` URI or filesystem path into a validated existing directory."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or "\x00" in text:
+        return None
+    if text.lower().startswith("file://"):
+        parsed = urlparse(text)
+        if parsed.scheme.lower() != "file":
+            return None
+        uri_path = unquote(parsed.path or "")
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            # Windows UNC or network host
+            uri_path = f"//{parsed.netloc}{uri_path}"
+        elif re.match(r"^/[A-Za-z]:", uri_path):
+            uri_path = uri_path[1:]
+        text = uri_path
+    if not text or _WIN_DRIVE_RELATIVE_RE.match(text):
+        return None
+    tail = _WIN_DRIVE_PREFIX_RE.sub("", text)
+    if ":" in tail:
+        return None
+    try:
+        candidate = Path(text).expanduser().resolve()
+    except (OSError, ValueError):
+        return None
+    if _is_forbidden_secret_path(candidate):
+        return None
+    if not candidate.is_dir():
+        return None
+    return candidate
+
+
+def _validate_explicit_repo_root(raw: str | Path, allowed: list[Path]) -> Path:
+    """Fail-closed validation for an explicit ``repo_root`` tool argument."""
+    text = str(raw).strip()
+    if not text:
+        raise MCPToolError("Argument 'repo_root' cannot be empty.")
+    if "\x00" in text:
+        raise MCPToolError("Invalid 'repo_root': null byte rejected.")
+    if _WIN_DRIVE_RELATIVE_RE.match(text):
+        raise MCPToolError(f"Invalid 'repo_root': drive-relative path rejected '{text}'.")
+    tail = _WIN_DRIVE_PREFIX_RE.sub("", text)
+    if ":" in tail:
+        raise MCPToolError(f"Invalid 'repo_root': alternate data stream rejected '{text}'.")
+    cand = Path(text).expanduser()
+    if not cand.is_absolute():
+        if not allowed:
+            raise MCPToolError("Relative 'repo_root' requires a workspace.")
+        cand = allowed[0] / cand
+    if _is_forbidden_secret_path(cand):
+        raise MCPToolError(
+            f"Access denied by Hard Privacy Rail: forbidden 'repo_root' path '{text}'."
+        )
+    try:
+        resolved = cand.resolve()
+    except (OSError, ValueError) as exc:
+        raise MCPToolError(f"Invalid 'repo_root' path '{text}': {exc}") from exc
+    if _is_forbidden_secret_path(resolved):
+        raise MCPToolError(
+            f"Access denied by Hard Privacy Rail: forbidden 'repo_root' path '{text}'."
+        )
+    if allowed and not any(resolved.is_relative_to(root) for root in allowed):
+        raise MCPToolError("Argument 'repo_root' escapes the allowed workspace roots.")
+    if _is_plugin_install_dir(resolved):
+        raise MCPToolError("Argument 'repo_root' targets a plugin installation.")
+    if not resolved.exists() or not resolved.is_dir():
+        raise MCPToolError(
+            f"Invalid 'repo_root': directory does not exist '{text}'."
+        )
+    return resolved
+
+
+def discover_workspace_from_cwd(start: Path | None = None) -> Path | None:
+    """Walk upward from ``start`` (or cwd) to find the nearest ``.git`` or ``.ops`` workspace."""
+    base = (start if start is not None else Path.cwd()).resolve()
+    if base.is_file():
+        base = base.parent
+    try:
+        home_resolved = Path.home().resolve()
+    except OSError:
+        home_resolved = None
+    for candidate in (base, *base.parents):
+        if _is_plugin_install_dir(candidate):
+            continue
+        if (candidate / ".git").exists() or (candidate / ".ops").is_dir():
+            return candidate
+        if home_resolved is not None and candidate == home_resolved:
+            break
+    return None if _is_plugin_install_dir(base) else base
+
+
+def resolve_workspace_root(
+    *,
+    arg_repo_root: str | Path | None = None,
+    client_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
+    explicit_server_root: str | Path | None = None,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    """Resolve effective workspace root with strict deterministic precedence.
+
+    Precedence:
+      1. Explicit ``repo_root`` within the highest-priority available roots.
+      2. MCP client roots (``roots/list`` / ``initialize`` ``rootUri`` / ``workspaceFolders``).
+      3. Server constructor explicit ``repo_root``.
+      4. ``FRACTALPUS_WORKSPACE_ROOT`` environment variable.
+      5. CWD git-root / ``.ops``-root discovery (never preferring plugin install dir).
+    """
+    allowed = []
+    for raw_root in client_roots or ():
+        parsed = parse_root_uri_or_path(raw_root)
+        if parsed is not None and not _is_plugin_install_dir(parsed):
+            allowed.append(parsed)
+    env_map = env if env is not None else os.environ
+    for configured in (explicit_server_root, env_map.get(_WORKSPACE_ROOT_ENV)):
+        if allowed:
+            break
+        if configured:
+            root = parse_root_uri_or_path(configured)
+            if root is None:
+                raise MCPToolError("Configured workspace root is invalid or inaccessible.")
+            if not _is_plugin_install_dir(root):
+                allowed.append(root)
+    if not allowed:
+        discovered = discover_workspace_from_cwd(cwd)
+        if discovered is not None:
+            allowed.append(discovered)
+    if arg_repo_root is not None:
+        return _validate_explicit_repo_root(arg_repo_root, allowed)
+    if not allowed:
+        raise MCPToolError("No workspace available. Supply a workspace outside the plugin installation.")
+    return allowed[0]
+
+
+def _schema_with_repo_root(spec: MCPToolSpec) -> dict[str, Any]:
+    """Return MCP tool dict injecting optional ``repo_root`` when not natively defined."""
+    schema = dict(spec.input_schema or {"type": "object", "properties": {}, "additionalProperties": False})
+    props = dict(schema.get("properties") or {})
+    if "repo_root" not in props:
+        props["repo_root"] = {
+            "type": "string",
+            "description": "Optional target directory within the allowed workspace roots.",
+        }
+        schema["properties"] = props
+    return {
+        "name": spec.name,
+        "description": spec.description,
+        "inputSchema": schema,
+    }
+
+
+def _spec_has_native_repo_root(spec: MCPToolSpec) -> bool:
+    props = (spec.input_schema or {}).get("properties") or {}
+    return "repo_root" in props
+
+
+def _is_effective_mcp_result(result: dict[str, Any]) -> bool:
+    """Null-Work Falsification Probe for MCP tool capability ledger credit."""
+    if not isinstance(result, dict) or not result:
+        return False
+    if result.get("error") is not None:
+        return False
+    if result.get("dry_run") is True or result.get("skipped") is True:
+        return False
+    if result.get("available") is False:
+        return False
+    if result.get("ok") is False:
+        return False
+    if result.get("ops_present") is False:
+        return False
+    if result.get("effective") is False or result.get("effective") == 0:
+        return False
+    if result.get("mode") == "dry_run":
+        return False
+    status = str(result.get("status") or "").strip().lower()
+    if status in {"error", "failed", "skipped", "dry_run", "unavailable", "disabled"}:
+        return False
+    return True
+
+
+# Tools that read the capability ledger directly or already emit self-consistent
+# internal ledger snapshots inside their handler return value (avoiding
+# observer-effect mutations and double-counting).
+_LEDGER_SELF_MANAGED_TOOLS: frozenset[str] = frozenset(
+    {
+        "octopus_ledger_report",
+        "octopus_organ_census",
+        "octopus_brain_cycle",
+        "octopus_brain_profile",
+        "octopus_brain_rollback",
+        "octopus_autophagy_report",
+        "octopus_approve_tier_b",
+    }
+)
+
+
+def _should_record_mcp_ledger(tool_name: str, args: dict[str, Any]) -> bool:
+    if tool_name in _LEDGER_SELF_MANAGED_TOOLS:
+        return False
+    if args.get("emit_ledger") is False:
+        return False
+    params = args.get("params")
+    if isinstance(params, dict) and params.get("emit_ledger") is False:
+        return False
+    return True
+
+
+def _record_mcp_ledger_event(
+    repo_root: Path,
+    tool_name: str,
+    *,
+    execution_id: str,
+    effective: bool,
+    latency_ms: float = 0.0,
+    error: str | None = None,
+    args: dict[str, Any] | None = None,
+) -> None:
+    """Fail-open honest ledger emission into ``<repo_root>/.ops/capability_ledger.jsonl``."""
+    if not _should_record_mcp_ledger(tool_name, args or {}):
+        return
+    ops_dir = repo_root / ".ops"
+    if not ops_dir.is_dir():
+        return
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    cap_id = f"mcp:{tool_name}"
+    detail: dict[str, Any] = {"tool": tool_name, "effective": bool(effective)}
+    if error:
+        detail["error"] = str(error)[:240]
+    rows: list[dict[str, Any]] = [
+        {
+            "schema_version": "1.0",
+            "event_id": uuid.uuid4().hex,
+            "execution_id": execution_id,
+            "capability_id": cap_id,
+            "organ_id": cap_id,
+            "kind": "mcp_tool",
+            "event_type": "invoked",
+            "stage": "invoked",
+            "state": "invoked",
+            "phase": "mcp",
+            "ts_utc": now_iso,
+            "timestamp_utc": now_iso,
+            "provenance": "live_execution",
+            "latency_ms": round(float(latency_ms), 3),
+            "tokens_saved_est": 0,
+            "cost_usd_saved": 0.0,
+            "detail": detail,
+        }
+    ]
+    if effective:
+        rows.append(
+            {
+                "schema_version": "1.0",
+                "event_id": uuid.uuid4().hex,
+                "execution_id": execution_id,
+                "capability_id": cap_id,
+                "organ_id": cap_id,
+                "kind": "mcp_tool",
+                "event_type": "effective",
+                "stage": "effective",
+                "state": "effective",
+                "phase": "mcp",
+                "ts_utc": now_iso,
+                "timestamp_utc": now_iso,
+                "provenance": "live_execution",
+                "latency_ms": round(float(latency_ms), 3),
+                "tokens_saved_est": 0,
+                "cost_usd_saved": 0.0,
+                "detail": detail,
+            }
+        )
+    try:
+        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(payload)
+    except OSError:
         pass
 
 
@@ -147,16 +469,14 @@ def unregister_mcp_tool(name: str) -> bool:
 
 def get_tool(name: str) -> MCPToolSpec | None:
     """Return a registered tool spec by name, or ``None``."""
-    _ensure_comms_tools_registered()
-    _ensure_federation_tools_registered()
+    _ensure_default_tools_registered()
     return _TOOL_REGISTRY.get(name)
 
 
 def list_tools() -> list[dict[str, Any]]:
     """Return all registered MCP tools sorted deterministically by name."""
-    _ensure_comms_tools_registered()
-    _ensure_federation_tools_registered()
-    return [_TOOL_REGISTRY[k].to_mcp_dict() for k in sorted(_TOOL_REGISTRY)]
+    _ensure_default_tools_registered()
+    return [_schema_with_repo_root(_TOOL_REGISTRY[k]) for k in sorted(_TOOL_REGISTRY)]
 
 
 def _strip_win_part(part: str, *, is_drive: bool = False) -> str:
@@ -251,10 +571,13 @@ def call_tool(
     arguments: dict[str, Any] | None = None,
     *,
     repo_root: str | Path | None = None,
+    client_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
 ) -> dict[str, Any]:
-    """Invoke a registered MCP tool by name with fail-closed path validation."""
-    _ensure_comms_tools_registered()
-    _ensure_federation_tools_registered()
+    """Invoke a registered MCP tool by name with fail-closed path validation and honest telemetry."""
+    import time
+
+    t0 = time.perf_counter()
+    _ensure_default_tools_registered()
     spec = _TOOL_REGISTRY.get(name)
     if spec is None:
         raise MCPToolError(f"Unknown MCP tool: '{name}'.")
@@ -263,17 +586,70 @@ def call_tool(
         raise MCPToolError("Tool arguments must be a JSON object.")
     args = dict(arguments or {})
 
-    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    # Preserve native `repo_root` semantics for tools whose schema declares it
+    # (e.g. `federation_registry` registers an external federated repo path).
+    arg_repo_root: str | Path | None = None
+    if not _spec_has_native_repo_root(spec) and "repo_root" in args:
+        raw_arg_root = args.pop("repo_root")
+        if raw_arg_root is not None:
+            if not isinstance(raw_arg_root, (str, Path)):
+                raise MCPToolError("Argument 'repo_root' must be a string path.")
+            arg_repo_root = raw_arg_root
+
+    root = resolve_workspace_root(
+        arg_repo_root=arg_repo_root,
+        client_roots=client_roots,
+        explicit_server_root=repo_root,
+    )
+    exec_id = f"mcp_{uuid.uuid4().hex[:12]}"
 
     # Validate any path-like arguments before dispatching to the organ.
-    for key in ("path", "target_path", "subpath", "file_path", "store_dir", "ops_dir"):
-        if key in args and args[key] is not None:
-            validate_safe_repo_path(args[key], root, allow_none=False)
+    try:
+        for key in (
+            "path",
+            "target_path",
+            "subpath",
+            "file_path",
+            "store_dir",
+            "ops_dir",
+            "ledger_path",
+            "capsule_path",
+            "capsule_out_dir",
+            "replay_out_dir",
+            "state_dir",
+            "out_path",
+            "target_repo",
+        ):
+            if key in args and args[key] is not None:
+                validate_safe_repo_path(args[key], root, allow_none=False)
 
-    result = spec.handler(args, root)
-    safe_result = _json_safe(result)
-    # Guarantee JSON-serializability up front.
-    json.dumps(safe_result)
+        result = spec.handler(args, root)
+        safe_result = _json_safe(result)
+        # Guarantee JSON-serializability up front.
+        json.dumps(safe_result)
+    except Exception as exc:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _record_mcp_ledger_event(
+            root,
+            name,
+            execution_id=exec_id,
+            effective=False,
+            latency_ms=elapsed_ms,
+            error=f"{type(exc).__name__}: {exc}",
+            args=args,
+        )
+        raise
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    effective = _is_effective_mcp_result(safe_result)
+    _record_mcp_ledger_event(
+        root,
+        name,
+        execution_id=exec_id,
+        effective=effective,
+        latency_ms=elapsed_ms,
+        args=args,
+    )
     return safe_result
 
 

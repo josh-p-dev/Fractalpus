@@ -490,6 +490,31 @@ def classify_command_tier(command: str) -> tuple[str, str]:
     return ("B", "not_in_tier_a_allowlist")
 
 
+def _session_ids(data: dict[str, Any]) -> tuple[str, str]:
+    # Compare original IDs. Filename sanitization can collapse distinct IDs.
+    def identifier(snake: str, camel: str) -> str:
+        value = data.get(snake) or data.get(camel)
+        return value.strip() if isinstance(value, str) else ""
+
+    return identifier("session_id", "sessionId"), identifier("conversation_id", "conversationId")
+
+
+def _current_session_item(payload: dict[str, Any], item: Any, *, inline: bool) -> bool:
+    """Only inline data inherits identity. A shared log requires positive attribution."""
+    if not isinstance(item, dict):
+        return inline
+    session, conversation = _session_ids(item)
+    if not session and not conversation:
+        return inline
+    current_session, current_conversation = _session_ids(payload)
+    if conversation and current_conversation and conversation != current_conversation:
+        return False
+    # A conversation can span several sessions. Never weaken a session match.
+    if current_session:
+        return session == current_session
+    return bool(current_conversation and conversation == current_conversation)
+
+
 def _collect_trajectory_commands(ops_dir: Path, payload: dict[str, Any], deadline: float) -> list[str]:
     commands: list[str] = []
     for key in ("commands", "trajectory", "tool_calls", "steps", "events"):
@@ -500,6 +525,8 @@ def _collect_trajectory_commands(ops_dir: Path, payload: dict[str, Any], deadlin
             for item in items:
                 if _budget_exceeded(deadline):
                     return commands
+                if not _current_session_item(payload, item, inline=True):
+                    continue
                 cmd = _extract_command_from_item(item)
                 if cmd:
                     commands.append(cmd)
@@ -512,6 +539,8 @@ def _collect_trajectory_commands(ops_dir: Path, payload: dict[str, Any], deadlin
         if _budget_exceeded(deadline):
             break
         for rec in _read_tail_jsonl(ops_dir / rel_name):
+            if not _current_session_item(payload, rec, inline=False):
+                continue
             cmd = _extract_command_from_item(rec)
             if cmd:
                 commands.append(cmd)
@@ -666,7 +695,7 @@ def _extract_scar_candidates(ops_dir: Path, payload: dict[str, Any], deadline: f
     found: list[tuple[str, str]] = []
 
     def _add(source: str, text: Any) -> None:
-        if text is None:
+        if text is None or not _current_session_item(payload, text, inline=True):
             return
         if isinstance(text, dict):
             msg = text.get("message") or text.get("error") or text.get("stderr") or text.get("summary")
@@ -699,7 +728,7 @@ def _extract_scar_candidates(ops_dir: Path, payload: dict[str, Any], deadline: f
 
     for key in ("toolResult", "tool_response", "tool_output"):
         res = payload.get(key)
-        if isinstance(res, dict):
+        if isinstance(res, dict) and _current_session_item(payload, res, inline=True):
             if res.get("stderr"):
                 _add(f"{key}.stderr", res.get("stderr"))
             if res.get("error"):
@@ -714,6 +743,8 @@ def _extract_scar_candidates(ops_dir: Path, payload: dict[str, Any], deadline: f
         if _budget_exceeded(deadline):
             break
         for rec in _read_tail_jsonl(ops_dir / rel_name):
+            if not _current_session_item(payload, rec, inline=False):
+                continue
             if rec.get("stderr"):
                 _add(f"{rel_name}.stderr", rec.get("stderr"))
             elif rec.get("error"):
@@ -816,13 +847,8 @@ def _phase_memory_rollup(
 
     prev_counts = existing.get("counts") if isinstance(existing.get("counts"), dict) else {}
     total_rollups = int(prev_counts.get("total_rollups", 0) or 0) + 1
-    session_key = _safe_cid(
-        payload.get("session_id")
-        or payload.get("sessionId")
-        or payload.get("conversation_id")
-        or payload.get("conversationId")
-        or ""
-    )
+    session, conversation = _session_ids(payload)
+    session_key = _safe_cid(session or conversation)
 
     recent_raw = existing.get("recent") if isinstance(existing.get("recent"), list) else []
     recent_entry = {
@@ -887,6 +913,8 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
     deadline = t0 + (eff_budget_ms / 1000.0)
 
     data = payload if isinstance(payload, dict) else {}
+    if not data:
+        return {}
     ops_dir = _resolve_existing_ops_dir(data)
     if ops_dir is None:
         return {}
@@ -933,33 +961,42 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
             deadline,
         )
 
-    effective = int(tier_a_promoted + tier_b_queued + scars_harvested + (1 if rollup_updated else 0))
-    stage = "effective" if effective >= 1 else "invoked"
+    effective = int(tier_a_promoted + tier_b_queued + scars_harvested)
+    is_productive = effective >= 1
+    execution_id = f"stop_{hashlib.sha256(f'{now_iso}:{event_type}:{effective}'.encode('utf-8')).hexdigest()[:12]}"
 
     # Capability ledger receipt (best-effort, locked append).
+    # Null-Work Falsification Probe: empty/no-op sessions emit ONLY `invoked` with effective=0.
     ledger_path = ops_dir / "capability_ledger.jsonl"
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    base_rec: dict[str, Any] = {
+        "schema_version": "1.0",
+        "execution_id": execution_id,
+        "organ": ORGAN_NAME,
+        "capability_id": ORGAN_NAME,
+        "organ_id": ORGAN_NAME,
+        "kind": "hook",
+        "invoked": 1,
+        "effective": effective,
+        "latency_ms": elapsed_ms,
+        "event_type": event_type,
+        "hook_event_name": event_type,
+        "outcome": "productive" if is_productive else "noop",
+        "timestamp": now_iso,
+        "tier_a_promoted": tier_a_promoted,
+        "tier_b_queued": tier_b_queued,
+        "repeated_patterns": repeated_count,
+        "scars_harvested": scars_harvested,
+        "rollup_updated": rollup_updated,
+        "local_only": local_only,
+        "federation_emitted": federation_emitted,
+        "budget_exceeded": _budget_exceeded(deadline),
+    }
+    ledger_recs = [{**base_rec, "stage": "invoked", "state": "invoked"}]
+    if is_productive:
+        ledger_recs.append({**base_rec, "stage": "effective", "state": "effective"})
     with suppress(Exception), _journal_lock(ledger_path, deadline):
-        ledger_rec = {
-            "schema_version": "1.0",
-            "organ": ORGAN_NAME,
-            "capability_id": ORGAN_NAME,
-            "invoked": 1,
-            "effective": effective,
-            "stage": stage,
-            "state": stage,
-            "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
-            "event_type": event_type,
-            "timestamp": now_iso,
-            "tier_a_promoted": tier_a_promoted,
-            "tier_b_queued": tier_b_queued,
-            "repeated_patterns": repeated_count,
-            "scars_harvested": scars_harvested,
-            "rollup_updated": rollup_updated,
-            "local_only": local_only,
-            "federation_emitted": federation_emitted,
-            "budget_exceeded": _budget_exceeded(deadline),
-        }
-        _append_jsonl(ledger_path, [ledger_rec], deadline)
+        _append_jsonl(ledger_path, ledger_recs, deadline)
 
     return {
         "decision": "allow",

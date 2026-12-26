@@ -1299,14 +1299,30 @@ _LEDGER_STATES = (
 _LEDGER_TAIL_BYTES = 262_144  # 256 KB tail-bounded read for <50ms lookup
 _LEDGER_CACHE: dict[str, tuple[int, int, dict[str, int]]] = {}
 _TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "of", "and", "the", "vs", "to", "in", "for", "a", "an", "on", "at", "by",
+        "with", "from", "as", "is", "are", "be", "or", "it", "this", "that",
+        "was", "were", "been", "being", "have", "has", "had", "do", "does",
+        "did", "but", "if", "not", "no", "so", "than", "too", "very", "can",
+        "will", "just", "into", "out", "up", "down", "about", "over", "under",
+        "also", "its", "our", "your", "their", "my", "we", "you", "they",
+        "he", "she",
+    }
+)
 
 
 def _tokenize_context(text: str) -> set[str]:
     tokens: set[str] = set()
     for raw in _TOKEN_RE.findall(text.lower()):
-        tokens.add(raw)
+        if raw not in _STOPWORDS:
+            tokens.add(raw)
         if "_" in raw:
-            tokens.update(part for part in raw.split("_") if len(part) >= 2)
+            tokens.update(
+                part
+                for part in raw.split("_")
+                if len(part) >= 2 and part not in _STOPWORDS
+            )
     return tokens
 
 
@@ -1419,7 +1435,11 @@ def _score_capability(
     score = 0.0
     reasons: list[str] = []
     cap_lower = capability_id.lower()
-    if cap_lower in ctx_blob:
+    if (
+        len(cap_lower) >= 2
+        and cap_lower not in _STOPWORDS
+        and re.search(rf"(?<![a-z0-9_]){re.escape(cap_lower)}(?![a-z0-9_])", ctx_blob)
+    ):
         score += 5.0
         reasons.append("exact_id_match")
 
@@ -1610,6 +1630,31 @@ def build_action_time_capability_index(
     )
     if not skip_untracked_ops_smartscripts and smartscripts_dir.is_dir():
         for entry in sorted(smartscripts_dir.iterdir(), key=lambda p: p.name):
+            if entry.name == "capability_index.json":
+                continue  # Compiler metadata, never an executable SmartScript.
+            if entry.is_file() and entry.suffix == ".json" and not entry.name.startswith("."):
+                # Flat SmartScript JSON promoted by session_end_octopus_hook.
+                doc = _read_json_safe(entry)
+                if not doc:
+                    continue
+                skill_id = str(doc.get("slug") or entry.stem)
+                if any(s["skill_id"] == skill_id for s in smartscripts):
+                    continue
+                status = str(doc.get("status") or "enabled").strip().lower()
+                enabled = status not in {"disabled", "degraded", "quarantined", "retired"}
+                smartscripts.append(
+                    {
+                        "skill_id": skill_id,
+                        "active_version": doc.get("schema_version", "1.0"),
+                        "enabled": enabled,
+                        "degraded": status == "degraded",
+                        "status": "enabled" if enabled else status,
+                    }
+                )
+                smartscripts_meta[skill_id] = " ".join(
+                    str(x) for x in (doc.get("pattern", ""), doc.get("command", ""), doc.get("description", "")) if x
+                )
+                continue
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             skill_id = entry.name
@@ -1833,15 +1878,65 @@ def build_action_time_capability_index(
         for roles_dir in (root / "pcp" / "roles", ops_roles_dir):
             if roles_dir.is_dir():
                 for entry in roles_dir.iterdir():
-                    if (time.perf_counter() - t0) * 1000.0 > budget_ms * 0.85:
-                        break
                     if entry.is_file() and entry.suffix in {".md", ".json", ".yaml", ".yml"}:
                         head = _read_head_text(entry)
                         candidates.append(
                             _score_capability(entry.stem, "role", "available", head, ctx_tokens, ctx_blob)
                         )
+        # Native Blood crates / binaries / kernels
+        seen_blood: set[str] = set()
+        for blood_root in (root / "fractalpus-native", root / "compiler", root / "blood", local_ops_dir / "blood"):
+            if not blood_root.is_dir():
+                continue
+            for entry in sorted(blood_root.iterdir(), key=lambda p: p.name):
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir() and any(
+                    (entry / m).is_file() for m in ("package.blood", "blood.toml", "main.blood")
+                ):
+                    bid = f"blood:{entry.name}"
+                    if bid not in seen_blood:
+                        seen_blood.add(bid)
+                        candidates.append(
+                            _score_capability(bid, "blood", "available", f"blood native {entry.name}", ctx_tokens, ctx_blob)
+                        )
+                elif entry.is_file() and entry.suffix in {".blood", ".exe", ""}:
+                    if entry.suffix == "" and not os.access(entry, os.X_OK):
+                        continue
+                    bid = f"blood:{entry.stem}"
+                    if bid not in seen_blood:
+                        seen_blood.add(bid)
+                        candidates.append(
+                            _score_capability(bid, "blood", "available", f"blood native {entry.name}", ctx_tokens, ctx_blob)
+                        )
+        # Living MCP tools (fail-open)
+        try:
+            from fractalpus.mcp_server.tools import list_tools as _list_mcp_tools
+
+            for tool_def in _list_mcp_tools():
+                tname = str(tool_def.get("name") or "").strip()
+                if not tname:
+                    continue
+                tdesc = str(tool_def.get("description") or "")
+                candidates.append(
+                    _score_capability(tname, "mcp_tool", "enabled", tdesc, ctx_tokens, ctx_blob)
+                )
+        except Exception:
+            pass
+        # CLI organs (fractalpus/commands/*.py)
+        commands_dir = root / "fractalpus" / "commands"
+        if commands_dir.is_dir():
+            for entry in sorted(commands_dir.iterdir(), key=lambda p: p.name):
+                if not entry.is_file() or entry.suffix != ".py" or entry.name.startswith("_"):
+                    continue
+                head = _read_head_text(entry)
+                cmd_id = entry.stem.removesuffix("_cmd").removesuffix("_cell")
+                candidates.append(
+                    _score_capability(cmd_id, "cli", "available", f"{entry.stem} {head}", ctx_tokens, ctx_blob)
+                )
+        # Availability adjusts the ordering of matches but cannot create one.
         ranked_capabilities = sorted(
-            candidates,
+            (item for item in candidates if item["match_reasons"]),
             key=lambda item: (-item["relevance_score"], item["capability_id"]),
         )
 
@@ -1860,8 +1955,8 @@ def build_action_time_capability_index(
                 "status": "enabled",
             }
         )
-    if ranked_capabilities:
-        for item in ranked_capabilities[: max(0, max_hints)]:
+    if ctx_blob.strip():
+        for item in ranked_capabilities[: max(0, max_hints - len(hints))]:
             kind = item["kind"]
             cid = item["capability_id"]
             invoke_hint = (

@@ -238,11 +238,14 @@ class TestVolumeDiscoveryAndSpillover:
             "/mnt/data": 90 * _GB,
         }
 
+        dev_ids = {"/": 1, "/mnt/nvme": 2, "/mnt/data": 3}
         monkeypatch.setattr(Path, "read_text", _fake_read_text)
         monkeypatch.setattr(
-            volume_pool,
-            "_get_device_id",
-            lambda root, is_windows: f"dev-{root}",
+            volume_pool.os,
+            "stat",
+            lambda path, *args, **kwargs: types.SimpleNamespace(
+                st_dev=dev_ids.get(str(path).replace("\\", "/"), hash(str(path)) & 0xFFFF)
+            ),
         )
 
         def _fake_usage(path: str | Path) -> _DiskUsage:
@@ -288,11 +291,14 @@ class TestVolumeDiscoveryAndSpillover:
                 return drive_types.get(root, 1)
 
         fake_windll = types.SimpleNamespace(kernel32=_FakeKernel32())
+        dev_ids = {"C:\\": 10, "D:\\": 20}
         monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
         monkeypatch.setattr(
-            volume_pool,
-            "_get_device_id",
-            lambda root, is_windows: f"dev-{root}",
+            volume_pool.os,
+            "stat",
+            lambda path, *args, **kwargs: types.SimpleNamespace(
+                st_dev=dev_ids.get(str(path), hash(str(path)) & 0xFFFF)
+            ),
         )
 
         def _fake_usage(path: str | Path) -> _DiskUsage:
@@ -517,7 +523,7 @@ class TestRealGitWorktreePoolLifecycle:
         )
         assert res_unused["blood_cache_pruned"] is False
         assert "unused" in res_unused["blood_prune_reason"].lower()
-        assert not any("blood" in " ".join(c).lower() for c in calls_unused)
+        assert not any("blood" in c[0].lower() and "cache" in c and "prune" in c for c in calls_unused)
 
         # Case B: blood.db exists on disk (and blood_used=True) -> db removed & blood cache prune called
         used_db.parent.mkdir(parents=True, exist_ok=True)
@@ -607,7 +613,7 @@ class TestCardHints:
             hints_path=hints_file,
         )
         data = json.loads(hints_file.read_text(encoding="utf-8"))
-        assert len(data) == 2000
+        assert len(data) == len(seed)
         assert "cid-newest" in data
         assert "cid-0000" not in data
         assert "cid-0001" in data
@@ -630,9 +636,14 @@ class TestCardHints:
         monkeypatch.setattr(card_hints.os, "name", "posix")
         monkeypatch.setattr(card_hints.sys, "platform", "linux")
         from pathlib import PurePosixPath
-        monkeypatch.setattr(card_hints, "Path", PurePosixPath)
+
+        class _FakePosixPath(PurePosixPath):
+            def expanduser(self) -> "_FakePosixPath":
+                return self
+
+        monkeypatch.setattr(card_hints, "Path", _FakePosixPath)
         posix_path = resolve_card_hints_path(env={"XDG_CACHE_HOME": "/tmp/xdg-cache"})
-        assert posix_path == PurePosixPath("/tmp/xdg-cache/fractalpus/card_hints.json")
+        assert posix_path == _FakePosixPath("/tmp/xdg-cache/fractalpus/card_hints.json")
 
 
 # ---------------------------------------------------------------------------

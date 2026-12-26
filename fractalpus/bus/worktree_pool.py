@@ -499,7 +499,7 @@ def cleanup_retired_lanes(
     errors: list[dict[str, Any]] = []
     pruned = False
     blood_cache_pruned = False
-    blood_prune_reason = "not_needed"
+    blood_prune_reason = "blood_unused"
     should_prune_blood = False
     kept_after_failure: list[dict[str, Any]] = []
 

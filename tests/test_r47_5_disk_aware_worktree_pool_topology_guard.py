@@ -15,7 +15,8 @@ Covers:
    plus security rails blocking workspace source files, decoys, traversals,
    and unsafe FRACTALPUS_OPS_DIR / FRACTALPUS_SPILLOVER_OPS_DIR values.
 6. Zero-eager-import subprocess check with PYTHONPATH="".
-7. `python -B hooks/fractal_topology_guard.py --self-test` with PYTHONPATH="".
+7. Isolated-mode (`python -I -B`) subprocess checks for Mode A L3 non-central
+   card resolution, spillover ops exemptions, and zero `fractalpus` imports.
 """
 
 from __future__ import annotations
@@ -674,19 +675,101 @@ def test_zero_eager_imports_with_empty_pythonpath(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. --self-test subprocess check
+# 7. Isolated-mode (`python -I -B`) contract checks (no repo on sys.path)
 # ---------------------------------------------------------------------------
 
 
-def test_guard_self_test_exits_zero_with_empty_pythonpath(tmp_path: Path) -> None:
-    """`python -B hooks/fractal_topology_guard.py --self-test` with PYTHONPATH="" exits 0."""
+def _run_guard_isolated(
+    payload: dict[str, Any],
+    tmp_path: Path,
+    *,
+    env_overrides: dict[str, str | None] | None = None,
+) -> dict[str, Any]:
+    """Execute `python -I -B hooks/fractal_topology_guard.py` from `tmp_path`."""
     proc = subprocess.run(
-        [sys.executable, "-B", str(GUARD_SCRIPT), "--self-test"],
+        [sys.executable, "-I", "-B", str(GUARD_SCRIPT)],
+        input=json.dumps(payload),
         text=True,
         capture_output=True,
-        cwd=str(REPO_ROOT),
-        env=_clean_env(tmp_path),
-        timeout=60,
+        cwd=str(tmp_path),
+        env=_clean_env(tmp_path, env_overrides),
+        timeout=30,
         check=False,
     )
-    assert proc.returncode == 0, f"--self-test failed ({proc.returncode}): stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert proc.returncode == 0, f"isolated guard exited {proc.returncode}: stderr={proc.stderr!r}"
+    stdout = proc.stdout.strip()
+    assert stdout, f"empty stdout from isolated guard: stderr={proc.stderr!r}"
+    data = json.loads(stdout)
+    assert isinstance(data, dict), f"expected dict response, got {type(data)}"
+    return data
+
+
+def test_isolated_mode_l3_non_central_and_coordinator_block(tmp_path: Path) -> None:
+    """Under `python -I -B` (zero PYTHONPATH, cwd outside repo), L3 resolves and L1 blocks."""
+    primary_repo = _make_primary_repo(tmp_path)
+    external_dir = tmp_path / "ext_isolated"
+
+    l3_cid = "iso-l3-card-001"
+    l3_card = _write_json(
+        external_dir / ".ops" / "shifts" / f"{l3_cid}.json",
+        {"conversation_id": l3_cid, "level": "L3", "role": "builder"},
+    )
+    l1_cid = "iso-l1-card-001"
+    l1_card = _write_json(
+        external_dir / ".ops" / "shifts" / f"{l1_cid}.json",
+        {"conversation_id": l1_cid, "level": "L1"},
+    )
+    hints_file = _write_json(
+        tmp_path / "iso_card_hints.json",
+        {
+            "entries": {
+                l3_cid: {"card_path": str(l3_card)},
+                l1_cid: {"card_path": str(l1_card)},
+            }
+        },
+    )
+
+    res_l3 = _run_guard_isolated(
+        _research_subagent_payload(cwd=primary_repo, conversation_id=l3_cid),
+        tmp_path,
+        env_overrides={"FRACTALPUS_CARD_HINTS_PATH": str(hints_file)},
+    )
+    assert res_l3 == {"decision": "allow"}, res_l3
+
+    res_l1 = _run_guard_isolated(
+        _research_subagent_payload(cwd=primary_repo, conversation_id=l1_cid),
+        tmp_path,
+        env_overrides={"FRACTALPUS_CARD_HINTS_PATH": str(hints_file)},
+    )
+    assert _is_blocked(res_l1), res_l1
+
+
+def test_isolated_mode_spillover_ops_exemption_and_source_block(tmp_path: Path) -> None:
+    """Under `python -I -B`, spillover ops paths are allowed and workspace source is blocked."""
+    ws_root = _make_primary_repo(tmp_path, override_globs=[".ops/**"])
+
+    res_allow = _run_guard_isolated(
+        {
+            "cwd": str(ws_root),
+            "level": "L0",
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": "C:/Fractalpus-ops-fast/cos_pr_leases/pr_2345.claim"},
+            },
+        },
+        tmp_path,
+    )
+    assert res_allow == {"decision": "allow"}, res_allow
+
+    res_block = _run_guard_isolated(
+        {
+            "cwd": str(ws_root),
+            "level": "L1",
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(ws_root / "src" / "app.py")},
+            },
+        },
+        tmp_path,
+    )
+    assert _is_blocked(res_block), res_block

@@ -12,7 +12,7 @@ import os
 import re
 import shutil
 import sys
-import tempfile
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -51,6 +51,7 @@ _LINUX_EXCLUDED_FSTYPES = frozenset(
         "efivarfs",
         "bpf",
         "ramfs",
+        "tmpfs",
     }
 )
 
@@ -188,17 +189,24 @@ def _probe_dir_writable(path: str | Path) -> bool:
         check_dir = parent
     if not check_dir.is_dir():
         return False
-    tmp_path: str | None = None
+    probe_path = check_dir / f".fractalpus-probe-{os.getpid()}-{uuid.uuid4().hex}"
+    fd: int | None = None
     try:
-        fd, tmp_path = tempfile.mkstemp(prefix=".fractalpus-probe-", dir=str(check_dir))
-        os.close(fd)
+        # Use a single os.open(O_CREAT|O_EXCL) instead of tempfile.mkstemp because
+        # Python's mkstemp loops TMP_MAX times on Windows when os.access(dir, W_OK)
+        # returns True for an NTFS read-only root like C:\.
+        fd = os.open(str(probe_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         return True
     except OSError:
         return False
     finally:
-        if tmp_path is not None:
+        if fd is not None:
             try:
-                os.unlink(tmp_path)
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(str(probe_path))
             except OSError:
                 pass
 

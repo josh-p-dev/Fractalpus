@@ -148,8 +148,19 @@ def _install_fake_card_hints(
             raise prune_raises
         return len(conversation_ids)
 
+    def lookup_card_hint(conversation_id: str, **kwargs: Any) -> dict[str, Any] | None:
+        _ = (conversation_id, kwargs)
+        return None
+
+    def resolve_card_hints_path(**kwargs: Any) -> Path:
+        _ = kwargs
+        return Path("card_hints.json")
+
+    mod.CARD_HINTS_PATH_ENV = "FRACTALPUS_CARD_HINTS_PATH"  # type: ignore[attr-defined]
     mod.register_card_hint = register_card_hint  # type: ignore[attr-defined]
     mod.prune_card_hints = prune_card_hints  # type: ignore[attr-defined]
+    mod.lookup_card_hint = lookup_card_hint  # type: ignore[attr-defined]
+    mod.resolve_card_hints_path = resolve_card_hints_path  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "fractalpus.infra.card_hints", mod)
     return state
 
@@ -205,7 +216,7 @@ def _make_fake_call_cs(counter: dict[str, int] | None = None, captured_prompts: 
         return {
             "conversation": {
                 "id": cid,
-                "model": payload.get("model", "gemini-4-neon-medium"),
+                "model": payload.get("model", ""),
                 "state": {"runState": "RUN_STATE_RUNNING"},
             }
         }
@@ -733,6 +744,7 @@ def test_launch_one_no_central_index_registers_hint_without_primary_shift_file(
 ) -> None:
     repo = tmp_path / "repo"
     _write_repo_config(repo)
+    _install_fake_worktree_pool(monkeypatch)
     hints_state = _install_fake_card_hints(monkeypatch)
     _install_fake_disk_guard(monkeypatch, {}, default_status="ok")
     monkeypatch.setattr(org_bus, "call_cs", _make_fake_call_cs())
@@ -787,6 +799,7 @@ def test_launch_no_central_index_registers_hint_without_primary_shift_file(
 ) -> None:
     repo = tmp_path / "repo"
     _write_repo_config(repo)
+    _install_fake_worktree_pool(monkeypatch)
     hints_state = _install_fake_card_hints(monkeypatch)
     _install_fake_disk_guard(monkeypatch, {}, default_status="ok")
     monkeypatch.setattr(org_bus, "call_cs", _make_fake_call_cs())

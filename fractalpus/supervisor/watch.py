@@ -45,10 +45,12 @@ from fractalpus.supervisor.common import (
     _append_jsonl_line,
     _atomic_write_json,
     _card_file_lock,
+    _import_config_loader,
     _is_pid_alive,
     _load_shift_cards_map,
     _parse_iso_utc_ts,
     _read_json_dict_quiet,
+    _resolve_path_against,
     _safe_cid,
     _utc_now_iso,
     build_supervisor_event,
@@ -164,6 +166,9 @@ def load_watch_entries(
                 entry["done_sentinel"] = card["done_sentinel"]
             if not entry.get("owned_globs") and card.get("owned_globs"):
                 entry["owned_globs"] = card["owned_globs"]
+            for meta_key in ("status", "standing_by", "role", "pcp_role", "composable_role"):
+                if meta_key not in entry and card.get(meta_key) is not None:
+                    entry[meta_key] = card[meta_key]
         active.append(entry)
 
     if all_active:
@@ -421,12 +426,14 @@ def add_watch_cli_args(parser: argparse.ArgumentParser) -> None:
 
 def _default_resolve_shifts_dir(ws_hint: pathlib.Path | None) -> pathlib.Path | None:
     try:
-        import config_loader  # type: ignore
-
+        config_loader = _import_config_loader()
         paths_cfg = config_loader.resolve_paths(ws_hint)
         sdir_cfg = str(paths_cfg.get("shifts_dir") or "").strip()
         if sdir_cfg:
-            return pathlib.Path(sdir_cfg).resolve()
+            return _resolve_path_against(sdir_cfg, ws_hint)
+        raw_ops = str(paths_cfg.get("ops_runtime_dir") or "").strip()
+        if raw_ops:
+            return (_resolve_path_against(raw_ops, ws_hint) / "shifts").resolve()
     except Exception:
         pass
     try:
@@ -503,7 +510,7 @@ def cmd_watch(
     repo_root_hint = str(meta.get("repo_root") or "").strip()
     ws_hint = pathlib.Path(repo_root_hint) if repo_root_hint else None
     if raw_shifts_dir:
-        shifts_dir: pathlib.Path | None = pathlib.Path(raw_shifts_dir).resolve()
+        shifts_dir: pathlib.Path | None = _resolve_path_against(raw_shifts_dir, ws_hint)
     else:
         r_fn = resolve_shifts_dir_fn or _default_resolve_shifts_dir
         shifts_dir = r_fn(ws_hint)
@@ -873,6 +880,7 @@ def cmd_watch(
 
                 swarm_busy = bool(liveness["swarm_busy"])
                 children_busy = bool(liveness["children_busy"])
+                waiting_parent = bool(liveness.get("waiting_parent"))
                 background_task_busy = bool(liveness.get("background_task_busy"))
                 subtree_bg_task_busy = background_task_busy
                 if st == "IDLE" and not subtree_bg_task_busy and liveness.get("active_descendants"):
@@ -912,6 +920,9 @@ def cmd_watch(
                         prev_subtree_watermarks[key] = cur_wm
                         last_subtree_progress[key] = now_t
                         last_progress[key] = now_t
+                elif st == "IDLE" and waiting_parent:
+                    idle_streaks[key] = 0
+                    last_progress[key] = now_t
                 elif st == "IDLE" and (seen_running[key] or elapsed >= 20.0):
                     idle_streaks[key] += 1
 
@@ -1158,6 +1169,8 @@ def cmd_watch(
                         tag = "swarm_active"
                     elif children_busy:
                         tag = "children_active"
+                    elif waiting_parent:
+                        tag = "waiting_parent"
                     else:
                         tag = "working"
                 parts.append(f"{slot}:{st}/{tag}")

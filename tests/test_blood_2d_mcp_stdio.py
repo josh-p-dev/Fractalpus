@@ -694,7 +694,8 @@ def test_security_blocker_regressions(built_mcp_exe: Path, tmp_path: Path) -> No
         assert _send_rpc(proc, {"jsonrpc": "2.0", "id": [], "method": "ping"})["error"]["code"] == -32600
 
         # 4. Rapid-fire same-topic fractalpus_comms_send spool uniqueness
-        for i in range(5):
+        sent_seqs = list(range(5))
+        for i in sent_seqs:
             is_err, comm = _parse_tool_payload(
                 _send_rpc(
                     proc,
@@ -718,7 +719,7 @@ def test_security_blocker_regressions(built_mcp_exe: Path, tmp_path: Path) -> No
             assert comm["spooled"] is True
 
         inbox_files = list((tmp_repo / ".ops" / "bus_inbox").glob("*.json"))
-        assert len(inbox_files) == 5
+        assert len(inbox_files) == len(sent_seqs)
 
         assert proc.stdin is not None
         proc.stdin.close()

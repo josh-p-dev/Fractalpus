@@ -969,6 +969,7 @@ def _run_self_test() -> int:
         # stream so a non-encodable tool name cannot silently turn into {}.
         import subprocess
 
+        win32_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
         unicode_tool = "edit_\u6587\u4ef6"
         denial = subprocess.run(
             [sys.executable, "-I", "-S", "-B", "-c",
@@ -979,6 +980,7 @@ def _run_self_test() -> int:
                 "transcriptPath": str(tr), "toolCall": {"name": unicode_tool, "args": {}},
             }).encode("ascii"),
             cwd=td, capture_output=True, timeout=10, check=True,
+            creationflags=win32_no_window,
         )
         decoded = json.loads(denial.stdout.decode("ascii"))
         assert decoded.get("decision") == "deny" and unicode_tool in decoded["reason"], decoded

@@ -25,6 +25,7 @@ from . import GuardContext, register_guard
 from ._responses import _deny_response
 
 _GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
+_WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 _VISUAL_EXTENSIONS: frozenset[str] = frozenset(
     {".svg", ".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte"}
@@ -114,6 +115,7 @@ def _collect_git_diff_and_files(repo_root: Path) -> tuple[list[str], str]:
                 text=True,
                 timeout=3,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
         except Exception:
             return [], ""
@@ -137,6 +139,7 @@ def _collect_git_diff_and_files(repo_root: Path) -> tuple[list[str], str]:
                 text=True,
                 timeout=4,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
         except Exception:
             break

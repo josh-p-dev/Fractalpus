@@ -1,0 +1,783 @@
+"""Fail-closed lifecycle manager for Blood-native 3-OS default-on cutover.
+
+Pure Python 3.10+ stdlib + internal ``fractalpus.native_cutover.*`` imports only.
+Zero hardcoded usernames or machine-local paths.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import hmac
+from pathlib import Path
+import time
+from typing import Any
+
+from fractalpus.native_cutover.circuit_breaker import NativeCircuitBreaker
+from fractalpus.native_cutover.hooks_rewriter import (
+    VALID_HOOK_MODES,
+    detect_hooks_mode,
+    rewrite_hooks_json,
+)
+from fractalpus.native_cutover.installer import InstallResult, NativeBinaryInstaller
+from fractalpus.native_cutover.ledger import (
+    record_native_invocation,
+    summarize_native_ledger,
+)
+from fractalpus.native_cutover.manifest import (
+    MANIFEST_FILENAME,
+    NATIVE_TARGETS,
+    SCHEMA_VERSION,
+    SHA256SUMS_FILENAME,
+    check_host_abi_preflight,
+    resolve_host_platform,
+    sha256_file,
+    verify_binary_sha256,
+)
+from fractalpus.native_cutover.oracle_gate import (
+    DEFAULT_E_VALUE_THRESHOLD,
+    CutoverGateSummary,
+    OracleCutoverGate,
+)
+
+_FALLBACK_MODES = frozenset({"native_shim", "python_fallback"})
+_NATIVE_MODES = frozenset({"native_direct", "native_shim"})
+
+
+class NativeCutoverManager:
+    """Coordinate install, SHA-256/ABI verification, oracle gating, activation, and rollback."""
+
+    def __init__(
+        self,
+        repo_root: Path | str,
+        *,
+        install_root: Path | str | None = None,
+        breaker_path: Path | str | None = None,
+        verdict_path: Path | str | None = None,
+        ledger_path: Path | str | None = None,
+        e_value_threshold: float = DEFAULT_E_VALUE_THRESHOLD,
+        failure_threshold: int = 3,
+        cooldown_seconds: float = 300.0,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.ops_dir = self.repo_root / ".ops"
+        self.install_root = NativeBinaryInstaller.default_bin_root(install_root)
+        self.breaker_path = (
+            Path(breaker_path)
+            if breaker_path is not None
+            else self.ops_dir / "native_circuit_breaker.json"
+        )
+        self.verdict_path = (
+            Path(verdict_path)
+            if verdict_path is not None
+            else self.ops_dir / "native_cutover_verdict.json"
+        )
+        self.ledger_path = (
+            Path(ledger_path)
+            if ledger_path is not None
+            else self.ops_dir / "capability_ledger.jsonl"
+        )
+        self.e_value_threshold = float(e_value_threshold)
+        self.installer = NativeBinaryInstaller(install_root=self.install_root)
+        self.breaker = NativeCircuitBreaker(
+            self.breaker_path,
+            failure_threshold=failure_threshold,
+            cooldown_seconds=cooldown_seconds,
+        )
+        self.gate = OracleCutoverGate(
+            self.repo_root,
+            e_value_threshold=self.e_value_threshold,
+        )
+
+    def _safe_host_platform(self) -> str:
+        try:
+            return resolve_host_platform()
+        except ValueError as exc:
+            return f"unsupported:{exc}"
+
+    def _rewrite_safe(
+        self,
+        hooks_json_path: Path | str,
+        *,
+        mode: str,
+        native_hooks_exe: Path | str | None = None,
+        python_exe: str = "python",
+        backup_path: Path | str | None = None,
+        template_path: Path | str | None = None,
+    ) -> dict[str, Any] | None:
+        target = Path(hooks_json_path)
+        source = Path(template_path) if template_path is not None else target
+        if not source.is_file():
+            return None
+        res = rewrite_hooks_json(
+            target,
+            mode=mode,
+            native_hooks_exe=native_hooks_exe,
+            template_path=template_path,
+            python_exe=python_exe,
+            backup_path=backup_path,
+        )
+        return res.to_dict()
+
+    def install_and_verify(
+        self,
+        *,
+        dist_dir: Path | str,
+        version: str,
+        platform_name: str | None = None,
+        targets: Sequence[str] | None = None,
+        smoke_test: bool = True,
+        check_abi: bool = True,
+    ) -> InstallResult:
+        """Install native binaries from ``dist_dir`` and re-verify SHA-256 and host ABI."""
+        result = self.installer.install_from_dist(
+            dist_dir,
+            version,
+            platform_name=platform_name,
+            targets=targets,
+            smoke_test=smoke_test,
+            check_abi=check_abi,
+        )
+        if not result.ok:
+            return result
+
+        selected_targets = tuple(targets) if targets is not None else tuple(NATIVE_TARGETS)
+        verifications = self.installer.verify_installed(
+            version,
+            platform_name=result.platform,
+            targets=selected_targets,
+        )
+        for target_name, vr in verifications.items():
+            if not vr.verified:
+                return InstallResult(
+                    ok=False,
+                    version=result.version,
+                    platform=result.platform,
+                    install_dir=result.install_dir,
+                    installed_binaries=result.installed_binaries,
+                    verified_hashes=result.verified_hashes,
+                    sha256sums_path=result.sha256sums_path,
+                    manifest_path=result.manifest_path,
+                    smoke_results=result.smoke_results,
+                    abi_preflight=result.abi_preflight,
+                    reason=f"post_install_verify_failed:{target_name}:{vr.reason}",
+                    rolled_back=False,
+                )
+
+        abi_details: dict[str, dict[str, Any]] = {}
+        if check_abi:
+            for target_name in selected_targets:
+                bin_path_str = result.installed_binaries.get(target_name)
+                if not bin_path_str:
+                    return InstallResult(
+                        ok=False,
+                        version=result.version,
+                        platform=result.platform,
+                        install_dir=result.install_dir,
+                        installed_binaries=result.installed_binaries,
+                        verified_hashes=result.verified_hashes,
+                        sha256sums_path=result.sha256sums_path,
+                        manifest_path=result.manifest_path,
+                        smoke_results=result.smoke_results,
+                        abi_preflight=result.abi_preflight,
+                        reason=f"post_install_missing_binary:{target_name}",
+                        rolled_back=False,
+                    )
+                abi_res = check_host_abi_preflight(
+                    Path(bin_path_str),
+                    platform_name=result.platform,
+                )
+                abi_details[target_name] = abi_res.to_dict()
+                if not abi_res.ok:
+                    return InstallResult(
+                        ok=False,
+                        version=result.version,
+                        platform=result.platform,
+                        install_dir=result.install_dir,
+                        installed_binaries=result.installed_binaries,
+                        verified_hashes=result.verified_hashes,
+                        sha256sums_path=result.sha256sums_path,
+                        manifest_path=result.manifest_path,
+                        smoke_results=result.smoke_results,
+                        abi_preflight={
+                            "ok": False,
+                            "platform": result.platform,
+                            "targets": abi_details,
+                        },
+                        reason=f"post_install_abi_failed:{target_name}:{abi_res.reason}",
+                        rolled_back=False,
+                    )
+
+        return InstallResult(
+            ok=True,
+            version=result.version,
+            platform=result.platform,
+            install_dir=result.install_dir,
+            installed_binaries=result.installed_binaries,
+            verified_hashes=result.verified_hashes,
+            sha256sums_path=result.sha256sums_path,
+            manifest_path=result.manifest_path,
+            smoke_results=result.smoke_results,
+            abi_preflight=(
+                {
+                    "ok": True,
+                    "platform": result.platform,
+                    "targets": abi_details,
+                }
+                if check_abi
+                else result.abi_preflight
+            ),
+            reason="installed_and_verified",
+            rolled_back=False,
+        )
+
+    def evaluate_oracle(
+        self,
+        *,
+        binaries: Mapping[str, Path | str],
+        release_tag: str = "unreleased",
+        commit_sha: str = "unknown",
+        signing_key: bytes | str | None = None,
+        warmup_runs: int | None = None,
+        measured_runs: int | None = None,
+        limit: int | None = None,
+        check_formal_proofs: bool = True,
+        receipt_path: Path | str | None = None,
+    ) -> CutoverGateSummary:
+        """Evaluate candidate binaries against ``OracleCutoverGate`` and persist receipt."""
+        summary = self.gate.evaluate_all(
+            binaries,
+            release_tag=release_tag,
+            commit_sha=commit_sha,
+            signing_key=signing_key,
+            warmup_runs=warmup_runs,
+            measured_runs=measured_runs,
+            limit=limit,
+            check_formal_proofs=check_formal_proofs,
+        )
+        dest = Path(receipt_path) if receipt_path is not None else self.verdict_path
+        self.gate.write_verdict_receipt(summary, dest)
+        return summary
+
+    def _fail_closed_activate(
+        self,
+        *,
+        hooks_json_path: Path | str,
+        fallback_mode: str,
+        reason: str,
+        target: str,
+        binary_path: str | None,
+        binary_sha256: str,
+        checks: dict[str, Any],
+        elapsed_ms: float,
+        python_exe: str,
+        backup_path: Path | str | None,
+        template_path: Path | str | None,
+        trip_breaker: bool = False,
+    ) -> dict[str, Any]:
+        if trip_breaker:
+            self.breaker.trip_open(target, reason)
+        rewrite_dict = self._rewrite_safe(
+            hooks_json_path,
+            mode=fallback_mode,
+            python_exe=python_exe,
+            backup_path=backup_path,
+            template_path=template_path,
+        )
+        record_native_invocation(
+            self.repo_root,
+            target=target,
+            phase="activate",
+            used_native=False,
+            elapsed_ms=elapsed_ms,
+            binary_sha256=binary_sha256,
+            fallback_reason=reason,
+            ledger_path=self.ledger_path,
+        )
+        return {
+            "ok": False,
+            "activated": False,
+            "mode": fallback_mode,
+            "fallback_used": True,
+            "reason": reason,
+            "target": target,
+            "binary_path": binary_path,
+            "binary_sha256": binary_sha256 or None,
+            "rewrite": rewrite_dict,
+            "checks": checks,
+        }
+
+    def activate_default_on(
+        self,
+        *,
+        hooks_json_path: Path | str,
+        binaries: Mapping[str, Path | str] | None = None,
+        version: str | None = None,
+        verdict_summary: CutoverGateSummary | None = None,
+        receipt_path: Path | str | None = None,
+        expected_binary_hashes: Mapping[str, str] | None = None,
+        signing_key: bytes | str | None = None,
+        mode: str = "native_direct",
+        fallback_mode: str = "python_fallback",
+        target: str = "hooks",
+        python_exe: str = "python",
+        backup_path: Path | str | None = None,
+        template_path: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Fail-closed activation of native hooks in ``hooks_json_path``."""
+        t0 = time.perf_counter()
+        if fallback_mode not in _FALLBACK_MODES:
+            raise ValueError(
+                f"Invalid fallback_mode {fallback_mode!r}; expected one of {sorted(_FALLBACK_MODES)}"
+            )
+
+        checks: dict[str, Any] = {}
+
+        if mode == "python_fallback":
+            checks["mode"] = {"ok": True, "mode": mode}
+            rewrite_dict = self._rewrite_safe(
+                hooks_json_path,
+                mode="python_fallback",
+                python_exe=python_exe,
+                backup_path=backup_path,
+                template_path=template_path,
+            )
+            record_native_invocation(
+                self.repo_root,
+                target=target,
+                phase="activate",
+                used_native=False,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                fallback_reason="explicit_python_fallback",
+                ledger_path=self.ledger_path,
+            )
+            return {
+                "ok": rewrite_dict is not None,
+                "activated": False,
+                "mode": "python_fallback",
+                "fallback_used": True,
+                "reason": "explicit_python_fallback" if rewrite_dict is not None else "hooks_json_missing",
+                "target": target,
+                "binary_path": None,
+                "binary_sha256": None,
+                "rewrite": rewrite_dict,
+                "checks": checks,
+            }
+
+        if mode not in _NATIVE_MODES or mode not in VALID_HOOK_MODES:
+            checks["mode"] = {"ok": False, "mode": mode}
+            return self._fail_closed_activate(
+                hooks_json_path=hooks_json_path,
+                fallback_mode=fallback_mode,
+                reason=f"invalid_mode:{mode}",
+                target=target,
+                binary_path=None,
+                binary_sha256="",
+                checks=checks,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                python_exe=python_exe,
+                backup_path=backup_path,
+                template_path=template_path,
+            )
+        checks["mode"] = {"ok": True, "mode": mode}
+
+        breaker_allowed = self.breaker.allow_native(target)
+        breaker_state = self.breaker.get_state(target)
+        checks["circuit_breaker"] = {
+            "ok": breaker_allowed,
+            "state": breaker_state.state.value,
+            "failure_count": breaker_state.failure_count,
+            "last_failure_reason": breaker_state.last_failure_reason,
+        }
+        if not breaker_allowed:
+            return self._fail_closed_activate(
+                hooks_json_path=hooks_json_path,
+                fallback_mode=fallback_mode,
+                reason=f"circuit_breaker_{breaker_state.state.value.lower()}",
+                target=target,
+                binary_path=None,
+                binary_sha256="",
+                checks=checks,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                python_exe=python_exe,
+                backup_path=backup_path,
+                template_path=template_path,
+            )
+
+        # Resolve and SHA-256 verify binary
+        hooks_exe: Path | None = None
+        actual_sha256 = ""
+        if binaries is not None and target in binaries:
+            candidate = Path(binaries[target])
+            if not candidate.is_file():
+                checks["binary_verification"] = {
+                    "ok": False,
+                    "tampered": False,
+                    "reason": "binary_absent",
+                    "binary_path": str(candidate),
+                }
+                return self._fail_closed_activate(
+                    hooks_json_path=hooks_json_path,
+                    fallback_mode=fallback_mode,
+                    reason="binary_absent",
+                    target=target,
+                    binary_path=str(candidate),
+                    binary_sha256="",
+                    checks=checks,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    python_exe=python_exe,
+                    backup_path=backup_path,
+                    template_path=template_path,
+                )
+
+            sibling_sums = candidate.parent / SHA256SUMS_FILENAME
+            sibling_manifest = candidate.parent / MANIFEST_FILENAME
+            exp_hash = (
+                str(expected_binary_hashes[target]).strip().lower()
+                if expected_binary_hashes and target in expected_binary_hashes
+                else None
+            )
+            if sibling_sums.is_file() or sibling_manifest.is_file() or exp_hash is not None:
+                vr = verify_binary_sha256(
+                    candidate,
+                    expected_sha256=exp_hash,
+                    sha256sums_path=sibling_sums if sibling_sums.is_file() else None,
+                    manifest_path=sibling_manifest if sibling_manifest.is_file() else None,
+                    target=target,
+                )
+                checks["binary_verification"] = vr.to_dict()
+                if not vr.verified:
+                    return self._fail_closed_activate(
+                        hooks_json_path=hooks_json_path,
+                        fallback_mode=fallback_mode,
+                        reason=f"binary_verification_failed:{vr.reason}",
+                        target=target,
+                        binary_path=str(candidate),
+                        binary_sha256=vr.actual_sha256 or "",
+                        checks=checks,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        python_exe=python_exe,
+                        backup_path=backup_path,
+                        template_path=template_path,
+                        trip_breaker=vr.tampered,
+                    )
+                actual_sha256 = vr.actual_sha256 or ""
+            else:
+                actual_sha256 = sha256_file(candidate)
+                checks["binary_verification"] = {
+                    "verified": True,
+                    "tampered": False,
+                    "target": target,
+                    "binary_path": str(candidate),
+                    "actual_sha256": actual_sha256,
+                    "reason": "computed_for_verdict_check",
+                }
+            hooks_exe = candidate
+        else:
+            resolved_path, vr = self.installer.resolve_verified_binary(
+                target,
+                version=version,
+            )
+            checks["binary_verification"] = vr.to_dict()
+            if resolved_path is None or not vr.verified:
+                return self._fail_closed_activate(
+                    hooks_json_path=hooks_json_path,
+                    fallback_mode=fallback_mode,
+                    reason=f"binary_verification_failed:{vr.reason}",
+                    target=target,
+                    binary_path=vr.binary_path,
+                    binary_sha256=vr.actual_sha256 or "",
+                    checks=checks,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    python_exe=python_exe,
+                    backup_path=backup_path,
+                    template_path=template_path,
+                    trip_breaker=vr.tampered,
+                )
+            actual_sha256 = vr.actual_sha256 or ""
+            if expected_binary_hashes and target in expected_binary_hashes:
+                exp_hash = str(expected_binary_hashes[target]).strip().lower()
+                if not hmac.compare_digest(actual_sha256.lower(), exp_hash):
+                    checks["expected_hash_match"] = {
+                        "ok": False,
+                        "expected": exp_hash,
+                        "actual": actual_sha256,
+                    }
+                    return self._fail_closed_activate(
+                        hooks_json_path=hooks_json_path,
+                        fallback_mode=fallback_mode,
+                        reason="expected_binary_hash_mismatch",
+                        target=target,
+                        binary_path=str(resolved_path),
+                        binary_sha256=actual_sha256,
+                        checks=checks,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        python_exe=python_exe,
+                        backup_path=backup_path,
+                        template_path=template_path,
+                        trip_breaker=True,
+                    )
+            hooks_exe = resolved_path
+
+        # Host ABI preflight
+        abi_res = check_host_abi_preflight(hooks_exe)
+        checks["abi_preflight"] = abi_res.to_dict()
+        if not abi_res.ok:
+            return self._fail_closed_activate(
+                hooks_json_path=hooks_json_path,
+                fallback_mode=fallback_mode,
+                reason=f"abi_preflight_failed:{abi_res.reason}",
+                target=target,
+                binary_path=str(hooks_exe),
+                binary_sha256=actual_sha256,
+                checks=checks,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                python_exe=python_exe,
+                backup_path=backup_path,
+                template_path=template_path,
+            )
+
+        # Oracle verdict check
+        if verdict_summary is not None:
+            hash_ok = True
+            hash_reason = "ok"
+            if target not in verdict_summary.binary_hashes:
+                hash_ok = False
+                hash_reason = f"verdict_binary_hash_missing:{target}"
+            else:
+                verdict_hash = str(verdict_summary.binary_hashes[target]).strip().lower()
+                if not hmac.compare_digest(verdict_hash, actual_sha256.lower()):
+                    hash_ok = False
+                    hash_reason = f"verdict_binary_hash_mismatch:{target}"
+            checks["oracle_verdict"] = {
+                "ok": bool(verdict_summary.promoted and hash_ok),
+                "promoted": bool(verdict_summary.promoted),
+                "receipt_sha256": verdict_summary.receipt_sha256,
+                "reasons": list(verdict_summary.reasons),
+                "hash_match": hash_ok,
+                "reason": "ok" if (verdict_summary.promoted and hash_ok) else (
+                    hash_reason if not hash_ok else "oracle_verdict_rejected"
+                ),
+            }
+            if not hash_ok:
+                return self._fail_closed_activate(
+                    hooks_json_path=hooks_json_path,
+                    fallback_mode=fallback_mode,
+                    reason=hash_reason,
+                    target=target,
+                    binary_path=str(hooks_exe),
+                    binary_sha256=actual_sha256,
+                    checks=checks,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    python_exe=python_exe,
+                    backup_path=backup_path,
+                    template_path=template_path,
+                    trip_breaker=True,
+                )
+            if not verdict_summary.promoted:
+                return self._fail_closed_activate(
+                    hooks_json_path=hooks_json_path,
+                    fallback_mode=fallback_mode,
+                    reason="oracle_verdict_not_promoted",
+                    target=target,
+                    binary_path=str(hooks_exe),
+                    binary_sha256=actual_sha256,
+                    checks=checks,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    python_exe=python_exe,
+                    backup_path=backup_path,
+                    template_path=template_path,
+                )
+        else:
+            rpath = Path(receipt_path) if receipt_path is not None else self.verdict_path
+            exp_map = dict(expected_binary_hashes) if expected_binary_hashes else {}
+            if target not in exp_map and actual_sha256:
+                exp_map[target] = actual_sha256
+            receipt_check = self.gate.load_and_verify_verdict_receipt(
+                rpath,
+                expected_binary_hashes=exp_map or None,
+                signing_key=signing_key,
+            )
+            checks["oracle_verdict"] = {
+                "ok": bool(receipt_check.get("ok") and receipt_check.get("promoted")),
+                "receipt_ok": bool(receipt_check.get("ok")),
+                "promoted": bool(receipt_check.get("promoted")),
+                "receipt_sha256": receipt_check.get("receipt_sha256", ""),
+                "reason": receipt_check.get("reason", ""),
+                "receipt_path": str(rpath),
+            }
+            if not receipt_check.get("ok"):
+                trip = "hash_mismatch" in str(receipt_check.get("reason", ""))
+                return self._fail_closed_activate(
+                    hooks_json_path=hooks_json_path,
+                    fallback_mode=fallback_mode,
+                    reason=f"verdict_receipt_invalid:{receipt_check.get('reason')}",
+                    target=target,
+                    binary_path=str(hooks_exe),
+                    binary_sha256=actual_sha256,
+                    checks=checks,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    python_exe=python_exe,
+                    backup_path=backup_path,
+                    template_path=template_path,
+                    trip_breaker=trip,
+                )
+            if not receipt_check.get("promoted"):
+                return self._fail_closed_activate(
+                    hooks_json_path=hooks_json_path,
+                    fallback_mode=fallback_mode,
+                    reason="oracle_verdict_not_promoted",
+                    target=target,
+                    binary_path=str(hooks_exe),
+                    binary_sha256=actual_sha256,
+                    checks=checks,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    python_exe=python_exe,
+                    backup_path=backup_path,
+                    template_path=template_path,
+                )
+
+        # All fail-closed gates passed -> rewrite hooks.json and log native activation
+        rewrite_dict = self._rewrite_safe(
+            hooks_json_path,
+            mode=mode,
+            native_hooks_exe=hooks_exe if mode == "native_direct" else None,
+            python_exe=python_exe,
+            backup_path=backup_path,
+            template_path=template_path,
+        )
+        if rewrite_dict is None:
+            return self._fail_closed_activate(
+                hooks_json_path=hooks_json_path,
+                fallback_mode=fallback_mode,
+                reason="hooks_json_missing",
+                target=target,
+                binary_path=str(hooks_exe),
+                binary_sha256=actual_sha256,
+                checks=checks,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                python_exe=python_exe,
+                backup_path=backup_path,
+                template_path=template_path,
+            )
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        record_native_invocation(
+            self.repo_root,
+            target=target,
+            phase="activate",
+            used_native=True,
+            elapsed_ms=elapsed_ms,
+            binary_sha256=actual_sha256,
+            ledger_path=self.ledger_path,
+        )
+        return {
+            "ok": True,
+            "activated": True,
+            "mode": mode,
+            "fallback_used": False,
+            "reason": "activated",
+            "target": target,
+            "binary_path": str(hooks_exe),
+            "binary_sha256": actual_sha256,
+            "rewrite": rewrite_dict,
+            "checks": checks,
+        }
+
+    def rollback_to_python(
+        self,
+        *,
+        hooks_json_path: Path | str,
+        reason: str = "manual_rollback",
+        target: str = "hooks",
+        mode: str = "python_fallback",
+        python_exe: str = "python",
+        backup_path: Path | str | None = None,
+        template_path: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Trip the circuit breaker OPEN and rewrite ``hooks_json_path`` back to Python/shim."""
+        t0 = time.perf_counter()
+        if mode not in _FALLBACK_MODES:
+            raise ValueError(
+                f"Invalid rollback mode {mode!r}; expected one of {sorted(_FALLBACK_MODES)}"
+            )
+        breaker_state = self.breaker.trip_open(target, reason)
+        rewrite_dict = self._rewrite_safe(
+            hooks_json_path,
+            mode=mode,
+            python_exe=python_exe,
+            backup_path=backup_path,
+            template_path=template_path,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        record_native_invocation(
+            self.repo_root,
+            target=target,
+            phase="rollback",
+            used_native=False,
+            elapsed_ms=elapsed_ms,
+            fallback_reason=reason,
+            ledger_path=self.ledger_path,
+        )
+        return {
+            "ok": True,
+            "rolled_back": True,
+            "mode": mode,
+            "target": target,
+            "reason": reason,
+            "breaker_state": breaker_state.to_dict(),
+            "rewrite": rewrite_dict,
+        }
+
+    def status(
+        self,
+        *,
+        hooks_json_path: Path | str | None = None,
+        version: str | None = None,
+    ) -> dict[str, Any]:
+        """Return unified JSON-serializable status for the native cutover subsystem."""
+        platform_name = self._safe_host_platform()
+        selected_version = version or self.installer._discover_latest_version()
+        installed_info: dict[str, Any] = {
+            "version": selected_version,
+            "verified": False,
+            "targets": {},
+        }
+        if selected_version is not None and not platform_name.startswith("unsupported:"):
+            checks = self.installer.verify_installed(
+                selected_version,
+                platform_name=platform_name,
+                targets=NATIVE_TARGETS,
+            )
+            installed_info["targets"] = {k: v.to_dict() for k, v in checks.items()}
+            installed_info["verified"] = bool(checks) and all(v.verified for v in checks.values())
+
+        verdict_info: dict[str, Any] | None = None
+        if self.verdict_path.is_file():
+            loaded = self.gate.load_and_verify_verdict_receipt(self.verdict_path)
+            summary = loaded.get("summary") if isinstance(loaded.get("summary"), dict) else {}
+            verdict_info = {
+                "path": str(self.verdict_path),
+                "ok": bool(loaded.get("ok")),
+                "promoted": bool(loaded.get("promoted")),
+                "reason": str(loaded.get("reason", "")),
+                "receipt_sha256": str(loaded.get("receipt_sha256", "")),
+                "release_tag": summary.get("release_tag"),
+                "commit_sha": summary.get("commit_sha"),
+                "evaluated_utc": summary.get("evaluated_utc"),
+            }
+
+        hooks_info = (
+            detect_hooks_mode(hooks_json_path) if hooks_json_path is not None else None
+        )
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "repo_root": str(self.repo_root),
+            "platform": platform_name,
+            "install_root": str(self.install_root),
+            "installed": installed_info,
+            "breaker": self.breaker.snapshot(),
+            "hooks": hooks_info,
+            "verdict": verdict_info,
+            "ledger": summarize_native_ledger(self.repo_root, ledger_path=self.ledger_path),
+        }

@@ -1,0 +1,1021 @@
+"""Fail-closed Native Blood hook shim with live SHA-256 verification.
+
+Pure Python 3.10+ stdlib only, zero PYTHONPATH required, python -B / -I safe,
+LF line endings, zero hardcoded usernames or machine-local paths.
+
+CLI:
+  python ./hooks/native_hook_shim.py <pre-tool-use|post-tool-use|pre-invocation|safety>
+    [--native-bin PATH] [--sha256sums PATH] [--repo-root PATH]
+    [--breaker-path PATH] [--ledger-path PATH] [--hooks-json PATH]
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import types
+from typing import Any
+import uuid
+
+_HOOKS_DIR = Path(__file__).resolve().parent
+_MODULE_CACHE: dict[str, Any] = {}
+
+_VALID_PHASES: tuple[str, ...] = (
+    "pre-tool-use",
+    "post-tool-use",
+    "pre-invocation",
+    "safety",
+)
+
+_PHASE_TO_PY_SCRIPT: dict[str, str] = {
+    "pre-tool-use": "pre_tool_use_dispatcher.py",
+    "post-tool-use": "post_tool_use_dispatcher.py",
+    "pre-invocation": "pre_invocation_dispatcher.py",
+    "safety": "guard_universal_safety.py",
+}
+
+_TRUTHY_ENV: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_NATIVE_TIMEOUT_S = 4.5
+_DEFAULT_COOLDOWN_SECONDS = 300
+_MAX_CONSECUTIVE_FAILURES = 3
+_PYTHON_BASELINE_MS = 120.0
+_CAPABILITY_ID = "native_blood.hooks"
+_TARGET_NAME = "hooks"
+_MANIFEST_FILENAME = "fractalpus-native-SHA256SUMS.txt"
+
+_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+[* ]?(.+?)\s*$")
+_VERSION_PART_RE = re.compile(r"\d+")
+_SHIM_CMD_RE = re.compile(
+    r"(?P<prefix>.*?)(?P<shim>[^\s'\"]*native_hook_shim\.py['\"]?)\s+"
+    r"(?P<phase>pre-tool-use|post-tool-use|pre-invocation|safety)"
+    r"(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_NATIVE_DIRECT_CMD_RE = re.compile(
+    r"^\s*(?:\"[^\"]*fractalpus-hooks(?:\.exe)?\"|'[^']*fractalpus-hooks(?:\.exe)?'|[^\s'\"]*fractalpus-hooks(?:\.exe)?)\s+"
+    r"(?P<phase>pre-tool-use|post-tool-use|pre-invocation|safety)(?:\s+.*)?$",
+    re.IGNORECASE,
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _redact_single_line(text: str, max_len: int = 220) -> str:
+    cleaned = " ".join(str(text).splitlines()).strip()
+    if len(cleaned) > max_len:
+        return cleaned[: max(0, max_len - 3)] + "..."
+    return cleaned
+
+
+def _log_stderr(detail: str) -> None:
+    try:
+        sys.stderr.write(f"[native_hook_shim] {_redact_single_line(detail)}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _emit_json_str(text: str) -> None:
+    out = text.strip() + "\n"
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(out.encode("utf-8"))
+        buf.flush()
+    else:
+        sys.stdout.write(out)
+        sys.stdout.flush()
+
+
+def _emit_json_obj(payload: dict[str, Any]) -> None:
+    _emit_json_str(json.dumps(payload, ensure_ascii=False))
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(data)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, str(path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, encoded)
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        if not path.is_file():
+            return None
+        raw = path.read_text(encoding="utf-8-sig")
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _ensure_hooks_package() -> None:
+    if "hooks" not in sys.modules:
+        hooks_pkg = types.ModuleType("hooks")
+        hooks_pkg.__path__ = [str(_HOOKS_DIR)]  # type: ignore[attr-defined]
+        hooks_pkg.__package__ = "hooks"
+        sys.modules["hooks"] = hooks_pkg
+
+
+def _load_sibling_module(name: str) -> Any:
+    """Load a sibling module from `hooks/` without mutating `sys.path`."""
+    cached = _MODULE_CACHE.get(name)
+    if cached is not None:
+        return cached
+    _ensure_hooks_package()
+    module_path = _HOOKS_DIR / f"{name}.py"
+    cache_key = f"hooks.{name}"
+    existing = sys.modules.get(cache_key)
+    if existing is not None and getattr(existing, "__file__", None):
+        try:
+            if Path(existing.__file__).resolve() == module_path.resolve():
+                _MODULE_CACHE[name] = existing
+                return existing
+        except OSError:
+            pass
+    spec = importlib.util.spec_from_file_location(cache_key, str(module_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load sibling hook module {name!r} from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[cache_key] = module
+    setattr(sys.modules["hooks"], name, module)
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(cache_key, None)
+        raise
+    _MODULE_CACHE[name] = module
+    return module
+
+
+def _detect_codex_or_claude_bytes(raw_bytes: bytes) -> bool:
+    """Best-effort detection of Codex/Claude payloads for catastrophic fail-closed formatting."""
+    if not raw_bytes:
+        return False
+    try:
+        text = raw_bytes.decode("utf-8", errors="ignore")
+    except Exception:
+        return False
+    try:
+        obj = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        low = text.lower()
+        return any(
+            marker in low
+            for marker in (
+                '"codex"',
+                '"turn_id"',
+                '"hook_event_name"',
+                '"claude_code"',
+                '"permission_mode"',
+            )
+        )
+    if not isinstance(obj, dict):
+        return False
+    if "toolCall" in obj or "toolResult" in obj or "conversationId" in obj:
+        return False
+    for marker_key in ("harness", "client", "source"):
+        val = obj.get(marker_key)
+        if isinstance(val, str):
+            low_val = val.strip().lower()
+            if "codex" in low_val or "claude" in low_val:
+                return True
+    if any(
+        k in obj
+        for k in (
+            "codex",
+            "turn_id",
+            "hook_event_name",
+            "claude_code",
+            "claude_code_version",
+            "permission_mode",
+        )
+    ):
+        return True
+    if any(isinstance(k, str) and (k.startswith("codex_") or k.startswith("claude_")) for k in obj):
+        return True
+    return False
+
+
+def _catastrophic_deny(reason: str, *, is_codex_or_claude: bool) -> dict[str, Any]:
+    msg = f"[NATIVE-HOOK-SHIM] FAIL-CLOSED: {_redact_single_line(reason, max_len=240)}"
+    resp: dict[str, Any] = {
+        "decision": "deny",
+        "reason": msg,
+    }
+    if is_codex_or_claude:
+        resp["hookSpecificOutput"] = {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": msg,
+        }
+    return resp
+
+
+def _is_breaker_open(breaker_path: Path) -> bool:
+    data = _read_json_dict(breaker_path)
+    if not data:
+        return False
+    now = datetime.now(timezone.utc)
+
+    def _entry_open(entry: dict[str, Any]) -> bool:
+        state = str(entry.get("state") or "").strip().upper()
+        if state != "OPEN":
+            return False
+        cooldown_until = _parse_iso_timestamp(entry.get("cooldown_until"))
+        if cooldown_until is None:
+            return True
+        return now < cooldown_until
+
+    if _entry_open(data):
+        return True
+
+    targets = data.get("targets")
+    if isinstance(targets, dict):
+        hooks_entry = targets.get(_TARGET_NAME)
+        if isinstance(hooks_entry, dict) and _entry_open(hooks_entry):
+            return True
+    return False
+
+
+def _trip_breaker_open(
+    breaker_path: Path,
+    *,
+    reason: str,
+    consecutive_failures: int = _MAX_CONSECUTIVE_FAILURES,
+    cooldown_seconds: int = _DEFAULT_COOLDOWN_SECONDS,
+) -> None:
+    try:
+        existing = _read_json_dict(breaker_path) or {}
+        now = datetime.now(timezone.utc)
+        opened_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        cooldown_until = (now + timedelta(seconds=cooldown_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        hooks_state = {
+            "state": "OPEN",
+            "reason": reason,
+            "consecutive_failures": consecutive_failures,
+            "opened_at": opened_at,
+            "cooldown_seconds": cooldown_seconds,
+            "cooldown_until": cooldown_until,
+        }
+
+        updated = dict(existing)
+        updated.update(hooks_state)
+        targets = updated.get("targets")
+        if isinstance(targets, dict):
+            new_targets = dict(targets)
+        else:
+            new_targets = {}
+        new_targets[_TARGET_NAME] = dict(hooks_state)
+        updated["targets"] = new_targets
+        _atomic_write_json(breaker_path, updated)
+    except Exception as exc:
+        _log_stderr(f"breaker write failed: {type(exc).__name__}: {exc}")
+
+
+def _record_breaker_failure(breaker_path: Path, *, reason: str) -> None:
+    try:
+        existing = _read_json_dict(breaker_path) or {}
+        targets = existing.get("targets")
+        hooks_existing = targets.get(_TARGET_NAME) if isinstance(targets, dict) else None
+        base_entry = hooks_existing if isinstance(hooks_existing, dict) else existing
+        try:
+            prev_failures = int(base_entry.get("consecutive_failures") or 0)
+        except (TypeError, ValueError):
+            prev_failures = 0
+        failures = prev_failures + 1
+
+        if failures >= _MAX_CONSECUTIVE_FAILURES:
+            _trip_breaker_open(
+                breaker_path,
+                reason=reason,
+                consecutive_failures=failures,
+                cooldown_seconds=_DEFAULT_COOLDOWN_SECONDS,
+            )
+            return
+
+        now_iso = _utc_now_iso()
+        hooks_state: dict[str, Any] = {
+            "state": "CLOSED",
+            "reason": reason,
+            "consecutive_failures": failures,
+            "last_failure_at": now_iso,
+        }
+        updated = dict(existing)
+        updated.update(hooks_state)
+        new_targets = dict(targets) if isinstance(targets, dict) else {}
+        new_targets[_TARGET_NAME] = dict(hooks_state)
+        updated["targets"] = new_targets
+        _atomic_write_json(breaker_path, updated)
+    except Exception as exc:
+        _log_stderr(f"breaker failure record failed: {type(exc).__name__}: {exc}")
+
+
+def _append_ledger_events(
+    ledger_path: Path,
+    *,
+    phase: str,
+    outcome_stage: str,
+    provenance: dict[str, Any],
+) -> None:
+    """Append `invoked` + outcome records matching capability_discovery ledger schema."""
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        exec_id = f"exec_{uuid.uuid4().hex[:16]}"
+        invoked_id = f"evt_{uuid.uuid4().hex[:16]}"
+        outcome_id = f"evt_{uuid.uuid4().hex[:16]}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        invoked_rec = {
+            "schema_version": "1.0",
+            "event_id": invoked_id,
+            "execution_id": exec_id,
+            "parent_event_id": None,
+            "capability_id": _CAPABILITY_ID,
+            "stage": "invoked",
+            "state": "invoked",
+            "provenance": {"target": _TARGET_NAME, "phase": phase},
+            "timestamp": now_iso,
+        }
+        outcome_prov = {"target": _TARGET_NAME, "phase": phase}
+        outcome_prov.update(provenance)
+        outcome_rec = {
+            "schema_version": "1.0",
+            "event_id": outcome_id,
+            "execution_id": exec_id,
+            "parent_event_id": invoked_id,
+            "capability_id": _CAPABILITY_ID,
+            "stage": outcome_stage,
+            "state": outcome_stage,
+            "provenance": outcome_prov,
+            "timestamp": now_iso,
+        }
+        blob = (
+            json.dumps(invoked_rec, sort_keys=True)
+            + "\n"
+            + json.dumps(outcome_rec, sort_keys=True)
+            + "\n"
+        ).encode("utf-8")
+        with open(ledger_path, "ab") as fh:
+            fh.write(blob)
+            fh.flush()
+    except Exception as exc:
+        _log_stderr(f"ledger append skipped: {type(exc).__name__}: {exc}")
+
+
+def _version_sort_key(name: str) -> tuple[int, tuple[int, ...], str]:
+    cleaned = name.strip().lstrip("vV")
+    nums = tuple(int(part) for part in _VERSION_PART_RE.findall(cleaned))
+    if nums:
+        return (1, nums, name)
+    return (0, (), name)
+
+
+def _binary_candidates() -> tuple[str, ...]:
+    if os.name == "nt":
+        return ("fractalpus-hooks.exe", "fractalpus-hooks")
+    return ("fractalpus-hooks", "fractalpus-hooks.exe")
+
+
+def _resolve_native_binary(cli_native_bin: str | None) -> Path | None:
+    if cli_native_bin and cli_native_bin.strip():
+        candidate = Path(cli_native_bin.strip()).expanduser()
+        return candidate if candidate.is_file() else None
+
+    env_bin = os.environ.get("FRACTALPUS_NATIVE_HOOKS_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin).expanduser()
+        return candidate if candidate.is_file() else None
+
+    env_dir = os.environ.get("FRACTALPUS_NATIVE_BIN_DIR", "").strip()
+    if env_dir:
+        base_dir = Path(env_dir).expanduser()
+    else:
+        base_dir = Path.home() / ".config" / "fractalpus" / "bin"
+
+    if not base_dir.is_dir():
+        return None
+
+    names = _binary_candidates()
+    version_dirs: list[tuple[tuple[int, tuple[int, ...], str], Path]] = []
+    try:
+        for entry in base_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            for bin_name in names:
+                cand = entry / bin_name
+                if cand.is_file():
+                    version_dirs.append((_version_sort_key(entry.name), cand))
+                    break
+    except OSError:
+        return None
+
+    if version_dirs:
+        version_dirs.sort(key=lambda item: item[0], reverse=True)
+        return version_dirs[0][1]
+
+    for bin_name in names:
+        direct = base_dir / bin_name
+        if direct.is_file():
+            return direct
+    return None
+
+
+def _parse_sha256sums(manifest_path: Path) -> tuple[dict[str, str] | None, str | None]:
+    """Parse a standard SHA256SUMS file, rejecting traversal and conflicting duplicates."""
+    try:
+        if not manifest_path.is_file():
+            return None, "manifest_missing"
+        text = manifest_path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None, "manifest_unreadable"
+
+    entries: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _SHA256_LINE_RE.match(line)
+        if not match:
+            return None, "manifest_malformed"
+        digest = match.group(1).lower()
+        filename = match.group(2).strip()
+        if (
+            not filename
+            or ".." in filename
+            or "/" in filename
+            or "\\" in filename
+            or Path(filename).name != filename
+        ):
+            return None, "manifest_path_traversal"
+        existing = entries.get(filename)
+        if existing is not None and not hmac.compare_digest(existing, digest):
+            return None, "manifest_conflicting_duplicate"
+        entries[filename] = digest
+    return entries, None
+
+
+def _compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _verify_native_binary_sha256(
+    native_bin: Path,
+    cli_sha256sums: str | None,
+) -> tuple[bool, str | None, str | None]:
+    """Return (ok, actual_sha256, failure_detail)."""
+    manifest_path = (
+        Path(cli_sha256sums.strip()).expanduser()
+        if cli_sha256sums and cli_sha256sums.strip()
+        else native_bin.parent / _MANIFEST_FILENAME
+    )
+    entries, parse_err = _parse_sha256sums(manifest_path)
+    if entries is None:
+        return False, None, parse_err or "manifest_invalid"
+
+    expected = entries.get(native_bin.name)
+    if expected is None and os.name == "nt":
+        target_low = native_bin.name.lower()
+        matches = [v for k, v in entries.items() if k.lower() == target_low]
+        if len(matches) == 1:
+            expected = matches[0]
+    if expected is None:
+        return False, None, "manifest_entry_missing"
+
+    try:
+        actual = _compute_file_sha256(native_bin)
+    except OSError:
+        return False, None, "binary_unreadable"
+
+    if not hmac.compare_digest(actual, expected):
+        return False, actual, "sha256_mismatch"
+    return True, actual, None
+
+
+def _rewrite_shim_command_str(cmd: str) -> str:
+    if "fractalpus-session-mission" in cmd:
+        return cmd
+    if "native_hook_shim.py" in cmd:
+        match = _SHIM_CMD_RE.match(cmd.strip())
+        if not match:
+            return cmd
+        prefix = match.group("prefix")
+        shim_token = match.group("shim")
+        phase = match.group("phase").lower()
+        py_script = _PHASE_TO_PY_SCRIPT.get(phase)
+        if not py_script:
+            return cmd
+        replacement = shim_token.replace("native_hook_shim.py", py_script)
+        return f"{prefix}{replacement}".rstrip()
+    if "fractalpus-hooks" in cmd.lower():
+        match = _NATIVE_DIRECT_CMD_RE.match(cmd.strip())
+        if not match:
+            return cmd
+        phase = match.group("phase").lower()
+        py_script = _PHASE_TO_PY_SCRIPT.get(phase)
+        if not py_script:
+            return cmd
+        return f"python ./hooks/{py_script}"
+    return cmd
+
+
+def _revert_hooks_obj(obj: Any) -> tuple[Any, bool]:
+    if isinstance(obj, dict):
+        changed = False
+        new_dict: dict[str, Any] = {}
+        for key, val in obj.items():
+            if key == "command" and isinstance(val, str):
+                rewritten = _rewrite_shim_command_str(val)
+                if rewritten != val:
+                    changed = True
+                new_dict[key] = rewritten
+            elif key == "args" and isinstance(val, list):
+                joined = " ".join(str(x) for x in val)
+                if "fractalpus-session-mission" not in joined and "native_hook_shim.py" in joined:
+                    new_args = list(val)
+                    replaced = False
+                    for idx, item in enumerate(new_args):
+                        if isinstance(item, str) and "native_hook_shim.py" in item:
+                            phase_idx = idx + 1
+                            if phase_idx < len(new_args):
+                                phase = str(new_args[phase_idx]).strip().lower()
+                                py_script = _PHASE_TO_PY_SCRIPT.get(phase)
+                                if py_script:
+                                    new_args[idx] = item.replace(
+                                        "native_hook_shim.py", py_script
+                                    )
+                                    # Drop shim phase and any shim-only flags after it.
+                                    new_args = new_args[: idx + 1]
+                                    changed = True
+                                    replaced = True
+                                    break
+                    new_dict[key] = new_args if replaced else val
+                elif "fractalpus-session-mission" not in joined and "fractalpus-hooks" in joined.lower():
+                    new_args = list(val)
+                    replaced = False
+                    for idx, item in enumerate(new_args):
+                        if isinstance(item, str) and "fractalpus-hooks" in item.lower():
+                            phase_idx = idx + 1
+                            if phase_idx < len(new_args):
+                                phase = str(new_args[phase_idx]).strip().lower()
+                                py_script = _PHASE_TO_PY_SCRIPT.get(phase)
+                                if py_script:
+                                    new_args = new_args[:idx] + [f"./hooks/{py_script}"]
+                                    changed = True
+                                    replaced = True
+                                    break
+                    new_dict[key] = new_args if replaced else val
+                else:
+                    new_dict[key] = val
+            else:
+                new_val, sub_changed = _revert_hooks_obj(val)
+                if sub_changed:
+                    changed = True
+                new_dict[key] = new_val
+        return new_dict, changed
+    if isinstance(obj, list):
+        changed = False
+        new_list: list[Any] = []
+        for item in obj:
+            if isinstance(item, str):
+                rewritten = _rewrite_shim_command_str(item)
+                if rewritten != item:
+                    changed = True
+                new_list.append(rewritten)
+            else:
+                new_item, sub_changed = _revert_hooks_obj(item)
+                if sub_changed:
+                    changed = True
+                new_list.append(new_item)
+        return new_list, changed
+    return obj, False
+
+
+def _auto_revert_hooks_json(hooks_json_path: Path | None) -> bool:
+    """Atomically revert shim entries in hooks.json to python_fallback dispatchers."""
+    if hooks_json_path is None:
+        return False
+    try:
+        if not hooks_json_path.is_file():
+            return False
+        data = _read_json_dict(hooks_json_path)
+        if data is None:
+            return False
+        reverted, changed = _revert_hooks_obj(data)
+        if changed and isinstance(reverted, dict):
+            _atomic_write_json(hooks_json_path, reverted)
+            return True
+    except Exception as exc:
+        _log_stderr(f"hooks.json auto-revert failed: {type(exc).__name__}: {exc}")
+    return False
+
+
+def _run_python_fallback(phase: str, raw_stdin_bytes: bytes) -> dict[str, Any]:
+    """Execute the matching Python dispatcher in-process with zero sys.path mutation."""
+    is_codex_or_claude = _detect_codex_or_claude_bytes(raw_stdin_bytes)
+    text = raw_stdin_bytes.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
+    if not text:
+        return {}
+
+    env = _load_sibling_module("_hook_envelope")
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        if phase in ("pre-tool-use", "safety"):
+            harness = env.Harness.CODEX if is_codex_or_claude else env.Harness.ANTIGRAVITY
+            return env.format_hook_response(
+                decision="deny",
+                reason=(
+                    f"[NATIVE-HOOK-SHIM] FAIL-CLOSED: malformed JSON on stdin "
+                    f"({type(exc).__name__})."
+                ),
+                harness=harness,
+                event_type=env.EventType.PRE_TOOL_USE,
+            )
+        return {}
+
+    if not isinstance(parsed, dict):
+        if phase in ("pre-tool-use", "safety"):
+            harness = env.Harness.CODEX if is_codex_or_claude else env.Harness.ANTIGRAVITY
+            return env.format_hook_response(
+                decision="deny",
+                reason=(
+                    f"[NATIVE-HOOK-SHIM] FAIL-CLOSED: expected JSON object, "
+                    f"got {type(parsed).__name__}."
+                ),
+                harness=harness,
+                event_type=env.EventType.PRE_TOOL_USE,
+            )
+        return {}
+
+    if not parsed:
+        return {}
+
+    if phase == "pre-tool-use":
+        mod = _load_sibling_module("pre_tool_use_dispatcher")
+        res = mod.dispatch_pre_tool_use(parsed)
+        return res if isinstance(res, dict) else {}
+
+    if phase == "post-tool-use":
+        mod = _load_sibling_module("post_tool_use_dispatcher")
+        res = mod.dispatch_post_tool_use(parsed)
+        return res if isinstance(res, dict) else {}
+
+    if phase == "pre-invocation":
+        mod = _load_sibling_module("pre_invocation_dispatcher")
+        res = mod.dispatch_pre_invocation(parsed)
+        return res if isinstance(res, dict) else {}
+
+    if phase == "safety":
+        safety_mod = _load_sibling_module("guard_universal_safety")
+        event = env.parse_hook_event(parsed, default_event=env.EventType.PRE_TOOL_USE)
+        res = safety_mod._evaluate_hook_event(event)
+        return env.format_hook_response(
+            decision=str(res.get("decision") or "allow") if isinstance(res, dict) else "deny",
+            reason=str(res.get("reason") or "") if isinstance(res, dict) else "invalid safety result",
+            harness=event.harness,
+            event_type=env.EventType.PRE_TOOL_USE,
+        )
+
+    raise ValueError(f"Unsupported hook phase: {phase!r}")
+
+
+def _fallback_and_emit(
+    phase: str,
+    raw_stdin_bytes: bytes,
+    *,
+    ledger_path: Path,
+    fallback_reason: str,
+    is_codex_or_claude: bool,
+    extra_provenance: dict[str, Any] | None = None,
+) -> int:
+    prov: dict[str, Any] = {"fallback_reason": fallback_reason}
+    if extra_provenance:
+        prov.update(extra_provenance)
+    _append_ledger_events(
+        ledger_path,
+        phase=phase,
+        outcome_stage="degraded",
+        provenance=prov,
+    )
+    try:
+        resp = _run_python_fallback(phase, raw_stdin_bytes)
+        _emit_json_obj(resp)
+    except Exception as exc:
+        _log_stderr(f"python fallback failed: {type(exc).__name__}: {exc}")
+        _emit_json_obj(
+            _catastrophic_deny(
+                f"python fallback error ({type(exc).__name__}: {exc})",
+                is_codex_or_claude=is_codex_or_claude,
+            )
+        )
+    return 0
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="native_hook_shim.py",
+        description="Fail-closed Native Blood hook shim with SHA-256 verification.",
+    )
+    parser.add_argument("phase", nargs="?", default="pre-tool-use", choices=_VALID_PHASES)
+    parser.add_argument("--native-bin", dest="native_bin", default=None)
+    parser.add_argument("--sha256sums", dest="sha256sums", default=None)
+    parser.add_argument("--repo-root", dest="repo_root", default=None)
+    parser.add_argument("--breaker-path", dest="breaker_path", default=None)
+    parser.add_argument("--ledger-path", dest="ledger_path", default=None)
+    parser.add_argument("--hooks-json", dest="hooks_json", default=None)
+    return parser.parse_args(argv)
+
+
+def _read_stdin_bytes_once() -> bytes:
+    stream = getattr(sys, "stdin", None)
+    if stream is None:
+        return b""
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        raw = buf.read()
+    else:
+        raw = stream.read().encode("utf-8", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    return raw
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    phase: str = args.phase
+
+    # 1. Read stdin bytes ONCE, strip UTF-8 BOM. Empty/whitespace -> {}\n exit 0.
+    raw_stdin = _read_stdin_bytes_once()
+    if not raw_stdin.strip():
+        _emit_json_obj({})
+        return 0
+
+    # 2. Best-effort Codex/Claude detection for catastrophic fail-closed formatting.
+    is_codex_or_claude = _detect_codex_or_claude_bytes(raw_stdin)
+
+    # 3. Resolve paths.
+    repo_root = (
+        Path(args.repo_root).expanduser().resolve()
+        if args.repo_root
+        else Path(__file__).resolve().parent.parent
+    )
+    breaker_path = (
+        Path(args.breaker_path).expanduser()
+        if args.breaker_path
+        else repo_root / ".ops" / "native_cutover_breaker.json"
+    )
+    ledger_path = (
+        Path(args.ledger_path).expanduser()
+        if args.ledger_path
+        else repo_root / ".ops" / "capability_ledger.jsonl"
+    )
+    hooks_json_raw = (
+        args.hooks_json
+        if args.hooks_json is not None and str(args.hooks_json).strip()
+        else os.environ.get("FRACTALPUS_HOOKS_JSON_AUTO_REVERT", "").strip()
+    )
+    hooks_json_path = Path(hooks_json_raw).expanduser() if hooks_json_raw else None
+
+    try:
+        # 4. Opt-out env check.
+        opt_out = os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower()
+        if opt_out in _TRUTHY_ENV:
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="opt_out_env",
+                is_codex_or_claude=is_codex_or_claude,
+            )
+
+        # 5. Circuit breaker check.
+        if _is_breaker_open(breaker_path):
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="circuit_open",
+                is_codex_or_claude=is_codex_or_claude,
+            )
+
+        # 6. Resolve native binary.
+        native_bin = _resolve_native_binary(args.native_bin)
+        if native_bin is None or not native_bin.is_file():
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="binary_absent",
+                is_codex_or_claude=is_codex_or_claude,
+            )
+
+        # 7. Live SHA-256 verification (hmac.compare_digest).
+        verified, actual_sha256, verify_err = _verify_native_binary_sha256(
+            native_bin,
+            args.sha256sums,
+        )
+        if not verified or not actual_sha256:
+            _trip_breaker_open(
+                breaker_path,
+                reason="sha256_tamper",
+                consecutive_failures=_MAX_CONSECUTIVE_FAILURES,
+                cooldown_seconds=_DEFAULT_COOLDOWN_SECONDS,
+            )
+            reverted = _auto_revert_hooks_json(hooks_json_path)
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="sha256_tamper",
+                is_codex_or_claude=is_codex_or_claude,
+                extra_provenance={
+                    "verify_detail": verify_err or "sha256_tamper",
+                    "hooks_json_reverted": reverted,
+                    "binary_sha256": actual_sha256,
+                },
+            )
+
+        # 8. Binary verified — spawn native binary.
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                [str(native_bin), phase],
+                input=raw_stdin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=_NATIVE_TIMEOUT_S,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            _record_breaker_failure(breaker_path, reason="native_timeout")
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="native_timeout",
+                is_codex_or_claude=is_codex_or_claude,
+                extra_provenance={"binary_sha256": actual_sha256},
+            )
+        except OSError as exc:
+            _record_breaker_failure(breaker_path, reason="native_spawn_error")
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="native_spawn_error",
+                is_codex_or_claude=is_codex_or_claude,
+                extra_provenance={
+                    "binary_sha256": actual_sha256,
+                    "error": f"{type(exc).__name__}",
+                },
+            )
+
+        native_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        if proc.returncode != 0:
+            _record_breaker_failure(breaker_path, reason="native_exit_error")
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="native_exit_error",
+                is_codex_or_claude=is_codex_or_claude,
+                extra_provenance={
+                    "binary_sha256": actual_sha256,
+                    "returncode": proc.returncode,
+                    "native_ms": native_ms,
+                },
+            )
+
+        try:
+            stdout_text = proc.stdout.decode("utf-8", errors="strict")
+            parsed_out = json.loads(stdout_text)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            _record_breaker_failure(breaker_path, reason="native_invalid_json")
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="native_invalid_json",
+                is_codex_or_claude=is_codex_or_claude,
+                extra_provenance={
+                    "binary_sha256": actual_sha256,
+                    "native_ms": native_ms,
+                },
+            )
+
+        if not isinstance(parsed_out, dict):
+            _record_breaker_failure(breaker_path, reason="native_invalid_json")
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="native_invalid_json",
+                is_codex_or_claude=is_codex_or_claude,
+                extra_provenance={
+                    "binary_sha256": actual_sha256,
+                    "native_ms": native_ms,
+                },
+            )
+
+        _emit_json_str(stdout_text)
+        saved_ms = round(max(0.0, _PYTHON_BASELINE_MS - native_ms), 3)
+        _append_ledger_events(
+            ledger_path,
+            phase=phase,
+            outcome_stage="effective",
+            provenance={
+                "native_ms": native_ms,
+                "python_baseline_ms": _PYTHON_BASELINE_MS,
+                "saved_ms": saved_ms,
+                "binary_sha256": actual_sha256,
+            },
+        )
+        return 0
+
+    except Exception as exc:
+        _log_stderr(f"unhandled shim error: {type(exc).__name__}: {exc}")
+        try:
+            resp = _run_python_fallback(phase, raw_stdin)
+            _emit_json_obj(resp)
+        except Exception as fb_exc:
+            _log_stderr(f"double-failure fallback error: {type(fb_exc).__name__}: {fb_exc}")
+            _emit_json_obj(
+                _catastrophic_deny(
+                    f"double failure ({type(exc).__name__} / {type(fb_exc).__name__})",
+                    is_codex_or_claude=is_codex_or_claude,
+                )
+            )
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.5] - 2026-12-26
+
+Patch release **Fractalpus v3.9.5** (append-only immutable SemVer release landing 9 merged PRs since `v3.9.4`: Rev-52 3-layer anti-brick shield & silent daemon, native Blood `2C`/`2F`/`3B` crates, default-ON `blood-browser` Ghost Hands swarm & SSRF firewall, Massive Parallel Wave Compiler, EffectiveWorkGate v3 & close-wave sleep pass, Universal Capability Ledger & 110-organ census, and CI decoupling).
+
+### Added, Changed & Fixed
+- **3-Layer Anti-Brick Shield & Silent Daemon (`#2485`, `c898faa`):** Added Rev-52 3-layer anti-brick shield, `CREATE_NO_WINDOW` silent daemon spawning on Windows, and cross-drive guard fix.
+- **Native Blood Crates — Bi-Temporal Memory, Leases & Quality Gates (`#2379`/`#2463`, `#2382`/`#2457`, `#2412`/`#2454`):** Shipped Blood `2C` native bi-temporal memory with `<3ms` per-cone PPR engine & `pkg/verify` proofs (`613af7c`), Blood `2F` native atomic PR lease engine with `<2ms` board disjointness checker & `blood-browser` MCP orchestrator (`d74d7ba`), and Blood `3B` native `v0.0.23` `<5ms` `quality_gates` crate (`5b1462a`).
+- **Default-ON `blood-browser` Ghost Hands Swarm (`#2360`/`#2473`, `05ed616`):** Shipped default-ON 2-tier `blood-browser` Ghost Hands swarm with Blood-1A SSRF/no-auth firewall.
+- **Massive Parallel Wave Compiler (`#2356`/`#2484`, `60ba867`):** Enabled default-ON Massive Parallel Wave Compiler (VoI + polyglot cones + 20/20 squads) and fixed `speciation_engine` glob overlap detection.
+- **EffectiveWorkGate v3, Autophagy Shelfware & Sleep Pass (`#2363`/`#2461`, `5b19d9f`):** Added fail-closed `EffectiveWorkGate` v3, autophagy shelfware flagging, and default-ON close-wave sleep pass.
+- **Universal Capability Ledger & 110-Organ Census (`#2406`/`#2455`, `8205b54`):** Added universal capability ledger auto-instrumentation and 110-organ live activation census.
+- **CI Decoupling & Living Docs Sync (`#2481`, `f7c03d7`):** Decoupled `test_blood_1e_skills_pcp` from volatile main module counts and synced living documentation.
+
 ## [3.9.4] - 2026-12-25
 
 Patch release **Fractalpus v3.9.4** (append-only immutable SemVer release landing 4 merged PRs since `v3.9.3`: `octopus_bootstrap` Day-0 awakening wiring, `Octopus-4` neural routing & `!FWP3` wire/arena mesh, `R49-3` autonomic quality/proof/immune reflexes, and Blood 2E `oracle_rsi` P0 fixes).

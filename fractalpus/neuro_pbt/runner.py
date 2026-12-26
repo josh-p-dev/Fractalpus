@@ -2,23 +2,55 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+import copy
 from dataclasses import dataclass, fields as dc_fields, is_dataclass
 import importlib
 import importlib.util
+import json
 import math
 from pathlib import Path
 import random
+import sys
+import tempfile
 import time
 import types
 from typing import Any
 
+from fractalpus.eval_firewall import (
+    pin_evaluator_manifest,
+    run_firewalled_evaluation,
+    sha256_file,
+)
 from fractalpus.neuro_pbt.synthesizer import InvariantSpec, synthesize_invariants
 
 _BOUNDARY_INTS: tuple[int, ...] = (0, 1, -1, 2, -2, 7, -7, 42, -42, 1024, -1024)
 _BOUNDARY_FLOATS: tuple[float, ...] = (0.0, 1.0, -1.0, 0.5, -0.5, 1e-6, -1e-6, 1e6, -1e6)
 _BOUNDARY_STRS: tuple[str, ...] = ("", "a", " ", "  hello  ", "AbC", "0", "é🚀", "line1\nline2")
 _ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-"
+_FLOAT_SHRINK_EPS = 1e-12
+
+
+def _json_safe(obj: Any) -> Any:
+    """Convert arbitrary values into strictly RFC-8259 JSON-safe representations."""
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        if math.isnan(obj):
+            return "NaN"
+        if math.isinf(obj):
+            return "Infinity" if obj > 0 else "-Infinity"
+        return obj
+    if isinstance(obj, (bytes, bytearray)):
+        return obj.hex()
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(x) for x in obj]
+    if isinstance(obj, (set, frozenset)):
+        items = [_json_safe(x) for x in obj]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, allow_nan=False))
+    return repr(obj)
 
 
 @dataclass(frozen=True)
@@ -31,8 +63,8 @@ class ShrinkResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "original_input": self.original_input,
-            "minimal_counterexample": self.minimal_counterexample,
+            "original_input": _json_safe(self.original_input),
+            "minimal_counterexample": _json_safe(self.minimal_counterexample),
             "shrink_steps": self.shrink_steps,
         }
 
@@ -47,15 +79,21 @@ class Counterexample:
     original_input: dict[str, Any]
     minimal_counterexample: dict[str, Any]
     shrink_steps: int
+    seed: int | None = None
+    trial_index: int | None = None
+    predicate_expr: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "spec_name": self.spec_name,
             "kind": self.kind,
             "error": self.error,
-            "original_input": self.original_input,
-            "minimal_counterexample": self.minimal_counterexample,
+            "original_input": _json_safe(self.original_input),
+            "minimal_counterexample": _json_safe(self.minimal_counterexample),
             "shrink_steps": self.shrink_steps,
+            "seed": self.seed,
+            "trial_index": self.trial_index,
+            "predicate_expr": self.predicate_expr,
         }
 
 
@@ -105,7 +143,7 @@ class PBTReport:
             "total": self.total,
             "seed": self.seed,
             "trials": self.trials,
-            "elapsed_ms": round(self.elapsed_ms, 3),
+            "elapsed_ms": _json_safe(round(self.elapsed_ms, 3)),
             "extraction_mode": self.extraction_mode,
             "results": [r.to_dict() for r in self.results],
             "counterexamples": [c.to_dict() for c in self.counterexamples],
@@ -258,6 +296,25 @@ def generate_value(
     return generate_value(fallback_type, rng, size, custom_generators=custom_generators, _depth=_depth + 1)
 
 
+def _shrink_float(value: float) -> Iterator[float]:
+    """Yield simpler finite float candidates bounded by ``_FLOAT_SHRINK_EPS``."""
+    if value == 0.0 or not math.isfinite(value):
+        return
+    yield 0.0
+    if value < 0:
+        yield -value
+    if abs(value) <= _FLOAT_SHRINK_EPS:
+        return
+    if abs(value) > 1.0:
+        yield math.copysign(1.0, value)
+    half = value / 2.0
+    if abs(half) >= _FLOAT_SHRINK_EPS and half != value and abs(half) < abs(value):
+        yield half
+    truncated = float(int(value))
+    if truncated != value and abs(truncated) < abs(value):
+        yield truncated
+
+
 def shrink_value(value: Any) -> Iterator[Any]:
     """Yield strictly simpler structural candidates for ``value`` (PGS-inspired)."""
     if isinstance(value, bool):
@@ -281,17 +338,7 @@ def shrink_value(value: Any) -> Iterator[Any]:
         return
 
     if isinstance(value, float):
-        if value == 0.0 or not math.isfinite(value):
-            return
-        yield 0.0
-        if value < 0:
-            yield -value
-        half = value / 2.0
-        if abs(half) < abs(value):
-            yield half
-        truncated = float(int(value))
-        if truncated != value and abs(truncated) < abs(value):
-            yield truncated
+        yield from _shrink_float(value)
         return
 
     if isinstance(value, str):
@@ -457,6 +504,55 @@ def _load_module(module_or_path: types.ModuleType | str | Path) -> tuple[types.M
     return mod, getattr(mod, "__file__", None)
 
 
+def _is_finite_real(value: Any) -> bool:
+    """Return True iff *value* is a finite int/float (excluding bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return not (isinstance(value, float) and not math.isfinite(value))
+
+
+def _check_round_trip(mod: types.ModuleType, spec: InvariantSpec, args: list[Any]) -> tuple[bool, str]:
+    fwd = getattr(mod, spec.target_functions[0])
+    inv = getattr(mod, spec.target_functions[1])
+    orig_snapshot = copy.deepcopy(args[0])
+    call_args = [copy.deepcopy(a) for a in args]
+    encoded = fwd(*call_args)
+    decoded = inv(encoded)
+    if decoded != orig_snapshot:
+        return (
+            False,
+            f"round_trip mismatch: {spec.target_functions[1]}({spec.target_functions[0]}(x))={decoded!r} != {orig_snapshot!r}",
+        )
+    return True, ""
+
+
+def _check_length_preservation(fn: Callable[..., Any], args: list[Any]) -> tuple[bool, str]:
+    orig_snapshot = copy.deepcopy(args[0])
+    orig_len = len(orig_snapshot)
+    call_args = [copy.deepcopy(args[0]), *args[1:]]
+    out = fn(*call_args)
+    if len(out) != orig_len:
+        return False, f"length_preservation violated: len(out)={len(out)} != len(in)={orig_len}"
+    if call_args[0] != orig_snapshot:
+        return False, f"length_preservation violated: input mutated in-place (state_aliasing): {orig_snapshot!r} -> {call_args[0]!r}"
+    return True, ""
+
+
+def _check_numeric_bound(fn: Callable[..., Any], spec: InvariantSpec, args: list[Any]) -> tuple[bool, str]:
+    out = fn(*args)
+    if not _is_finite_real(out):
+        return False, f"{spec.kind} violated: non-finite result {out!r}"
+    if spec.kind == "non_negativity":
+        if out < 0:
+            return False, f"non_negativity violated: {out!r} < 0"
+        return True, ""
+    lo = spec.metadata.get("min_bound")
+    hi = spec.metadata.get("max_bound")
+    if (lo is not None and out < lo) or (hi is not None and out > hi):
+        return False, f"boundedness violated: {out!r} not in [{lo}, {hi}]"
+    return True, ""
+
+
 def _evaluate_spec_once(
     mod: types.ModuleType,
     spec: InvariantSpec,
@@ -468,74 +564,45 @@ def _evaluate_spec_once(
 
     try:
         if spec.kind == "round_trip":
-            fwd = getattr(mod, spec.target_functions[0])
-            inv = getattr(mod, spec.target_functions[1])
-            encoded = fwd(*args)
-            decoded = inv(encoded)
-            if decoded != args[0]:
-                return False, f"round_trip mismatch: {spec.target_functions[1]}({spec.target_functions[0]}(x))={decoded!r} != {args[0]!r}"
-            return True, ""
+            return _check_round_trip(mod, spec, args)
 
         fn = getattr(mod, spec.target_functions[0])
 
+        if spec.kind == "length_preservation":
+            return _check_length_preservation(fn, args)
+        if spec.kind in {"non_negativity", "boundedness"}:
+            return _check_numeric_bound(fn, spec, args)
         if spec.kind == "idempotence":
             first = fn(*args)
             second = fn(first)
             if second != first:
                 return False, f"idempotence violated: f(f(x))={second!r} != f(x)={first!r}"
             return True, ""
-
         if spec.kind == "commutativity":
             r1 = fn(args[0], args[1])
             r2 = fn(args[1], args[0])
             if r1 != r2:
                 return False, f"commutativity violated: f(a,b)={r1!r} != f(b,a)={r2!r}"
             return True, ""
-
-        if spec.kind == "length_preservation":
-            out = fn(*args)
-            if len(out) != len(args[0]):
-                return False, f"length_preservation violated: len(out)={len(out)} != len(in)={len(args[0])}"
-            return True, ""
-
         if spec.kind == "monotonicity":
             out = fn(*args)
             for i in range(len(out) - 1):
                 if out[i] > out[i + 1]:
                     return False, f"monotonicity violated at index {i}: {out[i]!r} > {out[i + 1]!r}"
             return True, ""
-
         if spec.kind == "permutation_invariance":
             out1 = fn(list(args[0]))
             out2 = fn(list(reversed(args[0])))
             if out1 != out2:
                 return False, f"permutation_invariance violated: {out1!r} != {out2!r}"
             return True, ""
-
-        if spec.kind == "non_negativity":
-            out = fn(*args)
-            if out < 0:
-                return False, f"non_negativity violated: {out!r} < 0"
-            return True, ""
-
-        if spec.kind == "boundedness":
-            out = fn(*args)
-            lo = spec.metadata.get("min_bound")
-            hi = spec.metadata.get("max_bound")
-            if (lo is not None and out < lo) or (hi is not None and out > hi):
-                return False, f"boundedness violated: {out!r} not in [{lo}, {hi}]"
-            return True, ""
-
         if spec.kind == "type_contract":
             out = fn(*args)
             if not _check_return_type(out, spec.return_type):
                 return False, f"type_contract violated: got {type(out).__name__}, expected {spec.return_type}"
             return True, ""
-
         if spec.kind == "totality":
             fn(*args)
-            return True, ""
-
         return True, ""
     except Exception as exc:
         if type(exc).__name__ in expected_raises:
@@ -593,6 +660,9 @@ def run_pbt_suite(
                     original_input=shrink_res.original_input,
                     minimal_counterexample=shrink_res.minimal_counterexample,
                     shrink_steps=shrink_res.shrink_steps,
+                    seed=seed,
+                    trial_index=trial_idx,
+                    predicate_expr=spec.predicate_expr,
                 )
                 counterexamples.append(failed_ce)
                 break
@@ -621,3 +691,227 @@ def run_pbt_suite(
         elapsed_ms=elapsed_ms,
         extraction_mode=extraction_mode,
     )
+
+
+_FIREWALL_RUNNER_SRC = '''import argparse
+import json
+from pathlib import Path
+import sys
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo-root", required=True)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--trials", type=int, default=50)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--specs-json", default="")
+    parser.add_argument("--evaluator-manifest", default="")
+    args = parser.parse_args()
+
+    sys.path.insert(0, args.repo_root)
+    from fractalpus.neuro_pbt.runner import run_pbt_suite
+    from fractalpus.neuro_pbt.synthesizer import InvariantSpec
+
+    specs = None
+    if args.specs_json:
+        raw_specs = json.loads(Path(args.specs_json).read_text(encoding="utf-8"))
+        specs = [
+            InvariantSpec(
+                name=s["name"],
+                kind=s["kind"],
+                target_functions=tuple(s["target_functions"]),
+                param_types=dict(s["param_types"]),
+                return_type=s.get("return_type"),
+                description=s.get("description", ""),
+                predicate_expr=s.get("predicate_expr", ""),
+                confidence=float(s.get("confidence", 0.85)),
+                source=s.get("source", "ast_symbolic"),
+                metadata=dict(s.get("metadata", {})),
+            )
+            for s in raw_specs
+        ]
+
+    report = run_pbt_suite(args.target, specs=specs, trials=args.trials, seed=args.seed)
+    payload = report.to_dict()
+    payload["score"] = 1.0 if report.ok else 0.0
+    print(json.dumps(payload, allow_nan=False))
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _failed_firewall_report(
+    error: str,
+    *,
+    seed: int,
+    trials: int,
+    elapsed_ms: float,
+) -> PBTReport:
+    ce = Counterexample(
+        spec_name="firewall_execution",
+        kind="firewall",
+        error=error,
+        original_input={},
+        minimal_counterexample={},
+        shrink_steps=0,
+        seed=seed,
+        trial_index=None,
+        predicate_expr="",
+    )
+    res = SpecRunResult(
+        spec_name="firewall_execution",
+        kind="firewall",
+        passed=False,
+        trials_run=0,
+        counterexample=ce,
+    )
+    return PBTReport(
+        passed=0,
+        failed=1,
+        total=1,
+        results=(res,),
+        counterexamples=(ce,),
+        seed=seed,
+        trials=trials,
+        elapsed_ms=elapsed_ms,
+        extraction_mode="firewalled_subprocess",
+    )
+
+
+def _counterexample_from_dict(data: dict[str, Any]) -> Counterexample:
+    return Counterexample(
+        spec_name=str(data.get("spec_name", "")),
+        kind=str(data.get("kind", "")),
+        error=str(data.get("error", "")),
+        original_input=dict(data.get("original_input", {})),
+        minimal_counterexample=dict(data.get("minimal_counterexample", {})),
+        shrink_steps=int(data.get("shrink_steps", 0)),
+        seed=data.get("seed"),
+        trial_index=data.get("trial_index"),
+        predicate_expr=str(data.get("predicate_expr", "")),
+    )
+
+
+def _report_from_dict(data: dict[str, Any]) -> PBTReport:
+    results: list[SpecRunResult] = []
+    for item in data["results"]:
+        raw_ce = item.get("counterexample")
+        ce = _counterexample_from_dict(raw_ce) if isinstance(raw_ce, dict) else None
+        results.append(
+            SpecRunResult(
+                spec_name=str(item["spec_name"]),
+                kind=str(item["kind"]),
+                passed=bool(item["passed"]),
+                trials_run=int(item["trials_run"]),
+                counterexample=ce,
+            )
+        )
+    counterexamples = [_counterexample_from_dict(c) for c in data.get("counterexamples", [])]
+    return PBTReport(
+        passed=int(data["passed"]),
+        failed=int(data["failed"]),
+        total=int(data["total"]),
+        results=tuple(results),
+        counterexamples=tuple(counterexamples),
+        seed=int(data["seed"]),
+        trials=int(data["trials"]),
+        elapsed_ms=float(data.get("elapsed_ms", 0.0)),
+        extraction_mode=str(data.get("extraction_mode", "firewalled_subprocess")),
+    )
+
+
+def _prepare_firewall_cmd(
+    tmp_path: Path,
+    target: Path,
+    specs: Sequence[InvariantSpec] | None,
+    *,
+    trials: int,
+    seed: int,
+) -> tuple[list[str], list[Path]]:
+    repo_root = str(Path(__file__).resolve().parents[2])
+    runner_script = tmp_path / "pbt_fw_runner.py"
+    runner_script.write_text(_FIREWALL_RUNNER_SRC, encoding="utf-8")
+    pinned: list[Path] = [runner_script]
+    cmd = [
+        sys.executable,
+        "-B",
+        str(runner_script),
+        "--repo-root",
+        repo_root,
+        "--target",
+        str(target),
+        "--trials",
+        str(trials),
+        "--seed",
+        str(seed),
+    ]
+    if specs is not None:
+        specs_path = tmp_path / "specs.json"
+        specs_path.write_text(
+            json.dumps([s.to_dict() for s in specs], allow_nan=False),
+            encoding="utf-8",
+        )
+        pinned.append(specs_path)
+        cmd.extend(["--specs-json", str(specs_path)])
+    return cmd, pinned
+
+
+def run_firewalled_pbt_suite(
+    module_path: str | Path,
+    specs: Sequence[InvariantSpec] | None = None,
+    *,
+    trials: int = 50,
+    seed: int = 42,
+    timeout_sec: float = 15.0,
+) -> PBTReport:
+    """Execute ``run_pbt_suite`` out-of-process behind ``eval_firewall``."""
+    t0 = time.perf_counter()
+    target = Path(module_path).resolve()
+    if not target.is_file():
+        return _failed_firewall_report(
+            f"target_module_missing: {target}",
+            seed=seed,
+            trials=trials,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    candidate_digest = sha256_file(target)
+    with tempfile.TemporaryDirectory(prefix="fractalpus_pbt_fw_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        cmd, pinned = _prepare_firewall_cmd(tmp_path, target, specs, trials=trials, seed=seed)
+        manifest = pin_evaluator_manifest(pinned, allowed_root=tmp_path)
+        receipt = run_firewalled_evaluation(
+            cmd,
+            manifest,
+            candidate_digest=candidate_digest,
+            timeout_sec=timeout_sec,
+        )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if receipt.tamper_detected or receipt.unauthorized_effect:
+        return _failed_firewall_report(
+            f"firewall_tamper_detected: {list(receipt.tamper_reasons)}",
+            seed=seed,
+            trials=trials,
+            elapsed_ms=elapsed_ms,
+        )
+    if receipt.unavailable or receipt.returncode != 0:
+        detail = receipt.unavailable_reason or f"exit_{receipt.returncode}"
+        stderr_snip = receipt.evaluator_stderr.strip()[:240]
+        err = f"firewall_unavailable: {detail}" + (f" ({stderr_snip})" if stderr_snip else "")
+        return _failed_firewall_report(err, seed=seed, trials=trials, elapsed_ms=elapsed_ms)
+
+    try:
+        parsed = json.loads(receipt.evaluator_stdout)
+        if not isinstance(parsed, dict) or "results" not in parsed:
+            raise ValueError("missing_results_field")
+        return _report_from_dict(parsed)
+    except (ValueError, KeyError, TypeError) as exc:
+        return _failed_firewall_report(
+            f"firewall_invalid_json: {type(exc).__name__}: {exc}",
+            seed=seed,
+            trials=trials,
+            elapsed_ms=elapsed_ms,
+        )

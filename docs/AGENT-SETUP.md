@@ -206,6 +206,7 @@ Key nested v3 surfaces:
 | `fractalpus quorum` | `[--json]` | Run quorum consensus and voting checks |
 | `fractalpus shadow-rsi` | `[--json]` | Run shadow RSI cycle and telemetry checks |
 | `fractalpus ship` | `[options]` | End-to-end feature-branch ship workflow (tests, hygiene, PR, and merge-train readiness) |
+| `fractalpus ship-sharded` | `status\|scale\|claim\|renew\|release\|reap\|route\|verify` | Sharded Chief-of-Staff (CoS) pool operations, atomic PR leases, `#pr-ready` routing, and shard pre-checks |
 | `fractalpus experiment-scientist` | `--baseline <path> --candidate <path> --output <path>` | Run pre-registered, paired randomized blind evaluation with anytime-valid `SymmetricEProcess` |
 | `fractalpus topology` | `[--task-json <json>] [--use-jev] [--state-path <path>] [--self-test]` | Route tasks via Adaptive Topology Gearing Router (`AdaptOrch` + `AgentConductor` + `LinUCBBandit`) |
 | `fractalpus autocurriculum` | `[args...]` | Adaptive task curriculum runner (`fractalpus.learning`) |

@@ -13,16 +13,17 @@ Pure Python 3.10+ stdlib + internal Fractalpus imports. Compiles a repository
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import posixpath
 import re
+import shlex
 import tempfile
 import uuid
 from typing import Any, Mapping, Sequence
 
+from fractalpus.architect._source_paths import _path_within_root
 from fractalpus.architect.contention_radar import (
     EXT_TO_LANG,
     SKIP_DIRS,
@@ -128,8 +129,8 @@ def _discover_polyglot_files(
     if target_files is not None:
         seen: set[str] = set()
         for raw in target_files:
-            norm = _normalize_rel_path(raw)
-            if not norm or norm in seen:
+            norm = _normalize_rel_path(raw, root=root)
+            if not norm or norm in seen or not (root / norm).is_file():
                 continue
             seen.add(norm)
             files.append(norm)
@@ -148,7 +149,9 @@ def _discover_polyglot_files(
         dirnames[:] = sorted(
             d
             for d in dirnames
-            if d not in SKIP_DIRS and (include_tests or d not in TEST_DIRS)
+            if d not in SKIP_DIRS
+            and (include_tests or d not in TEST_DIRS)
+            and _path_within_root(root, Path(dirpath) / d)
         )
         for fname in sorted(filenames):
             if not include_tests and _is_test_file(fname):
@@ -161,7 +164,7 @@ def _discover_polyglot_files(
             if not abs_p.is_file():
                 continue
             rel = os.path.relpath(str(abs_p), root_str).replace("\\", "/")
-            norm = _normalize_rel_path(rel)
+            norm = _normalize_rel_path(rel, root=root)
             if norm:
                 files.append(norm)
                 lang_counts[lang] += 1
@@ -595,6 +598,18 @@ def _bind_lane_to_squad(
     }
 
 
+def _render_apply_command(argv: list[str]) -> str:
+    """Display only. Automation should pass architect_apply_argv without a shell."""
+    if os.name != "nt":
+        return shlex.join(argv)
+    # Double quotes also protect operators in cmd.exe for ordinary Windows paths.
+    if not re.search(r'[$`"%!“”„]', argv[-1]):
+        return " ".join([*argv[:-1], f'"{argv[-1]}"'])
+    # PowerShell literal strings escape embedded quote characters by doubling.
+    path = re.sub("[‘’‚‛']", lambda m: m[0] * 2, argv[-1])
+    return " ".join([*argv[:-1], f"'{path}'"])
+
+
 def _render_lane_brief(
     lane: Mapping[str, Any],
     *,
@@ -638,7 +653,8 @@ def _render_lane_brief(
     if lane.get("is_stage0_strangler_lane"):
         lines.append("")
         lines.append("## Stage-0 Strangler-Fig Pre-Split")
-        lines.append(f"- **Command**: `{lane.get('architect_apply_command', '')}`")
+        shell = "PowerShell" if os.name == "nt" else "POSIX sh"
+        lines.append(f"- **Command** ({shell}): `{lane['architect_apply_command']}`")
         reasons = list(lane.get("hot_lock_reasons") or [])
         if reasons:
             lines.append(f"- **Hot-Lock Reasons**: {', '.join(reasons)}")
@@ -684,8 +700,15 @@ def _build_board_apply_plan(
     for lane in all_lanes:
         slot = str(lane["slot"])
         labels = ["type:feature", f"level:{level}", "status:ready"]
+        command = {}
+        if lane.get("is_stage0_strangler_lane"):
+            command = {
+                "architect_apply_argv": list(lane["architect_apply_argv"]),
+                "architect_apply_command": lane["architect_apply_command"],
+            }
         sub_issues.append(
             {
+                **command,
                 "key": slot,
                 "title": str(lane["title"]),
                 "body": str(lane.get("brief_markdown") or lane["title"]),
@@ -715,6 +738,7 @@ def _build_board_apply_plan(
 
 def _build_bus_launch_manifest(
     *,
+    run_id: str,
     root: Path,
     epic_issue_int: int | None,
     parent_cid: str,
@@ -724,7 +748,6 @@ def _build_bus_launch_manifest(
     repo_slug: str,
     voi_priority_map: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
-    run_id = f"wave-compile-{uuid.uuid4().hex[:12]}"
     priority_map = voi_priority_map or {}
     conversations: list[dict[str, Any]] = []
     for lane in [*stage0_lanes, *micro_lanes]:
@@ -745,12 +768,14 @@ def _build_bus_launch_manifest(
             "depends_on": list(lane.get("depends_on") or []),
             "owned_globs": list(lane["owned_globs"]),
             "files": lane_files,
-            "brief_file": str(lane.get("brief_path") or ""),
+            "brief_file": lane["brief_path"],
+            "output_dir": lane["output_dir"],
             "brief_markdown": str(lane.get("brief_markdown") or ""),
             "speciated_squad": dict(squad),
             "voi_priority": round(voi_priority, 6),
         }
         if is_s0 and lane.get("architect_apply_command"):
+            conv["architect_apply_argv"] = list(lane["architect_apply_argv"])
             conv["architect_apply_command"] = str(lane["architect_apply_command"])
         if parent_cid:
             conv["parent_conversation_id"] = parent_cid
@@ -783,64 +808,49 @@ def _build_bus_launch_manifest(
     return manifest
 
 
-def _emit_ledger_receipt(
-    root: Path,
-    *,
-    file_count: int,
-    lane_count: int,
-    stage0_count: int,
-    micro_count: int,
-    granularity: str,
-) -> dict[str, Any]:
-    """Emit invoked + effective capability_ledger events to .ops/capability_ledger.jsonl."""
-    ledger_path = root / ".ops" / "capability_ledger.jsonl"
-    execution_id = f"wave_compile_{uuid.uuid4().hex[:12]}"
+def _emit_ledger_event(
+    receipt: dict[str, Any], state: str, **detail: Any
+) -> None:
+    """Link credit to a persisted invocation, retaining any recorder failure."""
     try:
         from fractalpus.smartscripts.recorder import emit_capability_ledger_event
 
-        invoked_ev = emit_capability_ledger_event(
-            ledger_path,
+        event = emit_capability_ledger_event(
+            Path(receipt["ledger_path"]),
             capability_id="architect.wave_compile",
-            state="invoked",
+            state=state,
             kind="organ",
-            execution_id=execution_id,
+            execution_id=receipt["execution_id"],
+            parent_event_id=receipt.get("invoked_event_id"),
             provenance="live_execution",
-            detail={
-                "granularity": granularity,
-                "file_count": file_count,
-            },
+            detail=detail,
         )
-        parent_event_id = str(invoked_ev.get("event_id") or "")
-        effective_ev = emit_capability_ledger_event(
-            ledger_path,
-            capability_id="architect.wave_compile",
-            state="effective",
-            kind="organ",
-            execution_id=execution_id,
-            parent_event_id=parent_event_id or None,
-            provenance="live_execution",
-            detail={
-                "granularity": granularity,
-                "file_count": file_count,
-                "lane_count": lane_count,
-                "stage0_strangler_count": stage0_count,
-                "micro_lane_count": micro_count,
-            },
-        )
-        return {
-            "recorded": True,
-            "ledger_path": ledger_path.as_posix(),
-            "execution_id": execution_id,
-            "invoked_event_id": parent_event_id,
-            "effective_event_id": str(effective_ev.get("event_id") or ""),
-        }
+        receipt[f"{state}_event_id"] = event["event_id"]
+        receipt["recorded"] = True
     except Exception as exc:  # noqa: BLE001
-        return {
-            "recorded": False,
-            "ledger_path": ledger_path.as_posix(),
-            "execution_id": execution_id,
-            "error": str(exc),
-        }
+        receipt.update(recorded=False, error=str(exc))
+
+
+def _write_wave_artifacts(
+    report: dict[str, Any],
+    output_dir: str | Path | None,
+    board_plan_out: str | Path | None,
+    bus_manifest_out: str | Path | None,
+) -> None:
+    """Finish all requested JSON writes before the compiler can claim credit."""
+    written = report["written_artifacts"]
+    out = Path(output_dir).resolve() if output_dir is not None else None
+    for key, extra in (
+        ("board_apply_plan", board_plan_out),
+        ("bus_launch_manifest", bus_manifest_out),
+    ):
+        if out is not None:
+            written[key] = _atomic_write_json(out / f"{key}.json", report[key])
+        if extra is not None:
+            written[f"{key}_out"] = _atomic_write_json(Path(extra).absolute(), report[key])
+    if out is not None:
+        # This snapshot can attest only to invocation. The caller gets the final receipt.
+        written["wave_compile_report"] = _atomic_write_json(out / "wave_compile_report.json", report)
 
 
 def compile_parallel_wave(
@@ -856,13 +866,20 @@ def compile_parallel_wave(
     budget_tokens: int | None = None,
     output_dir: str | Path | None = None,
     briefs_dir: str | Path | None = None,
+    board_plan_out: str | Path | None = None,
+    bus_manifest_out: str | Path | None = None,
+    dry_run: bool = False,
     include_tests: bool = False,
     max_commits: int = 200,
     use_jev: bool = False,
     emit_ledger: bool = True,
     repo_slug: str = "",
 ) -> dict[str, Any]:
-    """Compile a repository or target file set into a 3-stage parallel wave."""
+    """Compile real repository files. Dry runs preview paths without writing.
+
+    Standalone manifests use a private temporary directory for briefs and worker
+    output. It persists for launch. Supply output_dir to control its location.
+    """
     if granularity not in ("micro", "cluster"):
         raise ValueError(
             f"Unsupported granularity {granularity!r}; expected 'micro' or 'cluster'"
@@ -878,6 +895,15 @@ def compile_parallel_wave(
         include_tests=include_tests,
     )
     file_set = set(files)
+    run_id = f"wave-compile-{uuid.uuid4().hex[:12]}"
+    ledger_receipt: dict[str, Any] = {"recorded": False, "skipped": True}
+    if emit_ledger and not dry_run:
+        ledger_receipt = {
+            "recorded": False,
+            "ledger_path": (root / ".ops" / "capability_ledger.jsonl").as_posix(),
+            "execution_id": f"wave_compile_{uuid.uuid4().hex[:12]}",
+        }
+        _emit_ledger_event(ledger_receipt, "invoked", granularity=granularity, file_count=len(files))
 
     # Stage 1: VoI Scout Allocator
     stage1_voi = _run_stage1_voi(
@@ -899,6 +925,7 @@ def compile_parallel_wave(
             repo_slug=repo_slug,
         )
         bus_launch_manifest = _build_bus_launch_manifest(
+            run_id=run_id,
             root=root,
             epic_issue_int=epic_issue_int,
             parent_cid=parent_cid_str,
@@ -909,21 +936,10 @@ def compile_parallel_wave(
             voi_priority_map=stage1_voi.get("priority_risk_map"),
         )
         written_artifacts: dict[str, Any] = {"briefs": []}
-        ledger_receipt = (
-            _emit_ledger_receipt(
-                root,
-                file_count=0,
-                lane_count=0,
-                stage0_count=0,
-                micro_count=0,
-                granularity=granularity,
-            )
-            if emit_ledger
-            else {"recorded": False, "skipped": True}
-        )
         report: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "ok": True,
+            "dry_run": dry_run,
             "repo_root": root.as_posix(),
             "epic_description": epic_description,
             "epic_issue": epic_issue,
@@ -963,17 +979,8 @@ def compile_parallel_wave(
             "written_artifacts": written_artifacts,
             "capability_ledger_receipt": ledger_receipt,
         }
-        if output_dir is not None:
-            out_path = Path(output_dir).resolve()
-            written_artifacts["board_apply_plan"] = _atomic_write_json(
-                out_path / "board_apply_plan.json", board_apply_plan
-            )
-            written_artifacts["bus_launch_manifest"] = _atomic_write_json(
-                out_path / "bus_launch_manifest.json", bus_launch_manifest
-            )
-            written_artifacts["wave_compile_report"] = _atomic_write_json(
-                out_path / "wave_compile_report.json", report
-            )
+        if not dry_run:
+            _write_wave_artifacts(report, output_dir, board_plan_out, bus_manifest_out)
         return report
 
     # Stage 2: Contention Radar + AST Conflict Cones
@@ -1179,6 +1186,10 @@ def compile_parallel_wave(
             epic_description=epic_description,
             is_stage0_strangler=True,
         )
+        apply_argv = ["fractalpus", "architect", "apply"]
+        if path.startswith("-"):
+            apply_argv.append("--")
+        apply_argv.append(path)
         lane_obj: dict[str, Any] = {
             "slot": slot,
             "stage": 0,
@@ -1187,7 +1198,8 @@ def compile_parallel_wave(
             "files": [path],
             "owned_globs": globs,
             "depends_on": [],
-            "architect_apply_command": f"fractalpus architect apply {path}",
+            "architect_apply_argv": apply_argv,
+            "architect_apply_command": _render_apply_command(apply_argv),
             "lines": hl["lines"],
             "import_fan_in": hl["import_fan_in"],
             "commit_touches": hl["commit_touches"],
@@ -1265,42 +1277,37 @@ def compile_parallel_wave(
     _verify_all_lanes_disjoint(named_globs)
 
     # AST Conflict Cone Audit
-    cone_fn = (
-        getattr(ast_conflict_cones, "compute_conflict_cones", None)
-        or ast_conflict_cones.analyze_conflict_cones
-    )
     cone_input = [{"lane": l["slot"], "owned_globs": l["owned_globs"]} for l in all_lanes]
     try:
-        cone_raw = cone_fn(root, cone_input, exclude_tests=not include_tests)
-    except Exception:  # noqa: BLE001
-        cone_raw = {}
-
-    conflict_pairs = list(cone_raw.get("conflict_pairs") or []) if isinstance(cone_raw, Mapping) else []
-    high_risk_pairs = [
-        p for p in conflict_pairs if isinstance(p, Mapping) and float(p.get("risk_score") or 0.0) >= 55.0
-    ]
-    cones_list = list(cone_raw.get("cones") or []) if isinstance(cone_raw, Mapping) else []
-    max_risk_score = float(cone_raw.get("max_risk_score") or 0.0) if isinstance(cone_raw, Mapping) else 0.0
-    if max_risk_score == 0.0 and cones_list:
-        max_risk_score = max(float(c.get("risk_score") or 0.0) for c in cones_list if isinstance(c, Mapping))
-    overall_risk_band = str(
-        cone_raw.get("overall_risk_band")
-        or ("critical" if max_risk_score >= 80 else "high" if max_risk_score >= 55 else "moderate" if max_risk_score >= 25 else "low")
-    ) if isinstance(cone_raw, Mapping) else "low"
-    stage2_cone_audit = {
-        "high_risk_pairs": high_risk_pairs,
-        "cone_count": len(cones_list),
-        "symbols_indexed": int(
-            (cone_raw.get("files_indexed") if isinstance(cone_raw, Mapping) else None)
-            or (symbol_graph.get("files_indexed") if isinstance(symbol_graph, Mapping) else 0)
-            or 0
-        ),
-        "safe_for_parallel_dispatch": bool(
-            cone_raw.get("safe_for_parallel_dispatch", len(high_risk_pairs) == 0)
-        ) if isinstance(cone_raw, Mapping) else True,
-        "max_risk_score": round(max_risk_score, 2),
-        "overall_risk_band": overall_risk_band,
-    }
+        cone_raw = ast_conflict_cones.compute_conflict_cones(
+            root, cone_input, exclude_tests=not include_tests
+        )
+        cones = cone_raw["cones"]
+        if (
+            {cone["lane"] for cone in cones} != {lane["slot"] for lane in all_lanes}
+            or not isinstance(cone_raw["safe_for_parallel_dispatch"], bool)
+        ):
+            raise ValueError("Incomplete conflict cone analysis")
+        stage2_cone_audit = {
+            "high_risk_pairs": [
+                pair for pair in cone_raw["conflict_pairs"] if float(pair["risk_score"]) >= 55.0
+            ],
+            "cone_count": len(cones),
+            "symbols_indexed": int(cone_raw["files_indexed"]),
+            "safe_for_parallel_dispatch": cone_raw["safe_for_parallel_dispatch"],
+            "max_risk_score": round(float(cone_raw["max_risk_score"]), 2),
+            "overall_risk_band": cone_raw["overall_risk_band"],
+        }
+    except Exception as exc:  # noqa: BLE001
+        stage2_cone_audit = {
+            "high_risk_pairs": [],
+            "cone_count": 0,
+            "symbols_indexed": 0,
+            "safe_for_parallel_dispatch": False,
+            "max_risk_score": None,
+            "overall_risk_band": "unknown",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
     # Squad binding summary
     unique_squads: list[str] = []
@@ -1321,20 +1328,29 @@ def compile_parallel_wave(
         "catalog_size": len(archetypes),
     }
 
-    # Write briefs if briefs_dir or output_dir is set
-    written_artifacts: dict[str, Any] = {"briefs": []}
-    target_briefs_dir: Path | None = None
-    if briefs_dir is not None:
-        target_briefs_dir = Path(briefs_dir).resolve()
-    elif output_dir is not None:
-        target_briefs_dir = Path(output_dir).resolve() / "briefs"
+    # A standalone bus consumer reads the brief from disk, even if it also
+    # receives inline markdown. Keep worker output separate for each launch.
+    written_artifacts = {"briefs": []}
+    if output_dir is not None:
+        launch_dir = Path(output_dir).resolve()
+    elif briefs_dir is not None:
+        launch_dir = Path(briefs_dir).resolve()
+    elif bus_manifest_out is not None:
+        launch_dir = Path(bus_manifest_out).absolute().parent / run_id
+    elif dry_run:
+        launch_dir = root / run_id
+    else:
+        launch_dir = Path(tempfile.mkdtemp(prefix="wave-compile-")).resolve()
 
-    if target_briefs_dir is not None:
-        for lane in all_lanes:
-            brief_file = target_briefs_dir / f"{lane['slot']}.md"
-            written_path = _atomic_write_text(brief_file, str(lane["brief_markdown"]))
-            lane["brief_path"] = written_path
-            written_artifacts["briefs"].append(written_path)
+    target_briefs_dir = Path(briefs_dir).resolve() if briefs_dir is not None else launch_dir / "briefs"
+    for lane in all_lanes:
+        brief_file = target_briefs_dir / f"{lane['slot']}.md"
+        worker_dir = launch_dir / "workers" / run_id / lane["slot"]
+        lane["brief_path"] = brief_file.as_posix()
+        lane["output_dir"] = worker_dir.as_posix()
+        if not dry_run:
+            worker_dir.mkdir(parents=True, exist_ok=True)
+            written_artifacts["briefs"].append(_atomic_write_text(brief_file, lane["brief_markdown"]))
 
     # Dual emitters
     board_apply_plan = _build_board_apply_plan(
@@ -1345,6 +1361,7 @@ def compile_parallel_wave(
         repo_slug=repo_slug,
     )
     bus_launch_manifest = _build_bus_launch_manifest(
+        run_id=run_id,
         root=root,
         epic_issue_int=epic_issue_int,
         parent_cid=parent_cid_str,
@@ -1355,23 +1372,11 @@ def compile_parallel_wave(
         voi_priority_map=stage1_voi.get("priority_risk_map"),
     )
 
-    # Capability ledger emission
-    ledger_receipt = (
-        _emit_ledger_receipt(
-            root,
-            file_count=len(files),
-            lane_count=len(all_lanes),
-            stage0_count=len(stage0_lanes),
-            micro_count=len(micro_lanes),
-            granularity=granularity,
-        )
-        if emit_ledger
-        else {"recorded": False, "skipped": True}
-    )
-
+    cone_succeeded = "error" not in stage2_cone_audit
     report = {
         "schema_version": SCHEMA_VERSION,
-        "ok": True,
+        "ok": cone_succeeded,
+        "dry_run": dry_run,
         "repo_root": root.as_posix(),
         "epic_description": epic_description,
         "epic_issue": epic_issue,
@@ -1400,17 +1405,18 @@ def compile_parallel_wave(
         "capability_ledger_receipt": ledger_receipt,
     }
 
-    if output_dir is not None:
-        out_path = Path(output_dir).resolve()
-        written_artifacts["board_apply_plan"] = _atomic_write_json(
-            out_path / "board_apply_plan.json", board_apply_plan
-        )
-        written_artifacts["bus_launch_manifest"] = _atomic_write_json(
-            out_path / "bus_launch_manifest.json", bus_launch_manifest
-        )
-        written_artifacts["wave_compile_report"] = _atomic_write_json(
-            out_path / "wave_compile_report.json", report
-        )
+    if not dry_run:
+        _write_wave_artifacts(report, output_dir, board_plan_out, bus_manifest_out)
+        if files and all_lanes and cone_succeeded and ledger_receipt.get("invoked_event_id"):
+            _emit_ledger_event(
+                ledger_receipt,
+                "effective",
+                granularity=granularity,
+                file_count=len(files),
+                lane_count=len(all_lanes),
+                stage0_strangler_count=len(stage0_lanes),
+                micro_lane_count=len(micro_lanes),
+            )
 
     return report
 

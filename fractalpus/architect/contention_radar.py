@@ -18,6 +18,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from fractalpus.architect._source_paths import _path_within_root
+
 SCHEMA_VERSION = "1.0"
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MB cap per file
 MAX_SYMBOLS_PER_FILE = 40
@@ -158,7 +160,9 @@ def _walk_source_files(
         dirnames[:] = [
             d
             for d in dirnames
-            if d not in SKIP_DIRS and (not exclude_tests or d not in TEST_DIRS)
+            if d not in SKIP_DIRS
+            and (not exclude_tests or d not in TEST_DIRS)
+            and _path_within_root(root, Path(dirpath) / d)
         ]
         if godot_roots is not None and "project.godot" in filenames:
             rel_dir = Path(dirpath).relative_to(root).as_posix()
@@ -171,6 +175,8 @@ def _walk_source_files(
             if lang is None:
                 continue
             abs_path = Path(dirpath) / fname
+            if not _path_within_root(root, abs_path):
+                continue
             rel_posix = abs_path.relative_to(root).as_posix()
             results.append((rel_posix, abs_path, lang))
     if godot_roots is not None:
@@ -744,7 +750,10 @@ def _discover_godot_roots(root: Path) -> list[str]:
     godot_roots: list[str] = []
     root_str = str(root)
     for dirpath, dirnames, filenames in os.walk(root_str, topdown=True):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in SKIP_DIRS and _path_within_root(root, Path(dirpath) / d)
+        ]
         if "project.godot" in filenames:
             rel_dir = Path(dirpath).relative_to(root).as_posix()
             godot_roots.append("" if rel_dir == "." else rel_dir)

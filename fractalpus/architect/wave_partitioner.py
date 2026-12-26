@@ -18,6 +18,7 @@ import posixpath
 import re
 from typing import Any, Mapping, Sequence
 
+from fractalpus.architect._source_paths import _path_within_root
 from fractalpus.architect.contention_radar import (
     SKIP_DIRS,
     TEST_DIRS,
@@ -73,15 +74,20 @@ class _UnionFind:
             self._parent[ra] = rb
 
 
-def _normalize_rel_path(raw: str) -> str:
+def _normalize_rel_path(raw: str, *, root: Path | None = None) -> str:
+    """Normalize relative paths and validate source targets when given a root."""
     cleaned = str(raw or "").strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    if not cleaned:
+    # Reject Windows drives (including C:relative) and streams on every host.
+    if not cleaned or ":" in cleaned or "\x00" in cleaned:
         return ""
     norm = posixpath.normpath(cleaned)
     if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
         return ""
+    if root is not None:
+        if "{" in norm or "}" in norm:
+            raise ValueError(f"Brace expansion is unsupported in wave targets: {raw!r}")
+        if ".." in cleaned.split("/") or not _path_within_root(root, root / norm):
+            return ""
     return norm
 
 
@@ -95,7 +101,7 @@ def _discover_files(
         seen: set[str] = set()
         result: list[str] = []
         for raw in target_files:
-            norm = _normalize_rel_path(raw)
+            norm = _normalize_rel_path(raw, root=root)
             if norm and norm not in seen:
                 seen.add(norm)
                 result.append(norm)
@@ -108,17 +114,17 @@ def _discover_files(
         dirnames[:] = sorted(
             d
             for d in dirnames
-            if d not in SKIP_DIRS and (include_tests or d not in TEST_DIRS)
+            if d not in SKIP_DIRS
+            and (include_tests or d not in TEST_DIRS)
+            and _path_within_root(root, Path(dirpath) / d)
         )
         for fname in sorted(filenames):
             if not include_tests and _is_test_file(fname):
                 continue
             abs_p = Path(dirpath) / fname
-            if not abs_p.is_file():
-                continue
             rel = os.path.relpath(str(abs_p), root_str).replace("\\", "/")
-            norm = _normalize_rel_path(rel)
-            if norm:
+            norm = _normalize_rel_path(rel, root=root)
+            if norm and abs_p.is_file():
                 found.append(norm)
     found.sort()
     return found

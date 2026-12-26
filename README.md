@@ -123,9 +123,9 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
   `fractalpus gh-screenspot` · `fractalpus gh-som-zoom` · `fractalpus graveyard` · `fractalpus hands` · `fractalpus init` · `fractalpus install` · `fractalpus jev` · `fractalpus jit` · `fractalpus leaderboard`
   `fractalpus live-probes` · `fractalpus mcp` · `fractalpus memory` · `fractalpus merkle` · `fractalpus metrics` · `fractalpus models` · `fractalpus neuro-pbt` · `fractalpus onboard` · `fractalpus oss-shield`
   `fractalpus peer-review` · `fractalpus pheromones` · `fractalpus preset` · `fractalpus profile` · `fractalpus proof-verify` · `fractalpus quorum` · `fractalpus race` · `fractalpus route` · `fractalpus rsi`
-  `fractalpus scar` · `fractalpus script` · `fractalpus shadow-rsi` · `fractalpus ship` · `fractalpus smartscripts` · `fractalpus specialization` · `fractalpus stack-profile` · `fractalpus status`
-  `fractalpus stigmergic-board` · `fractalpus stigmergy` · `fractalpus supervisor-daemon` · `fractalpus tablets` · `fractalpus team` · `fractalpus top` · `fractalpus topology` · `fractalpus train` · `fractalpus upgrade`
-  `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch` · `fractalpus wire` · `fractalpus worktree`
+  `fractalpus scar` · `fractalpus script` · `fractalpus shadow-rsi` · `fractalpus ship` · `fractalpus ship-sharded` · `fractalpus smartscripts` · `fractalpus specialization` · `fractalpus stack-profile`
+  `fractalpus status` · `fractalpus stigmergic-board` · `fractalpus stigmergy` · `fractalpus supervisor-daemon` · `fractalpus tablets` · `fractalpus team` · `fractalpus top` · `fractalpus topology` · `fractalpus train`
+  `fractalpus upgrade` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch` · `fractalpus wire` · `fractalpus worktree`
 
 </details>
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->

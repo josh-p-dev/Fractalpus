@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
-import tempfile
-from pathlib import Path
 from typing import Any
 
 from .contention_radar import format_scan_summary, scan_contention
@@ -280,6 +277,11 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Maximum number of recent commits for co-modification analysis (default: 200).",
     )
     wave_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview the wave without writing artifacts or ledger events.",
+    )
+    wave_parser.add_argument(
         "--no-ledger",
         action="store_true",
         help="Disable emitting a ledger entry for this wave compilation.",
@@ -316,23 +318,6 @@ def _format_modularize_summary(result: dict[str, Any]) -> str:
                 lines.append(f"  - {item}")
 
     return "\n".join(lines)
-
-
-def _write_json_atomic(path_str: str, payload: Any) -> None:
-    target = Path(path_str)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
-            handle.write("\n")
-        os.replace(tmp_name, target)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 def _emit_error(message: str, use_json: bool) -> int:
@@ -439,11 +424,10 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                 include_tests=args.include_tests,
                 max_commits=args.max_commits,
                 emit_ledger=not args.no_ledger,
+                dry_run=args.dry_run,
+                board_plan_out=args.board_plan_out,
+                bus_manifest_out=args.bus_manifest_out,
             )
-            if args.board_plan_out:
-                _write_json_atomic(args.board_plan_out, result["board_apply_plan"])
-            if args.bus_manifest_out:
-                _write_json_atomic(args.bus_manifest_out, result["bus_launch_manifest"])
             if use_json:
                 print(json.dumps(result, indent=2))
             else:

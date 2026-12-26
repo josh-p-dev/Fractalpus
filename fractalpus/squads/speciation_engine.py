@@ -32,6 +32,7 @@ from fractalpus.specialization import (
 )
 from fractalpus.specialization._helpers import (
     _globs_overlap,
+    _normalize_owned_glob,
     _verify_disjoint_globs,
     normalize_task_family,
     partition_files_into_disjoint_globs,
@@ -862,56 +863,29 @@ def cluster_domains_with_jev(
 
 
 def _is_glob_broader(glob_a: str, glob_b: str) -> bool:
-    """Return True if ``glob_a`` strictly covers ``glob_b`` as a broader directory/glob ancestor."""
-    raw_a = re.sub(r"/+", "/", _normalize_rel_path(str(glob_a or "").strip()))
-    raw_b = re.sub(r"/+", "/", _normalize_rel_path(str(glob_b or "").strip()))
-    a = raw_a.lower().rstrip("/")
-    b = raw_b.lower().rstrip("/")
-    if not a or not b or a == b:
-        return False
-    if a == "**":
-        return b != "**"
-    if a.endswith("/**"):
-        a_pref = a[:-3].rstrip("/")
-        if b == a_pref or b.startswith(a_pref + "/"):
-            if b.endswith("/**") and len(b[:-3].rstrip("/")) <= len(a_pref):
-                return False
-            return True
-    if raw_a.endswith("/") and b.startswith(a + "/"):
-        return True
-    return False
+    """Prove containment only for normalized recursive directory prefixes."""
+    return glob_a != glob_b and (
+        glob_a == "**" or (glob_a.endswith("/**") and glob_b.startswith(glob_a[:-2]))
+    )
 
 
 def _canonicalize_disjoint_globs(globs: Sequence[str]) -> tuple[str, ...]:
-    """Deduplicate and resolve ancestor/descendant overlaps into a clean disjoint tuple."""
-    cleaned: list[str] = []
-    seen_lower: set[str] = set()
+    """Remove proven redundancies and leave all other conflicts for the verifier."""
+    cleaned: dict[str, None] = {}
     for raw_g in globs:
-        norm = re.sub(r"/+", "/", _normalize_rel_path(str(raw_g or "").strip()))
+        norm = _normalize_owned_glob(raw_g)
         if not norm:
             continue
-        key = norm.lower()
-        if key in seen_lower:
-            continue
-        seen_lower.add(key)
-        cleaned.append(norm)
+        if norm.endswith("/"):
+            norm += "**"
+        cleaned[norm] = None
 
-    kept: list[str] = []
-    for cand in cleaned:
-        overlapping = [
-            prev
-            for prev in kept
-            if _globs_overlap(cand, prev) or _globs_overlap(prev, cand)
-        ]
-        if not overlapping:
-            kept.append(cand)
-            continue
-        # If cand is strictly broader than every overlapping kept glob, replace them with cand.
-        if all(_is_glob_broader(cand, prev) for prev in overlapping):
-            kept = [prev for prev in kept if prev not in overlapping]
-            kept.append(cand)
-        # Otherwise an existing kept glob already covers (or conflicts with) cand; drop redundant cand.
-    return tuple(kept)
+    # A covering ancestor may come after two partially overlapping patterns.
+    # Keep case aliases distinct so the case-insensitive verifier rejects them.
+    return tuple(
+        candidate for candidate in cleaned
+        if not any(_is_glob_broader(other, candidate) for other in cleaned)
+    )
 
 
 def _derive_disjoint_builder_globs(

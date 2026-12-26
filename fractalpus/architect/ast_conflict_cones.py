@@ -21,6 +21,7 @@ from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any
 
+from fractalpus.architect._source_paths import _path_within_root
 from fractalpus.architect.contention_radar import (
     EXT_TO_LANG,
     MAX_FILE_BYTES,
@@ -171,7 +172,9 @@ def _walk_source_files(root: Path, exclude_tests: bool) -> list[tuple[str, Path,
         dirnames[:] = sorted(
             d
             for d in dirnames
-            if d not in _EFFECTIVE_SKIP_DIRS and (not exclude_tests or d not in TEST_DIRS)
+            if d not in _EFFECTIVE_SKIP_DIRS
+            and (not exclude_tests or d not in TEST_DIRS)
+            and _path_within_root(root, Path(dirpath) / d)
         )
         for fname in sorted(filenames):
             if exclude_tests and _is_test_file(fname):
@@ -181,6 +184,8 @@ def _walk_source_files(root: Path, exclude_tests: bool) -> list[tuple[str, Path,
             if lang is None:
                 continue
             abs_p = Path(dirpath) / fname
+            if not _path_within_root(root, abs_p):
+                continue
             rel = os.path.relpath(str(abs_p), root_str).replace("\\", "/")
             results.append((rel, abs_p, lang))
     return results
@@ -1124,7 +1129,10 @@ def _detect_godot_roots(root: Path) -> list[str]:
     roots: list[str] = []
     root_str = str(root)
     for dirpath, dirnames, filenames in os.walk(root_str, topdown=True):
-        dirnames[:] = sorted(d for d in dirnames if d not in _EFFECTIVE_SKIP_DIRS)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in _EFFECTIVE_SKIP_DIRS and _path_within_root(root, Path(dirpath) / d)
+        )
         if "project.godot" in filenames:
             rel_dir = os.path.relpath(dirpath, root_str).replace("\\", "/")
             roots.append("" if rel_dir == "." else rel_dir)

@@ -1,0 +1,216 @@
+"""Behavioral tests with real files, the public CLI and the pinned compiler when installed."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from fractalpus.native_blood_runner import (
+    audit_crate,
+    discover_crates,
+    resolve_blood_binary,
+    run_blood_bench,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+NATIVE = ROOT / "fractalpus-native"
+
+
+def _source(root: Path, name: str, text: str) -> Path:
+    path = root / "fractalpus-native" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.delenv("BLOOD_BIN", raising=False)
+    monkeypatch.delenv("FRACTALPUS_BLOOD_BIN", raising=False)
+    monkeypatch.delenv("FRACTALPUS_BLOOD_DB_ROOT", raising=False)
+    monkeypatch.setenv("FRACTALPUS_OPS_ROOT", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    return tmp_path
+
+
+def test_discovers_and_audits_all_real_sibling_packages():
+    expected = {
+        path
+        for path in NATIVE.iterdir()
+        if path.is_dir()
+        and not (path / "bootstrap_blood.py").exists()
+        and ((path / "blood.toml").is_file() or list(path.rglob("*.blood")))
+    }
+    assert expected
+    assert discover_crates(ROOT) == sorted(expected)
+    for crate in expected:
+        audit = audit_crate(crate)
+        assert audit["files_scanned"] == len(list(crate.rglob("*.blood")))
+        assert not audit["unsafe_violations"], (crate, audit)
+
+
+def test_discovery_picks_up_new_sources_manifests_and_entry_points(tmp_path):
+    assert discover_crates(tmp_path) == []
+    _source(tmp_path, "new_library/src/types.blood", "namespace types")
+    _source(tmp_path, "new_app/main.blood", "namespace app")
+    _source(tmp_path, "third/blood.toml", "")
+    _source(tmp_path, "third/sub/package.blood", "")
+    _source(tmp_path, "notes/readme.md", "")
+    assert [p.name for p in discover_crates(tmp_path)] == ["new_app", "new_library", "third"]
+    _source(tmp_path, "fourth/lib.blood", "")
+    assert discover_crates(tmp_path)[0].name == "fourth"
+
+
+def test_audit_counts_code_and_blocks_injected_nested_unsafe(offline):
+    main = _source(
+        offline,
+        "sample/main.blood",
+        (
+            "// std.Unsafe and std.SecureMap\n"
+            'let doc = "https://host/std.Unsafe" // std.SecureMap\n'
+            "let m = std.SecureMap.new() let n = std.SecureMap.new()\n"
+        ),
+    )
+    _source(offline, "sample/neg_compile_test/package.blood", "Package {}")
+    _source(offline, "sample/neg_compile_test/main.blood", "provide { std.Unsafe } {}")
+    audit = audit_crate(main.parent)
+    assert audit["secure_map_hits"] == 2
+    assert audit["unsafe_violations"] == []
+    assert audit["negative_fixture_hits"] == [{"file": "neg_compile_test/main.blood", "line": 1}]
+    _source(offline, "sample/lib/bad.blood", '// comment\nlet url = "https://a"; std.Unsafe.ptr()')
+    result = run_blood_bench(offline, verify=True, record_ledger=True)
+    assert result["status"] == "failed" and not result["ok"]
+    (row,) = result["crates"]
+    assert row["audit"]["unsafe_violations"] == [{"file": "lib/bad.blood", "line": 2}]
+    assert row["status"] == "unsafe" and not row["steps"]
+    assert [e["state"] for e in _ledger(offline)] == [
+        "available",
+        "enabled",
+        "invoked",
+        "terminal_run",
+    ]
+
+
+def _ledger(root: Path) -> list[dict]:
+    path = root / ".ops" / "capability_ledger.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_public_cli_static_verification_and_real_ledger(offline):
+    _source(offline, "probe/lib.blood", "namespace probe")
+    cli = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "fractalpus",
+            "blood-bench",
+            "--verify",
+            "--record-ledger",
+            "--json",
+            "--repo-root",
+            str(offline),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert cli.returncode == 0, (cli.stdout, cli.stderr)
+    report = json.loads(cli.stdout)
+    assert report["status"] == "blood_unavailable"
+    assert report["blood_bin"] is report["python_cli_startup"] is None
+    (row,) = report["crates"]
+    assert row["steps"] == {}
+    assert row["db"] == str(offline / ".ops" / "blood_db" / "probe")
+    events = _ledger(offline)
+    assert [e["state"] for e in events] == ["available", "enabled", "invoked", "effective"]
+    assert len({e["event_id"] for e in events}) == len(events)
+    assert events[0]["execution_id"]
+    parent = None
+    for event in events:
+        assert event["schema_version"] == "1.0"
+        assert datetime.fromisoformat(event["timestamp_utc"].replace("Z", "+00:00")).tzinfo
+        assert event["execution_id"] == events[0]["execution_id"]
+        assert event["parent_event_id"] == parent
+        assert event["provenance"] == "live_execution"
+        assert event["kind"] == "cli" and event["capability_id"] == "blood-bench"
+        assert event["detail"]["crate_count"] == 1
+        assert event["detail"]["checked_count"] == 0
+        assert event["detail"]["scope"] == "static_audit"
+        assert event["detail"]["status"] == "blood_unavailable"
+        assert event["detail"]["latency_ms"] == report["latency_ms"] > 0
+        parent = event["event_id"]
+    failed = run_blood_bench(offline, compile=True, record_ledger=True)
+    assert not failed["ok"]
+    assert _ledger(offline)[: len(events)] == events
+    assert _ledger(offline)[-1]["state"] == "terminal_run"
+
+
+def test_no_crates_and_db_override_precedence(offline, monkeypatch):
+    assert run_blood_bench(offline, verify=True)["status"] == "no_crates"
+    for name in ("a", "b"):
+        _source(offline, f"{name}/main.blood", "")
+    monkeypatch.setenv("FRACTALPUS_BLOOD_DB_ROOT", str(offline / "env"))
+    for override, expected in [(None, "env"), (offline / "flag", "flag")]:
+        report = run_blood_bench(offline, db_root=override)
+        assert [Path(r["db"]) for r in report["crates"]] == [
+            offline / expected / "a",
+            offline / expected / "b",
+        ]
+    assert not (offline / ".ops").exists()
+
+
+def test_wrong_toolchain_cannot_pass_as_static_verification(offline, monkeypatch):
+    _source(offline, "probe/main.blood", "namespace probe")
+    _source(offline, "toolchain/BLOOD_VERSION", "0.0.1")
+    monkeypatch.setenv("BLOOD_BIN", sys.executable)
+    report = run_blood_bench(offline, verify=True)
+    assert not report["ok"] and report["status"] == "failed"
+    assert "0.0.1" in report["errors"][0]
+    assert report["crates"][0]["steps"] == {}
+
+
+def test_live_check_build_and_startup(tmp_path, monkeypatch):
+    blood = resolve_blood_binary(ROOT)
+    if blood is None:
+        pytest.skip("Blood compiler unavailable")
+    monkeypatch.setenv("BLOOD_BIN", str(blood))
+    native = tmp_path / "fractalpus-native"
+    shutil.copytree(NATIVE / "cli", native / "cli")
+    shutil.copytree(NATIVE / "kernel", native / "kernel")
+    db = tmp_path / "db"
+    report = run_blood_bench(
+        tmp_path, compile=True, verify=True, db_root=db, record_ledger=True, prune_cache=True
+    )
+    assert report["status"] == "ok", report
+    assert report["python_cli_startup"]["latency_ms"] > 0
+    cli, library = report["crates"]
+    for row in (cli, library):
+        cache = db / row["name"]
+        assert cache.is_dir()
+        for step, command in (
+            ("check", ["check"]),
+            ("test", ["test"]),
+            ("prune", ["cache", "prune"]),
+        ):
+            receipt = row["steps"][step]
+            assert receipt["argv"] == [str(blood), "--db", str(cache), *command]
+            assert receipt["returncode"] == 0 and receipt["latency_ms"] > 0
+    assert set(library["steps"]) == {"check", "test", "prune"}
+    artifact = tmp_path / ".ops" / "native_bin" / ("cli.exe" if os.name == "nt" else "cli")
+    assert Path(cli["steps"]["build"]["artifact"]) == artifact
+    assert artifact.stat().st_size > 0
+    assert cli["steps"]["execute"]["latency_ms"] > 0
+    assert cli["steps"]["execute"]["fraction_of_python_startup"] > 0
+    assert "fractalpus-native" in cli["steps"]["execute"]["stdout"]
+    event = _ledger(tmp_path)[-1]
+    assert event["state"] == "effective"
+    assert event["detail"]["scope"] == "native"
+    assert event["detail"]["checked_count"] == event["detail"]["crate_count"] == 2

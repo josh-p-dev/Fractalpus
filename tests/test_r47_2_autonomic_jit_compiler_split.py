@@ -419,3 +419,49 @@ def test_compiler_runner_and_replay_3_tier_execution_and_monkeypatch_seams(
     )
     assert argv_calls, "Expected DemotionEquivalenceVerifier to invoke monkeypatched cerebellum_compiler._safe_run_argv"
     assert eq_receipt.equivalent is True
+
+
+def test_equivalence_verifier_normalizes_ephemeral_cli_durations_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wall-clock durations in pytest/CLI stdout must not flake equivalence, while real diffs must fail closed."""
+    outputs = iter(
+        [
+            {"exit_code": 4, "ok": False, "stdout": "\nno tests ran in 0.02s\n", "stderr": "ERROR: not found\n"},
+            {"exit_code": 4, "ok": False, "stdout": "\nno tests ran in 0.01s\n", "stderr": "ERROR: not found\n"},
+        ]
+    )
+    monkeypatch.setattr(cc, "_safe_run_argv", lambda argv, cwd, **kw: next(outputs))
+
+    cli_step = TrajectoryStep(
+        step_index=0,
+        modality="cli",
+        action="exec",
+        params={"argv": ["pytest", "tests/unit", "-q"], "cwd": "."},
+        cli_anchor=CliAnchor(argv=["pytest", "tests/unit", "-q"], cwd_pattern="."),
+    )
+    eq_same = verify_demotion_equivalence(
+        gui_steps=[cli_step],
+        demoted_steps=[cli_step],
+        workspace_dir=tmp_path / "eq_dur_same",
+    )
+    assert eq_same.equivalent is True
+    assert eq_same.mismatches == []
+
+    # Meaningful stdout differences (e.g. test count) MUST still fail closed.
+    diff_outputs = iter(
+        [
+            {"exit_code": 0, "ok": True, "stdout": "\n3 passed in 0.02s\n", "stderr": ""},
+            {"exit_code": 0, "ok": True, "stdout": "\n2 passed in 0.02s\n", "stderr": ""},
+        ]
+    )
+    monkeypatch.setattr(cc, "_safe_run_argv", lambda argv, cwd, **kw: next(diff_outputs))
+
+    eq_diff = verify_demotion_equivalence(
+        gui_steps=[cli_step],
+        demoted_steps=[cli_step],
+        workspace_dir=tmp_path / "eq_dur_diff",
+    )
+    assert eq_diff.equivalent is False
+    assert "outputs_mismatch" in eq_diff.mismatches

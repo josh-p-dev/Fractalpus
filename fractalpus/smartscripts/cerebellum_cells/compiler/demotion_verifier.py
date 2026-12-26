@@ -49,6 +49,11 @@ _EQ_EPHEMERAL_OUTPUT_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_EQ_EPHEMERAL_DURATION_RE = re.compile(
+    r"(\b(?:in|took|elapsed:?)\s+)\d+\.\d+(?:ms|s)(?:\s*\(\d+:\d{2}:\d{2}\))?(?=\s|$|[.,;])",
+    re.IGNORECASE,
+)
+
 _EQ_DESTRUCTIVE_CMD_RE = re.compile(
     r"(?:\brm\s+-[^\s]*r[^\s]*f|\brm\s+-[^\s]*f[^\s]*r|"
     r"\bgit\s+push\b[^\n]*--force|\bgit\s+push\b[^\n]*\s-f(?:\s|$)|"
@@ -153,6 +158,11 @@ def _snapshot_workspace(ws: Path) -> tuple[dict[str, str], list[str]]:
     return file_hashes, dir_entries
 
 
+def _normalize_ephemeral_text(value: str) -> str:
+    """Normalize ephemeral wall-clock durations embedded in CLI stdout/stderr."""
+    return _EQ_EPHEMERAL_DURATION_RE.sub(r"\1<duration>", value)
+
+
 def _strip_ephemeral_output(output: Mapping[str, Any]) -> dict[str, Any]:
     cleaned: dict[str, Any] = {}
     for k, v in output.items():
@@ -161,6 +171,8 @@ def _strip_ephemeral_output(output: Mapping[str, Any]) -> dict[str, Any]:
             continue
         if isinstance(v, Mapping):
             cleaned[ks] = _strip_ephemeral_output(v)
+        elif ks in {"stdout", "stderr"} and isinstance(v, str):
+            cleaned[ks] = _normalize_ephemeral_text(v)
         else:
             cleaned[ks] = copy.deepcopy(v)
     return cleaned

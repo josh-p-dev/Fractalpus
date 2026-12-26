@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass, field
 import importlib.util
 import io
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 WIN32_CREATE_NO_WINDOW = 0x08000000
 WIN32_DETACHED_PROCESS = 0x00000008
+WIN32_CREATE_NEW_CONSOLE = 0x00000010
 WIN32_CREATE_NEW_PROCESS_GROUP = 0x00000200
 WIN32_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
@@ -41,15 +42,17 @@ SCOPE_TARGETS: tuple[str, ...] = (
 
 _SUBPROCESS_CALL_NAMES = frozenset({"run", "Popen", "call", "check_call", "check_output"})
 _ASYNCIO_SUBPROCESS_NAMES = frozenset({"create_subprocess_exec", "create_subprocess_shell"})
+_OS_FORBIDDEN_NAMES = frozenset({"system", "popen"})
 _SILENT_HELPER_NAMES = frozenset({
     "windows_silent_subprocess_kwargs",
     "_windows_silent_subprocess_kwargs",
     "_silent_subprocess_kwargs",
 })
+_CONFLICTING_FLAGS = frozenset({"DETACHED_PROCESS", "CREATE_NEW_CONSOLE"})
 
 
 # ---------------------------------------------------------------------------
-# AST Gate implementation
+# AST Gate implementation (strict lexical scope, alias & flag tracking)
 # ---------------------------------------------------------------------------
 
 
@@ -71,53 +74,354 @@ def _contains_name_matching(node: ast.AST, predicate: Any) -> bool:
     return False
 
 
-def _references_no_window(node: ast.AST, silent_consts: set[str]) -> bool:
-    return _contains_name_matching(
-        node,
-        lambda ident: (
-            "CREATE_NO_WINDOW" in ident
-            or ident in silent_consts
-            or ident in _SILENT_HELPER_NAMES
-        ),
+def _flag_tags_from_ident(ident: str) -> set[str]:
+    tags: set[str] = set()
+    if "CREATE_NO_WINDOW" in ident:
+        tags.add("CREATE_NO_WINDOW")
+    if "DETACHED_PROCESS" in ident:
+        tags.add("DETACHED_PROCESS")
+    if "CREATE_NEW_CONSOLE" in ident:
+        tags.add("CREATE_NEW_CONSOLE")
+    return tags
+
+
+def _flag_tags_from_int(val: int) -> set[str]:
+    tags: set[str] = set()
+    if val & WIN32_CREATE_NO_WINDOW:
+        tags.add("CREATE_NO_WINDOW")
+    if val & WIN32_DETACHED_PROCESS:
+        tags.add("DETACHED_PROCESS")
+    if val & WIN32_CREATE_NEW_CONSOLE:
+        tags.add("CREATE_NEW_CONSOLE")
+    return tags
+
+
+def _resolve_flag_tags(expr: ast.AST, flag_bindings: dict[str, set[str]]) -> set[str]:
+    """Resolve known Win32 console creation flag tags referenced by an expression."""
+    if isinstance(expr, ast.Name):
+        tags = set(flag_bindings.get(expr.id, set()))
+        tags.update(_flag_tags_from_ident(expr.id))
+        return tags
+    if isinstance(expr, ast.Attribute):
+        return _flag_tags_from_ident(expr.attr)
+    if isinstance(expr, ast.Constant):
+        if isinstance(expr.value, int) and not isinstance(expr.value, bool):
+            return _flag_tags_from_int(expr.value)
+        return set()
+    if isinstance(expr, ast.BinOp):
+        if isinstance(expr.op, ast.BitOr):
+            return _resolve_flag_tags(expr.left, flag_bindings) | _resolve_flag_tags(
+                expr.right, flag_bindings
+            )
+        if isinstance(expr.op, ast.BitAnd):
+            if isinstance(expr.right, ast.UnaryOp) and isinstance(expr.right.op, ast.Invert):
+                return _resolve_flag_tags(expr.left, flag_bindings) - _resolve_flag_tags(
+                    expr.right.operand, flag_bindings
+                )
+            if isinstance(expr.left, ast.UnaryOp) and isinstance(expr.left.op, ast.Invert):
+                return _resolve_flag_tags(expr.right, flag_bindings) - _resolve_flag_tags(
+                    expr.left.operand, flag_bindings
+                )
+            return _resolve_flag_tags(expr.left, flag_bindings) & _resolve_flag_tags(
+                expr.right, flag_bindings
+            )
+        return set()
+    if isinstance(expr, ast.IfExp):
+        body_tags = _resolve_flag_tags(expr.body, flag_bindings)
+        orelse_tags = _resolve_flag_tags(expr.orelse, flag_bindings)
+        # Preserve CREATE_NO_WINDOW only when guaranteed on both branches,
+        # and propagate any conflicting flag present on either branch.
+        guaranteed = body_tags & orelse_tags
+        conflicts = (body_tags | orelse_tags) & _CONFLICTING_FLAGS
+        return guaranteed | conflicts
+    if isinstance(expr, ast.Call):
+        fn = _dotted_name(expr.func)
+        if fn == "int" and expr.args:
+            return _resolve_flag_tags(expr.args[0], flag_bindings)
+        if fn == "getattr" and len(expr.args) >= 2:
+            tags: set[str] = set()
+            attr_arg = expr.args[1]
+            if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+                tags.update(_flag_tags_from_ident(attr_arg.value))
+            if len(expr.args) >= 3:
+                tags.update(_resolve_flag_tags(expr.args[2], flag_bindings))
+            return tags
+        return set()
+    return set()
+
+
+def _has_conflicting_flags(tags: set[str]) -> bool:
+    return "CREATE_NO_WINDOW" in tags and bool(tags & _CONFLICTING_FLAGS)
+
+
+def _platform_comparison(test: ast.AST) -> str | None:
+    """Return ``'win32'`` if ``test`` guards Windows, ``'non_win32'`` if it guards non-Windows."""
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return None
+    op = test.ops[0]
+    if not isinstance(op, (ast.Eq, ast.NotEq)):
+        return None
+    left_name = _dotted_name(test.left)
+    right_name = _dotted_name(test.comparators[0])
+    left_const = test.left.value if isinstance(test.left, ast.Constant) else None
+    right_const = (
+        test.comparators[0].value if isinstance(test.comparators[0], ast.Constant) else None
     )
 
+    is_win_test = (
+        (left_name in {"target_platform", "platform", "sys.platform"} and right_const == "win32")
+        or (right_name in {"target_platform", "platform", "sys.platform"} and left_const == "win32")
+        or (left_name == "os.name" and right_const == "nt")
+        or (right_name == "os.name" and left_const == "nt")
+    )
+    if not is_win_test:
+        return None
+    return "win32" if isinstance(op, ast.Eq) else "non_win32"
 
-def _calls_silent_helper(node: ast.AST, silent_helpers: set[str]) -> bool:
-    for child in ast.walk(node):
-        if isinstance(child, ast.Call):
-            fn_name = _dotted_name(child.func)
-            if fn_name is not None:
-                leaf = fn_name.split(".")[-1]
-                if leaf in silent_helpers:
-                    return True
+
+def _stmt_always_terminates(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, (ast.Return, ast.Raise)):
+        return True
+    if isinstance(stmt, ast.If):
+        return (
+            bool(stmt.orelse)
+            and _block_always_terminates(stmt.body)
+            and _block_always_terminates(stmt.orelse)
+        )
+    if isinstance(stmt, ast.Try):
+        if _block_always_terminates(stmt.finalbody):
+            return True
+        try_done = _block_always_terminates(stmt.body) or _block_always_terminates(stmt.orelse)
+        return try_done and all(_block_always_terminates(h.body) for h in stmt.handlers)
+    # Note: ast.With / ast.AsyncWith are NOT guaranteed to terminate because __exit__
+    # (e.g. contextlib.suppress) may swallow exceptions raised inside the body.
     return False
 
 
-def _collect_bitor_leaves(node: ast.AST) -> list[ast.AST]:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _collect_bitor_leaves(node.left) + _collect_bitor_leaves(node.right)
-    return [node]
+def _block_always_terminates(stmts: list[ast.stmt]) -> bool:
+    return any(_stmt_always_terminates(stmt) for stmt in stmts)
 
 
-def _is_win32_platform_test(test: ast.AST) -> bool:
-    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
-        return False
-    if not isinstance(test.ops[0], ast.Eq):
-        return False
-    left = _dotted_name(test.left)
-    right = test.comparators[0]
-    if left not in {"target_platform", "platform", "sys.platform"}:
-        return False
-    return isinstance(right, ast.Constant) and right.value == "win32"
+def _collect_silent_helpers(tree: ast.Module) -> set[str]:
+    """Collect module-level silent helper definitions and imports (never sibling-function locals)."""
+    helpers = set(_SILENT_HELPER_NAMES)
+
+    def _visit_module_stmts(stmts: list[ast.stmt]) -> None:
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name in _SILENT_HELPER_NAMES:
+                    helpers.add(node.name)
+                elif any(
+                    isinstance(sub, ast.Constant) and sub.value == "CREATE_NO_WINDOW"
+                    for sub in ast.walk(node)
+                ) or _contains_name_matching(
+                    node,
+                    lambda ident: ident in _SILENT_HELPER_NAMES or "CREATE_NO_WINDOW" in ident,
+                ):
+                    if "silent" in node.name and "kwargs" in node.name:
+                        helpers.add(node.name)
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in _SILENT_HELPER_NAMES or (
+                        "silent" in alias.name and "kwargs" in alias.name
+                    ):
+                        helpers.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Try):
+                _visit_module_stmts(node.body)
+                for h in node.handlers:
+                    _visit_module_stmts(h.body)
+                _visit_module_stmts(node.orelse)
+                _visit_module_stmts(node.finalbody)
+            elif isinstance(node, ast.If):
+                _visit_module_stmts(node.body)
+                _visit_module_stmts(node.orelse)
+
+    _visit_module_stmts(tree.body)
+    return helpers
 
 
-def _is_non_win32_branch_call(
+def _collect_local_assigned_names(stmts: list[ast.stmt]) -> set[str]:
+    """Collect names assigned directly inside a function body (excluding nested defs/classes)."""
+    names: set[str] = set()
+
+    def _visit_target(target: ast.AST) -> None:
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                _visit_target(elt)
+        elif isinstance(target, ast.Starred):
+            _visit_target(target.value)
+
+    def _visit_stmt(stmt: ast.stmt) -> None:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(stmt.name)
+            return
+        if isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                _visit_target(t)
+        elif isinstance(stmt, ast.AnnAssign):
+            _visit_target(stmt.target)
+        elif isinstance(stmt, ast.AugAssign):
+            _visit_target(stmt.target)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _visit_target(stmt.target)
+            for s in (*stmt.body, *stmt.orelse):
+                _visit_stmt(s)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                if item.optional_vars is not None:
+                    _visit_target(item.optional_vars)
+            for s in stmt.body:
+                _visit_stmt(s)
+        elif isinstance(stmt, ast.If):
+            for s in (*stmt.body, *stmt.orelse):
+                _visit_stmt(s)
+        elif isinstance(stmt, ast.While):
+            for s in (*stmt.body, *stmt.orelse):
+                _visit_stmt(s)
+        elif isinstance(stmt, ast.Try):
+            for s in (*stmt.body, *stmt.orelse, *stmt.finalbody):
+                _visit_stmt(s)
+            for h in stmt.handlers:
+                if h.name:
+                    names.add(h.name)
+                for s in h.body:
+                    _visit_stmt(s)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                names.add(bound)
+
+    for s in stmts:
+        _visit_stmt(s)
+    return names
+
+
+def _collect_func_param_names(args: ast.arguments) -> set[str]:
+    names: set[str] = set()
+    for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        names.add(arg.arg)
+    if args.vararg is not None:
+        names.add(args.vararg.arg)
+    if args.kwarg is not None:
+        names.add(args.kwarg.arg)
+    return names
+
+
+@dataclass
+class _ScopeEnv:
+    silent_vars: set[str] = field(default_factory=set)
+    flag_bindings: dict[str, set[str]] = field(default_factory=dict)
+    module_aliases: dict[str, str] = field(
+        default_factory=lambda: {
+            "subprocess": "subprocess",
+            "os": "os",
+            "asyncio": "asyncio",
+        }
+    )
+    direct_call_aliases: dict[str, tuple[str, str]] = field(default_factory=dict)
+    silent_helpers: set[str] = field(default_factory=set)
+    in_non_win32_path: bool = False
+
+    def copy(self) -> "_ScopeEnv":
+        return _ScopeEnv(
+            silent_vars=set(self.silent_vars),
+            flag_bindings={k: set(v) for k, v in self.flag_bindings.items()},
+            module_aliases=dict(self.module_aliases),
+            direct_call_aliases=dict(self.direct_call_aliases),
+            silent_helpers=set(self.silent_helpers),
+            in_non_win32_path=self.in_non_win32_path,
+        )
+
+
+def _merge_branch_envs(envs: list[_ScopeEnv]) -> _ScopeEnv:
+    """Conservatively merge non-terminating branch environments."""
+    assert envs
+    merged = envs[0].copy()
+    for other in envs[1:]:
+        merged.silent_vars &= other.silent_vars
+        merged.in_non_win32_path = merged.in_non_win32_path and other.in_non_win32_path
+        all_keys = set(merged.flag_bindings) | set(other.flag_bindings)
+        new_flags: dict[str, set[str]] = {}
+        for key in all_keys:
+            a = merged.flag_bindings.get(key, set())
+            b = other.flag_bindings.get(key, set())
+            # Keep CREATE_NO_WINDOW only if guaranteed on all paths; keep any conflict from any path.
+            combined = (a & b) | ((a | b) & _CONFLICTING_FLAGS)
+            if combined:
+                new_flags[key] = combined
+        merged.flag_bindings = new_flags
+    return merged
+
+
+def _calls_silent_helper(node: ast.AST, silent_helpers: set[str]) -> bool:
+    if isinstance(node, ast.Call):
+        fn_name = _dotted_name(node.func)
+        if fn_name is not None:
+            leaf = fn_name.split(".")[-1]
+            if leaf in silent_helpers:
+                return True
+        if fn_name == "dict" and len(node.args) == 1:
+            return _calls_silent_helper(node.args[0], silent_helpers)
+    return False
+
+
+def _is_silent_kwargs_expr(expr: ast.AST, env: _ScopeEnv) -> bool:
+    if _calls_silent_helper(expr, env.silent_helpers):
+        return True
+    if isinstance(expr, ast.Name) and expr.id in env.silent_vars:
+        return True
+    if isinstance(expr, ast.Call):
+        fn = _dotted_name(expr.func)
+        if fn == "dict" and len(expr.args) == 1:
+            if _is_silent_kwargs_expr(expr.args[0], env):
+                return True
+        if (
+            isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "copy"
+            and isinstance(expr.func.value, ast.Name)
+            and expr.func.value.id in env.silent_vars
+        ):
+            return True
+    if isinstance(expr, ast.Dict):
+        is_silent = False
+        for k, v in zip(expr.keys, expr.values):
+            if k is None:
+                # Later unpacks override earlier keys; only keep silent if this unpack is silent.
+                is_silent = _is_silent_kwargs_expr(v, env)
+            elif isinstance(k, ast.Constant) and k.value == "creationflags":
+                tags = _resolve_flag_tags(v, env.flag_bindings)
+                is_silent = "CREATE_NO_WINDOW" in tags and not (tags & _CONFLICTING_FLAGS)
+        return is_silent
+    if isinstance(expr, ast.IfExp):
+        return _is_silent_kwargs_expr(expr.body, env) and _is_silent_kwargs_expr(expr.orelse, env)
+    return False
+
+
+def _resolve_target_call(func: ast.AST, env: _ScopeEnv) -> tuple[str, str] | None:
+    if isinstance(func, ast.Name):
+        return env.direct_call_aliases.get(func.id)
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        mod = env.module_aliases.get(func.value.id)
+        if mod is not None:
+            return mod, func.attr
+    return None
+
+
+def _is_allowed_non_win32_daemon_call(
     call: ast.Call,
-    ancestors: list[ast.AST],
+    *,
     rel_path: str,
+    current_func: str | None,
+    env: _ScopeEnv,
 ) -> bool:
     """Allow explicit non-win32 ``start_new_session=True, creationflags=0`` in daemon_supervisor."""
     if not rel_path.endswith("daemon_supervisor.py"):
+        return False
+    if current_func != "_spawn_background_daemon":
+        return False
+    if not env.in_non_win32_path:
         return False
     has_start_new_session = any(
         kw.arg == "start_new_session"
@@ -131,237 +435,437 @@ def _is_non_win32_branch_call(
         and kw.value.value == 0
         for kw in call.keywords
     )
-    if not (has_start_new_session and has_zero_flags):
-        return False
-
-    # Must be inside the non-win32 path after an explicit ``if <platform> == "win32":`` guard.
-    for idx, node in enumerate(ancestors):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_spawn_background_daemon":
-            func_body = node.body
-            # Direct else branch of ``if target_platform == "win32":``
-            for anc in ancestors[idx + 1 :]:
-                if isinstance(anc, ast.If) and _is_win32_platform_test(anc.test):
-                    if any(call in list(ast.walk(stmt)) for stmt in anc.orelse):
-                        return True
-            # Early-return win32 guard pattern: preceding ``if target_platform == "win32": return ...``
-            for stmt in func_body:
-                if isinstance(stmt, ast.If) and _is_win32_platform_test(stmt.test):
-                    if stmt.lineno < call.lineno and not any(
-                        call in list(ast.walk(s)) for s in stmt.body
-                    ):
-                        return True
-    return False
+    return has_start_new_session and has_zero_flags
 
 
-def _collect_silent_helpers(tree: ast.AST) -> set[str]:
-    helpers = set(_SILENT_HELPER_NAMES)
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name in _SILENT_HELPER_NAMES:
-                helpers.add(node.name)
-            elif any(
-                isinstance(sub, ast.Constant) and sub.value == "CREATE_NO_WINDOW"
-                for sub in ast.walk(node)
-            ) or _contains_name_matching(
-                node,
-                lambda ident: ident in _SILENT_HELPER_NAMES or "CREATE_NO_WINDOW" in ident,
-            ):
-                if "silent" in node.name and "kwargs" in node.name:
-                    helpers.add(node.name)
-    return helpers
-
-
-def _collect_silent_constants(tree: ast.AST) -> set[str]:
-    consts: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            rhs = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            targets = [node.target.id]
-            rhs = node.value
-        else:
-            continue
-        if _contains_name_matching(
-            rhs,
-            lambda ident: "CREATE_NO_WINDOW" in ident or ident in _SILENT_HELPER_NAMES,
-        ) or any(isinstance(sub, ast.Constant) and sub.value == "CREATE_NO_WINDOW" for sub in ast.walk(rhs)):
-            consts.update(targets)
-    return consts
-
-
-def _collect_silent_vars_in_scope(
-    scope: ast.AST,
-    silent_helpers: set[str],
-    silent_consts: set[str],
-) -> set[str]:
-    """Return variable names populated by silent helper calls or ``.update(...)`` in ``scope``."""
-    silent_vars: set[str] = set()
-
-    def _is_silent_expr(expr: ast.AST) -> bool:
-        if _calls_silent_helper(expr, silent_helpers):
-            return True
-        if isinstance(expr, ast.Dict):
-            for k, v in zip(expr.keys, expr.values):
-                if k is None and _is_silent_expr(v):
-                    return True
-                if (
-                    isinstance(k, ast.Constant)
-                    and k.value == "creationflags"
-                    and _references_no_window(v, silent_consts)
-                ):
-                    return True
-        return False
-
-    # Fixed-point pass so ``a = windows_silent_subprocess_kwargs(); b = dict(a)`` works cleanly.
-    changed = True
-    while changed:
-        changed = False
-        for node in ast.walk(scope):
-            if isinstance(node, ast.Assign):
-                if _is_silent_expr(node.value) or (
-                    isinstance(node.value, ast.Name) and node.value.id in silent_vars
-                ):
-                    for target in node.targets:
-                        if isinstance(target, ast.Name) and target.id not in silent_vars:
-                            silent_vars.add(target.id)
-                            changed = True
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-                if _is_silent_expr(node.value) or (
-                    isinstance(node.value, ast.Name) and node.value.id in silent_vars
-                ):
-                    if node.target.id not in silent_vars:
-                        silent_vars.add(node.target.id)
-                        changed = True
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                # kw.update(windows_silent_subprocess_kwargs(...))
-                if node.func.attr == "update" and isinstance(node.func.value, ast.Name):
-                    if any(
-                        _is_silent_expr(arg)
-                        or (isinstance(arg, ast.Name) and arg.id in silent_vars)
-                        for arg in node.args
-                    ) or any(
-                        kw.arg == "creationflags" and _references_no_window(kw.value, silent_consts)
-                        for kw in node.keywords
-                    ):
-                        if node.func.value.id not in silent_vars:
-                            silent_vars.add(node.func.value.id)
-                            changed = True
-            elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
-                # kw["creationflags"] = ...
-                if (
-                    isinstance(node.slice, ast.Constant)
-                    and node.slice.value == "creationflags"
-                    and isinstance(node.ctx, ast.Store)
-                ):
-                    # Checked by matching Assign nodes below.
-                    pass
-        for node in ast.walk(scope):
-            if isinstance(node, ast.Assign) and _references_no_window(node.value, silent_consts):
-                for target in node.targets:
-                    if (
-                        isinstance(target, ast.Subscript)
-                        and isinstance(target.value, ast.Name)
-                        and isinstance(target.slice, ast.Constant)
-                        and target.slice.value == "creationflags"
-                        and target.value.id not in silent_vars
-                    ):
-                        silent_vars.add(target.value.id)
-                        changed = True
-    return silent_vars
-
-
-def _call_has_silent_kwargs(
-    call: ast.Call,
-    silent_helpers: set[str],
-    silent_consts: set[str],
-    silent_vars: set[str],
-) -> bool:
+def _call_has_silent_kwargs(call: ast.Call, env: _ScopeEnv) -> bool:
+    has_silent = False
     for kw in call.keywords:
         if kw.arg == "creationflags":
-            if _references_no_window(kw.value, silent_consts):
-                return True
+            tags = _resolve_flag_tags(kw.value, env.flag_bindings)
+            if "CREATE_NO_WINDOW" in tags and not (tags & _CONFLICTING_FLAGS):
+                has_silent = True
+            else:
+                return False
         elif kw.arg is None:
-            # **kwargs unpacking
-            val = kw.value
-            if _calls_silent_helper(val, silent_helpers):
-                return True
-            if isinstance(val, ast.Name) and val.id in silent_vars:
-                return True
-            if isinstance(val, ast.Dict):
-                for k, v in zip(val.keys, val.values):
-                    if k is None:
-                        if _calls_silent_helper(v, silent_helpers):
-                            return True
-                        if isinstance(v, ast.Name) and v.id in silent_vars:
-                            return True
-                    elif (
-                        isinstance(k, ast.Constant)
-                        and k.value == "creationflags"
-                        and _references_no_window(v, silent_consts)
-                    ):
-                        return True
-    return False
+            if _is_silent_kwargs_expr(kw.value, env):
+                has_silent = True
+    return has_silent
 
 
 def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snippet>") -> list[str]:
     """Return a list of human-readable AST gate violations for a Python source string."""
     tree = ast.parse(source, filename=rel_path)
     violations: list[str] = []
+    reported_conflict_lines: set[int] = set()
     silent_helpers = _collect_silent_helpers(tree)
-    silent_consts = _collect_silent_constants(tree)
 
-    # 1. Check for DETACHED_PROCESS | CREATE_NO_WINDOW anywhere (including nested BitOr chains).
-    reported_bitor_lines: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-            leaves = _collect_bitor_leaves(node)
-            leaf_names: set[str] = set()
-            for leaf in leaves:
-                if isinstance(leaf, ast.Name):
-                    leaf_names.add(leaf.id)
-                elif isinstance(leaf, ast.Attribute):
-                    leaf_names.add(leaf.attr)
-            has_detached = any("DETACHED_PROCESS" in n for n in leaf_names)
-            has_no_window = any("CREATE_NO_WINDOW" in n for n in leaf_names)
-            if has_detached and has_no_window and node.lineno not in reported_bitor_lines:
-                reported_bitor_lines.add(node.lineno)
-                violations.append(
-                    f"{rel_path}:{node.lineno}: combines DETACHED_PROCESS and CREATE_NO_WINDOW in bitwise OR"
-                )
+    def _report_conflict(lineno: int, tags: set[str]) -> None:
+        if lineno in reported_conflict_lines:
+            return
+        reported_conflict_lines.add(lineno)
+        bad = sorted(tags & _CONFLICTING_FLAGS)
+        bad_str = "/".join(bad) if bad else "DETACHED_PROCESS"
+        violations.append(
+            f"{rel_path}:{lineno}: combines {bad_str} and CREATE_NO_WINDOW in bitwise OR"
+        )
 
-    # 2. Walk with ancestor stack to inspect all subprocess / os / asyncio calls in scope.
-    def _walk(node: ast.AST, ancestors: list[ast.AST], scope_vars: set[str]) -> None:
-        current_vars = scope_vars
-        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            local_vars = _collect_silent_vars_in_scope(node, silent_helpers, silent_consts)
-            current_vars = scope_vars | local_vars
-
-        if isinstance(node, ast.Call):
-            dotted = _dotted_name(node.func)
-            if dotted in {"os.system", "os.popen"}:
-                violations.append(f"{rel_path}:{node.lineno}: forbidden {dotted}(...) call")
-            elif dotted is not None:
-                parts = dotted.split(".")
-                if len(parts) == 2 and parts[0] == "asyncio" and parts[1] in _ASYNCIO_SUBPROCESS_NAMES:
-                    if not _call_has_silent_kwargs(node, silent_helpers, silent_consts, current_vars):
+    def _inspect_expr(
+        expr: ast.AST | None,
+        env: _ScopeEnv,
+        *,
+        current_func: str | None,
+    ) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, ast.Lambda):
+            lambda_env = env.copy()
+            for pname in _collect_func_param_names(expr.args):
+                lambda_env.silent_vars.discard(pname)
+                lambda_env.silent_helpers.discard(pname)
+                lambda_env.flag_bindings.pop(pname, None)
+            _inspect_expr(expr.body, lambda_env, current_func=current_func)
+            return
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            tags = _resolve_flag_tags(expr, env.flag_bindings)
+            if _has_conflicting_flags(tags):
+                _report_conflict(expr.lineno, tags)
+        if isinstance(expr, ast.Call):
+            resolved = _resolve_target_call(expr.func, env)
+            if resolved is not None:
+                mod, fn = resolved
+                if mod == "os" and fn in _OS_FORBIDDEN_NAMES:
+                    violations.append(f"{rel_path}:{expr.lineno}: forbidden os.{fn}(...) call")
+                elif mod == "asyncio" and fn in _ASYNCIO_SUBPROCESS_NAMES:
+                    if not _call_has_silent_kwargs(expr, env):
                         violations.append(
-                            f"{rel_path}:{node.lineno}: {dotted}(...) missing silent creationflags / windows_silent_subprocess_kwargs"
+                            f"{rel_path}:{expr.lineno}: asyncio.{fn}(...) missing silent creationflags / windows_silent_subprocess_kwargs"
                         )
-                elif len(parts) == 2 and parts[0] == "subprocess" and parts[1] in _SUBPROCESS_CALL_NAMES:
+                elif mod == "subprocess" and fn in _SUBPROCESS_CALL_NAMES:
+                    for kw in expr.keywords:
+                        if kw.arg == "creationflags":
+                            tags = _resolve_flag_tags(kw.value, env.flag_bindings)
+                            if _has_conflicting_flags(tags):
+                                _report_conflict(expr.lineno, tags)
                     if not _call_has_silent_kwargs(
-                        node, silent_helpers, silent_consts, current_vars
-                    ) and not _is_non_win32_branch_call(node, ancestors, rel_path):
+                        expr, env
+                    ) and not _is_allowed_non_win32_daemon_call(
+                        expr,
+                        rel_path=rel_path,
+                        current_func=current_func,
+                        env=env,
+                    ):
                         violations.append(
-                            f"{rel_path}:{node.lineno}: {dotted}(...) missing silent creationflags / windows_silent_subprocess_kwargs"
+                            f"{rel_path}:{expr.lineno}: subprocess.{fn}(...) missing silent creationflags / windows_silent_subprocess_kwargs"
                         )
+        for child in ast.iter_child_nodes(expr):
+            _inspect_expr(child, env, current_func=current_func)
 
-        ancestors.append(node)
-        for child in ast.iter_child_nodes(node):
-            _walk(child, ancestors, current_vars)
-        ancestors.pop()
+    def _apply_import(stmt: ast.Import | ast.ImportFrom, env: _ScopeEnv) -> None:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name
+                if alias.name in {"subprocess", "os", "asyncio"}:
+                    env.module_aliases[bound] = alias.name
+                else:
+                    env.module_aliases.pop(bound, None)
+                    env.direct_call_aliases.pop(bound, None)
+        else:
+            mod = stmt.module or ""
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                if mod == "subprocess":
+                    if alias.name in _SUBPROCESS_CALL_NAMES:
+                        env.direct_call_aliases[bound] = ("subprocess", alias.name)
+                    tags = _flag_tags_from_ident(alias.name)
+                    if tags:
+                        env.flag_bindings[bound] = tags
+                elif mod == "os" and alias.name in _OS_FORBIDDEN_NAMES:
+                    env.direct_call_aliases[bound] = ("os", alias.name)
+                elif mod == "asyncio" and alias.name in _ASYNCIO_SUBPROCESS_NAMES:
+                    env.direct_call_aliases[bound] = ("asyncio", alias.name)
+                elif alias.name in _SILENT_HELPER_NAMES or (
+                    "silent" in alias.name and "kwargs" in alias.name
+                ):
+                    env.silent_helpers.add(bound)
+                else:
+                    tags = _flag_tags_from_ident(alias.name)
+                    if tags:
+                        env.flag_bindings[bound] = tags
 
-    _walk(tree, [], set())
+    def _apply_assign_target(target: ast.AST, rhs: ast.AST, env: _ScopeEnv) -> None:
+        if isinstance(target, ast.Name):
+            env.silent_helpers.discard(target.id)
+            if _is_silent_kwargs_expr(rhs, env):
+                env.silent_vars.add(target.id)
+            else:
+                env.silent_vars.discard(target.id)
+            tags = _resolve_flag_tags(rhs, env.flag_bindings)
+            if tags:
+                env.flag_bindings[target.id] = tags
+            else:
+                env.flag_bindings.pop(target.id, None)
+        elif (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and isinstance(target.slice, ast.Constant)
+            and target.slice.value == "creationflags"
+        ):
+            tags = _resolve_flag_tags(rhs, env.flag_bindings)
+            if "CREATE_NO_WINDOW" in tags and not (tags & _CONFLICTING_FLAGS):
+                env.silent_vars.add(target.value.id)
+            else:
+                env.silent_vars.discard(target.value.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                if isinstance(elt, ast.Name):
+                    env.silent_helpers.discard(elt.id)
+                    env.silent_vars.discard(elt.id)
+                    env.flag_bindings.pop(elt.id, None)
+
+    def _apply_mutation_call(call: ast.Call, env: _ScopeEnv) -> None:
+        if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)):
+            return
+        var_name = call.func.value.id
+        method = call.func.attr
+        if method == "update":
+            made_silent = False
+            clears_flags = False
+            for arg in call.args:
+                if _is_silent_kwargs_expr(arg, env):
+                    made_silent = True
+                elif isinstance(arg, ast.Dict):
+                    for k, v in zip(arg.keys, arg.values):
+                        if k is None:
+                            if _is_silent_kwargs_expr(v, env):
+                                made_silent = True
+                            else:
+                                clears_flags = True
+                        elif isinstance(k, ast.Constant) and k.value == "creationflags":
+                            tags = _resolve_flag_tags(v, env.flag_bindings)
+                            if "CREATE_NO_WINDOW" in tags and not (tags & _CONFLICTING_FLAGS):
+                                made_silent = True
+                            else:
+                                clears_flags = True
+                else:
+                    # Unknown dict passed to .update(...) may overwrite creationflags.
+                    clears_flags = True
+            for kw in call.keywords:
+                if kw.arg == "creationflags":
+                    tags = _resolve_flag_tags(kw.value, env.flag_bindings)
+                    if "CREATE_NO_WINDOW" in tags and not (tags & _CONFLICTING_FLAGS):
+                        made_silent = True
+                    else:
+                        clears_flags = True
+            if clears_flags:
+                env.silent_vars.discard(var_name)
+            elif made_silent:
+                env.silent_vars.add(var_name)
+        elif method == "clear":
+            env.silent_vars.discard(var_name)
+        elif method == "pop" and call.args:
+            first = call.args[0]
+            if isinstance(first, ast.Constant) and first.value == "creationflags":
+                env.silent_vars.discard(var_name)
+
+    def _walk_block(
+        stmts: list[ast.stmt],
+        env: _ScopeEnv,
+        *,
+        current_func: str | None,
+    ) -> _ScopeEnv:
+        cur = env.copy()
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                _apply_import(stmt, cur)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in stmt.decorator_list:
+                    _inspect_expr(dec, cur, current_func=current_func)
+                for default in (*stmt.args.defaults, *stmt.args.kw_defaults):
+                    _inspect_expr(default, cur, current_func=current_func)
+                fn_env = cur.copy()
+                # Strict lexical scope: shadow parameters and all function-local assignments;
+                # never leak function-local bindings back into enclosing scope.
+                shadowed = _collect_func_param_names(stmt.args) | _collect_local_assigned_names(
+                    stmt.body
+                )
+                for name in shadowed:
+                    fn_env.silent_vars.discard(name)
+                    fn_env.silent_helpers.discard(name)
+                    fn_env.flag_bindings.pop(name, None)
+                    fn_env.module_aliases.pop(name, None)
+                    fn_env.direct_call_aliases.pop(name, None)
+                fn_env.in_non_win32_path = False
+                _walk_block(stmt.body, fn_env, current_func=stmt.name)
+            elif isinstance(stmt, ast.ClassDef):
+                for dec in stmt.decorator_list:
+                    _inspect_expr(dec, cur, current_func=current_func)
+                for base in stmt.bases:
+                    _inspect_expr(base, cur, current_func=current_func)
+                cls_env = cur.copy()
+                cls_env.in_non_win32_path = False
+                _walk_block(stmt.body, cls_env, current_func=current_func)
+            elif isinstance(stmt, ast.Assign):
+                _inspect_expr(stmt.value, cur, current_func=current_func)
+                for target in stmt.targets:
+                    _inspect_expr(target, cur, current_func=current_func)
+                for target in stmt.targets:
+                    _apply_assign_target(target, stmt.value, cur)
+            elif isinstance(stmt, ast.AnnAssign):
+                _inspect_expr(stmt.value, cur, current_func=current_func)
+                _inspect_expr(stmt.target, cur, current_func=current_func)
+                _inspect_expr(stmt.annotation, cur, current_func=current_func)
+                if stmt.value is not None:
+                    _apply_assign_target(stmt.target, stmt.value, cur)
+                elif isinstance(stmt.target, ast.Name):
+                    cur.silent_helpers.discard(stmt.target.id)
+                    cur.silent_vars.discard(stmt.target.id)
+                    cur.flag_bindings.pop(stmt.target.id, None)
+            elif isinstance(stmt, ast.AugAssign):
+                _inspect_expr(stmt.value, cur, current_func=current_func)
+                _inspect_expr(stmt.target, cur, current_func=current_func)
+                if isinstance(stmt.target, ast.Name):
+                    cur.silent_helpers.discard(stmt.target.id)
+                    cur.silent_vars.discard(stmt.target.id)
+                    if isinstance(stmt.op, ast.BitOr):
+                        combined = set(cur.flag_bindings.get(stmt.target.id, set())) | _resolve_flag_tags(
+                            stmt.value, cur.flag_bindings
+                        )
+                        if _has_conflicting_flags(combined):
+                            _report_conflict(stmt.lineno, combined)
+                        if combined:
+                            cur.flag_bindings[stmt.target.id] = combined
+                    elif isinstance(stmt.op, ast.BitAnd) and isinstance(stmt.value, ast.UnaryOp) and isinstance(
+                        stmt.value.op, ast.Invert
+                    ):
+                        remaining = set(cur.flag_bindings.get(stmt.target.id, set())) - _resolve_flag_tags(
+                            stmt.value.operand, cur.flag_bindings
+                        )
+                        if remaining:
+                            cur.flag_bindings[stmt.target.id] = remaining
+                        else:
+                            cur.flag_bindings.pop(stmt.target.id, None)
+                    else:
+                        cur.flag_bindings.pop(stmt.target.id, None)
+                elif (
+                    isinstance(stmt.target, ast.Subscript)
+                    and isinstance(stmt.target.value, ast.Name)
+                    and isinstance(stmt.target.slice, ast.Constant)
+                    and stmt.target.slice.value == "creationflags"
+                ):
+                    var_name = stmt.target.value.id
+                    rhs_tags = _resolve_flag_tags(stmt.value, cur.flag_bindings)
+                    if isinstance(stmt.op, ast.BitOr):
+                        if rhs_tags & _CONFLICTING_FLAGS:
+                            if var_name in cur.silent_vars:
+                                _report_conflict(stmt.lineno, rhs_tags | {"CREATE_NO_WINDOW"})
+                            cur.silent_vars.discard(var_name)
+                        elif "CREATE_NO_WINDOW" in rhs_tags:
+                            cur.silent_vars.add(var_name)
+                    else:
+                        cur.silent_vars.discard(var_name)
+            elif isinstance(stmt, ast.Expr):
+                _inspect_expr(stmt.value, cur, current_func=current_func)
+                if isinstance(stmt.value, ast.Call):
+                    _apply_mutation_call(stmt.value, cur)
+            elif isinstance(stmt, ast.Delete):
+                for target in stmt.targets:
+                    _inspect_expr(target, cur, current_func=current_func)
+                    if isinstance(target, ast.Name):
+                        cur.silent_helpers.discard(target.id)
+                        cur.silent_vars.discard(target.id)
+                        cur.flag_bindings.pop(target.id, None)
+                    elif (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Name)
+                        and isinstance(target.slice, ast.Constant)
+                        and target.slice.value == "creationflags"
+                    ):
+                        cur.silent_vars.discard(target.value.id)
+            elif isinstance(stmt, ast.If):
+                _inspect_expr(stmt.test, cur, current_func=current_func)
+                plat = _platform_comparison(stmt.test)
+                body_in = cur.copy()
+                orelse_in = cur.copy()
+                if plat == "win32":
+                    body_in.in_non_win32_path = False
+                    orelse_in.in_non_win32_path = True
+                elif plat == "non_win32":
+                    body_in.in_non_win32_path = True
+                    orelse_in.in_non_win32_path = False
+
+                body_out = _walk_block(stmt.body, body_in, current_func=current_func)
+                orelse_out = _walk_block(stmt.orelse, orelse_in, current_func=current_func)
+                body_term = _block_always_terminates(stmt.body)
+                orelse_term = bool(stmt.orelse) and _block_always_terminates(stmt.orelse)
+
+                if plat == "win32":
+                    if body_term and not orelse_term:
+                        # Only non-Windows execution can reach statements after this ``if``.
+                        cur = orelse_out
+                        cur.in_non_win32_path = True
+                    elif not body_term:
+                        # Windows execution falls through: post-``if`` code runs on Windows!
+                        cur = body_out
+                        cur.in_non_win32_path = False
+                    else:
+                        cur = _merge_branch_envs([body_out, orelse_out])
+                elif plat == "non_win32":
+                    if orelse_term and not body_term:
+                        cur = body_out
+                        cur.in_non_win32_path = True
+                    elif not orelse_term:
+                        cur = orelse_out
+                        cur.in_non_win32_path = False
+                    else:
+                        cur = _merge_branch_envs([body_out, orelse_out])
+                else:
+                    live_branches: list[_ScopeEnv] = []
+                    if not body_term:
+                        live_branches.append(body_out)
+                    if not orelse_term:
+                        live_branches.append(orelse_out)
+                    if live_branches:
+                        cur = _merge_branch_envs(live_branches)
+            elif isinstance(stmt, ast.Try):
+                body_out = _walk_block(stmt.body, cur, current_func=current_func)
+                handler_outs: list[_ScopeEnv] = []
+                for handler in stmt.handlers:
+                    h_in = cur.copy()
+                    if handler.name:
+                        h_in.silent_vars.discard(handler.name)
+                        h_in.flag_bindings.pop(handler.name, None)
+                    h_out = _walk_block(handler.body, h_in, current_func=current_func)
+                    if not _block_always_terminates(handler.body):
+                        handler_outs.append(h_out)
+                orelse_out = (
+                    _walk_block(stmt.orelse, body_out, current_func=current_func)
+                    if stmt.orelse
+                    else body_out
+                )
+                live: list[_ScopeEnv] = []
+                if not _block_always_terminates(stmt.body) and not (
+                    stmt.orelse and _block_always_terminates(stmt.orelse)
+                ):
+                    live.append(orelse_out)
+                live.extend(handler_outs)
+                post_try = _merge_branch_envs(live) if live else cur.copy()
+                cur = (
+                    _walk_block(stmt.finalbody, post_try, current_func=current_func)
+                    if stmt.finalbody
+                    else post_try
+                )
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _inspect_expr(item.context_expr, cur, current_func=current_func)
+                    if item.optional_vars is not None:
+                        _inspect_expr(item.optional_vars, cur, current_func=current_func)
+                    if isinstance(item.optional_vars, ast.Name):
+                        cur.silent_helpers.discard(item.optional_vars.id)
+                        cur.silent_vars.discard(item.optional_vars.id)
+                        cur.flag_bindings.pop(item.optional_vars.id, None)
+                cur = _walk_block(stmt.body, cur, current_func=current_func)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _inspect_expr(stmt.iter, cur, current_func=current_func)
+                _inspect_expr(stmt.target, cur, current_func=current_func)
+                loop_in = cur.copy()
+                if isinstance(stmt.target, ast.Name):
+                    loop_in.silent_helpers.discard(stmt.target.id)
+                    loop_in.silent_vars.discard(stmt.target.id)
+                    loop_in.flag_bindings.pop(stmt.target.id, None)
+                body_out = _walk_block(stmt.body, loop_in, current_func=current_func)
+                loop_in_2 = _merge_branch_envs([loop_in, body_out])
+                if (
+                    loop_in_2.silent_vars != loop_in.silent_vars
+                    or loop_in_2.flag_bindings != loop_in.flag_bindings
+                ):
+                    body_out = _walk_block(stmt.body, loop_in_2, current_func=current_func)
+                cur = _merge_branch_envs([cur, body_out])
+                cur = _walk_block(stmt.orelse, cur, current_func=current_func)
+            elif isinstance(stmt, ast.While):
+                _inspect_expr(stmt.test, cur, current_func=current_func)
+                body_out = _walk_block(stmt.body, cur, current_func=current_func)
+                loop_in_2 = _merge_branch_envs([cur, body_out])
+                if (
+                    loop_in_2.silent_vars != cur.silent_vars
+                    or loop_in_2.flag_bindings != cur.flag_bindings
+                ):
+                    _inspect_expr(stmt.test, loop_in_2, current_func=current_func)
+                    body_out = _walk_block(stmt.body, loop_in_2, current_func=current_func)
+                cur = _merge_branch_envs([cur, body_out])
+                cur = _walk_block(stmt.orelse, cur, current_func=current_func)
+            elif isinstance(stmt, (ast.Return, ast.Raise, ast.Assert)):
+                for child in ast.iter_child_nodes(stmt):
+                    _inspect_expr(child, cur, current_func=current_func)
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    _inspect_expr(child, cur, current_func=current_func)
+        return cur
+
+    root_env = _ScopeEnv(silent_helpers=silent_helpers)
+    _walk_block(tree.body, root_env, current_func=None)
     return violations
 
 
@@ -404,40 +908,212 @@ def test_ast_gate_scoped_files_have_no_popup_subprocesses() -> None:
 
 
 @pytest.mark.parametrize(
-    "label,snippet,expected_substr",
+    "label,rel_path,snippet,expected_substr",
     [
-        ("bare_subprocess_run", 'import subprocess\nsubprocess.run(["echo", "hi"])\n', "subprocess.run"),
-        ("os_system", 'import os\nos.system("echo hi")\n', "os.system"),
-        ("os_popen", 'import os\nos.popen("echo hi")\n', "os.popen"),
-        ("bitor_pair", "flags = DETACHED_PROCESS | CREATE_NO_WINDOW\n", "DETACHED_PROCESS and CREATE_NO_WINDOW"),
+        (
+            "bare_subprocess_run",
+            "bare_subprocess_run.py",
+            'import subprocess\nsubprocess.run(["echo", "hi"])\n',
+            "subprocess.run",
+        ),
+        (
+            "aliased_subprocess_run",
+            "aliased_subprocess_run.py",
+            'import subprocess as sp\nsp.run(["echo", "hi"])\n',
+            "subprocess.run",
+        ),
+        (
+            "from_subprocess_popen",
+            "from_subprocess_popen.py",
+            'from subprocess import Popen\nPopen(["echo", "hi"])\n',
+            "subprocess.Popen",
+        ),
+        (
+            "os_system",
+            "os_system.py",
+            'import os\nos.system("echo hi")\n',
+            "os.system",
+        ),
+        (
+            "os_popen_alias",
+            "os_popen_alias.py",
+            'import os as _os\n_os.popen("echo hi")\n',
+            "os.popen",
+        ),
+        (
+            "bitor_pair",
+            "bitor_pair.py",
+            "flags = DETACHED_PROCESS | CREATE_NO_WINDOW\n",
+            "DETACHED_PROCESS and CREATE_NO_WINDOW",
+        ),
         (
             "bitor_chain",
+            "bitor_chain.py",
             "flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW\n",
             "DETACHED_PROCESS and CREATE_NO_WINDOW",
+        ),
+        (
+            "bitor_via_assigned_flag_detached",
+            "bitor_via_assigned_flag_detached.py",
+            "import subprocess\n"
+            "flags = subprocess.CREATE_NO_WINDOW\n"
+            "subprocess.Popen(['echo', 'hi'], creationflags=flags | subprocess.DETACHED_PROCESS)\n",
+            "DETACHED_PROCESS and CREATE_NO_WINDOW",
+        ),
+        (
+            "bitor_via_assigned_flag_new_console",
+            "bitor_via_assigned_flag_new_console.py",
+            "import subprocess\n"
+            "flags = subprocess.CREATE_NO_WINDOW\n"
+            "subprocess.Popen(['echo', 'hi'], creationflags=flags | subprocess.CREATE_NEW_CONSOLE)\n",
+            "CREATE_NEW_CONSOLE and CREATE_NO_WINDOW",
+        ),
+        (
+            "sibling_function_kw_scope_leak",
+            "sibling_function_kw_scope_leak.py",
+            "import subprocess\n"
+            "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
+            "def safe_sibling(cmd):\n"
+            "    kw = windows_silent_subprocess_kwargs()\n"
+            "    return subprocess.Popen(cmd, **kw)\n"
+            "def unsafe_sibling(cmd):\n"
+            "    kw = {}\n"
+            "    return subprocess.Popen(cmd, **kw)\n",
+            "subprocess.Popen",
+        ),
+        (
+            "reassigned_kw_clears_protection",
+            "reassigned_kw_clears_protection.py",
+            "import subprocess\n"
+            "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
+            "def f(cmd):\n"
+            "    kw = windows_silent_subprocess_kwargs()\n"
+            "    kw = {}\n"
+            "    return subprocess.Popen(cmd, **kw)\n",
+            "subprocess.Popen",
+        ),
+        (
+            "use_before_assign_kw",
+            "use_before_assign_kw.py",
+            "import subprocess\n"
+            "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
+            "def f(cmd, kw):\n"
+            "    proc = subprocess.Popen(cmd, **kw)\n"
+            "    kw = windows_silent_subprocess_kwargs()\n"
+            "    return proc\n",
+            "subprocess.Popen",
+        ),
+        (
+            "non_terminating_win32_branch_fallthrough",
+            "fractalpus/autopilot/daemon_supervisor.py",
+            "import subprocess\n"
+            "def _spawn_background_daemon(cmd, target_platform):\n"
+            "    if target_platform == 'win32':\n"
+            "        note = 'forgot to return'\n"
+            "    return subprocess.Popen(cmd, start_new_session=True, creationflags=0)\n",
+            "subprocess.Popen",
+        ),
+        (
+            "sibling_local_helper_alias_leak",
+            "sibling_local_helper_alias_leak.py",
+            "import subprocess\n"
+            "def safe_sibling(cmd):\n"
+            "    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs as opts\n"
+            "    return subprocess.Popen(cmd, **opts())\n"
+            "def unsafe_sibling(cmd, opts=dict):\n"
+            "    return subprocess.Popen(cmd, **opts())\n",
+            "subprocess.Popen",
+        ),
+        (
+            "subscript_augassign_conflicting_flag",
+            "subscript_augassign_conflicting_flag.py",
+            "import subprocess\n"
+            "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
+            "def f(cmd):\n"
+            "    kw = windows_silent_subprocess_kwargs()\n"
+            "    kw['creationflags'] |= subprocess.CREATE_NEW_CONSOLE\n"
+            "    return subprocess.Popen(cmd, **kw)\n",
+            "CREATE_NEW_CONSOLE and CREATE_NO_WINDOW",
+        ),
+        (
+            "dict_literal_override_defeats_suppression",
+            "dict_literal_override_defeats_suppression.py",
+            "import subprocess\n"
+            "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
+            "def f(cmd):\n"
+            "    return subprocess.Popen(cmd, **{**windows_silent_subprocess_kwargs(), 'creationflags': 0})\n",
+            "subprocess.Popen",
+        ),
+        (
+            "loop_reassignment_clears_kw",
+            "loop_reassignment_clears_kw.py",
+            "import subprocess\n"
+            "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
+            "def f(cmd):\n"
+            "    kw = windows_silent_subprocess_kwargs()\n"
+            "    for _ in range(2):\n"
+            "        kw = {}\n"
+            "    return subprocess.Popen(cmd, **kw)\n",
+            "subprocess.Popen",
+        ),
+        (
+            "loop_carried_reassignment_clears_kw",
+            "loop_carried_reassignment_clears_kw.py",
+            "import subprocess\n"
+            "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
+            "def f(cmd):\n"
+            "    kw = windows_silent_subprocess_kwargs()\n"
+            "    for _ in range(2):\n"
+            "        subprocess.Popen(cmd, **kw)\n"
+            "        kw = {}\n",
+            "subprocess.Popen",
+        ),
+        (
+            "with_suppress_win32_fallthrough",
+            "fractalpus/autopilot/daemon_supervisor.py",
+            "import contextlib, subprocess\n"
+            "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
+            "def _spawn_background_daemon(cmd, target_platform):\n"
+            "    if target_platform == 'win32':\n"
+            "        with contextlib.suppress(OSError):\n"
+            "            return subprocess.Popen(cmd, **windows_silent_subprocess_kwargs())\n"
+            "    return subprocess.Popen(cmd, start_new_session=True, creationflags=0)\n",
+            "subprocess.Popen",
+        ),
+        (
+            "assignment_target_subprocess_call",
+            "assignment_target_subprocess_call.py",
+            "import subprocess\n"
+            "def f(slots, cmd):\n"
+            "    slots[subprocess.run(cmd).returncode] = 1\n",
+            "subprocess.run",
         ),
     ],
 )
 def test_ast_gate_self_test_catches_bad_snippets(
     label: str,
+    rel_path: str,
     snippet: str,
     expected_substr: str,
 ) -> None:
-    violations = scan_source_for_subprocess_violations(snippet, rel_path=f"{label}.py")
+    violations = scan_source_for_subprocess_violations(snippet, rel_path=rel_path)
     assert violations, f"AST gate failed to catch synthetic bad snippet: {label}"
     assert any(expected_substr in v for v in violations), violations
 
 
 @pytest.mark.parametrize(
-    "label,snippet",
+    "label,rel_path,snippet",
     [
         (
             "unpack_helper",
+            "unpack_helper.py",
             "import subprocess\n"
             "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
             "subprocess.run(['echo', 'hi'], **windows_silent_subprocess_kwargs())\n",
         ),
         (
             "dict_update_helper",
+            "dict_update_helper.py",
             "import subprocess\n"
             "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
             "def f(cmd):\n"
@@ -447,25 +1123,39 @@ def test_ast_gate_self_test_catches_bad_snippets(
         ),
         (
             "explicit_create_no_window",
+            "explicit_create_no_window.py",
             "import subprocess\n"
             "subprocess.run(['echo', 'hi'], creationflags=subprocess.CREATE_NO_WINDOW)\n",
         ),
         (
             "merged_dict_unpack",
+            "merged_dict_unpack.py",
             "import subprocess\n"
             "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
             "def f(cmd, run_kwargs):\n"
             "    return subprocess.run(cmd, **{**run_kwargs, **windows_silent_subprocess_kwargs()})\n",
         ),
+        (
+            "terminating_win32_branch_daemon_supervisor",
+            "fractalpus/autopilot/daemon_supervisor.py",
+            "import subprocess\n"
+            "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
+            "def _spawn_background_daemon(cmd, target_platform):\n"
+            "    if target_platform == 'win32':\n"
+            "        return subprocess.Popen(cmd, **windows_silent_subprocess_kwargs())\n"
+            "    return subprocess.Popen(cmd, start_new_session=True, creationflags=0)\n",
+        ),
     ],
 )
-def test_ast_gate_self_test_accepts_valid_snippets(label: str, snippet: str) -> None:
-    violations = scan_source_for_subprocess_violations(snippet, rel_path=f"{label}.py")
+def test_ast_gate_self_test_accepts_valid_snippets(
+    label: str, rel_path: str, snippet: str
+) -> None:
+    violations = scan_source_for_subprocess_violations(snippet, rel_path=rel_path)
     assert not violations, f"AST gate rejected valid snippet {label}: {violations}"
 
 
 # ---------------------------------------------------------------------------
-# 2. Helper Contract Tests (fractalpus/subprocess_utils.py)
+# 2. Helper Contract Tests (fractalpus/subprocess_utils.py & fallbacks)
 # ---------------------------------------------------------------------------
 
 
@@ -494,6 +1184,7 @@ def test_subprocess_utils_is_pure_stdlib() -> None:
 
 def test_windows_silent_subprocess_kwargs_win32_contract() -> None:
     from fractalpus.subprocess_utils import (
+        WIN32_CREATE_NEW_CONSOLE as HELPER_NEW_CONSOLE,
         WIN32_CREATE_NO_WINDOW as HELPER_NO_WINDOW,
         WIN32_DETACHED_PROCESS as HELPER_DETACHED,
         windows_silent_subprocess_kwargs,
@@ -501,18 +1192,21 @@ def test_windows_silent_subprocess_kwargs_win32_contract() -> None:
 
     assert HELPER_NO_WINDOW == WIN32_CREATE_NO_WINDOW
     assert HELPER_DETACHED == WIN32_DETACHED_PROCESS
+    assert HELPER_NEW_CONSOLE == WIN32_CREATE_NEW_CONSOLE
 
     kw_default = windows_silent_subprocess_kwargs(platform="win32")
     assert kw_default["creationflags"] == WIN32_CREATE_NO_WINDOW
 
     raw_flags = (
         WIN32_DETACHED_PROCESS
+        | WIN32_CREATE_NEW_CONSOLE
         | WIN32_CREATE_NEW_PROCESS_GROUP
         | WIN32_CREATE_BREAKAWAY_FROM_JOB
     )
     kw_stripped = windows_silent_subprocess_kwargs(creationflags=raw_flags, platform="win32")
     flags = kw_stripped["creationflags"]
     assert (flags & WIN32_DETACHED_PROCESS) == 0
+    assert (flags & WIN32_CREATE_NEW_CONSOLE) == 0
     assert (flags & WIN32_CREATE_NO_WINDOW) != 0
     assert (flags & WIN32_CREATE_NEW_PROCESS_GROUP) != 0
     assert (flags & WIN32_CREATE_BREAKAWAY_FROM_JOB) != 0
@@ -531,16 +1225,20 @@ def test_windows_silent_subprocess_kwargs_non_win32_contract() -> None:
     assert windows_silent_subprocess_kwargs(4, platform="linux") == {"creationflags": 4}
 
 
-def _load_invoke_astra_portable(
-    module_name: str = "_invoke_astra_portable_test",
-) -> Any:
-    script_path = REPO_ROOT / "scripts" / "invoke_astra_portable.py"
+def _load_module_from_path(rel_path: str, module_name: str) -> Any:
+    script_path = REPO_ROOT / rel_path
     spec = importlib.util.spec_from_file_location(module_name, script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def _load_invoke_astra_portable(
+    module_name: str = "_invoke_astra_portable_test",
+) -> Any:
+    return _load_module_from_path("scripts/invoke_astra_portable.py", module_name)
 
 
 def test_invoke_astra_portable_standalone_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -555,10 +1253,11 @@ def test_invoke_astra_portable_standalone_fallback(monkeypatch: pytest.MonkeyPat
             "windows_silent_subprocess_kwargs"
         )
 
-        raw = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP
+        raw = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_CONSOLE | WIN32_CREATE_NEW_PROCESS_GROUP
         kw_win = helper(creationflags=raw, platform="win32")
         flags = kw_win["creationflags"]
         assert (flags & WIN32_DETACHED_PROCESS) == 0
+        assert (flags & WIN32_CREATE_NEW_CONSOLE) == 0
         assert (flags & WIN32_CREATE_NO_WINDOW) != 0
         assert (flags & WIN32_CREATE_NEW_PROCESS_GROUP) != 0
         if hasattr(subprocess, "STARTUPINFO"):
@@ -573,8 +1272,45 @@ def test_invoke_astra_portable_standalone_fallback(monkeypatch: pytest.MonkeyPat
         sys.modules.pop(mod_name, None)
 
 
+def test_hook_isolation_canary_standalone_isolated_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Verify both import-error fallback and direct -I -S -B / -B -E -S execution.
+    mod_name = "_hook_isolation_canary_standalone_test"
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "fractalpus.subprocess_utils", None)
+        try:
+            mod = _load_module_from_path("fractalpus/hook_isolation_canary.py", mod_name)
+            raw = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_CONSOLE | WIN32_CREATE_NEW_PROCESS_GROUP
+            kw_win = mod.windows_silent_subprocess_kwargs(creationflags=raw, platform="win32")
+            flags = kw_win["creationflags"]
+            assert (flags & WIN32_DETACHED_PROCESS) == 0
+            assert (flags & WIN32_CREATE_NEW_CONSOLE) == 0
+            assert (flags & WIN32_CREATE_NO_WINDOW) != 0
+            assert (flags & WIN32_CREATE_NEW_PROCESS_GROUP) != 0
+        finally:
+            sys.modules.pop(mod_name, None)
+
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+    canary_script = str(REPO_ROOT / "fractalpus" / "hook_isolation_canary.py")
+    for flags_argv in (["-I", "-S", "-B"], ["-B", "-E", "-S"]):
+        proc = subprocess.run(
+            [sys.executable, *flags_argv, canary_script, "--help"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        assert proc.returncode == 0, (
+            f"Standalone hook_isolation_canary failed with {flags_argv}: {proc.stderr}"
+        )
+
+
 # ---------------------------------------------------------------------------
-# 3. Behavioral Smoke Tests (mocking subprocess.run / subprocess.Popen)
+# 3. Behavioral Smoke Tests & Real Windows Child Console Probe
 # ---------------------------------------------------------------------------
 
 
@@ -582,6 +1318,9 @@ def _assert_no_popup_win32(kwargs: dict[str, Any], *, require_group: bool = Fals
     flags = int(kwargs.get("creationflags", 0))
     assert (flags & WIN32_CREATE_NO_WINDOW) != 0, f"Missing CREATE_NO_WINDOW in {kwargs!r}"
     assert (flags & WIN32_DETACHED_PROCESS) == 0, f"DETACHED_PROCESS must be stripped in {kwargs!r}"
+    assert (flags & WIN32_CREATE_NEW_CONSOLE) == 0, (
+        f"CREATE_NEW_CONSOLE must be stripped in {kwargs!r}"
+    )
     if require_group:
         assert (flags & WIN32_CREATE_NEW_PROCESS_GROUP) != 0, (
             f"Missing CREATE_NEW_PROCESS_GROUP in {kwargs!r}"
@@ -594,7 +1333,6 @@ def test_behavioral_hook_isolation_canary_probe(
     from fractalpus import hook_isolation_canary
 
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(os, "name", "nt")
     captured: list[dict[str, Any]] = []
 
     def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
@@ -650,6 +1388,7 @@ def test_behavioral_daemon_supervisor_win32_primary_and_fallback(
         WIN32_CREATE_NO_WINDOW | WIN32_CREATE_NEW_PROCESS_GROUP | WIN32_CREATE_BREAKAWAY_FROM_JOB
     )
     assert (primary_flags & WIN32_DETACHED_PROCESS) == 0
+    assert (primary_flags & WIN32_CREATE_NEW_CONSOLE) == 0
     assert receipt_primary["creationflags"] == primary_flags
 
     calls.clear()
@@ -671,6 +1410,7 @@ def test_behavioral_daemon_supervisor_win32_primary_and_fallback(
     fallback_flags = calls[1]["creationflags"]
     assert fallback_flags == (WIN32_CREATE_NO_WINDOW | WIN32_CREATE_NEW_PROCESS_GROUP)
     assert (fallback_flags & WIN32_DETACHED_PROCESS) == 0
+    assert (fallback_flags & WIN32_CREATE_NEW_CONSOLE) == 0
     assert receipt_fallback["breakaway_fallback_used"] is True
     assert receipt_fallback["creationflags"] == fallback_flags
 
@@ -681,7 +1421,6 @@ def test_behavioral_phase4_shared_run_cmd(
     from fractalpus.autopilot.phase4_cells import _shared
 
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(os, "name", "nt")
     captured: list[dict[str, Any]] = []
 
     def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -699,7 +1438,6 @@ def test_behavioral_worktree_pool_run_command(monkeypatch: pytest.MonkeyPatch) -
     from fractalpus.bus import worktree_pool
 
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(os, "name", "nt")
     captured: list[dict[str, Any]] = []
 
     def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -717,7 +1455,6 @@ def test_behavioral_federation_send_via_mcp_stdio(monkeypatch: pytest.MonkeyPatc
     from fractalpus.comms import federation
 
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(os, "name", "nt")
     captured: list[dict[str, Any]] = []
 
     class _FakePipePopen:
@@ -762,8 +1499,35 @@ def test_behavioral_invoke_astra_portable_git_and_popen(
     mod_name = "_invoke_astra_portable_behavioral_test"
     try:
         mod = _load_invoke_astra_portable(module_name=mod_name)
-        monkeypatch.setattr(sys, "platform", "win32")
-        monkeypatch.setattr(os, "name", "nt")
+
+        # Verify POSIX safety: even without subprocess.CREATE_NEW_PROCESS_GROUP, win32 kwargs build
+        # cleanly without AttributeError, and linux returns start_new_session=True (no creationflags).
+        orig_popen_kwargs = mod._silent_codex_popen_kwargs
+        orig_silent_kwargs = mod.windows_silent_subprocess_kwargs
+        with monkeypatch.context() as posix_mp:
+            posix_mp.delattr(subprocess, "CREATE_NEW_PROCESS_GROUP", raising=False)
+            win_kw = orig_popen_kwargs(platform="win32")
+            _assert_no_popup_win32(win_kw, require_group=True)
+            linux_kw = orig_popen_kwargs(platform="linux")
+            assert linux_kw == {"start_new_session": True}
+
+        # Inject Win32 kwargs locally without mutating global os.name or sys.platform across main(),
+        # so POSIX pathlib.Path and pytest internals stay untouched on Linux CI.
+        monkeypatch.setattr(
+            mod,
+            "windows_silent_subprocess_kwargs",
+            lambda creationflags=0, *, platform=None: orig_silent_kwargs(
+                creationflags=creationflags,
+                platform="win32" if platform is None else platform,
+            ),
+        )
+        monkeypatch.setattr(
+            mod,
+            "_silent_codex_popen_kwargs",
+            lambda *, platform=None: orig_popen_kwargs(
+                platform="win32" if platform is None else platform
+            ),
+        )
 
         (tmp_path / ".git").mkdir()
         fake_codex = tmp_path / "codex.exe"
@@ -822,7 +1586,6 @@ def test_behavioral_native_cutover_dispatcher_hook_canary(
     from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
 
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(os, "name", "nt")
 
     shim_dir = tmp_path / "hooks"
     shim_dir.mkdir(parents=True)
@@ -847,3 +1610,31 @@ def test_behavioral_native_cutover_dispatcher_hook_canary(
 
     assert len(captured) == 1
     _assert_no_popup_win32(captured[0])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 real child console probe")
+@pytest.mark.parametrize(
+    "raw_flags",
+    [
+        0,
+        WIN32_CREATE_NEW_PROCESS_GROUP,
+        WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP,
+        WIN32_CREATE_NEW_CONSOLE | WIN32_CREATE_NEW_PROCESS_GROUP,
+    ],
+)
+def test_win32_real_child_has_no_console_window(raw_flags: int) -> None:
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+    probe_code = "import ctypes; print(int(ctypes.windll.kernel32.GetConsoleWindow()))"
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+        **windows_silent_subprocess_kwargs(creationflags=raw_flags),
+    )
+    assert proc.returncode == 0, f"Child probe failed: {proc.stderr}"
+    assert proc.stdout.strip() == "0", (
+        f"Expected GetConsoleWindow() == 0 for raw_flags={raw_flags:#x}, got {proc.stdout!r}"
+    )

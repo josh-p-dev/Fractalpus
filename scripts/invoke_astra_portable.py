@@ -41,8 +41,9 @@ except ImportError:
         target_platform = platform if platform is not None else sys.platform
         if target_platform == "win32":
             detached = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+            new_console = int(getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))
             no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
-            flags = (int(creationflags) & ~detached) | no_window
+            flags = (int(creationflags) & ~(detached | new_console)) | no_window
             kwargs: dict[str, Any] = {"creationflags": flags}
             if hasattr(subprocess, "STARTUPINFO"):
                 si = subprocess.STARTUPINFO()
@@ -51,6 +52,21 @@ except ImportError:
                 kwargs["startupinfo"] = si
             return kwargs
         return {"creationflags": int(creationflags)} if creationflags else {}
+
+
+def _silent_codex_popen_kwargs(*, platform: str | None = None) -> dict[str, object]:
+    """Return platform-appropriate Popen kwargs for spawning Codex CLI without popups."""
+    target_platform = platform if platform is not None else sys.platform
+    if target_platform == "win32":
+        return dict(
+            windows_silent_subprocess_kwargs(
+                creationflags=int(
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                ),
+                platform=target_platform,
+            )
+        )
+    return {"start_new_session": True}
 
 _THIS_DIR = Path(__file__).resolve().parent
 _DEFAULT_POLICY_ROOT = _THIS_DIR.parent
@@ -1022,15 +1038,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
         has_prompt=bool(prompt_text),
     )
 
-    popen_kwargs: dict[str, object] = {}
-    if os.name == "nt":
-        popen_kwargs.update(
-            windows_silent_subprocess_kwargs(
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
-            )
-        )
-    else:
-        popen_kwargs["start_new_session"] = True
+    popen_kwargs = _silent_codex_popen_kwargs()
 
     stdin_bytes = prompt_text.encode("utf-8") if prompt_text else b""
     try:

@@ -148,6 +148,10 @@ _TEXT_SAMPLE_EXTS: frozenset[str] = frozenset({
     ".meson",
     ".mk",
     ".md",
+    ".gd",
+    ".tscn",
+    ".tres",
+    ".blood",
 })
 
 _REAL_SOURCE_EXTS: frozenset[str] = frozenset({
@@ -181,6 +185,10 @@ _REAL_SOURCE_EXTS: frozenset[str] = frozenset({
     ".swift",
     ".zig",
     ".tf",
+    ".gd",
+    ".tscn",
+    ".tres",
+    ".blood",
 })
 
 _ORGANIC_PARENT_PREFIXES: dict[str, str] = {
@@ -387,6 +395,52 @@ _STACK_SPECS: tuple[_StackSpec, ...] = (
             "container build/validate",
             "config syntax lint",
             "least-privilege & zero-secret hygiene",
+        ),
+    ),
+    _StackSpec(
+        domain="godot_gdscript",
+        label="Godot GDScript & Scenes",
+        manifests=frozenset({"project.godot"}),
+        manifest_prefixes=(),
+        extensions=frozenset({".gd", ".tscn", ".tres"}),
+        keywords=(
+            "godot",
+            "gdscript",
+            "tscn",
+            "tres",
+            "preload",
+            "class_name",
+            "extends",
+            "signal",
+            "node",
+            "scene",
+        ),
+        invariants=(
+            "godot --headless --check-only",
+            "gdscript parse/scene integrity",
+            "res:// preload path resolution",
+        ),
+    ),
+    _StackSpec(
+        domain="blood_native",
+        label="Blood Native Systems",
+        manifests=frozenset({"package.blood"}),
+        manifest_prefixes=(),
+        extensions=frozenset({".blood"}),
+        keywords=(
+            "blood",
+            "effect",
+            "handler",
+            "service",
+            "needs",
+            "fails",
+            "package.blood",
+            "blood-native",
+        ),
+        invariants=(
+            "blood check",
+            "blood test",
+            "typed effects needs/fails verification",
         ),
     ),
 )

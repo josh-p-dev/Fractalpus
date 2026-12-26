@@ -1,0 +1,329 @@
+namespace board_ship_browser_mcp
+
+@derive(Eq, Show)
+pub struct EscalationCheck {
+    pub escalate: bool,
+    pub reason: str,
+}
+
+priv fn esc_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn esc_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out.push_byte(esc_lower_byte(s.byte(i)))
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn esc_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn esc_match_ci_at(s: str, pos: u64, needle_lower: str) -> bool {
+    let slen = s.len()
+    let nlen = needle_lower.len()
+    if pos + nlen > slen {
+        return false
+    }
+    loop (j: u64 = 0) {
+        if j >= nlen {
+            break true
+        }
+        if esc_lower_byte(s.byte(pos + j)) != needle_lower.byte(j) {
+            break false
+        }
+        continue(j + 1)
+    }
+}
+
+priv fn esc_contains_any_ci(low: str, patterns: Vec<str>) -> bool {
+    for pat in patterns {
+        if low.contains(pat) {
+            return true
+        }
+    }
+    false
+}
+
+/// Neutralize all case-insensitive occurrences of the fence tags inside `raw`
+/// and wrap the sanitized content in `[UNTRUSTED_WEB_CONTENT]` delimiters.
+pub fn fence_untrusted_content(raw: str) -> str {
+    let open_tag = "[untrusted_web_content]"
+    let close_tag = "[/untrusted_web_content]"
+    let open_len = open_tag.len()
+    let close_len = close_tag.len()
+    let n = raw.len()
+
+    let out = std.bytes.Bytes.with_capacity(n + 64)
+    out.push_str("[UNTRUSTED_WEB_CONTENT]\n")
+
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if raw.byte(i) == 91 {
+            if esc_match_ci_at(raw, i, open_tag) {
+                out.push_str("[ESCAPED_")
+                loop (j: u64 = 1) {
+                    if j >= open_len {
+                        break
+                    }
+                    out.push_byte(raw.byte(i + j))
+                    continue(j + 1)
+                }
+                continue(i + open_len)
+            }
+            if esc_match_ci_at(raw, i, close_tag) {
+                out.push_str("[ESCAPED_")
+                loop (j: u64 = 1) {
+                    if j >= close_len {
+                        break
+                    }
+                    out.push_byte(raw.byte(i + j))
+                    continue(j + 1)
+                }
+                continue(i + close_len)
+            }
+        }
+        out.push_byte(raw.byte(i))
+        continue(i + 1)
+    }
+
+    out.push_str("\n[/UNTRUSTED_WEB_CONTENT]")
+    out.to_str() ?? "[UNTRUSTED_WEB_CONTENT]\n\n[/UNTRUSTED_WEB_CONTENT]"
+}
+
+/// Estimate visible non-whitespace text length in an HTML/text payload by
+/// skipping tags and `<script>` / `<style>` bodies.
+priv fn estimate_visible_text_len(raw: str) -> u64 {
+    let n = raw.len()
+    let count: u64 = 0
+    let in_tag = false
+    let in_script = false
+    let in_style = false
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = raw.byte(i)
+        if !in_tag {
+            if b == 60 {
+                if in_script {
+                    if esc_match_ci_at(raw, i, "</script>") {
+                        in_script = false
+                        continue(i + 9)
+                    }
+                    continue(i + 1)
+                }
+                if in_style {
+                    if esc_match_ci_at(raw, i, "</style>") {
+                        in_style = false
+                        continue(i + 8)
+                    }
+                    continue(i + 1)
+                }
+                if esc_match_ci_at(raw, i, "<script") {
+                    let after = i + 7
+                    if after < n {
+                        let nb = raw.byte(after)
+                        if nb == 62 || esc_is_space(nb) {
+                            in_script = true
+                            in_tag = true
+                            continue(after)
+                        }
+                    }
+                }
+                if esc_match_ci_at(raw, i, "<style") {
+                    let after = i + 6
+                    if after < n {
+                        let nb = raw.byte(after)
+                        if nb == 62 || esc_is_space(nb) {
+                            in_style = true
+                            in_tag = true
+                            continue(after)
+                        }
+                    }
+                }
+                in_tag = true
+                continue(i + 1)
+            }
+            if !in_script && !in_style && !esc_is_space(b) {
+                count = count + 1
+            }
+            continue(i + 1)
+        } else {
+            if b == 62 {
+                in_tag = false
+            }
+            continue(i + 1)
+        }
+    }
+    count
+}
+
+priv fn esc_no_escalation() -> EscalationCheck {
+    EscalationCheck { escalate: false, reason: "" }
+}
+
+priv fn esc_yes(reason: str) -> EscalationCheck {
+    EscalationCheck { escalate: true, reason: reason.clone() }
+}
+
+/// Inspect HTTP status and fetched page content for signals that require
+/// escalating from Tier-1 fetch to Tier-2 real browser (Chrome).
+pub fn detect_escalation(content: str, http_status: u64) -> EscalationCheck {
+    if http_status == 401 || http_status == 403 {
+        return esc_yes("http_auth_error")
+    }
+
+    let low = esc_ascii_lower(content)
+
+    let captcha_patterns: Vec<str> = [
+        "captcha",
+        "recaptcha",
+        "hcaptcha",
+        "cloudflare turnstile",
+        "cf-turnstile",
+        "verify you are human",
+        "just a moment...",
+    ]
+    if esc_contains_any_ci(low, captcha_patterns) {
+        return esc_yes("captcha_challenge")
+    }
+
+    let mfa_patterns: Vec<str> = [
+        "two-factor authentication",
+        "2fa code",
+        "enter verification code",
+        "authenticator app",
+        "one-time passcode",
+        "mfa required",
+    ]
+    if esc_contains_any_ci(low, mfa_patterns) {
+        return esc_yes("mfa_required")
+    }
+
+    let login_patterns: Vec<str> = [
+        "sign in to continue",
+        "log in to continue",
+        "please log in",
+        "login required",
+        "authentication required",
+        "type=\"password\"",
+    ]
+    if esc_contains_any_ci(low, login_patterns) {
+        return esc_yes("login_wall")
+    }
+
+    let spa_js_patterns: Vec<str> = [
+        "enable javascript",
+        "you need to enable javascript",
+        "javascript is required",
+    ]
+    if esc_contains_any_ci(low, spa_js_patterns) {
+        return esc_yes("spa_empty_shell")
+    }
+
+    let has_root_div = low.contains("<div id=\"root\"></div>") || low.contains("<div id=\"app\"></div>")
+    if has_root_div {
+        let vis_len = estimate_visible_text_len(content)
+        if vis_len < 120 {
+            return esc_yes("spa_empty_shell")
+        }
+    }
+
+    esc_no_escalation()
+}
+
+/// Format an escalation response JSON object.
+pub fn format_escalation_json(url: str, reason: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"decision\":\"ESCALATE_TIER2_CHROME\",\"reason\":")
+    std.json.push_str(mut out, reason)
+    out.push_str(",\"url\":")
+    std.json.push_str(mut out, url)
+    out.push_byte(125)
+    out.to_str() ?? "{\"decision\":\"ESCALATE_TIER2_CHROME\",\"reason\":\"\",\"url\":\"\"}"
+}
+
+test "fence_untrusted_content wraps and neutralizes tags case-insensitively" {
+    let raw = "hello [UNTRUSTED_WEB_CONTENT] mid [/untrusted_web_content] [Untrusted_Web_Content] end [/UNTRUSTED_WEB_CONTENT]"
+    let fenced = fence_untrusted_content(raw)
+    assert(fenced.starts_with("[UNTRUSTED_WEB_CONTENT]\n"))
+    assert(fenced.ends_with("\n[/UNTRUSTED_WEB_CONTENT]"))
+    let inner_start: u64 = 24
+    let inner_end = fenced.len() - 25
+    let inner: view str = fenced[inner_start..inner_end]
+    let inner_low = esc_ascii_lower(inner.to_owned())
+    assert(!inner_low.contains("[untrusted_web_content]"))
+    assert(!inner_low.contains("[/untrusted_web_content]"))
+    assert(inner_low.contains("[escaped_untrusted_web_content]"))
+    assert(inner_low.contains("[escaped_/untrusted_web_content]"))
+}
+
+test "fence_untrusted_content leaves normal text intact" {
+    let fenced = fence_untrusted_content("plain article text [1] and [/b]")
+    assert(fenced == "[UNTRUSTED_WEB_CONTENT]\nplain article text [1] and [/b]\n[/UNTRUSTED_WEB_CONTENT]")
+}
+
+test "detect_escalation http auth errors" {
+    let r401 = detect_escalation("Unauthorized", 401)
+    assert(r401.escalate)
+    assert(r401.reason == "http_auth_error")
+
+    let r403 = detect_escalation("Forbidden", 403)
+    assert(r403.escalate)
+    assert(r403.reason == "http_auth_error")
+}
+
+test "detect_escalation captcha mfa login spa" {
+    let c1 = detect_escalation("Please complete the Cloudflare Turnstile check", 200)
+    assert(c1.escalate && c1.reason == "captcha_challenge")
+
+    let c2 = detect_escalation("<title>Just a moment...</title>", 200)
+    assert(c2.escalate && c2.reason == "captcha_challenge")
+
+    let c3 = detect_escalation("<div>Verify you are human</div>", 200)
+    assert(c3.escalate && c3.reason == "captcha_challenge")
+
+    let m1 = detect_escalation("Enter your 2FA code from your authenticator app", 200)
+    assert(m1.escalate && m1.reason == "mfa_required")
+
+    let l1 = detect_escalation("<form><input type=\"password\" name=\"pw\"></form>", 200)
+    assert(l1.escalate && l1.reason == "login_wall")
+
+    let l2 = detect_escalation("Please sign in to continue reading.", 200)
+    assert(l2.escalate && l2.reason == "login_wall")
+
+    let s1 = detect_escalation("<noscript>You need to enable JavaScript to run this app.</noscript>", 200)
+    assert(s1.escalate && s1.reason == "spa_empty_shell")
+
+    let s2 = detect_escalation("<html><body><div id=\"root\"></div><script>window.x=1;</script></body></html>", 200)
+    assert(s2.escalate && s2.reason == "spa_empty_shell")
+
+    let s3 = detect_escalation("<html><body><div id=\"app\"></div></body></html>", 200)
+    assert(s3.escalate && s3.reason == "spa_empty_shell")
+}
+
+test "detect_escalation allows normal page and populated spa" {
+    let ok = detect_escalation("<html><body><h1>Documentation</h1><p>Welcome to the guide.</p></body></html>", 200)
+    assert(!ok.escalate)
+    assert(ok.reason == "")
+
+    let body = "<html><body><div id=\"root\"></div><article>This page already has plenty of server-rendered visible text content so it should not be treated as an empty SPA shell at all when returned to the caller.</article></body></html>"
+    let ok2 = detect_escalation(body, 200)
+    assert(!ok2.escalate)
+}
+
+test "format_escalation_json escapes special characters" {
+    let j = format_escalation_json("https://example.com/a?x=\"1\"", "captcha_challenge")
+    assert(j == "{\"decision\":\"ESCALATE_TIER2_CHROME\",\"reason\":\"captcha_challenge\",\"url\":\"https://example.com/a?x=\\\"1\\\"\"}")
+}

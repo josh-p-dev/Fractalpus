@@ -1,0 +1,883 @@
+namespace board_ship_browser_mcp
+
+@derive(Eq, Show)
+pub struct UrlCheckResult {
+    pub allowed: bool,
+    pub reason: str,
+    pub host: str,
+}
+
+pub struct HeaderStripResult {
+    pub headers: std.SecureMap<str, str>,
+    pub stripped: Vec<str>,
+}
+
+priv fn ssrf_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn ssrf_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out.push_byte(ssrf_lower_byte(s.byte(i)))
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn ssrf_deny(reason: str, host: str) -> UrlCheckResult {
+    UrlCheckResult {
+        allowed: false,
+        reason: reason.clone(),
+        host: host.clone(),
+    }
+}
+
+priv fn ssrf_allow(host: str) -> UrlCheckResult {
+    UrlCheckResult {
+        allowed: true,
+        reason: "allowed",
+        host: host.clone(),
+    }
+}
+
+priv fn has_control_or_whitespace(s: str) -> bool {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break false
+        }
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn strip_trailing_dots(s: str) -> str {
+    let end = s.len()
+    loop (e: u64 = end) {
+        if e == 0 {
+            break ""
+        }
+        if s.byte(e - 1) == 46 {
+            continue(e - 1)
+        }
+        let slice: view str = s[0..e]
+        break slice.to_owned()
+    }
+}
+
+priv fn parse_hex_digit(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 {
+        return .Some((b - 48).to_u64())
+    }
+    let lb = ssrf_lower_byte(b)
+    if lb >= 97 && lb <= 102 {
+        return .Some((lb - 87).to_u64())
+    }
+    .None
+}
+
+/// Parse a single inet_aton component supporting hex (`0x...`), octal (`0...`),
+/// and decimal. Rejects empty strings, signs, invalid digits, and overflow above `max_val`.
+priv fn parse_inet_aton_part(part: str, max_val: u64) -> Option<u64> {
+    let n = part.len()
+    if n == 0 {
+        return .None
+    }
+    let base: u64 = 10
+    let start: u64 = 0
+    if n >= 2 && part.byte(0) == 48 && (part.byte(1) == 120 || part.byte(1) == 88) {
+        if n == 2 {
+            return .None
+        }
+        base = 16
+        start = 2
+    } else if n >= 2 && part.byte(0) == 48 {
+        base = 8
+        start = 1
+    }
+    let acc: u64 = 0
+    loop (i: u64 = start) {
+        if i >= n {
+            break .Some(acc)
+        }
+        let b = part.byte(i)
+        let d_opt = parse_hex_digit(b)
+        let .Some(d) = d_opt else { return .None }
+        if d >= base {
+            return .None
+        }
+        if acc > (max_val - d) / base {
+            return .None
+        }
+        acc = acc * base + d
+        continue(i + 1)
+    }
+}
+
+priv fn split_byte(s: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n {
+            let tail: view str = s[start..n]
+            out.push(tail.to_owned())
+            break
+        }
+        if s.byte(i) == delim {
+            let seg: view str = s[start..i]
+            out.push(seg.to_owned())
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+/// Parse standard dotted decimal IPv4 (exactly 4 decimal octets 0..255).
+/// Used for IPv4 tails embedded inside IPv6 literals.
+priv fn parse_strict_ipv4(host: str) -> Option<u64> {
+    let parts = split_byte(host, 46)
+    if parts.len() != 4 {
+        return .None
+    }
+    let ip: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= 4 {
+            break .Some(ip)
+        }
+        let p = parts[i].clone()
+        let plen = p.len()
+        if plen == 0 || plen > 3 {
+            return .None
+        }
+        let val: u64 = 0
+        loop (j: u64 = 0) {
+            if j >= plen {
+                break
+            }
+            let b = p.byte(j)
+            if b < 48 || b > 57 {
+                return .None
+            }
+            val = val * 10 + ((b - 48).to_u64())
+            continue(j + 1)
+        }
+        if val > 255 {
+            return .None
+        }
+        ip = (ip << 8) | val
+        continue(i + 1)
+    }
+}
+
+/// Parse IPv4 using POSIX inet_aton rules (1..4 dot-separated parts in
+/// decimal, leading-0 octal, or 0x hex). Returns Some(32-bit IPv4) if the
+/// string is a numeric IPv4 representation (including obfuscated forms).
+priv fn parse_inet_aton_ipv4(host: str) -> Option<u64> {
+    let parts = split_byte(host, 46)
+    let count = parts.len()
+    if count < 1 || count > 4 {
+        return .None
+    }
+    let max_u32: u64 = 4294967295
+    if count == 1 {
+        return parse_inet_aton_part(parts[0].clone(), max_u32)
+    }
+    if count == 2 {
+        let .Some(a) = parse_inet_aton_part(parts[0].clone(), 255) else { return .None }
+        let .Some(b) = parse_inet_aton_part(parts[1].clone(), 16777215) else { return .None }
+        return .Some((a << 24) | b)
+    }
+    if count == 3 {
+        let .Some(a) = parse_inet_aton_part(parts[0].clone(), 255) else { return .None }
+        let .Some(b) = parse_inet_aton_part(parts[1].clone(), 255) else { return .None }
+        let .Some(c) = parse_inet_aton_part(parts[2].clone(), 65535) else { return .None }
+        return .Some((a << 24) | (b << 16) | c)
+    }
+    let .Some(a) = parse_inet_aton_part(parts[0].clone(), 255) else { return .None }
+    let .Some(b) = parse_inet_aton_part(parts[1].clone(), 255) else { return .None }
+    let .Some(c) = parse_inet_aton_part(parts[2].clone(), 255) else { return .None }
+    let .Some(d) = parse_inet_aton_part(parts[3].clone(), 255) else { return .None }
+    .Some((a << 24) | (b << 16) | (c << 8) | d)
+}
+
+/// Returns Some(reason) if the 32-bit IPv4 address falls inside any blocked range.
+priv fn blocked_ipv4_reason(ip: u64) -> Option<str> {
+    let a = (ip >> 24) & 255
+    let b = (ip >> 16) & 255
+    if a == 0 {
+        return .Some("blocked_ipv4_unspecified")
+    }
+    if a == 10 {
+        return .Some("blocked_ipv4_private")
+    }
+    if a == 100 && b >= 64 && b <= 127 {
+        return .Some("blocked_ipv4_cgnat")
+    }
+    if a == 127 {
+        return .Some("blocked_ipv4_loopback")
+    }
+    if a == 169 && b == 254 {
+        return .Some("blocked_ipv4_link_local")
+    }
+    if a == 172 && b >= 16 && b <= 31 {
+        return .Some("blocked_ipv4_private")
+    }
+    if a == 192 && b == 168 {
+        return .Some("blocked_ipv4_private")
+    }
+    let c = (ip >> 8) & 255
+    if (a == 192 && ((b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99)))
+        || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+        || (a == 203 && b == 0 && c == 113) {
+        return .Some("blocked_ipv4_reserved")
+    }
+    if a >= 224 && a <= 239 {
+        return .Some("blocked_ipv4_multicast")
+    }
+    if a >= 240 {
+        return .Some("blocked_ipv4_reserved")
+    }
+    .None
+}
+
+priv fn parse_ipv6_group(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0 || n > 4 {
+        return .None
+    }
+    let val: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n {
+            break .Some(val)
+        }
+        let .Some(d) = parse_hex_digit(s.byte(i)) else { return .None }
+        val = (val << 4) | d
+        continue(i + 1)
+    }
+}
+
+/// Parse a side (before or after `::`) of an IPv6 address into 16-bit groups.
+/// If `allow_v4_tail` is true, the last token may be a dotted IPv4 address (2 groups).
+priv fn parse_ipv6_side(side: str, allow_v4_tail: bool) -> Option<Vec<u64>> {
+    let groups: Vec<u64> = []
+    if side.is_empty() {
+        return .Some(groups)
+    }
+    let tokens = split_byte(side, 58)
+    let tlen = tokens.len()
+    loop (i: u64 = 0) {
+        if i >= tlen {
+            break .Some(groups)
+        }
+        let tok = tokens[i].clone()
+        if tok.contains(".") {
+            if !allow_v4_tail || i != tlen - 1 {
+                return .None
+            }
+            let .Some(v4) = parse_strict_ipv4(tok) else { return .None }
+            groups.push((v4 >> 16) & 65535)
+            groups.push(v4 & 65535)
+        } else {
+            let .Some(g) = parse_ipv6_group(tok) else { return .None }
+            groups.push(g)
+        }
+        continue(i + 1)
+    }
+}
+
+/// Parse a full 128-bit IPv6 address (without surrounding brackets) into 8 `u16` values (as `u64`).
+/// Supports `::` zero-compression and embedded dotted IPv4 tails.
+priv fn parse_ipv6_groups(raw: str) -> Option<Vec<u64>> {
+    let n = raw.len()
+    if n < 2 {
+        return .None
+    }
+    // Reject zone IDs or control/invalid chars up front.
+    if raw.contains("%") {
+        return .None
+    }
+    let dc_pos: Option<u64> = .None
+    loop (i: u64 = 0) {
+        if i + 1 >= n {
+            break
+        }
+        if raw.byte(i) == 58 && raw.byte(i + 1) == 58 {
+            if dc_pos is .Some(_) {
+                return .None
+            }
+            dc_pos = .Some(i)
+            continue(i + 2)
+        }
+        continue(i + 1)
+    }
+
+    match dc_pos {
+        .Some(pos) => {
+            let left_view: view str = raw[0..pos]
+            let right_view: view str = raw[(pos + 2)..n]
+            let left_s = left_view.to_owned()
+            let right_s = right_view.to_owned()
+            // Reject `:::` (triple colon).
+            if left_s.ends_with(":") || right_s.starts_with(":") {
+                return .None
+            }
+            let .Some(left) = parse_ipv6_side(left_s, false) else { return .None }
+            let .Some(right) = parse_ipv6_side(right_s, true) else { return .None }
+            let total = left.len() + right.len()
+            if total >= 8 {
+                return .None
+            }
+            let zeros = 8 - total
+            let out: Vec<u64> = []
+            for g in left {
+                out.push(g)
+            }
+            loop (z: u64 = 0) {
+                if z >= zeros {
+                    break
+                }
+                out.push(0)
+                continue(z + 1)
+            }
+            for g in right {
+                out.push(g)
+            }
+            if out.len() == 8 { .Some(out) } else { .None }
+        }
+        .None => {
+            let .Some(all) = parse_ipv6_side(raw, true) else { return .None }
+            if all.len() == 8 { .Some(all) } else { .None }
+        }
+    }
+}
+
+/// Returns Some(reason) if the 8-group IPv6 address is in a blocked range.
+priv fn blocked_ipv6_reason(g: Vec<u64>) -> Option<str> {
+    let g0 = g[0]
+    let g1 = g[1]
+    let g2 = g[2]
+    let g3 = g[3]
+    let g4 = g[4]
+    let g5 = g[5]
+    let g6 = g[6]
+    let g7 = g[7]
+
+    let prefix_zero = g0 == 0 && g1 == 0 && g2 == 0 && g3 == 0 && g4 == 0
+    if prefix_zero && g5 == 0 && g6 == 0 && g7 == 0 {
+        return .Some("blocked_ipv6_unspecified")
+    }
+    if prefix_zero && g5 == 0 && g6 == 0 && g7 == 1 {
+        return .Some("blocked_ipv6_loopback")
+    }
+    // IPv4-mapped IPv6 ::ffff:0:0/96
+    if prefix_zero && g5 == 65535 {
+        let low_v4 = (g6 << 16) | g7
+        if blocked_ipv4_reason(low_v4) is .Some(r) {
+            return .Some(r)
+        }
+        return .None
+    }
+    // Deprecated IPv4-compatible IPv6 ::/96 (check low 32 bits)
+    if prefix_zero && g5 == 0 {
+        let low_v4 = (g6 << 16) | g7
+        if blocked_ipv4_reason(low_v4) is .Some(r) {
+            return .Some(r)
+        }
+    }
+    // Unique local addresses fc00::/7
+    if (g0 & 65024) == 64512 {
+        return .Some("blocked_ipv6_ula")
+    }
+    // Link-local addresses fe80::/10
+    if (g0 & 65472) == 65152 {
+        return .Some("blocked_ipv6_link_local")
+    }
+    // Multicast ff00::/8
+    if (g0 & 65280) == 65280 {
+        return .Some("blocked_ipv6_multicast")
+    }
+    // Require global unicast. Exclude transition, benchmarking and documentation
+    // prefixes (including 6to4 and Teredo); mapped addresses were checked above.
+    if (g0 >> 13) != 1 || g0 == 0x2002 || (g0 == 0x2001 && (g1 < 0x0200 || g1 == 0x0db8))
+        || (g0 & 0xfff0) == 0x3ff0 {
+        return .Some("blocked_ipv6_reserved")
+    }
+    .None
+}
+
+priv fn validate_port(port_str: str) -> bool {
+    let n = port_str.len()
+    if n == 0 || n > 5 {
+        return false
+    }
+    let val: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = port_str.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        val = val * 10 + ((b - 48).to_u64())
+        continue(i + 1)
+    }
+    val >= 1 && val <= 65535
+}
+
+priv fn is_blocked_hostname(host_norm: str) -> bool {
+    if host_norm == "localhost" || host_norm.ends_with(".localhost") {
+        return true
+    }
+    if host_norm == "metadata.google.internal" || host_norm.ends_with(".internal") {
+        return true
+    }
+    if host_norm.ends_with(".local") || host_norm == "local" {
+        return true
+    }
+    false
+}
+
+/// Validate an untrusted URL against the SSRF security policy.
+/// Fail-closed on malformed URLs, non-http(s) schemes, userinfo, control chars,
+/// whitespace, blocked hostnames, private/reserved IPv4 (including obfuscated
+/// integer/hex/octal/shorthand forms), and private/reserved/IPv4-mapped IPv6.
+pub fn check_url_ssrf(raw_url: str) -> UrlCheckResult {
+    if raw_url.is_empty() {
+        return ssrf_deny("empty_url", "")
+    }
+    if has_control_or_whitespace(raw_url) {
+        return ssrf_deny("invalid_chars", "")
+    }
+
+    let n = raw_url.len()
+    let scheme_end: u64 = 0
+    let low_prefix_http = if n >= 7 && raw_url.is_char_boundary(7) {
+        let p7: view str = raw_url[0..7]
+        ssrf_ascii_lower(p7.to_owned()) == "http://"
+    } else {
+        false
+    }
+    let low_prefix_https = if n >= 8 && raw_url.is_char_boundary(8) {
+        let p8: view str = raw_url[0..8]
+        ssrf_ascii_lower(p8.to_owned()) == "https://"
+    } else {
+        false
+    }
+    if low_prefix_https {
+        scheme_end = 8
+    } else if low_prefix_http {
+        scheme_end = 7
+    } else {
+        return ssrf_deny("blocked_scheme", "")
+    }
+
+    // Locate end of authority (first '/', '?', or '#').
+    let auth_end: u64 = n
+    loop (i: u64 = scheme_end) {
+        if i >= n {
+            break
+        }
+        let b = raw_url.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            auth_end = i
+            break
+        }
+        continue(i + 1)
+    }
+
+    let auth_view: view str = raw_url[scheme_end..auth_end]
+    let authority = auth_view.to_owned()
+    if authority.is_empty() {
+        return ssrf_deny("empty_host", "")
+    }
+    if authority.contains("@") {
+        return ssrf_deny("userinfo_not_allowed", "")
+    }
+
+    let alen = authority.len()
+    let host_raw = ""
+    let is_bracketed_ipv6 = false
+
+    if authority.byte(0) == 91 {
+        is_bracketed_ipv6 = true
+        let close_pos: Option<u64> = .None
+        loop (i: u64 = 1) {
+            if i >= alen {
+                break
+            }
+            if authority.byte(i) == 93 {
+                close_pos = .Some(i)
+                break
+            }
+            continue(i + 1)
+        }
+        let .Some(cpos) = close_pos else {
+            return ssrf_deny("malformed_ipv6", "")
+        }
+        if cpos == 1 {
+            return ssrf_deny("empty_host", "")
+        }
+        let inner_v6: view str = authority[1..cpos]
+        host_raw = inner_v6.to_owned()
+        if cpos + 1 < alen {
+            if authority.byte(cpos + 1) != 58 {
+                return ssrf_deny("malformed_ipv6", host_raw)
+            }
+            let port_view: view str = authority[(cpos + 2)..alen]
+            if !validate_port(port_view.to_owned()) {
+                return ssrf_deny("invalid_port", host_raw)
+            }
+        }
+    } else {
+        if authority.contains("[") || authority.contains("]") {
+            return ssrf_deny("malformed_ipv6", authority)
+        }
+        let colon_count: u64 = 0
+        let first_colon: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= alen {
+                break
+            }
+            if authority.byte(i) == 58 {
+                if colon_count == 0 {
+                    first_colon = i
+                }
+                colon_count = colon_count + 1
+            }
+            continue(i + 1)
+        }
+        if colon_count > 1 {
+            return ssrf_deny("malformed_ipv6", authority)
+        }
+        if colon_count == 1 {
+            let h_view: view str = authority[0..first_colon]
+            let p_view: view str = authority[(first_colon + 1)..alen]
+            host_raw = h_view.to_owned()
+            if !validate_port(p_view.to_owned()) {
+                return ssrf_deny("invalid_port", host_raw)
+            }
+        } else {
+            host_raw = authority
+        }
+    }
+
+    if host_raw.is_empty() {
+        return ssrf_deny("empty_host", "")
+    }
+
+    if is_bracketed_ipv6 {
+        let host_norm = ssrf_ascii_lower(host_raw)
+        let .Some(groups) = parse_ipv6_groups(host_norm) else {
+            return ssrf_deny("malformed_ipv6", host_norm)
+        }
+        if blocked_ipv6_reason(groups) is .Some(reason) {
+            return ssrf_deny(reason, host_norm)
+        }
+        return ssrf_allow(host_norm)
+    }
+
+    let host_norm = strip_trailing_dots(ssrf_ascii_lower(host_raw))
+    if host_norm.is_empty() {
+        return ssrf_deny("empty_host", "")
+    }
+
+    if is_blocked_hostname(host_norm) {
+        return ssrf_deny("blocked_hostname", host_norm)
+    }
+    // No percent escapes, backslashes, or Unicode authority reinterpretation
+    // between this parser, DNS and the transport.
+    for i in 0..host_norm.len() {
+        let b = host_norm.byte(i)
+        if !(b == 45 || b == 46 || (b >= 48 && b <= 57) || (b >= 97 && b <= 122)) {
+            return ssrf_deny("invalid_hostname", host_norm)
+        }
+    }
+
+    if parse_inet_aton_ipv4(host_norm) is .Some(ip) {
+        if blocked_ipv4_reason(ip) is .Some(reason) {
+            return ssrf_deny(reason, host_norm)
+        }
+    }
+
+    ssrf_allow(host_norm)
+}
+
+/// Resolve exactly once. A mixed public/private answer is unsafe even when
+/// the first address is public. Only a validated numeric pin may reach MCP.
+pub fn destination_pin(host: str) -> Option<str> needs { std.sys.Dns } {
+    let literal = (try std.sys.IpAddr.parse(host)).ok()
+    let addresses: Vec<str> = if literal is .Some(ip) {
+        [ip.text()]
+    } else {
+        let .Some(answers) = (try std.sys.Dns.resolve(host)).ok() else { return .None }
+        answers
+    }
+    for address in addresses {
+        let .Some(ip) = (try std.sys.IpAddr.parse(address)).ok() else { return .None }
+        let canonical = ip.text()
+        let url = if canonical.contains(":") { "http://[$canonical]/" } else { "http://$canonical/" }
+        if !check_url_ssrf(url).allowed {
+            return .None
+        }
+    }
+    addresses.get_cloned(0)
+}
+
+test "pin requires all DNS answers to be public numeric IPs" {
+    provide { std.sys.Dns.Memory } {
+        let host = "docs.example"
+        assert(destination_pin(host).is_none())
+        for bad in ["127.0.0.1", "169.254.169.254", "::ffff:7f00:1", "fe80::2", "fd00::2", "64:ff9b::7f00:1", "bad"] {
+            std.sys.DnsTable.set(host, ["8.8.8.8", bad.clone()])
+            assert(destination_pin(host).is_none())
+        }
+        std.sys.DnsTable.set(host, ["8.8.8.8", "2606:4700:4700::1111"])
+        assert(destination_pin(host) == .Some("8.8.8.8"))
+    }
+}
+
+/// Case-insensitive check for sensitive authentication/session header names.
+pub fn is_auth_header_name(name: str) -> bool {
+    let low = ssrf_ascii_lower(name.trim())
+    low == "authorization"
+        || low == "proxy-authorization"
+        || low == "cookie"
+        || low == "set-cookie"
+        || low == "x-api-key"
+        || low == "x-auth-token"
+        || low == "x-csrf-token"
+        || low == "x-session-id"
+        || low == "x-xsrf-token"
+}
+
+/// Strip sensitive auth headers (case-insensitively) from a `SecureMap<str, str>`.
+pub fn strip_auth_headers_map(
+    input: std.SecureMap<str, str>,
+) -> HeaderStripResult needs { std.sys.Random } fails { std.sys.IoError } {
+    let kept = std.SecureMap.new<str, str>()?
+    let stripped: Vec<str> = []
+    let keys = input.keys_view()
+    for k in keys {
+        let key_owned = k.clone()
+        if is_auth_header_name(key_owned) {
+            stripped.push(key_owned)
+        } else if input.get_view_str(key_owned) is .Some(v) {
+            let val_owned = v.to_owned()
+            kept.insert(key_owned, val_owned)
+        }
+    }
+    HeaderStripResult {
+        headers: kept,
+        stripped: stripped,
+    }
+}
+
+/// Parse a JSON object of HTTP headers via keyed SipHash `SecureMap` and strip
+/// all sensitive authentication headers case-insensitively.
+pub fn strip_auth_headers_from_json(
+    raw_json: str,
+) -> HeaderStripResult needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
+    let cleaned = raw_json.trim()
+    let parsed = std.json.decode_secure_map<std.json.Value>(cleaned)?
+    let str_headers = std.SecureMap.new<str, str>()?
+    let keys = parsed.keys_view()
+    for k in keys {
+        let key_owned = k.clone()
+        if parsed.get_view_str(key_owned) is .Some(v) {
+            if v.as_str_view() is .Some(sv) {
+                str_headers.insert(key_owned, sv.to_owned())
+            }
+        }
+    }
+    strip_auth_headers_map(str_headers)?
+}
+
+/// Format a `UrlCheckResult` as JSON: `{"allowed":bool,"reason":"...","host":"..."}`.
+pub fn format_url_check_json(res: UrlCheckResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"allowed\":")
+    if res.allowed {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"reason\":")
+    std.json.push_str(mut out, res.reason)
+    out.push_str(",\"host\":")
+    std.json.push_str(mut out, res.host)
+    out.push_byte(125)
+    out.to_str() ?? "{\"allowed\":false,\"reason\":\"format_error\",\"host\":\"\"}"
+}
+
+/// Format a `SecureMap<str, str>` of HTTP headers as a JSON object `{...}`.
+pub fn format_headers_object_json(headers: std.SecureMap<str, str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte(123)
+    let first = true
+    let keys = headers.keys_view()
+    for k in keys {
+        let key_owned = k.clone()
+        if headers.get_view_str(key_owned) is .Some(v) {
+            let val_owned = v.to_owned()
+            if !first {
+                out.push_byte(44)
+            }
+            std.json.push_str(mut out, key_owned)
+            out.push_byte(58)
+            std.json.push_str(mut out, val_owned)
+            first = false
+        }
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+/// Format a `HeaderStripResult` as JSON: `{"headers":{...},"stripped":[...]}`.
+pub fn format_strip_headers_json(res: HeaderStripResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"headers\":")
+    out.push_str(format_headers_object_json(res.headers))
+    out.push_str(",\"stripped\":[")
+    let n = res.stripped.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        std.json.push_str(mut out, res.stripped[i].clone())
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"headers\":{},\"stripped\":[]}"
+}
+
+test "check_url_ssrf allows public http and https urls" {
+    let r1 = check_url_ssrf("https://example.com/docs?page=1")
+    assert(r1.allowed)
+    assert(r1.host == "example.com")
+
+    let r2 = check_url_ssrf("HTTP://93.184.216.34:8080/hello")
+    assert(r2.allowed)
+    assert(r2.host == "93.184.216.34")
+
+    let r3 = check_url_ssrf("https://[2606:2800:220:1:248:1893:25c8:1946]/")
+    assert(r3.allowed)
+}
+
+test "check_url_ssrf blocks non-http schemes and malformed inputs" {
+    assert(!check_url_ssrf("").allowed)
+    assert(!check_url_ssrf("file:///etc/passwd").allowed)
+    assert(!check_url_ssrf("javascript:alert(1)").allowed)
+    assert(!check_url_ssrf("data:text/html,<h1>hi</h1>").allowed)
+    assert(!check_url_ssrf("ftp://example.com/a").allowed)
+    assert(!check_url_ssrf("gopher://127.0.0.1:70/").allowed)
+    assert(!check_url_ssrf("https://user:pass@example.com/").allowed)
+    assert(!check_url_ssrf("https://user@example.com/").allowed)
+    assert(!check_url_ssrf("https://example.com/has space").allowed)
+    assert(!check_url_ssrf("https://example.com/\n").allowed)
+    assert(!check_url_ssrf("https://[::1/").allowed)
+    assert(!check_url_ssrf("https://example.com:99999/").allowed)
+    assert(!check_url_ssrf("https://example.com:0/").allowed)
+    assert(!check_url_ssrf("https://example.com:abc/").allowed)
+    assert(!check_url_ssrf("https:///path").allowed)
+}
+
+test "check_url_ssrf blocks hostnames" {
+    assert(!check_url_ssrf("http://localhost/").allowed)
+    assert(!check_url_ssrf("http://LOCALHOST./admin").allowed)
+    assert(!check_url_ssrf("http://sub.localhost:3000/").allowed)
+    assert(!check_url_ssrf("http://metadata.google.internal/computeMetadata/v1/").allowed)
+    assert(!check_url_ssrf("http://svc.internal/").allowed)
+    assert(!check_url_ssrf("http://printer.local/").allowed)
+}
+
+test "check_url_ssrf blocks private and obfuscated ipv4" {
+    let rfc10 = "10"
+    let rfc172 = "172"
+    let rfc192 = "192"
+    assert(!check_url_ssrf("http://0.0.0.0/").allowed)
+    assert(!check_url_ssrf("http://${rfc10}.0.0.1/").allowed)
+    assert(!check_url_ssrf("http://100.64.0.1/").allowed)
+    assert(!check_url_ssrf("http://127.0.0.1/").allowed)
+    assert(!check_url_ssrf("http://169.254.169.254/latest/meta-data/").allowed)
+    assert(!check_url_ssrf("http://${rfc172}.16.0.1/").allowed)
+    assert(!check_url_ssrf("http://${rfc172}.31.255.254/").allowed)
+    assert(!check_url_ssrf("http://${rfc192}.168.1.1/").allowed)
+    assert(!check_url_ssrf("http://224.0.0.1/").allowed)
+    assert(!check_url_ssrf("http://240.0.0.1/").allowed)
+    // Obfuscated forms
+    assert(!check_url_ssrf("http://2130706433/").allowed)
+    assert(!check_url_ssrf("http://0x7f000001/").allowed)
+    assert(!check_url_ssrf("http://0177.0.0.1/").allowed)
+    assert(!check_url_ssrf("http://127.1/").allowed)
+    assert(!check_url_ssrf("http://0x7f.0.0.1/").allowed)
+    assert(!check_url_ssrf("http://2852039166/").allowed)
+    // Edge of CGNAT / RFC1918 allowed
+    assert(check_url_ssrf("http://100.63.255.255/").allowed)
+    assert(check_url_ssrf("http://172.32.0.1/").allowed)
+}
+
+test "check_url_ssrf blocks private and ipv4-mapped ipv6" {
+    assert(!check_url_ssrf("http://[::]/").allowed)
+    assert(!check_url_ssrf("http://[::1]/").allowed)
+    assert(!check_url_ssrf("http://[fc00::1]/").allowed)
+    assert(!check_url_ssrf("http://[fd12:3456::1]/").allowed)
+    assert(!check_url_ssrf("http://[fe80::1]/").allowed)
+    assert(!check_url_ssrf("http://[ff02::1]/").allowed)
+    assert(!check_url_ssrf("http://[::ffff:127.0.0.1]/").allowed)
+    assert(!check_url_ssrf("http://[::ffff:169.254.169.254]/").allowed)
+    let rfc10 = "10"
+    assert(!check_url_ssrf("http://[::ffff:${rfc10}.0.0.1]/").allowed)
+    assert(!check_url_ssrf("http://[::ffff:7f00:0001]/").allowed)
+    assert(!check_url_ssrf("http://[::ffff:a9fe:a9fe]/").allowed)
+    // Public IPv4-mapped IPv6 allowed
+    assert(check_url_ssrf("http://[::ffff:93.184.216.34]/").allowed)
+}
+
+test "is_auth_header_name matches case-insensitively" {
+    assert(is_auth_header_name("Authorization"))
+    assert(is_auth_header_name("PROXY-AUTHORIZATION"))
+    assert(is_auth_header_name("cookie"))
+    assert(is_auth_header_name("Set-Cookie"))
+    assert(is_auth_header_name("X-API-Key"))
+    assert(is_auth_header_name("x-auth-token"))
+    assert(is_auth_header_name("X-CSRF-Token"))
+    assert(is_auth_header_name("X-Session-Id"))
+    assert(is_auth_header_name("X-XSRF-Token"))
+    assert(!is_auth_header_name("Accept"))
+    assert(!is_auth_header_name("User-Agent"))
+}
+
+test "strip_auth_headers_from_json strips sensitive headers and formats json" {
+    provide { std.sys.Random.Fixed } {
+        let raw = "{\"Accept\":\"text/html\",\"Authorization\":\"Bearer secret\",\"X-Api-Key\":\"k\",\"User-Agent\":\"bot/1\"}"
+        let res = strip_auth_headers_from_json(raw)?
+        assert(res.headers.contains_str("Accept"))
+        assert(res.headers.contains_str("User-Agent"))
+        assert(!res.headers.contains_str("Authorization"))
+        assert(!res.headers.contains_str("X-Api-Key"))
+        assert(res.stripped.len() == 2)
+        let j = format_strip_headers_json(res)
+        assert(j.starts_with("{\"headers\":{"))
+        assert(j.contains("\"stripped\":["))
+    }
+}
+
+test "format_url_check_json produces valid json" {
+    let res = UrlCheckResult { allowed: false, reason: "blocked_hostname", host: "localhost" }
+    let j = format_url_check_json(res)
+    assert(j == "{\"allowed\":false,\"reason\":\"blocked_hostname\",\"host\":\"localhost\"}")
+}

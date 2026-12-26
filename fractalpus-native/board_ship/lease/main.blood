@@ -1,0 +1,157 @@
+namespace board_ship_lease
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        Option.Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+    if args.len() == 0 {
+        write_stdout_line("{\"ok\":false,\"error\":\"missing_subcommand\"}")
+        return 1
+    }
+
+    let cmd = args[0]
+
+    if cmd == "claim" || cmd == "renew" || cmd == "release" || cmd == "status" {
+        let lease_dir: str = ""
+        let pr: i64 = 0
+        let holder: str = ""
+        let token: str = ""
+        let ttl: i64 = 0
+        let test_now: Option<i64> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 >= args.len() {
+                write_stdout_line("{\"ok\":false,\"error\":\"missing_flag_value\"}")
+                return 1
+            }
+            let val = args[i + 1]
+            if flag == "--lease-dir" {
+                lease_dir = val.clone()
+            } else if flag == "--holder" && cmd != "status" {
+                holder = val.clone()
+            } else if flag == "--lease-token" && (cmd == "renew" || cmd == "release") {
+                token = val.clone()
+            } else if flag == "--pr" || (flag == "--ttl" && (cmd == "claim" || cmd == "renew")) || (flag == "--now" && cmd != "release") {
+                let .Some(n) = parse_i64_opt(val) else {
+                    write_stdout_line("{\"ok\":false,\"error\":\"invalid_numeric_arg\"}")
+                    return 1
+                }
+                if flag == "--pr" {
+                    pr = n
+                } else if flag == "--ttl" {
+                    ttl = n
+                } else {
+                    if (std.sys.Env.var("BLOOD_LEASE_TEST_MODE") ?? "") != "1" {
+                        write_stdout_line("{\"ok\":false,\"error\":\"test_mode_required\"}")
+                        return 1
+                    }
+                    test_now = .Some(n)
+                }
+            } else {
+                write_stdout_line("{\"ok\":false,\"error\":\"invalid_flag\"}")
+                return 1
+            }
+            i += 2
+        }
+
+        if cmd == "claim" {
+            let res = claim_pr(lease_dir, pr, holder, ttl, test_now)
+            write_stdout_line(std.json.encode(res))
+            return if res.ok && res.claimed { 0 } else { 1 }
+        }
+        if cmd == "renew" {
+            let res = renew_pr(lease_dir, pr, holder, token, ttl, test_now)
+            write_stdout_line(std.json.encode(res))
+            return if res.ok && res.renewed { 0 } else { 1 }
+        }
+        if cmd == "release" {
+            let res = release_pr(lease_dir, pr, holder, token)
+            write_stdout_line(std.json.encode(res))
+            return if res.ok && res.released { 0 } else { 1 }
+        }
+        let res = status_pr(lease_dir, pr, test_now)
+        write_stdout_line(std.json.encode(res))
+        return if res.ok { 0 } else { 1 }
+    }
+
+    if cmd == "autoscale" {
+        let queue_depth: i64 = -1
+        let active_shards: i64 = -1
+        let prs_per_shard: i64 = 1
+        let bad_num: bool = false
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--queue-depth" {
+                    match parse_i64_opt(val) {
+                        .Some(v) => { queue_depth = v },
+                        .None => { bad_num = true },
+                    }
+                    i += 2
+                    continue
+                } else if flag == "--active-shards" {
+                    match parse_i64_opt(val) {
+                        .Some(v) => { active_shards = v },
+                        .None => { bad_num = true },
+                    }
+                    i += 2
+                    continue
+                } else if flag == "--prs-per-shard" {
+                    match parse_i64_opt(val) {
+                        .Some(v) => { prs_per_shard = v },
+                        .None => { bad_num = true },
+                    }
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        if bad_num {
+            let res = AutoscaleResult {
+                ok: false,
+                queue_depth,
+                active_shards,
+                prs_per_shard,
+                desired_shards: 0,
+                delta: 0,
+            }
+            write_stdout_line(std.json.encode(res))
+            return 1
+        }
+
+        let res = compute_autoscale(queue_depth, active_shards, prs_per_shard)
+        write_stdout_line(std.json.encode(res))
+        return if res.ok { 0 } else { 1 }
+    }
+
+    write_stdout_line("{\"ok\":false,\"error\":\"unknown_subcommand\"}")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

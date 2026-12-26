@@ -1,0 +1,211 @@
+namespace fractalpus_quality_gates
+
+priv fn repeat_a(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    loop (i: u64 = 0u64) {
+        if i >= count {
+            break
+        }
+        out.push_byte(97u8)
+        continue(i + 1u64)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mk_ev(seq: u64, actor: str, op: str, hash: str, outcome: str) -> CausalLogEvent {
+    CausalLogEvent {
+        seq,
+        actor: actor.clone(),
+        op: op.clone(),
+        payload_hash: hash.clone(),
+        outcome: outcome.clone(),
+    }
+}
+
+test "sha256 NIST vectors" {
+    assert(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+}
+
+test "sha256 exact block boundaries 55 56 63 64 128" {
+    assert(sha256_hex(repeat_a(55u64)) == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318")
+    assert(sha256_hex(repeat_a(56u64)) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a")
+    assert(sha256_hex(repeat_a(63u64)) == "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34")
+    assert(sha256_hex(repeat_a(64u64)) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+    assert(sha256_hex(repeat_a(128u64)) == "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e")
+}
+
+test "merkle_root_hex determinism and tamper sensitivity" {
+    let empty_leaves: Vec<str> = []
+    assert(merkle_root_hex(empty_leaves) == sha256_hex(""))
+
+    let one: Vec<str> = ["leaf0"]
+    assert(merkle_root_hex(one) == sha256_hex("leaf0"))
+
+    let h0 = sha256_hex("a")
+    let h1 = sha256_hex("b")
+    let two: Vec<str> = ["a", "b"]
+    let expected_two = sha256_hex("${h0}${h1}")
+    assert(merkle_root_hex(two) == expected_two)
+
+    let h2 = sha256_hex("c")
+    let three: Vec<str> = ["a", "b", "c"]
+    let right_dup = sha256_hex("${h2}${h2}")
+    let expected_three = sha256_hex("${expected_two}${right_dup}")
+    assert(merkle_root_hex(three) == expected_three)
+
+    let h3 = sha256_hex("d")
+    let four: Vec<str> = ["a", "b", "c", "d"]
+    let four_repeat: Vec<str> = ["a", "b", "c", "d"]
+    let right_pair = sha256_hex("${h2}${h3}")
+    let expected_four = sha256_hex("${expected_two}${right_pair}")
+    assert(merkle_root_hex(four) == expected_four)
+    assert(merkle_root_hex(four_repeat) == expected_four)
+
+    let tampered_four: Vec<str> = ["a", "b", "c", "e"]
+    assert(merkle_root_hex(tampered_four) != expected_four)
+}
+
+test "verify_capsule_digest pass and 1-byte tamper rejection" {
+    let payload = "capsule-proof-payload-v1"
+    let digest = sha256_hex(payload)
+    let ok_res = verify_capsule_digest("cap-001", payload, digest)
+    assert(ok_res.valid)
+    assert(ok_res.capsule_id == "cap-001")
+    assert(ok_res.computed_sha256 == digest)
+    assert(ok_res.reason == "ok")
+
+    let tampered_res = verify_capsule_digest("cap-001", "capsule-proof-payload-v2", digest)
+    assert(!tampered_res.valid)
+    assert(tampered_res.reason == "sha256 digest mismatch")
+
+    let bad_hex_res = verify_capsule_digest("cap-001", payload, "NOT-A-VALID-DIGEST")
+    assert(!bad_hex_res.valid)
+}
+
+test "diff_causal_logs identical" {
+    let left: Vec<CausalLogEvent> = [
+        mk_ev(0u64, "a", "write", "h0", "ok"),
+        mk_ev(1u64, "b", "verify", "h1", "ok"),
+    ]
+    let right: Vec<CausalLogEvent> = [
+        mk_ev(0u64, "a", "write", "h0", "ok"),
+        mk_ev(1u64, "b", "verify", "h1", "ok"),
+    ]
+    let report = diff_causal_logs(left, right)
+    assert(report.identical)
+    assert(report.left_count == 2u64)
+    assert(report.right_count == 2u64)
+    assert(report.first_divergence_seq.is_none())
+    assert(report.left_root == report.right_root)
+    assert(report.diffs.len() == 2u64)
+    assert(report.diffs[0u64].kind == "MATCH")
+    assert(report.diffs[1u64].kind == "MATCH")
+}
+
+test "diff_causal_logs diverged op hash outcome" {
+    let left: Vec<CausalLogEvent> = [
+        mk_ev(0u64, "a", "read", "h0", "ok"),
+        mk_ev(1u64, "a", "write", "h1", "ok"),
+        mk_ev(2u64, "a", "commit", "h2", "ok"),
+    ]
+    let right: Vec<CausalLogEvent> = [
+        mk_ev(0u64, "a", "exec", "h0", "ok"),
+        mk_ev(1u64, "a", "write", "h1_tamper", "ok"),
+        mk_ev(2u64, "a", "commit", "h2", "err"),
+    ]
+    let report = diff_causal_logs(left, right)
+    assert(!report.identical)
+    assert(report.left_root != report.right_root)
+    assert(report.first_divergence_seq is .Some(seq) && seq == 0u64)
+    assert(report.diffs[0u64].kind == "DIVERGED_OP")
+    assert(report.diffs[1u64].kind == "DIVERGED_HASH")
+    assert(report.diffs[2u64].kind == "DIVERGED_OUTCOME")
+}
+
+test "diff_causal_logs missing right and extra right" {
+    let left_longer: Vec<CausalLogEvent> = [
+        mk_ev(0u64, "a", "op0", "h0", "ok"),
+        mk_ev(1u64, "a", "op1", "h1", "ok"),
+    ]
+    let right_shorter: Vec<CausalLogEvent> = [
+        mk_ev(0u64, "a", "op0", "h0", "ok"),
+    ]
+    let rep_missing = diff_causal_logs(left_longer, right_shorter)
+    assert(!rep_missing.identical)
+    assert(rep_missing.first_divergence_seq is .Some(seq) && seq == 1u64)
+    assert(rep_missing.diffs[0u64].kind == "MATCH")
+    assert(rep_missing.diffs[1u64].kind == "MISSING_RIGHT")
+
+    let left_shorter: Vec<CausalLogEvent> = [
+        mk_ev(0u64, "a", "op0", "h0", "ok"),
+    ]
+    let right_longer: Vec<CausalLogEvent> = [
+        mk_ev(0u64, "a", "op0", "h0", "ok"),
+        mk_ev(1u64, "a", "op1", "h1", "ok"),
+    ]
+    let rep_extra = diff_causal_logs(left_shorter, right_longer)
+    assert(!rep_extra.identical)
+    assert(rep_extra.first_divergence_seq is .Some(seq) && seq == 1u64)
+    assert(rep_extra.diffs[0u64].kind == "MATCH")
+    assert(rep_extra.diffs[1u64].kind == "EXTRA_RIGHT")
+}
+
+test "diff_causal_logs rejects actor and sequence changes independently" {
+    let left: Vec<CausalLogEvent> = [mk_ev(1u64, "worker", "read", "h", "ok")]
+    let actor = diff_causal_logs(left, [mk_ev(1u64, "other", "read", "h", "ok")])
+    assert(!actor.identical && actor.left_root != actor.right_root)
+    assert(actor.first_divergence_seq is .Some(seq) && seq == 1u64)
+    assert(actor.diffs[0u64].kind == "DIVERGED_ACTOR")
+    let renumbered = diff_causal_logs(left, [mk_ev(2u64, "worker", "read", "h", "ok")])
+    assert(!renumbered.identical && renumbered.left_root != renumbered.right_root)
+    assert(renumbered.diffs[0u64].kind == "DIVERGED_SEQ")
+}
+
+test "proof rejects missing partial and malformed evidence" {
+    provide { std.sys.Random.Fixed } {
+        let digest = sha256_hex("abc")
+        let empty = sha256_hex("")
+        let invalid: Vec<str> = [
+            "{}",
+            "{\"capsule_id\":\"c1\"}",
+            "{\"payload\":\"abc\"}",
+            "{\"expected_sha256\":\"$digest\"}",
+            "{\"payload\":null,\"expected_sha256\":\"$empty\"}",
+            "{\"leaves\":[\"abc\"]}",
+            "{\"expected_merkle_root\":\"$digest\"}",
+            "{\"leaves\":[],\"expected_merkle_root\":\"$empty\"}",
+            "{\"leaves\":[\"abc\",false],\"expected_merkle_root\":\"$digest\"}",
+            "{\"payload\":\"abc\",\"expected_sha256\":\"$digest\",\"left_events\":[]}",
+            "{\"left_events\":[],\"right_events\":[]}",
+            "{\"left_events\":[{}],\"right_events\":[{}]}",
+            "{\"left_events\":[null],\"right_events\":[null]}",
+        ]
+        for input in invalid {
+            assert(verify_proof_causal_json_payload(input).contains("\"ok\":false"))
+        }
+    }
+}
+
+test "verify_proof_causal_json_payload secure map verification" {
+    provide { std.sys.Random.Fixed } {
+        let root = merkle_root_hex(["a", "b"])
+        let ok_json = "{\"capsule_id\":\"cap-42\",\"payload\":\"abc\",\"expected_sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"leaves\":[\"a\",\"b\"],\"expected_merkle_root\":\"$root\",\"left_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h0\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h0\",\"outcome\":\"ok\"}]}"
+        let res_ok = verify_proof_causal_json_payload(ok_json)
+        assert(res_ok.contains("\"ok\":true"))
+        assert(res_ok.contains("\"valid\":true"))
+        assert(res_ok.contains("\"identical\":true"))
+
+        let tamper_json = "{\"capsule_id\":\"cap-42\",\"payload\":\"abd\",\"expected_sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"left_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h0\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h9\",\"outcome\":\"ok\"}]}"
+        let res_bad = verify_proof_causal_json_payload(tamper_json)
+        assert(res_bad.contains("\"ok\":false"))
+        assert(res_bad.contains("\"valid\":false"))
+        assert(res_bad.contains("DIVERGED_HASH"))
+
+        let invalid_json = "{not valid json"
+        let res_err = verify_proof_causal_json_payload(invalid_json)
+        assert(res_err.contains("\"ok\":false"))
+        assert(res_err.contains("invalid_json"))
+    }
+}

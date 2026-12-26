@@ -1,0 +1,868 @@
+namespace board_ship_disjoint
+
+// Declarative wave-plan and conversation-manifest validator with SecureMap-backed
+// deduplication and pairwise glob overlap detection.
+// ZERO std.Unsafe. ZERO unseeded std.Map / std.Set / std.OrderedMap.
+
+priv struct EpicOverlap {
+    epic_a: str,
+    epic_a_title: str,
+    glob_a: str,
+    epic_b: str,
+    epic_b_title: str,
+    glob_b: str,
+}
+
+priv struct SlotOverlap {
+    slot_a: str,
+    glob_a: str,
+    slot_b: str,
+    glob_b: str,
+}
+
+priv struct PlanCheckResult {
+    valid: bool,
+    errors: Vec<str>,
+    overlaps: Vec<EpicOverlap>,
+}
+
+priv struct ManifestCheckResult {
+    valid: bool,
+    errors: Vec<str>,
+    overlaps: Vec<SlotOverlap>,
+}
+
+priv struct EpicGlobsInfo {
+    key: str,
+    title: str,
+    globs: Vec<CompiledGlob>,
+}
+
+priv struct SlotGlobsInfo {
+    slot: str,
+    globs: Vec<CompiledGlob>,
+}
+
+priv fn pv_strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3u64 && s.byte(0u64) == 239u8 && s.byte(1u64) == 187u8 && s.byte(2u64) == 191u8 {
+        let tail: view str = s[3u64..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn pv_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn pv_strip_status_prefix(s: str) -> str {
+    if s.starts_with("status:") {
+        let tail: view str = s[7u64..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn pv_is_valid_status(st: str) -> bool {
+    st == "ready"
+        || st == "in-progress"
+        || st == "in-review"
+        || st == "blocked"
+        || st == "blocked-decision"
+        || st == "blocked-compute"
+        || st == "blocked-gpu"
+}
+
+priv fn pv_bool_json(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn pv_push_json_str_field(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    std.json.push_str(mut out, val)
+}
+
+priv fn pv_push_json_bool_field(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    out.push_str(pv_bool_json(val))
+}
+
+priv fn pv_push_json_u64_field(mut out: std.bytes.Bytes, first: bool, key: str, val: u64) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    out.push_str("$val")
+}
+
+priv fn pv_key_or_q(key: str) -> str {
+    if key.is_empty() { "?" } else { key.clone() }
+}
+
+priv fn pv_obj_get_str(obj: std.json.Value, key: str) -> str {
+    let f_opt = obj.get_view(key)
+    let .Some(f) = f_opt else { return "" }
+    match f {
+        .Str { value } => value.clone(),
+        .Number { value } => {
+            if value.text == "0" { "" } else { value.text.clone() }
+        }
+        .Bool { value } => {
+            if value { "True" } else { "" }
+        }
+        _ => "",
+    }
+}
+
+priv fn pv_is_read_only_obj(obj: std.json.Value) -> bool {
+    if obj.get_view("read_only") is .Some(rv) {
+        if rv.as_bool() ?? false {
+            return true
+        }
+    }
+    if obj.get_view("mode") is .Some(mv) {
+        if mv.as_str_view() is .Some(sv) {
+            if ascii_lower(sv.trim()) == "read_only" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pv_is_all_ascii_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break true
+        }
+        if !pv_is_ascii_digit(s.byte(i)) {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn pv_is_all_zero_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break true
+        }
+        if s.byte(i) != 48u8 {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn pv_check_existing_issue(
+    val: std.json.Value,
+    ctx: str,
+    kq: str,
+    mut errors: Vec<str>,
+) -> bool {
+    match val {
+        .Null => false,
+        .Bool { value } => {
+            let b_str = if value { "True" } else { "False" }
+            errors.push("$ctx ($kq): invalid existing_issue $b_str")
+            false
+        }
+        .Str { value } => {
+            if value.is_empty() {
+                false
+            } else {
+                errors.push("$ctx ($kq): invalid existing_issue '$value'")
+                false
+            }
+        }
+        .Number { value } => {
+            let txt = value.text.clone()
+            if !pv_is_all_ascii_digits(txt) {
+                errors.push("$ctx ($kq): invalid existing_issue $txt")
+                false
+            } else if pv_is_all_zero_digits(txt) {
+                false
+            } else {
+                true
+            }
+        }
+        _ => {
+            errors.push("$ctx ($kq): invalid existing_issue")
+            false
+        }
+    }
+}
+
+priv fn pv_check_owned_globs_list(
+    globs_val: std.json.Value,
+    ctx: str,
+    kq: str,
+    mut errors: Vec<str>,
+) {
+    if globs_val.is_null() {
+        return
+    }
+    if !globs_val.is_array() {
+        errors.push("$ctx ($kq): 'owned_globs' must be a list of non-empty strings")
+        return
+    }
+    let n = globs_val.len()
+    loop (gidx: u64 = 0u64) {
+        if gidx >= n {
+            break
+        }
+        if globs_val.at_view(gidx) is .Some(gval) {
+            if gval.as_str_view() is .Some(sv) {
+                let s = sv.to_owned()
+                if s.trim().is_empty() {
+                    errors.push("$ctx ($kq): 'owned_globs[$gidx]' must be a non-empty string")
+                } else {
+                    try {
+                        let _norm = normalize_owned_glob(s)?
+                    } catch {
+                        GlobError { message } => {
+                            errors.push("$ctx ($kq): invalid owned_globs[$gidx] ($message)")
+                        }
+                    }
+                }
+            } else {
+                errors.push("$ctx ($kq): 'owned_globs[$gidx]' must be a non-empty string")
+            }
+        }
+        continue(gidx + 1u64)
+    }
+}
+
+priv fn pv_check_entry(
+    item: std.json.Value,
+    ctx: str,
+    mut seen_keys: std.SecureMap<str, bool>,
+    mut errors: Vec<str>,
+) {
+    if !item.is_object() {
+        errors.push("$ctx: must be a JSON object")
+        return
+    }
+    let key = pv_obj_get_str(item, "key").trim()
+    if key.is_empty() {
+        errors.push("$ctx: missing non-empty 'key'")
+    } else if seen_keys.contains_str(key) {
+        errors.push("$ctx: duplicate key '$key'")
+    } else {
+        seen_keys.insert(key.clone(), true)
+    }
+
+    let kq = pv_key_or_q(key)
+    let has_existing = match item.get_view("existing_issue") {
+        .Some(ex_val) => pv_check_existing_issue(ex_val, ctx, kq, mut errors),
+        .None => false,
+    }
+
+    let title = pv_obj_get_str(item, "title").trim()
+    if !has_existing && title.is_empty() {
+        errors.push("$ctx ($kq): missing non-empty 'title'")
+    }
+
+    if item.get_view("status") is .Some(status_val) {
+        match status_val {
+            .Null => {}
+            .Str { value } => {
+                let status = value.trim()
+                if !status.is_empty() {
+                    let norm_st = pv_strip_status_prefix(status)
+                    if !pv_is_valid_status(norm_st) {
+                        errors.push("$ctx ($kq): invalid status '$status'")
+                    }
+                }
+            }
+            .Bool { value } => {
+                let b_str = if value { "True" } else { "False" }
+                errors.push("$ctx ($kq): invalid status $b_str")
+            }
+            .Number { value } => {
+                let txt = value.text.clone()
+                errors.push("$ctx ($kq): invalid status $txt")
+            }
+            _ => {
+                errors.push("$ctx ($kq): invalid status")
+            }
+        }
+    }
+
+    if item.get_view("labels") is .Some(labels_val) {
+        if !labels_val.is_null() {
+            if !labels_val.is_array() {
+                errors.push("$ctx ($kq): 'labels' must be a list of strings")
+            } else {
+                let ln = labels_val.len()
+                let all_str = loop (li: u64 = 0u64) {
+                    if li >= ln {
+                        break true
+                    }
+                    if labels_val.at_view(li) is .Some(lv) {
+                        if lv.as_str_view() is .None {
+                            break false
+                        }
+                    } else {
+                        break false
+                    }
+                    continue(li + 1u64)
+                }
+                if !all_str {
+                    errors.push("$ctx ($kq): 'labels' must be a list of strings")
+                }
+            }
+        }
+    }
+
+    if item.get_view("owned_globs") is .Some(globs_val) {
+        pv_check_owned_globs_list(globs_val, ctx, kq, mut errors)
+    }
+}
+
+priv fn pv_add_normalized_globs(
+    raw_list: std.json.Value,
+    mut out: Vec<CompiledGlob>,
+    mut seen: std.SecureMap<str, bool>,
+) {
+    if !raw_list.is_array() {
+        return
+    }
+    let n = raw_list.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if raw_list.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(sv) {
+                let s = sv.to_owned()
+                if !s.trim().is_empty() {
+                    let added = try {
+                        let norm = normalize_owned_glob(s)?
+                        let key = ascii_lower(norm)
+                        if !seen.contains_str(key) {
+                            let key_copy = key.clone()
+                            seen.insert(move key, true)
+                            out.push(compile_normalized_glob(move norm, move key_copy))
+                        }
+                        true
+                    } catch {
+                        GlobError { .. } => false,
+                    }
+                    let _ = added
+                }
+            }
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn pv_collect_epic_owned_globs(
+    epic: std.json.Value,
+    mut seen: std.SecureMap<str, bool>,
+) -> Vec<CompiledGlob> {
+    let globs: Vec<CompiledGlob> = []
+    seen.clear()
+    if epic.get_view("owned_globs") is .Some(eg) {
+        pv_add_normalized_globs(eg, mut globs, mut seen)
+    }
+    if epic.get_view("sub_issues") is .Some(subs) {
+        if subs.is_array() {
+            let sn = subs.len()
+            loop (si: u64 = 0u64) {
+                if si >= sn {
+                    break
+                }
+                if subs.at_view(si) is .Some(sub) {
+                    if sub.is_object() && !pv_is_read_only_obj(sub) {
+                        if sub.get_view("owned_globs") is .Some(sg) {
+                            pv_add_normalized_globs(sg, mut globs, mut seen)
+                        }
+                    }
+                }
+                continue(si + 1u64)
+            }
+        }
+    }
+    globs
+}
+
+priv fn pv_find_epic_overlaps(
+    root: std.SecureMap<str, std.json.Value>,
+) -> Vec<EpicOverlap> needs { std.sys.Random } fails { std.sys.IoError } {
+    let epics_info: Vec<EpicGlobsInfo> = []
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
+    if root.get_view_str("epics") is .Some(epics) {
+        if epics.is_array() {
+            let en = epics.len()
+            loop (i: u64 = 0u64) {
+                if i >= en {
+                    break
+                }
+                if epics.at_view(i) is .Some(ep) {
+                    if ep.is_object() && !pv_is_read_only_obj(ep) {
+                        let raw_key = pv_obj_get_str(ep, "key").trim()
+                        let key = if raw_key.is_empty() { "<unnamed>" } else { raw_key }
+                        let title = pv_obj_get_str(ep, "title").trim()
+                        let globs = pv_collect_epic_owned_globs(ep, mut seen)
+                        if !globs.is_empty() {
+                            epics_info.push(EpicGlobsInfo {
+                                key: move key,
+                                title: move title,
+                                globs: move globs,
+                            })
+                        }
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+    }
+
+    let overlaps: Vec<EpicOverlap> = []
+    let count = epics_info.len()
+    loop (i: u64 = 0u64) {
+        if i >= count {
+            break
+        }
+        loop (j: u64 = i + 1u64) {
+            if j >= count {
+                break
+            }
+            let na = epics_info[i].globs.len()
+            let nb = epics_info[j].globs.len()
+            loop (ai: u64 = 0u64) {
+                if ai >= na {
+                    break
+                }
+                loop (bi: u64 = 0u64) {
+                    if bi >= nb {
+                        break
+                    }
+                    if compiled_globs_may_overlap(epics_info[i].globs[ai], epics_info[j].globs[bi]) {
+                        overlaps.push(EpicOverlap {
+                            epic_a: epics_info[i].key.clone(),
+                            epic_a_title: epics_info[i].title.clone(),
+                            glob_a: epics_info[i].globs[ai].norm.clone(),
+                            epic_b: epics_info[j].key.clone(),
+                            epic_b_title: epics_info[j].title.clone(),
+                            glob_b: epics_info[j].globs[bi].norm.clone(),
+                        })
+                    }
+                    continue(bi + 1u64)
+                }
+                continue(ai + 1u64)
+            }
+            continue(j + 1u64)
+        }
+        continue(i + 1u64)
+    }
+    overlaps
+}
+
+priv struct RootParseError {
+    message: str,
+}
+
+priv fn pv_parse_root_object(
+    raw: str,
+    root_label: str,
+) -> std.SecureMap<str, std.json.Value> needs { std.sys.Random } fails { RootParseError } {
+    let no_bom = pv_strip_utf8_bom(raw)
+    let cleaned = no_bom.trim()
+    try {
+        std.json.decode_secure_map<std.json.Value>(cleaned)?
+    } catch {
+        std.json.Bad { .. } => {
+            let is_non_obj = try {
+                let val = std.json.decode<std.json.Value>(cleaned)?
+                !val.is_object()
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if is_non_obj {
+                fail RootParseError { message: "$root_label root must be a JSON object" }
+            }
+            fail RootParseError { message: "invalid JSON" }
+        }
+        std.sys.IoError { .. } => {
+            fail RootParseError { message: "io error while decoding JSON" }
+        }
+    }
+}
+
+priv fn check_plan_json(raw: str) -> PlanCheckResult needs { std.sys.Random } {
+    let errors: Vec<str> = []
+    let overlaps: Vec<EpicOverlap> = []
+
+    let root = try {
+        pv_parse_root_object(raw, "plan")?
+    } catch {
+        RootParseError { message } => {
+            errors.push(message)
+            return PlanCheckResult { valid: false, errors: move errors, overlaps: move overlaps }
+        }
+    }
+
+    let seen_keys: std.SecureMap<str, bool> = try {
+        std.SecureMap.new()?
+    } catch {
+        std.sys.IoError { .. } => {
+            errors.push("io error initializing SecureMap")
+            return PlanCheckResult { valid: false, errors: move errors, overlaps: move overlaps }
+        }
+    }
+
+    if root.get_view_str("epics") is .Some(epics) {
+        if !epics.is_null() {
+            if !epics.is_array() {
+                errors.push("'epics' must be a list")
+            } else {
+                let en = epics.len()
+                loop (idx: u64 = 0u64) {
+                    if idx >= en {
+                        break
+                    }
+                    if epics.at_view(idx) is .Some(ep) {
+                        pv_check_entry(ep, "epics[$idx]", mut seen_keys, mut errors)
+                        if ep.is_object() {
+                            if ep.get_view("sub_issues") is .Some(subs) {
+                                if !subs.is_null() {
+                                    if !subs.is_array() {
+                                        errors.push("epics[$idx].sub_issues must be a list")
+                                    } else {
+                                        let sn = subs.len()
+                                        loop (sidx: u64 = 0u64) {
+                                            if sidx >= sn {
+                                                break
+                                            }
+                                            if subs.at_view(sidx) is .Some(sub) {
+                                                pv_check_entry(
+                                                    sub,
+                                                    "epics[$idx].sub_issues[$sidx]",
+                                                    mut seen_keys,
+                                                    mut errors,
+                                                )
+                                            }
+                                            continue(sidx + 1u64)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue(idx + 1u64)
+                }
+            }
+        }
+    }
+
+    if root.get_view_str("standalone_issues") is .Some(standalone) {
+        if !standalone.is_null() {
+            if !standalone.is_array() {
+                errors.push("'standalone_issues' must be a list")
+            } else {
+                let sn = standalone.len()
+                loop (idx: u64 = 0u64) {
+                    if idx >= sn {
+                        break
+                    }
+                    if standalone.at_view(idx) is .Some(it) {
+                        pv_check_entry(it, "standalone_issues[$idx]", mut seen_keys, mut errors)
+                    }
+                    continue(idx + 1u64)
+                }
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        let computed = try {
+            pv_find_epic_overlaps(root)?
+        } catch {
+            std.sys.IoError { .. } => {
+                errors.push("io error computing epic overlaps")
+                return PlanCheckResult { valid: false, errors: move errors, overlaps: move overlaps }
+            }
+        }
+        overlaps = computed
+    }
+
+    let valid = errors.is_empty()
+    PlanCheckResult { valid: valid, errors: move errors, overlaps: move overlaps }
+}
+
+priv fn pv_find_slot_overlaps(
+    convs: std.json.Value,
+) -> Vec<SlotOverlap> needs { std.sys.Random } fails { std.sys.IoError } {
+    let slots_info: Vec<SlotGlobsInfo> = []
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
+    if convs.is_array() {
+        let cn = convs.len()
+        loop (i: u64 = 0u64) {
+            if i >= cn {
+                break
+            }
+            if convs.at_view(i) is .Some(conv) {
+                if conv.is_object() && !pv_is_read_only_obj(conv) {
+                    let slot = pv_obj_get_str(conv, "slot").trim()
+                    let globs: Vec<CompiledGlob> = []
+                    seen.clear()
+                    if conv.get_view("owned_globs") is .Some(cg) {
+                        pv_add_normalized_globs(cg, mut globs, mut seen)
+                    }
+                    if !globs.is_empty() {
+                        slots_info.push(SlotGlobsInfo {
+                            slot: move slot,
+                            globs: move globs,
+                        })
+                    }
+                }
+            }
+            continue(i + 1u64)
+        }
+    }
+
+    let overlaps: Vec<SlotOverlap> = []
+    let count = slots_info.len()
+    loop (i: u64 = 0u64) {
+        if i >= count {
+            break
+        }
+        loop (j: u64 = i + 1u64) {
+            if j >= count {
+                break
+            }
+            let na = slots_info[i].globs.len()
+            let nb = slots_info[j].globs.len()
+            loop (ai: u64 = 0u64) {
+                if ai >= na {
+                    break
+                }
+                loop (bi: u64 = 0u64) {
+                    if bi >= nb {
+                        break
+                    }
+                    if compiled_globs_may_overlap(slots_info[i].globs[ai], slots_info[j].globs[bi]) {
+                        overlaps.push(SlotOverlap {
+                            slot_a: slots_info[i].slot.clone(),
+                            glob_a: slots_info[i].globs[ai].norm.clone(),
+                            slot_b: slots_info[j].slot.clone(),
+                            glob_b: slots_info[j].globs[bi].norm.clone(),
+                        })
+                    }
+                    continue(bi + 1u64)
+                }
+                continue(ai + 1u64)
+            }
+            continue(j + 1u64)
+        }
+        continue(i + 1u64)
+    }
+    overlaps
+}
+
+priv fn check_manifest_json(raw: str) -> ManifestCheckResult needs { std.sys.Random } {
+    let errors: Vec<str> = []
+    let overlaps: Vec<SlotOverlap> = []
+
+    let root = try {
+        pv_parse_root_object(raw, "manifest")?
+    } catch {
+        RootParseError { message } => {
+            errors.push(message)
+            return ManifestCheckResult { valid: false, errors: move errors, overlaps: move overlaps }
+        }
+    }
+
+    let seen_slots: std.SecureMap<str, bool> = try {
+        std.SecureMap.new()?
+    } catch {
+        std.sys.IoError { .. } => {
+            errors.push("io error initializing SecureMap")
+            return ManifestCheckResult { valid: false, errors: move errors, overlaps: move overlaps }
+        }
+    }
+
+    let convs_opt = root.get_view_str("conversations")
+    let .Some(convs) = convs_opt else {
+        errors.push("manifest 'conversations' must be a list")
+        return ManifestCheckResult { valid: false, errors: move errors, overlaps: move overlaps }
+    }
+    if !convs.is_array() {
+        errors.push("manifest 'conversations' must be a list")
+        return ManifestCheckResult { valid: false, errors: move errors, overlaps: move overlaps }
+    }
+
+    let cn = convs.len()
+    loop (idx: u64 = 0u64) {
+        if idx >= cn {
+            break
+        }
+        let ctx = "conversations[$idx]"
+        if convs.at_view(idx) is .Some(conv) {
+            if !conv.is_object() {
+                errors.push("$ctx: must be a JSON object")
+            } else {
+                let slot = match conv.get_view("slot") {
+                    .Some(sv) => match sv.as_str_view() {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                if slot.is_empty() {
+                    errors.push("$ctx: missing non-empty 'slot'")
+                } else if seen_slots.contains_str(slot) {
+                    errors.push("$ctx: duplicate slot '$slot'")
+                } else {
+                    seen_slots.insert(slot.clone(), true)
+                }
+
+                let sq = pv_key_or_q(slot)
+                if conv.get_view("read_only") is .Some(rv) {
+                    if !rv.is_null() {
+                        if rv.as_bool() is .None {
+                            errors.push("$ctx ($sq): 'read_only' must be a boolean")
+                        }
+                    }
+                }
+                if conv.get_view("mode") is .Some(mv) {
+                    if !mv.is_null() {
+                        if mv.as_str_view() is .None {
+                            errors.push("$ctx ($sq): 'mode' must be a string")
+                        }
+                    }
+                }
+                if conv.get_view("owned_globs") is .Some(gv) {
+                    pv_check_owned_globs_list(gv, ctx, sq, mut errors)
+                }
+            }
+        }
+        continue(idx + 1u64)
+    }
+
+    if errors.is_empty() {
+        let computed = try {
+            pv_find_slot_overlaps(convs)?
+        } catch {
+            std.sys.IoError { .. } => {
+                errors.push("io error computing slot overlaps")
+                return ManifestCheckResult { valid: false, errors: move errors, overlaps: move overlaps }
+            }
+        }
+        overlaps = computed
+    }
+
+    let valid = errors.is_empty()
+    ManifestCheckResult { valid: valid, errors: move errors, overlaps: move overlaps }
+}
+
+priv fn format_plan_result_json(res: PlanCheckResult, elapsed_us: u64) -> str {
+    let ok = res.valid && res.overlaps.is_empty()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    pv_push_json_bool_field(mut out, true, "ok", ok)
+    pv_push_json_bool_field(mut out, false, "valid", res.valid)
+
+    out.push_str(",\"errors\":[")
+    let en = res.errors.len()
+    loop (i: u64 = 0u64) {
+        if i >= en {
+            break
+        }
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, res.errors[i])
+        continue(i + 1u64)
+    }
+    out.push_byte(93u8)
+
+    out.push_str(",\"overlaps\":[")
+    let on = res.overlaps.len()
+    loop (i: u64 = 0u64) {
+        if i >= on {
+            break
+        }
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(123u8)
+        pv_push_json_str_field(mut out, true, "epic_a", res.overlaps[i].epic_a)
+        pv_push_json_str_field(mut out, false, "epic_a_title", res.overlaps[i].epic_a_title)
+        pv_push_json_str_field(mut out, false, "glob_a", res.overlaps[i].glob_a)
+        pv_push_json_str_field(mut out, false, "epic_b", res.overlaps[i].epic_b)
+        pv_push_json_str_field(mut out, false, "epic_b_title", res.overlaps[i].epic_b_title)
+        pv_push_json_str_field(mut out, false, "glob_b", res.overlaps[i].glob_b)
+        out.push_byte(125u8)
+        continue(i + 1u64)
+    }
+    out.push_byte(93u8)
+
+    pv_push_json_u64_field(mut out, false, "elapsed_us", elapsed_us)
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":false,\"valid\":false,\"errors\":[\"serialization error\"],\"overlaps\":[],\"elapsed_us\":0}"
+}
+
+priv fn format_manifest_result_json(res: ManifestCheckResult, elapsed_us: u64) -> str {
+    let ok = res.valid && res.overlaps.is_empty()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    pv_push_json_bool_field(mut out, true, "ok", ok)
+    pv_push_json_bool_field(mut out, false, "valid", res.valid)
+
+    out.push_str(",\"errors\":[")
+    let en = res.errors.len()
+    loop (i: u64 = 0u64) {
+        if i >= en {
+            break
+        }
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, res.errors[i])
+        continue(i + 1u64)
+    }
+    out.push_byte(93u8)
+
+    out.push_str(",\"overlaps\":[")
+    let on = res.overlaps.len()
+    loop (i: u64 = 0u64) {
+        if i >= on {
+            break
+        }
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(123u8)
+        pv_push_json_str_field(mut out, true, "slot_a", res.overlaps[i].slot_a)
+        pv_push_json_str_field(mut out, false, "glob_a", res.overlaps[i].glob_a)
+        pv_push_json_str_field(mut out, false, "slot_b", res.overlaps[i].slot_b)
+        pv_push_json_str_field(mut out, false, "glob_b", res.overlaps[i].glob_b)
+        out.push_byte(125u8)
+        continue(i + 1u64)
+    }
+    out.push_byte(93u8)
+
+    pv_push_json_u64_field(mut out, false, "elapsed_us", elapsed_us)
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":false,\"valid\":false,\"errors\":[\"serialization error\"],\"overlaps\":[],\"elapsed_us\":0}"
+}

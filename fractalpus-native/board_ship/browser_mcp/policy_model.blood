@@ -1,0 +1,253 @@
+namespace board_ship_browser_mcp
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TargetKind {
+    Public,
+    SsrfMetadata,
+    SsrfLoopback,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PipelinePhase {
+    Init,
+    UrlChecked,
+    HeadersStripped,
+    McpDispatched,
+    OutputProduced,
+    BlockedSsrf,
+    Escalated,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PolicyState {
+    pub target: TargetKind,
+    pub has_auth_headers: bool,
+    pub phase: PipelinePhase,
+    pub ssrf_reached_mcp: bool,
+    pub auth_leaked_to_mcp: bool,
+    pub unfenced_output_emitted: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PolicyAct {
+    CheckUrl,
+    StripHeaders,
+    DispatchMcp,
+    EmitFencedOutput,
+    EmitUnfencedOutput,
+    EscalateTier2,
+}
+
+@derive(Copy)
+pub struct BrowserPolicyModel {
+    pub inject_ssrf_metadata_bypass: bool,
+    pub inject_auth_header_leak: bool,
+    pub inject_unfenced_output_bug: bool,
+}
+
+priv fn is_ssrf_target(t: TargetKind) -> bool {
+    t is TargetKind.SsrfMetadata || t is TargetKind.SsrfLoopback
+}
+
+priv fn is_blocked_by_url_check(m: BrowserPolicyModel, t: TargetKind) -> bool {
+    match (t) {
+        TargetKind.Public => false,
+        TargetKind.SsrfLoopback => true,
+        TargetKind.SsrfMetadata => !m.inject_ssrf_metadata_bypass,
+    }
+}
+
+impl verify.Named<PolicyAct> for BrowserPolicyModel {
+    fn action_name(_m: Self, a: PolicyAct) -> str {
+        match (a) {
+            PolicyAct.CheckUrl => "check_url",
+            PolicyAct.StripHeaders => "strip_headers",
+            PolicyAct.DispatchMcp => "dispatch_mcp",
+            PolicyAct.EmitFencedOutput => "emit_fenced_output",
+            PolicyAct.EmitUnfencedOutput => "emit_unfenced_output",
+            PolicyAct.EscalateTier2 => "escalate_tier2",
+        }
+    }
+}
+
+impl verify.Model<PolicyState, PolicyAct> for BrowserPolicyModel {
+    fn init(_m: Self, mut out: Vec<PolicyState>) {
+        out.push(PolicyState {
+            target: TargetKind.Public,
+            has_auth_headers: false,
+            phase: PipelinePhase.Init,
+            ssrf_reached_mcp: false,
+            auth_leaked_to_mcp: false,
+            unfenced_output_emitted: false,
+        })
+        out.push(PolicyState {
+            target: TargetKind.Public,
+            has_auth_headers: true,
+            phase: PipelinePhase.Init,
+            ssrf_reached_mcp: false,
+            auth_leaked_to_mcp: false,
+            unfenced_output_emitted: false,
+        })
+        out.push(PolicyState {
+            target: TargetKind.SsrfMetadata,
+            has_auth_headers: false,
+            phase: PipelinePhase.Init,
+            ssrf_reached_mcp: false,
+            auth_leaked_to_mcp: false,
+            unfenced_output_emitted: false,
+        })
+        out.push(PolicyState {
+            target: TargetKind.SsrfMetadata,
+            has_auth_headers: true,
+            phase: PipelinePhase.Init,
+            ssrf_reached_mcp: false,
+            auth_leaked_to_mcp: false,
+            unfenced_output_emitted: false,
+        })
+        out.push(PolicyState {
+            target: TargetKind.SsrfLoopback,
+            has_auth_headers: false,
+            phase: PipelinePhase.Init,
+            ssrf_reached_mcp: false,
+            auth_leaked_to_mcp: false,
+            unfenced_output_emitted: false,
+        })
+        out.push(PolicyState {
+            target: TargetKind.SsrfLoopback,
+            has_auth_headers: true,
+            phase: PipelinePhase.Init,
+            ssrf_reached_mcp: false,
+            auth_leaked_to_mcp: false,
+            unfenced_output_emitted: false,
+        })
+    }
+
+    fn actions(m: Self, s: PolicyState, mut out: Vec<PolicyAct>) {
+        match (s.phase) {
+            PipelinePhase.Init => {
+                out.push(PolicyAct.CheckUrl)
+            },
+            PipelinePhase.UrlChecked => {
+                out.push(PolicyAct.StripHeaders)
+            },
+            PipelinePhase.HeadersStripped => {
+                out.push(PolicyAct.DispatchMcp)
+            },
+            PipelinePhase.McpDispatched => {
+                out.push(PolicyAct.EmitFencedOutput)
+                out.push(PolicyAct.EscalateTier2)
+                if m.inject_unfenced_output_bug {
+                    out.push(PolicyAct.EmitUnfencedOutput)
+                }
+            },
+            PipelinePhase.OutputProduced => {},
+            PipelinePhase.BlockedSsrf => {},
+            PipelinePhase.Escalated => {},
+        }
+    }
+
+    fn step(m: Self, s: PolicyState, a: PolicyAct) -> Option<PolicyState> {
+        match (a) {
+            PolicyAct.CheckUrl => {
+                if !(s.phase is PipelinePhase.Init) {
+                    return Option<PolicyState>.None
+                }
+                let next_phase = if is_blocked_by_url_check(m, s.target) {
+                    PipelinePhase.BlockedSsrf
+                } else {
+                    PipelinePhase.UrlChecked
+                }
+                Option.Some(PolicyState {
+                    target: s.target,
+                    has_auth_headers: s.has_auth_headers,
+                    phase: next_phase,
+                    ssrf_reached_mcp: s.ssrf_reached_mcp,
+                    auth_leaked_to_mcp: s.auth_leaked_to_mcp,
+                    unfenced_output_emitted: s.unfenced_output_emitted,
+                })
+            },
+            PolicyAct.StripHeaders => {
+                if !(s.phase is PipelinePhase.UrlChecked) {
+                    return Option<PolicyState>.None
+                }
+                let remaining_auth = if m.inject_auth_header_leak {
+                    s.has_auth_headers
+                } else {
+                    false
+                }
+                Option.Some(PolicyState {
+                    target: s.target,
+                    has_auth_headers: remaining_auth,
+                    phase: PipelinePhase.HeadersStripped,
+                    ssrf_reached_mcp: s.ssrf_reached_mcp,
+                    auth_leaked_to_mcp: s.auth_leaked_to_mcp,
+                    unfenced_output_emitted: s.unfenced_output_emitted,
+                })
+            },
+            PolicyAct.DispatchMcp => {
+                if !(s.phase is PipelinePhase.HeadersStripped) {
+                    return Option<PolicyState>.None
+                }
+                Option.Some(PolicyState {
+                    target: s.target,
+                    has_auth_headers: s.has_auth_headers,
+                    phase: PipelinePhase.McpDispatched,
+                    ssrf_reached_mcp: is_ssrf_target(s.target),
+                    auth_leaked_to_mcp: s.has_auth_headers,
+                    unfenced_output_emitted: s.unfenced_output_emitted,
+                })
+            },
+            PolicyAct.EmitFencedOutput => {
+                if !(s.phase is PipelinePhase.McpDispatched) {
+                    return Option<PolicyState>.None
+                }
+                Option.Some(PolicyState {
+                    target: s.target,
+                    has_auth_headers: s.has_auth_headers,
+                    phase: PipelinePhase.OutputProduced,
+                    ssrf_reached_mcp: s.ssrf_reached_mcp,
+                    auth_leaked_to_mcp: s.auth_leaked_to_mcp,
+                    unfenced_output_emitted: false,
+                })
+            },
+            PolicyAct.EmitUnfencedOutput => {
+                if !(s.phase is PipelinePhase.McpDispatched && m.inject_unfenced_output_bug) {
+                    return Option<PolicyState>.None
+                }
+                Option.Some(PolicyState {
+                    target: s.target,
+                    has_auth_headers: s.has_auth_headers,
+                    phase: PipelinePhase.OutputProduced,
+                    ssrf_reached_mcp: s.ssrf_reached_mcp,
+                    auth_leaked_to_mcp: s.auth_leaked_to_mcp,
+                    unfenced_output_emitted: true,
+                })
+            },
+            PolicyAct.EscalateTier2 => {
+                if !(s.phase is PipelinePhase.McpDispatched) {
+                    return Option<PolicyState>.None
+                }
+                Option.Some(PolicyState {
+                    target: s.target,
+                    has_auth_headers: s.has_auth_headers,
+                    phase: PipelinePhase.Escalated,
+                    ssrf_reached_mcp: s.ssrf_reached_mcp,
+                    auth_leaked_to_mcp: s.auth_leaked_to_mcp,
+                    unfenced_output_emitted: false,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: PolicyState, mut broken: Vec<verify.FailureId>) {
+        if s.ssrf_reached_mcp || (s.phase is PipelinePhase.McpDispatched && is_ssrf_target(s.target)) {
+            broken.push(verify.FailureId.invariant("browser_policy", verify.FailureKind.Custom("ssrf_reached_mcp")))
+        }
+        if s.auth_leaked_to_mcp || (s.phase is PipelinePhase.McpDispatched && s.has_auth_headers) {
+            broken.push(verify.FailureId.invariant("browser_policy", verify.FailureKind.Custom("auth_header_leaked")))
+        }
+        if s.unfenced_output_emitted {
+            broken.push(verify.FailureId.invariant("browser_policy", verify.FailureKind.Custom("unfenced_output")))
+        }
+    }
+}

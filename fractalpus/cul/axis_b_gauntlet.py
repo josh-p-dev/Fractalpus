@@ -1004,8 +1004,9 @@ def _audit_receipt_ledger_for_call(
     *,
     call_id: str,
     target_model: str,
+    expected_response_sha256: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Audit primary and sub-batch JSONL receipts for a call to ensure no synthetic/mismatched sub-batches."""
+    """Audit primary and sub-batch JSONL receipts for a call to ensure no contradictory or synthetic records."""
     if not receipt_ledger_path.is_file():
         return False, "missing_receipt_ledger"
     try:
@@ -1033,7 +1034,33 @@ def _audit_receipt_ledger_for_call(
     if not primary_rows:
         return False, "missing_primary_receipt_record"
 
-    for row in [*primary_rows, *sub_rows]:
+    for row in primary_rows:
+        if row.get("status") != "ok":
+            return False, f"primary_receipt_non_ok:{row.get('status') or 'empty'}"
+        if row.get("error_code") is not None:
+            return False, f"primary_receipt_error_code:{row.get('error_code')}"
+        if row.get("fallback_reason") is not None:
+            return False, f"primary_receipt_fallback_reason:{row.get('fallback_reason')}"
+        row_model = str(row.get("answered_model") or "").strip()
+        if not row_model or row_model.lower() in _SYNTHETIC_MODELS:
+            return False, f"synthetic_primary_model:{row_model or 'empty'}"
+        if row_model != target_model:
+            return False, f"unexpected_primary_model:{row_model}!=expected:{target_model}"
+        if row.get("cache_hit") is not False:
+            return False, "cached_primary_receipt"
+        row_provider = str(row.get("provider") or "").strip().lower()
+        if row_provider in _SYNTHETIC_PROVIDERS:
+            return False, "synthetic_primary_provider"
+        row_attempts = row.get("attempts")
+        if not isinstance(row_attempts, int) or isinstance(row_attempts, bool) or row_attempts < 1:
+            return False, "zero_primary_attempts"
+        row_sha = str(row.get("response_sha256") or "").strip()
+        if len(row_sha) != 64 or not all(ch in _HEX_CHARS for ch in row_sha):
+            return False, "missing_primary_response_sha256"
+        if expected_response_sha256 is not None and row_sha != expected_response_sha256:
+            return False, "primary_receipt_response_sha256_mismatch"
+
+    for row in sub_rows:
         if row.get("status") != "ok":
             continue
         row_model = str(row.get("answered_model") or "").strip()
@@ -1175,6 +1202,7 @@ def _validate_hosted_jev_response(
             receipt_ledger_path,
             call_id=call_id.strip(),
             target_model=target_model,
+            expected_response_sha256=sha_clean,
         )
         if not ledger_ok:
             return False, ledger_reason, meta

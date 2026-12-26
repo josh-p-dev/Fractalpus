@@ -978,26 +978,23 @@ def test_axis_b_live_jev_rejects_discarded_noul_and_box_shapes_and_swapped_batch
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Offline HTTP fixtures reject discarded answer shapes (noul=None/list box) and swapped batch IDs."""
+    """Offline HTTP fixtures reject discarded answer shapes (noul=None, list box) and genuine swapped batch IDs."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("JEV_API_KEY", "test-offline-jev-key")
     monkeypatch.delenv("JEV_API_KEY_FILE", raising=False)
 
-    # Case 1: Discarded noul shape {"noul": None, "score": 0.8} and list-form box {"box": [0.1, 0.2, 0.3, 0.4]}
-    discarded_calls = 0
+    # Case 1a: Discarded noul shape {"noul": None, "score": 0.8}
+    discarded_noul_calls = 0
 
-    def _urlopen_discarded_shapes(req: urllib.request.Request, timeout: float = 5.0) -> _OfflineHTTPResponse:
-        nonlocal discarded_calls
+    def _urlopen_discarded_noul(req: urllib.request.Request, timeout: float = 5.0) -> _OfflineHTTPResponse:
+        nonlocal discarded_noul_calls
         del timeout
-        discarded_calls += 1
+        discarded_noul_calls += 1
         req_body = json.loads((req.data or b"{}").decode("utf-8"))
-        answers: dict[str, Any] = {}
-        for qid, q_body in req_body.get("questions", {}).items():
-            q_type = str(q_body.get("type") or "").strip().lower() if isinstance(q_body, Mapping) else ""
-            if q_type == "box":
-                answers[str(qid)] = {"box": [0.1, 0.2, 0.3, 0.4]}
-            else:
-                answers[str(qid)] = {"noul": None, "score": 0.8}
+        answers = {
+            str(qid): {"noul": None, "score": 0.8}
+            for qid in req_body.get("questions", {}).keys()
+        }
         return _OfflineHTTPResponse(
             {
                 "model": HOSTED_JEV_MODEL_ID,
@@ -1006,14 +1003,45 @@ def test_axis_b_live_jev_rejects_discarded_noul_and_box_shapes_and_swapped_batch
             }
         )
 
-    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_discarded_shapes)
-    discarded_res = _run_visual_pr_gate_check(tmp_path / "case_discarded", live_jev=True)
-    assert discarded_calls >= 1
-    assert discarded_res["passed"] is False
-    assert discarded_res["hosted_verified"] is False
-    assert discarded_res["execution_kind"] != HOSTED_JEV_VISION_EXECUTION_KIND
-    assert discarded_res["hosted_verified_decisions"] == 0
-    assert discarded_res["hosted_failure_reason"] is not None
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_discarded_noul)
+    discarded_noul_res = _run_visual_pr_gate_check(tmp_path / "case_discarded_noul", live_jev=True)
+    assert discarded_noul_calls >= 1
+    assert discarded_noul_res["passed"] is False
+    assert discarded_noul_res["hosted_verified"] is False
+    assert discarded_noul_res["execution_kind"] != HOSTED_JEV_VISION_EXECUTION_KIND
+    assert discarded_noul_res["hosted_verified_decisions"] == 0
+    assert discarded_noul_res["hosted_failure_reason"] is not None
+
+    # Case 1b: Valid noul scores so execution reaches the box pass, returning list-form box {"box": [0.1, 0.2, 0.3, 0.4]}
+    box_questions_seen = 0
+
+    def _urlopen_discarded_box(req: urllib.request.Request, timeout: float = 5.0) -> _OfflineHTTPResponse:
+        nonlocal box_questions_seen
+        del timeout
+        req_body = json.loads((req.data or b"{}").decode("utf-8"))
+        answers: dict[str, Any] = {}
+        for qid, q_body in req_body.get("questions", {}).items():
+            q_type = str(q_body.get("type") or "").strip().lower() if isinstance(q_body, Mapping) else ""
+            if q_type == "box":
+                box_questions_seen += 1
+                answers[str(qid)] = {"box": [0.1, 0.2, 0.3, 0.4]}
+            else:
+                answers[str(qid)] = {"noul": 0.85}
+        return _OfflineHTTPResponse(
+            {
+                "model": HOSTED_JEV_MODEL_ID,
+                "answers": answers,
+                "usage": {"input_tokens": 110, "output_tokens": 10},
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_discarded_box)
+    discarded_box_res = _run_visual_pr_gate_check(tmp_path / "case_discarded_box", live_jev=True)
+    assert box_questions_seen >= 1, "Expected box question pass to be reached and rejected"
+    assert discarded_box_res["passed"] is False
+    assert discarded_box_res["hosted_verified"] is False
+    assert discarded_box_res["execution_kind"] != HOSTED_JEV_VISION_EXECUTION_KIND
+    assert "unusable_requested_answers" in str(discarded_box_res["hosted_failure_reason"] or "")
 
     # Direct validator checks for exact jev_vision_pyramid extraction parity
     base_decision = JevDecision(
@@ -1066,48 +1094,167 @@ def test_axis_b_live_jev_rejects_discarded_noul_and_box_shapes_and_swapped_batch
     assert ok_boxes is False
     assert reason_boxes == "unusable_requested_answers:q_boxes"
 
-    # Case 2: Swapped answer IDs across batches -> rejected fail-closed
-    swapped_calls = 0
+    # Case 2: Genuine cross-batch ID swap over HTTP bisection (Child A asked for q_alpha, gets q_beta)
+    swap_reqs: list[list[str]] = []
 
-    def _urlopen_swapped_ids(req: urllib.request.Request, timeout: float = 5.0) -> _OfflineHTTPResponse:
-        nonlocal swapped_calls
+    def _urlopen_genuine_swap(req: urllib.request.Request, timeout: float = 5.0) -> _OfflineHTTPResponse:
         del timeout
-        swapped_calls += 1
         req_body = json.loads((req.data or b"{}").decode("utf-8"))
         q_keys = list(req_body.get("questions", {}).keys())
-        swapped_answers = {f"swapped_{k}": {"noul": 0.7} for k in q_keys}
+        swap_reqs.append(q_keys)
+        if len(q_keys) == 2:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                hdrs={},  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error":"max_tokens_exceeded"}'),
+            )
+        other_qid = "q_beta" if q_keys == ["q_alpha"] else "q_alpha"
         return _OfflineHTTPResponse(
             {
                 "model": HOSTED_JEV_MODEL_ID,
-                "answers": swapped_answers,
+                "answers": {other_qid: {"noul": 0.7}},
                 "usage": {"input_tokens": 100, "output_tokens": 10},
             }
         )
 
-    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_swapped_ids)
-    swapped_res = _run_visual_pr_gate_check(tmp_path / "case_swapped", live_jev=True)
-    assert swapped_calls >= 1
-    assert swapped_res["passed"] is False
-    assert swapped_res["hosted_verified"] is False
-    assert swapped_res["execution_kind"] != HOSTED_JEV_VISION_EXECUTION_KIND
-    assert swapped_res["hosted_verified_decisions"] == 0
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_genuine_swap)
+    swap_cache: dict[str, Any] = {}
+    swap_decision = ask_pack(
+        {"summary": "Check swapped IDs"},
+        [
+            {"id": "q_alpha", "type": "noul", "question": "Alpha?"},
+            {"id": "q_beta", "type": "noul", "question": "Beta?"},
+        ],
+        model=HOSTED_JEV_MODEL_ID,
+        cache=swap_cache,
+        receipt_ledger_path=tmp_path / "swap_receipts.jsonl",
+        budget_ledger_path=tmp_path / "swap_budget.jsonl",
+    )
+    assert ["q_alpha", "q_beta"] in swap_reqs
+    assert ["q_alpha"] in swap_reqs
+    assert swap_decision.status == "invalid"
+    assert swap_decision.answer is None
+    assert len(swap_cache) == 0
 
 
-def test_jev_verify_order_rejects_wrong_model_on_rotated_pass_and_skips_cache(
+def test_jev_mixed_format_bisection_cannot_corrupt_answers_or_poison_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real ask_pack(verify_order=True) rejects wrong model on Pass 2 -> second_response_invalid, review_needed, uncached."""
+    """Mixed-format bisected responses with non-mapping/missing-id list items fail closed and never poison cache."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("JEV_API_KEY", "test-offline-jev-key")
     monkeypatch.delenv("JEV_API_KEY_FILE", raising=False)
 
+    def _urlopen_mixed_corrupt(req: urllib.request.Request, timeout: float = 5.0) -> _OfflineHTTPResponse:
+        del timeout
+        req_body = json.loads((req.data or b"{}").decode("utf-8"))
+        q_keys = list(req_body.get("questions", {}).keys())
+        if len(q_keys) == 2:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                hdrs={},  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error":"max_tokens_exceeded"}'),
+            )
+        if q_keys == ["item_1_0"]:
+            return _OfflineHTTPResponse(
+                {
+                    "model": HOSTED_JEV_MODEL_ID,
+                    "answers": {"item_1_0": {"choice": "A"}},
+                    "usage": {"input_tokens": 80, "output_tokens": 10},
+                }
+            )
+        return _OfflineHTTPResponse(
+            {
+                "model": HOSTED_JEV_MODEL_ID,
+                "answers": ["spurious", {"id": "b", "choice": "B"}],
+                "usage": {"input_tokens": 80, "output_tokens": 10},
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_mixed_corrupt)
+    local_cache: dict[str, Any] = {}
+    decision = ask_pack(
+        {"summary": "Mixed format corruption probe"},
+        [
+            {"id": "item_1_0", "type": "choice", "question": "First?", "criteria": {"A": "A", "B": "B"}},
+            {"id": "b", "type": "choice", "question": "Second?", "criteria": {"A": "A", "B": "B"}},
+        ],
+        model=HOSTED_JEV_MODEL_ID,
+        cache=local_cache,
+        receipt_ledger_path=tmp_path / "mixed_receipts.jsonl",
+        budget_ledger_path=tmp_path / "mixed_budget.jsonl",
+    )
+    assert decision.status == "invalid"
+    assert decision.answer is None
+    assert len(local_cache) == 0
+
+    # Direct _merge_batch_records checks for mixed-format non-mapping and missing-id list entries
+    with pytest.raises(ValueError):
+        _merge_batch_records(
+            [
+                {
+                    "status": "ok",
+                    "attempts": 1,
+                    "qmap": {"item_1_0": {"type": "choice"}},
+                    "validated": {"model": HOSTED_JEV_MODEL_ID, "answers": {"item_1_0": {"choice": "A"}}},
+                },
+                {
+                    "status": "ok",
+                    "attempts": 1,
+                    "qmap": {"b": {"type": "choice"}},
+                    "validated": {
+                        "model": HOSTED_JEV_MODEL_ID,
+                        "answers": ["spurious", {"id": "b", "choice": "B"}],
+                    },
+                },
+            ],
+            expected_model=HOSTED_JEV_MODEL_ID,
+        )
+    with pytest.raises(ValueError):
+        _merge_batch_records(
+            [
+                {
+                    "status": "ok",
+                    "attempts": 1,
+                    "qmap": {"item_1_0": {"type": "choice"}},
+                    "validated": {"model": HOSTED_JEV_MODEL_ID, "answers": {"item_1_0": {"choice": "A"}}},
+                },
+                {
+                    "status": "ok",
+                    "attempts": 1,
+                    "qmap": {"b": {"type": "choice"}},
+                    "validated": {"model": HOSTED_JEV_MODEL_ID, "answers": [{"choice": "B"}]},
+                },
+            ],
+            expected_model=HOSTED_JEV_MODEL_ID,
+        )
+
+
+def test_jev_verify_order_rejects_wrong_model_and_preserves_rotated_merge_failure_accounting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """verify_order=True proves criteria rotation, rejects wrong model on Pass 2, and preserves accounting on rotated merge failure."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("JEV_API_KEY", "test-offline-jev-key")
+    monkeypatch.delenv("JEV_API_KEY_FILE", raising=False)
+
+    # Subcase A: Wrong model on rotated Pass 2 with verified outgoing criteria rotation
     call_count = 0
+    seen_criteria_orders: list[list[str]] = []
 
     def _urlopen_rotated_wrong_model(req: urllib.request.Request, timeout: float = 5.0) -> _OfflineHTTPResponse:
         nonlocal call_count
-        del req, timeout
+        del timeout
         call_count += 1
+        req_body = json.loads((req.data or b"{}").decode("utf-8"))
+        q_pick = req_body["questions"]["q_pick"]
+        seen_criteria_orders.append(list(q_pick["criteria"].keys()))
         resp_model = HOSTED_JEV_MODEL_ID if call_count == 1 else "synthetic"
         return _OfflineHTTPResponse(
             {
@@ -1139,8 +1286,164 @@ def test_jev_verify_order_rejects_wrong_model_on_rotated_pass_and_skips_cache(
         budget_ledger_path=tmp_path / "jev_budget.jsonl",
     )
     assert call_count == 2
+    assert seen_criteria_orders == [["opt_a", "opt_b"], ["opt_b", "opt_a"]]
     assert decision.attempts == 2
     assert decision.verification_state == "second_response_invalid"
     assert isinstance(decision.answer, Mapping)
     assert decision.answer.get("review_needed") is True
     assert len(local_cache) == 0
+
+    # Subcase B: Rotated Pass 2 bisects and fails merge due to incomplete child -> preserves all attempts & tokens
+    rot_calls = 0
+
+    def _urlopen_rotated_bisect_merge_fail(req: urllib.request.Request, timeout: float = 5.0) -> _OfflineHTTPResponse:
+        nonlocal rot_calls
+        del timeout
+        rot_calls += 1
+        req_body = json.loads((req.data or b"{}").decode("utf-8"))
+        q_keys = list(req_body.get("questions", {}).keys())
+        if rot_calls == 1:
+            return _OfflineHTTPResponse(
+                {
+                    "model": HOSTED_JEV_MODEL_ID,
+                    "answers": {
+                        "q1": {"choice": "opt_a"},
+                        "q2": {"choice": "opt_a"},
+                    },
+                    "usage": {"input_tokens": 90, "output_tokens": 10},
+                }
+            )
+        if rot_calls == 2 and len(q_keys) == 2:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                hdrs={},  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error":"max_tokens_exceeded"}'),
+            )
+        if q_keys == ["q1"]:
+            # Incomplete child triggers multi-batch missing-ID BatchMergeError during Pass 2 merge
+            return _OfflineHTTPResponse(
+                {
+                    "model": HOSTED_JEV_MODEL_ID,
+                    "answers": {},
+                    "usage": {"input_tokens": 90, "output_tokens": 10},
+                }
+            )
+        return _OfflineHTTPResponse(
+            {
+                "model": HOSTED_JEV_MODEL_ID,
+                "answers": {"q2": {"choice": "opt_a"}},
+                "usage": {"input_tokens": 90, "output_tokens": 10},
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen_rotated_bisect_merge_fail)
+    bisect_cache: dict[str, Any] = {}
+    bisect_decision = ask_pack(
+        {"summary": "Check rotated bisection accounting"},
+        [
+            {"id": "q1", "type": "choice", "question": "Q1?", "criteria": {"opt_a": "A", "opt_b": "B"}},
+            {"id": "q2", "type": "choice", "question": "Q2?", "criteria": {"opt_a": "A", "opt_b": "B"}},
+        ],
+        model=HOSTED_JEV_MODEL_ID,
+        verify_order=True,
+        cache=bisect_cache,
+        receipt_ledger_path=tmp_path / "rot_bisect_receipts.jsonl",
+        budget_ledger_path=tmp_path / "rot_bisect_budget.jsonl",
+    )
+    assert rot_calls == 4
+    assert bisect_decision.attempts == 4
+    assert bisect_decision.input_tokens == 270
+    assert bisect_decision.output_tokens == 30
+    assert bisect_decision.verification_state == "second_response_invalid"
+    assert isinstance(bisect_decision.answer, Mapping)
+    assert bisect_decision.answer.get("review_needed") is True
+    assert len(bisect_cache) == 0
+
+
+def test_axis_b_primary_receipt_ledger_rejects_contradictory_status_and_digest(
+    tmp_path: Path,
+) -> None:
+    """Hosted receipt audit rejects primary ledger rows with non-ok status or mismatched response_sha256."""
+    call_id = "01950000-0000-7000-8000-000000000009"
+    valid_sha = "e" * 64
+    other_sha = "f" * 64
+    decision = JevDecision(
+        status="ok",
+        answer={"model": HOSTED_JEV_MODEL_ID, "answers": {"q1": {"noul": 0.9}}},
+        requested_model=HOSTED_JEV_MODEL_ID,
+        answered_model=HOSTED_JEV_MODEL_ID,
+        state_digest="a" * 64,
+        latency_ms=25,
+        attempts=2,
+        input_tokens=100,
+        output_tokens=10,
+        fallback_reason=None,
+        cache_hit=False,
+        call_id=call_id,
+        provider="typesafe",
+        endpoint_url="https://api.typesafe.ai",
+        response_sha256=valid_sha,
+    )
+    base_primary = {
+        "call_id": call_id,
+        "status": "ok",
+        "answered_model": HOSTED_JEV_MODEL_ID,
+        "cache_hit": False,
+        "provider": "typesafe",
+        "attempts": 2,
+        "response_sha256": valid_sha,
+        "error_code": None,
+        "fallback_reason": None,
+    }
+    failed_sub = {
+        "call_id": "01950000-0000-7000-8000-000000000010",
+        "parent_event_id": call_id,
+        "status": "invalid",
+        "answered_model": None,
+        "cache_hit": False,
+        "provider": "typesafe",
+        "attempts": 1,
+        "response_sha256": None,
+        "fallback_reason": "http_400",
+    }
+
+    ok_ledger = tmp_path / "ok.jsonl"
+    ok_ledger.write_text(
+        json.dumps(failed_sub) + "\n" + json.dumps(base_primary) + "\n",
+        encoding="utf-8",
+    )
+    ok_valid, reason_valid, _ = _validate_hosted_jev_response(
+        decision,
+        expected_questions=[{"id": "q1", "type": "noul"}],
+        receipt_ledger_path=ok_ledger,
+    )
+    assert ok_valid is True
+    assert reason_valid is None
+
+    err_ledger = tmp_path / "err_primary.jsonl"
+    err_ledger.write_text(
+        json.dumps({**base_primary, "status": "error"}) + "\n",
+        encoding="utf-8",
+    )
+    ok_err, reason_err, _ = _validate_hosted_jev_response(
+        decision,
+        expected_questions=[{"id": "q1", "type": "noul"}],
+        receipt_ledger_path=err_ledger,
+    )
+    assert ok_err is False
+    assert reason_err == "primary_receipt_non_ok:error"
+
+    sha_ledger = tmp_path / "bad_sha_primary.jsonl"
+    sha_ledger.write_text(
+        json.dumps({**base_primary, "response_sha256": other_sha}) + "\n",
+        encoding="utf-8",
+    )
+    ok_sha, reason_sha, _ = _validate_hosted_jev_response(
+        decision,
+        expected_questions=[{"id": "q1", "type": "noul"}],
+        receipt_ledger_path=sha_ledger,
+    )
+    assert ok_sha is False
+    assert reason_sha == "primary_receipt_response_sha256_mismatch"

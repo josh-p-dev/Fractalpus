@@ -27,6 +27,7 @@ from .transport_retry import (
 from .vision_assets import _BOX_COORD_KEYS, _validate_assets_mapping
 
 __all__ = [
+    "BatchMergeError",
     "validate_request_payload",
     "_validate_probability_range",
     "_validate_box_mapping",
@@ -285,7 +286,28 @@ def _extract_choice_picks(
     return picks
 
 
-def _extract_batch_answer_qids(answers: Any) -> list[str]:
+class BatchMergeError(ValueError):
+    """ValueError carrying accumulated batch accounting when sub-batch merge fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        total_attempts: int = 0,
+        total_input_tokens: int | None = None,
+        total_output_tokens: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.total_attempts = total_attempts
+        self.total_input_tokens = total_input_tokens
+        self.total_output_tokens = total_output_tokens
+
+
+def _extract_batch_answer_qids(
+    answers: Any,
+    *,
+    require_explicit_list_ids: bool = False,
+) -> list[str]:
     """Extract answer IDs in order, preserving duplicates for per-batch validation."""
     qids: list[str] = []
     if isinstance(answers, Mapping):
@@ -293,14 +315,37 @@ def _extract_batch_answer_qids(answers: Any) -> list[str]:
             qids.append(str(qid))
     elif isinstance(answers, list):
         for idx, val in enumerate(answers):
-            if isinstance(val, Mapping):
+            if not isinstance(val, Mapping):
+                raise ValueError(
+                    f"list-form answer entry at index {idx} must be a mapping"
+                )
+            if require_explicit_list_ids:
+                raw_id = val.get("id")
+                if raw_id is None or not str(raw_id).strip():
+                    raise ValueError(
+                        f"list-form answer entry at index {idx} is missing a non-empty 'id'"
+                    )
+                qids.append(str(raw_id))
+            else:
                 qids.append(str(val.get("id", idx)))
+    elif require_explicit_list_ids:
+        raise ValueError(
+            f"response 'answers' must be a mapping or list, got {type(answers).__name__}"
+        )
     return qids
 
 
 def _extract_answer_qids(answers: Any) -> set[str]:
     """Extract all question ids present in a response answers object."""
-    return set(_extract_batch_answer_qids(answers))
+    qids: set[str] = set()
+    if isinstance(answers, Mapping):
+        for qid in answers.keys():
+            qids.add(str(qid))
+    elif isinstance(answers, list):
+        for idx, val in enumerate(answers):
+            if isinstance(val, Mapping):
+                qids.add(str(val.get("id", idx)))
+    return qids
 
 
 def _is_max_tokens_exceeded(
@@ -402,7 +447,13 @@ def _execute_batch_with_bisection(
                 f"answered_model_mismatch:{answered_model or 'empty'}!=expected:{requested_model}"
             )
             return False, [record]
-        raw_qids = _extract_batch_answer_qids(validated.get("answers"))
+        try:
+            raw_qids = _extract_batch_answer_qids(validated.get("answers"))
+        except ValueError as exc:
+            record["status"] = "invalid"
+            record["validated"] = None
+            record["fallback_reason"] = f"invalid_answer_entries:{str(exc)[:100]}"
+            return False, [record]
         batch_seen: set[str] = set()
         for qid in raw_qids:
             if qid in batch_seen:
@@ -510,9 +561,23 @@ def _merge_batch_records(
 
     Returns ``(merged_answer, total_attempts, total_input_tokens, total_output_tokens, response_sha256)``.
     """
+    total_attempts = sum(int(r.get("attempts", 0)) for r in records)
+    in_vals = [r["input_tokens"] for r in records if r.get("input_tokens") is not None]
+    out_vals = [r["output_tokens"] for r in records if r.get("output_tokens") is not None]
+    total_in = sum(in_vals) if in_vals else None
+    total_out = sum(out_vals) if out_vals else None
+
+    def _merge_err(message: str) -> BatchMergeError:
+        return BatchMergeError(
+            message,
+            total_attempts=total_attempts,
+            total_input_tokens=total_in,
+            total_output_tokens=total_out,
+        )
+
     ok_records = [r for r in records if r["status"] == "ok" and isinstance(r.get("validated"), Mapping)]
     if not ok_records:
-        raise ValueError("no successful batch records to merge")
+        raise _merge_err("no successful batch records to merge")
 
     expected_clean = (
         expected_model.strip()
@@ -524,10 +589,13 @@ def _merge_batch_records(
     seen_answer_qids: set[str] = set()
     is_multi_batch = len(ok_records) > 1
     for rec in ok_records:
-        validated_rec = validate_response_payload(rec["validated"])
+        try:
+            validated_rec = validate_response_payload(rec["validated"])
+        except ValueError as exc:
+            raise _merge_err(str(exc)) from exc
         batch_model = str(validated_rec["model"]).strip()
         if expected_clean is not None and batch_model != expected_clean:
-            raise ValueError(
+            raise _merge_err(
                 f"batch answered model {batch_model!r} does not match expected model {expected_clean!r}"
             )
         rec_requested = rec.get("requested_model")
@@ -537,19 +605,25 @@ def _merge_batch_records(
             else None
         )
         if rec_expected is not None and batch_model != rec_expected:
-            raise ValueError(
+            raise _merge_err(
                 f"batch answered model {batch_model!r} does not match requested model {rec_expected!r}"
             )
 
-        raw_qids = _extract_batch_answer_qids(validated_rec.get("answers"))
+        try:
+            raw_qids = _extract_batch_answer_qids(
+                validated_rec.get("answers"),
+                require_explicit_list_ids=is_multi_batch,
+            )
+        except ValueError as exc:
+            raise _merge_err(str(exc)) from exc
         batch_seen: set[str] = set()
         for qid in raw_qids:
             if qid in batch_seen:
-                raise ValueError(f"duplicate answer ID within sub-batch: {qid!r}")
+                raise _merge_err(f"duplicate answer ID within sub-batch: {qid!r}")
             batch_seen.add(qid)
         overlap = seen_answer_qids & batch_seen
         if overlap:
-            raise ValueError(
+            raise _merge_err(
                 f"duplicate answer IDs across sub-batches: {', '.join(sorted(overlap))}"
             )
         seen_answer_qids.update(batch_seen)
@@ -559,13 +633,13 @@ def _merge_batch_records(
             expected_batch_qids = {str(k) for k in rec_qmap.keys()}
             unexpected_qids = batch_seen - expected_batch_qids
             if unexpected_qids:
-                raise ValueError(
+                raise _merge_err(
                     f"sub-batch returned unexpected answer IDs: {', '.join(sorted(unexpected_qids))}"
                 )
             if is_multi_batch:
                 missing_qids = expected_batch_qids - batch_seen
                 if missing_qids:
-                    raise ValueError(
+                    raise _merge_err(
                         f"sub-batch missing requested answer IDs: {', '.join(sorted(missing_qids))}"
                     )
 
@@ -574,15 +648,9 @@ def _merge_batch_records(
 
     unique_models = list(dict.fromkeys(batch_models))
     if len(unique_models) > 1:
-        raise ValueError(
+        raise _merge_err(
             f"contradictory answered models across sub-batches: {', '.join(unique_models)}"
         )
-
-    total_attempts = sum(int(r.get("attempts", 0)) for r in records)
-    in_vals = [r["input_tokens"] for r in records if r.get("input_tokens") is not None]
-    out_vals = [r["output_tokens"] for r in records if r.get("output_tokens") is not None]
-    total_in = sum(in_vals) if in_vals else None
-    total_out = sum(out_vals) if out_vals else None
 
     if len(records) == 1 and len(ok_records) == 1:
         single = copy.deepcopy(validated_batches[0])
@@ -594,7 +662,10 @@ def _merge_batch_records(
         merged_answers: Any = {}
         for node in answer_nodes:
             for k, v in node.items():
-                merged_answers[str(k)] = copy.deepcopy(v)
+                key = str(k)
+                if key in merged_answers:
+                    raise _merge_err(f"duplicate answer ID during merge: {key!r}")
+                merged_answers[key] = copy.deepcopy(v)
     elif all(isinstance(node, list) for node in answer_nodes):
         merged_answers = []
         for node in answer_nodes:
@@ -605,14 +676,44 @@ def _merge_batch_records(
         for node in answer_nodes:
             if isinstance(node, Mapping):
                 for k, v in node.items():
-                    merged_answers_map[str(k)] = copy.deepcopy(v)
+                    key = str(k)
+                    if key in merged_answers_map:
+                        raise _merge_err(f"duplicate answer ID during merge: {key!r}")
+                    merged_answers_map[key] = copy.deepcopy(v)
             elif isinstance(node, list):
                 for idx, item in enumerate(node):
-                    if isinstance(item, Mapping) and "id" in item:
-                        merged_answers_map[str(item["id"])] = copy.deepcopy(item)
-                    else:
-                        merged_answers_map[f"item_{len(merged_answers_map)}_{idx}"] = copy.deepcopy(item)
+                    if not isinstance(item, Mapping):
+                        raise _merge_err(
+                            f"list-form answer entry at index {idx} must be a mapping with an explicit 'id'"
+                        )
+                    raw_id = item.get("id")
+                    if raw_id is None or not str(raw_id).strip():
+                        raise _merge_err(
+                            f"list-form answer entry at index {idx} is missing a non-empty 'id'"
+                        )
+                    key = str(raw_id)
+                    if key in merged_answers_map:
+                        raise _merge_err(f"duplicate answer ID during merge: {key!r}")
+                    merged_answers_map[key] = copy.deepcopy(item)
+            else:
+                raise _merge_err(
+                    f"unsupported answers container type during merge: {type(node).__name__}"
+                )
         merged_answers = merged_answers_map
+
+    try:
+        merged_qids = _extract_batch_answer_qids(
+            merged_answers,
+            require_explicit_list_ids=is_multi_batch,
+        )
+    except ValueError as exc:
+        raise _merge_err(str(exc)) from exc
+    if len(merged_qids) != len(seen_answer_qids) or set(merged_qids) != seen_answer_qids:
+        raise _merge_err("merged answer IDs do not match validated sub-batch IDs")
+    if is_multi_batch and all(isinstance(r.get("qmap"), Mapping) for r in ok_records):
+        expected_all_qids = {str(k) for r in ok_records for k in r["qmap"].keys()}
+        if set(merged_qids) != expected_all_qids:
+            raise _merge_err("merged answer IDs do not match requested question IDs")
 
     merged: dict[str, Any] = {
         "model": first_model,

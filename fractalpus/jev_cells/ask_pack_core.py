@@ -484,6 +484,18 @@ def ask_pack(
                     pass2_receipt_failed=pass2_receipt_failed,
                 )
             except ValueError as exc:
+                rot_attempts = int(getattr(exc, "total_attempts", 0) or 0)
+                rot_in = getattr(exc, "total_input_tokens", None)
+                rot_out = getattr(exc, "total_output_tokens", None)
+                total_attempts += rot_attempts
+                if total_tokens is not None and rot_in is not None:
+                    total_tokens += rot_in
+                elif rot_in is not None:
+                    total_tokens = rot_in
+                if total_output_tokens is not None and rot_out is not None:
+                    total_output_tokens += rot_out
+                elif rot_out is not None:
+                    total_output_tokens = rot_out
                 redacted_exc = _redact_secrets(str(exc), extra_secrets=(secret,) if secret else ())
                 verification_state = "second_response_invalid"
                 decision_fallback_reason = f"second_response_invalid: {redacted_exc[:120]}"
@@ -493,9 +505,9 @@ def ask_pack(
                     "passes_sent": 2,
                     "wire_orders_distinct": True,
                     "pass1_attempts": attempts,
-                    "pass2_attempts": 0,
+                    "pass2_attempts": rot_attempts,
                     "pass1_tokens": pass1_tokens,
-                    "pass2_tokens": None,
+                    "pass2_tokens": rot_in,
                     "second_status": "invalid",
                     "second_fallback_reason": decision_fallback_reason,
                 }

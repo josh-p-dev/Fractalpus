@@ -13,6 +13,7 @@ from .strangler_planner import (
     modularize_repo,
     plan_strangler_split,
 )
+from .wave_partitioner import format_partition_summary, partition_epic_wave
 
 
 def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
@@ -133,6 +134,60 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Emit JSON output to stdout.",
     )
 
+    part_parser = subparsers.add_parser(
+        "partition",
+        help="Partition a repository or file list into provably disjoint parallel lanes.",
+    )
+    part_parser.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Optional path to the repository to partition (defaults to --repo or .).",
+    )
+    part_parser.add_argument(
+        "--repo",
+        default=None,
+        help="Path to the repository (default: .).",
+    )
+    part_parser.add_argument(
+        "--target-file",
+        action="append",
+        default=None,
+        help="Target file to include in the partition (repeatable).",
+    )
+    part_parser.add_argument(
+        "--epic-issue",
+        default=None,
+        help="Optional epic issue number or identifier.",
+    )
+    part_parser.add_argument(
+        "--parent-cid",
+        default="",
+        help="Optional parent conversation ID.",
+    )
+    part_parser.add_argument(
+        "--min-epic-files",
+        type=int,
+        default=15,
+        help="File threshold to classify the wave as an epic wave (default: 15).",
+    )
+    part_parser.add_argument(
+        "--include-tests",
+        action="store_true",
+        help="Include test files when discovering repository files.",
+    )
+    part_parser.add_argument(
+        "--max-commits",
+        type=int,
+        default=200,
+        help="Maximum number of recent commits for co-modification analysis (default: 200).",
+    )
+    part_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output to stdout.",
+    )
+
     return parser
 
 
@@ -228,6 +283,26 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             else:
                 print(_format_modularize_summary(result))
             return 0 if (not isinstance(result, dict) or result.get("ok", True)) else 2
+
+        if args.command == "partition":
+            repo_path = args.repo if args.repo is not None else (args.target or ".")
+            epic_issue: int | str | None = args.epic_issue
+            if isinstance(epic_issue, str) and epic_issue.strip().isdigit():
+                epic_issue = int(epic_issue.strip())
+            result = partition_epic_wave(
+                repo_root=repo_path,
+                target_files=args.target_file or None,
+                epic_issue=epic_issue,
+                parent_cid=args.parent_cid,
+                min_epic_files=args.min_epic_files,
+                include_tests=bool(args.include_tests),
+                max_commits=args.max_commits,
+            )
+            if use_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(format_partition_summary(result))
+            return 0 if (not isinstance(result, dict) or result.get("disjoint_verified", True)) else 2
 
         return _emit_error(f"Unknown command: {args.command}", use_json)
     except (FileNotFoundError, ValueError, OSError, RuntimeError) as exc:

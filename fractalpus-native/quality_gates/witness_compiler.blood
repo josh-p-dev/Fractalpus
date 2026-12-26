@@ -11,6 +11,11 @@ pub struct WitnessDecodeError {
     pub detail: str,
 }
 
+pub struct WitnessExtraField {
+    pub key: str,
+    pub raw_json: str,
+}
+
 pub struct GraveyardWitness {
     pub witness_id: str,
     pub schema_version: str,
@@ -21,6 +26,9 @@ pub struct GraveyardWitness {
     pub target_glob: str,
     pub target_globs: Vec<str>,
     pub title: str,
+    pub trigger_matcher: str,
+    pub tags: Vec<str>,
+    pub extra_fields: Vec<WitnessExtraField>,
     pub prevented_count: u64,
     pub replay_count: u64,
     pub active: bool,
@@ -85,6 +93,13 @@ priv fn wc_u64_hex16(v: u64) -> str {
     out.to_str() ?? "0000000000000000"
 }
 
+priv fn wc_push_len_prefixed(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64(s.len())
+    out.push_byte(58)
+    out.push_str(s)
+    out.push_byte(59)
+}
+
 priv fn wc_witness_id(
     source: str,
     severity: str,
@@ -94,34 +109,26 @@ priv fn wc_witness_id(
 ) -> str {
     let scope_len: u64 = 0
     for g in canonical_globs {
-        scope_len += g.len() + 1
+        scope_len += g.len() + 12
     }
     let out = std.bytes.Bytes.with_capacity(
-        source.len() + severity.len() + kind.len() + pattern.len() + scope_len + 8,
+        source.len() + severity.len() + kind.len() + pattern.len() + scope_len + 64,
     )
-    out.push_str(source)
-    out.push_byte(124)
-    out.push_str(severity)
-    out.push_byte(124)
-    out.push_str(kind)
-    out.push_byte(124)
-    out.push_str(pattern)
-    out.push_byte(124)
-    let gn = canonical_globs.len()
-    loop (i: u64 = 0) {
-        if i >= gn { break }
-        if i > 0 {
-            out.push_byte(31)
-        }
-        out.push_str(canonical_globs[i])
-        continue(i + 1)
+    wc_push_len_prefixed(mut out, source)
+    wc_push_len_prefixed(mut out, severity)
+    wc_push_len_prefixed(mut out, kind)
+    wc_push_len_prefixed(mut out, pattern)
+    out.push_u64(canonical_globs.len())
+    out.push_byte(58)
+    for g in canonical_globs {
+        wc_push_len_prefixed(mut out, g)
     }
     let key = out.to_str() ?? ""
     wc_u64_hex16(wc_fnv1a_64(key))
 }
 
 // ============================================================================
-// 2. Text, Kind Validation & SecureMap JSON Helpers
+// 2. Text, Strict Field Validation & SecureMap JSON Helpers
 // ============================================================================
 
 priv fn wc_strip_utf8_bom(s: str) -> str {
@@ -170,6 +177,14 @@ priv fn wc_clone_str_vec(xs: [str]) -> Vec<str> {
     out
 }
 
+priv fn wc_clone_extra_fields(xs: [WitnessExtraField]) -> Vec<WitnessExtraField> {
+    let out: Vec<WitnessExtraField> = Vec.with_capacity(xs.len())
+    for e in xs {
+        out.push(WitnessExtraField { key: e.key.clone(), raw_json: e.raw_json.clone() })
+    }
+    out
+}
+
 priv fn wc_clone_witness(w: GraveyardWitness) -> GraveyardWitness {
     GraveyardWitness {
         witness_id: w.witness_id.clone(),
@@ -181,28 +196,84 @@ priv fn wc_clone_witness(w: GraveyardWitness) -> GraveyardWitness {
         target_glob: w.target_glob.clone(),
         target_globs: wc_clone_str_vec(w.target_globs.view_of()),
         title: w.title.clone(),
+        trigger_matcher: w.trigger_matcher.clone(),
+        tags: wc_clone_str_vec(w.tags.view_of()),
+        extra_fields: wc_clone_extra_fields(w.extra_fields.view_of()),
         prevented_count: w.prevented_count,
         replay_count: w.replay_count,
         active: w.active,
     }
 }
 
-priv fn wc_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
-    let .Some(v) = m.get_view_str(key) else { return "" }
-    match v.as_str_view() {
-        .Some(sv) => sv.to_owned(),
-        .None => "",
+priv fn wc_str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= a.len() { return true }
+        if a[i] != b[i] { return false }
+        continue(i + 1)
     }
 }
 
-priv fn wc_map_get_first_str(m: std.SecureMap<str, std.json.Value>, keys: [str]) -> str {
-    for k in keys {
-        let val = wc_map_get_str(m, k)
-        if !val.is_empty() {
-            return val
+priv fn wc_extra_fields_eq(a: [WitnessExtraField], b: [WitnessExtraField]) -> bool {
+    if a.len() != b.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= a.len() { return true }
+        if a[i].key != b[i].key || a[i].raw_json != b[i].raw_json {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn wc_witnesses_conflict(a: GraveyardWitness, b: GraveyardWitness) -> bool {
+    a.schema_version != b.schema_version
+        || a.source != b.source
+        || a.severity != b.severity
+        || a.kind != b.kind
+        || a.pattern != b.pattern
+        || !wc_str_vec_eq(a.target_globs.view_of(), b.target_globs.view_of())
+        || a.title != b.title
+        || a.trigger_matcher != b.trigger_matcher
+        || !wc_str_vec_eq(a.tags.view_of(), b.tags.view_of())
+        || !wc_extra_fields_eq(a.extra_fields.view_of(), b.extra_fields.view_of())
+        || a.prevented_count != b.prevented_count
+        || a.replay_count != b.replay_count
+        || a.active != b.active
+}
+
+// Strict optional string extraction: absent -> "", present string -> value,
+// present non-string (int/bool/null/array/object) -> fails closed!
+priv fn wc_map_require_opt_str(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    line_no: u64,
+) -> str fails { WitnessDecodeError } {
+    let .Some(v) = m.get_view_str(key) else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_field_type",
+                detail: "field '$key' on line $line_no must be a string",
+            }
         }
     }
-    ""
+}
+
+priv fn wc_map_require_first_str(
+    m: std.SecureMap<str, std.json.Value>,
+    keys: [str],
+    line_no: u64,
+) -> str fails { WitnessDecodeError } {
+    let found = ""
+    for k in keys {
+        let val = wc_map_require_opt_str(m, k, line_no)?
+        if found.is_empty() && !val.is_empty() {
+            found = val
+        }
+    }
+    found
 }
 
 // Strict unsigned integer extraction: returns .None if key is absent, non-number,
@@ -220,10 +291,6 @@ priv fn wc_map_get_strict_u64(m: std.SecureMap<str, std.json.Value>, key: str) -
     .Some(parsed)
 }
 
-// Parse an optional u64 counter field for witness persistence:
-// - Absent -> default_val
-// - Present with valid u64 -> parsed value
-// - Present with non-u64 (null, string, negative, float, overflow) -> fails closed
 priv fn wc_map_parse_counter_u64(
     m: std.SecureMap<str, std.json.Value>,
     key: str,
@@ -243,17 +310,79 @@ priv fn wc_map_parse_counter_u64(
     val
 }
 
-priv fn wc_map_get_bool_default(m: std.SecureMap<str, std.json.Value>, key: str, default_val: bool) -> bool {
+// Strict optional bool extraction: absent -> default_val, present bool -> value,
+// present non-bool (e.g. "false", 0, null) -> fails closed!
+priv fn wc_map_require_opt_bool(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    default_val: bool,
+    line_no: u64,
+) -> bool fails { WitnessDecodeError } {
     let .Some(v) = m.get_view_str(key) else { return default_val }
-    v.as_bool() ?? default_val
+    match v.as_bool() {
+        .Some(b) => b,
+        .None => {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_field_type",
+                detail: "field '$key' on line $line_no must be a boolean",
+            }
+        }
+    }
 }
 
-priv fn wc_map_is_superseded(m: std.SecureMap<str, std.json.Value>) -> bool {
+priv fn wc_map_require_opt_str_array(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    line_no: u64,
+) -> Option<Vec<str>> fails { WitnessDecodeError } {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    if !v.is_array() {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "invalid_field_type",
+            detail: "field '$key' on line $line_no must be an array of strings",
+        }
+    }
+    let out: Vec<str> = []
+    let n = v.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if v.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(sv) {
+                out.push(sv.to_owned())
+            } else {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "invalid_field_type",
+                    detail: "element $i of '$key' on line $line_no must be a string",
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    .Some(out)
+}
+
+priv fn wc_map_is_superseded(
+    m: std.SecureMap<str, std.json.Value>,
+    line_no: u64,
+) -> bool fails { WitnessDecodeError } {
     let .Some(v) = m.get_view_str("superseded_by") else { return false }
     if v is .Null {
         return false
     }
-    true
+    if v.as_bool() is .Some(b) {
+        return b
+    }
+    if v.as_str_view() is .Some(sv) {
+        return !sv.to_owned().trim().is_empty()
+    }
+    fail WitnessDecodeError {
+        line: line_no,
+        code: "invalid_field_type",
+        detail: "field 'superseded_by' on line $line_no must be null, bool, or string",
+    }
 }
 
 priv fn wc_normalize_slashes(s: str) -> str {
@@ -273,27 +402,6 @@ priv fn wc_push_unique_glob(mut acc: Vec<str>, raw_glob: str) {
     acc.push(norm)
 }
 
-priv fn wc_collect_globs_from_array(
-    m: std.SecureMap<str, std.json.Value>,
-    key: str,
-    mut acc: Vec<str>,
-) {
-    let .Some(v) = m.get_view_str(key) else { return }
-    if !v.is_array() {
-        return
-    }
-    let n = v.len()
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        if v.at_view(i) is .Some(item) {
-            if item.as_str_view() is .Some(sv) {
-                wc_push_unique_glob(mut acc, sv.to_owned())
-            }
-        }
-        continue(i + 1)
-    }
-}
-
 priv fn wc_sort_strings(mut xs: Vec<str>) {
     let n = xs.len()
     loop (i: u64 = 1) {
@@ -310,24 +418,69 @@ priv fn wc_sort_strings(mut xs: Vec<str>) {
     }
 }
 
-priv fn wc_extract_target_globs(m: std.SecureMap<str, std.json.Value>) -> Vec<str> {
-    let acc: Vec<str> = []
-    wc_collect_globs_from_array(m, "target_globs", mut acc)
-    wc_collect_globs_from_array(m, "globs", mut acc)
-    wc_collect_globs_from_array(m, "owned_globs", mut acc)
-
-    let direct = wc_map_get_str(m, "target_glob")
-    if !direct.is_empty() {
-        for part in direct.split(",") {
-            wc_push_unique_glob(mut acc, part)
+priv fn wc_extract_nonempty_glob_array(
+    arr: [str],
+    field_name: str,
+    line_no: u64,
+) -> Vec<str> fails { WitnessDecodeError } {
+    if arr.is_empty() {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "invalid_scope",
+            detail: "field '$field_name' on line $line_no must not be empty",
         }
     }
-
-    if acc.is_empty() {
-        acc.push("*")
-    } else {
-        wc_sort_strings(mut acc)
+    let acc: Vec<str> = []
+    for item in arr {
+        if item.trim().is_empty() {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_scope",
+                detail: "field '$field_name' on line $line_no contains blank glob entry",
+            }
+        }
+        wc_push_unique_glob(mut acc, item)
     }
+    acc
+}
+
+// Authoritative array scope extraction:
+// - Validates all present scope fields strictly (rejecting non-array `target_globs`, blank entries, etc.).
+// - When `target_globs` array is present, it is authoritative (never re-split `target_glob` on `,`).
+// - Empty or blank scope arrays/strings fail closed (never silently widen to global `*`).
+// - Only defaults to `["*"]` when NO scope field is present.
+priv fn wc_extract_target_globs_strict(
+    m: std.SecureMap<str, std.json.Value>,
+    line_no: u64,
+) -> Vec<str> fails { WitnessDecodeError } {
+    let tg_arr = wc_map_require_opt_str_array(m, "target_globs", line_no)?
+    let g_arr = wc_map_require_opt_str_array(m, "globs", line_no)?
+    let og_arr = wc_map_require_opt_str_array(m, "owned_globs", line_no)?
+    let has_direct = m.get_view_str("target_glob").is_some()
+    let direct = wc_map_require_opt_str(m, "target_glob", line_no)?
+
+    let acc: Vec<str> = if tg_arr is .Some(arr) {
+        wc_extract_nonempty_glob_array(arr.view_of(), "target_globs", line_no)?
+    } else if g_arr is .Some(arr) {
+        wc_extract_nonempty_glob_array(arr.view_of(), "globs", line_no)?
+    } else if og_arr is .Some(arr) {
+        wc_extract_nonempty_glob_array(arr.view_of(), "owned_globs", line_no)?
+    } else if has_direct {
+        if direct.trim().is_empty() {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_scope",
+                detail: "field 'target_glob' on line $line_no must not be blank",
+            }
+        }
+        let single: Vec<str> = []
+        wc_push_unique_glob(mut single, direct)
+        single
+    } else {
+        ["*"]
+    }
+
+    wc_sort_strings(mut acc)
     acc
 }
 
@@ -346,6 +499,141 @@ priv fn wc_join_globs(globs: [str]) -> str {
         continue(i + 1)
     }
     out.to_str() ?? "*"
+}
+
+priv fn wc_is_known_witness_key(k: str) -> bool {
+    k == "witness_id"
+        || k == "schema_version"
+        || k == "source"
+        || k == "severity"
+        || k == "kind"
+        || k == "pattern"
+        || k == "target_glob"
+        || k == "target_globs"
+        || k == "title"
+        || k == "trigger_matcher"
+        || k == "tags"
+        || k == "prevented_count"
+        || k == "replay_count"
+        || k == "active"
+}
+
+priv fn wc_sort_extra_fields(mut xs: Vec<WitnessExtraField>) {
+    let n = xs.len()
+    loop (i: u64 = 1) {
+        if i >= n { break }
+        let cur = WitnessExtraField { key: xs[i].key.clone(), raw_json: xs[i].raw_json.clone() }
+        let j = i
+        loop {
+            if j == 0 || xs[j - 1].key <= cur.key { break }
+            xs[j] = WitnessExtraField { key: xs[j - 1].key.clone(), raw_json: xs[j - 1].raw_json.clone() }
+            j -= 1
+        }
+        xs[j] = cur
+        continue(i + 1)
+    }
+}
+
+priv fn wc_extract_extra_fields(m: std.SecureMap<str, std.json.Value>) -> Vec<WitnessExtraField> {
+    let out: Vec<WitnessExtraField> = []
+    let keys = m.keys_view()
+    for k in keys {
+        if k == "trigger_matcher" {
+            // Preserve explicit empty `"trigger_matcher":""` losslessly on rewrite.
+            if m.get_view_str(k) is .Some(v) {
+                if v.as_str_view() is .Some(sv) {
+                    if sv.to_owned().is_empty() {
+                        out.push(WitnessExtraField { key: k.clone(), raw_json: v.encode() })
+                    }
+                }
+            }
+            continue
+        }
+        if k == "tags" {
+            // Preserve explicit empty `"tags":[]` losslessly on rewrite.
+            if m.get_view_str(k) is .Some(v) {
+                if v.is_array() && v.len() == 0u64 {
+                    out.push(WitnessExtraField { key: k.clone(), raw_json: v.encode() })
+                }
+            }
+            continue
+        }
+        if wc_is_known_witness_key(k) {
+            continue
+        }
+        if m.get_view_str(k) is .Some(v) {
+            out.push(WitnessExtraField { key: k.clone(), raw_json: v.encode() })
+        }
+    }
+    wc_sort_extra_fields(mut out)
+    out
+}
+
+priv fn wc_expand_path_regex_branch(raw_b: str) -> Option<str> {
+    let b = raw_b.trim()
+    if b.is_empty() {
+        return .None
+    }
+    let anchored_start = b.starts_with("^")
+    let anchored_end = b.ends_with("$")
+    let start_idx: u64 = if anchored_start { 1 } else { 0 }
+    let end_idx: u64 = if anchored_end && b.len() > start_idx { b.len() - 1 } else { b.len() }
+    let core = wc_slice_owned(b, start_idx, end_idx)
+    let wild_core = wc_regex_branch_to_wildcard(core)
+    let full_pat = std.bytes.Bytes.with_capacity(wild_core.len() + 4)
+    if !anchored_start {
+        full_pat.push_str("**")
+    }
+    full_pat.push_str(wild_core)
+    if !anchored_end {
+        full_pat.push_str("**")
+    }
+    .Some(full_pat.to_str() ?? wild_core)
+}
+
+priv fn wc_validate_matcher_bounds(
+    kind: str,
+    pattern: str,
+    target_globs: [str],
+    line_no: u64,
+) fails { WitnessDecodeError } {
+    for g in target_globs {
+        if wc_normalize_slashes(g).len() > 512u64 {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "unsupported_matcher_bounds",
+                detail: "target glob exceeds 512-byte bound on line $line_no",
+            }
+        }
+    }
+    if kind == "path_regex" {
+        if pattern.len() > 512u64 {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "unsupported_matcher_bounds",
+                detail: "path_regex pattern exceeds 512-byte bound on line $line_no",
+            }
+        }
+        let branches = pattern.split("|")
+        if branches.len() > 32u64 {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "unsupported_matcher_bounds",
+                detail: "path_regex exceeds 32 alternation branches on line $line_no",
+            }
+        }
+        for raw_b in branches {
+            if wc_expand_path_regex_branch(raw_b) is .Some(expanded) {
+                if expanded.len() > 512u64 {
+                    fail WitnessDecodeError {
+                        line: line_no,
+                        code: "unsupported_matcher_bounds",
+                        detail: "expanded path_regex branch exceeds 512-byte bound on line $line_no",
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn wc_array_contains_str(m: std.SecureMap<str, std.json.Value>, key: str, target: str) -> bool {
@@ -369,7 +657,7 @@ priv fn wc_array_contains_str(m: std.SecureMap<str, std.json.Value>, key: str, t
 }
 
 // ============================================================================
-// 3. JSON Serialization Helpers
+// 3. JSON Serialization Helpers (Lossless Metadata Preservation)
 // ============================================================================
 
 priv fn wc_push_json_str_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
@@ -403,6 +691,22 @@ priv fn wc_push_json_bool_kv(mut out: std.bytes.Bytes, first: bool, key: str, va
     }
 }
 
+priv fn wc_push_json_str_array_kv(mut out: std.bytes.Bytes, key: str, items: [str]) {
+    out.push_byte(44)
+    std.json.push_str(mut out, key)
+    out.push_str(":[")
+    let n = items.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        std.json.push_str(mut out, items[i])
+        continue(i + 1)
+    }
+    out.push_byte(93)
+}
+
 priv fn wc_push_witness_json(mut out: std.bytes.Bytes, w: GraveyardWitness) {
     out.push_byte(123)
     wc_push_json_str_kv(mut out, true, "witness_id", w.witness_id)
@@ -412,21 +716,23 @@ priv fn wc_push_witness_json(mut out: std.bytes.Bytes, w: GraveyardWitness) {
     wc_push_json_str_kv(mut out, false, "kind", w.kind)
     wc_push_json_str_kv(mut out, false, "pattern", w.pattern)
     wc_push_json_str_kv(mut out, false, "target_glob", w.target_glob)
-    out.push_str(",\"target_globs\":[")
-    let gn = w.target_globs.len()
-    loop (i: u64 = 0) {
-        if i >= gn { break }
-        if i > 0 {
-            out.push_byte(44)
-        }
-        std.json.push_str(mut out, w.target_globs[i])
-        continue(i + 1)
-    }
-    out.push_byte(93)
+    wc_push_json_str_array_kv(mut out, "target_globs", w.target_globs.view_of())
     wc_push_json_str_kv(mut out, false, "title", w.title)
+    if !w.trigger_matcher.is_empty() {
+        wc_push_json_str_kv(mut out, false, "trigger_matcher", w.trigger_matcher)
+    }
+    if !w.tags.is_empty() {
+        wc_push_json_str_array_kv(mut out, "tags", w.tags.view_of())
+    }
     wc_push_json_u64_kv(mut out, false, "prevented_count", w.prevented_count)
     wc_push_json_u64_kv(mut out, false, "replay_count", w.replay_count)
     wc_push_json_bool_kv(mut out, false, "active", w.active)
+    for ef in w.extra_fields {
+        out.push_byte(44)
+        std.json.push_str(mut out, ef.key)
+        out.push_byte(58)
+        out.push_str(ef.raw_json)
+    }
     out.push_byte(125)
 }
 
@@ -434,12 +740,6 @@ priv fn wc_push_witness_json(mut out: std.bytes.Bytes, w: GraveyardWitness) {
 // 4. Safe Deterministic Glob, Path Regex, Diff & Numeric Invariant Matchers
 // ============================================================================
 
-// Iterative O(len(pat) * len(text)) DP matcher with zero recursion/backtracking
-// and strict input bounds to guarantee bounded matching work.
-//   - `**/` matches zero or more path segments (including empty) in O(tn).
-//   - `**` matches any byte sequence including '/'.
-//   - `*` matches any byte sequence excluding '/'.
-//   - `?` matches any single byte excluding '/'.
 priv fn wc_dp_wildcard_match(pat: str, text: str) -> bool {
     let pn = pat.len()
     let tn = text.len()
@@ -486,16 +786,12 @@ priv fn wc_dp_wildcard_match(pat: str, text: str) -> bool {
             curr[j] = false
         }
         if tok == 259u16 {
-            // '**': matches 0 or more of any byte
             let seen = false
             for j in 0u64..=tn {
-                if prev[j] {
-                    seen = true
-                }
+                if prev[j] { seen = true }
                 curr[j] = seen
             }
         } else if tok == 258u16 {
-            // '**/': matches empty (0 bytes) OR any prefix ending in '/' in O(tn)
             let seen_prefix = false
             for j in 0u64..=tn {
                 if prev[j] {
@@ -507,7 +803,6 @@ priv fn wc_dp_wildcard_match(pat: str, text: str) -> bool {
                 }
             }
         } else if tok == 257u16 {
-            // '*': matches 0 or more non-'/' bytes
             for j in 0u64..=tn {
                 if prev[j] {
                     curr[j] = true
@@ -516,7 +811,6 @@ priv fn wc_dp_wildcard_match(pat: str, text: str) -> bool {
                 }
             }
         } else if tok == 256u16 {
-            // '?': matches exactly 1 non-'/' byte
             for j in 1u64..=tn {
                 if prev[j - 1] && text.byte(j - 1) != 47 {
                     curr[j] = true
@@ -561,8 +855,6 @@ priv fn wc_globs_match(w: GraveyardWitness, target_path: str) -> bool {
     wc_glob_match(w.target_glob, target_path)
 }
 
-// Convert a simple regex branch (without `^`/`$`) into a safe wildcard pattern
-// compatible with `wc_dp_wildcard_match` (handles `\.`, `\/`, `.*`, `.+`).
 priv fn wc_regex_branch_to_wildcard(branch: str) -> str {
     let n = branch.len()
     let out = std.bytes.Bytes.with_capacity(n + 2)
@@ -594,29 +886,10 @@ priv fn wc_path_regex_match(pattern: str, target_path: str) -> bool {
     }
     let norm_path = wc_normalize_slashes(target_path)
     let branches = pattern.split("|")
-    let checked: u64 = 0
     for raw_b in branches {
-        if checked >= 32u64 { break }
-        checked += 1
-        let b = raw_b.trim()
-        if b.is_empty() {
+        let .Some(pat_str) = wc_expand_path_regex_branch(raw_b) else {
             continue
         }
-        let anchored_start = b.starts_with("^")
-        let anchored_end = b.ends_with("$")
-        let start_idx: u64 = if anchored_start { 1 } else { 0 }
-        let end_idx: u64 = if anchored_end && b.len() > start_idx { b.len() - 1 } else { b.len() }
-        let core = wc_slice_owned(b, start_idx, end_idx)
-        let wild_core = wc_regex_branch_to_wildcard(core)
-        let full_pat = std.bytes.Bytes.with_capacity(wild_core.len() + 4)
-        if !anchored_start {
-            full_pat.push_str("**")
-        }
-        full_pat.push_str(wild_core)
-        if !anchored_end {
-            full_pat.push_str("**")
-        }
-        let pat_str = full_pat.to_str() ?? wild_core
         if wc_dp_wildcard_match(pat_str, norm_path) {
             return true
         }
@@ -624,14 +897,16 @@ priv fn wc_path_regex_match(pattern: str, target_path: str) -> bool {
     false
 }
 
-// Parse a decimal number starting at `pos` in `text` (must not be glued to trailing word chars).
+// Parse a COMPLETE numeric token (integer, decimal, or scientific notation like `1e-3`, `2.5E+4`)
+// and enforce a clean token boundary so prefixes like `1` in `1e-3` or `1foo` are NEVER misread.
 priv fn wc_parse_f64_at(text: str, pos: u64) -> Option<f64> {
     let n = text.len()
     if pos >= n { return .None }
     let b = text.byte(pos)
-    let starts_num = wc_is_digit(b) || (b == 45 && pos + 1 < n && wc_is_digit(text.byte(pos + 1)))
+    let starts_num = wc_is_digit(b)
+        || ((b == 45 || b == 43) && pos + 1 < n && wc_is_digit(text.byte(pos + 1)))
     if !starts_num { return .None }
-    let end = if b == 45 { pos + 1 } else { pos }
+    let end = if b == 45 || b == 43 { pos + 1 } else { pos }
     loop {
         if end >= n || !wc_is_digit(text.byte(end)) { break }
         end += 1
@@ -643,6 +918,28 @@ priv fn wc_parse_f64_at(text: str, pos: u64) -> Option<f64> {
             end += 1
         }
     }
+    // Optional scientific exponent: `e`/`E` [+/-] digits
+    if end < n && (text.byte(end) == 101 || text.byte(end) == 69) {
+        let exp_pos = end + 1
+        if exp_pos < n && (text.byte(exp_pos) == 43 || text.byte(exp_pos) == 45) {
+            exp_pos += 1
+        }
+        if exp_pos >= n || !wc_is_digit(text.byte(exp_pos)) {
+            return .None
+        }
+        end = exp_pos
+        loop {
+            if end >= n || !wc_is_digit(text.byte(end)) { break }
+            end += 1
+        }
+    }
+    // Enforce clean right token boundary (reject `1foo`, `1.2.3`, etc.)
+    if end < n {
+        let next_b = text.byte(end)
+        if wc_is_alpha(next_b) || next_b == 95 || next_b == 46 {
+            return .None
+        }
+    }
     let num_str = wc_slice_owned(text, pos, end)
     let val = std.num.parse_f64(num_str) catch {
         std.Malformed { .. } => return .None
@@ -650,7 +947,7 @@ priv fn wc_parse_f64_at(text: str, pos: u64) -> Option<f64> {
     .Some(val)
 }
 
-// Extract numeric value bound to `field_name` (e.g. `duration=-3`, `duration = 12`, `"duration": 12`).
+// Extract numeric value bound to `field_name` (e.g. `duration=-3`, `duration = 1e-3`, `"duration": 12`).
 priv fn wc_extract_named_f64(text: str, field_name: str) -> Option<f64> {
     let n = text.len()
     let fn_len = field_name.len()
@@ -673,7 +970,6 @@ priv fn wc_extract_named_f64(text: str, field_name: str) -> Option<f64> {
                 let right_ok = after == n || !wc_is_word(text.byte(after))
                 if left_ok && right_ok {
                     let k = after
-                    // Optional closing quote for JSON keys like "duration": -3
                     if k < n && text.byte(k) == 34 {
                         k += 1
                     }
@@ -696,11 +992,67 @@ priv fn wc_extract_named_f64(text: str, field_name: str) -> Option<f64> {
     }
 }
 
-// Extract first standalone numeric value (NEVER grabbing digits glued to identifiers like `v2`).
-// Prefers values after `=` or `:`; falls back to standalone number tokens bounded by non-word chars.
+priv fn wc_is_token_delim(b: u8) -> bool {
+    wc_is_space(b)
+        || b == 44 // ,
+        || b == 59 // ;
+        || b == 40 // (
+        || b == 41 // )
+        || b == 91 // [
+        || b == 93 // ]
+        || b == 123 // {
+        || b == 125 // }
+        || b == 61 // =
+        || b == 58 // :
+        || b == 34 // "
+        || b == 39 // '
+}
+
+priv fn wc_parse_f64_exact(tok: str) -> Option<f64> {
+    let n = tok.len()
+    if n == 0 { return .None }
+    let b = tok.byte(0)
+    let starts_num = wc_is_digit(b)
+        || ((b == 45 || b == 43) && n > 1 && wc_is_digit(tok.byte(1)))
+    if !starts_num { return .None }
+    let end: u64 = if b == 45 || b == 43 { 1 } else { 0 }
+    loop {
+        if end >= n || !wc_is_digit(tok.byte(end)) { break }
+        end += 1
+    }
+    if end < n && tok.byte(end) == 46 && end + 1 < n && wc_is_digit(tok.byte(end + 1)) {
+        end += 1
+        loop {
+            if end >= n || !wc_is_digit(tok.byte(end)) { break }
+            end += 1
+        }
+    }
+    if end < n && (tok.byte(end) == 101 || tok.byte(end) == 69) {
+        let exp_pos = end + 1
+        if exp_pos < n && (tok.byte(exp_pos) == 43 || tok.byte(exp_pos) == 45) {
+            exp_pos += 1
+        }
+        if exp_pos >= n || !wc_is_digit(tok.byte(exp_pos)) {
+            return .None
+        }
+        end = exp_pos
+        loop {
+            if end >= n || !wc_is_digit(tok.byte(end)) { break }
+            end += 1
+        }
+    }
+    // Require FULL token consumption so `1.2.3` and `1e-3foo` are rejected completely.
+    if end != n {
+        return .None
+    }
+    let val = std.num.parse_f64(tok) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(val)
+}
+
 priv fn wc_extract_standalone_f64(text: str) -> Option<f64> {
     let n = text.len()
-    // First pass: prefer explicit assignment/key-value numeric operands (`=` or `:`)
     loop (i: u64 = 0) {
         if i >= n { break }
         let b = text.byte(i)
@@ -709,23 +1061,37 @@ priv fn wc_extract_standalone_f64(text: str) -> Option<f64> {
             while k < n && wc_is_space(text.byte(k)) {
                 k += 1
             }
-            if wc_parse_f64_at(text, k) is .Some(val) {
-                return .Some(val)
+            let tok_end = k
+            while tok_end < n && !wc_is_token_delim(text.byte(tok_end)) {
+                tok_end += 1
+            }
+            if tok_end > k {
+                let tok = wc_slice_owned(text, k, tok_end)
+                if wc_parse_f64_exact(tok) is .Some(val) {
+                    return .Some(val)
+                }
             }
         }
         continue(i + 1)
     }
-    // Second pass: standalone number token not preceded by an identifier character (excludes `v2`)
-    loop (i: u64 = 0) {
-        if i >= n { return .None }
-        let left_ok = i == 0 || (!wc_is_alpha(text.byte(i - 1)) && text.byte(i - 1) != 95 && !wc_is_digit(text.byte(i - 1)))
-        if left_ok {
-            if wc_parse_f64_at(text, i) is .Some(val) {
+    // Scan delimiter-bounded tokens without ever rescanning inside malformed tokens like `1.2.3`.
+    let idx: u64 = 0
+    while idx < n {
+        while idx < n && wc_is_token_delim(text.byte(idx)) {
+            idx += 1
+        }
+        let start = idx
+        while idx < n && !wc_is_token_delim(text.byte(idx)) {
+            idx += 1
+        }
+        if idx > start {
+            let tok = wc_slice_owned(text, start, idx)
+            if wc_parse_f64_exact(tok) is .Some(val) {
                 return .Some(val)
             }
         }
-        continue(i + 1)
     }
+    .None
 }
 
 priv fn wc_compare_f64(observed: f64, op: str, threshold: f64) -> bool {
@@ -738,13 +1104,6 @@ priv fn wc_compare_f64(observed: f64, op: str, threshold: f64) -> bool {
     false
 }
 
-// Safe numeric invariant matcher:
-// Supports BOTH:
-//   - Named field form: "<field> <op> <threshold>" (e.g. "duration > 0", "latency_ms >= 50")
-//     Binds strictly to `<field> = <num>` / `<field>: <num>` in `target_content`.
-//   - Unnamed operator form: "<op> <threshold>" (e.g. "> 10")
-//     Extracts explicit key-value or standalone numeric operand (never identifier digits like `v2`).
-// Never falls back to substring matching.
 priv fn wc_numeric_invariant_match(pattern: str, target_content: str) -> bool {
     let p = pattern.trim()
     let pn = p.len()
@@ -754,7 +1113,6 @@ priv fn wc_numeric_invariant_match(pattern: str, target_content: str) -> bool {
     let op = ""
     let rest = ""
 
-    // Scan for operator position (either at index 0 or after `<field_name>`)
     let op_idx: u64 = 0
     if wc_is_alpha(p.byte(0)) || p.byte(0) == 95 {
         let end_id: u64 = 0
@@ -807,31 +1165,187 @@ priv fn wc_numeric_invariant_match(pattern: str, target_content: str) -> bool {
     wc_compare_f64(observed, op, threshold)
 }
 
-// Diff matcher: evaluates strictly against added (`+`) lines, NEVER removed (`-`)
-// lines or diff headers (`+++`).
+// Shared hunk-aware unified diff parser used by BOTH witness_compiler and falsify!
+// kind: 1 = added (`+` line body), 2 = removed (`-` line body), 3 = hunk header (`@@ ...`)
+pub struct UnifiedDiffLine {
+    pub kind: u8,
+    pub body: str,
+}
+
+priv fn wc_is_diff_plus_header(raw_line: str) -> bool {
+    raw_line == "+++" || raw_line.starts_with("+++ ") || raw_line.starts_with("+++\t")
+}
+
+priv fn wc_is_diff_minus_header(raw_line: str) -> bool {
+    raw_line == "---" || raw_line.starts_with("--- ") || raw_line.starts_with("---\t")
+}
+
+priv fn wc_is_diff_meta_header(raw_line: str) -> bool {
+    raw_line.starts_with("diff --git")
+        || raw_line.starts_with("index ")
+        || raw_line.starts_with("new file mode ")
+        || raw_line.starts_with("deleted file mode ")
+        || raw_line.starts_with("similarity index ")
+        || raw_line.starts_with("rename from ")
+        || raw_line.starts_with("rename to ")
+        || raw_line.starts_with("old mode ")
+        || raw_line.starts_with("new mode ")
+}
+
+priv fn wc_parse_u64_prefix(s: str, start: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    if start >= n || !wc_is_digit(s.byte(start)) { return .None }
+    let end = start
+    while end < n && wc_is_digit(s.byte(end)) {
+        end += 1
+    }
+    let val = std.num.parse_u64(wc_slice_owned(s, start, end)) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some((val, end))
+}
+
+priv fn wc_parse_hunk_counts(raw_line: str) -> Option<(u64, u64)> {
+    if !raw_line.starts_with("@@ -") { return .None }
+    let n = raw_line.len()
+    let .Some(old_start_p) = wc_parse_u64_prefix(raw_line, 4u64) else { return .None }
+    let pos = old_start_p.1
+    let old_count: u64 = 1u64
+    if pos < n && raw_line.byte(pos) == 44 {
+        let .Some(oc_p) = wc_parse_u64_prefix(raw_line, pos + 1) else { return .None }
+        old_count = oc_p.0
+        pos = oc_p.1
+    }
+    if pos + 1 >= n || raw_line.byte(pos) != 32 || raw_line.byte(pos + 1) != 43 {
+        return .None
+    }
+    let .Some(new_start_p) = wc_parse_u64_prefix(raw_line, pos + 2) else { return .None }
+    pos = new_start_p.1
+    let new_count: u64 = 1u64
+    if pos < n && raw_line.byte(pos) == 44 {
+        let .Some(nc_p) = wc_parse_u64_prefix(raw_line, pos + 1) else { return .None }
+        new_count = nc_p.0
+        pos = nc_p.1
+    }
+    if pos + 2 >= n || raw_line.byte(pos) != 32 || raw_line.byte(pos + 1) != 64 || raw_line.byte(pos + 2) != 64 {
+        return .None
+    }
+    .Some((old_count, new_count))
+}
+
+/// Parses a unified diff (with or without `@@ ` hunk headers) into added/removed/hunk lines.
+/// Inside a hunk, EVERY `+` line — including `+++counter;` and `+++ counter;` — is an added code line!
+pub fn qg_parse_unified_diff_lines(diff_text: str) -> Vec<UnifiedDiffLine> {
+    let out: Vec<UnifiedDiffLine> = []
+    let in_hunk = false
+    let saw_hunk = false
+    let old_rem: u64 = 0u64
+    let new_rem: u64 = 0u64
+
+    for raw_line in diff_text.lines() {
+        if in_hunk {
+            if old_rem == 0u64 && new_rem == 0u64 {
+                in_hunk = false
+            } else if raw_line.starts_with("+") {
+                let body: view str = raw_line[1..]
+                out.push(UnifiedDiffLine { kind: 1u8, body: body.to_owned() })
+                if new_rem > 0u64 { new_rem -= 1u64 }
+                if old_rem == 0u64 && new_rem == 0u64 { in_hunk = false }
+                continue
+            } else if raw_line.starts_with("-") {
+                let body: view str = raw_line[1..]
+                out.push(UnifiedDiffLine { kind: 2u8, body: body.to_owned() })
+                if old_rem > 0u64 { old_rem -= 1u64 }
+                if old_rem == 0u64 && new_rem == 0u64 { in_hunk = false }
+                continue
+            } else if raw_line == "\\ No newline at end of file" {
+                continue
+            } else if raw_line.starts_with("@@ ") || raw_line.starts_with("diff --git") {
+                in_hunk = false
+            } else {
+                if old_rem > 0u64 { old_rem -= 1u64 }
+                if new_rem > 0u64 { new_rem -= 1u64 }
+                if old_rem == 0u64 && new_rem == 0u64 { in_hunk = false }
+                continue
+            }
+        }
+
+        if raw_line.starts_with("@@ ") {
+            out.push(UnifiedDiffLine { kind: 3u8, body: raw_line.clone() })
+            saw_hunk = true
+            if wc_parse_hunk_counts(raw_line) is .Some(counts) {
+                old_rem = counts.0
+                new_rem = counts.1
+                in_hunk = old_rem > 0u64 || new_rem > 0u64
+            } else {
+                old_rem = 1000000u64
+                new_rem = 1000000u64
+                in_hunk = true
+            }
+            continue
+        }
+        if wc_is_diff_meta_header(raw_line)
+            || wc_is_diff_plus_header(raw_line)
+            || wc_is_diff_minus_header(raw_line)
+        {
+            continue
+        }
+        if !saw_hunk {
+            if raw_line.starts_with("+") {
+                let body: view str = raw_line[1..]
+                out.push(UnifiedDiffLine { kind: 1u8, body: body.to_owned() })
+            } else if raw_line.starts_with("-") {
+                let body: view str = raw_line[1..]
+                out.push(UnifiedDiffLine { kind: 2u8, body: body.to_owned() })
+            }
+        }
+    }
+    out
+}
+
+/// Extract added (`+`) line bodies from a unified diff (hunk-aware; handles `+++counter` & `+++ counter`).
+pub fn extract_diff_postimage_additions(diff_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(diff_text.len())
+    let parsed = qg_parse_unified_diff_lines(diff_text)
+    for dl in parsed {
+        if dl.kind == 1u8 {
+            out.push_str(dl.body)
+            out.push_byte(10)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Diff matcher: evaluates strictly against hunk-aware added (`+`) lines, NEVER removed (`-`)
+// lines or file headers (`+++ b/...`). Handles added `++counter` and `++ counter`!
 priv fn wc_diff_pattern_match(pattern: str, target_content: str) -> bool {
     if pattern.is_empty() {
         return false
     }
     let pat_has_plus = pattern.starts_with("+")
-    for raw_line in target_content.lines() {
-        if raw_line.starts_with("+") && !raw_line.starts_with("+++") {
+    let parsed = qg_parse_unified_diff_lines(target_content)
+    for dl in parsed {
+        if dl.kind == 1u8 {
             if pat_has_plus {
-                if raw_line.contains(pattern) {
+                let with_plus = "+${dl.body}"
+                if with_plus.contains(pattern) {
                     return true
                 }
-            } else {
-                let body: view str = raw_line[1..]
-                if body.to_owned().contains(pattern) {
-                    return true
-                }
+            } else if dl.body.contains(pattern) {
+                return true
             }
         }
     }
     false
 }
 
-priv fn wc_witness_matches(w: GraveyardWitness, target_path: str, target_content: str) -> bool {
+priv fn wc_witness_matches_split(
+    w: GraveyardWitness,
+    target_path: str,
+    postimage_content: str,
+    diff_content: str,
+) -> bool {
     if !wc_globs_match(w, target_path) {
         return false
     }
@@ -839,18 +1353,20 @@ priv fn wc_witness_matches(w: GraveyardWitness, target_path: str, target_content
         return false
     }
     if w.kind == "substring" {
-        return target_content.contains(w.pattern)
+        return postimage_content.contains(w.pattern)
     }
     if w.kind == "diff_pattern" {
-        return wc_diff_pattern_match(w.pattern, target_content)
+        if diff_content.is_empty() {
+            return false
+        }
+        return wc_diff_pattern_match(w.pattern, diff_content)
     }
     if w.kind == "path_regex" {
         return wc_path_regex_match(w.pattern, target_path)
     }
     if w.kind == "numeric_invariant" {
-        return wc_numeric_invariant_match(w.pattern, target_content)
+        return wc_numeric_invariant_match(w.pattern, postimage_content)
     }
-    // Reject unknown predicate kinds explicitly; never fall back to substring.
     false
 }
 
@@ -860,11 +1376,21 @@ priv fn wc_witness_matches(w: GraveyardWitness, target_path: str, target_content
 
 /// Parse persisted graveyard witnesses JSONL using `std.SecureMap`.
 /// Fails closed with line-specific `WitnessDecodeError` on malformed JSONL,
-/// randomness I/O errors, unknown witness kinds, invalid counters, or missing patterns.
+/// randomness I/O errors, wrong-typed fields, unknown kinds, invalid counters,
+/// unsupported matcher bounds, or conflicting duplicate witness IDs.
 pub fn parse_witnesses_jsonl(
     raw_jsonl: str,
 ) -> Vec<GraveyardWitness> needs { std.sys.Random } fails { WitnessDecodeError } {
     let out: Vec<GraveyardWitness> = []
+    let seen_idx = std.SecureMap.new<str, u64>() catch {
+        std.sys.IoError { .. } => {
+            fail WitnessDecodeError {
+                line: 0u64,
+                code: "randomness_error",
+                detail: "failed to initialize witness index map",
+            }
+        }
+    }
     let cleaned = wc_strip_utf8_bom(raw_jsonl)
     let line_no: u64 = 0
     for raw_line in cleaned.lines() {
@@ -890,11 +1416,11 @@ pub fn parse_witnesses_jsonl(
             }
         }
 
-        let schema_raw = wc_map_get_str(m, "schema_version")
+        let schema_raw = wc_map_require_opt_str(m, "schema_version", line_no)?
         let schema_version = if schema_raw.is_empty() { "1.0" } else { schema_raw }
-        let source = wc_map_get_str(m, "source")
-        let severity = wc_map_get_str(m, "severity")
-        let kind_raw = wc_map_get_str(m, "kind")
+        let source = wc_map_require_opt_str(m, "source", line_no)?
+        let severity = wc_map_require_opt_str(m, "severity", line_no)?
+        let kind_raw = wc_map_require_opt_str(m, "kind", line_no)?
         let kind = if kind_raw.is_empty() { "substring" } else { kind_raw }
         if !wc_is_valid_kind(kind) {
             fail WitnessDecodeError {
@@ -903,7 +1429,7 @@ pub fn parse_witnesses_jsonl(
                 detail: "unknown witness kind '$kind' on line $line_no",
             }
         }
-        let pattern = wc_map_get_str(m, "pattern")
+        let pattern = wc_map_require_opt_str(m, "pattern", line_no)?
         if pattern.is_empty() {
             fail WitnessDecodeError {
                 line: line_no,
@@ -911,20 +1437,24 @@ pub fn parse_witnesses_jsonl(
                 detail: "missing required pattern on line $line_no",
             }
         }
-        let target_globs = wc_extract_target_globs(m)
+        let target_globs = wc_extract_target_globs_strict(m, line_no)?
+        wc_validate_matcher_bounds(kind, pattern, target_globs.view_of(), line_no)?
         let target_glob = wc_join_globs(target_globs.view_of())
-        let title = wc_map_get_str(m, "title")
+        let title = wc_map_require_opt_str(m, "title", line_no)?
+        let trigger_matcher = wc_map_require_opt_str(m, "trigger_matcher", line_no)?
+        let tags = wc_map_require_opt_str_array(m, "tags", line_no)? ?? []
+        let extra_fields = wc_extract_extra_fields(m)
         let prevented_count = wc_map_parse_counter_u64(m, "prevented_count", 0u64, line_no)?
         let replay_count = wc_map_parse_counter_u64(m, "replay_count", 0u64, line_no)?
-        let active = wc_map_get_bool_default(m, "active", true)
+        let active = wc_map_require_opt_bool(m, "active", true, line_no)?
 
-        let witness_id = wc_map_get_str(m, "witness_id")
+        let witness_id = wc_map_require_opt_str(m, "witness_id", line_no)?
         if witness_id.is_empty() {
             witness_id = wc_witness_id(source, severity, kind, pattern, target_globs.view_of())
         }
 
-        out.push(GraveyardWitness {
-            witness_id: witness_id,
+        let cand = GraveyardWitness {
+            witness_id: witness_id.clone(),
             schema_version: schema_version,
             source: source,
             severity: severity,
@@ -933,23 +1463,39 @@ pub fn parse_witnesses_jsonl(
             target_glob: target_glob,
             target_globs: target_globs,
             title: title,
+            trigger_matcher: trigger_matcher,
+            tags: tags,
+            extra_fields: extra_fields,
             prevented_count: prevented_count,
             replay_count: replay_count,
             active: active,
-        })
+        }
+
+        if seen_idx.get_view_str(witness_id) is .Some(prev_i) {
+            if wc_witnesses_conflict(out[prev_i], cand) {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "conflicting_witness_id",
+                    detail: "conflicting duplicate witness_id '$witness_id' on line $line_no",
+                }
+            }
+            continue
+        }
+        seen_idx.insert(witness_id, out.len())
+        out.push(cand)
     }
     out
 }
 
 /// Compile `astra_audit` P0/P1 scar receipts into deterministic GraveyardWitness records,
 /// deduplicating by O(1) indexed FNV-1a `witness_id` (including canonical target scope)
-/// while preserving existing witness counters. Fails closed on malformed JSONL or I/O errors.
+/// while preserving existing witness counters and rejecting conflicting duplicates.
 pub fn compile_astra_receipts_jsonl(
     astra_jsonl: str,
     existing_witnesses_jsonl: str,
 ) -> Vec<GraveyardWitness> needs { std.sys.Random } fails { WitnessDecodeError } {
     let existing = parse_witnesses_jsonl(existing_witnesses_jsonl)?
-    let seen_ids = std.SecureMap.new<str, bool>() catch {
+    let seen_idx = std.SecureMap.new<str, u64>() catch {
         std.sys.IoError { .. } => {
             fail WitnessDecodeError {
                 line: 0u64,
@@ -960,10 +1506,8 @@ pub fn compile_astra_receipts_jsonl(
     }
     let out: Vec<GraveyardWitness> = Vec.with_capacity(existing.len())
     for w in existing {
-        if !seen_ids.contains_str(w.witness_id) {
-            seen_ids.insert(w.witness_id.clone(), true)
-            out.push(wc_clone_witness(w))
-        }
+        seen_idx.insert(w.witness_id.clone(), out.len())
+        out.push(wc_clone_witness(w))
     }
 
     let cleaned = wc_strip_utf8_bom(astra_jsonl)
@@ -991,24 +1535,29 @@ pub fn compile_astra_receipts_jsonl(
             }
         }
 
-        let source = wc_map_get_str(m, "source")
-        let severity = wc_map_get_str(m, "severity")
+        let source = wc_map_require_opt_str(m, "source", line_no)?
+        let severity = wc_map_require_opt_str(m, "severity", line_no)?
         if source != "astra_audit" || (severity != "P0" && severity != "P1") {
             continue
         }
-        if !wc_map_get_bool_default(m, "active", true) {
+        let active = wc_map_require_opt_bool(m, "active", true, line_no)?
+        if !active {
             continue
         }
-        if wc_map_is_superseded(m) {
+        if wc_map_is_superseded(m, line_no)? {
             continue
         }
 
-        let pattern = wc_map_get_first_str(m, ["pattern", "trigger_matcher", "counterexample", "symptom_pattern"])
+        let pattern = wc_map_require_first_str(m, ["pattern", "trigger_matcher", "counterexample", "symptom_pattern"], line_no)?
         if pattern.is_empty() {
-            continue
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "missing_pattern",
+                detail: "eligible Astra receipt on line $line_no is missing required pattern",
+            }
         }
 
-        let kind_raw = wc_map_get_first_str(m, ["kind", "category"])
+        let kind_raw = wc_map_require_first_str(m, ["kind", "category"], line_no)?
         let kind = if kind_raw.is_empty() { "substring" } else { kind_raw }
         if !wc_is_valid_kind(kind) {
             fail WitnessDecodeError {
@@ -1017,11 +1566,12 @@ pub fn compile_astra_receipts_jsonl(
                 detail: "unknown witness kind '$kind' on Astra receipt line $line_no",
             }
         }
-        let target_globs = wc_extract_target_globs(m)
+        let target_globs = wc_extract_target_globs_strict(m, line_no)?
+        wc_validate_matcher_bounds(kind, pattern, target_globs.view_of(), line_no)?
         let target_glob = wc_join_globs(target_globs.view_of())
-        let id = wc_map_get_first_str(m, ["id", "receipt_id", "scar_id"])
-        let symptom = wc_map_get_first_str(m, ["symptom", "detail"])
-        let title_raw = wc_map_get_str(m, "title")
+        let id = wc_map_require_first_str(m, ["id", "receipt_id", "scar_id"], line_no)?
+        let symptom = wc_map_require_first_str(m, ["symptom", "detail"], line_no)?
+        let title_raw = wc_map_require_opt_str(m, "title", line_no)?
         let title = if !title_raw.is_empty() {
             title_raw
         } else if !id.is_empty() {
@@ -1029,12 +1579,27 @@ pub fn compile_astra_receipts_jsonl(
         } else {
             symptom
         }
+        let trigger_matcher = wc_map_require_opt_str(m, "trigger_matcher", line_no)?
+        let tags = wc_map_require_opt_str_array(m, "tags", line_no)? ?? []
 
         let witness_id = wc_witness_id(source, severity, kind, pattern, target_globs.view_of())
-        if seen_ids.contains_str(witness_id) {
+        if seen_idx.get_view_str(witness_id) is .Some(prev_i) {
+            let prev = out[prev_i]
+            let core_conflict = prev.source != source
+                || prev.severity != severity
+                || prev.kind != kind
+                || prev.pattern != pattern
+                || !wc_str_vec_eq(prev.target_globs.view_of(), target_globs.view_of())
+            if core_conflict {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "conflicting_witness_id",
+                    detail: "conflicting Astra receipt for witness_id '$witness_id' on line $line_no",
+                }
+            }
             continue
         }
-        seen_ids.insert(witness_id.clone(), true)
+        seen_idx.insert(witness_id.clone(), out.len())
 
         out.push(GraveyardWitness {
             witness_id: witness_id,
@@ -1046,6 +1611,9 @@ pub fn compile_astra_receipts_jsonl(
             target_glob: target_glob,
             target_globs: target_globs,
             title: title,
+            trigger_matcher: trigger_matcher,
+            tags: tags,
+            extra_fields: [],
             prevented_count: 0,
             replay_count: 0,
             active: true,
@@ -1055,13 +1623,13 @@ pub fn compile_astra_receipts_jsonl(
     out
 }
 
-/// Format witnesses as compact newline-delimited JSON objects with proper escaping.
+/// Format witnesses as compact newline-delimited JSON objects with lossless metadata preservation.
 pub fn format_witnesses_jsonl(witnesses: [GraveyardWitness]) -> str {
     let n = witnesses.len()
     if n == 0 {
         return ""
     }
-    let out = std.bytes.Bytes.with_capacity(n * 192)
+    let out = std.bytes.Bytes.with_capacity(n * 224)
     loop (i: u64 = 0) {
         if i >= n { break }
         if i > 0 {
@@ -1110,8 +1678,8 @@ pub fn purge_zero_catch_spam_jsonl(
             }
         }
 
-        let source = wc_map_get_str(m, "source")
-        let trigger_matcher = wc_map_get_str(m, "trigger_matcher")
+        let source = wc_map_require_opt_str(m, "source", line_no)?
+        let trigger_matcher = wc_map_require_opt_str(m, "trigger_matcher", line_no)?
         let prevented_opt = wc_map_get_strict_u64(m, "prevented_count")
         let has_ssot_tag = wc_array_contains_str(m, "tags", "ssot_drift")
         let has_literal_drift = trigger_matcher.starts_with("ssot_drift:") || has_ssot_tag
@@ -1139,12 +1707,23 @@ pub fn purge_zero_catch_spam_jsonl(
     }
 }
 
-/// Replay active witnesses against `(target_path, target_content)`.
-/// Inactive witnesses are preserved unchanged without incrementing counters.
-pub fn replay_witnesses(
+/// Returns true if any active witness has a counter at `u64.MAX` that would overflow on replay.
+pub fn witnesses_have_counter_overflow(witnesses: [GraveyardWitness]) -> bool {
+    for w in witnesses {
+        if w.active && (w.replay_count == std.u64.MAX || w.prevented_count == std.u64.MAX) {
+            return true
+        }
+    }
+    false
+}
+
+/// Replay active witnesses against separate postimage content and raw diff text so
+/// deleted (`-`) diff lines NEVER trigger `substring` or `numeric_invariant` catches.
+pub fn replay_witnesses_split(
     witnesses: [GraveyardWitness],
     target_path: str,
-    target_content: str,
+    postimage_content: str,
+    diff_content: str,
 ) -> WitnessReplayResult {
     let n = witnesses.len()
     let updated: Vec<GraveyardWitness> = Vec.with_capacity(n)
@@ -1156,10 +1735,14 @@ pub fn replay_witnesses(
         if i >= n { break }
         let w = wc_clone_witness(witnesses[i])
         if w.active {
-            w.replay_count += 1
+            if w.replay_count < std.u64.MAX {
+                w.replay_count += 1
+            }
             total_replayed += 1
-            if wc_witness_matches(w, target_path, target_content) {
-                w.prevented_count += 1
+            if wc_witness_matches_split(w, target_path, postimage_content, diff_content) {
+                if w.prevented_count < std.u64.MAX {
+                    w.prevented_count += 1
+                }
                 total_caught += 1
                 catches.push(WitnessCatch {
                     witness_id: w.witness_id.clone(),
@@ -1184,6 +1767,16 @@ pub fn replay_witnesses(
         updated_witnesses: updated,
         updated_jsonl: updated_jsonl,
     }
+}
+
+/// Replay active witnesses against `(target_path, target_content)`.
+/// Inactive witnesses are preserved unchanged without incrementing counters.
+pub fn replay_witnesses(
+    witnesses: [GraveyardWitness],
+    target_path: str,
+    target_content: str,
+) -> WitnessReplayResult {
+    replay_witnesses_split(witnesses, target_path, target_content, target_content)
 }
 
 /// Encode a `WitnessReplayResult` and `purged_spam_count` as valid escaped JSON.

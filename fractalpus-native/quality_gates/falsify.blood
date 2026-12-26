@@ -261,16 +261,7 @@ priv fn is_comment_line(trimmed: str) -> bool {
 }
 
 priv fn extract_added_diff_lines(diff_text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(diff_text.len())
-    let lines = diff_text.lines()
-    for raw_line in lines {
-        if raw_line.starts_with("+") && !raw_line.starts_with("+++") {
-            let tail: view str = raw_line[1..]
-            out.push_str(tail.to_owned())
-            out.push_byte(10)
-        }
-    }
-    out.to_str() ?? ""
+    extract_diff_postimage_additions(diff_text)
 }
 
 priv fn fl_normalize_exec_line(s: str) -> str {
@@ -278,9 +269,38 @@ priv fn fl_normalize_exec_line(s: str) -> str {
     let n = trimmed.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let prev_space = false
+    let in_single = false
+    let in_double = false
+    let escaped = false
     loop (i: u64 = 0) {
         if i >= n { break }
         let b = trimmed.byte(i)
+        if in_single || in_double {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if in_single && b == 39 {
+                in_single = false
+            } else if in_double && b == 34 {
+                in_double = false
+            }
+            prev_space = false
+            continue(i + 1)
+        }
+        if b == 39 {
+            in_single = true
+            out.push_byte(b)
+            prev_space = false
+            continue(i + 1)
+        }
+        if b == 34 {
+            in_double = true
+            out.push_byte(b)
+            prev_space = false
+            continue(i + 1)
+        }
         if fl_is_space(b) {
             if !prev_space {
                 out.push_byte(32)
@@ -327,15 +347,15 @@ priv fn check_noop_diff(diff_text: str, mut findings: Vec<FalsifyFinding>) {
         return
     }
 
-    let lines = diff_text.lines()
+    let parsed_lines = qg_parse_unified_diff_lines(diff_text)
     let non_header_lines: u64 = 0
     let comment_or_ws_only: u64 = 0
     let real_work_hunks: u64 = 0
     let removed_exec: Vec<str> = []
     let added_exec: Vec<str> = []
 
-    for raw_line in lines {
-        if raw_line.starts_with("@@ ") {
+    for dl in parsed_lines {
+        if dl.kind == 3u8 {
             if fl_hunk_has_real_work(removed_exec.view_of(), added_exec.view_of()) {
                 real_work_hunks += 1
             }
@@ -343,27 +363,14 @@ priv fn check_noop_diff(diff_text: str, mut findings: Vec<FalsifyFinding>) {
             added_exec.clear()
             continue
         }
-        let t = raw_line.trim()
-        if t.is_empty() || is_diff_header_line(raw_line) {
-            continue
-        }
         non_header_lines += 1
-        if raw_line.starts_with("+") && !raw_line.starts_with("+++") {
-            let added_tail: view str = raw_line[1..]
-            let norm = fl_normalize_exec_line(added_tail.to_owned())
-            if norm.is_empty() || is_comment_line(norm) {
-                comment_or_ws_only += 1
-            } else {
-                added_exec.push(norm)
-            }
-        } else if raw_line.starts_with("-") && !raw_line.starts_with("---") {
-            let del_tail: view str = raw_line[1..]
-            let norm = fl_normalize_exec_line(del_tail.to_owned())
-            if norm.is_empty() || is_comment_line(norm) {
-                comment_or_ws_only += 1
-            } else {
-                removed_exec.push(norm)
-            }
+        let norm = fl_normalize_exec_line(dl.body)
+        if norm.is_empty() || is_comment_line(norm) {
+            comment_or_ws_only += 1
+        } else if dl.kind == 1u8 {
+            added_exec.push(norm)
+        } else if dl.kind == 2u8 {
+            removed_exec.push(norm)
         }
     }
 
@@ -537,11 +544,12 @@ priv fn has_tautology_assert(line: str) -> bool {
     if t.is_empty() || is_comment_line(t) { return false }
     let low = fl_lower(t)
 
-    // 1. assertTrue(...) / self.assertTrue(...) -> inspect actual operand!
+    // 1. assertTrue(...) / self.assertTrue(...) -> inspect actual FIRST operand (ignoring optional msg)!
     if fl_find_substr(low, "asserttrue(") is .Some(pos) {
         let open_idx = pos + 10
         if fl_extract_paren_inner(t, open_idx) is .Some(inner) {
-            return fl_is_tautology_expr(inner)
+            let operand = if fl_split_top_level_comma(inner) is .Some(pair) { pair.0 } else { inner }
+            return fl_is_tautology_expr(operand)
         }
         return false
     }
@@ -564,10 +572,11 @@ priv fn has_tautology_assert(line: str) -> bool {
         return false
     }
 
-    // 3. `assert <expr>` or `assert(<expr>)`
+    // 3. `assert <expr>` or `assert(<expr>)` (strip optional `, "msg"` message operand)
     if low.starts_with("assert(") {
         if fl_extract_paren_inner(t, 6) is .Some(inner) {
-            return fl_is_tautology_expr(inner)
+            let operand = if fl_split_top_level_comma(inner) is .Some(pair) { pair.0 } else { inner }
+            return fl_is_tautology_expr(operand)
         }
         return false
     }
@@ -578,7 +587,8 @@ priv fn has_tautology_assert(line: str) -> bool {
         } else {
             rest
         }
-        return fl_is_tautology_expr(clean)
+        let operand = if fl_split_top_level_comma(clean) is .Some(pair) { pair.0 } else { clean }
+        return fl_is_tautology_expr(operand)
     }
     false
 }
@@ -927,12 +937,12 @@ pub fn scan_win32_path(path: str) -> Vec<FalsifyFinding> {
     // Strip drive prefix (`C:`, `\\?\C:`) BEFORE segment validation so `C:CON` is caught!
     let stripped_path = strip_win32_drive_prefix(path)
     let segs = split_path_segments(stripped_path)
-    let has_dotdot = false
-    for seg in segs {
+    let has_dotdot = for seg in segs {
         if seg == ".." {
-            has_dotdot = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if path == ".." || has_dotdot || is_unc_or_ext {
         fl_push_finding(
@@ -946,8 +956,7 @@ pub fn scan_win32_path(path: str) -> Vec<FalsifyFinding> {
     }
 
     // 3. WIN32_RESERVED_DEVICE
-    let found_reserved = false
-    for seg in segs {
+    let found_reserved = for seg in segs {
         let cut = seg.len()
         loop (j: u64 = 0) {
             if j >= seg.len() { break }
@@ -962,9 +971,10 @@ pub fn scan_win32_path(path: str) -> Vec<FalsifyFinding> {
         let base_trimmed = fl_trim_trailing_dot_space(base_raw)
         let base_low = fl_lower(base_trimmed)
         if is_reserved_win32_device_name(base_low) {
-            found_reserved = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if found_reserved {
         fl_push_finding(
@@ -990,15 +1000,15 @@ pub fn scan_win32_path(path: str) -> Vec<FalsifyFinding> {
     }
 
     // 5. WIN32_TRAILING_DOT_SPACE
-    let found_trailing = false
-    for seg in segs {
+    let found_trailing = for seg in segs {
         if seg != "." && seg != ".." && !seg.is_empty() {
             let last = seg.byte(seg.len() - 1)
             if last == 46 || last == 32 {
-                found_trailing = true
-                break
+                break true
             }
         }
+    } else {
+        false
     }
     if found_trailing {
         fl_push_finding(
@@ -1140,6 +1150,7 @@ priv fn check_f64_duration(label: str, x: f64, mut findings: Vec<FalsifyFinding>
 
 // Wide exact signed accumulator (sign + 128-bit magnitude) so net_savings_deltas
 // can NEVER overflow i64 and can NEVER silently clamp to 0.
+@derive(Copy)
 priv struct WideSigned {
     pub neg: bool,
     pub hi: u64,
@@ -1724,6 +1735,7 @@ priv fn generate_mutants(source_code: str) -> Vec<MutationSite> {
 // Deterministic bounded expression & function evaluator for differential mutation kills
 // (pure Blood, zero external runtime, strictly bounded steps).
 
+@derive(Copy)
 priv enum FlEvalVal {
     Int { v: i64 },
     Bool { v: bool },
@@ -2230,12 +2242,44 @@ priv fn fl_exec_func(func: FlParsedFunc, args: [FlEvalVal]) -> Option<FlEvalVal>
     last_val
 }
 
+priv fn fl_extract_paren_with_end(s: str, open_idx: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if open_idx >= n || s.byte(open_idx) != 40 {
+        return .None
+    }
+    let depth: u64 = 0
+    loop (i: u64 = open_idx) {
+        if i >= n { return .None }
+        let b = s.byte(i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+            if depth == 0 {
+                return .Some((fl_slice_owned(s, open_idx + 1, i), i))
+            }
+        }
+        continue(i + 1)
+    }
+}
+
 priv fn fl_parse_call_expr(call_str: str) -> Option<(str, Vec<FlEvalVal>)> {
     let t = call_str.trim()
     let .Some(open_idx) = fl_find_substr(t, "(") else { return .None }
     let fname = fl_slice_owned(t, 0, open_idx).trim()
     if fname.is_empty() { return .None }
-    let .Some(inner) = fl_extract_paren_inner(t, open_idx) else { return .None }
+    // Validate fname is a single clean identifier (no spaces or operators)
+    loop (fi: u64 = 0) {
+        if fi >= fname.len() { break }
+        if !fl_is_word(fname.byte(fi)) { return .None }
+        continue(fi + 1)
+    }
+    let .Some(paren_pair) = fl_extract_paren_with_end(t, open_idx) else { return .None }
+    // Require FULL expression consumption: ZERO trailing tokens (rejects `gate(2) or 1`!)
+    if paren_pair.1 + 1 != t.len() {
+        return .None
+    }
+    let inner = paren_pair.0
     let empty_env: Vec<FlBinding> = []
     let args: Vec<FlEvalVal> = []
     if !inner.trim().is_empty() {
@@ -2247,18 +2291,76 @@ priv fn fl_parse_call_expr(call_str: str) -> Option<(str, Vec<FlEvalVal>)> {
     .Some((fname, args))
 }
 
+priv fn fl_indent_width(raw_line: str) -> u64 {
+    let n = raw_line.len()
+    let i: u64 = 0
+    while i < n && (raw_line.byte(i) == 32 || raw_line.byte(i) == 9) {
+        i += 1
+    }
+    i
+}
+
+priv fn fl_is_unreachable_if_header(low: str) -> bool {
+    low == "if false:"
+        || low == "if 0:"
+        || low == "if false {"
+        || low == "if 0 {"
+        || low.starts_with("if false:")
+        || low.starts_with("if 0:")
+}
+
+priv fn fl_extract_anchored_paren_inner(clean: str, open_idx: u64) -> Option<str> {
+    let .Some(pair) = fl_extract_paren_with_end(clean, open_idx) else { return .None }
+    // Require FULL statement consumption (rejects `self.assertTrue(gate(2)) or 1`!)
+    if pair.1 + 1 != clean.len() {
+        return .None
+    }
+    .Some(pair.0)
+}
+
 priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
     let out: Vec<FlParsedAssert> = []
     let empty_env: Vec<FlBinding> = []
+    let skip_indent_active = false
+    let skip_indent_level: u64 = 0u64
+    let skip_brace_depth: u64 = 0u64
+
     for raw_line in test_code.lines() {
         let t = raw_line.trim()
         if t.is_empty() || is_comment_line(t) { continue }
+        let indent = fl_indent_width(raw_line)
+
+        if skip_brace_depth > 0u64 {
+            for bi in 0u64..t.len() {
+                let ch = t.byte(bi)
+                if ch == 123 { skip_brace_depth += 1u64 }
+                else if ch == 125 && skip_brace_depth > 0u64 { skip_brace_depth -= 1u64 }
+            }
+            continue
+        }
+        if skip_indent_active {
+            if indent > skip_indent_level {
+                continue
+            }
+            skip_indent_active = false
+        }
+
         let clean = if t.ends_with(";") { fl_slice_owned(t, 0, t.len() - 1).trim() } else { t }
         let low = fl_lower(clean)
 
-        // assert_eq!(call, expected) or assertEqual(call, expected)
-        if fl_find_substr(low, "assert_eq!(") is .Some(pos) {
-            if fl_extract_paren_inner(clean, pos + 10) is .Some(inner) {
+        if fl_is_unreachable_if_header(low) {
+            if low.ends_with("{") {
+                skip_brace_depth = 1u64
+            } else if low.ends_with(":") {
+                skip_indent_active = true
+                skip_indent_level = indent
+            }
+            continue
+        }
+
+        // STRICTLY ANCHORED assertion statements only (rejects `1 or self.assertTrue(...)`!)
+        if low.starts_with("assert_eq!(") {
+            if fl_extract_anchored_paren_inner(clean, 10u64) is .Some(inner) {
                 if fl_split_top_level_comma(inner) is .Some(pair) {
                     if fl_parse_call_expr(pair.0) is .Some(call_p) {
                         if fl_eval_expr(pair.1, empty_env.view_of()) is .Some(exp) {
@@ -2269,8 +2371,9 @@ priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
             }
             continue
         }
-        if fl_find_substr(low, "assertequal(") is .Some(pos) {
-            if fl_extract_paren_inner(clean, pos + 11) is .Some(inner) {
+        if low.starts_with("self.assertequal(") || low.starts_with("assertequal(") {
+            let open_idx: u64 = if low.starts_with("self.assertequal(") { 16u64 } else { 11u64 }
+            if fl_extract_anchored_paren_inner(clean, open_idx) is .Some(inner) {
                 if fl_split_top_level_comma(inner) is .Some(pair) {
                     if fl_parse_call_expr(pair.0) is .Some(call_p) {
                         if fl_eval_expr(pair.1, empty_env.view_of()) is .Some(exp) {
@@ -2281,16 +2384,18 @@ priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
             }
             continue
         }
-        if fl_find_substr(low, "asserttrue(") is .Some(pos) {
-            if fl_extract_paren_inner(clean, pos + 10) is .Some(inner) {
+        if low.starts_with("self.asserttrue(") || low.starts_with("asserttrue(") {
+            let open_idx: u64 = if low.starts_with("self.asserttrue(") { 15u64 } else { 10u64 }
+            if fl_extract_anchored_paren_inner(clean, open_idx) is .Some(inner) {
                 if fl_parse_call_expr(inner) is .Some(call_p) {
                     out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: true }, expect_eq: true })
                 }
             }
             continue
         }
-        if fl_find_substr(low, "assertfalse(") is .Some(pos) {
-            if fl_extract_paren_inner(clean, pos + 11) is .Some(inner) {
+        if low.starts_with("self.assertfalse(") || low.starts_with("assertfalse(") {
+            let open_idx: u64 = if low.starts_with("self.assertfalse(") { 16u64 } else { 11u64 }
+            if fl_extract_anchored_paren_inner(clean, open_idx) is .Some(inner) {
                 if fl_parse_call_expr(inner) is .Some(call_p) {
                     out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: false }, expect_eq: true })
                 }
@@ -2335,10 +2440,12 @@ priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
     out
 }
 
-priv fn fl_assert_passes(func: FlParsedFunc, a: FlParsedAssert) -> bool {
-    let .Some(actual) = fl_exec_func(func, a.args.view_of()) else { return false }
+// Returns: 1 = passed, 0 = failed (clean execution, wrong value), -1 = unsupported execution
+priv fn fl_assert_outcome(func: FlParsedFunc, a: FlParsedAssert) -> i64 {
+    let .Some(actual) = fl_exec_func(func, a.args.view_of()) else { return -1 }
     let eq = fl_val_eq(actual, a.expected)
-    if a.expect_eq { eq } else { !eq }
+    let ok = if a.expect_eq { eq } else { !eq }
+    if ok { 1 } else { 0 }
 }
 
 priv fn run_mutation_witness_engine(
@@ -2375,21 +2482,22 @@ priv fn run_mutation_witness_engine(
                 for a in asserts {
                     if a.func_name != site.func_name { continue }
                     matching_asserts += 1
-                    if !fl_assert_passes(base_fn, a) {
+                    let base_out = fl_assert_outcome(base_fn, a)
+                    if base_out != 1 {
                         base_all_pass = false
                     } else if m_idx_opt is .Some(m_idx) {
-                        if !fl_assert_passes(mut_funcs[m_idx], a) {
+                        // Distinguish clean differential failure (0) from unsupported execution (-1)!
+                        let mut_out = fl_assert_outcome(mut_funcs[m_idx], a)
+                        if mut_out == 0 {
                             any_mut_fail = true
                         }
-                    } else {
-                        any_mut_fail = true
                     }
                 }
 
                 if matching_asserts == 0u64 {
                     survival_reason = "no executable assertions call mutated function '${site.func_name}'"
                 } else if !base_all_pass {
-                    survival_reason = "baseline assertions failed before applying mutant"
+                    survival_reason = "baseline assertions failed or unsupported before applying mutant"
                 } else if any_mut_fail {
                     mut_killed = true
                 } else {
@@ -2764,27 +2872,12 @@ priv fn make_invalid_report(start_ns: u64, end_ns: u64, target: str, detail: str
 // 7. Public Orchestration Entry Points
 // ============================================================================
 
-/// Evaluates an untrusted JSON payload across all 4 shift-left falsification packs.
-pub fn evaluate_falsify_payload(raw_json: str) -> FalsifyReport needs { std.sys.Clock, std.sys.Random } {
-    let start_ns = std.sys.Clock.now()
-    let no_bom = fl_strip_utf8_bom(raw_json)
-    let cleaned = no_bom.trim()
-    if cleaned.is_empty() || !cleaned.starts_with("{") {
-        let end_ns = std.sys.Clock.now()
-        return make_invalid_report(start_ns, end_ns, "payload", "payload must be a non-empty JSON object")
-    }
-
-    let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
-        std.json.Bad { .. } => {
-            let end_ns = std.sys.Clock.now()
-            return make_invalid_report(start_ns, end_ns, "payload", "invalid_json")
-        }
-        std.sys.IoError { .. } => {
-            let end_ns = std.sys.Clock.now()
-            return make_invalid_report(start_ns, end_ns, "payload", "randomness_error")
-        }
-    }
-
+/// Evaluates an already-decoded JSON object across all 4 shift-left falsification packs
+/// (single JSON decode — no duplicate SecureMap parsing).
+pub fn evaluate_falsify_root(
+    root: std.SecureMap<str, std.json.Value>,
+    start_ns: u64,
+) -> FalsifyReport needs { std.sys.Clock } {
     let findings: Vec<FalsifyFinding> = []
 
     // Engine 1: Null-Work Integrity Trap (fail-closed schema validation on present fields)
@@ -2854,20 +2947,53 @@ pub fn evaluate_falsify_payload(raw_json: str) -> FalsifyReport needs { std.sys.
         }
     }
 
-    // Engine 3: Numeric Boundary Fuzz Pack
+    // Engine 3: Numeric Boundary Fuzz Pack — reject ambiguous simultaneous aliases!
+    // Never merge `net_savings_deltas` with `deltas` so `[100]` can never offset `[-99]`.
+    if root.contains_str("numeric_values") && root.contains_str("numbers") {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "AMBIGUOUS_ALIAS_FIELDS",
+            "P0",
+            "numeric_values",
+            "cannot provide both 'numeric_values' and alias 'numbers' simultaneously",
+        )
+    }
+    if root.contains_str("durations_ms") && root.contains_str("duration_ms") {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "AMBIGUOUS_ALIAS_FIELDS",
+            "P0",
+            "durations_ms",
+            "cannot provide both 'durations_ms' and alias 'duration_ms' simultaneously",
+        )
+    }
+    if root.contains_str("net_savings_deltas") && root.contains_str("deltas") {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "AMBIGUOUS_ALIAS_FIELDS",
+            "P0",
+            "net_savings_deltas",
+            "cannot provide both 'net_savings_deltas' and alias 'deltas' simultaneously",
+        )
+    }
+
     let num_values = sm_require_opt_numeric_token_vec(root, "numeric_values", mut findings)
-    if num_values.is_empty() {
-        num_values = sm_require_opt_numeric_token_vec(root, "numbers", mut findings)
+    let num_alias = sm_require_opt_numeric_token_vec(root, "numbers", mut findings)
+    for nv in num_alias {
+        num_values.push(nv.clone())
     }
     let durations_ms = sm_require_opt_f64_vec(root, "durations_ms", mut findings)
-    if durations_ms.is_empty() {
-        durations_ms = sm_require_opt_f64_vec(root, "duration_ms", mut findings)
+    let dur_alias = sm_require_opt_f64_vec(root, "duration_ms", mut findings)
+    for dv in dur_alias {
+        durations_ms.push(dv)
     }
     let elapsed_ns = sm_require_opt_f64_vec(root, "elapsed_ns", mut findings)
     let deltas = sm_require_opt_i64_vec(root, "net_savings_deltas", mut findings)
-    if deltas.is_empty() {
-        deltas = sm_require_opt_i64_vec(root, "deltas", mut findings)
-    }
+    let delta_alias = sm_require_opt_i64_vec(root, "deltas", mut findings)
+    let _exp_w = sm_require_opt_bool(root, "export_witnesses", mut findings)
 
     if sm_require_opt_bool(root, "include_builtin_numeric_fuzz", mut findings) {
         let seeded_nums = [
@@ -2903,6 +3029,18 @@ pub fn evaluate_falsify_payload(raw_json: str) -> FalsifyReport needs { std.sys.
             detail: f.detail.clone(),
         })
     }
+    if !delta_alias.is_empty() {
+        let alias_findings = run_numeric_boundary_pack([], [], [], delta_alias.view_of())
+        for f in alias_findings {
+            findings.push(FalsifyFinding {
+                pack: f.pack.clone(),
+                code: f.code.clone(),
+                severity: f.severity.clone(),
+                target: f.target.clone(),
+                detail: f.detail.clone(),
+            })
+        }
+    }
 
     // Engine 4: Semantic AST/Token Mutation Witness Probe
     let mut_res = run_mutation_witness_engine(source_code, test_code, mut findings)
@@ -2919,6 +3057,30 @@ pub fn evaluate_falsify_payload(raw_json: str) -> FalsifyReport needs { std.sys.
     )
 }
 
+/// Evaluates an untrusted JSON payload across all 4 shift-left falsification packs.
+pub fn evaluate_falsify_payload(raw_json: str) -> FalsifyReport needs { std.sys.Clock, std.sys.Random } {
+    let start_ns = std.sys.Clock.now()
+    let no_bom = fl_strip_utf8_bom(raw_json)
+    let cleaned = no_bom.trim()
+    if cleaned.is_empty() || !cleaned.starts_with("{") {
+        let end_ns = std.sys.Clock.now()
+        return make_invalid_report(start_ns, end_ns, "payload", "payload must be a non-empty JSON object")
+    }
+
+    let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+        std.json.Bad { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return make_invalid_report(start_ns, end_ns, "payload", "invalid_json")
+        }
+        std.sys.IoError { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return make_invalid_report(start_ns, end_ns, "payload", "randomness_error")
+        }
+    }
+
+    evaluate_falsify_root(root, start_ns)
+}
+
 /// Parses raw JSON, runs all falsification packs, and returns a deterministic JSON report.
 /// Fails closed with `error: "invalid_json"` on empty, non-object, or malformed JSON.
 pub fn run_falsify_json_payload(raw_json: str) -> str needs { std.sys.Clock, std.sys.Random } {
@@ -2930,8 +3092,7 @@ pub fn run_falsify_json_payload(raw_json: str) -> str needs { std.sys.Clock, std
         return fl_error_json("invalid_json", fl_elapsed_ms(start_ns, end_ns))
     }
 
-    // Verify top-level JSON decodes cleanly as a SecureMap object before building report.
-    let _check = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+    let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
         std.json.Bad { .. } => {
             let end_ns = std.sys.Clock.now()
             return fl_error_json("invalid_json", fl_elapsed_ms(start_ns, end_ns))
@@ -2942,7 +3103,7 @@ pub fn run_falsify_json_payload(raw_json: str) -> str needs { std.sys.Clock, std
         }
     }
 
-    encode_falsify_report_json(evaluate_falsify_payload(cleaned))
+    encode_falsify_report_json(evaluate_falsify_root(root, start_ns))
 }
 
 /// Runs all 4 adversarial falsification packs against built-in seeded fixtures.

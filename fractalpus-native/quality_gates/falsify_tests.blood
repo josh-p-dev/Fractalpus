@@ -280,6 +280,8 @@ test "falsify cli: real repo-backed verify --falsify persists counters without h
         assert ft_get_bool(root1, "self_check") == .Some(false)
         assert ft_get_bool(root1, "persisted_to_repo") == .Some(true)
         assert ft_get_u64(root1, "purged_spam_count") == .Some(1u64)
+        // By default, repo mode does NOT disclose the full witness store to stdout!
+        assert ft_get_str(root1, "updated_witnesses_jsonl") == .Some("")
 
         // Independently inspect persisted `.ops/graveyard_witnesses.jsonl` on disk after Call 1:
         let disk_after_1 = std.sys.Fs.read_text(witness_path) catch {
@@ -296,10 +298,40 @@ test "falsify cli: real repo-backed verify --falsify persists counters without h
         assert parsed_1[1].witness_id == "cccc333333333333"
         assert parsed_1[1].prevented_count == 2u64
         assert parsed_1[1].replay_count == 6u64
+        // Verify metadata (`trigger_matcher` + `tags`) is preserved losslessly on rewrite!
+        assert parsed_1[1].trigger_matcher == "ssot_drift:keep"
+        assert parsed_1[1].tags.len() == 1u64 && parsed_1[1].tags[0] == "ssot_drift"
 
-        // Invocation 2 (REAL CATCH target): NO harness writes — invoke gate directly a 2nd time!
+        // Invalid/absent evidence (EOF and schema-invalid) MUST fail closed and NOT mutate disk!
+        let r_eof = ft_run_cli_fs(["verify", "--falsify", "--repo", tmp_path.clone(), "--json"], "")
+        assert r_eof.code == 1u8
+        let .Some(m_eof) = ft_parse_root(r_eof.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_str(m_eof, "error") == .Some("missing_evidence")
+        let disk_after_eof = std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+            std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        assert disk_after_eof == disk_after_1
+
+        let r_bad_schema = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            "{\"diff\":null,\"target_path\":\"src/clean.blood\"}",
+        )
+        assert r_bad_schema.code == 1u8
+        let .Some(m_bs) = ft_parse_root(r_bad_schema.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_bool(m_bs, "persisted_to_repo") == .Some(false)
+        let disk_after_bs = std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+            std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        assert disk_after_bs == disk_after_1
+
+        // Invocation 2 (REAL CATCH target, externally wall-timed): NO harness writes!
         let p2 = ft_build_target_payload("src/regress.blood", "fn bad() { let s = \"BYPASS_GUARD_TOKEN\" }")
+        let t0 = std.sys.Clock.now()
         let r2 = ft_run_cli_fs(["verify", "--falsify", "--repo", tmp_path.clone(), "--json"], p2)
+        let t1 = std.sys.Clock.now()
+        assert (t1 - t0) < 5000000000u64
         if r2.code != 1u8 { tmp.close_quiet(); assert false; return }
         let .Some(root2) = ft_parse_root(r2.out) else { tmp.close_quiet(); assert false; return }
         assert ft_get_bool(root2, "ok") == .Some(false)
@@ -399,6 +431,74 @@ test "falsify cli: failed lock/write and malformed JSONL fail closed and preserv
             std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
         }
         assert after_bad == bad_disk
+
+        // Case 3: Verify lock was cleanly released after failure (a valid rewrite succeeds immediately!)
+        let wrote_ok = try {
+            std.sys.write_text(witness_path, orig_bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote_ok { tmp.close_quiet(); assert false; return }
+        let r_recover = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            ft_build_target_payload("src/clean.blood", "fn ok() { 1 }"),
+        )
+        assert r_recover.code == 0u8
+
+        // Case 4: Whitespace-only `{"astra_receipts_jsonl":" "}` MUST fail closed BEFORE mutating disk!
+        let before_ws = std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+            std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        let r_ws = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            "{\"astra_receipts_jsonl\":\"   \"}",
+        )
+        assert r_ws.code == 1u8
+        let .Some(m_ws) = ft_parse_root(r_ws.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_str(m_ws, "error") == .Some("missing_evidence")
+        assert ft_get_bool(m_ws, "persisted_to_repo") == .Some(false)
+        let after_ws = std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+            std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        assert after_ws == before_ws
+
+        // Case 5: Nonexistent `--repo` MUST fail closed (`repo_not_found`) and NEVER create the directory!
+        let missing_repo = tmp.join("does-not-exist-repo") catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        let r_missing = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", missing_repo.clone(), "--json"],
+            ft_build_target_payload("src/clean.blood", "fn ok() { 1 }"),
+        )
+        assert r_missing.code == 1u8
+        let .Some(m_miss) = ft_parse_root(r_missing.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_str(m_miss, "error") == .Some("repo_not_found")
+        assert ft_get_bool(m_miss, "persisted_to_repo") == .Some(false)
+        let created_missing = std.sys.Fs.exists(missing_repo) catch {
+            std.sys.IoError { .. } => true
+        }
+        assert !created_missing
+
+        // Case 6: Counter at `u64.MAX` MUST fail closed (`counter_overflow`) BEFORE persisting!
+        let max_row = "{\"witness_id\":\"eeee555555555555\",\"schema_version\":\"1.0\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"ORIG_TOKEN\",\"target_glob\":\"*\",\"target_globs\":[\"*\"],\"title\":\"Max\",\"prevented_count\":18446744073709551615,\"replay_count\":0,\"active\":true}\n"
+        let wrote_max = try {
+            std.sys.write_text(witness_path, max_row)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote_max { tmp.close_quiet(); assert false; return }
+        let r_max = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            ft_build_target_payload("src/clean.blood", "fn ok() { 1 }"),
+        )
+        assert r_max.code == 1u8
+        let .Some(m_max) = ft_parse_root(r_max.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_str(m_max, "error") == .Some("counter_overflow")
+        assert ft_get_bool(m_max, "persisted_to_repo") == .Some(false)
 
         tmp.close_quiet()
     }

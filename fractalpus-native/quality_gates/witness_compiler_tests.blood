@@ -39,6 +39,9 @@ priv fn wct_make_witness(
         target_glob: target_glob.clone(),
         target_globs: [target_glob.clone()],
         title: title.clone(),
+        trigger_matcher: "",
+        tags: [],
+        extra_fields: [],
         prevented_count: prevented_count,
         replay_count: replay_count,
         active: active,
@@ -141,7 +144,6 @@ test "witness: filters non-qualifying valid receipts and fails closed on malform
         bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P3\",\"pattern\":\"low_p3\"}\n")
         bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P0\",\"pattern\":\"disabled_pat\",\"active\":false}\n")
         bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P1\",\"pattern\":\"old_pat\",\"superseded_by\":\"abc\"}\n")
-        bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P0\",\"title\":\"no pattern\"}\n")
         bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P0\",\"title\":\"Survivor\",\"pattern\":\"real_p0_bug\",\"superseded_by\":null}\r\n")
         let payload = bom_bytes.to_str() ?? ""
 
@@ -209,6 +211,9 @@ test "witness: merge deduplicates within batch and preserves existing counts" {
                 target_glob: initial[0].target_glob.clone(),
                 target_globs: ["*"],
                 title: initial[0].title.clone(),
+                trigger_matcher: "",
+                tags: [],
+                extra_fields: [],
                 prevented_count: 3,
                 replay_count: 7,
                 active: true,
@@ -368,6 +373,9 @@ test "witness: round-trips escaped quotes, newlines, tabs, and control bytes cle
                 target_glob: "kernel/**,src/**/*.blood",
                 target_globs: ["kernel/**", "src/**/*.blood"],
                 title: "Title with \"quotes\"\tand\nnewline",
+                trigger_matcher: "ssot_drift:keep",
+                tags: ["ssot_drift", "protected"],
+                extra_fields: [],
                 prevented_count: 2,
                 replay_count: 5,
                 active: true,
@@ -431,5 +439,140 @@ test "witness: encode_witness_replay_json emits typed SecureMap-parseable JSON w
         let .Some(c0) = catches_val.at_view(0) else { assert false; return }
         assert c0.get_view("witness_id") is .Some(wid) && wid.as_str_view() is .Some(wsv) && wsv.to_owned() == "1234567890abcdef"
         assert c0.get_view("new_prevented_count") is .Some(npc) && npc.as_u64() == .Some(1u64)
+    }
+}
+
+test "witness: pass-2 regressions (metadata loss, malformed fields, comma glob, conflicting IDs, scientific num, +++counter)" {
+    provide { std.sys.Random.Fixed } {
+        // 1. Malformed witness activation MUST fail closed (never become active global substring!)
+        let malformed_w = "{\"kind\":7,\"active\":\"false\",\"target_globs\":\"src/**\",\"pattern\":\"BUG\"}\n"
+        let err_code = ""
+        let _mw = parse_witnesses_jsonl(malformed_w) catch {
+            WitnessDecodeError { code, .. } => { err_code = code; [] }
+        }
+        assert err_code == "invalid_field_type"
+
+        // 2. Scope expansion on reload: `["a,**"]` MUST remain single glob `["a,**"]` after format+reload!
+        let comma_glob = "{\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"P\",\"target_globs\":[\"a,**\"]}\n"
+        let cg1 = parse_witnesses_jsonl(comma_glob) catch {
+            WitnessDecodeError { .. } => { assert false; return }
+        }
+        assert cg1.len() == 1 && cg1[0].target_globs.len() == 1 && cg1[0].target_globs[0] == "a,**"
+        let reloaded = parse_witnesses_jsonl(format_witnesses_jsonl(cg1.view_of())) catch {
+            WitnessDecodeError { .. } => { assert false; return }
+        }
+        assert reloaded.len() == 1 && reloaded[0].target_globs.len() == 1 && reloaded[0].target_globs[0] == "a,**"
+
+        // 3. Conflicting duplicate IDs MUST fail closed!
+        let conflict = "{\"witness_id\":\"dup1111111111111\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"A\",\"target_globs\":[\"src/**\"],\"prevented_count\":1}\n{\"witness_id\":\"dup1111111111111\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"B\",\"target_globs\":[\"kernel/**\"],\"prevented_count\":2}\n"
+        let conf_code = ""
+        let _cf = parse_witnesses_jsonl(conflict) catch {
+            WitnessDecodeError { code, .. } => { conf_code = code; [] }
+        }
+        assert conf_code == "conflicting_witness_id"
+
+        // 4. Scientific notation `duration=1e-3` MUST NOT satisfy `duration > 0.1`!
+        let w_sci = wct_make_witness("sci1111111111111", "P0", "numeric_invariant", "duration > 0.1", "*", "Sci", 0, 0, true)
+        let sci_res = replay_witnesses([w_sci], "m.txt", "duration=1e-3")
+        assert sci_res.ok && sci_res.total_caught == 0
+
+        // 5. Deleted diff line `-BAD duration=9\n+duration=-3` MUST NOT trigger substring `BAD` or `duration > 0`!
+        let diff_del = "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-BAD duration=9\n+duration=-3\n"
+        let post = extract_diff_postimage_additions(diff_del)
+        let w_sub = wct_make_witness("del1111111111111", "P0", "substring", "BAD", "*", "No BAD", 0, 0, true)
+        let w_dur = wct_make_witness("del2222222222222", "P0", "numeric_invariant", "duration > 0", "*", "Dur", 0, 0, true)
+        let del_res = replay_witnesses_split([w_sub, w_dur], "x.py", post, diff_del)
+        assert del_res.ok && del_res.total_caught == 0
+
+        // 6. Added `++counter` (`+++counter` in unified diff) IS matched by `diff_pattern`!
+        let w_inc = wct_make_witness("inc1111111111111", "P1", "diff_pattern", "++counter", "*", "Inc", 0, 0, true)
+        let inc_res = replay_witnesses([w_inc], "x.c", "--- a/x.c\n+++ b/x.c\n+++counter;\n")
+        assert !inc_res.ok && inc_res.total_caught == 1
+
+        // 7. Metadata preservation: `tags`, `trigger_matcher`, and unknown extra fields survive format+parse!
+        let meta_row = "{\"witness_id\":\"meta111111111111\",\"source\":\"sleep_autophagy\",\"severity\":\"P1\",\"kind\":\"substring\",\"pattern\":\"KEEP\",\"target_globs\":[\"src/**\"],\"trigger_matcher\":\"ssot_drift:keep\",\"tags\":[\"ssot_drift\"],\"custom_note\":\"preserve-me\",\"prevented_count\":2,\"replay_count\":5,\"active\":true}\n"
+        let mp1 = parse_witnesses_jsonl(meta_row) catch {
+            WitnessDecodeError { .. } => { assert false; return }
+        }
+        let mp2 = parse_witnesses_jsonl(format_witnesses_jsonl(mp1.view_of())) catch {
+            WitnessDecodeError { .. } => { assert false; return }
+        }
+        assert mp2.len() == 1
+        assert mp2[0].trigger_matcher == "ssot_drift:keep"
+        assert mp2[0].tags.len() == 1 && mp2[0].tags[0] == "ssot_drift"
+        assert mp2[0].extra_fields.len() == 1 && mp2[0].extra_fields[0].key == "custom_note"
+    }
+}
+
+test "witness: pass-3 regressions (superseded_by false, blank scope, delimiter id, meta conflict, 1.2.3, 509B regex, ++ counter)" {
+    provide { std.sys.Random.Fixed } {
+        // 1. `superseded_by: false` MUST NOT suppress an eligible P0 Astra receipt!
+        let sup_false = "{\"source\":\"astra_audit\",\"severity\":\"P0\",\"pattern\":\"REAL_BUG\",\"superseded_by\":false}\n"
+        let sf = compile_astra_receipts_jsonl(sup_false, "") catch {
+            WitnessDecodeError { .. } => { assert false; return }
+        }
+        assert sf.len() == 1 && sf[0].pattern == "REAL_BUG"
+
+        // 2. `target_globs: [" "]` MUST fail closed (`invalid_scope`), NEVER widen to `*`!
+        let blank_scope = "{\"source\":\"astra_audit\",\"severity\":\"P0\",\"pattern\":\"BUG\",\"target_glob\":\"src/**\",\"target_globs\":[\" \"]}\n"
+        let bs_code = ""
+        let _bs = parse_witnesses_jsonl(blank_scope) catch {
+            WitnessDecodeError { code, .. } => { bs_code = code; [] }
+        }
+        assert bs_code == "invalid_scope"
+
+        // 3. Delimiter-in-pattern vs delimiter-in-scope MUST produce distinct witness IDs!
+        let delim_pair = "{\"source\":\"astra_audit\",\"severity\":\"P0\",\"pattern\":\"A|B\",\"target_globs\":[\"C\"]}\n{\"source\":\"astra_audit\",\"severity\":\"P0\",\"pattern\":\"A\",\"target_globs\":[\"B|C\"]}\n"
+        let dp = compile_astra_receipts_jsonl(delim_pair, "") catch {
+            WitnessDecodeError { .. } => { assert false; return }
+        }
+        assert dp.len() == 2 && dp[0].witness_id != dp[1].witness_id
+
+        // 4. Metadata-only duplicate conflict MUST fail closed, and explicit empty metadata survives round-trip!
+        let meta_conflict = "{\"witness_id\":\"mdup111111111111\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"P\",\"target_globs\":[\"*\"],\"title\":\"T1\"}\n{\"witness_id\":\"mdup111111111111\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"P\",\"target_globs\":[\"*\"],\"title\":\"T2\"}\n"
+        let mc_code = ""
+        let _mc = parse_witnesses_jsonl(meta_conflict) catch {
+            WitnessDecodeError { code, .. } => { mc_code = code; [] }
+        }
+        assert mc_code == "conflicting_witness_id"
+
+        let empty_meta = "{\"witness_id\":\"em11111111111111\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"P\",\"target_globs\":[\"*\"],\"trigger_matcher\":\"\",\"tags\":[]}\n"
+        let em1 = parse_witnesses_jsonl(empty_meta) catch {
+            WitnessDecodeError { .. } => { assert false; return }
+        }
+        let em_fmt = format_witnesses_jsonl(em1.view_of())
+        assert em_fmt.contains("\"trigger_matcher\":\"\"")
+        assert em_fmt.contains("\"tags\":[]")
+
+        // 5. Source-only `++counter;` MUST NOT fire `diff_pattern` when no diff is supplied,
+        //    while hunk-added `++ counter;` (`+++ counter;`) DOES fire `diff_pattern`!
+        let w_dp = wct_make_witness("dp11111111111111", "P1", "diff_pattern", "counter", "*", "DP", 0, 0, true)
+        let src_only = replay_witnesses_split([wc_clone_witness(w_dp)], "x.c", "++counter;\n", "")
+        assert src_only.ok && src_only.total_caught == 0
+        let hunk_diff = "diff --git a/x.c b/x.c\n--- a/x.c\n+++ b/x.c\n@@ -1,1 +1,2 @@\n int x = 0;\n+++ counter;\n"
+        let hunk_hit = replay_witnesses_split([w_dp], "x.c", extract_diff_postimage_additions(hunk_diff), hunk_diff)
+        assert !hunk_hit.ok && hunk_hit.total_caught == 1
+
+        // 6. Standalone `1.2.3` MUST NOT be rescanned to satisfy `> 2`!
+        let w_ver = wct_make_witness("ver1111111111111", "P0", "numeric_invariant", "> 2", "*", "Ver", 0, 0, true)
+        let ver_res = replay_witnesses([w_ver], "v.txt", "release 1.2.3")
+        assert ver_res.ok && ver_res.total_caught == 0
+
+        // 7. 509-byte unanchored `path_regex` expands beyond 512 and MUST fail closed at parse time!
+        let long_pat = std.bytes.Bytes.with_capacity(509)
+        for _i in 0u64..509u64 {
+            long_pat.push_byte(97)
+        }
+        let lp_str = long_pat.to_str() ?? ""
+        let long_row = "{\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"path_regex\",\"pattern\":\"$lp_str\"}\n"
+        let lb_code = ""
+        let _lb = parse_witnesses_jsonl(long_row) catch {
+            WitnessDecodeError { code, .. } => { lb_code = code; [] }
+        }
+        assert lb_code == "unsupported_matcher_bounds"
+
+        // 8. Maximum unsigned counter overflow detected before replay!
+        let w_max = wct_make_witness("max1111111111111", "P0", "substring", "X", "*", "Max", std.u64.MAX, 0, true)
+        assert witnesses_have_counter_overflow([w_max])
     }
 }

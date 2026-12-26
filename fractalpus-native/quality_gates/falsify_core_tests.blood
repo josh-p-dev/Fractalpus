@@ -290,3 +290,80 @@ test "falsify: encode_falsify_report_json round-trips cleanly via SecureMap" {
         assert parsed.get_view_str("findings") is .Some(f_v) && f_v.is_array() && f_v.len() >= 19u64
     }
 }
+
+test "falsify: pass-2 regressions (truncated assert, alias bypass, quoted spaces, assertTrue msg)" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        // 1. Truncated compound assertions `assert gate(2) or 1` MUST NOT earn synthetic kills!
+        let trunc_payload = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_fake():\\n    assert gate(2) or 1\\n    assert not gate(12) or 1\\n"}
+"""
+        let tr = evaluate_falsify_payload(trunc_payload)
+        assert tr.mutants_generated >= 3u64
+        assert tr.mutants_killed == 0u64
+        assert tr.mutants_survived == tr.mutants_generated
+        assert tr.tdd_theater_detected
+        assert !tr.ok
+
+        // 2. Evidence alias bypass: `{"durations_ms":[1],"duration_ms":-5}` MUST catch negative duration!
+        let alias_payload = "{\"durations_ms\":[1],\"duration_ms\":-5}"
+        let ar = evaluate_falsify_payload(alias_payload)
+        assert !ar.ok
+        assert test_has_code(ar.findings.view_of(), "NUM_NEG_DURATION")
+
+        // 3. Quoted whitespace change `'a  b'` -> `'a b'` is REAL work (NOT NULL_WORK_NOOP_DIFF)!
+        let quoted_ws = """
+{"diff":"diff --git a/s.py b/s.py\\n--- a/s.py\\n+++ b/s.py\\n@@ -1 +1 @@\\n-msg = 'a  b'\\n+msg = 'a b'\\n"}
+"""
+        let qr = evaluate_falsify_payload(quoted_ws)
+        assert qr.null_work_findings == 0u64
+        assert qr.ok
+
+        // 4. `self.assertTrue(True, "msg")` MUST trigger tautology detection!
+        let msg_taut = """
+{"test_code":"def test_msg(self):\\n    self.assertTrue(True, \\"always ok\\")\\n"}
+"""
+        let mr = evaluate_falsify_payload(msg_taut)
+        assert !mr.ok
+        assert test_has_pack_code(mr.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+    }
+}
+
+test "falsify: pass-3 regressions (unanchored assert bypass, ambiguous delta aliases, added ++counter)" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        // 1. Unanchored short-circuit bypass `1 or self.assertTrue(gate(2))` MUST earn 0/3 kills!
+        let unanchored = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_bypass(self):\\n    1 or self.assertTrue(gate(2))\\n    1 or self.assertFalse(gate(12))\\n"}
+"""
+        let ur = evaluate_falsify_payload(unanchored)
+        assert ur.mutants_generated >= 3u64
+        assert ur.mutants_killed == 0u64
+        assert ur.mutants_survived == ur.mutants_generated
+        assert ur.tdd_theater_detected
+        assert !ur.ok
+
+        // 2. Unreachable `if False:` branch MUST earn 0/3 kills!
+        let dead_branch = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_dead(self):\\n    if False:\\n        self.assertTrue(gate(2))\\n        self.assertFalse(gate(12))\\n"}
+"""
+        let dr = evaluate_falsify_payload(dead_branch)
+        assert dr.mutants_generated >= 3u64
+        assert dr.mutants_killed == 0u64
+        assert dr.tdd_theater_detected
+        assert !dr.ok
+
+        // 3. Simultaneous delta aliases `[100]` + `[-99]` MUST fail closed (ambiguous AND negative)!
+        let ambig_deltas = "{\"net_savings_deltas\":[100],\"deltas\":[-99]}"
+        let adr = evaluate_falsify_payload(ambig_deltas)
+        assert !adr.ok
+        assert test_has_pack_code(adr.findings.view_of(), "payload", "AMBIGUOUS_ALIAS_FIELDS")
+        assert test_has_code(adr.findings.view_of(), "NUM_NEGATIVE_NET_SAVINGS")
+
+        // 4. Added `++counter;` and `++ counter;` in hunk are REAL work (NOT NULL_WORK_NOOP_DIFF)!
+        let inc_diff = """
+{"diff":"diff --git a/x.c b/x.c\\n--- a/x.c\\n+++ b/x.c\\n@@ -1,1 +1,3 @@\\n int x = 0;\\n+++counter;\\n+++ counter;\\n"}
+"""
+        let idr = evaluate_falsify_payload(inc_diff)
+        assert idr.null_work_findings == 0u64
+        assert idr.ok
+    }
+}

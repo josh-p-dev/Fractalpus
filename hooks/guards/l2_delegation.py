@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
 from typing import Any
 
 from . import GuardContext, register_guard
@@ -17,7 +20,9 @@ from ._paths import (
     _classify_concern_bucket,
     _is_critical_governance_path,
     _matches_any_glob,
+    _path_is_within,
     _resolve_allowed_coordinator_dirs,
+    _resolve_target_path,
     _strip_extended_length_prefix,
     is_allowed_coordinator_path,
 )
@@ -39,6 +44,108 @@ from .topology_ceiling import (
     _is_l3_delegation_call,
     _is_strict_org_bus_law,
 )
+
+_L2_RUNTIME_CLOSEOUT_BASENAMES: frozenset[str] = frozenset({
+    "deliverable.md",
+    "done.json",
+    "shift_handoff.md",
+    "shift_handoff.json",
+})
+_L2_RUNTIME_BRIEF_SUFFIX = "_brief.md"
+
+
+def _is_l2_closeout_artifact_name(filename: str) -> bool:
+    """Return True if ``filename`` is an L2 coordinator closeout or brief artifact."""
+    low = filename.strip().lower()
+    if low in _L2_RUNTIME_CLOSEOUT_BASENAMES:
+        return True
+    return low.endswith(_L2_RUNTIME_BRIEF_SUFFIX) and len(low) > len(_L2_RUNTIME_BRIEF_SUFFIX)
+
+
+def _resolve_worktree_ops_runtime_dir(ws_root: Path | None) -> Path | None:
+    """Resolve ``paths.ops_runtime_dir`` from the main repo when ``ws_root`` is a git worktree."""
+    if ws_root is None:
+        return None
+    git_pointer = ws_root / ".git"
+    if not git_pointer.is_file():
+        return None
+    try:
+        raw = git_pointer.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    if not raw.lower().startswith("gitdir:"):
+        return None
+    gitdir_str = raw.split(":", 1)[1].strip()
+    if not gitdir_str:
+        return None
+    gitdir = _resolve_target_path(gitdir_str, ws_root)
+    if gitdir is None:
+        return None
+    # Typical git worktree pointer: <main_repo>/.git/worktrees/<slot>
+    main_repo: Path | None = None
+    for parent in (gitdir, *gitdir.parents):
+        if parent.name == ".git":
+            main_repo = parent.parent
+            break
+    if main_repo is None:
+        return None
+    cfg_path = main_repo / ".ops" / "fractalpus.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    paths_cfg = data.get("paths")
+    if not isinstance(paths_cfg, dict):
+        return None
+    raw_dir = paths_cfg.get("ops_runtime_dir")
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        return None
+    return _resolve_target_path(raw_dir, main_repo)
+
+
+def _is_allowed_l2_runtime_closeout_artifact(
+    path_str: str,
+    ws_root: Path | None,
+    allowed_dirs: list[Path],
+) -> bool:
+    """Allow L2 coordinators to write closeout/brief artifacts in external ops runtime dirs.
+
+    Repo source, test, and config files inside ``ws_root`` remain strictly blocked.
+    """
+    resolved = _resolve_target_path(path_str, ws_root)
+    if resolved is None:
+        return False
+    if ws_root is not None and _path_is_within(resolved, ws_root):
+        if not _path_is_within(resolved, ws_root / ".ops"):
+            return False
+    if not _is_l2_closeout_artifact_name(resolved.name):
+        return False
+
+    extra_dirs: list[Path] = list(allowed_dirs)
+    env_runtime = os.environ.get("FRACTALPUS_OPS_RUNTIME_DIR", "").strip()
+    if env_runtime:
+        env_resolved = _resolve_target_path(env_runtime, ws_root)
+        if env_resolved is not None and env_resolved.parent != env_resolved:
+            extra_dirs.append(env_resolved)
+    wt_runtime = _resolve_worktree_ops_runtime_dir(ws_root)
+    if wt_runtime is not None and wt_runtime.parent != wt_runtime:
+        extra_dirs.append(wt_runtime)
+
+    for runtime_dir in extra_dirs:
+        if ws_root is not None and _path_is_within(ws_root, runtime_dir):
+            continue
+        if _path_is_within(resolved, runtime_dir):
+            return True
+
+    # External slot closeout pattern: <external>/runs/<slot>/.../<closeout_artifact>
+    ancestor_parts = [part.lower() for part in resolved.parts[:-2]]
+    if "runs" in ancestor_parts:
+        return True
+    return False
 
 
 @register_guard(priority=60, phases=("PreToolUse",))
@@ -155,6 +262,8 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             for target in extracted_targets:
                 if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
                     continue
+                if _is_allowed_l2_runtime_closeout_artifact(target, ws_root, allowed_dirs):
+                    continue
                 cands = _candidate_paths(target, ws_root)
                 norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
                 if norm_target:
@@ -171,8 +280,11 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                 return _allow_response(harness)
 
         for target in extracted_targets:
-            if not is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
-                return _deny_response(build_guard_message(level, "direct_edit", target, topo), harness)
+            if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
+                continue
+            if level == "L2" and _is_allowed_l2_runtime_closeout_artifact(target, ws_root, allowed_dirs):
+                continue
+            return _deny_response(build_guard_message(level, "direct_edit", target, topo), harness)
         return _allow_response(harness)
 
     if _is_swarm_add(tool_name, args):
@@ -197,6 +309,8 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             l3_product_targets: list[str] = []
             for target in extracted_targets:
                 if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
+                    continue
+                if _is_allowed_l2_runtime_closeout_artifact(target, ws_root, allowed_dirs):
                     continue
                 cands = _candidate_paths(target, ws_root)
                 norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
@@ -244,6 +358,8 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             product_targets = []
             for target in extracted_targets:
                 if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
+                    continue
+                if _is_allowed_l2_runtime_closeout_artifact(target, ws_root, allowed_dirs):
                     continue
                 cands = _candidate_paths(target, ws_root)
                 norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()

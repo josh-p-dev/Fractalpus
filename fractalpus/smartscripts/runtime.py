@@ -1050,6 +1050,7 @@ class SmartScriptRuntime:
             and _has_live_work(receipt.step_outputs)
         )
         if not is_live_effective:
+            baseline = 0
             receipt.baseline_tokens_saved = 0
             receipt.tokens_saved_est = 0
         else:
@@ -1071,6 +1072,7 @@ class SmartScriptRuntime:
                 "effective": 1,
                 "executed_steps": executed_steps,
                 "tokens_saved_est": receipt.tokens_saved_est,
+                "baseline_measured": baseline > 0,
             }
             kwargs: dict[str, Any] = {
                 "capability_id": receipt.skill_id,
@@ -1439,17 +1441,21 @@ class SmartScriptRuntime:
             )
             return event["event_id"]
 
-        # Normalize typed dry_run=True input before any ledger invocation accounting.
-        if not dry_run and isinstance(inputs, dict) and inputs.get("dry_run") is True:
-            dry_run = True
+        # Distinguish planner dry_run (skip step execution) from typed skill input
+        # dry_run=True (e.g. stack packs forwarding --dry-run=True to preview
+        # subprocesses). Neither may emit live ledger events, earn savings, or
+        # promote skill health.
+        plan_dry_run = bool(dry_run)
+        input_dry_run = isinstance(inputs, dict) and inputs.get("dry_run") is True
+        is_dry_run = plan_dry_run or input_dry_run
 
         # Ordinary skills count preflight attempts. JIT requires a live step.
         is_jit = skill_id.lower().startswith("jit-")
-        invoked_event_id = None if dry_run or is_jit else record_invocation()
+        invoked_event_id = None if is_dry_run or is_jit else record_invocation()
 
         preflight_failure = partial(
             self._make_failure_receipt,
-            dry_run=dry_run,
+            dry_run=is_dry_run,
             t_start=t_start,
             execution_id=exec_id,
             parent_event_id=invoked_event_id,
@@ -1563,7 +1569,7 @@ class SmartScriptRuntime:
                     error_details={"reason": cond_reason, "field_path": cond.field_path},
                 )
 
-        if dry_run:
+        if plan_dry_run:
             planned_steps: list[dict[str, Any]] = []
             for step in manifest.steps:
                 context: dict[str, Any] = {
@@ -1698,7 +1704,7 @@ class SmartScriptRuntime:
             rendered_step.params = resolved_params
             result = self.execute_step(rendered_step, resolved_params, context, health_target=health_target)
             # A failed spawn consumes a retry without starting a process.
-            if is_jit and invoked_event_id is None and context.get("shell_started"):
+            if is_jit and not is_dry_run and invoked_event_id is None and context.get("shell_started"):
                 invoked_event_id = record_invocation()
             step_outputs.append(result)
             if result.get("health_veto"):
@@ -1712,6 +1718,33 @@ class SmartScriptRuntime:
                 aggregate_outputs.update(result["outputs"])
 
             if not result.get("succeeded") and not step.optional:
+                if is_dry_run:
+                    return self._make_failure_receipt(
+                        skill_id=manifest.skill_id,
+                        version=manifest.version,
+                        workflow_name=manifest.workflow_name,
+                        fallback_reason="step_failed",
+                        t_start=t_start,
+                        dry_run=True,
+                        failed_step_index=step.step_index,
+                        error_details={
+                            "exit_code": result.get("exit_code"),
+                            "error_message": result.get("error_message", ""),
+                            "stderr": result.get("stderr", ""),
+                            "step_effect": (
+                                step_effects[step.step_index]
+                                if step.step_index < len(step_effects)
+                                else None
+                            ),
+                        },
+                        step_outputs=step_outputs,
+                        outputs=aggregate_outputs,
+                        tokens_used=total_tokens,
+                        execution_id=exec_id,
+                        parent_event_id=invoked_event_id,
+                        provenance=effective_provenance,
+                        ledger_path=target_ledger,
+                    )
                 if auto_heal and self.healer is not None and (not is_jit or context.get("shell_started")):
                     from fractalpus.smartscripts.healer import StepFailureContext
 
@@ -1875,7 +1908,7 @@ class SmartScriptRuntime:
                 provenance=effective_provenance,
                 ledger_path=target_ledger,
             )
-        if is_jit and invoked_event_id is None:
+        if is_jit and not is_dry_run and invoked_event_id is None:
             return self._make_failure_receipt(
                 skill_id=manifest.skill_id,
                 version=manifest.version,
@@ -1887,7 +1920,7 @@ class SmartScriptRuntime:
                 ledger_path=target_ledger,
             )
 
-        executed_event_id = record_execution()
+        executed_event_id = None if is_dry_run else record_execution()
 
         # 7. Check postconditions
         post_ctx: dict[str, Any] = {
@@ -1902,6 +1935,23 @@ class SmartScriptRuntime:
                 violations.append(cond_reason)
 
         if violations:
+            if is_dry_run:
+                return self._make_failure_receipt(
+                    skill_id=manifest.skill_id,
+                    version=manifest.version,
+                    workflow_name=manifest.workflow_name,
+                    fallback_reason="postcondition_failed",
+                    t_start=t_start,
+                    dry_run=True,
+                    error_details={"violations": violations},
+                    step_outputs=step_outputs,
+                    outputs=aggregate_outputs,
+                    tokens_used=total_tokens,
+                    execution_id=exec_id,
+                    parent_event_id=executed_event_id or invoked_event_id,
+                    provenance=effective_provenance,
+                    ledger_path=target_ledger,
+                )
             if auto_heal and self.healer is not None and manifest.steps:
                 from fractalpus.smartscripts.healer import StepFailureContext
 
@@ -2006,20 +2056,21 @@ class SmartScriptRuntime:
             )
 
         # 8. Success receipt
-        self._update_health_on_success(
-            manifest.skill_id,
-            manifest.version,
-            manifest=manifest,
-            manifest_path=manifest_path,
-        )
+        if not is_dry_run:
+            self._update_health_on_success(
+                manifest.skill_id,
+                manifest.version,
+                manifest=manifest,
+                manifest_path=manifest_path,
+            )
         receipt = SmartScriptExecutionReceipt(
             receipt_id=uuid.uuid4().hex,
             timestamp_utc=_utc_now_iso(),
             skill_id=manifest.skill_id,
             version=manifest.version,
             workflow_name=manifest.workflow_name,
-            execution_mode="system1",
-            hit_or_miss="hit",
+            execution_mode="dry_run" if is_dry_run else "system1",
+            hit_or_miss="dry_run" if is_dry_run else "hit",
             success=True,
             healed=False,
             healed_to_version=None,
@@ -2116,9 +2167,22 @@ class SmartScriptRuntime:
         target_ledger = Path(ledger_path) if ledger_path is not None else self.ledger_path
         exec_id = uuid.uuid4().hex
         self._last_effective_event_id = None
+        replay_inputs = dict(inputs or {})
+        if replay_inputs.get("dry_run") is True:
+            return {
+                "skill_id": skill_id,
+                "execution_id": exec_id,
+                "verified": False,
+                "succeeded": False,
+                "outputs_match": False,
+                "receipt_id": None,
+                "outputs": {},
+                "ledger_path": str(target_ledger),
+                "reason": "dry_run_not_allowed_for_replay_verification",
+            }
         receipt = self.run(
             skill_id,
-            inputs or {},
+            replay_inputs,
             auto_heal=False,
             dry_run=False,
             execution_id=exec_id,
@@ -2126,7 +2190,11 @@ class SmartScriptRuntime:
             ledger_path=target_ledger,
             require_live_provenance=require_live_provenance,
         )
-        succeeded = bool(receipt.success)
+        is_live_executed = (
+            receipt.execution_mode != "dry_run"
+            and _has_live_work(receipt.step_outputs)
+        )
+        succeeded = bool(receipt.success) and is_live_executed
         if expected_outputs is None:
             outputs_match = True
         else:
@@ -2134,7 +2202,8 @@ class SmartScriptRuntime:
                 k in receipt.outputs and receipt.outputs[k] == v
                 for k, v in expected_outputs.items()
             )
-        verified = succeeded and outputs_match
+        effective_event_id = getattr(self, "_last_effective_event_id", None)
+        verified = succeeded and outputs_match and (effective_event_id is not None)
         if verified:
             verified_provenance = receipt.provenance or provenance
             verified_kwargs: dict[str, Any] = {
@@ -2142,7 +2211,7 @@ class SmartScriptRuntime:
                 "state": "verified",
                 "kind": "smartscript",
                 "execution_id": exec_id,
-                "parent_event_id": getattr(self, "_last_effective_event_id", None),
+                "parent_event_id": effective_event_id,
                 "detail": {
                     "mode": "deterministic_replay",
                     "receipt_id": receipt.receipt_id,

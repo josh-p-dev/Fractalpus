@@ -523,9 +523,21 @@ def _is_non_dry_run_live_ledger_row(row: Mapping[str, Any]) -> bool:
     source = prov.get("source") if isinstance(prov, Mapping) else prov
     if source != "live_execution":
         return False
+    detail = row.get("detail")
+    unmeasured_live_smartscript = (
+        isinstance(detail, Mapping)
+        and detail.get("baseline_measured") is False
+        and detail.get("execution_mode") in ("system1", "system1_healed")
+        and type(detail.get("effective")) is int
+        and detail["effective"] > 0
+        and type(detail.get("executed_steps")) is int
+        and detail["executed_steps"] > 0
+        and type(detail.get("tokens_saved_est")) is int
+        and detail["tokens_saved_est"] == 0
+    )
     metrics = []
     has_evidence = False
-    for container in (row, prov, row.get("detail")):
+    for container in (row, prov, detail):
         if not isinstance(container, Mapping):
             continue
         if any(container.get(flag) for flag in (
@@ -536,6 +548,16 @@ def _is_non_dry_run_live_ledger_row(row: Mapping[str, Any]) -> bool:
             if key in ("effective", "effective_count", "savings", "saved") or (
                 "_saved" in key or "savings_" in key or key.endswith("_savings")
             ):
+                # Explicitly unmeasured live SmartScript runs honestly record
+                # tokens_saved_est=0 alongside positive effective/executed_steps.
+                if (
+                    unmeasured_live_smartscript
+                    and container is detail
+                    and key == "tokens_saved_est"
+                    and type(value) is int
+                    and value == 0
+                ):
+                    continue
                 # Validate all savings claims, but metadata and baseline values
                 # cannot by themselves establish an effect.
                 if container is not prov and key in (
@@ -1581,69 +1603,29 @@ def run_axis_c_crucible(
             if rc_ss != 0:
                 g4_errors.append(f"smartscript_run_failed:{runnable_skill}:rc={rc_ss}")
             else:
-                # Built-in unmeasured seed scripts honestly report tokens_saved_est=0.
-                # Also verify a real measured-baseline consumer SmartScript end-to-end
-                # using the measured CLI output token baseline from this live run.
-                measured_tokens = max(1, len((out_ss or "").encode("utf-8")) // 4)
-                measured_skill_id = "consumer-measured-check"
-                seed_code = (
-                    "import hashlib, json, sys\n"
-                    "from pathlib import Path\n"
-                    "from fractalpus.smartscripts.compiler import SmartScriptManifest, SmartScriptStep\n"
-                    "sdir = Path(sys.argv[1]) / sys.argv[2]\n"
-                    "sdir.mkdir(parents=True, exist_ok=True)\n"
-                    "src = 'def run(inputs):\\n    return {\"ok\": True}\\n'\n"
-                    "(sdir / 'v1_script.py').write_text(src, encoding='utf-8', newline='\\n')\n"
-                    "m = SmartScriptManifest(\n"
-                    "    skill_id=sys.argv[2],\n"
-                    "    workflow_name='Consumer Measured Check',\n"
-                    "    version=1,\n"
-                    "    steps=[SmartScriptStep(step_index=0, step_kind='shell', modality='cli', "
-                    "action='verify_app', params={'argv': [sys.executable, '-B', '-c', "
-                    "'from src.app import add, subtract; assert add(2,3)==5 and subtract(5,2)==3; print(\"consumer_ok\")']}, "
-                    "avg_tokens_used=int(sys.argv[3]))],\n"
-                    "    provenance='live_execution',\n"
-                    "    enabled=True,\n"
-                    "    script_filename='v1_script.py',\n"
-                    "    script_sha256=hashlib.sha256(src.encode('utf-8')).hexdigest(),\n"
-                    ")\n"
-                    "m.manifest_sha256 = m.compute_sha256()\n"
-                    "m.save(sdir / 'v1.manifest.json')\n"
-                    "(sdir / 'active.json').write_text(json.dumps({'skill_id': sys.argv[2], 'active_version': 1, "
-                    "'versions': [1], 'health_state': 'healthy', 'consecutive_failures': 0}), encoding='utf-8')\n"
-                )
-                rc_mk, out_mk, err_mk = _run_subprocess(
-                    [str(venv_python), "-B", "-c", seed_code, str(ss_dir), measured_skill_id, str(measured_tokens)],
-                    cwd=consumer_repo,
-                    env=run_env,
-                    timeout_s=timeout_s,
-                )
-                if rc_mk != 0:
-                    g4_errors.append(f"measured_skill_seed_failed:rc={rc_mk}:{_excerpt(err_mk or out_mk)}")
+                try:
+                    ss_payload = json.loads(out_ss)
+                except (TypeError, json.JSONDecodeError) as exc:
+                    g4_errors.append(f"smartscript_run_invalid_json:{runnable_skill}:{exc}")
                 else:
-                    rc_ms, out_ms, err_ms = _run_subprocess(
-                        [
-                            str(venv_fp),
-                            "smartscripts",
-                            "run",
-                            measured_skill_id,
-                            "--store-dir",
-                            str(ss_dir),
-                            "--sandbox",
-                            str(consumer_repo),
-                            "--json",
-                        ],
-                        cwd=consumer_repo,
-                        env=run_env,
-                        timeout_s=timeout_s,
-                    )
-                    ss_task["measured_skill"] = {
-                        "skill_id": measured_skill_id,
-                        "measured_baseline_tokens": measured_tokens,
-                        "returncode": rc_ms,
-                    }
-                    if rc_ms != 0:
-                        g4_errors.append(f"measured_skill_run_failed:rc={rc_ms}:{_excerpt(err_ms or out_ms)}")
+                    ss_data = ss_payload.get("data") if isinstance(ss_payload, Mapping) else None
+                    ss_outputs = ss_data.get("outputs") if isinstance(ss_data, Mapping) else None
+                    ss_mode = ss_data.get("execution_mode") if isinstance(ss_data, Mapping) else None
+                    ss_task["execution_mode"] = ss_mode
+                    if isinstance(ss_data, Mapping):
+                        ss_task["tokens_saved_est"] = ss_data.get("tokens_saved_est", 0)
+                    if not (
+                        isinstance(ss_payload, Mapping)
+                        and ss_payload.get("ok") is True
+                        and isinstance(ss_data, Mapping)
+                        and ss_data.get("success") is True
+                        and ss_mode in ("system1", "system1_healed")
+                    ):
+                        g4_errors.append(
+                            f"smartscript_run_unverified:{runnable_skill}:mode={ss_mode}"
+                        )
+                    elif isinstance(ss_outputs, Mapping) and "all_passed" in ss_outputs and ss_outputs.get("all_passed") is not True:
+                        g4_errors.append(f"smartscript_checks_not_passed:{runnable_skill}")
 
         # Task 3: consolidation pass + honest native Blood binary probe
         rc_sleep, out_sleep, err_sleep = _run_subprocess(

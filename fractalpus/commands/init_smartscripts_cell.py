@@ -6,18 +6,20 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import os
 import sys
 import time
 import urllib.error
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from fractalpus.commands import CommandSpec, upgrade_cmd
 from fractalpus.commands.cli_cells import init_cell
 from fractalpus.commands.cli_cells._shared import (
     _cli_attr,
     _try_load_migrations_module,
+    get_cli_module,
 )
 
 _NO_SMARTSCRIPTS_HELP = "Skip Default-ON universal + stack SmartScript seeding."
@@ -70,6 +72,78 @@ def _is_checksum_mismatch(reason: str, exc: BaseException | None = None) -> bool
     if any(token in lowered for token in _TRANSPORT_ERROR_TOKENS):
         return False
     return any(token in lowered for token in _CHECKSUM_MISMATCH_TOKENS)
+
+
+def _format_checksum_mismatch_payload(
+    *,
+    target_tag: str,
+    reason: str,
+    binary_path: Any = None,
+    expected_sha256: Any = None,
+    actual_sha256: Any = None,
+) -> dict[str, Any]:
+    path_str = str(binary_path or "")
+    expected_str = str(expected_sha256) if expected_sha256 else None
+    actual_str = str(actual_sha256) if actual_sha256 else None
+    reason_str = str(reason or "checksum mismatch")
+    parts = [reason_str]
+    if path_str:
+        parts.append(f"path={path_str}")
+    if expected_str:
+        parts.append(f"expected_sha256={expected_str}")
+    if actual_str:
+        parts.append(f"actual_sha256={actual_str}")
+    payload: dict[str, Any] = {
+        "native_binaries_refresh": "blocked_checksum_mismatch",
+        "native_binaries_tag": target_tag,
+        "native_binaries_warning": " | ".join(parts),
+        "native_binaries_path": path_str,
+        "expected_sha256": expected_str,
+        "actual_sha256": actual_str,
+    }
+    return payload
+
+
+@contextlib.contextmanager
+def _bounded_day0_contention_scan(
+    day0_deadline: float,
+    *,
+    reserve_seconds: float = 0.5,
+) -> Iterator[None]:
+    """Bound ``init_cell``'s optional contention scan to the remaining Day-0 deadline."""
+    cli_mod = get_cli_module()
+    cli_dict = getattr(cli_mod, "__dict__", None) if cli_mod is not None else None
+    had_cli_override = isinstance(cli_dict, dict) and "_run_init_contention_scan" in cli_dict
+    orig_cli_fn = cli_dict.get("_run_init_contention_scan") if had_cli_override else None
+    orig_cell_fn = init_cell._run_init_contention_scan
+
+    def _make_bounded(target_fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _bounded(
+            repo_dir: Path,
+            *,
+            timeout_s: float = 4.5,
+            top_n: int = 5,
+            **kwargs: Any,
+        ) -> str | None:
+            remaining = day0_deadline - time.monotonic() - reserve_seconds
+            if remaining <= 0.0:
+                return None
+            capped_timeout = min(float(timeout_s), remaining)
+            if capped_timeout <= 0.0:
+                return None
+            return target_fn(repo_dir, timeout_s=capped_timeout, top_n=top_n, **kwargs)
+
+        return _bounded
+
+    init_cell._run_init_contention_scan = _make_bounded(orig_cell_fn)
+    if had_cli_override and callable(orig_cli_fn) and cli_mod is not None:
+        setattr(cli_mod, "_run_init_contention_scan", _make_bounded(orig_cli_fn))
+    try:
+        yield
+    finally:
+        init_cell._run_init_contention_scan = orig_cell_fn
+        if had_cli_override and cli_mod is not None:
+            setattr(cli_mod, "_run_init_contention_scan", orig_cli_fn)
 
 
 def _maybe_auto_install_native_binary(
@@ -130,11 +204,16 @@ def _maybe_auto_install_native_binary(
             getattr(vr, "tampered", False)
             or _is_checksum_mismatch(str(getattr(vr, "reason", "") or ""))
         ):
-            return {
-                "native_binaries_refresh": "blocked_checksum_mismatch",
-                "native_binaries_tag": target_tag,
-                "native_binaries_warning": str(getattr(vr, "reason", "") or "checksum mismatch"),
-            }
+            vr_binary_path = getattr(vr, "binary_path", None) or (
+                str(existing_path) if existing_path is not None else ""
+            )
+            return _format_checksum_mismatch_payload(
+                target_tag=target_tag,
+                reason=str(getattr(vr, "reason", "") or "checksum mismatch"),
+                binary_path=vr_binary_path,
+                expected_sha256=getattr(vr, "expected_sha256", None),
+                actual_sha256=getattr(vr, "actual_sha256", None),
+            )
 
         if not allow_network:
             return {
@@ -180,11 +259,13 @@ def _maybe_auto_install_native_binary(
             )
     if not ok:
         if tampered or _is_checksum_mismatch(reason):
-            return {
-                "native_binaries_refresh": "blocked_checksum_mismatch",
-                "native_binaries_tag": target_tag,
-                "native_binaries_warning": reason or "checksum mismatch",
-            }
+            return _format_checksum_mismatch_payload(
+                target_tag=target_tag,
+                reason=reason or "checksum mismatch",
+                binary_path=binary_path,
+                expected_sha256=getattr(result, "expected_sha256", None),
+                actual_sha256=getattr(result, "actual_sha256", None),
+            )
         return {
             "native_binaries_refresh": "warn_offline_fallback",
             "native_binaries_tag": target_tag,
@@ -272,10 +353,19 @@ def _seed_repos_for_upgrade(
 
 def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
     """Run ``fractalpus init`` and seed Default-ON SmartScripts unless disabled."""
-    day0_deadline = time.monotonic() + _DAY0_BUDGET_SECONDS
-    setattr(args, "_day0_deadline", day0_deadline)
+    raw_deadline = getattr(args, "_day0_deadline", None)
+    if (
+        isinstance(raw_deadline, (int, float))
+        and not isinstance(raw_deadline, bool)
+        and math.isfinite(float(raw_deadline))
+    ):
+        day0_deadline = float(raw_deadline)
+    else:
+        day0_deadline = time.monotonic() + _DAY0_BUDGET_SECONDS
+        setattr(args, "_day0_deadline", day0_deadline)
     base_init = _cli_attr("cmd_init", init_cell.cmd_init)
-    rc = int(base_init(args))
+    with _bounded_day0_contention_scan(day0_deadline):
+        rc = int(base_init(args))
     if rc == 0:
         allow_network = bool(
             getattr(args, "install_native", False)
@@ -330,10 +420,10 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
                 f"[SmartScripts] seeded {total} universal+stack script(s) "
                 f"(universal={univ_len}, stacks={stacks_str})"
             )
+        remaining_budget = max(0.0, day0_deadline - time.monotonic())
         try:
             from fractalpus.octopus_bootstrap import awaken_repo_day0
 
-            remaining_budget = max(0.25, day0_deadline - time.monotonic())
             day0_result = awaken_repo_day0(repo_dir, budget_seconds=remaining_budget)
         except Exception as exc:
             print(f"[WARN] Day-0 awakening skipped: {exc}", file=sys.stderr)

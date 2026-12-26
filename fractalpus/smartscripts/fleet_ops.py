@@ -664,7 +664,7 @@ def _fleet_seed_create_epic_tree(
     assert root is not None
 
     subs = [str(s) for s in (sub_issue_titles or [])]
-    lbls = [str(l) for l in (labels or [])]
+    lbls = [str(lbl) for lbl in (labels or [])]
     planned = [f"create epic: {epic_title} labels={lbls}"] + [f"create sub-issue: {s}" for s in subs]
 
     if dry_run:
@@ -1060,21 +1060,93 @@ def _resolve_pre_pr_pytest_targets(
     return resolved
 
 
+_PYTEST_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".ops",
+        ".venv",
+        "venv",
+        "env",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        "build",
+        "dist",
+        "target",
+        "site-packages",
+    }
+)
+_WINDOWS_VALID_EXEC_EXTS: frozenset[str] = frozenset({".exe", ".cmd", ".bat", ".com"})
+_ISOLATED_PYTEST_RUNNER_CODE = (
+    "import pytest, sys; "
+    "repo_root = sys.argv.pop(1); "
+    "sys.path.append(repo_root); "
+    "raise SystemExit(pytest.main(sys.argv[1:]))"
+)
+
+
+def _is_within_path(candidate: Path, parent: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(parent.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_in_consumer_venv(candidate: Path, abs_root: Path) -> bool:
+    return any(_is_within_path(candidate, abs_root / v) for v in (".venv", "venv"))
+
+
+def _is_valid_executable_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if os.name == "nt":
+        raw_pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        env_exts = {
+            ext.strip().lower()
+            for ext in raw_pathext.split(";")
+            if ext.strip().startswith(".")
+        }
+        allowed = (env_exts & _WINDOWS_VALID_EXEC_EXTS) or _WINDOWS_VALID_EXEC_EXTS
+        return path.suffix.lower() in allowed
+    return os.access(path, os.X_OK)
+
+
 def _has_python_tests(root: Path) -> bool:
-    """Return True if a consumer repo has discoverable Python pytest files."""
-    tests_dir = root / "tests"
-    if tests_dir.is_dir():
-        for pattern in ("test_*.py", "*_test.py"):
-            if any(tests_dir.rglob(pattern)):
+    """Return True if a consumer repo has discoverable Python pytest files (including nested layouts)."""
+    for _dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _PYTEST_SCAN_SKIP_DIRS and not d.endswith(".egg-info")
+        ]
+        for fname in filenames:
+            if (fname.startswith("test_") and fname.endswith(".py")) or fname.endswith("_test.py"):
                 return True
-    for pattern in ("test_*.py", "*_test.py"):
-        if any(p.is_file() for p in root.glob(pattern)):
-            return True
     return False
 
 
+def _has_installed_pytest(root: Path) -> bool:
+    """Return True iff the active interpreter has an installed ``pytest`` not spoofed by consumer root."""
+    spec = importlib.util.find_spec("pytest")
+    if spec is None:
+        return False
+    origin = getattr(spec, "origin", None)
+    if origin:
+        resolved_origin = Path(origin).resolve()
+        abs_root = root.resolve()
+        if _is_within_path(resolved_origin, abs_root) and not _is_in_consumer_venv(resolved_origin, abs_root):
+            return False
+    return True
+
+
 def _resolve_external_pytest_bin(root: Path) -> str | None:
-    """Locate a platform-native ``pytest`` executable in the consumer repo's virtualenv or on ``PATH``."""
+    """Locate a verified platform-native ``pytest`` executable in the repo venv or on ``PATH``."""
     abs_root = root.resolve()
     rel_candidates = (
         (
@@ -1088,13 +1160,15 @@ def _resolve_external_pytest_bin(root: Path) -> str | None:
     for venv_name in (".venv", "venv"):
         for rel in rel_candidates:
             cand = (abs_root / venv_name / rel).resolve()
-            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+            if _is_valid_executable_file(cand):
                 return str(cand)
     found = shutil.which("pytest")
     if not found:
         return None
     resolved = Path(found).resolve()
-    if resolved.is_file() and (os.name == "nt" or os.access(resolved, os.X_OK)):
+    if _is_within_path(resolved, abs_root) and not _is_in_consumer_venv(resolved, abs_root):
+        return None
+    if _is_valid_executable_file(resolved):
         return str(resolved)
     return None
 
@@ -1104,29 +1178,23 @@ def _build_pytest_command(
     resolved_targets: list[str],
     *,
     has_xdist_fn: Callable[[], bool],
-) -> list[str]:
-    """Build a portable pytest invocation that fails closed when no runner is available."""
-    if importlib.util.find_spec("pytest") is not None:
-        if resolved_targets and has_xdist_fn() and len(resolved_targets) > 1:
-            return [
-                sys.executable,
-                "-B",
-                "-m",
-                "pytest",
-                "-n",
-                "auto",
-                "--dist",
-                "worksteal",
-                "-p",
-                "no:cacheprovider",
-                "-q",
-                *resolved_targets,
-            ]
+) -> list[str] | None:
+    """Build a spoof-resistant pytest invocation, or ``None`` when no verified runner exists."""
+    abs_root = str(root.resolve())
+    if _has_installed_pytest(root):
+        extra = (
+            ["-n", "auto", "--dist", "worksteal"]
+            if (resolved_targets and has_xdist_fn() and len(resolved_targets) > 1)
+            else []
+        )
         return [
             sys.executable,
+            "-I",
             "-B",
-            "-m",
-            "pytest",
+            "-c",
+            _ISOLATED_PYTEST_RUNNER_CODE,
+            abs_root,
+            *extra,
             "-p",
             "no:cacheprovider",
             "-q",
@@ -1139,23 +1207,15 @@ def _build_pytest_command(
             pytest_bin,
             "-p",
             "no:cacheprovider",
+            "-o",
+            "pythonpath=.",
             "-q",
             *resolved_targets,
         ]
 
-    # Fail closed: when Python tests exist but no pytest runner is installed,
-    # invoke sys.executable -m pytest so verification fails honestly instead of
-    # silently skipping tests and reporting all_passed=True.
-    return [
-        sys.executable,
-        "-B",
-        "-m",
-        "pytest",
-        "-p",
-        "no:cacheprovider",
-        "-q",
-        *resolved_targets,
-    ]
+    # Fail closed: NEVER fall back to bare `python -m pytest` in consumer cwd,
+    # where a local `pytest.py` could spoof imports and exit 0 without running tests.
+    return None
 
 
 def _detect_consumer_test_checks(
@@ -1174,7 +1234,8 @@ def _detect_consumer_test_checks(
             resolved_targets,
             has_xdist_fn=has_xdist_fn,
         )
-        test_checks.append(("pytest", pytest_cmd))
+        # Empty cmd list signals explicitly unavailable pytest runner (fails closed).
+        test_checks.append(("pytest", pytest_cmd if pytest_cmd is not None else []))
 
     pkg_json = root / "package.json"
     if pkg_json.is_file():
@@ -1309,18 +1370,33 @@ def _fleet_pre_pr_checks(
             "checks_passed": True,
             "all_passed": True,
             "dry_run": True,
-            "planned_actions": [" ".join(cmd) for _name, cmd in checks],
+            "planned_actions": [
+                " ".join(cmd) if cmd else f"{name}:<runner-unavailable>"
+                for name, cmd in checks
+            ],
         }
 
     def _execute_check(name: str, cmd: list[str]) -> tuple[str, list[str], int, str, str, float]:
         t0 = time.monotonic()
+        if name == "pytest" and not cmd:
+            return (
+                name,
+                [],
+                127,
+                "",
+                "pytest_runner_unavailable: Python tests were detected in repository, "
+                "but no verified pytest executable was found in the active interpreter, "
+                ".venv/venv, or PATH.",
+                0.0,
+            )
         if name == "pytest" and cmd and cmd[0] != sys.executable:
             abs_root = root.resolve()
             check_env = {
-                **os.environ,
-                "PYTHONPATH": str(abs_root),
-                "PYTHONDONTWRITEBYTECODE": "1",
+                k: v
+                for k, v in os.environ.items()
+                if k.upper() != "PYTHONPATH"
             }
+            check_env["PYTHONDONTWRITEBYTECODE"] = "1"
             rc, out, err_txt = _run_cmd(cmd, cwd=abs_root, timeout_s=120.0, env=check_env)
         else:
             rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=120.0)

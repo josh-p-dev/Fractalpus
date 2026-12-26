@@ -86,7 +86,9 @@ priv fn cli_split_lines(raw: str) -> Vec<str> needs {} {
             let line: str = cur.to_str() ?? ""
             lines.push(move line)
             cur = std.bytes.Bytes.new()
-        } else if b != 13u8 {
+        } else if b == 13u8 && i + 1u64 < raw.len() && raw.byte(i + 1u64) == 10u8 {
+            // Strip CR only as part of CRLF line terminator.
+        } else {
             cur.push_byte(b)
         }
     }

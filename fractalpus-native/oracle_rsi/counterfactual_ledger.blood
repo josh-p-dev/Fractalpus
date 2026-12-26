@@ -169,41 +169,42 @@ priv fn is_comment_only_trimmed(t: str) -> bool {
     str_starts_with(t, "#") || str_starts_with(t, "//")
 }
 
-priv fn utf8_lt(a: str, b: str) -> bool {
-    let alen = a.len()
-    let blen = b.len()
-    let limit = if alen < blen { alen } else { blen }
+priv fn strip_inline_comment(s: str) -> str {
+    let n = s.len()
+    let in_dquote = false
+    let in_squote = false
+    let escaped = false
     loop (i: u64 = 0u64) {
-        if i >= limit {
-            break
-        }
-        let ab = a.byte(i)
-        let bb = b.byte(i)
-        if ab != bb {
-            return ab < bb
-        }
-        continue(i + 1u64)
-    }
-    alen < blen
-}
-
-priv fn sort_str_vec(mut xs: Vec<str>) {
-    let n = xs.len()
-    loop (i: u64 = 1u64) {
         if i >= n {
-            break
+            break s.trim()
         }
-        loop (j: u64 = i) {
-            if j == 0u64 {
-                break
+        let b = s.byte(i)
+        if in_dquote {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_dquote = false
             }
-            if utf8_lt(xs[j], xs[j - 1u64]) {
-                let tmp = xs[j].clone()
-                xs[j] = xs[j - 1u64].clone()
-                xs[j - 1u64] = tmp
-                continue(j - 1u64)
+        } else if in_squote {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 39u8 {
+                in_squote = false
             }
-            break
+        } else {
+            if b == 34u8 {
+                in_dquote = true
+            } else if b == 39u8 {
+                in_squote = true
+            } else if b == 35u8 {
+                break ledger_slice_owned(s, 0u64, i).trim()
+            } else if b == 47u8 && i + 1u64 < n && s.byte(i + 1u64) == 47u8 {
+                break ledger_slice_owned(s, 0u64, i).trim()
+            }
         }
         continue(i + 1u64)
     }
@@ -263,7 +264,10 @@ priv fn extract_executable_lines(raw_lines: Vec<str>) -> Vec<str> {
                 in_sq = true
                 break
             }
-            exec.push(trimmed.clone())
+            let code_only = strip_inline_comment(trimmed)
+            if !code_only.is_empty() {
+                exec.push(code_only)
+            }
             break
         }
         continue(i + 1u64)
@@ -330,17 +334,8 @@ pub fn is_null_or_comment_diff(diff_text: str) -> bool {
         if added_exec.len() == 0u64 && removed_exec.len() == 0u64 {
             return true
         }
-        if added_exec.len() == removed_exec.len() {
-            if str_vecs_equal(added_exec, removed_exec) {
-                return true
-            }
-            let sa = added_exec.clone()
-            let sr = removed_exec.clone()
-            sort_str_vec(mut sa)
-            sort_str_vec(mut sr)
-            if str_vecs_equal(sa, sr) {
-                return true
-            }
+        if added_exec.len() == removed_exec.len() && str_vecs_equal(added_exec, removed_exec) {
+            return true
         }
         return false
     }
@@ -1056,6 +1051,10 @@ pub struct SignedSavings {
     pub net_saved_ms: f64,
     pub net_tokens_saved: i64,
     pub net_usd_saved: f64,
+    priv saved_ms_sum: f64,
+    priv saved_ms_comp: f64,
+    priv usd_saved_sum: f64,
+    priv usd_saved_comp: f64,
     pub observations: u64,
     pub negative_observations: u64,
     pub non_finite_rejected: u64,
@@ -1068,12 +1067,47 @@ pub fn SignedSavings.new() -> SignedSavings {
         net_saved_ms: 0.0,
         net_tokens_saved: 0i64,
         net_usd_saved: 0.0,
+        saved_ms_sum: 0.0,
+        saved_ms_comp: 0.0,
+        usd_saved_sum: 0.0,
+        usd_saved_comp: 0.0,
         observations: 0u64,
         negative_observations: 0u64,
         non_finite_rejected: 0u64,
         net_positive: false,
         reject_reason: "no_observations",
     }
+}
+
+@derive(Copy)
+priv struct NeumaierStep {
+    sum: f64,
+    comp: f64,
+    total: f64,
+}
+
+priv fn neumaier_add(sum: f64, comp: f64, x: f64) -> Option<NeumaierStep> {
+    let t = sum + x
+    if !std.f64.is_finite(t) {
+        return .None
+    }
+    let abs_sum = if sum < 0.0 { -sum } else { sum }
+    let abs_x = if x < 0.0 { -x } else { x }
+    let delta_c = if abs_sum >= abs_x {
+        (sum - t) + x
+    } else {
+        (x - t) + sum
+    }
+    let next_comp = comp + delta_c
+    let total = t + next_comp
+    if !std.f64.is_finite(delta_c) || !std.f64.is_finite(next_comp) || !std.f64.is_finite(total) {
+        return .None
+    }
+    .Some(NeumaierStep {
+        sum: if t == 0.0 { 0.0 } else { t },
+        comp: if next_comp == 0.0 { 0.0 } else { next_comp },
+        total: if total == 0.0 { 0.0 } else { total },
+    })
 }
 
 priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
@@ -1119,9 +1153,12 @@ pub fn SignedSavings.record(mut s: SignedSavings, obs: SavingsObservation) {
         recompute_savings_status(mut s)
         return
     }
-    let next_ms = s.net_saved_ms + obs.saved_ms
-    let next_usd = s.net_usd_saved + obs.usd_saved
-    if !std.f64.is_finite(next_ms) || !std.f64.is_finite(next_usd) {
+    let .Some(ms_step) = neumaier_add(s.saved_ms_sum, s.saved_ms_comp, obs.saved_ms) else {
+        s.non_finite_rejected = s.non_finite_rejected + 1u64
+        recompute_savings_status(mut s)
+        return
+    }
+    let .Some(usd_step) = neumaier_add(s.usd_saved_sum, s.usd_saved_comp, obs.usd_saved) else {
         s.non_finite_rejected = s.non_finite_rejected + 1u64
         recompute_savings_status(mut s)
         return
@@ -1132,9 +1169,13 @@ pub fn SignedSavings.record(mut s: SignedSavings, obs: SavingsObservation) {
         s.reject_reason = "i64_token_overflow"
         return
     }
-    s.net_saved_ms = next_ms
+    s.saved_ms_sum = ms_step.sum
+    s.saved_ms_comp = ms_step.comp
+    s.net_saved_ms = ms_step.total
+    s.usd_saved_sum = usd_step.sum
+    s.usd_saved_comp = usd_step.comp
+    s.net_usd_saved = usd_step.total
     s.net_tokens_saved = next_tokens
-    s.net_usd_saved = next_usd
     s.observations = s.observations + 1u64
     if obs.saved_ms < 0.0 || obs.tokens_saved < 0i64 || obs.usd_saved < 0.0 {
         s.negative_observations = s.negative_observations + 1u64
@@ -1404,6 +1445,7 @@ pub struct LedgerVisibilityReport {
     pub fake_effective_rejected: u64,
     pub distinct_kinds: u64,
     pub kind_counts: std.SecureMap<str, u64>,
+    pub audit_error: str,
 }
 
 priv fn has_disqualifying_flag_in_map(m: std.SecureMap<str, std.json.Value>) -> bool {
@@ -1535,7 +1577,181 @@ priv fn is_zero_finding_inflation(m: std.SecureMap<str, std.json.Value>) -> bool
         && !blocked
 }
 
-pub fn audit_capability_ledger_jsonl(jsonl: str) -> Option<LedgerVisibilityReport> needs { std.sys.Random } {
+priv struct EffectiveClaimDecode {
+    claims_effective: bool,
+    error_reason: str,
+}
+
+priv fn strict_parse_nonneg_u64_value(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            if !is_ascii_int_text(value.text) {
+                return .None
+            }
+            if value.text.byte(0u64) == 45u8 {
+                return .None
+            }
+            v.as_u64()
+        }
+        _ => .None,
+    }
+}
+
+priv fn decode_effective_claim(ev: std.SecureMap<str, std.json.Value>) -> EffectiveClaimDecode {
+    let state = ""
+    if ev.get_view_str("state") is .Some(sv) {
+        match sv {
+            .Null => {}
+            .Str { value } => {
+                state = value.clone()
+            }
+            _ => {
+                return EffectiveClaimDecode {
+                    claims_effective: false,
+                    error_reason: "malformed_effective_claim",
+                }
+            }
+        }
+    }
+
+    let has_eff_bool = false
+    let eff_bool = false
+    let has_eff_num = false
+    let eff_num = 0u64
+    if ev.get_view_str("effective") is .Some(ev_val) {
+        match ev_val {
+            .Null => {}
+            .Bool { value } => {
+                has_eff_bool = true
+                eff_bool = value
+            }
+            .Number { .. } => {
+                let .Some(u) = strict_parse_nonneg_u64_value(ev_val) else {
+                    return EffectiveClaimDecode {
+                        claims_effective: false,
+                        error_reason: "malformed_effective_claim",
+                    }
+                }
+                has_eff_num = true
+                eff_num = u
+            }
+            _ => {
+                return EffectiveClaimDecode {
+                    claims_effective: false,
+                    error_reason: "malformed_effective_claim",
+                }
+            }
+        }
+    }
+
+    let has_eff_count = false
+    let eff_count = 0u64
+    if ev.get_view_str("effective_count") is .Some(ec_val) {
+        match ec_val {
+            .Null => {}
+            .Number { .. } => {
+                let .Some(u) = strict_parse_nonneg_u64_value(ec_val) else {
+                    return EffectiveClaimDecode {
+                        claims_effective: false,
+                        error_reason: "malformed_effective_claim",
+                    }
+                }
+                has_eff_count = true
+                eff_count = u
+            }
+            _ => {
+                return EffectiveClaimDecode {
+                    claims_effective: false,
+                    error_reason: "malformed_effective_claim",
+                }
+            }
+        }
+    }
+
+    if has_eff_bool && has_eff_count {
+        if (eff_bool && eff_count == 0u64) || (!eff_bool && eff_count > 0u64) {
+            return EffectiveClaimDecode {
+                claims_effective: false,
+                error_reason: "conflicting_effective_claim",
+            }
+        }
+    }
+    if has_eff_num && has_eff_count && eff_num != eff_count {
+        return EffectiveClaimDecode {
+            claims_effective: false,
+            error_reason: "conflicting_effective_claim",
+        }
+    }
+
+    let state_claims = state == "effective"
+    let explicit_false = (has_eff_bool && !eff_bool)
+        || (has_eff_num && eff_num == 0u64)
+        || (has_eff_count && eff_count == 0u64)
+    if state_claims && explicit_false {
+        return EffectiveClaimDecode {
+            claims_effective: false,
+            error_reason: "conflicting_effective_claim",
+        }
+    }
+
+    let claims = state_claims
+        || (has_eff_bool && eff_bool)
+        || (has_eff_num && eff_num > 0u64)
+        || (has_eff_count && eff_count > 0u64)
+    EffectiveClaimDecode {
+        claims_effective: claims,
+        error_reason: "",
+    }
+}
+
+priv fn validate_event_scope_keys(
+    ev: std.SecureMap<str, std.json.Value>,
+    mut scope_cand: str,
+    mut scope_base: str,
+    mut scope_hyp: str,
+) -> Option<str> needs { std.sys.Random } {
+    if validate_scope_key(ev, "candidate_digest", mut scope_cand) is .Some(reason) {
+        return .Some(reason)
+    }
+    if validate_scope_key(ev, "candidate_id", mut scope_cand) is .Some(reason) {
+        return .Some(reason)
+    }
+    if validate_scope_key(ev, "baseline_digest", mut scope_base) is .Some(reason) {
+        return .Some(reason)
+    }
+    if validate_scope_key(ev, "hypothesis_id", mut scope_hyp) is .Some(reason) {
+        return .Some(reason)
+    }
+    if ev.get_view_str("detail") is .Some(dv) {
+        let dm_opt = try {
+            val_to_secure_map(dv)?
+        } catch {
+            std.sys.IoError { .. } => return .Some("secure_map_io_error"),
+        }
+        if dm_opt is .Some(dm) {
+            if validate_scope_key(dm, "candidate_digest", mut scope_cand) is .Some(reason) {
+                return .Some(reason)
+            }
+            if validate_scope_key(dm, "candidate_id", mut scope_cand) is .Some(reason) {
+                return .Some(reason)
+            }
+            if validate_scope_key(dm, "baseline_digest", mut scope_base) is .Some(reason) {
+                return .Some(reason)
+            }
+            if validate_scope_key(dm, "hypothesis_id", mut scope_hyp) is .Some(reason) {
+                return .Some(reason)
+            }
+        }
+    }
+    .None
+}
+
+priv fn audit_capability_ledger_jsonl_scoped(
+    jsonl: str,
+    expected_cand: str,
+    expected_base: str,
+    expected_hyp: str,
+) -> Option<LedgerVisibilityReport> needs { std.sys.Random } {
     let counts = try {
         std.SecureMap.new<str, u64>()?
     } catch {
@@ -1547,6 +1763,11 @@ pub fn audit_capability_ledger_jsonl(jsonl: str) -> Option<LedgerVisibilityRepor
     let effective_accepted = 0u64
     let fake_effective_rejected = 0u64
     let distinct_kinds = 0u64
+    let audit_error = ""
+
+    let scope_cand = expected_cand.clone()
+    let scope_base = expected_base.clone()
+    let scope_hyp = expected_hyp.clone()
 
     let cleaned = strip_utf8_bom_ledger(jsonl)
     let lines = split_lines_owned(cleaned)
@@ -1577,6 +1798,7 @@ pub fn audit_capability_ledger_jsonl(jsonl: str) -> Option<LedgerVisibilityRepor
             malformed_lines = malformed_lines + 1u64
             continue(i + 1u64)
         }
+
         let kind = smap_get_str(ev, "kind") ?? ""
         let prev: u64 = 0u64
         if counts.get_view_str(kind) is .Some(v) {
@@ -1587,15 +1809,38 @@ pub fn audit_capability_ledger_jsonl(jsonl: str) -> Option<LedgerVisibilityRepor
         counts.insert(kind, prev + 1u64)
         ingested_events = ingested_events + 1u64
 
-        let state = smap_get_str(ev, "state") ?? ""
-        let eff_bool = smap_get_bool(ev, "effective") ?? false
-        let eff_count = strict_parse_u64_default0(ev, "effective_count")
-        let claims_effective = state == "effective" || eff_bool || eff_count > 0u64
+        // Unconditional recursive carryover, provenance, and candidate-scope checks on every event.
+        let carryover_err = check_carryover_value(ev_val, 0u64)
+        if carryover_err is .Some(reason) {
+            if audit_error.is_empty() {
+                audit_error = reason.clone()
+            }
+        }
+        let prov_err = check_provenance_value(ev_val, 0u64)
+        if prov_err is .Some(reason) {
+            if audit_error.is_empty() {
+                audit_error = reason.clone()
+            }
+        }
+        let scope_err = validate_event_scope_keys(ev, mut scope_cand, mut scope_base, mut scope_hyp)
+        if scope_err is .Some(reason) {
+            if audit_error.is_empty() {
+                audit_error = reason.clone()
+            }
+        }
 
-        if claims_effective {
+        let eff_dec = decode_effective_claim(ev)
+        if !eff_dec.error_reason.is_empty() {
+            if audit_error.is_empty() {
+                audit_error = eff_dec.error_reason.clone()
+            }
+            fake_effective_rejected = fake_effective_rejected + 1u64
+        } else if eff_dec.claims_effective {
             if is_zero_finding_inflation(ev)
                 || provenance_non_live_in_map(ev)
-                || check_provenance_value(ev_val, 0u64).is_some()
+                || carryover_err.is_some()
+                || prov_err.is_some()
+                || scope_err.is_some()
             {
                 fake_effective_rejected = fake_effective_rejected + 1u64
             } else {
@@ -1614,7 +1859,12 @@ pub fn audit_capability_ledger_jsonl(jsonl: str) -> Option<LedgerVisibilityRepor
         fake_effective_rejected: fake_effective_rejected,
         distinct_kinds: distinct_kinds,
         kind_counts: counts,
+        audit_error: audit_error,
     })
+}
+
+pub fn audit_capability_ledger_jsonl(jsonl: str) -> Option<LedgerVisibilityReport> needs { std.sys.Random } {
+    audit_capability_ledger_jsonl_scoped(jsonl, "", "", "")
 }
 
 // =========================================================================
@@ -1803,7 +2053,7 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
         "diff --git a/foo.py b/foo.py\nindex 111..222 100644\n",
         "--- a/foo.py\n+++ b/foo.py\n@@ -1,2 +1,2 @@\n",
         "--- a/a.rs\n+++ b/a.rs\n@@ -1,1 +1,1 @@\n-let x = 1\n+let x = 1\n",
-        "--- a/b.rs\n+++ b/b.rs\n@@ -1,2 +1,2 @@\n-let a = 1\n-let b = 2\n+let b = 2\n+let a = 1\n",
+        "--- a/b.rs\n+++ b/b.rs\n@@ -1,2 +1,2 @@\n-let a = 1\n-let b = 2\n+  let a = 1 // unchanged\n+  let b = 2 // unchanged\n",
         "--- a/c.py\n+++ b/c.py\n@@ -1,1 +1,1 @@\n-   return 0   \n+return 0\n",
         "--- a/d.py\n+++ b/d.py\n@@ -1,2 +1,2 @@\n-\n+\n",
         "--- a/e.py\n+++ b/e.py\n@@ -1,2 +1,2 @@\n-   \n+\t\n",
@@ -2022,13 +2272,40 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
         poisoned_total = poisoned_total + 1u64
         let ss = evaluate_savings_json(savings_payloads[i])
         let totals_ok = if i == 0u64 {
-            ss.net_saved_ms < -9997.0 && ss.net_saved_ms > -9999.0
+            ss.net_saved_ms < -9997.9 && ss.net_saved_ms > -9998.1
+                && ss.net_tokens_saved == 0i64
+                && ss.net_usd_saved == 0.0
+                && ss.negative_observations == 1u64
         } else if i == 4u64 {
-            ss.net_tokens_saved == -50i64
+            ss.net_saved_ms > 9.9 && ss.net_saved_ms < 10.1
+                && ss.net_tokens_saved == -50i64
+                && ss.net_usd_saved > 0.09 && ss.net_usd_saved < 0.11
+                && ss.negative_observations == 1u64
         } else if i == 5u64 {
-            ss.net_usd_saved < -0.4 && ss.net_usd_saved > -0.6
+            ss.net_saved_ms > 9.9 && ss.net_saved_ms < 10.1
+                && ss.net_tokens_saved == 10i64
+                && ss.net_usd_saved < -0.49 && ss.net_usd_saved > -0.51
+                && ss.negative_observations == 1u64
+        } else if i == 14u64 {
+            ss.net_saved_ms == 0.0
+                && ss.net_tokens_saved == 0i64
+                && ss.net_usd_saved == 0.0
+                && ss.negative_observations == 0u64
+        } else if i == 15u64 {
+            ss.net_saved_ms == 0.0
+                && ss.net_tokens_saved == 0i64
+                && ss.net_usd_saved == 0.0
+                && ss.non_finite_rejected == 0u64
+        } else if i == 16u64 {
+            ss.net_saved_ms < -0.0009 && ss.net_saved_ms > -0.0011
+                && ss.net_tokens_saved == 0i64
+                && ss.net_usd_saved == 0.0
+                && ss.negative_observations == 1u64
         } else {
-            true
+            ss.net_saved_ms == 0.0
+                && ss.net_tokens_saved == 0i64
+                && ss.net_usd_saved == 0.0
+                && ss.non_finite_rejected == 1u64
         }
         if !ss.net_positive
             && ss.reject_reason == savings_expected_reasons[i]
@@ -2048,9 +2325,12 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
     if pos_bare_ss.net_positive
         && pos_bare_ss.reject_reason.is_empty()
         && pos_bare_ss.observations == 2u64
+        && pos_bare_ss.negative_observations == 1u64
         && pos_bare_ss.net_tokens_saved == 80i64
         && pos_bare_ss.net_saved_ms > 39.9
-        && pos_bare_ss.net_saved_ms < 40.1 {
+        && pos_bare_ss.net_saved_ms < 40.1
+        && pos_bare_ss.net_usd_saved > 0.199
+        && pos_bare_ss.net_usd_saved < 0.201 {
         positive_accepted = positive_accepted + 1u64
     }
 
@@ -2164,7 +2444,7 @@ pub fn run_falsification_tournament() -> TournamentReport needs { std.sys.Random
     let ok = poisoned_total == 100u64
         && poisoned_accepted == 0u64
         && poisoned_rejected == 100u64
-        && positive_total >= 6u64
+        && positive_total == 9u64
         && positive_accepted == positive_total
 
     TournamentReport {
@@ -2312,6 +2592,8 @@ priv fn write_ledger_fields(mut w: std.json.Writer, rep: LedgerVisibilityReport)
     w.u64(rep.fake_effective_rejected)
     w.key("distinct_kinds")
     w.u64(rep.distinct_kinds)
+    w.key("audit_error")
+    w.str(rep.audit_error)
 }
 
 priv fn write_verifier_fields(mut w: std.json.Writer, vs: VerifierEvalSummary) {
@@ -2435,7 +2717,12 @@ priv fn format_eval_json_full(
     w.finish()
 }
 
-priv fn evaluate_verifier_events_array(arr: std.json.Value) -> VerifierEvalSummary needs { std.sys.Random } {
+priv fn evaluate_verifier_events_array(
+    arr: std.json.Value,
+    expected_cand: str,
+    expected_base: str,
+    expected_hyp: str,
+) -> VerifierEvalSummary needs { std.sys.Random } {
     let summary = VerifierEvalSummary.empty()
     let states_map = try {
         std.SecureMap.new<str, VerifierHealthState>()?
@@ -2445,6 +2732,17 @@ priv fn evaluate_verifier_events_array(arr: std.json.Value) -> VerifierEvalSumma
             return summary
         }
     }
+    let roles_map = try {
+        std.SecureMap.new<str, str>()?
+    } catch {
+        std.sys.IoError { .. } => {
+            summary.error_reason = "secure_map_io_error"
+            return summary
+        }
+    }
+    let scope_cand = expected_cand.clone()
+    let scope_base = expected_base.clone()
+    let scope_hyp = expected_hyp.clone()
     let ordered_names: Vec<str> = []
     let n = arr.len()
     loop (i: u64 = 0u64) {
@@ -2467,6 +2765,10 @@ priv fn evaluate_verifier_events_array(arr: std.json.Value) -> VerifierEvalSumma
             summary.error_reason = "invalid_verifier_event"
             return summary
         }
+        if validate_event_scope_keys(em, mut scope_cand, mut scope_base, mut scope_hyp) is .Some(reason) {
+            summary.error_reason = reason
+            return summary
+        }
         let .Some(exit_val) = em.get_view_str("exit_code") else {
             summary.error_reason = "missing_verifier_exit_code"
             return summary
@@ -2476,11 +2778,42 @@ priv fn evaluate_verifier_events_array(arr: std.json.Value) -> VerifierEvalSumma
             return summary
         }
 
-        let name = smap_get_str(em, "name") ?? ""
+        let name = ""
+        if em.get_view_str("name") is .Some(nv) {
+            match nv {
+                .Null => {}
+                .Str { value } => {
+                    name = value.clone()
+                }
+                _ => {
+                    summary.error_reason = "invalid_verifier_event"
+                    return summary
+                }
+            }
+        }
         if name.is_empty() {
             name = "default_verifier"
         }
-        let role = smap_get_str(em, "role") ?? ""
+
+        let has_role = false
+        let role = ""
+        if em.get_view_str("role") is .Some(rv) {
+            match rv {
+                .Null => {}
+                .Str { value } => {
+                    role = value.clone()
+                    if !role.is_empty() {
+                        has_role = true
+                    }
+                }
+                _ => {
+                    summary.error_reason = "invalid_verifier_event"
+                    return summary
+                }
+            }
+        }
+
+        let has_is_ver = false
         let is_ver_flag = false
         if em.get_view_str("is_verifier") is .Some(iv) {
             let b_opt: Option<bool> = match iv {
@@ -2491,8 +2824,24 @@ priv fn evaluate_verifier_events_array(arr: std.json.Value) -> VerifierEvalSumma
                 summary.error_reason = "invalid_verifier_event"
                 return summary
             }
+            has_is_ver = true
             is_ver_flag = b
         }
+
+        // Reject intra-event conflicting explicit verifier/role metadata (including built-in verifiers).
+        let builtin_verifier = is_verifier_smartscript(name, false, "")
+        if has_is_ver && has_role {
+            let role_is_ver = role == "verifier"
+            if is_ver_flag != role_is_ver {
+                summary.error_reason = "conflicting_verifier_role"
+                return summary
+            }
+        }
+        if builtin_verifier && ((has_is_ver && !is_ver_flag) || (has_role && role != "verifier")) {
+            summary.error_reason = "conflicting_verifier_role"
+            return summary
+        }
+
         let infra_error = false
         if em.get_view_str("infra_error") is .Some(iev) {
             let b_opt: Option<bool> = match iev {
@@ -2519,18 +2868,41 @@ priv fn evaluate_verifier_events_array(arr: std.json.Value) -> VerifierEvalSumma
         }
 
         let st = match states_map.get_view_str(name) {
-            .Some(existing) => VerifierHealthState {
-                name: existing.name.clone(),
-                is_verifier: existing.is_verifier,
-                consecutive_failures: existing.consecutive_failures,
-                degraded: existing.degraded,
-                last_classification: existing.last_classification.clone(),
-                domain_fails: existing.domain_fails,
-                infra_crashes: existing.infra_crashes,
-                successes: existing.successes,
-            },
+            .Some(existing) => {
+                if has_is_ver && is_ver_flag != existing.is_verifier {
+                    summary.error_reason = "conflicting_verifier_role"
+                    return summary
+                }
+                if has_role {
+                    let role_is_ver = role == "verifier"
+                    if role_is_ver != existing.is_verifier {
+                        summary.error_reason = "conflicting_verifier_role"
+                        return summary
+                    }
+                    if roles_map.get_view_str(name) is .Some(prev_role) {
+                        if !prev_role.is_empty() && prev_role != role {
+                            summary.error_reason = "conflicting_verifier_role"
+                            return summary
+                        }
+                    }
+                    roles_map.insert(name.clone(), role.clone())
+                }
+                VerifierHealthState {
+                    name: existing.name.clone(),
+                    is_verifier: existing.is_verifier,
+                    consecutive_failures: existing.consecutive_failures,
+                    degraded: existing.degraded,
+                    last_classification: existing.last_classification.clone(),
+                    domain_fails: existing.domain_fails,
+                    infra_crashes: existing.infra_crashes,
+                    successes: existing.successes,
+                }
+            }
             .None => {
                 ordered_names.push(name.clone())
+                if has_role {
+                    roles_map.insert(name.clone(), role.clone())
+                }
                 VerifierHealthState.new(name, is_ver_flag, role)
             }
         }
@@ -2591,6 +2963,10 @@ priv fn build_ledger_jsonl_from_array(arr: std.json.Value) -> Option<str> needs 
             break
         }
         let .Some(item) = arr.at_view(i) else { return .None }
+        match item {
+            .Object { .. } => {}
+            _ => return .None,
+        }
         let line = try {
             canonical_json_value(item)?
         } catch {
@@ -2784,18 +3160,34 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
         } else if !ss.net_positive && reject_reason.is_empty() {
             reject_reason = ss.reject_reason.clone()
         }
+    } else if has_root_savings_fields && eval_savings_forms == 1u64 {
+        let ss = SignedSavings.new()
+        record_savings_value_map(mut ss, root)
+        savings_opt = .Some(ss.clone())
+        if !ss.net_positive && reject_reason.is_empty() {
+            reject_reason = ss.reject_reason.clone()
+        }
     }
 
     if root.contains_str("ledger_jsonl") && root.contains_str("ledger_events") {
         return format_eval_json_full(false, "ambiguous_ledger_container", savings_opt, ledger_opt, verifier_opt)
     }
-    if smap_get_str(root, "ledger_jsonl") is .Some(lj) {
-        let .Some(rep) = audit_capability_ledger_jsonl(lj) else {
+    if root.contains_str("ledger_jsonl") {
+        let .Some(lj) = smap_get_str(root, "ledger_jsonl") else {
+            return format_eval_json_full(false, "invalid_ledger_jsonl", savings_opt, ledger_opt, verifier_opt)
+        }
+        let .Some(rep) = audit_capability_ledger_jsonl_scoped(lj, cand, base, hyp) else {
             return format_eval_json_full(false, "secure_map_io_error", savings_opt, ledger_opt, verifier_opt)
         }
         let fake_rej = rep.fake_effective_rejected
+        let mal_lines = rep.malformed_lines
+        let aud_err = rep.audit_error.clone()
         ledger_opt = .Some(rep)
-        if fake_rej > 0u64 && reject_reason.is_empty() {
+        if !aud_err.is_empty() && reject_reason.is_empty() {
+            reject_reason = aud_err
+        } else if mal_lines > 0u64 && reject_reason.is_empty() {
+            reject_reason = "malformed_ledger_jsonl"
+        } else if fake_rej > 0u64 && reject_reason.is_empty() {
             reject_reason = "fake_effective_inflation"
         }
     } else if root.get_view_str("ledger_events") is .Some(le) {
@@ -2805,12 +3197,18 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
         let .Some(lj) = build_ledger_jsonl_from_array(le) else {
             return format_eval_json_full(false, "invalid_ledger_events", savings_opt, ledger_opt, verifier_opt)
         }
-        let .Some(rep) = audit_capability_ledger_jsonl(lj) else {
+        let .Some(rep) = audit_capability_ledger_jsonl_scoped(lj, cand, base, hyp) else {
             return format_eval_json_full(false, "secure_map_io_error", savings_opt, ledger_opt, verifier_opt)
         }
         let fake_rej = rep.fake_effective_rejected
+        let mal_lines = rep.malformed_lines
+        let aud_err = rep.audit_error.clone()
         ledger_opt = .Some(rep)
-        if fake_rej > 0u64 && reject_reason.is_empty() {
+        if !aud_err.is_empty() && reject_reason.is_empty() {
+            reject_reason = aud_err
+        } else if mal_lines > 0u64 && reject_reason.is_empty() {
+            reject_reason = "malformed_ledger_jsonl"
+        } else if fake_rej > 0u64 && reject_reason.is_empty() {
             reject_reason = "fake_effective_inflation"
         }
     }
@@ -2819,7 +3217,7 @@ pub fn evaluate_counterfactual_json(input_json: str) -> str needs { std.sys.Rand
         if !ve.is_array() {
             return format_eval_json_full(false, "invalid_verifier_events", savings_opt, ledger_opt, verifier_opt)
         }
-        let vs = evaluate_verifier_events_array(ve)
+        let vs = evaluate_verifier_events_array(ve, cand, base, hyp)
         if !vs.error_reason.is_empty() {
             return format_eval_json_full(false, vs.error_reason, savings_opt, ledger_opt, verifier_opt)
         }

@@ -76,6 +76,7 @@ __all__ = [
     "load_friction_receipt",
     "main",
     "receipt_to_verified_friction",
+    "run_continuous_immune_shield_gate",
     "run_friction_to_pr",
     "run_immune_cycle",
     "synthesize_challenger_packet",
@@ -87,7 +88,7 @@ __all__ = [
 
 def __getattr__(name: str):
     """Lazily expose ``immune_loop`` entrypoints to avoid ``runpy`` RuntimeWarning."""
-    if name in {"main", "run_immune_cycle"}:
+    if name in {"main", "run_continuous_immune_shield_gate", "run_immune_cycle"}:
         from fractalpus.immune import immune_loop
 
         return getattr(immune_loop, name)

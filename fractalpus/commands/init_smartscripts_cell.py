@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import io
 import json
 import math
 import os
 import sys
+import threading
 import time
 import urllib.error
 from pathlib import Path
@@ -104,46 +106,128 @@ def _format_checksum_mismatch_payload(
     return payload
 
 
-@contextlib.contextmanager
-def _bounded_day0_contention_scan(
-    day0_deadline: float,
-    *,
-    reserve_seconds: float = 0.5,
-) -> Iterator[None]:
-    """Bound ``init_cell``'s optional contention scan to the remaining Day-0 deadline."""
-    cli_mod = get_cli_module()
-    cli_dict = getattr(cli_mod, "__dict__", None) if cli_mod is not None else None
-    had_cli_override = isinstance(cli_dict, dict) and "_run_init_contention_scan" in cli_dict
-    orig_cli_fn = cli_dict.get("_run_init_contention_scan") if had_cli_override else None
-    orig_cell_fn = init_cell._run_init_contention_scan
+_ACTIVE_DAY0_CONTENTION_BUDGET: contextvars.ContextVar[tuple[float, float] | None] = (
+    contextvars.ContextVar("_active_day0_contention_budget", default=None)
+)
+_CONTENTION_WRAP_LOCK = threading.Lock()
 
-    def _make_bounded(target_fn: Callable[..., Any]) -> Callable[..., Any]:
-        def _bounded(
-            repo_dir: Path,
-            *,
-            timeout_s: float = 4.5,
-            top_n: int = 5,
-            **kwargs: Any,
-        ) -> str | None:
+
+def _wrap_contention_scan_once(target_fn: Callable[..., Any]) -> Callable[..., Any]:
+    if getattr(target_fn, "_day0_budget_context_wrapped", False):
+        return target_fn
+
+    def _context_bounded(
+        repo_dir: Path,
+        *,
+        timeout_s: float = 4.5,
+        top_n: int = 5,
+        **kwargs: Any,
+    ) -> str | None:
+        budget_ctx = _ACTIVE_DAY0_CONTENTION_BUDGET.get()
+        if budget_ctx is not None:
+            day0_deadline, reserve_seconds = budget_ctx
             remaining = day0_deadline - time.monotonic() - reserve_seconds
             if remaining <= 0.0:
                 return None
             capped_timeout = min(float(timeout_s), remaining)
             if capped_timeout <= 0.0:
                 return None
-            return target_fn(repo_dir, timeout_s=capped_timeout, top_n=top_n, **kwargs)
+            timeout_s = capped_timeout
+        return target_fn(repo_dir, timeout_s=timeout_s, top_n=top_n, **kwargs)
 
-        return _bounded
+    setattr(_context_bounded, "_day0_budget_context_wrapped", True)
+    return _context_bounded
 
-    init_cell._run_init_contention_scan = _make_bounded(orig_cell_fn)
-    if had_cli_override and callable(orig_cli_fn) and cli_mod is not None:
-        setattr(cli_mod, "_run_init_contention_scan", _make_bounded(orig_cli_fn))
+
+@contextlib.contextmanager
+def _bounded_day0_contention_scan(
+    day0_deadline: float,
+    *,
+    reserve_seconds: float = 0.5,
+) -> Iterator[None]:
+    """Bound ``init_cell``'s optional contention scan using a race-free ``ContextVar``."""
+    with _CONTENTION_WRAP_LOCK:
+        init_cell._run_init_contention_scan = _wrap_contention_scan_once(
+            init_cell._run_init_contention_scan
+        )
+        cli_mod = get_cli_module()
+        cli_dict = getattr(cli_mod, "__dict__", None) if cli_mod is not None else None
+        if isinstance(cli_dict, dict) and "_run_init_contention_scan" in cli_dict:
+            orig_cli_fn = cli_dict.get("_run_init_contention_scan")
+            if callable(orig_cli_fn):
+                setattr(cli_mod, "_run_init_contention_scan", _wrap_contention_scan_once(orig_cli_fn))
+    token = _ACTIVE_DAY0_CONTENTION_BUDGET.set((day0_deadline, reserve_seconds))
     try:
         yield
     finally:
-        init_cell._run_init_contention_scan = orig_cell_fn
-        if had_cli_override and cli_mod is not None:
-            setattr(cli_mod, "_run_init_contention_scan", orig_cli_fn)
+        _ACTIVE_DAY0_CONTENTION_BUDGET.reset(token)
+
+
+def _write_deferred_day0_report(
+    repo_dir: Path,
+    *,
+    deferred_stages: list[str],
+    budget_seconds: float = 0.0,
+) -> Path:
+    """Write an instant (<1ms) honest deferral report without re-profiling or ledger writes."""
+    report_path = repo_dir / ".ops" / "day0_awakening.json"
+    detected_ids: list[str] = []
+    federation: dict[str, Any] = {"consent_state": "unasked", "enabled": False}
+    cfg_path = repo_dir / ".ops" / "fractalpus.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                sp = cfg.get("stack_profile")
+                if isinstance(sp, dict):
+                    raw_stacks = sp.get("detected_stacks") or sp.get("stacks") or []
+                    if isinstance(raw_stacks, list):
+                        for entry in raw_stacks:
+                            sid = entry.get("stack_id") if isinstance(entry, dict) else entry
+                            if isinstance(sid, str) and sid.strip():
+                                detected_ids.append(sid.strip().lower())
+                fed = cfg.get("federation")
+                if isinstance(fed, dict) and "consent_state" in fed and "enabled" in fed:
+                    federation = {
+                        "consent_state": fed.get("consent_state"),
+                        "enabled": fed.get("enabled"),
+                    }
+                else:
+                    cfg["federation"] = dict(federation)
+                    cfg_path.write_text(
+                        json.dumps(cfg, indent=2) + "\n",
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+        except (OSError, json.JSONDecodeError):
+            pass
+    if "godot" not in detected_ids:
+        if (repo_dir / "project.godot").is_file() or any(
+            (child / "project.godot").is_file()
+            for child in repo_dir.iterdir()
+            if child.is_dir() and not child.name.startswith(".")
+        ):
+            detected_ids.append("godot")
+    detected_stacks = [{"stack_id": sid} for sid in sorted(set(detected_ids))]
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "elapsed_seconds": 0.0,
+        "budget_seconds": float(budget_seconds),
+        "within_budget": False,
+        "deferred": True,
+        "deferred_stages": list(deferred_stages),
+        "detected_stacks": detected_stacks,
+        "architect_summary": {
+            "bounded_fallback": True,
+            "source": "deferred_budget_expired",
+        },
+        "federation": federation,
+        "ledger_events_written": 0,
+        "awakening_report_path": ".ops/day0_awakening.json",
+    }
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    return report_path
 
 
 def _maybe_auto_install_native_binary(
@@ -180,6 +264,18 @@ def _maybe_auto_install_native_binary(
         }
 
     target_tag = f"v{version}"
+    if not allow_network:
+        env_root = os.environ.get("FRACTALPUS_NATIVE_BIN_DIR", "").strip()
+        install_root = Path(env_root) if env_root else (Path.home() / ".config" / "fractalpus" / "bin")
+        if not (install_root / version).is_dir() and not (install_root / target_tag).is_dir():
+            return {
+                "native_binaries_refresh": "deferred_day0_budget",
+                "native_binaries_tag": target_tag,
+                "native_binaries_hint": (
+                    "Run 'fractalpus upgrade --from-github' or "
+                    "'fractalpus init --install-native' to install the verified native binary."
+                ),
+            }
     try:
         from fractalpus.native_cutover.installer import NativeBinaryInstaller
 
@@ -361,7 +457,20 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
     ):
         day0_deadline = float(raw_deadline)
     else:
-        day0_deadline = time.monotonic() + _DAY0_BUDGET_SECONDS
+        env_deadline = os.environ.get("FRACTALPUS_INIT_DEADLINE_MONOTONIC", "").strip()
+        parsed_env: float | None = None
+        if env_deadline:
+            try:
+                val = float(env_deadline)
+                if math.isfinite(val):
+                    parsed_env = val
+            except ValueError:
+                parsed_env = None
+        day0_deadline = (
+            parsed_env
+            if parsed_env is not None
+            else (time.monotonic() + _DAY0_BUDGET_SECONDS)
+        )
         setattr(args, "_day0_deadline", day0_deadline)
     base_init = _cli_attr("cmd_init", init_cell.cmd_init)
     with _bounded_day0_contention_scan(day0_deadline):
@@ -420,21 +529,32 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
                 f"[SmartScripts] seeded {total} universal+stack script(s) "
                 f"(universal={univ_len}, stacks={stacks_str})"
             )
-        remaining_budget = max(0.0, day0_deadline - time.monotonic())
-        try:
-            from fractalpus.octopus_bootstrap import awaken_repo_day0
-
-            day0_result = awaken_repo_day0(repo_dir, budget_seconds=remaining_budget)
-        except Exception as exc:
-            print(f"[WARN] Day-0 awakening skipped: {exc}", file=sys.stderr)
-        else:
-            stacks = ", ".join(
-                str(s.get("stack_id", "")) for s in day0_result.detected_stacks if s.get("stack_id")
-            ) or "none"
-            print(
-                f"[Day-0] awakened in {day0_result.elapsed_seconds:.2f}s "
-                f"(stacks={stacks}, report={day0_result.awakening_report_path})"
+        remaining_budget = day0_deadline - time.monotonic()
+        if remaining_budget <= 0.0:
+            _write_deferred_day0_report(
+                repo_dir,
+                deferred_stages=["day0_awakening"],
+                budget_seconds=0.0,
             )
+            print(
+                "[Day-0] deferred optional stages (day0_awakening) "
+                "(Day-0 budget exhausted; report=.ops/day0_awakening.json)"
+            )
+        else:
+            try:
+                from fractalpus.octopus_bootstrap import awaken_repo_day0
+
+                day0_result = awaken_repo_day0(repo_dir, budget_seconds=remaining_budget)
+            except Exception as exc:
+                print(f"[WARN] Day-0 awakening skipped: {exc}", file=sys.stderr)
+            else:
+                stacks = ", ".join(
+                    str(s.get("stack_id", "")) for s in day0_result.detected_stacks if s.get("stack_id")
+                ) or "none"
+                print(
+                    f"[Day-0] awakened in {day0_result.elapsed_seconds:.2f}s "
+                    f"(stacks={stacks}, report={day0_result.awakening_report_path})"
+                )
     return int(rc)
 
 

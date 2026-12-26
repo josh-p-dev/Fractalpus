@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import site
 import subprocess
 import sys
 import tempfile
@@ -1086,9 +1087,10 @@ _WINDOWS_VALID_EXEC_EXTS: frozenset[str] = frozenset({".exe", ".cmd", ".bat", ".
 _ISOLATED_PYTEST_RUNNER_CODE = (
     "import pytest, sys; "
     "repo_root = sys.argv.pop(1); "
-    "sys.path.append(repo_root); "
+    "sys.path.insert(0, repo_root); "
     "raise SystemExit(pytest.main(sys.argv[1:]))"
 )
+_PYTEST_PYTHONPATH_RE = re.compile(r"(?m)^\s*pythonpath\s*=")
 
 
 def _is_within_path(candidate: Path, parent: Path) -> bool:
@@ -1132,17 +1134,48 @@ def _has_python_tests(root: Path) -> bool:
 
 
 def _has_installed_pytest(root: Path) -> bool:
-    """Return True iff the active interpreter has an installed ``pytest`` not spoofed by consumer root."""
+    """Return True iff the active interpreter has an isolated-safe installed ``pytest``."""
     spec = importlib.util.find_spec("pytest")
     if spec is None:
         return False
     origin = getattr(spec, "origin", None)
-    if origin:
-        resolved_origin = Path(origin).resolve()
-        abs_root = root.resolve()
-        if _is_within_path(resolved_origin, abs_root) and not _is_in_consumer_venv(resolved_origin, abs_root):
-            return False
+    if not origin:
+        return False
+    resolved_origin = Path(origin).resolve()
+    abs_root = root.resolve()
+    if _is_within_path(resolved_origin, abs_root) and not _is_in_consumer_venv(resolved_origin, abs_root):
+        return False
+    # Under `python -I`, user site-packages and PYTHONPATH entries are excluded.
+    user_site = getattr(site, "USER_SITE", None)
+    if user_site and _is_within_path(resolved_origin, Path(user_site)):
+        return False
+    raw_pypath = os.environ.get("PYTHONPATH", "")
+    if raw_pypath:
+        site_roots: list[Path] = []
+        try:
+            site_roots.extend(Path(p) for p in site.getsitepackages() if p)
+        except Exception:
+            pass
+        if not any(_is_within_path(resolved_origin, sp) for sp in site_roots):
+            pypath_dirs = [Path(p) for p in raw_pypath.split(os.pathsep) if p.strip()]
+            if any(_is_within_path(resolved_origin, pp) for pp in pypath_dirs):
+                return False
     return True
+
+
+def _consumer_configures_pytest_pythonpath(root: Path) -> bool:
+    """Return True if the consumer repo explicitly configures pytest ``pythonpath``."""
+    for fname in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"):
+        cfg_path = root / fname
+        if not cfg_path.is_file():
+            continue
+        try:
+            text = cfg_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if _PYTEST_PYTHONPATH_RE.search(text):
+            return True
+    return False
 
 
 def _resolve_external_pytest_bin(root: Path) -> str | None:
@@ -1203,15 +1236,11 @@ def _build_pytest_command(
 
     pytest_bin = _resolve_external_pytest_bin(root)
     if pytest_bin:
-        return [
-            pytest_bin,
-            "-p",
-            "no:cacheprovider",
-            "-o",
-            "pythonpath=.",
-            "-q",
-            *resolved_targets,
-        ]
+        cmd = [pytest_bin, "-p", "no:cacheprovider"]
+        if not _consumer_configures_pytest_pythonpath(root):
+            cmd.extend(["-o", "pythonpath=."])
+        cmd.extend(["-q", *resolved_targets])
+        return cmd
 
     # Fail closed: NEVER fall back to bare `python -m pytest` in consumer cwd,
     # where a local `pytest.py` could spoof imports and exit 0 without running tests.

@@ -1442,15 +1442,46 @@ class SmartScriptRuntime:
             return event["event_id"]
 
         # Distinguish planner dry_run (skip step execution) from typed skill input
-        # dry_run=True (e.g. stack packs forwarding --dry-run=True to preview
-        # subprocesses). Neither may emit live ledger events, earn savings, or
+        # dry_run=True (e.g. fleet/stack packs forwarding dry_run=True to preview
+        # handlers). Neither may emit live ledger events, earn savings, or
         # promote skill health.
         plan_dry_run = bool(dry_run)
-        input_dry_run = isinstance(inputs, dict) and inputs.get("dry_run") is True
+        raw_input_dry_run = isinstance(inputs, dict) and inputs.get("dry_run") is True
+        is_dry_run = plan_dry_run or raw_input_dry_run
+        is_jit = skill_id.lower().startswith("jit-")
+
+        # 1. Load manifest & script BEFORE deciding live invocation so schema-default
+        #    dry_run=True previews never emit live ledger events.
+        try:
+            manifest, manifest_path, script_path = self.store.load_manifest(skill_id, version)
+            if manifest.skill_id != skill_id:
+                raise ValueError("manifest skill_id does not match requested skill")
+        except (FileNotFoundError, ValueError) as exc:
+            load_invoked_id = None if is_dry_run or is_jit else record_invocation()
+            return self._make_failure_receipt(
+                skill_id=skill_id,
+                version=int(version) if version is not None else 0,
+                workflow_name=skill_id,
+                fallback_reason="load_failed",
+                t_start=t_start,
+                dry_run=is_dry_run,
+                error_details={"message": f"{type(exc).__name__}: {exc}"},
+                execution_id=exec_id,
+                parent_event_id=load_invoked_id,
+                provenance=provenance,
+                ledger_path=target_ledger,
+            )
+
+        schema_default_dry_run = False
+        if not (isinstance(inputs, dict) and "dry_run" in inputs):
+            for spec in (manifest.input_schema or ()):
+                if getattr(spec, "name", None) == "dry_run" and getattr(spec, "default", None) is True:
+                    schema_default_dry_run = True
+                    break
+        input_dry_run = raw_input_dry_run or schema_default_dry_run
         is_dry_run = plan_dry_run or input_dry_run
 
         # Ordinary skills count preflight attempts. JIT requires a live step.
-        is_jit = skill_id.lower().startswith("jit-")
         invoked_event_id = None if is_dry_run or is_jit else record_invocation()
 
         preflight_failure = partial(
@@ -1462,19 +1493,6 @@ class SmartScriptRuntime:
             provenance=provenance,
             ledger_path=target_ledger,
         )
-        # 1. Load manifest & script
-        try:
-            manifest, manifest_path, script_path = self.store.load_manifest(skill_id, version)
-            if manifest.skill_id != skill_id:
-                raise ValueError("manifest skill_id does not match requested skill")
-        except (FileNotFoundError, ValueError) as exc:
-            return preflight_failure(
-                skill_id=skill_id,
-                version=int(version) if version is not None else 0,
-                workflow_name=skill_id,
-                fallback_reason="load_failed",
-                error_details={"message": f"{type(exc).__name__}: {exc}"},
-            )
 
         # 1b. A pinned version may run for shadow verification, but cannot
         # update the active version's health. Both status vetoes still apply.
@@ -1555,6 +1573,9 @@ class SmartScriptRuntime:
                 fallback_reason="input_validation_failed",
                 error_details={"reason": input_err},
             )
+        if effective_inputs.get("dry_run") is True:
+            input_dry_run = True
+            is_dry_run = True
 
         # 5. Check preconditions
         pre_ctx: dict[str, Any] = {"inputs": effective_inputs, "outputs": {}}
@@ -1569,7 +1590,24 @@ class SmartScriptRuntime:
                     error_details={"reason": cond_reason, "field_path": cond.field_path},
                 )
 
-        if plan_dry_run:
+        def _supports_preview_execution(m: SmartScriptManifest) -> bool:
+            declares_dry_run = any(
+                getattr(spec, "name", None) == "dry_run" for spec in (m.input_schema or ())
+            )
+            if not declares_dry_run or not m.steps:
+                return False
+            for st in m.steps:
+                serialized = json.dumps(st.params, default=str)
+                if (
+                    "{{dry_run}}" not in serialized
+                    and "{{inputs.dry_run}}" not in serialized
+                    and "{dry_run}" not in serialized
+                    and "{inputs.dry_run}" not in serialized
+                ):
+                    return False
+            return True
+
+        if plan_dry_run or (is_dry_run and not _supports_preview_execution(manifest)):
             planned_steps: list[dict[str, Any]] = []
             for step in manifest.steps:
                 context: dict[str, Any] = {
@@ -1641,17 +1679,13 @@ class SmartScriptRuntime:
 
         # 5b. Enforce AG-RSI-1 non-empty steps before live execution
         if not manifest.steps:
-            return self._make_failure_receipt(
+            return preflight_failure(
                 skill_id=manifest.skill_id,
                 version=manifest.version,
                 workflow_name=manifest.workflow_name,
                 fallback_reason="empty_steps_rejected",
-                t_start=t_start,
                 error_details={"policy": "AG-RSI-1", "reason": "manifest has zero steps"},
-                execution_id=exec_id,
-                parent_event_id=invoked_event_id,
                 provenance=effective_provenance,
-                ledger_path=target_ledger,
             )
 
         # 6. Execute steps in order
@@ -1687,17 +1721,17 @@ class SmartScriptRuntime:
                     step.params, effective_inputs, step_outputs
                 )
             except (KeyError, IndexError) as exc:
-                return self._make_failure_receipt(
+                return preflight_failure(
                     skill_id=manifest.skill_id,
                     version=manifest.version,
                     workflow_name=manifest.workflow_name,
                     fallback_reason="template_render_failed",
-                    t_start=t_start,
                     failed_step_index=step.step_index,
                     error_details={"message": f"{type(exc).__name__}: {exc}"},
                     step_outputs=step_outputs,
                     outputs=aggregate_outputs,
                     tokens_used=total_tokens,
+                    provenance=effective_provenance,
                 )
 
             rendered_step = copy.deepcopy(step)
@@ -1878,35 +1912,27 @@ class SmartScriptRuntime:
                 )
 
         if not _has_non_skipped_live_step(step_outputs):
-            return self._make_failure_receipt(
+            return preflight_failure(
                 skill_id=manifest.skill_id,
                 version=manifest.version,
                 workflow_name=manifest.workflow_name,
                 fallback_reason="no_live_steps_executed",
-                t_start=t_start,
                 step_outputs=step_outputs,
                 outputs=aggregate_outputs,
                 tokens_used=total_tokens,
-                execution_id=exec_id,
-                parent_event_id=invoked_event_id,
                 provenance=effective_provenance,
-                ledger_path=target_ledger,
             )
         if not _has_live_work(step_outputs):
-            return self._make_failure_receipt(
+            return preflight_failure(
                 skill_id=manifest.skill_id,
                 version=manifest.version,
                 workflow_name=manifest.workflow_name,
                 fallback_reason="trivial_noop_step_rejected",
-                t_start=t_start,
                 error_details={"policy": "AG-RSI-1"},
                 step_outputs=step_outputs,
                 outputs=aggregate_outputs,
                 tokens_used=total_tokens,
-                execution_id=exec_id,
-                parent_event_id=invoked_event_id,
                 provenance=effective_provenance,
-                ledger_path=target_ledger,
             )
         if is_jit and not is_dry_run and invoked_event_id is None:
             return self._make_failure_receipt(
@@ -2168,7 +2194,17 @@ class SmartScriptRuntime:
         exec_id = uuid.uuid4().hex
         self._last_effective_event_id = None
         replay_inputs = dict(inputs or {})
-        if replay_inputs.get("dry_run") is True:
+        effective_replay_dry_run = replay_inputs.get("dry_run") is True
+        if not effective_replay_dry_run and "dry_run" not in replay_inputs:
+            try:
+                loaded_manifest, _, _ = self.store.load_manifest(skill_id)
+                for spec in (loaded_manifest.input_schema or ()):
+                    if getattr(spec, "name", None) == "dry_run" and getattr(spec, "default", None) is True:
+                        effective_replay_dry_run = True
+                        break
+            except (FileNotFoundError, ValueError):
+                pass
+        if effective_replay_dry_run:
             return {
                 "skill_id": skill_id,
                 "execution_id": exec_id,

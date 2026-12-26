@@ -524,9 +524,13 @@ def _is_non_dry_run_live_ledger_row(row: Mapping[str, Any]) -> bool:
     if source != "live_execution":
         return False
     detail = row.get("detail")
+    is_smartscript = row.get("kind") == "smartscript"
+    explicitly_unmeasured = isinstance(detail, Mapping) and detail.get("baseline_measured") is False
+    if explicitly_unmeasured and not is_smartscript:
+        return False
     unmeasured_live_smartscript = (
-        isinstance(detail, Mapping)
-        and detail.get("baseline_measured") is False
+        is_smartscript
+        and explicitly_unmeasured
         and detail.get("execution_mode") in ("system1", "system1_healed")
         and type(detail.get("effective")) is int
         and detail["effective"] > 0
@@ -535,6 +539,8 @@ def _is_non_dry_run_live_ledger_row(row: Mapping[str, Any]) -> bool:
         and type(detail.get("tokens_saved_est")) is int
         and detail["tokens_saved_est"] == 0
     )
+    if explicitly_unmeasured and not unmeasured_live_smartscript:
+        return False
     metrics = []
     has_evidence = False
     for container in (row, prov, detail):
@@ -548,15 +554,19 @@ def _is_non_dry_run_live_ledger_row(row: Mapping[str, Any]) -> bool:
             if key in ("effective", "effective_count", "savings", "saved") or (
                 "_saved" in key or "savings_" in key or key.endswith("_savings")
             ):
-                # Explicitly unmeasured live SmartScript runs honestly record
-                # tokens_saved_est=0 alongside positive effective/executed_steps.
-                if (
-                    unmeasured_live_smartscript
-                    and container is detail
-                    and key == "tokens_saved_est"
-                    and type(value) is int
-                    and value == 0
-                ):
+                is_savings_key = key in ("savings", "saved") or (
+                    "_saved" in key or "savings_" in key or key.endswith("_savings")
+                )
+                if explicitly_unmeasured and is_savings_key:
+                    # Explicitly unmeasured live SmartScript runs MUST report exact 0 savings.
+                    if not (
+                        unmeasured_live_smartscript
+                        and container is detail
+                        and key == "tokens_saved_est"
+                        and type(value) is int
+                        and value == 0
+                    ):
+                        return False
                     continue
                 # Validate all savings claims, but metadata and baseline values
                 # cannot by themselves establish an effect.
@@ -581,7 +591,73 @@ def _is_non_dry_run_live_ledger_row(row: Mapping[str, Any]) -> bool:
     )
 
 
-def evaluate_capability_ledger_gate(ledger_path: Path, *, start_byte: int = 0) -> dict[str, Any]:
+def evaluate_gate4_smartscript_result(
+    skill_id: str,
+    ss_payload: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Fail-closed validation of Gate 4 live SmartScript JSON output."""
+    errors: list[str] = []
+    if not isinstance(ss_payload, Mapping) or ss_payload.get("ok") is not True:
+        return {
+            "passed": False,
+            "execution_id": None,
+            "execution_mode": None,
+            "tokens_saved_est": 0,
+            "errors": [f"smartscript_run_not_ok:{skill_id}"],
+        }
+    ss_data = ss_payload.get("data")
+    if not isinstance(ss_data, Mapping):
+        return {
+            "passed": False,
+            "execution_id": None,
+            "execution_mode": None,
+            "tokens_saved_est": 0,
+            "errors": [f"smartscript_run_missing_data:{skill_id}"],
+        }
+    ss_mode = ss_data.get("execution_mode")
+    execution_id = ss_data.get("execution_id")
+    if ss_data.get("success") is not True or ss_mode not in ("system1", "system1_healed"):
+        errors.append(f"smartscript_run_unverified:{skill_id}:mode={ss_mode}")
+    if not isinstance(execution_id, str) or not execution_id.strip():
+        errors.append(f"smartscript_run_missing_execution_id:{skill_id}")
+    ss_outputs = ss_data.get("outputs")
+    if not isinstance(ss_outputs, Mapping) or not ss_outputs:
+        errors.append(f"smartscript_run_missing_outputs:{skill_id}")
+    elif skill_id == "pre-pr-verify":
+        if ss_outputs.get("all_passed") is not True:
+            errors.append(f"smartscript_checks_all_passed_missing_or_false:{skill_id}")
+        if ss_outputs.get("checks_passed") is not True:
+            errors.append(f"smartscript_checks_passed_missing_or_false:{skill_id}")
+        if ss_outputs.get("exit_code") != 0:
+            errors.append(f"smartscript_checks_nonzero_exit:{skill_id}")
+        results = ss_outputs.get("results")
+        pytest_ok = isinstance(results, list) and any(
+            isinstance(item, Mapping)
+            and item.get("name") == "pytest"
+            and item.get("passed") is True
+            and item.get("exit_code") == 0
+            for item in results
+        )
+        if not pytest_ok:
+            errors.append(f"smartscript_missing_passing_pytest_result:{skill_id}")
+    elif "all_passed" in ss_outputs and ss_outputs.get("all_passed") is not True:
+        errors.append(f"smartscript_checks_not_passed:{skill_id}")
+    return {
+        "passed": len(errors) == 0,
+        "execution_id": execution_id if isinstance(execution_id, str) and execution_id.strip() else None,
+        "execution_mode": ss_mode,
+        "tokens_saved_est": ss_data.get("tokens_saved_est", 0),
+        "errors": errors,
+    }
+
+
+def evaluate_capability_ledger_gate(
+    ledger_path: Path,
+    *,
+    start_byte: int = 0,
+    required_capability_id: str | None = None,
+    required_execution_id: str | None = None,
+) -> dict[str, Any]:
     """Pair each effect with a preceding live invocation in the task window."""
     errors: list[str] = []
     if not ledger_path.is_file():
@@ -597,6 +673,7 @@ def evaluate_capability_ledger_gate(ledger_path: Path, *, start_byte: int = 0) -
 
     total_rows = 0
     pending: dict[tuple[str, str], int] = {}
+    matched_pairs: set[tuple[str, str]] = set()
     invoked = 0
     effective = 0
     rejected_non_live = 0
@@ -646,6 +723,7 @@ def evaluate_capability_ledger_gate(ledger_path: Path, *, start_byte: int = 0) -
         elif stage == "effective" and pending.get(key, 0):
             pending[key] -= 1
             effective += 1
+            matched_pairs.add(key)
 
     if total_rows == 0:
         errors.append("capability_ledger_empty")
@@ -655,6 +733,17 @@ def evaluate_capability_ledger_gate(ledger_path: Path, *, start_byte: int = 0) -
         errors.append("capability_ledger_invoked_not_positive")
     if effective <= 0:
         errors.append("capability_ledger_effective_not_positive")
+    if required_capability_id is not None or required_execution_id is not None:
+        matched_required = any(
+            (required_capability_id is None or cap == required_capability_id)
+            and (required_execution_id is None or exec_id == required_execution_id)
+            for cap, exec_id in matched_pairs
+        )
+        if not matched_required:
+            errors.append(
+                f"capability_ledger_missing_required_execution:"
+                f"{required_capability_id}:{required_execution_id}"
+            )
 
     return {
         "passed": len(errors) == 0,
@@ -1561,6 +1650,7 @@ def run_axis_c_crucible(
         # Task 2: real non-dry-run SmartScript execution
         runnable_skill = _find_runnable_smartscript(ss_dir)
         ss_task: dict[str, Any] = {"skill_id": runnable_skill, "executed": False, "returncode": None}
+        ss_execution_id: str | None = None
         if runnable_skill is None:
             g4_errors.append("no_runnable_smartscript_with_python_code")
         else:
@@ -1608,24 +1698,13 @@ def run_axis_c_crucible(
                 except (TypeError, json.JSONDecodeError) as exc:
                     g4_errors.append(f"smartscript_run_invalid_json:{runnable_skill}:{exc}")
                 else:
-                    ss_data = ss_payload.get("data") if isinstance(ss_payload, Mapping) else None
-                    ss_outputs = ss_data.get("outputs") if isinstance(ss_data, Mapping) else None
-                    ss_mode = ss_data.get("execution_mode") if isinstance(ss_data, Mapping) else None
-                    ss_task["execution_mode"] = ss_mode
-                    if isinstance(ss_data, Mapping):
-                        ss_task["tokens_saved_est"] = ss_data.get("tokens_saved_est", 0)
-                    if not (
-                        isinstance(ss_payload, Mapping)
-                        and ss_payload.get("ok") is True
-                        and isinstance(ss_data, Mapping)
-                        and ss_data.get("success") is True
-                        and ss_mode in ("system1", "system1_healed")
-                    ):
-                        g4_errors.append(
-                            f"smartscript_run_unverified:{runnable_skill}:mode={ss_mode}"
-                        )
-                    elif isinstance(ss_outputs, Mapping) and "all_passed" in ss_outputs and ss_outputs.get("all_passed") is not True:
-                        g4_errors.append(f"smartscript_checks_not_passed:{runnable_skill}")
+                    ss_eval = evaluate_gate4_smartscript_result(runnable_skill, ss_payload)
+                    ss_execution_id = ss_eval["execution_id"]
+                    ss_task["execution_id"] = ss_execution_id
+                    ss_task["execution_mode"] = ss_eval["execution_mode"]
+                    ss_task["tokens_saved_est"] = ss_eval["tokens_saved_est"]
+                    if not ss_eval["passed"]:
+                        g4_errors.extend(ss_eval["errors"])
 
         # Task 3: consolidation pass + honest native Blood binary probe
         rc_sleep, out_sleep, err_sleep = _run_subprocess(
@@ -1656,7 +1735,12 @@ def run_axis_c_crucible(
             g4_errors.append(f"sleep_consolidation_failed_rc={rc_sleep}")
 
         blood_probe = _probe_blood_binary(venv_dir)
-        ledger_gate = evaluate_capability_ledger_gate(ledger_path, start_byte=ledger_start)
+        ledger_gate = evaluate_capability_ledger_gate(
+            ledger_path,
+            start_byte=ledger_start,
+            required_capability_id=runnable_skill,
+            required_execution_id=ss_execution_id,
+        )
         if not ledger_gate["passed"]:
             g4_errors.extend(ledger_gate["errors"])
 

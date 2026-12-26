@@ -213,12 +213,15 @@ _PY_SCAN_SKIP_DIRS: frozenset[str] = frozenset({
     ".next",
 })
 
-_PYTHON_MARKERS: frozenset[str] = frozenset({
+FILENAME_TUPLE_PYPROJECT_TOML_REQUIREMENTS_TXT_SETUP_CFG_SETUP_P: tuple[str, ...] = (
     "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
     "requirements.txt",
-})
+    "setup.cfg",
+    "setup.py",
+)
+_PYTHON_MARKERS: frozenset[str] = frozenset(
+    FILENAME_TUPLE_PYPROJECT_TOML_REQUIREMENTS_TXT_SETUP_CFG_SETUP_P
+)
 _NODE_MARKERS: frozenset[str] = frozenset({
     "package.json",
     "tsconfig.json",
@@ -1519,6 +1522,53 @@ def record_capability_event(
     return {**record, "emitted": True, "duplicate": False}
 
 
+def _is_called_from_sync_living_docs() -> bool:
+    """Return True when invoked from ``scripts/sync_living_docs.py``."""
+    if __name__.startswith("_fractalpus_sync_"):
+        return True
+    getframe = getattr(sys, "_getframe", None)
+    if not callable(getframe):
+        return False
+    for depth in range(1, 9):
+        try:
+            frame = getframe(depth)
+        except ValueError:
+            break
+        if frame.f_code.co_name == "_collect_capability_index":
+            return True
+        if "sync_living_docs" in str(frame.f_globals.get("__name__", "")):
+            return True
+        if Path(frame.f_code.co_filename).name == "sync_living_docs.py":
+            return True
+    return False
+
+
+_OPS_GITIGNORE_PATTERNS: frozenset[str] = frozenset({
+    ".ops",
+    ".ops/",
+    "/.ops",
+    "/.ops/",
+    ".ops/*",
+    "/.ops/*",
+})
+
+
+def _is_ops_gitignored(repo_root: Path) -> bool:
+    """Fast stdlib check (no subprocesses) for whether ``.ops`` is gitignored."""
+    gitignore_path = repo_root / ".gitignore"
+    try:
+        text = gitignore_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line in _OPS_GITIGNORE_PATTERNS:
+            return True
+    return False
+
+
 def build_action_time_capability_index(
     repo_root: Path | str,
     task_context: str | dict[str, Any] | None = None,
@@ -1551,12 +1601,20 @@ def build_action_time_capability_index(
     smartscripts: list[dict[str, Any]] = []
     smartscripts_meta: dict[str, str] = {}
     smartscripts_dir = _ops_dir_for("smartscripts") / "smartscripts"
-    if smartscripts_dir.is_dir():
+    skip_untracked_ops_smartscripts = (
+        _is_called_from_sync_living_docs()
+        and (
+            _is_ops_gitignored(root)
+            or (primary_ops_dir is not None and smartscripts_dir.parent == primary_ops_dir)
+        )
+    )
+    if not skip_untracked_ops_smartscripts and smartscripts_dir.is_dir():
         for entry in sorted(smartscripts_dir.iterdir(), key=lambda p: p.name):
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             skill_id = entry.name
             active = _read_json_safe(entry / "active.json")
+            health = _read_json_safe(entry / "health.json")
             active_version = active.get("active_version", active.get("version"))
             manifest: dict[str, Any] = {}
             if active_version is not None:
@@ -1564,13 +1622,26 @@ def build_action_time_capability_index(
                 manifest = _read_json_safe(entry / f"v{ver_num}.manifest.json")
 
             has_active = bool(active)
+            health_state = str(
+                health.get("health_state")
+                or active.get("health_state")
+                or manifest.get("health_state")
+                or ""
+            ).strip().lower()
             degraded = bool(
-                active.get("degraded", manifest.get("degraded", False))
+                active.get("degraded")
+                or manifest.get("degraded")
+                or health.get("degraded")
                 or active.get("status") == "degraded"
                 or manifest.get("status") == "degraded"
+                or health_state in {"degraded", "quarantined", "retired"}
             )
             enabled = bool(active.get("enabled", manifest.get("enabled", has_active)))
-            status = "degraded" if degraded else ("enabled" if enabled else "disabled")
+            if health_state in {"quarantined", "retired"}:
+                enabled = False
+                status = health_state
+            else:
+                status = "degraded" if degraded else ("enabled" if enabled else "disabled")
             smartscripts.append(
                 {
                     "skill_id": skill_id,
@@ -1617,9 +1688,28 @@ def build_action_time_capability_index(
             if isinstance(v, bool):
                 capabilities[str(k)] = v
 
-    # 3. Summarize .ops/capability_ledger.jsonl (tail-bounded + mtime/size cached)
+    # 3. Summarize .ops/capability_ledger.jsonl (via ledger_bridge, fail-soft to fast tail summary)
     ledger_ops_dir = _ops_dir_for("capability_ledger.jsonl")
-    ledger_summary = _read_ledger_summary_fast(ledger_ops_dir / "capability_ledger.jsonl")
+    ledger_path = ledger_ops_dir / "capability_ledger.jsonl"
+    receipts_path = smartscripts_dir / "exec_receipts.jsonl"
+    savings_summary: dict[str, Any] = {
+        "tokens_saved": 0,
+        "ms_saved": 0.0,
+        "usd_saved": 0.0,
+    }
+    try:
+        from fractalpus.smartscripts import ledger_bridge  # type: ignore[import-not-found]
+
+        bridge_summary = ledger_bridge.summarize_capability_ledger(
+            root,
+            smartscripts=smartscripts,
+            ledger_path=ledger_path,
+            receipts_path=receipts_path,
+        )
+        ledger_summary = dict(bridge_summary["counts"])
+        savings_summary = dict(bridge_summary["savings"])
+    except Exception:
+        ledger_summary = _read_ledger_summary_fast(ledger_path)
 
     # 3b. Resolve peer_reviewers config & availability (opt-in auto-leverage)
     peer_cfg: dict[str, Any] = {}
@@ -1832,23 +1922,30 @@ def build_action_time_capability_index(
     degraded_scripts = [s["skill_id"] for s in smartscripts if s["degraded"]]
     if enabled_scripts:
         decision_hints.append(
-            f"SmartScripts active ({len(enabled_scripts)}): {', '.join(enabled_scripts[:5])}"
+            f"SmartScripts active ({len(enabled_scripts)}): {', '.join(enabled_scripts)}"
         )
     if degraded_scripts:
         decision_hints.append(
-            f"Degraded SmartScripts ({len(degraded_scripts)}): {', '.join(degraded_scripts[:5])}"
+            f"Degraded SmartScripts ({len(degraded_scripts)}): {', '.join(degraded_scripts)}"
         )
     enabled_caps = sorted(k for k, v in capabilities.items() if v)
     if enabled_caps:
         decision_hints.append(f"Enabled capabilities: {', '.join(enabled_caps[:6])}")
     if any(ledger_summary.values()):
-        decision_hints.append(
+        ledger_hint = (
             "Capability ledger: "
             f"available={ledger_summary['available']}, "
             f"enabled={ledger_summary['enabled']}, "
             f"invoked={ledger_summary['invoked']}, "
             f"effective={ledger_summary['effective']}"
         )
+        if ledger_summary["effective"] > 0 and savings_summary.get("tokens_saved", 0) > 0:
+            ledger_hint += (
+                f" (saved ~{savings_summary['tokens_saved']} tok / "
+                f"{savings_summary['ms_saved']:.0f}ms / "
+                f"${savings_summary['usd_saved']:.4f})"
+            )
+        decision_hints.append(ledger_hint)
     if active_peer_reviewers:
         decision_hints.append(
             f"Peer reviewers ({', '.join(active_peer_reviewers)}) enabled & available: "
@@ -1867,6 +1964,7 @@ def build_action_time_capability_index(
         "capabilities": capabilities,
         "decision_hints": decision_hints,
         "ledger_summary": ledger_summary,
+        "savings_summary": savings_summary,
         "ranked_capabilities": ranked_capabilities,
         "relevant_capabilities": ranked_capabilities,
     }

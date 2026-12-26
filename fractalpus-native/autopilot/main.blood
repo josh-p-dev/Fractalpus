@@ -1,0 +1,190 @@
+namespace autopilot
+
+priv fn parse_i64_arg(s: str, fallback: i64) -> i64 {
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn parse_u16_arg(s: str, fallback: u16) -> u16 {
+    try {
+        let v = std.num.parse_u64(s)?
+        if v <= 65535 { v.to_u16() } else { fallback }
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("usage: fractalpus-autopilot <serve|scan|version> [options]")
+        return 2
+    }
+
+    let cmd = args[0]
+
+    if cmd == "version" {
+        write_stdout_line("{\"ok\":true,\"name\":\"fractalpus-autopilot\",\"version\":\"0.1.0\",\"blood\":\"0.0.23\"}")
+        return 0
+    }
+
+    if cmd == "scan" {
+        let shifts_dir: str = ""
+        let inbox_dir: str = ""
+        let now_sec: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+        let nudge_sec: i64 = 120
+        let rescue_sec: i64 = 240
+        let state_file: str = ""
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--shifts-dir" {
+                    shifts_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--inbox-dir" {
+                    inbox_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--now" {
+                    now_sec = parse_i64_arg(val, now_sec)
+                    i += 2
+                    continue
+                } else if flag == "--nudge-sec" {
+                    nudge_sec = parse_i64_arg(val, nudge_sec)
+                    i += 2
+                    continue
+                } else if flag == "--rescue-sec" {
+                    rescue_sec = parse_i64_arg(val, rescue_sec)
+                    i += 2
+                    continue
+                } else if flag == "--state-file" {
+                    state_file = val.clone()
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        if shifts_dir.is_empty() || inbox_dir.is_empty() {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"missing_required_scan_args\"}")
+            return 2
+        }
+
+        let receipt = try {
+            scan_shifts(shifts_dir, inbox_dir, now_sec, nudge_sec, rescue_sec, state_file)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"scan_failed\"}")
+                return 1
+            },
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0
+    }
+
+    if cmd == "serve" {
+        let db_path: str = ""
+        let lock_path: str = ""
+        let port: u16 = 0
+        let ready_file: str = ""
+        let shifts_dir: str = ""
+        let inbox_dir: str = ""
+        let nudge_sec: i64 = 120
+        let rescue_sec: i64 = 240
+        let default_budget: i64 = 1_000_000
+        let state_file: str = ""
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--db" {
+                    db_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--lock" {
+                    lock_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--port" {
+                    port = parse_u16_arg(val, port)
+                    i += 2
+                    continue
+                } else if flag == "--ready-file" {
+                    ready_file = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--shifts-dir" {
+                    shifts_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--inbox-dir" {
+                    inbox_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--nudge-sec" {
+                    nudge_sec = parse_i64_arg(val, nudge_sec)
+                    i += 2
+                    continue
+                } else if flag == "--rescue-sec" {
+                    rescue_sec = parse_i64_arg(val, rescue_sec)
+                    i += 2
+                    continue
+                } else if flag == "--default-budget" {
+                    default_budget = parse_i64_arg(val, default_budget)
+                    i += 2
+                    continue
+                } else if flag == "--state-file" {
+                    state_file = val.clone()
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        if db_path.is_empty() || lock_path.is_empty() {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"missing_required_serve_args\"}")
+            return 2
+        }
+
+        let cfg = DaemonConfig {
+            db_path: db_path,
+            lock_path: lock_path,
+            port: port,
+            ready_file: ready_file,
+            shifts_dir: shifts_dir,
+            inbox_dir: inbox_dir,
+            nudge_sec: nudge_sec,
+            rescue_sec: rescue_sec,
+            default_budget: default_budget,
+            state_file: state_file,
+        }
+        return run_rpc_server(cfg)
+    }
+
+    std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"unknown_subcommand\"}")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

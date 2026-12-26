@@ -1,0 +1,586 @@
+namespace autopilot
+
+pub linear struct BudgetLedgerEngine {
+    priv db: bsqlite.Database,
+    pub db_path: str,
+    pub default_budget: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LedgerOpResult {
+    pub ok: bool,
+    pub error: str,
+    pub scope_key: str,
+    pub reservation_id: str,
+    pub state: str,
+    pub settled: bool,
+    pub already_settled: bool,
+    pub total_budget: i64,
+    pub spent: i64,
+    pub reserved: i64,
+    pub allocated: i64,
+    pub remaining: i64,
+    pub conservation_ok: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LedgerSummary {
+    pub ok: bool,
+    pub error: str,
+    pub scope_key: str,
+    pub total_budget: i64,
+    pub spent: i64,
+    pub reserved: i64,
+    pub allocated: i64,
+    pub remaining: i64,
+    pub conservation_ok: bool,
+    pub reserved_count: i64,
+    pub committed_count: i64,
+    pub rolled_back_count: i64,
+    pub expired_settled_count: i64,
+}
+
+fn _ledger_parent_dir(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let last_sep: i64 = -1
+    let i: i64 = 0
+    while i < bytes.len().to_i64() {
+        let b = bytes[i.to_u64()]
+        if b == 47 || b == 92 {
+            last_sep = i
+        }
+        i += 1
+    }
+    if last_sep <= 0 {
+        return ""
+    }
+    let out: Vec<u8> = []
+    let j: i64 = 0
+    while j < last_sep {
+        out.push(bytes[j.to_u64()])
+        j += 1
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? "."
+}
+
+fn _ledger_val_i64(cell: Option<view bsqlite.OwnedVal>) -> i64 {
+    match cell {
+        .Some(v) => match v {
+            .Int(n) => n,
+            _ => 0,
+        },
+        .None => 0,
+    }
+}
+
+fn _ledger_val_str(cell: Option<view bsqlite.OwnedVal>) -> str {
+    match cell {
+        .Some(v) => match v {
+            .Text(bytes) => std.text.from_utf8_slice(bytes.view_of()) ?? "<invalid_utf8>",
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+fn _ledger_make_result(
+    ok: bool,
+    error: str,
+    scope_key: str,
+    reservation_id: str,
+    state: str,
+    settled: bool,
+    already_settled: bool,
+    total_budget: i64,
+    spent: i64,
+    reserved: i64,
+) -> LedgerOpResult {
+    let allocated = spent + reserved
+    let remaining = total_budget - allocated
+    let conservation_ok = (allocated + remaining == total_budget) && (spent >= 0) && (reserved >= 0) && (remaining >= 0)
+    LedgerOpResult {
+        ok: ok,
+        error: error.clone(),
+        scope_key: scope_key.clone(),
+        reservation_id: reservation_id.clone(),
+        state: state.clone(),
+        settled: settled,
+        already_settled: already_settled,
+        total_budget: total_budget,
+        spent: spent,
+        reserved: reserved,
+        allocated: allocated,
+        remaining: remaining,
+        conservation_ok: conservation_ok,
+    }
+}
+
+pub fn ledger_open(
+    db_path: str,
+    default_budget: i64,
+) -> BudgetLedgerEngine needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let parent = _ledger_parent_dir(db_path)
+    if std.text.len(parent) > 0 && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let db = bsqlite.Database.open_rw(db_path)?
+    errdefer bsqlite.Database.close(move db)
+    let empty_params: [bsqlite.OwnedVal] = []
+    db.exec_params(
+        "CREATE TABLE IF NOT EXISTS budget_scopes (scope_key TEXT PRIMARY KEY, total_budget INTEGER NOT NULL, spent INTEGER NOT NULL, reserved INTEGER NOT NULL)",
+        empty_params
+    )?
+    db.exec_params(
+        "CREATE TABLE IF NOT EXISTS budget_reservations (reservation_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, scope_key TEXT NOT NULL, amount INTEGER NOT NULL, actual_amount INTEGER NOT NULL, state TEXT NOT NULL, expires_at INTEGER NOT NULL)",
+        empty_params
+    )?
+    BudgetLedgerEngine {
+        db: move db,
+        db_path: db_path.clone(),
+        default_budget: default_budget,
+    }
+}
+
+pub fn ledger_close(
+    move engine: BudgetLedgerEngine,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let BudgetLedgerEngine { db, .. } = move engine
+    bsqlite.Database.close(move db)
+}
+
+pub fn ledger_init_scope(
+    mut engine: BudgetLedgerEngine,
+    scope_key: str,
+    total_budget: i64,
+) -> LedgerOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    engine.db.transaction { mut db =>
+        if total_budget < 0 {
+            return _ledger_make_result(false, "negative_budget", scope_key, "", "", false, false, 0, 0, 0)
+        }
+        let q_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(scope_key)]
+        let rows = db.query_params(
+            "SELECT total_budget, spent, reserved FROM budget_scopes WHERE scope_key = ?1",
+            q_params
+        )?
+        if rows.rows.len() > 0 {
+            let cur_total = _ledger_val_i64(rows.cell(0, 0))
+            let cur_spent = _ledger_val_i64(rows.cell(0, 1))
+            let cur_reserved = _ledger_val_i64(rows.cell(0, 2))
+            if total_budget < cur_spent + cur_reserved {
+                return _ledger_make_result(
+                    false,
+                    "budget_below_allocated",
+                    scope_key,
+                    "",
+                    "",
+                    false,
+                    false,
+                    cur_total,
+                    cur_spent,
+                    cur_reserved
+                )
+            }
+            let u_params: [bsqlite.OwnedVal] = [
+                bsqlite.OwnedVal.Int(total_budget),
+                bsqlite.OwnedVal.text(scope_key),
+            ]
+            db.exec_params(
+                "UPDATE budget_scopes SET total_budget = ?1 WHERE scope_key = ?2",
+                u_params
+            )?
+            return _ledger_make_result(true, "", scope_key, "", "ACTIVE", false, false, total_budget, cur_spent, cur_reserved)
+        }
+        let i_params: [bsqlite.OwnedVal] = [
+            bsqlite.OwnedVal.text(scope_key),
+            bsqlite.OwnedVal.Int(total_budget),
+        ]
+        db.exec_params(
+            "INSERT INTO budget_scopes (scope_key, total_budget, spent, reserved) VALUES (?1, ?2, 0, 0)",
+            i_params
+        )?
+        _ledger_make_result(true, "", scope_key, "", "ACTIVE", false, false, total_budget, 0, 0)
+    }?
+}
+
+pub fn ledger_reserve(
+    mut engine: BudgetLedgerEngine,
+    reservation_id: str,
+    agent_id: str,
+    scope_key: str,
+    amount: i64,
+    ttl_sec: i64,
+    now_sec: i64,
+) -> LedgerOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let default_budget = engine.default_budget
+    engine.db.transaction { mut db =>
+        if amount < 0 {
+            return _ledger_make_result(false, "negative_amount", scope_key, reservation_id, "", false, false, 0, 0, 0)
+        }
+        let s_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(scope_key)]
+        let s_rows = db.query_params(
+            "SELECT total_budget, spent, reserved FROM budget_scopes WHERE scope_key = ?1",
+            s_params
+        )?
+        let total_budget: i64 = 0
+        let spent: i64 = 0
+        let reserved: i64 = 0
+        if s_rows.rows.len() > 0 {
+            total_budget = _ledger_val_i64(s_rows.cell(0, 0))
+            spent = _ledger_val_i64(s_rows.cell(0, 1))
+            reserved = _ledger_val_i64(s_rows.cell(0, 2))
+        } else {
+            total_budget = if default_budget < 0 { 0 } else { default_budget }
+            let seed_params: [bsqlite.OwnedVal] = [
+                bsqlite.OwnedVal.text(scope_key),
+                bsqlite.OwnedVal.Int(total_budget),
+            ]
+            db.exec_params(
+                "INSERT INTO budget_scopes (scope_key, total_budget, spent, reserved) VALUES (?1, ?2, 0, 0)",
+                seed_params
+            )?
+        }
+
+        let r_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(reservation_id)]
+        let r_rows = db.query_params(
+            "SELECT state FROM budget_reservations WHERE reservation_id = ?1",
+            r_params
+        )?
+        if r_rows.rows.len() > 0 {
+            let existing_state = _ledger_val_str(r_rows.cell(0, 0))
+            return _ledger_make_result(
+                false,
+                "duplicate_reservation",
+                scope_key,
+                reservation_id,
+                existing_state,
+                false,
+                false,
+                total_budget,
+                spent,
+                reserved
+            )
+        }
+
+        if spent + reserved + amount > total_budget {
+            return _ledger_make_result(
+                false,
+                "insufficient_budget",
+                scope_key,
+                reservation_id,
+                "",
+                false,
+                false,
+                total_budget,
+                spent,
+                reserved
+            )
+        }
+
+        let expires_at = now_sec + ttl_sec
+        let ins_params: [bsqlite.OwnedVal] = [
+            bsqlite.OwnedVal.text(reservation_id),
+            bsqlite.OwnedVal.text(agent_id),
+            bsqlite.OwnedVal.text(scope_key),
+            bsqlite.OwnedVal.Int(amount),
+            bsqlite.OwnedVal.Int(expires_at),
+        ]
+        db.exec_params(
+            "INSERT INTO budget_reservations (reservation_id, agent_id, scope_key, amount, actual_amount, state, expires_at) VALUES (?1, ?2, ?3, ?4, 0, 'RESERVED', ?5)",
+            ins_params
+        )?
+        let new_reserved = reserved + amount
+        let upd_params: [bsqlite.OwnedVal] = [
+            bsqlite.OwnedVal.Int(new_reserved),
+            bsqlite.OwnedVal.text(scope_key),
+        ]
+        db.exec_params(
+            "UPDATE budget_scopes SET reserved = ?1 WHERE scope_key = ?2",
+            upd_params
+        )?
+        _ledger_make_result(true, "", scope_key, reservation_id, "RESERVED", false, false, total_budget, spent, new_reserved)
+    }?
+}
+
+pub fn ledger_commit(
+    mut engine: BudgetLedgerEngine,
+    reservation_id: str,
+    actual_amount: i64,
+    now_sec: i64,
+) -> LedgerOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    engine.db.transaction { mut db =>
+        let r_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(reservation_id)]
+        let r_rows = db.query_params(
+            "SELECT scope_key, amount, state, expires_at FROM budget_reservations WHERE reservation_id = ?1",
+            r_params
+        )?
+        if r_rows.rows.len() == 0 {
+            return _ledger_make_result(false, "reservation_not_found", "", reservation_id, "", false, false, 0, 0, 0)
+        }
+        let scope_key = _ledger_val_str(r_rows.cell(0, 0))
+        let amount = _ledger_val_i64(r_rows.cell(0, 1))
+        let state = _ledger_val_str(r_rows.cell(0, 2))
+        let expires_at = _ledger_val_i64(r_rows.cell(0, 3))
+
+        let s_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(scope_key)]
+        let s_rows = db.query_params(
+            "SELECT total_budget, spent, reserved FROM budget_scopes WHERE scope_key = ?1",
+            s_params
+        )?
+        if s_rows.rows.len() == 0 {
+            return _ledger_make_result(false, "scope_not_found", scope_key, reservation_id, state, false, false, 0, 0, 0)
+        }
+        let total_budget = _ledger_val_i64(s_rows.cell(0, 0))
+        let spent = _ledger_val_i64(s_rows.cell(0, 1))
+        let reserved = _ledger_val_i64(s_rows.cell(0, 2))
+
+        if state == "COMMITTED" {
+            return _ledger_make_result(false, "already_committed", scope_key, reservation_id, state, false, true, total_budget, spent, reserved)
+        }
+        if state == "ROLLED_BACK" {
+            return _ledger_make_result(false, "already_rolled_back", scope_key, reservation_id, state, false, true, total_budget, spent, reserved)
+        }
+        if state == "EXPIRED" || state == "EXPIRED_SETTLED" {
+            return _ledger_make_result(false, "expired_cannot_commit", scope_key, reservation_id, state, false, true, total_budget, spent, reserved)
+        }
+        if state != "RESERVED" {
+            return _ledger_make_result(false, "invalid_state", scope_key, reservation_id, state, false, false, total_budget, spent, reserved)
+        }
+        if now_sec >= expires_at {
+            return _ledger_make_result(false, "expired_cannot_commit", scope_key, reservation_id, state, false, false, total_budget, spent, reserved)
+        }
+        if actual_amount < 0 {
+            return _ledger_make_result(false, "negative_amount", scope_key, reservation_id, state, false, false, total_budget, spent, reserved)
+        }
+        let new_reserved = reserved - amount
+        let new_spent = spent + actual_amount
+        if new_reserved < 0 || new_spent + new_reserved > total_budget {
+            return _ledger_make_result(false, "insufficient_budget", scope_key, reservation_id, state, false, false, total_budget, spent, reserved)
+        }
+
+        let ur_params: [bsqlite.OwnedVal] = [
+            bsqlite.OwnedVal.Int(actual_amount),
+            bsqlite.OwnedVal.text(reservation_id),
+        ]
+        db.exec_params(
+            "UPDATE budget_reservations SET state = 'COMMITTED', actual_amount = ?1 WHERE reservation_id = ?2",
+            ur_params
+        )?
+        let us_params: [bsqlite.OwnedVal] = [
+            bsqlite.OwnedVal.Int(new_spent),
+            bsqlite.OwnedVal.Int(new_reserved),
+            bsqlite.OwnedVal.text(scope_key),
+        ]
+        db.exec_params(
+            "UPDATE budget_scopes SET spent = ?1, reserved = ?2 WHERE scope_key = ?3",
+            us_params
+        )?
+        _ledger_make_result(true, "", scope_key, reservation_id, "COMMITTED", true, false, total_budget, new_spent, new_reserved)
+    }?
+}
+
+pub fn ledger_rollback(
+    mut engine: BudgetLedgerEngine,
+    reservation_id: str,
+    reason: str,
+) -> LedgerOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let _ = reason
+    engine.db.transaction { mut db =>
+        let r_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(reservation_id)]
+        let r_rows = db.query_params(
+            "SELECT scope_key, amount, state FROM budget_reservations WHERE reservation_id = ?1",
+            r_params
+        )?
+        if r_rows.rows.len() == 0 {
+            return _ledger_make_result(false, "reservation_not_found", "", reservation_id, "", false, false, 0, 0, 0)
+        }
+        let scope_key = _ledger_val_str(r_rows.cell(0, 0))
+        let amount = _ledger_val_i64(r_rows.cell(0, 1))
+        let state = _ledger_val_str(r_rows.cell(0, 2))
+
+        let s_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(scope_key)]
+        let s_rows = db.query_params(
+            "SELECT total_budget, spent, reserved FROM budget_scopes WHERE scope_key = ?1",
+            s_params
+        )?
+        if s_rows.rows.len() == 0 {
+            return _ledger_make_result(false, "scope_not_found", scope_key, reservation_id, state, false, false, 0, 0, 0)
+        }
+        let total_budget = _ledger_val_i64(s_rows.cell(0, 0))
+        let spent = _ledger_val_i64(s_rows.cell(0, 1))
+        let reserved = _ledger_val_i64(s_rows.cell(0, 2))
+
+        if state == "COMMITTED" {
+            return _ledger_make_result(false, "already_committed", scope_key, reservation_id, state, false, true, total_budget, spent, reserved)
+        }
+        if state == "ROLLED_BACK" || state == "EXPIRED" || state == "EXPIRED_SETTLED" {
+            return _ledger_make_result(true, "", scope_key, reservation_id, state, false, true, total_budget, spent, reserved)
+        }
+        if state != "RESERVED" {
+            return _ledger_make_result(false, "invalid_state", scope_key, reservation_id, state, false, false, total_budget, spent, reserved)
+        }
+
+        let new_reserved = reserved - amount
+        let ur_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(reservation_id)]
+        db.exec_params(
+            "UPDATE budget_reservations SET state = 'ROLLED_BACK' WHERE reservation_id = ?1",
+            ur_params
+        )?
+        let us_params: [bsqlite.OwnedVal] = [
+            bsqlite.OwnedVal.Int(new_reserved),
+            bsqlite.OwnedVal.text(scope_key),
+        ]
+        db.exec_params(
+            "UPDATE budget_scopes SET reserved = ?1 WHERE scope_key = ?2",
+            us_params
+        )?
+        _ledger_make_result(true, "", scope_key, reservation_id, "ROLLED_BACK", true, false, total_budget, spent, new_reserved)
+    }?
+}
+
+pub fn ledger_expire_settle(
+    mut engine: BudgetLedgerEngine,
+    reservation_id: str,
+    now_sec: i64,
+) -> LedgerOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    engine.db.transaction { mut db =>
+        let r_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(reservation_id)]
+        let r_rows = db.query_params(
+            "SELECT scope_key, amount, state, expires_at FROM budget_reservations WHERE reservation_id = ?1",
+            r_params
+        )?
+        if r_rows.rows.len() == 0 {
+            return _ledger_make_result(false, "reservation_not_found", "", reservation_id, "", false, false, 0, 0, 0)
+        }
+        let scope_key = _ledger_val_str(r_rows.cell(0, 0))
+        let amount = _ledger_val_i64(r_rows.cell(0, 1))
+        let state = _ledger_val_str(r_rows.cell(0, 2))
+        let expires_at = _ledger_val_i64(r_rows.cell(0, 3))
+
+        let s_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(scope_key)]
+        let s_rows = db.query_params(
+            "SELECT total_budget, spent, reserved FROM budget_scopes WHERE scope_key = ?1",
+            s_params
+        )?
+        if s_rows.rows.len() == 0 {
+            return _ledger_make_result(false, "scope_not_found", scope_key, reservation_id, state, false, false, 0, 0, 0)
+        }
+        let total_budget = _ledger_val_i64(s_rows.cell(0, 0))
+        let spent = _ledger_val_i64(s_rows.cell(0, 1))
+        let reserved = _ledger_val_i64(s_rows.cell(0, 2))
+
+        if state == "COMMITTED" {
+            return _ledger_make_result(false, "already_committed", scope_key, reservation_id, state, false, true, total_budget, spent, reserved)
+        }
+        if state == "ROLLED_BACK" {
+            return _ledger_make_result(true, "", scope_key, reservation_id, "ROLLED_BACK", false, true, total_budget, spent, reserved)
+        }
+        if state == "EXPIRED_SETTLED" {
+            return _ledger_make_result(true, "", scope_key, reservation_id, "EXPIRED_SETTLED", false, true, total_budget, spent, reserved)
+        }
+        if state == "EXPIRED" {
+            let ur_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(reservation_id)]
+            db.exec_params(
+                "UPDATE budget_reservations SET state = 'EXPIRED_SETTLED' WHERE reservation_id = ?1",
+                ur_params
+            )?
+            return _ledger_make_result(true, "", scope_key, reservation_id, "EXPIRED_SETTLED", false, true, total_budget, spent, reserved)
+        }
+        if state != "RESERVED" {
+            return _ledger_make_result(false, "invalid_state", scope_key, reservation_id, state, false, false, total_budget, spent, reserved)
+        }
+        if now_sec < expires_at {
+            return _ledger_make_result(false, "not_yet_expired", scope_key, reservation_id, state, false, false, total_budget, spent, reserved)
+        }
+
+        let new_reserved = reserved - amount
+        let ur_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(reservation_id)]
+        db.exec_params(
+            "UPDATE budget_reservations SET state = 'EXPIRED_SETTLED' WHERE reservation_id = ?1",
+            ur_params
+        )?
+        let us_params: [bsqlite.OwnedVal] = [
+            bsqlite.OwnedVal.Int(new_reserved),
+            bsqlite.OwnedVal.text(scope_key),
+        ]
+        db.exec_params(
+            "UPDATE budget_scopes SET reserved = ?1 WHERE scope_key = ?2",
+            us_params
+        )?
+        _ledger_make_result(true, "", scope_key, reservation_id, "EXPIRED_SETTLED", true, false, total_budget, spent, new_reserved)
+    }?
+}
+
+pub fn ledger_summary(
+    mut engine: BudgetLedgerEngine,
+    scope_key: str,
+) -> LedgerSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let s_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(scope_key)]
+    let s_rows = engine.db.query_params(
+        "SELECT total_budget, spent, reserved FROM budget_scopes WHERE scope_key = ?1",
+        s_params
+    )?
+    if s_rows.rows.len() == 0 {
+        return LedgerSummary {
+            ok: false,
+            error: "scope_not_found",
+            scope_key: scope_key.clone(),
+            total_budget: 0,
+            spent: 0,
+            reserved: 0,
+            allocated: 0,
+            remaining: 0,
+            conservation_ok: true,
+            reserved_count: 0,
+            committed_count: 0,
+            rolled_back_count: 0,
+            expired_settled_count: 0,
+        }
+    }
+    let total_budget = _ledger_val_i64(s_rows.cell(0, 0))
+    let spent = _ledger_val_i64(s_rows.cell(0, 1))
+    let reserved = _ledger_val_i64(s_rows.cell(0, 2))
+    let allocated = spent + reserved
+    let remaining = total_budget - allocated
+    let conservation_ok = (allocated + remaining == total_budget) && (spent >= 0) && (reserved >= 0) && (remaining >= 0)
+
+    let c_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(scope_key)]
+    let c_rows = engine.db.query_params(
+        "SELECT state, COUNT(*) FROM budget_reservations WHERE scope_key = ?1 GROUP BY state",
+        c_params
+    )?
+    let reserved_count: i64 = 0
+    let committed_count: i64 = 0
+    let rolled_back_count: i64 = 0
+    let expired_settled_count: i64 = 0
+    let i = 0
+    while i < c_rows.rows.len() {
+        let st = _ledger_val_str(c_rows.cell(i, 0))
+        let cnt = _ledger_val_i64(c_rows.cell(i, 1))
+        if st == "RESERVED" {
+            reserved_count = cnt
+        } else if st == "COMMITTED" {
+            committed_count = cnt
+        } else if st == "ROLLED_BACK" {
+            rolled_back_count = cnt
+        } else if st == "EXPIRED_SETTLED" {
+            expired_settled_count = cnt
+        }
+        i += 1
+    }
+
+    LedgerSummary {
+        ok: true,
+        error: "",
+        scope_key: scope_key.clone(),
+        total_budget: total_budget,
+        spent: spent,
+        reserved: reserved,
+        allocated: allocated,
+        remaining: remaining,
+        conservation_ok: conservation_ok,
+        reserved_count: reserved_count,
+        committed_count: committed_count,
+        rolled_back_count: rolled_back_count,
+        expired_settled_count: expired_settled_count,
+    }
+}

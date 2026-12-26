@@ -1,0 +1,382 @@
+namespace autopilot
+
+pub struct DaemonConfig {
+    pub db_path: str,
+    pub lock_path: str,
+    pub port: u16,
+    pub ready_file: str,
+    pub shifts_dir: str,
+    pub inbox_dir: str,
+    pub nudge_sec: i64,
+    pub rescue_sec: i64,
+    pub default_budget: i64,
+    pub state_file: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct StatusResponse {
+    pub ok: bool,
+    pub status: str,
+    pub db_path: str,
+    pub lock_path: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ReadyPayload {
+    pub ok: bool,
+    pub pid: i32,
+    pub port: u16,
+    pub db_path: str,
+    pub lock_path: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LockHeldPayload {
+    pub ok: bool,
+    pub error: str,
+    pub lock_path: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RpcErrorPayload {
+    pub ok: bool,
+    pub error: str,
+}
+
+priv fn rpc_get_str(m: std.SecureMap<str, std.json.Value>, key: str, fallback: str) -> str {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn rpc_get_i64(m: std.SecureMap<str, std.json.Value>, key: str, fallback: i64) -> i64 {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Number { value } => try {
+                std.num.parse_i64(value.text)?
+            } catch {
+                std.Malformed { .. } => fallback,
+                std.Overflow { .. } => fallback,
+            },
+            .Str { value } => try {
+                std.num.parse_i64(value)?
+            } catch {
+                std.Malformed { .. } => fallback,
+                std.Overflow { .. } => fallback,
+            },
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn now_epoch_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+pub fn handle_rpc_line(
+    mut engine: BudgetLedgerEngine,
+    cfg: DaemonConfig,
+    line: str,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let req = try {
+        std.json.decode_secure_map<std.json.Value>(line)?
+    } catch {
+        std.json.Bad { .. } => return ("{\"ok\":false,\"error\":\"malformed_json\"}", false),
+        std.sys.IoError { .. } => return ("{\"ok\":false,\"error\":\"malformed_json\"}", false),
+    }
+
+    let op = rpc_get_str(req, "op", "")
+    let now_default = now_epoch_sec()
+
+    if op == "init_scope" {
+        let scope_key = rpc_get_str(req, "scope_key", "")
+        let total_budget = rpc_get_i64(req, "total_budget", 0)
+        let resp = try {
+            let res = ledger_init_scope(mut engine, scope_key, total_budget)?
+            std.json.encode(res)
+        } catch {
+            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
+        }
+        return (resp, false)
+    }
+
+    if op == "reserve" {
+        let reservation_id = rpc_get_str(req, "reservation_id", "")
+        let agent_id = rpc_get_str(req, "agent_id", "")
+        let scope_key = rpc_get_str(req, "scope_key", "")
+        let amount = rpc_get_i64(req, "amount", 0)
+        let ttl_sec = rpc_get_i64(req, "ttl_sec", 60)
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        let resp = try {
+            let res = ledger_reserve(mut engine, reservation_id, agent_id, scope_key, amount, ttl_sec, now_sec)?
+            std.json.encode(res)
+        } catch {
+            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
+        }
+        return (resp, false)
+    }
+
+    if op == "commit" {
+        let reservation_id = rpc_get_str(req, "reservation_id", "")
+        let actual_amount = rpc_get_i64(req, "actual_amount", 0)
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        let resp = try {
+            let res = ledger_commit(mut engine, reservation_id, actual_amount, now_sec)?
+            std.json.encode(res)
+        } catch {
+            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
+        }
+        return (resp, false)
+    }
+
+    if op == "rollback" {
+        let reservation_id = rpc_get_str(req, "reservation_id", "")
+        let reason = rpc_get_str(req, "reason", "")
+        let resp = try {
+            let res = ledger_rollback(mut engine, reservation_id, reason)?
+            std.json.encode(res)
+        } catch {
+            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
+        }
+        return (resp, false)
+    }
+
+    if op == "expire_settle" {
+        let reservation_id = rpc_get_str(req, "reservation_id", "")
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        let resp = try {
+            let res = ledger_expire_settle(mut engine, reservation_id, now_sec)?
+            std.json.encode(res)
+        } catch {
+            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
+        }
+        return (resp, false)
+    }
+
+    if op == "summary" {
+        let scope_key = rpc_get_str(req, "scope_key", "")
+        let resp = try {
+            let res = ledger_summary(mut engine, scope_key)?
+            std.json.encode(res)
+        } catch {
+            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
+            e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
+        }
+        return (resp, false)
+    }
+
+    if op == "heartbeat_scan" {
+        let shifts_dir = rpc_get_str(req, "shifts_dir", cfg.shifts_dir.clone())
+        let inbox_dir = rpc_get_str(req, "inbox_dir", cfg.inbox_dir.clone())
+        let now_sec = rpc_get_i64(req, "now_sec", now_default)
+        let nudge_sec = rpc_get_i64(req, "nudge_sec", cfg.nudge_sec)
+        let rescue_sec = rpc_get_i64(req, "rescue_sec", cfg.rescue_sec)
+        let state_file = rpc_get_str(req, "state_file", cfg.state_file.clone())
+        let resp = try {
+            let receipt = scan_shifts(shifts_dir, inbox_dir, now_sec, nudge_sec, rescue_sec, state_file)?
+            std.json.encode(receipt)
+        } catch {
+            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "scan_error" }),
+        }
+        return (resp, false)
+    }
+
+    if op == "status" {
+        let resp = std.json.encode(StatusResponse {
+            ok: true,
+            status: "running",
+            db_path: cfg.db_path.clone(),
+            lock_path: cfg.lock_path.clone(),
+        })
+        return (resp, false)
+    }
+
+    if op == "shutdown" {
+        return ("{\"ok\":true,\"shutting_down\":true}", true)
+    }
+
+    ("{\"ok\":false,\"error\":\"unknown_op\"}", false)
+}
+
+priv fn serve_client(
+    move client: std.os.Fd,
+    mut engine: BudgetLedgerEngine,
+    cfg: DaemonConfig,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move client)
+
+    let pending: str = ""
+    let should_shutdown = false
+
+    while !should_shutdown {
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let n = try {
+            std.sys.Net.recv_upto(client, mut chunk, 65536)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+
+        if n == 0 {
+            let rem = pending.trim()
+            if !rem.is_empty() {
+                let (resp, stop) = handle_rpc_line(mut engine, cfg, rem)
+                let wire = "$resp\n"
+                let _ = try std.sys.Net.send(client, std.bytes.of_str(wire).view_of())
+                if stop {
+                    should_shutdown = true
+                }
+            }
+            break
+        }
+
+        let text = try {
+            chunk.to_str()?
+        } catch {
+            std.Malformed { .. } => continue,
+        }
+        pending.push(text)
+
+        while !should_shutdown {
+            let nl_idx = try {
+                pending.find("\n")?
+            } catch {
+                std.NotFound {} => break,
+            }
+
+            let raw_line = pending[0..nl_idx].clone()
+            let rest = pending[(nl_idx + 1)..pending.len()].clone()
+            pending = rest
+
+            let trimmed = raw_line.trim()
+            if !trimmed.is_empty() {
+                let (resp, stop) = handle_rpc_line(mut engine, cfg, trimmed)
+                let wire = "$resp\n"
+                try {
+                    std.sys.Net.send(client, std.bytes.of_str(wire).view_of())?
+                } catch {
+                    std.sys.IoError { .. } => return stop,
+                }
+                if stop {
+                    should_shutdown = true
+                }
+            }
+        }
+    }
+
+    should_shutdown
+}
+
+pub fn run_rpc_server(
+    cfg: DaemonConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+    let maybe_guard = try {
+        singleton_acquire(cfg.lock_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"lock_io_error\"}")
+            return 1
+        },
+    }
+
+    let .Some(guard) = maybe_guard else {
+        let msg = std.json.encode(LockHeldPayload {
+            ok: false,
+            error: "singleton_lock_held",
+            lock_path: cfg.lock_path.clone(),
+        })
+        let out_line = "$msg\n"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out_line).view_of())
+        std.sys.Stdio.eprintln(msg)
+        return 3
+    }
+    defer singleton_release(move guard)
+
+    let engine = try {
+        ledger_open(cfg.db_path, cfg.default_budget)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"ledger_open_failed\"}")
+            return 1
+        },
+        _e => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"ledger_open_failed\"}")
+            return 1
+        },
+    }
+    defer ledger_close(move engine)
+
+    let listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(cfg.port),
+            std.sys.ListenOptions { backlog: 128 },
+        )?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"listen_failed\"}")
+            return 1
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let bound_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => cfg.port,
+    }
+
+    try {
+        singleton_write_metadata(guard, bound_port, cfg.db_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"metadata_write_failed\"}")
+            return 1
+        },
+    }
+
+    if !cfg.ready_file.is_empty() {
+        let parent_res = try std.path.parent(cfg.ready_file)
+        if parent_res is .Ok(parent_dir) {
+            if !parent_dir.is_empty() {
+                let _ = try std.sys.Fs.make_dir_all(parent_dir)
+            }
+        }
+
+        let ready_json = std.json.encode(ReadyPayload {
+            ok: true,
+            pid: guard.pid,
+            port: bound_port,
+            db_path: cfg.db_path.clone(),
+            lock_path: cfg.lock_path.clone(),
+        })
+        try {
+            std.sys.Fs.write_atomic(cfg.ready_file, std.bytes.of_str(ready_json).view_of())?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"ready_file_write_failed\"}")
+                return 1
+            },
+        }
+    }
+
+    let shutting_down = false
+    while !shutting_down {
+        let client = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        shutting_down = serve_client(move client, mut engine, cfg)
+    }
+
+    0
+}

@@ -55,12 +55,13 @@ test "fleet pack ids contain exact 6 packs and nonexistent returns None" {
     assert get_fleet_pack("nonexistent") is .None
 }
 
-test "retire-and-prune uses native bus-comms directory unregister and zero python" {
+test "retire-and-prune uses native bus-comms directory unregister, shift-card archive, and zero python" {
     let maybe_pack: Option<PackManifest> = get_fleet_pack("retire-and-prune")
     assert maybe_pack is .Some(_)
     if maybe_pack is .Some(p) {
         let found_done_step: bool = false
         let found_native_retire_step: bool = false
+        let found_archive_step: bool = false
         for i in 0..p.steps.len() {
             let st: StepSpec = p.steps[i].clone()
             assert !st.command_template.contains("<cid>")
@@ -69,20 +70,27 @@ test "retire-and-prune uses native bus-comms directory unregister and zero pytho
                 found_done_step = true
                 assert st.fs_path == "{{done_json_path}}"
             }
-            if st.step_kind == "native_command" && st.command_argv.len() >= 5 {
+            if st.step_kind == "native_command" && st.command_argv.len() >= 8 {
                 if st.command_argv[0] == "fractalpus-native"
                     && st.command_argv[1] == "bus-comms"
                     && st.command_argv[2] == "directory"
                     && st.command_argv[3] == "unregister"
                 {
                     found_native_retire_step = true
-                    assert st.command_argv[4] == "--target"
-                    assert st.command_argv[5] == "{{lane_id}}"
+                    assert st.command_argv[4] == "--ops-dir"
+                    assert st.command_argv[5] == "{{repo_root}}/.ops"
+                    assert st.command_argv[6] == "--target"
+                    assert st.command_argv[7] == "{{lane_id}}"
                 }
+            }
+            if st.step_kind == "fs_lifecycle" && st.output_kind == "archive_lane_card" {
+                found_archive_step = true
+                assert st.fs_path == "{{repo_root}}/.ops/shifts/{{lane_id}}.json"
             }
         }
         assert found_done_step
         assert found_native_retire_step
+        assert found_archive_step
     }
 }
 

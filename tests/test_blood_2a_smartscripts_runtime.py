@@ -43,11 +43,14 @@ EXPECTED_FLEET_PACKS = (
     "shift-rotate",
 )
 EXPECTED_STACKS = ("python", "rust", "ts", "godot", "blood")
-RETIRE_AND_PRUNE_FLAGS = (
-    "--conversation-id",
-    "--archive",
-    "--no-recursive",
-    "--no-reap-orphans",
+RETIRE_AND_PRUNE_NATIVE_TOKENS = (
+    "fractalpus-native",
+    "bus-comms",
+    "directory",
+    "unregister",
+    "--ops-dir",
+    "--target",
+    "archive_lane_card",
 )
 
 
@@ -843,10 +846,12 @@ def test_cli_packs_list_and_show_retire_and_prune(built_cli: BuiltCli) -> None:
     )
     show_data = _parse_json_stdout(show_res, "packs show retire-and-prune")
     show_text = json.dumps(show_data)
-    for flag in RETIRE_AND_PRUNE_FLAGS:
-        assert flag in show_text, (
-            f"Expected flag {flag!r} in retire-and-prune pack details: {show_text}"
+    for token in RETIRE_AND_PRUNE_NATIVE_TOKENS:
+        assert token in show_text, (
+            f"Expected native retire-and-prune token {token!r} in pack details: {show_text}"
         )
+    assert "fractalpus bus retire" not in show_text
+    assert "python_callable" not in show_text
 
     unknown_res = subprocess.run(
         [str(built_cli.exe_path), "packs", "show", "does-not-exist-pack"],
@@ -905,6 +910,44 @@ def test_cli_packs_stack_unknown_fails(built_cli: BuiltCli) -> None:
         f"Expected non-zero exit code for unknown stack, got rc=0!\n"
         f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     )
+
+
+def test_cli_run_input_only_dry_run_without_flag_executes_zero_steps(
+    built_cli: BuiltCli, tmp_path: Path
+) -> None:
+    manifest_path = _write_ci_unblock_manifest(tmp_path / "ci_unblock_input_dry.manifest.json")
+    ledger_path = tmp_path / "input_dry_ledger.jsonl"
+
+    run_res = subprocess.run(
+        [
+            str(built_cli.exe_path),
+            "run",
+            "--manifest",
+            str(manifest_path),
+            "--input",
+            "repo_root=.",
+            "--input",
+            "run_id=51884702668",
+            "--input",
+            "dry_run=true",
+            "--ledger",
+            str(ledger_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run_res.returncode == 0, (
+        f"input-only dry_run failed (rc={run_res.returncode}):\n"
+        f"STDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
+    )
+    data = _parse_json_stdout(run_res, "input-only dry_run")
+    assert data["ok"] is True
+    assert data["dry_run"] is True
+    assert data["steps_executed"] == 0
+    assert data["executed"] == 0
+    assert data["effective"] == 0
+    assert data["tokens_saved"] == 0
 
 
 def test_cli_mine_detects_recurring_motifs(built_cli: BuiltCli, tmp_path: Path) -> None:

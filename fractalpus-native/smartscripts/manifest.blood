@@ -166,8 +166,11 @@ priv fn parse_deopt_policy(root: std.SecureMap<str, std.json.Value>) -> DeoptPol
 priv fn parse_input_schema(root: std.SecureMap<str, std.json.Value>) -> Vec<InputParam> fails { ManifestError } {
     let out: Vec<InputParam> = []
     let .Some(arr) = root.get_view_str("input_schema") else { return out }
-    if !arr.is_array() {
+    if arr.is_null() {
         return out
+    }
+    if !arr.is_array() {
+        fail .ParseFailed("input_schema must be an array")
     }
     let n = arr.len()
     loop (i: u64 = 0) {
@@ -175,52 +178,56 @@ priv fn parse_input_schema(root: std.SecureMap<str, std.json.Value>) -> Vec<Inpu
             break
         }
         if arr.at_view(i) is .Some(item) {
-            if item.is_object() {
-                let .Some(name) = obj_get_str(item, "name") else {
-                    fail .MissingField("input_schema[${i}].name")
-                }
-                let param_type = obj_get_str(item, "param_type") ?? "str"
-                let required = obj_get_bool(item, "required", false)
-                let raw_default: Option<str> = match item.get_view("default") {
-                    .Some(dv) => val_to_opt_str(dv),
-                    .None => match item.get_view("default_value") {
-                        .Some(dv2) => val_to_opt_str(dv2),
-                        .None => .None,
-                    },
-                }
-                let default_val: Option<str> = if required {
-                    match raw_default {
-                        .Some(s) if s.is_empty() => .None,
-                        other => other,
-                    }
-                } else {
-                    raw_default
-                }
-                let allowed: Vec<str> = []
-                if item.get_view("allowed_values") is .Some(av) {
-                    if av.is_array() {
-                        let alen = av.len()
-                        loop (j: u64 = 0) {
-                            if j >= alen {
-                                break
-                            }
-                            if av.at_view(j) is .Some(a_item) {
-                                if val_to_opt_str(a_item) is .Some(s) {
-                                    allowed.push(move s)
-                                }
-                            }
-                            continue(j + 1)
-                        }
-                    }
-                }
-                out.push(InputParam {
-                    name: name,
-                    param_type: param_type,
-                    required: required,
-                    default_val: default_val,
-                    allowed_values: allowed,
-                })
+            if !item.is_object() {
+                fail .ParseFailed("input_schema[${i}] must be an object")
             }
+            let .Some(name) = obj_get_str(item, "name") else {
+                fail .MissingField("input_schema[${i}].name")
+            }
+            let param_type = obj_get_str(item, "param_type") ?? "str"
+            let required = obj_get_bool(item, "required", false)
+            let raw_default: Option<str> = match item.get_view("default") {
+                .Some(dv) => val_to_opt_str(dv),
+                .None => match item.get_view("default_value") {
+                    .Some(dv2) => val_to_opt_str(dv2),
+                    .None => .None,
+                },
+            }
+            let default_val: Option<str> = if required {
+                match raw_default {
+                    .Some(s) if s.is_empty() => .None,
+                    other => other,
+                }
+            } else {
+                raw_default
+            }
+            let allowed: Vec<str> = []
+            if item.get_view("allowed_values") is .Some(av) {
+                if !av.is_null() {
+                    if !av.is_array() {
+                        fail .ParseFailed("input_schema[${i}].allowed_values must be an array")
+                    }
+                    let alen = av.len()
+                    loop (j: u64 = 0) {
+                        if j >= alen {
+                            break
+                        }
+                        if av.at_view(j) is .Some(a_item) {
+                            if val_to_opt_str(a_item) is .Some(s) {
+                                allowed.push(move s)
+                            }
+                        }
+                        continue(j + 1)
+                    }
+                }
+            }
+            out.push(InputParam {
+                name: name,
+                param_type: param_type,
+                required: required,
+                default_val: default_val,
+                allowed_values: allowed,
+            })
         }
         continue(i + 1)
     }
@@ -229,8 +236,11 @@ priv fn parse_input_schema(root: std.SecureMap<str, std.json.Value>) -> Vec<Inpu
 
 priv fn parse_condition_array(arr: std.json.Value, label: str) -> Vec<ConditionSpec> fails { ManifestError } {
     let out: Vec<ConditionSpec> = []
-    if !arr.is_array() {
+    if arr.is_null() {
         return out
+    }
+    if !arr.is_array() {
+        fail .ParseFailed("${label} must be an array of condition objects")
     }
     let n = arr.len()
     loop (i: u64 = 0) {
@@ -238,27 +248,37 @@ priv fn parse_condition_array(arr: std.json.Value, label: str) -> Vec<ConditionS
             break
         }
         if arr.at_view(i) is .Some(item) {
-            if item.is_object() {
-                let .Some(name) = obj_get_str(item, "name") else {
-                    fail .MissingField("${label}[${i}].name")
-                }
-                let .Some(field_path) = obj_get_str(item, "field_path") else {
-                    fail .MissingField("${label}[${i}].field_path")
-                }
-                let .Some(operator) = obj_get_str(item, "operator") else {
-                    fail .MissingField("${label}[${i}].operator")
-                }
-                let expected: Option<str> = match item.get_view("expected") {
-                    .Some(ev) => val_to_opt_str(ev),
-                    .None => .None,
-                }
-                out.push(ConditionSpec {
-                    name: name,
-                    field_path: field_path,
-                    operator: operator,
-                    expected: expected,
-                })
+            if !item.is_object() {
+                fail .ParseFailed("${label}[${i}] must be a condition object")
             }
+            let .Some(name) = obj_get_str(item, "name") else {
+                fail .MissingField("${label}[${i}].name")
+            }
+            if name.trim().is_empty() {
+                fail .MissingField("${label}[${i}].name")
+            }
+            let .Some(field_path) = obj_get_str(item, "field_path") else {
+                fail .MissingField("${label}[${i}].field_path")
+            }
+            if field_path.trim().is_empty() {
+                fail .MissingField("${label}[${i}].field_path")
+            }
+            let .Some(operator) = obj_get_str(item, "operator") else {
+                fail .MissingField("${label}[${i}].operator")
+            }
+            if operator.trim().is_empty() {
+                fail .MissingField("${label}[${i}].operator")
+            }
+            let expected: Option<str> = match item.get_view("expected") {
+                .Some(ev) => val_to_opt_str(ev),
+                .None => .None,
+            }
+            out.push(ConditionSpec {
+                name: name,
+                field_path: field_path,
+                operator: operator,
+                expected: expected,
+            })
         }
         continue(i + 1)
     }
@@ -298,8 +318,11 @@ priv fn parse_step_params(step_obj: std.json.Value) -> std.SecureMap<str, str> n
 priv fn parse_steps(root: std.SecureMap<str, std.json.Value>) -> Vec<StepSpec> needs { std.sys.Random } fails { ManifestError } {
     let out: Vec<StepSpec> = []
     let .Some(arr) = root.get_view_str("steps") else { return out }
-    if !arr.is_array() {
+    if arr.is_null() {
         return out
+    }
+    if !arr.is_array() {
+        fail .ParseFailed("steps must be an array")
     }
     let n = arr.len()
     loop (i: u64 = 0) {
@@ -307,43 +330,44 @@ priv fn parse_steps(root: std.SecureMap<str, std.json.Value>) -> Vec<StepSpec> n
             break
         }
         if arr.at_view(i) is .Some(item) {
-            if item.is_object() {
-                let .Some(action) = obj_get_str(item, "action") else {
-                    fail .MissingField("steps[${i}].action")
-                }
-                let step_index = obj_get_u64(item, "step_index", i)
-                let step_kind = obj_get_str(item, "step_kind") ?? "command"
-                let modality = obj_get_str(item, "modality") ?? "cli"
-                let expected_exit_code = obj_get_i64(item, "expected_exit_code", 0)
-                let optional = obj_get_bool(item, "optional", false)
-                let avg_tokens_used = obj_get_u64(item, "avg_tokens_used", 0)
-                let params = parse_step_params(item)?
-                let command_argv = obj_get_str_array(item, "command_argv")?
-                let command_template = obj_get_str(item, "command_template") ?? ""
-                let fs_path = obj_get_str(item, "fs_path") ?? ""
-                let when: Vec<ConditionSpec> = match item.get_view("when") {
-                    .Some(w) => parse_condition_array(w, "steps[${i}].when")?,
-                    .None => [],
-                }
-                let repeat_for_input = obj_get_str(item, "repeat_for_input") ?? ""
-                let output_kind = obj_get_str(item, "output_kind") ?? ""
-                out.push(StepSpec {
-                    step_index: step_index,
-                    action: action,
-                    step_kind: step_kind,
-                    modality: modality,
-                    expected_exit_code: expected_exit_code,
-                    optional: optional,
-                    params: params,
-                    avg_tokens_used: avg_tokens_used,
-                    command_argv: command_argv,
-                    command_template: command_template,
-                    fs_path: fs_path,
-                    when: when,
-                    repeat_for_input: repeat_for_input,
-                    output_kind: output_kind,
-                })
+            if !item.is_object() {
+                fail .ParseFailed("steps[${i}] must be an object")
             }
+            let .Some(action) = obj_get_str(item, "action") else {
+                fail .MissingField("steps[${i}].action")
+            }
+            let step_index = obj_get_u64(item, "step_index", i)
+            let step_kind = obj_get_str(item, "step_kind") ?? "command"
+            let modality = obj_get_str(item, "modality") ?? "cli"
+            let expected_exit_code = obj_get_i64(item, "expected_exit_code", 0)
+            let optional = obj_get_bool(item, "optional", false)
+            let avg_tokens_used = obj_get_u64(item, "avg_tokens_used", 0)
+            let params = parse_step_params(item)?
+            let command_argv = obj_get_str_array(item, "command_argv")?
+            let command_template = obj_get_str(item, "command_template") ?? ""
+            let fs_path = obj_get_str(item, "fs_path") ?? ""
+            let when: Vec<ConditionSpec> = match item.get_view("when") {
+                .Some(w) => parse_condition_array(w, "steps[${i}].when")?,
+                .None => [],
+            }
+            let repeat_for_input = obj_get_str(item, "repeat_for_input") ?? ""
+            let output_kind = obj_get_str(item, "output_kind") ?? ""
+            out.push(StepSpec {
+                step_index: step_index,
+                action: action,
+                step_kind: step_kind,
+                modality: modality,
+                expected_exit_code: expected_exit_code,
+                optional: optional,
+                params: params,
+                avg_tokens_used: avg_tokens_used,
+                command_argv: command_argv,
+                command_template: command_template,
+                fs_path: fs_path,
+                when: when,
+                repeat_for_input: repeat_for_input,
+                output_kind: output_kind,
+            })
         }
         continue(i + 1)
     }

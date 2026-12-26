@@ -208,13 +208,12 @@ pub fn parse_input_pairs(raw_pairs: Vec<str>, schema: Vec<InputParam>) -> std.Se
 
     for param in schema {
         if !out.contains_str(param.name) {
-            if param.required {
-                fail .MissingRequired("missing required parameter '${param.name}'")
-            }
             if param.default_val is .Some(dv) {
                 let coerced = coerce_value(dv, param)?
                 let pname = param.name.clone()
                 out.insert(move pname, move coerced)
+            } else if param.required {
+                fail .MissingRequired("missing required parameter '${param.name}'")
             }
         }
     }

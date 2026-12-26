@@ -1,7 +1,7 @@
 /// Structural and wire-contract tests for Stage-3 zero-Python native fleet packs.
 /// End-to-end execution through production `parse_manifest_json` and `execute_manifest`
-/// (with recording `SmartProcess.MemShared` / `SmartFs.MemWith` / `SmartLedger.MemShared`)
-/// lives in `fractalpus-native/smartscripts/runtime_tests.blood`.
+/// (with recording `SmartProcess.MemShared` / `SmartFs.MemWith` / `SmartLedger.MemShared`
+/// and `std.sys.MemFs`) lives in `fractalpus-native/smartscripts/runtime_tests.blood`.
 namespace smartscripts_packs
 
 priv fn is_verified_native_subcommand(argv: Vec<str>) -> bool {
@@ -25,8 +25,14 @@ priv fn is_verified_native_subcommand(argv: Vec<str>) -> bool {
         }
         return false
     }
-    if sub == "board" {
-        return argv.len() >= 3 && (argv[2] == "health" || argv[2] == "disjoint" || argv[2] == "lease")
+    false
+}
+
+priv fn has_repo_flag(argv: Vec<str>) -> bool {
+    for i in 0..argv.len() {
+        if argv[i] == "-R" && i + 1 < argv.len() && argv[i + 1] == "{{outputs.repo_slug}}" {
+            return true
+        }
     }
     false
 }
@@ -44,7 +50,7 @@ test "zero-python invariant: all 6 fleet packs emit zero python or legacy fracta
         for s_idx in 0..p.steps.len() {
             let st: StepSpec = p.steps[s_idx].clone()
             assert st.step_index == s_idx
-            assert st.step_kind == "native_command" || st.step_kind == "fs_read"
+            assert st.step_kind == "native_command" || st.step_kind == "fs_read" || st.step_kind == "fs_lifecycle"
             assert st.step_kind != "python_callable"
             assert st.timeout_s > 0
             assert !st.command_template.contains("&&")
@@ -55,13 +61,23 @@ test "zero-python invariant: all 6 fleet packs emit zero python or legacy fracta
             assert !st.command_template.contains("python3")
             assert !st.command_template.contains(".py")
             assert !st.command_template.contains("fractalpus ")
+            // Never fake a board audit via constant `board health`.
+            assert !st.command_template.contains("board health")
 
             if st.step_kind == "native_command" {
                 assert st.command_argv.len() >= 2
                 let prog = st.command_argv[0]
-                assert prog == "fractalpus-native" || prog == "git" || prog == "gh"
+                assert prog == "fractalpus-native" || prog == "git" || prog == "gh" || prog == "pytest"
                 if prog == "fractalpus-native" {
                     assert is_verified_native_subcommand(st.command_argv)
+                }
+                if prog == "gh" {
+                    // Every gh invocation MUST be explicitly scoped via -R {{outputs.repo_slug}}.
+                    assert has_repo_flag(st.command_argv)
+                }
+                if prog == "pytest" {
+                    // pytest is ONLY permitted behind explicit caller pytest_targets + !skip_pytest guards.
+                    assert st.when.len() >= 2
                 }
                 for a_idx in 0..st.command_argv.len() {
                     let arg = st.command_argv[a_idx]
@@ -82,7 +98,9 @@ test "zero-python invariant: all 6 fleet packs emit zero python or legacy fracta
         let raw: str = render_pack_json(p)
         assert !raw.contains("python ")
         assert !raw.contains("python3")
-        assert !raw.contains(".py")
+        assert !raw.contains(".py\"")
+        assert !raw.contains(".py ")
+        assert !raw.contains(".py'")
         assert !raw.contains("python_callable")
         assert !raw.contains("\"fractalpus\"")
         assert !raw.contains("fractalpus ")
@@ -92,22 +110,34 @@ test "zero-python invariant: all 6 fleet packs emit zero python or legacy fracta
     }
 }
 
-test "fleet pack wire contracts preserve mutation guards and required flags" {
-    // merge-closeout pins HEAD via --match-head-commit and has pr_number > 0 precondition
+test "fleet pack wire contracts preserve mutation guards, repo scoping, and lifecycle steps" {
+    // merge-closeout resolves repo_slug, pins HEAD via --match-head-commit, and archives shift card
     let .Some(mc) = get_fleet_pack("merge-closeout") else { assert false; return }
     let has_match_head = false
+    let has_repo_slug = false
+    let has_mc_archive = false
     for st in mc.steps {
         if st.command_template.contains("--match-head-commit") {
             has_match_head = true
         }
+        if st.output_kind == "capture_gh_repo_slug" {
+            has_repo_slug = true
+        }
+        if st.step_kind == "fs_lifecycle" && st.output_kind == "archive_lane_card" {
+            has_mc_archive = true
+        }
     }
     assert has_match_head
+    assert has_repo_slug
+    assert has_mc_archive
 
-    // seed-epic-tree supplies explicit --body and repeated --label directive
+    // seed-epic-tree supplies --body, repeated --label, native sub-issue linking, and genuine gh board audit
     let .Some(seed) = get_fleet_pack("seed-epic-tree") else { assert false; return }
     let has_body = false
     let has_repeat_label = false
-    let has_sub_issues = false
+    let has_sub_link = false
+    let has_open_audit = false
+    let has_merged_audit = false
     for st in seed.steps {
         if st.command_template.contains("--body") {
             has_body = true
@@ -115,28 +145,61 @@ test "fleet pack wire contracts preserve mutation guards and required flags" {
         if st.command_template.contains("@repeat_flag:--label:{{labels}}") {
             has_repeat_label = true
         }
-        if st.repeat_for_input == "sub_issue_titles" {
-            has_sub_issues = true
+        if st.repeat_for_input == "sub_issue_titles" && st.output_kind == "link_created_sub_issue" {
+            has_sub_link = true
+        }
+        if st.output_kind == "audit_open_issues_p0" {
+            has_open_audit = true
+        }
+        if st.output_kind == "audit_merged_prs_p0" {
+            has_merged_audit = true
         }
     }
     assert has_body
     assert has_repeat_label
-    assert has_sub_issues
+    assert has_sub_link
+    assert has_open_audit
+    assert has_merged_audit
 
-    // shift-rotate includes resolve -> rebind -> resolve -> unregister
+    // shift-rotate validates successor card + resolve payload, rebinds dir+children, verifies role owner, archives predecessor
     let .Some(sr) = get_fleet_pack("shift-rotate") else { assert false; return }
+    let has_card_check = false
+    let has_resolve_check = false
     let has_rebind = false
+    let has_child_rebind = false
+    let has_role_check = false
     let has_unregister = false
+    let has_archive = false
     for st in sr.steps {
+        if st.output_kind == "validate_active_shift_card" {
+            has_card_check = true
+        }
+        if st.output_kind == "validate_resolved_successor" {
+            has_resolve_check = true
+        }
         if st.command_template.contains("bus-comms directory rebind") {
             has_rebind = true
+        }
+        if st.step_kind == "fs_lifecycle" && st.output_kind == "rebind_child_shift_cards" {
+            has_child_rebind = true
+        }
+        if st.output_kind == "validate_rebound_role_owner" {
+            has_role_check = true
         }
         if st.command_template.contains("bus-comms directory unregister") {
             has_unregister = true
         }
+        if st.step_kind == "fs_lifecycle" && st.output_kind == "archive_predecessor_card" {
+            has_archive = true
+        }
     }
+    assert has_card_check
+    assert has_resolve_check
     assert has_rebind
+    assert has_child_rebind
+    assert has_role_check
     assert has_unregister
+    assert has_archive
 }
 
 test "stack-python-verify remains intact behind detected python stack" {

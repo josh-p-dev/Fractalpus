@@ -81,17 +81,18 @@ EXPECTED_22_WIRED_ORGANS: tuple[str, ...] = (
 
 @pytest.fixture()
 def registered_mcp_server(tmp_path: Path):
-    """Explicitly register the 6 Octopus Mesh MCP tools and restore registry on teardown."""
-    before_keys = set(_TOOL_REGISTRY.keys())
+    """Restore only mesh tools so lazily bootstrapped defaults survive teardown."""
+    snapshot = dict(_TOOL_REGISTRY)
     registered = register_octopus_mesh_tools()
-    assert tuple(registered) == ALL_SIX_MCP_TOOLS
-    server = MCPServer(repo_root=tmp_path)
     try:
-        yield server
+        assert tuple(registered) == ALL_SIX_MCP_TOOLS
+        yield MCPServer(repo_root=tmp_path)
     finally:
-        for key in list(_TOOL_REGISTRY.keys()):
-            if key not in before_keys:
-                del _TOOL_REGISTRY[key]
+        for name in registered:
+            if name in snapshot:
+                _TOOL_REGISTRY[name] = snapshot[name]
+            else:
+                _TOOL_REGISTRY.pop(name, None)
 
 
 def _rpc_call_tool(

@@ -384,6 +384,6 @@ def test_p1_failed_strict_reload_preserves_existing_command_registry(
         discover_commands(reload=True, strict=True)
 
     after = get_command_registry()
-    assert set(after.keys()) == set(before.keys())
     assert len(after) == len(before)
-    assert after["doctor"] is before["doctor"]
+    for name, spec in before.items():
+        assert after[name] is spec, f"Failed reload replaced {name}"

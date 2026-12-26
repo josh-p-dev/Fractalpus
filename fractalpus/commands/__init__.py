@@ -297,11 +297,13 @@ def discover_commands(
                     if spec_obj is None or spec_obj.loader is None:
                         raise ImportError(f"Could not create module spec for {py_file}")
                     mod = importlib.util.module_from_spec(spec_obj)
-                    sys.modules[temp_mod_name] = mod
+                    if temp_mod_name not in sys.modules:
+                        sys.modules[temp_mod_name] = mod
                     try:
                         spec_obj.loader.exec_module(mod)
                     finally:
-                        sys.modules.pop(temp_mod_name, None)
+                        if sys.modules.get(temp_mod_name) is mod:
+                            sys.modules.pop(temp_mod_name, None)
                 except Exception as exc:
                     _record_error(temp_mod_name, py_file, exc, strict=strict, sink=staged_errors)
                     continue

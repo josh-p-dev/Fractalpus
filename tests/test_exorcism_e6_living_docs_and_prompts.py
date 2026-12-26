@@ -186,10 +186,71 @@ def test_sync_living_docs_dynamic_discovery_and_idempotency(tmp_path: Path) -> N
     rendered = sync_mod._render_config_defaults(facts)
     assert str(cfg["topology"]["sniper_max_files"]) in rendered
 
-    # Idempotent check on real repo
-    check_report = sync_mod.check_living_docs(REPO_ROOT)
-    assert check_report["status"] == "ok"
+    # Idempotency & fail-closed drift detection on an isolated fixture copy
+    # (decoupled from untracked .ops/ runtime state and sibling feature-branch module counts)
+    iso_repo = tmp_path / "isolated_living_docs_repo"
+    iso_repo.mkdir()
+    manifest_rel = Path("docs") / "LIVING_DOCS_MANIFEST.json"
+    manifest_data = json.loads((REPO_ROOT / manifest_rel).read_text(encoding="utf-8"))
+    files_to_copy: list[Path] = [
+        Path("pyproject.toml"),
+        Path("plugin.json"),
+        Path("fractalpus.config.json"),
+        Path("CHANGELOG.md"),
+        manifest_rel,
+        *(Path(entry["path"]) for entry in manifest_data.get("docs", []) if isinstance(entry, dict) and entry.get("path")),
+        *(p.relative_to(REPO_ROOT) for p in (REPO_ROOT / "skills").glob("*/SKILL.md")),
+        *(p.relative_to(REPO_ROOT) for p in (REPO_ROOT / "pcp").rglob("*.md")),
+    ]
+    for rel in files_to_copy:
+        src_file = REPO_ROOT / rel
+        if src_file.is_file():
+            dst_file = iso_repo / rel
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            dst_file.write_bytes(src_file.read_bytes())
+
+    cli_script = iso_repo / "scripts" / "fractalpus_cli.py"
+    cli_script.parent.mkdir(parents=True, exist_ok=True)
+    cli_script.write_text(
+        "import argparse\n\n"
+        "def build_parser():\n"
+        "    parser = argparse.ArgumentParser(prog='fractalpus')\n"
+        "    sub = parser.add_subparsers(dest='command')\n"
+        "    sub.add_parser('status')\n"
+        "    sub.add_parser('doctor')\n"
+        "    return parser\n",
+        encoding="utf-8",
+    )
+
+    first_write = sync_mod.sync_living_docs(iso_repo, write=True)
+    assert first_write["status"] == "ok", first_write["mismatches"]
+    assert first_write["exit_code"] == 0
+    assert first_write["mismatches"] == []
+
+    check_report = sync_mod.check_living_docs(iso_repo)
+    assert check_report["status"] == "ok", check_report["mismatches"]
+    assert check_report["exit_code"] == 0
     assert check_report["mismatches"] == []
+
+    second_write = sync_mod.sync_living_docs(iso_repo, write=True)
+    assert second_write["status"] == "ok", second_write["mismatches"]
+    assert second_write["updated_files"] == []
+    assert second_write["mismatches"] == []
+
+    # Mutate an autogen block in llms.txt and verify fail-closed drift detection
+    llms_path = iso_repo / "llms.txt"
+    drifted_llms = re.sub(
+        r"(<!--\s*FRACTALPUS:AUTOGEN:START\s*-->)(.*?)(<!--\s*FRACTALPUS:AUTOGEN:END\s*-->)",
+        r"\1\nintentionally drifted snapshot\n\3",
+        llms_path.read_text(encoding="utf-8"),
+        count=1,
+        flags=re.DOTALL,
+    )
+    llms_path.write_text(drifted_llms, encoding="utf-8", newline="\n")
+    drift_report = sync_mod.check_living_docs(iso_repo)
+    assert drift_report["status"] == "drift"
+    assert drift_report["exit_code"] == 1
+    assert any(m.get("file") == "llms.txt" for m in drift_report["mismatches"])
 
 
 # ---------------------------------------------------------------------------

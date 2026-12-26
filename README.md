@@ -7,21 +7,21 @@
 <h2 align="center">One Chat Becomes a Self-Verifying, Parallel Engineering Org</h2>
 
 <p align="center">
-  <strong>10/10 <code>ACTIVE_LIVE</code> organs &middot; 44/44 wired loops &middot; Rev 43 push-first comms &middot; 32/32 immutable safety rails.</strong><br/>
-  Pure Python 3.10+ stdlib &middot; Zero runtime dependencies &middot; One config file &middot; Live in 30 seconds.
+  <strong>10/10 <code>ACTIVE_LIVE</code> organs &middot; Unified native Blood core &middot; 3-Layer Anti-Brick Shield &middot; Rev 43 push-first comms.</strong><br/>
+  Python 3.10+ zero-dep control plane + dual-mode native Blood &middot; One config file &middot; Live in 30 seconds.
 </p>
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
   <img alt="Version: 3.9.8" src="https://img.shields.io/badge/version-3.9.8-7e22ce?style=flat-square&amp;labelColor=0f172a" />
-  <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Python 3.10+ and Native Blood" src="https://img.shields.io/badge/runtime-Python%203.10%2B%20%2B%20Blood-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
 </p>
 
 <p align="center">
   <a href="#30-second-quickstart"><strong>Quickstart</strong></a> &middot;
-  <a href="#whats-new-in-v390"><strong>v3.9.0 Wins</strong></a> &middot;
+  <a href="#whats-live"><strong>What's Live</strong></a> &middot;
   <a href="#the-living-organism-architecture"><strong>Architecture</strong></a> &middot;
   <a href="#honest-live_verified-receipts"><strong>Receipts</strong></a> &middot;
   <a href="#ghost-hands-universal-actuation--north-star--honesty-ladder"><strong>Ghost Hands</strong></a> &middot;
@@ -35,7 +35,7 @@
 
 ## What Fractalpus Is
 
-Single-thread AI chat feels fast for twenty minutes — then context rots, parallel edits collide, and frontier quota burns down on routine diffs. **Fractalpus** is a zero-dependency Python 3.10+ control plane that turns one chat into a self-verifying, parallel engineering org inside any repository. It coordinates strictly disjoint workers behind `owned_globs` locks, rotates long sessions losslessly via compiled `/pcp` shift handoffs, and enforces AST-backed immutable safety rails on every change.
+Single-thread AI chat feels fast for twenty minutes — then context rots, parallel edits collide, and frontier quota burns down on routine diffs. **Fractalpus** is a zero-dependency Python 3.10+ control plane with dual-mode native Blood (`fractalpus-native/`) acceleration — moving toward single-static-binary Pure Blood in `v5.0.0` — that turns one chat into a self-verifying, parallel engineering org inside any repository. It coordinates strictly disjoint workers behind `owned_globs` locks, rotates long sessions losslessly via compiled `/pcp` shift handoffs, and enforces AST-backed immutable safety rails on every change.
 
 ---
 
@@ -50,7 +50,7 @@ fractalpus status                   # 277ms live org state & shift health
 fractalpus capabilities --verify-live
 ```
 
-- **`fractalpus install --mode copy`** installs SHA-256-synced hooks, 18 skills, and rules cleanly into your environment.
+- **`fractalpus install --mode copy`** installs SHA-256-synced hooks, bundled skills, and rules cleanly into your environment.
 - **`fractalpus init --auto`** profiles your repo stack in `<3s`, writes `.ops/fractalpus.lock.json`, and detects `github.repo` from `origin`.
 - **`fractalpus status`** reports live org state, active shifts, and hook health in `277ms`.
 - **`fractalpus capabilities --verify-live`** probes all `10/10 ACTIVE_LIVE` organs with verifiable command receipts.
@@ -59,15 +59,17 @@ fractalpus capabilities --verify-live
 
 ---
 
-## What's New in v3.9.0
+<a id="whats-live"></a>
+<!-- FRACTALPUS:AUTOGEN:README_HIGHLIGHTS:START -->
+## What's Live in v3.9.8
 
-| Capability | Verified Win |
+| Pillar | Verified Runtime Capability |
 | :--- | :--- |
-| **Unified Living CLI** | `fractalpus --help` organizes **15 domain verbs** across *Core Workflow*, *Actuation, Memory & Autonomy*, and *Configuration, Evaluation & Surgery* (including `fractalpus config` and `fractalpus stack-profile`), with `--all` exposing all **84** compatibility commands. |
-| **Living Organism Runtime** | **`10/10 ACTIVE_LIVE`** registered organ probes and **`44/44`** wired default control-plane loops. |
-| **Latency & Hook Consolidation** | **`5.17x` faster `fractalpus status`** (`277ms`) and **`1-process-per-phase`** hook consolidation for crisp turn overhead. |
-| **Rev 43 Push-First Comms v2** | Event-driven `send_message`, `fractalpus bus send\|directory\|inbox\|done`, `@role`/`#topic` routing, and singleton `autopilot` heartbeat — **ZERO `bus watch` polling**. |
-| **Ghost Hands & Security** | **Multi-HDESK** isolated actuation, **Procedural Cerebellum `<40ms`** replay, **Hard Privacy Rail**, and **Bucket A Security Shield**. |
+| **Unified `14`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback, on track to single-static-binary `v5.0.0` Pure Blood. |
+| **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/autopilot/daemon_supervisor.py`). |
+| **Living MCP Server & Day-0 Awakening (`v3.9.3–v3.9.8`)** | Zero-dep local MCP (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry. |
+| **Dual-Engine Cross-Harness Verification & Compounding RSI** | Opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`), Rev-43 Push-First Comms v2 (`@role`/`#topic`, zero `bus watch` polling), Sharded Multi-LLM CoS Pool (`fractalpus ship-sharded`), and Honesty-Ladder receipts (including our Blind 3-Mind Self-Audit & active Rev-57/58 Real-RSI evaluator cure). |
+<!-- FRACTALPUS:AUTOGEN:README_HIGHLIGHTS:END -->
 
 ---
 
@@ -83,8 +85,9 @@ L0 (strategy & ground-truth)
 
 - **`#unlimited` disjoint parallelism:** Default topology caps are `null` across all tiers in `fractalpus.config.json`, bounded only by strict non-overlapping file ownership (`one writer per file`) and real task coupling.
 - **1-hop sniper fast path (`sniper_max_files: 20`):** Focused fixes up to `20` files route directly via `fractalpus bus launch-sniper`; multi-subsystem waves keep strict 4-tier isolation.
+- **Dual-mode Native Blood Core & 3-Layer Anti-Brick Shield:** `fractalpus-native/` runs SHA-256-verified 3-OS Blood binaries with fail-closed Python fallback (`scripts/dual_mode_dispatch.py`), while `python -I -S -B` hook isolation canaries (`fractalpus/hook_isolation_canary.py`) and atomic A/B plugin staging guard against broken upgrades.
 - **Rev 43 Push-First Comms v2:** Agents communicate via `send_message` and `fractalpus bus send|directory|inbox|done` with `@role`/`#topic` routing and a singleton `autopilot` heartbeat — eliminating polling loops.
-- **Lossless `/pcp` shift relay & QualityMaxx gearing:** Compiled `5 × 9` Post-Compaction Prompts rotate sessions before context decay, while `auto_transmission: true` (`cruise` default) routes tiers with zero banned models.
+- **Lossless `/pcp` shift relay & QualityMaxx gearing:** Compiled `5 × 10` Post-Compaction Prompts rotate sessions before context decay, while `auto_transmission: true` (`cruise` default) routes tiers with zero banned models.
 - **Safety & verification rails:** `32/32` AST-backed `immutable_rails` (`exit 3`), Bucket A Security Shield, independent read-only verifiers, and real GitHub PRs gate merges to `main`.
 
 Deep dives: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md) · [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md).
@@ -102,8 +105,9 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **Top-Level CLI Commands** | `88` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `19` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 10` (`5` levels × `10` core roles) | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `69` | `scripts/*.py` |
-| **Core Python Modules** | `649` | `fractalpus/**/*.py` |
+| **Live Scripts** | `70` | `scripts/*.py` |
+| **Core Python Modules** | `651` | `fractalpus/**/*.py` |
+| **Native Blood Crates** | `14` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (Rev 40)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |
@@ -111,8 +115,9 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: 20` | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Live Inventory (88 CLI commands · 10 PCP roles · 19 skills)</summary>
+<summary>Live Inventory (88 CLI commands · 10 PCP roles · 19 skills · 14 Blood crates)</summary>
 
+- **Native Blood Crates (14):** `architect` · `autopilot` · `board_ship` · `bus_comms` · `cli` · `hooks` · `kernel` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `quality_gates` · `smartscripts` · `wire_mesh`
 - **PCP Roles (10):** `architect` · `blood_worker` · `builder` · `chief_of_staff` · `coordinator` · `integrator` · `mutation_verifier` · `researcher` · `skeptic` · `verifier`
 - **Skills (19):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/init-org` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer`
   `/research-plan` · `/rsi-loop` · `/shift-handoff` · `/upgrade`

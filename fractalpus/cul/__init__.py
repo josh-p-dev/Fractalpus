@@ -130,6 +130,13 @@ from fractalpus.cul.dogfood_redactor import (
     scrub_text,
     strip_forbidden_keys,
 )
+from fractalpus.cul.axis_b_gauntlet import run_axis_b_gauntlet
+from fractalpus.cul.privacy_rail import (
+    PrivatePathViolationError,
+    is_inside_git_repo_or_worktree,
+    validate_private_capture_path,
+    validate_private_output_dir,
+)
 from fractalpus.cul.dogfood_reporter import (
     render_public_issue_markdown,
     summarize_triage_queue,
@@ -242,4 +249,10 @@ __all__ = [
     "GhostTraceV2",
     "ChoreographyPlanReport",
     "MultiAppChoreographer",
+    # privacy_rail & axis_b_gauntlet
+    "PrivatePathViolationError",
+    "is_inside_git_repo_or_worktree",
+    "validate_private_output_dir",
+    "validate_private_capture_path",
+    "run_axis_b_gauntlet",
 ]

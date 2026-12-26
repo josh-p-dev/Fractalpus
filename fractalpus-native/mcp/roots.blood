@@ -8,8 +8,10 @@ pub struct McpSession {
     pub client_supports_roots: bool,
     pub pending_roots_req_id: i64,
     pub next_req_id: i64,
+    pub initialize_received: bool,
     pub initialized: bool,
     pub needs_roots_refresh: bool,
+    pub roots_discovery_failed: bool,
 }
 
 pub enum RootResolveResult {
@@ -26,8 +28,10 @@ pub fn McpSession.new(explicit_server_root: str) -> McpSession {
         client_supports_roots: false,
         pending_roots_req_id: 0,
         next_req_id: 1,
+        initialize_received: false,
         initialized: false,
         needs_roots_refresh: false,
+        roots_discovery_failed: false,
     }
 }
 
@@ -44,8 +48,10 @@ pub fn McpSession.with_env(
         client_supports_roots: false,
         pending_roots_req_id: 0,
         next_req_id: 1,
+        initialize_received: false,
         initialized: false,
         needs_roots_refresh: false,
+        roots_discovery_failed: false,
     }
 }
 
@@ -156,7 +162,59 @@ pub fn is_plugin_install_dir(path: str) -> bool {
             return true
         }
     }
-    roots_contains_plugin_marker(norm, abs_marker)
+    if roots_contains_plugin_marker(norm, abs_marker) {
+        return true
+    }
+    if norm == "_plugin_root" || norm.starts_with("_plugin_root/") || roots_contains_plugin_marker(norm, "/_plugin_root") {
+        return true
+    }
+    false
+}
+
+priv fn roots_has_plugin_dir_marker(path: str) -> bool needs { std.sys.Fs } {
+    let m1 = canonicalize_path_lex(std.path.join(path, "_plugin_root"))
+    let st1: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(m1)
+    match st1 {
+        .Ok(st) => {
+            if st.kind == .Dir {
+                return true
+            }
+        },
+        .Err(_) => (),
+    }
+    let m2 = canonicalize_path_lex(std.path.join(path, "fractalpus/_plugin_root"))
+    let st2: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(m2)
+    match st2 {
+        .Ok(st) => {
+            if st.kind == .Dir {
+                return true
+            }
+        },
+        .Err(_) => (),
+    }
+    false
+}
+
+pub fn is_plugin_install_dir_fs(path: str) -> bool needs { std.sys.Fs } {
+    if is_plugin_install_dir(path) {
+        return true
+    }
+    if roots_has_plugin_dir_marker(path) {
+        return true
+    }
+    let res: Result<str, std.sys.IoError> = try std.path.resolve(path)
+    match res {
+        .Ok(resolved) => {
+            if is_plugin_install_dir(resolved) {
+                return true
+            }
+            if roots_has_plugin_dir_marker(resolved) {
+                return true
+            }
+        },
+        .Err(_) => (),
+    }
+    false
 }
 
 priv fn roots_contains_nul(s: str) -> bool {
@@ -397,8 +455,35 @@ pub fn is_roots_refresh_pending(session: McpSession) -> bool {
     session.needs_roots_refresh || session.pending_roots_req_id != 0
 }
 
+pub fn peek_pending_roots_request(session: McpSession) -> Option<(i64, str)> {
+    if !session.initialize_received || !session.initialized || !session.client_supports_roots {
+        return .None
+    }
+    if session.needs_roots_refresh && session.pending_roots_req_id == 0 {
+        let id = if session.next_req_id <= 0 { 1i64 } else { session.next_req_id }
+        return .Some((id, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"roots/list\",\"params\":{}}"))
+    }
+    .None
+}
+
+pub fn commit_pending_roots_request(mut session: McpSession, req_id: i64) {
+    if req_id > 0 {
+        session.pending_roots_req_id = req_id
+        if session.next_req_id <= req_id {
+            session.next_req_id = req_id + 1
+        }
+        session.needs_roots_refresh = false
+    }
+}
+
+pub fn abort_pending_roots_request(mut session: McpSession) {
+    session.pending_roots_req_id = 0
+    session.needs_roots_refresh = false
+    session.roots_discovery_failed = true
+}
+
 pub fn take_pending_roots_request(mut session: McpSession) -> Option<str> {
-    if !session.initialized || !session.client_supports_roots {
+    if !session.initialize_received || !session.initialized || !session.client_supports_roots {
         session.needs_roots_refresh = false
         return .None
     }
@@ -467,30 +552,36 @@ pub fn apply_roots_list_response(
     root: std.SecureMap<str, std.json.Value>,
 ) -> bool {
     session.pending_roots_req_id = 0
+    session.needs_roots_refresh = false
     if root.get_view_str("error") is .Some(_) {
         session.client_roots = Vec.new()
+        session.roots_discovery_failed = true
         return false
     }
     let res = match root.get_view_str("result") {
         .Some(v) => v,
         .None => {
             session.client_roots = Vec.new()
+            session.roots_discovery_failed = true
             return false
         },
     }
     if !res.is_object() {
         session.client_roots = Vec.new()
+        session.roots_discovery_failed = true
         return false
     }
     let roots_arr = match res.get_view("roots") {
         .Some(v) => v,
         .None => {
             session.client_roots = Vec.new()
+            session.roots_discovery_failed = true
             return false
         },
     }
     if !roots_arr.is_array() {
         session.client_roots = Vec.new()
+        session.roots_discovery_failed = true
         return false
     }
     let new_roots: Vec<str> = []
@@ -505,6 +596,7 @@ pub fn apply_roots_list_response(
         continue(i + 1u64)
     }
     session.client_roots = new_roots
+    session.roots_discovery_failed = false
     true
 }
 
@@ -571,17 +663,55 @@ pub fn encode_roots_list_result(session: McpSession) -> str {
     out.to_str() ?? "{\"roots\":[]}"
 }
 
-priv fn roots_validate_candidate(cand: str) -> RootResolveResult {
-    if is_unsafe_root_or_path(cand) {
+priv fn roots_is_abs_norm(norm: str) -> bool {
+    (norm.len() >= 1u64 && norm.byte(0u64) == 47u8) || roots_has_windows_drive_prefix(norm)
+}
+
+pub fn validate_effective_repo_root(cand: str) -> RootResolveResult needs { std.sys.Fs } {
+    let trimmed = cand.trim()
+    if trimmed.is_empty() {
+        return .Err("empty_workspace_root")
+    }
+    if is_unsafe_root_or_path(trimmed) {
         return .Err("unsafe_path")
     }
-    if is_plugin_install_dir(cand) {
+    if is_plugin_install_dir(trimmed) {
         return .Err("plugin_install_dir_forbidden")
     }
-    if cand == "." {
-        return .Ok(".")
+    let norm = canonicalize_path_lex(trimmed)
+    if is_unsafe_root_or_path(norm) {
+        return .Err("unsafe_path")
     }
-    .Ok(canonicalize_path_lex(cand))
+    if is_plugin_install_dir(norm) {
+        return .Err("plugin_install_dir_forbidden")
+    }
+    if !roots_is_abs_norm(norm) {
+        let resolved_res: Result<str, std.sys.IoError> = try std.path.resolve(norm)
+        let resolved = match resolved_res {
+            .Ok(r) => canonicalize_path_lex(r),
+            .Err(_) => {
+                if norm == "." {
+                    return .Err("cwd_resolution_failed")
+                }
+                let cwd_res: Result<str, std.sys.IoError> = try std.path.resolve(".")
+                match cwd_res {
+                    .Ok(cwd) => canonicalize_path_lex(std.path.join(cwd, norm)),
+                    .Err(_) => return .Err("cwd_resolution_failed"),
+                }
+            },
+        }
+        if is_unsafe_root_or_path(resolved) {
+            return .Err("unsafe_path")
+        }
+        if is_plugin_install_dir_fs(resolved) {
+            return .Err("plugin_install_dir_forbidden")
+        }
+        return .Ok(resolved)
+    }
+    if is_plugin_install_dir_fs(norm) {
+        return .Err("plugin_install_dir_forbidden")
+    }
+    .Ok(norm)
 }
 
 pub fn resolve_workspace_root_with_env(
@@ -589,14 +719,20 @@ pub fn resolve_workspace_root_with_env(
     session: McpSession,
     env_workspace_root: str,
     env_repo_root: str,
-) -> RootResolveResult {
+) -> RootResolveResult needs { std.sys.Fs } {
     let arg = arg_repo_root.trim()
     if !arg.is_empty() {
-        return roots_validate_candidate(arg)
+        return validate_effective_repo_root(arg)
     }
 
     if is_roots_refresh_pending(session) {
         return .Err("roots_refresh_pending")
+    }
+    if session.client_supports_roots && !session.initialized {
+        return .Err("roots_refresh_pending")
+    }
+    if session.roots_discovery_failed {
+        return .Err("roots_discovery_failed")
     }
 
     let n = session.client_roots.len()
@@ -604,33 +740,33 @@ pub fn resolve_workspace_root_with_env(
         if i >= n { break }
         let cr = session.client_roots[i].trim()
         if !cr.is_empty() {
-            return roots_validate_candidate(cr)
+            return validate_effective_repo_root(cr)
         }
         continue(i + 1u64)
     }
 
     let exp = session.explicit_server_root.trim()
     if !exp.is_empty() && exp != "." {
-        return roots_validate_candidate(exp)
+        return validate_effective_repo_root(exp)
     }
 
     let ews = env_workspace_root.trim()
     if !ews.is_empty() {
-        return roots_validate_candidate(ews)
+        return validate_effective_repo_root(ews)
     }
 
     let erp = env_repo_root.trim()
     if !erp.is_empty() {
-        return roots_validate_candidate(erp)
+        return validate_effective_repo_root(erp)
     }
 
-    roots_validate_candidate(".")
+    validate_effective_repo_root(".")
 }
 
 pub fn resolve_workspace_root(
     arg_repo_root: str,
     session: McpSession,
-) -> RootResolveResult needs { std.sys.Env } {
+) -> RootResolveResult needs { std.sys.Fs, std.sys.Env } {
     let env_ws = std.sys.Env.var("FRACTALPUS_WORKSPACE_ROOT") ?? ""
     let env_repo = std.sys.Env.var("FRACTALPUS_REPO_ROOT") ?? ""
     resolve_workspace_root_with_env(arg_repo_root, session, env_ws, env_repo)

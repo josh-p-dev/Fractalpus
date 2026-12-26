@@ -10,6 +10,7 @@ pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601
 pub const JSONRPC_INVALID_PARAMS: i64 = -32602
 pub const JSONRPC_INTERNAL_ERROR: i64 = -32603
 pub const JSONRPC_ROOTS_REFRESH_PENDING: i64 = -32001
+pub const JSONRPC_ROOTS_UNAVAILABLE: i64 = -32002
 
 pub fn json_escape_append(mut out: std.bytes.Bytes, s: str) {
     std.json.push_str(mut out, s)
@@ -256,18 +257,24 @@ priv fn extract_numeric_id(root: std.SecureMap<str, std.json.Value>) -> Option<i
     }
 }
 
-priv fn log_rejected_root_ledger(session: McpSession, tool_name: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn log_rejected_root_ledger(session: McpSession, tool_name: str) -> LedgerAppendResult needs { std.sys.Fs, std.sys.Clock } {
     let exp = session.explicit_server_root.trim()
-    if !exp.is_empty() && exp != "." && !is_unsafe_root_or_path(exp) && !is_plugin_install_dir(exp) {
-        let _res = append_capability_ledger_entry(canonicalize_path_lex(exp), tool_name, false, 0u64)
-        return
-    }
-    if session.client_roots.len() > 0u64 {
-        let cr0 = session.client_roots[0u64].trim()
-        if !cr0.is_empty() && !is_unsafe_root_or_path(cr0) && !is_plugin_install_dir(cr0) {
-            let _res = append_capability_ledger_entry(canonicalize_path_lex(cr0), tool_name, false, 0u64)
+    if !exp.is_empty() && exp != "." {
+        match validate_effective_repo_root(exp) {
+            .Ok(valid_exp) => return append_capability_ledger_entry(valid_exp, tool_name, false, 0u64),
+            .Err(_) => (),
         }
     }
+    if !is_roots_refresh_pending(session) && !session.roots_discovery_failed && session.client_roots.len() > 0u64 {
+        let cr0 = session.client_roots[0u64].trim()
+        if !cr0.is_empty() {
+            match validate_effective_repo_root(cr0) {
+                .Ok(valid_cr) => return append_capability_ledger_entry(valid_cr, tool_name, false, 0u64),
+                .Err(_) => (),
+            }
+        }
+    }
+    .Skipped
 }
 
 pub fn handle_jsonrpc_line_session(
@@ -329,9 +336,17 @@ pub fn handle_jsonrpc_line_session(
     }
 
     if method == "notifications/initialized" {
-        session.initialized = true
-        if session.client_supports_roots && session.pending_roots_req_id == 0 {
-            session.needs_roots_refresh = true
+        if !session.initialize_received {
+            if !has_id {
+                return .None
+            }
+            return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Cannot complete initialization before initialize"))
+        }
+        if !session.initialized {
+            session.initialized = true
+            if session.client_supports_roots && session.pending_roots_req_id == 0 {
+                session.needs_roots_refresh = true
+            }
         }
         if !has_id {
             return .None
@@ -340,7 +355,8 @@ pub fn handle_jsonrpc_line_session(
     }
 
     if method == "notifications/roots/list_changed" {
-        if session.initialized && session.client_supports_roots {
+        if session.initialize_received && session.initialized && session.client_supports_roots {
+            session.pending_roots_req_id = 0
             session.needs_roots_refresh = true
         }
         if !has_id {
@@ -354,6 +370,13 @@ pub fn handle_jsonrpc_line_session(
     }
 
     if method == "initialize" {
+        session.initialize_received = true
+        session.initialized = false
+        session.client_supports_roots = false
+        session.client_roots = Vec.new()
+        session.pending_roots_req_id = 0
+        session.needs_roots_refresh = false
+        session.roots_discovery_failed = false
         if root.get_view_str("params") is .Some(pv) {
             if pv.is_object() {
                 record_initialize_params(mut session, pv)
@@ -394,14 +417,12 @@ pub fn handle_jsonrpc_line_session(
         }
         let args_text: str = "{}"
         if params_val.get_view("arguments") is .Some(av) {
-            if !av.is_null() {
-                if !av.is_object() {
-                    return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "'arguments' must be an object"))
-                }
-                let buf = std.bytes.Bytes.with_capacity(128)
-                encode_json_value(mut buf, av)
-                args_text = buf.to_str() ?? "{}"
+            if !av.is_object() {
+                return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "'arguments' must be an object"))
             }
+            let buf = std.bytes.Bytes.with_capacity(128)
+            encode_json_value(mut buf, av)
+            args_text = buf.to_str() ?? "{}"
         }
         let args_map = try {
             std.json.decode_secure_map<std.json.Value>(args_text)?
@@ -418,13 +439,23 @@ pub fn handle_jsonrpc_line_session(
             return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, schema_err))
         }
         let arg_repo_root = secure_get_str(args_map, "repo_root", "")
-        if arg_repo_root.trim().is_empty() && is_roots_refresh_pending(session) {
-            return .Some(encode_rpc_error_with_data(
-                id_json,
-                JSONRPC_ROOTS_REFRESH_PENDING,
-                "Workspace roots refresh pending; retry after roots/list response",
-                "{\"retryable\":true,\"reason\":\"roots_refresh_pending\"}",
-            ))
+        if arg_repo_root.trim().is_empty() {
+            if is_roots_refresh_pending(session) || (session.client_supports_roots && !session.initialized) {
+                return .Some(encode_rpc_error_with_data(
+                    id_json,
+                    JSONRPC_ROOTS_REFRESH_PENDING,
+                    "Workspace roots refresh pending; retry after roots/list response",
+                    "{\"retryable\":true,\"reason\":\"roots_refresh_pending\"}",
+                ))
+            }
+            if session.roots_discovery_failed {
+                return .Some(encode_rpc_error_with_data(
+                    id_json,
+                    JSONRPC_ROOTS_UNAVAILABLE,
+                    "Workspace roots unavailable after failed discovery; refresh client roots before retrying",
+                    "{\"retryable\":true,\"reason\":\"roots_discovery_failed\"}",
+                ))
+            }
         }
         match resolve_workspace_root_with_env(arg_repo_root, session, session.env_workspace_root, session.env_repo_root) {
             .Err(err_code) => {
@@ -436,8 +467,29 @@ pub fn handle_jsonrpc_line_session(
                         "{\"retryable\":true,\"reason\":\"roots_refresh_pending\"}",
                     ))
                 }
-                log_rejected_root_ledger(session, tool_name)
-                return .Some(encode_rpc_result(id_json, encode_tool_response("{\"ok\":false,\"error\":\"${err_code}\"}", true)))
+                if err_code == "roots_discovery_failed" {
+                    return .Some(encode_rpc_error_with_data(
+                        id_json,
+                        JSONRPC_ROOTS_UNAVAILABLE,
+                        "Workspace roots unavailable after failed discovery; refresh client roots before retrying",
+                        "{\"retryable\":true,\"reason\":\"roots_discovery_failed\"}",
+                    ))
+                }
+                match log_rejected_root_ledger(session, tool_name) {
+                    .Failed(reason) => {
+                        let eb = std.bytes.Bytes.with_capacity(192u64)
+                        eb.push_str("{\"ok\":false,\"error\":")
+                        std.json.push_str(mut eb, err_code)
+                        eb.push_str(",\"ledger_persisted\":false,\"ledger_error\":")
+                        std.json.push_str(mut eb, reason)
+                        eb.push_byte(125u8)
+                        let epayload = eb.to_str() ?? "{\"ok\":false,\"error\":\"ledger_persistence_failed\",\"ledger_persisted\":false}"
+                        return .Some(encode_rpc_result(id_json, encode_tool_response(epayload, true)))
+                    },
+                    .Written | .Skipped => {
+                        return .Some(encode_rpc_result(id_json, encode_tool_response("{\"ok\":false,\"error\":\"${err_code}\"}", true)))
+                    },
+                }
             },
             .Ok(resolved_root) => {
                 let outcome = dispatch_tool_call(resolved_root, tool_name, args_map)

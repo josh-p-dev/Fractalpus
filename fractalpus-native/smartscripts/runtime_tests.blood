@@ -1,0 +1,502 @@
+namespace smartscripts
+
+// Comprehensive zero-mock Blood runtime tests for smartscripts (Blood v0.0.23).
+// ZERO std.Unsafe; uses std.SecureMap and in-memory effect handlers.
+
+priv fn test_param(name: str, param_type: str, required: bool, default_val: Option<str>, allowed_values: Vec<str>) -> InputParam {
+    InputParam {
+        name: name.clone(),
+        param_type: param_type.clone(),
+        required: required,
+        default_val: default_val.clone(),
+        allowed_values: allowed_values.clone(),
+    }
+}
+
+priv fn make_ci_unblock_json() -> str {
+    """
+    {
+      "skill_id": "ci-unblock",
+      "workflow_name": "Fleet CI Unblock",
+      "enabled": true,
+      "degraded": false,
+      "consecutive_failures": 0,
+      "deopt_policy": {
+        "degrade_after": 1,
+        "max_consecutive_failures": 3,
+        "rollback_to_previous": true
+      },
+      "input_schema": [
+        { "allowed_values": null, "default": null, "name": "repo_root", "param_type": "str", "required": true },
+        { "allowed_values": null, "default": "", "name": "run_id", "param_type": "str", "required": false },
+        { "allowed_values": null, "default": "", "name": "log_path", "param_type": "str", "required": false },
+        { "allowed_values": null, "default": false, "name": "dry_run", "param_type": "bool", "required": false }
+      ],
+      "preconditions": [
+        { "expected": null, "field_path": "inputs.repo_root", "name": "repo_root_non_empty", "operator": "non_empty" }
+      ],
+      "steps": [
+        {
+          "action": "fleet.ci.inspect_and_classify",
+          "avg_tokens_used": 120,
+          "expected_exit_code": 0,
+          "modality": "cli",
+          "optional": false,
+          "params": {
+            "dry_run": "{{dry_run}}",
+            "log_path": "{{log_path}}",
+            "repo_root": "{{repo_root}}",
+            "run_id": "{{run_id}}"
+          },
+          "step_index": 0,
+          "step_kind": "python_callable"
+        },
+        {
+          "action": "fleet.ci.unblock_action",
+          "avg_tokens_used": 80,
+          "expected_exit_code": 0,
+          "modality": "cli",
+          "optional": false,
+          "params": {
+            "classification": "{{steps.0.outputs.classification}}",
+            "dry_run": "{{dry_run}}",
+            "repo_root": "{{repo_root}}",
+            "run_id": "{{run_id}}"
+          },
+          "step_index": 1,
+          "step_kind": "python_callable"
+        }
+      ],
+      "postconditions": [
+        { "expected": 0, "field_path": "outputs.exit_code", "name": "ci_unblock_exit_zero", "operator": "equals" }
+      ]
+    }
+    """
+}
+
+priv fn make_retire_and_prune_json() -> str {
+    """
+    {
+      "skill_id": "retire-and-prune",
+      "workflow_name": "Fleet Retire and Prune",
+      "enabled": true,
+      "degraded": true,
+      "consecutive_failures": 1,
+      "deopt_policy": {
+        "degrade_after": 1,
+        "max_consecutive_failures": 3,
+        "rollback_to_previous": true
+      },
+      "input_schema": [
+        { "allowed_values": null, "default": null, "name": "repo_root", "param_type": "str", "required": true },
+        { "allowed_values": null, "default": "", "name": "lane_id", "param_type": "str", "required": false },
+        { "allowed_values": null, "default": "", "name": "done_json_path", "param_type": "str", "required": false },
+        { "allowed_values": null, "default": "", "name": "worktree_path", "param_type": "str", "required": false },
+        { "allowed_values": null, "default": false, "name": "dry_run", "param_type": "bool", "required": false }
+      ],
+      "preconditions": [
+        { "expected": null, "field_path": "inputs.repo_root", "name": "repo_root_non_empty", "operator": "non_empty" }
+      ],
+      "steps": [
+        {
+          "action": "fleet.retire.verify_done",
+          "avg_tokens_used": 50,
+          "expected_exit_code": 0,
+          "modality": "cli",
+          "optional": false,
+          "params": {
+            "done_json_path": "{{done_json_path}}",
+            "dry_run": "{{dry_run}}",
+            "repo_root": "{{repo_root}}"
+          },
+          "step_index": 0,
+          "step_kind": "python_callable"
+        },
+        {
+          "action": "fleet.retire.lane_and_prune",
+          "avg_tokens_used": 75,
+          "expected_exit_code": 0,
+          "modality": "cli",
+          "optional": false,
+          "params": {
+            "dry_run": "{{dry_run}}",
+            "lane_id": "{{lane_id}}",
+            "repo_root": "{{repo_root}}",
+            "worktree_path": "{{worktree_path}}"
+          },
+          "step_index": 1,
+          "step_kind": "python_callable"
+        }
+      ],
+      "postconditions": [
+        { "expected": 0, "field_path": "outputs.exit_code", "name": "retire_exit_zero", "operator": "equals" }
+      ]
+    }
+    """
+}
+
+// =========================================================================
+// 1. Schema-Aware Coercion
+// =========================================================================
+
+test "schema: numeric-looking str values preserve Str type and leading zeros" {
+    provide { std.sys.Random.Fixed } {
+        let schema: Vec<InputParam> = [
+            test_param("run_id", "str", true, .None, []),
+            test_param("pr", "str", true, .None, []),
+        ]
+        let parsed = parse_input_pairs(["run_id=51884702668", "pr=0042"], schema)?
+        let .Some(run_id_val) = parsed.get_view_str("run_id") else {
+            assert false
+            return
+        }
+        assert run_id_val is .Str("51884702668")
+        assert typed_value_to_str(run_id_val) == "51884702668"
+
+        let .Some(pr_val) = parsed.get_view_str("pr") else {
+            assert false
+            return
+        }
+        assert pr_val is .Str("0042")
+        assert typed_value_to_str(pr_val) == "0042"
+    }
+}
+
+test "schema: int float bool coercion and defaults" {
+    provide { std.sys.Random.Fixed } {
+        let schema: Vec<InputParam> = [
+            test_param("count", "int", true, .None, []),
+            test_param("ratio", "float", true, .None, []),
+            test_param("dry_run", "bool", false, .Some("false"), []),
+            test_param("env", "str", false, .Some("dev"), ["dev", "prod"]),
+        ]
+        let parsed = parse_input_pairs(["count=42", "ratio=3.5"], schema)?
+        let .Some(c) = parsed.get_view_str("count") else { assert false; return }
+        let .Some(r) = parsed.get_view_str("ratio") else { assert false; return }
+        let .Some(d) = parsed.get_view_str("dry_run") else { assert false; return }
+        let .Some(e) = parsed.get_view_str("env") else { assert false; return }
+
+        assert c is .Int(42)
+        assert r is .Float(_)
+        assert d is .Bool(false)
+        assert e is .Str("dev")
+        assert typed_value_to_str(d) == "false"
+    }
+}
+
+test "schema: missing required, disallowed value, type mismatch, unknown param fail closed" {
+    provide { std.sys.Random.Fixed } {
+        let schema: Vec<InputParam> = [
+            test_param("repo_root", "str", true, .None, []),
+            test_param("mode", "str", false, .Some("fast"), ["fast", "safe"]),
+            test_param("retries", "int", false, .Some("1"), []),
+        ]
+
+        // Missing required
+        let r_missing = try parse_input_pairs(["mode=fast"], schema)
+        assert r_missing.is_err()
+
+        // Disallowed value
+        let r_disallowed = try parse_input_pairs(["repo_root=D:/Fractalpus", "mode=unsafe"], schema)
+        assert r_disallowed.is_err()
+
+        // Type mismatch
+        let r_type = try parse_input_pairs(["repo_root=D:/Fractalpus", "retries=abc"], schema)
+        assert r_type.is_err()
+
+        // Unknown param
+        let r_unknown = try parse_input_pairs(["repo_root=D:/Fractalpus", "bogus=1"], schema)
+        assert r_unknown.is_err()
+    }
+}
+
+// =========================================================================
+// 2. Bucket A Shell-Injection & Forbidden Path Rejection
+// =========================================================================
+
+test "bucket_a: rejects all shell injection metacharacters" {
+    let payloads: Vec<str> = [
+        "foo;rm -rf /",
+        "foo|cat",
+        "foo&&whoami",
+        "foo||id",
+        "foo`id`",
+        "foo$(whoami)",
+        "foo>out.txt",
+        "foo<in.txt",
+        "foo\nbar",
+        "foo\rbar",
+    ]
+    for p in payloads {
+        let res = try check_bucket_a_safe(p)
+        assert res is .Err(.ShellInjection(_))
+    }
+
+    // Safe values pass
+    assert (try check_bucket_a_safe("D:/Fractalpus")).is_ok()
+    assert (try check_bucket_a_safe("51884702668")).is_ok()
+    assert (try check_bucket_a_safe("0042")).is_ok()
+}
+
+test "bucket_a: rejects all forbidden credential and secret paths" {
+    let bad_paths: Vec<str> = [
+        ".env",
+        "config/.env.production",
+        "/home/user/.ssh/id_rsa",
+        "/home/user/.ssh/id_ed25519",
+        "C:\\Users\\dev\\.aws\\credentials",
+        "/home/user/.ssh/config",
+        ".npmrc",
+        ".netrc",
+        "dir/secrets.json",
+        "DIR/CREDENTIALS.JSON",
+    ]
+    for p in bad_paths {
+        let res = try check_bucket_a_safe(p)
+        assert res is .Err(.ForbiddenPath(_))
+    }
+}
+
+test "interpolate_template: interpolates known keys and rejects unsafe values" {
+    provide { std.sys.Random.Fixed } {
+        let schema: Vec<InputParam> = [
+            test_param("repo_root", "str", true, .None, []),
+            test_param("run_id", "str", true, .None, []),
+        ]
+        let safe_inputs = parse_input_pairs(["repo_root=D:/Fractalpus", "run_id=51884702668"], schema)?
+        let out = interpolate_template("root={{repo_root}} id={{run_id}} prev={{steps.0.outputs.classification}}", safe_inputs)?
+        assert out == "root=D:/Fractalpus id=51884702668 prev={{steps.0.outputs.classification}}"
+
+        let unsafe_inputs = parse_input_pairs(["repo_root=D:/Fractalpus;whoami", "run_id=51884702668"], schema)?
+        let bad = try interpolate_template("{{repo_root}}", unsafe_inputs)
+        assert bad is .Err(.ShellInjection(_))
+    }
+}
+
+// =========================================================================
+// 3. Conditions (Preconditions & Postconditions)
+// =========================================================================
+
+test "conditions: non_empty, equals, contains" {
+    provide { std.sys.Random.Fixed } {
+        let vals = std.SecureMap.new<str, str>()?
+        vals.insert("inputs.repo_root", "D:/Fractalpus")
+        vals.insert("outputs.exit_code", "0")
+        vals.insert("steps.0.outputs.stdout", "classified=flaky_network")
+
+        assert eval_condition(ConditionSpec { name: "ne_ok", field_path: "inputs.repo_root", operator: "non_empty", expected: .None }, vals)
+        assert !eval_condition(ConditionSpec { name: "ne_missing", field_path: "inputs.missing", operator: "non_empty", expected: .None }, vals)
+        assert eval_condition(ConditionSpec { name: "eq_ok", field_path: "outputs.exit_code", operator: "equals", expected: .Some("0") }, vals)
+        assert !eval_condition(ConditionSpec { name: "eq_bad", field_path: "outputs.exit_code", operator: "equals", expected: .Some("1") }, vals)
+        assert eval_condition(ConditionSpec { name: "ct_ok", field_path: "steps.0.outputs.stdout", operator: "contains", expected: .Some("flaky_network") }, vals)
+        assert !eval_condition(ConditionSpec { name: "ct_bad", field_path: "steps.0.outputs.stdout", operator: "contains", expected: .Some("syntax_error") }, vals)
+    }
+}
+
+// =========================================================================
+// 4. Real Manifest Parsing & Zero-Mock Effect Execution
+// =========================================================================
+
+test "manifest: parses real ci-unblock and retire-and-prune JSON formats" {
+    provide { std.sys.Random.Fixed } {
+        let ci = parse_manifest_json(make_ci_unblock_json())?
+        assert ci.skill_id == "ci-unblock"
+        assert ci.workflow_name == "Fleet CI Unblock"
+        assert ci.enabled
+        assert !ci.degraded
+        assert ci.input_schema.len() == 4
+        assert ci.preconditions.len() == 1
+        assert ci.steps.len() == 2
+        assert ci.postconditions.len() == 1
+        assert ci.postconditions[0].expected is .Some("0")
+
+        let rp = parse_manifest_json(make_retire_and_prune_json())?
+        assert rp.skill_id == "retire-and-prune"
+        assert rp.workflow_name == "Fleet Retire and Prune"
+        assert rp.enabled
+        assert rp.degraded
+        assert rp.consecutive_failures == 1
+        assert rp.input_schema.len() == 5
+        assert rp.steps.len() == 2
+    }
+}
+
+test "execute_manifest: dry_run skips SmartProcess and records ledger entry" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = parse_manifest_json(make_ci_unblock_json())?
+        let inputs = parse_input_pairs(["repo_root=D:/Fractalpus", "run_id=51884702668", "dry_run=true"], manifest.input_schema)?
+
+        let proc_state = MemProcessState.new().into_shared()
+        let proc_check = proc_state.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move proc_check)
+        let ledger_state = MemLedgerState.new().into_shared()
+        let ledger_check = ledger_state.share()
+        defer std.sync.Shared.release_mutex<MemLedgerState>(move ledger_check)
+        let fs_state = MemFsState.new()
+
+        let result = provide {
+            SmartProcess.MemShared(move proc_state),
+            SmartFs.MemWith(fs_state),
+            SmartLedger.MemShared(move ledger_state),
+        } {
+            execute_manifest(manifest, inputs, true)?
+        }
+
+        assert result.exit_code == 0
+        assert result.dry_run
+        assert result.steps_executed == 2
+        assert result.tokens_saved == 200
+        assert !result.degraded_triggered
+        assert result.outputs.get_view_str("step_0_status") is .Some("dry_run")
+        assert result.outputs.get_view_str("step_1_status") is .Some("dry_run")
+
+        let call_count = std.sync.Shared.with_mutex<MemProcessState, u64>(proc_check, { mut st: MemProcessState =>
+            st.calls.len()
+        })
+        assert call_count == 0
+
+        let ledger_count = std.sync.Shared.with_mutex<MemLedgerState, u64>(ledger_check, { mut st: MemLedgerState =>
+            st.entries.len()
+        })
+        assert ledger_count == 1
+        let first_dry = std.sync.Shared.with_mutex<MemLedgerState, bool>(ledger_check, { mut st: MemLedgerState =>
+            st.entries[0].dry_run
+        })
+        assert first_dry
+    }
+}
+
+test "execute_manifest: live in-memory execution runs argv steps and records ledger" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = parse_manifest_json(make_retire_and_prune_json())?
+        let inputs = parse_input_pairs(["repo_root=D:/Fractalpus", "lane_id=lane-2a", "dry_run=false"], manifest.input_schema)?
+
+        let pstate = MemProcessState.new()
+        pstate.with_response("fleet.retire.verify_done", ExecOutput { exit_code: 0, stdout: "verified", stderr: "" })
+        pstate.with_response("fleet.retire.lane_and_prune", ExecOutput { exit_code: 0, stdout: "pruned", stderr: "" })
+        let proc_state = pstate.into_shared()
+        let proc_check = proc_state.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move proc_check)
+
+        let ledger_state = MemLedgerState.new().into_shared()
+        let ledger_check = ledger_state.share()
+        defer std.sync.Shared.release_mutex<MemLedgerState>(move ledger_check)
+
+        let fstate = MemFsState.new()
+        fstate.with_file("D:/Fractalpus/done.json", "{}")
+
+        let result = provide {
+            SmartProcess.MemShared(move proc_state),
+            SmartFs.MemWith(fstate),
+            SmartLedger.MemShared(move ledger_state),
+        } {
+            execute_manifest(manifest, inputs, false)?
+        }
+
+        assert result.exit_code == 0
+        assert !result.dry_run
+        assert result.steps_executed == 2
+        assert result.tokens_saved == 125
+        assert result.degraded_triggered
+        assert result.outputs.get_view_str("step_0_stdout") is .Some("verified")
+        assert result.outputs.get_view_str("step_1_stdout") is .Some("pruned")
+
+        let calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(proc_check, { mut st: MemProcessState =>
+            st.calls.clone()
+        })
+        assert calls.len() == 2
+        assert calls[0].starts_with("fleet.retire.verify_done ")
+        assert calls[1].starts_with("fleet.retire.lane_and_prune ")
+
+        let ledger_count = std.sync.Shared.with_mutex<MemLedgerState, u64>(ledger_check, { mut st: MemLedgerState =>
+            st.entries.len()
+        })
+        assert ledger_count == 1
+        let ledger_skill = std.sync.Shared.with_mutex<MemLedgerState, str>(ledger_check, { mut st: MemLedgerState =>
+            st.entries[0].skill_id.clone()
+        })
+        assert ledger_skill == "retire-and-prune"
+    }
+}
+
+test "execute_manifest: precondition failure and disabled manifest fail closed" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = parse_manifest_json(make_ci_unblock_json())?
+        let empty_inputs = parse_input_pairs(["repo_root=   ", "run_id=51884702668"], manifest.input_schema)?
+
+        let proc_state = MemProcessState.new().into_shared()
+        let proc_check = proc_state.share()
+        defer std.sync.Shared.release_mutex<MemProcessState>(move proc_check)
+        let ledger_state = MemLedgerState.new().into_shared()
+
+        let pre_res = provide {
+            SmartProcess.MemShared(move proc_state),
+            SmartFs.Mem,
+            SmartLedger.MemShared(move ledger_state),
+        } {
+            try execute_manifest(manifest, empty_inputs, false)
+        }
+        assert pre_res is .Err(.PreconditionFailed(_))
+
+        let calls = std.sync.Shared.with_mutex<MemProcessState, u64>(proc_check, { mut st: MemProcessState =>
+            st.calls.len()
+        })
+        assert calls == 0
+
+        let disabled_m = SmartScriptManifest {
+            enabled: false,
+            ..manifest
+        }
+        let ok_inputs = parse_input_pairs(["repo_root=D:/Fractalpus", "run_id=51884702668"], disabled_m.input_schema)?
+        let dis_res = provide {
+            SmartProcess.Mem,
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(disabled_m, ok_inputs, true)
+        }
+        assert dis_res is .Err(.Disabled(_))
+    }
+}
+
+test "execute_manifest: fs_read step uses SmartFs.MemWith" {
+    provide { std.sys.Random.Fixed } {
+        let fs_params = std.SecureMap.new<str, str>()?
+        fs_params.insert("path", "{{repo_root}}/status.txt")
+        let manifest = SmartScriptManifest {
+            skill_id: "fs-check",
+            workflow_name: "FS Read Check",
+            enabled: true,
+            degraded: false,
+            consecutive_failures: 0,
+            deopt_policy: DeoptPolicy { degrade_after: 1, max_consecutive_failures: 3, rollback_to_previous: true },
+            input_schema: [test_param("repo_root", "str", true, .None, [])],
+            preconditions: [ConditionSpec { name: "root_ok", field_path: "inputs.repo_root", operator: "non_empty", expected: .None }],
+            steps: [StepSpec {
+                step_index: 0,
+                action: "fs.read_status",
+                step_kind: "fs_read",
+                modality: "fs",
+                expected_exit_code: 0,
+                optional: false,
+                params: fs_params,
+                avg_tokens_used: 40,
+            }],
+            postconditions: [ConditionSpec { name: "has_ok", field_path: "steps.0.outputs.stdout", operator: "contains", expected: .Some("healthy") }],
+        }
+        let inputs = parse_input_pairs(["repo_root=D:/Fractalpus"], manifest.input_schema)?
+        let fstate = MemFsState.new()
+        fstate.with_file("D:/Fractalpus/status.txt", "status=healthy")
+        let result = provide {
+            SmartProcess.Mem,
+            SmartFs.MemWith(fstate),
+            SmartLedger.Mem,
+        } {
+            execute_manifest(manifest, inputs, false)?
+        }
+        assert result.exit_code == 0
+        assert result.steps_executed == 1
+        assert result.tokens_saved == 40
+        assert result.outputs.get_view_str("step_0_stdout") is .Some("status=healthy")
+    }
+}

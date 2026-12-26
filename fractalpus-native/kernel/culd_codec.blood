@@ -499,7 +499,7 @@ priv fn handle_in_memory_op(mut st: InMemoryCuldState, req_line: str) -> str {
     }
 
     if op == "tier_contract_info" {
-        return make_ok_frame(id, "{\"ipc_version\":1,\"tier_b_token_ttl_max_ms\":60000,\"single_use_tokens\":true}")
+        return make_ok_frame(id, "{\"contract_version\":\"1.0\",\"protocol\":\"culd-ipc\",\"v\":1,\"fail_closed\":true,\"tier_b_token_ttl_max_ms\":60000,\"ops\":[\"tier_contract_info\",\"tier_a_actuate\",\"tier_b_confirm\",\"tier_b_actuate\",\"tier_b_revoke\",\"perception_batch_diff\",\"axtree_delta\"]}")
     }
     if op == "tier_a_actuate" {
         let action: str = opt_json_str(params, "action") ?? ""
@@ -529,9 +529,15 @@ priv fn handle_in_memory_op(mut st: InMemoryCuldState, req_line: str) -> str {
             em.push(verdict.rule_id)
             return make_err_frame(id, em)
         }
-        let res: str = "{\"actuated\":true,\"tier\":\"tier_a\",\"action\":\""
+        let res: str = "{\"tier\":\"TIER_A\",\"authorized\":true,\"executed\":true,\"rule_id\":\""
+        res.push(json_escape_str(verdict.rule_id))
+        res.push("\",\"execution_kind\":\"local_zero_cost\",\"latency_ms\":0,\"receipt\":{\"action\":\"")
         res.push(json_escape_str(action))
-        res.push("\"}")
+        res.push("\",\"surface\":\"")
+        res.push(json_escape_str(surface))
+        res.push("\",\"target\":\"")
+        res.push(json_escape_str(target))
+        res.push("\"}}")
         return make_ok_frame(id, res)
     }
     if op == "tier_b_confirm" {
@@ -574,13 +580,13 @@ priv fn handle_in_memory_op(mut st: InMemoryCuldState, req_line: str) -> str {
             used: false,
             revoked: false,
         })
-        let res: str = "{\"token\":\""
+        let res: str = "{\"tier\":\"TIER_B\",\"authorized\":true,\"token\":\""
         res.push(tok)
         res.push("\",\"scope_hash\":\"")
         res.push(sh)
         res.push("\",\"expires_at_ms\":")
         res.push_u64(exp)
-        res.push("}")
+        res.push(",\"single_use\":true}")
         return make_ok_frame(id, res)
     }
     if op == "tier_b_actuate" {

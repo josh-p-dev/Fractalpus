@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.8] - 2026-12-26
+
+Patch release **Fractalpus v3.9.8** (append-only immutable SemVer release eliminating global `sys.modules` `fractalpus.*` wipes across 5 loaders in `PR #2521` with a permanent AST ban).
+
+> **Release note:** Tags `v3.9.5`, `v3.9.6`, and `v3.9.7` never published GitHub Releases (`v3.9.5`: clean-runner L5 gate; `v3.9.6`/`v3.9.7`: concurrent `sys.modules.pop("fractalpus.*")` wipe under `doctor`'s `ThreadPoolExecutor`). **`v3.9.8` is the first published release** consolidating:
+> - **`PR #2521` (`eb428142`):** Eliminated global `sys.modules` `fractalpus.*` wipes across 5 loaders (`scripts/org_vitals.py`, `fractalpus/vitals/checks_hygiene.py`, `fractalpus/arena/eval_core.py`, `scripts/friction_to_pr.py`, `scripts/sleep_consolidation.py`) + permanent AST ban (`tests/test_no_global_sys_modules_wipe.py`).
+> - **`PR #2517` (`#2516`, `65c0d28`):** Thread-safe `organ_probes`, `commands`, and `cli_cells` discovery (details recorded under `[3.9.7]` below).
+> - **`v3.9.6` bundle (12 merged PRs):** `#2486`, `#2491`, `#2492`, `#2494`, `#2495`, `#2499`, `#2501`, `#2502`, `#2503`, `#2504`, `#2505`, `#2506` (details recorded under `[3.9.6]` below).
+> - **`v3.9.5` bundle:** Rev-52 3-Layer Anti-Brick Shield + `CREATE_NO_WINDOW` silent Windows daemon (`#2485`, `c898faa`; details recorded under `[3.9.5]` below).
+
+### Fixed
+- **Global `sys.modules` Wipe Cure & Permanent AST Ban (`#2521`, `eb428142`):** Eliminated concurrent `sys.modules.pop("fractalpus.*")` wipes across 5 loaders (`scripts/org_vitals.py`, `fractalpus/vitals/checks_hygiene.py`, `fractalpus/arena/eval_core.py`, `scripts/friction_to_pr.py`, `scripts/sleep_consolidation.py`) and added `tests/test_no_global_sys_modules_wipe.py` to permanently ban global `fractalpus.*` wipes.
+
 ## [3.9.7] - 2026-12-26
 
 Patch release **Fractalpus v3.9.7** (append-only immutable SemVer release landing the thread-safe cell discovery cure in `PR #2517`).

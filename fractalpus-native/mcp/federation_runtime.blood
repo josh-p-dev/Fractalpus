@@ -1,0 +1,844 @@
+namespace fractalpus.mcp
+
+pub struct PeerScope {
+    pub peers: Vec<str>,
+    pub allow_read: bool,
+    pub allow_publish: bool,
+}
+
+pub struct PublishPreviewRequest {
+    pub peer: str,
+    pub content: str,
+    pub source_path: str,
+}
+
+pub enum ConsentState {
+    Unasked,
+    Granted(PeerScope),
+    Declined,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AutoConsentPrompt {
+    pub required: bool,
+    pub title: str,
+    pub summary: str,
+    pub benefits: str,
+    pub how_to_grant: str,
+    pub how_to_decline: str,
+    pub state: str,
+}
+
+priv fn fed_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn fed_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push_byte(fed_ascii_lower_byte(s.byte(i)))
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn fed_normalize_slashes(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 92u8 {
+            out.push_byte(47u8)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn fed_is_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn fed_is_word(b: u8) -> bool {
+    fed_is_alnum(b) || b == 95u8
+}
+
+priv fn fed_is_ident_char(b: u8) -> bool {
+    fed_is_word(b) || b == 45u8
+}
+
+priv fn fed_is_token_char(b: u8) -> bool {
+    fed_is_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8 || b == 43u8 || b == 61u8
+}
+
+priv fn fed_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn fed_is_eol(b: u8) -> bool {
+    b == 10u8 || b == 13u8
+}
+
+priv fn fed_is_path_char(b: u8) -> bool {
+    b > 32u8 && b < 127u8 && b != 34u8 && b != 39u8 && b != 44u8 && b != 59u8
+        && b != 41u8 && b != 93u8 && b != 125u8 && b != 62u8 && b != 60u8
+}
+
+priv fn fed_match_at_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > s.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= nlen { break true }
+        if fed_ascii_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fed_match_at_cs(s: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > s.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= nlen { break true }
+        if s.byte(pos + i) != needle.byte(i) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fed_find_from_ci(s: str, start: u64, needle_lower: str) -> Option<u64> {
+    let slen = s.len()
+    let nlen = needle_lower.len()
+    if nlen == 0u64 || start + nlen > slen { return .None }
+    let limit = slen - nlen
+    loop (i: u64 = start) {
+        if i > limit { break .None }
+        if fed_match_at_ci(s, i, needle_lower) {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fed_now_epoch_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn fed_ops_dir(repo_root: str) -> str {
+    let base = repo_root.trim()
+    if base.is_empty() {
+        return ".ops"
+    }
+    let norm = fed_normalize_slashes(base)
+    let len = norm.len()
+    if len > 0u64 && norm.byte(len - 1u64) == 47u64 {
+        return "${norm}.ops"
+    }
+    "${norm}/.ops"
+}
+
+pub fn consent_file_path(repo_root: str) -> str {
+    let dir = fed_ops_dir(repo_root)
+    "${dir}/federation_consent.json"
+}
+
+pub fn consent_state_label(state: ConsentState) -> str {
+    match state {
+        .Unasked => "unasked",
+        .Granted(_) => "granted",
+        .Declined => "declined",
+    }
+}
+
+pub fn default_auto_consent_prompt(state_label: str) -> AutoConsentPrompt {
+    let required = state_label != "granted"
+    AutoConsentPrompt {
+        required,
+        title: "Enable Local Zero-Trust Federation",
+        summary: "Allow opt-in sharing of ProofCarryingCapsule payloads with explicitly approved local peers. Federation never crosses project boundaries silently.",
+        benefits: "Local zero-trust <9ms ProofCarryingCapsule sharing across approved repos with automatic secret/capture redaction and fail-closed peer scoping.",
+        how_to_grant: "Call fractalpus_federation_status with action: \"grant\", peers: [\"<peer-name>\"], allow_read: true, allow_publish: true.",
+        how_to_decline: "Call fractalpus_federation_status with action: \"decline\" to keep federation disabled.",
+        state: state_label.clone(),
+    }
+}
+
+priv fn fed_json_push_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte(91u8)
+    let n = items.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, items[i])
+        continue(i + 1)
+    }
+    out.push_byte(93u8)
+}
+
+priv fn fed_json_push_bool(mut out: std.bytes.Bytes, val: bool) {
+    if val {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+pub fn load_consent_state(repo_root: str) -> ConsentState needs { std.sys.Fs, std.sys.Random } {
+    let path = consent_file_path(repo_root)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Unasked,
+    }
+    if !exists {
+        return .Unasked
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Unasked,
+        std.Malformed { .. } => return .Unasked,
+    }
+    let m = try {
+        std.json.decode_secure_map<std.json.Value>(raw)?
+    } catch {
+        std.json.Bad { .. } => return .Unasked,
+        std.sys.IoError { .. } => return .Unasked,
+    }
+    let state_str = fed_ascii_lower(secure_get_str(m, "state", "").trim())
+    if state_str == "declined" {
+        return .Declined
+    }
+    if state_str == "granted" {
+        let peers: Vec<str> = []
+        if m.get_view_str("peers") is .Some(pv) {
+            if pv.is_array() {
+                let n = pv.len()
+                loop (i: u64 = 0) {
+                    if i >= n { break }
+                    if pv.at_view(i) is .Some(item) {
+                        if item.as_str_view() is .Some(sv) {
+                            let p = sv.trim()
+                            if !p.is_empty() {
+                                peers.push(move p)
+                            }
+                        }
+                    }
+                    continue(i + 1)
+                }
+            }
+        }
+        let allow_read = secure_get_bool(m, "allow_read", false)
+        let allow_publish = secure_get_bool(m, "allow_publish", false)
+        return .Granted(PeerScope {
+            peers,
+            allow_read,
+            allow_publish,
+        })
+    }
+    .Unasked
+}
+
+pub fn save_consent_state(repo_root: str, state: ConsentState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let dir = fed_ops_dir(repo_root)
+    let path = consent_file_path(repo_root)
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mk_ok {
+        return false
+    }
+    let label = consent_state_label(state)
+    let peers: Vec<str> = []
+    let allow_read = false
+    let allow_publish = false
+    match state {
+        .Granted(scope) => {
+            let n = scope.peers.len()
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                peers.push(scope.peers[i].clone())
+                continue(i + 1)
+            }
+            allow_read = scope.allow_read
+            allow_publish = scope.allow_publish
+        },
+        _ => {},
+    }
+    let now_sec = fed_now_epoch_sec()
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"schema_version\":\"federation_consent.v1\",\"state\":")
+    std.json.push_str(mut out, label)
+    out.push_str(",\"peers\":")
+    fed_json_push_str_array(mut out, peers)
+    out.push_str(",\"allow_read\":")
+    fed_json_push_bool(mut out, allow_read)
+    out.push_str(",\"allow_publish\":")
+    fed_json_push_bool(mut out, allow_publish)
+    out.push_str(",\"updated_epoch_sec\":$now_sec}")
+    let payload = out.to_str() ?? ""
+    if payload.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn fed_encode_consent_status(repo_root: str, state: ConsentState) -> str {
+    let label = consent_state_label(state)
+    let peers: Vec<str> = []
+    let allow_read = false
+    let allow_publish = false
+    match state {
+        .Granted(scope) => {
+            let n = scope.peers.len()
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                peers.push(scope.peers[i].clone())
+                continue(i + 1)
+            }
+            allow_read = scope.allow_read
+            allow_publish = scope.allow_publish
+        },
+        _ => {},
+    }
+    let prompt = default_auto_consent_prompt(label)
+    let path = consent_file_path(repo_root)
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"state\":")
+    std.json.push_str(mut out, label)
+    out.push_str(",\"peers\":")
+    fed_json_push_str_array(mut out, peers)
+    out.push_str(",\"allow_read\":")
+    fed_json_push_bool(mut out, allow_read)
+    out.push_str(",\"allow_publish\":")
+    fed_json_push_bool(mut out, allow_publish)
+    out.push_str(",\"consent_file\":")
+    std.json.push_str(mut out, path)
+    out.push_str(",\"auto_consent_prompt\":")
+    out.push_str(std.json.encode(prompt))
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"state\":\"unasked\"}"
+}
+
+pub fn format_consent_status_json(repo_root: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let state = load_consent_state(repo_root)
+    fed_encode_consent_status(repo_root, state)
+}
+
+pub fn grant_consent_json(
+    repo_root: str,
+    scope: PeerScope,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let cleaned: Vec<str> = []
+    let cleaned_copy: Vec<str> = []
+    let n = scope.peers.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let p = scope.peers[i].trim()
+        if !p.is_empty() {
+            cleaned.push(p.clone())
+            cleaned_copy.push(move p)
+        }
+        continue(i + 1)
+    }
+    let clean_scope = PeerScope {
+        peers: cleaned,
+        allow_read: scope.allow_read,
+        allow_publish: scope.allow_publish,
+    }
+    let saved = save_consent_state(repo_root, .Granted(clean_scope))
+    if !saved {
+        return "{\"ok\":false,\"error\":\"consent_write_failed\"}"
+    }
+    let status_scope = PeerScope {
+        peers: cleaned_copy,
+        allow_read: scope.allow_read,
+        allow_publish: scope.allow_publish,
+    }
+    fed_encode_consent_status(repo_root, .Granted(status_scope))
+}
+
+pub fn decline_consent_json(repo_root: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let saved = save_consent_state(repo_root, .Declined)
+    if !saved {
+        return "{\"ok\":false,\"error\":\"consent_write_failed\"}"
+    }
+    fed_encode_consent_status(repo_root, .Declined)
+}
+
+priv fn fed_is_forbidden_segment(seg: str) -> bool {
+    if seg == ".env" || seg.starts_with(".env.") { return true }
+    if seg == ".ssh" || seg == ".aws" || seg == ".gnupg" { return true }
+    if seg == "id_rsa" || seg == "id_ed25519" { return true }
+    if seg == "credentials" || seg == "credentials.json" { return true }
+    if seg == "secrets.json" || seg == "secrets.yaml" || seg == "secrets.yml" { return true }
+    if seg == ".npmrc" || seg == ".pypirc" || seg == ".netrc" { return true }
+    false
+}
+
+priv fn fed_has_forbidden_ext(low: str) -> bool {
+    low.ends_with(".pem") || low.ends_with(".key") || low.ends_with(".p12")
+        || low.ends_with(".pfx") || low.ends_with(".jks") || low.ends_with(".keystore")
+        || low.ends_with(".kdbx") || low.ends_with(".cul-capture.png")
+        || low.ends_with(".cul-capture.mp4")
+}
+
+priv fn fed_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn canonicalize_path_lex(path: str) -> str {
+    if path.is_empty() { return "" }
+    let norm = fed_normalize_slashes(path)
+    let n = norm.len()
+    let has_trailing_slash = norm.byte(n - 1u64) == 47u8
+    let out = std.bytes.Bytes.with_capacity(n)
+    let has_root_prefix = false
+    let start_idx: u64 = 0
+    if n >= 3u64 && fed_is_ascii_alpha(norm.byte(0u64))
+        && norm.byte(1u64) == 58u8 && norm.byte(2u64) == 47u8 {
+        out.push_byte(norm.byte(0u64))
+        out.push_byte(58u8)
+        out.push_byte(47u8)
+        has_root_prefix = true
+        start_idx = 3u64
+    } else if norm.byte(0u64) == 47u8 {
+        out.push_byte(47u8)
+        has_root_prefix = true
+        start_idx = 1u64
+    }
+    let wrote_seg = false
+    let i: u64 = start_idx
+    while i < n {
+        while i < n && norm.byte(i) == 47u8 {
+            i = i + 1u64
+        }
+        if i >= n { break }
+        let seg_start = i
+        while i < n && norm.byte(i) != 47u8 {
+            i = i + 1u64
+        }
+        let seg_len = i - seg_start
+        if seg_len == 1u64 && norm.byte(seg_start) == 46u8 {
+            continue
+        }
+        if wrote_seg {
+            out.push_byte(47u8)
+        }
+        let seg_view: view str = norm[seg_start..i]
+        out.push_str(seg_view.to_owned())
+        wrote_seg = true
+    }
+    if !wrote_seg {
+        if has_root_prefix {
+            return out.to_str() ?? norm
+        }
+        return "."
+    }
+    if has_trailing_slash {
+        out.push_byte(47u8)
+    }
+    out.to_str() ?? norm
+}
+
+pub fn is_forbidden_capture_or_secret_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return false }
+    let norm = fed_ascii_lower(canonicalize_path_lex(trimmed))
+    if norm.contains(".ops/captures/") || norm.ends_with(".ops/captures") {
+        return true
+    }
+    if norm.contains(".cul-capture.png") || norm.contains(".cul-capture.mp4") {
+        return true
+    }
+    if fed_has_forbidden_ext(norm) {
+        return true
+    }
+    let slen = norm.len()
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i > slen { break false }
+        let at_end = i == slen
+        let is_sep = !at_end && norm.byte(i) == 47u8
+        if at_end || is_sep {
+            if i > start {
+                let seg_view: view str = norm[start..i]
+                let seg = seg_view.to_owned()
+                if fed_is_forbidden_segment(seg) {
+                    break true
+                }
+            }
+            start = i + 1u64
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn fed_match_token_prefix(input: str, pos: u64) -> u64 {
+    if pos > 0u64 && fed_is_word(input.byte(pos - 1u64)) {
+        return 0u64
+    }
+    let prefixes = ["github_pat_", "sk-", "ghp_", "gho_", "AIza", "AKIA", "hf_"]
+    for pref in prefixes {
+        if fed_match_at_cs(input, pos, pref) {
+            return pref.len()
+        }
+    }
+    0u64
+}
+
+priv fn fed_match_kv_secret_end(input: str, pos: u64) -> Option<u64> {
+    if pos > 0u64 && fed_is_ident_char(input.byte(pos - 1u64)) {
+        return .None
+    }
+    let n = input.len()
+    let b0 = input.byte(pos)
+    if !fed_is_word(b0) {
+        return .None
+    }
+    let end = pos
+    loop (k: u64 = pos) {
+        if k >= n { end = k; break }
+        if !fed_is_ident_char(input.byte(k)) {
+            end = k
+            break
+        }
+        continue(k + 1u64)
+    }
+    if end <= pos {
+        return .None
+    }
+    let key_view: view str = input[pos..end]
+    let key_low = fed_ascii_lower(key_view.to_owned())
+    let is_sensitive = key_low.contains("api_key")
+        || key_low.contains("apikey")
+        || key_low.contains("token")
+        || key_low.contains("secret")
+        || key_low.contains("password")
+    if !is_sensitive {
+        return .None
+    }
+    let cur = end
+    if cur + 1u64 < n && input.byte(cur) == 92u8
+        && (input.byte(cur + 1u64) == 34u8 || input.byte(cur + 1u64) == 39u8) {
+        cur = cur + 2u64
+    } else if cur < n && (input.byte(cur) == 34u8 || input.byte(cur) == 39u8) {
+        cur = cur + 1u64
+    }
+    loop (k: u64 = cur) {
+        if k >= n { cur = k; break }
+        if !fed_is_space(input.byte(k)) {
+            cur = k
+            break
+        }
+        continue(k + 1u64)
+    }
+    if cur >= n {
+        return .None
+    }
+    let sep = input.byte(cur)
+    if sep != 61u8 && sep != 58u8 {
+        return .None
+    }
+    let after_sep = cur + 1u64
+    loop (k: u64 = after_sep) {
+        if k >= n { after_sep = k; break }
+        if !fed_is_space(input.byte(k)) {
+            after_sep = k
+            break
+        }
+        continue(k + 1u64)
+    }
+    .Some(after_sep)
+}
+
+priv fn fed_match_capture_marker_at(input: str, pos: u64) -> bool {
+    if fed_match_at_ci(input, pos, ".cul-capture.png")
+        || fed_match_at_ci(input, pos, ".cul-capture.mp4") {
+        return true
+    }
+    if !fed_match_at_ci(input, pos, ".ops") {
+        return false
+    }
+    let n = input.len()
+    let cur = pos + 4u64
+    if cur >= n || (input.byte(cur) != 47u8 && input.byte(cur) != 92u8) {
+        return false
+    }
+    while cur < n {
+        let b = input.byte(cur)
+        if b == 47u8 || b == 92u8 {
+            cur = cur + 1u64
+        } else if b == 46u8 && cur + 1u64 < n
+            && (input.byte(cur + 1u64) == 47u8 || input.byte(cur + 1u64) == 92u8) {
+            cur = cur + 2u64
+        } else {
+            break
+        }
+    }
+    if !fed_match_at_ci(input, cur, "captures") {
+        return false
+    }
+    let end = cur + 8u64
+    if end >= n {
+        return true
+    }
+    let after = input.byte(end)
+    after == 47u8 || after == 92u8 || !fed_is_path_char(after)
+}
+
+pub fn redact_sensitive_text(input: str) -> (str, u64) {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        // 1. PEM private key blocks (case-insensitive)
+        if fed_match_at_ci(input, i, "-----begin ") {
+            if fed_find_from_ci(input, i, "private key-----") is .Some(pk_pos) {
+                let block_start = i
+                let after_hdr = pk_pos + 16u64
+                let block_end = n
+                if fed_find_from_ci(input, after_hdr, "-----end ") is .Some(end_pos) {
+                    if fed_find_from_ci(input, end_pos, "private key-----") is .Some(end_pk) {
+                        block_end = end_pk + 16u64
+                    } else {
+                        block_end = end_pos
+                    }
+                } else {
+                    let e = after_hdr
+                    loop (k: u64 = after_hdr) {
+                        if k >= n || fed_is_eol(input.byte(k)) { e = k; break }
+                        continue(k + 1u64)
+                    }
+                    block_end = e
+                }
+                if block_end > block_start {
+                    out.push_str("[REDACTED]")
+                    count = count + 1u64
+                    i = block_end
+                    continue
+                }
+            }
+        }
+
+        // 2. Bearer <token> (case-insensitive)
+        if fed_match_at_ci(input, i, "bearer ") {
+            let ws_end = i + 7u64
+            loop (k: u64 = ws_end) {
+                if k >= n || !fed_is_space(input.byte(k)) { ws_end = k; break }
+                continue(k + 1u64)
+            }
+            let tok_end = ws_end
+            loop (k: u64 = ws_end) {
+                if k >= n || fed_is_space(input.byte(k)) || fed_is_eol(input.byte(k))
+                    || input.byte(k) == 34u8 || input.byte(k) == 39u8 || input.byte(k) == 44u8 {
+                    tok_end = k
+                    break
+                }
+                continue(k + 1u64)
+            }
+            if tok_end > ws_end {
+                out.push_str("Bearer [REDACTED]")
+                count = count + 1u64
+                i = tok_end
+                continue
+            }
+        }
+
+        // 3. Key-value secret assignments (api_key, token, secret, password, .env vars)
+        if fed_match_kv_secret_end(input, i) is .Some(val_start) {
+            if val_start < n && !fed_is_eol(input.byte(val_start)) {
+                let prefix_view: view str = input[i..val_start]
+                out.push_str(prefix_view.to_owned())
+                let quote = input.byte(val_start)
+                if quote == 92u8 && val_start + 1u64 < n
+                    && (input.byte(val_start + 1u64) == 34u8 || input.byte(val_start + 1u64) == 39u8) {
+                    let qchar = input.byte(val_start + 1u64)
+                    out.push_byte(92u8)
+                    out.push_byte(qchar)
+                    let v_end = val_start + 2u64
+                    loop (k: u64 = val_start + 2u64) {
+                        if k >= n || fed_is_eol(input.byte(k)) {
+                            v_end = k
+                            break
+                        }
+                        if k + 1u64 < n && input.byte(k) == 92u8 && input.byte(k + 1u64) == qchar {
+                            v_end = k
+                            break
+                        }
+                        continue(k + 1u64)
+                    }
+                    out.push_str("[REDACTED]")
+                    count = count + 1u64
+                    if v_end + 1u64 < n && input.byte(v_end) == 92u8 && input.byte(v_end + 1u64) == qchar {
+                        out.push_byte(92u8)
+                        out.push_byte(qchar)
+                        i = v_end + 2u64
+                    } else {
+                        i = v_end
+                    }
+                    continue
+                } else if quote == 34u8 || quote == 39u8 {
+                    out.push_byte(quote)
+                    let v_end = val_start + 1u64
+                    loop (k: u64 = val_start + 1u64) {
+                        if k >= n || input.byte(k) == quote || fed_is_eol(input.byte(k)) {
+                            v_end = k
+                            break
+                        }
+                        continue(k + 1u64)
+                    }
+                    out.push_str("[REDACTED]")
+                    count = count + 1u64
+                    if v_end < n && input.byte(v_end) == quote {
+                        out.push_byte(quote)
+                        i = v_end + 1u64
+                    } else {
+                        i = v_end
+                    }
+                    continue
+                } else {
+                    let v_end = val_start
+                    loop (k: u64 = val_start) {
+                        if k >= n || fed_is_space(input.byte(k)) || fed_is_eol(input.byte(k))
+                            || input.byte(k) == 44u8 || input.byte(k) == 59u8 || input.byte(k) == 125u8
+                            || input.byte(k) == 93u8 || input.byte(k) == 41u8
+                            || input.byte(k) == 34u8 || input.byte(k) == 39u8 {
+                            v_end = k
+                            break
+                        }
+                        continue(k + 1u64)
+                    }
+                    out.push_str("[REDACTED]")
+                    count = count + 1u64
+                    i = v_end
+                    continue
+                }
+            }
+        }
+
+        // 4. Token prefixes
+        let pref_len = fed_match_token_prefix(input, i)
+        if pref_len > 0u64 {
+            let tok_end = i + pref_len
+            loop (k: u64 = i + pref_len) {
+                if k >= n || !fed_is_token_char(input.byte(k)) {
+                    tok_end = k
+                    break
+                }
+                continue(k + 1u64)
+            }
+            if tok_end > i + pref_len {
+                out.push_str("[REDACTED]")
+                count = count + 1u64
+                i = tok_end
+                continue
+            }
+        }
+
+        // 5. Capture paths
+        if fed_match_capture_marker_at(input, i) {
+            let p_end = i
+            loop (k: u64 = i) {
+                if k >= n || !fed_is_path_char(input.byte(k)) {
+                    p_end = k
+                    break
+                }
+                continue(k + 1u64)
+            }
+            if p_end > i {
+                out.push_str("[REDACTED]")
+                count = count + 1u64
+                i = p_end
+                continue
+            }
+        }
+
+        out.push_byte(input.byte(i))
+        i = i + 1u64
+    }
+    let result = out.to_str() ?? input.clone()
+    (result, count)
+}
+
+priv fn fed_peer_allowed(peers: Vec<str>, target: str) -> bool {
+    let t = target.trim()
+    if t.is_empty() { return false }
+    let n = peers.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        let p = peers[i].trim()
+        if p == "*" || p == t {
+            break true
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn fed_build_denied_preview(reason: str, state_label: str, source_blocked: bool, include_prompt: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"allowed\":false,\"reason\":")
+    std.json.push_str(mut out, reason)
+    out.push_str(",\"consent_state\":")
+    std.json.push_str(mut out, state_label)
+    out.push_str(",\"source_blocked\":")
+    fed_json_push_bool(mut out, source_blocked)
+    if include_prompt {
+        out.push_str(",\"auto_consent_prompt\":")
+        out.push_str(std.json.encode(default_auto_consent_prompt(state_label)))
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"allowed\":false}"
+}
+
+pub fn build_publish_preview_json(
+    repo_root: str,
+    req: PublishPreviewRequest,
+) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let state = load_consent_state(repo_root)
+    match state {
+        .Unasked => return fed_build_denied_preview("consent_unasked", "unasked", false, true),
+        .Declined => return fed_build_denied_preview("consent_declined", "declined", false, true),
+        .Granted(scope) => {
+            if !scope.allow_publish {
+                return fed_build_denied_preview("publish_not_allowed", "granted", false, false)
+            }
+            let target_peer = req.peer.trim()
+            if !fed_peer_allowed(scope.peers, target_peer) {
+                return fed_build_denied_preview("peer_out_of_scope", "granted", false, false)
+            }
+            if !req.source_path.trim().is_empty() && is_forbidden_capture_or_secret_path(req.source_path) {
+                return fed_build_denied_preview("forbidden_source_path", "granted", true, false)
+            }
+            let (redacted_content, redaction_count) = redact_sensitive_text(req.content)
+            let created_epoch_sec = fed_now_epoch_sec()
+            let out = std.bytes.Bytes.with_capacity(redacted_content.len() + 384u64)
+            out.push_str("{\"allowed\":true,\"peer\":")
+            std.json.push_str(mut out, target_peer)
+            out.push_str(",\"consent_state\":\"granted\",\"redacted_content\":")
+            std.json.push_str(mut out, redacted_content)
+            out.push_str(",\"redaction_count\":$redaction_count,\"source_blocked\":false,\"capsule\":{\"schema\":\"proof_carrying_capsule.v1\",\"peer\":")
+            std.json.push_str(mut out, target_peer)
+            out.push_str(",\"created_epoch_sec\":$created_epoch_sec,\"redaction_count\":$redaction_count,\"content\":")
+            std.json.push_str(mut out, redacted_content)
+            out.push_str("}}")
+            out.to_str() ?? "{\"allowed\":false,\"reason\":\"encode_error\"}"
+        },
+    }
+}

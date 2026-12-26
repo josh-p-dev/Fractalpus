@@ -1,0 +1,872 @@
+namespace smartscripts_miner
+
+// WAL motif miner for Fractalpus SmartScripts.
+// Streams JSONL trajectory records via std.sys.Fs (compatible with MemFs and TempDir),
+// normalizes volatile tokens into canonical motif signatures, counts occurrences in
+// keyed std.SecureMap (HashDoS-safe), and surfaces recurring motifs sorted by
+// (count desc, tokens_saved_est desc). Zero std.Unsafe usage.
+
+@derive(Eq, Show, std.Json)
+pub struct MotifStats {
+    pub count: u64,
+    pub total_latency_ms: u64,
+    pub total_tokens: u64,
+    pub success_count: u64,
+    pub failure_count: u64,
+    pub tool: str,
+    pub sample_command: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MotifEntry {
+    pub signature: str,
+    pub count: u64,
+    pub total_latency_ms: u64,
+    pub avg_latency_ms: u64,
+    pub total_tokens: u64,
+    pub tokens_saved_est: u64,
+    pub success_count: u64,
+    pub failure_count: u64,
+    pub tool: str,
+    pub sample_command: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MineReport {
+    pub total_lines: u64,
+    pub parsed_records: u64,
+    pub extracted_steps: u64,
+    pub skipped_lines: u64,
+    pub unique_motifs: u64,
+    pub min_support: u64,
+    pub motifs: Vec<MotifEntry>,
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_ascii_hex_letter(b: u8) -> bool {
+    (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn is_path_delim(b: u8) -> bool {
+    is_ascii_space(b) || b == 34 || b == 39 || b == 44 || b == 59 || b == 41 || b == 93 || b == 125
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn has_prefix_ci(s: str, at: u64, prefix: str) -> bool {
+    let pn = prefix.len()
+    if at + pn > s.len() {
+        return false
+    }
+    loop (j: u64 = 0) {
+        if j >= pn {
+            break
+        }
+        if ascii_lower_byte(s.byte(at + j)) != ascii_lower_byte(prefix.byte(j)) {
+            return false
+        }
+        continue(j + 1)
+    }
+    true
+}
+
+/// Match temp path prefixes: `/tmp/...`, `/var/tmp/...`, `<drive>:\Temp\...`, `<drive>:/Temp/...`.
+/// Returns the end byte index if matched, or 0 if not matched.
+priv fn match_temp_path(s: str, at: u64) -> u64 {
+    let n = s.len()
+    let matched = false
+    let start_ok = at == 0 || !is_word_byte(s.byte(at - 1))
+    if !start_ok {
+        return 0
+    }
+    if has_prefix_ci(s, at, "/tmp/") {
+        matched = true
+    } else if has_prefix_ci(s, at, "/var/tmp/") {
+        matched = true
+    } else if at + 8 <= n && is_ascii_alpha(s.byte(at)) && s.byte(at + 1) == 58 {
+        let sep = s.byte(at + 2)
+        if (sep == 92 || sep == 47) && has_prefix_ci(s, at + 3, "temp") {
+            let sep2 = s.byte(at + 7)
+            if sep2 == 92 || sep2 == 47 {
+                matched = true
+            }
+        }
+    }
+    if !matched {
+        return 0
+    }
+    let idx = at
+    while idx < n && !is_path_delim(s.byte(idx)) {
+        idx += 1
+    }
+    idx
+}
+
+/// Match ISO-8601 timestamp: YYYY-MM-DD[T|t]HH:MM:SS(.frac)?(Z|z|[+-]HH:?MM)?
+/// Returns the end byte index if matched, or 0 if not matched.
+priv fn match_iso_timestamp(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at + 19 > n {
+        return 0
+    }
+    if at > 0 && is_word_byte(s.byte(at - 1)) {
+        return 0
+    }
+    // YYYY-MM-DD
+    if !is_ascii_digit(s.byte(at)) || !is_ascii_digit(s.byte(at + 1))
+        || !is_ascii_digit(s.byte(at + 2)) || !is_ascii_digit(s.byte(at + 3))
+        || s.byte(at + 4) != 45
+        || !is_ascii_digit(s.byte(at + 5)) || !is_ascii_digit(s.byte(at + 6))
+        || s.byte(at + 7) != 45
+        || !is_ascii_digit(s.byte(at + 8)) || !is_ascii_digit(s.byte(at + 9)) {
+        return 0
+    }
+    let tsep = s.byte(at + 10)
+    if tsep != 84 && tsep != 116 {
+        return 0
+    }
+    // HH:MM:SS
+    if !is_ascii_digit(s.byte(at + 11)) || !is_ascii_digit(s.byte(at + 12))
+        || s.byte(at + 13) != 58
+        || !is_ascii_digit(s.byte(at + 14)) || !is_ascii_digit(s.byte(at + 15))
+        || s.byte(at + 16) != 58
+        || !is_ascii_digit(s.byte(at + 17)) || !is_ascii_digit(s.byte(at + 18)) {
+        return 0
+    }
+    let idx = at + 19
+    // Optional fractional seconds .digits
+    if idx < n && s.byte(idx) == 46 {
+        let fstart = idx + 1
+        let fidx = fstart
+        while fidx < n && is_ascii_digit(s.byte(fidx)) {
+            fidx += 1
+        }
+        if fidx > fstart {
+            idx = fidx
+        }
+    }
+    // Optional timezone Z / z / +HH:MM / -HH:MM / +HHMM / -HHMM
+    if idx < n {
+        let tz = s.byte(idx)
+        if tz == 90 || tz == 122 {
+            idx += 1
+        } else if (tz == 43 || tz == 45) && idx + 5 <= n
+            && is_ascii_digit(s.byte(idx + 1)) && is_ascii_digit(s.byte(idx + 2)) {
+            if idx + 6 <= n && s.byte(idx + 3) == 58
+                && is_ascii_digit(s.byte(idx + 4)) && is_ascii_digit(s.byte(idx + 5)) {
+                idx += 6
+            } else if is_ascii_digit(s.byte(idx + 3)) && is_ascii_digit(s.byte(idx + 4)) {
+                idx += 5
+            }
+        }
+    }
+    if idx < n && is_word_byte(s.byte(idx)) {
+        return 0
+    }
+    idx
+}
+
+/// Match UUID (8-4-4-4-12 hex digits with hyphens).
+/// Returns the end byte index (at + 36) if matched, or 0 if not matched.
+priv fn match_uuid(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at + 36 > n {
+        return 0
+    }
+    if at > 0 && is_word_byte(s.byte(at - 1)) {
+        return 0
+    }
+    if at + 36 < n && is_word_byte(s.byte(at + 36)) {
+        return 0
+    }
+    loop (j: u64 = 0) {
+        if j >= 36 {
+            break
+        }
+        let b = s.byte(at + j)
+        if j == 8 || j == 13 || j == 18 || j == 23 {
+            if b != 45 {
+                return 0
+            }
+        } else if !is_ascii_hex(b) {
+            return 0
+        }
+        continue(j + 1)
+    }
+    at + 36
+}
+
+/// Match a hex SHA (7..64 hex chars at word boundary) or pure numeric run.
+/// Returns (end_index, kind): kind 0 = no match, 1 = <HEX>, 2 = <NUM>.
+priv fn match_hex_or_num(s: str, at: u64) -> (u64, u8) {
+    let n = s.len()
+    let b0 = s.byte(at)
+    if !is_ascii_hex(b0) {
+        return (0, 0)
+    }
+    if at > 0 && is_word_byte(s.byte(at - 1)) {
+        return (0, 0)
+    }
+    let idx = at
+    let has_digit = false
+    let has_hex_letter = false
+    while idx < n && is_ascii_hex(s.byte(idx)) {
+        let ch = s.byte(idx)
+        if is_ascii_digit(ch) {
+            has_digit = true
+        } else if is_ascii_hex_letter(ch) {
+            has_hex_letter = true
+        }
+        idx += 1
+    }
+    let run_len = idx - at
+    // If followed by non-hex word char, this token is a general identifier (e.g., `abcdef123xyz`).
+    if idx < n && is_word_byte(s.byte(idx)) {
+        return (0, 0)
+    }
+    // Pure decimal digits: consume optional decimal fraction (.digits) and emit <NUM>.
+    if has_digit && !has_hex_letter {
+        let num_end = idx
+        if num_end + 1 < n && s.byte(num_end) == 46 && is_ascii_digit(s.byte(num_end + 1)) {
+            num_end += 1
+            while num_end < n && is_ascii_digit(s.byte(num_end)) {
+                num_end += 1
+            }
+            if num_end < n && is_word_byte(s.byte(num_end)) {
+                return (0, 0)
+            }
+        }
+        if run_len >= 32 {
+            return (idx, 1)
+        }
+        return (num_end, 2)
+    }
+    // Hex SHA: require 7+ chars and either mixed digit+hex-letter or length >= 12.
+    if run_len >= 7 && run_len <= 64 && ((has_digit && has_hex_letter) || run_len >= 12) {
+        return (idx, 1)
+    }
+    (0, 0)
+}
+
+/// Normalize volatile tokens in a command string into a canonical motif signature.
+/// Replaces temp paths -> `<TMP_PATH>`, ISO-8601 timestamps -> `<TS>`,
+/// UUIDs -> `<UUID>`, hex SHAs -> `<HEX>`, numeric tokens -> `<NUM>`.
+pub fn normalize_command(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let pending_space = false
+    let idx: u64 = 0
+    while idx < n {
+        let b = trimmed.byte(idx)
+        if is_ascii_space(b) {
+            if out.len() > 0 {
+                pending_space = true
+            }
+            while idx < n && is_ascii_space(trimmed.byte(idx)) {
+                idx += 1
+            }
+            continue
+        }
+        if pending_space {
+            out.push_byte(32)
+            pending_space = false
+        }
+        let tp_end = match_temp_path(trimmed, idx)
+        if tp_end > idx {
+            out.push_str("<TMP_PATH>")
+            idx = tp_end
+            continue
+        }
+        let ts_end = match_iso_timestamp(trimmed, idx)
+        if ts_end > idx {
+            out.push_str("<TS>")
+            idx = ts_end
+            continue
+        }
+        let uuid_end = match_uuid(trimmed, idx)
+        if uuid_end > idx {
+            out.push_str("<UUID>")
+            idx = uuid_end
+            continue
+        }
+        let (hn_end, hn_kind) = match_hex_or_num(trimmed, idx)
+        if hn_kind == 1 && hn_end > idx {
+            out.push_str("<HEX>")
+            idx = hn_end
+            continue
+        }
+        if hn_kind == 2 && hn_end > idx {
+            out.push_str("<NUM>")
+            idx = hn_end
+            continue
+        }
+        out.push_byte(b)
+        idx += 1
+    }
+    out.to_str() ?? trimmed.clone()
+}
+
+priv fn parse_u64_loose(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let direct: Option<u64> = try {
+        Option.Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    if direct is .Some(v) {
+        return .Some(v)
+    }
+    let as_f: Option<f64> = try {
+        Option.Some(std.num.parse_f64(t)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let .Some(fv) = as_f else { return .None }
+    if fv <= 0.0 {
+        return .Some(0)
+    }
+    .Some(fv.to_u64())
+}
+
+priv fn val_to_u64_opt(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => parse_u64_loose(value.text),
+        .Str { value } => parse_u64_loose(value),
+        _ => .None,
+    }
+}
+
+priv fn val_to_i64_opt(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            let direct: Option<i64> = try {
+                Option.Some(std.num.parse_i64(value.text)?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            if direct is .Some(n) {
+                return .Some(n)
+            }
+            try {
+                Option.Some(std.num.parse_f64(value.text)?.to_i64())
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+        },
+        .Str { value } => try {
+            Option.Some(std.num.parse_i64(value)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn val_get_str(obj: std.json.Value, key: str) -> str {
+    let .Some(f) = obj.get_view(key) else { return "" }
+    match f.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn val_get_u64_opt(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(f) = obj.get_view(key) else { return .None }
+    val_to_u64_opt(f)
+}
+
+priv fn val_get_i64_opt(obj: std.json.Value, key: str) -> Option<i64> {
+    let .Some(f) = obj.get_view(key) else { return .None }
+    val_to_i64_opt(f)
+}
+
+priv fn val_get_bool_opt(obj: std.json.Value, key: str) -> Option<bool> {
+    let .Some(f) = obj.get_view(key) else { return .None }
+    f.as_bool()
+}
+
+priv fn map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    let .Some(v) = m.get_view_str(key) else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn map_get_u64_opt(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<u64> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    val_to_u64_opt(v)
+}
+
+priv fn map_get_i64_opt(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    val_to_i64_opt(v)
+}
+
+priv fn map_get_bool_opt(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<bool> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn is_success_status(status: str) -> bool {
+    let st = ascii_lower(status.trim())
+    st == "ok" || st == "success" || st == "succeeded" || st == "pass" || st == "passed" || st == "0"
+}
+
+priv fn extract_argv_command(step_v: std.json.Value) -> str {
+    let .Some(params_v) = step_v.get_view("params") else { return "" }
+    if !params_v.is_object() {
+        return ""
+    }
+    let .Some(argv_v) = params_v.get_view("argv") else { return "" }
+    if !argv_v.is_array() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    let alen = argv_v.len()
+    loop (i: u64 = 0) {
+        if i >= alen {
+            break
+        }
+        if argv_v.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(sv) {
+                let s = sv.to_owned()
+                if !s.is_empty() {
+                    if out.len() > 0 {
+                        out.push_byte(32)
+                    }
+                    out.push_str(s)
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn record_motif(
+    mut table: std.SecureMap<str, MotifStats>,
+    sig: str,
+    tool: str,
+    sample_cmd: str,
+    latency_ms: u64,
+    tokens: u64,
+    succeeded: bool,
+) {
+    if sig.is_empty() {
+        return
+    }
+    if table.index_of_str_opt(sig) is .Some(idx) {
+        table.with_value_mut(idx) { mut st =>
+            st.count += 1
+            st.total_latency_ms += latency_ms
+            st.total_tokens += tokens
+            if succeeded {
+                st.success_count += 1
+            } else {
+                st.failure_count += 1
+            }
+            if st.tool.is_empty() && !tool.is_empty() {
+                st.tool = tool.clone()
+            }
+        }
+    } else {
+        let initial = MotifStats {
+            count: 1,
+            total_latency_ms: latency_ms,
+            total_tokens: tokens,
+            success_count: if succeeded { 1 } else { 0 },
+            failure_count: if succeeded { 0 } else { 1 },
+            tool: tool.clone(),
+            sample_command: sample_cmd.clone(),
+        }
+        table.insert(sig.clone(), initial)
+    }
+}
+
+priv fn ingest_trajectory_steps(
+    root: std.SecureMap<str, std.json.Value>,
+    steps_v: std.json.Value,
+    mut table: std.SecureMap<str, MotifStats>,
+) -> u64 {
+    let outcome = map_get_str(root, "outcome")
+    let outcome_ok = if !outcome.is_empty() { is_success_status(outcome) } else { true }
+    let slen = steps_v.len()
+    let extracted: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= slen {
+            break
+        }
+        if steps_v.at_view(i) is .Some(step_v) {
+            if step_v.is_object() {
+                let step_kind = val_get_str(step_v, "step_kind")
+                if step_kind == "assertion" {
+                    continue(i + 1)
+                }
+                let action = val_get_str(step_v, "action")
+                let cmd = extract_argv_command(step_v)
+                if cmd.is_empty() {
+                    cmd = val_get_str(step_v, "command")
+                }
+                if cmd.is_empty() {
+                    cmd = val_get_str(step_v, "command_skeleton")
+                }
+                if cmd.is_empty() {
+                    cmd = action.clone()
+                }
+                if cmd.is_empty() {
+                    cmd = step_kind.clone()
+                }
+                let tool = if !action.is_empty() {
+                    action.clone()
+                } else if !step_kind.is_empty() {
+                    step_kind.clone()
+                } else {
+                    "shell"
+                }
+                let latency_ms = val_get_u64_opt(step_v, "latency_ms")
+                    ?? val_get_u64_opt(step_v, "duration_ms")
+                    ?? 0
+                let tokens = val_get_u64_opt(step_v, "tokens_used")
+                    ?? val_get_u64_opt(step_v, "tokens")
+                    ?? 0
+                let succeeded = if val_get_bool_opt(step_v, "succeeded") is .Some(b) {
+                    b
+                } else if val_get_i64_opt(step_v, "exit_code") is .Some(ec) {
+                    ec == 0
+                } else {
+                    let st = val_get_str(step_v, "status")
+                    if !st.is_empty() { is_success_status(st) } else { outcome_ok }
+                }
+                let sig = normalize_command(cmd)
+                if !sig.is_empty() {
+                    record_motif(mut table, sig, tool, cmd, latency_ms, tokens, succeeded)
+                    extracted += 1
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    extracted
+}
+
+priv fn ingest_flat_record(
+    root: std.SecureMap<str, std.json.Value>,
+    mut table: std.SecureMap<str, MotifStats>,
+) -> bool {
+    let cmd = map_get_str(root, "command")
+    if cmd.is_empty() {
+        cmd = map_get_str(root, "command_skeleton")
+    }
+    if cmd.is_empty() {
+        cmd = map_get_str(root, "cmd")
+    }
+    if cmd.is_empty() {
+        cmd = map_get_str(root, "signature")
+    }
+    if cmd.is_empty() {
+        return false
+    }
+    let tool = map_get_str(root, "tool")
+    if tool.is_empty() {
+        tool = map_get_str(root, "tool_name")
+    }
+    if tool.is_empty() {
+        tool = map_get_str(root, "event_type")
+    }
+    if tool.is_empty() {
+        tool = "shell"
+    }
+    let latency_ms = map_get_u64_opt(root, "latency_ms")
+        ?? map_get_u64_opt(root, "duration_ms")
+        ?? 0
+    let tokens = map_get_u64_opt(root, "tokens")
+        ?? map_get_u64_opt(root, "tokens_used")
+        ?? 0
+    let status = map_get_str(root, "status")
+    let succeeded = if !status.is_empty() {
+        is_success_status(status)
+    } else if map_get_bool_opt(root, "succeeded") is .Some(b) {
+        b
+    } else if map_get_i64_opt(root, "exit_code") is .Some(ec) {
+        ec == 0
+    } else {
+        true
+    }
+    let sig = normalize_command(cmd)
+    if sig.is_empty() {
+        return false
+    }
+    record_motif(mut table, sig, tool, cmd, latency_ms, tokens, succeeded)
+    true
+}
+
+@derive(Copy)
+priv struct MineCounters {
+    pub total_lines: u64,
+    pub parsed_records: u64,
+    pub extracted_steps: u64,
+    pub skipped_lines: u64,
+}
+
+priv fn ingest_jsonl_content(
+    content: str,
+    mut table: std.SecureMap<str, MotifStats>,
+    mut counters: MineCounters,
+) needs { std.sys.Random } {
+    let n = content.len()
+    let pos: u64 = 0
+    while pos < n {
+        let line_start = pos
+        let line_end = pos
+        while line_end < n && content.byte(line_end) != 10 {
+            line_end += 1
+        }
+        pos = if line_end < n { line_end + 1 } else { n }
+        let trim_end = line_end
+        if trim_end > line_start && content.byte(trim_end - 1) == 13 {
+            trim_end -= 1
+        }
+        if trim_end <= line_start {
+            continue
+        }
+        let slice: view str = content[line_start..trim_end]
+        let owned_raw = slice.to_owned()
+        let cleaned = strip_utf8_bom(owned_raw).trim()
+        if cleaned.is_empty() {
+            continue
+        }
+        counters.total_lines += 1
+        if cleaned.byte(0) != 123 {
+            counters.skipped_lines += 1
+            continue
+        }
+        let parsed_opt: Option<std.SecureMap<str, std.json.Value>> = try {
+            Option.Some(std.json.decode_secure_map<std.json.Value>(cleaned)?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(root) = parsed_opt else {
+            counters.skipped_lines += 1
+            continue
+        }
+        if root.get_view_str("steps") is .Some(steps_v) {
+            if steps_v.is_array() {
+                counters.parsed_records += 1
+                let count = ingest_trajectory_steps(root, steps_v, mut table)
+                counters.extracted_steps += count
+                continue
+            }
+        }
+        if ingest_flat_record(root, mut table) {
+            counters.parsed_records += 1
+            counters.extracted_steps += 1
+        } else {
+            counters.skipped_lines += 1
+        }
+    }
+}
+
+priv fn compare_motif_entry(a: MotifEntry, b: MotifEntry) -> Ordering {
+    if a.count > b.count {
+        return .Less
+    }
+    if a.count < b.count {
+        return .Greater
+    }
+    if a.tokens_saved_est > b.tokens_saved_est {
+        return .Less
+    }
+    if a.tokens_saved_est < b.tokens_saved_est {
+        return .Greater
+    }
+    if a.signature < b.signature {
+        return .Less
+    }
+    if a.signature > b.signature {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn finalize_report(
+    table: std.SecureMap<str, MotifStats>,
+    counters: MineCounters,
+    min_support: u64,
+) -> MineReport {
+    let entries: Vec<MotifEntry> = Vec.new()
+    let keys = table.keys_view()
+    let vals = table.values_view()
+    let n = keys.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let st = vals[i]
+        if st.count >= min_support {
+            let avg_lat = if st.count > 0 { st.total_latency_ms / st.count } else { 0 }
+            let saved_est = if st.count > 1 && st.total_tokens > 0 {
+                (st.total_tokens / st.count) * (st.count - 1)
+            } else {
+                0
+            }
+            entries.push(MotifEntry {
+                signature: keys[i].clone(),
+                count: st.count,
+                total_latency_ms: st.total_latency_ms,
+                avg_latency_ms: avg_lat,
+                total_tokens: st.total_tokens,
+                tokens_saved_est: saved_est,
+                success_count: st.success_count,
+                failure_count: st.failure_count,
+                tool: st.tool.clone(),
+                sample_command: st.sample_command.clone(),
+            })
+        }
+        continue(i + 1)
+    }
+    entries.sort_by(compare_motif_entry)
+    MineReport {
+        total_lines: counters.total_lines,
+        parsed_records: counters.parsed_records,
+        extracted_steps: counters.extracted_steps,
+        skipped_lines: counters.skipped_lines,
+        unique_motifs: table.len(),
+        min_support,
+        motifs: entries,
+    }
+}
+
+/// Mine WAL JSONL records from an in-memory string.
+pub fn mine_wal_text(content: str, min_support: u64 = 2) -> MineReport needs { std.sys.Random } fails { std.sys.IoError } {
+    let table = std.SecureMap.new<str, MotifStats>()?
+    let counters = MineCounters {
+        total_lines: 0,
+        parsed_records: 0,
+        extracted_steps: 0,
+        skipped_lines: 0,
+    }
+    ingest_jsonl_content(content, mut table, mut counters)
+    finalize_report(table, counters, min_support)
+}
+
+/// Stream-scan a single WAL JSONL file via `std.sys.Fs` and surface recurring motifs.
+pub fn mine_wal_file(path: str, min_support: u64 = 2) -> MineReport needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let table = std.SecureMap.new<str, MotifStats>()?
+    let counters = MineCounters {
+        total_lines: 0,
+        parsed_records: 0,
+        extracted_steps: 0,
+        skipped_lines: 0,
+    }
+    let content = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => {
+            counters.skipped_lines += 1
+            ""
+        },
+        _ => ?,
+    }
+    ingest_jsonl_content(content, mut table, mut counters)
+    finalize_report(table, counters, min_support)
+}
+
+/// Stream-scan multiple WAL JSONL files via `std.sys.Fs`, skipping missing files gracefully.
+pub fn mine_wal_files(paths: Vec<str>, min_support: u64 = 2) -> MineReport needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let table = std.SecureMap.new<str, MotifStats>()?
+    let counters = MineCounters {
+        total_lines: 0,
+        parsed_records: 0,
+        extracted_steps: 0,
+        skipped_lines: 0,
+    }
+    let pcount = paths.len()
+    loop (i: u64 = 0) {
+        if i >= pcount {
+            break
+        }
+        let p = paths[i].clone()
+        let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            continue(i + 1)
+        }
+        let content = try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            std.sys.IoError { .. } => {
+                counters.skipped_lines += 1
+                ""
+            },
+            std.Malformed { .. } => {
+                counters.skipped_lines += 1
+                ""
+            },
+        }
+        ingest_jsonl_content(content, mut table, mut counters)
+        continue(i + 1)
+    }
+    finalize_report(table, counters, min_support)
+}
+
+/// Serialize a `MineReport` to canonical JSON.
+pub fn format_report_json(report: MineReport) -> str {
+    std.json.encode(report)
+}

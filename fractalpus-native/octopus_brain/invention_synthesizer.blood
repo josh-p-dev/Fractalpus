@@ -1,0 +1,669 @@
+/// Bounded pure-expression AST, validator, step-bounded evaluator,
+/// effect-fenced Tier-A execution, bounded CEGIS candidate synthesizer,
+/// and deterministic JSON summary builder for the Octopus Brain subsystem.
+namespace fractalpus_octopus_brain;
+
+pub const MAX_AST_DEPTH: u64 = 10u64
+pub const MAX_EVAL_STEPS: u64 = 512u64
+
+// ---------------------------------------------------------------------------
+// Public Types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ExprNode {
+    pub op: str,
+    pub const_val: i64,
+    pub bool_val: bool,
+    pub is_bool_const: bool,
+    pub var_name: str,
+    pub children: Vec<ExprNode>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EvalValue {
+    Int(i64),
+    Bool(bool),
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvalResult {
+    pub value: EvalValue,
+    pub steps_used: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToolTier {
+    TierA_PureLocal,
+    TierB_RequireHumanApproval,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TraceExample {
+    pub x: i64,
+    pub y: i64,
+    pub expected: EvalValue,
+}
+
+@derive(Eq, Show)
+pub struct SynthesisCandidate {
+    pub slug: str,
+    pub ast: ExprNode,
+    pub verified: bool,
+    pub iterations: u64,
+    pub tier: ToolTier,
+}
+
+// ---------------------------------------------------------------------------
+// Constructors
+// ---------------------------------------------------------------------------
+
+pub fn expr_const_int(v: i64) -> ExprNode {
+    ExprNode {
+        op: "CONST",
+        const_val: v,
+        bool_val: false,
+        is_bool_const: false,
+        var_name: "",
+        children: Vec.new(),
+    }
+}
+
+pub fn expr_const_bool(b: bool) -> ExprNode {
+    ExprNode {
+        op: "CONST",
+        const_val: 0i64,
+        bool_val: b,
+        is_bool_const: true,
+        var_name: "",
+        children: Vec.new(),
+    }
+}
+
+pub fn expr_var(name: str) -> ExprNode {
+    ExprNode {
+        op: "VAR",
+        const_val: 0i64,
+        bool_val: false,
+        is_bool_const: false,
+        var_name: name.clone(),
+        children: Vec.new(),
+    }
+}
+
+pub fn expr_unary(op: str, a: ExprNode) -> ExprNode {
+    let kids: Vec<ExprNode> = Vec.new()
+    kids.push(synth_clone_expr(a))
+    ExprNode {
+        op: op.clone(),
+        const_val: 0i64,
+        bool_val: false,
+        is_bool_const: false,
+        var_name: "",
+        children: move kids,
+    }
+}
+
+pub fn expr_binary(op: str, a: ExprNode, b: ExprNode) -> ExprNode {
+    let kids: Vec<ExprNode> = Vec.new()
+    kids.push(synth_clone_expr(a))
+    kids.push(synth_clone_expr(b))
+    ExprNode {
+        op: op.clone(),
+        const_val: 0i64,
+        bool_val: false,
+        is_bool_const: false,
+        var_name: "",
+        children: move kids,
+    }
+}
+
+pub fn expr_if(cond: ExprNode, then_b: ExprNode, else_b: ExprNode) -> ExprNode {
+    let kids: Vec<ExprNode> = Vec.new()
+    kids.push(synth_clone_expr(cond))
+    kids.push(synth_clone_expr(then_b))
+    kids.push(synth_clone_expr(else_b))
+    ExprNode {
+        op: "IF",
+        const_val: 0i64,
+        bool_val: false,
+        is_bool_const: false,
+        var_name: "",
+        children: move kids,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers
+// ---------------------------------------------------------------------------
+
+priv fn synth_clone_expr(node: ExprNode) -> ExprNode {
+    let kids: Vec<ExprNode> = Vec.new()
+    for i: u64 in 0u64..node.children.len() {
+        kids.push(synth_clone_expr(node.children[i]))
+    }
+    ExprNode {
+        op: node.op.clone(),
+        const_val: node.const_val,
+        bool_val: node.bool_val,
+        is_bool_const: node.is_bool_const,
+        var_name: node.var_name.clone(),
+        children: move kids,
+    }
+}
+
+priv fn synth_json_escape(s: str) -> str {
+    let out: str = ""
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push("?")
+        }
+    }
+    out
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_slug_body_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out: str = ""
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push("?")
+        }
+    }
+    out
+}
+
+priv fn is_binary_arith_op(op: str) -> bool {
+    op == "ADD" || op == "SUB" || op == "MUL" || op == "MOD"
+}
+
+priv fn is_binary_cmp_op(op: str) -> bool {
+    op == "EQ" || op == "NE" || op == "LT" || op == "LE" || op == "GT" || op == "GE"
+}
+
+priv fn is_binary_bool_op(op: str) -> bool {
+    op == "AND" || op == "OR"
+}
+
+priv fn validate_ast_at(node: ExprNode, depth: u64) -> () fails { SynthesisError } {
+    if depth > MAX_AST_DEPTH {
+        fail SynthesisError { detail: "AST depth exceeds MAX_AST_DEPTH" }
+    }
+    if node.op == "CONST" {
+        if node.children.len() != 0u64 {
+            fail SynthesisError { detail: "CONST must have 0 children" }
+        }
+        return
+    }
+    if node.op == "VAR" {
+        if node.children.len() != 0u64 {
+            fail SynthesisError { detail: "VAR must have 0 children" }
+        }
+        if node.var_name.len() == 0u64 {
+            fail SynthesisError { detail: "VAR requires non-empty var_name" }
+        }
+        return
+    }
+    if node.op == "NOT" {
+        if node.children.len() != 1u64 {
+            fail SynthesisError { detail: "NOT requires exactly 1 child" }
+        }
+        validate_ast_at(node.children[0], depth + 1u64)?
+        return
+    }
+    if is_binary_arith_op(node.op) || is_binary_cmp_op(node.op) || is_binary_bool_op(node.op) {
+        if node.children.len() != 2u64 {
+            fail SynthesisError { detail: "binary op requires exactly 2 children" }
+        }
+        validate_ast_at(node.children[0], depth + 1u64)?
+        validate_ast_at(node.children[1], depth + 1u64)?
+        return
+    }
+    if node.op == "IF" {
+        if node.children.len() != 3u64 {
+            fail SynthesisError { detail: "IF requires exactly 3 children" }
+        }
+        validate_ast_at(node.children[0], depth + 1u64)?
+        validate_ast_at(node.children[1], depth + 1u64)?
+        validate_ast_at(node.children[2], depth + 1u64)?
+        return
+    }
+    fail SynthesisError { detail: "unsupported AST op" }
+}
+
+priv fn expect_int(v: EvalValue) -> i64 fails { SynthesisError } {
+    match v {
+        .Int(n) => n,
+        .Bool(_) => fail SynthesisError { detail: "type mismatch: expected Int, got Bool" },
+    }
+}
+
+priv fn expect_bool(v: EvalValue) -> bool fails { SynthesisError } {
+    match v {
+        .Bool(b) => b,
+        .Int(_) => fail SynthesisError { detail: "type mismatch: expected Bool, got Int" },
+    }
+}
+
+priv fn eval_node(
+    node: ExprNode,
+    env: std.SecureMap<str, EvalValue>,
+    depth: u64,
+    steps_in: u64,
+    max_steps: u64,
+) -> EvalResult fails { SynthesisError } {
+    if depth > MAX_AST_DEPTH {
+        fail SynthesisError { detail: "AST depth exceeds MAX_AST_DEPTH" }
+    }
+    let steps: u64 = steps_in + 1u64
+    if steps > max_steps {
+        fail SynthesisError { detail: "AST evaluation exceeded max_steps" }
+    }
+
+    if node.op == "CONST" {
+        if node.children.len() != 0u64 {
+            fail SynthesisError { detail: "CONST must have 0 children" }
+        }
+        let val: EvalValue = if node.is_bool_const {
+            EvalValue.Bool(node.bool_val)
+        } else {
+            EvalValue.Int(node.const_val)
+        }
+        return EvalResult { value: val, steps_used: steps }
+    }
+
+    if node.op == "VAR" {
+        if node.children.len() != 0u64 || node.var_name.len() == 0u64 {
+            fail SynthesisError { detail: "VAR requires non-empty var_name and 0 children" }
+        }
+        match env.get_view_str(node.var_name) {
+            .None => fail SynthesisError { detail: "missing variable in env" },
+            .Some(v) => {
+                let val: EvalValue = match v {
+                    .Int(n) => EvalValue.Int(n),
+                    .Bool(b) => EvalValue.Bool(b),
+                }
+                return EvalResult { value: val, steps_used: steps }
+            },
+        }
+    }
+
+    if node.op == "NOT" {
+        if node.children.len() != 1u64 {
+            fail SynthesisError { detail: "NOT requires exactly 1 child" }
+        }
+        let r: EvalResult = eval_node(node.children[0], env, depth + 1u64, steps, max_steps)?
+        let b: bool = expect_bool(r.value)?
+        return EvalResult { value: EvalValue.Bool(!b), steps_used: r.steps_used }
+    }
+
+    if node.op == "IF" {
+        if node.children.len() != 3u64 {
+            fail SynthesisError { detail: "IF requires exactly 3 children" }
+        }
+        let cr: EvalResult = eval_node(node.children[0], env, depth + 1u64, steps, max_steps)?
+        let cond: bool = expect_bool(cr.value)?
+        if cond {
+            return eval_node(node.children[1], env, depth + 1u64, cr.steps_used, max_steps)?
+        }
+        return eval_node(node.children[2], env, depth + 1u64, cr.steps_used, max_steps)?
+    }
+
+    if is_binary_arith_op(node.op) {
+        if node.children.len() != 2u64 {
+            fail SynthesisError { detail: "binary arithmetic op requires 2 children" }
+        }
+        let lr: EvalResult = eval_node(node.children[0], env, depth + 1u64, steps, max_steps)?
+        let rr: EvalResult = eval_node(node.children[1], env, depth + 1u64, lr.steps_used, max_steps)?
+        let a: i64 = expect_int(lr.value)?
+        let b: i64 = expect_int(rr.value)?
+        if node.op == "ADD" {
+            return EvalResult { value: EvalValue.Int(a + b), steps_used: rr.steps_used }
+        }
+        if node.op == "SUB" {
+            return EvalResult { value: EvalValue.Int(a - b), steps_used: rr.steps_used }
+        }
+        if node.op == "MUL" {
+            return EvalResult { value: EvalValue.Int(a * b), steps_used: rr.steps_used }
+        }
+        if b == 0i64 {
+            fail SynthesisError { detail: "modulo by zero" }
+        }
+        return EvalResult { value: EvalValue.Int(a % b), steps_used: rr.steps_used }
+    }
+
+    if is_binary_cmp_op(node.op) {
+        if node.children.len() != 2u64 {
+            fail SynthesisError { detail: "binary comparison op requires 2 children" }
+        }
+        let lr: EvalResult = eval_node(node.children[0], env, depth + 1u64, steps, max_steps)?
+        let rr: EvalResult = eval_node(node.children[1], env, depth + 1u64, lr.steps_used, max_steps)?
+        if node.op == "EQ" {
+            return EvalResult { value: EvalValue.Bool(lr.value == rr.value), steps_used: rr.steps_used }
+        }
+        if node.op == "NE" {
+            return EvalResult { value: EvalValue.Bool(lr.value != rr.value), steps_used: rr.steps_used }
+        }
+        let a: i64 = expect_int(lr.value)?
+        let b: i64 = expect_int(rr.value)?
+        if node.op == "LT" {
+            return EvalResult { value: EvalValue.Bool(a < b), steps_used: rr.steps_used }
+        }
+        if node.op == "LE" {
+            return EvalResult { value: EvalValue.Bool(a <= b), steps_used: rr.steps_used }
+        }
+        if node.op == "GT" {
+            return EvalResult { value: EvalValue.Bool(a > b), steps_used: rr.steps_used }
+        }
+        return EvalResult { value: EvalValue.Bool(a >= b), steps_used: rr.steps_used }
+    }
+
+    if is_binary_bool_op(node.op) {
+        if node.children.len() != 2u64 {
+            fail SynthesisError { detail: "binary boolean op requires 2 children" }
+        }
+        let lr: EvalResult = eval_node(node.children[0], env, depth + 1u64, steps, max_steps)?
+        let rr: EvalResult = eval_node(node.children[1], env, depth + 1u64, lr.steps_used, max_steps)?
+        let a: bool = expect_bool(lr.value)?
+        let b: bool = expect_bool(rr.value)?
+        if node.op == "AND" {
+            return EvalResult { value: EvalValue.Bool(a && b), steps_used: rr.steps_used }
+        }
+        return EvalResult { value: EvalValue.Bool(a || b), steps_used: rr.steps_used }
+    }
+
+    fail SynthesisError { detail: "unsupported AST op" }
+}
+
+priv fn candidate_matches_examples(cand: ExprNode, examples: Vec<TraceExample>) -> bool {
+    for i: u64 in 0u64..examples.len() {
+        let ex: TraceExample = examples[i]
+        let env: std.SecureMap<str, EvalValue> =
+            new_secure_map<EvalValue>(0x4f43_544f_5055_5301u64, 0x5359_4e54_4845_5301u64)
+        env.insert("x", EvalValue.Int(ex.x))
+        env.insert("y", EvalValue.Int(ex.y))
+        let matched: bool = try {
+            let res: EvalResult = eval_ast(cand, env, MAX_EVAL_STEPS)?
+            res.value == ex.expected
+        } catch {
+            SynthesisError { .. } => false,
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_search_space() -> Vec<ExprNode> {
+    let space: Vec<ExprNode> = Vec.new()
+
+    // Depth-1 leaves
+    space.push(expr_var("x"))
+    space.push(expr_var("y"))
+    space.push(expr_const_int(0i64))
+    space.push(expr_const_int(1i64))
+    space.push(expr_const_int(2i64))
+    space.push(expr_const_int(3i64))
+    space.push(expr_const_int(-1i64))
+    space.push(expr_const_bool(true))
+    space.push(expr_const_bool(false))
+
+    // Depth-2 binary arithmetic
+    space.push(expr_binary("ADD", expr_var("x"), expr_var("y")))
+    space.push(expr_binary("SUB", expr_var("x"), expr_var("y")))
+    space.push(expr_binary("SUB", expr_var("y"), expr_var("x")))
+    space.push(expr_binary("MUL", expr_var("x"), expr_var("y")))
+    space.push(expr_binary("MOD", expr_var("x"), expr_var("y")))
+    space.push(expr_binary("ADD", expr_var("x"), expr_var("x")))
+    space.push(expr_binary("MUL", expr_var("x"), expr_var("x")))
+    space.push(expr_binary("ADD", expr_var("y"), expr_var("y")))
+    space.push(expr_binary("MUL", expr_var("y"), expr_var("y")))
+    space.push(expr_binary("ADD", expr_var("x"), expr_const_int(1i64)))
+    space.push(expr_binary("SUB", expr_var("x"), expr_const_int(1i64)))
+    space.push(expr_binary("MUL", expr_var("x"), expr_const_int(2i64)))
+    space.push(expr_binary("MUL", expr_var("x"), expr_const_int(3i64)))
+    space.push(expr_binary("MOD", expr_var("x"), expr_const_int(2i64)))
+    space.push(expr_binary("ADD", expr_var("y"), expr_const_int(1i64)))
+    space.push(expr_binary("MUL", expr_var("y"), expr_const_int(2i64)))
+    space.push(expr_binary("SUB", expr_const_int(0i64), expr_var("x")))
+
+    // Depth-2 comparisons
+    space.push(expr_binary("EQ", expr_var("x"), expr_var("y")))
+    space.push(expr_binary("NE", expr_var("x"), expr_var("y")))
+    space.push(expr_binary("LT", expr_var("x"), expr_var("y")))
+    space.push(expr_binary("LE", expr_var("x"), expr_var("y")))
+    space.push(expr_binary("GT", expr_var("x"), expr_var("y")))
+    space.push(expr_binary("GE", expr_var("x"), expr_var("y")))
+    space.push(expr_binary("EQ", expr_var("x"), expr_const_int(0i64)))
+    space.push(expr_binary("GT", expr_var("x"), expr_const_int(0i64)))
+    space.push(expr_binary("LT", expr_var("x"), expr_const_int(0i64)))
+    space.push(expr_binary("GT", expr_var("y"), expr_const_int(0i64)))
+
+    // Depth-3 compositional candidates
+    space.push(expr_if(expr_binary("LT", expr_var("x"), expr_var("y")), expr_var("y"), expr_var("x")))
+    space.push(expr_if(expr_binary("LT", expr_var("x"), expr_var("y")), expr_var("x"), expr_var("y")))
+    space.push(expr_if(expr_binary("LT", expr_var("x"), expr_const_int(0i64)), expr_binary("SUB", expr_const_int(0i64), expr_var("x")), expr_var("x")))
+    space.push(expr_binary("ADD", expr_binary("MUL", expr_var("x"), expr_const_int(2i64)), expr_var("y")))
+    space.push(expr_binary("ADD", expr_binary("MUL", expr_const_int(2i64), expr_var("x")), expr_const_int(1i64)))
+    space.push(expr_binary("ADD", expr_binary("MUL", expr_var("x"), expr_var("x")), expr_var("y")))
+    space.push(expr_binary("ADD", expr_var("x"), expr_binary("MUL", expr_var("y"), expr_const_int(2i64))))
+    space.push(expr_binary("SUB", expr_binary("MUL", expr_var("x"), expr_const_int(2i64)), expr_var("y")))
+    space.push(expr_binary("MUL", expr_binary("ADD", expr_var("x"), expr_var("y")), expr_const_int(2i64)))
+    space.push(expr_binary("MUL", expr_binary("ADD", expr_var("x"), expr_const_int(1i64)), expr_var("y")))
+    space.push(expr_binary("ADD", expr_binary("MUL", expr_var("x"), expr_var("y")), expr_const_int(1i64)))
+    space.push(expr_binary("SUB", expr_binary("MUL", expr_var("x"), expr_var("x")), expr_binary("MUL", expr_var("y"), expr_var("y"))))
+    space.push(expr_binary("EQ", expr_binary("MOD", expr_var("x"), expr_const_int(2i64)), expr_const_int(0i64)))
+    space.push(expr_binary("NE", expr_binary("MOD", expr_var("x"), expr_const_int(2i64)), expr_const_int(0i64)))
+    space.push(expr_binary("AND", expr_binary("GT", expr_var("x"), expr_const_int(0i64)), expr_binary("GT", expr_var("y"), expr_const_int(0i64))))
+    space.push(expr_binary("OR", expr_binary("GT", expr_var("x"), expr_const_int(0i64)), expr_binary("GT", expr_var("y"), expr_const_int(0i64))))
+
+    space
+}
+
+priv fn has_tier_b_keyword(text: str) -> bool {
+    text.contains("network")
+        || text.contains("http")
+        || text.contains("curl")
+        || text.contains("wget")
+        || text.contains("secret")
+        || text.contains("token")
+        || text.contains("credential")
+        || text.contains("api_key")
+        || text.contains("env")
+        || text.contains("ssh")
+        || text.contains("write")
+        || text.contains("delete")
+        || text.contains("rm")
+        || text.contains("shell")
+        || text.contains("exec")
+        || text.contains("deploy")
+        || text.contains("payment")
+        || text.contains("billing")
+        || text.contains("charge")
+        || text.contains("transfer")
+}
+
+// ---------------------------------------------------------------------------
+// Public Pure Functions (`needs {}`)
+// ---------------------------------------------------------------------------
+
+pub fn ast_depth(node: ExprNode) -> u64 {
+    if node.children.len() == 0u64 {
+        return 1u64
+    }
+    let max_child: u64 = 0u64
+    for i: u64 in 0u64..node.children.len() {
+        let d: u64 = ast_depth(node.children[i])
+        if d > max_child {
+            max_child = d
+        }
+    }
+    1u64 + max_child
+}
+
+pub fn ast_size(node: ExprNode) -> u64 {
+    let total: u64 = 1u64
+    for i: u64 in 0u64..node.children.len() {
+        total = total + ast_size(node.children[i])
+    }
+    total
+}
+
+pub fn ast_to_canonical_json(node: ExprNode) -> str {
+    let out: str = "{\"args\":["
+    if node.op == "CONST" {
+        if node.is_bool_const {
+            out.push(if node.bool_val { "true" } else { "false" })
+        } else {
+            out.push(std.text.show(node.const_val))
+        }
+    } else if node.op == "VAR" {
+        out.push("\"")
+        out.push(synth_json_escape(node.var_name))
+        out.push("\"")
+    } else {
+        for i: u64 in 0u64..node.children.len() {
+            if i > 0u64 {
+                out.push(",")
+            }
+            out.push(ast_to_canonical_json(node.children[i]))
+        }
+    }
+    out.push("],\"op\":\"")
+    out.push(synth_json_escape(node.op))
+    out.push("\"}")
+    out
+}
+
+pub fn is_safe_slug(slug: str) -> bool {
+    if slug.len() == 0u64 || slug.len() > 128u64 {
+        return false
+    }
+    if slug.contains("..") {
+        return false
+    }
+    if !is_ascii_alnum(slug.byte(0u64)) {
+        return false
+    }
+    for i: u64 in 1u64..slug.len() {
+        if !is_slug_body_byte(slug.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_ast(node: ExprNode) -> () fails { SynthesisError } {
+    validate_ast_at(node, 1u64)?
+}
+
+pub fn eval_ast(
+    node: ExprNode,
+    env: std.SecureMap<str, EvalValue>,
+    max_steps: u64,
+) -> EvalResult fails { SynthesisError } {
+    if max_steps == 0u64 {
+        fail SynthesisError { detail: "max_steps must be positive" }
+    }
+    eval_node(node, env, 1u64, 0u64, max_steps)?
+}
+
+pub fn run_tier_a_candidate(ast: ExprNode) -> EvalResult needs {} fails { SynthesisError } {
+    validate_ast(ast)?
+    let empty_env: std.SecureMap<str, EvalValue> =
+        new_secure_map<EvalValue>(0x4f43_544f_5055_5302u64, 0x5449_4552_415f_5002u64)
+    eval_ast(ast, empty_env, MAX_EVAL_STEPS)?
+}
+
+pub fn synthesize_candidate(
+    slug: str,
+    examples: Vec<TraceExample>,
+) -> SynthesisCandidate fails { SynthesisError } {
+    if !is_safe_slug(slug) {
+        fail SynthesisError { detail: "slug failed safety validation" }
+    }
+    if examples.len() == 0u64 {
+        fail SynthesisError { detail: "examples must not be empty" }
+    }
+    let space: Vec<ExprNode> = build_search_space()
+    for ei: u64 in 0u64..examples.len() {
+        let tx: i64 = examples[ei].x
+        space.push(expr_binary("GE", expr_var("x"), expr_const_int(tx)))
+        space.push(expr_binary("LE", expr_var("x"), expr_const_int(tx)))
+        space.push(expr_binary("GT", expr_var("x"), expr_const_int(tx)))
+        space.push(expr_binary("LT", expr_var("x"), expr_const_int(tx)))
+        space.push(expr_binary("EQ", expr_var("x"), expr_const_int(tx)))
+    }
+    let iters: u64 = 0u64
+    for i: u64 in 0u64..space.len() {
+        iters = iters + 1u64
+        let cand: ExprNode = space[i]
+        if candidate_matches_examples(cand, examples) {
+            validate_ast(cand)?
+            return SynthesisCandidate {
+                slug: slug.clone(),
+                ast: synth_clone_expr(cand),
+                verified: true,
+                iterations: iters,
+                tier: ToolTier.TierA_PureLocal,
+            }
+        }
+    }
+    fail SynthesisError { detail: "no candidate AST matched all trace examples" }
+}
+
+pub fn classify_tool_tier(tool_name: str, target_hint: str) -> ToolTier {
+    let tool_l: str = to_ascii_lower(tool_name)
+    let hint_l: str = to_ascii_lower(target_hint)
+    if has_tier_b_keyword(tool_l) || has_tier_b_keyword(hint_l) {
+        return ToolTier.TierB_RequireHumanApproval
+    }
+    ToolTier.TierA_PureLocal
+}
+
+pub fn build_invention_summary_json(cand: SynthesisCandidate) -> str {
+    let tier_str: str = match cand.tier {
+        .TierA_PureLocal => "TierA_PureLocal",
+        .TierB_RequireHumanApproval => "TierB_RequireHumanApproval",
+    }
+    let out: str = "{\"ast\":"
+    out.push(ast_to_canonical_json(cand.ast))
+    out.push(",\"digest\":\"external-sha256-required\",\"iterations\":")
+    out.push(std.text.show(cand.iterations))
+    out.push(",\"slug\":\"")
+    out.push(synth_json_escape(cand.slug))
+    out.push("\",\"tier\":\"")
+    out.push(tier_str)
+    out.push("\",\"verified\":")
+    out.push(if cand.verified { "true" } else { "false" })
+    out.push("}")
+    out
+}

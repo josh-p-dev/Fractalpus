@@ -1,0 +1,350 @@
+namespace wire_mesh.topology_modality_router_tests
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+priv fn make_req(
+    files: u64,
+    subsystems: u64,
+    shared_contracts: bool,
+    risk_high: bool,
+    sniper_max_files: u64,
+    allow_system2_fallback: bool,
+    requested_model: Option<str>,
+    level: wire_mesh.topology_modality_router.TierLevel,
+    gear: wire_mesh.topology_modality_router.GearMode,
+) -> wire_mesh.topology_modality_router.RouteRequest {
+    wire_mesh.topology_modality_router.RouteRequest {
+        files: files,
+        subsystems: subsystems,
+        shared_contracts: shared_contracts,
+        risk_high: risk_high,
+        sniper_max_files: sniper_max_files,
+        allow_system2_fallback: allow_system2_fallback,
+        requested_model: requested_model.clone(),
+        level: level,
+        gear: gear,
+    }
+}
+
+priv fn expect_banned_error(req: wire_mesh.topology_modality_router.RouteRequest) -> bool {
+    try {
+        let _ = wire_mesh.topology_modality_router.route_task(req)?
+        false
+    } catch {
+        wire_mesh.topology_modality_router.RouterError.BannedModel { .. } => true,
+        wire_mesh.topology_modality_router.RouterError.OutOfTierRange { .. }
+        | wire_mesh.topology_modality_router.RouterError.InvalidRequest { .. } => false,
+    }
+}
+
+priv fn expect_out_of_range_error(req: wire_mesh.topology_modality_router.RouteRequest) -> bool {
+    try {
+        let _ = wire_mesh.topology_modality_router.route_task(req)?
+        false
+    } catch {
+        wire_mesh.topology_modality_router.RouterError.OutOfTierRange { .. } => true,
+        wire_mesh.topology_modality_router.RouterError.BannedModel { .. }
+        | wire_mesh.topology_modality_router.RouterError.InvalidRequest { .. } => false,
+    }
+}
+
+// ============================================================================
+// 1. Rev-48 Allowed Ranges & Rejections (L0..L4)
+// ============================================================================
+
+test "Rev-48 L0..L4 exact allowed model ranges and rejections" {
+    let L0 = wire_mesh.topology_modality_router.TierLevel.L0
+    let L1 = wire_mesh.topology_modality_router.TierLevel.L1
+    let L2 = wire_mesh.topology_modality_router.TierLevel.L2
+    let L3 = wire_mesh.topology_modality_router.TierLevel.L3
+    let L4 = wire_mesh.topology_modality_router.TierLevel.L4
+
+    // L0: only gemini-4-neon-xhigh
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-xhigh", L0)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("  GEMINI-4-NEON-XHIGH  ", L0)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-high", L0)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-medium", L0)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("", L0)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-xhigh-extra", L0)
+
+    // L1: helium-{medium,high}, neon-{low,medium,high}
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-medium", L1)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-high", L1)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-low", L1)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-medium", L1)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-high", L1)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-low", L1)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-xhigh", L1)
+
+    // L2: helium-{low,medium,high}, neon-{low,medium}
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-low", L2)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-medium", L2)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-high", L2)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-low", L2)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-medium", L2)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-high", L2)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-xhigh", L2)
+
+    // L3: helium-{low,medium,high}, neon-low
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-low", L3)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-medium", L3)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-high", L3)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-low", L3)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-medium", L3)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-high", L3)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-xhigh", L3)
+
+    // L4: helium-{low,medium}
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-low", L4)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-medium", L4)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-helium-high", L4)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-low", L4)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-medium", L4)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-xhigh", L4)
+}
+
+// ============================================================================
+// 2. Universal & Child-Only Banned Substrings (Case-Insensitive)
+// ============================================================================
+
+test "universal banned substrings rejected on all tiers including mixed-case" {
+    let levels = [
+        wire_mesh.topology_modality_router.TierLevel.L0,
+        wire_mesh.topology_modality_router.TierLevel.L1,
+        wire_mesh.topology_modality_router.TierLevel.L2,
+        wire_mesh.topology_modality_router.TierLevel.L3,
+        wire_mesh.topology_modality_router.TierLevel.L4,
+    ]
+    let banned_models = [
+        "gemini-2.5-flash_lite",
+        "GEMINI-FLASH_LITE-001",
+        "gemini-2.5-flash-lite",
+        "My-Flash-Lite-Model",
+        "claude-3.7",
+        "CLAUDE-MODEL",
+        "anthropic-custom",
+        "AnThRoPiC-v2",
+        "vendor-opus-4",
+        "OPUS",
+        "vendor-sonnet-4",
+        "SoNnEt",
+        "vendor-haiku-3",
+        "HAIKU",
+        "gemini-hydrogen-low",
+        "HyDrOgEn-XL",
+    ]
+    for lvl in levels {
+        for bm in banned_models {
+            assert wire_mesh.topology_modality_router.is_model_banned(bm, lvl)
+            assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier(bm, lvl)
+        }
+    }
+}
+
+test "child-only banned substrings carbon and neon-xhigh on L0 vs L1..L4" {
+    let L0 = wire_mesh.topology_modality_router.TierLevel.L0
+    let child_levels = [
+        wire_mesh.topology_modality_router.TierLevel.L1,
+        wire_mesh.topology_modality_router.TierLevel.L2,
+        wire_mesh.topology_modality_router.TierLevel.L3,
+        wire_mesh.topology_modality_router.TierLevel.L4,
+    ]
+
+    // L0 is NOT banned for neon-xhigh or carbon substring check (though carbon is not in L0 allowlist)
+    assert !wire_mesh.topology_modality_router.is_model_banned("gemini-4-neon-xhigh", L0)
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-xhigh", L0)
+    assert !wire_mesh.topology_modality_router.is_model_banned("gemini-carbon-max", L0)
+    assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-carbon-max", L0)
+
+    // L1..L4 MUST ban both carbon and neon-xhigh (case-insensitive)
+    for lvl in child_levels {
+        assert wire_mesh.topology_modality_router.is_model_banned("gemini-carbon-max", lvl)
+        assert wire_mesh.topology_modality_router.is_model_banned("CaRbOn-model", lvl)
+        assert wire_mesh.topology_modality_router.is_model_banned("gemini-4-neon-xhigh", lvl)
+        assert wire_mesh.topology_modality_router.is_model_banned("GEMINI-4-NEON-XHIGH", lvl)
+        assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-4-neon-xhigh", lvl)
+        assert !wire_mesh.topology_modality_router.is_model_allowed_for_tier("gemini-carbon-max", lvl)
+    }
+}
+
+// ============================================================================
+// 3. select_model_for_tier across all 20 (TierLevel, GearMode) Combinations
+// ============================================================================
+
+test "select_model_for_tier returns valid allowed non-banned model for all 20 combos" {
+    let levels = [
+        wire_mesh.topology_modality_router.TierLevel.L0,
+        wire_mesh.topology_modality_router.TierLevel.L1,
+        wire_mesh.topology_modality_router.TierLevel.L2,
+        wire_mesh.topology_modality_router.TierLevel.L3,
+        wire_mesh.topology_modality_router.TierLevel.L4,
+    ]
+    let gears = [
+        wire_mesh.topology_modality_router.GearMode.Eco,
+        wire_mesh.topology_modality_router.GearMode.Cruise,
+        wire_mesh.topology_modality_router.GearMode.High,
+        wire_mesh.topology_modality_router.GearMode.Overdrive,
+    ]
+    let checked: u64 = 0u64
+    for lvl in levels {
+        for g in gears {
+            let model = wire_mesh.topology_modality_router.select_model_for_tier(lvl, g)
+            assert !model.is_empty()
+            assert !wire_mesh.topology_modality_router.is_model_banned(model, lvl)
+            assert wire_mesh.topology_modality_router.is_model_allowed_for_tier(model, lvl)
+            checked += 1u64
+        }
+    }
+    assert checked == 20u64
+}
+
+// ============================================================================
+// 4. Modality Budgets & Deterministic-First Escalation
+// ============================================================================
+
+test "modality budget constants and next_modality_tier escalation" {
+    let cli = wire_mesh.topology_modality_router.ModalityTier.CliApi
+    let dom = wire_mesh.topology_modality_router.ModalityTier.BrowserDomUia
+    let cul = wire_mesh.topology_modality_router.ModalityTier.CulDirtyTileVision
+    let s2 = wire_mesh.topology_modality_router.ModalityTier.System2Llm
+
+    assert wire_mesh.topology_modality_router.modality_budget_ms(cli) == 5.0
+    assert wire_mesh.topology_modality_router.modality_budget_ms(dom) == 50.0
+    assert wire_mesh.topology_modality_router.modality_budget_ms(cul) == 250.0
+    assert wire_mesh.topology_modality_router.modality_budget_ms(s2) == 15000.0
+
+    assert wire_mesh.topology_modality_router.modality_budget_cost(cli) == 1.0
+    assert wire_mesh.topology_modality_router.modality_budget_cost(dom) == 10.0
+    assert wire_mesh.topology_modality_router.modality_budget_cost(cul) == 50.0
+    assert wire_mesh.topology_modality_router.modality_budget_cost(s2) == 500.0
+
+    assert wire_mesh.topology_modality_router.next_modality_tier(cli, false) == .Some(dom)
+    assert wire_mesh.topology_modality_router.next_modality_tier(dom, false) == .Some(cul)
+    assert wire_mesh.topology_modality_router.next_modality_tier(cul, false) is .None
+    assert wire_mesh.topology_modality_router.next_modality_tier(cul, true) == .Some(s2)
+    assert wire_mesh.topology_modality_router.next_modality_tier(s2, true) is .None
+    assert wire_mesh.topology_modality_router.next_modality_tier(s2, false) is .None
+}
+
+// ============================================================================
+// 5. route_task Topology, Sniper Threshold & Error Handling
+// ============================================================================
+
+test "route_task sniper fast-lane SingleAgent and TwoTierLean with default and custom thresholds" {
+    let L2 = wire_mesh.topology_modality_router.TierLevel.L2
+    let cruise = wire_mesh.topology_modality_router.GearMode.Cruise
+
+    // files <= 2 -> SingleAgent, fast-lane, CliApi
+    let d1 = wire_mesh.topology_modality_router.route_task(
+        make_req(1u64, 1u64, false, false, 0u64, false, .None, L2, cruise),
+    )?
+    assert d1.topology == wire_mesh.topology_modality_router.TopologyArm.SingleAgent
+    assert d1.modality == wire_mesh.topology_modality_router.ModalityTier.CliApi
+    assert d1.use_sniper_fast_lane
+    assert wire_mesh.topology_modality_router.is_model_allowed_for_tier(d1.selected_model, L2)
+
+    let d2 = wire_mesh.topology_modality_router.route_task(
+        make_req(2u64, 0u64, false, false, 0u64, false, .None, L2, cruise),
+    )?
+    assert d2.topology == wire_mesh.topology_modality_router.TopologyArm.SingleAgent
+    assert d2.use_sniper_fast_lane
+
+    // files 3..=20 (default threshold 20 when sniper_max_files == 0) -> TwoTierLean
+    let d3 = wire_mesh.topology_modality_router.route_task(
+        make_req(3u64, 1u64, false, false, 0u64, false, .None, L2, cruise),
+    )?
+    assert d3.topology == wire_mesh.topology_modality_router.TopologyArm.TwoTierLean
+    assert d3.modality == wire_mesh.topology_modality_router.ModalityTier.CliApi
+    assert d3.use_sniper_fast_lane
+
+    let d20 = wire_mesh.topology_modality_router.route_task(
+        make_req(20u64, 1u64, false, false, 0u64, false, .None, L2, cruise),
+    )?
+    assert d20.topology == wire_mesh.topology_modality_router.TopologyArm.TwoTierLean
+    assert d20.use_sniper_fast_lane
+
+    // custom sniper_max_files = 5
+    let d5 = wire_mesh.topology_modality_router.route_task(
+        make_req(5u64, 1u64, false, false, 5u64, false, .None, L2, cruise),
+    )?
+    assert d5.topology == wire_mesh.topology_modality_router.TopologyArm.TwoTierLean
+    assert d5.use_sniper_fast_lane
+
+    let d6 = wire_mesh.topology_modality_router.route_task(
+        make_req(6u64, 1u64, false, false, 5u64, false, .None, L2, cruise),
+    )?
+    assert d6.topology == wire_mesh.topology_modality_router.TopologyArm.Heterogeneous4Tier
+    assert !d6.use_sniper_fast_lane
+}
+
+test "route_task escalates to Heterogeneous4Tier on multi-subsystem, shared_contracts, risk_high, and >20 files" {
+    let L1 = wire_mesh.topology_modality_router.TierLevel.L1
+    let high = wire_mesh.topology_modality_router.GearMode.High
+
+    // Multi-subsystem
+    let m = wire_mesh.topology_modality_router.route_task(
+        make_req(1u64, 2u64, false, false, 0u64, false, .None, L1, high),
+    )?
+    assert m.topology == wire_mesh.topology_modality_router.TopologyArm.Heterogeneous4Tier
+    assert m.modality == wire_mesh.topology_modality_router.ModalityTier.CliApi
+    assert !m.use_sniper_fast_lane
+
+    // Shared contracts
+    let s = wire_mesh.topology_modality_router.route_task(
+        make_req(1u64, 1u64, true, false, 0u64, false, .None, L1, high),
+    )?
+    assert s.topology == wire_mesh.topology_modality_router.TopologyArm.Heterogeneous4Tier
+    assert !s.use_sniper_fast_lane
+
+    // High risk
+    let r = wire_mesh.topology_modality_router.route_task(
+        make_req(1u64, 1u64, false, true, 0u64, false, .None, L1, high),
+    )?
+    assert r.topology == wire_mesh.topology_modality_router.TopologyArm.Heterogeneous4Tier
+    assert !r.use_sniper_fast_lane
+
+    // Exceeds default sniper_max_files (20)
+    let f = wire_mesh.topology_modality_router.route_task(
+        make_req(21u64, 1u64, false, false, 0u64, false, .None, L1, high),
+    )?
+    assert f.topology == wire_mesh.topology_modality_router.TopologyArm.Heterogeneous4Tier
+    assert !f.use_sniper_fast_lane
+}
+
+test "route_task requested_model accepts valid and hard-rejects banned and out-of-range models" {
+    let L0 = wire_mesh.topology_modality_router.TierLevel.L0
+    let L3 = wire_mesh.topology_modality_router.TierLevel.L3
+    let eco = wire_mesh.topology_modality_router.GearMode.Eco
+
+    // Valid requested model preserved
+    let ok = wire_mesh.topology_modality_router.route_task(
+        make_req(1u64, 1u64, false, false, 0u64, false, .Some("gemini-4-neon-low"), L3, eco),
+    )?
+    assert ok.selected_model == "gemini-4-neon-low"
+
+    // Universal banned model -> BannedModel
+    assert expect_banned_error(
+        make_req(1u64, 1u64, false, false, 0u64, false, .Some("claude-sonnet-4"), L0, eco),
+    )
+    assert expect_banned_error(
+        make_req(1u64, 1u64, false, false, 0u64, false, .Some("gemini-flash-lite"), L3, eco),
+    )
+
+    // Child-only banned model on L3 -> BannedModel
+    assert expect_banned_error(
+        make_req(1u64, 1u64, false, false, 0u64, false, .Some("gemini-4-neon-xhigh"), L3, eco),
+    )
+    assert expect_banned_error(
+        make_req(1u64, 1u64, false, false, 0u64, false, .Some("gemini-carbon-1"), L3, eco),
+    )
+
+    // Out-of-tier-range model (allowed elsewhere, not banned here) -> OutOfTierRange
+    assert expect_out_of_range_error(
+        make_req(1u64, 1u64, false, false, 0u64, false, .Some("gemini-4-neon-medium"), L3, eco),
+    )
+    assert expect_out_of_range_error(
+        make_req(1u64, 1u64, false, false, 0u64, false, .Some("gemini-helium-medium"), L0, eco),
+    )
+}

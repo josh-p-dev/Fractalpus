@@ -1,0 +1,4 @@
+Workspace {
+  members: [".", "packs", "miner"],
+  toolchain: "0.0.23",
+}

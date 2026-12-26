@@ -1,0 +1,1179 @@
+/// CLI/FFI entrypoint for the Fractalpus Octopus Brain Blood v0.0.23 package.
+///
+/// Dispatches on `std.os.args()` where `args[0]` is the FIRST CLI argument
+/// (NOT the binary name, per Blood v0.0.23 semantics).
+///
+/// Safety invariants:
+/// - Capabilities: `[.Env, .Fs, .Stdio]` (NO `.Net`)
+/// - Zero unsafe operations, zero unseeded maps
+namespace fractalpus_octopus_brain;
+
+priv const CLI_VERSION_STR: str = "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)"
+priv const CLI_HEALTH_JSON: str = "{\"crate\":\"fractalpus_octopus_brain\",\"blood_version\":\"0.0.23\",\"caps\":[\".Env\",\".Fs\",\".Stdio\"],\"zero_unsafe\":true,\"secure_map\":true,\"modules\":[\"library_compressor\",\"invention_synthesizer\",\"map_elites\",\"cognitive_profiler\",\"autophagy\"]}"
+
+priv const CLI_DEFAULT_MAX_PRIMITIVES: u64 = 8u64
+priv const CLI_DEFAULT_MAX_ARITY: u64 = 4u64
+priv const CLI_DEFAULT_MIN_COUNT: u64 = 2u64
+priv const CLI_DEFAULT_MAX_MOTIFS: u64 = 16u64
+priv const CLI_DEFAULT_ME_BINS: u64 = 4u64
+priv const CLI_DEFAULT_ME_STRATEGY: str = "curiosity"
+priv const CLI_DEFAULT_ME_SEED: u64 = 42u64
+priv const CLI_DEFAULT_BUDGET_MICROUSD: u64 = 1_000_000u64
+
+// ---------------------------------------------------------------------------
+// Stdio & Input Helpers
+// ---------------------------------------------------------------------------
+
+priv fn cli_write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("fractalpus-octopus-brain: stdout write failed"),
+    }
+}
+
+priv fn cli_write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn cli_read_all_stdin() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n_opt: Option<u64> = try std.sys.Stdio.read_in(mut chunk)
+        let n = match n_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        buf.push_bytes(chunk.view_of())
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn cli_read_input_text(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() || path == "-" {
+        return .Some(cli_read_all_stdin())
+    }
+    let res: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    res
+}
+
+priv fn cli_split_lines(raw: str) -> Vec<str> needs {} {
+    let lines: Vec<str> = Vec.new()
+    if raw.is_empty() {
+        return lines
+    }
+    let cur = std.bytes.Bytes.new()
+    for i: u64 in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 10u8 {
+            let line: str = cur.to_str() ?? ""
+            lines.push(move line)
+            cur = std.bytes.Bytes.new()
+        } else if b != 13u8 {
+            cur.push_byte(b)
+        }
+    }
+    let tail: str = cur.to_str() ?? ""
+    if !tail.is_empty() {
+        lines.push(move tail)
+    }
+    lines
+}
+
+priv fn cli_parse_u64(s: str) -> Option<u64> needs {} {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn cli_push_json_str(mut out: str, s: str) needs {} {
+    out.push("\"")
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b < 32u8 {
+            out.push("\\u00")
+            std.text.push_hex_u64(mut out, b.to_u64(), 2)
+        } else if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push("?")
+        }
+    }
+    out.push("\"")
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Recursive-Descent JSON Parser for AST ExprNode & TraceExample
+// ---------------------------------------------------------------------------
+
+priv struct CliJsonScanner {
+    src: str,
+    pos: u64,
+}
+
+priv fn jscan_new(src: str) -> CliJsonScanner needs {} {
+    CliJsonScanner { src: src.clone(), pos: 0u64 }
+}
+
+priv fn jscan_skip_ws(mut sc: CliJsonScanner) needs {} {
+    while sc.pos < sc.src.len() {
+        let b: u8 = sc.src.byte(sc.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            sc.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jscan_peek(sc: CliJsonScanner) -> Option<u8> needs {} {
+    if sc.pos < sc.src.len() {
+        .Some(sc.src.byte(sc.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn jscan_consume_byte(mut sc: CliJsonScanner, expected: u8) -> bool needs {} {
+    jscan_skip_ws(mut sc)
+    if sc.pos < sc.src.len() && sc.src.byte(sc.pos) == expected {
+        sc.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn jscan_match_lit(mut sc: CliJsonScanner, lit: str) -> bool needs {} {
+    jscan_skip_ws(mut sc)
+    if sc.pos + lit.len() > sc.src.len() {
+        return false
+    }
+    for i: u64 in 0u64..lit.len() {
+        if sc.src.byte(sc.pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    sc.pos += lit.len()
+    true
+}
+
+priv fn jscan_parse_str(mut sc: CliJsonScanner) -> Option<str> needs {} {
+    jscan_skip_ws(mut sc)
+    if !jscan_consume_byte(mut sc, 34u8) {
+        return .None
+    }
+    let buf = std.bytes.Bytes.new()
+    while sc.pos < sc.src.len() {
+        let b: u8 = sc.src.byte(sc.pos)
+        sc.pos += 1u64
+        if b == 34u8 {
+            return .Some(buf.to_str() ?? "")
+        }
+        if b == 92u8 {
+            if sc.pos >= sc.src.len() {
+                return .None
+            }
+            let esc: u8 = sc.src.byte(sc.pos)
+            sc.pos += 1u64
+            if esc == 34u8 {
+                buf.push_byte(34u8)
+            } else if esc == 92u8 {
+                buf.push_byte(92u8)
+            } else if esc == 47u8 {
+                buf.push_byte(47u8)
+            } else if esc == 110u8 {
+                buf.push_byte(10u8)
+            } else if esc == 114u8 {
+                buf.push_byte(13u8)
+            } else if esc == 116u8 {
+                buf.push_byte(9u8)
+            } else if esc == 98u8 {
+                buf.push_byte(8u8)
+            } else if esc == 102u8 {
+                buf.push_byte(12u8)
+            } else {
+                buf.push_byte(esc)
+            }
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    .None
+}
+
+priv fn jscan_parse_i64(mut sc: CliJsonScanner) -> Option<i64> needs {} {
+    jscan_skip_ws(mut sc)
+    let start: u64 = sc.pos
+    if sc.pos < sc.src.len() && sc.src.byte(sc.pos) == 45u8 {
+        sc.pos += 1u64
+    }
+    let digits_start: u64 = sc.pos
+    while sc.pos < sc.src.len() {
+        let b: u8 = sc.src.byte(sc.pos)
+        if b >= 48u8 && b <= 57u8 {
+            sc.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if sc.pos == digits_start {
+        sc.pos = start
+        return .None
+    }
+    let buf = std.bytes.Bytes.new()
+    for i: u64 in start..sc.pos {
+        buf.push_byte(sc.src.byte(i))
+    }
+    let num_str: str = buf.to_str() ?? ""
+    try {
+        .Some(std.num.parse_i64(num_str)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn jscan_skip_value(mut sc: CliJsonScanner, depth: u64) -> bool needs {} {
+    if depth > 16u64 {
+        return false
+    }
+    jscan_skip_ws(mut sc)
+    let .Some(b) = jscan_peek(sc) else {
+        return false
+    }
+    if b == 34u8 {
+        return jscan_parse_str(mut sc).is_some()
+    }
+    if b == 123u8 {
+        sc.pos += 1u64
+        jscan_skip_ws(mut sc)
+        if jscan_consume_byte(mut sc, 125u8) {
+            return true
+        }
+        loop {
+            if jscan_parse_str(mut sc).is_none() {
+                return false
+            }
+            if !jscan_consume_byte(mut sc, 58u8) {
+                return false
+            }
+            if !jscan_skip_value(mut sc, depth + 1u64) {
+                return false
+            }
+            jscan_skip_ws(mut sc)
+            if jscan_consume_byte(mut sc, 125u8) {
+                return true
+            }
+            if !jscan_consume_byte(mut sc, 44u8) {
+                return false
+            }
+        }
+    }
+    if b == 91u8 {
+        sc.pos += 1u64
+        jscan_skip_ws(mut sc)
+        if jscan_consume_byte(mut sc, 93u8) {
+            return true
+        }
+        loop {
+            if !jscan_skip_value(mut sc, depth + 1u64) {
+                return false
+            }
+            jscan_skip_ws(mut sc)
+            if jscan_consume_byte(mut sc, 93u8) {
+                return true
+            }
+            if !jscan_consume_byte(mut sc, 44u8) {
+                return false
+            }
+        }
+    }
+    if jscan_match_lit(mut sc, "true") || jscan_match_lit(mut sc, "false") || jscan_match_lit(mut sc, "null") {
+        return true
+    }
+    // number
+    let start: u64 = sc.pos
+    while sc.pos < sc.src.len() {
+        let nb: u8 = sc.src.byte(sc.pos)
+        if (nb >= 48u8 && nb <= 57u8) || nb == 45u8 || nb == 43u8 || nb == 46u8 || nb == 101u8 || nb == 69u8 {
+            sc.pos += 1u64
+        } else {
+            break
+        }
+    }
+    sc.pos > start
+}
+
+priv fn jscan_parse_expr(mut sc: CliJsonScanner, depth: u64) -> Option<ExprNode> needs {} {
+    if depth > MAX_AST_DEPTH + 2u64 {
+        return .None
+    }
+    if !jscan_consume_byte(mut sc, 123u8) {
+        return .None
+    }
+    let op: str = ""
+    let has_op: bool = false
+    let const_val: i64 = 0i64
+    let bool_val: bool = false
+    let is_bool_const: bool = false
+    let var_name: str = ""
+    let children: Vec<ExprNode> = Vec.new()
+
+    jscan_skip_ws(mut sc)
+    if jscan_consume_byte(mut sc, 125u8) {
+        return .None
+    }
+
+    loop {
+        let .Some(key) = jscan_parse_str(mut sc) else {
+            return .None
+        }
+        if !jscan_consume_byte(mut sc, 58u8) {
+            return .None
+        }
+        if key == "op" {
+            let .Some(op_val) = jscan_parse_str(mut sc) else {
+                return .None
+            }
+            op = op_val
+            has_op = true
+        } else if key == "value" {
+            jscan_skip_ws(mut sc)
+            if jscan_match_lit(mut sc, "true") {
+                bool_val = true
+                is_bool_const = true
+            } else if jscan_match_lit(mut sc, "false") {
+                bool_val = false
+                is_bool_const = true
+            } else {
+                let .Some(iv) = jscan_parse_i64(mut sc) else {
+                    return .None
+                }
+                const_val = iv
+                is_bool_const = false
+            }
+        } else if key == "name" {
+            let .Some(vn) = jscan_parse_str(mut sc) else {
+                return .None
+            }
+            var_name = vn
+        } else if key == "args" || key == "children" {
+            if !jscan_consume_byte(mut sc, 91u8) {
+                return .None
+            }
+            jscan_skip_ws(mut sc)
+            if !jscan_consume_byte(mut sc, 93u8) {
+                loop {
+                    jscan_skip_ws(mut sc)
+                    let .Some(nb) = jscan_peek(sc) else {
+                        return .None
+                    }
+                    if nb == 123u8 {
+                        let .Some(child) = jscan_parse_expr(mut sc, depth + 1u64) else {
+                            return .None
+                        }
+                        children.push(move child)
+                    } else if nb == 34u8 {
+                        let .Some(sval) = jscan_parse_str(mut sc) else {
+                            return .None
+                        }
+                        var_name = sval
+                    } else if jscan_match_lit(mut sc, "true") {
+                        bool_val = true
+                        is_bool_const = true
+                    } else if jscan_match_lit(mut sc, "false") {
+                        bool_val = false
+                        is_bool_const = true
+                    } else {
+                        let .Some(iv) = jscan_parse_i64(mut sc) else {
+                            return .None
+                        }
+                        const_val = iv
+                        is_bool_const = false
+                    }
+                    jscan_skip_ws(mut sc)
+                    if jscan_consume_byte(mut sc, 93u8) {
+                        break
+                    }
+                    if !jscan_consume_byte(mut sc, 44u8) {
+                        return .None
+                    }
+                }
+            }
+        } else {
+            if !jscan_skip_value(mut sc, depth + 1u64) {
+                return .None
+            }
+        }
+        jscan_skip_ws(mut sc)
+        if jscan_consume_byte(mut sc, 125u8) {
+            break
+        }
+        if !jscan_consume_byte(mut sc, 44u8) {
+            return .None
+        }
+    }
+
+    if !has_op || op.is_empty() {
+        return .None
+    }
+    if op == "NOT" && children.len() == 1u64 {
+        return .Some(expr_unary(op, children[0u64]))
+    }
+    .Some(ExprNode {
+        op: move op,
+        const_val: const_val,
+        bool_val: bool_val,
+        is_bool_const: is_bool_const,
+        var_name: move var_name,
+        children: move children,
+    })
+}
+
+priv fn jscan_parse_examples_array(mut sc: CliJsonScanner) -> Option<Vec<TraceExample>> needs {} {
+    if !jscan_consume_byte(mut sc, 91u8) {
+        return .None
+    }
+    let out: Vec<TraceExample> = Vec.new()
+    jscan_skip_ws(mut sc)
+    if jscan_consume_byte(mut sc, 93u8) {
+        return .Some(out)
+    }
+    loop {
+        if !jscan_consume_byte(mut sc, 123u8) {
+            return .None
+        }
+        let ex_x: i64 = 0i64
+        let ex_y: i64 = 0i64
+        let ex_val: EvalValue = EvalValue.Int(0i64)
+        let has_expected: bool = false
+        jscan_skip_ws(mut sc)
+        if jscan_consume_byte(mut sc, 125u8) {
+            return .None
+        }
+        loop {
+            let .Some(key) = jscan_parse_str(mut sc) else {
+                return .None
+            }
+            if !jscan_consume_byte(mut sc, 58u8) {
+                return .None
+            }
+            if key == "x" {
+                let .Some(xv) = jscan_parse_i64(mut sc) else {
+                    return .None
+                }
+                ex_x = xv
+            } else if key == "y" {
+                let .Some(yv) = jscan_parse_i64(mut sc) else {
+                    return .None
+                }
+                ex_y = yv
+            } else if key == "expected" {
+                jscan_skip_ws(mut sc)
+                if jscan_match_lit(mut sc, "true") {
+                    ex_val = EvalValue.Bool(true)
+                    has_expected = true
+                } else if jscan_match_lit(mut sc, "false") {
+                    ex_val = EvalValue.Bool(false)
+                    has_expected = true
+                } else {
+                    let .Some(ev) = jscan_parse_i64(mut sc) else {
+                        return .None
+                    }
+                    ex_val = EvalValue.Int(ev)
+                    has_expected = true
+                }
+            } else {
+                if !jscan_skip_value(mut sc, 1u64) {
+                    return .None
+                }
+            }
+            jscan_skip_ws(mut sc)
+            if jscan_consume_byte(mut sc, 125u8) {
+                break
+            }
+            if !jscan_consume_byte(mut sc, 44u8) {
+                return .None
+            }
+        }
+        if !has_expected {
+            return .None
+        }
+        out.push(TraceExample { x: ex_x, y: ex_y, expected: ex_val })
+        jscan_skip_ws(mut sc)
+        if jscan_consume_byte(mut sc, 93u8) {
+            return .Some(out)
+        }
+        if !jscan_consume_byte(mut sc, 44u8) {
+            return .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Help Text
+// ---------------------------------------------------------------------------
+
+priv fn cli_help_text() -> str needs {} {
+    "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)\n\nUsage:\n  fractalpus-octopus-brain <command> [options]\n\nCommands:\n  --version, -V, version                              Print version string\n  health                                              Print JSON health receipt\n  compress [path] [--max-primitives N] [--max-arity N] [--min-count N]\n                                                      Compress AST JSONL & extract trajectory motifs\n  synthesize [path]                                   Classify tool tier, eval Tier-A AST, or synthesize from examples\n  map-elites [path] [--bins N] [--strategy S] [--seed K]\n                                                      Run 4D MAP-Elites batch archive\n  profile [path] [--budget N]                         Profile JSONL traces with exact u64 microdollar budget\n  autophagy [path] [--min-waves N] [--min-days N]     Score organ telemetry ledger for ROI & immutable rails\n  --help, -h, help                                    Print this help message\n"
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand Implementations
+// ---------------------------------------------------------------------------
+
+priv fn cli_cmd_compress(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path: str = ""
+    let max_primitives: u64 = CLI_DEFAULT_MAX_PRIMITIVES
+    let max_arity: u64 = CLI_DEFAULT_MAX_ARITY
+    let min_count: u64 = CLI_DEFAULT_MIN_COUNT
+    let emit_primitive_json: bool = false
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--max-primitives" {
+            if i + 1u64 >= n {
+                cli_write_err("compress: missing value for --max-primitives")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_u64(args[i + 1u64]) else {
+                cli_write_err("compress: invalid u64 for --max-primitives")
+                return 2u8
+            }
+            max_primitives = v
+            i += 2u64
+        } else if a == "--max-arity" {
+            if i + 1u64 >= n {
+                cli_write_err("compress: missing value for --max-arity")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_u64(args[i + 1u64]) else {
+                cli_write_err("compress: invalid u64 for --max-arity")
+                return 2u8
+            }
+            max_arity = v
+            i += 2u64
+        } else if a == "--min-count" {
+            if i + 1u64 >= n {
+                cli_write_err("compress: missing value for --min-count")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_u64(args[i + 1u64]) else {
+                cli_write_err("compress: invalid u64 for --min-count")
+                return 2u8
+            }
+            min_count = v
+            i += 2u64
+        } else if a == "--primitive-json" {
+            emit_primitive_json = true
+            i += 1u64
+        } else if a.starts_with("-") && a != "-" {
+            cli_write_err("compress: unknown flag '$a'")
+            return 2u8
+        } else if path.is_empty() {
+            path = a.clone()
+            i += 1u64
+        } else {
+            cli_write_err("compress: unexpected extra argument '$a'")
+            return 2u8
+        }
+    }
+
+    let .Some(raw) = cli_read_input_text(path) else {
+        cli_write_err("compress: failed to read input file '$path'")
+        return 1u8
+    }
+    let lines: Vec<str> = cli_split_lines(raw)
+    let programs: Vec<ExprNode> = Vec.new()
+    let source_ids: Vec<str> = Vec.new()
+    let motif_lines: Vec<str> = Vec.new()
+
+    for idx: u64 in 0u64..lines.len() {
+        let trimmed: str = lines[idx].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("{") {
+            let sc: CliJsonScanner = jscan_new(trimmed)
+            match jscan_parse_expr(mut sc, 0u64) {
+                .Some(node) => {
+                    programs.push(move node)
+                    let sid: str = "line_"
+                    std.text.push_u64(mut sid, idx)
+                    source_ids.push(move sid)
+                },
+                .None => {
+                    motif_lines.push(trimmed.clone())
+                },
+            }
+        } else {
+            motif_lines.push(trimmed.clone())
+        }
+    }
+
+    let report: CompressionReport = compress_corpus(programs, source_ids, max_primitives, max_arity)
+    if emit_primitive_json {
+        let sample_prim = CompressedPrimitive {
+            primitive_id: if report.primitive_ids.is_empty() { "prim_none" } else { report.primitive_ids[0u64].clone() },
+            name: "compressed_motif",
+            arity: 0u64,
+            body: expr_const_int(0i64),
+            depth_saved: report.total_depth_saved,
+            compression_utility_x100: report.compression_ratio_x100,
+            source_capsule_ids: Vec.new(),
+            certificate_digest_placeholder: "external-sha256-required",
+        }
+        cli_write_line(primitive_to_json(sample_prim))
+        return 0u8
+    }
+    let motifs: Vec<TrajectoryMotif> = extract_trajectory_motifs(motif_lines, min_count, CLI_DEFAULT_MAX_MOTIFS)
+
+    let out: str = "{\"schema_version\":\"fractalpus.octopus_brain.compress.v1\",\"input_lines\":"
+    std.text.push_u64(mut out, lines.len())
+    out.push(",\"corpus_size\":")
+    std.text.push_u64(mut out, report.corpus_size)
+    out.push(",\"extracted_primitives\":")
+    std.text.push_u64(mut out, report.extracted_primitives)
+    out.push(",\"total_depth_saved\":")
+    std.text.push_u64(mut out, report.total_depth_saved)
+    out.push(",\"compression_ratio_x100\":")
+    std.text.push_u64(mut out, report.compression_ratio_x100)
+    out.push(",\"original_max_depth\":")
+    std.text.push_u64(mut out, report.original_max_depth)
+    out.push(",\"effective_max_depth\":")
+    std.text.push_u64(mut out, report.effective_max_depth)
+    out.push(",\"primitive_ids\":[")
+    for p: u64 in 0u64..report.primitive_ids.len() {
+        if p > 0u64 {
+            out.push(",")
+        }
+        cli_push_json_str(mut out, report.primitive_ids[p])
+    }
+    out.push("],\"motifs\":[")
+    for m: u64 in 0u64..motifs.len() {
+        if m > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"pattern\":")
+        cli_push_json_str(mut out, motifs[m].pattern)
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, motifs[m].count)
+        out.push(",\"token_len\":")
+        std.text.push_u64(mut out, motifs[m].token_len)
+        out.push(",\"savings_score\":")
+        std.text.push_u64(mut out, motifs[m].savings_score)
+        out.push("}")
+    }
+    out.push("]}")
+    cli_write_line(out)
+    0u8
+}
+
+priv fn cli_tier_str(tier: ToolTier) -> str needs {} {
+    match tier {
+        .TierA_PureLocal => "TierA_PureLocal",
+        .TierB_RequireHumanApproval => "TierB_RequireHumanApproval",
+    }
+}
+
+priv fn cli_eval_value_to_json(v: EvalValue) -> str needs {} {
+    match v {
+        .Int(n) => std.text.show(n),
+        .Bool(b) => if b { "true" } else { "false" },
+    }
+}
+
+priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path: str = ""
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a.starts_with("-") && a != "-" {
+            cli_write_err("synthesize: unknown flag '$a'")
+            return 2u8
+        } else if path.is_empty() {
+            path = a.clone()
+            i += 1u64
+        } else {
+            cli_write_err("synthesize: unexpected extra argument '$a'")
+            return 2u8
+        }
+    }
+
+    let .Some(raw) = cli_read_input_text(path) else {
+        cli_write_err("synthesize: failed to read input file '$path'")
+        return 1u8
+    }
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        cli_write_err("synthesize: empty input")
+        return 1u8
+    }
+
+    // Parse top-level JSON object to dispatch classify / synthesize / eval modes.
+    let sc: CliJsonScanner = jscan_new(trimmed)
+    if !jscan_consume_byte(mut sc, 123u8) {
+        cli_write_err("synthesize: input must be a JSON object")
+        return 1u8
+    }
+    let mode_tool: bool = false
+    let tool_name: str = ""
+    let target_hint: str = ""
+    let slug: str = "cli_candidate"
+    let has_examples: bool = false
+    let examples: Vec<TraceExample> = Vec.new()
+    let has_ast_wrapper: bool = false
+    let ast_node: ExprNode = expr_const_int(0i64)
+    let has_op: bool = false
+
+    jscan_skip_ws(mut sc)
+    if !jscan_consume_byte(mut sc, 125u8) {
+        loop {
+            let .Some(key) = jscan_parse_str(mut sc) else {
+                cli_write_err("synthesize: invalid JSON key")
+                return 1u8
+            }
+            if !jscan_consume_byte(mut sc, 58u8) {
+                cli_write_err("synthesize: expected ':' after key")
+                return 1u8
+            }
+            if key == "tool_name" || key == "tool" {
+                let .Some(tn) = jscan_parse_str(mut sc) else {
+                    cli_write_err("synthesize: tool_name must be a string")
+                    return 1u8
+                }
+                tool_name = tn
+                mode_tool = true
+            } else if key == "target_hint" || key == "target" {
+                let .Some(th) = jscan_parse_str(mut sc) else {
+                    cli_write_err("synthesize: target_hint must be a string")
+                    return 1u8
+                }
+                target_hint = th
+            } else if key == "slug" {
+                let .Some(sl) = jscan_parse_str(mut sc) else {
+                    cli_write_err("synthesize: slug must be a string")
+                    return 1u8
+                }
+                slug = sl
+            } else if key == "examples" {
+                let .Some(exs) = jscan_parse_examples_array(mut sc) else {
+                    cli_write_err("synthesize: invalid examples array")
+                    return 1u8
+                }
+                examples = move exs
+                has_examples = true
+            } else if key == "ast" {
+                let .Some(node) = jscan_parse_expr(mut sc, 0u64) else {
+                    cli_write_err("synthesize: invalid ast object")
+                    return 1u8
+                }
+                ast_node = move node
+                has_ast_wrapper = true
+            } else if key == "op" {
+                has_op = true
+                if !jscan_skip_value(mut sc, 1u64) {
+                    cli_write_err("synthesize: invalid op value")
+                    return 1u8
+                }
+            } else {
+                if !jscan_skip_value(mut sc, 1u64) {
+                    cli_write_err("synthesize: invalid JSON value")
+                    return 1u8
+                }
+            }
+            jscan_skip_ws(mut sc)
+            if jscan_consume_byte(mut sc, 125u8) {
+                break
+            }
+            if !jscan_consume_byte(mut sc, 44u8) {
+                cli_write_err("synthesize: expected ',' or '}'")
+                return 1u8
+            }
+        }
+    }
+
+    if mode_tool {
+        let tier: ToolTier = classify_tool_tier(tool_name, target_hint)
+        let out: str = "{\"schema_version\":\"fractalpus.octopus_brain.synthesize.v1\",\"mode\":\"classify\",\"tool_name\":"
+        cli_push_json_str(mut out, tool_name)
+        out.push(",\"target_hint\":")
+        cli_push_json_str(mut out, target_hint)
+        out.push(",\"tier\":")
+        cli_push_json_str(mut out, cli_tier_str(tier))
+        out.push("}")
+        cli_write_line(out)
+        return 0u8
+    }
+
+    if has_examples {
+        let synth_res: Option<str> = try {
+            let cand: SynthesisCandidate = synthesize_candidate(slug, examples)?
+            .Some(build_invention_summary_json(cand))
+        } catch {
+            SynthesisError { detail } => {
+                cli_write_err("synthesize: $detail")
+                .None
+            },
+        }
+        let .Some(body) = synth_res else {
+            return 1u8
+        }
+        cli_write_line(body)
+        return 0u8
+    }
+
+    let eval_target_opt: Option<ExprNode> = if has_ast_wrapper {
+        .Some(move ast_node)
+    } else if has_op {
+        let asc: CliJsonScanner = jscan_new(trimmed)
+        jscan_parse_expr(mut asc, 0u64)
+    } else {
+        .None
+    }
+
+    let .Some(target_ast) = eval_target_opt else {
+        cli_write_err("synthesize: JSON object must contain 'tool_name', 'examples', 'ast', or 'op'")
+        return 1u8
+    }
+
+    let eval_json_opt: Option<str> = try {
+        validate_ast(target_ast)?
+        let res: EvalResult = run_tier_a_candidate(target_ast)?
+        let out: str = "{\"schema_version\":\"fractalpus.octopus_brain.synthesize.v1\",\"mode\":\"eval\",\"valid\":true,\"tier\":\"TierA_PureLocal\",\"ast\":"
+        out.push(ast_to_canonical_json(target_ast))
+        out.push(",\"value\":")
+        out.push(cli_eval_value_to_json(res.value))
+        out.push(",\"steps_used\":")
+        std.text.push_u64(mut out, res.steps_used)
+        out.push("}")
+        .Some(out)
+    } catch {
+        SynthesisError { detail } => {
+            cli_write_err("synthesize: $detail")
+            .None
+        },
+    }
+
+    let .Some(eval_json) = eval_json_opt else {
+        return 1u8
+    }
+    cli_write_line(eval_json)
+    0u8
+}
+
+priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path: str = ""
+    let bins: u64 = CLI_DEFAULT_ME_BINS
+    let strategy: str = CLI_DEFAULT_ME_STRATEGY
+    let seed: u64 = CLI_DEFAULT_ME_SEED
+    let probe_cell: str = ""
+    let describe_3d: bool = false
+    let mutate_desc: bool = false
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--bins" {
+            if i + 1u64 >= n {
+                cli_write_err("map-elites: missing value for --bins")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_u64(args[i + 1u64]) else {
+                cli_write_err("map-elites: invalid u64 for --bins")
+                return 2u8
+            }
+            bins = v
+            i += 2u64
+        } else if a == "--strategy" {
+            if i + 1u64 >= n {
+                cli_write_err("map-elites: missing value for --strategy")
+                return 2u8
+            }
+            strategy = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--seed" {
+            if i + 1u64 >= n {
+                cli_write_err("map-elites: missing value for --seed")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_u64(args[i + 1u64]) else {
+                cli_write_err("map-elites: invalid u64 for --seed")
+                return 2u8
+            }
+            seed = v
+            i += 2u64
+        } else if a == "--get-cell" {
+            if i + 1u64 >= n {
+                cli_write_err("map-elites: missing value for --get-cell")
+                return 2u8
+            }
+            probe_cell = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--describe-3d" {
+            describe_3d = true
+            i += 1u64
+        } else if a == "--mutate" {
+            mutate_desc = true
+            i += 1u64
+        } else if a.starts_with("-") && a != "-" {
+            cli_write_err("map-elites: unknown flag '$a'")
+            return 2u8
+        } else if path.is_empty() {
+            path = a.clone()
+            i += 1u64
+        } else {
+            cli_write_err("map-elites: unexpected extra argument '$a'")
+            return 2u8
+        }
+    }
+
+    if describe_3d {
+        let .Some(raw3) = cli_read_input_text(path) else {
+            cli_write_err("map-elites: failed to read input file '$path'")
+            return 1u8
+        }
+        let cur: std.json.Cursor = std.json.Cursor.new(raw3.trim())
+        let cost: f64 = try { cur.f64_or("cost", 0.5)? } catch { std.json.Bad { .. } => 0.5 }
+        let latency: f64 = try { cur.f64_or("latency", 0.5)? } catch { std.json.Bad { .. } => 0.5 }
+        let success: f64 = try { cur.f64_or("success_rate", 0.5)? } catch { std.json.Bad { .. } => 0.5 }
+        let .Some(d3) = descriptor_from_3d(cost, latency, success) else {
+            cli_write_err("map-elites: invalid 3d descriptor values")
+            return 1u8
+        }
+        let .Some(c3) = cell_coord_from_3d(cost, latency, success, bins, bins, bins, bins) else {
+            cli_write_err("map-elites: failed to map 3d descriptor to cell")
+            return 1u8
+        }
+        let out: str = "{\"schema_version\":\"fractalpus.map_elites.describe_3d.v1\",\"cell_key\":"
+        cli_push_json_str(mut out, cell_coord_to_key(c3))
+        out.push(",\"descriptor\":{\"speed\":")
+        std.text.push_f64_shortest(mut out, d3.speed)
+        out.push(",\"cost\":")
+        std.text.push_f64_shortest(mut out, d3.cost)
+        out.push(",\"simplicity\":")
+        std.text.push_f64_shortest(mut out, d3.simplicity)
+        out.push(",\"generality\":")
+        std.text.push_f64_shortest(mut out, d3.generality)
+        out.push("}}")
+        cli_write_line(out)
+        return 0u8
+    }
+
+    if mutate_desc {
+        let .Some(rawm) = cli_read_input_text(path) else {
+            cli_write_err("map-elites: failed to read input file '$path'")
+            return 1u8
+        }
+        let cur: std.json.Cursor = std.json.Cursor.new(rawm.trim())
+        let sp: f64 = try { cur.f64_or("speed", 0.5)? } catch { std.json.Bad { .. } => 0.5 }
+        let co: f64 = try { cur.f64_or("cost", 0.5)? } catch { std.json.Bad { .. } => 0.5 }
+        let si: f64 = try { cur.f64_or("simplicity", 0.5)? } catch { std.json.Bad { .. } => 0.5 }
+        let ge: f64 = try { cur.f64_or("generality", 0.5)? } catch { std.json.Bad { .. } => 0.5 }
+        let step: f64 = try { cur.f64_or("step_size", 0.05)? } catch { std.json.Bad { .. } => 0.05 }
+        let .Some(base) = descriptor_new(sp, co, si, ge) else {
+            cli_write_err("map-elites: invalid descriptor values")
+            return 1u8
+        }
+        let mutated: MutatedDescriptor = archive_mutate_descriptor(base, seed, step)
+        let out: str = "{\"schema_version\":\"fractalpus.map_elites.mutate.v1\",\"operator_tag\":"
+        cli_push_json_str(mut out, mutated.operator_tag)
+        out.push(",\"descriptor\":{\"speed\":")
+        std.text.push_f64_shortest(mut out, mutated.descriptor.speed)
+        out.push(",\"cost\":")
+        std.text.push_f64_shortest(mut out, mutated.descriptor.cost)
+        out.push(",\"simplicity\":")
+        std.text.push_f64_shortest(mut out, mutated.descriptor.simplicity)
+        out.push(",\"generality\":")
+        std.text.push_f64_shortest(mut out, mutated.descriptor.generality)
+        out.push("}}")
+        cli_write_line(out)
+        return 0u8
+    }
+
+    if !probe_cell.is_empty() {
+        let empty_arch: MapElitesArchive = archive_new(bins, bins, bins, bins, seed)
+        let cell_opt: Option<EliteEntry> = archive_get_cell(empty_arch, probe_cell)
+        let out: str = "{\"schema_version\":\"fractalpus.map_elites.cell.v1\",\"cell_key\":"
+        cli_push_json_str(mut out, probe_cell)
+        out.push(",\"occupied\":")
+        out.push(if cell_opt.is_some() { "true" } else { "false" })
+        out.push("}")
+        cli_write_line(out)
+        return 0u8
+    }
+
+    let .Some(raw) = cli_read_input_text(path) else {
+        cli_write_err("map-elites: failed to read input file '$path'")
+        return 1u8
+    }
+    let lines: Vec<str> = cli_split_lines(raw)
+    let out: str = me_cli_run_batch(lines.view_of(), bins, strategy, seed)
+    cli_write_line(out)
+    0u8
+}
+
+priv fn cli_cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path: str = ""
+    let budget: u64 = CLI_DEFAULT_BUDGET_MICROUSD
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--budget" {
+            if i + 1u64 >= n {
+                cli_write_err("profile: missing value for --budget")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_u64(args[i + 1u64]) else {
+                cli_write_err("profile: invalid u64 for --budget")
+                return 2u8
+            }
+            budget = v
+            i += 2u64
+        } else if a.starts_with("-") && a != "-" {
+            cli_write_err("profile: unknown flag '$a'")
+            return 2u8
+        } else if path.is_empty() {
+            path = a.clone()
+            i += 1u64
+        } else {
+            cli_write_err("profile: unexpected extra argument '$a'")
+            return 2u8
+        }
+    }
+
+    let .Some(raw) = cli_read_input_text(path) else {
+        cli_write_err("profile: failed to read input file '$path'")
+        return 1u8
+    }
+    let lines: Vec<str> = cli_split_lines(raw)
+    let out: str = cp_profile_jsonl(lines.view_of(), budget)
+    cli_write_line(out)
+    0u8
+}
+
+priv fn cli_cmd_autophagy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path: str = ""
+    let min_waves: u64 = ap_default_min_waves()
+    let min_days: u64 = ap_default_min_days()
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--min-waves" {
+            if i + 1u64 >= n {
+                cli_write_err("autophagy: missing value for --min-waves")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_u64(args[i + 1u64]) else {
+                cli_write_err("autophagy: invalid u64 for --min-waves")
+                return 2u8
+            }
+            min_waves = v
+            i += 2u64
+        } else if a == "--min-days" {
+            if i + 1u64 >= n {
+                cli_write_err("autophagy: missing value for --min-days")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_u64(args[i + 1u64]) else {
+                cli_write_err("autophagy: invalid u64 for --min-days")
+                return 2u8
+            }
+            min_days = v
+            i += 2u64
+        } else if a.starts_with("-") && a != "-" {
+            cli_write_err("autophagy: unknown flag '$a'")
+            return 2u8
+        } else if path.is_empty() {
+            path = a.clone()
+            i += 1u64
+        } else {
+            cli_write_err("autophagy: unexpected extra argument '$a'")
+            return 2u8
+        }
+    }
+
+    let .Some(raw) = cli_read_input_text(path) else {
+        cli_write_err("autophagy: failed to read input file '$path'")
+        return 1u8
+    }
+    let lines: Vec<str> = cli_split_lines(raw)
+    let out: str = ap_score_ledger_jsonl(lines.view_of(), min_waves, min_days)
+    cli_write_line(out)
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Public CLI Dispatcher & Main Entrypoint
+// ---------------------------------------------------------------------------
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        cli_write_line(cli_help_text())
+        return 0u8
+    }
+    let cmd: str = args[0u64]
+    match cmd {
+        "--version" | "-V" | "version" => {
+            cli_write_line(CLI_VERSION_STR)
+            0u8
+        },
+        "health" => {
+            cli_write_line(CLI_HEALTH_JSON)
+            0u8
+        },
+        "--help" | "-h" | "help" => {
+            cli_write_line(cli_help_text())
+            0u8
+        },
+        "compress" => cli_cmd_compress(args),
+        "synthesize" => cli_cmd_synthesize(args),
+        "map-elites" => cli_cmd_map_elites(args),
+        "profile" => cli_cmd_profile(args),
+        "autophagy" => cli_cmd_autophagy(args),
+        _ => {
+            cli_write_err("fractalpus-octopus-brain: unknown command '$cmd' (run --help for usage)")
+            2u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        run_cli(args.view_of())
+    }
+}

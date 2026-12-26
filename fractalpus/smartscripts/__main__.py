@@ -9,7 +9,7 @@ import io
 import json
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .compiler import SmartScriptCompiler
 from .healer import SelfHealingEngine, _parse_flag_hints, main as healer_main
@@ -85,7 +85,47 @@ def _parse_conditions(raw_items: Sequence[str] | None) -> list[Any]:
     return result
 
 
-def _parse_inputs(pairs: Sequence[str] | None) -> dict[str, Any]:
+def _parse_value_for_schema_type(raw: str, schema_type: str | None) -> Any:
+    if schema_type is None or not schema_type.strip():
+        return _parse_typed_value(raw)
+    norm = schema_type.strip().lower()
+    if norm in ("str", "string"):
+        return raw
+    if norm == "int":
+        try:
+            return int(raw)
+        except ValueError:
+            return raw
+    if norm == "float":
+        try:
+            return float(raw)
+        except ValueError:
+            return raw
+    if norm == "bool":
+        lowered = raw.lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+        return raw
+    if norm in ("list", "dict"):
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            return raw
+        if norm == "list" and isinstance(parsed, list):
+            return parsed
+        if norm == "dict" and isinstance(parsed, dict):
+            return parsed
+        return raw
+    return _parse_typed_value(raw)
+
+
+def _parse_inputs(
+    pairs: Sequence[str] | None,
+    *,
+    schema_types: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     inputs: dict[str, Any] = {}
     if not pairs:
         return inputs
@@ -95,7 +135,10 @@ def _parse_inputs(pairs: Sequence[str] | None) -> dict[str, Any]:
         key, value = item.split("=", 1)
         if not key:
             raise ValueError(f"Invalid --input {item!r}: key cannot be empty")
-        inputs[key] = _parse_typed_value(value)
+        if schema_types is not None:
+            inputs[key] = _parse_value_for_schema_type(value, schema_types.get(key))
+        else:
+            inputs[key] = _parse_typed_value(value)
     return inputs
 
 
@@ -651,15 +694,28 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    inputs = _parse_inputs(args.input)
     sandbox = getattr(args, "sandbox", None)
+    store_dir = _resolve_store_dir(args.store_dir, sandbox)
+
+    schema_types: dict[str, str] = {}
+    try:
+        manifest, _, _ = SmartScriptStore(store_dir).load_manifest(
+            args.skill_id,
+            version=args.version,
+        )
+        schema_types = {
+            spec.name: str(spec.param_type).strip().lower()
+            for spec in (manifest.input_schema or ())
+        }
+    except Exception:
+        schema_types = {}
+
+    inputs = _parse_inputs(args.input, schema_types=schema_types)
     if sandbox is not None:
         inputs["repo_root"] = str(Path(sandbox).resolve())
     dry_run = bool(getattr(args, "dry_run", False))
     if dry_run:
         inputs.setdefault("dry_run", True)
-
-    store_dir = _resolve_store_dir(args.store_dir, sandbox)
     healer: SelfHealingEngine | None = None
     if args.auto_heal:
         flag_hints = _parse_flag_hints(getattr(args, "flag_hint", []))

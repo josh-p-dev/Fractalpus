@@ -940,54 +940,95 @@ priv fn cart_py_first_token(s: str) -> str {
     slice_str(t, 0u64, end)
 }
 
+priv fn cart_py_first_token_skip_parens(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n {
+        let b = s.byte(start)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 40u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    cart_py_first_token(slice_str(s, start, n))
+}
+
+priv fn cart_charge_py_import_budget(
+    mut attempted_imports: u64,
+    mut attempted_bytes: u64,
+    mut incomplete: bool,
+    need_len: u64,
+) -> bool {
+    if attempted_imports >= CART_MAX_IMPORTS_PER_FILE
+        || need_len > CART_MAX_IMPORT_BYTES_PER_FILE
+        || attempted_bytes > CART_MAX_IMPORT_BYTES_PER_FILE - need_len {
+        incomplete = true
+        return false
+    }
+    attempted_imports = attempted_imports + 1u64
+    attempted_bytes = attempted_bytes + need_len
+    true
+}
+
+priv fn cart_push_py_import_charged(
+    mut imports: Vec<str>,
+    mut seen: std.SecureMap<str, bool>,
+    cand: str,
+) {
+    if !seen.contains_str(cand) {
+        seen.insert(cand.clone(), true)
+        imports.push(cand.clone())
+    }
+}
+
 priv fn cart_push_py_import_bounded(
     mut imports: Vec<str>,
     mut seen: std.SecureMap<str, bool>,
-    mut import_bytes: u64,
+    mut attempted_imports: u64,
+    mut attempted_bytes: u64,
     mut incomplete: bool,
     cand: str,
 ) -> bool {
     if cand.is_empty() {
         return true
     }
-    if seen.contains_str(cand) {
-        return true
-    }
-    if imports.len() >= CART_MAX_IMPORTS_PER_FILE || import_bytes + cand.len() > CART_MAX_IMPORT_BYTES_PER_FILE {
-        incomplete = true
+    if !cart_charge_py_import_budget(mut attempted_imports, mut attempted_bytes, mut incomplete, cand.len()) {
         return false
     }
-    seen.insert(cand.clone(), true)
-    import_bytes = import_bytes + cand.len()
-    imports.push(cand.clone())
+    cart_push_py_import_charged(mut imports, mut seen, cand)
     true
 }
 
 priv fn cart_add_py_from_items(
     mut imports: Vec<str>,
     mut seen: std.SecureMap<str, bool>,
-    mut import_bytes: u64,
+    mut attempted_imports: u64,
+    mut attempted_bytes: u64,
     mut incomplete: bool,
     mod_part: str,
     is_dots_only: bool,
     fragment: str,
 ) {
-    if imports.len() >= CART_MAX_IMPORTS_PER_FILE || import_bytes >= CART_MAX_IMPORT_BYTES_PER_FILE {
-        incomplete = true
+    if incomplete {
         return
     }
-    let clean_after = fragment.replace("(", " ").replace(")", " ")
-    let items = clean_after.split(",")
-    for j in 0u64..items.len() {
-        let tok = cart_py_first_token(items[j])
+    let frag_len = fragment.len()
+    let seg_start: u64 = 0u64
+    while seg_start <= frag_len {
+        let seg_end = match find_byte_from(fragment, 44u8, seg_start) {
+            .Some(cpos) => cpos,
+            .None => frag_len,
+        }
+        let seg = slice_str(fragment, seg_start, seg_end)
+        let tok = cart_py_first_token_skip_parens(seg)
         if !tok.is_empty() && tok != "*" && is_py_identifier(tok) {
             let need_len = if is_dots_only {
                 mod_part.len() + tok.len()
             } else {
                 mod_part.len() + 1u64 + tok.len()
             }
-            if imports.len() >= CART_MAX_IMPORTS_PER_FILE || import_bytes + need_len > CART_MAX_IMPORT_BYTES_PER_FILE {
-                incomplete = true
+            if !cart_charge_py_import_budget(mut attempted_imports, mut attempted_bytes, mut incomplete, need_len) {
                 return
             }
             let cand = if is_dots_only {
@@ -995,25 +1036,27 @@ priv fn cart_add_py_from_items(
             } else {
                 "$mod_part.$tok"
             }
-            if !cart_push_py_import_bounded(mut imports, mut seen, mut import_bytes, mut incomplete, cand) {
-                return
-            }
+            cart_push_py_import_charged(mut imports, mut seen, cand)
         }
+        if seg_end >= frag_len {
+            break
+        }
+        seg_start = seg_end + 1u64
     }
 }
 
 priv fn cart_add_py_dynamic_marker(
     mut imports: Vec<str>,
     mut seen: std.SecureMap<str, bool>,
-    mut import_bytes: u64,
+    mut attempted_imports: u64,
+    mut attempted_bytes: u64,
     mut incomplete: bool,
     line: str,
     marker: str,
 ) {
     let pos: u64 = 0u64
     while pos < line.len() {
-        if imports.len() >= CART_MAX_IMPORTS_PER_FILE || import_bytes >= CART_MAX_IMPORT_BYTES_PER_FILE {
-            incomplete = true
+        if incomplete {
             return
         }
         match find_substr_from(line, marker, pos) {
@@ -1027,7 +1070,7 @@ priv fn cart_add_py_dynamic_marker(
                             .Some(raw_mod) => {
                                 let mod_name = strip_ws(raw_mod)
                                 if !mod_name.is_empty() {
-                                    if !cart_push_py_import_bounded(mut imports, mut seen, mut import_bytes, mut incomplete, mod_name) {
+                                    if !cart_push_py_import_bounded(mut imports, mut seen, mut attempted_imports, mut attempted_bytes, mut incomplete, mod_name) {
                                         return
                                     }
                                 }
@@ -1049,24 +1092,27 @@ priv fn cart_extract_python_imports(
 ) -> Vec<str> needs { std.sys.Random } fails { std.sys.IoError } {
     let imports: Vec<str> = []
     let seen = std.SecureMap.new<str, bool>()?
-    let import_bytes: u64 = 0u64
+    let attempted_imports: u64 = 0u64
+    let attempted_bytes: u64 = 0u64
     let in_from_import = false
     let from_mod_part = ""
     let from_dots_only = false
 
     for i in 0u64..lines.len() {
-        if imports.len() >= CART_MAX_IMPORTS_PER_FILE || import_bytes >= CART_MAX_IMPORT_BYTES_PER_FILE {
-            incomplete = true
+        if incomplete {
             break
         }
         let stripped = cart_strip_py_comment(lines[i])
         if stripped.is_empty() { continue }
 
-        cart_add_py_dynamic_marker(mut imports, mut seen, mut import_bytes, mut incomplete, stripped, "importlib.import_module")
-        cart_add_py_dynamic_marker(mut imports, mut seen, mut import_bytes, mut incomplete, stripped, "__import__")
+        cart_add_py_dynamic_marker(mut imports, mut seen, mut attempted_imports, mut attempted_bytes, mut incomplete, stripped, "importlib.import_module")
+        cart_add_py_dynamic_marker(mut imports, mut seen, mut attempted_imports, mut attempted_bytes, mut incomplete, stripped, "__import__")
+        if incomplete {
+            break
+        }
 
         if in_from_import {
-            cart_add_py_from_items(mut imports, mut seen, mut import_bytes, mut incomplete, from_mod_part, from_dots_only, stripped)
+            cart_add_py_from_items(mut imports, mut seen, mut attempted_imports, mut attempted_bytes, mut incomplete, from_mod_part, from_dots_only, stripped)
             if find_byte_from(stripped, 41u8, 0u64) is .Some(_) {
                 in_from_import = false
                 from_mod_part = ""
@@ -1087,9 +1133,11 @@ priv fn cart_extract_python_imports(
                         }
                         let is_dots_only = dots > 0u64 && dots == mod_part.len()
                         if !is_dots_only {
-                            let _ = cart_push_py_import_bounded(mut imports, mut seen, mut import_bytes, mut incomplete, mod_part)
+                            if !cart_push_py_import_bounded(mut imports, mut seen, mut attempted_imports, mut attempted_bytes, mut incomplete, mod_part) {
+                                break
+                            }
                         }
-                        cart_add_py_from_items(mut imports, mut seen, mut import_bytes, mut incomplete, mod_part, is_dots_only, after)
+                        cart_add_py_from_items(mut imports, mut seen, mut attempted_imports, mut attempted_bytes, mut incomplete, mod_part, is_dots_only, after)
                         if find_byte_from(after, 40u8, 0u64) is .Some(_)
                             && find_byte_from(after, 41u8, 0u64) is .None {
                             in_from_import = true
@@ -1102,14 +1150,23 @@ priv fn cart_extract_python_imports(
             }
         } else if stripped.starts_with("import ") {
             let rest = strip_ws(slice_str(stripped, 7u64, stripped.len()))
-            let items = rest.split(",")
-            for j in 0u64..items.len() {
-                let tok = cart_py_first_token(items[j])
+            let rest_len = rest.len()
+            let seg_start: u64 = 0u64
+            while seg_start <= rest_len {
+                let seg_end = match find_byte_from(rest, 44u8, seg_start) {
+                    .Some(cpos) => cpos,
+                    .None => rest_len,
+                }
+                let tok = cart_py_first_token(slice_str(rest, seg_start, seg_end))
                 if !tok.is_empty() {
-                    if !cart_push_py_import_bounded(mut imports, mut seen, mut import_bytes, mut incomplete, tok) {
+                    if !cart_push_py_import_bounded(mut imports, mut seen, mut attempted_imports, mut attempted_bytes, mut incomplete, tok) {
                         break
                     }
                 }
+                if seg_end >= rest_len {
+                    break
+                }
+                seg_start = seg_end + 1u64
             }
         }
     }

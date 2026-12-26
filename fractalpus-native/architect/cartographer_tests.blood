@@ -1270,6 +1270,43 @@ test "bounded python import expansion rust self resolution shared dir budget tom
         assert amp_tab.files_scanned == 1u64
         assert amp_tab.incomplete_scan
 
+        // (1b) P1: Duplicate Python import amplification (long prefix x repeated identical identifier `a`)
+        // must charge attempted bytes before construction/dedup and set incomplete_scan = true.
+        let dup_amp_root = "/py_dup_import_amp_repo"
+        let dup_prefix_b = std.bytes.Bytes.with_capacity(4096u64)
+        for p in 0u64..300u64 {
+            if p > 0u64 { dup_prefix_b.push_byte(46u8) }
+            dup_prefix_b.push_str("longseg_${p}")
+        }
+        let dup_prefix = dup_prefix_b.to_str() ?? "pkg"
+        let dup_src = std.bytes.Bytes.with_capacity(8192u64)
+        dup_src.push_str("from ")
+        dup_src.push_str(dup_prefix)
+        dup_src.push_str(" import ")
+        for k in 0u64..40u64 {
+            if k > 0u64 { dup_src.push_str(", ") }
+            dup_src.push_str("a")
+        }
+        dup_src.push_str("\ndef run():\n    return 1\n")
+        write_file_in(dup_amp_root, "main.py", dup_src.to_str() ?? "")?
+        let dup_tab = cartograph_directory(dup_amp_root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert dup_tab.files_scanned == 1u64
+        assert dup_tab.incomplete_scan
+
+        // (1c) P1: Independent 128-candidate count limit (short names, << 16 KiB total bytes, > 128 candidates).
+        let cnt_amp_root = "/py_count_limit_repo"
+        let cnt_src = std.bytes.Bytes.with_capacity(2048u64)
+        cnt_src.push_str("from p import ")
+        for k in 0u64..130u64 {
+            if k > 0u64 { cnt_src.push_str(", ") }
+            cnt_src.push_str("a")
+        }
+        cnt_src.push_str("\ndef run():\n    return 1\n")
+        write_file_in(cnt_amp_root, "main.py", cnt_src.to_str() ?? "")?
+        let cnt_tab = cartograph_directory(cnt_amp_root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert cnt_tab.files_scanned == 1u64
+        assert cnt_tab.incomplete_scan
+
         // (2) P2: Rust `use self::bar::run` inside `src/foo.rs` resolves to `src/foo/bar.rs`, NOT sibling `src/bar.rs`!
         let rs_self = "/rs_self_vs_sibling"
         write_file_in("/rs_self_vs_sibling/src", "foo.rs", "use self::bar::run;\npub fn entry() -> u32 { run() }\n")?
@@ -1296,7 +1333,7 @@ test "bounded python import expansion rust self resolution shared dir budget tom
         let dbt = cartograph_directory(dir_bud, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
         assert dbt.incomplete_scan
 
-        // (4) P2: TOML multiline string containing `[tool.pytest.ini_options]` must NOT emit high-confidence pytest!
+        // (4) P2: TOML multiline string (""" and ''') containing `[tool.pytest.ini_options]` must NOT emit high-confidence pytest!
         let toml_ml = "/toml_ml_string_repo"
         write_file_in(
             toml_ml,
@@ -1305,12 +1342,40 @@ test "bounded python import expansion rust self resolution shared dir budget tom
         )?
         write_file_in("/toml_ml_string_repo/rs_sub", "Cargo.toml", "[package]\nname = \"sub\"\n")?
         let tml = cartograph_directory(toml_ml, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        let saw_low_pytest = false
         for ti in 0u64..tml.test_commands.len() {
             if tml.test_commands[ti].cwd == "." && tml.test_commands[ti].argv[0u64] == "pytest" {
                 assert tml.test_commands[ti].confidence == "low"
+                saw_low_pytest = true
             }
         }
+        assert saw_low_pytest
         match tml.recommended_verify_cmd {
+            .Some(rec) => {
+                assert rec.cwd == "rs_sub"
+                assert rec.argv[0u64] == "cargo"
+                assert rec.confidence == "high"
+            },
+            .None => assert false,
+        }
+
+        let toml_ml_sq = "/toml_ml_single_quote_repo"
+        write_file_in(
+            toml_ml_sq,
+            "pyproject.toml",
+            "[project]\nname = \"demo\"\ndescription = '''\nExample:\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n'''\n",
+        )?
+        write_file_in("/toml_ml_single_quote_repo/rs_sub", "Cargo.toml", "[package]\nname = \"sub\"\n")?
+        let tml_sq = cartograph_directory(toml_ml_sq, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        let saw_low_pytest_sq = false
+        for ti in 0u64..tml_sq.test_commands.len() {
+            if tml_sq.test_commands[ti].cwd == "." && tml_sq.test_commands[ti].argv[0u64] == "pytest" {
+                assert tml_sq.test_commands[ti].confidence == "low"
+                saw_low_pytest_sq = true
+            }
+        }
+        assert saw_low_pytest_sq
+        match tml_sq.recommended_verify_cmd {
             .Some(rec) => {
                 assert rec.cwd == "rs_sub"
                 assert rec.argv[0u64] == "cargo"

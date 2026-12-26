@@ -470,7 +470,10 @@ jobs:
           out_name = f"fractalpus-native-{platform}{exe_ext}"
           out_path = (dist_dir / out_name).resolve()
 
-          if (target_dir / "package.lock").is_file() or (repo_root / "fractalpus-native" / "package.lock").is_file():
+          native_root = (repo_root / "fractalpus-native").resolve()
+          if (native_root / "package.lock").is_file():
+              subprocess.run([str(blood_path), "pkg", "fetch"], cwd=str(native_root), check=True)
+          if target_dir != native_root and (target_dir / "package.lock").is_file():
               subprocess.run([str(blood_path), "pkg", "fetch"], cwd=str(target_dir), check=True)
 
           tmp_db = tempfile.mkdtemp(prefix="blood-db-")

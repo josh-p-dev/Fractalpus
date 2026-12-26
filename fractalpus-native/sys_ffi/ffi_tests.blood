@@ -209,7 +209,7 @@ test "live_spawn_breakaway_windows" {
         let direct_res = try spawn_breakaway(
             "powershell.exe",
             ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, report_path.clone(), "hello world", "quote\"arg"],
-            sub_dir.clone(),
+            sub_dir,
         )
         let can_breakaway = false
         match direct_res {
@@ -656,7 +656,7 @@ if ($$RunAllow -ne 0) {
             }
         }
         if can_breakaway {
-            let drv_pid = spawn_breakaway("powershell.exe", driver_args, sub_dir.clone())?
+            let drv_pid = spawn_breakaway("powershell.exe", driver_args, sub_dir)?
             assert drv_pid > 0
             let done_mode = (wait_for_published_file(done_out, 600)?).trim()
             assert done_mode == "ALLOWED"

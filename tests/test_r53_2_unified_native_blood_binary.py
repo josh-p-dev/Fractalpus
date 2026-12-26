@@ -1135,7 +1135,7 @@ def test_p0_3_and_p1_8_half_open_probe_cleanup_on_exception(
     def _boom(*args: Any, **kwargs: Any) -> Any:
         raise PermissionError(r"C:\repo (2)\.ops\native_circuit_breaker.json sharing violation")
 
-    monkeypatch.setattr(mgr, "_rewrite_safe", _boom)
+    monkeypatch.setattr("fractalpus.native_cutover.manager.rewrite_hooks_json", _boom)
     with pytest.raises(PermissionError):
         mgr.activate_default_on(
             hooks_json_path=hooks_json,

@@ -693,11 +693,44 @@ def test_r53_2_p1_9_dispatcher_rejects_bad_outputs_zero_effective_credit(
         "resolve_verified_binary",
         lambda *args, **kwargs: (fake_exe, fake_vr),
     )
-    monkeypatch.setattr(
-        dispatcher,
-        "_validate_verdict_report",
-        lambda **kwargs: (True, "ok", False),
+    qg_report = TargetGateReport(
+        target="quality-gates",
+        candidate_path="fractalpus-native",
+        binary_sha256=fake_sha,
+        verdict="PROMOTE",
+        promoted=True,
+        pareto_dominates=True,
+        parity_passed=128,
+        parity_total=128,
+        parity_rate=1.0,
+        parity_exact_match=True,
+        expected_vectors=128,
+        passed_vectors=128,
+        parity_mismatches=0,
+        partial_coverage=False,
+        limit=None,
+        python_p50_ms=42.0,
+        native_p50_ms=3.5,
+        speedup_p50=12.0,
+        e_value=64.0,
+        e_value_threshold=20.0,
+        gate_decision="promote",
+        receipt_sha256="c" * 64,
+        reasons=("promoted",),
+        verdict_dict={"verdict": "PROMOTE", "target": "quality-gates"},
     )
+    qg_summary = CutoverGateSummary(
+        schema_version="1.0",
+        release_tag="test-r53-2-p1-9",
+        commit_sha="cafebabe",
+        evaluated_utc="2026-12-26T00:00:00Z",
+        promoted=True,
+        e_value_threshold=20.0,
+        reasons=("all_targets_promoted",),
+        targets={"quality-gates": qg_report},
+        binary_hashes={"quality-gates": fake_sha},
+    )
+    dispatcher.gate.write_verdict_receipt(qg_summary, dispatcher.verdict_path)
 
     bad_outputs = [
         b"   ",

@@ -8,7 +8,7 @@ Covers:
    - zero unaudited crypto (`std.crypto.SipKey` allowed for `std.SecureMap`;
      other `std.crypto.*`, `pkg/tls`, `pkg/merkle`, `pkg/jwt`, `pkg/bls`,
      `pkg/kzg`, `pkg/secp256k1` banned)
-   - mandatory `std.SecureMap` usage in `map_elites.blood`
+   - mandatory `std.SecureMap.new` with live randomness in `map_elites.blood`
    - zero `effects.blood` imports
    - `priv fn me_*` prefix hygiene in `map_elites.blood`
    - public hygiene scan via `scripts/check_public_hygiene.py`
@@ -22,6 +22,7 @@ Covers:
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 import importlib.util
 import json
 import math
@@ -31,6 +32,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 import pytest
@@ -55,7 +57,7 @@ _UNSAFE_RE = re.compile(r"\bstd\.Unsafe\b")
 _UNSEEDED_MAP_RE = re.compile(
     r"\b(?:std\.Map|std\.Set|std\.OrderedMap|Map\.new)\b"
 )
-_SECURE_MAP_RE = re.compile(r"\bstd\.SecureMap\b")
+_SECURE_MAP_RE = re.compile(r"\bstd\.SecureMap\.new\b")
 _BANNED_CRYPTO_PKG_RE = re.compile(
     r"\bpkg/(?:tls|merkle|jwt|bls|kzg|secp256k1)\b"
 )
@@ -259,19 +261,12 @@ def discover_blood_binary(repo_root: Path | None = None) -> Path | None:
 
 
 def _prune_blood_cache(blood_exe: Path, tmp_db: Path) -> None:
-    """Best-effort cache prune for an isolated Blood DB (never runs `blood doctor`)."""
-    try:
-        subprocess.run(
-            [str(blood_exe), "cache", "prune", "--db", str(tmp_db)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
+    """Surface cleanup failures before the scratch database is removed."""
+    subprocess.run(
+        [str(blood_exe), "cache", "prune", "--db", str(tmp_db)],
+        timeout=120,
+        check=True,
+    )
 
 
 def audit_octopus_brain_evo_hazards(
@@ -314,8 +309,10 @@ def audit_octopus_brain_evo_hazards(
         if path == map_elites_path:
             if not _SECURE_MAP_RE.search(code):
                 violations.append(
-                    f"{label}: missing mandatory 'std.SecureMap' usage"
+                    f"{label}: missing mandatory 'std.SecureMap.new' usage"
                 )
+            if "Random.Fixed" in code or "SecureMap.with_key" in code:
+                violations.append(f"{label}: archive keys must use live randomness")
             for fn_match in _PRIV_FN_RE.finditer(code):
                 fn_name = fn_match.group(1)
                 if not fn_name.startswith("me_"):
@@ -344,7 +341,7 @@ def _write_scratch_package(
     if caps is not None:
         caps_str = ", ".join(caps)
         lines.append(f"    caps: [{caps_str}]")
-    lines.append("    test_caps: [.Scheduler]")
+    lines.append("    test_caps: [.Scheduler, .Random]")
     lines.append("}")
     (pkg_dir / "package.blood").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -363,6 +360,15 @@ def _blood_str_literal(value: str) -> str:
 def blood_bin() -> Path | None:
     """Return discovered `blood.exe` path or None if unavailable on this host."""
     return discover_blood_binary(REPO_ROOT)
+
+
+@pytest.fixture
+def scratch_db(tmp_path: Path) -> Iterator[Path]:
+    """Each scratch package needs its own Blood database."""
+    root = Path(os.environ.get("BLOOD_DB") or tmp_path)
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix="evo-") as directory:
+        yield Path(directory)
 
 
 # ---------------------------------------------------------------------------
@@ -408,7 +414,7 @@ def test_blood_toolchain_discovery_priority_and_hygiene(
     assert findings == [], f"Public hygiene violations in {rel}: {findings}"
 
 
-def test_static_hazard_auditor_allows_sipkey_and_catches_violations(
+def test_static_hazard_auditor_allows_random_maps_and_catches_violations(
     tmp_path: Path,
 ) -> None:
     clean_map = tmp_path / "map_elites.blood"
@@ -417,9 +423,8 @@ def test_static_hazard_auditor_allows_sipkey_and_catches_violations(
         "namespace fractalpus_octopus_brain\n"
         "// std.Unsafe, std.Map, pkg/tls, std.crypto.sha256 forbidden\n"
         "/* effects.blood must not be imported */\n"
-        "priv fn me_new_map() -> std.SecureMap<str, str> {\n"
-        "    let key = std.crypto.SipKey.from_bytes(0u64, 0u64)\n"
-        "    std.SecureMap.with_key(key)\n"
+        "priv fn me_new_map() -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {\n"
+        "    std.SecureMap.new<str, str>()?\n"
         "}\n",
         encoding="utf-8",
     )
@@ -440,6 +445,7 @@ def test_static_hazard_auditor_allows_sipkey_and_catches_violations(
         "    let _ = std.Map.new()\n"
         "    let _ = std.Set.new()\n"
         "    let _ = std.OrderedMap.new()\n"
+        "    let _ = std.SecureMap.with_key(key)\n"
         "    let _ = Map.new()\n"
         "    let _ = std.crypto.sha256\n"
         "    let _ = pkg/tls\n"
@@ -461,6 +467,7 @@ def test_static_hazard_auditor_allows_sipkey_and_catches_violations(
     for pkg in ("pkg/tls", "pkg/merkle", "pkg/jwt", "pkg/bls", "pkg/kzg", "pkg/secp256k1"):
         assert pkg in joined
     assert "std.SecureMap" in joined
+    assert "live randomness" in joined
     assert "bad_helper" in joined
 
 
@@ -491,7 +498,7 @@ def test_static_hazard_and_hygiene_on_real_map_elites_blood() -> None:
 
 
 def test_blood_live_check_lint_and_test(
-    blood_bin: Path | None, tmp_path: Path
+    blood_bin: Path | None, tmp_path: Path, scratch_db: Path
 ) -> None:
     if blood_bin is None:
         pytest.skip("Blood compiler binary not available on this host")
@@ -499,15 +506,14 @@ def test_blood_live_check_lint_and_test(
         pytest.skip("fractalpus-native/octopus_brain/{map_elites,evo_tests}.blood not yet present")
 
     scratch_pkg = tmp_path / "scratch_pkg"
-    tmp_db = tmp_path / "blood_check.db"
-    _write_scratch_package(scratch_pkg)
+    _write_scratch_package(scratch_pkg, caps=[".Random"])
     shutil.copy2(MAP_ELITES_BLOOD, scratch_pkg / "map_elites.blood")
     shutil.copy2(EVO_TESTS_BLOOD, scratch_pkg / "evo_tests.blood")
 
     try:
         for subcmd in ("check", "lint", "test"):
             proc = subprocess.run(
-                [str(blood_bin), subcmd, "--db", str(tmp_db)],
+                [str(blood_bin), subcmd, "--db", str(scratch_db)],
                 cwd=str(scratch_pkg),
                 capture_output=True,
                 text=True,
@@ -521,7 +527,7 @@ def test_blood_live_check_lint_and_test(
                 f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
     finally:
-        _prune_blood_cache(blood_bin, tmp_db)
+        _prune_blood_cache(blood_bin, scratch_db)
 
 
 # ---------------------------------------------------------------------------
@@ -663,9 +669,14 @@ def _make_harness_source(
         )
     return (
         "namespace fractalpus_octopus_brain\n\n"
-        "pub fn main() -> u8 needs { std.sys.Stdio } {\n"
+        "pub fn main() -> u8 {\n"
+        "    provide { std.sys.Host } { run_parity() }\n"
+        "}\n\n"
+        "priv fn run_parity() -> u8 needs { std.sys.Stdio, std.sys.Random } {\n"
         f"{lines_init}"
-        f"    let out_json = me_cli_run_batch(lines, {bins}u64, {_blood_str_literal(strategy)}, {seed}u64)\n"
+        f"    let out_json = me_cli_run_batch(lines, {bins}u64, {_blood_str_literal(strategy)}, {seed}u64) catch {{\n"
+        "        std.sys.IoError { .. } => return 1u8,\n"
+        "    }\n"
         "    let out = std.bytes.Bytes.with_capacity(out_json.len() + 1u64)\n"
         "    out.push_str(out_json)\n"
         "    out.push_byte(10u8)\n"
@@ -678,7 +689,7 @@ def _make_harness_source(
 
 
 def test_blood_vs_python_map_elites_parity(
-    blood_bin: Path | None, tmp_path: Path
+    blood_bin: Path | None, tmp_path: Path, scratch_db: Path
 ) -> None:
     if blood_bin is None:
         pytest.skip("Blood compiler binary not available on this host")
@@ -723,11 +734,10 @@ def test_blood_vs_python_map_elites_parity(
     use_vec = "Vec" in param_type
 
     scratch_pkg = tmp_path / "parity_pkg"
-    tmp_db = tmp_path / "blood_parity.db"
     _write_scratch_package(
         scratch_pkg,
         entry="fractalpus_octopus_brain.main",
-        caps=[".Stdio"],
+        caps=[".Stdio", ".Random"],
     )
     shutil.copy2(MAP_ELITES_BLOOD, scratch_pkg / "map_elites.blood")
     (scratch_pkg / "main.blood").write_text(
@@ -737,7 +747,7 @@ def test_blood_vs_python_map_elites_parity(
 
     try:
         proc = subprocess.run(
-            [str(blood_bin), "run", "--db", str(tmp_db)],
+            [str(blood_bin), "run", "--db", str(scratch_db)],
             cwd=str(scratch_pkg),
             capture_output=True,
             text=True,
@@ -754,7 +764,7 @@ def test_blood_vs_python_map_elites_parity(
         assert raw_out, f"Empty stdout from Blood parity harness (stderr={proc.stderr!r})"
         batch_out = json.loads(raw_out)
     finally:
-        _prune_blood_cache(blood_bin, tmp_db)
+        _prune_blood_cache(blood_bin, scratch_db)
 
     assert batch_out["schema_version"] == "fractalpus.map_elites.batch.v1"
     assert batch_out["strategy"] == strategy

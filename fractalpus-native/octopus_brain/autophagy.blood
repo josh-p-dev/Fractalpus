@@ -1,4 +1,4 @@
-/// Pure, fail-closed Autophagy organ ROI profiler for the Fractalpus octopus brain.
+/// Fail-closed Autophagy organ ROI profiler for the Fractalpus octopus brain.
 /// Scores JSONL capability/organ telemetry using integer-only u64 arithmetic,
 /// HashDoS-safe std.SecureMap aggregation, and mandatory immutable-rail protection.
 namespace fractalpus_octopus_brain;
@@ -45,28 +45,6 @@ priv struct ApParsedLine {
     latency_ms: u64,
     wave_count: u64,
     age_days: u64,
-}
-
-priv fn ap_new_secure_map<V>(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, V> needs {} {
-    let key_bytes: [u8; 16] = [
-        (seed_lo & 0xffu64).to_u8(),
-        ((seed_lo >> 8) & 0xffu64).to_u8(),
-        ((seed_lo >> 16) & 0xffu64).to_u8(),
-        ((seed_lo >> 24) & 0xffu64).to_u8(),
-        ((seed_lo >> 32) & 0xffu64).to_u8(),
-        ((seed_lo >> 40) & 0xffu64).to_u8(),
-        ((seed_lo >> 48) & 0xffu64).to_u8(),
-        ((seed_lo >> 56) & 0xffu64).to_u8(),
-        (seed_hi & 0xffu64).to_u8(),
-        ((seed_hi >> 8) & 0xffu64).to_u8(),
-        ((seed_hi >> 16) & 0xffu64).to_u8(),
-        ((seed_hi >> 24) & 0xffu64).to_u8(),
-        ((seed_hi >> 32) & 0xffu64).to_u8(),
-        ((seed_hi >> 40) & 0xffu64).to_u8(),
-        ((seed_hi >> 48) & 0xffu64).to_u8(),
-        ((seed_hi >> 56) & 0xffu64).to_u8(),
-    ]
-    std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes(key_bytes))
 }
 
 priv fn ap_sat_add(a: u64, b: u64) -> u64 needs {} {
@@ -304,13 +282,13 @@ priv fn ap_opt_str_field(raw: [u8], field: str) -> Option<str> needs {} {
     }
 }
 
-priv fn ap_opt_u64_field(raw: [u8], field: str) -> u64 needs {} {
+priv fn ap_opt_u64_field(raw: [u8], field: str) -> Option<u64> needs {} {
     let cur: std.json.Cursor = std.json.Cursor.new(raw)
     try {
         let f: std.json.Cursor = cur.field(field)?
-        f.as_u64()?
+        .Some(f.as_u64()?)
     } catch {
-        std.json.Bad { .. } => 0u64,
+        std.json.Bad { .. } => .None,
     }
 }
 
@@ -349,14 +327,18 @@ priv fn ap_parse_line(line: str) -> Option<ApParsedLine> needs {} {
     }
 
     let path: str = ap_opt_str_field(raw, "path") ?? ""
-    let available: u64 = ap_opt_u64_field(raw, "available")
-    let enabled: u64 = ap_opt_u64_field(raw, "enabled")
-    let invoked: u64 = ap_opt_u64_field(raw, "invoked")
-    let effective: u64 = ap_opt_u64_field(raw, "effective")
-    let cost_microusd: u64 = ap_opt_u64_field(raw, "cost_microusd")
-    let latency_ms: u64 = ap_opt_u64_field(raw, "latency_ms")
-    let wave_count: u64 = ap_opt_u64_field(raw, "wave_count")
-    let age_days: u64 = ap_opt_u64_field(raw, "age_days")
+    // Only an explicit zero is evidence of zero effect.
+    let effective: u64 = match ap_opt_u64_field(raw, "effective") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let available: u64 = ap_opt_u64_field(raw, "available") ?? 0u64
+    let enabled: u64 = ap_opt_u64_field(raw, "enabled") ?? 0u64
+    let invoked: u64 = ap_opt_u64_field(raw, "invoked") ?? 0u64
+    let cost_microusd: u64 = ap_opt_u64_field(raw, "cost_microusd") ?? 0u64
+    let latency_ms: u64 = ap_opt_u64_field(raw, "latency_ms") ?? 0u64
+    let wave_count: u64 = ap_opt_u64_field(raw, "wave_count") ?? 0u64
+    let age_days: u64 = ap_opt_u64_field(raw, "age_days") ?? 0u64
 
     .Some(ApParsedLine {
         organ_id: organ_id.clone(),
@@ -383,9 +365,8 @@ priv fn ap_is_compostable(immutable_rail: bool, verdict: str) -> bool needs {} {
 
 /// Scores a JSONL slice of organ telemetry lines into a deterministic JSON report.
 /// Uses HashDoS-safe std.SecureMap keyed by organ_id/capability_id with SipKey seeding.
-pub fn ap_score_ledger_jsonl(lines: [str], min_waves: u64, min_days: u64) -> str needs {} {
-    let organs: std.SecureMap<str, ApOrganStats> =
-        ap_new_secure_map<ApOrganStats>(0x4155_544f_5048_4147u64, 0x595f_4c45_4447_4552u64)
+pub fn ap_score_ledger_jsonl(lines: [str], min_waves: u64, min_days: u64) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let organs: std.SecureMap<str, ApOrganStats> = std.SecureMap.new<str, ApOrganStats>()?
     let keys: Vec<str> = Vec.new()
 
     let total_lines: u64 = lines.len()

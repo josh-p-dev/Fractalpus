@@ -4,8 +4,7 @@ Verifies:
   1. Static hazard guards across `cognitive_profiler.blood`, `autophagy.blood`,
      and `profiler_tests.blood` (zero `std.Unsafe`, zero unseeded maps/sets,
      zero unaudited crypto beyond `std.crypto.SipKey`, zero `bsqlite`, zero
-     `blood doctor`, namespace & `priv fn` prefix isolation, no committed
-     `package.blood`).
+     `blood doctor`, namespace & `priv fn` prefix isolation, no network capability).
   2. Live Blood v0.0.23 `check`, `lint` (0 findings), and `test` execution
      inside an isolated `tmp_path` scratch package with `--db` and cache prune.
   3. Threshold and immutable-rail parity with Python SSOT modules:
@@ -21,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -73,42 +73,6 @@ def _require_blood_bin() -> Path:
     return blood_bin
 
 
-def _prune_blood_cache(blood_bin: Path, db_dir: Path) -> None:
-    """Prune Blood's compiler cache for an isolated DB directory (never runs `blood doctor`)."""
-    try:
-        subprocess.run(
-            [str(blood_bin), "cache", "prune", "--db", str(db_dir)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except Exception:
-        pass
-
-
-def _run_blood(
-    blood_bin: Path,
-    args: list[str],
-    cwd: Path,
-    db_dir: Path,
-    timeout: int = 120,
-) -> subprocess.CompletedProcess[str]:
-    """Execute a Blood CLI command with guaranteed cache pruning in `finally:`."""
-    db_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        return subprocess.run(
-            [str(blood_bin), *args],
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    finally:
-        _prune_blood_cache(blood_bin, db_dir)
-
-
 def _strip_line_comments(text: str) -> str:
     """Strip `//` line comments while preserving `//` inside double-quoted string literals."""
     out_lines: list[str] = []
@@ -138,14 +102,14 @@ def _strip_line_comments(text: str) -> str:
     return "\n".join(out_lines)
 
 
-def test_octopus_brain_no_committed_package_manifest() -> None:
+def test_octopus_brain_package_capabilities() -> None:
     """`fractalpus-native/octopus_brain/package.blood` must exist with safe caps and zero `.Net`."""
     manifest_path = BRAIN_DIR / "package.blood"
     assert manifest_path.is_file(), (
         "Expected integrated package manifest at fractalpus-native/octopus_brain/package.blood"
     )
     manifest = _strip_line_comments(manifest_path.read_text(encoding="utf-8"))
-    for required_cap in (".Env", ".Fs", ".Stdio"):
+    for required_cap in (".Env", ".Fs", ".Random", ".Stdio"):
         assert required_cap in manifest, f"package.blood missing expected cap {required_cap}"
     assert ".Net" not in manifest, "package.blood must NOT declare .Net capability"
 
@@ -249,7 +213,7 @@ def test_blood_octopus_brain_profiler_check_lint_and_test(tmp_path: Path) -> Non
             "Package {\n"
             '    name: "fractalpus_octopus_brain"\n'
             '    version: "0.1.0"\n'
-            "    caps: []\n"
+            "    caps: [.Random]\n"
             "    test_caps: []\n"
             "}\n"
         ),
@@ -260,31 +224,27 @@ def test_blood_octopus_brain_profiler_check_lint_and_test(tmp_path: Path) -> Non
         assert src.is_file(), f"Missing expected Blood file: {src}"
         shutil.copy2(src, pkg_dir / fname)
 
-    db_dir = tmp_path / "blood_db_b3a_profiler"
-
-    check_proc = _run_blood(
-        blood_bin, ["check", "--db", str(db_dir), "."], cwd=pkg_dir, db_dir=db_dir
-    )
-    assert check_proc.returncode == 0, (
-        f"blood check failed (rc={check_proc.returncode}):\n"
-        f"STDOUT:\n{check_proc.stdout}\nSTDERR:\n{check_proc.stderr}"
-    )
-
-    lint_proc = _run_blood(
-        blood_bin, ["lint", "--db", str(db_dir), "."], cwd=pkg_dir, db_dir=db_dir
-    )
-    lint_out = (lint_proc.stdout or "") + "\n" + (lint_proc.stderr or "")
-    assert lint_proc.returncode == 0, (
-        f"blood lint failed (rc={lint_proc.returncode}):\n{lint_out}"
-    )
-    assert "warning[" not in lint_out.lower() and "error[" not in lint_out.lower(), (
-        f"blood lint reported findings:\n{lint_out}"
-    )
-
-    test_proc = _run_blood(
-        blood_bin, ["test", "--db", str(db_dir), "."], cwd=pkg_dir, db_dir=db_dir
-    )
-    assert test_proc.returncode == 0, (
-        f"blood test failed (rc={test_proc.returncode}):\n"
-        f"STDOUT:\n{test_proc.stdout}\nSTDERR:\n{test_proc.stderr}"
-    )
+    db_root = Path(os.environ.get("BLOOD_DB") or tmp_path)
+    db_root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="profiler-", dir=db_root) as db_dir:
+        try:
+            for command in ("check", "lint", "test"):
+                proc = subprocess.run(
+                    [str(blood_bin), command, "--db", db_dir, "."],
+                    cwd=pkg_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+                output = f"{proc.stdout}\n{proc.stderr}"
+                assert proc.returncode == 0, f"blood {command} failed (rc={proc.returncode}):\n{output}"
+                if command == "lint":
+                    assert "warning[" not in output.lower() and "error[" not in output.lower(), output
+        finally:
+            subprocess.run(
+                [str(blood_bin), "cache", "prune", "--db", db_dir],
+                cwd=pkg_dir,
+                timeout=60,
+                check=True,
+            )

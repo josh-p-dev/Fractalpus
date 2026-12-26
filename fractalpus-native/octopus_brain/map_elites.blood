@@ -1,19 +1,15 @@
-/// Quality-Diversity MAP-Elites 4D stepping-stone archive (pure `needs {}`).
+/// Quality-Diversity MAP-Elites 4D stepping-stone archive.
 ///
 /// Mirrors `fractalpus/map_elites/archive.py`:
 /// - 4D normalized behavioral descriptor `(speed, cost, simplicity, generality)` in `[0.0, 1.0]`
 /// - HashDoS-safe `std.SecureMap` storage keyed by canonical cell coordinate string
 /// - Deterministic SplitMix64 PRNG for parent selection and bounded descriptor mutation
-/// - Zero `std.Unsafe`, zero unaudited crypto (only `std.crypto.SipKey` for `std.SecureMap`)
+/// - Independent random keys for each map, separate from the replay seed
 /// - Canonical JSON export and batch JSONL runner for CLI/FFI parity
 namespace fractalpus_octopus_brain;
 
 const ME_SCHEMA_VERSION: str = "fractalpus.map_elites.archive.v1"
 const ME_FITNESS_TIE_EPS: f64 = 1e-12
-const ME_SIP_SEED_LO: u64 = 0x4d41_5045_4c49_5401u64
-const ME_SIP_SEED_HI: u64 = 0x5345_4355_5245_4d01u64
-const ME_SEL_SEED_LO: u64 = 0x4d41_5045_4c49_5402u64
-const ME_SEL_SEED_HI: u64 = 0x5345_4c43_4f55_4e02u64
 
 // ---------------------------------------------------------------------------
 // Public Types
@@ -80,29 +76,6 @@ pub struct MapElitesArchive {
 // ---------------------------------------------------------------------------
 // Internal Helpers (all prefixed `me_`)
 // ---------------------------------------------------------------------------
-
-/// Constructs a HashDoS-resistant `std.SecureMap<str, V>` seeded from two `u64` words.
-priv fn me_new_secure_map<V>(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, V> {
-    let key_bytes: [u8; 16] = [
-        (seed_lo & 0xffu64).to_u8(),
-        ((seed_lo >> 8) & 0xffu64).to_u8(),
-        ((seed_lo >> 16) & 0xffu64).to_u8(),
-        ((seed_lo >> 24) & 0xffu64).to_u8(),
-        ((seed_lo >> 32) & 0xffu64).to_u8(),
-        ((seed_lo >> 40) & 0xffu64).to_u8(),
-        ((seed_lo >> 48) & 0xffu64).to_u8(),
-        ((seed_lo >> 56) & 0xffu64).to_u8(),
-        (seed_hi & 0xffu64).to_u8(),
-        ((seed_hi >> 8) & 0xffu64).to_u8(),
-        ((seed_hi >> 16) & 0xffu64).to_u8(),
-        ((seed_hi >> 24) & 0xffu64).to_u8(),
-        ((seed_hi >> 32) & 0xffu64).to_u8(),
-        ((seed_hi >> 40) & 0xffu64).to_u8(),
-        ((seed_hi >> 48) & 0xffu64).to_u8(),
-        ((seed_hi >> 56) & 0xffu64).to_u8(),
-    ]
-    std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes(key_bytes))
-}
 
 priv fn me_clamp01(v: f64) -> f64 {
     if v <= 0.0 {
@@ -404,7 +377,7 @@ pub fn cell_coord_to_key(coord: CellCoord) -> str {
 }
 
 /// Creates a new empty 4D MAP-Elites archive (zero bins are clamped to `1`).
-pub fn archive_new(b0: u64, b1: u64, b2: u64, b3: u64, seed: u64) -> MapElitesArchive {
+pub fn archive_new(b0: u64, b1: u64, b2: u64, b3: u64, seed: u64) -> MapElitesArchive needs { std.sys.Random } fails { std.sys.IoError } {
     let cb0: u64 = me_clamp_bins(b0)
     let cb1: u64 = me_clamp_bins(b1)
     let cb2: u64 = me_clamp_bins(b2)
@@ -417,8 +390,8 @@ pub fn archive_new(b0: u64, b1: u64, b2: u64, b3: u64, seed: u64) -> MapElitesAr
         total_insertions: 0,
         total_displacements: 0,
         rng_state: seed,
-        cells: me_new_secure_map<EliteEntry>(ME_SIP_SEED_LO ^ seed, ME_SIP_SEED_HI),
-        selection_counts: me_new_secure_map<u64>(ME_SEL_SEED_LO ^ seed, ME_SEL_SEED_HI),
+        cells: std.SecureMap.new<str, EliteEntry>()?,
+        selection_counts: std.SecureMap.new<str, u64>()?,
         cell_keys: [],
     }
 }
@@ -799,9 +772,13 @@ pub fn archive_export_json(archive: MapElitesArchive) -> str {
 /// CLI/FFI batch entry point: parses JSONL candidate lines, inserts them into a
 /// fresh 4D archive with `bins` per axis, selects one parent with `strategy`/`seed`,
 /// and returns canonical deterministic JSON summary.
-pub fn me_cli_run_batch(jsonl_lines: [str], bins: u64, strategy: str, seed: u64) -> str {
-    let n_bins: u64 = me_clamp_bins(bins)
-    let archive: MapElitesArchive = archive_new(n_bins, n_bins, n_bins, n_bins, seed)
+pub fn me_cli_run_batch(jsonl_lines: [str], bins: u64, strategy: str, seed: u64) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    me_cli_run_query(jsonl_lines, bins, strategy, seed, "")?
+}
+
+/// Replay the same insertions and parent selection for both batch and cell output.
+pub fn me_cli_run_query(jsonl_lines: [str], bins: u64, strategy: str, seed: u64, probe_cell: str) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let archive: MapElitesArchive = archive_new(bins, bins, bins, bins, seed)?
     let accepted_count: u64 = 0
     let rejected_count: u64 = 0
     let parse_errors: u64 = 0
@@ -827,6 +804,21 @@ pub fn me_cli_run_batch(jsonl_lines: [str], bins: u64, strategy: str, seed: u64)
         .None
     } else {
         archive_select_parent(mut archive, strategy, seed)
+    }
+
+    if !probe_cell.is_empty() {
+        let cell: Option<EliteEntry> = archive_get_cell(archive, probe_cell)
+        let receipt: str = "{\"schema_version\":\"fractalpus.map_elites.cell.v1\",\"cell_key\":"
+        me_push_json_str(mut receipt, probe_cell)
+        receipt.push(",\"occupied\":")
+        receipt.push(if cell.is_some() { "true" } else { "false" })
+        receipt.push(",\"entry\":")
+        match cell {
+            .None => receipt.push("null"),
+            .Some(e) => me_push_entry_json(mut receipt, e, probe_cell),
+        }
+        receipt.push("}")
+        return receipt
     }
 
     let archive_json: str = archive_export_json(archive)

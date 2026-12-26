@@ -7,19 +7,23 @@ Real pytest suite (ZERO TDD_THEATER, zero skips when blood.exe is present):
      - 0 unaudited `std.crypto.` (only `std.crypto.SipKey` allowed)
      - 0 `.Net` in `package.blood`
   2. Real `blood.exe check`, `blood.exe lint` (0 findings), and `blood.exe test`
-     with an isolated `--db` directory in `tmp_path`.
-  3. Negative compile-time effect fence tests: all 3 `neg_compile_test/*`
-     packages MUST fail `blood.exe check` (nonzero exit).
-  4. Python reference parity invariants against `fractalpus/library_compressor.py`
+     with an isolated `--db` and cache cleanup.
+  3. Paired compiling controls and service-specific effect fence rejections.
+  4. Live CLI approval decisions and replay of a verified candidate.
+  5. Python reference parity invariants against `fractalpus/library_compressor.py`
      and `fractalpus/invention_synthesizer.py`.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -38,7 +42,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_DIR = REPO_ROOT / "fractalpus-native" / "octopus_brain"
 PKG_MANIFEST = PKG_DIR / "package.blood"
 NEG_TEST_DIR = PKG_DIR / "neg_compile_test"
-NEG_PACKAGES = ("neg_net", "neg_secret", "neg_destructive_fs")
+NEG_PACKAGES = {
+    "neg_net": ("std.sys.Net", "_host.len() > 0"),
+    "neg_secret": ("neg_secret.SecretRead", "_key.clone()"),
+    "neg_destructive_fs": ("neg_destructive_fs.DestructiveFs", "_path.len() > 0"),
+}
 
 
 def _find_blood_bin() -> Path | None:
@@ -188,12 +196,30 @@ def test_negative_compile_packages_exist() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_octopus_brain_blood_check_lint_and_test(tmp_path: Path) -> None:
+@contextmanager
+def _prune_on_exit(blood_bin: Path, package: Path, db: Path) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        prune = _run_blood(blood_bin, ["cache", "prune", "--db", str(db)], cwd=package)
+        assert prune.returncode == 0, f"cache prune failed:\n{prune.stdout}\n{prune.stderr}"
+
+
+@pytest.fixture(scope="module")
+def blood_toolchain(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, Path]]:
     blood_bin = _find_blood_bin()
     if blood_bin is None:
         pytest.skip("blood.exe not found in BLOOD_BIN, PATH, or standard install dirs")
 
-    db_dir = tmp_path / "blood_db_octopus_brain"
+    override = os.environ.get("BLOOD_DB")
+    db_dir = Path(override).resolve() if override else tmp_path_factory.mktemp("synth") / "blood_db"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    with _prune_on_exit(blood_bin, PKG_DIR, db_dir):
+        yield blood_bin, db_dir
+
+
+def test_octopus_brain_blood_check_lint_and_test(blood_toolchain: tuple[Path, Path]) -> None:
+    blood_bin, db_dir = blood_toolchain
 
     check_res = _run_blood(blood_bin, ["check", "--db", str(db_dir)], cwd=PKG_DIR)
     assert check_res.returncode == 0, (
@@ -207,7 +233,7 @@ def test_octopus_brain_blood_check_lint_and_test(tmp_path: Path) -> None:
         f"STDOUT:\n{lint_res.stdout}\nSTDERR:\n{lint_res.stderr}"
     )
     combined_lint = f"{lint_res.stdout}\n{lint_res.stderr}"
-    assert "0 lint findings" in combined_lint, (
+    assert re.search(r"\b0 lint findings\b", combined_lint), (
         f"Expected 0 lint findings, got:\n{combined_lint}"
     )
 
@@ -218,27 +244,101 @@ def test_octopus_brain_blood_check_lint_and_test(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.parametrize("neg_name", NEG_PACKAGES)
-def test_negative_compile_effect_fence_rejected(neg_name: str, tmp_path: Path) -> None:
-    blood_bin = _find_blood_bin()
-    if blood_bin is None:
-        pytest.skip("blood.exe not found in BLOOD_BIN, PATH, or standard install dirs")
+def _check_fixture(blood_bin: Path, package: Path, db_root: Path) -> subprocess.CompletedProcess[str]:
+    # The compiler binds a DB to one package root. Never reuse the main package DB.
+    with TemporaryDirectory(dir=db_root, prefix=package.name) as db:
+        with _prune_on_exit(blood_bin, package, Path(db)):
+            return _run_blood(blood_bin, ["check", "--db", db], cwd=package)
 
+
+@pytest.mark.parametrize("neg_name", NEG_PACKAGES)
+def test_negative_compile_effect_fence_rejected(
+    neg_name: str, tmp_path: Path, blood_toolchain: tuple[Path, Path]
+) -> None:
+    blood_bin, db_dir = blood_toolchain
+    service, local_expression = NEG_PACKAGES[neg_name]
     neg_dir = NEG_TEST_DIR / neg_name
-    db_dir = tmp_path / f"blood_db_{neg_name}"
-    res = _run_blood(blood_bin, ["check", "--db", str(db_dir)], cwd=neg_dir)
+    control_dir = shutil.copytree(neg_dir, tmp_path / neg_name)
+    source = control_dir / "main.blood"
+    # Keep the same pure function signature, service declarations, manifest and caller.
+    prefix, body = source.read_text(encoding="utf-8").split("needs {} {")
+    _, suffix = body.split("\n}", 1)
+    source.write_text(
+        prefix + "needs {} {\n    " + local_expression + "\n}" + suffix, encoding="utf-8"
+    )
+    control = _check_fixture(blood_bin, control_dir, db_dir)
+    assert control.returncode == 0, f"{service} control failed:\n{control.stdout}\n{control.stderr}"
+
+    res = _check_fixture(blood_bin, neg_dir, db_dir)
     assert res.returncode != 0, (
         f"Negative compile test {neg_name} unexpectedly PASSED blood check!\n"
         f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     )
     combined = f"{res.stdout}\n{res.stderr}"
-    assert "service_wiring" in combined or "needs" in combined, (
+    expected = f"rejected service_wiring: this call needs `{service}`"
+    assert expected in combined and f"({neg_name}.evaluate_pure)" in combined, (
         f"Negative compile test {neg_name} failed for an unexpected reason:\n{combined}"
     )
 
 
+@pytest.fixture(scope="module")
+def synth_cli(
+    blood_toolchain: tuple[Path, Path], tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    blood_bin, db_dir = blood_toolchain
+    out = tmp_path_factory.mktemp("synth_cli") / ("brain.exe" if os.name == "nt" else "brain")
+    build = _run_blood(blood_bin, ["build", "--db", str(db_dir), "-o", str(out)], cwd=PKG_DIR)
+    assert build.returncode == 0, f"synth CLI build failed:\n{build.stdout}\n{build.stderr}"
+    return out
+
+
+def _synthesize(binary: Path, tmp_path: Path, payload: dict) -> dict:
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(payload), encoding="utf-8")
+    result = _run_blood(binary, ["synthesize", str(request)], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize(
+    ("tool", "hint"),
+    [("send_email", ""), ("unlisted_action", "local"), ("stripe_charge", ""), ("ast_eval", "network")],
+)
+def test_external_and_unknown_tools_denied(
+    synth_cli: Path, tmp_path: Path, tool: str, hint: str
+) -> None:
+    decision = _synthesize(synth_cli, tmp_path, {"tool_name": tool, "target_hint": hint})
+    assert decision["tier"] == "TierB_RequireHumanApproval"
+    assert decision["allowed"] is False
+
+
+def test_explicitly_local_tool_allowed(synth_cli: Path, tmp_path: Path) -> None:
+    decision = _synthesize(synth_cli, tmp_path, {"tool_name": "ast_eval", "target_hint": "local"})
+    assert decision["tier"] == "TierA_PureLocal"
+    assert decision["allowed"] is True
+
+
+def test_verified_identity_replays_with_bound_inputs(synth_cli: Path, tmp_path: Path) -> None:
+    examples = [{"x": x, "y": 0, "expected": x} for x in (-3, 0, 7)]
+    candidate = _synthesize(synth_cli, tmp_path, {"slug": "identity", "examples": examples})
+    assert candidate["verified"] is True
+    assert candidate["ast"] == {"op": "VAR", "args": ["x"]}
+    for x in (-3, 0, 7, 41):
+        request = {"ast": candidate["ast"], "env": {"x": x, "y": 0}}
+        replay = _synthesize(synth_cli, tmp_path, request)
+        assert replay["mode"] == "eval"
+        assert replay["ast"] == candidate["ast"]
+        assert replay["value"] == x
+
+    missing = tmp_path / "missing.json"
+    missing.write_text(json.dumps({"ast": candidate["ast"], "env": {"y": 3}}), encoding="utf-8")
+    unbound = _run_blood(synth_cli, ["synthesize", str(missing)], cwd=tmp_path)
+    assert unbound.returncode == 1
+    assert "missing variable in env" in unbound.stderr
+
+
 # ---------------------------------------------------------------------------
-# 3. Python Reference Parity Invariants
+# Python Reference Parity Invariants
 # ---------------------------------------------------------------------------
 
 

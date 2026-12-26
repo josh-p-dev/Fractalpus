@@ -1,0 +1,325 @@
+/// CLI dispatch tests for `bus_comms.run_cli` using `std.sys.Stdio.Capture` and `std.sys.MemFs`.
+namespace bus_comms.main_tests
+
+priv struct CliResult {
+    code: u8,
+    stdout: str,
+    stderr: str,
+}
+
+priv fn run_captured(args: Vec<str>, stdin_text: str) -> CliResult needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+} fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    if !stdin_text.is_empty() {
+        std.sys.Stdio.Capture.feed_text(stdin_text)
+    }
+    let code = bus_comms.run_cli(args)
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    let err = std.sys.Stdio.Capture.stderr_text()?
+    CliResult { code: code, stdout: move out, stderr: move err }
+}
+
+priv fn seed_status_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ops = std.path.join(root, ".ops")
+    let shifts = std.path.join(ops, "shifts")
+    std.sys.Fs.make_dir_all(shifts)?
+    std.sys.write_text(
+        std.path.join(ops, "MISSION.json"),
+        "{\"title\":\"CLI Status Test\",\"state\":\"ACTIVE\",\"objective\":\"Verify run_cli status\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "fractalpus.json"),
+        "{\"schema_version\":\"1.0\",\"paths\":{\"shifts_dir\":\".ops/shifts\"}}",
+    )?
+    std.sys.write_text(
+        std.path.join(shifts, "lane_alpha.json"),
+        "{\"name\":\"lane-alpha\",\"state\":\"done\",\"model\":\"gemini-4-neon-medium\",\"summary\":\"Finished\"}",
+    )?
+}
+
+// ============================================================================
+// 1. Version & Health
+// ============================================================================
+
+test "cli --version and -V print version string and exit 0" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let r1 = run_captured(["--version"], "")?
+            assert r1.code == 0u8
+            assert r1.stdout.contains("fractalpus-bus-comms 0.1.0")
+            assert r1.stderr.is_empty()
+
+            let r2 = run_captured(["-V"], "")?
+            assert r2.code == 0u8
+            assert r2.stdout.contains("fractalpus-bus-comms 0.1.0")
+        }
+    }
+}
+
+test "cli health prints canonical health JSON and exits 0" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let r = run_captured(["health"], "")?
+            assert r.code == 0u8
+            assert r.stdout.contains("\"ok\":true")
+            assert r.stdout.contains("\"bsqlite_linked\":false")
+            assert r.stdout.contains("\"unsafe_used\":false")
+            assert r.stdout.contains("\"secure_map_enforced\":true")
+            assert r.stderr.is_empty()
+        }
+    }
+}
+
+// ============================================================================
+// 2. Envelope parse & render
+// ============================================================================
+
+test "cli envelope parse and render with stdin JSON" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let input_json = "{\"to\":\"#pr-ready\",\"kind\":\"pr-ready\",\"message\":\"PR #99 ready\",\"payload\":{\"pr\":99},\"sender_cid\":\"cid-dev-1\",\"sender_role\":\"l2\",\"sender_slot\":\"slot-1\",\"envelope_id\":\"eid-99\"}"
+
+            let r_parse = run_captured(["envelope", "parse"], input_json)?
+            assert r_parse.code == 0u8
+            assert r_parse.stdout.contains("\"kind\":\"PR_READY\"")
+            assert r_parse.stdout.contains("\"priority\":\"NORMAL\"")
+            assert r_parse.stdout.contains("\"to\":\"#pr-ready\"")
+            assert r_parse.stdout.contains("\"idempotency_key\":")
+
+            let r_render = run_captured(["envelope", "render"], input_json)?
+            assert r_render.code == 0u8
+            assert r_render.stdout.contains("[COMMS:NORMAL:PR_READY]")
+            assert r_render.stdout.contains("to=#pr-ready")
+            assert r_render.stdout.contains("PR #99 ready")
+            assert r_render.stdout.contains("payload={\"pr\":99}")
+        }
+    }
+}
+
+// ============================================================================
+// 3. Status & Shifts against MemFs fixture
+// ============================================================================
+
+test "cli status --json and shifts --json against MemFs fixture" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let root = "/cli-status-repo"
+            seed_status_fixture(root)?
+
+            let r_status = run_captured(["status", "--repo", root.clone(), "--json", "--no-telemetry"], "")?
+            assert r_status.code == 0u8
+            assert r_status.stdout.contains("\"schema_version\":\"status_view.v1\"")
+            assert r_status.stdout.contains("\"CLI Status Test\"")
+            assert r_status.stdout.contains("\"lane-alpha\"")
+
+            let shifts_dir = std.path.join(std.path.join(root, ".ops"), "shifts")
+            let ops_dir = std.path.join(root, ".ops")
+            let r_shifts = run_captured(["shifts", "--shifts-dir", shifts_dir, "--ops-dir", ops_dir, "--json"], "")?
+            assert r_shifts.code == 0u8
+            assert r_shifts.stdout.trim().starts_with("[")
+            assert r_shifts.stdout.contains("\"lane-alpha\"")
+        }
+    }
+}
+
+// ============================================================================
+// 4. Directory CRUD, Rebind, Subscribe/Unsubscribe, Resolve
+// ============================================================================
+
+test "cli directory register, load, resolve, rebind, subscribe, unsubscribe, unregister" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let ops = "/cli-dir-ops"
+
+            let reg_json = "{\"role_key\":\"@cos\",\"conversation_id\":\"cid-cos-1\",\"slot\":\"cos-slot\",\"role\":\"chief_of_staff\",\"level\":\"L1\",\"parent_cid\":\"cid-l0\",\"owned_globs\":[\"docs/**\"],\"topics\":[\"#pr-ready\"]}"
+            let r_reg = run_captured(["directory", "register", "--ops-dir", ops.clone()], reg_json)?
+            assert r_reg.code == 0u8
+            assert r_reg.stdout.contains("\"conversation_id\":\"cid-cos-1\"")
+
+            let r_load = run_captured(["directory", "load", "--ops-dir", ops.clone()], "")?
+            assert r_load.code == 0u8
+            assert r_load.stdout.contains("\"@cos\"")
+            assert r_load.stdout.contains("\"cid-cos-1\"")
+
+            let r_res1 = run_captured(["directory", "resolve", "--ops-dir", ops.clone(), "--address", "@cos"], "")?
+            assert r_res1.code == 0u8
+            assert r_res1.stdout.contains("\"cid-cos-1\"")
+
+            let r_rebind = run_captured([
+                "directory", "rebind", "--ops-dir", ops.clone(),
+                "--role-key", "@cos", "--new-cid", "cid-cos-2", "--old-cid", "cid-cos-1",
+            ], "")?
+            assert r_rebind.code == 0u8
+            assert r_rebind.stdout.contains("\"conversation_id\":\"cid-cos-2\"")
+
+            let r_res2 = run_captured(["directory", "resolve", "--ops-dir", ops.clone(), "@cos"], "")?
+            assert r_res2.code == 0u8
+            assert r_res2.stdout.contains("\"cid-cos-2\"")
+
+            let r_sub = run_captured([
+                "directory", "subscribe", "--ops-dir", ops.clone(),
+                "--topic", "#alerts", "--subscriber", "@cos",
+            ], "")?
+            assert r_sub.code == 0u8
+            assert r_sub.stdout.contains("\"@cos\"")
+
+            let r_unsub = run_captured([
+                "directory", "unsubscribe", "--ops-dir", ops.clone(),
+                "--topic", "#alerts", "--subscriber", "@cos",
+            ], "")?
+            assert r_unsub.code == 0u8
+            assert r_unsub.stdout.contains("\"subscribers\":[]")
+
+            let r_unreg = run_captured([
+                "directory", "unregister", "--ops-dir", ops.clone(),
+                "--target", "cid-cos-2",
+            ], "")?
+            assert r_unreg.code == 0u8
+            assert r_unreg.stdout.contains("\"count\":1")
+        }
+    }
+}
+
+// ============================================================================
+// 5. Inbox spool, list, drain, session-start
+// ============================================================================
+
+test "cli inbox spool, list, drain, and session-start" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let ops = "/cli-inbox-ops"
+            let env1 = "{\"to\":\"@cos\",\"kind\":\"PR_READY\",\"message\":\"PR #10\",\"payload\":{},\"sender_cid\":\"cid-w1\"}"
+
+            let r_spool = run_captured([
+                "inbox", "spool", "--ops-dir", ops.clone(),
+                "--recipient", "@cos", "--reason", "offline",
+            ], env1)?
+            assert r_spool.code == 0u8
+            assert r_spool.stdout.contains("\"spooled\":true")
+
+            let r_list = run_captured(["inbox", "list", "--ops-dir", ops.clone(), "--keys", "@cos"], "")?
+            assert r_list.code == 0u8
+            assert r_list.stdout.contains("PR #10")
+
+            let r_drain_no_ack = run_captured(["inbox", "drain", "--ops-dir", ops.clone(), "--keys", "@cos", "--no-ack"], "")?
+            assert r_drain_no_ack.code == 0u8
+            assert r_drain_no_ack.stdout.contains("PR #10")
+
+            let r_ss = run_captured([
+                "inbox", "session-start", "--ops-dir", ops.clone(),
+                "--cid", "cid-cos-1", "--role", "chief_of_staff", "--slot", "cos", "--level", "L1",
+            ], "")?
+            assert r_ss.code == 0u8
+            assert r_ss.stdout.contains("\"drained_count\":1")
+
+            let r_after = run_captured(["inbox", "list", "--ops-dir", ops.clone(), "--keys", "@cos"], "")?
+            assert r_after.code == 0u8
+            assert r_after.stdout.trim() == "[]"
+        }
+    }
+}
+
+// ============================================================================
+// 6. Coalesce append, pending, flush
+// ============================================================================
+
+test "cli coalesce append, pending, and flush" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let ops = "/cli-coal-ops"
+            let env_prog = "{\"to\":\"@l0\",\"kind\":\"PROGRESS\",\"message\":\"step 1 done\",\"payload\":{},\"sender_cid\":\"cid-w1\"}"
+
+            let r_app = run_captured([
+                "coalesce", "append", "--ops-dir", ops.clone(), "--milestone-batch-size", "3",
+            ], env_prog)?
+            assert r_app.code == 0u8
+            assert r_app.stdout.contains("\"coalesced\":true")
+
+            let r_pend = run_captured(["coalesce", "pending", "--ops-dir", ops.clone()], "")?
+            assert r_pend.code == 0u8
+            assert r_pend.stdout.contains("step 1 done")
+
+            let r_flush = run_captured([
+                "coalesce", "flush", "--ops-dir", ops.clone(),
+                "--reason", "milestone", "--sender-cid", "cid-w1", "--target", "@l0",
+            ], "")?
+            assert r_flush.code == 0u8
+            assert r_flush.stdout.contains("\"kind\":\"DIGEST\"")
+            assert r_flush.stdout.contains("\"sender_role\":\"comms_coalescer\"")
+        }
+    }
+}
+
+// ============================================================================
+// 7. Route with --transport live-mock
+// ============================================================================
+
+test "cli route with --transport live-mock pushes live to registered target" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let ops = "/cli-route-ops"
+            let reg_l0 = "{\"role_key\":\"@l0\",\"conversation_id\":\"cid-l0\",\"slot\":\"l0\",\"role\":\"l0\",\"level\":\"L0\",\"parent_cid\":\"\",\"owned_globs\":[],\"topics\":[]}"
+            let r_reg = run_captured(["directory", "register", "--ops-dir", ops.clone()], reg_l0)?
+            assert r_reg.code == 0u8
+
+            let env_urgent = "{\"to\":\"@l0\",\"kind\":\"BLOCKED\",\"message\":\"Need review\",\"payload\":{},\"sender_cid\":\"cid-w1\"}"
+            let r_route = run_captured([
+                "route", "--ops-dir", ops.clone(), "--transport", "live-mock",
+            ], env_urgent)?
+            assert r_route.code == 0u8
+            assert r_route.stdout.contains("\"delivery_state\":\"pushed_live\"")
+            assert r_route.stdout.contains("\"pushed_count\":1")
+        }
+    }
+}
+
+// ============================================================================
+// 8. Error exit codes (!= 0)
+// ============================================================================
+
+test "cli returns non-zero on unknown subcommands, missing flags, and invalid JSON stdin" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            // Empty args
+            let r_empty = run_captured([], "")?
+            assert r_empty.code != 0u8
+            assert !r_empty.stderr.is_empty()
+
+            // Unknown top-level command
+            let r_unk = run_captured(["no-such-command"], "")?
+            assert r_unk.code != 0u8
+            assert r_unk.stderr.contains("unknown command")
+
+            // Unknown subcommands
+            let r_env_unk = run_captured(["envelope", "bogus"], "{}")?
+            assert r_env_unk.code != 0u8
+            let r_dir_unk = run_captured(["directory", "bogus"], "")?
+            assert r_dir_unk.code != 0u8
+            let r_inb_unk = run_captured(["inbox", "bogus"], "")?
+            assert r_inb_unk.code != 0u8
+            let r_coa_unk = run_captured(["coalesce", "bogus"], "")?
+            assert r_coa_unk.code != 0u8
+
+            // Missing required flags (ledger without --addr)
+            let r_ledger_missing = run_captured(["ledger", "ping"], "")?
+            assert r_ledger_missing.code != 0u8
+            assert r_ledger_missing.stderr.contains("usage: ledger")
+
+            // Invalid JSON stdin
+            let r_env_bad = run_captured(["envelope", "parse"], "{not-valid-json")?
+            assert r_env_bad.code != 0u8
+            let r_reg_bad = run_captured(["directory", "register", "--ops-dir", "/err-ops"], "{not-valid-json")?
+            assert r_reg_bad.code != 0u8
+            let r_spool_bad = run_captured(["inbox", "spool", "--ops-dir", "/err-ops", "--recipient", "@cos"], "{not-valid-json")?
+            assert r_spool_bad.code != 0u8
+        }
+    }
+}

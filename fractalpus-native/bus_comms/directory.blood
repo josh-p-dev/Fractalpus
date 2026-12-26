@@ -1,0 +1,1383 @@
+namespace bus_comms.directory
+
+// ============================================================================
+// 1. ASCII / String / Path / Safe-CID / Glob Helpers
+// ============================================================================
+
+priv fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_safe_cid_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 46u8
+        || b == 45u8
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_uuid_str(s: str) -> bool {
+    if s.len() != 36u64 {
+        return false
+    }
+    for i in 0u64..36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 {
+                return false
+            }
+        } else {
+            if !is_hex_byte(b) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn split_once_colon(s: str) -> str {
+    let idx_res = try s.find(":")
+    match idx_res {
+        .Ok(idx) => {
+            let tail: view str = s[(idx + 1u64)..s.len()]
+            tail.trim()
+        },
+        .Err(_) => "",
+    }
+}
+
+pub fn safe_cid(cid: str) -> str {
+    let n = cid.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let in_bad = false
+    for i in 0u64..n {
+        let b = cid.byte(i)
+        if is_safe_cid_byte(b) {
+            buf.push_byte(b)
+            in_bad = false
+        } else {
+            if !in_bad {
+                buf.push_byte(95u8)
+                in_bad = true
+            }
+        }
+    }
+    let cleaned = buf.to_str() ?? ""
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_")
+    }
+    let clen = cleaned.len()
+    let start: u64 = 0u64
+    while start < clen {
+        let b = cleaned.byte(start)
+        if b == 46u8 || b == 95u8 || b == 45u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let end = clen
+    while end > start {
+        let b = cleaned.byte(end - 1u64)
+        if b == 46u8 || b == 95u8 || b == 45u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if start >= end {
+        return "unknown"
+    }
+    let capped_end = if end - start > 128u64 { start + 128u64 } else { end }
+    let slice: view str = cleaned[start..capped_end]
+    slice.to_owned()
+}
+
+priv fn norm_glob_path(p: str) -> str {
+    let replaced = p.replace("\\", "/")
+    let n = replaced.len()
+    let start: u64 = 0u64
+    while start < n && (replaced.byte(start) == 46u8 || replaced.byte(start) == 47u8) {
+        start += 1u64
+    }
+    let tail: view str = replaced[start..n]
+    tail.trim()
+}
+
+priv fn strip_trailing_star_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 42u8 {
+        end -= 1u64
+    }
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let slice: view str = s[0u64..end]
+    slice.to_owned()
+}
+
+priv fn wildcard_match(text: str, pat: str) -> bool {
+    let tlen = text.len()
+    let plen = pat.len()
+    let ti: u64 = 0u64
+    let pi: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+    while ti < tlen {
+        if pi < plen && (pat.byte(pi) == 63u8 || pat.byte(pi) == text.byte(ti)) {
+            ti += 1u64
+            pi += 1u64
+        } else if pi < plen && pat.byte(pi) == 42u8 {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1u64
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ti += 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < plen && pat.byte(pi) == 42u8 {
+        pi += 1u64
+    }
+    pi == plen
+}
+
+pub fn glob_matches(owned_glob: str, target: str) -> bool {
+    let g = norm_glob_path(owned_glob)
+    let t = norm_glob_path(target)
+    if g.is_empty() || t.is_empty() {
+        return false
+    }
+    if g == t {
+        return true
+    }
+    if wildcard_match(t, g) || wildcard_match(g, t) {
+        return true
+    }
+    let prefix = strip_trailing_star_slash(g)
+    if !prefix.is_empty() && (t == prefix || t.starts_with("$prefix/")) {
+        return true
+    }
+    let t_prefix = strip_trailing_star_slash(t)
+    if !t_prefix.is_empty() && (g == t_prefix || g.starts_with("$t_prefix/")) {
+        return true
+    }
+    false
+}
+
+priv fn path_exists_safe(p: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(p)).ok() ?? false
+}
+
+pub fn resolve_comms_ops_dir(ops_dir: str, repo_root: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let trimmed_ops = ops_dir.trim()
+    if !trimmed_ops.is_empty() {
+        return trimmed_ops
+    }
+    if std.sys.Env.var("FRACTALPUS_OPS_DIR") is .Some(env_val) {
+        let trimmed_env = env_val.trim()
+        if !trimmed_env.is_empty() {
+            return trimmed_env
+        }
+    }
+    let start_raw = if repo_root.trim().is_empty() { "." } else { repo_root.trim() }
+    let start = (try std.path.resolve(start_raw)).ok() ?? start_raw
+    let cur = start.clone()
+    let depth: u64 = 0u64
+    while depth < 64u64 {
+        let ops_cand = std.path.join(cur, ".ops")
+        let git_cand = std.path.join(cur, ".git")
+        let cfg_cand = std.path.join(cur, "fractalpus.config.json")
+        if path_exists_safe(ops_cand) || path_exists_safe(git_cand) || path_exists_safe(cfg_cand) {
+            return std.path.join(cur, ".ops")
+        }
+        let parent_res = try std.path.parent(cur)
+        match parent_res {
+            .Ok(par) => {
+                if par.is_empty() || par == cur {
+                    break
+                }
+                cur = par
+            },
+            .Err(_) => break,
+        }
+        depth += 1u64
+    }
+    std.path.join(start, ".ops")
+}
+
+// ============================================================================
+// 2. Internal File & JSON Helpers
+// ============================================================================
+
+priv fn effective_ops_dir(ops_dir: str) -> str {
+    let trimmed = ops_dir.trim()
+    if trimmed.is_empty() { ".ops" } else { trimmed }
+}
+
+priv fn directory_file_path(ops_dir: str) -> str {
+    std.path.join(effective_ops_dir(ops_dir), "bus_directory.json")
+}
+
+priv fn inbox_dir_path(ops_dir: str) -> str {
+    std.path.join(effective_ops_dir(ops_dir), "bus_inbox")
+}
+
+priv fn inbox_file_path(recipient_key: str, ops_dir: str) -> str {
+    let cid = safe_cid(recipient_key)
+    std.path.join(inbox_dir_path(ops_dir), "$cid.jsonl")
+}
+
+priv fn read_json_file_opt(path: str) -> Option<bus_comms.envelope.JsonVal> needs { std.sys.Fs, std.sys.Random } {
+    if !path_exists_safe(path) {
+        return .None
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let raw = match raw_opt {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if raw.trim().is_empty() {
+        return .None
+    }
+    let parsed_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.envelope.parse_json(raw)
+    parsed_opt
+}
+
+priv fn atomic_write_json_val(path: str, val: bus_comms.envelope.JsonVal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(par) {
+        if !par.is_empty() && !path_exists_safe(par) {
+            std.sys.Fs.make_dir_all(par)?
+        }
+    }
+    let text = bus_comms.envelope.to_pretty_json(val)
+    let payload = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    payload.push_str(text)
+    payload.push_byte(10u8)
+    std.sys.Fs.write_atomic(path, payload.view_of())?
+}
+
+priv fn normalize_topic(topic: str) -> str fails { std.Malformed } {
+    let cleaned = to_ascii_lower(topic.trim())
+    if cleaned.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    if cleaned.starts_with("#") {
+        cleaned
+    } else {
+        "#$cleaned"
+    }
+}
+
+priv fn clean_str_list(values: Vec<str>) -> Vec<str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let result: Vec<str> = []
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    for item in values {
+        let cleaned = bus_comms.envelope.redact_secret_text(item.trim(), 500u64)
+        if !cleaned.is_empty() && !seen.contains_str(cleaned) {
+            seen.insert(cleaned.clone(), true)
+            result.push(move cleaned)
+        }
+    }
+    result
+}
+
+priv fn str_vec_to_json_arr(items: Vec<str>) -> bus_comms.envelope.JsonVal {
+    let arr: Vec<bus_comms.envelope.JsonVal> = []
+    for s in items {
+        arr.push(bus_comms.envelope.JsonVal.Str(s.clone()))
+    }
+    bus_comms.envelope.JsonVal.Arr(move arr)
+}
+
+priv fn vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for s in items {
+        if s == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn empty_directory_map() -> std.SecureMap<str, bus_comms.envelope.JsonVal> needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    let entries: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    let topics: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("schema_version", bus_comms.envelope.JsonVal.Str("1.0"))
+    m.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
+    m.insert("entries", bus_comms.envelope.JsonVal.Obj(move entries))
+    m.insert("topics", bus_comms.envelope.JsonVal.Obj(move topics))
+    m
+}
+
+// ============================================================================
+// 3. Directory CRUD (<ops_dir>/bus_directory.json)
+// ============================================================================
+
+pub fn load_directory(ops_dir: str) -> bus_comms.envelope.JsonVal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let path = directory_file_path(ops_dir)
+    let raw_opt = read_json_file_opt(path)
+    match raw_opt {
+        .Some(bus_comms.envelope.JsonVal.Obj(raw_map)) => {
+            let sv_raw = bus_comms.envelope.json_get_str(raw_map, "schema_version")
+            let sv = if sv_raw.is_empty() { "1.0" } else { sv_raw }
+            let upd_raw = bus_comms.envelope.json_get_str(raw_map, "updated_at_utc")
+            let upd = if upd_raw.is_empty() { bus_comms.envelope.utc_now_iso() } else { upd_raw }
+            let entries = bus_comms.envelope.json_get_obj(raw_map, "entries")?
+            let topics = bus_comms.envelope.json_get_obj(raw_map, "topics")?
+            let out: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+            out.insert("schema_version", bus_comms.envelope.JsonVal.Str(move sv))
+            out.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(move upd))
+            out.insert("entries", bus_comms.envelope.JsonVal.Obj(move entries))
+            out.insert("topics", bus_comms.envelope.JsonVal.Obj(move topics))
+            bus_comms.envelope.JsonVal.Obj(move out)
+        },
+        _ => bus_comms.envelope.JsonVal.Obj(empty_directory_map()?),
+    }
+}
+
+pub struct EntryMeta {
+    pub slot: str,
+    pub role: str,
+    pub level: str,
+    pub parent_cid: str,
+    pub owned_globs: Vec<str>,
+    pub topics: Vec<str>,
+}
+
+pub fn register_entry(
+    role_key: str,
+    conversation_id: str,
+    meta: EntryMeta,
+    ops_dir: str,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let clean_key = bus_comms.envelope.redact_secret_text(role_key.trim(), 240u64)
+    let clean_cid = bus_comms.envelope.redact_secret_text(conversation_id.trim(), 240u64)
+    if clean_key.is_empty() || clean_cid.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let clean_slot = if meta.slot.trim().is_empty() { "" } else { bus_comms.envelope.redact_secret_text(meta.slot.trim(), 240u64) }
+    let clean_role = if meta.role.trim().is_empty() { "" } else { bus_comms.envelope.redact_secret_text(meta.role.trim(), 240u64) }
+    let clean_level = if meta.level.trim().is_empty() { "" } else { bus_comms.envelope.redact_secret_text(meta.level.trim(), 64u64) }
+    let clean_parent = if meta.parent_cid.trim().is_empty() { "" } else { bus_comms.envelope.redact_secret_text(meta.parent_cid.trim(), 240u64) }
+    let clean_globs = clean_str_list(meta.owned_globs)?
+    let raw_topics = clean_str_list(meta.topics)?
+    let clean_topics: Vec<str> = []
+    for t in raw_topics {
+        clean_topics.push(normalize_topic(t)?)
+    }
+
+    let dir_val = load_directory(ops_dir)?
+    let dir_map = match dir_val {
+        bus_comms.envelope.JsonVal.Obj(m) => m.clone(),
+        _ => empty_directory_map()?,
+    }
+    let entries = bus_comms.envelope.json_get_obj(dir_map, "entries")?
+    let topics_map = bus_comms.envelope.json_get_obj(dir_map, "topics")?
+
+    let previous_cids: Vec<str> = []
+    if entries.get_view_str(clean_key) is .Some(bus_comms.envelope.JsonVal.Obj(existing)) {
+        let prev = bus_comms.envelope.json_get_str_list(existing, "previous_cids")
+        for c in prev {
+            if !c.is_empty() {
+                previous_cids.push(c.clone())
+            }
+        }
+        let old_cid = bus_comms.envelope.json_get_str(existing, "conversation_id")
+        if !old_cid.is_empty() && old_cid != clean_cid && !vec_contains_str(previous_cids, old_cid) {
+            previous_cids.push(move old_cid)
+        }
+    }
+
+    let now = bus_comms.envelope.utc_now_iso()
+    let entry_map: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    entry_map.insert("role_key", bus_comms.envelope.JsonVal.Str(clean_key.clone()))
+    entry_map.insert("conversation_id", bus_comms.envelope.JsonVal.Str(clean_cid.clone()))
+    entry_map.insert("slot", bus_comms.envelope.JsonVal.Str(move clean_slot))
+    entry_map.insert("role", bus_comms.envelope.JsonVal.Str(move clean_role))
+    entry_map.insert("level", bus_comms.envelope.JsonVal.Str(move clean_level))
+    entry_map.insert("parent_cid", bus_comms.envelope.JsonVal.Str(move clean_parent))
+    entry_map.insert("owned_globs", str_vec_to_json_arr(clean_globs))
+    entry_map.insert("topics", str_vec_to_json_arr(clean_topics))
+    entry_map.insert("previous_cids", str_vec_to_json_arr(previous_cids))
+    entry_map.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(now.clone()))
+
+    let entry_val = bus_comms.envelope.JsonVal.Obj(entry_map.clone())
+    entries.insert(clean_key.clone(), bus_comms.envelope.JsonVal.Obj(move entry_map))
+
+    for topic in clean_topics {
+        let subs = bus_comms.envelope.json_get_str_list(topics_map, topic)
+        if !vec_contains_str(subs, clean_key) {
+            subs.push(clean_key.clone())
+        }
+        topics_map.insert(topic.clone(), str_vec_to_json_arr(subs))
+    }
+
+    dir_map.insert("entries", bus_comms.envelope.JsonVal.Obj(move entries))
+    dir_map.insert("topics", bus_comms.envelope.JsonVal.Obj(move topics_map))
+    dir_map.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(move now))
+    atomic_write_json_val(directory_file_path(ops_dir), bus_comms.envelope.JsonVal.Obj(move dir_map))?
+    entry_val
+}
+
+pub fn unregister_entry(key_or_cid: str, ops_dir: str) -> bus_comms.envelope.JsonVal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let target = key_or_cid.trim()
+    let removed: Vec<str> = []
+    let dir_val = load_directory(ops_dir)?
+    let dir_map = match dir_val {
+        bus_comms.envelope.JsonVal.Obj(m) => m.clone(),
+        _ => empty_directory_map()?,
+    }
+    let entries = bus_comms.envelope.json_get_obj(dir_map, "entries")?
+    let topics_map = bus_comms.envelope.json_get_obj(dir_map, "topics")?
+
+    let to_delete: Vec<str> = []
+    let entry_keys = entries.keys()
+    for k in entry_keys {
+        if k == target {
+            to_delete.push(k.clone())
+        } else if entries.get_view_str(k) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+            if bus_comms.envelope.json_get_str(ev, "conversation_id") == target {
+                to_delete.push(k.clone())
+            }
+        }
+    }
+
+    let removed_set: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    removed_set.insert(target.clone(), true)
+    for k in to_delete {
+        let _ = entries.remove(k)
+        removed.push(k.clone())
+        removed_set.insert(k.clone(), true)
+    }
+
+    let topic_keys = topics_map.keys()
+    for tk in topic_keys {
+        let subs = bus_comms.envelope.json_get_str_list(topics_map, tk)
+        let kept: Vec<str> = []
+        for s in subs {
+            if !removed_set.contains_str(s) {
+                kept.push(s.clone())
+            }
+        }
+        topics_map.insert(tk.clone(), str_vec_to_json_arr(kept))
+    }
+
+    if !removed.is_empty() {
+        dir_map.insert("entries", bus_comms.envelope.JsonVal.Obj(move entries))
+        dir_map.insert("topics", bus_comms.envelope.JsonVal.Obj(move topics_map))
+        dir_map.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
+        atomic_write_json_val(directory_file_path(ops_dir), bus_comms.envelope.JsonVal.Obj(move dir_map))?
+    }
+
+    let res: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    let count_i64 = removed.len().to_i64()
+    res.insert("removed", str_vec_to_json_arr(removed))
+    res.insert("count", bus_comms.envelope.JsonVal.Int(count_i64))
+    bus_comms.envelope.JsonVal.Obj(move res)
+}
+
+pub fn subscribe_topic(topic: str, subscriber: str, ops_dir: str) -> bus_comms.envelope.JsonVal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let norm_topic = normalize_topic(topic)?
+    let clean_sub = bus_comms.envelope.redact_secret_text(subscriber.trim(), 240u64)
+    if clean_sub.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let dir_val = load_directory(ops_dir)?
+    let dir_map = match dir_val {
+        bus_comms.envelope.JsonVal.Obj(m) => m.clone(),
+        _ => empty_directory_map()?,
+    }
+    let topics_map = bus_comms.envelope.json_get_obj(dir_map, "topics")?
+    let subs = bus_comms.envelope.json_get_str_list(topics_map, norm_topic)
+    if !vec_contains_str(subs, clean_sub) {
+        subs.push(clean_sub.clone())
+    }
+    topics_map.insert(norm_topic.clone(), str_vec_to_json_arr(subs))
+    dir_map.insert("topics", bus_comms.envelope.JsonVal.Obj(move topics_map))
+    dir_map.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
+    atomic_write_json_val(directory_file_path(ops_dir), bus_comms.envelope.JsonVal.Obj(move dir_map))?
+
+    let res: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    res.insert("topic", bus_comms.envelope.JsonVal.Str(move norm_topic))
+    res.insert("subscribers", str_vec_to_json_arr(subs))
+    bus_comms.envelope.JsonVal.Obj(move res)
+}
+
+pub fn unsubscribe_topic(topic: str, subscriber: str, ops_dir: str) -> bus_comms.envelope.JsonVal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let norm_topic = normalize_topic(topic)?
+    let clean_sub = subscriber.trim()
+    let dir_val = load_directory(ops_dir)?
+    let dir_map = match dir_val {
+        bus_comms.envelope.JsonVal.Obj(m) => m.clone(),
+        _ => empty_directory_map()?,
+    }
+    let topics_map = bus_comms.envelope.json_get_obj(dir_map, "topics")?
+    let out_subs: Vec<str> = []
+    if topics_map.contains_str(norm_topic) {
+        let existing_subs = bus_comms.envelope.json_get_str_list(topics_map, norm_topic)
+        for s in existing_subs {
+            if s != clean_sub {
+                out_subs.push(s.clone())
+            }
+        }
+        topics_map.insert(norm_topic.clone(), str_vec_to_json_arr(out_subs))
+        dir_map.insert("topics", bus_comms.envelope.JsonVal.Obj(move topics_map))
+        dir_map.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
+        atomic_write_json_val(directory_file_path(ops_dir), bus_comms.envelope.JsonVal.Obj(move dir_map))?
+    }
+
+    let res: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    res.insert("topic", bus_comms.envelope.JsonVal.Str(move norm_topic))
+    res.insert("subscribers", str_vec_to_json_arr(out_subs))
+    bus_comms.envelope.JsonVal.Obj(move res)
+}
+
+pub struct RebindArgs {
+    pub role_key: str,
+    pub new_cid: str,
+    pub old_cid: str,
+}
+
+pub fn rebind_logical_role(
+    args: RebindArgs,
+    ops_dir: str,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let clean_key = bus_comms.envelope.redact_secret_text(args.role_key.trim(), 240u64)
+    let clean_new_cid = bus_comms.envelope.redact_secret_text(args.new_cid.trim(), 240u64)
+    if clean_key.is_empty() || clean_new_cid.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let dir_val = load_directory(ops_dir)?
+    let dir_map = match dir_val {
+        bus_comms.envelope.JsonVal.Obj(m) => m.clone(),
+        _ => empty_directory_map()?,
+    }
+    let entries = bus_comms.envelope.json_get_obj(dir_map, "entries")?
+    let now = bus_comms.envelope.utc_now_iso()
+
+    let entry_map: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    let previous_cids: Vec<str> = []
+
+    if entries.get_view_str(clean_key) is .Some(bus_comms.envelope.JsonVal.Obj(existing)) {
+        entry_map = existing.clone()
+        let prev = bus_comms.envelope.json_get_str_list(existing, "previous_cids")
+        for c in prev {
+            if !c.is_empty() {
+                previous_cids.push(c.clone())
+            }
+        }
+        let prior = bus_comms.envelope.json_get_str(existing, "conversation_id")
+        if !prior.is_empty() {
+            let cp = bus_comms.envelope.redact_secret_text(prior.trim(), 240u64)
+            if !cp.is_empty() && cp != clean_new_cid && !vec_contains_str(previous_cids, cp) {
+                previous_cids.push(move cp)
+            }
+        }
+        if !args.old_cid.trim().is_empty() {
+            let co = bus_comms.envelope.redact_secret_text(args.old_cid.trim(), 240u64)
+            if !co.is_empty() && co != clean_new_cid && !vec_contains_str(previous_cids, co) {
+                previous_cids.push(move co)
+            }
+        }
+        entry_map.insert("role_key", bus_comms.envelope.JsonVal.Str(clean_key.clone()))
+        entry_map.insert("conversation_id", bus_comms.envelope.JsonVal.Str(clean_new_cid.clone()))
+        entry_map.insert("previous_cids", str_vec_to_json_arr(previous_cids))
+        entry_map.insert("rebound_at_utc", bus_comms.envelope.JsonVal.Str(now.clone()))
+        entry_map.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(now.clone()))
+    } else {
+        if !args.old_cid.trim().is_empty() {
+            let co = bus_comms.envelope.redact_secret_text(args.old_cid.trim(), 240u64)
+            if !co.is_empty() && co != clean_new_cid {
+                previous_cids.push(move co)
+            }
+        }
+        let empty_globs: Vec<str> = []
+        let empty_topics: Vec<str> = []
+        entry_map.insert("role_key", bus_comms.envelope.JsonVal.Str(clean_key.clone()))
+        entry_map.insert("conversation_id", bus_comms.envelope.JsonVal.Str(clean_new_cid.clone()))
+        entry_map.insert("slot", bus_comms.envelope.JsonVal.Str(""))
+        entry_map.insert("role", bus_comms.envelope.JsonVal.Str(""))
+        entry_map.insert("level", bus_comms.envelope.JsonVal.Str(""))
+        entry_map.insert("parent_cid", bus_comms.envelope.JsonVal.Str(""))
+        entry_map.insert("owned_globs", str_vec_to_json_arr(empty_globs))
+        entry_map.insert("topics", str_vec_to_json_arr(empty_topics))
+        entry_map.insert("previous_cids", str_vec_to_json_arr(previous_cids))
+        entry_map.insert("rebound_at_utc", bus_comms.envelope.JsonVal.Str(now.clone()))
+        entry_map.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(now.clone()))
+    }
+
+    let entry_val = bus_comms.envelope.JsonVal.Obj(entry_map.clone())
+    entries.insert(clean_key.clone(), bus_comms.envelope.JsonVal.Obj(move entry_map))
+    dir_map.insert("entries", bus_comms.envelope.JsonVal.Obj(move entries))
+    dir_map.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(move now))
+    atomic_write_json_val(directory_file_path(ops_dir), bus_comms.envelope.JsonVal.Obj(move dir_map))?
+    entry_val
+}
+
+// ============================================================================
+// 4. Shift-Card Discovery & 9-Branch Address Resolution
+// ============================================================================
+
+priv fn is_manifest_filename(name: str) -> bool {
+    let low = to_ascii_lower(name)
+    if low == "manifest.json"
+        || low == "index.json"
+        || low == "bus_directory.json"
+        || low == "mission.json"
+        || low == "config.json"
+    {
+        return true
+    }
+    low.contains("manifest")
+}
+
+priv fn extract_card_cid(card: std.SecureMap<str, bus_comms.envelope.JsonVal>) -> str {
+    let c1 = bus_comms.envelope.json_get_str(card, "conversation_id").trim()
+    if !c1.is_empty() {
+        return c1
+    }
+    let c2 = bus_comms.envelope.json_get_str(card, "conversationId").trim()
+    if !c2.is_empty() {
+        return c2
+    }
+    bus_comms.envelope.json_get_str(card, "cid").trim()
+}
+
+priv fn card_owned_globs(card: std.SecureMap<str, bus_comms.envelope.JsonVal>) -> Vec<str> {
+    let g1 = bus_comms.envelope.json_get_str_list(card, "owned_globs")
+    if !g1.is_empty() {
+        return g1
+    }
+    let g2 = bus_comms.envelope.json_get_str_list(card, "owned_files")
+    if !g2.is_empty() {
+        return g2
+    }
+    bus_comms.envelope.json_get_str_list(card, "globs")
+}
+
+priv fn read_configured_shifts_dir(ops_dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let cfg_path = std.path.join(ops_dir, "fractalpus.json")
+    let raw_opt = read_json_file_opt(cfg_path)
+    match raw_opt {
+        .Some(bus_comms.envelope.JsonVal.Obj(cfg_map)) => {
+            let paths_map = bus_comms.envelope.json_get_obj(cfg_map, "paths")?
+            bus_comms.envelope.json_get_str(paths_map, "shifts_dir").trim()
+        },
+        _ => "",
+    }
+}
+
+pub fn discover_shift_cards(
+    ops_dir: str,
+    extra_shifts_dirs: Vec<str>,
+) -> Vec<bus_comms.envelope.JsonVal> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let eff_ops = effective_ops_dir(ops_dir)
+    let candidate_dirs: Vec<str> = []
+    candidate_dirs.push(std.path.join(eff_ops, "shifts"))
+
+    let cfg_shifts = read_configured_shifts_dir(eff_ops)?
+    if !cfg_shifts.is_empty() {
+        candidate_dirs.push(move cfg_shifts)
+    }
+    for d in extra_shifts_dirs {
+        if !d.trim().is_empty() {
+            candidate_dirs.push(d.trim())
+        }
+    }
+
+    let seen_dirs: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    let seen_cids: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    let out_cards: Vec<bus_comms.envelope.JsonVal> = []
+
+    for shifts_dir in candidate_dirs {
+        let norm_dir = (try std.path.resolve(shifts_dir)).ok() ?? std.path.normalize(shifts_dir)
+        if seen_dirs.contains_str(norm_dir) {
+            continue
+        }
+        seen_dirs.insert(norm_dir, true)
+        if !path_exists_safe(shifts_dir) {
+            continue
+        }
+        let entries_res = try std.sys.Fs.list(shifts_dir)
+        let dir_entries = match entries_res {
+            .Ok(xs) => xs,
+            .Err(_) => continue,
+        }
+        let names: Vec<str> = []
+        for de in dir_entries {
+            if to_ascii_lower(de.name).ends_with(".json") {
+                names.push(de.name.clone())
+            }
+        }
+        names.sort()
+        for fname in names {
+            if is_manifest_filename(fname) {
+                continue
+            }
+            let card_path = std.path.join(shifts_dir, fname)
+            let data_opt = read_json_file_opt(card_path)
+            if data_opt is .Some(bus_comms.envelope.JsonVal.Obj(card_map)) {
+                let cid = extract_card_cid(card_map)
+                if cid.is_empty() || seen_cids.contains_str(cid) {
+                    continue
+                }
+                seen_cids.insert(cid, true)
+                let copy = card_map.clone()
+                copy.insert("_source_path", bus_comms.envelope.JsonVal.Str(move card_path))
+                out_cards.push(bus_comms.envelope.JsonVal.Obj(move copy))
+            }
+        }
+    }
+
+    out_cards
+}
+
+pub struct ResolvedRecipient {
+    pub conversation_id: str,
+    pub logical_key: str,
+    pub slot: str,
+    pub role: str,
+    pub source: str,
+}
+
+pub fn recipient_to_json(r: ResolvedRecipient) -> bus_comms.envelope.JsonVal needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("conversation_id", bus_comms.envelope.JsonVal.Str(r.conversation_id.clone()))
+    m.insert("logical_key", bus_comms.envelope.JsonVal.Str(r.logical_key.clone()))
+    m.insert("slot", bus_comms.envelope.JsonVal.Str(r.slot.clone()))
+    m.insert("role", bus_comms.envelope.JsonVal.Str(r.role.clone()))
+    m.insert("source", bus_comms.envelope.JsonVal.Str(r.source.clone()))
+    bus_comms.envelope.JsonVal.Obj(move m)
+}
+
+priv fn entry_to_recipient(
+    logical_key: str,
+    entry: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    source: str,
+) -> Option<ResolvedRecipient> {
+    let cid = bus_comms.envelope.json_get_str(entry, "conversation_id").trim()
+    if cid.is_empty() {
+        return .None
+    }
+    .Some(ResolvedRecipient {
+        conversation_id: move cid,
+        logical_key: logical_key.clone(),
+        slot: bus_comms.envelope.json_get_str(entry, "slot"),
+        role: bus_comms.envelope.json_get_str(entry, "role"),
+        source: source.clone(),
+    })
+}
+
+priv fn card_to_recipient(
+    card: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    logical_key: str,
+    source: str,
+) -> Option<ResolvedRecipient> {
+    let cid = extract_card_cid(card)
+    if cid.is_empty() {
+        return .None
+    }
+    let s1 = bus_comms.envelope.json_get_str(card, "slot")
+    let slot = if s1.is_empty() { bus_comms.envelope.json_get_str(card, "lane") } else { s1 }
+    let role = bus_comms.envelope.json_get_str(card, "role")
+    .Some(ResolvedRecipient {
+        conversation_id: move cid,
+        logical_key: logical_key.clone(),
+        slot: move slot,
+        role: move role,
+        source: source.clone(),
+    })
+}
+
+priv fn any_glob_matches(globs: Vec<str>, target_path: str) -> bool {
+    for g in globs {
+        if glob_matches(g, target_path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_inner(
+    addr: str,
+    sender_cid: str,
+    entries: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    topics_map: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    cards: Vec<bus_comms.envelope.JsonVal>,
+    mut visited: std.SecureMap<str, bool>,
+) -> Vec<ResolvedRecipient> {
+    let norm_key = addr.trim()
+    if norm_key.is_empty() {
+        return []
+    }
+    let low = to_ascii_lower(norm_key)
+    if visited.contains_str(low) {
+        return []
+    }
+    visited.insert(low.clone(), true)
+
+    let results: Vec<ResolvedRecipient> = []
+
+    // 1. Topic fan-out: #<topic>
+    if norm_key.starts_with("#") {
+        let subs = bus_comms.envelope.json_get_str_list(topics_map, low)
+        if subs.is_empty() && low == "#pr-ready" {
+            subs.push("@cos")
+        }
+        for sub in subs {
+            let sub_res = resolve_inner(sub, sender_cid, entries, topics_map, cards, mut visited)
+            for r in sub_res {
+                results.push(r.clone())
+            }
+        }
+        return results
+    }
+
+    let entry_keys = entries.keys()
+
+    // 2. Raw UUID passthrough (with directory / shift_card enrichment)
+    if is_uuid_str(norm_key) {
+        for k in entry_keys {
+            if entries.get_view_str(k) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+                if bus_comms.envelope.json_get_str(ev, "conversation_id") == norm_key {
+                    if entry_to_recipient(k, ev, "directory") is .Some(rec) {
+                        results.push(move rec)
+                        return results
+                    }
+                }
+            }
+        }
+        for cval in cards {
+            if cval is bus_comms.envelope.JsonVal.Obj(cm) {
+                if extract_card_cid(cm) == norm_key {
+                    if card_to_recipient(cm, norm_key, "shift_card") is .Some(rec) {
+                        results.push(move rec)
+                        return results
+                    }
+                }
+            }
+        }
+        results.push(ResolvedRecipient {
+            conversation_id: norm_key.clone(),
+            logical_key: norm_key.clone(),
+            slot: "",
+            role: "",
+            source: "raw_uuid",
+        })
+        return results
+    }
+
+    // 3. Direct logical key match in directory
+    for k in entry_keys {
+        if to_ascii_lower(k) == low {
+            if entries.get_view_str(k) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+                if entry_to_recipient(k, ev, "directory") is .Some(rec) {
+                    results.push(move rec)
+                }
+            }
+        }
+    }
+
+    // 4. @l0
+    if low == "@l0" {
+        for k in entry_keys {
+            if entries.get_view_str(k) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+                let lv = to_ascii_upper(bus_comms.envelope.json_get_str(ev, "level"))
+                let rl = to_ascii_lower(bus_comms.envelope.json_get_str(ev, "role"))
+                if lv == "L0" || rl == "l0" {
+                    if entry_to_recipient(k, ev, "directory") is .Some(rec) {
+                        results.push(move rec)
+                    }
+                }
+            }
+        }
+        for cval in cards {
+            if cval is bus_comms.envelope.JsonVal.Obj(cm) {
+                let lv = to_ascii_upper(bus_comms.envelope.json_get_str(cm, "level"))
+                let rl = to_ascii_lower(bus_comms.envelope.json_get_str(cm, "role"))
+                if lv == "L0" || rl == "l0" {
+                    if card_to_recipient(cm, "@l0", "shift_card") is .Some(rec) {
+                        results.push(move rec)
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    // 5. @cos / @role:chief_of_staff / @role:cos
+    if low == "@cos" || low == "@role:chief_of_staff" || low == "@role:cos" {
+        for k in entry_keys {
+            if entries.get_view_str(k) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+                let kl = to_ascii_lower(k)
+                let rl = to_ascii_lower(bus_comms.envelope.json_get_str(ev, "role"))
+                if kl == "@cos" || kl == "@role:chief_of_staff" || rl == "chief_of_staff" || rl == "cos" {
+                    if entry_to_recipient(k, ev, "directory") is .Some(rec) {
+                        results.push(move rec)
+                    }
+                }
+            }
+        }
+        for cval in cards {
+            if cval is bus_comms.envelope.JsonVal.Obj(cm) {
+                let rl = to_ascii_lower(bus_comms.envelope.json_get_str(cm, "role"))
+                if rl == "chief_of_staff" || rl == "cos" {
+                    if card_to_recipient(cm, "@cos", "shift_card") is .Some(rec) {
+                        results.push(move rec)
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    // 6. @parent (with @l0 fallback)
+    if low == "@parent" {
+        let parent_cid: str = ""
+        if !sender_cid.is_empty() {
+            for k in entry_keys {
+                if entries.get_view_str(k) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+                    if bus_comms.envelope.json_get_str(ev, "conversation_id") == sender_cid {
+                        let p = bus_comms.envelope.json_get_str(ev, "parent_cid").trim()
+                        if !p.is_empty() {
+                            parent_cid = p
+                            break
+                        }
+                    }
+                }
+            }
+            if parent_cid.is_empty() {
+                for cval in cards {
+                    if cval is bus_comms.envelope.JsonVal.Obj(cm) {
+                        if extract_card_cid(cm) == sender_cid {
+                            let p1 = bus_comms.envelope.json_get_str(cm, "parent_conversation_id").trim()
+                            let p = if p1.is_empty() { bus_comms.envelope.json_get_str(cm, "parent_cid").trim() } else { p1 }
+                            if !p.is_empty() {
+                                parent_cid = p
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !parent_cid.is_empty() {
+            let par_res = resolve_inner(parent_cid, sender_cid, entries, topics_map, cards, mut visited)
+            for r in par_res {
+                results.push(r.clone())
+            }
+        }
+        if results.is_empty() {
+            let l0_res = resolve_inner("@l0", sender_cid, entries, topics_map, cards, mut visited)
+            for r in l0_res {
+                results.push(r.clone())
+            }
+        }
+        return results
+    }
+
+    // 7. @lane:<slot>
+    if low.starts_with("@lane:") {
+        let target_slot = split_once_colon(norm_key)
+        let target_slot_low = to_ascii_lower(target_slot)
+        for k in entry_keys {
+            if entries.get_view_str(k) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+                let s = to_ascii_lower(bus_comms.envelope.json_get_str(ev, "slot").trim())
+                if s == target_slot_low {
+                    if entry_to_recipient(k, ev, "directory") is .Some(rec) {
+                        results.push(move rec)
+                    }
+                }
+            }
+        }
+        for cval in cards {
+            if cval is bus_comms.envelope.JsonVal.Obj(cm) {
+                let s1 = bus_comms.envelope.json_get_str(cm, "slot").trim()
+                let card_slot = if s1.is_empty() { bus_comms.envelope.json_get_str(cm, "lane").trim() } else { s1 }
+                if to_ascii_lower(card_slot) == target_slot_low {
+                    if card_to_recipient(cm, "@lane:$target_slot", "shift_card") is .Some(rec) {
+                        results.push(move rec)
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    // 8. @role:<role>
+    if low.starts_with("@role:") {
+        let target_role = to_ascii_lower(split_once_colon(norm_key))
+        for k in entry_keys {
+            if entries.get_view_str(k) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+                if to_ascii_lower(bus_comms.envelope.json_get_str(ev, "role").trim()) == target_role {
+                    if entry_to_recipient(k, ev, "directory") is .Some(rec) {
+                        results.push(move rec)
+                    }
+                }
+            }
+        }
+        for cval in cards {
+            if cval is bus_comms.envelope.JsonVal.Obj(cm) {
+                if to_ascii_lower(bus_comms.envelope.json_get_str(cm, "role").trim()) == target_role {
+                    if card_to_recipient(cm, "@role:$target_role", "shift_card") is .Some(rec) {
+                        results.push(move rec)
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    // 9. @owner:<path>
+    if low.starts_with("@owner:") {
+        let target_path = split_once_colon(norm_key)
+        for k in entry_keys {
+            if entries.get_view_str(k) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+                let globs = bus_comms.envelope.json_get_str_list(ev, "owned_globs")
+                if any_glob_matches(globs, target_path) {
+                    if entry_to_recipient(k, ev, "directory") is .Some(rec) {
+                        results.push(move rec)
+                    }
+                }
+            }
+        }
+        for cval in cards {
+            if cval is bus_comms.envelope.JsonVal.Obj(cm) {
+                let globs = card_owned_globs(cm)
+                if any_glob_matches(globs, target_path) {
+                    if card_to_recipient(cm, "@owner:$target_path", "shift_card") is .Some(rec) {
+                        results.push(move rec)
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    results
+}
+
+pub fn resolve_address(
+    address: str,
+    sender_cid: str,
+    ops_dir: str,
+    shifts_dirs: Vec<str>,
+) -> Vec<ResolvedRecipient> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let raw_addr = address.trim()
+    if raw_addr.is_empty() {
+        return []
+    }
+    let dir_val = load_directory(ops_dir)?
+    let dir_map = match dir_val {
+        bus_comms.envelope.JsonVal.Obj(m) => m.clone(),
+        _ => empty_directory_map()?,
+    }
+    let entries = bus_comms.envelope.json_get_obj(dir_map, "entries")?
+    let topics_map = bus_comms.envelope.json_get_obj(dir_map, "topics")?
+    let cards = discover_shift_cards(ops_dir, shifts_dirs)?
+
+    let visited: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    let raw_results = resolve_inner(raw_addr, sender_cid, entries, topics_map, cards, mut visited)
+
+    let deduped: Vec<ResolvedRecipient> = []
+    let seen_cids: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    for item in raw_results {
+        let cid = item.conversation_id.trim()
+        if !cid.is_empty() && !seen_cids.contains_str(cid) {
+            seen_cids.insert(cid, true)
+            deduped.push(item.clone())
+        }
+    }
+    deduped
+}
+
+pub fn resolve_address_json(
+    address: str,
+    sender_cid: str,
+    ops_dir: str,
+    shifts_dirs: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let recs = resolve_address(address, sender_cid, ops_dir, shifts_dirs)?
+    let arr: Vec<bus_comms.envelope.JsonVal> = []
+    for r in recs {
+        arr.push(recipient_to_json(r)?)
+    }
+    bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Arr(move arr))
+}
+
+// ============================================================================
+// 5. Durable Inbox (<ops_dir>/bus_inbox/<safe_cid>.jsonl)
+// ============================================================================
+
+priv fn read_jsonl_records(path: str) -> Vec<bus_comms.envelope.JsonVal> needs { std.sys.Fs, std.sys.Random } {
+    if !path_exists_safe(path) {
+        return []
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let text = match raw_opt {
+        .Some(s) => s,
+        .None => return [],
+    }
+    let records: Vec<bus_comms.envelope.JsonVal> = []
+    let lines = text.lines()
+    for line in lines {
+        let stripped = line.trim()
+        if stripped.is_empty() {
+            continue
+        }
+        let parsed_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.envelope.parse_json(stripped)
+        if parsed_opt is .Some(bus_comms.envelope.JsonVal.Obj(m)) {
+            records.push(bus_comms.envelope.JsonVal.Obj(move m))
+        }
+    }
+    records
+}
+
+priv fn extract_record_idem(rec: std.SecureMap<str, bus_comms.envelope.JsonVal>) -> str {
+    let top = bus_comms.envelope.json_get_str(rec, "idempotency_key")
+    if !top.is_empty() {
+        return top
+    }
+    if rec.get_view_str("envelope") is .Some(bus_comms.envelope.JsonVal.Obj(em)) {
+        return bus_comms.envelope.json_get_str(em, "idempotency_key")
+    }
+    ""
+}
+
+priv fn normalize_recipient_keys(recipient_keys: Vec<str>) -> Vec<str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let result: Vec<str> = []
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    for key in recipient_keys {
+        let cleaned = key.trim()
+        if !cleaned.is_empty() && !seen.contains_str(cleaned) {
+            seen.insert(cleaned.clone(), true)
+            result.push(move cleaned)
+        }
+    }
+    result
+}
+
+pub fn spool_to_inbox(
+    recipient_key: str,
+    env: bus_comms.envelope.CommsEnvelopeV1,
+    ops_dir: str,
+    reason: str,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let clean_recipient = bus_comms.envelope.redact_secret_text(recipient_key.trim(), 240u64)
+    if clean_recipient.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let eff_reason = if reason.trim().is_empty() { "offline_or_mid_rotation" } else { reason }
+    let env_val = bus_comms.envelope.envelope_to_json(env)?
+    let env_redacted = bus_comms.envelope.redact_json_value(env_val, 2000u64)?
+    let idem_key = match env_redacted {
+        bus_comms.envelope.JsonVal.Obj(em) => bus_comms.envelope.json_get_str(em, "idempotency_key"),
+        _ => "",
+    }
+
+    let inbox_path = inbox_file_path(clean_recipient, ops_dir)
+    let dir = inbox_dir_path(ops_dir)
+    if !path_exists_safe(dir) {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+
+    let existing = read_jsonl_records(inbox_path)
+    for item in existing {
+        if item is bus_comms.envelope.JsonVal.Obj(im) {
+            let existing_idem = extract_record_idem(im)
+            if !idem_key.is_empty() && existing_idem == idem_key {
+                let dup_res: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+                dup_res.insert("spooled", bus_comms.envelope.JsonVal.Bool(false))
+                dup_res.insert("duplicate", bus_comms.envelope.JsonVal.Bool(true))
+                dup_res.insert("recipient_key", bus_comms.envelope.JsonVal.Str(move clean_recipient))
+                dup_res.insert("idempotency_key", bus_comms.envelope.JsonVal.Str(move idem_key))
+                dup_res.insert("inbox_path", bus_comms.envelope.JsonVal.Str(move inbox_path))
+                return bus_comms.envelope.JsonVal.Obj(move dup_res)
+            }
+        }
+    }
+
+    let record: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    record.insert("recipient_key", bus_comms.envelope.JsonVal.Str(clean_recipient.clone()))
+    record.insert("idempotency_key", bus_comms.envelope.JsonVal.Str(idem_key.clone()))
+    record.insert("reason", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.redact_secret_text(eff_reason, 240u64)))
+    record.insert("spooled_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
+    record.insert("envelope", move env_redacted)
+
+    let out_buf = std.bytes.Bytes.new()
+    for item in existing {
+        out_buf.push_str(bus_comms.envelope.to_canonical_json(item))
+        out_buf.push_byte(10u8)
+    }
+    out_buf.push_str(bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Obj(move record)))
+    out_buf.push_byte(10u8)
+    std.sys.Fs.write_atomic(inbox_path, out_buf.view_of())?
+
+    let ok_res: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    ok_res.insert("spooled", bus_comms.envelope.JsonVal.Bool(true))
+    ok_res.insert("duplicate", bus_comms.envelope.JsonVal.Bool(false))
+    ok_res.insert("recipient_key", bus_comms.envelope.JsonVal.Str(move clean_recipient))
+    ok_res.insert("idempotency_key", bus_comms.envelope.JsonVal.Str(move idem_key))
+    ok_res.insert("inbox_path", bus_comms.envelope.JsonVal.Str(move inbox_path))
+    bus_comms.envelope.JsonVal.Obj(move ok_res)
+}
+
+pub fn list_inbox(
+    recipient_keys: Vec<str>,
+    ops_dir: str,
+) -> Vec<bus_comms.envelope.JsonVal> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let keys = normalize_recipient_keys(recipient_keys)?
+    let records: Vec<bus_comms.envelope.JsonVal> = []
+    let seen_idem: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    for key in keys {
+        let inbox_path = inbox_file_path(key, ops_dir)
+        let items = read_jsonl_records(inbox_path)
+        for item in items {
+            if item is bus_comms.envelope.JsonVal.Obj(im) {
+                let idem = extract_record_idem(im)
+                if !idem.is_empty() {
+                    if seen_idem.contains_str(idem) {
+                        continue
+                    }
+                    seen_idem.insert(idem, true)
+                }
+                records.push(item.clone())
+            }
+        }
+    }
+    records
+}
+
+pub fn drain_inbox(
+    recipient_keys: Vec<str>,
+    ops_dir: str,
+    ack: bool,
+) -> Vec<bus_comms.envelope.JsonVal> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let keys = normalize_recipient_keys(recipient_keys)?
+    let drained: Vec<bus_comms.envelope.JsonVal> = []
+    let seen_idem: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    for key in keys {
+        let inbox_path = inbox_file_path(key, ops_dir)
+        if !path_exists_safe(inbox_path) {
+            continue
+        }
+        let items = read_jsonl_records(inbox_path)
+        if ack {
+            let empty_buf = std.bytes.Bytes.new()
+            std.sys.Fs.write_atomic(inbox_path, empty_buf.view_of())?
+        }
+        for item in items {
+            if item is bus_comms.envelope.JsonVal.Obj(im) {
+                let idem = extract_record_idem(im)
+                if !idem.is_empty() {
+                    if seen_idem.contains_str(idem) {
+                        continue
+                    }
+                    seen_idem.insert(idem, true)
+                }
+                drained.push(item.clone())
+            }
+        }
+    }
+    drained
+}
+
+pub struct SessionStartArgs {
+    pub cid: str,
+    pub role: str,
+    pub slot: str,
+    pub level: str,
+}
+
+pub fn drain_inbox_for_session_start(
+    args: SessionStartArgs,
+    ops_dir: str,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let keys: Vec<str> = []
+    if !args.cid.trim().is_empty() {
+        keys.push(args.cid.trim())
+    }
+    if to_ascii_upper(args.level.trim()) == "L0" {
+        keys.push("@l0")
+    }
+    let role_trim = args.role.trim()
+    let role_low = to_ascii_lower(role_trim)
+    if role_low == "chief_of_staff" || role_low == "cos" {
+        keys.push("@cos")
+    }
+    if !role_trim.is_empty() {
+        keys.push("@role:$role_trim")
+    }
+    if !args.slot.trim().is_empty() {
+        let slot_trim = args.slot.trim()
+        keys.push("@lane:$slot_trim")
+    }
+
+    let recipient_keys = normalize_recipient_keys(keys)?
+    let records = drain_inbox(recipient_keys, ops_dir, true)?
+
+    let envelopes: Vec<bus_comms.envelope.JsonVal> = []
+    let rendered_parts: Vec<str> = []
+    for rec in records {
+        if rec is bus_comms.envelope.JsonVal.Obj(rm) {
+            let env_data: bus_comms.envelope.JsonVal = match rm.get_view_str("envelope") {
+                .Some(bus_comms.envelope.JsonVal.Obj(em)) => bus_comms.envelope.JsonVal.Obj(em.clone()),
+                _ => bus_comms.envelope.JsonVal.Obj(rm.clone()),
+            }
+            let env_opt: Option<bus_comms.envelope.CommsEnvelopeV1> = try bus_comms.envelope.envelope_from_json(env_data)
+            match env_opt {
+                .Some(env) => {
+                    rendered_parts.push(bus_comms.envelope.render_push_text(env))
+                    envelopes.push(bus_comms.envelope.envelope_to_json(env)?)
+                },
+                .None => {
+                    envelopes.push(move env_data)
+                },
+            }
+        }
+    }
+
+    let rendered_summary = std.text.join(rendered_parts, "\n---\n")
+    let count_i64 = envelopes.len().to_i64()
+    let out: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    out.insert("drained_count", bus_comms.envelope.JsonVal.Int(count_i64))
+    out.insert("envelopes", bus_comms.envelope.JsonVal.Arr(move envelopes))
+    out.insert("rendered_summary", bus_comms.envelope.JsonVal.Str(move rendered_summary))
+    out.insert("recipient_keys", str_vec_to_json_arr(recipient_keys))
+    bus_comms.envelope.JsonVal.Obj(move out)
+}

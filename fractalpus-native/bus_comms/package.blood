@@ -1,0 +1,7 @@
+Package {
+    name: "bus_comms"
+    version: "0.1.0"
+    entry: "bus_comms.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    test_caps: [.Scheduler]
+}

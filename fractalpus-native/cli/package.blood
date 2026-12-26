@@ -1,0 +1,6 @@
+Package {
+    name: "fractalpus_cli"
+    version: "0.1.0"
+    entry: "fractalpus_cli.main"
+    caps: [.Env, .Fs, .Stdio]
+}

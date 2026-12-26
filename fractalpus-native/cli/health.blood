@@ -1,0 +1,94 @@
+namespace fractalpus_cli
+
+@derive(Eq, Show, std.Json)
+priv struct VersionReceipt {
+    pub ok: bool,
+    pub binary: str,
+    pub version: str,
+    pub blood_toolchain: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct HealthReceipt {
+    pub ok: bool,
+    pub binary: str,
+    pub version: str,
+    pub blood_toolchain: str,
+    pub mode: str,
+    pub linked_modules: Vec<str>,
+    pub pending_modules: Vec<str>,
+    pub unsafe_free: bool,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CapabilitiesReceipt {
+    pub ok: bool,
+    pub binary: str,
+    pub version: str,
+    pub native_commands: Vec<str>,
+    pub fallback_commands: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct NotLinkedReceipt {
+    pub ok: bool,
+    pub status: str,
+    pub command: str,
+    pub fallback: str,
+    pub target_lane: str,
+}
+
+priv fn version_json() -> str needs {} {
+    let receipt = VersionReceipt {
+        ok: true,
+        binary: "fractalpus-native",
+        version: "0.1.0",
+        blood_toolchain: "0.0.23",
+    }
+    std.json.encode(receipt)
+}
+
+priv fn health_json() -> str needs {} {
+    let receipt = HealthReceipt {
+        ok: true,
+        binary: "fractalpus-native",
+        version: "0.1.0",
+        blood_toolchain: "0.0.23",
+        mode: "native_standalone",
+        linked_modules: ["cli"],
+        pending_modules: ["kernel", "hooks", "bus_comms", "autopilot"],
+        unsafe_free: true,
+    }
+    std.json.encode(receipt)
+}
+
+priv fn capabilities_json() -> str needs {} {
+    let receipt = CapabilitiesReceipt {
+        ok: true,
+        binary: "fractalpus-native",
+        version: "0.1.0",
+        native_commands: ["--version", "version", "health", "capabilities", "help"],
+        fallback_commands: [
+            "hook-pre",
+            "hook-post",
+            "hook-pre-invocation",
+            "status",
+            "bus",
+            "comms",
+            "autopilot",
+            "heartbeat",
+        ],
+    }
+    std.json.encode(receipt)
+}
+
+priv fn not_linked_json(cmd: str, target_lane: str) -> str needs {} {
+    let receipt = NotLinkedReceipt {
+        ok: false,
+        status: "not_yet_linked",
+        command: cmd.clone(),
+        fallback: "python",
+        target_lane: target_lane.clone(),
+    }
+    std.json.encode(receipt)
+}

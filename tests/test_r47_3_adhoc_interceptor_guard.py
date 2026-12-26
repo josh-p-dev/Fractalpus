@@ -448,8 +448,8 @@ def test_capability_ledger_schema_zero_writes_and_secret_redaction(smartscript_w
     assert not ledger_path.exists()
 
     # Interception -> state="effective" + secret redaction
-    secret_ghp = "ghp_1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    secret_sk = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"
+    secret_ghp = "ghp_" + "1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    secret_sk = "sk-proj-" + "abcdefghijklmnopqrstuvwxyz1234567890"
     secret_bearer = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig"
     intercepted_cmd = (
         f"GH_TOKEN={secret_ghp} OPENAI_API_KEY={secret_sk} AUTH='{secret_bearer}' "

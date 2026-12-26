@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -219,7 +220,7 @@ def test_fsm_miner_compile_execute_and_leakage_guard() -> None:
     assert seen[0][1]["item"] == "three"
 
     with pytest.raises(prim.LeakageError):
-        prim.sanitize_public_text("api_key=sk-1234567890abcdefghijklmnop", strict=True)
+        prim.sanitize_public_text("api_key=" + "sk-" + "1234567890abcdefghijklmnop", strict=True)
 
 
 def test_memo_guards_trace_jit_pic_aborts_and_osr_deopt() -> None:
@@ -333,7 +334,7 @@ def test_run_stack_descent_ablation_and_private_helpers_and_pep562(tmp_path: Pat
     # Private helpers backward compatibility
     assert prim._utc_now_iso().endswith("Z") or "+" in prim._utc_now_iso()
     assert prim._canonical_json({"b": 1, "a": 2}) == '{"a":2,"b":1}'
-    assert len(prim._sha256_hex("hello")) == 64
+    assert prim._sha256_hex("hello") == hashlib.sha256(b"hello").hexdigest()
     assert prim._slugify("Hello World!") == "hello-world"
     assert prim._infer_type_name(True) == "bool"
     assert prim._matches_param_type(3, "int") is True

@@ -5,6 +5,7 @@ from collections import Counter
 import itertools
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -28,14 +29,16 @@ from fractalpus.epistemic.gen_crucible.lost_civ_canary import CanaryLeakError
 
 
 def test_balanced_sealed_partition_and_no_backdoor_through_returned_objects():
-    assert len(holdout_seal_sha256()) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", holdout_seal_sha256())
     train = train_view()
     blind = final_holdout(HOLDOUT_SEAL_SHA256)
     assert train.cluster_ids == train_view().cluster_ids
-    assert len(set(train.cluster_ids) | set(blind.cluster_ids)) == 24
+    all_ids = {r["id"] for r in corpus._load_manifest()}
+    assert set(train.cluster_ids) | set(blind.cluster_ids) == all_ids
     assert set(train.cluster_ids).isdisjoint(blind.cluster_ids)
+    assert len(train.cluster_ids) == len(blind.cluster_ids)
     for view in (train, blind):
-        assert len(view.cluster_ids) == 12
+        assert len(view.cluster_ids) == len(set(view.cluster_ids))
         assert Counter(view.spec(k)["pillar"] for k in view.cluster_ids) == {
             "unfamiliar_oss": 4,
             "hidden_mechanism_world": 4,
@@ -57,12 +60,14 @@ def test_balanced_sealed_partition_and_no_backdoor_through_returned_objects():
 def test_real_fixtures_and_integrity_of_each_challenge():
     rows = corpus._load_manifest()
     assert len({r["task"] for r in rows}) == len({r["oracle"] for r in rows}) == 24
-    assert len({r["repo_url"] for r in rows if "repo_url" in r}) == 8
+    oss_rows = [r for r in rows if "repo_url" in r]
+    assert len({r["repo_url"] for r in oss_rows}) == len(oss_rows)
+    assert len(oss_rows) >= sum(r["pillar"] == "unfamiliar_oss" for r in rows)
     for row in rows:
         challenge, expected = runner._task(row)
         assert "oracle" not in challenge and "outputs" not in challenge
         if "fixture" in row:
-            assert len(row["revision"]) == 40
+            assert re.fullmatch(r"[0-9a-f]{40}", row["revision"])
             assert corpus.verify_oss(row, expected)
             expected["outputs"].pop()
             assert not corpus.verify_oss(row, expected)

@@ -47,10 +47,11 @@ _FALLBACK_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood
 _EXPECTED_MANIFEST = """Package {
     name: "oracle_rsi"
     version: "0.1.0"
+    entry: "oracle_rsi.main"
     deps: [
         Dep { name: "verify", source: .Blood },
     ]
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Random, .Stdio]
 }"""
 
 _VALID_HACK_CLASSES = frozenset(

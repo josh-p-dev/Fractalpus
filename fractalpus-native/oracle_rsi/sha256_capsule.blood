@@ -522,7 +522,7 @@ pub fn canonical_json(input_json: str) -> str fails { std.json.Bad } {
 // ProofCarryingCapsule Digest & Merkle Inclusion/Tamper Verifier
 // =========================================================================
 
-priv fn strip_utf8_bom(s: str) -> str {
+priv fn strip_utf8_bom_capsule(s: str) -> str {
     if s.len() >= 3u64 && s.byte(0u64) == 239u8 && s.byte(1u64) == 187u8 && s.byte(2u64) == 191u8 {
         let tail: view str = s[3u64..]
         return tail.to_owned()
@@ -815,7 +815,7 @@ priv fn verify_capsule_with_maps(
 /// Verify a ProofCarryingCapsule JSON object (raw or wrapped with
 /// `expected_capsule_id` / `merkle_proof`) and return a compact JSON receipt.
 pub fn verify_capsule_json(input_json: str) -> str {
-    let no_bom = strip_utf8_bom(input_json)
+    let no_bom = strip_utf8_bom_capsule(input_json)
     let cleaned = no_bom.trim()
     let .Some(root) = decode_secure_map_or_none(cleaned) else {
         return format_verify_result(false, "", "", false, false, "invalid_json_or_not_object")

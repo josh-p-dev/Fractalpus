@@ -76,7 +76,7 @@ priv fn ascii_lower(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-priv fn strip_utf8_bom(s: str) -> str {
+priv fn strip_utf8_bom_firewall(s: str) -> str {
     if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
         let tail: view str = s[3..]
         return tail.to_owned()
@@ -1246,7 +1246,7 @@ pub fn evaluate_firewall(
 }
 
 priv fn parse_json_object_secure(raw: str) -> std.SecureMap<str, std.json.Value> needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
-    let no_bom = strip_utf8_bom(raw)
+    let no_bom = strip_utf8_bom_firewall(raw)
     let cleaned = no_bom.trim()
     std.json.decode_secure_map<std.json.Value>(cleaned)?
 }
@@ -1270,7 +1270,7 @@ priv fn push_exit_code(mut out: std.bytes.Bytes, code: u64) {
     }
 }
 
-priv fn serialize_verdict_json(v: FirewallVerdict) -> str {
+priv fn serialize_firewall_verdict_json(v: FirewallVerdict) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"verdict\":")
     std.json.push_str(mut out, v.verdict)
@@ -1331,7 +1331,7 @@ pub fn evaluate_firewall_json(input_json: str) -> str needs { std.sys.Random } {
                 severity: "critical",
             }],
         }
-        return serialize_verdict_json(bad)
+        return serialize_firewall_verdict_json(bad)
     }
 
     let before_source = map_get_str(root, "before_source")
@@ -1339,5 +1339,5 @@ pub fn evaluate_firewall_json(input_json: str) -> str needs { std.sys.Random } {
     let diff_text = map_get_str(root, "diff_text")
     let target_path = map_get_str(root, "target_path")
     let verdict = evaluate_firewall(before_source, after_source, diff_text, target_path)
-    serialize_verdict_json(verdict)
+    serialize_firewall_verdict_json(verdict)
 }

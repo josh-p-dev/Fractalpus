@@ -179,7 +179,7 @@ pub fn PairedBettingMartingale.mean_delta(p: PairedBettingMartingale) -> f64 {
     }
 }
 
-priv fn serialize_verdict_json(
+priv fn serialize_oracle_verdict_json(
     decision: OracleDecision,
     e_value_latency: f64,
     e_value_rss: f64,
@@ -237,7 +237,7 @@ priv fn build_verdict(
     samples: u64,
     reason: str,
 ) -> OracleVerdict {
-    let json = serialize_verdict_json(
+    let json = serialize_oracle_verdict_json(
         decision,
         e_value_latency,
         e_value_rss,
@@ -269,7 +269,7 @@ priv fn build_verdict(
 }
 
 priv fn reject_json(reason: str) -> str {
-    serialize_verdict_json(
+    serialize_oracle_verdict_json(
         .Reject,
         1.0,
         1.0,
@@ -511,7 +511,7 @@ pub fn evaluate_oracle(receipts: Vec<PairedReceipt>, config: OracleConfig) -> Or
     )
 }
 
-priv fn strip_utf8_bom(s: str) -> str {
+priv fn strip_utf8_bom_oracle(s: str) -> str {
     if s.len() >= 3u64 && s.byte(0u64) == 239 && s.byte(1u64) == 187 && s.byte(2u64) == 191 {
         let tail: view str = s[3u64..]
         return tail.to_owned()
@@ -673,7 +673,7 @@ priv fn parse_receipt_map(m: std.SecureMap<str, std.json.Value>) -> Option<Paire
 }
 
 pub fn evaluate_oracle_json(input_json: str) -> str needs { std.sys.Random } {
-    let no_bom = strip_utf8_bom(input_json)
+    let no_bom = strip_utf8_bom_oracle(input_json)
     let cleaned = no_bom.trim()
     if cleaned.is_empty() {
         return reject_json("empty_input_json")

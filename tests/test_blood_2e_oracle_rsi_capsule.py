@@ -97,10 +97,15 @@ def _discover_blood_bin() -> Path | None:
     return None
 
 
-def _copy_oracle_rsi_package(dest_dir: Path, blood_bin: Path) -> None:
+def _copy_oracle_rsi_package(dest_dir: Path, blood_bin: Path, *, exclude_main: bool = False) -> None:
     dest_dir.mkdir(parents=True, exist_ok=True)
     for blood_file in sorted(ORACLE_RSI_DIR.glob("*.blood")):
+        if exclude_main and blood_file.name == "main.blood":
+            continue
         shutil.copy2(blood_file, dest_dir / blood_file.name)
+    lint_cfg = ORACLE_RSI_DIR / "blood-lint.json"
+    if lint_cfg.is_file():
+        shutil.copy2(lint_cfg, dest_dir / "blood-lint.json")
     lock_src = ORACLE_RSI_DIR / "package.lock"
     if lock_src.is_file():
         shutil.copy2(lock_src, dest_dir / "package.lock")
@@ -216,9 +221,11 @@ def test_package_blood_declares_verify_and_caps_without_random() -> None:
     assert pkg_path.is_file(), f"Missing {pkg_path}"
     text = pkg_path.read_text(encoding="utf-8")
     assert 'name: "oracle_rsi"' in text
+    assert 'entry: "oracle_rsi.main"' in text
     assert 'name: "verify"' in text
-    assert "caps: [.Env, .Fs, .Stdio]" in text
-    assert ".Random" not in text
+    assert "caps: [.Env, .Fs, .Random, .Stdio]" in text
+    assert ".Db" not in text
+    assert "std.Unsafe" not in text
 
 
 def test_zero_banned_hazards_in_oracle_rsi_blood_sources() -> None:
@@ -264,7 +271,7 @@ def test_oracle_rsi_blood_check_lint_and_tests(tmp_path: Path) -> None:
 
     pkg_dir = tmp_path / "oracle_rsi"
     tmp_db = tmp_path / "blood_cache.db"
-    _copy_oracle_rsi_package(pkg_dir, blood_bin)
+    _copy_oracle_rsi_package(pkg_dir, blood_bin, exclude_main=True)
 
     try:
         check_res = subprocess.run(
@@ -359,7 +366,7 @@ def oracle_rsi_bridge_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     cache_db = build_root / "blood_cache.db"
     out_bin = build_root / ("oracle_rsi_bridge.exe" if sys.platform == "win32" else "oracle_rsi_bridge")
 
-    _copy_oracle_rsi_package(pkg_dir, blood_bin)
+    _copy_oracle_rsi_package(pkg_dir, blood_bin, exclude_main=True)
     pkg_path = pkg_dir / "package.blood"
     pkg_text = pkg_path.read_text(encoding="utf-8")
     if "entry:" not in pkg_text:

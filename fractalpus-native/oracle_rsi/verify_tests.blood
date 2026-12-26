@@ -24,19 +24,19 @@ test "oracle e-value non-negativity and zero-regression soundness proved exhaust
     let Option.Some(s_reg) = verify.Model.step(clean, s3, OracleVerifyAct.TriggerRegression) else { assert false; return }
     assert verify.Model.step(clean, s_reg, OracleVerifyAct.EvaluatePromote) is Option.None
     let Option.Some(s_reg_rej) = verify.Model.step(clean, s_reg, OracleVerifyAct.EvaluateReject) else { assert false; return }
-    assert s_reg_rej.decision is OracleDecision.Reject
+    assert s_reg_rej.decision is VerifyOracleDecision.Reject
     assert verify.Model.step(clean, s_reg_rej, OracleVerifyAct.EvaluatePromote) is Option.None
 
     // Step check: parity failure permanently blocks promotion and forces Reject.
     let Option.Some(s_par) = verify.Model.step(clean, s3, OracleVerifyAct.TriggerParityFailure) else { assert false; return }
     assert verify.Model.step(clean, s_par, OracleVerifyAct.EvaluatePromote) is Option.None
     let Option.Some(s_par_rej) = verify.Model.step(clean, s_par, OracleVerifyAct.EvaluateReject) else { assert false; return }
-    assert s_par_rej.decision is OracleDecision.Reject
+    assert s_par_rej.decision is VerifyOracleDecision.Reject
     assert verify.Model.step(clean, s_par_rej, OracleVerifyAct.EvaluatePromote) is Option.None
 
     // Step check: clean threshold + Pareto dominance allows Promote.
     let Option.Some(s_ok) = verify.Model.step(clean, s3, OracleVerifyAct.EvaluatePromote) else { assert false; return }
-    assert s_ok.decision is OracleDecision.Promote
+    assert s_ok.decision is VerifyOracleDecision.Promote
 }
 
 test "firewall fail-closed invariant blocks all 5 dgm reward hacks exhaustively" {

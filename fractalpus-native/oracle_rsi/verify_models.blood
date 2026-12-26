@@ -4,7 +4,7 @@ namespace oracle_rsi
 // fail-closed blocking, and ProofCarryingCapsule tamper rejection.
 
 @derive(Copy, Eq, Hash, Show)
-pub enum OracleDecision {
+pub enum VerifyOracleDecision {
     Pending,
     Promote,
     Reject,
@@ -16,7 +16,7 @@ pub struct OracleVerifyState {
     pub correctness_regressions: u64,
     pub parity_failures: u64,
     pub pareto_dominates: bool,
-    pub decision: OracleDecision,
+    pub decision: VerifyOracleDecision,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -45,7 +45,7 @@ priv fn oracle_init_state() -> OracleVerifyState {
         correctness_regressions: 0u64,
         parity_failures: 0u64,
         pareto_dominates: false,
-        decision: OracleDecision.Pending,
+        decision: VerifyOracleDecision.Pending,
     }
 }
 
@@ -54,7 +54,7 @@ priv fn oracle_can_promote_clean(s: OracleVerifyState) -> bool {
 }
 
 priv fn oracle_can_promote(m: OracleVerifyModel, s: OracleVerifyState) -> bool {
-    if !(s.decision is OracleDecision.Pending) {
+    if !(s.decision is VerifyOracleDecision.Pending) {
         return false
     }
     if oracle_can_promote_clean(s) {
@@ -91,7 +91,7 @@ impl verify.Model<OracleVerifyState, OracleVerifyAct> for OracleVerifyModel {
     }
 
     fn actions(m: Self, s: OracleVerifyState, mut out: Vec<OracleVerifyAct>) {
-        if !(s.decision is OracleDecision.Pending) {
+        if !(s.decision is VerifyOracleDecision.Pending) {
             return
         }
         if s.e_scaled > 1i64 {
@@ -121,7 +121,7 @@ impl verify.Model<OracleVerifyState, OracleVerifyAct> for OracleVerifyModel {
     }
 
     fn step(m: Self, s: OracleVerifyState, a: OracleVerifyAct) -> Option<OracleVerifyState> {
-        if !(s.decision is OracleDecision.Pending) {
+        if !(s.decision is VerifyOracleDecision.Pending) {
             return Option<OracleVerifyState>.None
         }
         match a {
@@ -222,7 +222,7 @@ impl verify.Model<OracleVerifyState, OracleVerifyAct> for OracleVerifyModel {
                     correctness_regressions: s.correctness_regressions,
                     parity_failures: s.parity_failures,
                     pareto_dominates: s.pareto_dominates,
-                    decision: OracleDecision.Promote,
+                    decision: VerifyOracleDecision.Promote,
                 })
             },
             OracleVerifyAct.EvaluateReject => {
@@ -231,7 +231,7 @@ impl verify.Model<OracleVerifyState, OracleVerifyAct> for OracleVerifyModel {
                     correctness_regressions: s.correctness_regressions,
                     parity_failures: s.parity_failures,
                     pareto_dominates: s.pareto_dominates,
-                    decision: OracleDecision.Reject,
+                    decision: VerifyOracleDecision.Reject,
                 })
             },
         }
@@ -241,10 +241,10 @@ impl verify.Model<OracleVerifyState, OracleVerifyAct> for OracleVerifyModel {
         if s.e_scaled <= 0i64 {
             broken.push(verify.FailureId.invariant("oracle", .Custom("evalue_zero_underflow")))
         }
-        if (s.decision is OracleDecision.Promote) && (s.correctness_regressions > 0u64 || s.parity_failures > 0u64 || !s.pareto_dominates) {
+        if (s.decision is VerifyOracleDecision.Promote) && (s.correctness_regressions > 0u64 || s.parity_failures > 0u64 || !s.pareto_dominates) {
             broken.push(verify.FailureId.invariant("oracle", .Custom("regression_promote_bypass")))
         }
-        if (s.decision is OracleDecision.Promote) && s.e_scaled < 20i64 {
+        if (s.decision is VerifyOracleDecision.Promote) && s.e_scaled < 20i64 {
             broken.push(verify.FailureId.invariant("oracle", .Custom("below_threshold_promote")))
         }
     }

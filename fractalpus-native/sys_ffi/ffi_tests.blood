@@ -765,9 +765,10 @@ test "live_spawn_breakaway_linux" {
                 return
             }
             if mode == "kill_mid" {
-                // Interrupted PID handoff: mid publishes PID then dies before _exit(0).
-                // Parent rejects mid's non-zero exit and closes go_pipe[1] without 'G',
-                // so grand MUST exit without execve (zero unreported orphan).
+                // Interrupted PID handoff: mid completes ALL writes (including PID) and
+                // its intended _exit(0) is intercepted to _exit(99). Parent rejects mid's
+                // non-zero exit and closes go_sock[1] without 'G'; grand closes foreign
+                // O_CLOEXEC fds before waiting on go_fd and exits without execve.
                 let res = try spawn_breakaway(
                     "/bin/sh",
                     ["-c", "printf 'ORPHAN' > \"$$1\"", "_", report_path.clone()],
@@ -776,6 +777,19 @@ test "live_spawn_breakaway_linux" {
                 assert res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 10 })
                 assert !(std.sys.Fs.exists(report_path) ?? true)
                 std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("KILL_MID_OK"))?
+                return
+            }
+            if mode == "grand_dies_early" {
+                // Premature grandchild death under SIGPIPE=SIG_DFL: grand dies before parent
+                // sends 'G' on go_sock[1]; parent MUST survive (no SIGPIPE) and return EPIPE (32).
+                let res = try spawn_breakaway(
+                    "/bin/sh",
+                    ["-c", "printf 'ORPHAN' > \"$$1\"", "_", report_path.clone()],
+                    probe_cwd,
+                )
+                assert res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 32 })
+                assert !(std.sys.Fs.exists(report_path) ?? true)
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("GRAND_EARLY_EPIPE"))?
                 return
             }
             if mode == "sigchld_ign" {
@@ -933,11 +947,14 @@ exec "$$exe" $${1+"$$@"}
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/if_alg.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void *(*real_dlopen)(const char *, int) = NULL;
@@ -945,17 +962,21 @@ static int (*real_socket)(int, int, int) = NULL;
 static int (*real_bind)(int, const struct sockaddr *, socklen_t) = NULL;
 static int (*real_accept4)(int, struct sockaddr *, socklen_t *, int) = NULL;
 static ssize_t (*real_send)(int, const void *, size_t, int) = NULL;
+static ssize_t (*real_read)(int, void *, size_t) = NULL;
 static int (*real_close)(int) = NULL;
 static pid_t (*real_setsid)(void) = NULL;
 static pid_t (*real_fork)(void) = NULL;
-static ssize_t (*real_write)(int, const void *, size_t) = NULL;
+static void (*real_exit)(int) = NULL;
 
 static int g_block_libcrypto = 0;
 static int g_short_send = 0;
 static int g_neg_send = 0;
 static int g_kill_mid = 0;
+static int g_grand_dies_early = 0;
 static int g_in_mid = 0;
+static int g_in_grand = 0;
 static int g_after_grand_fork = 0;
+static int g_foreign_cloexec_fd = -1;
 static int g_fake_tfm = -1;
 static int g_fake_op = -1;
 static int g_fake_peer = -1;
@@ -972,16 +993,30 @@ static void fp_preload_init(void) {
     load_sym("bind", &real_bind);
     load_sym("accept4", &real_accept4);
     load_sym("send", &real_send);
+    load_sym("read", &real_read);
     load_sym("close", &real_close);
     load_sym("setsid", &real_setsid);
     load_sym("fork", &real_fork);
-    load_sym("write", &real_write);
+    load_sym("_exit", &real_exit);
     const char *m = getenv("FP_SYS_FFI_PROBE_MODE");
     if (m) {
         g_kill_mid = (strcmp(m, "kill_mid") == 0);
+        g_grand_dies_early = (strcmp(m, "grand_dies_early") == 0);
         g_short_send = (strcmp(m, "af_alg_short_send") == 0);
         g_neg_send = (strcmp(m, "af_alg_neg_send") == 0);
         g_block_libcrypto = (g_short_send || g_neg_send || strcmp(m, "af_alg_ok") == 0);
+    }
+    if (g_grand_dies_early) {
+        signal(SIGPIPE, SIG_DFL);
+    }
+    if (g_kill_mid) {
+        /* Open an O_CLOEXEC socket simulating another concurrent launch's go_sock[1];
+           grand MUST have closed it before blocking on read(go_fd, ..., 1). */
+        int sp[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0) {
+            real_close(sp[0]);
+            g_foreign_cloexec_fd = sp[1];
+        }
     }
 }
 
@@ -1044,6 +1079,19 @@ ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
     return real_send(sockfd, buf, len, flags);
 }
 
+ssize_t read(int fd, void *buf, size_t count) {
+    if (!real_read) load_sym("read", &real_read);
+    if (g_kill_mid && g_in_grand && count == 1 && g_foreign_cloexec_fd >= 0) {
+        /* If another concurrent launch's O_CLOEXEC writer fd is still open when grand
+           blocks on go_fd, overlapping forks can deadlock: fail immediately with EBADFD. */
+        if (fcntl(g_foreign_cloexec_fd, F_GETFD) != -1) {
+            errno = EBUSY;
+            return -1;
+        }
+    }
+    return real_read(fd, buf, count);
+}
+
 int close(int fd) {
     if (!real_close) load_sym("close", &real_close);
     if (fd >= 0 && fd == g_fake_tfm) g_fake_tfm = -1;
@@ -1067,24 +1115,33 @@ pid_t setsid(void) {
 
 pid_t fork(void) {
     if (!real_fork) load_sym("fork", &real_fork);
+    int was_mid = g_in_mid;
     pid_t r = real_fork();
     if (r == 0) {
         g_in_mid = 0;
         g_after_grand_fork = 0;
-    } else if (g_in_mid && r > 0) {
+        if (was_mid) {
+            g_in_grand = 1;
+            if (g_grand_dies_early) {
+                real_exit(88);
+            }
+        }
+    } else if (was_mid && r > 0) {
         g_after_grand_fork = 1;
+        if (g_grand_dies_early) {
+            while (waitpid(r, NULL, 0) < 0 && errno == EINTR) {}
+        }
     }
     return r;
 }
 
-ssize_t write(int fd, const void *buf, size_t count) {
-    if (!real_write) load_sym("write", &real_write);
-    if (g_kill_mid && g_in_mid && g_after_grand_fork && count == 4) {
-        /* Publish gpid to pid_pipe[1], then die before _exit(0). */
-        (void)real_write(fd, buf, count);
-        _exit(99);
+void _exit(int status) {
+    if (!real_exit) load_sym("_exit", &real_exit);
+    if (g_kill_mid && g_in_mid && g_after_grand_fork && status == 0) {
+        /* Intercept mid's final _exit(0) AFTER all writes (including PID publication). */
+        real_exit(99);
     }
-    return real_write(fd, buf, count);
+    real_exit(status);
 }
 """
         std.sys.write_text(preload_c, preload_src)?
@@ -1095,6 +1152,8 @@ ssize_t write(int fd, const void *buf, size_t count) {
         let af_neg_out = td.join("af_alg_neg.txt")?
         let kill_mid_marker = td.join("kill_mid_orphan.marker")?
         let kill_mid_out = td.join("kill_mid_ok.txt")?
+        let grand_early_marker = td.join("grand_early_orphan.marker")?
+        let grand_early_out = td.join("grand_early_ok.txt")?
         let fault_driver = td.join("linux_fault_driver.sh")?
         let fault_src = """
 #!/bin/sh
@@ -1110,7 +1169,9 @@ af_neg_out="$$8"
 km_marker="$$9"
 shift 9
 km_out="$$1"
-shift 1
+ge_marker="$$2"
+ge_out="$$3"
+shift 3
 cc_bin=""
 for cand in "$${CC:-}" cc gcc clang; do
   if [ -n "$$cand" ] && command -v "$$cand" >/dev/null 2>&1; then
@@ -1126,6 +1187,8 @@ LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_neg_send FP_SYS_FFI_PROBE_CWD="$$
 LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=kill_mid FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$km_marker" FP_SYS_FFI_PROBE_OUT="$$km_out" "$$exe" $${1+"$$@"}
 sleep 0.2
 [ ! -e "$$km_marker" ]
+LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=grand_dies_early FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$ge_marker" FP_SYS_FFI_PROBE_OUT="$$ge_out" "$$exe" $${1+"$$@"}
+[ ! -e "$$ge_marker" ]
 """
         std.sys.write_text(fault_driver, fault_src)?
         let fault_cmd = std.sys.command("/bin/sh")
@@ -1140,6 +1203,8 @@ sleep 0.2
         fault_cmd.args.push(af_neg_out.clone())
         fault_cmd.args.push(kill_mid_marker)
         fault_cmd.args.push(kill_mid_out.clone())
+        fault_cmd.args.push(grand_early_marker)
+        fault_cmd.args.push(grand_early_out.clone())
         for i in 0..orig_args.len() {
             fault_cmd.args.push(orig_args[i].clone())
         }
@@ -1149,6 +1214,7 @@ sleep 0.2
         assert (std.sys.Fs.read_text(af_short_out)?).trim() == "SHORT_SEND_EIO"
         assert (std.sys.Fs.read_text(af_neg_out)?).trim() == "NEG_SEND_EPIPE"
         assert (std.sys.Fs.read_text(kill_mid_out)?).trim() == "KILL_MID_OK"
+        assert (std.sys.Fs.read_text(grand_early_out)?).trim() == "GRAND_EARLY_EPIPE"
 
         // Direct execve without implicit /bin/sh fallback: executable text lacking #! fails ENOEXEC (8).
         let no_shebang = td.join("no_shebang_script")?

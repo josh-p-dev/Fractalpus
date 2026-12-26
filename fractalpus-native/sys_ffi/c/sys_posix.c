@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -20,7 +21,6 @@
 
 #if defined(__linux__)
 #include <linux/if_alg.h>
-#include <sys/socket.h>
 #include <sys/syscall.h>
 #endif
 
@@ -86,6 +86,54 @@ static int make_cloexec_pipe(int p[2]) {
     }
     return 0;
 #endif
+}
+
+static int make_cloexec_sockpair(int sv[2]) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    return socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv);
+#else
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    if (set_cloexec(sv[0]) != 0 || set_cloexec(sv[1]) != 0) {
+        int saved = errno;
+        close(sv[0]);
+        close(sv[1]);
+        sv[0] = -1;
+        sv[1] = -1;
+        errno = saved;
+        return -1;
+    }
+#if defined(SO_NOSIGPIPE)
+    int one = 1;
+    if (setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+        int saved = errno;
+        close(sv[0]);
+        close(sv[1]);
+        sv[0] = -1;
+        sv[1] = -1;
+        errno = saved;
+        return -1;
+    }
+#endif
+    return 0;
+#endif
+}
+
+static int send_go_byte(int fd) {
+    uint8_t go = 'G';
+    int flags = 0;
+#if defined(MSG_NOSIGNAL)
+    flags = MSG_NOSIGNAL;
+#endif
+    for (;;) {
+        ssize_t w = send(fd, &go, sizeof(go), flags);
+        if (w == (ssize_t)sizeof(go)) return 0;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        errno = EIO;
+        return -1;
+    }
 }
 
 static ssize_t read_exact(int fd, void *dst, size_t n) {
@@ -169,7 +217,7 @@ static int parse_fd_name(const char *name) {
     return val;
 }
 
-static int close_fds_via_proc_self_fd(int keep_fd) {
+static int close_fds_via_proc_self_fd_keep2(int keep_a, int keep_b) {
     int dir_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir_fd < 0) return -1;
     union {
@@ -197,7 +245,7 @@ static int close_fds_via_proc_self_fd(int keep_fd) {
                 if (reclen < name_off + 1 || bpos + (long)reclen > nread) break;
                 const char *dname = buf.bytes + bpos + name_off;
                 int fd = parse_fd_name(dname);
-                if (fd > STDERR_FILENO && fd != keep_fd && fd != dir_fd) {
+                if (fd > STDERR_FILENO && fd != keep_a && fd != keep_b && fd != dir_fd) {
                     if (batch_len == sizeof(batch) / sizeof(batch[0])) {
                         for (size_t i = 0; i < batch_len; ++i) {
                             if (close(batch[i]) == 0) closed_any = 1;
@@ -223,23 +271,30 @@ static int close_fds_via_proc_self_fd(int keep_fd) {
 }
 #endif
 
-static void close_unrelated_fds(int keep_fd, int max_fd) {
+static void close_unrelated_fds_keep2(int keep_a, int keep_b, int max_fd) {
+    int lo = (keep_a < keep_b) ? keep_a : keep_b;
+    int hi = (keep_a < keep_b) ? keep_b : keep_a;
 #if defined(__linux__) && defined(SYS_close_range)
     int ok = 1;
-    if (keep_fd > STDERR_FILENO + 1) {
-        if (syscall(SYS_close_range, (unsigned)(STDERR_FILENO + 1), (unsigned)(keep_fd - 1), 0) != 0) {
+    if (lo > STDERR_FILENO + 1) {
+        if (syscall(SYS_close_range, (unsigned)(STDERR_FILENO + 1), (unsigned)(lo - 1), 0) != 0) {
             ok = 0;
         }
     }
-    if (ok && keep_fd < INT_MAX) {
-        if (syscall(SYS_close_range, (unsigned)(keep_fd + 1), ~0U, 0) != 0) {
+    if (ok && hi > lo + 1) {
+        if (syscall(SYS_close_range, (unsigned)(lo + 1), (unsigned)(hi - 1), 0) != 0) {
+            ok = 0;
+        }
+    }
+    if (ok && hi < INT_MAX) {
+        if (syscall(SYS_close_range, (unsigned)(hi + 1), ~0U, 0) != 0) {
             ok = 0;
         }
     }
     if (ok) return;
 #endif
 #if defined(__linux__) && defined(SYS_getdents64)
-    if (close_fds_via_proc_self_fd(keep_fd) == 0) return;
+    if (close_fds_via_proc_self_fd_keep2(keep_a, keep_b) == 0) return;
 #endif
 #if defined(__APPLE__)
     {
@@ -256,7 +311,7 @@ static void close_unrelated_fds(int keep_fd, int max_fd) {
             int closed_any = 0;
             for (int i = 0; i < count; ++i) {
                 int fd = fds[i].proc_fd;
-                if (fd > STDERR_FILENO && fd != keep_fd) {
+                if (fd > STDERR_FILENO && fd != keep_a && fd != keep_b) {
                     if (close(fd) == 0) closed_any = 1;
                 }
             }
@@ -271,7 +326,7 @@ static void close_unrelated_fds(int keep_fd, int max_fd) {
     }
 #endif
     for (int fd = STDERR_FILENO + 1; fd < max_fd; ++fd) {
-        if (fd != keep_fd) close(fd);
+        if (fd != keep_a && fd != keep_b) close(fd);
     }
 }
 
@@ -384,13 +439,13 @@ int32_t fp_sys_spawn_breakaway(
     int max_fd = compute_max_fd_before_fork();
     int pid_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
-    int go_pipe[2] = {-1, -1};
+    int go_sock[2] = {-1, -1};
 #if !(defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
     pthread_mutex_lock(&g_spawn_pipe_lock);
 #endif
     if (make_cloexec_pipe(pid_pipe) != 0 ||
         make_cloexec_pipe(err_pipe) != 0 ||
-        make_cloexec_pipe(go_pipe) != 0) {
+        make_cloexec_sockpair(go_sock) != 0) {
         int saved = errno;
 #if !(defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
         pthread_mutex_unlock(&g_spawn_pipe_lock);
@@ -403,7 +458,7 @@ int32_t fp_sys_spawn_breakaway(
         for (int i = 0; i < 2; ++i) {
             if (pid_pipe[i] >= 0) close(pid_pipe[i]);
             if (err_pipe[i] >= 0) close(err_pipe[i]);
-            if (go_pipe[i] >= 0) close(go_pipe[i]);
+            if (go_sock[i] >= 0) close(go_sock[i]);
         }
         return -1;
     }
@@ -423,29 +478,29 @@ int32_t fp_sys_spawn_breakaway(
         free(cwd);
         close(pid_pipe[0]); close(pid_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
-        close(go_pipe[0]); close(go_pipe[1]);
+        close(go_sock[0]); close(go_sock[1]);
         return -1;
     }
     if (mid == 0) {
         close(pid_pipe[0]);
         close(err_pipe[0]);
-        close(go_pipe[1]);
+        close(go_sock[1]);
         if (setsid() < 0) {
-            close(go_pipe[0]);
+            close(go_sock[0]);
             report_err_and_exit(err_pipe[1], errno);
         }
         if (cwd && chdir(cwd) != 0) {
-            close(go_pipe[0]);
+            close(go_sock[0]);
             report_err_and_exit(err_pipe[1], errno);
         }
         pid_t grand = fork();
         if (grand < 0) {
             int e = errno;
-            close(go_pipe[0]);
+            close(go_sock[0]);
             report_err_and_exit(err_pipe[1], e);
         }
         if (grand > 0) {
-            close(go_pipe[0]);
+            close(go_sock[0]);
             if ((uint64_t)grand > UINT32_MAX) {
                 report_err_and_exit(err_pipe[1], EOVERFLOW);
             }
@@ -456,26 +511,33 @@ int32_t fp_sys_spawn_breakaway(
             _exit(0);
         }
         close(pid_pipe[1]);
-        /* Wait for parent to accept mid's status + PID and release 'G' on go_pipe.
-           If parent rejects mid (e.g. mid dies before _exit(0)), parent closes
-           go_pipe[1] without writing 'G', so grand exits here without execve. */
-        uint8_t go = 0;
-        ssize_t rn_go = read_exact(go_pipe[0], &go, sizeof(go));
-        int go_err = (rn_go < 0) ? errno : 0;
-        close(go_pipe[0]);
-        if (rn_go != (ssize_t)sizeof(go) || go != 'G') {
-            report_err_and_exit(err_pipe[1], go_err ? go_err : ECHILD);
-        }
         int err_fd = err_pipe[1];
+        int go_fd = go_sock[0];
         if (err_fd <= STDERR_FILENO) {
             int moved = fcntl(err_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-            if (moved < 0) report_err_and_exit(err_fd, errno);
+            if (moved < 0) {
+                int e = errno;
+                close(go_fd);
+                report_err_and_exit(err_fd, e);
+            }
             close(err_fd);
             err_fd = moved;
         }
+        if (go_fd <= STDERR_FILENO) {
+            int moved = fcntl(go_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (moved < 0) {
+                int e = errno;
+                close(go_fd);
+                report_err_and_exit(err_fd, e);
+            }
+            close(go_fd);
+            go_fd = moved;
+        }
         int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (devnull < 0) {
-            report_err_and_exit(err_fd, errno);
+            int e = errno;
+            close(go_fd);
+            report_err_and_exit(err_fd, e);
         }
         /* Ensure devnull > STDERR_FILENO so dup2(devnull, 0/1/2) is never a no-op
            that preserves O_CLOEXEC when standard streams were initially closed. */
@@ -484,6 +546,7 @@ int32_t fp_sys_spawn_breakaway(
             if (moved < 0) {
                 int e = errno;
                 close(devnull);
+                close(go_fd);
                 report_err_and_exit(err_fd, e);
             }
             close(devnull);
@@ -494,10 +557,23 @@ int32_t fp_sys_spawn_breakaway(
             dup2(devnull, STDERR_FILENO) < 0) {
             int e = errno;
             close(devnull);
+            close(go_fd);
             report_err_and_exit(err_fd, e);
         }
         close(devnull);
-        close_unrelated_fds(err_fd, max_fd);
+        /* Close ALL unrelated descriptors (including any concurrent thread's go_sock[1])
+           BEFORE blocking on go_fd so overlapping forks can never form a writer cycle. */
+        close_unrelated_fds_keep2(err_fd, go_fd, max_fd);
+        /* Wait for parent to accept mid's status + PID and send 'G' on go_sock.
+           If parent rejects mid (e.g. mid dies before _exit(0)), parent closes
+           go_sock[1] without sending 'G', so grand exits here without execve. */
+        uint8_t go = 0;
+        ssize_t rn_go = read_exact(go_fd, &go, sizeof(go));
+        int go_err = (rn_go < 0) ? errno : 0;
+        close(go_fd);
+        if (rn_go != (ssize_t)sizeof(go) || go != 'G') {
+            report_err_and_exit(err_fd, go_err ? go_err : ECHILD);
+        }
         /* Direct execve without implicit /bin/sh fallback: executable text files
            lacking a #! shebang fail explicitly with ENOEXEC. */
         if (!path_copy) {
@@ -546,7 +622,7 @@ int32_t fp_sys_spawn_breakaway(
     }
     close(pid_pipe[1]);
     close(err_pipe[1]);
-    close(go_pipe[0]);
+    close(go_sock[0]);
     int st = 0;
     pid_t wrc = -1;
     do {
@@ -578,13 +654,12 @@ int32_t fp_sys_spawn_breakaway(
     }
 
     if (mid_ok) {
-        uint8_t go = 'G';
-        if (write_exact(go_pipe[1], &go, sizeof(go)) != 0) {
+        if (send_go_byte(go_sock[1]) != 0) {
             mid_ok = 0;
             pre_err = errno ? errno : EIO;
         }
     }
-    close(go_pipe[1]);
+    close(go_sock[1]);
 
     int child_err = 0;
     ssize_t rn_err = read_exact(err_pipe[0], &child_err, sizeof(child_err));

@@ -160,6 +160,7 @@ class WorkflowGenConfig:
     fail_on_warn: bool = False
     install_spec: str = "fractalpus"
     workflow_name: str = "Fractalpus Guard & Self-Healing Triage"
+    verify_proof_capsules: bool = False
 
 
 def generate_gh_actions_workflow(config: WorkflowGenConfig | None = None) -> str:
@@ -240,6 +241,28 @@ def generate_gh_actions_workflow(config: WorkflowGenConfig | None = None) -> str
             "          else",
             '            echo "check_public_hygiene.py not present in consumer repo; skipping local script"',
             "          fi",
+        ]
+    )
+
+    if cfg.verify_proof_capsules:
+        lines.extend(
+            [
+                "",
+                "      - name: Verify Proof-Carrying Capsules, Cartridges & Release SHA256SUMS",
+                "        run: |",
+                "          set -euo pipefail",
+                "          if [ -f SHA256SUMS.txt ]; then",
+                "            sha256sum -c SHA256SUMS.txt",
+                "          fi",
+                "          while IFS= read -r -d '' bundle; do",
+                '            python -B -m fractalpus.cartridges verify "$bundle" --max-ms 50',
+                "          done < <(find . -maxdepth 4 -type f -name '*.fractalpus-cartridge.json' -print0 | sort -z)",
+                "          python -B -c \"import json, pathlib, sys; from fractalpus.federated_tablets import verify_downstream_activation_gate; paths = sorted(set(list(pathlib.Path('.').glob('release-proof-capsule*.json')) + list(pathlib.Path('.ops/proof_capsules').glob('*.json')))); failed = [str(p) for p in paths if not (lambda r: bool(r.get('allowed', False)) if isinstance(r, dict) else bool(getattr(r, 'allowed', False)))(verify_downstream_activation_gate(json.loads(p.read_text(encoding='utf-8'))))]; sys.exit(1 if failed else 0)\"",
+            ]
+        )
+
+    lines.extend(
+        [
             "",
             "      - name: Upload Doctor Report Artifact",
             "        if: always()",

@@ -1,0 +1,233 @@
+"""CLI parser and entrypoint for Fractalpus GitHub board management."""
+from __future__ import annotations
+
+import argparse
+import sys
+
+from ._common import VALID_STATUSES, _facade_attr
+from .audit_and_pr import VALID_CLOSING_KEYWORDS, cmd_audit, cmd_pr_closes
+from .drift_helpers import cmd_board
+from .lifecycle import (
+    cmd_bootstrap,
+    cmd_close,
+    cmd_comment,
+    cmd_create,
+    cmd_transition,
+)
+from .project_roadmap import cmd_milestone, cmd_project_sync, cmd_roadmap_export
+from .relations_and_leases import VALID_RELATION_KINDS, cmd_relate
+from .subissues import cmd_link
+from .wave_plan import cmd_apply_plan
+
+__all__ = ["_build_parser", "main"]
+
+
+def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    if prog is not None:
+        resolved_prog: str | None = prog
+    else:
+        raw_argv0 = (sys.argv[0] or "") if sys.argv else ""
+        base_name = raw_argv0.strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip()
+        base_lower = base_name.lower()
+        if (
+            base_lower in ("fractalpus", "fractalpus.exe", "fractalpus_cli.py")
+            or base_lower.startswith("fractalpus board")
+        ):
+            resolved_prog = "fractalpus board"
+        else:
+            resolved_prog = None
+    ap = argparse.ArgumentParser(
+        prog=resolved_prog,
+        description="Fractalpus Jira-Grade GitHub Epic & Ticket CLI",
+    )
+    ap.add_argument("--self-test", action="store_true")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_boot = sub.add_parser(
+        "bootstrap",
+        aliases=["bootstrap-labels"],
+        help="Idempotently stamp Jira-style labels on GitHub repo",
+    )
+    p_boot.add_argument("-R", "--repo", default="")
+    p_boot.set_defaults(func=cmd_bootstrap)
+
+    p_create = sub.add_parser("create", help="Create Epic or Ticket and optionally link as native sub-issue")
+    p_create.add_argument("-R", "--repo", default="")
+    p_create.add_argument("--title", default="")
+    p_create.add_argument("--title-file", default="")
+    p_create.add_argument("--body", default="")
+    p_create.add_argument("--body-file", default="")
+    p_create.add_argument("--milestone", default="")
+    p_create.add_argument("--label", action="append", default=[])
+    p_create.add_argument("--epic", type=int, default=0, help="Parent Epic issue number to link via addSubIssue")
+    p_create.add_argument("--dry-run", action="store_true", default=False, help="Preview planned create as single-line JSON without mutating GitHub")
+    p_create.set_defaults(func=cmd_create)
+
+    p_link = sub.add_parser("link", help="Link existing issue as native sub-issue of an Epic")
+    p_link.add_argument("-R", "--repo", default="")
+    p_link.add_argument("--epic", type=int, required=True)
+    p_link.add_argument("--issue", type=int, required=True)
+    p_link.add_argument(
+        "--replace-parent",
+        action="store_true",
+        default=False,
+        help="Re-parent the child issue if it already belongs to another parent issue",
+    )
+    p_link.set_defaults(func=cmd_link)
+
+    p_tr = sub.add_parser("transition", help="Atomically transition status:* label and optional shift comment")
+    p_tr.add_argument("-R", "--repo", default="")
+    p_tr.add_argument("--issue", type=int, required=True)
+    p_tr.add_argument("--status", required=True)
+    p_tr.add_argument("--comment", default="")
+    p_tr.add_argument("--dry-run", action="store_true", default=False, help="Preview planned transition as single-line JSON without mutating GitHub")
+    p_tr.set_defaults(func=cmd_transition)
+
+    p_cm = sub.add_parser("comment", help="Post a receipt or status comment on a GitHub issue")
+    p_cm.add_argument("-R", "--repo", default="")
+    p_cm.add_argument("--issue", type=int, required=True)
+    p_cm.add_argument("--body", default="")
+    p_cm.add_argument("--body-file", default="")
+    p_cm.set_defaults(func=cmd_comment)
+
+    p_cl = sub.add_parser("close", help="Strip status:* labels, post merged SHA receipt comment, and close issue")
+    p_cl.add_argument("-R", "--repo", default="")
+    p_cl.add_argument("--issue", type=int, required=True)
+    p_cl.add_argument("--comment", required=True)
+    p_cl.add_argument(
+        "--allow-no-evidence",
+        action="store_true",
+        default=False,
+        help="Allow closing without an evidence receipt (for meta or duplicate closes)",
+    )
+    p_cl.add_argument(
+        "--approve-mega-epic-close",
+        action="store_true",
+        default=False,
+        help="Explicitly approve closing a type:mega-epic even without strategic-outcome keywords",
+    )
+    p_cl.set_defaults(func=cmd_close)
+
+    p_rel = sub.add_parser("relate", help="Record a cross-issue relation comment and optional native sub-issue link")
+    p_rel.add_argument("-R", "--repo", default="")
+    p_rel.add_argument("--from", dest="from_issue", type=int, required=True)
+    p_rel.add_argument("--to", dest="to_issue", type=int, required=True)
+    p_rel.add_argument("--kind", choices=sorted(VALID_RELATION_KINDS), required=True)
+    p_rel.add_argument("--note", default="")
+    p_rel.add_argument("--link", action="store_true", default=False, help="Also link native sub-issue when kind is portfolio_child")
+    p_rel.set_defaults(func=cmd_relate)
+
+    p_bd = sub.add_parser("board", help="Render high-SNR Epic/Decision/Queue summary")
+    p_bd.add_argument("-R", "--repo", default="")
+    p_bd.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_bd.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
+    p_bd.set_defaults(func=cmd_board)
+
+    p_au = sub.add_parser("audit", help="Audit board drift & orphans with actionable remediation")
+    p_au.add_argument("-R", "--repo", default="", help="Override GitHub repo (owner/name)")
+    p_au.add_argument("--ops-dir", default="", help="Optional ops directory containing pcp_card.json shift cards")
+    p_au.add_argument("--stale-hours", type=int, default=24, help="Age threshold in hours for stale status:in-progress issues")
+    p_au.add_argument("--json", action="store_true", help="Emit structured JSON report instead of Markdown")
+    p_au.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
+    p_au.add_argument("--strict", action="store_true", help="Exit 1 when any P0/critical drift finding exists")
+    p_au.set_defaults(func=cmd_audit)
+
+    p_ap = sub.add_parser("apply-plan", help="Declaratively batch-create Epics, native Sub-Issues, labels, and status transitions")
+    p_ap.add_argument("--file", required=True, help="Path to wave plan JSON file, or '-' for stdin (UTF-8-sig / BOM safe)")
+    p_ap.add_argument("-R", "--repo", default="", help="Override GitHub repo (owner/name)")
+    p_ap.add_argument("--dry-run", action="store_true", help="Validate plan and print planned ops + placeholder id_map with zero gh mutations")
+    p_ap.add_argument(
+        "--no-auto-create-labels",
+        action="store_true",
+        help="Fail before creating any issue if any required plan label is missing instead of auto-creating it",
+    )
+    p_ap.add_argument(
+        "--check-disjoint",
+        action="store_true",
+        help="Fail closed before creating any issue if sibling epics declare overlapping owned_globs",
+    )
+    p_ap.set_defaults(func=cmd_apply_plan)
+
+    p_ms = sub.add_parser("milestone", help="Manage GitHub milestones (list, create, close, assign)")
+    ms_sub = p_ms.add_subparsers(dest="milestone_action", required=True)
+
+    p_ms_list = ms_sub.add_parser("list", help="List GitHub milestones")
+    p_ms_list.add_argument("-R", "--repo", default="")
+    p_ms_list.add_argument("--state", choices=["open", "closed", "all"], default="open")
+    p_ms_list.add_argument("--json", action="store_true")
+    p_ms_list.set_defaults(func=cmd_milestone)
+
+    p_ms_create = ms_sub.add_parser("create", help="Create a GitHub milestone")
+    p_ms_create.add_argument("-R", "--repo", default="")
+    ms_create_title = p_ms_create.add_mutually_exclusive_group(required=True)
+    ms_create_title.add_argument("--title", default=None)
+    ms_create_title.add_argument("--title-file", default=None)
+    ms_create_desc = p_ms_create.add_mutually_exclusive_group(required=False)
+    ms_create_desc.add_argument("--description", default=None)
+    ms_create_desc.add_argument("--body-file", default=None)
+    p_ms_create.add_argument("--due-on", default="")
+    p_ms_create.add_argument("--json", action="store_true")
+    p_ms_create.set_defaults(func=cmd_milestone)
+
+    p_ms_close = ms_sub.add_parser("close", help="Close a GitHub milestone")
+    p_ms_close.add_argument("-R", "--repo", default="")
+    ms_close_ref = p_ms_close.add_mutually_exclusive_group(required=True)
+    ms_close_ref.add_argument("--number", type=int, default=None)
+    ms_close_ref.add_argument("--title", default=None)
+    p_ms_close.add_argument("--json", action="store_true")
+    p_ms_close.set_defaults(func=cmd_milestone)
+
+    p_ms_assign = ms_sub.add_parser("assign", help="Assign an issue to a GitHub milestone")
+    p_ms_assign.add_argument("-R", "--repo", default="")
+    p_ms_assign.add_argument("--issue", type=int, required=True)
+    ms_assign_ref = p_ms_assign.add_mutually_exclusive_group(required=True)
+    ms_assign_ref.add_argument("--number", type=int, default=None)
+    ms_assign_ref.add_argument("--title", default=None)
+    p_ms_assign.add_argument("--json", action="store_true")
+    p_ms_assign.set_defaults(func=cmd_milestone)
+
+    p_ps = sub.add_parser("project-sync", help="Synchronize milestones and issues into a GitHub Project v2")
+    p_ps.add_argument("-R", "--repo", default="")
+    p_ps.add_argument("--project-number", type=int, required=True)
+    p_ps.add_argument("--owner", default="")
+    p_ps.add_argument("--dry-run", action="store_true")
+    p_ps.add_argument("--json", action="store_true")
+    p_ps.set_defaults(func=cmd_project_sync)
+
+    p_re = sub.add_parser("roadmap-export", help="Export deterministic Mermaid roadmap Markdown or check drift")
+    p_re.add_argument("-R", "--repo", default="")
+    p_re.add_argument("--out", default="docs/ROADMAP.md")
+    p_re.add_argument("--check", action="store_true")
+    p_re.add_argument("--json", action="store_true")
+    p_re.set_defaults(func=cmd_roadmap_export)
+
+    p_pc = sub.add_parser("pr-closes", help="Emit PR closing-keyword lines for an issue and its sub-issues")
+    p_pc.add_argument("-R", "--repo", default="")
+    p_pc.add_argument("--issue", type=int, required=True)
+    p_pc.add_argument("--format", choices=["text", "markdown", "json"], default="text")
+    p_pc.add_argument("--json", action="store_true", help="Shorthand for --format json")
+    p_pc.add_argument("--keyword", choices=list(VALID_CLOSING_KEYWORDS), default="Closes")
+    p_pc.add_argument("--include-closed", action="store_true", default=False)
+    p_pc.add_argument("--no-recursive", dest="recursive", action="store_false", default=True)
+    p_pc.set_defaults(func=cmd_pr_closes)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_parser()
+    args = ap.parse_args(argv)
+    if args.self_test:
+        runner = _facade_attr("_run_self_test", None)
+        if runner is None:
+            from .self_test import _run_self_test as runner
+        return runner()
+    func = getattr(args, "func", None)
+    if not func:
+        ap.print_help()
+        return 2
+    handler = _facade_attr(func.__name__, func)
+    return handler(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

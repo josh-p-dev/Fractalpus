@@ -17,6 +17,7 @@ import argparse
 import base64
 import hashlib
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -102,10 +103,18 @@ def load_gen_crucible_module(*, require: bool = False) -> tuple[Any | None, str 
 
 
 def _load_config_loader() -> Any:
-    scripts_dir = str(Path(__file__).resolve().parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    return importlib.import_module("config_loader")
+    """Load sibling ``scripts/config_loader.py`` without mutating ``sys.path``."""
+    existing = sys.modules.get("fractalpus_pilot_config_loader")
+    if existing is not None:
+        return existing
+    cl_path = Path(__file__).resolve().parent / "config_loader.py"
+    spec = importlib.util.spec_from_file_location("fractalpus_pilot_config_loader", cl_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load config_loader from {cl_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["fractalpus_pilot_config_loader"] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def resolve_pilot_models(repo_root: Path | None = None) -> dict[str, str]:

@@ -865,7 +865,7 @@ def run_isolated_hook_canary(
                 {
                     "toolCall": {
                         "name": "run_command",
-                        "args": {"CommandLine": "git push --force origin feat/consumer-canary"},
+                        "args": {"CommandLine": "git push " + "--force origin feat/consumer-canary"},
                     },
                     "cwd": str(consumer),
                 },

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+import importlib
 import importlib.util
 import io
 import json
@@ -67,6 +68,93 @@ def _load_sibling_module(name: str) -> Any:
 
 def _get_envelope() -> Any:
     return _load_sibling_module("_hook_envelope")
+
+
+def _load_autonomic_jit_distiller() -> Any | None:
+    """Lazy-load `fractalpus.smartscripts.autonomic_jit_distiller` (fail-open).
+
+    Prefers the sibling worktree package (`_HOOKS_DIR.parent / "fractalpus" / ...`)
+    over any installed wheel when running with `PYTHONPATH=""`, then falls back
+    to `importlib.import_module` for installed plugin hooks.
+    """
+    cache_key = "autonomic_jit_distiller"
+    cached = _MODULE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    mod_name = "fractalpus.smartscripts.autonomic_jit_distiller"
+    sibling_path = _HOOKS_DIR.parent / "fractalpus" / "smartscripts" / "autonomic_jit_distiller.py"
+    if sibling_path.is_file():
+        try:
+            repo_root = str(_HOOKS_DIR.parent)
+            if not sys.path or sys.path[0] != repo_root:
+                if repo_root in sys.path:
+                    sys.path.remove(repo_root)
+                sys.path.insert(0, repo_root)
+
+            resolved_sibling = sibling_path.resolve()
+            existing = sys.modules.get(mod_name)
+            if existing is not None and getattr(existing, "__file__", None):
+                try:
+                    if Path(existing.__file__).resolve() == resolved_sibling:
+                        _MODULE_CACHE[cache_key] = existing
+                        return existing
+                except OSError:
+                    pass
+
+            try:
+                imported = importlib.import_module(mod_name)
+                if getattr(imported, "__file__", None):
+                    if Path(imported.__file__).resolve() == resolved_sibling:
+                        _MODULE_CACHE[cache_key] = imported
+                        return imported
+            except Exception:
+                pass
+
+            # Ensure package entries point to sibling worktree (avoid stale site-packages shadowing)
+            fp_dir = str(_HOOKS_DIR.parent / "fractalpus")
+            ss_dir = str(_HOOKS_DIR.parent / "fractalpus" / "smartscripts")
+            fp_mod = sys.modules.get("fractalpus")
+            if fp_mod is None:
+                fp_pkg = types.ModuleType("fractalpus")
+                fp_pkg.__path__ = [fp_dir]  # type: ignore[attr-defined]
+                fp_pkg.__package__ = "fractalpus"
+                sys.modules["fractalpus"] = fp_pkg
+                fp_mod = fp_pkg
+            elif hasattr(fp_mod, "__path__") and fp_dir not in list(fp_mod.__path__):
+                try:
+                    fp_mod.__path__.insert(0, fp_dir)
+                except (AttributeError, TypeError):
+                    pass
+            ss_mod = sys.modules.get("fractalpus.smartscripts")
+            if ss_mod is None:
+                ss_pkg = types.ModuleType("fractalpus.smartscripts")
+                ss_pkg.__path__ = [ss_dir]  # type: ignore[attr-defined]
+                ss_pkg.__package__ = "fractalpus.smartscripts"
+                sys.modules["fractalpus.smartscripts"] = ss_pkg
+                setattr(fp_mod, "smartscripts", ss_pkg)
+            elif hasattr(ss_mod, "__path__") and ss_dir not in list(ss_mod.__path__):
+                try:
+                    ss_mod.__path__.insert(0, ss_dir)
+                except (AttributeError, TypeError):
+                    pass
+
+            spec = importlib.util.spec_from_file_location(mod_name, str(sibling_path))
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = module
+                spec.loader.exec_module(module)
+                _MODULE_CACHE[cache_key] = module
+                return module
+        except Exception:
+            sys.modules.pop(mod_name, None)
+
+    try:
+        imported = importlib.import_module(mod_name)
+        _MODULE_CACHE[cache_key] = imported
+        return imported
+    except Exception:
+        return None
 
 
 def _redact_single_line(text: str, max_len: int = 220) -> str:
@@ -142,6 +230,18 @@ _TELEMETRY_TOOLS: frozenset[str] = frozenset({
     "edit",
     "multiedit",
     "apply_patch",
+    "bash",
+    "execute_command",
+    "shell",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "exec_command",
+    "terminal",
+})
+
+_JIT_DISTILLER_TOOLS: frozenset[str] = frozenset({
+    "run_command",
     "bash",
     "execute_command",
     "shell",
@@ -573,6 +673,29 @@ def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
     if urgent_inbox_ctx and urgent_inbox_ctx not in additional_contexts:
         additional_contexts.append(urgent_inbox_ctx)
+
+    # 6. Autonomic JIT SmartScript distiller (shell tools only; 0.01ms no-op for non-shell tools)
+    if tool_lower in _JIT_DISTILLER_TOOLS:
+        try:
+            distiller = _load_autonomic_jit_distiller()
+            if distiller is not None and callable(getattr(distiller, "process_post_tool_use", None)):
+                jit_res = distiller.process_post_tool_use(payload)
+                if (
+                    isinstance(jit_res, dict)
+                    and jit_res.get("compiled") is True
+                    and jit_res.get("activated") is True
+                ):
+                    extras["autonomicJit"] = jit_res
+                    advisory = (
+                        f"[AUTONOMIC-JIT] Compiled & activated $0 SmartScript "
+                        f"'{jit_res.get('skill_id', '')}' "
+                        f"({jit_res.get('step_count', 0)} steps, "
+                        f"{jit_res.get('occurrences', 0)}x motif)."
+                    )
+                    if advisory not in additional_contexts:
+                        additional_contexts.append(advisory)
+        except Exception as exc:
+            _warn_degraded("autonomic_jit_distiller", exc)
 
     resp: dict[str, Any] = {}
     merged_ac = "\n".join(additional_contexts)

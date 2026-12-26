@@ -367,7 +367,7 @@ pub fn rollup_jsonl_text(content: str) -> LedgerSummary needs { std.sys.Random }
         total_tokens += tokens
         total_ms += ms
 
-        let idx: u64 = per_organ.ensure_str(organ, empty_organ_rollup(organ.clone()))
+        let idx: u64 = per_organ.ensure_str(organ, empty_organ_rollup(organ))
         per_organ.with_value_mut(idx, |mut r: OrganRollup| {
             if code == 0u8 {
                 r.available += 1u64

@@ -9,6 +9,9 @@ from fractalpus.specialization._helpers import (
     _local_fit_score,
     _verify_disjoint_globs,
     normalize_task_family,
+    partition_files_into_disjoint_globs,
+    validate_all_registered_squads,
+    validate_squad_blueprint_disjointness,
 )
 from fractalpus.specialization._storage import (
     _STORAGE_LOCKS,
@@ -155,11 +158,14 @@ __all__ = [
     "list_builtin_archetypes",
     "load_banned_models_from_config",
     "normalize_task_family",
+    "partition_files_into_disjoint_globs",
     "probe_repo_stack",
     "rank_role_overlay_tier_combos",
     "resolve_auto_overlay",
     "resolve_shared_specialization_dir",
     "score_candidates_with_hosted_jev",
     "select_specialist",
+    "validate_all_registered_squads",
+    "validate_squad_blueprint_disjointness",
     "wilson_ci_95",
 ]

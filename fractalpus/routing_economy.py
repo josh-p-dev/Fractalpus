@@ -296,14 +296,23 @@ def _normalize_allow_overrides(raw: Any) -> list[str] | dict[str, list[str]]:
     return []
 
 
-def _flatten_allow_overrides(raw: Any, *, is_child: bool = True) -> list[str]:
+def _flatten_allow_overrides(
+    raw: Any,
+    *,
+    is_child: bool = True,
+    level: str | None = None,
+) -> list[str]:
     norm = _normalize_allow_overrides(raw)
     if isinstance(norm, list):
         return norm
+    eff_level = str(level).strip().lower() if level is not None and str(level).strip() else None
     out: list[str] = []
     for k, vals in norm.items():
         if k == "*":
             out = _union_str_list(out, vals)
+        elif eff_level is not None:
+            if k == eff_level:
+                out = _union_str_list(out, vals)
         elif is_child and k != "l0":
             out = _union_str_list(out, vals)
         elif not is_child and k == "l0":
@@ -560,6 +569,8 @@ def _load_merged_config(config: Mapping[str, Any] | None = None) -> dict[str, An
 def _load_banned_policy_from_config(
     is_child: bool,
     config: Mapping[str, Any] | None = None,
+    *,
+    level: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return `(banned_substrings, allow_overrides)` honoring all `banned_models` layer rules."""
     merged = _load_merged_config(config)
@@ -571,7 +582,11 @@ def _load_banned_policy_from_config(
         if is_child
         else list(dict.fromkeys(universal))
     )
-    allow_overrides = _flatten_allow_overrides(bm["allow_overrides"], is_child=is_child)
+    allow_overrides = _flatten_allow_overrides(
+        bm["allow_overrides"],
+        is_child=is_child,
+        level=level,
+    )
     return banned, allow_overrides
 
 
@@ -608,27 +623,38 @@ def filter_allowed_arms(
     astra_passes_used: int = 0,
     allow_overrides: Sequence[str] | Mapping[str, Sequence[str]] | None = None,
     config: Mapping[str, Any] | None = None,
+    level: str | None = None,
 ) -> list[ArmSpec]:
     """Filter arms fail-closed against banned models and Astra per-PR pass caps."""
     if banned_substrings is None:
-        banned, cfg_allow = _load_banned_policy_from_config(is_child=is_child, config=config)
+        banned, cfg_allow = _load_banned_policy_from_config(
+            is_child=is_child,
+            config=config,
+            level=level,
+        )
         effective_allow = _union_str_list(
             cfg_allow,
-            _flatten_allow_overrides(allow_overrides, is_child=is_child),
+            _flatten_allow_overrides(allow_overrides, is_child=is_child, level=level),
         )
     else:
         banned = _normalize_str_list(banned_substrings)
-        effective_allow = _flatten_allow_overrides(allow_overrides, is_child=is_child)
+        effective_allow = _flatten_allow_overrides(
+            allow_overrides,
+            is_child=is_child,
+            level=level,
+        )
 
     allowed: list[ArmSpec] = []
     for arm in arms:
         arm_id_low = arm.arm_id.lower()
         model_low = arm.model_or_tool.lower()
         override_allowed = any(
-            ov == model_low or ov in model_low or ov == arm_id_low or ov in arm_id_low
+            ov and (ov == model_low or ov in model_low or ov == arm_id_low or ov in arm_id_low)
             for ov in effective_allow
         )
-        if not override_allowed and any(sub in arm_id_low or sub in model_low for sub in banned):
+        if not override_allowed and any(
+            sub and (sub in arm_id_low or sub in model_low) for sub in banned
+        ):
             continue
         if arm.harness == HarnessKind.ASTRA:
             cap = min(int(max_astra_audits_per_pr), int(arm.max_passes_per_pr))
@@ -644,10 +670,12 @@ def build_config_driven_arms(
     is_child: bool = True,
     include_deterministic_fallback: bool = True,
 ) -> tuple[ArmSpec, ...]:
-    """Build routable arms from merged config tiers with fail-closed banned-model filtering."""
+    """Build routable arms from merged config tiers and gears with fail-closed filtering."""
     merged_cfg = _load_merged_config(config)
     models_raw = merged_cfg.get("models")
     models_cfg = models_raw if isinstance(models_raw, Mapping) else {}
+    gears_raw = merged_cfg.get("gears")
+    gears_cfg = gears_raw if isinstance(gears_raw, Mapping) else {}
 
     candidates: list[ArmSpec] = []
     if include_deterministic_fallback:
@@ -666,19 +694,19 @@ def build_config_driven_arms(
         )
 
     seen_models: set[str] = set()
-    for tier in _TIER_ORDER:
-        raw_model = models_cfg.get(tier)
+
+    def _add_model_candidate(raw_model: Any, tier: str) -> None:
         if not isinstance(raw_model, str):
-            continue
+            return
         model_name = raw_model.strip()
         if not model_name:
-            continue
+            return
         model_key = model_name.lower()
         if model_key in seen_models:
-            continue
+            return
         # Never treat a hosted model as deterministic rule fallback or zero-cost.
         if model_key == "local_jev_rule":
-            continue
+            return
         seen_models.add(model_key)
         spec = _TIER_DEFAULTS[tier]
         harness = HarnessKind.ASTRA if "astra" in model_key else HarnessKind.GEMINI
@@ -699,6 +727,26 @@ def build_config_driven_arms(
                 max_passes_per_pr=1,
             )
         )
+
+    for tier in _TIER_ORDER:
+        _add_model_candidate(models_cfg.get(tier), tier)
+
+    gear_keys: list[str] = [g for g in ("eco", "cruise", "high", "overdrive") if g in gears_cfg]
+    gear_keys.extend(sorted(str(k) for k in gears_cfg.keys() if k not in gear_keys))
+    for gear_name in gear_keys:
+        gdef = gears_cfg.get(gear_name)
+        if not isinstance(gdef, Mapping):
+            continue
+        g_models = gdef.get("models")
+        if not isinstance(g_models, Mapping):
+            continue
+        for tier in _TIER_ORDER:
+            raw_entry = g_models.get(tier)
+            if isinstance(raw_entry, str):
+                _add_model_candidate(raw_entry, tier)
+            elif isinstance(raw_entry, (list, tuple)):
+                for item in raw_entry:
+                    _add_model_candidate(item, tier)
 
     filtered = filter_allowed_arms(candidates, is_child=is_child, config=merged_cfg)
     return tuple(filtered)

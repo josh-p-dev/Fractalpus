@@ -280,11 +280,29 @@ priv fn pv_check_entry(
         errors.push("$ctx ($kq): missing non-empty 'title'")
     }
 
-    let status = pv_obj_get_str(item, "status").trim()
-    if !status.is_empty() {
-        let norm_st = pv_strip_status_prefix(status)
-        if !pv_is_valid_status(norm_st) {
-            errors.push("$ctx ($kq): invalid status '$status'")
+    if item.get_view("status") is .Some(status_val) {
+        match status_val {
+            .Null => {}
+            .Str { value } => {
+                let status = value.trim()
+                if !status.is_empty() {
+                    let norm_st = pv_strip_status_prefix(status)
+                    if !pv_is_valid_status(norm_st) {
+                        errors.push("$ctx ($kq): invalid status '$status'")
+                    }
+                }
+            }
+            .Bool { value } => {
+                let b_str = if value { "True" } else { "False" }
+                errors.push("$ctx ($kq): invalid status $b_str")
+            }
+            .Number { value } => {
+                let txt = value.text.clone()
+                errors.push("$ctx ($kq): invalid status $txt")
+            }
+            _ => {
+                errors.push("$ctx ($kq): invalid status")
+            }
         }
     }
 

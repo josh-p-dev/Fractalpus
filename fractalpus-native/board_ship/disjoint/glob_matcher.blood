@@ -63,25 +63,23 @@ priv fn gm_contains_byte(s: str, target: u8) -> bool {
     false
 }
 
-priv fn normalize_owned_glob(pattern: str) -> str fails { GlobError } {
-    let raw = pattern.trim()
-    if raw.is_empty() {
+priv fn validate_normalized_single(orig_pattern: str, candidate: str) -> str fails { GlobError } {
+    if candidate.is_empty() {
         fail GlobError { message: "owned_glob pattern cannot be empty." }
     }
-    let posix = raw.replace("\\", "/")
-    if posix.starts_with("/") {
+    if candidate.starts_with("/") {
         fail GlobError {
-            message: "owned_glob must be a repo-relative glob, not an absolute path: $pattern",
+            message: "owned_glob must be a repo-relative glob, not an absolute path: $orig_pattern",
         }
     }
-    if posix.len() >= 2 && is_ascii_alpha(posix.byte(0)) && posix.byte(1) == 58 {
-        if posix.len() == 2 || posix.byte(2) == 47 {
+    if candidate.len() >= 2 && is_ascii_alpha(candidate.byte(0)) && candidate.byte(1) == 58 {
+        if candidate.len() == 2 || candidate.byte(2) == 47 {
             fail GlobError {
-                message: "owned_glob must be a repo-relative glob, not an absolute path: $pattern",
+                message: "owned_glob must be a repo-relative glob, not an absolute path: $orig_pattern",
             }
         }
     }
-    let raw_parts = posix.split("/")
+    let raw_parts = candidate.split("/")
     let parts: Vec<str> = []
     for seg in raw_parts {
         if seg.is_empty() || seg == "." {
@@ -89,17 +87,35 @@ priv fn normalize_owned_glob(pattern: str) -> str fails { GlobError } {
         }
         if seg == ".." {
             fail GlobError {
-                message: "owned_glob must not contain path traversal '..': $pattern",
+                message: "owned_glob must not contain path traversal '..': $orig_pattern",
             }
         }
         parts.push(seg.clone())
     }
     if parts.is_empty() {
         fail GlobError {
-            message: "owned_glob normalized to an empty path: $pattern",
+            message: "owned_glob normalized to an empty path: $orig_pattern",
         }
     }
     std.text.join(parts, "/")
+}
+
+priv fn normalize_owned_glob(pattern: str) -> str fails { GlobError } {
+    let raw = pattern.trim()
+    if raw.is_empty() {
+        fail GlobError { message: "owned_glob pattern cannot be empty." }
+    }
+    let posix = raw.replace("\\", "/")
+    let normalized = validate_normalized_single(pattern, posix)?
+    if gm_contains_byte(normalized, 123) {
+        let segs = normalized.split("/")
+        let expanded = expand_brace_segments(segs)
+        for v in expanded {
+            let joined = std.text.join(v, "/")
+            let _ok = validate_normalized_single(pattern, joined)?
+        }
+    }
+    normalized
 }
 
 priv fn is_glob_segment(seg: str) -> bool {
@@ -162,7 +178,7 @@ priv fn match_char_class(pat: [u32], start_idx: u64, ch: u32) -> Option<ClassMat
     let plen: u64 = pat.len()
     let j: u64 = start_idx + 1
     let negate = false
-    if j < plen && (pat[j] == 33 || pat[j] == 94) {
+    if j < plen && pat[j] == 33 {
         negate = true
         j += 1
     }

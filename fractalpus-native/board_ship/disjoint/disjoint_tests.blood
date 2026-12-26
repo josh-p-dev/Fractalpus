@@ -75,6 +75,19 @@ test "normalize: rejects parent traversal segments" {
     assert(norm_is_err("src\\..\\secret"))
 }
 
+test "normalize: rejects brace-expanded traversal and invalid paths" {
+    assert(norm_is_err("src/{a,..}/b"))
+    assert(norm_is_err("{..,a}/b"))
+    assert(norm_is_err("src/{a,..}"))
+    assert(norm_is_err("{a,{b,..}}/c"))
+    assert(norm_is_err("{C:,src}/a"))
+    assert(norm_is_err("{,.}"))
+    assert(norm_is_err("{,}"))
+    assert(norm_is_err("{a,}"))
+    assert(norm_eq("src/{a,b}.py", "src/{a,b}.py"))
+    assert(norm_eq("src/foo{,.bak}", "src/foo{,.bak}"))
+}
+
 test "normalize: rejects absolute POSIX paths" {
     assert(norm_is_err("/etc/passwd"))
     assert(norm_is_err("/"))
@@ -147,8 +160,9 @@ test "overlap: character ranges and negated classes" {
     assert(overlap_opt("src/file[0-9].py", "src/filea.py") is .Some(false))
     assert(overlap_opt("src/file[!0-9].py", "src/filea.py") is .Some(true))
     assert(overlap_opt("src/file[!0-9].py", "src/file5.py") is .Some(false))
-    assert(overlap_opt("src/file[^0-9].py", "src/filea.py") is .Some(true))
-    assert(overlap_opt("src/file[^0-9].py", "src/file5.py") is .Some(false))
+    assert(overlap_opt("src/file[^0-9].py", "src/file5.py") is .Some(true))
+    assert(overlap_opt("src/file[^0-9].py", "src/file^.py") is .Some(true))
+    assert(overlap_opt("src/file[^0-9].py", "src/filea.py") is .Some(false))
 }
 
 test "overlap: literal leading bracket, unclosed bracket, and question mark" {
@@ -295,11 +309,27 @@ test "check_plan: title and existing_issue rules" {
 test "check_plan: status validation and prefix stripping" {
     let bad_done = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":\"done\"}]}"
     let bad_bogus = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":\"bogus\"}]}"
+    let bad_obj = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":{\"bad\":true}}]}"
+    let bad_arr = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":[\"ready\"]}]}"
+    let bad_num = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":123}]}"
+    let bad_true = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":true}]}"
+    let bad_false = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":false}]}"
+    let bad_zero = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":0}]}"
+    let ok_null = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":null}]}"
+    let ok_empty = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":\"\"}]}"
     let ok_prefix = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":\"status:in-review\"}]}"
     let ok_gpu = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":\"blocked-gpu\"}]}"
     provide { std.sys.Random.Live } {
         assert(!check_plan_json(bad_done).valid)
         assert(!check_plan_json(bad_bogus).valid)
+        assert(!check_plan_json(bad_obj).valid)
+        assert(!check_plan_json(bad_arr).valid)
+        assert(!check_plan_json(bad_num).valid)
+        assert(!check_plan_json(bad_true).valid)
+        assert(!check_plan_json(bad_false).valid)
+        assert(!check_plan_json(bad_zero).valid)
+        assert(check_plan_json(ok_null).valid)
+        assert(check_plan_json(ok_empty).valid)
         assert(check_plan_json(ok_prefix).valid)
         assert(check_plan_json(ok_gpu).valid)
     }
@@ -309,12 +339,14 @@ test "check_plan: bad labels and invalid owned_globs" {
     let bad_labels_type = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"labels\":\"not-a-list\"}]}"
     let bad_labels_elem = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"labels\":[123]}]}"
     let glob_trav = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"owned_globs\":[\"a/../b\"]}]}"
+    let glob_brace_trav = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"owned_globs\":[\"src/{a,..}/b\"]}]}"
     let glob_abs = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"owned_globs\":[\"/etc/passwd\"]}]}"
     let glob_empty = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"owned_globs\":[\"\"]}]}"
     provide { std.sys.Random.Live } {
         assert(!check_plan_json(bad_labels_type).valid)
         assert(!check_plan_json(bad_labels_elem).valid)
         assert(!check_plan_json(glob_trav).valid)
+        assert(!check_plan_json(glob_brace_trav).valid)
         assert(!check_plan_json(glob_abs).valid)
         assert(!check_plan_json(glob_empty).valid)
     }

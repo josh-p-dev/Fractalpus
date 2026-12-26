@@ -258,6 +258,9 @@ _GLOB_OVERLAP_PAIRS: list[tuple[str, str]] = [
     ("src/[a-z]*.py", "src/alpha.py"),
     ("src/v[!0-9].py", "src/va.py"),
     ("src/v[!0-9].py", "src/v5.py"),
+    ("src/v[^0-9].py", "src/v5.py"),
+    ("src/v[^0-9].py", "src/v^.py"),
+    ("src/v[^0-9].py", "src/va.py"),
     ("src/[]a].py", "src/].py"),
     ("src/[]a].py", "src/a.py"),
     ("src/[]a].py", "src/b.py"),
@@ -552,6 +555,36 @@ _PLAN_SCHEMA_CASES: list[tuple[str, Any, bool]] = [
         False,
     ),
     (
+        "invalid_status_object",
+        {"epics": [{"key": "e1", "title": "T", "status": {"bad": True}}]},
+        False,
+    ),
+    (
+        "invalid_status_array",
+        {"epics": [{"key": "e1", "title": "T", "status": ["ready"]}]},
+        False,
+    ),
+    (
+        "invalid_status_int",
+        {"epics": [{"key": "e1", "title": "T", "status": 123}]},
+        False,
+    ),
+    (
+        "invalid_status_bool",
+        {"epics": [{"key": "e1", "title": "T", "status": True}]},
+        False,
+    ),
+    (
+        "valid_status_null",
+        {"epics": [{"key": "e1", "title": "T", "status": None}]},
+        True,
+    ),
+    (
+        "valid_status_empty",
+        {"epics": [{"key": "e1", "title": "T", "status": ""}]},
+        True,
+    ),
+    (
         "valid_status_in_review_and_blocked_gpu",
         {
             "epics": [
@@ -671,6 +704,56 @@ def test_brace_expansion_check_plan_disjoint_and_overlap(disjoint_bin: Path, tmp
     assert len(data_ov["overlaps"]) >= 1
     assert data_ov["overlaps"][0]["epic_a"] == "e1"
     assert data_ov["overlaps"][0]["epic_b"] == "e2"
+
+
+@pytest.mark.parametrize(
+    "bad_glob",
+    [
+        "src/{a,..}/b",
+        "{..,a}/b",
+        "src/{a,..}",
+        "{a,{b,..}}/c",
+        "{C:,src}/a",
+        "{,.}",
+        "{,}",
+        "{a,}",
+    ],
+)
+def test_brace_expansion_invalid_glob_rejected(disjoint_bin: Path, bad_glob: str) -> None:
+    proc = _run_bin(disjoint_bin, ["globs-overlap", bad_glob, "src/ok.py"])
+    assert proc.returncode == 1, f"Expected exit 1 for invalid brace glob {bad_glob!r}, got {proc.returncode}"
+    data = _parse_json_stdout(proc)
+    assert data.get("ok") is False, f"Expected ok=false for {bad_glob!r}, got {data}"
+    assert isinstance(data.get("error"), str) and data["error"], f"Expected non-empty error for {bad_glob!r}, got {data}"
+
+
+def test_brace_expansion_traversal_rejected_in_check_plan_and_manifest(
+    disjoint_bin: Path,
+    tmp_path: Path,
+) -> None:
+    plan = {
+        "epics": [
+            {"key": "e1", "title": "E1", "owned_globs": ["src/{a,..}/b"]},
+        ]
+    }
+    proc_plan, data_plan = _check_plan_both_modes(disjoint_bin, tmp_path, "brace_traversal_plan", plan)
+    assert proc_plan.returncode == 1
+    assert data_plan["ok"] is False
+    assert data_plan["valid"] is False
+    assert len(data_plan["errors"]) >= 1
+
+    manifest = {
+        "conversations": [
+            {"slot": "s1", "owned_globs": ["src/{a,..}/b"]},
+        ]
+    }
+    proc_manifest, data_manifest = _check_manifest_both_modes(
+        disjoint_bin, tmp_path, "brace_traversal_manifest", manifest
+    )
+    assert proc_manifest.returncode == 1
+    assert data_manifest["ok"] is False
+    assert data_manifest["valid"] is False
+    assert len(data_manifest["errors"]) >= 1
 
 
 # ---------------------------------------------------------------------------

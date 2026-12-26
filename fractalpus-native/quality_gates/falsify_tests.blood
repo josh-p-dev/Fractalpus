@@ -522,3 +522,233 @@ test "falsify cli: existing version and anti-sandbag subcommands remain intact" 
         assert ft_get_u64(sm, "finding_count") == .Some(0u64)
     }
 }
+
+test "falsify cli: pass-4 regressions (evidence-free receipt, EOF self-check, target aliases, pre-purge conflict, two-run missing counter)" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+        // P1 #1b: Bare `falsify --json` with EOF MUST fail closed without `--self-check`!
+        let r_bare_eof = ft_run_cli(["falsify", "--json"], "")
+        assert r_bare_eof.code == 1u8
+        let .Some(m_bare_eof) = ft_parse_root(r_bare_eof.out) else { assert false; return }
+        assert ft_get_bool(m_bare_eof, "ok") == .Some(false)
+        assert ft_get_str(m_bare_eof, "error") == .Some("missing_evidence")
+
+        let tmp = std.test.TempDir.with_prefix("bb4b-p4-reg-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let tmp_path = tmp.path()
+        let ops_dir = tmp.join(".ops") catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        let witness_path = tmp.join(".ops/graveyard_witnesses.jsonl") catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        let mkdir_ok = try {
+            std.sys.Fs.create_dir(ops_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mkdir_ok { tmp.close_quiet(); assert false; return }
+
+        // Seed store with a src/** witness AND a sleep_autophagy drift row MISSING prevented_count
+        let seed = "{\"witness_id\":\"p4aa111111111111\",\"schema_version\":\"1.0\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"BYPASS_TOKEN\",\"target_glob\":\"src/**\",\"target_globs\":[\"src/**\"],\"title\":\"Bypass\",\"prevented_count\":0,\"replay_count\":0,\"active\":true}\n{\"witness_id\":\"p4bb222222222222\",\"schema_version\":\"1.0\",\"source\":\"sleep_autophagy\",\"severity\":\"P1\",\"kind\":\"substring\",\"trigger_matcher\":\"ssot_drift:no_cnt\",\"tags\":[\"ssot_drift\"],\"pattern\":\"DRIFT_PAT\",\"target_glob\":\"src/**\",\"target_globs\":[\"src/**\"],\"title\":\"NoCnt\",\"replay_count\":0,\"active\":true}\n"
+        let wrote = try {
+            std.sys.write_text(witness_path, seed)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote { tmp.close_quiet(); assert false; return }
+
+        // P1 #1a: `{"astra_receipts_jsonl":"{}"}` MUST fail closed WITHOUT incrementing counters or persisting!
+        let r_receipt_only = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            "{\"astra_receipts_jsonl\":\"{}\"}",
+        )
+        assert r_receipt_only.code == 1u8
+        let .Some(m_ro) = ft_parse_root(r_receipt_only.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_bool(m_ro, "ok") == .Some(false)
+        assert ft_get_bool(m_ro, "persisted_to_repo") == .Some(false)
+        assert ft_get_str(m_ro, "error") == .Some("missing_evidence")
+        let disk_after_ro = std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+            std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        assert disk_after_ro == seed
+
+        // P1 #2: Conflicting target_path/file_path and target_content/source_code aliases MUST fail closed BEFORE replay!
+        let r_alias_path = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            "{\"target_path\":\"docs/x\",\"file_path\":\"src/x\",\"target_content\":\"BYPASS_TOKEN\"}",
+        )
+        assert r_alias_path.code == 1u8
+        let .Some(m_ap) = ft_parse_root(r_alias_path.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_bool(m_ap, "ok") == .Some(false)
+        assert ft_get_bool(m_ap, "persisted_to_repo") == .Some(false)
+
+        let r_alias_content = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            "{\"target_path\":\"src/x\",\"target_content\":\"clean\",\"source_code\":\"BYPASS_TOKEN\"}",
+        )
+        assert r_alias_content.code == 1u8
+        let .Some(m_ac) = ft_parse_root(r_alias_content.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_bool(m_ac, "ok") == .Some(false)
+        assert ft_get_bool(m_ac, "persisted_to_repo") == .Some(false)
+        let disk_after_alias = std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+            std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        assert disk_after_alias == seed
+
+        // P1 #3: Two-run repo persistence preserves sleep_autophagy drift row missing prevented_count!
+        let r_run1 = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            ft_build_target_payload("src/clean.py", "ok = 1"),
+        )
+        assert r_run1.code == 0u8
+        let r_run2 = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            ft_build_target_payload("src/clean.py", "ok = 2"),
+        )
+        assert r_run2.code == 0u8
+        let .Some(m_run2) = ft_parse_root(r_run2.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_u64(m_run2, "purged_spam_count") == .Some(0u64)
+        let disk_after_run2 = std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+            std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        let parsed_run2 = parse_witnesses_jsonl(disk_after_run2) catch {
+            WitnessDecodeError { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        assert parsed_run2.len() == 2u64
+        assert parsed_run2[1].witness_id == "p4bb222222222222"
+        assert parsed_run2[1].replay_count == 2u64
+
+        // P1 #4: Conflicting duplicate ID where one side is purgeable spam MUST fail closed BEFORE purge!
+        let conflict_seed = "{\"witness_id\":\"conf111111111111\",\"schema_version\":\"1.0\",\"source\":\"sleep_autophagy\",\"severity\":\"P1\",\"kind\":\"substring\",\"trigger_matcher\":\"ssot_drift:spam\",\"tags\":[\"ssot_drift\"],\"pattern\":\"SPAM\",\"target_glob\":\"*\",\"target_globs\":[\"*\"],\"title\":\"Spam\",\"prevented_count\":0,\"replay_count\":0,\"active\":true}\n{\"witness_id\":\"conf111111111111\",\"schema_version\":\"1.0\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"REAL\",\"target_glob\":\"src/**\",\"target_globs\":[\"src/**\"],\"title\":\"Real\",\"prevented_count\":1,\"replay_count\":1,\"active\":true}\n"
+        let wrote_conf = try {
+            std.sys.write_text(witness_path, conflict_seed)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote_conf { tmp.close_quiet(); assert false; return }
+        let r_conf = ft_run_cli_fs(
+            ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+            ft_build_target_payload("src/clean.py", "ok = 3"),
+        )
+        assert r_conf.code == 1u8
+        let .Some(m_conf) = ft_parse_root(r_conf.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_str(m_conf, "error") == .Some("witness_decode_error")
+        assert ft_get_str(m_conf, "code") == .Some("conflicting_witness_id")
+        assert ft_get_bool(m_conf, "persisted_to_repo") == .Some(false)
+        let disk_after_conf = std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+            std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        assert disk_after_conf == conflict_seed
+
+        tmp.close_quiet()
+    }
+}
+
+priv layer FailingAtomicRenameFs: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EACCES, "simulated_write_atomic_rename_failure")
+    }
+    ..
+}
+
+priv layer FixedCliArgsEnv(argv: Vec<str>): std.sys.Env needs { std.sys.Env } {
+    fn arg(i: u64) -> Option<str> {
+        argv.get_cloned(i)
+    }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> {
+        let .Some(s) = argv.get_cloned(i) else { return .None }
+        let b = std.bytes.Bytes.with_capacity(s.len())
+        b.push_str(s)
+        .Some(b)
+    }
+    ..
+}
+
+test "falsify cli: P2 #13 forced write_atomic failure preserves bytes and packaged cli_run entrypoint works" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("bb4b-write-fail-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let tmp_path = tmp.path()
+        let ops_dir = tmp.join(".ops") catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        let witness_path = tmp.join(".ops/graveyard_witnesses.jsonl") catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        let mkdir_ok = try {
+            std.sys.Fs.create_dir(ops_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mkdir_ok { tmp.close_quiet(); assert false; return }
+
+        let orig_bytes = "{\"witness_id\":\"wf00111111111111\",\"schema_version\":\"1.0\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"WRITE_FAIL_PAT\",\"target_glob\":\"src/**\",\"target_globs\":[\"src/**\"],\"title\":\"WriteFail\",\"prevented_count\":0,\"replay_count\":0,\"active\":true}\n"
+        let wrote = try {
+            std.sys.write_text(witness_path, orig_bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote { tmp.close_quiet(); assert false; return }
+
+        // 1. Force `write_atomic` failure via FailingAtomicRenameFs -> MUST fail closed (`witness_write_failed`)
+        //    and preserve original `.ops/graveyard_witnesses.jsonl` bytes byte-for-byte!
+        let fail_res = provide { FailingAtomicRenameFs } {
+            ft_run_cli_fs(
+                ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"],
+                ft_build_target_payload("src/clean.py", "ok = 1"),
+            )
+        }
+        assert fail_res.code == 1u8
+        let .Some(m_wf) = ft_parse_root(fail_res.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_bool(m_wf, "ok") == .Some(false)
+        assert ft_get_bool(m_wf, "persisted_to_repo") == .Some(false)
+        assert ft_get_str(m_wf, "error") == .Some("witness_write_failed")
+
+        let after_fail = std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+            std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        assert after_fail == orig_bytes
+
+        // 2. Exercise packaged `cli_run()` directly via FixedCliArgsEnv (confirms lock was released too!)
+        let argv: Vec<str> = ["verify", "--falsify", "--repo", tmp_path.clone(), "--json"]
+        let cli_res = provide { FixedCliArgsEnv(argv), std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(ft_build_target_payload("src/clean.py", "ok = 2"))
+            let code = cli_run()
+            let out = std.sys.Stdio.Capture.stdout_text() catch {
+                std.Malformed { .. } => {
+                    assert false
+                    "{\"ok\":false,\"error\":\"invalid_utf8_stdout\"}"
+                }
+            }
+            FtCliRun { code: code, out: out }
+        }
+        assert cli_res.code == 0u8
+        let .Some(m_cli) = ft_parse_root(cli_res.out) else { tmp.close_quiet(); assert false; return }
+        assert ft_get_bool(m_cli, "ok") == .Some(true)
+        assert ft_get_bool(m_cli, "persisted_to_repo") == .Some(true)
+
+        let after_cli = std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+            std.Malformed { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        let parsed_after = parse_witnesses_jsonl(after_cli) catch {
+            WitnessDecodeError { .. } => { tmp.close_quiet(); assert false; return }
+        }
+        assert parsed_after.len() == 1u64
+        assert parsed_after[0].replay_count == 1u64
+
+        tmp.close_quiet()
+    }
+}

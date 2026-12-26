@@ -161,7 +161,7 @@ priv layer UnavailableRandom: std.sys.Random {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemStdio, UnavailableRandom, std.sys.Clock.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, UnavailableRandom, std.sys.Clock.Live } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "empty-bench" {
             let _ok = cli_write_line(cli_bench_report(0))
@@ -192,3 +192,113 @@ pub fn main() -> u8 {
     bench = _run_cli(exe, ["bench"])
     assert bench.returncode != 0
     assert _parse_json_stdout(bench)["ok"] is False
+
+
+def test_packaged_cli_verify_falsify_repo_persistence_e2e(tmp_path: Path, release_binary: Path) -> None:
+    """Genuine subprocess E2E test of the packaged executable's `verify --falsify --repo` flow."""
+    # 1. Explicit `--self-check` exits 0 with all 4 packs firing; bare EOF without `--self-check` fails closed.
+    sc_proc = _run_cli(release_binary, ["falsify", "--self-check", "--json"], "")
+    assert sc_proc.returncode == 0, sc_proc.stderr + sc_proc.stdout
+    sc_data = _parse_json_stdout(sc_proc)
+    assert sc_data["ok"] is True and sc_data["self_check"] is True
+
+    eof_proc = _run_cli(release_binary, ["falsify", "--json"], "")
+    assert eof_proc.returncode == 1
+    assert _parse_json_stdout(eof_proc)["error"] == "missing_evidence"
+
+    # 2. Seed a real temporary repository `.ops/graveyard_witnesses.jsonl` with:
+    #    - an active P0 witness
+    #    - a sleep_autophagy drift row missing prevented_count (must survive two runs!)
+    #    - a genuine zero-catch sleep_autophagy spam row (must be purged on run 1)
+    repo = tmp_path / "repo"
+    ops_dir = repo / ".ops"
+    ops_dir.mkdir(parents=True)
+    witness_file = ops_dir / "graveyard_witnesses.jsonl"
+    seed_rows = [
+        json.dumps({
+            "witness_id": "e2e0111111111111",
+            "schema_version": "1.0",
+            "source": "astra_audit",
+            "severity": "P0",
+            "kind": "substring",
+            "pattern": "FORBIDDEN_E2E_TOKEN",
+            "target_glob": "src/**",
+            "target_globs": ["src/**"],
+            "title": "E2E forbidden token",
+            "prevented_count": 0,
+            "replay_count": 0,
+            "active": True,
+        }),
+        json.dumps({
+            "witness_id": "e2e0222222222222",
+            "schema_version": "1.0",
+            "source": "sleep_autophagy",
+            "severity": "P1",
+            "kind": "substring",
+            "trigger_matcher": "ssot_drift:no_counter",
+            "tags": ["ssot_drift"],
+            "pattern": "DRIFT_E2E_TOKEN",
+            "target_glob": "src/**",
+            "target_globs": ["src/**"],
+            "title": "Missing prevented_count keeper",
+            "replay_count": 0,
+            "active": True,
+        }),
+        json.dumps({
+            "witness_id": "e2e0333333333333",
+            "schema_version": "1.0",
+            "source": "sleep_autophagy",
+            "severity": "P1",
+            "kind": "substring",
+            "trigger_matcher": "ssot_drift:spam",
+            "tags": ["ssot_drift"],
+            "pattern": "SPAM_NOISE",
+            "target_glob": "*",
+            "target_globs": ["*"],
+            "title": "Zero-catch spam",
+            "prevented_count": 0,
+            "replay_count": 2,
+            "active": True,
+        }),
+    ]
+    seed_text = "\n".join(seed_rows) + "\n"
+    witness_file.write_text(seed_text, encoding="utf-8")
+
+    # 3. Receipt-only `{"astra_receipts_jsonl":"{}"}` MUST fail closed without mutating disk!
+    ro_proc = _run_cli(
+        release_binary,
+        ["verify", "--falsify", "--repo", str(repo), "--json"],
+        json.dumps({"astra_receipts_jsonl": "{}"}),
+    )
+    assert ro_proc.returncode == 1
+    ro_data = _parse_json_stdout(ro_proc)
+    assert ro_data["error"] == "missing_evidence" and ro_data["persisted_to_repo"] is False
+    assert witness_file.read_text(encoding="utf-8") == seed_text
+
+    # 4. Run 1 (clean target): purges spam row, preserves missing-counter row WITHOUT prevented_count, persists!
+    r1 = _run_cli(
+        release_binary,
+        ["verify", "--falsify", "--repo", str(repo), "--json"],
+        json.dumps({"target_path": "src/clean.py", "target_content": "x = 1\n"}),
+    )
+    assert r1.returncode == 0, r1.stderr + r1.stdout
+    d1 = _parse_json_stdout(r1)
+    assert d1["ok"] is True and d1["persisted_to_repo"] is True and d1["purged_spam_count"] == 1
+    rows_after_1 = [json.loads(line) for line in witness_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["witness_id"] for r in rows_after_1] == ["e2e0111111111111", "e2e0222222222222"]
+    assert "prevented_count" not in rows_after_1[1]
+
+    # 5. Run 2 (catch target): missing-counter row STILL survives purge, P0 witness catches and increments prevented_count!
+    r2 = _run_cli(
+        release_binary,
+        ["verify", "--falsify", "--repo", str(repo), "--json"],
+        json.dumps({"target_path": "src/regress.py", "target_content": "bad = 'FORBIDDEN_E2E_TOKEN'\n"}),
+    )
+    assert r2.returncode == 1
+    d2 = _parse_json_stdout(r2)
+    assert d2["ok"] is False and d2["persisted_to_repo"] is True and d2["purged_spam_count"] == 0
+    assert d2["witness_replay"]["total_caught"] == 1
+    rows_after_2 = [json.loads(line) for line in witness_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows_after_2) == 2
+    assert rows_after_2[0]["prevented_count"] == 1 and rows_after_2[0]["replay_count"] == 2
+    assert rows_after_2[1]["replay_count"] == 2 and "prevented_count" not in rows_after_2[1]

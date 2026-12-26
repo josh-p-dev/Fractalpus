@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 _HOOKS_DIR = Path(__file__).resolve().parent
+_WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 
 def _load_sibling_hook_module(name: str) -> Any:
@@ -291,6 +292,7 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
         names = subprocess.run(
             ["git", "-C", repo_dir, "diff", "--cached", "--name-only", "--diff-filter=ACM"],
             capture_output=True, text=True, timeout=5, check=False,
+            creationflags=_WIN32_NO_WINDOW,
         )
         if names.returncode != 0:
             return None
@@ -299,6 +301,7 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
             ls_proc = subprocess.run(
                 ["git", "-C", repo_dir, "ls-files", "-s", "--", *staged_paths],
                 capture_output=True, text=True, timeout=5, check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
             if ls_proc.returncode == 0:
                 entries: list[tuple[str, str]] = []
@@ -313,6 +316,7 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
                         ["git", "-C", repo_dir, "cat-file", "--batch-check=%(objectsize)"],
                         input=batch_input,
                         capture_output=True, text=True, timeout=5, check=False,
+                        creationflags=_WIN32_NO_WINDOW,
                     )
                     if cat_proc.returncode == 0:
                         sizes = cat_proc.stdout.splitlines()
@@ -330,6 +334,7 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
         diff = subprocess.run(
             ["git", "-C", repo_dir, "diff", "--cached", "-U0"],
             capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=5, check=False,
+            creationflags=_WIN32_NO_WINDOW,
         )
         if diff.returncode == 0:
             for line in diff.stdout.splitlines():
@@ -351,6 +356,7 @@ def _check_merged_branch_push(repo_dir: str, push_args: str) -> str | None:
             cur = subprocess.run(
                 ["git", "-C", repo_dir, "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True, text=True, timeout=2, check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
             if cur.returncode == 0:
                 branch = cur.stdout.strip()
@@ -360,6 +366,7 @@ def _check_merged_branch_push(repo_dir: str, push_args: str) -> str | None:
         exists = subprocess.run(
             ["git", "-C", repo_dir, "rev-parse", "--verify", "--quiet", remote_ref],
             capture_output=True, timeout=2, check=False,
+            creationflags=_WIN32_NO_WINDOW,
         )
         if exists.returncode != 0:
             return None
@@ -367,6 +374,7 @@ def _check_merged_branch_push(repo_dir: str, push_args: str) -> str | None:
             anc = subprocess.run(
                 ["git", "-C", repo_dir, "merge-base", "--is-ancestor", remote_ref, base_ref],
                 capture_output=True, timeout=2, check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
             if anc.returncode == 0:
                 return f"Branch '{branch}' is already merged into {base_ref}. Cut a fresh branch instead."
@@ -857,6 +865,7 @@ def _check_pre_pr_receipt_guard(text: str, cwd: str | None, rails: dict[str, Any
                 text=True,
                 timeout=2,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
             head_proc = subprocess.run(
                 ["git", "-C", resolved_cwd, "rev-parse", "HEAD"],
@@ -864,6 +873,7 @@ def _check_pre_pr_receipt_guard(text: str, cwd: str | None, rails: dict[str, Any
                 text=True,
                 timeout=2,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
         except Exception as exc:
             _log_degraded("pre_pr_receipt_guard", exc)
@@ -1337,17 +1347,29 @@ def _run_self_test() -> int:
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_git:
             repo = Path(tmp_git)
-            subprocess.run(["git", "-C", str(repo), "init"], capture_output=True, check=True)
-            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], capture_output=True, check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "init"],
+                capture_output=True,
+                check=True,
+                creationflags=_WIN32_NO_WINDOW,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo), "config", "user.name", "Test"],
+                capture_output=True,
+                check=True,
+                creationflags=_WIN32_NO_WINDOW,
+            )
             subprocess.run(
                 ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"],
                 capture_output=True,
                 check=True,
+                creationflags=_WIN32_NO_WINDOW,
             )
             subprocess.run(
                 ["git", "-C", str(repo), "commit", "--allow-empty", "-m", "init"],
                 capture_output=True,
                 check=True,
+                creationflags=_WIN32_NO_WINDOW,
             )
             head_sha = (
                 subprocess.run(
@@ -1355,6 +1377,7 @@ def _run_self_test() -> int:
                     capture_output=True,
                     text=True,
                     check=True,
+                    creationflags=_WIN32_NO_WINDOW,
                 )
                 .stdout.strip()
                 .lower()

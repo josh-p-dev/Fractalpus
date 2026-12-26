@@ -89,6 +89,34 @@ def test_dynamic_cell_discovery_matches_disk() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_bare_facades_bind_parent_packages_in_fresh_interpreter() -> None:
+    probe = """
+import sys
+sys.path.insert(0, "scripts")
+import gh_board, merge_train
+import scripts.gh_board, scripts.merge_train
+import fractalpus.anti_sandbag_auditor
+assert scripts.gh_board is gh_board
+assert scripts.merge_train is merge_train
+assert fractalpus.board_cells is sys.modules["fractalpus.board_cells"]
+assert fractalpus.merge_train_cells is sys.modules["fractalpus.merge_train_cells"]
+assert fractalpus.auditor_cells is sys.modules["fractalpus.auditor_cells"]
+"""
+    subprocess.run([sys.executable, "-B", "-S", "-c", probe], cwd=REPO_ROOT, check=True)
+
+
+def test_risk_policy_before_and_after_facade_import() -> None:
+    probe = """
+from fractalpus.merge_train_cells.risk_and_tests import assess_risk
+paths = ["fractalpus/merge_train_cells/subset_eval_gates.py", "scripts/merge_train.py"]
+assert assess_risk(paths) == (2, paths)
+from scripts import merge_train
+for path in paths:
+    assert merge_train.assess_risk([path]) == (1, [path])
+"""
+    subprocess.run([sys.executable, "-B", "-S", "-c", probe], cwd=REPO_ROOT, check=True)
+
+
 def test_module_alias_unification_and_symbol_parity_subprocess() -> None:
     expected_symbols = [
         "extract_module_surface",

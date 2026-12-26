@@ -26,9 +26,15 @@ def _unify_gh_board_module_aliases() -> None:
         return
     sys.modules.setdefault("scripts.gh_board", current_mod)
     sys.modules.setdefault("gh_board", current_mod)
-    scripts_pkg = sys.modules.get("scripts")
-    if scripts_pkg is not None and not hasattr(scripts_pkg, "gh_board"):
-        setattr(scripts_pkg, "gh_board", current_mod)
+    # A cached dotted alias bypasses Python's normal parent binding.
+    try:
+        import scripts
+    except ModuleNotFoundError as exc:
+        if exc.name != "scripts":
+            raise
+        # Standalone wheel with only the scripts directory on sys.path.
+        return
+    scripts.gh_board = current_mod
 
 
 _unify_gh_board_module_aliases()
@@ -65,11 +71,8 @@ def _bootstrap_board_cells() -> Any:
     if fp_init.is_file() and "fractalpus" not in sys.modules:
         _load_pkg_init("fractalpus", fp_init)
 
-    cells_init = repo_root / "fractalpus" / "board_cells" / "__init__.py"
-    if cells_init.is_file():
-        cells_mod = _load_pkg_init("fractalpus.board_cells", cells_init)
-    else:
-        import fractalpus.board_cells as cells_mod  # type: ignore[no-redef]
+    import fractalpus.board_cells as cells_mod
+
     cells_mod.set_facade_module(sys.modules.get(__name__))
     return cells_mod
 
@@ -108,8 +111,11 @@ def __dir__() -> list[str]:
     return sorted(set(globals().keys()) | set(_CELLS_MOD.list_exported_symbols()))
 
 
+# Preserve the monolith's wildcard surface, excluding new cell/bootstrap helpers.
 __all__ = sorted(
-    name for name in _CELLS_MOD.list_exported_symbols() if not name.startswith("_")
+    name for name in globals()
+    if not name.startswith("_")
+    and name not in {"Callable", "Iterator", "get_facade_module", "set_facade_module"}
 )
 
 main = _CELLS_MOD.resolve_symbol("main")

@@ -80,9 +80,12 @@ def _bind_cell_symbols() -> None:
 
 _bind_cell_symbols()
 
-__all__: list[str] = [
-    s for s in _CELLS_MOD.list_exported_symbols() if not s.startswith("_")
-]
+# Preserve the monolith's wildcard surface, excluding new cell/bootstrap helpers.
+__all__ = sorted(
+    name for name in globals()
+    if not name.startswith("_")
+    and name not in {"ModuleType", "get_facade_module", "importlib"}
+)
 
 
 def __getattr__(name: str) -> Any:

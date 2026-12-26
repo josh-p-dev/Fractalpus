@@ -1174,6 +1174,7 @@ class MergeCycleResult:
     worktrees_removed: list[str] = field(default_factory=list)
     issues_closed: list[int] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    high_risk_files: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -1456,6 +1457,15 @@ class MergeTrainDaemonV2:
                 _append_jsonl(self.escalations_log_path, alert)
 
         selected, deferred = order_disjoint_prs(eligible)
+        if selected:
+            from fractalpus.merge_train_cells.risk_and_tests import assess_risk
+
+            # Record exposure for the selected batch using the CLI's repository
+            # policy. Review enforcement remains opt-in on the merge train.
+            _, result.high_risk_files = assess_risk(
+                [path for pr_ev in selected for path in pr_ev.files],
+                repo_root=self.repo_dir,
+            )
         for pr_ev, overlap in deferred:
             result.skipped_prs.append(
                 {

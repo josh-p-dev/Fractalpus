@@ -187,28 +187,25 @@ def test_detects_invented_parallel_cap_and_tdd_slop_in_tmp_path(tmp_path: pathli
     assert slop_payload["findings"]
 
 
+def test_topology_respects_local_override(tmp_path: pathlib.Path) -> None:
+    (tmp_path / "fractalpus.config.json").write_text(
+        json.dumps({"topology": {"max_parallel_l1": 3}}), encoding="utf-8"
+    )
+    assert asa.is_topology_unlimited(tmp_path) is False
+
+    override = tmp_path / ".ops" / "fractalpus.json"
+    override.parent.mkdir()
+    override.write_text(
+        json.dumps({"topology": {"max_parallel_l1": "unlimited"}}), encoding="utf-8"
+    )
+    assert asa.is_topology_unlimited(tmp_path) is True
+
+
 def test_cross_cell_monkeypatch_propagation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
-    # (a) _load_effective_config -> is_topology_unlimited
-    # tdd-slop-guard: allow-next-line[MOCK_TO_BEHAVIOR_SLOP] reason=rev47_7_cross_cell_monkeypatch_contract expires=2027-12-31
-    monkeypatch.setattr(
-        asa,
-        "_load_effective_config",
-        lambda _root: {"topology": {"max_parallel_l1": 3}},
-    )
-    assert asa.is_topology_unlimited(tmp_path) is False
-
-    # tdd-slop-guard: allow-next-line[MOCK_TO_BEHAVIOR_SLOP] reason=rev47_7_cross_cell_monkeypatch_contract expires=2027-12-31
-    monkeypatch.setattr(
-        asa,
-        "_load_effective_config",
-        lambda _root: {"topology": {"max_parallel_l1": "unlimited"}},
-    )
-    assert asa.is_topology_unlimited(tmp_path) is True
-
-    # (b) judge_anti_fossilization_diff -> audit_cellular_taste_diff
+    # judge_anti_fossilization_diff -> audit_cellular_taste_diff
     git_repo = tmp_path / "mini_repo"
     git_repo.mkdir()
     sample = git_repo / "sample.py"
@@ -250,7 +247,7 @@ def test_cross_cell_monkeypatch_propagation(
     assert taste_result["anti_fossilization_judge"]["flagged"] is True
     assert taste_result["passed"] is False
 
-    # (c) audit_pcp_contracts -> audit_repo
+    # audit_pcp_contracts -> audit_repo
     pcp_calls: list[pathlib.Path] = []
 
     def _fake_pcp(root: pathlib.Path) -> dict[str, Any]:

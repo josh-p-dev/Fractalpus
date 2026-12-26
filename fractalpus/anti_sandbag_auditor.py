@@ -62,11 +62,8 @@ def _bootstrap_auditor_cells() -> Any:
     if fp_init.is_file() and "fractalpus" not in sys.modules:
         _load_pkg_init("fractalpus", fp_init)
 
-    cells_init = _THIS_DIR / "auditor_cells" / "__init__.py"
-    if cells_init.is_file():
-        cells_mod = _load_pkg_init("fractalpus.auditor_cells", cells_init)
-    else:
-        import fractalpus.auditor_cells as cells_mod  # type: ignore[no-redef]
+    import fractalpus.auditor_cells as cells_mod
+
     cells_mod.set_facade_module(sys.modules.get(__name__))
     return cells_mod
 
@@ -91,7 +88,12 @@ def __dir__() -> list[str]:
     return sorted(set(globals().keys()) | set(_CELLS_MOD.list_exported_symbols()))
 
 
-__all__ = [s for s in _CELLS_MOD.list_exported_symbols() if not s.startswith("_")]
+# Preserve the monolith's wildcard surface, excluding new cell/bootstrap helpers.
+__all__ = sorted(
+    name for name in globals()
+    if not name.startswith("_")
+    and name not in {"HOSTED_JEV_ENDPOINT", "importlib", "pathlib"}
+)
 
 main = _CELLS_MOD.resolve_symbol("main")
 

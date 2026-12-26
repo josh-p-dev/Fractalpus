@@ -39,9 +39,15 @@ def _unify_merge_train_module_aliases() -> None:
         return
     sys.modules.setdefault("scripts.merge_train", current_mod)
     sys.modules.setdefault("merge_train", current_mod)
-    scripts_pkg = sys.modules.get("scripts")
-    if scripts_pkg is not None and not hasattr(scripts_pkg, "merge_train"):
-        setattr(scripts_pkg, "merge_train", current_mod)
+    # A cached dotted alias bypasses Python's normal parent binding.
+    try:
+        import scripts
+    except ModuleNotFoundError as exc:
+        if exc.name != "scripts":
+            raise
+        # Standalone wheel with only the scripts directory on sys.path.
+        return
+    scripts.merge_train = current_mod
 
 
 _unify_merge_train_module_aliases()
@@ -76,41 +82,11 @@ def _bootstrap_merge_train_cells() -> Any:
     if fp_init.is_file() and "fractalpus" not in sys.modules:
         _load_pkg_init("fractalpus", fp_init)
 
-    cells_init = repo_root / "fractalpus" / "merge_train_cells" / "__init__.py"
-    if cells_init.is_file():
-        cells_mod = _load_pkg_init("fractalpus.merge_train_cells", cells_init)
-    else:
-        import fractalpus.merge_train_cells as cells_mod  # type: ignore[no-redef]
+    import fractalpus.merge_train_cells as cells_mod
+
     cells_mod.set_facade_module(sys.modules.get(__name__))
     return cells_mod
 
-
-# High-risk security and orchestration paths requiring adversarial review under --risk-gate.
-HIGH_RISK_EXACT_FILES: frozenset[str] = frozenset({
-    "scripts/fractalpus_cli.py",
-    "scripts/org_bus.py",
-    "scripts/config_loader.py",
-    "scripts/pcp_engine.py",
-    "scripts/invoke_astra_portable.py",
-    "scripts/merge_train.py",
-    "scripts/rsi_propose.py",
-    "fractalpus/rsi/immutable_rails.py",
-    "fractalpus/rsi/autopr.py",
-    "fractalpus/rsi/cli.py",
-    "fractalpus/rsi/loop.py",
-    "fractalpus/rsi/daemon.py",
-    "fractalpus/rsi/reflective_mutator.py",
-    "fractalpus/rsi/ephemeral_promoter.py",
-    "fractalpus/eval_firewall.py",
-    "fractalpus/holdout_gate.py",
-    "benchmarks/frontier_holdout_pack.json",
-    "AGENTS.md",
-    "fractalpus.config.json",
-    ".ops/fractalpus.json",
-    ".github/workflows/ci.yml",
-    "contract.sha256",
-    "pyproject.toml",
-})
 
 _CELLS_MOD = _bootstrap_merge_train_cells()
 
@@ -135,7 +111,12 @@ def __dir__() -> list[str]:
     return sorted(set(globals().keys()) | set(_CELLS_MOD.list_exported_symbols()))
 
 
-__all__ = sorted(n for n in _CELLS_MOD.list_exported_symbols() if not n.startswith("_"))
+# Preserve the monolith's wildcard surface, excluding new cell/bootstrap helpers.
+__all__ = sorted(
+    name for name in globals()
+    if not name.startswith("_")
+    and name not in {"TYPE_CHECKING", "pathlib"}
+)
 
 main = _CELLS_MOD.resolve_symbol("main")
 

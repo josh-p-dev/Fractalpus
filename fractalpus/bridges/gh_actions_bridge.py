@@ -7,6 +7,7 @@ with deterministic output, YAML sanity validation, and zero embedded secrets.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +27,11 @@ _RAW_SECRET_PATTERNS = (
 _SAFE_PYTHON_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.]+)?$")
 _SAFE_INSTALL_SPEC_RE = re.compile(r"^[A-Za-z0-9._\-\[\],=<>!~+@:/]+$")
 _WIN_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+_WIN_DRIVE_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _is_posix_host() -> bool:
+    return os.name != "nt"
 _YAML_MAPPING_RE = re.compile(r"^(?:[A-Za-z0-9_.\-]+|\"[^\"]+\"|'[^']+'):(?:\s+(.*)|\s*)$")
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?$")
 
@@ -160,6 +166,7 @@ class WorkflowGenConfig:
     fail_on_warn: bool = False
     install_spec: str = "fractalpus"
     workflow_name: str = "Fractalpus Guard & Self-Healing Triage"
+    verify_proof_capsules: bool = False
 
 
 def generate_gh_actions_workflow(config: WorkflowGenConfig | None = None) -> str:
@@ -240,6 +247,28 @@ def generate_gh_actions_workflow(config: WorkflowGenConfig | None = None) -> str
             "          else",
             '            echo "check_public_hygiene.py not present in consumer repo; skipping local script"',
             "          fi",
+        ]
+    )
+
+    if cfg.verify_proof_capsules:
+        lines.extend(
+            [
+                "",
+                "      - name: Verify Proof-Carrying Capsules, Cartridges & Release SHA256SUMS",
+                "        run: |",
+                "          set -euo pipefail",
+                "          if [ -f SHA256SUMS.txt ]; then",
+                "            sha256sum -c SHA256SUMS.txt",
+                "          fi",
+                "          while IFS= read -r -d '' bundle; do",
+                '            python -B -m fractalpus.cartridges verify "$bundle" --max-ms 50',
+                "          done < <(find . -maxdepth 4 -type f -name '*.fractalpus-cartridge.json' -print0 | sort -z)",
+                "          python -B -c \"import json, pathlib, sys; from fractalpus.federated_tablets import verify_downstream_activation_gate; paths = sorted(set(list(pathlib.Path('.').glob('release-proof-capsule*.json')) + list(pathlib.Path('.ops/proof_capsules').glob('*.json')))); failed = [str(p) for p in paths if not (lambda r: bool(r.get('allowed', False)) if isinstance(r, dict) else bool(getattr(r, 'allowed', False)))(verify_downstream_activation_gate(json.loads(p.read_text(encoding='utf-8'))))]; sys.exit(1 if failed else 0)\"",
+            ]
+        )
+
+    lines.extend(
+        [
             "",
             "      - name: Upload Doctor Report Artifact",
             "        if: always()",
@@ -351,12 +380,30 @@ def write_gh_actions_workflow(
         target = (root / DEFAULT_WORKFLOW_REL_PATH).resolve()
     else:
         raw_out = str(out_path)
+        if not raw_out.strip():
+            raise ValueError("Invalid out_path: empty path rejected.")
         if "\x00" in raw_out:
             raise ValueError("Invalid out_path: null byte rejected.")
         if _WIN_DRIVE_RELATIVE_RE.match(raw_out):
             raise ValueError(f"Invalid out_path: drive-relative path rejected '{raw_out}'.")
+        if raw_out.startswith("\\\\") or raw_out.startswith("//"):
+            raise ValueError(f"Invalid out_path: UNC/network path rejected '{raw_out}'.")
+        is_posix = _is_posix_host()
+        if is_posix and _WIN_DRIVE_ABSOLUTE_RE.match(raw_out):
+            raise ValueError(
+                f"Invalid out_path: Windows drive path rejected on POSIX '{raw_out}'."
+            )
+        posix_raw = raw_out.replace("\\", "/")
+        if any(part == ".." for part in posix_raw.split("/")):
+            raise ValueError(
+                f"Path traversal rejected: '{raw_out}' contains '..' segment."
+            )
         cand = Path(raw_out)
-        target = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+        if cand.is_absolute():
+            target = cand.resolve()
+        else:
+            rel_cand = Path(posix_raw) if is_posix else cand
+            target = (root / rel_cand).resolve()
 
     try:
         target.relative_to(root)

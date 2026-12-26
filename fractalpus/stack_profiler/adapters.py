@@ -354,6 +354,43 @@ def _detect_typescript(snapshot: RepoSnapshot) -> StackDetection | None:
     )
 
 
+@register_stack_adapter("blood", display_name="Blood", priority=22)
+def _detect_blood(snapshot: RepoSnapshot) -> StackDetection | None:
+    workspaces = snapshot.find_files_named("workspace.blood")
+    packages = snapshot.find_files_named("package.blood")
+    manifests = workspaces + packages
+    native_entries = [
+        p for p in snapshot.rel_files
+        if p.startswith("fractalpus-native/") or "/fractalpus-native/" in p
+    ]
+    has_native_dir = "fractalpus-native" in snapshot.top_dirs or bool(native_entries)
+    blood_files = snapshot.files_matching_ext(".blood")
+    has_blood_files = snapshot.ext_counts.get(".blood", 0) > 0 or bool(blood_files)
+
+    if not manifests and not has_native_dir and not has_blood_files:
+        return None
+
+    native_evidence = native_entries[:3] if native_entries else (["fractalpus-native/"] if has_native_dir else [])
+    evidence = list(dict.fromkeys(manifests + native_evidence + blood_files))[:5]
+    confidence = 0.98 if (manifests or has_native_dir) else 0.85
+
+    return StackDetection(
+        stack_id="blood",
+        display_name="Blood",
+        confidence=confidence,
+        evidence_files=evidence,
+        build_commands=["blood check"],
+        test_commands=["blood test"],
+        verify_commands=["blood check", "blood lint", "blood test"],
+        lint_commands=["blood lint"],
+        risk_globs=["workspace.blood", "package.blood", "**/package.blood", "fractalpus-native/**"],
+        owned_globs=["**/*.blood", "fractalpus-native/**/*.blood"],
+        domain_cartridges=["blood-systems"],
+        smartscripts=["blood-check-test"],
+        recommended_specialists=["blood-worker"],
+    )
+
+
 @register_stack_adapter("rust", display_name="Rust", priority=25)
 def _detect_rust(snapshot: RepoSnapshot) -> StackDetection | None:
     cargos = snapshot.find_files_named("Cargo.toml")

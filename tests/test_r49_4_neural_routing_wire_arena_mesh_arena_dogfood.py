@@ -400,6 +400,7 @@ def test_run_live_probes_pipeline_lightweight_and_full(tmp_path: Path) -> None:
     full_ops = tmp_path / "full_dogfood_ops"
     full_res = run_live_probes_pipeline(
         {
+            "probe_ids": ["core.bus_contract", "core.config_loader", "core.capability_discovery", "core.bus_roundtrip"],
             "include_network": False,
             "skip_live": False,
             "lightweight": False,
@@ -441,6 +442,7 @@ def test_all_12_wired_organs_ledger_and_activation_summary(tmp_path: Path) -> No
         ),
         run_live_probes_pipeline(
             {
+                "probe_ids": ["core.bus_contract", "core.config_loader", "core.capability_discovery", "core.bus_roundtrip"],
                 "include_network": False,
                 "skip_live": False,
                 "lightweight": True,

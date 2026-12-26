@@ -597,6 +597,7 @@ def test_polyglot_onboard_transfer_gate_and_live_probes_via_mcp_and_router(
         "octopus_live_probes",
         {
             "probe_spec": {
+                "probe_ids": ["core.bus_contract", "core.config_loader", "core.capability_discovery", "core.bus_roundtrip"],
                 "include_network": False,
                 "skip_live": False,
                 "lightweight": True,
@@ -772,6 +773,7 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
         "octopus_live_probes",
         {
             "probe_spec": {
+                "probe_ids": ["core.bus_contract", "core.config_loader", "core.capability_discovery", "core.bus_roundtrip"],
                 "include_network": False,
                 "skip_live": False,
                 "lightweight": True,

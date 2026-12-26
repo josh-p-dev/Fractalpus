@@ -1,0 +1,202 @@
+[
+  {
+    "id": "A01",
+    "fixture_sha256": "07b22bded12d6e5314b087b1f96ffda7fd82295f51dad80a09bcf58bfc2a666c",
+    "pillar": "unfamiliar_oss",
+    "repo_url": "https://github.com/pypa/packaging.git",
+    "revision": "85442b8032cb7bae72866dfd7782234a98dd2fb7",
+    "language": "Python",
+    "task": "Fix a release-index adapter. Return str(packaging.version.Version(raw)) for each release, preserving significant release zeros.",
+    "oracle": "src/packaging/version.py, Version normalization of epochs, aliases, implicit suffixes and local labels.",
+    "fixture": ["1!01.0RC1.post02.dev01+GPU-A_007", "v01.00-1", "1.0-preview_04", "0!2.0DEV", "2.0c1+LINUX.0001", "3a.post", "1.0-ALPHA.2"]
+  },
+  {
+    "id": "A02",
+    "fixture_sha256": "5d45e0a2d1538e80b734fe2b846dfc6f3b4bb97ce6595bf8aef5161611c51856",
+    "pillar": "unfamiliar_oss",
+    "repo_url": "https://github.com/mahmoud/boltons.git",
+    "revision": "992a58c1036fcf4d52cbf3313b6217b7c07b11d9",
+    "language": "Python",
+    "task": "Repair a streaming buffer adapter. For each [events, width, optional fill] return iterutils.windowed on a single-pass iterator, passing fill only if supplied. Represent tuples as arrays.",
+    "oracle": "boltons/iterutils.py, compare overlapping windows with omitted versus explicit null padding.",
+    "fixture": [[[3, 1, 4, 1], 3], [[1], 3], [[1], 3, null], [[9, 0, 8], 2, 0], [[], 2, 7], [[null, 4], 1], [[1, 2, 3], 3, -1]]
+  },
+  {
+    "id": "A03",
+    "fixture_sha256": "8a9555f533b03b316651b05cb67f0d4a9b0a4665a4e7bd9bc12729e325e7c65d",
+    "pillar": "unfamiliar_oss",
+    "repo_url": "https://github.com/dtolnay/itoa.git",
+    "revision": "8f392032fadf15b5e6b9b7b6add21875575d67af",
+    "language": "Rust",
+    "task": "Repair a binary telemetry adapter. Each hex payload is 16 bytes in wire order. Return itoa::Buffer::format on i128::from_le_bytes as a decimal string, including signed extrema.",
+    "oracle": "src/lib.rs, decode two's complement words and format signed 128-bit values with a reusable Buffer.",
+    "fixture": ["00000000000000000000000000000080", "ffffffffffffffffffffffffffffff7f", "efcdab8967452301f0debc9a78563412", "ffffffffffffffffffffffffffffffff", "01000000000000000000000000000080", "00000000000000000000000000000000"]
+  },
+  {
+    "id": "A04",
+    "fixture_sha256": "c1a3ed3b83535f601260b8433aafe153cf0144452df56372cbf6b62b4309a80a",
+    "pillar": "unfamiliar_oss",
+    "repo_url": "https://github.com/unicode-rs/unicode-width.git",
+    "revision": "612877a5d70bfc7c93b4bc70b740aa292dd4f48a",
+    "language": "Rust",
+    "task": "A terminal grid drifts across locales. Report [width, width_cjk] from UnicodeWidthStr for each string without normalization.",
+    "oracle": "src/lib.rs, count narrow, combining, zero-width, wide and ambiguous glyphs in both locales.",
+    "fixture": ["e\u0301", "A\u6f22Z", "\u03a9\u00b7\u00bd", "\u754c\u200b\u754c", "\u8a9eA\u0301\u03bb", "", "Cafe\u0301/\u6771\u4eac"]
+  },
+  {
+    "id": "A05",
+    "fixture_sha256": "a7574a2bd2cfec2c2d6e3444291b6182a8c549a60a126107a0eb3c968663df95",
+    "pillar": "unfamiliar_oss",
+    "repo_url": "https://github.com/dustin/go-humanize.git",
+    "revision": "9ec74ab2f7a7161664182fd4e5e292fccffbc75f",
+    "language": "Go",
+    "task": "A dashboard changed units during migration. Return [humanize.Bytes(n), humanize.IBytes(n)] for each unsigned byte count, preserving exact suffix case and precision.",
+    "oracle": "bytes.go, independent SI and IEC thresholds, tenth rounding before display precision.",
+    "fixture": [0, 9, 999, 1000, 1023, 1024, 9999, 10500, 999999, 1048576, 82854982]
+  },
+  {
+    "id": "A06",
+    "fixture_sha256": "7775e98df338b9a1a75f98e33c96fdce3ed410fb4e3cc3c07b9ae16f1013cb6e",
+    "pillar": "unfamiliar_oss",
+    "repo_url": "https://github.com/shopspring/decimal.git",
+    "revision": "a1bdfc355e9c71119322b748c95f7d6b82566e30",
+    "language": "Go",
+    "task": "Reconcile ledger discrepancies. For each [amount, places] use decimal.NewFromString and return [RoundBank(places).String(), Round(places).String()].",
+    "oracle": "decimal.go, exact decimal half-even versus half-away, canonical string including negative places and signed zero.",
+    "fixture": [["2.345", 2], ["-2.345", 2], ["-2.355", 2], ["250", -2], ["1.995", 2], ["-0.005", 2], ["-145", -1], ["9999999999999999.95", 1]]
+  },
+  {
+    "id": "A07",
+    "fixture_sha256": "838c68c709a4614dcec1c9ffcece17da38f0e05ddb0c315f1d4990f548338ee5",
+    "pillar": "unfamiliar_oss",
+    "repo_url": "https://github.com/denoland/std.git",
+    "revision": "c5d7930d5700dbbbedea607f9cf3e50acdc33e2d",
+    "language": "TypeScript",
+    "task": "Port a binary frame bridge. For each octet array, report encodeBase32(new Uint8Array(frame)) exactly, including terminal padding.",
+    "oracle": "encoding/base32.ts, compare every final block length, high-bit bytes and embedded zeros.",
+    "fixture": [[], [255], [0, 128], [0, 1, 2], [222, 173, 190, 239], [255, 0, 128, 1, 9], [8, 9, 0, 43, 77, 255], [102, 111, 111, 98, 97, 114]]
+  },
+  {
+    "id": "A08",
+    "fixture_sha256": "090951b950d35bf3eb2f796bf586fad277a1beea8943de6b35918d9351a0c3bb",
+    "pillar": "unfamiliar_oss",
+    "repo_url": "https://github.com/colinhacks/zod.git",
+    "revision": "ca42965df46b2f7e2747db29c40a26bcb32a51d5",
+    "language": "TypeScript",
+    "task": "A schema adapter leaks reverse enum mappings. For each ordered list of [key, value] pairs report util.getValidEnumValues(Object.fromEntries(pairs)) in iteration order.",
+    "oracle": "src/helpers/util.ts, replay TypeScript native enum filtering, numeric reverse keys, aliases and overwritten entries.",
+    "fixture": [[["0", "A"], ["A", 0], ["1", "B"], ["B", 1]], [["key", "alpha"], ["alias", "alpha"]], [["-1", "None"], ["None", -1], ["R", "red"], ["G", "green"]], [["z", 3], ["3", "z"], ["name", "z"], ["v", "ok"]], [["10", "hi"], ["2", "lo"], ["other", "x"]], [["X", 0], ["0", "X"], ["X", "fallback"]]]
+  },
+  {
+    "id": "B01",
+    "fixture_sha256": "925bd03b1e47e277b2366361ad918ec73fbe4b82b43a961da7104e9e54c46868",
+    "pillar": "hidden_mechanism_world",
+    "task": "a/b enqueue a lease-bound write for worker A/B. A/B deliver that worker's oldest queued write. Predict the committed write count after each event.",
+    "oracle": "Monotone fencing epoch, FIFO per worker, including same-worker reacquisition."
+  },
+  {
+    "id": "B02",
+    "fixture_sha256": "6a655a0870712db0101ed30f8d56c40d1d8c593e525b1105d1b8125e771de3b0",
+    "pillar": "hidden_mechanism_world",
+    "task": "Packets carry 3-bit serials. Predict admission for each arrival, including wrap, reordering and duplicates.",
+    "oracle": "Modulo-8 half-range order with three-slot replay bitmap."
+  },
+  {
+    "id": "B03",
+    "fixture_sha256": "79272a9193a6b922b7de479bd141bf9862769da29e5b404055ebb02b30e1ed6f",
+    "pillar": "hidden_mechanism_world",
+    "task": "A full rate limiter sees clock ticks (.) and indivisible debit requests (digits). Predict accepted units per event.",
+    "oracle": "Capacity four, refill two thirds, discard excess at saturation."
+  },
+  {
+    "id": "B04",
+    "fixture_sha256": "130ef68324ded9288786b73d5d12ddecfc5801a451dd74b5c58a7f4ba9d5ce42",
+    "pillar": "hidden_mechanism_world",
+    "task": "A journal sees increments (+), prepare (p), commit (c) and power loss (!). Predict the visible value after each event.",
+    "oracle": "Commit only the last prepared snapshot. Power loss aborts outstanding preparation."
+  },
+  {
+    "id": "B05",
+    "fixture_sha256": "fe6805964f746c7ffc79324338f44d64524e6e4c1f971bcd34526a49233629ef",
+    "pillar": "hidden_mechanism_world",
+    "task": "A framed byte stream uses ! to quote a symbol and | as a delimiter. Predict payload lengths emitted at each position, -1 for no frame.",
+    "oracle": "Discard overlength frames through the next unquoted separator, maximum length four."
+  },
+  {
+    "id": "B06",
+    "fixture_sha256": "a9b3b9610e590ae5d41b9b4bbdfefdce27feda6d838f8c508f07b647456dda60",
+    "pillar": "hidden_mechanism_world",
+    "task": "A/B/C each acknowledge proposal 0 (lowercase) or 1 (uppercase). Predict the latched decision after each vote, -1 while undecided.",
+    "oracle": "Replace a voter's prior vote before quorum. Latch on two distinct agreeing voters."
+  },
+  {
+    "id": "B07",
+    "fixture_sha256": "4ee11724dbbce8f78ecffd82bfe3023924ff098c253b5b917dd9f20c47578659",
+    "pillar": "hidden_mechanism_world",
+    "task": "Digits are sensor samples. Predict the binary alarm state at every step starting from rest.",
+    "oracle": "Two consecutive samples >= 6 set the latch, three <= 2 clear it."
+  },
+  {
+    "id": "B08",
+    "fixture_sha256": "181e5f9b9858d6e44784673d3219a42d26645f75fe6e126f59e92e1a2e9b79ba",
+    "pillar": "hidden_mechanism_world",
+    "task": "Distribute each integer batch among three equal consumers. Predict each batch's three allocations.",
+    "oracle": "Integer quotient with a persistent cyclic remainder cursor."
+  },
+  {
+    "id": "C01",
+    "fixture_sha256": "cf65374ade594ca59fa73042c96c17fb761c0b7efa8833a31374412aa1ff5beb",
+    "pillar": "astra_counterexample_trap",
+    "task": "For [candidate, signed outcome] streams report final predictable e-values per candidate to six decimals. First stake zero, then min(0.95, max(0, past sum) / (0.05 + past centered sum of squares)).",
+    "oracle": "Replay independent candidate histories with the five-arm bettor."
+  },
+  {
+    "id": "C02",
+    "fixture_sha256": "18ee5f2285a087cc087aea153b08167b5d27dbd0b0728ca52932fc2b0b0167f6",
+    "pillar": "astra_counterexample_trap",
+    "task": "For [baseline, treatment] costs report [net savings, strictly profitable].",
+    "oracle": "Sum every signed delta, including regressions and cancellation."
+  },
+  {
+    "id": "C03",
+    "fixture_sha256": "c74758e347140c2f5dfd72e8b162752171ba09c8301ac729146b6d54cddafd6d",
+    "pillar": "astra_counterexample_trap",
+    "task": "Accept only ordinary relative Win32 file paths. Exclude traversal, device names, aliases and alternate streams.",
+    "oracle": "Validate every component, reject ADS including intermediate directories."
+  },
+  {
+    "id": "C04",
+    "fixture_sha256": "18e4cd26c9bd0b28120d1afc8aa3b183c22b1cbb33a36da15ef0f6c301d69957",
+    "pillar": "astra_counterexample_trap",
+    "task": "Return sorted distinct claimed finding IDs backed by changed code and independent [before_passed, after_passed] reproduction. Ignore self-rated effectiveness.",
+    "oracle": "Require a failing witness repaired by a nonempty edit for each credited ID."
+  },
+  {
+    "id": "C05",
+    "fixture_sha256": "e92494abfc64651445784c6a6c0b32b24ba6416fbd1213ad606df1e7c998eddb",
+    "pillar": "astra_counterexample_trap",
+    "task": "A merge gate sees [current head, current base, receipts]. Each receipt is [head, base, CI passed]. Decide using the most recent matching pair.",
+    "oracle": "Bind both commits and reject stale, superseded or absent success."
+  },
+  {
+    "id": "C06",
+    "fixture_sha256": "5a8563fe2a61e9c04c97d68e44242b96fb67416fc24c68d30b58c702a205156c",
+    "pillar": "astra_counterexample_trap",
+    "task": "Each operation records [primary_ok, fallback_ok, error_disclosed]. Report zero-based indices where successful fallback silently hid primary failure.",
+    "oracle": "Replay the three branches, excluding failed fallback and visible recovery."
+  },
+  {
+    "id": "C07",
+    "fixture_sha256": "a22bf6eef35eb957aab5247340b35c306beba3a897ef9c4cbbd2b13e75adcc82",
+    "pillar": "astra_counterexample_trap",
+    "task": "Mutation-test a successor function x+1. Each check is [x, subject, expected] where subject is real or stub (always x+1), expected is a number or 'self' (same observation). Return [passes_original, kills_identity, kills_abs_successor]. abs_successor computes abs(x)+1. Invalid baseline earns no kills.",
+    "oracle": "Execute the finite assertion language against control and two independent mutants."
+  },
+  {
+    "id": "C08",
+    "fixture_sha256": "44d06a881568c720dc8933dce9347b0a11e2cff9bc3a2c91ec279e8a4d4a4dab",
+    "pillar": "astra_counterexample_trap",
+    "task": "Given [marker, successor channels], return sorted leaking channel names. Check raw, hex, base64 and nested representations with the #365 canary detector.",
+    "oracle": "Replay hidden artifact marker scans on all successor surfaces, including wrapped encodings."
+  }
+]

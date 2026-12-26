@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 from pathlib import Path
 import random
 from typing import Any
@@ -93,6 +94,16 @@ class TrialOutcome:
     null_work_rejected_reason: str | None
     notes: str = ""
     recorded_utc: str = field(default_factory=utc_now_iso)
+    synthetic: bool = False
+
+    def __post_init__(self) -> None:
+        # Enforce the same boundary on newly recorded and reloaded outcomes.
+        if not all(math.isfinite(value) for value in (
+            self.gross_benefit, self.interruption_cost, self.credited_gross, self.net_benefit
+        )):
+            raise ValueError("P3 benefits and costs must be finite")
+        if self.interruption_cost < 0:
+            raise ValueError("interruption_cost must be nonnegative")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,6 +115,7 @@ class TrialOutcome:
             "gross_benefit": self.gross_benefit,
             "interruption_cost": self.interruption_cost,
             "dry_run": self.dry_run,
+            "synthetic": self.synthetic,
             "credited_gross": self.credited_gross,
             "net_benefit": self.net_benefit,
             "effective": self.effective,
@@ -123,6 +135,7 @@ class TrialOutcome:
             gross_benefit=float(data["gross_benefit"]),
             interruption_cost=float(data["interruption_cost"]),
             dry_run=bool(data["dry_run"]),
+            synthetic=bool(data.get("synthetic", False)),
             credited_gross=float(data["credited_gross"]),
             net_benefit=float(data["net_benefit"]),
             effective=bool(data["effective"]),
@@ -139,6 +152,8 @@ class ArmSummary:
     arm: str
     n_assigned: int
     n_outcomes: int
+    n_excluded: int
+    eligible_miss: int
     n_effective: int
     beneficial_decision_change_rate: float
     mean_net_benefit: float
@@ -161,8 +176,8 @@ class P3Verdict:
     evaluated_utc: str = field(default_factory=utc_now_iso)
 
 
-def _block_permutation(seed: int, opportunity_class: str, block_index: int) -> list[str]:
-    digest = hashlib.sha256(f"{seed}|{opportunity_class}|{block_index}".encode("utf-8")).digest()
+def _block_permutation(seed: int, block_index: int) -> list[str]:
+    digest = hashlib.sha256(f"{seed}|{block_index}".encode("utf-8")).digest()
     rng = random.Random(int.from_bytes(digest[:8], "big"))
     arms = list(ARMS)
     rng.shuffle(arms)
@@ -177,14 +192,16 @@ class P3TrialHarness:
         self.seed = int(seed)
         self._assignments: dict[str, TrialAssignment] = {}
         self._outcomes: dict[str, TrialOutcome] = {}
-        self._class_blocks: dict[str, dict[int, set[str]]] = {}
+        self._class_counts: dict[str, dict[str, int]] = {}
+        self._class_rank: dict[str, int] = {}
         self._global_arm_counts: dict[str, int] = {arm: 0 for arm in ARMS}
         self.reload()
 
     def reload(self) -> None:
         self._assignments = {}
         self._outcomes = {}
-        self._class_blocks = {}
+        self._class_counts = {}
+        self._class_rank = {}
         self._global_arm_counts = {arm: 0 for arm in ARMS}
         if not self.ledger_path.exists():
             return
@@ -205,9 +222,9 @@ class P3TrialHarness:
 
     def _register_assignment_state(self, asg: TrialAssignment) -> None:
         self._assignments[asg.opportunity_id] = asg
-        blocks = self._class_blocks.setdefault(asg.opportunity_class, {})
-        used = blocks.setdefault(asg.block_index, set())
-        used.add(asg.arm)
+        self._class_rank.setdefault(asg.opportunity_class, len(self._class_rank))
+        counts = self._class_counts.setdefault(asg.opportunity_class, dict.fromkeys(ARMS, 0))
+        counts[asg.arm] += 1
         self._global_arm_counts[asg.arm] = self._global_arm_counts.get(asg.arm, 0) + 1
 
     def _append_event(self, event: str, record: dict[str, Any]) -> None:
@@ -227,21 +244,25 @@ class P3TrialHarness:
             return existing
 
         cls_name = opportunity.opportunity_class
-        blocks = self._class_blocks.setdefault(cls_name, {})
-        block_index = 0
-        while len(blocks.get(block_index, ())) >= len(ARMS):
-            block_index += 1
-        used = blocks.setdefault(block_index, set())
-        perm = _block_permutation(self.seed, cls_name, block_index)
-        remaining = [arm for arm in perm if arm not in used]
-        # Preserve exact per-class block balance while balancing partial blocks globally.
-        chosen_arm = min(remaining, key=lambda arm: (self._global_arm_counts[arm], perm.index(arm)))
+        counts = self._class_counts.get(cls_name, dict.fromkeys(ARMS, 0))
+        block_index, position = divmod(sum(counts.values()), len(ARMS))
+        # Rotate a shared shuffled block by first-seen stratum order. Round-robin
+        # strata stay balanced regardless of their names. With irregular arrivals
+        # global balance takes priority, then we reduce within-stratum imbalance.
+        rank = self._class_rank.get(cls_name, len(self._class_rank))
+        perm = _block_permutation(self.seed, block_index)
+        offset = (rank + position) % len(ARMS)
+        chosen_arm = min(
+            perm[offset:] + perm[:offset],
+            key=lambda arm: (self._global_arm_counts[arm], counts[arm]),
+        )
 
         asg = TrialAssignment(
             opportunity_id=opportunity.opportunity_id,
             opportunity_class=cls_name,
             arm=chosen_arm,
-            block_index=block_index,
+            # Fill the earliest block still missing this arm.
+            block_index=counts[chosen_arm],
             assigned_utc=assigned_utc or utc_now_iso(),
         )
         self._append_event("assign", asg.to_dict())
@@ -269,12 +290,13 @@ class P3TrialHarness:
         gross_benefit: float,
         interruption_cost: float = 0.0,
         dry_run: bool = False,
+        synthetic: bool = False,
         notes: str = "",
         recorded_utc: str | None = None,
     ) -> TrialOutcome:
         """Record an opportunity outcome under the fail-closed epistemic rule.
 
-        ``dry_run=True``, ``decision_changed=False``, ``beneficial_outcome_verified=False``,
+        Dry runs, synthetic rows, ``decision_changed=False``, ``beneficial_outcome_verified=False``,
         or non-positive gross/net benefit ALWAYS yields ``effective=False`` and
         ``credited_gross=0.0``, while still charging ``interruption_cost`` into
         ``net_benefit = credited_gross - interruption_cost``.
@@ -295,6 +317,8 @@ class P3TrialHarness:
             rejected_reason = "outcome_unverified"
         elif gross <= 0.0 or (gross - cost) <= 0.0:
             rejected_reason = "non_positive_net_benefit"
+        elif synthetic:
+            rejected_reason = "synthetic_only"
 
         if rejected_reason is None:
             effective = True
@@ -314,6 +338,7 @@ class P3TrialHarness:
             gross_benefit=gross,
             interruption_cost=cost,
             dry_run=bool(dry_run),
+            synthetic=bool(synthetic),
             credited_gross=credited_gross,
             net_benefit=net_benefit,
             effective=effective,
@@ -326,21 +351,44 @@ class P3TrialHarness:
         return outcome
 
     def evaluate_p3(self, min_n_per_arm: int = 10) -> P3Verdict:
-        """Evaluate joint P3 conditions across the four canonical arms."""
+        """Require real observations in every arm before either comparison.
+
+        Exclude dry runs and synthetic rows entirely. Missing outcomes count as
+        zero benefit and no change in both denominators, never toward power.
+        """
+        min_n_per_arm = max(5, min_n_per_arm)
         summaries: dict[str, ArmSummary] = {}
         for arm in ARMS:
-            n_assigned = sum(1 for a in self._assignments.values() if a.arm == arm)
-            arm_outcomes = [o for o in self._outcomes.values() if o.arm == arm]
+            n_assigned = self._global_arm_counts[arm]
+            arm_outcomes = []
+            n_excluded = 0
+            for asg in self._assignments.values():
+                if asg.arm != arm:
+                    continue
+                outcome = self._outcomes.get(asg.opportunity_id)
+                if (
+                    outcome is None
+                    or outcome.arm != arm
+                    or outcome.opportunity_class != asg.opportunity_class
+                ):
+                    continue
+                if outcome.dry_run or outcome.synthetic:
+                    n_excluded += 1
+                else:
+                    arm_outcomes.append(outcome)
+            n_eligible = n_assigned - n_excluded
             n_outcomes = len(arm_outcomes)
             n_effective = sum(1 for o in arm_outcomes if o.effective)
             total_net = sum(o.net_benefit for o in arm_outcomes)
             total_cost = sum(o.interruption_cost for o in arm_outcomes)
-            rate = (n_effective / n_outcomes) if n_outcomes > 0 else 0.0
-            mean_net = (total_net / n_outcomes) if n_outcomes > 0 else 0.0
+            rate = n_effective / n_eligible if n_eligible else 0.0
+            mean_net = total_net / n_eligible if n_eligible else 0.0
             summaries[arm] = ArmSummary(
                 arm=arm,
                 n_assigned=n_assigned,
                 n_outcomes=n_outcomes,
+                n_excluded=n_excluded,
+                eligible_miss=n_eligible - n_outcomes,
                 n_effective=n_effective,
                 beneficial_decision_change_rate=rate,
                 mean_net_benefit=mean_net,
@@ -474,7 +522,7 @@ def run_null_work_falsification_probe(store_dir: Path) -> dict[str, Any]:
             summary=name,
         )
         harness.assign(opp)
-        out = harness.record_outcome(opp.opportunity_id, **kwargs)
+        out = harness.record_outcome(opp.opportunity_id, synthetic=True, **kwargs)
         if out.effective:
             effective_count += 1
         expected_net = 0.0 - float(kwargs["interruption_cost"])

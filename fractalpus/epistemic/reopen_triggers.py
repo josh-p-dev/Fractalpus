@@ -13,11 +13,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -355,7 +357,7 @@ def evaluate_effectiveness_gate(
         return False, "unacted_ping"
     if not independent_outcome_verified:
         return False, "outcome_unverified"
-    if float(net_benefit) <= 0.0:
+    if not math.isfinite(net_benefit) or net_benefit <= 0.0:
         return False, "non_positive_net_benefit"
     return True, None
 
@@ -734,31 +736,35 @@ def run_probe_command(
     timeout_s: float = 30.0,
     cwd: Path | str | None = None,
 ) -> ProbeExecutionResult:
-    """Safely execute a probe command with ``shell=False``; never runs if ``dry_run=True``."""
+    """Accept only 'lease-ownership AGE_SECONDS'. Never execute caller-provided code."""
     formatted = format_command(command)
-    argv = tuple(normalize_argv(command))
+    root = Path(__file__).resolve().parents[2]
+    argv = ()
+    try:
+        tokens = tuple(command.split() if isinstance(command, str) else command)
+        if (len(tokens) != 2 or tokens[0] != "lease-ownership"
+                or not re.fullmatch(r"[0-9]{1,6}", tokens[1])):
+            raise ValueError("unsupported_probe_or_arguments")
+        workdir = Path(cwd) if cwd is not None else root
+        if ".." in workdir.parts:
+            raise ValueError("cwd_traversal")
+        workdir = (root / workdir).resolve(strict=True)
+        if not workdir.is_relative_to(root) or not workdir.is_dir():
+            raise ValueError("invalid_probe_cwd")
+        script = Path(__file__).with_name("_lease_probe.py").resolve(strict=True)
+        if not script.is_relative_to(root):
+            raise ValueError("invalid_probe_script")
+        argv = (str(Path(sys.executable).resolve(strict=True)), "-I", "-S", "-B",
+                str(script), tokens[1])
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        return ProbeExecutionResult(
+            command=formatted, argv=(), executed=False, dry_run=dry_run, exit_code=None,
+            stdout="", stderr="", elapsed_ms=0.0, error=str(exc),
+        )
     if dry_run:
         return ProbeExecutionResult(
-            command=formatted,
-            argv=argv,
-            executed=False,
-            dry_run=True,
-            exit_code=None,
-            stdout="",
-            stderr="",
-            elapsed_ms=0.0,
-        )
-    if not argv:
-        return ProbeExecutionResult(
-            command=formatted,
-            argv=(),
-            executed=False,
-            dry_run=False,
-            exit_code=None,
-            stdout="",
-            stderr="",
-            elapsed_ms=0.0,
-            error="empty_command",
+            command=formatted, argv=argv, executed=False, dry_run=True, exit_code=None,
+            stdout="", stderr="", elapsed_ms=0.0,
         )
     t0 = time.perf_counter()
     try:
@@ -769,7 +775,7 @@ def run_probe_command(
             capture_output=True,
             text=True,
             check=False,
-            cwd=str(cwd) if cwd is not None else None,
+            cwd=str(workdir),
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return ProbeExecutionResult(
@@ -951,7 +957,7 @@ class ReopenTriggerRegistry:
         cwd: Path | str | None = None,
     ) -> list[TriggerEvaluationResult]:
         """Evaluate capability evidence against triggers with fail-closed effectiveness."""
-        eval_ref = now_utc if now_utc is not None else evidence.published_utc
+        eval_ref = now_utc if now_utc is not None else utc_now_iso()
         eval_iso = parse_utc(eval_ref).isoformat().replace("+00:00", "Z")
         metrics = dict(evidence.metrics)
         if evidence.supersedes and "supersedes" not in metrics:
@@ -1050,7 +1056,12 @@ class ReopenTriggerRegistry:
                     independent_outcome_verified=independent_outcome_verified,
                     net_benefit=net_benefit,
                 )
-                if not dry_run:
+                if not dry_run and probe_res is not None and (
+                    not probe_res.executed or probe_res.exit_code != 0
+                ):
+                    effective = False
+                    rejected_reason = overall_reason = "probe_failed"
+                elif not dry_run:
                     trig.status = "reopened"
                     trig.reopened_utc = eval_iso
                     status_out = "reopened"
@@ -1325,7 +1336,7 @@ def run_null_work_falsification_probe(store_dir: Path) -> dict[str, Any]:
             ),
         ),
         affected_globs=("fractalpus/gates/*.py",),
-        runnable_probe_cmd=("python", "-c", "print('should-not-run-in-dry-run')"),
+        runnable_probe_cmd=("lease-ownership", "59"),
         expiry_utc=expiry_time,
         abstraction_tags=("quality_gates",),
         language="python",

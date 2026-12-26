@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -230,19 +231,72 @@ class ConsequenceChainRecord:
     eligible_exposure_utc: str | None
     decision_changed_utc: str | None
     independent_outcome_utc: str | None
-    publish_to_install_s: float | None
-    publish_to_exposure_s: float | None
-    publish_to_decision_s: float | None
-    within_3min_sla: bool
+    publish_to_install_s: float | None = field(init=False)
+    publish_to_exposure_s: float | None = field(init=False)
+    publish_to_decision_s: float | None = field(init=False)
+    within_3min_sla: bool = field(init=False)
     decision_changed: bool
     independent_outcome_verified: bool
     dry_run: bool
     net_benefit: float
-    effective: bool
-    eligible_miss: bool
-    miss_reason: str | None
-    null_work_rejected_reason: str | None
+    effective: bool = field(init=False)
+    eligible_miss: bool = field(init=False)
+    miss_reason: str | None = field(init=False)
+    null_work_rejected_reason: str | None = field(init=False)
     sla_seconds: float = 180.0
+
+    def __post_init__(self) -> None:
+        # Recompute on replay too, so old contradictory verdicts cannot earn credit.
+        published = _chain_timestamp(self.published_utc)
+        installed = _chain_timestamp(self.installed_utc)
+        exposed = _chain_timestamp(self.eligible_exposure_utc)
+        decided = _chain_timestamp(self.decision_changed_utc)
+        outcome = _chain_timestamp(self.independent_outcome_utc)
+        object.__setattr__(self, "publish_to_install_s", _delta_seconds(published, installed))
+        object.__setattr__(self, "publish_to_exposure_s", _delta_seconds(published, exposed))
+        object.__setattr__(self, "publish_to_decision_s", _delta_seconds(published, decided))
+
+        ordered = (
+            published is not None
+            and installed is not None
+            and exposed is not None
+            and decided is not None
+            and published <= installed <= exposed <= decided
+        )
+        within_sla = (
+            ordered
+            and self.publish_to_decision_s is not None
+            and self.publish_to_decision_s <= self.sla_seconds
+        )
+        object.__setattr__(self, "within_3min_sla", within_sla)
+
+        miss: str | None = None
+        if self.dry_run:
+            miss = "dry_run_only"
+        elif self.eligible_exposure_utc is None:
+            miss = "not_exposed"
+        elif (
+            self.publish_to_exposure_s is not None
+            and self.publish_to_exposure_s > self.sla_seconds
+        ):
+            miss = "exposed_after_sla"
+        elif not self.decision_changed:
+            miss = "unacted_ping"
+        elif not ordered:
+            miss = "invalid_decision_timeline"
+        elif not within_sla:
+            miss = "decided_after_sla"
+        elif not self.independent_outcome_verified:
+            miss = "outcome_unverified"
+        elif outcome is None or decided is None or outcome < decided:
+            miss = "invalid_outcome_timestamp"
+        elif not math.isfinite(self.net_benefit) or self.net_benefit <= 0.0:
+            miss = "non_positive_net_benefit"
+
+        object.__setattr__(self, "effective", miss is None)
+        object.__setattr__(self, "eligible_miss", miss is not None)
+        object.__setattr__(self, "miss_reason", miss)
+        object.__setattr__(self, "null_work_rejected_reason", miss)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -280,26 +334,28 @@ class ConsequenceChainRecord:
             eligible_exposure_utc=data.get("eligible_exposure_utc"),
             decision_changed_utc=data.get("decision_changed_utc"),
             independent_outcome_utc=data.get("independent_outcome_utc"),
-            publish_to_install_s=data.get("publish_to_install_s"),
-            publish_to_exposure_s=data.get("publish_to_exposure_s"),
-            publish_to_decision_s=data.get("publish_to_decision_s"),
-            within_3min_sla=bool(data.get("within_3min_sla", False)),
             decision_changed=bool(data.get("decision_changed", False)),
             independent_outcome_verified=bool(data.get("independent_outcome_verified", False)),
             dry_run=bool(data.get("dry_run", False)),
             net_benefit=float(data.get("net_benefit", 0.0)),
-            effective=bool(data.get("effective", False)),
-            eligible_miss=bool(data.get("eligible_miss", False)),
-            miss_reason=data.get("miss_reason"),
-            null_work_rejected_reason=data.get("null_work_rejected_reason"),
             sla_seconds=float(data.get("sla_seconds", 180.0)),
         )
 
 
-def _delta_seconds(start_utc: str, end_utc: str | None) -> float | None:
-    if end_utc is None:
+def _chain_timestamp(value: str | None) -> datetime | None:
+    # fromisoformat also accepts dates alone and silently invents midnight.
+    if not isinstance(value, str) or not re.search(r"[Tt ]\d{2}", value.strip()):
         return None
-    return (parse_utc(end_utc) - parse_utc(start_utc)).total_seconds()
+    try:
+        return parse_utc(value)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _delta_seconds(start: datetime | None, end: datetime | None) -> float | None:
+    if start is None or end is None:
+        return None
+    return (end - start).total_seconds()
 
 
 class ConsequenceLedger:
@@ -339,47 +395,6 @@ class ConsequenceLedger:
         chain_id: str | None = None,
     ) -> ConsequenceChainRecord:
         """Compute SLA & fail-closed effectiveness for one chain and append to JSONL."""
-        pub_to_install = _delta_seconds(published_utc, installed_utc)
-        pub_to_exposure = _delta_seconds(published_utc, eligible_exposure_utc)
-        pub_to_decision = _delta_seconds(published_utc, decision_changed_utc)
-
-        exposed_within_sla = (
-            pub_to_exposure is not None and pub_to_exposure <= self.sla_seconds
-        )
-        within_sla = (
-            exposed_within_sla
-            and pub_to_decision is not None
-            and pub_to_decision <= self.sla_seconds
-        )
-
-        # Fail-closed effectiveness and explicit eligible_miss accounting.
-        miss_reason: str | None = None
-        if dry_run:
-            miss_reason = "dry_run_only"
-        elif eligible_exposure_utc is None:
-            miss_reason = "not_exposed"
-        elif pub_to_exposure is not None and pub_to_exposure > self.sla_seconds:
-            miss_reason = "exposed_after_sla"
-        elif not decision_changed:
-            miss_reason = "unacted_ping"
-        elif not independent_outcome_verified:
-            miss_reason = "outcome_unverified"
-        elif float(net_benefit) <= 0.0:
-            miss_reason = "non_positive_net_benefit"
-        elif pub_to_decision is not None and pub_to_decision > self.sla_seconds:
-            miss_reason = "decided_after_sla"
-
-        effective = (
-            not dry_run
-            and eligible_exposure_utc is not None
-            and exposed_within_sla
-            and decision_changed
-            and independent_outcome_verified
-            and float(net_benefit) > 0.0
-        )
-        eligible_miss = miss_reason is not None
-        rejected_reason = None if effective else miss_reason
-
         cid = chain_id or (
             "chain-"
             + hashlib.sha256(
@@ -396,18 +411,10 @@ class ConsequenceLedger:
             eligible_exposure_utc=eligible_exposure_utc,
             decision_changed_utc=decision_changed_utc,
             independent_outcome_utc=independent_outcome_utc,
-            publish_to_install_s=pub_to_install,
-            publish_to_exposure_s=pub_to_exposure,
-            publish_to_decision_s=pub_to_decision,
-            within_3min_sla=within_sla,
             decision_changed=decision_changed,
             independent_outcome_verified=independent_outcome_verified,
             dry_run=dry_run,
             net_benefit=float(net_benefit),
-            effective=effective,
-            eligible_miss=eligible_miss,
-            miss_reason=miss_reason,
-            null_work_rejected_reason=rejected_reason,
             sla_seconds=self.sla_seconds,
         )
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)

@@ -92,6 +92,7 @@ def test_adversarial_null_work_rejected_across_all_surfaces(tmp_path: Path) -> N
     )
     no_inv_res = reg.evaluate_evidence(
         missing_inv_ev,
+        now_utc=missing_inv_ev.published_utc,
         execute_probe=True,
         decision_changed=True,
         independent_outcome_verified=True,
@@ -114,6 +115,7 @@ def test_adversarial_null_work_rejected_across_all_surfaces(tmp_path: Path) -> N
     )
     dry_res = reg.evaluate_evidence(
         good_ev,
+        now_utc=good_ev.published_utc,
         execute_probe=True,
         dry_run=True,
         decision_changed=True,
@@ -345,11 +347,7 @@ def test_replay_blind_spot_2_blood_2d_mcp_vs_four_python_lanes(tmp_path: Path) -
 def test_replay_blind_spot_3_cross_language_lease_challenge_executes(tmp_path: Path) -> None:
     store = tmp_path / "xlang_triggers.jsonl"
     reg = ReopenTriggerRegistry(store)
-    probe_cmd = (
-        sys.executable,
-        "-c",
-        "print('LEASE_OWNERSHIP_CHALLENGE_OK'); raise SystemExit(0)",
-    )
+    probe_cmd = ("lease-ownership", "59")
     reg.register(
         ReopenTrigger(
             decision_id="issue-2457-blood-lease",
@@ -378,7 +376,7 @@ def test_replay_blind_spot_3_cross_language_lease_challenge_executes(tmp_path: P
         language="python",
         abstraction_tags=("stale_lease",),
         summary="stale PID lease allowed double ownership after process crash",
-        repro_command=(sys.executable, "-c", "print('repro')"),
+        repro_command=("lease-ownership", "61"),
         source_globs=("fractalpus/bus/lease.py",),
         discovered_utc="2026-12-25T22:00:00Z",
     )
@@ -396,7 +394,10 @@ def test_replay_blind_spot_3_cross_language_lease_challenge_executes(tmp_path: P
     assert probe.executed is True
     assert probe.dry_run is False
     assert probe.exit_code == 0
-    assert "LEASE_OWNERSHIP_CHALLENGE_OK" in probe.stdout
+    assert probe.stdout.strip() == "validated"
+    stale = run_probe_command(defect.repro_command)
+    assert stale.executed and stale.exit_code == 1
+    assert stale.stdout.strip() == "lease_expired"
     assert probe.elapsed_ms >= 0.0
 
     # Reload across a fresh registry instance to verify JSONL persistence.
@@ -547,25 +548,24 @@ def test_trigger_expiry_retire_and_jsonl_reload(tmp_path: Path) -> None:
             reopen_conditions=(ReopenCondition("cost", "<", 10.0, metric_key="cost_usd"),),
             affected_globs=("src/*.py",),
             runnable_probe_cmd="echo check",
-            expiry_utc="2026-12-20T00:00:00Z",
-            created_utc="2026-12-01T00:00:00Z",
+            expiry_utc="2001-01-01T00:00:00Z",
+            created_utc="2000-01-01T00:00:00Z",
         )
     )
-    res = reg2.evaluate_evidence(
-        CapabilityEvidence(
-            evidence_id="ev-late",
-            metrics={"cost_usd": 1.0},
-            affected_globs=("src/app.py",),
-            published_utc="2026-12-25T00:00:00Z",
-        ),
-        decision_changed=True,
-        independent_outcome_verified=True,
-        net_benefit=20.0,
+    evidence = CapabilityEvidence(
+        evidence_id="ev-backdated",
+        metrics={"cost_usd": 1.0},
+        affected_globs=("src/app.py",),
+        published_utc="2000-06-01T00:00:00Z",
     )
+    credit = dict(decision_changed=True, independent_outcome_verified=True, net_benefit=20.0)
+    res = reg2.evaluate_evidence(evidence, **credit)
     assert len(res) == 1
     assert res[0].matched is False
     assert res[0].effective is False
     assert res[0].status == "expired"
+    replay = reg2.evaluate_evidence(evidence, now_utc=evidence.published_utc, **credit)
+    assert replay[0].effective and replay[0].status == "reopened"
 
 
 def _seed_40_opportunities(harness: P3TrialHarness) -> dict[str, list[str]]:
@@ -688,3 +688,138 @@ def test_p3_verdicts_confirmed_and_falsified_and_underpowered(tmp_path: Path) ->
     assert v_f2.verdict == "FALSIFIED"
     assert v_f2.condition_1_passed is True
     assert v_f2.condition_2_passed is False
+
+
+@pytest.mark.parametrize("benefit", [float("nan"), float("inf"), -float("inf"), 0, -1])
+def test_invalid_benefit_never_earns_credit(benefit):
+    effective, reason = reopen_mod.evaluate_effectiveness_gate(
+        dry_run=False, exposed=True, decision_changed=True,
+        independent_outcome_verified=True, net_benefit=benefit,
+    )
+    assert not effective and reason
+
+
+@pytest.mark.parametrize("field,value", [
+    ("decision_changed_utc", "00:03:02"),
+    ("decision_changed_utc", None),
+    ("independent_outcome_utc", None),
+    ("installed_utc", None),
+    ("installed_utc", "00:00:00"),
+    ("eligible_exposure_utc", "00:00:04"),
+    ("decision_changed_utc", "00:00:09"),
+    ("independent_outcome_utc", "00:02:59"),
+    ("independent_outcome_utc", "bad"),
+])
+def test_radar_requires_complete_ordered_chain(tmp_path, field, value):
+    ledger = ConsequenceLedger(tmp_path / "chain.jsonl")
+    chain = dict(
+        capability_id="cap", lane_id="lane", published_utc="2026-01-01T00:00:01Z",
+        installed_utc="2026-01-01T00:00:05Z", eligible_exposure_utc="2026-01-01T00:00:10Z",
+        decision_changed_utc="2026-01-01T00:03:01Z", independent_outcome_utc="2026-01-01T00:04:00Z",
+        decision_changed=True, independent_outcome_verified=True, net_benefit=1,
+    )
+    assert ledger.record_chain(**chain).effective
+    chain[field] = f"2026-01-01T{value}Z" if value else None
+    miss = ledger.record_chain(**chain)
+    assert miss.eligible_miss and not miss.effective
+    if value == "00:03:02":
+        assert miss.miss_reason == "decided_after_sla"
+    assert ConsequenceLedger(ledger.ledger_path).summary()["effective_count"] == 1
+
+
+def test_untrusted_probes_never_dispatch(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected subprocess dispatch")
+
+    monkeypatch.setattr(reopen_mod.subprocess, "run", forbidden)
+    for cmd in [
+        ("../tool",), ("sh", "-c", "true"), ("cmd", "/c", "dir"),
+        ("powershell", "-Command", "pwd"), (sys.executable, "-c", "pass"),
+        ("node", "-e", "1"), ("lease-ownership", "../1"), ("lease-ownership", "-c"),
+        ("lease-ownership", "1", "-e"), ("lease-ownership", "1;dir"), (),
+    ]:
+        receipt = run_probe_command(cmd)
+        assert not receipt.executed and receipt.error
+    valid = ("lease-ownership", "1")
+    for cwd in (Path(__file__).resolve().parents[2], "tests/.."):
+        receipt = run_probe_command(valid, cwd=cwd)
+        assert not receipt.executed and receipt.error
+    assert not run_probe_command(valid, dry_run=True).executed
+
+
+@pytest.mark.parametrize("age,code", [("61", 1), ("59", 0), ("-e", None)])
+def test_requested_probe_gates_persisted_reopening(tmp_path, age, code):
+    path = tmp_path / "probe.jsonl"
+    reg = ReopenTriggerRegistry(path)
+    reg.register(ReopenTrigger(
+        decision_id="lease", abandoned_option="pid", affected_globs=(),
+        reopen_conditions=(ReopenCondition("cost", "<", 10),),
+        runnable_probe_cmd=("lease-ownership", age), expiry_utc="2028-01-01T00:00:00Z",
+    ))
+    result, = reg.evaluate_evidence(
+        CapabilityEvidence("ev", {"cost": 1}), now_utc="2027-01-01T00:00:00Z",
+        execute_probe=True, decision_changed=True, independent_outcome_verified=True, net_benefit=1,
+    )
+    assert result.probe_result.exit_code == code
+    assert result.effective is (code == 0)
+    expected = "reopened" if code == 0 else "open"
+    assert result.status == ReopenTriggerRegistry(path).get("lease").status == expected
+
+
+@pytest.mark.parametrize("gross,cost", [
+    (10, -2), (float("nan"), 1), (float("inf"), 1), (10, float("nan")), (10, float("inf")),
+])
+def test_p3_invalid_economics_never_enter_ledger(tmp_path, gross, cost):
+    harness = P3TrialHarness(tmp_path / "cost.jsonl")
+    assignment = harness.assign(TrialOpportunity("one", "cost"))
+    with pytest.raises(ValueError):
+        harness.record_outcome(
+            "one", decision_changed=cost != -2, beneficial_outcome_verified=True,
+            gross_benefit=gross, interruption_cost=cost,
+        )
+    assert harness.evaluate_p3().arm_summaries[assignment.arm].eligible_miss == 1
+
+
+@pytest.mark.parametrize("total,real,minimum,synthetic", [
+    (0, 0, 0, False), (4, 4, 1, False), (40, 0, 10, False), (40, 1, 10, False),
+    (40, 19, 0, False), (40, 0, 1, True),
+])
+def test_p3_real_observation_floor(tmp_path, total, real, minimum, synthetic):
+    path = tmp_path / "power.jsonl"
+    harness = P3TrialHarness(path, seed=51)
+    assignments = [harness.assign(TrialOpportunity(str(i), str(i % 4))) for i in range(total)]
+    counts = Counter(a.arm for a in assignments)
+    assert all(counts[arm] == total // 4 for arm in ARMS)
+    # In the 39+1 case, the only real outcome is a verified demo success.
+    assignments.sort(key=lambda a: a.arm != "executable_demo")
+    for i, assignment in enumerate(assignments):
+        demo = assignment.arm == "executable_demo"
+        harness.record_outcome(
+            assignment.opportunity_id, decision_changed=demo, beneficial_outcome_verified=demo,
+            gross_benefit=10, interruption_cost=2 if assignment.arm == "broadcast_announcement" else 0,
+            dry_run=i >= real and not synthetic, synthetic=synthetic,
+        )
+    verdict = P3TrialHarness(path, seed=51).evaluate_p3(minimum)
+    assert verdict.verdict == "UNDERPOWERED"
+    assert sum(s.n_outcomes for s in verdict.arm_summaries.values()) == real
+    assert sum(s.n_excluded for s in verdict.arm_summaries.values()) == total - real
+
+
+def test_p3_missing_assignments_dilute_rates_without_adding_power(tmp_path):
+    harness = P3TrialHarness(tmp_path / "missing.jsonl", seed=51)
+    by_arm = _seed_40_opportunities(harness)
+    for arm, ids in by_arm.items():
+        for oid in ids[:5]:
+            demo = arm == "executable_demo"
+            harness.record_outcome(
+                oid, decision_changed=demo, beneficial_outcome_verified=demo,
+                gross_benefit=10, interruption_cost=2 if arm != "silent_control" else 0,
+            )
+    assert harness.evaluate_p3(6).verdict == "UNDERPOWERED"
+    verdict = harness.evaluate_p3(0)
+    assert verdict.verdict == "CONFIRMED"
+    demo = verdict.arm_summaries["executable_demo"]
+    assert demo.n_assigned == 10 and demo.n_outcomes == demo.eligible_miss == 5
+    assert demo.beneficial_decision_change_rate == 0.5
+    assert demo.mean_net_benefit == 4
+    assert verdict.arm_summaries["broadcast_announcement"].mean_net_benefit == -1

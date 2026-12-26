@@ -1,0 +1,238 @@
+/// Zero-mock unit tests for `cognitive_profiler.blood` and `autophagy.blood`.
+/// Covers exact integer microdollar budget gating, failure/blindspot clustering,
+/// promotion/demotion thresholds, autophagy observation windows, bloat/ROI verdicts,
+/// immutable rail protection, malformed JSONL resilience, and adversarial keys.
+namespace fractalpus_octopus_brain
+
+// ============================================================================
+// 1. Exact Integer Microdollar Budget Gating
+// ============================================================================
+
+test "cp_check_budget within exact boundary and over budget" {
+    let c_zero = cp_check_budget(0, 1000000)
+    assert c_zero.budget_microusd == 1000000
+    assert c_zero.spent_microusd == 0
+    assert c_zero.remaining_microusd == 1000000
+    assert !c_zero.budget_exceeded
+
+    let c_mid = cp_check_budget(400000, 1000000)
+    assert c_mid.remaining_microusd == 600000
+    assert !c_mid.budget_exceeded
+
+    let c_exact = cp_check_budget(1000000, 1000000)
+    assert c_exact.spent_microusd == 1000000
+    assert c_exact.remaining_microusd == 0
+    assert !c_exact.budget_exceeded
+
+    let c_over = cp_check_budget(1000001, 1000000)
+    assert c_over.spent_microusd == 1000001
+    assert c_over.remaining_microusd == 0
+    assert c_over.budget_exceeded
+}
+
+test "cp_profile_jsonl exact integer microdollar zero drift" {
+    let lines: [str] = [
+        "{\"signature\":\"sig_drift\",\"guard_result\":\"pass\",\"cost_microusd\":100000}",
+        "{\"signature\":\"sig_drift\",\"guard_result\":\"pass\",\"cost_microusd\":200000}",
+        "{\"signature\":\"sig_drift\",\"guard_result\":\"pass\",\"cost_microusd\":300000}",
+    ]
+    let out = cp_profile_jsonl(lines, 600000)
+    assert out.contains("\"spent_microusd\":600000")
+    assert out.contains("\"remaining_microusd\":0")
+    assert out.contains("\"budget_exceeded\":false")
+
+    let out_over = cp_profile_jsonl(lines, 599999)
+    assert out_over.contains("\"spent_microusd\":600000")
+    assert out_over.contains("\"remaining_microusd\":0")
+    assert out_over.contains("\"budget_exceeded\":true")
+}
+
+// ============================================================================
+// 2. Failure/Blindspot Clustering & Deterministic Ranking
+// ============================================================================
+
+test "cp_profile_jsonl clusters failures deterministically by count then key" {
+    let lines: [str] = [
+        "{\"signature\":\"sig_b\",\"guard_result\":\"bailout\",\"failure_class\":\"timeout\",\"cost_microusd\":10}",
+        "{\"signature\":\"sig_a\",\"guard_result\":\"bailout\",\"failure_class\":\"schema\",\"cost_microusd\":10}",
+        "{\"signature\":\"sig_a\",\"guard_result\":\"bailout\",\"failure_class\":\"schema\",\"cost_microusd\":10}",
+        "{\"signature\":\"sig_a\",\"guard_result\":\"bailout\",\"failure_class\":\"schema\",\"cost_microusd\":10}",
+        "{\"signature\":\"sig_c\",\"guard_result\":\"bailout\",\"failure_class\":\"blindspot\",\"cost_microusd\":10}",
+    ]
+    let out1 = cp_profile_jsonl(lines, 1000000)
+    let out2 = cp_profile_jsonl(lines, 1000000)
+    assert out1 == out2
+    assert out1.contains("\"valid_lines\":5")
+    assert out1.contains("\"clusters\"")
+
+    let pos_top = out1.find("sig_a") ?? 999999
+    let pos_low = out1.find("sig_c") ?? 999999
+    assert pos_top < pos_low
+}
+
+// ============================================================================
+// 3. Promotion Thresholds
+// ============================================================================
+
+test "cp_recommend_tier promotion thresholds and boundaries" {
+    assert cp_promotion_min_count() == 5
+    assert cp_promotion_min_pass_rate_pct() == 95
+    assert cp_promotion_max_residual_slots() == 1
+
+    assert cp_recommend_tier(5, 5, 0, 1, 5, 0, false) == "promote_to_t2"
+    assert cp_recommend_tier(20, 19, 1, 0, 19, 1, false) == "promote_to_t2"
+
+    // Below min count (4 < 5)
+    assert cp_recommend_tier(4, 4, 0, 0, 4, 0, false) == "hold_inconclusive"
+    // Below min pass rate (18/20 = 90% < 95%)
+    assert cp_recommend_tier(20, 18, 2, 0, 19, 1, false) == "hold_inconclusive"
+    // Too many residual slots (2 > 1)
+    assert cp_recommend_tier(10, 10, 0, 2, 10, 0, false) == "hold_inconclusive"
+}
+
+// ============================================================================
+// 4. Demotion & Reflex Quarantine Thresholds
+// ============================================================================
+
+test "cp_recommend_tier demotion window and reflex quarantine" {
+    assert cp_demotion_window_size() == 20
+    assert cp_demotion_max_bailout_rate_pct() == 15
+
+    // 4/20 = 20% > 15% -> demote_to_t1 (or quarantine_reflex if is_reflex)
+    assert cp_recommend_tier(20, 16, 4, 0, 20, 4, false) == "demote_to_t1"
+    assert cp_recommend_tier(20, 16, 4, 0, 20, 4, true) == "quarantine_reflex"
+
+    // Exact 15% (3/20) must NOT demote
+    assert cp_recommend_tier(20, 17, 3, 0, 20, 3, false) == "hold_inconclusive"
+    assert cp_recommend_tier(20, 17, 3, 0, 20, 3, true) == "hold_inconclusive"
+
+    // Window below 20 must NOT demote even if bailout rate is high
+    assert cp_recommend_tier(19, 15, 4, 0, 19, 4, false) == "hold_inconclusive"
+}
+
+// ============================================================================
+// 5. Autophagy Observation-Window Enforcement
+// ============================================================================
+
+test "ap_score_organ_verdict enforces observation window before flagging" {
+    assert ap_default_min_waves() == 3
+    assert ap_default_min_days() == 14
+
+    // Too few waves (2 < 3)
+    assert ap_score_organ_verdict("fractalpus/helper.py", 1, 1, 5, 0, 0, 0, 2, 30, 3, 14) == "observe_more"
+    // Too young (13 < 14)
+    assert ap_score_organ_verdict("fractalpus/helper.py", 1, 1, 5, 0, 0, 0, 5, 13, 3, 14) == "observe_more"
+    // Both below minimum
+    assert ap_score_organ_verdict("fractalpus/helper.py", 1, 1, 5, 0, 0, 0, 1, 2, 3, 14) == "observe_more"
+}
+
+// ============================================================================
+// 6. Zero-Effect Bloat Detection After Full Window
+// ============================================================================
+
+test "ap_score_organ_verdict and ledger detect zero-effect bloat" {
+    assert ap_score_organ_verdict("fractalpus/bloat.py", 1, 1, 10, 0, 100, 50, 3, 14, 3, 14) == "flag_zero_effect_bloat"
+
+    let lines: [str] = [
+        "{\"organ_id\":\"org_bloat\",\"path\":\"fractalpus/bloat.py\",\"available\":1,\"enabled\":1,\"invoked\":10,\"effective\":0,\"cost_microusd\":100,\"latency_ms\":50,\"wave_count\":3,\"age_days\":14}",
+    ]
+    let out = ap_score_ledger_jsonl(lines, 3, 14)
+    assert out.contains("\"verdict\":\"flag_zero_effect_bloat\"")
+    assert out.contains("\"compostable\":true")
+}
+
+// ============================================================================
+// 7. Negative ROI Detection After Full Window
+// ============================================================================
+
+test "ap_score_organ_verdict detects negative ROI vs keep_effective" {
+    // High cost (> effective * 1_000_000)
+    assert ap_score_organ_verdict("fractalpus/expensive.py", 1, 1, 1, 1, 1000001, 100, 3, 14, 3, 14) == "flag_negative_roi"
+    // High latency (> effective * 10_000)
+    assert ap_score_organ_verdict("fractalpus/slow.py", 1, 1, 1, 1, 100, 10001, 3, 14, 3, 14) == "flag_negative_roi"
+    // Exactly at threshold -> keep_effective
+    assert ap_score_organ_verdict("fractalpus/healthy.py", 1, 1, 1, 1, 1000000, 10000, 3, 14, 3, 14) == "keep_effective"
+}
+
+// ============================================================================
+// 8. Immutable Rail Protection (Fail-Closed)
+// ============================================================================
+
+test "ap_is_immutable_rail protects safety privacy secret workflow and empty paths" {
+    assert ap_is_immutable_rail("")
+    assert ap_is_immutable_rail("   ")
+    assert ap_is_immutable_rail("hooks/guard_universal_safety.py")
+    assert ap_is_immutable_rail("hooks/fractal_topology_guard.py")
+    assert ap_is_immutable_rail("fractalpus/rsi/immutable_rails.py")
+    assert ap_is_immutable_rail(".github/workflows/ci.yml")
+    assert ap_is_immutable_rail("config/secrets.json")
+    assert ap_is_immutable_rail("safety_rails/rules.py")
+    assert ap_is_immutable_rail(".env.local")
+    assert ap_is_immutable_rail("AGENTS.md")
+    assert !ap_is_immutable_rail("fractalpus/ordinary_helper.py")
+
+    // Must NEVER be flagged as compostable even after full window with zero effect
+    assert ap_score_organ_verdict("hooks/guard_universal_safety.py", 1, 1, 100, 0, 9999999, 999999, 10, 90, 3, 14) == "keep_immutable_rail"
+    let lines: [str] = [
+        "{\"organ_id\":\"rail_guard\",\"path\":\"hooks/guard_universal_safety.py\",\"available\":1,\"enabled\":1,\"invoked\":100,\"effective\":0,\"cost_microusd\":9999999,\"latency_ms\":999999,\"wave_count\":10,\"age_days\":90}",
+    ]
+    let out = ap_score_ledger_jsonl(lines, 3, 14)
+    assert out.contains("\"verdict\":\"keep_immutable_rail\"")
+    assert out.contains("\"immutable_rail\":true")
+    assert out.contains("\"compostable\":false")
+}
+
+// ============================================================================
+// 9. Malformed JSONL Resilience
+// ============================================================================
+
+test "cp_profile_jsonl and ap_score_ledger_jsonl skip malformed lines safely" {
+    let cp_lines: [str] = [
+        "",
+        "   ",
+        "{truncated",
+        "not json at all",
+        "{\"signature\":\"sig_ok\",\"guard_result\":\"pass\",\"cost_microusd\":50}",
+    ]
+    let cp_out = cp_profile_jsonl(cp_lines, 1000)
+    assert cp_out.contains("\"valid_lines\":1")
+    assert cp_out.contains("\"malformed_lines\":4")
+    assert cp_out.contains("\"spent_microusd\":50")
+
+    let ap_lines: [str] = [
+        "",
+        "   ",
+        "{bad_json",
+        "garbage_line",
+        "{\"organ_id\":\"org_ok\",\"path\":\"fractalpus/ok.py\",\"available\":1,\"enabled\":1,\"invoked\":1,\"effective\":1,\"cost_microusd\":10,\"latency_ms\":10,\"wave_count\":3,\"age_days\":14}",
+    ]
+    let ap_out = ap_score_ledger_jsonl(ap_lines, 3, 14)
+    assert ap_out.contains("\"valid_lines\":1")
+    assert ap_out.contains("\"malformed_lines\":4")
+    assert ap_out.contains("\"verdict\":\"keep_effective\"")
+}
+
+// ============================================================================
+// 10. std.SecureMap Untrusted / Adversarial Keys
+// ============================================================================
+
+test "SecureMap handles long special-char and json-injection keys safely" {
+    let long_key = "k_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let cp_lines: [str] = [
+        "{\"signature\":\"$long_key\",\"guard_result\":\"bailout\",\"failure_class\":\"err\\\"inject\",\"cost_microusd\":25}",
+        "{\"signature\":\"sig\\\\slash\",\"guard_result\":\"pass\",\"cost_microusd\":25}",
+    ]
+    let cp_out = cp_profile_jsonl(cp_lines, 1000)
+    assert cp_out.contains("\"valid_lines\":2")
+    assert cp_out.contains("\"spent_microusd\":50")
+    assert cp_out.starts_with("{")
+    assert cp_out.ends_with("}")
+
+    let ap_lines: [str] = [
+        "{\"organ_id\":\"$long_key\",\"path\":\"fractalpus/mod\\\"evil.py\",\"available\":1,\"enabled\":1,\"invoked\":1,\"effective\":1,\"cost_microusd\":10,\"latency_ms\":10,\"wave_count\":3,\"age_days\":14}",
+    ]
+    let ap_out = ap_score_ledger_jsonl(ap_lines, 3, 14)
+    assert ap_out.contains("\"valid_lines\":1")
+    assert ap_out.starts_with("{")
+    assert ap_out.ends_with("}")
+}

@@ -230,16 +230,50 @@ def update_current_md(
     return {"path": str(current_path), "chars": len(text), "truncated": truncated}
 
 
+def _resolve_auto_pin_levels(
+    *,
+    cwd: str | pathlib.Path | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Resolve normalized bus levels eligible for auto-pinning from topology.auto_pin_levels."""
+    loaded: Mapping[str, Any] | None = cfg if isinstance(cfg, Mapping) else None
+    if loaded is None:
+        try:
+            cl = _import_config_loader()
+            if cl is not None and hasattr(cl, "load_config"):
+                cand = cl.load_config(cwd)
+                if isinstance(cand, Mapping):
+                    loaded = cand
+        except Exception:
+            loaded = None
+    topo = loaded.get("topology") if isinstance(loaded, Mapping) else None
+    raw_levels = topo.get("auto_pin_levels") if isinstance(topo, Mapping) else None
+    if isinstance(raw_levels, (list, tuple, set, frozenset)):
+        return tuple(
+            dict.fromkeys(
+                lvl
+                for entry in raw_levels
+                if (lvl := _normalize_bus_level(str(entry or ""), default=""))
+            )
+        )
+    return ("l0",)
+
+
 def _should_auto_pin_level(
     level: str,
     *,
     is_sniper: bool = False,
     ephemeral: bool = False,
+    cwd: str | pathlib.Path | None = None,
+    cfg: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Auto-pin only active L0/L1 non-sniper, non-ephemeral conversations."""
+    """Auto-pin only active non-sniper, non-ephemeral levels in topology.auto_pin_levels (default: L0)."""
     if is_sniper or ephemeral:
         return False
-    return _normalize_bus_level(level, default="") in ("l0", "l1")
+    norm_level = _normalize_bus_level(level, default="")
+    if not norm_level:
+        return False
+    return norm_level in _resolve_auto_pin_levels(cwd=cwd, cfg=cfg)
 
 
 def _apply_conversation_pin(
@@ -352,7 +386,7 @@ def unretire_conversation_quiet(
                 effective_level = levels[0]
                 break
 
-    pinned = _should_auto_pin_level(effective_level)
+    pinned = _should_auto_pin_level(effective_level, cwd=repo_root or None)
     call_cs_fn(
         "UpdateConversation",
         {

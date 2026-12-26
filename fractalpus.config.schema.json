@@ -348,6 +348,12 @@
           "minimum": 1,
           "default": 20,
           "description": "Canonical SSOT maximum number of target files allowed in 1-hop sniper mode (default 20)."
+        },
+        "auto_pin_levels": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": ["l0"],
+          "description": "Normalized bus levels eligible for automatic sidebar pinning (default: [\"l0\"])."
         }
       }
     },

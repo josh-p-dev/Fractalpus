@@ -15,8 +15,10 @@ Pure Python 3.10+ stdlib implementation providing:
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1015,7 +1017,8 @@ def _resolve_pre_pr_pytest_targets(
         return resolved
 
     for inv_test in _PRE_PR_INVARIANT_TESTS:
-        _add(inv_test)
+        if (root / inv_test).is_file():
+            _add(inv_test)
     if (root / _PACKAGING_HYGIENE_TEST).is_file():
         _add(_PACKAGING_HYGIENE_TEST)
 
@@ -1053,54 +1056,34 @@ def _resolve_pre_pr_pytest_targets(
     return resolved
 
 
-def _fleet_pre_pr_checks(
+def _has_python_tests(root: Path) -> bool:
+    """Return True if a consumer repo has discoverable Python pytest files."""
+    tests_dir = root / "tests"
+    if tests_dir.is_dir():
+        for pattern in ("test_*.py", "*_test.py"):
+            if any(tests_dir.rglob(pattern)):
+                return True
+    for pattern in ("test_*.py", "*_test.py"):
+        if any(p.is_file() for p in root.glob(pattern)):
+            return True
+    return False
+
+
+def _detect_consumer_test_checks(
+    root: Path,
+    resolved_targets: list[str],
     *,
-    repo_root: str,
-    skip_pytest: bool = False,
-    pytest_targets: list[Any] | None = None,
-    base_ref: str = "origin/main",
-    dry_run: bool = False,
-    **_: Any,
-) -> dict[str, Any]:
-    root, err = _validate_repo_root(repo_root)
-    if err:
-        return err
-    assert root is not None
+    skip_pytest: bool,
+    has_xdist_fn: Callable[[], bool],
+) -> list[tuple[str, list[str]]]:
+    """Build language/stack-appropriate test checks for Fractalpus or polyglot consumer repos."""
+    if skip_pytest:
+        return []
 
-    from fractalpus.ci_local import (
-        has_xdist,
-        resolve_base_ref,
-        resolve_head_sha,
-        write_pre_pr_receipt,
-    )
+    test_checks: list[tuple[str, list[str]]] = []
 
-    effective_base = base_ref.strip() if isinstance(base_ref, str) and base_ref.strip() else "origin/main"
-    resolved_base = resolve_base_ref(root, effective_base) if (root / ".git").exists() else effective_base
-    resolved_targets = (
-        []
-        if skip_pytest
-        else _resolve_pre_pr_pytest_targets(root, pytest_targets, base_ref=resolved_base)
-    )
-
-    checks: list[tuple[str, list[str]]] = [
-        (
-            "oss_shield",
-            [
-                sys.executable,
-                "-B",
-                "scripts/oss_shield_check.py",
-                "--base",
-                resolved_base,
-                "--head",
-                "HEAD",
-                "--json",
-                "--repo",
-                str(root),
-            ],
-        ),
-    ]
-    if not skip_pytest:
-        if has_xdist() and len(resolved_targets) > 1:
+    if resolved_targets:
+        if has_xdist_fn() and len(resolved_targets) > 1:
             pytest_cmd = [
                 sys.executable,
                 "-B",
@@ -1126,14 +1109,130 @@ def _fleet_pre_pr_checks(
                 "-q",
                 *resolved_targets,
             ]
-        checks.append(("pytest", pytest_cmd))
+        test_checks.append(("pytest", pytest_cmd))
+    elif _has_python_tests(root) and (
+        importlib.util.find_spec("pytest") is not None or shutil.which("pytest") is not None
+    ):
+        test_checks.append(
+            (
+                "pytest",
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "pytest",
+                    "-p",
+                    "no:cacheprovider",
+                    "-q",
+                ],
+            )
+        )
+
+    pkg_json = root / "package.json"
+    if pkg_json.is_file():
+        npm_bin = shutil.which("npm")
+        if npm_bin:
+            try:
+                pkg_data = json.loads(pkg_json.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                pkg_data = {}
+            scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
+            test_script = scripts.get("test") if isinstance(scripts, dict) else None
+            if (
+                isinstance(test_script, str)
+                and test_script.strip()
+                and "no test specified" not in test_script.lower()
+            ):
+                low_script = test_script.strip().lower()
+                is_pure_node = low_script.startswith(("node ", "node\t"))
+                if (root / "node_modules").is_dir() or is_pure_node:
+                    test_checks.append(("npm_test", [npm_bin, "test"]))
+
+    if (root / "Cargo.toml").is_file():
+        cargo_bin = shutil.which("cargo")
+        if cargo_bin:
+            test_checks.append(("cargo_test", [cargo_bin, "test"]))
+
+    if (root / "go.mod").is_file():
+        go_bin = shutil.which("go")
+        if go_bin:
+            test_checks.append(("go_test", [go_bin, "test", "./..."]))
+
+    return test_checks
+
+
+def _fleet_pre_pr_checks(
+    *,
+    repo_root: str,
+    skip_pytest: bool = False,
+    pytest_targets: list[Any] | None = None,
+    base_ref: str = "origin/main",
+    dry_run: bool = False,
+    **_: Any,
+) -> dict[str, Any]:
+    root, err = _validate_repo_root(repo_root)
+    if err:
+        return err
+    assert root is not None
+
+    from fractalpus.ci_local import (
+        has_xdist,
+        resolve_base_ref,
+        resolve_head_sha,
+        write_pre_pr_receipt,
+    )
+
+    is_git_repo = (root / ".git").exists()
+    effective_base = base_ref.strip() if isinstance(base_ref, str) and base_ref.strip() else "origin/main"
+    resolved_base = resolve_base_ref(root, effective_base) if is_git_repo else effective_base
+    resolved_targets = (
+        []
+        if skip_pytest
+        else _resolve_pre_pr_pytest_targets(root, pytest_targets, base_ref=resolved_base)
+    )
+
+    checks: list[tuple[str, list[str]]] = []
+    if (root / "scripts" / "oss_shield_check.py").is_file():
+        checks.append(
+            (
+                "oss_shield",
+                [
+                    sys.executable,
+                    "-B",
+                    "scripts/oss_shield_check.py",
+                    "--base",
+                    resolved_base,
+                    "--head",
+                    "HEAD",
+                    "--json",
+                    "--repo",
+                    str(root),
+                ],
+            )
+        )
+
     checks.extend(
-        [
-            ("public_hygiene", [sys.executable, "-B", "scripts/check_public_hygiene.py", "--repo", str(root)]),
+        _detect_consumer_test_checks(
+            root,
+            resolved_targets,
+            skip_pytest=skip_pytest,
+            has_xdist_fn=has_xdist,
+        )
+    )
+
+    if (root / "scripts" / "check_public_hygiene.py").is_file():
+        checks.append(
+            ("public_hygiene", [sys.executable, "-B", "scripts/check_public_hygiene.py", "--repo", str(root)])
+        )
+    if (root / "scripts" / "borax_stub_audit.py").is_file():
+        checks.append(
             (
                 "borax_stub_audit",
                 [sys.executable, "-B", "scripts/borax_stub_audit.py", "--repo-root", str(root), "--strict", "--json"],
-            ),
+            )
+        )
+    if (root / "scripts" / "anti_theater_guard.py").is_file():
+        checks.append(
             (
                 "anti_theater_guard",
                 [
@@ -1147,14 +1246,18 @@ def _fleet_pre_pr_checks(
                     "--format",
                     "json",
                 ],
-            ),
-            (
-                "immutable_rails",
-                [sys.executable, "-B", "-m", "fractalpus.rsi.immutable_rails", "--self-check", "--json"],
-            ),
-            ("git_diff_stat", ["git", "diff", "--stat"]),
-        ]
+            )
+        )
+
+    checks.append(
+        (
+            "immutable_rails",
+            [sys.executable, "-B", "-m", "fractalpus.rsi.immutable_rails", "--self-check", "--json"],
+        )
     )
+    if is_git_repo:
+        checks.append(("git_diff_check", ["git", "diff", "--check"]))
+        checks.append(("git_diff_stat", ["git", "diff", "--stat"]))
 
     if dry_run:
         return {
@@ -1173,7 +1276,7 @@ def _fleet_pre_pr_checks(
 
     results: list[dict[str, Any]] = []
     first_failure: dict[str, Any] | None = None
-    with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, len(checks))) as pool:
         futures = [pool.submit(_execute_check, name, cmd) for name, cmd in checks]
         for future in futures:
             name, cmd, rc, out, err_txt, elapsed = future.result()

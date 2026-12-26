@@ -157,6 +157,149 @@ def _extract_repo_root(payload: dict[str, Any], tool_args: dict[str, Any]) -> Pa
     return Path(os.getcwd())
 
 
+def _find_enclosing_git_root(path_str: str) -> Path | None:
+    """Walk up from an absolute path to find its enclosing git repo or worktree root."""
+    raw = str(path_str or "").strip()
+    if not raw or raw == "inline":
+        return None
+    try:
+        norm = os.path.normpath(raw)
+        candidate = Path(norm)
+        if not (candidate.is_absolute() or PureWindowsPath(norm).is_absolute()):
+            return None
+        start = candidate if candidate.is_dir() else candidate.parent
+        for parent in (start, *start.parents):
+            if (parent / ".git").exists():
+                try:
+                    return parent.resolve()
+                except OSError:
+                    return parent
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _is_path_under_root(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        try:
+            return path.is_relative_to(root)
+        except ValueError:
+            return False
+
+
+def _resolve_effective_repo_root(base_root: Path, changed_files: list[str]) -> Path:
+    """Prefer the enclosing git worktree/repo root of an out-of-cwd target file."""
+    try:
+        resolved_base = base_root.resolve()
+    except OSError:
+        resolved_base = base_root
+
+    for raw in changed_files:
+        if not raw or raw == "inline":
+            continue
+        norm = os.path.normpath(raw)
+        cand = Path(norm)
+        if not (cand.is_absolute() or PureWindowsPath(norm).is_absolute()):
+            continue
+        if _is_path_under_root(cand, resolved_base):
+            continue
+        git_root = _find_enclosing_git_root(norm)
+        if git_root is not None:
+            return git_root
+    return resolved_base
+
+
+def _normalize_reflex_path(raw: str, repo_root: Path) -> str:
+    """Collapse lexical `..` segments cleanly so benign paths do not trip repo_path()."""
+    if not raw or raw == "inline":
+        return raw
+    raw_str = str(raw).strip()
+    if not raw_str:
+        return raw_str
+    slash_norm = raw_str.replace("\\", "/")
+    cand = Path(slash_norm)
+    is_abs = cand.is_absolute() or PureWindowsPath(raw_str).is_absolute()
+    if is_abs:
+        return os.path.normpath(raw_str)
+    if ".." in cand.parts:
+        return os.path.normpath(os.path.join(str(repo_root), raw_str))
+    return os.path.normpath(raw_str)
+
+
+def _normalize_reflex_inputs(
+    repo_root: Path,
+    changed_files: list[str],
+    file_contents: dict[str, str],
+) -> tuple[list[str], dict[str, str]]:
+    norm_files: list[str] = []
+    seen_files: set[str] = set()
+    for raw in changed_files:
+        norm = _normalize_reflex_path(raw, repo_root)
+        key = norm.lower() if os.name == "nt" else norm
+        if key not in seen_files:
+            seen_files.add(key)
+            norm_files.append(norm)
+
+    norm_contents: dict[str, str] = {}
+    key_to_canonical: dict[str, str] = {}
+    for raw, text in file_contents.items():
+        norm = _normalize_reflex_path(raw, repo_root)
+        dedup_key = norm.lower() if os.name == "nt" else norm
+        canonical = key_to_canonical.setdefault(dedup_key, norm)
+        existing = norm_contents.get(canonical)
+        if existing is None:
+            norm_contents[canonical] = text
+        elif text and text != existing:
+            norm_contents[canonical] = f"{existing}\n{text}"
+    return norm_files, norm_contents
+
+
+def _scan_oss_shield_fallback(
+    file_contents: dict[str, str],
+    diff_text: str,
+    command: str,
+) -> tuple[bool, list[str]]:
+    """Run optional oss_shield.scan_text when run_fast_edit_reflex falls back on path errors."""
+    try:
+        from fractalpus import oss_shield
+    except ImportError:
+        return False, []
+    scan_text = getattr(oss_shield, "scan_text", None)
+    if not callable(scan_text):
+        return False, []
+    reasons: list[str] = []
+    for label, text in (
+        ("command", command),
+        ("diff", diff_text),
+        *file_contents.items(),
+    ):
+        if not text:
+            continue
+        try:
+            findings = scan_text(text, label)
+        except TypeError:
+            try:
+                findings = scan_text(text)
+            except Exception:
+                continue
+        except Exception:
+            continue
+        if isinstance(findings, (list, tuple)):
+            for finding in findings:
+                rule_id = getattr(finding, "rule_id", None) or (
+                    finding.get("rule_id") if isinstance(finding, dict) else None
+                )
+                msg = getattr(finding, "message", None) or (
+                    finding.get("message") if isinstance(finding, dict) else str(finding)
+                )
+                entry = f"[{rule_id}] {msg}" if rule_id else str(msg)
+                if entry and entry not in reasons:
+                    reasons.append(entry)
+    return bool(reasons), reasons
+
+
 def _extract_ledger_path(payload: dict[str, Any], tool_args: dict[str, Any]) -> str | None:
     for mapping in (payload, tool_args):
         raw = _get_first_str(mapping, ("ledger_path", "ledgerPath"))
@@ -339,20 +482,44 @@ def _evaluate(payload: dict[str, Any], t0: float) -> dict[str, Any]:
         block_reasons = [f"Enrichment unavailable ({type(exc).__name__})."] if blocked else []
         advisories = []
     else:
-        result = run_fast_edit_reflex(
-            repo_root=_extract_repo_root(payload, tool_args),
-            changed_files=changed_files,
-            diff_text=diff_text or None,
-            file_contents=file_contents,
-            command=command or None,
-            ledger_path=_extract_ledger_path(payload, tool_args),
-            execution_id=_extract_execution_id(payload, tool_args),
-            pre_tool_use=True,
+        effective_root = _resolve_effective_repo_root(
+            _extract_repo_root(payload, tool_args),
+            changed_files,
         )
-        reflex_dict = result.to_dict()
-        blocked = result.blocked or not result.passed or result.oss_shield["blocked"]
-        block_reasons = list(result.block_reasons)
-        advisories = [*result.advisories, *result.ledger_warnings]
+        norm_files, norm_contents = _normalize_reflex_inputs(
+            effective_root,
+            changed_files,
+            file_contents,
+        )
+        try:
+            result = run_fast_edit_reflex(
+                repo_root=effective_root,
+                changed_files=norm_files,
+                diff_text=diff_text or None,
+                file_contents=norm_contents,
+                command=command or None,
+                ledger_path=_extract_ledger_path(payload, tool_args),
+                execution_id=_extract_execution_id(payload, tool_args),
+                pre_tool_use=True,
+            )
+        except ValueError as exc:
+            oss_blocked, oss_reasons = _scan_oss_shield_fallback(
+                file_contents, diff_text, command
+            )
+            blocked = bool(violation) or oss_blocked
+            block_reasons = list(oss_reasons)
+            advisories = [f"fast_reflex_path_fallback: {exc}"]
+            reflex_dict = {
+                "blocked": blocked,
+                "passed": not blocked,
+                "path_fallback": True,
+                "fallback_reason": str(exc),
+            }
+        else:
+            reflex_dict = result.to_dict()
+            blocked = result.blocked or not result.passed or result.oss_shield["blocked"]
+            block_reasons = list(result.block_reasons)
+            advisories = [*result.advisories, *result.ledger_warnings]
 
     if violation:
         blocked = True
@@ -424,13 +591,22 @@ def report_post_edit_advisories(
         return
     from fractalpus.octopus_reflexes.fast_reflex import run_fast_edit_reflex
 
-    result = run_fast_edit_reflex(
-        repo_root=_extract_repo_root(payload, tool_args),
-        changed_files=targets,
-        ledger_path=_extract_ledger_path(payload, tool_args),
-        execution_id=_extract_execution_id(payload, tool_args),
-        pre_tool_use=False,
+    effective_root = _resolve_effective_repo_root(
+        _extract_repo_root(payload, tool_args),
+        targets,
     )
+    norm_targets, _ = _normalize_reflex_inputs(effective_root, targets, {})
+    try:
+        result = run_fast_edit_reflex(
+            repo_root=effective_root,
+            changed_files=norm_targets,
+            ledger_path=_extract_ledger_path(payload, tool_args),
+            execution_id=_extract_execution_id(payload, tool_args),
+            pre_tool_use=False,
+        )
+    except ValueError as exc:
+        print(f"[post_tool_use] fast_reflex_path_fallback: {exc}", file=sys.stderr)
+        return
     for message in (*result.advisories, *result.ledger_warnings):
         print(f"[post_tool_use] {message}", file=sys.stderr)
 

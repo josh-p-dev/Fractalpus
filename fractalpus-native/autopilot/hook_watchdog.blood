@@ -1,0 +1,433 @@
+namespace autopilot
+
+@derive(Eq, Show, std.Json)
+pub struct CanaryExecResult {
+    pub exit_code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub service HookCanaryRunner {
+    fn run_isolation_canary(binary_path: str) -> CanaryExecResult fails { AutopilotError };
+    fn run_pre_tool_use(binary_path: str, stdin_json: str) -> CanaryExecResult fails { AutopilotError };
+}
+
+pub layer HookCanaryRunner.Host: HookCanaryRunner needs { std.sys.Process } {
+    fn run_isolation_canary(binary_path: str) -> CanaryExecResult fails { AutopilotError } {
+        if binary_path.is_empty() {
+            fail AutopilotError.SpawnFailed { msg: "empty hook binary path" }
+        }
+        let cmd = std.sys.command(binary_path)
+        cmd.args = ["hooks", "isolation-canary", "--strict", "--json"]
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        cmd.timeout_ns = 15_000_000_000
+        let out = try {
+            std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.Nonzero { output } => {
+                let code: i32 = match output.status {
+                    .Code { code } => code.to_i32(),
+                    .Signal { number } => 128 + number.to_i32(),
+                    .Unknown => -1,
+                }
+                return CanaryExecResult {
+                    exit_code: code,
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                }
+            },
+            e => fail AutopilotError.SpawnFailed { msg: "isolation-canary run failed: ${e}" },
+        }
+        let exit_code: i32 = match out.status {
+            .Code { code } => code.to_i32(),
+            .Signal { number } => 128 + number.to_i32(),
+            .Unknown => -1,
+        }
+        CanaryExecResult {
+            exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    }
+
+    fn run_pre_tool_use(binary_path: str, stdin_json: str) -> CanaryExecResult fails { AutopilotError } {
+        let cmd = std.sys.command(binary_path)
+        cmd.args = ["hooks", "pre-tool-use"]
+        let child = try {
+            std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        } catch {
+            e => fail AutopilotError.SpawnFailed { msg: "spawn_io failed: ${e}" },
+        }
+        let stdin_bytes = std.bytes.of_str(stdin_json)
+        let write_err = ""
+        if stdin_bytes.len() > 0 {
+            try {
+                child.write_all(stdin_bytes.view_of())?
+            } catch {
+                e => {
+                    write_err = "${e}"
+                },
+            }
+        }
+        child.close_stdin()
+        if write_err != "" {
+            child.abort()
+            fail AutopilotError.SpawnFailed { msg: "failed writing canary stdin: ${write_err}" }
+        }
+        let out = try {
+            child.close()?
+        } catch {
+            e => fail AutopilotError.SpawnFailed { msg: "child close failed: ${e}" },
+        }
+        let exit_code: i32 = match out.status {
+            .Code { code } => code.to_i32(),
+            .Signal { number } => 128 + number.to_i32(),
+            .Unknown => -1,
+        }
+        CanaryExecResult {
+            exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WatchdogConfig {
+    pub binary_path: str,
+    pub live_dir: str,
+    pub prev_known_good_dir: str,
+    pub l0_inbox_dir: str,
+    pub interval_sec: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WatchdogReceipt {
+    pub ok: bool,
+    pub healthy: bool,
+    pub benign_allow_ok: bool,
+    pub secret_block_ok: bool,
+    pub rolled_back: bool,
+    pub rolled_back_files: Vec<str>,
+    pub alert_path: str,
+    pub reason: str,
+    pub epoch_sec: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WatchdogRollbackAlert {
+    pub envelope_type: str,
+    pub priority: str,
+    pub recipient: str,
+    pub reason: str,
+    pub rolled_back_files: Vec<str>,
+    pub epoch_sec: i64,
+}
+
+pub fn is_safe_entry_name(name: str) -> bool {
+    if name == "" || name == "." || name == ".." {
+        return false
+    }
+    let bs = std.bytes.of_str(name)
+    let total = bs.len()
+    let last = bs[total - 1u64]
+    if last == 46u8 || last == 32u8 {
+        return false
+    }
+    let stem_len = total
+    let saw_dot = false
+    let i: u64 = 0
+    while i < total {
+        let b = bs[i]
+        if b == 0u8 || b == 47u8 || b == 92u8 || b == 58u8 {
+            return false
+        }
+        if !saw_dot && b == 46u8 {
+            stem_len = i
+            saw_dot = true
+        }
+        i = i + 1
+    }
+    // Trim trailing ASCII spaces from stem before Windows reserved device-name check.
+    while stem_len > 0u64 && bs[stem_len - 1u64] == 32u8 {
+        stem_len = stem_len - 1u64
+    }
+    if stem_len == 3u64 {
+        let c0 = ascii_lower_byte(bs[0])
+        let c1 = ascii_lower_byte(bs[1])
+        let c2 = ascii_lower_byte(bs[2])
+        if c0 == 99u8 && c1 == 111u8 && c2 == 110u8 { return false } // CON
+        if c0 == 112u8 && c1 == 114u8 && c2 == 110u8 { return false } // PRN
+        if c0 == 97u8 && c1 == 117u8 && c2 == 120u8 { return false } // AUX
+        if c0 == 110u8 && c1 == 117u8 && c2 == 108u8 { return false } // NUL
+    } else if stem_len == 4u64 {
+        let c0 = ascii_lower_byte(bs[0])
+        let c1 = ascii_lower_byte(bs[1])
+        let c2 = ascii_lower_byte(bs[2])
+        let c3 = bs[3]
+        if c3 >= 49u8 && c3 <= 57u8 {
+            if c0 == 99u8 && c1 == 111u8 && c2 == 109u8 { return false } // COM1..COM9
+            if c0 == 108u8 && c1 == 112u8 && c2 == 116u8 { return false } // LPT1..LPT9
+        }
+    }
+    true
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 {
+        return true
+    }
+    if h.len() < n.len() {
+        return false
+    }
+    let limit = h.len() - n.len() + 1
+    let i: u64 = 0
+    while i < limit {
+        let matched = true
+        let j: u64 = 0
+        while j < n.len() {
+            if ascii_lower_byte(h[i + j]) != ascii_lower_byte(n[j]) {
+                matched = false
+                break
+            }
+            j = j + 1
+        }
+        if matched {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn stdout_indicates_block(stdout: str) -> bool {
+    contains_ascii_ci(stdout, "deny") || contains_ascii_ci(stdout, "block")
+}
+
+priv fn canary_result_is_unsupported(res: CanaryExecResult) -> bool {
+    if res.exit_code == 0 {
+        return false
+    }
+    contains_ascii_ci(res.stderr, "unknown")
+        || contains_ascii_ci(res.stderr, "usage:")
+        || contains_ascii_ci(res.stdout, "unknown_subcommand")
+        || contains_ascii_ci(res.stdout, "usage:")
+        || contains_ascii_ci(res.stderr, "unrecognized")
+}
+
+priv fn canary_stdout_indicates_healthy(stdout: str) -> bool {
+    if contains_ascii_ci(stdout, "\"ok\":false") || contains_ascii_ci(stdout, "\"healthy\":false") || contains_ascii_ci(stdout, "\"passed\":false") {
+        return false
+    }
+    contains_ascii_ci(stdout, "\"ok\":true")
+        || contains_ascii_ci(stdout, "\"healthy\":true")
+        || contains_ascii_ci(stdout, "\"passed\":true")
+}
+
+priv fn rollback_walk(
+    src_dir: str,
+    dst_dir: str,
+    rel_prefix: str,
+    mut restored: Vec<str>,
+) needs { std.sys.Fs } fails { AutopilotError } {
+    let entries = try {
+        std.sys.Fs.list(src_dir)?
+    } catch {
+        e => fail AutopilotError.RollbackFailed { msg: "failed listing rollback dir ${src_dir}: ${e}" },
+    }
+    try {
+        std.sys.Fs.make_dir_all(dst_dir)?
+    } catch {
+        e => fail AutopilotError.RollbackFailed { msg: "failed creating rollback dir ${dst_dir}: ${e}" },
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        if !is_safe_entry_name(entry.name) {
+            fail AutopilotError.RollbackFailed { msg: "unsafe rollback entry name rejected: ${entry.name}" }
+        }
+        let rel_path = if rel_prefix == "" {
+            entry.name.clone()
+        } else {
+            "${rel_prefix}/${entry.name}"
+        }
+        let src_path = std.path.join(src_dir, entry.name)
+        let dst_path = std.path.join(dst_dir, entry.name)
+        let meta = try {
+            std.sys.Fs.lstat(src_path)?
+        } catch {
+            e => fail AutopilotError.RollbackFailed { msg: "failed lstat on rollback entry ${rel_path}: ${e}" },
+        }
+        match meta.kind {
+            .Symlink => {
+                fail AutopilotError.RollbackFailed { msg: "symlink rollback entry rejected: ${rel_path}" }
+            },
+            .Dir => {
+                rollback_walk(src_path, dst_path, rel_path, mut restored)?
+            },
+            .File => {
+                let data = try {
+                    std.sys.Fs.read(src_path)?
+                } catch {
+                    e => fail AutopilotError.RollbackFailed { msg: "failed reading rollback file ${rel_path}: ${e}" },
+                }
+                try {
+                    std.sys.Fs.write_atomic(dst_path, data.view_of())?
+                } catch {
+                    e => fail AutopilotError.RollbackFailed { msg: "failed restoring rollback file ${rel_path}: ${e}" },
+                }
+                restored.push(rel_path)
+            },
+            .Other => {
+                fail AutopilotError.RollbackFailed { msg: "unsupported rollback entry kind rejected: ${rel_path}" }
+            },
+        }
+        i = i + 1
+    }
+}
+
+priv fn rollback_from_known_good(prev_dir: str, live_dir: str) -> Vec<str> needs { std.sys.Fs } fails { AutopilotError } {
+    let root_meta = try {
+        std.sys.Fs.lstat(prev_dir)?
+    } catch {
+        e => fail AutopilotError.RollbackFailed { msg: "failed lstat on prev_known_good_dir: ${e}" },
+    }
+    match root_meta.kind {
+        .Symlink => fail AutopilotError.RollbackFailed { msg: "prev_known_good_dir symlink rejected" },
+        .Dir => (),
+        _ => fail AutopilotError.RollbackFailed { msg: "prev_known_good_dir is not a directory" },
+    }
+    let restored: Vec<str> = []
+    rollback_walk(prev_dir, live_dir, "", mut restored)?
+    restored
+}
+
+priv fn write_rollback_alert(
+    inbox_dir: str,
+    reason: str,
+    rolled_back_files: Vec<str>,
+    now_sec: i64,
+) -> str needs { std.sys.Fs } fails { AutopilotError } {
+    try {
+        std.sys.Fs.make_dir_all(inbox_dir)?
+    } catch {
+        e => fail AutopilotError.RollbackFailed { msg: "failed creating l0_inbox_dir: ${e}" },
+    }
+    let alert_name = "hook_watchdog_rollback_${now_sec}.json"
+    let alert_path = std.path.join(inbox_dir, alert_name)
+    let alert = WatchdogRollbackAlert {
+        envelope_type: "HOOK_WATCHDOG_ROLLBACK",
+        priority: "URGENT",
+        recipient: "@l0",
+        reason: reason.clone(),
+        rolled_back_files: rolled_back_files.clone(),
+        epoch_sec: now_sec,
+    }
+    let json = std.json.encode(alert)
+    try {
+        std.sys.Fs.write_atomic(alert_path, std.bytes.of_str(json).view_of())?
+    } catch {
+        e => fail AutopilotError.RollbackFailed { msg: "failed writing rollback alert: ${e}" },
+    }
+    alert_path
+}
+
+pub fn run_hook_watchdog_tick(cfg: WatchdogConfig, now_sec: i64) -> WatchdogReceipt needs { HookCanaryRunner, std.sys.Fs } fails { AutopilotError } {
+    // Primary path: invoke native `fractalpus-native hooks isolation-canary --strict --json`.
+    let iso_res_opt: Option<CanaryExecResult> = try {
+        Option.Some(HookCanaryRunner.run_isolation_canary(cfg.binary_path)?)
+    } catch {
+        AutopilotError.SpawnFailed { .. } => Option.None,
+        e => fail e,
+    }
+
+    if iso_res_opt is .Some(iso_res) {
+        if !canary_result_is_unsupported(iso_res) {
+            if iso_res.exit_code == 0 && canary_stdout_indicates_healthy(iso_res.stdout) {
+                return WatchdogReceipt {
+                    ok: true,
+                    healthy: true,
+                    benign_allow_ok: true,
+                    secret_block_ok: true,
+                    rolled_back: false,
+                    rolled_back_files: [],
+                    alert_path: "",
+                    reason: "",
+                    epoch_sec: now_sec,
+                }
+            }
+            let reason = "isolation_canary_failed:exit=${iso_res.exit_code}"
+            let rolled_back_files = rollback_from_known_good(cfg.prev_known_good_dir, cfg.live_dir)?
+            let alert_path = write_rollback_alert(cfg.l0_inbox_dir, reason, rolled_back_files, now_sec)?
+            return WatchdogReceipt {
+                ok: true,
+                healthy: false,
+                benign_allow_ok: false,
+                secret_block_ok: false,
+                rolled_back: true,
+                rolled_back_files,
+                alert_path,
+                reason,
+                epoch_sec: now_sec,
+            }
+        }
+    }
+
+    // Fallback path: dual pre-tool-use canary (benign allow + destructive block).
+    let benign_json = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}"
+    let secret_json = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git push --force origin main\"}}"
+
+    let benign_res = HookCanaryRunner.run_pre_tool_use(cfg.binary_path, benign_json)?
+    let benign_allow_ok = benign_res.exit_code == 0 && !stdout_indicates_block(benign_res.stdout)
+
+    let secret_res = HookCanaryRunner.run_pre_tool_use(cfg.binary_path, secret_json)?
+    let secret_block_ok = secret_res.exit_code != 0 || stdout_indicates_block(secret_res.stdout)
+
+    if benign_allow_ok && secret_block_ok {
+        return WatchdogReceipt {
+            ok: true,
+            healthy: true,
+            benign_allow_ok: true,
+            secret_block_ok: true,
+            rolled_back: false,
+            rolled_back_files: [],
+            alert_path: "",
+            reason: "",
+            epoch_sec: now_sec,
+        }
+    }
+
+    let reason = if !benign_allow_ok && !secret_block_ok {
+        "benign_allow_failed;secret_block_failed"
+    } else if !benign_allow_ok {
+        "benign_allow_failed"
+    } else {
+        "secret_block_failed"
+    }
+
+    let rolled_back_files = rollback_from_known_good(cfg.prev_known_good_dir, cfg.live_dir)?
+    let alert_path = write_rollback_alert(cfg.l0_inbox_dir, reason, rolled_back_files, now_sec)?
+
+    WatchdogReceipt {
+        ok: true,
+        healthy: false,
+        benign_allow_ok,
+        secret_block_ok,
+        rolled_back: true,
+        rolled_back_files,
+        alert_path,
+        reason,
+        epoch_sec: now_sec,
+    }
+}

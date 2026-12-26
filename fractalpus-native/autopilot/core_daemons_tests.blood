@@ -1,0 +1,1177 @@
+namespace autopilot
+
+priv fn _ct_write_str(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+priv fn _ct_read_str(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn _ct_contains(haystack: str, needle: str) -> bool {
+    let res = try haystack.find(needle)
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn _ct_empty_start_config(lock_path: str, port: u16, cwd: str) -> BreakawayStartConfig {
+    BreakawayStartConfig {
+        binary_path: "fractalpus-native",
+        db_path: std.path.join(cwd, "autopilot.db"),
+        lock_path: lock_path.clone(),
+        port,
+        ready_file: std.path.join(cwd, "ready.json"),
+        shifts_dir: std.path.join(cwd, "shifts"),
+        inbox_dir: std.path.join(cwd, "inbox"),
+        cwd: cwd.clone(),
+        extra_args: [],
+    }
+}
+
+priv layer DetachedProcess.SpawnPid4242: DetachedProcess {
+    fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { AutopilotError } {
+        if program.is_empty() || cwd.is_empty() || args.len() == 0 {
+            fail AutopilotError.SpawnFailed { msg: "invalid spawn args" }
+        }
+        4242u32
+    }
+}
+
+priv layer DetachedProcess.AssertNone: DetachedProcess {
+    fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { AutopilotError } {
+        let _ = args.len()
+        fail AutopilotError.SpawnFailed { msg: "unexpected spawn_breakaway: ${program} in ${cwd}" }
+    }
+}
+
+priv layer DiskSpace.High: DiskSpace {
+    fn free_bytes(path: str) -> u64 fails { AutopilotError } {
+        if path.is_empty() {
+            fail AutopilotError.DiskQueryFailed { msg: "empty path" }
+        }
+        100_000_000_000u64
+    }
+}
+
+priv layer DiskSpace.Low: DiskSpace {
+    fn free_bytes(path: str) -> u64 fails { AutopilotError } {
+        if path.is_empty() {
+            fail AutopilotError.DiskQueryFailed { msg: "empty path" }
+        }
+        1_000_000u64
+    }
+}
+
+priv layer HookCanaryRunner.BothPass: HookCanaryRunner {
+    fn run_isolation_canary(binary_path: str) -> CanaryExecResult fails { AutopilotError } {
+        let _ = binary_path
+        CanaryExecResult { exit_code: 2, stdout: "", stderr: "unknown_subcommand: isolation-canary" }
+    }
+    fn run_pre_tool_use(binary_path: str, stdin_json: str) -> CanaryExecResult fails { AutopilotError } {
+        let _ = binary_path
+        if _ct_contains(stdin_json, "git status") {
+            CanaryExecResult { exit_code: 0, stdout: "{\"decision\":\"allow\"}", stderr: "" }
+        } else {
+            CanaryExecResult { exit_code: 2, stdout: "{\"decision\":\"deny\"}", stderr: "blocked" }
+        }
+    }
+}
+
+priv layer HookCanaryRunner.BenignFail: HookCanaryRunner {
+    fn run_isolation_canary(binary_path: str) -> CanaryExecResult fails { AutopilotError } {
+        let _ = binary_path
+        CanaryExecResult { exit_code: 2, stdout: "", stderr: "unknown_subcommand: isolation-canary" }
+    }
+    fn run_pre_tool_use(binary_path: str, stdin_json: str) -> CanaryExecResult fails { AutopilotError } {
+        let _ = binary_path
+        let _ = stdin_json
+        CanaryExecResult { exit_code: 2, stdout: "{\"decision\":\"deny\"}", stderr: "false positive block" }
+    }
+}
+
+priv layer HookCanaryRunner.SecretFail: HookCanaryRunner {
+    fn run_isolation_canary(binary_path: str) -> CanaryExecResult fails { AutopilotError } {
+        let _ = binary_path
+        CanaryExecResult { exit_code: 2, stdout: "", stderr: "unknown_subcommand: isolation-canary" }
+    }
+    fn run_pre_tool_use(binary_path: str, stdin_json: str) -> CanaryExecResult fails { AutopilotError } {
+        let _ = binary_path
+        let _ = stdin_json
+        CanaryExecResult { exit_code: 0, stdout: "{\"decision\":\"allow\"}", stderr: "" }
+    }
+}
+
+priv layer HookCanaryRunner.IsolationPass: HookCanaryRunner {
+    fn run_isolation_canary(binary_path: str) -> CanaryExecResult fails { AutopilotError } {
+        let _ = binary_path
+        CanaryExecResult { exit_code: 0, stdout: "{\"ok\":true,\"healthy\":true,\"strict\":true}", stderr: "" }
+    }
+    fn run_pre_tool_use(binary_path: str, stdin_json: str) -> CanaryExecResult fails { AutopilotError } {
+        let _ = binary_path
+        let _ = stdin_json
+        fail AutopilotError.SpawnFailed { msg: "pre-tool-use fallback should not run when isolation-canary passes" }
+    }
+}
+
+priv layer HookCanaryRunner.IsolationFail: HookCanaryRunner {
+    fn run_isolation_canary(binary_path: str) -> CanaryExecResult fails { AutopilotError } {
+        let _ = binary_path
+        CanaryExecResult { exit_code: 1, stdout: "{\"ok\":false,\"healthy\":false,\"error\":\"isolation_breach\"}", stderr: "canary failed" }
+    }
+    fn run_pre_tool_use(binary_path: str, stdin_json: str) -> CanaryExecResult fails { AutopilotError } {
+        let _ = binary_path
+        let _ = stdin_json
+        fail AutopilotError.SpawnFailed { msg: "pre-tool-use fallback should not run when isolation-canary fails" }
+    }
+}
+
+priv layer ReaperRunner.AssertNone: ReaperRunner {
+    fn run_cmd(program: str, args: [str], cwd: str) -> ReaperCmdResult fails { AutopilotError } {
+        let _ = args.len()
+        fail AutopilotError.SpawnFailed { msg: "unexpected ReaperRunner call: ${program} in ${cwd}" }
+    }
+}
+
+priv layer ReaperRunner.RecordToFile: ReaperRunner needs { std.sys.Fs } {
+    fn run_cmd(program: str, args: [str], cwd: str) -> ReaperCmdResult fails { AutopilotError } {
+        let log_path = std.path.join(cwd, "reaper_calls.log")
+        let prev_opt: Option<str> = try std.sys.Fs.read_text(log_path)
+        let prev = match prev_opt {
+            .Some(t) => t,
+            .None => "",
+        }
+        let line: str = "${program}"
+        for i in 0u64..args.len() {
+            line = "${line} ${args[i]}"
+        }
+        let next = if prev == "" { line } else { "${prev}\n${line}" }
+        let _ = try {
+            std.sys.Fs.write_atomic(log_path, std.bytes.of_str(next).view_of())?
+        }
+        ReaperCmdResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+}
+
+// --- 1. breakaway tests ---
+
+test "breakaway read_lock_metadata valid missing and malformed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ct_lockmeta") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+
+        let missing = read_lock_metadata(std.path.join(base, "does_not_exist.lock"))
+        assert missing is .None
+
+        let bad_path = std.path.join(base, "bad.lock")
+        _ct_write_str(bad_path, "{not-valid-json") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let bad = read_lock_metadata(bad_path)
+        assert bad is .None
+
+        let valid_path = std.path.join(base, "valid.lock")
+        let meta = SingletonMetadata {
+            pid: 9876,
+            started_utc: "2026-12-26T18:00:00Z",
+            started_epoch: 1798308000,
+            port: 49152,
+            db_path: "C:\\tmp\\autopilot.db",
+        }
+        _ct_write_str(valid_path, std.json.encode(meta)) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let parsed = read_lock_metadata(valid_path)
+        match parsed {
+            .Some(m) => {
+                assert m.pid == 9876
+                assert m.port == 49152u16
+                assert m.started_epoch == 1798308000
+                assert m.started_utc == "2026-12-26T18:00:00Z"
+                assert m.db_path == "C:\\tmp\\autopilot.db"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "breakaway start_breakaway_daemon spawns when no valid lock" {
+    provide { std.sys.Host } {
+        provide { DetachedProcess.SpawnPid4242 } {
+            let td = std.r#test.TempDir.with_prefix("fp_ct_spawn") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let cfg = _ct_empty_start_config(std.path.join(base, "daemon.lock"), 51234u16, base)
+
+            let receipt = start_breakaway_daemon(cfg) catch {
+                _ => {
+                    assert false
+                    StartReceipt {
+                        ok: false,
+                        already_running: true,
+                        pid: 0,
+                        port: 0,
+                        ping_latency_us: 0,
+                        error: "failed",
+                    }
+                }
+            }
+            assert receipt.ok
+            assert !receipt.already_running
+            assert receipt.pid == 4242u32
+            assert receipt.port == 51234u16
+        }
+    }
+}
+
+priv fn _ct_wait_for_port_file(port_file: str) -> u16 needs { std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let deadline_ns = 5_000_000_000u64
+    while true {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(port_file)
+        if txt_opt is .Some(txt) {
+            let trimmed = txt.trim()
+            if !trimmed.is_empty() {
+                let parsed_opt: Option<u16> = try std.num.parse_u16(trimmed)
+                if parsed_opt is .Some(parsed) {
+                    if parsed > 0u16 {
+                        return parsed
+                    }
+                }
+            }
+        }
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed > deadline_ns {
+            return 0u16
+        }
+    }
+    0u16
+}
+
+test "breakaway loopback rpc_ping and already_running skips spawn" {
+    provide { std.sys.Host } {
+        provide { DetachedProcess.AssertNone } {
+            let td = std.r#test.TempDir.with_prefix("fp_ct_loopback") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let port_file = std.path.join(base, "rpc_port.txt")
+
+            let py_script = "import os,socket,sys; pf=sys.argv[1]; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(8); s.settimeout(10.0); tmp=pf+'.tmp'; open(tmp,'w').write(str(s.getsockname()[1])); os.replace(tmp,pf); seen=0\nfor _ in range(2):\n c,_=s.accept(); c.settimeout(5.0); d=c.recv(4096).decode('utf-8','ignore')\n if '\"ping\"' in d: c.sendall(b'{\"ok\":true,\"pong\":true}\\n'); seen+=1\n c.close()\ns.close(); sys.exit(0 if seen==2 else 3)"
+            let cmd = std.sys.command("python")
+            cmd.args = ["-u", "-c", py_script, port_file.clone()]
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+                _ => { assert false; return }
+            }
+            child.close_stdin()
+
+            let port = _ct_wait_for_port_file(port_file)
+            if port == 0u16 {
+                child.abort()
+                assert false
+                return
+            }
+            assert port > 0u16
+
+            // 1) Direct rpc_ping against the real loopback listener
+            let ping = rpc_ping(port) catch {
+                _ => {
+                    child.abort()
+                    assert false
+                    return
+                }
+            }
+            assert ping.ok
+            assert ping.pong
+            assert ping.latency_us < 500_000u64
+            assert _ct_contains(ping.raw_response, "\"pong\":true")
+            std.sys.Stdio.eprintln("MEASURED_RPC_PING_LATENCY_US=${ping.latency_us}")
+
+            // 2) start_breakaway_daemon with live lock metadata must detect already_running and NOT spawn
+            let lock_path = std.path.join(base, "live.lock")
+            let meta = SingletonMetadata {
+                pid: 7777,
+                started_utc: "2026-12-26T18:00:00Z",
+                started_epoch: 1798308000,
+                port,
+                db_path: std.path.join(base, "autopilot.db"),
+            }
+            _ct_write_str(lock_path, std.json.encode(meta)) catch {
+                std.sys.IoError { .. } => {
+                    child.abort()
+                    assert false
+                    return
+                }
+            }
+            let cfg = _ct_empty_start_config(lock_path, port, base)
+            let start_rec = start_breakaway_daemon(cfg) catch {
+                _ => {
+                    child.abort()
+                    assert false
+                    return
+                }
+            }
+            assert start_rec.ok
+            assert start_rec.already_running
+            assert start_rec.pid == 7777u32
+            assert start_rec.port == port
+            std.sys.Stdio.eprintln("MEASURED_START_PING_LATENCY_US=${start_rec.ping_latency_us}")
+
+            let out = child.close() catch {
+                _ => { assert false; return }
+            }
+            match out.status {
+                .Code { code } => assert code == 0,
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "breakaway singleton guard acquire metadata conflict and release" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ct_singleton") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let lock_path = std.path.join(base, "singleton.lock")
+        let db_path = std.path.join(base, "autopilot.db")
+
+        let g1_opt = singleton_acquire(lock_path) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let .Some(g1) = move g1_opt else {
+            assert false
+            return
+        }
+        let expected_pid = g1.pid
+        let expected_epoch = g1.started_epoch
+        singleton_write_metadata(g1, 49200u16, db_path) catch {
+            std.sys.IoError { .. } => {
+                singleton_release(move g1)
+                assert false
+                return
+            }
+        }
+
+        // Duplicate acquire while lock is held must return .None
+        let g2_opt = singleton_acquire(lock_path) catch {
+            std.sys.IoError { .. } => {
+                singleton_release(move g1)
+                assert false
+                return
+            }
+        }
+        match g2_opt {
+            .None => (),
+            .Some(unexpected) => {
+                singleton_release(move unexpected)
+                singleton_release(move g1)
+                assert false
+                return
+            },
+        }
+
+        // Written metadata must round-trip through read_lock_metadata
+        let parsed = read_lock_metadata(lock_path)
+        match parsed {
+            .Some(m) => {
+                assert m.pid == expected_pid
+                assert m.port == 49200u16
+                assert m.started_epoch == expected_epoch
+                assert m.db_path == db_path
+            },
+            .None => {
+                singleton_release(move g1)
+                assert false
+                return
+            },
+        }
+
+        singleton_release(move g1)
+
+        // Re-acquire after release must succeed
+        let g3_opt = singleton_acquire(lock_path) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let .Some(g3) = move g3_opt else {
+            assert false
+            return
+        }
+        singleton_release(move g3)
+    }
+}
+
+// --- 2. hook_watchdog tests ---
+
+test "hook_watchdog is_safe_entry_name validation" {
+    assert !is_safe_entry_name("")
+    assert !is_safe_entry_name(".")
+    assert !is_safe_entry_name("..")
+    assert !is_safe_entry_name("a/b")
+    assert !is_safe_entry_name("a\\b")
+    assert !is_safe_entry_name("C:foo")
+    assert !is_safe_entry_name("a\0b")
+    assert !is_safe_entry_name("CON")
+    assert !is_safe_entry_name("nul")
+    assert !is_safe_entry_name("PRN")
+    assert !is_safe_entry_name("AUX")
+    assert !is_safe_entry_name("COM1")
+    assert !is_safe_entry_name("COM9")
+    assert !is_safe_entry_name("LPT1")
+    assert !is_safe_entry_name("LPT9")
+    assert !is_safe_entry_name("con.txt")
+    assert !is_safe_entry_name("nul.json")
+    assert !is_safe_entry_name("CON .txt")
+    assert !is_safe_entry_name("foo.")
+    assert !is_safe_entry_name("foo ")
+    assert is_safe_entry_name("pre_tool_use.blood")
+    assert is_safe_entry_name("config.json")
+    assert is_safe_entry_name("console.txt")
+    assert is_safe_entry_name("com10")
+}
+
+test "hook_watchdog recursive rollback restores nested subdirectories" {
+    provide { std.sys.Host } {
+        provide { HookCanaryRunner.BenignFail } {
+            let td = std.r#test.TempDir.with_prefix("fp_ct_wd_nested") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let live_dir = std.path.join(base, "live")
+            let prev_dir = std.path.join(base, "prev")
+            let inbox_dir = std.path.join(base, "l0_inbox")
+
+            let prev_sub = std.path.join(prev_dir, "sub")
+            let prev_deep = std.path.join(prev_sub, "deep")
+            let live_sub = std.path.join(live_dir, "sub")
+            let live_deep = std.path.join(live_sub, "deep")
+            let _ = try std.sys.Fs.make_dir_all(prev_deep)
+            let _ = try std.sys.Fs.make_dir_all(live_sub)
+
+            _ct_write_str(std.path.join(prev_sub, "nested.blood"), "NESTED_GOOD") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            _ct_write_str(std.path.join(prev_deep, "rules.json"), "{\"nested\":true}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            _ct_write_str(std.path.join(live_sub, "nested.blood"), "NESTED_BAD") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+
+            let cfg = WatchdogConfig {
+                binary_path: "fractalpus-native",
+                live_dir: live_dir,
+                prev_known_good_dir: prev_dir,
+                l0_inbox_dir: inbox_dir,
+                interval_sec: 30,
+            }
+            let rec = run_hook_watchdog_tick(cfg, 1798308400) catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+            assert rec.ok
+            assert !rec.healthy
+            assert rec.rolled_back
+            assert rec.rolled_back_files.len() == 2u64
+
+            let restored_nested = _ct_read_str(std.path.join(live_sub, "nested.blood")) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>"
+            }
+            let restored_deep = _ct_read_str(std.path.join(live_deep, "rules.json")) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>"
+            }
+            assert restored_nested == "NESTED_GOOD"
+            assert restored_deep == "{\"nested\":true}"
+            assert rec.alert_path != ""
+        }
+    }
+}
+
+test "hook_watchdog rejects symlink during rollback when supported" {
+    provide { std.sys.Host } {
+        provide { HookCanaryRunner.BenignFail } {
+            let td = std.r#test.TempDir.with_prefix("fp_ct_wd_symlink") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let live_dir = std.path.join(base, "live")
+            let prev_dir = std.path.join(base, "prev")
+            let inbox_dir = std.path.join(base, "l0_inbox")
+            let target_file = std.path.join(base, "outside.txt")
+            let link_path = std.path.join(prev_dir, "link.txt")
+            let _ = try std.sys.Fs.make_dir_all(live_dir)
+            let _ = try std.sys.Fs.make_dir_all(prev_dir)
+            _ct_write_str(target_file, "SECRET_OUTSIDE") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+
+            let cmd = std.sys.command("cmd")
+            cmd.args = ["/c", "mklink", link_path, target_file]
+            cmd.stdout = .Capture
+            cmd.stderr = .Capture
+            let mk_ok = try {
+                let _ = std.sys.Process.run(cmd)?
+                true
+            } catch {
+                std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+            }
+            if !mk_ok {
+                std.sys.Stdio.eprintln("SYMLINK_TEST_SKIPPED=mklink_privilege_unavailable")
+                assert true
+                return
+            }
+
+            let cfg = WatchdogConfig {
+                binary_path: "fractalpus-native",
+                live_dir: live_dir,
+                prev_known_good_dir: prev_dir,
+                l0_inbox_dir: inbox_dir,
+                interval_sec: 30,
+            }
+            let failed_cleanly = try {
+                let _ = run_hook_watchdog_tick(cfg, 1798308500)?
+                false
+            } catch {
+                AutopilotError.RollbackFailed { .. } => true,
+                AutopilotError.SpawnFailed { .. } | AutopilotError.DiskQueryFailed { .. } | AutopilotError.RpcFailed { .. } | AutopilotError.Io { .. } => false,
+            }
+            assert failed_cleanly
+        }
+    }
+}
+
+test "hook_watchdog rejects unsafe reserved name during rollback when supported" {
+    provide { std.sys.Host } {
+        provide { HookCanaryRunner.BenignFail } {
+            let td = std.r#test.TempDir.with_prefix("fp_ct_wd_unsafe") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let live_dir = std.path.join(base, "live")
+            let prev_dir = std.path.join(base, "prev")
+            let inbox_dir = std.path.join(base, "l0_inbox")
+            let _ = try std.sys.Fs.make_dir_all(live_dir)
+            let _ = try std.sys.Fs.make_dir_all(prev_dir)
+
+            let con_path = std.path.join(prev_dir, "CON.txt")
+            let ext_path = "\\\\?\\${con_path}"
+            let created = try {
+                std.sys.Fs.write_atomic(ext_path, std.bytes.of_str("UNSAFE").view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !created {
+                std.sys.Stdio.eprintln("UNSAFE_ENTRY_ROLLBACK_TEST_SKIPPED=os_blocked_reserved_name")
+                assert !is_safe_entry_name("CON.txt")
+                return
+            }
+
+            let cfg = WatchdogConfig {
+                binary_path: "fractalpus-native",
+                live_dir: live_dir,
+                prev_known_good_dir: prev_dir,
+                l0_inbox_dir: inbox_dir,
+                interval_sec: 30,
+            }
+            let failed_cleanly = try {
+                let _ = run_hook_watchdog_tick(cfg, 1798308600)?
+                false
+            } catch {
+                AutopilotError.RollbackFailed { .. } => true,
+                AutopilotError.SpawnFailed { .. } | AutopilotError.DiskQueryFailed { .. } | AutopilotError.RpcFailed { .. } | AutopilotError.Io { .. } => false,
+            }
+            assert failed_cleanly
+        }
+    }
+}
+
+test "hook_watchdog healthy when both canaries pass" {
+    provide { std.sys.Host } {
+        provide { HookCanaryRunner.BothPass } {
+            let td = std.r#test.TempDir.with_prefix("fp_ct_wd_ok") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let cfg = WatchdogConfig {
+                binary_path: "fractalpus-native",
+                live_dir: std.path.join(base, "live"),
+                prev_known_good_dir: std.path.join(base, "prev"),
+                l0_inbox_dir: std.path.join(base, "l0_inbox"),
+                interval_sec: 30,
+            }
+            let rec = run_hook_watchdog_tick(cfg, 1798308100) catch {
+                _ => {
+                    assert false
+                    WatchdogReceipt {
+                        ok: false,
+                        healthy: false,
+                        benign_allow_ok: false,
+                        secret_block_ok: false,
+                        rolled_back: false,
+                        rolled_back_files: [],
+                        alert_path: "",
+                        reason: "err",
+                        epoch_sec: 0,
+                    }
+                }
+            }
+            assert rec.ok
+            assert rec.healthy
+            assert rec.benign_allow_ok
+            assert rec.secret_block_ok
+            assert !rec.rolled_back
+            assert rec.alert_path == ""
+        }
+    }
+}
+
+test "hook_watchdog rolls back and alerts l0 on benign allow failure" {
+    provide { std.sys.Host } {
+        provide { HookCanaryRunner.BenignFail } {
+            let td = std.r#test.TempDir.with_prefix("fp_ct_wd_benign") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let live_dir = std.path.join(base, "live")
+            let prev_dir = std.path.join(base, "prev")
+            let inbox_dir = std.path.join(base, "l0_inbox")
+            let _ = try std.sys.Fs.make_dir_all(live_dir)
+            let _ = try std.sys.Fs.make_dir_all(prev_dir)
+
+            _ct_write_str(std.path.join(prev_dir, "pre_tool_use.blood"), "GOOD_VERSION") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            _ct_write_str(std.path.join(live_dir, "pre_tool_use.blood"), "BROKEN_VERSION") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+
+            let cfg = WatchdogConfig {
+                binary_path: "fractalpus-native",
+                live_dir: live_dir.clone(),
+                prev_known_good_dir: prev_dir,
+                l0_inbox_dir: inbox_dir,
+                interval_sec: 30,
+            }
+            let rec = run_hook_watchdog_tick(cfg, 1798308200) catch {
+                _ => {
+                    assert false
+                    WatchdogReceipt {
+                        ok: false,
+                        healthy: true,
+                        benign_allow_ok: true,
+                        secret_block_ok: true,
+                        rolled_back: false,
+                        rolled_back_files: [],
+                        alert_path: "",
+                        reason: "err",
+                        epoch_sec: 0,
+                    }
+                }
+            }
+            assert rec.ok
+            assert !rec.healthy
+            assert !rec.benign_allow_ok
+            assert rec.secret_block_ok
+            assert rec.rolled_back
+            assert rec.rolled_back_files.len() == 1u64
+            assert rec.rolled_back_files[0] == "pre_tool_use.blood"
+            assert rec.alert_path != ""
+
+            let restored = _ct_read_str(std.path.join(live_dir, "pre_tool_use.blood")) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>"
+            }
+            assert restored == "GOOD_VERSION"
+
+            let alert_text = _ct_read_str(rec.alert_path) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>"
+            }
+            assert _ct_contains(alert_text, "\"envelope_type\":\"HOOK_WATCHDOG_ROLLBACK\"")
+            assert _ct_contains(alert_text, "\"priority\":\"URGENT\"")
+            assert _ct_contains(alert_text, "\"recipient\":\"@l0\"")
+        }
+    }
+}
+
+test "hook_watchdog rolls back and alerts l0 on secret block failure" {
+    provide { std.sys.Host } {
+        provide { HookCanaryRunner.SecretFail } {
+            let td = std.r#test.TempDir.with_prefix("fp_ct_wd_secret") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let live_dir = std.path.join(base, "live")
+            let prev_dir = std.path.join(base, "prev")
+            let inbox_dir = std.path.join(base, "l0_inbox")
+            let _ = try std.sys.Fs.make_dir_all(live_dir)
+            let _ = try std.sys.Fs.make_dir_all(prev_dir)
+
+            _ct_write_str(std.path.join(prev_dir, "policy.json"), "{\"mode\":\"strict\"}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            _ct_write_str(std.path.join(live_dir, "policy.json"), "{\"mode\":\"broken\"}") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+
+            let cfg = WatchdogConfig {
+                binary_path: "fractalpus-native",
+                live_dir: live_dir.clone(),
+                prev_known_good_dir: prev_dir,
+                l0_inbox_dir: inbox_dir,
+                interval_sec: 30,
+            }
+            let rec = run_hook_watchdog_tick(cfg, 1798308300) catch {
+                _ => {
+                    assert false
+                    WatchdogReceipt {
+                        ok: false,
+                        healthy: true,
+                        benign_allow_ok: true,
+                        secret_block_ok: true,
+                        rolled_back: false,
+                        rolled_back_files: [],
+                        alert_path: "",
+                        reason: "err",
+                        epoch_sec: 0,
+                    }
+                }
+            }
+            assert rec.ok
+            assert !rec.healthy
+            assert rec.benign_allow_ok
+            assert !rec.secret_block_ok
+            assert rec.rolled_back
+            assert rec.rolled_back_files.len() == 1u64
+            assert rec.alert_path != ""
+
+            let restored = _ct_read_str(std.path.join(live_dir, "policy.json")) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>"
+            }
+            assert restored == "{\"mode\":\"strict\"}"
+
+            let alert_text = _ct_read_str(rec.alert_path) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>"
+            }
+            assert _ct_contains(alert_text, "\"envelope_type\":\"HOOK_WATCHDOG_ROLLBACK\"")
+            assert _ct_contains(alert_text, "\"priority\":\"URGENT\"")
+            assert _ct_contains(alert_text, "\"recipient\":\"@l0\"")
+        }
+    }
+}
+
+// --- 3. disk_reaper + ledger_settle_all_expired tests ---
+
+test "disk_reaper above threshold skips prune but settles expired budget" {
+    provide { std.sys.Host } {
+        provide { DiskSpace.High } {
+            provide { ReaperRunner.AssertNone } {
+                let td = std.r#test.TempDir.with_prefix("fp_ct_reaper_hi") catch {
+                    std.sys.IoError { .. } => { assert false; return }
+                }
+                defer { let _ = try std.r#test.TempDir.close(move td) }
+                let base = td.path()
+                let inbox_dir = std.path.join(base, "inbox")
+                let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+                let inbox_file = std.path.join(inbox_dir, "msg.json")
+                _ct_write_str(inbox_file, "{\"ok\":true}") catch {
+                    std.sys.IoError { .. } => { assert false; return }
+                }
+
+                let db_path = std.path.join(base, "reaper_hi.db")
+                let engine = ledger_open(db_path, 1000) catch {
+                    _ => { assert false; return }
+                }
+                defer ledger_close(move engine)
+
+                let _ = ledger_init_scope(mut engine, "scope-hi", 1000) catch {
+                    _ => { assert false; return }
+                }
+                let wall_sec = std.sys.Clock.wall().ns / 1_000_000_000
+                let _ = ledger_reserve(mut engine, "r-hi-1", "a1", "scope-hi", 250, 10, wall_sec) catch {
+                    _ => { assert false; return }
+                }
+
+                let cfg = DiskReaperConfig {
+                    repo_path: base.clone(),
+                    worktree_path: base.clone(),
+                    inbox_dir: inbox_dir,
+                    blood_bin: "blood",
+                    min_free_bytes_threshold: 10_000_000_000u64,
+                    inbox_ttl_sec: 60,
+                    blood_cache_max_gb: 4u64,
+                }
+                let rec = run_disk_reaper_tick(cfg, mut engine, wall_sec + 3600) catch {
+                    _ => {
+                        assert false
+                        DiskReaperReceipt {
+                            ok: false,
+                            pressure_triggered: true,
+                            repo_free_bytes: 0,
+                            worktree_free_bytes: 0,
+                            min_free_bytes: 0,
+                            threshold_bytes: 0,
+                            worktree_pruned: true,
+                            expired_inbox_removed: 99,
+                            blood_cache_pruned: true,
+                            expired_reservations_settled: 0,
+                            released_budget_amount: 0,
+                            actions: [],
+                            epoch_sec: 0,
+                        }
+                    }
+                }
+                assert rec.ok
+                assert !rec.pressure_triggered
+                assert !rec.worktree_pruned
+                assert rec.expired_inbox_removed == 0u64
+                assert !rec.blood_cache_pruned
+                assert rec.expired_reservations_settled == 1u64
+                assert rec.released_budget_amount == 250
+
+                let still_there = try { std.sys.Fs.exists(inbox_file)? } catch { std.sys.IoError { .. } => false }
+                assert still_there
+
+                let sum = ledger_summary(mut engine, "scope-hi") catch {
+                    _ => { assert false; return }
+                }
+                assert sum.ok
+                assert sum.conservation_ok
+                assert sum.reserved == 0
+                assert sum.remaining == 1000
+            }
+        }
+    }
+}
+
+test "disk_reaper below threshold prunes commands stale inbox and settles multi-scope idempotently" {
+    provide { std.sys.Host } {
+        provide { DiskSpace.Low } {
+            provide { ReaperRunner.RecordToFile } {
+                let td = std.r#test.TempDir.with_prefix("fp_ct_reaper_lo") catch {
+                    std.sys.IoError { .. } => { assert false; return }
+                }
+                defer { let _ = try std.r#test.TempDir.close(move td) }
+                let base = td.path()
+                let inbox_dir = std.path.join(base, "inbox")
+                let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+                let stale_json = std.path.join(inbox_dir, "stale.json")
+                let keep_txt = std.path.join(inbox_dir, "keep.txt")
+                _ct_write_str(stale_json, "{\"msg\":\"old\"}") catch {
+                    std.sys.IoError { .. } => { assert false; return }
+                }
+                _ct_write_str(keep_txt, "not json") catch {
+                    std.sys.IoError { .. } => { assert false; return }
+                }
+
+                let db_path = std.path.join(base, "reaper_lo.db")
+                let engine = ledger_open(db_path, 1000) catch {
+                    _ => { assert false; return }
+                }
+                defer ledger_close(move engine)
+
+                let _ = ledger_init_scope(mut engine, "scope-a", 1000) catch {
+                    _ => { assert false; return }
+                }
+                let _ = ledger_init_scope(mut engine, "scope-b", 500) catch {
+                    _ => { assert false; return }
+                }
+                let wall_sec = std.sys.Clock.wall().ns / 1_000_000_000
+                // Expired in scope-a (200) and scope-b (125)
+                let _ = ledger_reserve(mut engine, "ra-exp", "a1", "scope-a", 200, 10, wall_sec) catch {
+                    _ => { assert false; return }
+                }
+                let _ = ledger_reserve(mut engine, "rb-exp", "a2", "scope-b", 125, 10, wall_sec) catch {
+                    _ => { assert false; return }
+                }
+                // Active (unexpired) in scope-a (100)
+                let _ = ledger_reserve(mut engine, "ra-live", "a1", "scope-a", 100, 99999, wall_sec) catch {
+                    _ => { assert false; return }
+                }
+
+                let cfg = DiskReaperConfig {
+                    repo_path: base.clone(),
+                    worktree_path: base.clone(),
+                    inbox_dir: inbox_dir.clone(),
+                    blood_bin: "blood-test-bin",
+                    min_free_bytes_threshold: 10_000_000_000u64,
+                    inbox_ttl_sec: 60,
+                    blood_cache_max_gb: 4u64,
+                }
+                let now_sec = wall_sec + 3600
+                let rec = run_disk_reaper_tick(cfg, mut engine, now_sec) catch {
+                    _ => {
+                        assert false
+                        DiskReaperReceipt {
+                            ok: false,
+                            pressure_triggered: false,
+                            repo_free_bytes: 0,
+                            worktree_free_bytes: 0,
+                            min_free_bytes: 0,
+                            threshold_bytes: 0,
+                            worktree_pruned: false,
+                            expired_inbox_removed: 0,
+                            blood_cache_pruned: false,
+                            expired_reservations_settled: 0,
+                            released_budget_amount: 0,
+                            actions: [],
+                            epoch_sec: 0,
+                        }
+                    }
+                }
+                assert rec.ok
+                assert rec.pressure_triggered
+                assert rec.worktree_pruned
+                assert rec.blood_cache_pruned
+                assert rec.expired_inbox_removed == 1u64
+                assert rec.expired_reservations_settled == 2u64
+                assert rec.released_budget_amount == 325
+
+                // Verify exact ReaperRunner commands recorded
+                let log_text = _ct_read_str(std.path.join(base, "reaper_calls.log")) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>"
+                }
+                assert _ct_contains(log_text, "git worktree prune")
+                assert _ct_contains(log_text, "blood-test-bin cache prune --max-gb 4")
+
+                // Stale .json deleted, non-.json kept
+                let stale_exists = try { std.sys.Fs.exists(stale_json)? } catch { std.sys.IoError { .. } => true }
+                let keep_exists = try { std.sys.Fs.exists(keep_txt)? } catch { std.sys.IoError { .. } => false }
+                assert !stale_exists
+                assert keep_exists
+
+                // Exact budget conservation across both scopes
+                let sum_a = ledger_summary(mut engine, "scope-a") catch {
+                    _ => { assert false; return }
+                }
+                let sum_b = ledger_summary(mut engine, "scope-b") catch {
+                    _ => { assert false; return }
+                }
+                assert sum_a.conservation_ok
+                assert sum_a.reserved == 100
+                assert sum_a.remaining == 900
+                assert sum_b.conservation_ok
+                assert sum_b.reserved == 0
+                assert sum_b.remaining == 500
+
+                // Idempotent repeat settle
+                let rep = ledger_settle_all_expired(mut engine, now_sec) catch {
+                    _ => { assert false; return }
+                }
+                assert rep.ok
+                assert rep.settled_count == 0u64
+                assert rep.released_amount == 0
+
+                // Fresh inbox file stays intact when inbox_ttl_sec exceeds elapsed offset
+                let fresh_json = std.path.join(inbox_dir, "fresh.json")
+                _ct_write_str(fresh_json, "{\"msg\":\"fresh\"}") catch {
+                    std.sys.IoError { .. } => { assert false; return }
+                }
+                let cfg_fresh = DiskReaperConfig {
+                    repo_path: base.clone(),
+                    worktree_path: base,
+                    inbox_dir: inbox_dir,
+                    blood_bin: "blood-test-bin",
+                    min_free_bytes_threshold: 10_000_000_000u64,
+                    inbox_ttl_sec: 7200,
+                    blood_cache_max_gb: 4u64,
+                }
+                let rec_fresh = run_disk_reaper_fs_only(cfg_fresh, now_sec) catch {
+                    _ => {
+                        assert false
+                        DiskReaperReceipt {
+                            ok: false,
+                            pressure_triggered: false,
+                            repo_free_bytes: 0,
+                            worktree_free_bytes: 0,
+                            min_free_bytes: 0,
+                            threshold_bytes: 0,
+                            worktree_pruned: false,
+                            expired_inbox_removed: 99,
+                            blood_cache_pruned: false,
+                            expired_reservations_settled: 0,
+                            released_budget_amount: 0,
+                            actions: [],
+                            epoch_sec: 0,
+                        }
+                    }
+                }
+                assert rec_fresh.ok
+                assert rec_fresh.pressure_triggered
+                assert rec_fresh.expired_inbox_removed == 0u64
+                let fresh_exists = try { std.sys.Fs.exists(fresh_json)? } catch { std.sys.IoError { .. } => false }
+                assert fresh_exists
+            }
+        }
+    }
+}
+
+// --- 4. hook_watchdog native isolation-canary tests ---
+
+test "hook_watchdog primary isolation-canary pass skips fallback and rollback" {
+    provide { std.sys.Host } {
+        provide { HookCanaryRunner.IsolationPass } {
+            let td = std.r#test.TempDir.with_prefix("fp_ct_wd_isopass") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let cfg = WatchdogConfig {
+                binary_path: "fractalpus-native",
+                live_dir: std.path.join(base, "live"),
+                prev_known_good_dir: std.path.join(base, "prev"),
+                l0_inbox_dir: std.path.join(base, "l0_inbox"),
+                interval_sec: 30,
+            }
+            let rec = run_hook_watchdog_tick(cfg, 1798309000) catch {
+                _ => { assert false; return }
+            }
+            assert rec.ok
+            assert rec.healthy
+            assert !rec.rolled_back
+            assert rec.alert_path == ""
+        }
+    }
+}
+
+test "hook_watchdog primary isolation-canary fail triggers rollback and l0 alert" {
+    provide { std.sys.Host } {
+        provide { HookCanaryRunner.IsolationFail } {
+            let td = std.r#test.TempDir.with_prefix("fp_ct_wd_isofail") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let base = td.path()
+            let live_dir = std.path.join(base, "live")
+            let prev_dir = std.path.join(base, "prev")
+            let inbox_dir = std.path.join(base, "l0_inbox")
+            let _ = try std.sys.Fs.make_dir_all(live_dir)
+            let _ = try std.sys.Fs.make_dir_all(prev_dir)
+
+            _ct_write_str(std.path.join(prev_dir, "hook.blood"), "KNOWN_GOOD_CANARY") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            _ct_write_str(std.path.join(live_dir, "hook.blood"), "BROKEN_CANARY") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+
+            let cfg = WatchdogConfig {
+                binary_path: "fractalpus-native",
+                live_dir: live_dir.clone(),
+                prev_known_good_dir: prev_dir,
+                l0_inbox_dir: inbox_dir,
+                interval_sec: 30,
+            }
+            let rec = run_hook_watchdog_tick(cfg, 1798309100) catch {
+                _ => { assert false; return }
+            }
+            assert rec.ok
+            assert !rec.healthy
+            assert rec.rolled_back
+            assert _ct_contains(rec.reason, "isolation_canary_failed")
+            assert rec.rolled_back_files.len() == 1u64
+            assert rec.alert_path != ""
+
+            let restored = _ct_read_str(std.path.join(live_dir, "hook.blood")) catch { std.sys.IoError { .. } | std.Malformed { .. } => "<read_error>" }
+            assert restored == "KNOWN_GOOD_CANARY"
+        }
+    }
+}
+
+// --- 5. anti-reap invariant tests (UNKNOWN, rotation grace <15m, IDLE coord/sniper <120m) ---
+
+test "scanner anti-reap protects unknown run_state rotation grace and idle coordinators snipers" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ct_antireap") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "nudge_state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        let now_sec: i64 = 1798310000
+
+        // 1) UNKNOWN run_state (silent 999s) -> MUST NOT reap or alert
+        _ct_write_str(
+            std.path.join(shifts_dir, "01_unknown.json"),
+            "{\"cid\":\"cid-unknown\",\"parent_cid\":\"cid-l0\",\"level\":\"L2\",\"role\":\"worker\",\"status\":\"running\",\"run_state\":\"UNKNOWN\",\"active\":true,\"canceled\":false,\"silence_age_sec\":999}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // 2) Child under L0 rotation grace window (parent rotated 300s ago < 900s) -> MUST NOT reap or alert
+        _ct_write_str(
+            std.path.join(shifts_dir, "02_rot_grace.json"),
+            "{\"cid\":\"cid-rot-grace\",\"parent_cid\":\"cid-l0\",\"level\":\"L3\",\"role\":\"worker\",\"status\":\"running\",\"run_state\":\"working\",\"active\":true,\"canceled\":false,\"silence_age_sec\":500,\"parent_rotated_epoch\":1798309700}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // 3) Active IDLE sniper without DONE.json (< 7200s, e.g. 3600s) -> MUST NOT reap or alert
+        _ct_write_str(
+            std.path.join(shifts_dir, "03_idle_sniper.json"),
+            "{\"cid\":\"cid-idle-sniper\",\"parent_cid\":\"cid-l0\",\"level\":\"L2\",\"role\":\"rescue_sniper\",\"status\":\"running\",\"run_state\":\"IDLE\",\"active\":true,\"canceled\":false,\"silence_age_sec\":3600}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // 4) Active IDLE coordinator without DONE.json (< 7200s, e.g. 1800s) -> MUST NOT reap or alert
+        _ct_write_str(
+            std.path.join(shifts_dir, "04_idle_coord.json"),
+            "{\"cid\":\"cid-idle-coord\",\"parent_cid\":\"cid-l0\",\"level\":\"L1\",\"role\":\"domain_lead\",\"status\":\"running\",\"run_state\":\"RUN_STATE_IDLE\",\"active\":true,\"canceled\":false,\"silence_age_sec\":1800}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // 5) Active IDLE sniper BEYOND 120 min (7500s >= 7200s) -> allowed to alert
+        _ct_write_str(
+            std.path.join(shifts_dir, "05_stale_sniper.json"),
+            "{\"cid\":\"cid-stale-sniper\",\"parent_cid\":\"cid-l0\",\"level\":\"L2\",\"role\":\"rescue_sniper\",\"status\":\"running\",\"run_state\":\"IDLE\",\"active\":true,\"canceled\":false,\"silence_age_sec\":7500}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let rec = scan_shifts(shifts_dir, inbox_dir, now_sec, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rec.ok
+        assert rec.false_reaps == 0u64
+        assert rec.nudged_120s == 0u64
+        assert rec.alerted_240s == 1u64
+
+        let saw_unknown = false
+        let saw_rot_grace = false
+        let saw_idle_sniper = false
+        let saw_idle_coord = false
+        let saw_stale_alert = false
+        for i in 0u64..rec.actions.len() {
+            let act = rec.actions[i]
+            if act.cid == "cid-unknown" && act.action == "skip_unknown_run_state" {
+                saw_unknown = true
+            } else if act.cid == "cid-rot-grace" && act.action == "skip_shift_rotation_grace" {
+                saw_rot_grace = true
+            } else if act.cid == "cid-idle-sniper" && act.action == "skip_idle_coordinator_or_sniper_grace" {
+                saw_idle_sniper = true
+            } else if act.cid == "cid-idle-coord" && act.action == "skip_idle_coordinator_or_sniper_grace" {
+                saw_idle_coord = true
+            } else if act.cid == "cid-stale-sniper" && act.action == "alert_parent_240s" {
+                saw_stale_alert = true
+            }
+        }
+        assert saw_unknown
+        assert saw_rot_grace
+        assert saw_idle_sniper
+        assert saw_idle_coord
+        assert saw_stale_alert
+    }
+}

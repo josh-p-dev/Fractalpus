@@ -1,0 +1,483 @@
+namespace autopilot
+
+@derive(Eq, Show)
+pub enum AutopilotError {
+    SpawnFailed { msg: str },
+    DiskQueryFailed { msg: str },
+    RpcFailed { msg: str },
+    RollbackFailed { msg: str },
+    Io { msg: str },
+}
+
+pub service DetachedProcess {
+    fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { AutopilotError };
+}
+
+pub service DiskSpace {
+    fn free_bytes(path: str) -> u64 fails { AutopilotError };
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BreakawayStartConfig {
+    pub binary_path: str,
+    pub db_path: str,
+    pub lock_path: str,
+    pub port: u16,
+    pub ready_file: str,
+    pub shifts_dir: str,
+    pub inbox_dir: str,
+    pub cwd: str,
+    pub extra_args: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StartReceipt {
+    pub ok: bool,
+    pub already_running: bool,
+    pub pid: u32,
+    pub port: u16,
+    pub ping_latency_us: u64,
+    pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PingReceipt {
+    pub ok: bool,
+    pub pong: bool,
+    pub latency_us: u64,
+    pub raw_response: str,
+}
+
+priv fn json_get_bool(m: std.SecureMap<str, std.json.Value>, key: str, fallback: bool) -> bool {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn json_get_str(m: std.SecureMap<str, std.json.Value>, key: str, fallback: str) -> str {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn json_get_i64(m: std.SecureMap<str, std.json.Value>, key: str, fallback: i64) -> i64 {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Number { value } => try {
+                std.num.parse_i64(value.text)?
+            } catch {
+                std.Malformed { .. } => fallback,
+                std.Overflow { .. } => fallback,
+            },
+            .Str { value } => try {
+                std.num.parse_i64(value)?
+            } catch {
+                std.Malformed { .. } => fallback,
+                std.Overflow { .. } => fallback,
+            },
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn extract_windows_drive(path: str) -> Option<str> {
+    if path.len() >= 2 {
+        let b0 = path.byte(0)
+        let b1 = path.byte(1)
+        if is_ascii_alpha(b0) && b1 == ':' {
+            let letter: view str = path[0..1]
+            return .Some("${letter}:")
+        }
+    }
+    .None
+}
+
+priv fn parse_first_u64_digits(text: str) -> Option<u64> {
+    let digits: str = ""
+    let started = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if is_ascii_digit(b) {
+            digits.push(text[i..(i + 1)])
+            started = true
+        } else if started && b == ',' {
+            // Skip thousands separator inside a number
+        } else if started {
+            break
+        }
+    }
+    if digits.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_fsutil_free_bytes(stdout: str) -> Option<u64> {
+    let lines = stdout.lines()
+    // Prefer a line containing "free" (or "avail") with a colon-delimited byte count.
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let lower = line.lower()
+        if lower.contains("free") || lower.contains("avail") {
+            let colon_res = try line.find(":")
+            if colon_res is .Ok(idx) {
+                let after: view str = line[(idx + 1)..line.len()]
+                if parse_first_u64_digits(after) is .Some(n) {
+                    return .Some(n)
+                }
+            }
+        }
+    }
+    // Fallback: first line containing a colon followed by a numeric byte count.
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let colon_res = try line.find(":")
+        if colon_res is .Ok(idx) {
+            let after: view str = line[(idx + 1)..line.len()]
+            if parse_first_u64_digits(after) is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_df_pk_free_bytes(stdout: str) -> Option<u64> {
+    let lines = stdout.lines()
+    if lines.len() < 2 {
+        return .None
+    }
+    let data = lines[1].trim()
+    let parts = data.split(" ")
+    let cols: Vec<str> = []
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if !tok.is_empty() {
+            cols.push(tok)
+        }
+    }
+    // POSIX `df -Pk`: Filesystem 1024-blocks Used Available Capacity Mounted-on
+    if cols.len() >= 4 {
+        let kb_res: Option<u64> = try std.num.parse_u64(cols[3])
+        if kb_res is .Some(kb) {
+            return try {
+                .Some(kb.checked_mul(1024)?)
+            } catch {
+                std.Overflow { .. } => .None,
+            }
+        }
+    }
+    .None
+}
+
+pub layer DetachedProcess.Host: DetachedProcess needs { std.sys.Process } {
+    fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { AutopilotError } {
+        if program.is_empty() {
+            fail .SpawnFailed { msg: "empty program path" }
+        }
+        let cmd_args: Vec<str> = []
+        for i in 0..args.len() {
+            cmd_args.push(args[i].clone())
+        }
+        let cmd = std.sys.command(program)
+        cmd.args = cmd_args
+        cmd.cwd = cwd.clone()
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+
+        let options = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: false,
+            detached: true,
+        }
+
+        let child = try {
+            std.sys.spawn_io(cmd, options)?
+        } catch {
+            e => fail .SpawnFailed { msg: "spawn_io failed: $e" },
+        }
+
+        match std.sys.IoChild.detach(move child) {
+            .Ok(pid) => pid,
+            .Err(det_err) => {
+                let std.sys.IoDetachError { child: err_child, error: err } = move det_err
+                let err_msg = "detach failed: $err"
+                std.sys.IoChild.abort(move err_child)
+                fail .SpawnFailed { msg: err_msg }
+            },
+        }
+    }
+}
+
+pub layer DiskSpace.Host: DiskSpace needs { std.sys.Process } {
+    fn free_bytes(path: str) -> u64 fails { AutopilotError } {
+        if path.is_empty() {
+            fail .DiskQueryFailed { msg: "empty path" }
+        }
+        if extract_windows_drive(path) is .Some(drive) {
+            // Strictly validated [A-Za-z]: drive letter, argv-only invocation.
+            let args: Vec<str> = ["volume", "diskfree", drive]
+            let cmd = std.sys.command("fsutil")
+            cmd.args = args
+            cmd.stdout = .Capture
+            cmd.stderr = .Capture
+            let out = try {
+                std.sys.Process.run(cmd)?
+            } catch {
+                std.sys.Nonzero { .. } => fail .DiskQueryFailed { msg: "fsutil exited nonzero" },
+                e => fail .DiskQueryFailed { msg: "fsutil failed: $e" },
+            }
+            let .Some(bytes) = parse_fsutil_free_bytes(out.stdout) else {
+                fail .DiskQueryFailed { msg: "could not parse fsutil diskfree output" }
+            }
+            return bytes
+        }
+
+        // POSIX / non-Windows fallback: argv-only `df -Pk <path>`.
+        let args: Vec<str> = ["-Pk", path.clone()]
+        let cmd = std.sys.command("df")
+        cmd.args = args
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = try {
+            std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.Nonzero { .. } => fail .DiskQueryFailed { msg: "df exited nonzero" },
+            e => fail .DiskQueryFailed { msg: "df failed: $e" },
+        }
+        let .Some(bytes) = parse_df_pk_free_bytes(out.stdout) else {
+            fail .DiskQueryFailed { msg: "could not parse df -Pk output" }
+        }
+        bytes
+    }
+}
+
+pub fn rpc_send_line(port: u16, json_line: str) -> str needs { std.sys.Net } fails { AutopilotError } {
+    if port == 0 {
+        fail .RpcFailed { msg: "invalid port 0" }
+    }
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec { sec: 2, nsec: 0 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        e => fail .RpcFailed { msg: "connect failed on 127.0.0.1:$port: $e" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let tx = std.bytes.Bytes.with_capacity(json_line.len() + 1)
+    tx.push_str(json_line)
+    if !json_line.ends_with("\n") {
+        tx.push_byte('\n')
+    }
+    let total = tx.len()
+    let sent: u64 = 0
+    while sent < total {
+        let n = try {
+            std.sys.Net.send_from(fd, tx, sent)?
+        } catch {
+            e => fail .RpcFailed { msg: "send failed on 127.0.0.1:$port: $e" },
+        }
+        if n == 0 {
+            fail .RpcFailed { msg: "send returned 0 bytes on 127.0.0.1:$port" }
+        }
+        sent = sent + n
+    }
+
+    let response: str = ""
+    while true {
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut chunk, 65536)?
+        } catch {
+            e => fail .RpcFailed { msg: "recv failed on 127.0.0.1:$port: $e" },
+        }
+        if n == 0 {
+            break
+        }
+        let text = try {
+            chunk.to_str()?
+        } catch {
+            std.Malformed { .. } => fail .RpcFailed { msg: "invalid utf8 in rpc response" },
+        }
+        response.push(text)
+        let nl_res = try response.find("\n")
+        if nl_res is .Ok(nl_idx) {
+            return response[0..nl_idx].trim()
+        }
+    }
+
+    response.trim()
+}
+
+pub fn rpc_ping(port: u16) -> PingReceipt needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { AutopilotError } {
+    let t0 = std.sys.Clock.now()
+    let raw = rpc_send_line(port, "{\"op\":\"ping\"}\n")?
+    let t1 = std.sys.Clock.now()
+    let latency_us: u64 = if t1 >= t0 { (t1 - t0) / 1000 } else { 0 }
+
+    let parsed = try {
+        std.json.decode_secure_map<std.json.Value>(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            return PingReceipt {
+                ok: false,
+                pong: false,
+                latency_us,
+                raw_response: raw,
+            }
+        },
+        std.sys.IoError { .. } => {
+            return PingReceipt {
+                ok: false,
+                pong: false,
+                latency_us,
+                raw_response: raw,
+            }
+        },
+    }
+
+    let ok = json_get_bool(parsed, "ok", false)
+    let pong = json_get_bool(parsed, "pong", false)
+    PingReceipt {
+        ok,
+        pong,
+        latency_us,
+        raw_response: raw,
+    }
+}
+
+pub fn rpc_status(port: u16) -> str needs { std.sys.Net } fails { AutopilotError } {
+    rpc_send_line(port, "{\"op\":\"status\"}\n")?
+}
+
+pub fn read_lock_metadata(lock_path: str) -> Option<SingletonMetadata> needs { std.sys.Fs, std.sys.Random } {
+    if lock_path.is_empty() {
+        return .None
+    }
+    let text = try {
+        std.sys.Fs.read_text(lock_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+        std.sys.IoError { .. } => return .None,
+    }
+
+    let pid_i64 = json_get_i64(parsed, "pid", 0)
+    let started_utc = json_get_str(parsed, "started_utc", "")
+    let started_epoch = json_get_i64(parsed, "started_epoch", 0)
+    let port_i64 = json_get_i64(parsed, "port", 0)
+    let db_path = json_get_str(parsed, "db_path", "")
+
+    if port_i64 < 0 || port_i64 > 65535 {
+        return .None
+    }
+    let pid_i32: i32 = if pid_i64 >= 0 && pid_i64 <= 2_147_483_647 {
+        pid_i64.to_i32()
+    } else {
+        0
+    }
+
+    .Some(SingletonMetadata {
+        pid: pid_i32,
+        started_utc,
+        started_epoch,
+        port: port_i64.to_u16(),
+        db_path,
+    })
+}
+
+pub fn start_breakaway_daemon(
+    cfg: BreakawayStartConfig,
+) -> StartReceipt needs { DetachedProcess, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } fails { AutopilotError } {
+    if read_lock_metadata(cfg.lock_path) is .Some(meta) {
+        if meta.port > 0 {
+            let ping_res = try rpc_ping(meta.port)
+            if ping_res is .Ok(ping) {
+                if ping.ok && ping.pong {
+                    let existing_pid: u32 = if meta.pid > 0 { meta.pid.to_u32() } else { 0 }
+                    return StartReceipt {
+                        ok: true,
+                        already_running: true,
+                        pid: existing_pid,
+                        port: meta.port,
+                        ping_latency_us: ping.latency_us,
+                        error: "",
+                    }
+                }
+            }
+        }
+    }
+
+    let argv: Vec<str> = [
+        "autopilot",
+        "serve",
+        "--db",
+        cfg.db_path.clone(),
+        "--lock",
+        cfg.lock_path.clone(),
+    ]
+    if cfg.port > 0 {
+        argv.push("--port")
+        argv.push("${cfg.port}")
+    }
+    if !cfg.ready_file.is_empty() {
+        argv.push("--ready-file")
+        argv.push(cfg.ready_file.clone())
+    }
+    if !cfg.shifts_dir.is_empty() {
+        argv.push("--shifts-dir")
+        argv.push(cfg.shifts_dir.clone())
+    }
+    if !cfg.inbox_dir.is_empty() {
+        argv.push("--inbox-dir")
+        argv.push(cfg.inbox_dir.clone())
+    }
+    for i in 0..cfg.extra_args.len() {
+        argv.push(cfg.extra_args[i].clone())
+    }
+
+    let pid = DetachedProcess.spawn_breakaway(cfg.binary_path, argv.view_of(), cfg.cwd)?
+    StartReceipt {
+        ok: true,
+        already_running: false,
+        pid,
+        port: cfg.port,
+        ping_latency_us: 0,
+        error: "",
+    }
+}

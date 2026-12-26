@@ -594,3 +594,123 @@ pub fn ledger_summary(
         expired_settled_count: expired_settled_count,
     }
 }
+
+@derive(Eq, Show, std.Json)
+pub struct ExpireAllResult {
+    pub ok: bool,
+    pub settled_count: u64,
+    pub released_amount: i64,
+    pub error: str,
+}
+
+priv struct ExpiredScopeTotal {
+    scope_key: str,
+    amount: i64,
+}
+
+pub fn ledger_settle_all_expired(
+    mut engine: BudgetLedgerEngine,
+    now_sec: i64,
+) -> ExpireAllResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    engine.db.transaction { mut db =>
+        let q_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.Int(now_sec)]
+        let rows = db.query_params(
+            "SELECT scope_key, amount FROM budget_reservations WHERE state = 'RESERVED' AND expires_at <= ?1",
+            q_params
+        )?
+        if rows.rows.len() == 0 {
+            return ExpireAllResult {
+                ok: true,
+                settled_count: 0,
+                released_amount: 0,
+                error: "",
+            }
+        }
+
+        let totals: Vec<ExpiredScopeTotal> = Vec.new()
+        let settled_count: u64 = 0
+        let released_amount: i64 = 0
+        let i = 0
+        while i < rows.rows.len() {
+            let scope_key = _ledger_val_str(rows.cell(i, 0))
+            let amount = _ledger_val_i64(rows.cell(i, 1))
+            settled_count += 1
+            released_amount += amount
+
+            let found = false
+            let j: u64 = 0
+            while j < totals.len() {
+                if totals[j].scope_key == scope_key {
+                    totals[j].amount += amount
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if !found {
+                totals.push(ExpiredScopeTotal {
+                    scope_key: scope_key,
+                    amount: amount,
+                })
+            }
+            i += 1
+        }
+
+        let new_reserveds: Vec<i64> = Vec.with_capacity(totals.len())
+        let k: u64 = 0
+        while k < totals.len() {
+            let sk = totals[k].scope_key.clone()
+            let s_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(sk)]
+            let s_rows = db.query_params(
+                "SELECT reserved FROM budget_scopes WHERE scope_key = ?1",
+                s_params
+            )?
+            if s_rows.rows.len() == 0 {
+                return ExpireAllResult {
+                    ok: false,
+                    settled_count: 0,
+                    released_amount: 0,
+                    error: "scope_not_found",
+                }
+            }
+            let cur_reserved = _ledger_val_i64(s_rows.cell(0, 0))
+            let next_reserved = cur_reserved - totals[k].amount
+            if next_reserved < 0 {
+                return ExpireAllResult {
+                    ok: false,
+                    settled_count: 0,
+                    released_amount: 0,
+                    error: "negative_reserved",
+                }
+            }
+            new_reserveds.push(next_reserved)
+            k += 1
+        }
+
+        let ur_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.Int(now_sec)]
+        db.exec_params(
+            "UPDATE budget_reservations SET state = 'EXPIRED_SETTLED' WHERE state = 'RESERVED' AND expires_at <= ?1",
+            ur_params
+        )?
+
+        let m: u64 = 0
+        while m < totals.len() {
+            let us_params: [bsqlite.OwnedVal] = [
+                bsqlite.OwnedVal.Int(new_reserveds[m]),
+                bsqlite.OwnedVal.text(totals[m].scope_key.clone()),
+            ]
+            db.exec_params(
+                "UPDATE budget_scopes SET reserved = ?1 WHERE scope_key = ?2",
+                us_params
+            )?
+            m += 1
+        }
+
+        ExpireAllResult {
+            ok: true,
+            settled_count: settled_count,
+            released_amount: released_amount,
+            error: "",
+        }
+    }?
+}

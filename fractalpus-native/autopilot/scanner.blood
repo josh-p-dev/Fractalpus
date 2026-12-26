@@ -43,6 +43,31 @@ priv struct HeartbeatAlertEnvelope {
     pub epoch_sec: i64,
 }
 
+@derive(Eq, Show, std.Json)
+pub struct RedZoneAlertEnvelope {
+    pub envelope_type: str,
+    pub event_tag: str,
+    pub priority: str,
+    pub recipient_cid: str,
+    pub parent_cid: str,
+    pub role: str,
+    pub level: str,
+    pub compactions: i64,
+    pub steps: i64,
+    pub zone: str,
+    pub epoch_sec: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RedZoneScanReceipt {
+    pub ok: bool,
+    pub scanned_cards: u64,
+    pub red_zone_detected: u64,
+    pub alerts_emitted: u64,
+    pub deduped_skipped: u64,
+    pub alert_paths: Vec<str>,
+}
+
 priv struct ShiftCard {
     cid: str,
     parent_cid: str,
@@ -63,6 +88,13 @@ priv struct ShiftCard {
     silence_age_sec: i64,
     done_ts: i64,
     explicit_child_done_ts: i64,
+    parent_rotated_ts: i64,
+    rotated_ts: i64,
+    zone: str,
+    red_zone: bool,
+    compactions: i64,
+    steps: i64,
+    shift_state_file: str,
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -231,6 +263,169 @@ priv fn max_i64(a: i64, b: i64) -> i64 {
     if a > b { a } else { b }
 }
 
+priv fn is_windows_reserved_name(name: str) -> bool {
+    let low = ascii_lower(name)
+    low == "con" || low == "prn" || low == "aux" || low == "nul"
+        || low == "com1" || low == "com2" || low == "com3" || low == "com4" || low == "com5"
+        || low == "com6" || low == "com7" || low == "com8" || low == "com9"
+        || low == "lpt1" || low == "lpt2" || low == "lpt3" || low == "lpt4" || low == "lpt5"
+        || low == "lpt6" || low == "lpt7" || low == "lpt8" || low == "lpt9"
+}
+
+priv fn sanitize_cid_slug(s: str) -> Option<str> {
+    let b: [u8] = s
+    if b.len == 0u64 { return .None }
+    if s == "." || s == ".." { return .None }
+
+    let dot_idx: u64 = b.len
+    let prev_dot = false
+    for i in 0u64..b.len {
+        let c = b[i]
+        // Reject control bytes, null, whitespace (<= 32), DEL (127), '/', '\', ':'
+        if c <= 32u8 || c == 127u8 || c == 47u8 || c == 92u8 || c == 58u8 {
+            return .None
+        }
+        if c == 46u8 {
+            if prev_dot {
+                return .None
+            }
+            if dot_idx == b.len {
+                dot_idx = i
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+
+    let base_bytes: Vec<u8> = Vec.with_capacity(dot_idx)
+    for i in 0u64..dot_idx {
+        base_bytes.push(b[i])
+    }
+    let base_name = std.text.from_utf8_lossy(base_bytes.view_of())
+    if is_windows_reserved_name(base_name) {
+        return .None
+    }
+
+    .Some(s.clone())
+}
+
+priv fn is_card_done_or_retired(card: ShiftCard) -> bool needs { std.sys.Fs } {
+    if card.retired || card.archived || card.done || !card.active {
+        return true
+    }
+    if card.retired_utc != "" {
+        return true
+    }
+    if str_starts_with(card.title, "[SHIFT-ENDED]") {
+        return true
+    }
+    let st = ascii_lower(card.status)
+    if st == "done" || st == "retired" || st == "archived" || st == "completed" || st == "closed" {
+        return true
+    }
+    if card.done_sentinel != "" {
+        let ex = try { std.sys.Fs.exists(card.done_sentinel)? } catch { std.sys.IoError { .. } => false }
+        if ex { return true }
+    }
+    if card.output_dir != "" {
+        let done_path = std.path.join(card.output_dir, "DONE.json")
+        let ex = try { std.sys.Fs.exists(done_path)? } catch { std.sys.IoError { .. } => false }
+        if ex { return true }
+    }
+    false
+}
+
+priv fn eval_red_zone_from_map(m: std.SecureMap<str, std.json.Value>) -> (bool, i64, i64) {
+    let sz = ascii_lower(map_get_str(m, "staleness_zone"))
+    let z = ascii_lower(map_get_str(m, "zone"))
+    let rz_flag = map_get_bool(m, "red_zone", false)
+    let compactions = map_get_i64(m, "compactions") ?? 0
+    let steps = map_get_i64(m, "steps") ?? 0
+    let is_red = sz == "red" || z == "red" || rz_flag || compactions >= 4 || steps >= 400
+    (is_red, compactions, steps)
+}
+
+priv fn eval_card_red_zone(card: ShiftCard) -> (bool, i64, i64) needs { std.sys.Fs, std.sys.Random } {
+    let compactions = card.compactions
+    let steps = card.steps
+    let is_red = ascii_lower(card.zone) == "red" || card.red_zone || compactions >= 4 || steps >= 400
+
+    if card.shift_state_file != "" {
+        let exists = try { std.sys.Fs.exists(card.shift_state_file)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let text_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(card.shift_state_file)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+            if text_opt is .Some(text) {
+                if text != "" {
+                    let parsed_opt: Option<std.SecureMap<str, std.json.Value>> = try { Option.Some(std.json.decode_secure_map<std.json.Value>(text)?) } catch { std.json.Bad { .. } => Option.None, std.sys.IoError { .. } => Option.None }
+                    match parsed_opt {
+                        .Some(m) => {
+                            let (st_red, st_comp, st_steps) = eval_red_zone_from_map(m)
+                            if st_red { is_red = true }
+                            compactions = max_i64(compactions, st_comp)
+                            steps = max_i64(steps, st_steps)
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        }
+    }
+
+    (is_red, compactions, steps)
+}
+
+priv fn emit_red_zone_alert(
+    inbox_dir: str,
+    card: ShiftCard,
+    compactions: i64,
+    steps: i64,
+    now_sec: i64,
+) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let safe_cid = match sanitize_cid_slug(card.cid) {
+        .Some(v) => v,
+        .None => return ("", ""),
+    }
+
+    let env = RedZoneAlertEnvelope {
+        envelope_type: "RED_ZONE_ALERT",
+        event_tag: "[SHIFT_ROTATION_TRIGGER]",
+        priority: "URGENT",
+        recipient_cid: card.cid.clone(),
+        parent_cid: card.parent_cid.clone(),
+        role: card.role.clone(),
+        level: card.level.clone(),
+        compactions,
+        steps,
+        zone: "RED",
+        epoch_sec: now_sec,
+    }
+    let env_json = std.json.encode(env)
+
+    let recip_inbox = std.path.join(inbox_dir, safe_cid)
+    std.sys.Fs.make_dir_all(recip_inbox)?
+    let recip_fname = std.text.concat("red_zone_", std.text.concat(safe_cid, ".json"))
+    let recip_path = std.path.join(recip_inbox, recip_fname)
+    std.sys.Fs.write_atomic(recip_path, std.bytes.of_str(env_json).view_of())?
+
+    let parent_path = ""
+    if card.parent_cid != "" {
+        match sanitize_cid_slug(card.parent_cid) {
+            .Some(safe_parent) => {
+                let p_inbox = std.path.join(inbox_dir, safe_parent)
+                std.sys.Fs.make_dir_all(p_inbox)?
+                let p_fname = std.text.concat("red_zone_child_", std.text.concat(safe_cid, ".json"))
+                let p_full = std.path.join(p_inbox, p_fname)
+                std.sys.Fs.write_atomic(p_full, std.bytes.of_str(env_json).view_of())?
+                parent_path = p_full
+            },
+            .None => (),
+        }
+    }
+
+    (recip_path, parent_path)
+}
+
 priv fn is_card_self_inactive(card: ShiftCard) -> bool needs { std.sys.Fs } {
     if card.retired || card.archived || card.done || !card.active {
         return true
@@ -268,6 +463,30 @@ priv fn is_standing_by_card(card: ShiftCard) -> bool {
     let st = ascii_lower(card.status)
     if st == "standing_by" || st == "standby" { return true }
     false
+}
+
+priv fn is_unknown_run_state(card: ShiftCard) -> bool {
+    let rs = ascii_lower(card.run_state)
+    let st = ascii_lower(card.status)
+    rs == "unknown" || rs == "run_state_unknown" || st == "unknown" || st == "run_state_unknown"
+}
+
+priv fn is_idle_run_state(card: ShiftCard) -> bool {
+    let rs = ascii_lower(card.run_state)
+    let st = ascii_lower(card.status)
+    rs == "idle" || rs == "run_state_idle" || st == "idle" || st == "run_state_idle"
+}
+
+priv fn is_coordinator_or_sniper_card(card: ShiftCard) -> bool {
+    let lv = ascii_lower(card.level)
+    if lv == "l0" || lv == "l1" || lv == "l2" {
+        return true
+    }
+    let r = ascii_lower(card.role)
+    std.text.contains(r, "coord")
+        || std.text.contains(r, "lead")
+        || std.text.contains(r, "orchestrator")
+        || std.text.contains(r, "sniper")
 }
 
 priv fn load_nudge_state(state_file: str) -> std.SecureMap<str, bool> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
@@ -454,6 +673,25 @@ pub fn scan_shifts(
             }
         }
 
+        let (raw_is_red, raw_compactions, raw_steps) = eval_red_zone_from_map(raw)
+        let sz_val = map_get_str(raw, "staleness_zone")
+        let zone = if sz_val != "" { sz_val } else { map_get_str(raw, "zone") }
+        let shift_state_file = map_get_str(raw, "shift_state_file")
+
+        let parent_rotated_ts: i64 = 0
+        match map_get_ts(raw, "parent_rotated_epoch") { .Some(ts) => { parent_rotated_ts = max_i64(parent_rotated_ts, ts) }, .None => () }
+        match map_get_ts(raw, "parent_rotated_at") { .Some(ts) => { parent_rotated_ts = max_i64(parent_rotated_ts, ts) }, .None => () }
+        match map_get_ts(raw, "parent_rotated_utc") { .Some(ts) => { parent_rotated_ts = max_i64(parent_rotated_ts, ts) }, .None => () }
+        match map_get_ts(raw, "parent_rebound_epoch") { .Some(ts) => { parent_rotated_ts = max_i64(parent_rotated_ts, ts) }, .None => () }
+        match map_get_ts(raw, "parent_rebound_at_utc") { .Some(ts) => { parent_rotated_ts = max_i64(parent_rotated_ts, ts) }, .None => () }
+
+        let rotated_ts: i64 = 0
+        match map_get_ts(raw, "rotated_epoch") { .Some(ts) => { rotated_ts = max_i64(rotated_ts, ts) }, .None => () }
+        match map_get_ts(raw, "rotated_at") { .Some(ts) => { rotated_ts = max_i64(rotated_ts, ts) }, .None => () }
+        match map_get_ts(raw, "rotated_utc") { .Some(ts) => { rotated_ts = max_i64(rotated_ts, ts) }, .None => () }
+        match map_get_ts(raw, "rebound_epoch") { .Some(ts) => { rotated_ts = max_i64(rotated_ts, ts) }, .None => () }
+        match map_get_ts(raw, "rebound_at_utc") { .Some(ts) => { rotated_ts = max_i64(rotated_ts, ts) }, .None => () }
+
         let card = ShiftCard {
             cid: cid.clone(),
             parent_cid: parent_cid.clone(),
@@ -474,6 +712,13 @@ pub fn scan_shifts(
             silence_age_sec,
             done_ts,
             explicit_child_done_ts,
+            parent_rotated_ts,
+            rotated_ts,
+            zone,
+            red_zone: raw_is_red,
+            compactions: raw_compactions,
+            steps: raw_steps,
+            shift_state_file,
         }
 
         if !cards.contains_str(cid) {
@@ -531,13 +776,45 @@ pub fn scan_shifts(
 
     for i in 0u64..card_order.len() {
         let cid = card_order[i].clone()
-        let is_act = active_map.get_cloned_str(cid) ?? false
-        if !is_act { continue }
-
         let card = match cards.get_cloned_str(cid) {
             .Some(c) => c,
             .None => continue,
         }
+
+        // Check RED-zone rotation alerts for all non-done/non-retired cards (including active L0)
+        // independent of silence age, standing_by, waiting_on_active_child, or grace period.
+        if !is_card_done_or_retired(card) {
+            let (is_red, compactions, steps) = eval_card_red_zone(card)
+            if is_red {
+                let dedup_key = std.text.concat("red_zone:", card.cid)
+                let already_rz = nudged.get_cloned_str(dedup_key) ?? false
+                if !already_rz {
+                    let (rz_recip_path, _) = emit_red_zone_alert(inbox_dir, card, compactions, steps, now_sec)?
+                    if rz_recip_path != "" {
+                        nudged.insert(dedup_key, true)
+                        state_dirty = true
+                        actions.push(ScanAction {
+                            cid: card.cid.clone(),
+                            parent_cid: card.parent_cid.clone(),
+                            role: card.role.clone(),
+                            level: card.level.clone(),
+                            status: "red_zone",
+                            action: "alert_red_zone_rotation",
+                            silence_age_sec: card.silence_age_sec,
+                            effective_silence_sec: card.silence_age_sec,
+                            latest_child_done_ts: card.explicit_child_done_ts,
+                            canceled: card.canceled,
+                            active_child_cids: Vec.new(),
+                            alert_path: rz_recip_path,
+                        })
+                    }
+                }
+            }
+        }
+
+        let is_act = active_map.get_cloned_str(cid) ?? false
+        if !is_act { continue }
+
         scanned_cards = scanned_cards + 1
 
         if card.silence_age_sec < nudge_sec {
@@ -557,6 +834,75 @@ pub fn scan_shifts(
                 level: card.level.clone(),
                 status: "standing_by",
                 action: "skip_standing_by",
+                silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: card.silence_age_sec,
+                latest_child_done_ts: 0,
+                canceled: card.canceled,
+                active_child_cids: Vec.new(),
+                alert_path: "",
+            })
+            continue
+        }
+
+        // Anti-reap invariant 1: NEVER reap/alert when run_state is UNKNOWN (unless canceled).
+        if !card.canceled && is_unknown_run_state(card) {
+            actions.push(ScanAction {
+                cid: card.cid.clone(),
+                parent_cid: card.parent_cid.clone(),
+                role: card.role.clone(),
+                level: card.level.clone(),
+                status: "unknown_run_state",
+                action: "skip_unknown_run_state",
+                silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: card.silence_age_sec,
+                latest_child_done_ts: 0,
+                canceled: card.canceled,
+                active_child_cids: Vec.new(),
+                alert_path: "",
+            })
+            continue
+        }
+
+        // Anti-reap invariant 2: Protect during L0/L1 shift-rotation grace window (< 15 min = 900s).
+        let effective_parent_rot_ts = card.parent_rotated_ts
+        if card.parent_cid != "" {
+            match cards.get_cloned_str(card.parent_cid) {
+                .Some(pcard) => {
+                    let plv = ascii_lower(pcard.level)
+                    if plv == "l0" || plv == "l1" {
+                        effective_parent_rot_ts = max_i64(effective_parent_rot_ts, pcard.rotated_ts)
+                    }
+                },
+                .None => (),
+            }
+        }
+        if !card.canceled && effective_parent_rot_ts > 0 && now_sec >= effective_parent_rot_ts && (now_sec - effective_parent_rot_ts) < 900 {
+            actions.push(ScanAction {
+                cid: card.cid.clone(),
+                parent_cid: card.parent_cid.clone(),
+                role: card.role.clone(),
+                level: card.level.clone(),
+                status: "shift_rotation_grace",
+                action: "skip_shift_rotation_grace",
+                silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: now_sec - effective_parent_rot_ts,
+                latest_child_done_ts: 0,
+                canceled: card.canceled,
+                active_child_cids: Vec.new(),
+                alert_path: "",
+            })
+            continue
+        }
+
+        // Anti-reap invariant 3: Protect active IDLE coordinators/snipers < 120 min (7200s) without DONE.json.
+        if !card.canceled && is_idle_run_state(card) && is_coordinator_or_sniper_card(card) && card.silence_age_sec < 7200 {
+            actions.push(ScanAction {
+                cid: card.cid.clone(),
+                parent_cid: card.parent_cid.clone(),
+                role: card.role.clone(),
+                level: card.level.clone(),
+                status: "idle_coordinator_or_sniper_grace",
+                action: "skip_idle_coordinator_or_sniper_grace",
                 silence_age_sec: card.silence_age_sec,
                 effective_silence_sec: card.silence_age_sec,
                 latest_child_done_ts: 0,
@@ -597,9 +943,11 @@ pub fn scan_shifts(
                     .Some(dc) => {
                         let rs_lower = ascii_lower(dc.run_state)
                         let st_lower = ascii_lower(dc.status)
+                        let is_unknown = is_unknown_run_state(dc)
                         let is_idle = rs_lower == "idle" || rs_lower == "run_state_idle" || st_lower == "idle" || st_lower == "run_state_idle"
-                        let idle_silent = is_idle && dc.silence_age_sec >= nudge_sec
-                        let is_live = !dc.canceled && (dc.silence_age_sec < nudge_sec || (dc.silence_age_sec < rescue_sec && !idle_silent))
+                        let idle_protected = is_idle && is_coordinator_or_sniper_card(dc) && dc.silence_age_sec < 7200
+                        let idle_silent = is_idle && !idle_protected && dc.silence_age_sec >= nudge_sec
+                        let is_live = !dc.canceled && (is_unknown || idle_protected || dc.silence_age_sec < nudge_sec || (dc.silence_age_sec < rescue_sec && !idle_silent))
                         if is_live {
                             live_children.push(desc_cid.clone())
                         }
@@ -679,10 +1027,15 @@ pub fn scan_shifts(
 
         if effective_silence >= rescue_sec || (card.canceled && already_nudged) {
             alerted_240s = alerted_240s + 1
-            let target_parent = if card.parent_cid != "" { card.parent_cid.clone() } else { "orphan" }
+            let safe_cid = sanitize_cid_slug(card.cid) ?? "unknown_child"
+            let target_parent = if card.parent_cid != "" {
+                sanitize_cid_slug(card.parent_cid) ?? "orphan"
+            } else {
+                "orphan"
+            }
             let parent_inbox = std.path.join(inbox_dir, target_parent)
             std.sys.Fs.make_dir_all(parent_inbox)?
-            let alert_fname = std.text.concat("heartbeat_", std.text.concat(card.cid, ".json"))
+            let alert_fname = std.text.concat("heartbeat_", std.text.concat(safe_cid, ".json"))
             let alert_path = std.path.join(parent_inbox, alert_fname)
 
             let reason = if card.canceled && already_nudged {
@@ -755,5 +1108,142 @@ pub fn scan_shifts(
         alerted_240s,
         false_reaps: 0,
         actions,
+    }
+}
+
+pub fn scan_red_zone_alerts(
+    shifts_dir: str,
+    inbox_dir: str,
+    now_sec: i64,
+    state_file: str,
+) -> RedZoneScanReceipt needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let alert_paths: Vec<str> = Vec.new()
+    let dir_exists = try { std.sys.Fs.exists(shifts_dir)? } catch { std.sys.IoError { .. } => false }
+    if !dir_exists {
+        return RedZoneScanReceipt {
+            ok: true,
+            scanned_cards: 0,
+            red_zone_detected: 0,
+            alerts_emitted: 0,
+            deduped_skipped: 0,
+            alert_paths,
+        }
+    }
+
+    let entries = std.sys.Fs.list(shifts_dir)?
+    let json_files: Vec<str> = Vec.new()
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if str_ends_with(name, ".json") {
+            json_files.push(name)
+        }
+    }
+    sort_strings(mut json_files)
+
+    let cards = std.SecureMap.new<str, ShiftCard>()?
+    let card_order: Vec<str> = Vec.new()
+
+    for i in 0u64..json_files.len() {
+        let fname = json_files[i].clone()
+        let fpath = std.path.join(shifts_dir, fname)
+        let text = try { std.sys.Fs.read_text(fpath)? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        let raw = try { std.json.decode_secure_map<std.json.Value>(text)? } catch { std.json.Bad { .. } => continue, std.sys.IoError { .. } => continue }
+
+        let cid = map_get_str(raw, "cid")
+        if cid == "" { cid = map_get_str(raw, "conversation_id") }
+        if cid == "" { continue }
+
+        let parent_cid = map_get_str(raw, "parent_cid")
+        if parent_cid == "" { parent_cid = map_get_str(raw, "parent_conversation_id") }
+
+        let (raw_is_red, raw_compactions, raw_steps) = eval_red_zone_from_map(raw)
+        let sz_val = map_get_str(raw, "staleness_zone")
+        let zone = if sz_val != "" { sz_val } else { map_get_str(raw, "zone") }
+
+        let card = ShiftCard {
+            cid: cid.clone(),
+            parent_cid,
+            status: map_get_str(raw, "status"),
+            run_state: map_get_str(raw, "run_state"),
+            role: map_get_str(raw, "role"),
+            level: map_get_str(raw, "level"),
+            title: map_get_str(raw, "title"),
+            retired_utc: map_get_str(raw, "retired_utc"),
+            done_sentinel: map_get_str(raw, "done_sentinel"),
+            output_dir: map_get_str(raw, "output_dir"),
+            retired: map_get_bool(raw, "retired", false),
+            archived: map_get_bool(raw, "archived", false),
+            done: map_get_bool(raw, "done", false),
+            active: map_get_bool(raw, "active", true),
+            standing_by: map_get_bool(raw, "standing_by", false),
+            canceled: map_get_bool(raw, "canceled", false),
+            silence_age_sec: 0,
+            done_ts: 0,
+            explicit_child_done_ts: 0,
+            parent_rotated_ts: 0,
+            rotated_ts: 0,
+            zone,
+            red_zone: raw_is_red,
+            compactions: raw_compactions,
+            steps: raw_steps,
+            shift_state_file: map_get_str(raw, "shift_state_file"),
+        }
+
+        if !cards.contains_str(cid) {
+            card_order.push(cid.clone())
+        }
+        cards.insert(cid, card)
+    }
+
+    let nudged = load_nudge_state(state_file)?
+    let state_dirty = false
+    let scanned_cards: u64 = 0
+    let red_zone_detected: u64 = 0
+    let alerts_emitted: u64 = 0
+    let deduped_skipped: u64 = 0
+
+    for i in 0u64..card_order.len() {
+        let cid = card_order[i].clone()
+        let card = match cards.get_cloned_str(cid) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        if is_card_done_or_retired(card) { continue }
+        scanned_cards = scanned_cards + 1
+
+        let (is_red, compactions, steps) = eval_card_red_zone(card)
+        if !is_red { continue }
+        red_zone_detected = red_zone_detected + 1
+
+        let dedup_key = std.text.concat("red_zone:", card.cid)
+        let already_emitted = nudged.get_cloned_str(dedup_key) ?? false
+        if already_emitted {
+            deduped_skipped = deduped_skipped + 1
+            continue
+        }
+
+        let (recip_path, parent_path) = emit_red_zone_alert(inbox_dir, card, compactions, steps, now_sec)?
+        if recip_path != "" {
+            alert_paths.push(recip_path)
+            alerts_emitted = alerts_emitted + 1
+            if parent_path != "" {
+                alert_paths.push(parent_path)
+            }
+            nudged.insert(dedup_key, true)
+            state_dirty = true
+        }
+    }
+
+    if state_dirty && state_file != "" {
+        save_nudge_state(state_file, nudged)?
+    }
+
+    RedZoneScanReceipt {
+        ok: true,
+        scanned_cards,
+        red_zone_detected,
+        alerts_emitted,
+        deduped_skipped,
+        alert_paths,
     }
 }

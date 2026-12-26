@@ -1,0 +1,1394 @@
+namespace autopilot
+
+@derive(Eq, Show)
+pub enum CiWatchError {
+    Io { msg: str },
+    Parse { msg: str },
+    ProbeFailed { msg: str },
+    InvalidTarget { msg: str },
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CiWatchSubscription {
+    pub id: str,
+    pub kind: str,
+    pub target: str,
+    pub repo: str,
+    pub notify: str,
+    pub last_state: str,
+    pub last_notified_state: str,
+    pub last_head_sha: str,
+    pub poll_interval_sec: i64,
+    pub next_poll_epoch: i64,
+    pub consecutive_unchanged: u64,
+    pub active: bool,
+    pub created_epoch: i64,
+    pub updated_epoch: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CiProbeResult {
+    pub state: str,
+    pub head_sha: str,
+    pub passed_count: u64,
+    pub failed_count: u64,
+    pub pending_count: u64,
+    pub failed_names: Vec<str>,
+    pub summary: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReleaseProbeResult {
+    pub published: bool,
+    pub is_draft: bool,
+    pub asset_count: u64,
+    pub url: str,
+    pub tag: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CiNotificationEnvelope {
+    pub event_tag: str,
+    pub envelope_type: str,
+    pub priority: str,
+    pub recipient: str,
+    pub subscription_id: str,
+    pub kind: str,
+    pub target: str,
+    pub repo: str,
+    pub state: str,
+    pub head_sha: str,
+    pub asset_count: u64,
+    pub url: str,
+    pub summary: str,
+    pub epoch_sec: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CiWatcherConfig {
+    pub subscriptions_path: str,
+    pub inbox_dir: str,
+    pub base_interval_sec: i64,
+    pub max_interval_sec: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CiWatchTickReceipt {
+    pub ok: bool,
+    pub checked_count: u64,
+    pub skipped_backoff_count: u64,
+    pub notifications_pushed: u64,
+    pub nudges_sent: u64,
+    pub deduped_suppressed: u64,
+    pub alert_paths: Vec<str>,
+    pub events: Vec<str>,
+}
+
+priv fn ciw_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push(c + 32u8)
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ciw_slice_str(s: str, start: u64, end: u64) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(b[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ciw_trim_ascii(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0
+    let end: u64 = b.len
+    while start < end && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8) {
+        start = start + 1
+    }
+    while end > start && (b[end - 1] == 32u8 || b[end - 1] == 9u8 || b[end - 1] == 10u8 || b[end - 1] == 13u8) {
+        end = end - 1
+    }
+    ciw_slice_str(s, start, end)
+}
+
+priv fn ciw_contains_bytes(s: str, needle: str) -> bool {
+    let sb: [u8] = s
+    let nb: [u8] = needle
+    if nb.len == 0 {
+        return true
+    }
+    if nb.len > sb.len {
+        return false
+    }
+    let limit = sb.len - nb.len + 1
+    for i in 0u64..limit {
+        let matched = for j in 0u64..nb.len {
+            if sb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ciw_is_reserved_windows_name(name: str) -> bool {
+    let b: [u8] = name
+    let dot_idx: u64 = b.len
+    for i in 0u64..b.len {
+        if b[i] == 46u8 {
+            dot_idx = i
+            break
+        }
+    }
+    let stem = ciw_ascii_lower(ciw_slice_str(name, 0, dot_idx))
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" {
+        return true
+    }
+    let sb: [u8] = stem
+    if sb.len == 4 {
+        let is_com = sb[0] == 99u8 && sb[1] == 111u8 && sb[2] == 109u8
+        let is_lpt = sb[0] == 108u8 && sb[1] == 112u8 && sb[2] == 116u8
+        if (is_com || is_lpt) && sb[3] >= 49u8 && sb[3] <= 57u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ciw_validate_safe_segment(raw: str, label: str) -> str fails { CiWatchError } {
+    if raw == "" {
+        fail CiWatchError.InvalidTarget { msg: std.text.concat("empty ", label) }
+    }
+    if raw == "." || raw == ".." {
+        fail CiWatchError.InvalidTarget { msg: std.text.concat("invalid ", label) }
+    }
+    if ciw_contains_bytes(raw, "..") {
+        fail CiWatchError.InvalidTarget { msg: std.text.concat("path traversal in ", label) }
+    }
+    let b: [u8] = raw
+    for i in 0u64..b.len {
+        let c = b[i]
+        // Reject NUL, control bytes, ASCII whitespace, '/', '\', and ':'
+        if c <= 32u8 || c == 127u8 || c == 47u8 || c == 92u8 || c == 58u8 {
+            fail CiWatchError.InvalidTarget { msg: std.text.concat("disallowed character in ", label) }
+        }
+    }
+    if ciw_is_reserved_windows_name(raw) {
+        fail CiWatchError.InvalidTarget { msg: std.text.concat("reserved Windows device name in ", label) }
+    }
+    raw.clone()
+}
+
+pub fn sanitize_recipient_slug(recipient: str) -> str fails { CiWatchError } {
+    let b: [u8] = recipient
+    let cleaned = if b.len > 0 && b[0] == 64u8 {
+        ciw_slice_str(recipient, 1, b.len)
+    } else {
+        recipient.clone()
+    }
+    ciw_validate_safe_segment(cleaned, "recipient")?
+}
+
+priv fn ciw_sanitize_pr_number(pr_number: str) -> str fails { CiWatchError } {
+    let b: [u8] = pr_number
+    if b.len == 0 {
+        fail CiWatchError.InvalidTarget { msg: "empty pr_number" }
+    }
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 {
+            fail CiWatchError.InvalidTarget { msg: "pr_number must be ASCII digits" }
+        }
+    }
+    pr_number.clone()
+}
+
+priv fn ciw_sanitize_tag(tag: str) -> str fails { CiWatchError } {
+    ciw_validate_safe_segment(tag, "release tag")?
+}
+
+priv fn ciw_validate_repo(repo: str) -> () fails { CiWatchError } {
+    if repo == "" {
+        return ()
+    }
+    let b: [u8] = repo
+    if b[0] == 45u8 {
+        fail CiWatchError.InvalidTarget { msg: "repo must not start with '-'" }
+    }
+    if ciw_contains_bytes(repo, "..") {
+        fail CiWatchError.InvalidTarget { msg: "path traversal in repo" }
+    }
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c <= 32u8 || c == 127u8 || c == 92u8 || c == 58u8 {
+            fail CiWatchError.InvalidTarget { msg: "disallowed character in repo" }
+        }
+    }
+    ()
+}
+
+priv fn ciw_smap_get_str(m: std.SecureMap<str, std.json.Value>, key: str, fallback: str) -> str {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn ciw_smap_get_bool(m: std.SecureMap<str, std.json.Value>, key: str, fallback: bool) -> bool {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn ciw_smap_list_len(m: std.SecureMap<str, std.json.Value>, key: str) -> u64 {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .List { items } => items.len(),
+            _ => 0,
+        },
+        .None => 0,
+    }
+}
+
+priv fn ciw_smap_from_object(keys: buf<str>, values: buf<std.json.Value>) -> std.SecureMap<str, std.json.Value> needs { std.sys.Random } fails { CiWatchError } {
+    let sm = try {
+        std.SecureMap.new<str, std.json.Value>()?
+    } catch {
+        std.sys.IoError { .. } => fail CiWatchError.Io { msg: "failed to allocate SecureMap" },
+    }
+    for j in 0u64..keys.len() {
+        if j < values.len() {
+            sm.insert(keys[j].clone(), values[j].clone())
+        }
+    }
+    sm
+}
+
+priv fn ciw_smap_get_str_req(m: std.SecureMap<str, std.json.Value>, key: str) -> str fails { CiWatchError } {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => fail CiWatchError.Parse { msg: std.text.concat("expected string field: ", key) },
+        },
+        .None => fail CiWatchError.Parse { msg: std.text.concat("missing string field: ", key) },
+    }
+}
+
+priv fn ciw_smap_get_bool_req(m: std.SecureMap<str, std.json.Value>, key: str) -> bool fails { CiWatchError } {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => fail CiWatchError.Parse { msg: std.text.concat("expected bool field: ", key) },
+        },
+        .None => fail CiWatchError.Parse { msg: std.text.concat("missing bool field: ", key) },
+    }
+}
+
+priv fn ciw_smap_get_i64_req(m: std.SecureMap<str, std.json.Value>, key: str) -> i64 fails { CiWatchError } {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Number { value } => try {
+                std.num.parse_i64(value.text)?
+            } catch {
+                std.Malformed { .. } => fail CiWatchError.Parse { msg: std.text.concat("invalid integer field: ", key) },
+                std.Overflow { .. } => fail CiWatchError.Parse { msg: std.text.concat("overflow integer field: ", key) },
+            },
+            _ => fail CiWatchError.Parse { msg: std.text.concat("expected integer field: ", key) },
+        },
+        .None => fail CiWatchError.Parse { msg: std.text.concat("missing integer field: ", key) },
+    }
+}
+
+priv fn ciw_smap_get_u64_req(m: std.SecureMap<str, std.json.Value>, key: str) -> u64 fails { CiWatchError } {
+    match m.get_view(key) {
+        .Some(v) => match v {
+            .Number { value } => try {
+                std.num.parse_u64(value.text)?
+            } catch {
+                std.Malformed { .. } => fail CiWatchError.Parse { msg: std.text.concat("invalid u64 field: ", key) },
+                std.Overflow { .. } => fail CiWatchError.Parse { msg: std.text.concat("overflow u64 field: ", key) },
+            },
+            _ => fail CiWatchError.Parse { msg: std.text.concat("expected u64 field: ", key) },
+        },
+        .None => fail CiWatchError.Parse { msg: std.text.concat("missing u64 field: ", key) },
+    }
+}
+
+pub fn parse_pr_checks_json(raw_json: str, head_sha: str) -> CiProbeResult needs { std.sys.Random } fails { CiWatchError } {
+    let trimmed = ciw_trim_ascii(raw_json)
+    if trimmed == "" || trimmed == "[]" {
+        return CiProbeResult {
+            state: "pending",
+            head_sha: head_sha.clone(),
+            passed_count: 0,
+            failed_count: 0,
+            pending_count: 0,
+            failed_names: Vec.new(),
+            summary: "no checks reported",
+        }
+    }
+
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail CiWatchError.Parse { msg: "invalid JSON from gh pr checks / run list" },
+    }
+
+    let items = match root {
+        .List { items } => items,
+        _ => fail CiWatchError.Parse { msg: "expected JSON array from gh pr checks / run list" },
+    }
+
+    let passed_count: u64 = 0
+    let failed_count: u64 = 0
+    let pending_count: u64 = 0
+    let failed_names: Vec<str> = Vec.new()
+    let resolved_head_sha = head_sha.clone()
+
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Object { keys, values } => {
+                // Store untrusted JSON object fields in SecureMap (Guard #4).
+                let sm = ciw_smap_from_object(keys, values)?
+                let raw_name = ciw_smap_get_str(sm, "name", "")
+                let name = if raw_name != "" {
+                    raw_name
+                } else {
+                    let wf_name = ciw_smap_get_str(sm, "workflowName", "")
+                    if wf_name != "" {
+                        wf_name
+                    } else {
+                        ciw_smap_get_str(sm, "workflow", "unnamed")
+                    }
+                }
+                if resolved_head_sha == "" {
+                    let item_sha = ciw_smap_get_str(sm, "headSha", "")
+                    if item_sha != "" {
+                        resolved_head_sha = item_sha
+                    }
+                }
+
+                if sm.contains_str("bucket") || sm.contains_str("state") {
+                    // gh pr checks --json format
+                    let bucket = ciw_ascii_lower(ciw_smap_get_str(sm, "bucket", ""))
+                    let check_state = ciw_ascii_lower(ciw_smap_get_str(sm, "state", ""))
+                    if bucket == "pass" || bucket == "skipping" {
+                        passed_count = passed_count + 1
+                    } else if bucket == "fail" || bucket == "cancel" {
+                        failed_count = failed_count + 1
+                        failed_names.push(name)
+                    } else if bucket == "pending" {
+                        pending_count = pending_count + 1
+                    } else if check_state == "success" || check_state == "skipped" || check_state == "neutral" {
+                        passed_count = passed_count + 1
+                    } else if check_state == "failure" || check_state == "error" || check_state == "cancelled" || check_state == "timed_out" || check_state == "action_required" || check_state == "startup_failure" {
+                        failed_count = failed_count + 1
+                        failed_names.push(name)
+                    } else {
+                        pending_count = pending_count + 1
+                    }
+                } else {
+                    // gh run list --json format
+                    let status = ciw_ascii_lower(ciw_smap_get_str(sm, "status", ""))
+                    let conclusion = ciw_ascii_lower(ciw_smap_get_str(sm, "conclusion", ""))
+                    if status == "queued" || status == "in_progress" || status == "waiting" || status == "pending" || status == "requested" {
+                        pending_count = pending_count + 1
+                    } else if status == "completed" {
+                        if conclusion == "success" || conclusion == "skipped" || conclusion == "neutral" {
+                            passed_count = passed_count + 1
+                        } else if conclusion == "failure" || conclusion == "cancelled" || conclusion == "timed_out" || conclusion == "action_required" || conclusion == "startup_failure" {
+                            failed_count = failed_count + 1
+                            failed_names.push(name)
+                        } else {
+                            pending_count = pending_count + 1
+                        }
+                    } else if conclusion != "" {
+                        if conclusion == "success" || conclusion == "skipped" || conclusion == "neutral" {
+                            passed_count = passed_count + 1
+                        } else if conclusion == "failure" || conclusion == "cancelled" || conclusion == "timed_out" || conclusion == "action_required" || conclusion == "startup_failure" {
+                            failed_count = failed_count + 1
+                            failed_names.push(name)
+                        } else {
+                            pending_count = pending_count + 1
+                        }
+                    } else {
+                        pending_count = pending_count + 1
+                    }
+                }
+            },
+            _ => continue,
+        }
+    }
+
+    let overall_state = if failed_count > 0 {
+        "failure"
+    } else if pending_count > 0 {
+        "in_progress"
+    } else if passed_count > 0 {
+        "success"
+    } else {
+        "pending"
+    }
+
+    let summary = "state=$overall_state pass=$passed_count fail=$failed_count pending=$pending_count"
+
+    CiProbeResult {
+        state: overall_state,
+        head_sha: resolved_head_sha,
+        passed_count,
+        failed_count,
+        pending_count,
+        failed_names,
+        summary,
+    }
+}
+
+priv fn ciw_parse_pr_checks_json(raw_json: str, head_sha: str) -> CiProbeResult needs { std.sys.Random } fails { CiWatchError } {
+    parse_pr_checks_json(raw_json, head_sha)?
+}
+
+priv fn ciw_parse_release_json(raw_json: str, expected_tag: str) -> ReleaseProbeResult needs { std.sys.Random } fails { CiWatchError } {
+    let trimmed = ciw_trim_ascii(raw_json)
+    let sm = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail CiWatchError.Parse { msg: "invalid JSON from gh release view" },
+        std.sys.IoError { .. } => fail CiWatchError.Io { msg: "failed to allocate SecureMap" },
+    }
+    let tag_name = ciw_smap_get_str(sm, "tagName", expected_tag)
+    let is_draft = ciw_smap_get_bool(sm, "isDraft", false)
+    let asset_count = ciw_smap_list_len(sm, "assets")
+    let url = ciw_smap_get_str(sm, "url", "")
+    let published = !is_draft && asset_count > 0
+    ReleaseProbeResult {
+        published,
+        is_draft,
+        asset_count,
+        url,
+        tag: tag_name,
+    }
+}
+
+priv fn ciw_parse_head_sha_json(raw_json: str) -> str needs { std.sys.Random } {
+    let trimmed = ciw_trim_ascii(raw_json)
+    if trimmed == "" {
+        return ""
+    }
+    let sm = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return "",
+        std.sys.IoError { .. } => return "",
+    }
+    ciw_smap_get_str(sm, "headRefOid", "")
+}
+
+pub service GhWatcher {
+    fn check_pr_ci(repo: str, pr_number: str) -> CiProbeResult fails { CiWatchError }
+    fn check_release_tag(repo: str, tag: str) -> ReleaseProbeResult fails { CiWatchError }
+}
+
+pub layer GhWatcher.Live: GhWatcher needs { std.sys.Process, std.sys.Random } {
+    fn check_pr_ci(repo: str, pr_number: str) -> CiProbeResult fails { CiWatchError } {
+        let safe_pr = ciw_sanitize_pr_number(pr_number)?
+        ciw_validate_repo(repo)?
+
+        // Best-effort head SHA lookup
+        let sha_cmd = std.sys.command("gh")
+        sha_cmd.args.push("pr")
+        sha_cmd.args.push("view")
+        sha_cmd.args.push(safe_pr.clone())
+        sha_cmd.args.push("--json")
+        sha_cmd.args.push("headRefOid")
+        if repo != "" {
+            sha_cmd.args.push("-R")
+            sha_cmd.args.push(repo.clone())
+        }
+        sha_cmd.timeout_ns = 15_000_000_000
+        let head_sha_opt: Option<str> = try {
+            let sha_out = std.sys.Process.run(sha_cmd)?
+            .Some(ciw_parse_head_sha_json(sha_out.stdout))
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.sys.Nonzero { .. } => .None,
+        }
+        let head_sha = head_sha_opt ?? ""
+
+        // Check PR checks; gh exits nonzero (1 or 8) when checks fail or are pending,
+        // while still emitting valid JSON on stdout.
+        let checks_cmd = std.sys.command("gh")
+        checks_cmd.args.push("pr")
+        checks_cmd.args.push("checks")
+        checks_cmd.args.push(safe_pr)
+        checks_cmd.args.push("--json")
+        checks_cmd.args.push("name,state,bucket,workflow")
+        if repo != "" {
+            checks_cmd.args.push("-R")
+            checks_cmd.args.push(repo.clone())
+        }
+        checks_cmd.timeout_ns = 20_000_000_000
+
+        let checks_stdout = try {
+            let out = std.sys.Process.run(checks_cmd)?
+            out.stdout
+        } catch {
+            std.sys.Nonzero { output } => {
+                if ciw_trim_ascii(output.stdout) != "" {
+                    output.stdout
+                } else {
+                    fail CiWatchError.ProbeFailed { msg: std.text.concat("gh pr checks failed: ", output.stderr) }
+                }
+            },
+            std.sys.IoError { .. } => fail CiWatchError.ProbeFailed { msg: "failed to spawn gh pr checks" },
+        }
+
+        ciw_parse_pr_checks_json(checks_stdout, head_sha)?
+    }
+
+    fn check_release_tag(repo: str, tag: str) -> ReleaseProbeResult fails { CiWatchError } {
+        let safe_tag = ciw_sanitize_tag(tag)?
+        ciw_validate_repo(repo)?
+
+        let cmd = std.sys.command("gh")
+        cmd.args.push("release")
+        cmd.args.push("view")
+        cmd.args.push(safe_tag.clone())
+        cmd.args.push("--json")
+        cmd.args.push("tagName,isDraft,assets,url")
+        if repo != "" {
+            cmd.args.push("-R")
+            cmd.args.push(repo.clone())
+        }
+        cmd.timeout_ns = 20_000_000_000
+
+        let stdout = try {
+            let out = std.sys.Process.run(cmd)?
+            out.stdout
+        } catch {
+            std.sys.Nonzero { output } => {
+                let err_lower = ciw_ascii_lower(output.stderr)
+                if ciw_contains_bytes(err_lower, "not found") {
+                    return ReleaseProbeResult {
+                        published: false,
+                        is_draft: false,
+                        asset_count: 0,
+                        url: "",
+                        tag: safe_tag,
+                    }
+                }
+                fail CiWatchError.ProbeFailed { msg: std.text.concat("gh release view failed: ", output.stderr) }
+            },
+            std.sys.IoError { .. } => fail CiWatchError.ProbeFailed { msg: "failed to spawn gh release view" },
+        }
+
+        ciw_parse_release_json(stdout, safe_tag)?
+    }
+}
+
+priv fn ciw_parse_loopback_addr(raw_addr: str) -> Option<std.sys.SocketAddr> {
+    let trimmed = ciw_trim_ascii(raw_addr)
+    let addr = if trimmed.len() >= 7 {
+        let prefix = ciw_ascii_lower(ciw_slice_str(trimmed, 0, 7))
+        if prefix == "http://" {
+            ciw_slice_str(trimmed, 7, trimmed.len())
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    }
+
+    // Reject https:// or any other scheme / path suffix to avoid plaintext downgrade.
+    if ciw_contains_bytes(addr, "://") || ciw_contains_bytes(addr, "/") {
+        return .None
+    }
+
+    let b: [u8] = addr
+    if b.len == 0 {
+        return .None
+    }
+
+    if b[0] == 91u8 {
+        // Bracketed IPv6: [::1]:<port>
+        let close_idx: u64 = 0
+        let found = for i in 1u64..b.len {
+            if b[i] == 93u8 {
+                close_idx = i
+                break true
+            }
+        } else {
+            false
+        }
+        if !found || close_idx + 2 > b.len || b[close_idx + 1] != 58u8 {
+            return .None
+        }
+        let host = ciw_slice_str(addr, 1, close_idx)
+        if host != "::1" {
+            return .None
+        }
+        let port_str = ciw_slice_str(addr, close_idx + 2, b.len)
+        let port_u64 = try {
+            std.num.parse_u64(port_str)?
+        } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if port_u64 == 0 || port_u64 > 65535 {
+            return .None
+        }
+        return .Some(std.sys.SocketAddr.localhost_v6(port_u64.to_u16()))
+    }
+
+    // Split on last ':' for IPv4 / localhost
+    let colon_idx: u64 = 0
+    let found_colon = false
+    for i in 0u64..b.len {
+        if b[i] == 58u8 {
+            colon_idx = i
+            found_colon = true
+        }
+    }
+    if !found_colon || colon_idx == 0 || colon_idx + 1 >= b.len {
+        return .None
+    }
+
+    let host = ciw_ascii_lower(ciw_slice_str(addr, 0, colon_idx))
+    let port_str = ciw_slice_str(addr, colon_idx + 1, b.len)
+    let port_u64 = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        return .None
+    }
+    let port: u16 = port_u64.to_u16()
+
+    if host == "127.0.0.1" || host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    if host == "::1" {
+        return .Some(std.sys.SocketAddr.localhost_v6(port))
+    }
+    .None
+}
+
+priv fn ciw_http_status_is_200(resp_text: str) -> bool {
+    let b: [u8] = resp_text
+    let line_end: u64 = b.len
+    for i in 0u64..b.len {
+        if b[i] == 13u8 || b[i] == 10u8 {
+            line_end = i
+            break
+        }
+    }
+    if line_end < 12 {
+        return false
+    }
+    let status_line = ciw_slice_str(resp_text, 0, line_end)
+    let sb: [u8] = status_line
+    // Must start with "HTTP/1." and have status code "200" after first space.
+    if sb[0] != 72u8 || sb[1] != 84u8 || sb[2] != 84u8 || sb[3] != 80u8 || sb[4] != 47u8 || sb[5] != 49u8 || sb[6] != 46u8 {
+        return false
+    }
+    let sp_idx: u64 = sb.len
+    for i in 7u64..sb.len {
+        if sb[i] == 32u8 {
+            sp_idx = i
+            break
+        }
+    }
+    if sp_idx + 4 > sb.len {
+        return false
+    }
+    let is_200 = sb[sp_idx + 1] == 50u8 && sb[sp_idx + 2] == 48u8 && sb[sp_idx + 3] == 48u8
+    if !is_200 {
+        return false
+    }
+    sp_idx + 4 == sb.len || sb[sp_idx + 4] == 32u8
+}
+
+priv fn ciw_extract_cid_from_value(v: std.json.Value) -> Option<str> needs { std.sys.Random } {
+    match v {
+        .Str { value } => try {
+            Option.Some(sanitize_recipient_slug(value)?)
+        } catch {
+            CiWatchError.Io { .. } | CiWatchError.Parse { .. } | CiWatchError.ProbeFailed { .. } | CiWatchError.InvalidTarget { .. } => .None,
+        },
+        .Object { keys, values } => {
+            let entry_sm = try {
+                ciw_smap_from_object(keys, values)?
+            } catch {
+                CiWatchError.Io { .. } | CiWatchError.Parse { .. } | CiWatchError.ProbeFailed { .. } | CiWatchError.InvalidTarget { .. } => return .None,
+            }
+            let raw_cid = ciw_smap_get_str(entry_sm, "conversation_id", "")
+            let cid = if raw_cid != "" {
+                raw_cid
+            } else {
+                let alt_cid = ciw_smap_get_str(entry_sm, "cid", "")
+                if alt_cid != "" {
+                    alt_cid
+                } else {
+                    ciw_smap_get_str(entry_sm, "cascadeId", "")
+                }
+            }
+            if cid == "" {
+                return .None
+            }
+            try {
+                Option.Some(sanitize_recipient_slug(cid)?)
+            } catch {
+                CiWatchError.Io { .. } | CiWatchError.Parse { .. } | CiWatchError.ProbeFailed { .. } | CiWatchError.InvalidTarget { .. } => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn ciw_lookup_dir_entry(sm: std.SecureMap<str, std.json.Value>, safe_recipient: str) -> Option<str> needs { std.sys.Random } {
+    let at_handle = "@$safe_recipient"
+    match sm.get_view(safe_recipient) {
+        .Some(v) => {
+            let resolved = ciw_extract_cid_from_value(v.clone())
+            if resolved is .Some(cid) {
+                return .Some(cid)
+            }
+        },
+        .None => (),
+    }
+    match sm.get_view(at_handle) {
+        .Some(v) => {
+            let resolved = ciw_extract_cid_from_value(v.clone())
+            if resolved is .Some(cid) {
+                return .Some(cid)
+            }
+        },
+        .None => (),
+    }
+    .None
+}
+
+pub fn resolve_recipient_conversation_id(
+    directory_path: str,
+    recipient: str,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { CiWatchError } {
+    let safe_recipient = sanitize_recipient_slug(recipient)?
+    if directory_path == "" {
+        return safe_recipient
+    }
+    let exists = try {
+        std.sys.Fs.exists(directory_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return safe_recipient
+    }
+    let text = try {
+        std.sys.Fs.read_text(directory_path)?
+    } catch {
+        std.sys.IoError { .. } => return safe_recipient,
+        std.Malformed { .. } => return safe_recipient,
+    }
+    let trimmed = ciw_trim_ascii(text)
+    if trimmed == "" {
+        return safe_recipient
+    }
+    let sm = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return safe_recipient,
+        std.sys.IoError { .. } => return safe_recipient,
+    }
+
+    if ciw_lookup_dir_entry(sm, safe_recipient) is .Some(cid) {
+        return cid
+    }
+
+    let nested_keys = ["entries", "roles", "handles", "directory"]
+    for i in 0u64..nested_keys.len() {
+        let nkey = nested_keys[i]
+        match sm.get_view(nkey) {
+            .Some(v) => match v {
+                .Object { keys, values } => {
+                    let sub_sm = try {
+                        ciw_smap_from_object(keys, values)?
+                    } catch {
+                        CiWatchError.Io { .. } | CiWatchError.Parse { .. } | CiWatchError.ProbeFailed { .. } | CiWatchError.InvalidTarget { .. } => continue,
+                    }
+                    if ciw_lookup_dir_entry(sub_sm, safe_recipient) is .Some(cid) {
+                        return cid
+                    }
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+    }
+
+    safe_recipient
+}
+
+@derive(std.Json)
+priv struct CiwNudgeTextItem {
+    pub text: str,
+}
+
+@derive(std.Json)
+priv struct CiwNudgeRequest {
+    pub cascadeId: str,
+    pub items: Vec<CiwNudgeTextItem>,
+}
+
+pub service ConnectRpcNudge {
+    fn send_nudge(recipient: str, message_text: str) -> bool
+}
+
+pub layer ConnectRpcNudge.Loopback: ConnectRpcNudge needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Random } {
+    fn send_nudge(recipient: str, message_text: str) -> bool {
+        let ls_addr = match std.sys.Env.var_non_empty("ANTIGRAVITY_LS_ADDRESS") {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let csrf_token = match std.sys.Env.var_non_empty("ANTIGRAVITY_CSRF_TOKEN") {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let sock_addr = match ciw_parse_loopback_addr(ls_addr) {
+            .Some(a) => a,
+            .None => return false,
+        }
+        let directory_path = std.sys.Env.var_non_empty("FRACTALPUS_BUS_DIRECTORY") ?? ".ops/bus_directory.json"
+        let resolved_recipient = try {
+            resolve_recipient_conversation_id(directory_path, recipient)?
+        } catch {
+            CiWatchError.Io { .. } | CiWatchError.Parse { .. } | CiWatchError.ProbeFailed { .. } | CiWatchError.InvalidTarget { .. } => return false,
+        }
+
+        let items: Vec<CiwNudgeTextItem> = Vec.new()
+        items.push(CiwNudgeTextItem { text: message_text.clone() })
+        let body = std.json.encode(CiwNudgeRequest {
+            cascadeId: resolved_recipient,
+            items,
+        })
+        let body_len = std.bytes.of_str(body).len()
+        let req = "POST /product.v1.ConversationService/SendUserCascadeMessage HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnect-Protocol-Version: 1\r\nx-antigravity-csrf-token: $csrf_token\r\nContent-Length: $body_len\r\nConnection: close\r\n\r\n$body"
+
+        let fd = try {
+            std.sys.Net.connect(sock_addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        defer std.sys.Net.close_quiet(move fd)
+
+        let sent = try {
+            std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !sent {
+            return false
+        }
+
+        let resp_buf = std.bytes.Bytes.new()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut resp_buf, 512)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if n == 0 {
+            return false
+        }
+        let resp_text = std.text.from_utf8_lossy(resp_buf.view_of())
+        ciw_http_status_is_200(resp_text)
+    }
+}
+
+priv fn ciw_ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { CiWatchError } {
+    let parent_res = try std.path.parent(file_path)
+    if parent_res is .Ok(parent_dir) {
+        if !parent_dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent_dir)?
+            } catch {
+                std.sys.IoError { .. } => fail CiWatchError.Io { msg: std.text.concat("failed to create dir: ", parent_dir) },
+            }
+        }
+    }
+}
+
+pub fn watch_load_subscriptions(subs_path: str) -> Vec<CiWatchSubscription> needs { std.sys.Fs, std.sys.Random } fails { CiWatchError } {
+    let exists = try {
+        std.sys.Fs.exists(subs_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return Vec.new()
+    }
+    let text = try {
+        std.sys.Fs.read_text(subs_path)?
+    } catch {
+        std.sys.IoError { .. } => fail CiWatchError.Io { msg: std.text.concat("failed to read subscriptions: ", subs_path) },
+        std.Malformed { .. } => fail CiWatchError.Parse { msg: "subscriptions file is not valid UTF-8" },
+    }
+    let trimmed = ciw_trim_ascii(text)
+    if trimmed == "" {
+        return Vec.new()
+    }
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail CiWatchError.Parse { msg: "malformed subscriptions JSON" },
+    }
+    let items = match root {
+        .List { items } => items,
+        _ => fail CiWatchError.Parse { msg: "subscriptions JSON must be an array" },
+    }
+    let subs: Vec<CiWatchSubscription> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        let sm = match items[i] {
+            .Object { keys, values } => ciw_smap_from_object(keys, values)?,
+            _ => fail CiWatchError.Parse { msg: "subscription entry must be an object" },
+        }
+        let id = ciw_smap_get_str_req(sm, "id")?
+        if id == "" {
+            fail CiWatchError.Parse { msg: "subscription id must not be empty" }
+        }
+        let kind = ciw_smap_get_str_req(sm, "kind")?
+        let target = ciw_smap_get_str_req(sm, "target")?
+        if kind == "pr" {
+            let _ = ciw_sanitize_pr_number(target)?
+        } else if kind == "release" {
+            let _ = ciw_sanitize_tag(target)?
+        } else {
+            fail CiWatchError.Parse { msg: "subscription kind must be 'pr' or 'release'" }
+        }
+        let repo = ciw_smap_get_str_req(sm, "repo")?
+        ciw_validate_repo(repo)?
+        let notify = ciw_smap_get_str_req(sm, "notify")?
+        let safe_notify = sanitize_recipient_slug(notify)?
+        let last_state = ciw_smap_get_str_req(sm, "last_state")?
+        let last_notified_state = ciw_smap_get_str_req(sm, "last_notified_state")?
+        let last_head_sha = ciw_smap_get_str_req(sm, "last_head_sha")?
+        let poll_interval_sec = ciw_smap_get_i64_req(sm, "poll_interval_sec")?
+        let next_poll_epoch = ciw_smap_get_i64_req(sm, "next_poll_epoch")?
+        let consecutive_unchanged = ciw_smap_get_u64_req(sm, "consecutive_unchanged")?
+        let active = ciw_smap_get_bool_req(sm, "active")?
+        let created_epoch = ciw_smap_get_i64_req(sm, "created_epoch")?
+        let updated_epoch = ciw_smap_get_i64_req(sm, "updated_epoch")?
+        subs.push(CiWatchSubscription {
+            id,
+            kind,
+            target,
+            repo,
+            notify: safe_notify,
+            last_state,
+            last_notified_state,
+            last_head_sha,
+            poll_interval_sec,
+            next_poll_epoch,
+            consecutive_unchanged,
+            active,
+            created_epoch,
+            updated_epoch,
+        })
+    }
+    subs
+}
+
+pub fn watch_save_subscriptions(subs_path: str, subs: Vec<CiWatchSubscription>) needs { std.sys.Fs } fails { CiWatchError } {
+    ciw_ensure_parent_dir(subs_path)?
+    let encoded = std.json.encode(subs)
+    try {
+        std.sys.Fs.write_atomic(subs_path, std.bytes.of_str(encoded).view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail CiWatchError.Io { msg: std.text.concat("failed to write subscriptions: ", subs_path) },
+    }
+}
+
+priv fn ciw_upsert_subscription(subs_path: str, sub: CiWatchSubscription) -> CiWatchSubscription needs { std.sys.Fs, std.sys.Random } fails { CiWatchError } {
+    let subs = watch_load_subscriptions(subs_path)?
+    let next: Vec<CiWatchSubscription> = Vec.with_capacity(subs.len() + 1)
+    let replaced = false
+    for i in 0u64..subs.len() {
+        if subs[i].id == sub.id {
+            next.push(sub.clone())
+            replaced = true
+        } else {
+            next.push(subs[i].clone())
+        }
+    }
+    if !replaced {
+        next.push(sub.clone())
+    }
+    watch_save_subscriptions(subs_path, next)?
+    sub.clone()
+}
+
+pub fn watch_register_pr(
+    subs_path: str,
+    pr_number: str,
+    notify: str,
+    repo: str,
+    now_sec: i64,
+) -> CiWatchSubscription needs { std.sys.Fs, std.sys.Random } fails { CiWatchError } {
+    let safe_pr = ciw_sanitize_pr_number(pr_number)?
+    let safe_notify = sanitize_recipient_slug(notify)?
+    ciw_validate_repo(repo)?
+    let id = "pr:$safe_pr:$safe_notify"
+    let sub = CiWatchSubscription {
+        id,
+        kind: "pr",
+        target: safe_pr,
+        repo: repo.clone(),
+        notify: safe_notify,
+        last_state: "pending",
+        last_notified_state: "",
+        last_head_sha: "",
+        poll_interval_sec: 15,
+        next_poll_epoch: now_sec,
+        consecutive_unchanged: 0,
+        active: true,
+        created_epoch: now_sec,
+        updated_epoch: now_sec,
+    }
+    ciw_upsert_subscription(subs_path, sub)?
+}
+
+pub fn watch_register_release(
+    subs_path: str,
+    tag: str,
+    notify: str,
+    repo: str,
+    now_sec: i64,
+) -> CiWatchSubscription needs { std.sys.Fs, std.sys.Random } fails { CiWatchError } {
+    let safe_tag = ciw_sanitize_tag(tag)?
+    let safe_notify = sanitize_recipient_slug(notify)?
+    ciw_validate_repo(repo)?
+    let id = "release:$safe_tag:$safe_notify"
+    let sub = CiWatchSubscription {
+        id,
+        kind: "release",
+        target: safe_tag,
+        repo: repo.clone(),
+        notify: safe_notify,
+        last_state: "pending",
+        last_notified_state: "",
+        last_head_sha: "",
+        poll_interval_sec: 15,
+        next_poll_epoch: now_sec,
+        consecutive_unchanged: 0,
+        active: true,
+        created_epoch: now_sec,
+        updated_epoch: now_sec,
+    }
+    ciw_upsert_subscription(subs_path, sub)?
+}
+
+pub fn watch_remove(subs_path: str, id: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { CiWatchError } {
+    let subs = watch_load_subscriptions(subs_path)?
+    let next: Vec<CiWatchSubscription> = Vec.with_capacity(subs.len())
+    let removed = false
+    for i in 0u64..subs.len() {
+        if subs[i].id == id {
+            removed = true
+        } else {
+            next.push(subs[i].clone())
+        }
+    }
+    if removed {
+        watch_save_subscriptions(subs_path, next)?
+    }
+    removed
+}
+
+priv fn ciw_double_backoff(current: i64, base_sec: i64, max_sec: i64) -> i64 {
+    let safe_base = if base_sec > 0 { base_sec } else { 15 }
+    let safe_max = if max_sec >= safe_base { max_sec } else { safe_base }
+    let cur = if current > 0 { current } else { safe_base }
+    if cur >= safe_max {
+        return safe_max
+    }
+    let doubled = cur * 2
+    if doubled > safe_max || doubled <= cur {
+        safe_max
+    } else {
+        doubled
+    }
+}
+
+priv fn ciw_write_alert_envelope(
+    inbox_dir: str,
+    safe_recipient: str,
+    filename: str,
+    env: CiNotificationEnvelope,
+) -> str needs { std.sys.Fs } fails { CiWatchError } {
+    let recipient_dir = std.path.join(inbox_dir, safe_recipient)
+    try {
+        std.sys.Fs.make_dir_all(recipient_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail CiWatchError.Io { msg: std.text.concat("failed to create inbox dir: ", recipient_dir) },
+    }
+    let alert_path = std.path.join(recipient_dir, filename)
+    let encoded = std.json.encode(env)
+    try {
+        std.sys.Fs.write_atomic(alert_path, std.bytes.of_str(encoded).view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail CiWatchError.Io { msg: std.text.concat("failed to write alert envelope: ", alert_path) },
+    }
+    alert_path
+}
+
+pub fn run_ci_watcher_tick(
+    cfg: CiWatcherConfig,
+    now_sec: i64,
+) -> CiWatchTickReceipt needs { GhWatcher, ConnectRpcNudge, std.sys.Fs, std.sys.Random } fails { CiWatchError } {
+    let safe_base = if cfg.base_interval_sec > 0 { cfg.base_interval_sec } else { 15 }
+    let safe_max = if cfg.max_interval_sec >= safe_base { cfg.max_interval_sec } else { safe_base }
+
+    let subs = watch_load_subscriptions(cfg.subscriptions_path)?
+    let updated_subs: Vec<CiWatchSubscription> = Vec.with_capacity(subs.len())
+    let alert_paths: Vec<str> = Vec.new()
+    let events: Vec<str> = Vec.new()
+
+    let checked_count: u64 = 0
+    let skipped_backoff_count: u64 = 0
+    let notifications_pushed: u64 = 0
+    let nudges_sent: u64 = 0
+    let deduped_suppressed: u64 = 0
+
+    for i in 0u64..subs.len() {
+        let sub = subs[i].clone()
+        if !sub.active {
+            updated_subs.push(sub)
+            continue
+        }
+
+        if now_sec < sub.next_poll_epoch {
+            skipped_backoff_count = skipped_backoff_count + 1
+            updated_subs.push(sub)
+            continue
+        }
+
+        let safe_recipient = sanitize_recipient_slug(sub.notify)?
+        checked_count = checked_count + 1
+
+        if sub.kind == "pr" {
+            let safe_pr = ciw_sanitize_pr_number(sub.target)?
+            let probe_res = try {
+                GhWatcher.check_pr_ci(sub.repo.clone(), safe_pr)?
+            } catch {
+                CiWatchError.Io { .. } | CiWatchError.Parse { .. } | CiWatchError.ProbeFailed { .. } | CiWatchError.InvalidTarget { .. } => {
+                    let next_interval = ciw_double_backoff(sub.poll_interval_sec, safe_base, safe_max)
+                    sub.poll_interval_sec = next_interval
+                    sub.next_poll_epoch = now_sec + next_interval
+                    sub.consecutive_unchanged = sub.consecutive_unchanged + 1
+                    sub.updated_epoch = now_sec
+                    events.push("probe_error:pr:$safe_pr")
+                    updated_subs.push(sub)
+                    continue
+                },
+            }
+
+            let sha_changed = probe_res.head_sha != "" && probe_res.head_sha != sub.last_head_sha
+            let state_changed = probe_res.state != sub.last_state
+
+            if state_changed || sha_changed {
+                sub.consecutive_unchanged = 0
+                sub.poll_interval_sec = safe_base
+                sub.next_poll_epoch = now_sec + safe_base
+            } else {
+                sub.consecutive_unchanged = sub.consecutive_unchanged + 1
+                let next_interval = ciw_double_backoff(sub.poll_interval_sec, safe_base, safe_max)
+                sub.poll_interval_sec = next_interval
+                sub.next_poll_epoch = now_sec + next_interval
+            }
+
+            if probe_res.state == "success" {
+                let should_notify = sub.last_notified_state != "success" || sha_changed
+                if should_notify {
+                    let fname = "ci_green_pr_$safe_pr.json"
+                    let env = CiNotificationEnvelope {
+                        event_tag: "[CI_GREEN]",
+                        envelope_type: "CI_STATUS",
+                        priority: "NORMAL",
+                        recipient: safe_recipient.clone(),
+                        subscription_id: sub.id.clone(),
+                        kind: "pr",
+                        target: safe_pr.clone(),
+                        repo: sub.repo.clone(),
+                        state: "success",
+                        head_sha: probe_res.head_sha.clone(),
+                        asset_count: 0,
+                        url: "",
+                        summary: probe_res.summary.clone(),
+                        epoch_sec: now_sec,
+                    }
+                    let alert_path = ciw_write_alert_envelope(cfg.inbox_dir, safe_recipient, fname, env)?
+                    alert_paths.push(alert_path)
+                    notifications_pushed = notifications_pushed + 1
+                    events.push("[CI_GREEN]:pr:$safe_pr")
+                    let nudge_msg = "[CI_GREEN] PR #$safe_pr is green (${probe_res.summary})"
+                    if ConnectRpcNudge.send_nudge(safe_recipient, nudge_msg) {
+                        nudges_sent = nudges_sent + 1
+                    }
+                    sub.last_notified_state = "success"
+                } else {
+                    deduped_suppressed = deduped_suppressed + 1
+                }
+            } else if probe_res.state == "failure" {
+                let should_notify = sub.last_notified_state != "failure" || sha_changed
+                if should_notify {
+                    let fname = "ci_failed_pr_$safe_pr.json"
+                    let env = CiNotificationEnvelope {
+                        event_tag: "[CI_FAILED]",
+                        envelope_type: "CI_STATUS",
+                        priority: "URGENT",
+                        recipient: safe_recipient.clone(),
+                        subscription_id: sub.id.clone(),
+                        kind: "pr",
+                        target: safe_pr.clone(),
+                        repo: sub.repo.clone(),
+                        state: "failure",
+                        head_sha: probe_res.head_sha.clone(),
+                        asset_count: 0,
+                        url: "",
+                        summary: probe_res.summary.clone(),
+                        epoch_sec: now_sec,
+                    }
+                    let alert_path = ciw_write_alert_envelope(cfg.inbox_dir, safe_recipient, fname, env)?
+                    alert_paths.push(alert_path)
+                    notifications_pushed = notifications_pushed + 1
+                    events.push("[CI_FAILED]:pr:$safe_pr")
+                    let nudge_msg = "[CI_FAILED] PR #$safe_pr failed (${probe_res.summary})"
+                    if ConnectRpcNudge.send_nudge(safe_recipient, nudge_msg) {
+                        nudges_sent = nudges_sent + 1
+                    }
+                    sub.last_notified_state = "failure"
+                } else {
+                    deduped_suppressed = deduped_suppressed + 1
+                }
+            }
+
+            sub.last_state = probe_res.state.clone()
+            if probe_res.head_sha != "" {
+                sub.last_head_sha = probe_res.head_sha.clone()
+            }
+            sub.updated_epoch = now_sec
+            updated_subs.push(sub)
+        } else if sub.kind == "release" {
+            let safe_tag = ciw_sanitize_tag(sub.target)?
+            let probe_res = try {
+                GhWatcher.check_release_tag(sub.repo.clone(), safe_tag)?
+            } catch {
+                CiWatchError.Io { .. } | CiWatchError.Parse { .. } | CiWatchError.ProbeFailed { .. } | CiWatchError.InvalidTarget { .. } => {
+                    let next_interval = ciw_double_backoff(sub.poll_interval_sec, safe_base, safe_max)
+                    sub.poll_interval_sec = next_interval
+                    sub.next_poll_epoch = now_sec + next_interval
+                    sub.consecutive_unchanged = sub.consecutive_unchanged + 1
+                    sub.updated_epoch = now_sec
+                    events.push("probe_error:release:$safe_tag")
+                    updated_subs.push(sub)
+                    continue
+                },
+            }
+
+            let rel_state = if probe_res.published && !probe_res.is_draft && probe_res.asset_count > 0 {
+                "published"
+            } else if probe_res.is_draft {
+                "draft"
+            } else {
+                "pending"
+            }
+
+            if rel_state != sub.last_state {
+                sub.consecutive_unchanged = 0
+                sub.poll_interval_sec = safe_base
+                sub.next_poll_epoch = now_sec + safe_base
+            } else {
+                sub.consecutive_unchanged = sub.consecutive_unchanged + 1
+                let next_interval = ciw_double_backoff(sub.poll_interval_sec, safe_base, safe_max)
+                sub.poll_interval_sec = next_interval
+                sub.next_poll_epoch = now_sec + next_interval
+            }
+
+            if rel_state == "published" {
+                if sub.last_notified_state != "published" {
+                    let fname = "release_published_$safe_tag.json"
+                    let summary = "release $safe_tag published with ${probe_res.asset_count} assets"
+                    let env = CiNotificationEnvelope {
+                        event_tag: "[RELEASE_PUBLISHED]",
+                        envelope_type: "RELEASE_STATUS",
+                        priority: "NORMAL",
+                        recipient: safe_recipient.clone(),
+                        subscription_id: sub.id.clone(),
+                        kind: "release",
+                        target: safe_tag.clone(),
+                        repo: sub.repo.clone(),
+                        state: "published",
+                        head_sha: "",
+                        asset_count: probe_res.asset_count,
+                        url: probe_res.url.clone(),
+                        summary: summary.clone(),
+                        epoch_sec: now_sec,
+                    }
+                    let alert_path = ciw_write_alert_envelope(cfg.inbox_dir, safe_recipient, fname, env)?
+                    alert_paths.push(alert_path)
+                    notifications_pushed = notifications_pushed + 1
+                    events.push("[RELEASE_PUBLISHED]:release:$safe_tag")
+                    let nudge_msg = "[RELEASE_PUBLISHED] $summary"
+                    if ConnectRpcNudge.send_nudge(safe_recipient, nudge_msg) {
+                        nudges_sent = nudges_sent + 1
+                    }
+                    sub.last_notified_state = "published"
+                    sub.active = false
+                } else {
+                    deduped_suppressed = deduped_suppressed + 1
+                }
+            }
+
+            sub.last_state = rel_state
+            sub.updated_epoch = now_sec
+            updated_subs.push(sub)
+        } else {
+            updated_subs.push(sub)
+        }
+    }
+
+    watch_save_subscriptions(cfg.subscriptions_path, updated_subs)?
+
+    CiWatchTickReceipt {
+        ok: true,
+        checked_count,
+        skipped_backoff_count,
+        notifications_pushed,
+        nudges_sent,
+        deduped_suppressed,
+        alert_paths,
+        events,
+    }
+}

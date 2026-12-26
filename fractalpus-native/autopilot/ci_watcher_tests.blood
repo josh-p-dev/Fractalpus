@@ -1,0 +1,913 @@
+namespace autopilot
+
+priv fn ciw_test_write_str(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+priv fn ciw_test_read_str(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn ciw_test_append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let exists = std.sys.Fs.exists(path)?
+    let existing = if exists {
+        std.sys.Fs.read_text(path)?
+    } else {
+        ""
+    }
+    let next = if existing == "" {
+        line.clone()
+    } else {
+        "$existing\n$line"
+    }
+    ciw_test_write_str(path, next)?
+}
+
+priv fn ciw_test_count_lines(path: str) -> u64 needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return 0
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return 0,
+        std.Malformed { .. } => return 0,
+    }
+    let trimmed = text.trim()
+    if trimmed == "" {
+        return 0
+    }
+    trimmed.lines().len()
+}
+
+priv fn ciw_test_has_error_pr(res: Result<CiWatchSubscription, CiWatchError>) -> bool {
+    match res {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn ciw_test_has_error_slug(res: Result<str, CiWatchError>) -> bool {
+    match res {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn ciw_test_has_error_subs(res: Result<Vec<CiWatchSubscription>, CiWatchError>) -> bool {
+    match res {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn ciw_test_make_pr_result(state: str, head_sha: str) -> CiProbeResult {
+    let passed: u64 = if state == "success" { 2 } else { 0 }
+    let failed: u64 = if state == "failure" { 1 } else { 0 }
+    let pending: u64 = if state == "in_progress" || state == "pending" { 1 } else { 0 }
+    let failed_names: Vec<str> = Vec.new()
+    if state == "failure" {
+        failed_names.push("ci/build")
+    }
+    CiProbeResult {
+        state: state.clone(),
+        head_sha: head_sha.clone(),
+        passed_count: passed,
+        failed_count: failed,
+        pending_count: pending,
+        failed_names,
+        summary: "state=$state pass=$passed fail=$failed pending=$pending",
+    }
+}
+
+// Deterministic GhWatcher layers for Test 2, 3, 4, 5
+priv layer GhPrInProgressSha1: GhWatcher {
+    fn check_pr_ci(_repo: str, _pr_number: str) -> CiProbeResult fails { CiWatchError } {
+        ciw_test_make_pr_result("in_progress", "sha-1")
+    }
+    fn check_release_tag(_repo: str, tag: str) -> ReleaseProbeResult fails { CiWatchError } {
+        ReleaseProbeResult { published: false, is_draft: true, asset_count: 0, url: "", tag: tag.clone() }
+    }
+}
+
+priv layer GhPrSuccessSha1: GhWatcher {
+    fn check_pr_ci(_repo: str, _pr_number: str) -> CiProbeResult fails { CiWatchError } {
+        ciw_test_make_pr_result("success", "sha-1")
+    }
+    fn check_release_tag(_repo: str, tag: str) -> ReleaseProbeResult fails { CiWatchError } {
+        ReleaseProbeResult { published: false, is_draft: true, asset_count: 0, url: "", tag: tag.clone() }
+    }
+}
+
+priv layer GhPrSuccessSha2: GhWatcher {
+    fn check_pr_ci(_repo: str, _pr_number: str) -> CiProbeResult fails { CiWatchError } {
+        ciw_test_make_pr_result("success", "sha-2")
+    }
+    fn check_release_tag(_repo: str, tag: str) -> ReleaseProbeResult fails { CiWatchError } {
+        ReleaseProbeResult { published: false, is_draft: true, asset_count: 0, url: "", tag: tag.clone() }
+    }
+}
+
+priv layer GhPrFailureSha1: GhWatcher {
+    fn check_pr_ci(_repo: str, _pr_number: str) -> CiProbeResult fails { CiWatchError } {
+        ciw_test_make_pr_result("failure", "sha-fail-1")
+    }
+    fn check_release_tag(_repo: str, tag: str) -> ReleaseProbeResult fails { CiWatchError } {
+        ReleaseProbeResult { published: false, is_draft: true, asset_count: 0, url: "", tag: tag.clone() }
+    }
+}
+
+priv layer GhReleaseDraft: GhWatcher {
+    fn check_pr_ci(_repo: str, _pr_number: str) -> CiProbeResult fails { CiWatchError } {
+        ciw_test_make_pr_result("pending", "")
+    }
+    fn check_release_tag(_repo: str, tag: str) -> ReleaseProbeResult fails { CiWatchError } {
+        ReleaseProbeResult { published: false, is_draft: true, asset_count: 0, url: "", tag: tag.clone() }
+    }
+}
+
+priv layer GhReleasePublished: GhWatcher {
+    fn check_pr_ci(_repo: str, _pr_number: str) -> CiProbeResult fails { CiWatchError } {
+        ciw_test_make_pr_result("pending", "")
+    }
+    fn check_release_tag(_repo: str, tag: str) -> ReleaseProbeResult fails { CiWatchError } {
+        ReleaseProbeResult {
+            published: true,
+            is_draft: false,
+            asset_count: 3,
+            url: "https://github.com/josh-p-dev/Fractalpus/releases/tag/$tag",
+            tag: tag.clone(),
+        }
+    }
+}
+
+priv layer NudgeFileRecorder(log_path: str): ConnectRpcNudge needs { std.sys.Fs } {
+    fn send_nudge(recipient: str, message_text: str) -> bool {
+        try {
+            ciw_test_append_line(log_path, "$recipient|$message_text")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+    }
+}
+
+priv fn ciw_test_env_lookup(ls_addr: str, csrf_token: str, bus_dir: str, name: str) -> std.Option<str> {
+    if name == "ANTIGRAVITY_LS_ADDRESS" {
+        .Some(ls_addr.clone())
+    } else if name == "ANTIGRAVITY_CSRF_TOKEN" {
+        .Some(csrf_token.clone())
+    } else if name == "FRACTALPUS_BUS_DIRECTORY" {
+        .Some(bus_dir.clone())
+    } else {
+        .None
+    }
+}
+
+priv layer CiwTestEnv(ls_addr: str, csrf_token: str, bus_dir: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        ciw_test_env_lookup(ls_addr, csrf_token, bus_dir, name)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        match ciw_test_env_lookup(ls_addr, csrf_token, bus_dir, name) {
+            .Some(v) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str(v)
+                .Some(b)
+            },
+            .None => .None,
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        Vec.new()
+    }
+    fn arg(_i: u64) -> std.Option<str> {
+        .None
+    }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> {
+        .None
+    }
+    fn hostname() -> str fails { std.sys.IoError } {
+        "localhost"
+    }
+}
+
+// =========================================================================
+// Test 1: subscription roundtrip persistence + corrupt JSON validation
+// =========================================================================
+test "ciw 1 subscription register load remove roundtrip and corrupt json rejection" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ciw_test_roundtrip") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let subs_path = std.path.join(base, "ci_subs.json")
+
+        let pr_sub = watch_register_pr(subs_path, "2533", "@ciw-tests", "josh-p-dev/Fractalpus", 1700000000) catch {
+            _ => { assert false; return }
+        }
+        assert pr_sub.id == "pr:2533:ciw-tests"
+        assert pr_sub.kind == "pr"
+        assert pr_sub.target == "2533"
+        assert pr_sub.notify == "ciw-tests"
+        assert pr_sub.repo == "josh-p-dev/Fractalpus"
+        assert pr_sub.active
+
+        let rel_sub = watch_register_release(subs_path, "v1.2.3", "@l0", "josh-p-dev/Fractalpus", 1700000005) catch {
+            _ => { assert false; return }
+        }
+        assert rel_sub.id == "release:v1.2.3:l0"
+        assert rel_sub.kind == "release"
+        assert rel_sub.target == "v1.2.3"
+        assert rel_sub.notify == "l0"
+        assert rel_sub.active
+
+        let loaded = watch_load_subscriptions(subs_path) catch {
+            _ => { assert false; return }
+        }
+        assert loaded.len() == 2
+        assert loaded[0].id == "pr:2533:ciw-tests"
+        assert loaded[1].id == "release:v1.2.3:l0"
+
+        let removed1 = watch_remove(subs_path, "pr:2533:ciw-tests") catch {
+            _ => { assert false; return }
+        }
+        assert removed1
+
+        let removed2 = watch_remove(subs_path, "pr:2533:ciw-tests") catch {
+            _ => { assert false; return }
+        }
+        assert !removed2
+
+        let remaining = watch_load_subscriptions(subs_path) catch {
+            _ => { assert false; return }
+        }
+        assert remaining.len() == 1
+        assert remaining[0].id == "release:v1.2.3:l0"
+
+        // Corrupt JSON must fail cleanly
+        let bad_syntax = std.path.join(base, "bad_syntax.json")
+        ciw_test_write_str(bad_syntax, "{not-valid-json") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert ciw_test_has_error_subs(try watch_load_subscriptions(bad_syntax))
+
+        // Invalid schema (missing required fields / empty id) must fail via SecureMap validation
+        let bad_schema = std.path.join(base, "bad_schema.json")
+        ciw_test_write_str(bad_schema, "[{\"id\":\"\"}]") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert ciw_test_has_error_subs(try watch_load_subscriptions(bad_schema))
+
+        // Non-array JSON must fail cleanly
+        let bad_root = std.path.join(base, "bad_root.json")
+        ciw_test_write_str(bad_root, "{\"id\":\"pr:1:a\"}") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert ciw_test_has_error_subs(try watch_load_subscriptions(bad_root))
+
+        // Traversal repo inside persisted JSON must fail via SecureMap validation
+        let bad_repo = std.path.join(base, "bad_repo.json")
+        ciw_test_write_str(
+            bad_repo,
+            "[{\"id\":\"pr:1:a\",\"kind\":\"pr\",\"target\":\"1\",\"repo\":\"josh/../evil\",\"notify\":\"a\",\"last_state\":\"pending\",\"last_notified_state\":\"\",\"last_head_sha\":\"\",\"poll_interval_sec\":15,\"next_poll_epoch\":0,\"consecutive_unchanged\":0,\"active\":true,\"created_epoch\":0,\"updated_epoch\":0}]"
+        ) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert ciw_test_has_error_subs(try watch_load_subscriptions(bad_repo))
+    }
+}
+
+// =========================================================================
+// Test 2: PR in_progress -> success, dedupe, new head_sha re-notifies
+// =========================================================================
+test "ciw 2 pr in_progress to success emits single ci_green dedupes and renotifies on new sha" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ciw_test_pr_green") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let subs_path = std.path.join(base, "subs.json")
+        let inbox_dir = std.path.join(base, "inbox")
+        let nudge_log = std.path.join(base, "nudges.log")
+
+        let cfg = CiWatcherConfig {
+            subscriptions_path: subs_path.clone(),
+            inbox_dir: inbox_dir.clone(),
+            base_interval_sec: 15,
+            max_interval_sec: 120,
+        }
+
+        let _ = watch_register_pr(subs_path, "2533", "@l2", "josh-p-dev/Fractalpus", 1000) catch {
+            _ => { assert false; return }
+        }
+
+        // Tick 1: in_progress (sha-1) -> no notification
+        let r1 = provide { GhPrInProgressSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1000) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r1.ok
+        assert r1.checked_count == 1
+        assert r1.notifications_pushed == 0
+        assert r1.nudges_sent == 0
+        assert ciw_test_count_lines(nudge_log) == 0
+
+        // Tick 2: success (sha-1) -> single [CI_GREEN] + nudge
+        let r2 = provide { GhPrSuccessSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1015) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r2.ok
+        assert r2.checked_count == 1
+        assert r2.notifications_pushed == 1
+        assert r2.nudges_sent == 1
+        assert r2.deduped_suppressed == 0
+        assert r2.alert_paths.len() == 1
+        assert ciw_test_count_lines(nudge_log) == 1
+
+        let env_text = ciw_test_read_str(r2.alert_paths[0]) catch {
+            _ => { assert false; return }
+        }
+        assert std.text.contains(env_text, "[CI_GREEN]")
+        assert std.text.contains(env_text, "\"head_sha\":\"sha-1\"")
+        assert std.text.contains(env_text, "\"state\":\"success\"")
+
+        // Tick 3: repeated success (sha-1) -> suppressed, 0 notifications
+        let r3 = provide { GhPrSuccessSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1030) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r3.ok
+        assert r3.checked_count == 1
+        assert r3.notifications_pushed == 0
+        assert r3.nudges_sent == 0
+        assert r3.deduped_suppressed >= 1
+        assert ciw_test_count_lines(nudge_log) == 1
+
+        // Tick 4: new head_sha (sha-2) at 1060 (backoff doubled from 15->30 on tick 3) -> fresh notification
+        let r4 = provide { GhPrSuccessSha2, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1060) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r4.ok
+        assert r4.checked_count == 1
+        assert r4.notifications_pushed == 1
+        assert r4.nudges_sent == 1
+        assert r4.deduped_suppressed == 0
+        assert ciw_test_count_lines(nudge_log) == 2
+
+        let env_text2 = ciw_test_read_str(r4.alert_paths[0]) catch {
+            _ => { assert false; return }
+        }
+        assert std.text.contains(env_text2, "[CI_GREEN]")
+        assert std.text.contains(env_text2, "\"head_sha\":\"sha-2\"")
+    }
+}
+
+// =========================================================================
+// Test 3: PR in_progress -> failure + dedupe
+// =========================================================================
+test "ciw 3 pr in_progress to failure emits single ci_failed and dedupes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ciw_test_pr_fail") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let subs_path = std.path.join(base, "subs.json")
+        let inbox_dir = std.path.join(base, "inbox")
+        let nudge_log = std.path.join(base, "nudges.log")
+
+        let cfg = CiWatcherConfig {
+            subscriptions_path: subs_path.clone(),
+            inbox_dir: inbox_dir.clone(),
+            base_interval_sec: 15,
+            max_interval_sec: 120,
+        }
+
+        let _ = watch_register_pr(subs_path, "999", "@dev", "josh-p-dev/Fractalpus", 2000) catch {
+            _ => { assert false; return }
+        }
+
+        let r1 = provide { GhPrInProgressSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 2000) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r1.ok
+        assert r1.notifications_pushed == 0
+
+        let r2 = provide { GhPrFailureSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 2015) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r2.ok
+        assert r2.notifications_pushed == 1
+        assert r2.nudges_sent == 1
+        assert r2.alert_paths.len() == 1
+
+        let env_text = ciw_test_read_str(r2.alert_paths[0]) catch {
+            _ => { assert false; return }
+        }
+        assert std.text.contains(env_text, "[CI_FAILED]")
+        assert std.text.contains(env_text, "\"priority\":\"URGENT\"")
+        assert std.text.contains(env_text, "\"state\":\"failure\"")
+
+        let r3 = provide { GhPrFailureSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 2030) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r3.ok
+        assert r3.notifications_pushed == 0
+        assert r3.nudges_sent == 0
+        assert r3.deduped_suppressed >= 1
+        assert ciw_test_count_lines(nudge_log) == 1
+    }
+}
+
+// =========================================================================
+// Test 4: Release draft/0 assets -> published with assets sets active=false
+// =========================================================================
+test "ciw 4 release draft to published emits single alert deactivates and dedupes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ciw_test_release") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let subs_path = std.path.join(base, "subs.json")
+        let inbox_dir = std.path.join(base, "inbox")
+        let nudge_log = std.path.join(base, "nudges.log")
+
+        let cfg = CiWatcherConfig {
+            subscriptions_path: subs_path.clone(),
+            inbox_dir: inbox_dir.clone(),
+            base_interval_sec: 15,
+            max_interval_sec: 120,
+        }
+
+        let _ = watch_register_release(subs_path, "v0.9.0", "@l0", "josh-p-dev/Fractalpus", 3000) catch {
+            _ => { assert false; return }
+        }
+
+        // Tick 1: draft with 0 assets -> stays active, 0 notifications
+        let r1 = provide { GhReleaseDraft, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 3000) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r1.ok
+        assert r1.notifications_pushed == 0
+        assert r1.nudges_sent == 0
+        let subs_after_1 = watch_load_subscriptions(subs_path) catch {
+            _ => { assert false; return }
+        }
+        assert subs_after_1[0].active
+        assert subs_after_1[0].last_state == "draft"
+
+        // Tick 2: published with 3 assets -> single [RELEASE_PUBLISHED], active=false
+        let r2 = provide { GhReleasePublished, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 3015) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r2.ok
+        assert r2.notifications_pushed == 1
+        assert r2.nudges_sent == 1
+        assert r2.alert_paths.len() == 1
+
+        let env_text = ciw_test_read_str(r2.alert_paths[0]) catch {
+            _ => { assert false; return }
+        }
+        assert std.text.contains(env_text, "[RELEASE_PUBLISHED]")
+        assert std.text.contains(env_text, "\"asset_count\":3")
+        assert std.text.contains(env_text, "\"state\":\"published\"")
+
+        let subs_after_2 = watch_load_subscriptions(subs_path) catch {
+            _ => { assert false; return }
+        }
+        assert !subs_after_2[0].active
+        assert subs_after_2[0].last_notified_state == "published"
+
+        // Tick 3: inactive subscription is skipped -> 0 checks, 0 duplicate alerts
+        let r3 = provide { GhReleasePublished, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 3100) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r3.ok
+        assert r3.checked_count == 0
+        assert r3.notifications_pushed == 0
+        assert r3.nudges_sent == 0
+        assert ciw_test_count_lines(nudge_log) == 1
+    }
+}
+
+// =========================================================================
+// Test 5: Adaptive backoff skipping, doubling up to max, reset on transition
+// =========================================================================
+test "ciw 5 adaptive backoff skips doubles to max and resets on transition" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ciw_test_backoff") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let subs_path = std.path.join(base, "subs.json")
+        let inbox_dir = std.path.join(base, "inbox")
+        let nudge_log = std.path.join(base, "nudges.log")
+
+        let cfg = CiWatcherConfig {
+            subscriptions_path: subs_path.clone(),
+            inbox_dir: inbox_dir.clone(),
+            base_interval_sec: 10,
+            max_interval_sec: 30,
+        }
+
+        let _ = watch_register_pr(subs_path, "77", "@ciw", "josh-p-dev/Fractalpus", 1000) catch {
+            _ => { assert false; return }
+        }
+
+        // Tick 1 at t=1000: pending -> in_progress resets interval to base (10), next=1010
+        let r1 = provide { GhPrInProgressSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1000) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r1.checked_count == 1
+        let s1 = watch_load_subscriptions(subs_path) catch { _ => { assert false; return } }
+        assert s1[0].poll_interval_sec == 10
+        assert s1[0].next_poll_epoch == 1010
+        assert s1[0].consecutive_unchanged == 0
+
+        // Tick 2 at t=1005 (< 1010): skipped by backoff
+        let r2 = provide { GhPrInProgressSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1005) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r2.checked_count == 0
+        assert r2.skipped_backoff_count >= 1
+
+        // Tick 3 at t=1010: unchanged -> doubles 10 -> 20, next=1030
+        let r3 = provide { GhPrInProgressSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1010) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r3.checked_count == 1
+        let s3 = watch_load_subscriptions(subs_path) catch { _ => { assert false; return } }
+        assert s3[0].poll_interval_sec == 20
+        assert s3[0].next_poll_epoch == 1030
+        assert s3[0].consecutive_unchanged == 1
+
+        // Tick 4 at t=1020 (< 1030): skipped by backoff
+        let r4 = provide { GhPrInProgressSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1020) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r4.checked_count == 0
+        assert r4.skipped_backoff_count >= 1
+
+        // Tick 5 at t=1030: unchanged -> doubles capped at max_interval_sec (30), next=1060
+        let r5 = provide { GhPrInProgressSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1030) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r5.checked_count == 1
+        let s5 = watch_load_subscriptions(subs_path) catch { _ => { assert false; return } }
+        assert s5[0].poll_interval_sec == 30
+        assert s5[0].next_poll_epoch == 1060
+        assert s5[0].consecutive_unchanged == 2
+
+        // Tick 6 at t=1060: still unchanged -> remains capped at 30, next=1090
+        let r6 = provide { GhPrInProgressSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1060) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r6.checked_count == 1
+        let s6 = watch_load_subscriptions(subs_path) catch { _ => { assert false; return } }
+        assert s6[0].poll_interval_sec == 30
+        assert s6[0].next_poll_epoch == 1090
+        assert s6[0].consecutive_unchanged == 3
+
+        // Tick 7 at t=1090: transition in_progress -> success resets to base (10), next=1100
+        let r7 = provide { GhPrSuccessSha1, NudgeFileRecorder(nudge_log) } {
+            run_ci_watcher_tick(cfg, 1090) catch {
+                _ => { assert false; return }
+            }
+        }
+        assert r7.checked_count == 1
+        assert r7.notifications_pushed == 1
+        let s7 = watch_load_subscriptions(subs_path) catch { _ => { assert false; return } }
+        assert s7[0].poll_interval_sec == 10
+        assert s7[0].next_poll_epoch == 1100
+        assert s7[0].consecutive_unchanged == 0
+    }
+}
+
+// =========================================================================
+// Test 6: Sanitization rejects unsafe slugs/repos + dual PR JSON parsing
+// =========================================================================
+test "ciw 6 sanitization and dual pr json parsing" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ciw_test_sanitize") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let subs_path = std.path.join(td.path(), "subs.json")
+
+        // Rejected recipient slugs
+        let bad_slugs = ["../../etc", "foo:bar", "CON", "NUL", "COM1", "", "   ", "bad slug", "CON.txt"]
+        for i in 0u64..bad_slugs.len() {
+            assert ciw_test_has_error_slug(try sanitize_recipient_slug(bad_slugs[i]))
+        }
+
+        // Rejected repos (leading '-', '..', traversal)
+        assert ciw_test_has_error_pr(try watch_register_pr(subs_path, "1", "@ok", "-leading-dash/repo", 100))
+        assert ciw_test_has_error_pr(try watch_register_pr(subs_path, "1", "@ok", "..", 100))
+        assert ciw_test_has_error_pr(try watch_register_pr(subs_path, "1", "@ok", "org/../repo", 100))
+
+        // Rejected release tags
+        assert ciw_test_has_error_pr(try watch_register_release(subs_path, "../../etc", "@ok", "org/repo", 100))
+        assert ciw_test_has_error_pr(try watch_register_release(subs_path, "CON", "@ok", "org/repo", 100))
+        assert ciw_test_has_error_pr(try watch_register_release(subs_path, "foo:bar", "@ok", "org/repo", 100))
+        assert ciw_test_has_error_pr(try watch_register_release(subs_path, "", "@ok", "org/repo", 100))
+
+        // Format A: gh pr checks --json
+        let p_pass = parse_pr_checks_json(
+            "[{\"name\":\"build\",\"bucket\":\"pass\",\"state\":\"SUCCESS\"},{\"name\":\"lint\",\"bucket\":\"pass\",\"state\":\"SUCCESS\"}]",
+            "abc123"
+        ) catch { _ => { assert false; return } }
+        assert p_pass.state == "success"
+        assert p_pass.passed_count == 2
+        assert p_pass.failed_count == 0
+        assert p_pass.pending_count == 0
+        assert p_pass.head_sha == "abc123"
+
+        let p_fail = parse_pr_checks_json(
+            "[{\"name\":\"build\",\"bucket\":\"pass\",\"state\":\"SUCCESS\"},{\"name\":\"test\",\"bucket\":\"fail\",\"state\":\"FAILURE\"}]",
+            "def456"
+        ) catch { _ => { assert false; return } }
+        assert p_fail.state == "failure"
+        assert p_fail.failed_count == 1
+        assert p_fail.failed_names.len() == 1
+        assert p_fail.failed_names[0] == "test"
+
+        let p_running = parse_pr_checks_json(
+            "[{\"name\":\"build\",\"bucket\":\"pending\",\"state\":\"PENDING\"}]",
+            "ghi789"
+        ) catch { _ => { assert false; return } }
+        assert p_running.state == "in_progress"
+        assert p_running.pending_count == 1
+
+        // Format B: gh run list --json
+        let r_running = parse_pr_checks_json(
+            "[{\"workflowName\":\"CI\",\"status\":\"in_progress\",\"conclusion\":\"\",\"headSha\":\"runsha1\"}]",
+            ""
+        ) catch { _ => { assert false; return } }
+        assert r_running.state == "in_progress"
+        assert r_running.pending_count == 1
+        assert r_running.head_sha == "runsha1"
+
+        let r_ok = parse_pr_checks_json(
+            "[{\"workflowName\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"headSha\":\"runsha2\"}]",
+            ""
+        ) catch { _ => { assert false; return } }
+        assert r_ok.state == "success"
+        assert r_ok.passed_count == 1
+        assert r_ok.head_sha == "runsha2"
+
+        let r_fail = parse_pr_checks_json(
+            "[{\"workflowName\":\"CI\",\"status\":\"completed\",\"conclusion\":\"failure\",\"headSha\":\"runsha3\"}]",
+            ""
+        ) catch { _ => { assert false; return } }
+        assert r_fail.state == "failure"
+        assert r_fail.failed_count == 1
+        assert r_fail.head_sha == "runsha3"
+    }
+}
+
+// =========================================================================
+// Test 7: ConnectRpcNudge.Loopback over real ephemeral TCP listener
+// =========================================================================
+test "ciw 7 connectrpc loopback verifies csrf header protocol and handle resolution" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ciw_test_loopback") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let bus_dir = std.path.join(base, "bus_directory.json")
+        let missing_dir = std.path.join(base, "missing_bus_directory.json")
+
+        ciw_test_write_str(
+            bus_dir,
+            "{\"cos\":\"conv-cos-123\",\"roles\":{\"@l0\":{\"conversation_id\":\"conv-l0-456\"}},\"entries\":{\"@cos-3\":{\"conversation_id\":\"conv-cos3-789\"}}}"
+        ) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+
+        // Verify handle resolution + fallback when absent
+        let resolved_cos = resolve_recipient_conversation_id(bus_dir, "@cos") catch {
+            _ => { assert false; return }
+        }
+        assert resolved_cos == "conv-cos-123"
+
+        let resolved_l0 = resolve_recipient_conversation_id(bus_dir, "@l0") catch {
+            _ => { assert false; return }
+        }
+        assert resolved_l0 == "conv-l0-456"
+
+        let resolved_cos3 = resolve_recipient_conversation_id(bus_dir, "@cos-3") catch {
+            _ => { assert false; return }
+        }
+        assert resolved_cos3 == "conv-cos3-789"
+
+        let fallback_cos = resolve_recipient_conversation_id(missing_dir, "@cos") catch {
+            _ => { assert false; return }
+        }
+        assert fallback_cos == "cos"
+
+        // Bind real ephemeral loopback TCP listener
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { backlog: 4 },
+        ) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let ls_addr = "127.0.0.1:$port"
+        let csrf_token = "test-csrf-token-42"
+
+        let (sent_ok, captured_req) = provide { std.tasks.PoolTasks } {
+            scope {
+                let server_task = fork {
+                    let client_opt: Option<std.os.Fd> = try {
+                        Option.Some(std.sys.Net.accept(listener)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    match client_opt {
+                        .Some(client) => {
+                            let req_buf = std.bytes.Bytes.new()
+                            let _ = try {
+                                std.sys.Net.recv_upto(client, mut req_buf, 4096)?
+                            } catch {
+                                std.sys.IoError { .. } => 0,
+                            }
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                            let wrote_resp = try {
+                                std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            std.sys.Net.close_quiet(move client)
+                            if wrote_resp {
+                                std.text.from_utf8_lossy(req_buf.view_of())
+                            } else {
+                                ""
+                            }
+                        },
+                        .None => "",
+                    }
+                }
+
+                let ok = provide { CiwTestEnv(ls_addr, csrf_token, bus_dir), ConnectRpcNudge.Loopback } {
+                    ConnectRpcNudge.send_nudge("@cos", "hello ciw loopback")
+                }
+                let req = std.tasks.Task.join_ok(move server_task)
+                (ok, req)
+            }
+        }
+
+        assert sent_ok
+        assert std.text.contains(captured_req, "x-antigravity-csrf-token: test-csrf-token-42")
+        assert !std.text.contains(captured_req, "X-Codeium-Csrf-Token")
+        assert std.text.contains(captured_req, "Connect-Protocol-Version: 1")
+        assert std.text.contains(captured_req, "\"cascadeId\":\"conv-cos-123\"")
+    }
+}
+
+// =========================================================================
+// Test 8: scanner.blood per-recipient RED-zone alerts + traversal + protection
+// =========================================================================
+test "ciw 8 scanner red zone alerts dedupe sanitize and protect waiting parents" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_ciw_test_scanner_rz") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "nudge_state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        // Waiting parent (should stay protected with false_reaps == 0)
+        ciw_test_write_str(
+            std.path.join(shifts_dir, "01_parent.json"),
+            "{\"cid\":\"cid-parent\",\"parent_cid\":\"\",\"level\":\"L1\",\"role\":\"domain_lead\",\"status\":\"running\",\"run_state\":\"waiting\",\"active\":true,\"standing_by\":false,\"canceled\":false,\"silence_age_sec\":300}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Active child in RED zone (compactions=4)
+        ciw_test_write_str(
+            std.path.join(shifts_dir, "02_red_child.json"),
+            "{\"cid\":\"cid-red\",\"parent_cid\":\"cid-parent\",\"level\":\"L2\",\"role\":\"feature_coord\",\"status\":\"running\",\"run_state\":\"working\",\"active\":true,\"standing_by\":false,\"canceled\":false,\"silence_age_sec\":20,\"zone\":\"RED\",\"compactions\":4,\"steps\":410}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Unsafe traversal cid (must be rejected)
+        ciw_test_write_str(
+            std.path.join(shifts_dir, "03_bad_cid.json"),
+            "{\"cid\":\"../evil\",\"parent_cid\":\"cid-parent\",\"level\":\"L3\",\"role\":\"worker\",\"status\":\"running\",\"active\":true,\"zone\":\"RED\",\"compactions\":5}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Valid cid with reserved Windows parent_cid (recipient gets alert, parent skipped)
+        ciw_test_write_str(
+            std.path.join(shifts_dir, "04_bad_parent.json"),
+            "{\"cid\":\"cid-valid\",\"parent_cid\":\"CON\",\"level\":\"L3\",\"role\":\"worker\",\"status\":\"running\",\"active\":true,\"zone\":\"RED\",\"compactions\":5}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // First scan_red_zone_alerts
+        let rz1 = scan_red_zone_alerts(shifts_dir, inbox_dir, 1700000500, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rz1.ok
+        assert rz1.red_zone_detected == 3
+        assert rz1.alerts_emitted == 2
+        assert rz1.deduped_skipped == 0
+
+        let recip_alert = std.path.join(std.path.join(inbox_dir, "cid-red"), "red_zone_cid-red.json")
+        let parent_alert = std.path.join(std.path.join(inbox_dir, "cid-parent"), "red_zone_child_cid-red.json")
+        let valid_recip_alert = std.path.join(std.path.join(inbox_dir, "cid-valid"), "red_zone_cid-valid.json")
+        let bad_parent_dir = std.path.join(inbox_dir, "CON")
+        let escaped_file = std.path.join(base, "red_zone_evil.json")
+
+        let recip_exists = try { std.sys.Fs.exists(recip_alert)? } catch { std.sys.IoError { .. } => false }
+        let parent_exists = try { std.sys.Fs.exists(parent_alert)? } catch { std.sys.IoError { .. } => false }
+        let valid_exists = try { std.sys.Fs.exists(valid_recip_alert)? } catch { std.sys.IoError { .. } => false }
+        let bad_parent_exists = try { std.sys.Fs.exists(bad_parent_dir)? } catch { std.sys.IoError { .. } => false }
+        let escaped_exists = try { std.sys.Fs.exists(escaped_file)? } catch { std.sys.IoError { .. } => false }
+
+        assert recip_exists
+        assert parent_exists
+        assert valid_exists
+        assert !bad_parent_exists
+        assert !escaped_exists
+
+        let recip_json = ciw_test_read_str(recip_alert) catch { _ => { assert false; return } }
+        assert std.text.contains(recip_json, "\"envelope_type\":\"RED_ZONE_ALERT\"")
+        assert std.text.contains(recip_json, "[SHIFT_ROTATION_TRIGGER]")
+        assert std.text.contains(recip_json, "\"priority\":\"URGENT\"")
+
+        // Second scan_red_zone_alerts: 0 duplicate spam
+        let rz2 = scan_red_zone_alerts(shifts_dir, inbox_dir, 1700000510, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert rz2.ok
+        assert rz2.alerts_emitted == 0
+        assert rz2.deduped_skipped == 2
+
+        // scan_shifts: waiting parent stays protected (false_reaps == 0) and no duplicate RED_ZONE alerts
+        let sr = scan_shifts(shifts_dir, inbox_dir, 1700000520, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert sr.ok
+        assert sr.waiting_parents_protected == 1
+        assert sr.false_reaps == 0
+
+        let dup_rz_actions: u64 = 0
+        for i in 0u64..sr.actions.len() {
+            if sr.actions[i].action == "alert_red_zone_rotation" {
+                dup_rz_actions = dup_rz_actions + 1
+            }
+        }
+        assert dup_rz_actions == 0
+    }
+}

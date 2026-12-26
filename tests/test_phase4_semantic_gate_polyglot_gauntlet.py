@@ -976,7 +976,8 @@ def test_polyglot_disjoint_3way_conflict_gauntlet_case(tmp_path: Path, case: Gau
 
 
 def test_polyglot_disjoint_3way_conflict_gauntlet_aggregate(tmp_path: Path) -> None:
-    assert len(GAUNTLET_CASES) == 20
+    assert len(GAUNTLET_CASES) >= 20
+    assert {"python", "typescript", "rust", "go"}.issubset({c.lang for c in GAUNTLET_CASES})
     passed = 0
     failures: list[str] = []
     for case in GAUNTLET_CASES:

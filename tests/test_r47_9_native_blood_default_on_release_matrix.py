@@ -131,10 +131,10 @@ def test_workflow_exists_and_uses_minimal_permissions() -> None:
     # Top-level permissions must be read-only.
     assert wf.get("permissions") == {"contents": "read"}
 
-    # Triggers: tag push v* and workflow_dispatch with tag + publish_release inputs.
+    # Triggers: workflow_dispatch only (push tag trigger removed to prevent v* tag race with release.yml).
     on_block = wf.get("on") if "on" in wf else wf.get(True)
     assert isinstance(on_block, dict)
-    assert on_block["push"]["tags"] == ["v*"]
+    assert "push" not in on_block
     dispatch_inputs = on_block["workflow_dispatch"]["inputs"]
     assert "tag" in dispatch_inputs
     assert "publish_release" in dispatch_inputs

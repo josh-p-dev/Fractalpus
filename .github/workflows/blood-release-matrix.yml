@@ -1,9 +1,6 @@
 name: Native Blood Release Matrix
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:

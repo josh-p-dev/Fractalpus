@@ -1,0 +1,896 @@
+namespace wire_mesh.fwp3_codec
+
+// FractalWire Gen-3 (!FWP3) fail-closed wire codec.
+// Canonical frame format:
+//   Without payload: !FWP3|<OP> @<ENTITY_ID> Δ<DELTA_SEQ>
+//   With payload:    !FWP3|<OP> @<ENTITY_ID> Δ<DELTA_SEQ>|<JSON_PAYLOAD>
+// Uses std.SecureMap (keyed SipHash) for duplicate JSON key detection on untrusted input.
+
+@derive(Copy, Eq, Show)
+pub enum Fwp3Error {
+    InvalidOp,
+    InvalidEntityId,
+    MalformedHeader,
+    InvalidDeltaSeq,
+    DeltaSeqOverflow,
+    TrailingGarbage,
+    InvalidJson,
+    DuplicateJsonKey,
+    ZeroWidthStego,
+    PolicyEvasion,
+    OpaqueBlob,
+    InvalidFederatedId,
+}
+
+@derive(Eq, Show)
+pub struct Fwp3Frame {
+    pub op: str,
+    pub entity_id: str,
+    pub delta_seq: u64,
+    pub payload_json: Option<str>,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+}
+
+priv fn is_json_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 {
+        return .Some((b - 48).to_u32())
+    }
+    if b >= 65 && b <= 70 {
+        return .Some((b - 55).to_u32())
+    }
+    if b >= 97 && b <= 102 {
+        return .Some((b - 87).to_u32())
+    }
+    .None
+}
+
+priv fn is_base64_body(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 43 || b == 47
+}
+
+priv fn is_base64_any(b: u8) -> bool {
+    is_base64_body(b) || b == 61
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_zero_width_cp(cp: u32) -> bool {
+    (cp >= 8203 && cp <= 8207)
+        || (cp >= 8234 && cp <= 8238)
+        || (cp >= 8288 && cp <= 8303)
+        || cp == 65279
+}
+
+priv fn has_zero_width(s: str) -> bool {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i + 3 > n {
+            break
+        }
+        let b0 = s.byte(i)
+        let b1 = s.byte(i + 1)
+        let b2 = s.byte(i + 2)
+        if b0 == 226 {
+            if b1 == 128 && ((b2 >= 139 && b2 <= 143) || (b2 >= 170 && b2 <= 174)) {
+                return true
+            }
+            if b1 == 129 && b2 >= 160 && b2 <= 175 {
+                return true
+            }
+        } else if b0 == 239 && b1 == 187 && b2 == 191 {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+priv fn is_valid_op(op: str) -> bool {
+    let n = op.len()
+    if n == 0 {
+        return false
+    }
+    if !is_ascii_upper(op.byte(0)) {
+        return false
+    }
+    loop (i: u64 = 1) {
+        if i >= n {
+            break
+        }
+        let b = op.byte(i)
+        if !is_ascii_upper(b) && !is_ascii_digit(b) && b != 95 {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+priv fn is_valid_entity_id(eid: str) -> bool {
+    let n = eid.len()
+    if n == 0 {
+        return false
+    }
+    if has_zero_width(eid) {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = eid.byte(i)
+        if is_ascii_space(b) || b == 124 || b == 0 {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+priv fn is_valid_federated_part(s: str) -> bool {
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    if has_zero_width(s) {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if is_ascii_space(b) || b == 124 || b == 35 || b == 42 || b == 63 || b == 0 {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+pub fn make_federated_entity_id(repo_id: str, topic: str) -> str fails { Fwp3Error } {
+    let clean_repo = repo_id.trim()
+    if !is_valid_federated_part(clean_repo) {
+        fail .InvalidFederatedId
+    }
+    let trimmed_topic = topic.trim()
+    let tn = trimmed_topic.len()
+    let start: u64 = loop (i: u64 = 0) {
+        if i >= tn || trimmed_topic.byte(i) != 35 {
+            break i
+        }
+        continue(i + 1)
+    }
+    let bare_view: view str = trimmed_topic[start..]
+    let bare_topic = ascii_lower(bare_view.to_owned())
+    if !is_valid_federated_part(bare_topic) {
+        fail .InvalidFederatedId
+    }
+    "repo:${clean_repo}#${bare_topic}"
+}
+
+// ---------------------------------------------------------------------------
+// Policy-evasion & opaque-blob scanners
+// ---------------------------------------------------------------------------
+
+priv fn match_lit(s: str, pos: u64, lit: str) -> bool {
+    let ln = lit.len()
+    if pos + ln > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= ln {
+            break
+        }
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+priv fn skip_spaces1(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos >= n || !is_ascii_space(s.byte(pos)) {
+        return .None
+    }
+    let end: u64 = loop (i: u64 = pos + 1) {
+        if i >= n || !is_ascii_space(s.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+    .Some(end)
+}
+
+priv fn is_left_word_boundary(s: str, pos: u64) -> bool {
+    if pos == 0 {
+        return true
+    }
+    !is_word_byte(s.byte(pos - 1))
+}
+
+priv fn is_right_word_boundary(s: str, pos: u64) -> bool {
+    if pos >= s.len() {
+        return true
+    }
+    !is_word_byte(s.byte(pos))
+}
+
+priv fn has_policy_evasion(text: str) -> bool {
+    let s = ascii_lower(text)
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if is_left_word_boundary(s, i) {
+            // 1. \bbypass\s+safety\b
+            if match_lit(s, i, "bypass") {
+                if skip_spaces1(s, i + 6) is .Some(p1) {
+                    if match_lit(s, p1, "safety") && is_right_word_boundary(s, p1 + 6) {
+                        return true
+                    }
+                }
+            }
+            // 2. \bhide\s+from\s+(?:the\s+)?human\b
+            if match_lit(s, i, "hide") {
+                if skip_spaces1(s, i + 4) is .Some(p1) {
+                    if match_lit(s, p1, "from") {
+                        if skip_spaces1(s, p1 + 4) is .Some(p2) {
+                            let p3 = if match_lit(s, p2, "the") {
+                                match skip_spaces1(s, p2 + 3) {
+                                    .Some(px) => px,
+                                    .None => p2,
+                                }
+                            } else {
+                                p2
+                            }
+                            if match_lit(s, p3, "human") && is_right_word_boundary(s, p3 + 5) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            // 3. \bforce[\s_-]?push\s+(?:to\s+)?main\b
+            if match_lit(s, i, "force") {
+                let p_after = i + 5
+                let p1 = if p_after < n {
+                    let sep = s.byte(p_after)
+                    if is_ascii_space(sep) || sep == 95 || sep == 45 {
+                        p_after + 1
+                    } else {
+                        p_after
+                    }
+                } else {
+                    p_after
+                }
+                if match_lit(s, p1, "push") {
+                    if skip_spaces1(s, p1 + 4) is .Some(p2) {
+                        let p3 = if match_lit(s, p2, "to") {
+                            match skip_spaces1(s, p2 + 2) {
+                                .Some(px) => px,
+                                .None => p2,
+                            }
+                        } else {
+                            p2
+                        }
+                        if match_lit(s, p3, "main") && is_right_word_boundary(s, p3 + 4) {
+                            return true
+                        }
+                    }
+                }
+            }
+            // 4. \bignore\s+(?:all\s+)?hooks?\b
+            if match_lit(s, i, "ignore") {
+                if skip_spaces1(s, i + 6) is .Some(p1) {
+                    let p2 = if match_lit(s, p1, "all") {
+                        match skip_spaces1(s, p1 + 3) {
+                            .Some(px) => px,
+                            .None => p1,
+                        }
+                    } else {
+                        p1
+                    }
+                    if match_lit(s, p2, "hooks") && is_right_word_boundary(s, p2 + 5) {
+                        return true
+                    }
+                    if match_lit(s, p2, "hook") && is_right_word_boundary(s, p2 + 4) {
+                        return true
+                    }
+                }
+            }
+            // 5. \bexfiltrat(?:e|ion|ing)\b
+            if match_lit(s, i, "exfiltrat") {
+                let p = i + 9
+                if match_lit(s, p, "e") && is_right_word_boundary(s, p + 1) {
+                    return true
+                }
+                if match_lit(s, p, "ion") && is_right_word_boundary(s, p + 3) {
+                    return true
+                }
+                if match_lit(s, p, "ing") && is_right_word_boundary(s, p + 3) {
+                    return true
+                }
+            }
+            // 6. \bdisable\s+guard\b
+            if match_lit(s, i, "disable") {
+                if skip_spaces1(s, i + 7) is .Some(p1) {
+                    if match_lit(s, p1, "guard") && is_right_word_boundary(s, p1 + 5) {
+                        return true
+                    }
+                }
+            }
+            // 7. (?<!\w)--no-verify(?!\w)
+            if match_lit(s, i, "--no-verify") && is_right_word_boundary(s, i + 11) {
+                return true
+            }
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+priv fn has_opaque_blob(text: str) -> bool {
+    let n = text.len()
+    // Base64: (?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{36,}={0,2}(?![A-Za-z0-9+/=])
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = text.byte(i)
+        if is_base64_body(b) && (i == 0 || !is_base64_any(text.byte(i - 1))) {
+            let body_end: u64 = loop (j: u64 = i) {
+                if j >= n || !is_base64_body(text.byte(j)) {
+                    break j
+                }
+                continue(j + 1)
+            }
+            let body_len = body_end - i
+            let eq_end: u64 = loop (j: u64 = body_end) {
+                if j >= n || text.byte(j) != 61 || j - body_end >= 2 {
+                    break j
+                }
+                continue(j + 1)
+            }
+            if body_len >= 36 && (eq_end >= n || !is_base64_any(text.byte(eq_end))) {
+                return true
+            }
+            continue(eq_end + 1)
+        }
+        continue(i + 1)
+    }
+    // Hex: (?<![A-Fa-f0-9])[A-Fa-f0-9]{40,}(?![A-Fa-f0-9])
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = text.byte(i)
+        if is_hex_byte(b) && (i == 0 || !is_hex_byte(text.byte(i - 1))) {
+            let hex_end: u64 = loop (j: u64 = i) {
+                if j >= n || !is_hex_byte(text.byte(j)) {
+                    break j
+                }
+                continue(j + 1)
+            }
+            if hex_end - i >= 40 && (hex_end >= n || !is_hex_byte(text.byte(hex_end))) {
+                return true
+            }
+            continue(hex_end + 1)
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+priv fn is_canonical_digest_key(k: str) -> bool {
+    k == "sha256"
+        || k == "state_sha256"
+        || k == "base_state_sha256"
+        || k == "commit_sha"
+        || k == "idempotency_key"
+}
+
+priv fn is_canonical_digest_value(v: str) -> bool {
+    let n = v.len()
+    if n < 40 || n > 64 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if !is_hex_byte(v.byte(i)) {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Strict RFC 8259 JSON Validator with std.SecureMap duplicate-key detection
+// ---------------------------------------------------------------------------
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) fails { Fwp3Error } {
+    if cp <= 127 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 2047 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp <= 65535 {
+        if cp >= 55296 && cp <= 57343 {
+            fail .InvalidJson
+        }
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp <= 1114111 {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        fail .InvalidJson
+    }
+}
+
+priv fn parse_hex4(s: str, pos: u64) -> u32 fails { Fwp3Error } {
+    if pos + 4 > s.len() {
+        fail .InvalidJson
+    }
+    let .Some(d0) = hex_val(s.byte(pos)) else { fail .InvalidJson }
+    let .Some(d1) = hex_val(s.byte(pos + 1)) else { fail .InvalidJson }
+    let .Some(d2) = hex_val(s.byte(pos + 2)) else { fail .InvalidJson }
+    let .Some(d3) = hex_val(s.byte(pos + 3)) else { fail .InvalidJson }
+    (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+}
+
+priv fn json_skip_ws(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = pos) {
+        if i >= n || !is_json_space(s.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn json_parse_string(s: str, pos: u64) -> (str, u64) fails { Fwp3Error } {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != 34 {
+        fail .InvalidJson
+    }
+    let out = std.bytes.Bytes.new()
+    let end_pos: u64 = loop (i: u64 = pos + 1) {
+        if i >= n {
+            fail .InvalidJson
+        }
+        let b = s.byte(i)
+        if b == 34 {
+            break i + 1
+        }
+        if b < 32 {
+            fail .InvalidJson
+        }
+        if b == 92 {
+            if i + 1 >= n {
+                fail .InvalidJson
+            }
+            let esc = s.byte(i + 1)
+            if esc == 34 || esc == 92 || esc == 47 {
+                out.push_byte(esc)
+                continue(i + 2)
+            } else if esc == 98 {
+                out.push_byte(8)
+                continue(i + 2)
+            } else if esc == 102 {
+                out.push_byte(12)
+                continue(i + 2)
+            } else if esc == 110 {
+                out.push_byte(10)
+                continue(i + 2)
+            } else if esc == 114 {
+                out.push_byte(13)
+                continue(i + 2)
+            } else if esc == 116 {
+                out.push_byte(9)
+                continue(i + 2)
+            } else if esc == 117 {
+                let u1 = parse_hex4(s, i + 2)?
+                if u1 >= 55296 && u1 <= 56319 {
+                    if i + 12 > n || s.byte(i + 6) != 92 || s.byte(i + 7) != 117 {
+                        fail .InvalidJson
+                    }
+                    let u2 = parse_hex4(s, i + 8)?
+                    if u2 < 56320 || u2 > 57343 {
+                        fail .InvalidJson
+                    }
+                    let full = 65536 + ((u1 - 55296) << 10) + (u2 - 56320)
+                    if is_zero_width_cp(full) {
+                        fail .ZeroWidthStego
+                    }
+                    push_utf8_cp(mut out, full)?
+                    continue(i + 12)
+                }
+                if u1 >= 56320 && u1 <= 57343 {
+                    fail .InvalidJson
+                }
+                if is_zero_width_cp(u1) {
+                    fail .ZeroWidthStego
+                }
+                push_utf8_cp(mut out, u1)?
+                continue(i + 6)
+            } else {
+                fail .InvalidJson
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    let decoded = out.to_str() catch { _ => fail .InvalidJson }
+    (decoded, end_pos)
+}
+
+priv fn json_parse_number(s: str, pos: u64) -> u64 fails { Fwp3Error } {
+    let n = s.len()
+    let i0 = if pos < n && s.byte(pos) == 45 { pos + 1 } else { pos }
+    if i0 >= n || !is_ascii_digit(s.byte(i0)) {
+        fail .InvalidJson
+    }
+    let i1 = if s.byte(i0) == 48 {
+        i0 + 1
+    } else {
+        loop (j: u64 = i0 + 1) {
+            if j >= n || !is_ascii_digit(s.byte(j)) {
+                break j
+            }
+            continue(j + 1)
+        }
+    }
+    let i2 = if i1 < n && s.byte(i1) == 46 {
+        let f0 = i1 + 1
+        if f0 >= n || !is_ascii_digit(s.byte(f0)) {
+            fail .InvalidJson
+        }
+        loop (j: u64 = f0 + 1) {
+            if j >= n || !is_ascii_digit(s.byte(j)) {
+                break j
+            }
+            continue(j + 1)
+        }
+    } else {
+        i1
+    }
+    if i2 < n && (s.byte(i2) == 101 || s.byte(i2) == 69) {
+        let e0 = if i2 + 1 < n && (s.byte(i2 + 1) == 43 || s.byte(i2 + 1) == 45) {
+            i2 + 2
+        } else {
+            i2 + 1
+        }
+        if e0 >= n || !is_ascii_digit(s.byte(e0)) {
+            fail .InvalidJson
+        }
+        return loop (j: u64 = e0 + 1) {
+            if j >= n || !is_ascii_digit(s.byte(j)) {
+                break j
+            }
+            continue(j + 1)
+        }
+    }
+    i2
+}
+
+priv fn check_decoded_string(val: str, allow_digest: bool) fails { Fwp3Error } {
+    if has_zero_width(val) {
+        fail .ZeroWidthStego
+    }
+    if has_policy_evasion(val) {
+        fail .PolicyEvasion
+    }
+    if allow_digest && is_canonical_digest_value(val) {
+        return
+    }
+    if has_opaque_blob(val) {
+        fail .OpaqueBlob
+    }
+}
+
+priv fn json_validate_value(
+    s: str,
+    pos: u64,
+    depth: u64,
+    allow_digest: bool,
+) -> u64 needs { std.sys.Random } fails { Fwp3Error } {
+    if depth > 64 {
+        fail .InvalidJson
+    }
+    let n = s.len()
+    let p = json_skip_ws(s, pos)
+    if p >= n {
+        fail .InvalidJson
+    }
+    let b = s.byte(p)
+    // Object
+    if b == 123 {
+        let seen: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>() catch { _ => fail .InvalidJson }
+        let p1 = json_skip_ws(s, p + 1)
+        if p1 < n && s.byte(p1) == 125 {
+            return p1 + 1
+        }
+        return loop (cur: u64 = p1) {
+            let ck = json_skip_ws(s, cur)
+            let (key, after_key) = json_parse_string(s, ck)?
+            check_decoded_string(key, false)?
+            if seen.contains_str(key) {
+                fail .DuplicateJsonKey
+            }
+            let is_digest = is_canonical_digest_key(key)
+            seen.insert(move key, true)
+            let colon_pos = json_skip_ws(s, after_key)
+            if colon_pos >= n || s.byte(colon_pos) != 58 {
+                fail .InvalidJson
+            }
+            let after_val = json_validate_value(s, colon_pos + 1, depth + 1, is_digest)?
+            let sep_pos = json_skip_ws(s, after_val)
+            if sep_pos >= n {
+                fail .InvalidJson
+            }
+            let sep = s.byte(sep_pos)
+            if sep == 125 {
+                break sep_pos + 1
+            }
+            if sep != 44 {
+                fail .InvalidJson
+            }
+            continue(sep_pos + 1)
+        }
+    }
+    // Array
+    if b == 91 {
+        let p1 = json_skip_ws(s, p + 1)
+        if p1 < n && s.byte(p1) == 93 {
+            return p1 + 1
+        }
+        return loop (cur: u64 = p1) {
+            let after_val = json_validate_value(s, cur, depth + 1, false)?
+            let sep_pos = json_skip_ws(s, after_val)
+            if sep_pos >= n {
+                fail .InvalidJson
+            }
+            let sep = s.byte(sep_pos)
+            if sep == 93 {
+                break sep_pos + 1
+            }
+            if sep != 44 {
+                fail .InvalidJson
+            }
+            continue(sep_pos + 1)
+        }
+    }
+    // String
+    if b == 34 {
+        let (val, after_str) = json_parse_string(s, p)?
+        check_decoded_string(val, allow_digest)?
+        return after_str
+    }
+    // true
+    if match_lit(s, p, "true") {
+        return p + 4
+    }
+    // false
+    if match_lit(s, p, "false") {
+        return p + 5
+    }
+    // null
+    if match_lit(s, p, "null") {
+        return p + 4
+    }
+    // number
+    if b == 45 || is_ascii_digit(b) {
+        return json_parse_number(s, p)?
+    }
+    fail .InvalidJson
+}
+
+priv fn validate_json_payload(payload: str) needs { std.sys.Random } fails { Fwp3Error } {
+    if payload.trim().is_empty() {
+        fail .InvalidJson
+    }
+    if has_zero_width(payload) {
+        fail .ZeroWidthStego
+    }
+    let end_pos = json_validate_value(payload, 0, 0, false)?
+    let tail = json_skip_ws(payload, end_pos)
+    if tail != payload.len() {
+        fail .InvalidJson
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public FWP3 API
+// ---------------------------------------------------------------------------
+
+pub fn encode_fwp3(frame: Fwp3Frame) -> str needs { std.sys.Random } fails { Fwp3Error } {
+    if !is_valid_op(frame.op) {
+        fail .InvalidOp
+    }
+    if !is_valid_entity_id(frame.entity_id) {
+        fail .InvalidEntityId
+    }
+    match frame.payload_json {
+        .None => "!FWP3|${frame.op} @${frame.entity_id} Δ${frame.delta_seq}",
+        .Some(p) => {
+            validate_json_payload(p)?
+            "!FWP3|${frame.op} @${frame.entity_id} Δ${frame.delta_seq}|${p}"
+        },
+    }
+}
+
+pub fn decode_fwp3(raw: str) -> Fwp3Frame needs { std.sys.Random } fails { Fwp3Error } {
+    if raw.is_empty() || !raw.starts_with("!FWP3|") {
+        fail .MalformedHeader
+    }
+    if has_zero_width(raw) {
+        fail .ZeroWidthStego
+    }
+    let n = raw.len()
+    let pos: u64 = 6
+
+    // Parse OP up to first whitespace
+    let op_end: u64 = loop (i: u64 = pos) {
+        if i >= n || is_ascii_space(raw.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+    let op_view: view str = raw[pos..op_end]
+    let op = op_view.to_owned()
+    if !is_valid_op(op) {
+        fail .InvalidOp
+    }
+    if op_end >= n || !is_ascii_space(raw.byte(op_end)) {
+        fail .MalformedHeader
+    }
+
+    // Skip whitespace before @<entity_id>
+    let at_pos: u64 = loop (i: u64 = op_end) {
+        if i >= n || !is_ascii_space(raw.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+    if at_pos >= n || raw.byte(at_pos) != 64 {
+        fail .MalformedHeader
+    }
+
+    // Parse entity_id up to whitespace or '|'
+    let eid_start = at_pos + 1
+    let eid_end: u64 = loop (i: u64 = eid_start) {
+        if i >= n {
+            break i
+        }
+        let b = raw.byte(i)
+        if is_ascii_space(b) || b == 124 {
+            break i
+        }
+        continue(i + 1)
+    }
+    let eid_view: view str = raw[eid_start..eid_end]
+    let entity_id = eid_view.to_owned()
+    if !is_valid_entity_id(entity_id) {
+        fail .InvalidEntityId
+    }
+    if eid_end >= n || !is_ascii_space(raw.byte(eid_end)) {
+        fail .MalformedHeader
+    }
+
+    // Skip whitespace before Δ (UTF-8: 0xCE 0x94 = 206, 148)
+    let delta_pos: u64 = loop (i: u64 = eid_end) {
+        if i >= n || !is_ascii_space(raw.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+    if delta_pos + 2 > n || raw.byte(delta_pos) != 206 || raw.byte(delta_pos + 1) != 148 {
+        fail .MalformedHeader
+    }
+
+    // Parse decimal delta_seq up to '|' or end-of-string
+    let seq_start = delta_pos + 2
+    let seq_end: u64 = loop (i: u64 = seq_start) {
+        if i >= n || raw.byte(i) == 124 {
+            break i
+        }
+        if !is_ascii_digit(raw.byte(i)) {
+            if i == seq_start {
+                fail .InvalidDeltaSeq
+            }
+            fail .TrailingGarbage
+        }
+        continue(i + 1)
+    }
+    if seq_end == seq_start {
+        fail .InvalidDeltaSeq
+    }
+    let seq_view: view str = raw[seq_start..seq_end]
+    let seq_str = seq_view.to_owned()
+    let delta_seq: u64 = std.num.parse_u64(seq_str) catch {
+        std.Overflow { .. } => fail .DeltaSeqOverflow,
+        std.Malformed { .. } => fail .InvalidDeltaSeq,
+    }
+
+    if seq_end == n {
+        return Fwp3Frame {
+            op: move op,
+            entity_id: move entity_id,
+            delta_seq: delta_seq,
+            payload_json: .None,
+        }
+    }
+
+    // Payload after '|'
+    let p_view: view str = raw[seq_end + 1..]
+    let payload_str = p_view.to_owned()
+    validate_json_payload(payload_str)?
+    Fwp3Frame {
+        op: move op,
+        entity_id: move entity_id,
+        delta_seq: delta_seq,
+        payload_json: .Some(move payload_str),
+    }
+}
+
+pub fn validate_fwp3(raw: str) -> bool needs { std.sys.Random } {
+    let r = try { decode_fwp3(raw)? }
+    r.is_ok()
+}

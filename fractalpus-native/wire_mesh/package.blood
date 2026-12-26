@@ -1,0 +1,6 @@
+Package {
+    name: "wire_mesh"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

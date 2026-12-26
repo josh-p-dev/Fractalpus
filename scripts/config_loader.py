@@ -178,6 +178,10 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
     "safety_rails": {
         "forbidden_path_patterns": [
             r"(?:^|[\\/])\.env(?:\.|$)",
+            r"""(?:^|[\\/\s'"=])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?=$|[\s'";|&(){}])""",
+            r"""(?:^|[\\/\s'"=])[^\\/\s'"=]+\.(?:pem|key|p12|pfx)(?=$|[\s'";|&(){}])""",
+            r"""(?:^|[\\/\s'"=])\.aws[\\/]credentials(?=$|[\s'";|&(){}])""",
+            r"""(?:^|[\\/\s'"=])(?:application_default_credentials|credentials)\.json(?=$|[\s'";|&(){}])""",
         ],
         "max_staged_blob_mb": 50,
         "block_force_push": True,
@@ -540,17 +544,16 @@ def _union_str_list(base: Any, extra: Any, field_name: str) -> list[str]:
 
 
 def _union_pattern_list(base: Any, extra: Any) -> list[str]:
-    """Set-preserving union of regex pattern lists, preserving order and exact case."""
+    """Set-preserving union of nonblank regex pattern lists, preserving order and verbatim text."""
     merged: list[str] = []
     seen: set[str] = set()
     for src in (base, extra):
         if isinstance(src, (list, tuple)):
             for item in src:
-                if isinstance(item, str):
-                    cleaned = item.strip()
-                    if cleaned and cleaned not in seen:
-                        seen.add(cleaned)
-                        merged.append(cleaned)
+                if isinstance(item, str) and item.strip():
+                    if item not in seen:
+                        seen.add(item)
+                        merged.append(item)
     return merged
 
 
@@ -567,10 +570,11 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
                 continue
             out["banned_models"] = _apply_banned_models_layer(out.get("banned_models"), v)
         elif k == "safety_rails":
-            if v is None:
-                # Never allow null higher-precedence layer to wipe inherited safety rails.
+            if not isinstance(v, dict):
+                # Never allow null or malformed non-dict higher-precedence layer
+                # to wipe inherited safety rails / Bucket-A forbidden path patterns.
                 continue
-            if isinstance(v, dict) and isinstance(out.get(k), dict):
+            if isinstance(out.get(k), dict):
                 base_patterns = out[k].get("forbidden_path_patterns")
                 merged_sr = _deep_merge(out[k], v)
                 if "forbidden_path_patterns" in v or base_patterns is not None:
@@ -580,7 +584,13 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
                     )
                 out["safety_rails"] = merged_sr
             else:
-                out[k] = copy.deepcopy(v)
+                merged_sr = copy.deepcopy(v)
+                if "forbidden_path_patterns" in merged_sr:
+                    merged_sr["forbidden_path_patterns"] = _union_pattern_list(
+                        None,
+                        merged_sr.get("forbidden_path_patterns"),
+                    )
+                out["safety_rails"] = merged_sr
         elif k == "gear_state" and isinstance(v, dict) and isinstance(out.get(k), dict):
             merged_gs = _deep_merge(out[k], v)
             ov_has_active = isinstance(v.get("active_gear"), str) and bool(v["active_gear"].strip())
@@ -669,11 +679,14 @@ def _normalize_legacy_keys(raw: dict[str, Any]) -> dict[str, Any]:
     if gh:
         data["github"] = gh
 
-    sr = dict(data.get("safety_rails") or {}) if isinstance(data.get("safety_rails"), dict) else {}
+    raw_sr = data.get("safety_rails")
+    sr = dict(raw_sr) if isinstance(raw_sr, dict) else {}
     if isinstance(data.get("forbidden_path_patterns"), list):
         sr.setdefault("forbidden_path_patterns", data["forbidden_path_patterns"])
     if sr:
         data["safety_rails"] = sr
+    elif "safety_rails" in data and not isinstance(raw_sr, dict):
+        data.pop("safety_rails", None)
 
     if "banned_models" in data:
         if data["banned_models"] is None:
@@ -1443,8 +1456,20 @@ def resolve_forbidden_patterns(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
 ) -> list[re.Pattern[str]]:
-    loaded = cfg if cfg is not None else load_config(cwd)
-    pats = (loaded.get("safety_rails") or {}).get("forbidden_path_patterns") or []
+    if cfg is not None:
+        loaded: Any = cfg
+    else:
+        try:
+            loaded = load_config(cwd)
+        except OSError:
+            loaded = {}
+    sr = loaded.get("safety_rails") if isinstance(loaded, dict) else None
+    raw_pats = sr.get("forbidden_path_patterns") if isinstance(sr, dict) else None
+    fallback_floor = _FALLBACK_DEFAULTS["safety_rails"]["forbidden_path_patterns"]
+    pats = _union_pattern_list(
+        fallback_floor,
+        raw_pats if isinstance(raw_pats, (list, tuple)) else None,
+    )
     out: list[re.Pattern[str]] = []
     for p in pats:
         if isinstance(p, str) and p.strip():

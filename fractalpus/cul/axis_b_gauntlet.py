@@ -27,10 +27,10 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
-import sys
 import threading
 import time
 from typing import Any, Callable, Mapping
+import urllib.parse
 
 from fractalpus.cul.browser_farm_v2 import (
     HyperParallelBrowserFarmV2,
@@ -54,6 +54,7 @@ from fractalpus.cul.hdesk_barrier import (
     ForegroundFocusGuard,
 )
 from fractalpus.cul.jev_vision_pyramid import encode_png_rgb
+from fractalpus.jev_cells.transport_retry import JevDecision
 from fractalpus.cul.privacy_rail import (
     PrivatePathViolationError,
     validate_private_capture_path,
@@ -885,6 +886,127 @@ def _make_rgb_bytes(width: int, height: int, *, drift_box: bool = False) -> byte
     return bytes(buf)
 
 
+_SYNTHETIC_PROVIDERS: frozenset[str] = frozenset({
+    "",
+    "simulated",
+    "synthetic",
+    "mock",
+    "stub",
+    "fake",
+    "local",
+})
+_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+_LIVE_GAUNTLET_CAPTURE_PROVENANCE = "repo_static_asset"
+
+
+def _validate_hosted_jev_response(raw: Any) -> tuple[bool, str | None, dict[str, Any]]:
+    """Verify that a live Jev response carries genuine, uncached hosted provider receipts.
+
+    Fails closed on unavailable, privacy-blocked, cached, zero-attempt, or synthetic
+    responses so ``execution_kind="hosted_api"`` is never stamped without live proof.
+    """
+    if not isinstance(raw, JevDecision):
+        return False, "synthetic_or_non_decision_response", {}
+
+    status = str(getattr(raw, "status", "") or "").strip()
+    fallback_reason = getattr(raw, "fallback_reason", None)
+    error_code = getattr(raw, "error_code", None)
+    http_error_summary = getattr(raw, "http_error_summary", None)
+    cache_hit = getattr(raw, "cache_hit", True)
+    attempts = getattr(raw, "attempts", 0)
+    call_id = getattr(raw, "call_id", None)
+    answered_model = getattr(raw, "answered_model", None)
+    provider = getattr(raw, "provider", None)
+    endpoint_url = getattr(raw, "endpoint_url", None)
+    response_sha256 = getattr(raw, "response_sha256", None)
+    answer = getattr(raw, "answer", None)
+
+    meta = {
+        "status": status,
+        "fallback_reason": fallback_reason,
+        "error_code": error_code,
+        "http_error_summary": http_error_summary,
+        "cache_hit": bool(cache_hit),
+        "attempts": attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else 0,
+        "call_id": call_id if isinstance(call_id, str) else None,
+        "answered_model": answered_model if isinstance(answered_model, str) else None,
+        "provider": provider if isinstance(provider, str) else None,
+        "endpoint_url": endpoint_url if isinstance(endpoint_url, str) else None,
+        "response_sha256": response_sha256 if isinstance(response_sha256, str) else None,
+    }
+
+    if status != "ok":
+        detail = str(error_code or fallback_reason or "non_ok")
+        return False, f"{status or 'unknown'}:{detail}", meta
+    if error_code is not None:
+        return False, f"error_code:{error_code}", meta
+    if fallback_reason is not None:
+        return False, f"fallback_reason:{fallback_reason}", meta
+    if http_error_summary is not None:
+        return False, "http_error_summary_present", meta
+    if cache_hit is not False:
+        return False, "cached_response_not_live", meta
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:
+        return False, "zero_hosted_attempts", meta
+    if not isinstance(call_id, str) or not call_id.strip():
+        return False, "missing_call_id", meta
+    if not isinstance(answered_model, str) or not answered_model.strip():
+        return False, "missing_answered_model", meta
+    if not isinstance(provider, str) or provider.strip().lower() in _SYNTHETIC_PROVIDERS:
+        return False, "invalid_or_synthetic_provider", meta
+    if not isinstance(endpoint_url, str):
+        return False, "missing_hosted_endpoint_url", meta
+    parsed_endpoint = urllib.parse.urlparse(endpoint_url.strip())
+    if parsed_endpoint.scheme not in ("https", "http") or not parsed_endpoint.hostname:
+        return False, "invalid_hosted_endpoint_url", meta
+    sha_clean = response_sha256.strip() if isinstance(response_sha256, str) else ""
+    if len(sha_clean) != 64 or not all(ch in _HEX_CHARS for ch in sha_clean):
+        return False, "missing_response_sha256", meta
+    if not isinstance(answer, Mapping) or not isinstance(answer.get("answers"), Mapping) or not answer.get("answers"):
+        return False, "missing_provider_answers", meta
+    return True, None, meta
+
+
+def _wrap_live_ask_pack(
+    base_fn: Callable[..., Any],
+    call_records: list[dict[str, Any]],
+) -> Callable[..., Any]:
+    """Wrap a live Jev transport to supply truthful capture provenance and audit receipts."""
+    params: dict[str, inspect.Parameter] = {}
+    has_var_kw = False
+    try:
+        sig = inspect.signature(base_fn)
+        params = dict(sig.parameters)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        has_var_kw = False
+
+    def _accepts(name: str) -> bool:
+        return has_var_kw or name in params
+
+    def _wrapped(state: Any, questions: Any, **kwargs: Any) -> Any:
+        call_kwargs = dict(kwargs)
+        if _accepts("capture_provenance") and not call_kwargs.get("capture_provenance"):
+            call_kwargs["capture_provenance"] = _LIVE_GAUNTLET_CAPTURE_PROVENANCE
+        if _accepts("isolate_cache") and "isolate_cache" not in call_kwargs:
+            call_kwargs["isolate_cache"] = True
+        if not has_var_kw:
+            call_kwargs = {k: v for k, v in call_kwargs.items() if k in params}
+
+        raw = base_fn(state, questions, **call_kwargs)
+        verified, reason, meta = _validate_hosted_jev_response(raw)
+        call_records.append(
+            {
+                "verified": verified,
+                "reason": reason,
+                **meta,
+            }
+        )
+        return raw
+
+    return _wrapped
+
+
 def _run_visual_pr_gate_check(
     validated_out: Path,
     *,
@@ -941,15 +1063,19 @@ def _run_visual_pr_gate_check(
         }
 
     is_simulated = not live_jev
+    hosted_call_records: list[dict[str, Any]] = []
+    used_production_adapter = False
     active_ask_pack_fn: Callable[..., Any]
     if is_simulated:
         active_ask_pack_fn = _fake_ask_pack_fn
-    elif live_ask_pack_fn is not None:
-        active_ask_pack_fn = live_ask_pack_fn
     else:
         from fractalpus.jev_adapter import ask_pack as _live_ask_pack
 
-        active_ask_pack_fn = _live_ask_pack
+        used_production_adapter = (
+            live_ask_pack_fn is None or live_ask_pack_fn is _live_ask_pack
+        )
+        raw_live_fn = _live_ask_pack if live_ask_pack_fn is None else live_ask_pack_fn
+        active_ask_pack_fn = _wrap_live_ask_pack(raw_live_fn, hosted_call_records)
 
     gate_drift = VisualPrGate(
         VisualPrGateConfig(
@@ -960,14 +1086,50 @@ def _run_visual_pr_gate_check(
     )
     rec_drift = gate_drift.verify_pair(baseline_png, drifted_png, ask_pack_fn=active_ask_pack_fn)
     raw_drift_exec_kind = str(getattr(rec_drift, "execution_kind", EXECUTION_KIND_LOCAL))
-    # Honesty rail: never stamp "hosted_jev_vision" when using simulated _fake_ask_pack_fn.
-    if is_simulated and rec_drift.tier3_escalated:
-        drift_exec_kind = SIMULATED_JEV_VISION_EXECUTION_KIND
-    else:
-        drift_exec_kind = raw_drift_exec_kind
-    expected_drift_exec_kind = (
-        SIMULATED_JEV_VISION_EXECUTION_KIND if is_simulated else HOSTED_JEV_VISION_EXECUTION_KIND
+
+    verified_hosted_records = [r for r in hosted_call_records if r.get("verified")]
+    failed_hosted_records = [r for r in hosted_call_records if not r.get("verified")]
+    hosted_verified = (
+        (not is_simulated)
+        and used_production_adapter
+        and bool(hosted_call_records)
+        and len(failed_hosted_records) == 0
     )
+    hosted_requests = len(verified_hosted_records) if used_production_adapter else 0
+    hosted_failure_reason: str | None = None
+    if not is_simulated and not hosted_verified:
+        if failed_hosted_records:
+            hosted_failure_reason = str(failed_hosted_records[0].get("reason") or "hosted_verification_failed")
+        elif not used_production_adapter:
+            hosted_failure_reason = "injected_transport_unverified"
+        else:
+            hosted_failure_reason = "no_hosted_requests_made"
+    hosted_call_ids = (
+        [str(r["call_id"]) for r in verified_hosted_records if r.get("call_id")]
+        if used_production_adapter
+        else []
+    )
+    hosted_response_sha256s = (
+        [str(r["response_sha256"]) for r in verified_hosted_records if r.get("response_sha256")]
+        if used_production_adapter
+        else []
+    )
+
+    # Honesty rail: never stamp "hosted_api" for simulated runs or unverified/failed live calls.
+    if is_simulated:
+        drift_exec_kind = (
+            SIMULATED_JEV_VISION_EXECUTION_KIND
+            if rec_drift.tier3_escalated
+            else raw_drift_exec_kind
+        )
+        expected_drift_exec_kind = SIMULATED_JEV_VISION_EXECUTION_KIND
+    elif hosted_verified:
+        drift_exec_kind = HOSTED_JEV_VISION_EXECUTION_KIND
+        expected_drift_exec_kind = HOSTED_JEV_VISION_EXECUTION_KIND
+    else:
+        drift_exec_kind = EXECUTION_KIND_LOCAL
+        expected_drift_exec_kind = HOSTED_JEV_VISION_EXECUTION_KIND
+
     any_dhash_delta = any(
         int(getattr(t, "dhash_hamming", 0)) > 0 for t in rec_drift.mutated_tiles
     )
@@ -975,6 +1137,7 @@ def _run_visual_pr_gate_check(
         len(rec_drift.mutated_tiles) > 0
         and any_dhash_delta
         and bool(rec_drift.tier3_escalated)
+        and (is_simulated or hosted_verified)
         and drift_exec_kind == expected_drift_exec_kind
     )
 
@@ -982,6 +1145,9 @@ def _run_visual_pr_gate_check(
         "passed": identical_ok and drifted_ok,
         "simulated": is_simulated,
         "execution_kind": drift_exec_kind,
+        "hosted_verified": hosted_verified,
+        "hosted_requests": hosted_requests,
+        "hosted_failure_reason": hosted_failure_reason,
         "identical": {
             "ok": identical_ok,
             "verdict": rec_ident.verdict,
@@ -998,6 +1164,11 @@ def _run_visual_pr_gate_check(
             "tier3_escalated": bool(rec_drift.tier3_escalated),
             "simulated": is_simulated,
             "execution_kind": drift_exec_kind,
+            "hosted_verified": hosted_verified,
+            "hosted_requests": hosted_requests,
+            "hosted_failure_reason": hosted_failure_reason,
+            "hosted_call_ids": hosted_call_ids,
+            "hosted_response_sha256s": hosted_response_sha256s,
         },
     }
 

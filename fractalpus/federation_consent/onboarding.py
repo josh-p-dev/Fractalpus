@@ -1,0 +1,129 @@
+"""One-time onboarding directive builder for local Fractalpus federation consent.
+
+Pure Python 3.10+ stdlib only. Safe under ``python -I``. Zero network calls.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .consent_store import (
+    load_consent_record,
+    mark_onboarding_prompted,
+    should_emit_onboarding_prompt,
+)
+
+ONBOARDING_TAG = "[FEDERATION_CONSENT_ONBOARDING]"
+CONSENT_CHOICES: tuple[str, ...] = (
+    "Grant for all my local Fractalpus repos",
+    "Grant only for selected peer repos",
+    "Keep disabled (don't ask again)",
+)
+
+
+@dataclass(frozen=True)
+class OnboardingDirective:
+    """Result of evaluating whether to present the one-time consent prompt."""
+
+    should_prompt: bool
+    consent_state: str
+    directive_text: str
+    ask_question_payload: dict[str, Any] | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return {
+            "should_prompt": self.should_prompt,
+            "consent_state": self.consent_state,
+            "directive_text": self.directive_text,
+            "ask_question_payload": self.ask_question_payload,
+        }
+
+
+def _build_question() -> str:
+    return (
+        "Enable local zero-trust cross-project federation for Fractalpus?\n"
+        "What it enables: exchanges <9ms Merkle/SHA-256-verified "
+        "ProofCarryingCapsule research packs, reusable $0 SmartScripts, "
+        "distilled engineering scars, and #release compatibility alerts "
+        "across repos on your machine — with fail-closed secret, API token, "
+        "local-username, and private-capture (*.cul-capture.*) blocking.\n"
+        "How it helps: compounds engineering intelligence across this project "
+        "and your other local repos without manual copy-pasting."
+    )
+
+
+def _build_directive_text(trigger: str) -> str:
+    choices_block = "\n".join(
+        f"  {idx}. {choice}" for idx, choice in enumerate(CONSENT_CHOICES, start=1)
+    )
+    return (
+        f"{ONBOARDING_TAG} (trigger={trigger})\n"
+        "Ask the user once whether to enable local zero-trust cross-project "
+        "federation before sharing anything across repos.\n"
+        "\n"
+        "What it enables:\n"
+        "- Local zero-trust cross-project federation exchanging <9ms "
+        "Merkle/SHA-256-verified ProofCarryingCapsule research packs, reusable "
+        "$0 SmartScripts, distilled engineering scars, and #release "
+        "compatibility alerts across projects on this machine.\n"
+        "- Fail-closed blocking prevents secrets, API tokens, local usernames, "
+        "and private captures (*.cul-capture.*) from ever leaving a repo.\n"
+        "\n"
+        "How it benefits this project & your other projects:\n"
+        "- Compounds intelligence across every repo you build without manual "
+        "copy-pasting.\n"
+        "\n"
+        "Choices:\n"
+        f"{choices_block}\n"
+        "\n"
+        "Record the user's choice with:\n"
+        "- CLI (all local repos):   python -m fractalpus.federation_consent --grant-all\n"
+        "- CLI (selected peers):    python -m fractalpus.federation_consent --grant-peers <repo1> <repo2>\n"
+        "- CLI (keep disabled):     python -m fractalpus.federation_consent --decline\n"
+        "- Python helper:           record_consent_decision(repo_root, consent_state=..., scope=..., allowed_peer_repos=...)"
+    )
+
+
+def evaluate_onboarding_prompt(
+    repo_root: str | Path,
+    *,
+    trigger: str = "SessionStart",
+    global_consent_path: str | Path | None = None,
+    mark_prompted: bool = True,
+) -> OnboardingDirective:
+    """Evaluate whether to emit the one-time federation consent onboarding prompt.
+
+    When ``should_prompt`` is ``False``, performs zero filesystem writes.
+    When ``should_prompt`` is ``True`` and ``mark_prompted=True``, persists the
+    prompted marker strictly inside ``<repo_root>/.ops/``.
+    """
+    if not should_emit_onboarding_prompt(repo_root, global_consent_path=global_consent_path):
+        record = load_consent_record(repo_root, global_consent_path=global_consent_path)
+        return OnboardingDirective(
+            should_prompt=False,
+            consent_state=record.consent_state,
+            directive_text="",
+            ask_question_payload=None,
+        )
+
+    if mark_prompted:
+        record = mark_onboarding_prompted(repo_root, global_consent_path=global_consent_path)
+        state = record.consent_state
+    else:
+        record = load_consent_record(repo_root, global_consent_path=global_consent_path)
+        state = record.consent_state
+
+    payload: dict[str, Any] = {
+        "question": _build_question(),
+        "options": list(CONSENT_CHOICES),
+        "is_multi_select": False,
+    }
+    return OnboardingDirective(
+        should_prompt=True,
+        consent_state=state,
+        directive_text=_build_directive_text(trigger),
+        ask_question_payload=payload,
+    )

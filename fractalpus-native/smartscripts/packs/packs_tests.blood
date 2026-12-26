@@ -1,0 +1,151 @@
+/// Zero-mock unit tests for `smartscripts_packs`.
+/// Covers fleet packs (6/6), CLI template invariants, `ci-unblock` schema,
+/// JSON round-trip via `std.json.decode` / `std.json.Cursor`, stack packs (5/5),
+/// and HashDoS-safe `std.SecureMap` indexing.
+namespace smartscripts_packs
+
+priv fn vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cursor_skill_id(raw: str) -> Option<str> {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        .Some(c.field("skill_id")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn decode_pack_ok(raw: str) -> Option<PackManifest> {
+    try {
+        .Some(std.json.decode<PackManifest>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn decode_pack_vec_ok(raw: str) -> Option<Vec<PackManifest>> {
+    try {
+        .Some(std.json.decode<Vec<PackManifest>>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+test "fleet pack ids contain exact 6 packs and nonexistent returns None" {
+    let ids: Vec<str> = list_fleet_pack_ids()
+    assert ids.len() == 6
+    assert vec_contains_str(ids, "pre-pr-verify")
+    assert vec_contains_str(ids, "ci-unblock")
+    assert vec_contains_str(ids, "merge-closeout")
+    assert vec_contains_str(ids, "retire-and-prune")
+    assert vec_contains_str(ids, "seed-epic-tree")
+    assert vec_contains_str(ids, "shift-rotate")
+
+    for i in 0..ids.len() {
+        let id: str = ids[i].clone()
+        assert get_fleet_pack(id) is .Some(_)
+    }
+    assert get_fleet_pack("nonexistent") is .None
+}
+
+test "retire-and-prune command template uses explicit flags and no positional cid" {
+    let maybe_pack: Option<PackManifest> = get_fleet_pack("retire-and-prune")
+    assert maybe_pack is .Some(_)
+    if maybe_pack is .Some(p) {
+        let found_retire_step: bool = false
+        for i in 0..p.steps.len() {
+            let cmd: str = p.steps[i].command_template.clone()
+            assert !cmd.contains("<cid>")
+            if cmd.contains("fractalpus bus retire") {
+                found_retire_step = true
+                assert cmd.contains("--conversation-id")
+                assert cmd.contains("--archive")
+                assert cmd.contains("--no-recursive")
+                assert cmd.contains("--no-reap-orphans")
+            }
+        }
+        assert found_retire_step
+    }
+}
+
+test "ci-unblock input_schema declares run_id as str" {
+    let maybe_pack: Option<PackManifest> = get_fleet_pack("ci-unblock")
+    assert maybe_pack is .Some(_)
+    if maybe_pack is .Some(p) {
+        let found_run_id: bool = false
+        for i in 0..p.input_schema.len() {
+            if p.input_schema[i].name == "run_id" {
+                found_run_id = true
+                assert p.input_schema[i].param_type == "str"
+            }
+        }
+        assert found_run_id
+    }
+}
+
+test "all 6 fleet packs render valid JSON and decode back with matching skill_id" {
+    let ids: Vec<str> = list_fleet_pack_ids()
+    assert ids.len() == 6
+    for i in 0..ids.len() {
+        let id: str = ids[i].clone()
+        let maybe_pack: Option<PackManifest> = get_fleet_pack(id)
+        assert maybe_pack is .Some(_)
+        if maybe_pack is .Some(p) {
+            let raw: str = render_pack_json(p)
+            assert raw.len() > 0
+            assert cursor_skill_id(raw) is .Some(cid) && cid == id
+            assert decode_pack_ok(raw) is .Some(decoded) && decoded.skill_id == id
+        }
+    }
+}
+
+test "all 5 stack packs exist, unknown is empty, and render valid JSON arrays" {
+    let stacks: Vec<str> = list_stack_names()
+    assert stacks.len() == 5
+    assert vec_contains_str(stacks, "python")
+    assert vec_contains_str(stacks, "rust")
+    assert vec_contains_str(stacks, "ts")
+    assert vec_contains_str(stacks, "godot")
+    assert vec_contains_str(stacks, "blood")
+
+    for i in 0..stacks.len() {
+        let s: str = stacks[i].clone()
+        let packs: Vec<PackManifest> = get_stack_packs(s)
+        assert packs.len() > 0
+        let raw: str = render_stack_pack_json(s)
+        assert raw.len() > 0
+        assert raw.starts_with("[")
+        let decoded: Option<Vec<PackManifest>> = decode_pack_vec_ok(raw)
+        assert decoded is .Some(list) && list.len() == packs.len() && list[0].stack == s
+    }
+
+    assert get_stack_packs("unknown").len() == 0
+    assert render_stack_pack_json("unknown") == "[]"
+}
+
+test "pack_index_map indexes all 6 fleet packs in SecureMap and resolves retire-and-prune" {
+    let ids: Vec<str> = list_fleet_pack_ids()
+    let packs: Vec<PackManifest> = Vec.new()
+    for i in 0..ids.len() {
+        if get_fleet_pack(ids[i].clone()) is .Some(p) {
+            packs.push(p)
+        }
+    }
+    assert packs.len() == 6
+
+    let idx: std.SecureMap<str, PackManifest> = pack_index_map(packs)
+    assert idx.len() == 6
+    for i in 0..ids.len() {
+        let id: str = ids[i].clone()
+        assert idx.get_cloned(id.clone()) is .Some(found) && found.skill_id == id
+    }
+    assert idx.get_cloned("retire-and-prune") is .Some(rp) && rp.skill_id == "retire-and-prune"
+    assert idx.get_cloned("nonexistent") is .None
+}

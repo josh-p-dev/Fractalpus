@@ -1,0 +1,445 @@
+namespace architect
+
+// Formal disjointness, Stage-0 lock isolation, coverage, and VoI budget model
+// for the Architect Wave Compiler & VoI Allocator.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConeGlobKind {
+    Unassigned,
+    ConcreteFile,
+    DirStar,
+    Stage0Lock,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConeDirId {
+    SharedCore,
+    ExclusiveSub,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConeLane {
+    Unassigned,
+    Lane0,
+    Lane1,
+    Lane2,
+    Stage0,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ConeVerifyState {
+    pub f0_glob: ConeGlobKind,
+    pub f0_lane: ConeLane,
+    pub f0_owners: u8,
+    pub f1_glob: ConeGlobKind,
+    pub f1_lane: ConeLane,
+    pub f1_owners: u8,
+    pub f2_glob: ConeGlobKind,
+    pub f2_lane: ConeLane,
+    pub f2_owners: u8,
+    pub f3_glob: ConeGlobKind,
+    pub f3_lane: ConeLane,
+    pub wave_finalized: bool,
+    pub voi_budget: u64,
+    pub voi_spent: u64,
+    pub scout0_picked: bool,
+    pub scout1_picked: bool,
+    pub scout2_picked: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConeVerifyAct {
+    CompileSharedAlpha,
+    CompileSharedBeta,
+    CompileExclusiveSub,
+    IsolateHotLock,
+    VoiScout { scout_id: u8 },
+    FinalizeWave,
+}
+
+@derive(Copy)
+pub struct ConeVerifyModel {
+    pub inject_glob_overlap_bug: bool,
+    pub inject_shared_dir_star_bug: bool,
+    pub inject_lock_leak_bug: bool,
+    pub inject_voi_budget_overrun_bug: bool,
+}
+
+priv fn cone_init_state() -> ConeVerifyState {
+    ConeVerifyState {
+        f0_glob: ConeGlobKind.Unassigned,
+        f0_lane: ConeLane.Unassigned,
+        f0_owners: 0u8,
+        f1_glob: ConeGlobKind.Unassigned,
+        f1_lane: ConeLane.Unassigned,
+        f1_owners: 0u8,
+        f2_glob: ConeGlobKind.Unassigned,
+        f2_lane: ConeLane.Unassigned,
+        f2_owners: 0u8,
+        f3_glob: ConeGlobKind.Unassigned,
+        f3_lane: ConeLane.Unassigned,
+        wave_finalized: false,
+        voi_budget: 3u64,
+        voi_spent: 0u64,
+        scout0_picked: false,
+        scout1_picked: false,
+        scout2_picked: false,
+    }
+}
+
+priv fn cone_is_parallel_glob(g: ConeGlobKind) -> bool {
+    (g is ConeGlobKind.ConcreteFile) || (g is ConeGlobKind.DirStar)
+}
+
+priv fn cone_is_parallel_lane(l: ConeLane) -> bool {
+    (l is ConeLane.Lane0) || (l is ConeLane.Lane1) || (l is ConeLane.Lane2)
+}
+
+priv fn cone_pair_overlaps(
+    dir_a: ConeDirId,
+    glob_a: ConeGlobKind,
+    lane_a: ConeLane,
+    dir_b: ConeDirId,
+    glob_b: ConeGlobKind,
+    lane_b: ConeLane,
+) -> bool {
+    if !cone_is_parallel_glob(glob_a) || !cone_is_parallel_glob(glob_b) {
+        return false
+    }
+    if !cone_is_parallel_lane(lane_a) || !cone_is_parallel_lane(lane_b) {
+        return false
+    }
+    if lane_a == lane_b {
+        return false
+    }
+    if dir_a == dir_b {
+        // Two distinct parallel lanes in the same directory collide if either emits dir/**
+        return (glob_a is ConeGlobKind.DirStar) || (glob_b is ConeGlobKind.DirStar)
+    }
+    false
+}
+
+priv fn cone_scout_cost(scout_id: u8) -> u64 {
+    if scout_id == 0u8 {
+        2u64
+    } else if scout_id == 1u8 {
+        2u64
+    } else {
+        3u64
+    }
+}
+
+priv fn cone_scout_net_voi(scout_id: u8) -> i64 {
+    if scout_id == 0u8 {
+        3i64
+    } else if scout_id == 1u8 {
+        1i64
+    } else {
+        -1i64
+    }
+}
+
+priv fn cone_scout_picked(s: ConeVerifyState, scout_id: u8) -> bool {
+    if scout_id == 0u8 {
+        s.scout0_picked
+    } else if scout_id == 1u8 {
+        s.scout1_picked
+    } else {
+        s.scout2_picked
+    }
+}
+
+priv fn cone_can_pick_scout(m: ConeVerifyModel, s: ConeVerifyState, scout_id: u8) -> bool {
+    if scout_id > 2u8 {
+        return false
+    }
+    if cone_scout_picked(s, scout_id) {
+        return false
+    }
+    if cone_scout_net_voi(scout_id) <= 0i64 {
+        return false
+    }
+    let cost: u64 = cone_scout_cost(scout_id)
+    if m.inject_voi_budget_overrun_bug {
+        return true
+    }
+    (s.voi_spent + cost) <= s.voi_budget
+}
+
+priv fn cone_has_glob_conflict(s: ConeVerifyState) -> bool {
+    if s.f0_owners > 1u8 || s.f1_owners > 1u8 || s.f2_owners > 1u8 {
+        return true
+    }
+    if cone_pair_overlaps(ConeDirId.SharedCore, s.f0_glob, s.f0_lane, ConeDirId.SharedCore, s.f1_glob, s.f1_lane) {
+        return true
+    }
+    if cone_pair_overlaps(ConeDirId.SharedCore, s.f0_glob, s.f0_lane, ConeDirId.ExclusiveSub, s.f2_glob, s.f2_lane) {
+        return true
+    }
+    if cone_pair_overlaps(ConeDirId.SharedCore, s.f1_glob, s.f1_lane, ConeDirId.ExclusiveSub, s.f2_glob, s.f2_lane) {
+        return true
+    }
+    false
+}
+
+priv fn cone_has_lock_leak(s: ConeVerifyState) -> bool {
+    cone_is_parallel_glob(s.f3_glob) || cone_is_parallel_lane(s.f3_lane)
+}
+
+priv fn cone_has_coverage_gap(s: ConeVerifyState) -> bool {
+    if !s.wave_finalized {
+        return false
+    }
+    s.f0_owners != 1u8 || s.f1_owners != 1u8 || s.f2_owners != 1u8 || !cone_is_parallel_lane(s.f0_lane) || !cone_is_parallel_lane(s.f1_lane) || !cone_is_parallel_lane(s.f2_lane)
+}
+
+priv fn cone_has_voi_violation(s: ConeVerifyState) -> bool {
+    if s.voi_spent > s.voi_budget {
+        return true
+    }
+    if s.scout2_picked && cone_scout_net_voi(2u8) <= 0i64 {
+        return true
+    }
+    false
+}
+
+priv fn cone_step(m: ConeVerifyModel, s: ConeVerifyState, a: ConeVerifyAct) -> Option<ConeVerifyState> {
+    match a {
+        ConeVerifyAct.CompileSharedAlpha => {
+            if !(s.f0_glob is ConeGlobKind.Unassigned) {
+                return Option<ConeVerifyState>.None
+            }
+            let glob: ConeGlobKind = if m.inject_shared_dir_star_bug {
+                ConeGlobKind.DirStar
+            } else {
+                ConeGlobKind.ConcreteFile
+            }
+            Option.Some(ConeVerifyState {
+                f0_glob: glob,
+                f0_lane: ConeLane.Lane0,
+                f0_owners: s.f0_owners + 1u8,
+                f1_glob: s.f1_glob,
+                f1_lane: s.f1_lane,
+                f1_owners: s.f1_owners,
+                f2_glob: s.f2_glob,
+                f2_lane: s.f2_lane,
+                f2_owners: s.f2_owners,
+                f3_glob: s.f3_glob,
+                f3_lane: s.f3_lane,
+                wave_finalized: s.wave_finalized,
+                voi_budget: s.voi_budget,
+                voi_spent: s.voi_spent,
+                scout0_picked: s.scout0_picked,
+                scout1_picked: s.scout1_picked,
+                scout2_picked: s.scout2_picked,
+            })
+        },
+        ConeVerifyAct.CompileSharedBeta => {
+            if !(s.f1_glob is ConeGlobKind.Unassigned) {
+                return Option<ConeVerifyState>.None
+            }
+            let next_f0_owners: u8 = if m.inject_glob_overlap_bug {
+                s.f0_owners + 1u8
+            } else {
+                s.f0_owners
+            }
+            Option.Some(ConeVerifyState {
+                f0_glob: s.f0_glob,
+                f0_lane: s.f0_lane,
+                f0_owners: next_f0_owners,
+                f1_glob: ConeGlobKind.ConcreteFile,
+                f1_lane: ConeLane.Lane1,
+                f1_owners: s.f1_owners + 1u8,
+                f2_glob: s.f2_glob,
+                f2_lane: s.f2_lane,
+                f2_owners: s.f2_owners,
+                f3_glob: s.f3_glob,
+                f3_lane: s.f3_lane,
+                wave_finalized: s.wave_finalized,
+                voi_budget: s.voi_budget,
+                voi_spent: s.voi_spent,
+                scout0_picked: s.scout0_picked,
+                scout1_picked: s.scout1_picked,
+                scout2_picked: s.scout2_picked,
+            })
+        },
+        ConeVerifyAct.CompileExclusiveSub => {
+            if !(s.f2_glob is ConeGlobKind.Unassigned) {
+                return Option<ConeVerifyState>.None
+            }
+            Option.Some(ConeVerifyState {
+                f0_glob: s.f0_glob,
+                f0_lane: s.f0_lane,
+                f0_owners: s.f0_owners,
+                f1_glob: s.f1_glob,
+                f1_lane: s.f1_lane,
+                f1_owners: s.f1_owners,
+                f2_glob: ConeGlobKind.DirStar,
+                f2_lane: ConeLane.Lane2,
+                f2_owners: s.f2_owners + 1u8,
+                f3_glob: s.f3_glob,
+                f3_lane: s.f3_lane,
+                wave_finalized: s.wave_finalized,
+                voi_budget: s.voi_budget,
+                voi_spent: s.voi_spent,
+                scout0_picked: s.scout0_picked,
+                scout1_picked: s.scout1_picked,
+                scout2_picked: s.scout2_picked,
+            })
+        },
+        ConeVerifyAct.IsolateHotLock => {
+            if !(s.f3_glob is ConeGlobKind.Unassigned) {
+                return Option<ConeVerifyState>.None
+            }
+            let lock_glob: ConeGlobKind = if m.inject_lock_leak_bug {
+                ConeGlobKind.ConcreteFile
+            } else {
+                ConeGlobKind.Stage0Lock
+            }
+            let lock_lane: ConeLane = if m.inject_lock_leak_bug {
+                ConeLane.Lane0
+            } else {
+                ConeLane.Stage0
+            }
+            Option.Some(ConeVerifyState {
+                f0_glob: s.f0_glob,
+                f0_lane: s.f0_lane,
+                f0_owners: s.f0_owners,
+                f1_glob: s.f1_glob,
+                f1_lane: s.f1_lane,
+                f1_owners: s.f1_owners,
+                f2_glob: s.f2_glob,
+                f2_lane: s.f2_lane,
+                f2_owners: s.f2_owners,
+                f3_glob: lock_glob,
+                f3_lane: lock_lane,
+                wave_finalized: s.wave_finalized,
+                voi_budget: s.voi_budget,
+                voi_spent: s.voi_spent,
+                scout0_picked: s.scout0_picked,
+                scout1_picked: s.scout1_picked,
+                scout2_picked: s.scout2_picked,
+            })
+        },
+        ConeVerifyAct.VoiScout { scout_id } => {
+            if !cone_can_pick_scout(m, s, scout_id) {
+                return Option<ConeVerifyState>.None
+            }
+            let cost: u64 = cone_scout_cost(scout_id)
+            let p0: bool = if scout_id == 0u8 { true } else { s.scout0_picked }
+            let p1: bool = if scout_id == 1u8 { true } else { s.scout1_picked }
+            let p2: bool = if scout_id == 2u8 { true } else { s.scout2_picked }
+            Option.Some(ConeVerifyState {
+                f0_glob: s.f0_glob,
+                f0_lane: s.f0_lane,
+                f0_owners: s.f0_owners,
+                f1_glob: s.f1_glob,
+                f1_lane: s.f1_lane,
+                f1_owners: s.f1_owners,
+                f2_glob: s.f2_glob,
+                f2_lane: s.f2_lane,
+                f2_owners: s.f2_owners,
+                f3_glob: s.f3_glob,
+                f3_lane: s.f3_lane,
+                wave_finalized: s.wave_finalized,
+                voi_budget: s.voi_budget,
+                voi_spent: s.voi_spent + cost,
+                scout0_picked: p0,
+                scout1_picked: p1,
+                scout2_picked: p2,
+            })
+        },
+        ConeVerifyAct.FinalizeWave => {
+            if s.wave_finalized {
+                return Option<ConeVerifyState>.None
+            }
+            if (s.f0_glob is ConeGlobKind.Unassigned) || (s.f1_glob is ConeGlobKind.Unassigned) || (s.f2_glob is ConeGlobKind.Unassigned) || (s.f3_glob is ConeGlobKind.Unassigned) {
+                return Option<ConeVerifyState>.None
+            }
+            Option.Some(ConeVerifyState {
+                f0_glob: s.f0_glob,
+                f0_lane: s.f0_lane,
+                f0_owners: s.f0_owners,
+                f1_glob: s.f1_glob,
+                f1_lane: s.f1_lane,
+                f1_owners: s.f1_owners,
+                f2_glob: s.f2_glob,
+                f2_lane: s.f2_lane,
+                f2_owners: s.f2_owners,
+                f3_glob: s.f3_glob,
+                f3_lane: s.f3_lane,
+                wave_finalized: true,
+                voi_budget: s.voi_budget,
+                voi_spent: s.voi_spent,
+                scout0_picked: s.scout0_picked,
+                scout1_picked: s.scout1_picked,
+                scout2_picked: s.scout2_picked,
+            })
+        },
+    }
+}
+
+impl verify.Named<ConeVerifyAct> for ConeVerifyModel {
+    fn action_name(_m: Self, a: ConeVerifyAct) -> str {
+        match a {
+            ConeVerifyAct.CompileSharedAlpha => "compile_shared_alpha",
+            ConeVerifyAct.CompileSharedBeta => "compile_shared_beta",
+            ConeVerifyAct.CompileExclusiveSub => "compile_exclusive_sub",
+            ConeVerifyAct.IsolateHotLock => "isolate_hot_lock",
+            ConeVerifyAct.VoiScout { scout_id } => "voi_scout_${scout_id}",
+            ConeVerifyAct.FinalizeWave => "finalize_wave",
+        }
+    }
+}
+
+impl verify.Model<ConeVerifyState, ConeVerifyAct> for ConeVerifyModel {
+    fn init(_m: Self, mut out: Vec<ConeVerifyState>) {
+        out.push(cone_init_state())
+    }
+
+    fn actions(m: Self, s: ConeVerifyState, mut out: Vec<ConeVerifyAct>) {
+        if s.f0_glob is ConeGlobKind.Unassigned {
+            out.push(ConeVerifyAct.CompileSharedAlpha)
+        }
+        if s.f1_glob is ConeGlobKind.Unassigned {
+            out.push(ConeVerifyAct.CompileSharedBeta)
+        }
+        if s.f2_glob is ConeGlobKind.Unassigned {
+            out.push(ConeVerifyAct.CompileExclusiveSub)
+        }
+        if s.f3_glob is ConeGlobKind.Unassigned {
+            out.push(ConeVerifyAct.IsolateHotLock)
+        }
+        if cone_can_pick_scout(m, s, 0u8) {
+            out.push(ConeVerifyAct.VoiScout { scout_id: 0u8 })
+        }
+        if cone_can_pick_scout(m, s, 1u8) {
+            out.push(ConeVerifyAct.VoiScout { scout_id: 1u8 })
+        }
+        if cone_can_pick_scout(m, s, 2u8) {
+            out.push(ConeVerifyAct.VoiScout { scout_id: 2u8 })
+        }
+        if !s.wave_finalized && !(s.f0_glob is ConeGlobKind.Unassigned) && !(s.f1_glob is ConeGlobKind.Unassigned) && !(s.f2_glob is ConeGlobKind.Unassigned) && !(s.f3_glob is ConeGlobKind.Unassigned) {
+            out.push(ConeVerifyAct.FinalizeWave)
+        }
+    }
+
+    fn step(m: Self, s: ConeVerifyState, a: ConeVerifyAct) -> Option<ConeVerifyState> {
+        cone_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: ConeVerifyState, mut broken: Vec<verify.FailureId>) {
+        if cone_has_glob_conflict(s) {
+            broken.push(verify.FailureId.invariant("architect", verify.FailureKind.Custom("disjoint_cones_violated")))
+        }
+        if cone_has_lock_leak(s) {
+            broken.push(verify.FailureId.invariant("architect", verify.FailureKind.Custom("lock_isolation_violated")))
+        }
+        if cone_has_coverage_gap(s) {
+            broken.push(verify.FailureId.invariant("architect", verify.FailureKind.Custom("coverage_gap_violated")))
+        }
+        if cone_has_voi_violation(s) {
+            broken.push(verify.FailureId.invariant("architect", verify.FailureKind.Custom("voi_budget_overrun")))
+        }
+    }
+}

@@ -1,0 +1,370 @@
+/// Zero-mock `provide` test suite for `fractalpus_architect` (`scanner.blood`).
+/// Uses `std.sys.MemFs` + `std.sys.Random.Fixed` to verify all 6 language
+/// families, skip/test filtering, fan-in/fan-out coupling edges, dispatch hub
+/// detection, Amdahl formula parity, and `scan_report_to_json` output.
+namespace architect
+
+priv fn write_file_in(dir: str, name: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let full = std.path.join(dir, name)
+    std.sys.Fs.write_atomic(full, std.bytes.of_str(content).view_of())?
+}
+
+priv fn find_lang_count(langs: Vec<LangCount>, target: str) -> u64 {
+    for i in 0u64..langs.len() {
+        if langs[i].language == target {
+            return langs[i].count
+        }
+    }
+    0u64
+}
+
+priv fn path_contains(haystack: str, needle: str) -> bool {
+    let h: [u8] = haystack
+    let n: [u8] = needle
+    if n.len == 0u64 {
+        return true
+    }
+    if n.len > h.len {
+        return false
+    }
+    let max_start = h.len - n.len
+    for i in 0u64..(max_start + 1u64) {
+        let ok = true
+        for j in 0u64..n.len {
+            if h[i + j] != n[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_record(locks: Vec<FileScanRecord>, needle: str) -> Option<FileScanRecord> {
+    for i in 0u64..locks.len() {
+        if path_contains(locks[i].path, needle) {
+            return .Some(locks[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0 - x
+    } else {
+        x
+    }
+}
+
+priv fn t_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    abs_f64(a - b) <= eps
+}
+
+// ============================================================================
+// 1. Empty directory baseline
+// ============================================================================
+
+test "empty directory returns trivial high parallelism report" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo_empty")?
+        let report = scan_directory("/repo_empty", 10u64, true)?
+        assert report.schema_version == "1.0"
+        assert report.files_scanned == 0u64
+        assert report.languages.len() == 0u64
+        assert report.swarm_parallelism_score == 100u64
+        assert report.parallelism_band == "high"
+        assert approx_eq(report.amdahl_serial_fraction_est, 0.0, 0.0001)
+        assert report.top_locks.len() == 0u64
+        assert !report.summary.is_empty()
+    }
+}
+
+// ============================================================================
+// 2. All 6 language families
+// ============================================================================
+
+test "scans all 6 language families" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/repo_langs"
+        write_file_in(root, "app.py", "def run_app():\n    return 1\n")?
+        write_file_in(root, "engine.blood", "namespace demo\npub fn compute() -> u64 {\n    42u64\n}\n")?
+        write_file_in(root, "lib.rs", "pub fn greet() -> i32 {\n    7\n}\n")?
+        write_file_in(root, "widget.ts", "export function renderWidget(): number {\n    return 3;\n}\n")?
+        write_file_in(root, "view.tsx", "export function View() {\n    return null;\n}\n")?
+        write_file_in(root, "player.gd", "class_name Player\nfunc _ready():\n    pass\n")?
+        write_file_in(root, "server.go", "package main\nfunc StartServer() {\n}\n")?
+
+        let report = scan_directory(root, 20u64, true)?
+        assert report.files_scanned == 7u64
+        assert find_lang_count(report.languages, "python") == 1u64
+        assert find_lang_count(report.languages, "blood") == 1u64
+        assert find_lang_count(report.languages, "rust") == 1u64
+        assert find_lang_count(report.languages, "typescript") == 2u64
+        assert find_lang_count(report.languages, "gdscript") == 1u64
+        assert find_lang_count(report.languages, "go") == 1u64
+
+        for i in 0u64..report.top_locks.len() {
+            let rec = report.top_locks[i]
+            assert rec.lines > 0u64
+            assert rec.code_lines > 0u64
+            assert rec.definition_count > 0u64
+            assert rec.symbols.len() > 0u64
+        }
+    }
+}
+
+// ============================================================================
+// 3. Skip-dirs and exclude_tests filtering
+// ============================================================================
+
+test "skips ignored directories and respects exclude_tests" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/repo_filter"
+        // Real production source (must always be scanned)
+        write_file_in("/repo_filter/src", "core_mod.py", "def core_fn():\n    return 1\n")?
+
+        // Ignored directories (must ALWAYS be skipped)
+        write_file_in("/repo_filter/.git", "config_mod.py", "def skip_git():\n    return 0\n")?
+        write_file_in("/repo_filter/node_modules/pkg", "index.ts", "export function skipNm() {}\n")?
+        write_file_in("/repo_filter/target/debug", "gen.rs", "pub fn skip_target() {}\n")?
+        write_file_in("/repo_filter/__pycache__", "cached.py", "def skip_cache():\n    return 0\n")?
+        write_file_in("/repo_filter/.blood", "cache.blood", "pub fn skip_blood() -> u64 { 0u64 }\n")?
+
+        // Test files and directories (filtered when exclude_tests == true)
+        write_file_in("/repo_filter/tests", "helper.py", "def test_helper():\n    return 1\n")?
+        write_file_in("/repo_filter/src", "test_alpha.py", "def test_a():\n    assert True\n")?
+        write_file_in("/repo_filter/src", "beta_test.go", "package src\nfunc TestBeta() {}\n")?
+        write_file_in("/repo_filter/src", "gamma_tests.blood", "test \"g\" { assert true }\n")?
+
+        let filtered = scan_directory(root, 20u64, true)?
+        assert filtered.files_scanned == 1u64
+        match find_record(filtered.top_locks, "core_mod.py") {
+            .Some(_) => (),
+            .None => assert false,
+        }
+
+        let unfiltered = scan_directory(root, 20u64, false)?
+        assert unfiltered.files_scanned == 5u64
+    }
+}
+
+// ============================================================================
+// 4. Fan-in / fan-out & coupling_edges resolution
+// ============================================================================
+
+test "resolves import fan_in fan_out and coupling_edges" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/repo_coupling"
+        write_file_in(root, "core_utils.py", "def helper_a():\n    return 1\ndef helper_b():\n    return 2\n")?
+        write_file_in(root, "service_a.py", "from core_utils import helper_a\ndef run_a():\n    return helper_a()\n")?
+        write_file_in(root, "service_b.py", "import core_utils\ndef run_b():\n    return core_utils.helper_b()\n")?
+        write_file_in(root, "worker_mod.py", "from core_utils import helper_b\ndef work():\n    return helper_b()\n")?
+
+        let report = scan_directory(root, 10u64, true)?
+        assert report.files_scanned == 4u64
+
+        match find_record(report.top_locks, "core_utils.py") {
+            .Some(core) => {
+                assert core.import_fan_in >= 3u64
+            },
+            .None => assert false,
+        }
+
+        match find_record(report.top_locks, "service_a.py") {
+            .Some(svc) => {
+                assert svc.import_fan_out >= 1u64
+                assert svc.coupling_edges.len() >= 1u64
+                let found_edge = false
+                for i in 0u64..svc.coupling_edges.len() {
+                    if path_contains(svc.coupling_edges[i], "core_utils") {
+                        found_edge = true
+                    }
+                }
+                assert found_edge
+            },
+            .None => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// 5. Dispatch hub detection (Python dict >= 6 / elif >= 8)
+// ============================================================================
+
+test "detects python dispatch hubs via dict and elif thresholds" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/repo_py_hubs"
+        let dict_hub_src = "DISPATCH_TABLE = {\n    \"a\": 1,\n    \"b\": 2,\n    \"c\": 3,\n    \"d\": 4,\n    \"e\": 5,\n    \"f\": 6,\n}\ndef run():\n    return DISPATCH_TABLE\n"
+        let elif_hub_src = "def route(cmd):\n    if cmd == \"a\":\n        return 1\n    elif cmd == \"b\":\n        return 2\n    elif cmd == \"c\":\n        return 3\n    elif cmd == \"d\":\n        return 4\n    elif cmd == \"e\":\n        return 5\n    elif cmd == \"f\":\n        return 6\n    elif cmd == \"g\":\n        return 7\n    elif cmd == \"h\":\n        return 8\n    elif cmd == \"i\":\n        return 9\n    return 0\n"
+        let leaf_src = "def simple(x):\n    if x > 0:\n        return x\n    return 0\n"
+
+        write_file_in(root, "dict_hub.py", dict_hub_src)?
+        write_file_in(root, "elif_hub.py", elif_hub_src)?
+        write_file_in(root, "leaf_mod.py", leaf_src)?
+
+        let report = scan_directory(root, 10u64, true)?
+        assert report.files_scanned == 3u64
+
+        match find_record(report.top_locks, "dict_hub.py") {
+            .Some(rec) => assert rec.is_dispatch_hub,
+            .None => assert false,
+        }
+        match find_record(report.top_locks, "elif_hub.py") {
+            .Some(rec) => assert rec.is_dispatch_hub,
+            .None => assert false,
+        }
+        match find_record(report.top_locks, "leaf_mod.py") {
+            .Some(rec) => assert !rec.is_dispatch_hub,
+            .None => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// 6. Dispatch hub detection (Rust / Blood match arms >= 10)
+// ============================================================================
+
+test "detects rust and blood match arm dispatch hubs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/repo_match_hubs"
+        let rs_hub = "pub fn handle(op: u32) -> u32 {\n    match op {\n        0 => 0,\n        1 => 1,\n        2 => 2,\n        3 => 3,\n        4 => 4,\n        5 => 5,\n        6 => 6,\n        7 => 7,\n        8 => 8,\n        _ => 9,\n    }\n}\n"
+        let blood_hub = "pub fn dispatch(cmd: u64) -> u64 {\n    match cmd {\n        0u64 => 0u64,\n        1u64 => 1u64,\n        2u64 => 2u64,\n        3u64 => 3u64,\n        4u64 => 4u64,\n        5u64 => 5u64,\n        6u64 => 6u64,\n        7u64 => 7u64,\n        8u64 => 8u64,\n        _ => 9u64,\n    }\n}\n"
+        let small_rs = "pub fn ok() -> u32 {\n    1\n}\n"
+
+        write_file_in(root, "router.rs", rs_hub)?
+        write_file_in(root, "dispatcher.blood", blood_hub)?
+        write_file_in(root, "small_mod.rs", small_rs)?
+
+        let report = scan_directory(root, 10u64, true)?
+        assert report.files_scanned == 3u64
+
+        match find_record(report.top_locks, "router.rs") {
+            .Some(rec) => assert rec.is_dispatch_hub,
+            .None => assert false,
+        }
+        match find_record(report.top_locks, "dispatcher.blood") {
+            .Some(rec) => assert rec.is_dispatch_hub,
+            .None => assert false,
+        }
+        match find_record(report.top_locks, "small_mod.rs") {
+            .Some(rec) => assert !rec.is_dispatch_hub,
+            .None => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// 7. Formula parity: parallelism_score, parallelism_band, amdahl_serial
+// ============================================================================
+
+test "parallelism score band and amdahl serial fraction formula parity" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/repo_formula"
+        let hub = "DISPATCH_HANDLERS = {\n    \"a\": 1,\n    \"b\": 2,\n    \"c\": 3,\n    \"d\": 4,\n    \"e\": 5,\n    \"f\": 6,\n}\ndef entry():\n    return DISPATCH_HANDLERS\n"
+        write_file_in(root, "central_hub.py", hub)?
+        write_file_in(root, "client_one.py", "import central_hub\ndef c1():\n    return central_hub.entry()\n")?
+        write_file_in(root, "client_two.py", "import central_hub\ndef c2():\n    return central_hub.entry()\n")?
+        write_file_in(root, "client_three.py", "import central_hub\ndef c3():\n    return central_hub.entry()\n")?
+
+        let report = scan_directory(root, 10u64, true)?
+        assert report.top_locks.len() == 4u64
+
+        let peak = report.top_locks[0].contention_score
+        let top_k = if report.top_locks.len() < 3u64 { report.top_locks.len() } else { 3u64 }
+        let sum_top = 0.0
+        for i in 0u64..top_k {
+            sum_top = sum_top + report.top_locks[i].contention_score
+        }
+        let mean_top3 = sum_top / top_k.to_f64()
+        let weighted_lock = 0.6 * peak + 0.4 * mean_top3
+
+        let raw_score = t_clamp_f64(100.0 - weighted_lock * 0.85, 0.0, 100.0)
+        let expected_score = (raw_score + 0.5).to_u64()
+        let expected_band = if expected_score >= 80u64 {
+            "high"
+        } else if expected_score >= 55u64 {
+            "moderate"
+        } else {
+            "contended"
+        }
+        let expected_serial = t_clamp_f64(weighted_lock / 120.0, 0.0, 1.0)
+
+        assert report.swarm_parallelism_score == expected_score
+        assert report.parallelism_band == expected_band
+        assert approx_eq(report.amdahl_serial_fraction_est, expected_serial, 0.002)
+    }
+}
+
+// ============================================================================
+// 8. Valid JSON serialization via scan_report_to_json
+// ============================================================================
+
+test "scan_report_to_json emits valid json with all required fields" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/repo_json"
+        write_file_in(root, "core_utils.py", "def shared():\n    return 1\n")?
+        write_file_in(root, "caller.py", "import core_utils\ndef run():\n    return core_utils.shared()\n")?
+
+        let report = scan_directory(root, 10u64, true)?
+        let raw_json = scan_report_to_json(report)
+        let parsed = std.json.Value.parse(raw_json) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert parsed.is_object()
+
+        let v_schema = std.json.Value.get(parsed, "schema_version") catch { _ => { assert false; return } }
+        assert v_schema.as_str() == .Some(report.schema_version)
+
+        let v_root = std.json.Value.get(parsed, "repo_root") catch { _ => { assert false; return } }
+        assert v_root.is_str()
+
+        let v_elapsed = std.json.Value.get(parsed, "elapsed_ms") catch { _ => { assert false; return } }
+        assert v_elapsed.is_number()
+
+        let v_git = std.json.Value.get(parsed, "git_available") catch { _ => { assert false; return } }
+        assert v_git.as_bool() == .Some(report.git_available)
+
+        let v_commits = std.json.Value.get(parsed, "commits_analyzed") catch { _ => { assert false; return } }
+        assert v_commits.as_u64() == .Some(report.commits_analyzed)
+
+        let v_files = std.json.Value.get(parsed, "files_scanned") catch { _ => { assert false; return } }
+        assert v_files.as_u64() == .Some(report.files_scanned)
+
+        let v_langs = std.json.Value.get(parsed, "languages") catch { _ => { assert false; return } }
+        assert v_langs.is_object() || v_langs.is_array()
+
+        let v_score = std.json.Value.get(parsed, "swarm_parallelism_score") catch { _ => { assert false; return } }
+        assert v_score.as_u64() == .Some(report.swarm_parallelism_score)
+
+        let v_band = std.json.Value.get(parsed, "parallelism_band") catch { _ => { assert false; return } }
+        assert v_band.as_str() == .Some(report.parallelism_band)
+
+        let v_serial = std.json.Value.get(parsed, "amdahl_serial_fraction_est") catch { _ => { assert false; return } }
+        assert v_serial.is_number()
+
+        let v_locks = std.json.Value.get(parsed, "top_locks") catch { _ => { assert false; return } }
+        assert v_locks.is_array()
+        assert v_locks.len() == report.top_locks.len()
+
+        let v_summary = std.json.Value.get(parsed, "summary") catch { _ => { assert false; return } }
+        assert v_summary.is_str()
+    }
+}

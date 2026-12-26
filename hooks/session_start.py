@@ -1960,6 +1960,64 @@ def _extract_watch_entries(raw_watches: Any) -> list[dict[str, Any]]:
     return [w for w in candidates if isinstance(w, dict)]
 
 
+_CONSENT_AND_MEMORY_MOD: Any = None
+
+
+def _dispatch_optional_consent_and_memory(
+    ws_root: Path,
+    *,
+    cid: str,
+    trigger: str,
+    task_context: str,
+    ops_dir: Path,
+) -> str:
+    """Fail-closed optional dispatch for `hooks/session_start_consent_and_memory.py`."""
+    global _CONSENT_AND_MEMORY_MOD
+    mod = _CONSENT_AND_MEMORY_MOD
+    if mod is None:
+        mod_name = "_session_start_consent_and_memory"
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            mod = existing
+            _CONSENT_AND_MEMORY_MOD = mod
+        else:
+            mod_path = Path(__file__).resolve().parent / "session_start_consent_and_memory.py"
+            if not mod_path.is_file():
+                return ""
+            try:
+                spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+                if spec is None or spec.loader is None:
+                    return ""
+                loaded = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = loaded
+                try:
+                    spec.loader.exec_module(loaded)
+                except Exception:
+                    sys.modules.pop(mod_name, None)
+                    raise
+                mod = loaded
+                _CONSENT_AND_MEMORY_MOD = mod
+            except Exception as exc:  # noqa: BLE001
+                _record_degraded_organ("session_start_consent_and_memory", exc, context="module_load", ops_dir=ops_dir)
+                return ""
+    runner = getattr(mod, "run_session_start_hook", None)
+    if not callable(runner):
+        return ""
+    try:
+        res = runner(
+            ws_root,
+            trigger=trigger,
+            conversation_id=cid or None,
+            task_context=task_context,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
+        return ""
+    if isinstance(res, dict):
+        return str(res.get("additionalContext") or "").strip()
+    return ""
+
+
 def _build_session_injection_with_pending(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], list[tuple[Path, dict[str, Any]]]]:
@@ -2397,6 +2455,20 @@ def _build_session_injection_with_pending(
                     header_bits.append("[CAPABILITY INDEX] " + " | ".join(_hint_parts))
     except Exception as exc:  # noqa: BLE001
         _record_degraded_organ("capability_discovery", exc, context="session_start", ops_dir=ops_dir)
+
+    if harness == "antigravity":
+        try:
+            _cm_ctx = _dispatch_optional_consent_and_memory(
+                ws_root,
+                cid=cid,
+                trigger=event_type,
+                task_context=body,
+                ops_dir=ops_dir,
+            )
+            if _cm_ctx:
+                header_bits.append(_cm_ctx)
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
 
     # F-5 / F-17: Bootstrap-to-Official-L0 auto-spawn & archive directive for interactive chats
     try:

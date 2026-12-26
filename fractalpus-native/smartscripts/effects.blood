@@ -1,0 +1,289 @@
+/// Typed Blood services and zero-mock in-memory / host providers for SmartScripts.
+/// Strictly zero `std.Unsafe`.
+namespace smartscripts
+
+@derive(Eq, Show)
+pub struct ExecOutput {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+@derive(Eq, Show)
+pub struct LedgerEntry {
+    pub skill_id: str,
+    pub exit_code: i64,
+    pub steps_executed: u64,
+    pub latency_us: u64,
+    pub tokens_saved: u64,
+    pub dry_run: bool,
+}
+
+@derive(Eq, Show)
+pub enum EffectError {
+    ProcessFailed(str),
+    FsFailed(str),
+    LedgerFailed(str),
+}
+
+// ---------------------------------------------------------------------------
+// Typed Services
+// ---------------------------------------------------------------------------
+
+pub service SmartProcess {
+    fn run_argv(program: str, args: Vec<str>) -> ExecOutput fails { EffectError }
+}
+
+pub service SmartFs {
+    fn read_file(path: str) -> str fails { EffectError }
+    fn exists(path: str) -> bool
+}
+
+pub service SmartLedger {
+    fn record(entry: LedgerEntry) fails { EffectError }
+}
+
+// ---------------------------------------------------------------------------
+// In-Memory State Types & Constructors (Zero-Mock Testing)
+// ---------------------------------------------------------------------------
+
+priv fn new_effects_secure_map<V>(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, V> {
+    let key_bytes: [u8; 16] = [
+        (seed_lo & 0xffu64).to_u8(),
+        ((seed_lo >> 8) & 0xffu64).to_u8(),
+        ((seed_lo >> 16) & 0xffu64).to_u8(),
+        ((seed_lo >> 24) & 0xffu64).to_u8(),
+        ((seed_lo >> 32) & 0xffu64).to_u8(),
+        ((seed_lo >> 40) & 0xffu64).to_u8(),
+        ((seed_lo >> 48) & 0xffu64).to_u8(),
+        ((seed_lo >> 56) & 0xffu64).to_u8(),
+        (seed_hi & 0xffu64).to_u8(),
+        ((seed_hi >> 8) & 0xffu64).to_u8(),
+        ((seed_hi >> 16) & 0xffu64).to_u8(),
+        ((seed_hi >> 24) & 0xffu64).to_u8(),
+        ((seed_hi >> 32) & 0xffu64).to_u8(),
+        ((seed_hi >> 40) & 0xffu64).to_u8(),
+        ((seed_hi >> 48) & 0xffu64).to_u8(),
+        ((seed_hi >> 56) & 0xffu64).to_u8(),
+    ]
+    std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+priv fn format_argv_key(program: str, args: Vec<str>) -> str {
+    let out: str = program.clone()
+    for i: u64 in 0..args.len() {
+        out.push(" ")
+        out.push(args[i])
+    }
+    out
+}
+
+pub struct MemProcessState {
+    pub default_output: ExecOutput,
+    pub responses: std.SecureMap<str, ExecOutput>,
+    pub calls: Vec<str>,
+}
+
+pub fn MemProcessState.new() -> MemProcessState {
+    MemProcessState {
+        default_output: ExecOutput { exit_code: 0, stdout: "", stderr: "" },
+        responses: new_effects_secure_map<ExecOutput>(0x534d_4152_5450_0001u64, 0x4d45_4d50_524f_0001u64),
+        calls: Vec.new(),
+    }
+}
+
+pub fn MemProcessState.with_response(mut s: MemProcessState, program: str, output: ExecOutput) {
+    s.responses.insert(program.clone(), output.clone())
+}
+
+pub struct MemFsState {
+    pub files: std.SecureMap<str, str>,
+}
+
+pub fn MemFsState.new() -> MemFsState {
+    MemFsState {
+        files: new_effects_secure_map<str>(0x534d_4152_5446_0002u64, 0x4d45_4d46_5300_0002u64),
+    }
+}
+
+pub fn MemFsState.with_file(mut s: MemFsState, path: str, content: str) {
+    s.files.insert(path.clone(), content.clone())
+}
+
+pub struct MemLedgerState {
+    pub entries: Vec<LedgerEntry>,
+}
+
+pub fn MemLedgerState.new() -> MemLedgerState {
+    MemLedgerState {
+        entries: Vec.new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Mock In-Memory Layers
+// ---------------------------------------------------------------------------
+
+/// Default in-memory `SmartProcess` returning exit code 0 with empty streams.
+/// Fails `EffectError.ProcessFailed` when `program` is empty.
+pub layer SmartProcess.Mem: SmartProcess {
+    fn run_argv(program: str, args: Vec<str>) -> ExecOutput fails { EffectError } {
+        let _ = args
+        if program.is_empty() {
+            fail .ProcessFailed("empty program")
+        }
+        ExecOutput { exit_code: 0, stdout: "", stderr: "" }
+    }
+}
+
+pub fn MemProcessState.into_shared(move s: MemProcessState) -> std.sync.Shared<std.sync.Mutex<MemProcessState>> {
+    std.sync.Shared.new_mutex<MemProcessState>(move s)
+}
+
+pub fn MemFsState.into_shared(move s: MemFsState) -> std.sync.Shared<std.sync.Mutex<MemFsState>> {
+    std.sync.Shared.new_mutex<MemFsState>(move s)
+}
+
+pub fn MemLedgerState.into_shared(move s: MemLedgerState) -> std.sync.Shared<std.sync.Mutex<MemLedgerState>> {
+    std.sync.Shared.new_mutex<MemLedgerState>(move s)
+}
+
+/// Stateful in-memory `SmartProcess` that records argv calls and returns scripted responses.
+pub layer SmartProcess.MemWith(init: MemProcessState): SmartProcess {
+    fn run_argv(program: str, args: Vec<str>) -> ExecOutput fails { EffectError } {
+        if program.is_empty() {
+            fail .ProcessFailed("empty program")
+        }
+        let key: str = format_argv_key(program, args)
+        match init.responses.get_cloned_str(key) {
+            .Some(out) => out,
+            .None => match init.responses.get_cloned_str(program) {
+                .Some(out) => out,
+                .None => init.default_output.clone(),
+            },
+        }
+    }
+}
+
+/// Shared-handle in-memory `SmartProcess` allowing callers to inspect recorded calls after `provide`.
+pub layer SmartProcess.MemShared(move state: std.sync.Shared<std.sync.Mutex<MemProcessState>>): SmartProcess {
+    fn run_argv(program: str, args: Vec<str>) -> ExecOutput fails { EffectError } {
+        if program.is_empty() {
+            fail .ProcessFailed("empty program")
+        }
+        std.sync.Shared.with_mutex<MemProcessState, ExecOutput>(state, { mut st: MemProcessState =>
+            let key: str = format_argv_key(program, args)
+            st.calls.push(key.clone())
+            match st.responses.get_cloned_str(key) {
+                .Some(out) => out,
+                .None => match st.responses.get_cloned_str(program) {
+                    .Some(out) => out,
+                    .None => st.default_output.clone(),
+                },
+            }
+        })
+    }
+}
+
+/// Empty in-memory `SmartFs`.
+pub layer SmartFs.Mem: SmartFs {
+    fn read_file(path: str) -> str fails { EffectError } {
+        fail .FsFailed("file not found: $path")
+    }
+
+    fn exists(path: str) -> bool {
+        let _ = path
+        false
+    }
+}
+
+/// In-memory `SmartFs` backed by a snapshot of `MemFsState`.
+pub layer SmartFs.MemWith(init: MemFsState): SmartFs {
+    fn read_file(path: str) -> str fails { EffectError } {
+        match init.files.get_cloned_str(path) {
+            .Some(content) => content,
+            .None => fail .FsFailed("file not found: $path"),
+        }
+    }
+
+    fn exists(path: str) -> bool {
+        init.files.contains_str(path)
+    }
+}
+
+/// No-op in-memory `SmartLedger`.
+pub layer SmartLedger.Mem: SmartLedger {
+    fn record(entry: LedgerEntry) fails { EffectError } {
+        let _ = entry
+        ()
+    }
+}
+
+/// Stateful in-memory `SmartLedger` allowing callers to inspect recorded entries after `provide`.
+pub layer SmartLedger.MemShared(move state: std.sync.Shared<std.sync.Mutex<MemLedgerState>>): SmartLedger {
+    fn record(entry: LedgerEntry) fails { EffectError } {
+        std.sync.Shared.with_mutex<MemLedgerState, ()>(state, { mut st: MemLedgerState =>
+            st.entries.push(entry.clone())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host Layers (Zero `std.Unsafe`)
+// ---------------------------------------------------------------------------
+
+pub layer SmartProcess.Host: SmartProcess needs { std.sys.Process } {
+    fn run_argv(program: str, args: Vec<str>) -> ExecOutput fails { EffectError } {
+        if program.is_empty() {
+            fail .ProcessFailed("empty program")
+        }
+        let base: std.sys.Command = std.sys.command(program)
+        let cmd: std.sys.Command = std.sys.Command {
+            args: args.clone(),
+            ..base
+        }
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { path, .. } => fail .ProcessFailed("process io error: $path"),
+        }
+        let code: i64 = match out.status {
+            .Code { code } => code.to_i64(),
+            .Signal { number } => -(number.to_i64()),
+            .Unknown => -1,
+        }
+        ExecOutput {
+            exit_code: code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    }
+}
+
+pub layer SmartFs.Host: SmartFs needs { std.sys.Fs } {
+    fn read_file(path: str) -> str fails { EffectError } {
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail .FsFailed("io error reading file: $path"),
+            std.Malformed { .. } => fail .FsFailed("invalid utf-8 in file: $path"),
+        }
+    }
+
+    fn exists(path: str) -> bool {
+        try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+pub layer SmartLedger.Host: SmartLedger needs { std.sys.Stdio } {
+    fn record(entry: LedgerEntry) fails { EffectError } {
+        let dry: str = if entry.dry_run { "true" } else { "false" }
+        std.sys.Stdio.eprintln(
+            "smartscripts.ledger skill=${entry.skill_id} exit=${entry.exit_code} steps=${entry.steps_executed} latency_us=${entry.latency_us} tokens_saved=${entry.tokens_saved} dry_run=${dry}"
+        )
+    }
+}

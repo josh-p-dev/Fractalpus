@@ -1,0 +1,42 @@
+namespace fractalpus_mcp_federation
+
+test "federation consent and redaction safety proved exhaustively" {
+    let clean = FedModel {
+        inject_unasked_silent_grant: false,
+        inject_out_of_scope_peer_bypass: false,
+        inject_redaction_secret_leak: false,
+    }
+    let sp = verify.spec<FedModel, FedState, FedAct>(clean)
+    let explored = sp.try_explore(.{ name: "federation_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 10u64 && edges > 10u64
+    } else {
+        assert false
+    }
+}
+
+test "scar_contract catches all 3 federation planted mutants" {
+    let unasked_mutant = verify.spec<FedModel, FedState, FedAct>(FedModel {
+        inject_unasked_silent_grant: true,
+        inject_out_of_scope_peer_bypass: false,
+        inject_redaction_secret_leak: false,
+    }).try_explore(.{ name: "scar_unasked_silent_grant", deadlock: false })
+
+    let oos_mutant = verify.spec<FedModel, FedState, FedAct>(FedModel {
+        inject_unasked_silent_grant: false,
+        inject_out_of_scope_peer_bypass: true,
+        inject_redaction_secret_leak: false,
+    }).try_explore(.{ name: "scar_out_of_scope_peer_bypass", deadlock: false })
+
+    let leak_mutant = verify.spec<FedModel, FedState, FedAct>(FedModel {
+        inject_unasked_silent_grant: false,
+        inject_out_of_scope_peer_bypass: false,
+        inject_redaction_secret_leak: true,
+    }).try_explore(.{ name: "scar_redaction_secret_leak", deadlock: false })
+
+    verify.assert_all_break([
+        verify.breaks("unasked_silent_grant", unasked_mutant.verdict, op: .Some("federation"), kind: .Some(.Custom("unasked_silent_grant"))),
+        verify.breaks("out_of_scope_peer_bypass", oos_mutant.verdict, op: .Some("federation"), kind: .Some(.Custom("out_of_scope_peer_bypass"))),
+        verify.breaks("redaction_secret_leak", leak_mutant.verdict, op: .Some("federation"), kind: .Some(.Custom("redaction_secret_leak"))),
+    ])
+}

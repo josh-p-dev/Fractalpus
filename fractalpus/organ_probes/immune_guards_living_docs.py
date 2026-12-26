@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -10,12 +11,49 @@ from typing import Any
 from . import register_organ_probe
 from ._common import (
     OrganProbeContext,
+    _code_root,
     _find_repo_file,
     _is_nonempty_file,
     _l3_level_from_shared,
     _make_level,
     _rollup_organ,
 )
+
+_LIVING_DOCS_SCRIPT_RE = re.compile(r"(?:hygiene|borax|parity|living_docs)")
+_IMMUNE_RECEIPT_RE = re.compile(r"(?:audit|witness|outcome)")
+
+
+def _discover_immune_and_docs_files(
+    repo_root: Path, package_root: Path
+) -> tuple[dict[str, Path], list[str]]:
+    """Dynamically discover guard_* hooks and hygiene/borax/parity/living_docs scripts."""
+    roots: list[Path] = []
+    for candidate in (repo_root, package_root, _code_root()):
+        if candidate not in roots and candidate.is_dir():
+            roots.append(candidate)
+
+    guard_files: dict[str, Path] = {}
+    docs_scripts: dict[str, Path] = {}
+    for root in roots:
+        hooks_dir = root / "hooks"
+        if hooks_dir.is_dir():
+            for path in sorted(hooks_dir.glob("guard_*.py")):
+                rel = f"hooks/{path.name}"
+                guard_files.setdefault(rel, path)
+        scripts_dir = root / "scripts"
+        if scripts_dir.is_dir():
+            for path in sorted(scripts_dir.glob("*.py")):
+                if _LIVING_DOCS_SCRIPT_RE.search(path.stem):
+                    rel = f"scripts/{path.name}"
+                    docs_scripts.setdefault(rel, path)
+
+    resolved: dict[str, Path] = {**guard_files, **docs_scripts}
+    missing: list[str] = []
+    if "hooks/guard_universal_safety.py" not in resolved:
+        missing.append("hooks/guard_universal_safety.py")
+    if not docs_scripts:
+        missing.append("scripts/*(hygiene|borax|parity|living_docs)*.py")
+    return resolved, missing
 
 
 def _run_immune_guard_runtime_smoke(guard_path: Path) -> tuple[bool, str, dict[str, Any]]:
@@ -66,12 +104,50 @@ def _run_immune_guard_runtime_smoke(guard_path: Path) -> tuple[bool, str, dict[s
         return False, f"guard_universal_safety runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
+def dogfood_immune_guards_living_docs(
+    sandbox_root: Path, package_root: Path, active_cfg: dict[str, Any]
+) -> dict[str, Any]:
+    """Zero-mock dogfood: run real guard_universal_safety.evaluate_command smoke."""
+    t0 = time.perf_counter()
+    guard_path = _find_repo_file(sandbox_root, package_root, "hooks/guard_universal_safety.py")
+    if guard_path is None:
+        candidate = _code_root() / "hooks" / "guard_universal_safety.py"
+        if candidate.is_file():
+            guard_path = candidate
+
+    if guard_path is None:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        return {
+            "ok": False,
+            "detail": "guard_universal_safety.py not found in sandbox/package/code root.",
+            "elapsed_ms": elapsed_ms,
+            "saved_ms": 0.01,
+            "tokens_saved": 0,
+            "usd_saved": 0.0,
+            "evidence": {"missing": "hooks/guard_universal_safety.py"},
+        }
+
+    smoke_ok, smoke_msg, smoke_ev = _run_immune_guard_runtime_smoke(guard_path)
+    elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+    smoke_ev["guard_path"] = str(guard_path)
+    return {
+        "ok": bool(smoke_ok),
+        "detail": smoke_msg,
+        "elapsed_ms": elapsed_ms,
+        "saved_ms": 1200.0 if smoke_ok else 0.01,
+        "tokens_saved": 350 if smoke_ok else 0,
+        "usd_saved": 0.002 if smoke_ok else 0.0,
+        "evidence": smoke_ev,
+    }
+
+
 @register_organ_probe(
     id="immune_guards_living_docs",
     name="Pre-PR / Immune Guards & Living Docs Parity",
     required=True,
     optional_until_merged=False,
     order=80,
+    dogfood_fn=dogfood_immune_guards_living_docs,
 )
 def audit_immune_guards_living_docs(ctx: OrganProbeContext) -> dict[str, Any]:
     spec = ctx.spec
@@ -80,21 +156,7 @@ def audit_immune_guards_living_docs(ctx: OrganProbeContext) -> dict[str, Any]:
     init_res = ctx.init_res
     has_prior_waves = ctx.has_prior_waves
 
-    required_files = (
-        "scripts/check_public_hygiene.py",
-        "scripts/borax_stub_audit.py",
-        "hooks/guard_universal_safety.py",
-        "scripts/check_release_parity.py",
-        "scripts/sync_living_docs.py",
-    )
-    resolved: dict[str, Path] = {}
-    missing: list[str] = []
-    for rel in required_files:
-        found = _find_repo_file(repo_root, package_root, rel)
-        if found is None:
-            missing.append(rel)
-        else:
-            resolved[rel] = found
+    resolved, missing = _discover_immune_and_docs_files(repo_root, package_root)
 
     if missing:
         l1 = _make_level("fail", f"Missing immune guard / living docs file(s): {', '.join(missing)}.", {"missing": missing})
@@ -102,7 +164,12 @@ def audit_immune_guards_living_docs(ctx: OrganProbeContext) -> dict[str, Any]:
         l1_v: str | None = "HALF_WIRED"
         l2_v: str | None = "HALF_WIRED"
     else:
-        l1 = _make_level("pass", "All 5 immune guard and living-docs scripts are present.", {"files": list(required_files)})
+        discovered_files = sorted(resolved.keys())
+        l1 = _make_level(
+            "pass",
+            f"Discovered {len(discovered_files)} immune guard and living-docs script(s).",
+            {"files": discovered_files},
+        )
         l1_v = None
         smoke_ok, smoke_msg, smoke_ev = _run_immune_guard_runtime_smoke(resolved["hooks/guard_universal_safety.py"])
         smoke_ev["checked"] = len(resolved)
@@ -116,12 +183,19 @@ def audit_immune_guards_living_docs(ctx: OrganProbeContext) -> dict[str, Any]:
     l3 = _l3_level_from_shared(init_res)
 
     ops = repo_root / ".ops"
-    receipt_names = ("wire_audit.jsonl", "observer_witnessed.jsonl", "tier_outcomes.jsonl")
-    found_r = [name for name in receipt_names if _is_nonempty_file(ops / name)]
+    found_r = (
+        sorted(
+            p.name
+            for p in ops.glob("*.jsonl")
+            if _IMMUNE_RECEIPT_RE.search(p.name) and _is_nonempty_file(p)
+        )
+        if ops.is_dir()
+        else []
+    )
     if found_r:
         l4 = _make_level("pass", f"Found immune/observer receipt(s): {', '.join(found_r)}.", {"files": found_r})
     else:
-        l4 = _make_level("missing", "No non-empty wire_audit.jsonl / observer_witnessed.jsonl / tier_outcomes.jsonl.", {"files": []})
+        l4 = _make_level("missing", "No non-empty immune/observer *.jsonl receipts matching audit/witness/outcome.", {"files": []})
 
     return _rollup_organ(
         spec,

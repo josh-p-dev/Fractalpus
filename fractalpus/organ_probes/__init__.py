@@ -37,6 +37,7 @@ def _build_record(
     remediation: str | None = None,
     module_name: str = "",
     audit_fn: Callable[..., dict[str, Any]],
+    dogfood_fn: Callable[[Path, Path, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "id": str(id),
@@ -47,6 +48,7 @@ def _build_record(
         "remediation": remediation,
         "module_name": str(module_name),
         "audit_fn": audit_fn,
+        "dogfood_fn": dogfood_fn,
     }
 
 
@@ -58,6 +60,7 @@ def register_organ_probe(
     optional_until_merged: bool = False,
     order: int = 100,
     remediation: str | None = None,
+    dogfood_fn: Callable[[Path, Path, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> Callable[[Callable[..., dict[str, Any]]], Callable[..., dict[str, Any]]]:
     """Decorator that attaches probe metadata and registers an organ probe."""
 
@@ -71,6 +74,7 @@ def register_organ_probe(
             remediation=remediation,
             module_name=getattr(fn, "__module__", ""),
             audit_fn=fn,
+            dogfood_fn=dogfood_fn,
         )
         setattr(fn, "_organ_probe_spec", record)
         target = _ACTIVE_SCAN_BUFFER if _ACTIVE_SCAN_BUFFER is not None else _MODULE_REGISTRY
@@ -163,6 +167,7 @@ def discover_organ_probes(package_dir: Path | str | None = None) -> tuple[dict[s
                                 remediation=raw_spec.get("remediation"),
                                 module_name=display_module_name,
                                 audit_fn=audit_fn,
+                                dogfood_fn=raw_spec.get("dogfood_fn"),
                             )
                         )
     finally:

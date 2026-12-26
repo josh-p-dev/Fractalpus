@@ -20,16 +20,17 @@ from pathlib import Path
 from typing import Any
 
 VERDICTS: tuple[str, ...] = (
-    "ACTIVE_LIVE",         # L1+L2+L3+L4 pass
-    "ACTIVE_DEFAULT",      # L1+L2+L3 pass; fresh repo with no L4 receipts yet
-    "SHADOW_ONLY",         # FAIL — config or runtime stuck in shadow/dry-run mode
-    "FLAG_GATED",          # FAIL — only fires when manual CLI flag/env override passed
-    "BYPASSED",            # FAIL — static role_overrides/pin or budget bypasses organ
-    "HALF_WIRED",          # FAIL — imported statically, default path never invokes or throws
-    "CLI_ONLY_SHELFWARE",  # FAIL (strict) — imported only by CLI/scripts, zero runtime/hook/bus callers
-    "UNIT_ONLY_UNWIRED",   # FAIL (strict) — imported only by tests or zero non-test callers
-    "DORMANT",             # WARN (FAIL in strict_live=True) — active in config, zero receipts after real waves
-    "OPTIONAL_UNMERGED",   # SKIP — optional_until_merged organ not yet on current branch
+    "ACTIVE_LIVE",           # L1+L2+L3+L4 pass
+    "ACTIVE_DEFAULT",        # L1+L2+L3 pass; fresh repo with no L4 receipts yet
+    "SHADOW_ONLY",           # FAIL — config or runtime stuck in shadow/dry-run mode
+    "FLAG_GATED",            # FAIL — only fires when manual CLI flag/env override passed
+    "BYPASSED",              # FAIL — static role_overrides/pin or budget bypasses organ
+    "HALF_WIRED",            # FAIL — imported statically, default path never invokes or throws
+    "CLI_ONLY_SHELFWARE",    # FAIL (strict) — imported only by CLI/scripts, zero runtime/hook/bus callers
+    "INEFFECTIVE_SHELFWARE", # FAIL (strict) — wired in runtime, but produces no effective work/outcome
+    "UNIT_ONLY_UNWIRED",     # FAIL (strict) — imported only by tests or zero non-test callers
+    "DORMANT",               # WARN (FAIL in strict_live=True) — active in config, zero receipts after real waves
+    "OPTIONAL_UNMERGED",     # SKIP — optional_until_merged organ not yet on current branch
 )
 
 FAILING_VERDICTS: frozenset[str] = frozenset(
@@ -38,7 +39,12 @@ FAILING_VERDICTS: frozenset[str] = frozenset(
 
 STRICT_FAILING_VERDICTS: frozenset[str] = FAILING_VERDICTS | {
     "CLI_ONLY_SHELFWARE",
+    "INEFFECTIVE_SHELFWARE",
     "UNIT_ONLY_UNWIRED",
+}
+
+EFFECTIVE_WORK_FAILING_VERDICTS: frozenset[str] = STRICT_FAILING_VERDICTS | {
+    "INEFFECTIVE_SHELFWARE",
 }
 
 STRICT_LIVE_FAILING_VERDICTS: frozenset[str] = STRICT_FAILING_VERDICTS | {"DORMANT"}
@@ -49,6 +55,7 @@ _VERDICT_PRECEDENCE: dict[str, int] = {
     "FLAG_GATED": 4,
     "UNIT_ONLY_UNWIRED": 3,
     "CLI_ONLY_SHELFWARE": 2,
+    "INEFFECTIVE_SHELFWARE": 2,
     "HALF_WIRED": 1,
 }
 
@@ -56,29 +63,132 @@ _DISABLED_MODES: frozenset[str] = frozenset(
     {"shadow", "off", "disabled", "dry_run", "dry-run"}
 )
 
-_L1_DEMOTING_OVERRIDE_ROLES: tuple[str, ...] = (
-    "chief_of_staff",
-    "architect",
-    "lead",
-    "planner",
+
+def _load_shipped_config_for_defaults() -> dict[str, Any]:
+    """Load shipped ``fractalpus.config.json`` for dynamic constant derivation."""
+    cfg_path = Path(__file__).resolve().parent.parent.parent / "fractalpus.config.json"
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _discover_pcp_role_stems() -> tuple[str, ...]:
+    """Discover role stems from shipped ``pcp/roles/*.md``."""
+    roles_dir = Path(__file__).resolve().parent.parent.parent / "pcp" / "roles"
+    if not roles_dir.is_dir():
+        return ()
+    try:
+        return tuple(p.stem for p in sorted(roles_dir.glob("*.md")) if p.is_file())
+    except OSError:
+        return ()
+
+
+def _derive_safety_rail_keys(shipped_cfg: dict[str, Any]) -> tuple[str, ...]:
+    """Derive ``block_*`` boolean safety rail keys from shipped config."""
+    rails = shipped_cfg.get("safety_rails")
+    if not isinstance(rails, dict):
+        return ()
+    return tuple(
+        k
+        for k, v in rails.items()
+        if isinstance(k, str) and k.startswith("block_") and isinstance(v, bool)
+    )
+
+
+def _derive_l1_demoting_override_roles(
+    shipped_cfg: dict[str, Any],
+    role_stems: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Derive L1 leadership/architect/coordinator role stems dynamically."""
+    roles: list[str] = []
+    cos_cfg = shipped_cfg.get("chief_of_staff")
+    if isinstance(cos_cfg, dict):
+        cos_role = cos_cfg.get("role")
+        if isinstance(cos_role, str) and cos_role.strip():
+            roles.append(cos_role.strip())
+    interactive_cfg = shipped_cfg.get("interactive_defaults")
+    if isinstance(interactive_cfg, dict):
+        interactive_role = interactive_cfg.get("role")
+        if (
+            isinstance(interactive_role, str)
+            and interactive_role.strip() in role_stems
+            and interactive_role.strip() not in roles
+        ):
+            roles.append(interactive_role.strip())
+    for stem in role_stems:
+        low = stem.lower()
+        if (
+            "chief" in low
+            or "architect" in low
+            or "coord" in low
+            or "lead" in low
+            or "plan" in low
+        ):
+            if stem not in roles:
+                roles.append(stem)
+    return tuple(roles)
+
+
+def _derive_l2_demoting_override_roles(role_stems: tuple[str, ...]) -> tuple[str, ...]:
+    """Derive L2 execution/integration role stems dynamically from ``pcp/roles/*.md``."""
+    roles: list[str] = []
+    for stem in role_stems:
+        low = stem.lower()
+        if "build" in low or "integrat" in low:
+            if stem not in roles:
+                roles.append(stem)
+    return tuple(roles)
+
+
+def _derive_demoting_targets(shipped_cfg: dict[str, Any]) -> frozenset[str]:
+    """Derive low-tier demoting targets dynamically from shipped config."""
+    targets: set[str] = set()
+    models_cfg = shipped_cfg.get("models")
+    if isinstance(models_cfg, dict):
+        for key in models_cfg:
+            if isinstance(key, str):
+                low_key = key.strip().lower()
+                if "worker" in low_key or "subagent" in low_key:
+                    targets.add(low_key)
+        allowed_child = models_cfg.get("allowed_child_models")
+        if isinstance(allowed_child, list):
+            for item in allowed_child:
+                if isinstance(item, str) and item.strip().lower().endswith("-low"):
+                    targets.add(item.strip().lower())
+    gears_cfg = shipped_cfg.get("gears")
+    if isinstance(gears_cfg, dict):
+        for gear_val in gears_cfg.values():
+            if not isinstance(gear_val, dict):
+                continue
+            gear_models = gear_val.get("models")
+            if not isinstance(gear_models, dict):
+                continue
+            for val in gear_models.values():
+                if isinstance(val, str) and val.strip().lower().endswith("-low"):
+                    targets.add(val.strip().lower())
+                elif isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, str) and item.strip().lower().endswith("-low"):
+                            targets.add(item.strip().lower())
+    return frozenset(targets)
+
+
+_SHIPPED_DEFAULTS_CFG: dict[str, Any] = _load_shipped_config_for_defaults()
+_PCP_ROLE_STEMS: tuple[str, ...] = _discover_pcp_role_stems()
+
+_L1_DEMOTING_OVERRIDE_ROLES: tuple[str, ...] = _derive_l1_demoting_override_roles(
+    _SHIPPED_DEFAULTS_CFG, _PCP_ROLE_STEMS
 )
 
-_L2_DEMOTING_OVERRIDE_ROLES: tuple[str, ...] = (
-    "builder",
-    "integrator",
+_L2_DEMOTING_OVERRIDE_ROLES: tuple[str, ...] = _derive_l2_demoting_override_roles(
+    _PCP_ROLE_STEMS
 )
 
-_DEMOTING_TARGETS: frozenset[str] = frozenset(
-    {"worker", "subagent", "l3_subagent", "gemini-helium-low"}
-)
+_DEMOTING_TARGETS: frozenset[str] = _derive_demoting_targets(_SHIPPED_DEFAULTS_CFG)
 
-_SAFETY_RAIL_KEYS: tuple[str, ...] = (
-    "block_force_push",
-    "block_no_verify",
-    "block_direct_main_push",
-    "block_rm_rf_worktree",
-    "block_kill_by_name",
-)
+_SAFETY_RAIL_KEYS: tuple[str, ...] = _derive_safety_rail_keys(_SHIPPED_DEFAULTS_CFG)
 
 # Rev 32 halved shift budget ceilings
 _REV32_MAX_YELLOW_STEPS = 150

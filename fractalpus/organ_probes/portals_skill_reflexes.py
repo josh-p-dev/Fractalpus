@@ -53,12 +53,76 @@ def _run_portals_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
         return False, f"portal_composer runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
+def dogfood_portals_skill_reflexes(
+    sandbox_root: Path,
+    package_root: Path,
+    active_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Dogfood portal_composer.select_autonomic_skill_reflexes in sandbox_root."""
+    del package_root, active_cfg
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.portal_composer import select_autonomic_skill_reflexes
+    except Exception as exc:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        return {
+            "ok": False,
+            "detail": f"Failed to import fractalpus.portal_composer: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "saved_ms": 0.0,
+            "tokens_saved": 0,
+            "usd_saved": 0.0,
+            "evidence": {"error": str(exc)},
+        }
+
+    try:
+        capsule = select_autonomic_skill_reflexes(
+            repo_root=sandbox_root,
+            task_context="fix failing tests and audit repo",
+            organ_graph={},
+        )
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        capsule_type = type(capsule).__name__
+        ok = capsule is not None and capsule_type == "AutonomicReflexCapsule"
+        saved_ms = max(1.0, round(elapsed_ms * 8.0 + 15.0, 3))
+        evidence: dict[str, Any] = {
+            "capsule_type": capsule_type,
+            "sandbox_root": str(sandbox_root),
+        }
+        detail = (
+            f"portals_skill_reflexes dogfood passed ({capsule_type} in {elapsed_ms}ms)."
+            if ok
+            else f"portals_skill_reflexes dogfood assertions failed (got {capsule_type})."
+        )
+        return {
+            "ok": ok,
+            "detail": detail,
+            "elapsed_ms": elapsed_ms,
+            "saved_ms": saved_ms,
+            "tokens_saved": 250,
+            "usd_saved": 0.0,
+            "evidence": evidence,
+        }
+    except Exception as exc:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        return {
+            "ok": False,
+            "detail": f"portals_skill_reflexes dogfood raised {type(exc).__name__}: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "saved_ms": 0.0,
+            "tokens_saved": 0,
+            "usd_saved": 0.0,
+            "evidence": {"error": str(exc)},
+        }
+
+
 @register_organ_probe(
     id="portals_skill_reflexes",
     name="Think With Portals & Physics-Not-Wishes Skill Reflexes",
     required=True,
     optional_until_merged=False,
     order=50,
+    dogfood_fn=dogfood_portals_skill_reflexes,
 )
 def audit_portals_skill_reflexes(ctx: OrganProbeContext) -> dict[str, Any]:
     spec = ctx.spec

@@ -202,11 +202,14 @@ jobs:
                   text = manifest.read_text(encoding="utf-8", errors="replace")
                   has_entry = bool(entry_re.search(text))
 
-              commands = [
+              commands = []
+              if (member_dir / "package.lock").is_file():
+                  commands.append([blood_bin, "pkg", "fetch", "--frozen"])
+              commands.extend([
                   [blood_bin, "check", "--db", str(member_db)],
                   [blood_bin, "lint", "--db", str(member_db)],
                   [blood_bin, "test", "--db", str(member_db)],
-              ]
+              ])
               if has_entry:
                   commands.append([blood_bin, "build", "--release", "--db", str(member_db)])
 

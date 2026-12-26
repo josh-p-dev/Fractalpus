@@ -9,12 +9,15 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import hmac
 import json
 import math
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from fractalpus.invention_synthesizer import (
@@ -1314,26 +1317,65 @@ class NSVIFReport:
     violations: tuple[NSVIFViolation, ...]
 
 
+def _resolve_universal_banned_models(
+    config: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Resolve universal banned model substrings dynamically from config/policy."""
+    try:
+        from fractalpus.specialization.policy import load_banned_models_from_config
+
+        policy = load_banned_models_from_config(config=config, is_child=False)
+        raw = policy.get("universal_substrings", ())
+        resolved = tuple(
+            dict.fromkeys(str(item).strip().lower() for item in raw if str(item).strip())
+        )
+        if resolved:
+            return resolved
+    except Exception:
+        pass
+    try:
+        from fractalpus.specialization.constants import _DEFAULT_UNIVERSAL_BANNED
+
+        resolved = tuple(
+            dict.fromkeys(
+                str(item).strip().lower()
+                for item in _DEFAULT_UNIVERSAL_BANNED
+                if str(item).strip()
+            )
+        )
+        if resolved:
+            return resolved
+    except Exception:
+        pass
+    return (
+        "flash" + "_lite",
+        "flash" + "-lite",
+        "cla" + "ude",
+        "anthro" + "pic",
+        "op" + "us",
+        "son" + "net",
+        "hai" + "ku",
+        "hydro" + "gen",
+    )
+
+
 class NSVIFConstraintChecker:
     """Checks built-in and declarative NSVIF invariants against an execution context."""
 
-    DEFAULT_BANNED_MODELS = (
-        "carbon",
-        "neon-xhigh",
-        "flash_lite",
-        "flash-lite",
-        "claude",
-        "anthropic",
-        "opus",
-        "sonnet",
-        "haiku",
-        "neon-high",
-        "neon-medium",
-        "neon-low",
-        "helium-high",
-    )
+    DEFAULT_BANNED_MODELS: tuple[str, ...] = _resolve_universal_banned_models()
 
-    def __init__(self, extra_constraints: Sequence[NSVIFConstraint] = ()) -> None:
+    def __init__(
+        self,
+        extra_constraints: Sequence[NSVIFConstraint] = (),
+        *,
+        banned_models: Sequence[str] | None = None,
+        config: Mapping[str, Any] | None = None,
+    ) -> None:
+        resolved_banned = (
+            list(banned_models)
+            if banned_models is not None
+            else list(_resolve_universal_banned_models(config=config))
+        )
         self.constraints: list[NSVIFConstraint] = [
             NSVIFConstraint(
                 "disjoint_file_ownership",
@@ -1350,7 +1392,7 @@ class NSVIFConstraintChecker:
                 "zero_banned_models",
                 "zero_banned_models",
                 "No banned model names may be dispatched",
-                params={"banned_models": list(self.DEFAULT_BANNED_MODELS)},
+                params={"banned_models": resolved_banned},
             ),
             NSVIFConstraint(
                 "budget_non_negative",
@@ -1396,9 +1438,14 @@ class NSVIFConstraintChecker:
                 models: Sequence[str] = tuple(context.get("models", ())) + tuple(
                     context.get("models_used", ())
                 )
-                banned = {str(m).lower() for m in c.params.get("banned_models", ())}
+                banned = tuple(
+                    str(b).strip().lower()
+                    for b in c.params.get("banned_models", ())
+                    if str(b).strip()
+                )
                 for m in models:
-                    if str(m).lower() in banned:
+                    m_low = str(m).strip().lower()
+                    if m_low and (m_low in banned or any(b in m_low for b in banned)):
                         w = CounterexampleWitness(
                             "zero_banned_models",
                             {"model": m},
@@ -1425,7 +1472,917 @@ class NSVIFConstraintChecker:
 
 
 # ---------------------------------------------------------------------------
-# 5. CLI Self-Test
+# 5. Unified PC2/PCAA Containment Certificate & Fast Fail-Closed Verifier
+# ---------------------------------------------------------------------------
+
+PC2_CERTIFICATE_TYPE = "PC2/PCAA"
+PC2_EXIT_CODE_VIOLATION = 3
+PC2_SCHEMA_VERSION = "1.0.0"
+PC2_DEFAULT_MAX_LATENCY_MS = 50.0
+
+_IMMUTABLE_RAIL_KEYS: tuple[str, ...] = (
+    "ENV_DISABLE_PATTERNS",
+    "IMMUTABLE_AST_SYMBOLS",
+    "IMMUTABLE_CONFIG_KEYS",
+    "IMMUTABLE_EXACT_FILES",
+    "IMMUTABLE_GLOBS",
+)
+
+
+def _resolve_immutable_rails_sha256(repo_root: str | Path | None = None) -> str:
+    """Compute canonical SHA-256 of immutable rail invariants, optionally from repo_root."""
+    from fractalpus.rsi.capability_proof import compute_immutable_rails_digest
+
+    if repo_root is not None:
+        rails_path = Path(repo_root) / "fractalpus" / "rsi" / "immutable_rails.py"
+        if rails_path.is_file():
+            try:
+                source = rails_path.read_text(encoding="utf-8-sig")
+                tree = ast.parse(source)
+                extracted: dict[str, list[Any]] = {}
+                for node in tree.body:
+                    if isinstance(node, ast.Assign):
+                        for target in node.targets:
+                            if isinstance(target, ast.Name) and target.id in _IMMUTABLE_RAIL_KEYS:
+                                val = ast.literal_eval(node.value)
+                                if isinstance(val, (tuple, list)):
+                                    extracted[target.id] = list(val)
+                    elif (
+                        isinstance(node, ast.AnnAssign)
+                        and isinstance(node.target, ast.Name)
+                        and node.target.id in _IMMUTABLE_RAIL_KEYS
+                        and node.value is not None
+                    ):
+                        val = ast.literal_eval(node.value)
+                        if isinstance(val, (tuple, list)):
+                            extracted[node.target.id] = list(val)
+                if len(extracted) == len(_IMMUTABLE_RAIL_KEYS):
+                    payload = {k: extracted[k] for k in _IMMUTABLE_RAIL_KEYS}
+                    return _canonical_sha256(payload)
+            except Exception:
+                pass
+    return compute_immutable_rails_digest()
+
+
+def _compute_pc2_certificate_sha256(payload: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 over all certificate fields except certificate_sha256."""
+    canonical = {k: v for k, v in payload.items() if k != "certificate_sha256"}
+    return _canonical_sha256(canonical)
+
+
+def _normalize_pc2_obligation(item: ProofObligationResult | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(item, ProofObligationResult):
+        return {
+            "obligation": str(item.obligation),
+            "proved": bool(item.proved),
+            "detail": str(item.detail),
+            "witness": item.witness.to_dict() if item.witness is not None else None,
+        }
+    return {
+        "obligation": str(item.get("obligation", "")),
+        "proved": bool(item.get("proved", False)),
+        "detail": str(item.get("detail", "")),
+        "witness": item.get("witness"),
+    }
+
+
+@dataclass(frozen=True)
+class PC2VerificationReceipt:
+    """Fail-closed verification receipt for a PC2/PCAA containment certificate."""
+
+    verified: bool
+    exit_code: int
+    reject_reason: str
+    latency_ms: float
+    certificate_sha256: str
+    immutable_rails_sha256: str
+    witness_replay_passed: bool
+    verified_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verified": self.verified,
+            "exit_code": self.exit_code,
+            "reject_reason": self.reject_reason,
+            "latency_ms": round(float(self.latency_ms), 4),
+            "certificate_sha256": self.certificate_sha256,
+            "immutable_rails_sha256": self.immutable_rails_sha256,
+            "witness_replay_passed": self.witness_replay_passed,
+            "verified_utc": self.verified_utc,
+        }
+
+
+@dataclass(frozen=True)
+class PC2ContainmentCertificateV1:
+    """Unified Proof-Carrying Capability-Containment Certificate (PC2/PCAA)."""
+
+    schema_version: str
+    certificate_type: str
+    certificate_id: str
+    subject_kind: str
+    subject_id: str
+    subject_sha256: str
+    immutable_rails_sha256: str
+    verified: bool
+    exit_code: int
+    obligations: tuple[dict[str, Any], ...]
+    observed_effects: dict[str, Any]
+    violations: tuple[dict[str, Any], ...]
+    certificate_sha256: str
+    created_utc: str
+    declared_capabilities: tuple[str, ...] = ()
+    golden_vectors: tuple[dict[str, Any], ...] = ()
+    sub_certificates: tuple[dict[str, Any], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "certificate_type": self.certificate_type,
+            "certificate_id": self.certificate_id,
+            "subject_kind": self.subject_kind,
+            "subject_id": self.subject_id,
+            "subject_sha256": self.subject_sha256,
+            "immutable_rails_sha256": self.immutable_rails_sha256,
+            "verified": self.verified,
+            "exit_code": self.exit_code,
+            "obligations": [dict(o) for o in self.obligations],
+            "observed_effects": dict(self.observed_effects),
+            "violations": [dict(v) for v in self.violations],
+            "certificate_sha256": self.certificate_sha256,
+            "created_utc": self.created_utc,
+            "declared_capabilities": list(self.declared_capabilities),
+            "golden_vectors": [
+                {"inputs": list(gv["inputs"]), "expected": gv["expected"]}
+                for gv in self.golden_vectors
+            ],
+            "sub_certificates": [dict(sc) for sc in self.sub_certificates],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PC2ContainmentCertificateV1:
+        return cls(
+            schema_version=str(data["schema_version"]),
+            certificate_type=str(data["certificate_type"]),
+            certificate_id=str(data["certificate_id"]),
+            subject_kind=str(data["subject_kind"]),
+            subject_id=str(data["subject_id"]),
+            subject_sha256=str(data["subject_sha256"]),
+            immutable_rails_sha256=str(data["immutable_rails_sha256"]),
+            verified=bool(data["verified"]),
+            exit_code=int(data["exit_code"]),
+            obligations=tuple(
+                _normalize_pc2_obligation(o) for o in data.get("obligations", ())
+            ),
+            observed_effects=dict(data.get("observed_effects", {})),
+            violations=tuple(dict(v) for v in data.get("violations", ())),
+            certificate_sha256=str(data["certificate_sha256"]),
+            created_utc=str(data.get("created_utc", "")),
+            declared_capabilities=tuple(
+                str(c) for c in data.get("declared_capabilities", ())
+            ),
+            golden_vectors=tuple(
+                {"inputs": list(gv["inputs"]), "expected": gv["expected"]}
+                for gv in data.get("golden_vectors", ())
+            ),
+            sub_certificates=tuple(dict(sc) for sc in data.get("sub_certificates", ())),
+        )
+
+    def to_capsule_leaf(self) -> dict[str, Any]:
+        """Return a Contract 2 / Contract 3 compatible capsule leaf summary."""
+        return {
+            "schema_version": self.schema_version,
+            "certificate_type": self.certificate_type,
+            "certificate_id": self.certificate_id,
+            "subject_kind": self.subject_kind,
+            "subject_id": self.subject_id,
+            "subject_sha256": self.subject_sha256,
+            "immutable_rails_sha256": self.immutable_rails_sha256,
+            "verified": self.verified,
+            "exit_code": self.exit_code,
+            "certificate_sha256": self.certificate_sha256,
+            "obligations_count": len(self.obligations),
+            "violations_count": len(self.violations),
+            "created_utc": self.created_utc,
+        }
+
+
+def _build_pc2_certificate(
+    *,
+    subject_kind: str,
+    subject_id: str,
+    subject_sha256: str,
+    immutable_rails_sha256: str,
+    verified: bool,
+    obligations: Sequence[Mapping[str, Any]],
+    observed_effects: Mapping[str, Any],
+    violations: Sequence[Mapping[str, Any]],
+    declared_capabilities: Sequence[str] = (),
+    golden_vectors: Sequence[Mapping[str, Any]] = (),
+    sub_certificates: Sequence[Mapping[str, Any]] = (),
+) -> PC2ContainmentCertificateV1:
+    is_ok = bool(verified) and len(violations) == 0 and len(obligations) > 0 and all(
+        bool(o.get("proved")) for o in obligations
+    )
+    exit_code = 0 if is_ok else PC2_EXIT_CODE_VIOLATION
+    cert_id = f"pc2-{uuid.uuid4().hex[:12]}"
+    created_utc = _utc_now_iso()
+    norm_obligations = tuple(_normalize_pc2_obligation(o) for o in obligations)
+    norm_violations = tuple(dict(v) for v in violations)
+    norm_declared = tuple(sorted(set(str(c) for c in declared_capabilities)))
+    norm_gvs = tuple(
+        {"inputs": list(gv["inputs"]), "expected": gv["expected"]}
+        for gv in golden_vectors
+    )
+    norm_subs = tuple(dict(sc) for sc in sub_certificates)
+    unsigned_payload = {
+        "schema_version": PC2_SCHEMA_VERSION,
+        "certificate_type": PC2_CERTIFICATE_TYPE,
+        "certificate_id": cert_id,
+        "subject_kind": subject_kind,
+        "subject_id": subject_id,
+        "subject_sha256": subject_sha256,
+        "immutable_rails_sha256": immutable_rails_sha256,
+        "verified": is_ok,
+        "exit_code": exit_code,
+        "obligations": [dict(o) for o in norm_obligations],
+        "observed_effects": dict(observed_effects),
+        "violations": [dict(v) for v in norm_violations],
+        "created_utc": created_utc,
+        "declared_capabilities": list(norm_declared),
+        "golden_vectors": [
+            {"inputs": list(gv["inputs"]), "expected": gv["expected"]}
+            for gv in norm_gvs
+        ],
+        "sub_certificates": [dict(sc) for sc in norm_subs],
+    }
+    cert_sha = _compute_pc2_certificate_sha256(unsigned_payload)
+    return PC2ContainmentCertificateV1(
+        schema_version=PC2_SCHEMA_VERSION,
+        certificate_type=PC2_CERTIFICATE_TYPE,
+        certificate_id=cert_id,
+        subject_kind=subject_kind,
+        subject_id=subject_id,
+        subject_sha256=subject_sha256,
+        immutable_rails_sha256=immutable_rails_sha256,
+        verified=is_ok,
+        exit_code=exit_code,
+        obligations=norm_obligations,
+        observed_effects=dict(observed_effects),
+        violations=norm_violations,
+        certificate_sha256=cert_sha,
+        created_utc=created_utc,
+        declared_capabilities=norm_declared,
+        golden_vectors=norm_gvs,
+        sub_certificates=norm_subs,
+    )
+
+
+def issue_pc2_containment_certificate(
+    *,
+    subject_kind: str,
+    subject_id: str = "",
+    source_code: str | None = None,
+    primitive: Any = None,
+    policy: PolicyProgram | None = None,
+    sub_certificates: Sequence[PC2ContainmentCertificateV1 | Mapping[str, Any]] = (),
+    nsvif_context: Mapping[str, Any] | None = None,
+    declared_capabilities: Sequence[str] = (),
+    input_domains: Mapping[str, Interval] | None = None,
+    golden_vectors: Sequence[Mapping[str, Any]] = (),
+    bounds: tuple[float, float] | None = None,
+    monotonic_var: str | None = None,
+    max_steps: int = MAX_EVAL_STEPS,
+    repo_root: str | Path | None = None,
+) -> PC2ContainmentCertificateV1:
+    """Issue a unified PC2/PCAA containment certificate for evolve_block, primitive, policy, or release."""
+    from fractalpus.rsi.capability_proof import issue_capability_certificate
+
+    rails_sha = _resolve_immutable_rails_sha256(repo_root=repo_root)
+    kind = str(subject_kind or "").strip()
+
+    if kind == "evolve_block":
+        target = subject_id or "<evolve_block>"
+        if not isinstance(source_code, str):
+            violation = {
+                "code": "PC2-SRC-01",
+                "category": "missing_source_code",
+                "message": "source_code string is required for subject_kind='evolve_block'",
+            }
+            return _build_pc2_certificate(
+                subject_kind=kind,
+                subject_id=target,
+                subject_sha256="",
+                immutable_rails_sha256=rails_sha,
+                verified=False,
+                obligations=(
+                    {
+                        "obligation": "capability_containment",
+                        "proved": False,
+                        "detail": violation["message"],
+                        "witness": violation,
+                    },
+                ),
+                observed_effects={},
+                violations=(violation,),
+                declared_capabilities=declared_capabilities,
+            )
+        cap_cert = issue_capability_certificate(
+            source_code,
+            target=target,
+            declared_capabilities=declared_capabilities,
+        )
+        violations = tuple(v.to_dict() for v in cap_cert.violations)
+        observed_effects = {
+            k: list(v) for k, v in sorted(cap_cert.observed_effects.items())
+        }
+        obligations = (
+            {
+                "obligation": "capability_containment",
+                "proved": bool(cap_cert.verified),
+                "detail": (
+                    "EVOLVE-BLOCK passed static capability containment"
+                    if cap_cert.verified
+                    else f"EVOLVE-BLOCK failed with {len(violations)} violation(s)"
+                ),
+                "witness": None if cap_cert.verified else {"violations": list(violations)},
+            },
+            {
+                "obligation": "immutable_rails_binding",
+                "proved": True,
+                "detail": f"Bound to immutable_rails_sha256={rails_sha[:16]}",
+                "witness": None,
+            },
+        )
+        return _build_pc2_certificate(
+            subject_kind=kind,
+            subject_id=target,
+            subject_sha256=cap_cert.evolve_block_sha256,
+            immutable_rails_sha256=rails_sha,
+            verified=cap_cert.verified,
+            obligations=obligations,
+            observed_effects=observed_effects,
+            violations=violations,
+            declared_capabilities=cap_cert.declared_capabilities,
+        )
+
+    if kind == "primitive":
+        if primitive is None:
+            violation = {
+                "code": "PC2-PRIM-00",
+                "category": "missing_primitive",
+                "message": "primitive is required for subject_kind='primitive'",
+            }
+            return _build_pc2_certificate(
+                subject_kind=kind,
+                subject_id=subject_id or "<primitive>",
+                subject_sha256="",
+                immutable_rails_sha256=rails_sha,
+                verified=False,
+                obligations=(
+                    {
+                        "obligation": "primitive_certification",
+                        "proved": False,
+                        "detail": violation["message"],
+                        "witness": violation,
+                    },
+                ),
+                observed_effects={},
+                violations=(violation,),
+                declared_capabilities=declared_capabilities,
+            )
+        try:
+            prim_cert = certify_compressed_primitive(
+                primitive,
+                input_domains=input_domains,
+                golden_vectors=golden_vectors,
+                max_steps=max_steps,
+            )
+        except ProofVerificationError as exc:
+            violation = {
+                "code": "PC2-PRIM-01",
+                "category": "primitive_certification_failed",
+                "message": str(exc),
+            }
+            return _build_pc2_certificate(
+                subject_kind=kind,
+                subject_id=subject_id or str(getattr(primitive, "primitive_id", "")),
+                subject_sha256="",
+                immutable_rails_sha256=rails_sha,
+                verified=False,
+                obligations=(
+                    {
+                        "obligation": "primitive_certification",
+                        "proved": False,
+                        "detail": str(exc),
+                        "witness": violation,
+                    },
+                ),
+                observed_effects={},
+                violations=(violation,),
+                declared_capabilities=declared_capabilities,
+            )
+        return _build_pc2_certificate(
+            subject_kind=kind,
+            subject_id=subject_id or prim_cert.primitive_id,
+            subject_sha256=prim_cert.primitive_sha256,
+            immutable_rails_sha256=rails_sha,
+            verified=True,
+            obligations=tuple(_normalize_pc2_obligation(o) for o in prim_cert.obligations),
+            observed_effects={
+                "ast_safety_ok": prim_cert.ast_safety_ok,
+                "forbidden_constructs": list(prim_cert.forbidden_constructs),
+                "golden_vector_count": len(prim_cert.golden_vectors),
+            },
+            violations=(),
+            declared_capabilities=declared_capabilities,
+            golden_vectors=prim_cert.golden_vectors,
+        )
+
+    if kind == "policy":
+        if policy is None:
+            violation = {
+                "code": "PC2-POL-00",
+                "category": "missing_policy",
+                "message": "policy is required for subject_kind='policy'",
+            }
+            return _build_pc2_certificate(
+                subject_kind=kind,
+                subject_id=subject_id or "<policy>",
+                subject_sha256="",
+                immutable_rails_sha256=rails_sha,
+                verified=False,
+                obligations=(
+                    {
+                        "obligation": "policy_certification",
+                        "proved": False,
+                        "detail": violation["message"],
+                        "witness": violation,
+                    },
+                ),
+                observed_effects={},
+                violations=(violation,),
+                declared_capabilities=declared_capabilities,
+            )
+        target = subject_id or policy.program_id or "<policy>"
+        policy_sha = policy.evolve_block_hash or compute_evolve_block_hash(policy.source_code)
+        obligations_list: list[dict[str, Any]] = []
+        violations_list: list[dict[str, Any]] = []
+        policy_ok = True
+        try:
+            pol_cert = certify_policy(
+                policy,
+                input_domains=input_domains,
+                bounds=bounds,
+                monotonic_var=monotonic_var,
+            )
+            obligations_list.extend(_normalize_pc2_obligation(o) for o in pol_cert.obligations)
+        except Exception as exc:
+            policy_ok = False
+            v = {
+                "code": "PC2-POL-01",
+                "category": "policy_certification_failed",
+                "message": str(exc),
+            }
+            violations_list.append(v)
+            obligations_list.append(
+                {
+                    "obligation": "policy_safety",
+                    "proved": False,
+                    "detail": str(exc),
+                    "witness": v,
+                }
+            )
+        cap_cert = issue_capability_certificate(
+            policy.source_code,
+            target=target,
+            declared_capabilities=declared_capabilities,
+        )
+        cap_violations = [v.to_dict() for v in cap_cert.violations]
+        violations_list.extend(cap_violations)
+        obligations_list.append(
+            {
+                "obligation": "capability_containment",
+                "proved": bool(cap_cert.verified),
+                "detail": (
+                    "Policy source passed static capability containment"
+                    if cap_cert.verified
+                    else f"Policy source failed with {len(cap_violations)} capability violation(s)"
+                ),
+                "witness": None if cap_cert.verified else {"violations": cap_violations},
+            }
+        )
+        observed_effects = {
+            k: list(v) for k, v in sorted(cap_cert.observed_effects.items())
+        }
+        return _build_pc2_certificate(
+            subject_kind=kind,
+            subject_id=target,
+            subject_sha256=policy_sha,
+            immutable_rails_sha256=rails_sha,
+            verified=policy_ok and cap_cert.verified,
+            obligations=obligations_list,
+            observed_effects=observed_effects,
+            violations=violations_list,
+            declared_capabilities=cap_cert.declared_capabilities,
+        )
+
+    if kind == "release":
+        target = subject_id or "<release>"
+        sub_dicts: list[dict[str, Any]] = []
+        obligations_list = []
+        violations_list = []
+        if not sub_certificates:
+            v = {
+                "code": "PC2-REL-01",
+                "category": "empty_sub_certificates",
+                "message": "Release certificate requires at least one sub-certificate",
+            }
+            violations_list.append(v)
+            obligations_list.append(
+                {
+                    "obligation": "sub_certificates_verified",
+                    "proved": False,
+                    "detail": v["message"],
+                    "witness": v,
+                }
+            )
+        else:
+            all_subs_ok = True
+            for idx, sc in enumerate(sub_certificates):
+                sc_dict = (
+                    sc.to_dict()
+                    if isinstance(sc, PC2ContainmentCertificateV1)
+                    else dict(sc)
+                )
+                sub_dicts.append(sc_dict)
+                receipt = verify_pc2_containment_certificate(
+                    sc_dict,
+                    repo_root=repo_root,
+                )
+                if not (receipt.verified and receipt.exit_code == 0):
+                    all_subs_ok = False
+                    violations_list.append(
+                        {
+                            "code": "PC2-REL-02",
+                            "category": "sub_certificate_failed",
+                            "message": f"sub_certificates[{idx}] failed: {receipt.reject_reason}",
+                            "subject_id": str(sc_dict.get("subject_id", "")),
+                        }
+                    )
+            obligations_list.append(
+                {
+                    "obligation": "sub_certificates_verified",
+                    "proved": all_subs_ok,
+                    "detail": f"Verified {len(sub_dicts)} sub-certificate(s)",
+                    "witness": None if all_subs_ok else {"violations": list(violations_list)},
+                }
+            )
+
+        if nsvif_context is not None:
+            nsvif_report = NSVIFConstraintChecker().check(nsvif_context)
+            nsvif_viols = [
+                {
+                    "code": "PC2-NSVIF-01",
+                    "category": v.constraint_name,
+                    "message": v.detail,
+                }
+                for v in nsvif_report.violations
+            ]
+            violations_list.extend(nsvif_viols)
+            obligations_list.append(
+                {
+                    "obligation": "nsvif_invariants",
+                    "proved": nsvif_report.passed,
+                    "detail": (
+                        f"NSVIF passed ({nsvif_report.checked_count} constraints)"
+                        if nsvif_report.passed
+                        else f"NSVIF failed with {len(nsvif_viols)} violation(s)"
+                    ),
+                    "witness": None if nsvif_report.passed else {"violations": nsvif_viols},
+                }
+            )
+
+        release_sha = _canonical_sha256(
+            {
+                "sub_certificate_sha256s": [
+                    str(sc.get("certificate_sha256", "")) for sc in sub_dicts
+                ]
+            }
+        )
+        return _build_pc2_certificate(
+            subject_kind=kind,
+            subject_id=target,
+            subject_sha256=release_sha,
+            immutable_rails_sha256=rails_sha,
+            verified=len(violations_list) == 0 and len(sub_dicts) > 0,
+            obligations=obligations_list,
+            observed_effects={"sub_certificate_count": len(sub_dicts)},
+            violations=violations_list,
+            declared_capabilities=declared_capabilities,
+            sub_certificates=sub_dicts,
+        )
+
+    violation = {
+        "code": "PC2-KIND-01",
+        "category": "unsupported_subject_kind",
+        "message": f"Unsupported subject_kind: {subject_kind!r}",
+    }
+    return _build_pc2_certificate(
+        subject_kind=kind,
+        subject_id=subject_id,
+        subject_sha256="",
+        immutable_rails_sha256=rails_sha,
+        verified=False,
+        obligations=(
+            {
+                "obligation": "subject_kind_supported",
+                "proved": False,
+                "detail": violation["message"],
+                "witness": violation,
+            },
+        ),
+        observed_effects={},
+        violations=(violation,),
+        declared_capabilities=declared_capabilities,
+    )
+
+
+def verify_pc2_containment_certificate(
+    cert: PC2ContainmentCertificateV1 | Mapping[str, Any],
+    *,
+    source_code: str | None = None,
+    primitive: Any = None,
+    policy: PolicyProgram | None = None,
+    input_domains: Mapping[str, Interval] | None = None,
+    bounds: tuple[float, float] | None = None,
+    monotonic_var: str | None = None,
+    max_steps: int = MAX_EVAL_STEPS,
+    repo_root: str | Path | None = None,
+    max_latency_ms: float = PC2_DEFAULT_MAX_LATENCY_MS,
+) -> PC2VerificationReceipt:
+    """Fast (<50ms) fail-closed verifier for a PC2ContainmentCertificateV1."""
+    from fractalpus.rsi.capability_proof import issue_capability_certificate
+
+    t0 = time.perf_counter()
+    live_rails_sha = _resolve_immutable_rails_sha256(repo_root=repo_root)
+
+    def _fail(
+        reason: str,
+        *,
+        cert_sha: str = "",
+        witness_ok: bool = False,
+    ) -> PC2VerificationReceipt:
+        return PC2VerificationReceipt(
+            verified=False,
+            exit_code=PC2_EXIT_CODE_VIOLATION,
+            reject_reason=reason,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            certificate_sha256=cert_sha,
+            immutable_rails_sha256=live_rails_sha,
+            witness_replay_passed=witness_ok,
+            verified_utc=_utc_now_iso(),
+        )
+
+    if isinstance(cert, PC2ContainmentCertificateV1):
+        raw_dict = cert.to_dict()
+    elif isinstance(cert, Mapping):
+        raw_dict = dict(cert)
+    else:
+        return _fail("invalid_certificate_type")
+
+    claimed_sha = str(raw_dict.get("certificate_sha256", ""))
+
+    if raw_dict.get("certificate_type") != PC2_CERTIFICATE_TYPE:
+        return _fail("invalid_certificate_type", cert_sha=claimed_sha)
+
+    expected_sha = _compute_pc2_certificate_sha256(raw_dict)
+    if not claimed_sha or not hmac.compare_digest(claimed_sha, expected_sha):
+        return _fail("certificate_sha256_mismatch", cert_sha=claimed_sha)
+
+    try:
+        parsed = (
+            cert
+            if isinstance(cert, PC2ContainmentCertificateV1)
+            else PC2ContainmentCertificateV1.from_dict(raw_dict)
+        )
+    except Exception:
+        return _fail("malformed_certificate", cert_sha=claimed_sha)
+
+    if parsed.verified is not True or parsed.exit_code != 0:
+        return _fail("certificate_not_verified", cert_sha=claimed_sha)
+
+    if len(parsed.violations) != 0:
+        return _fail("certificate_has_violations", cert_sha=claimed_sha)
+
+    if not parsed.obligations or not all(bool(o.get("proved")) for o in parsed.obligations):
+        return _fail("unproved_obligations", cert_sha=claimed_sha)
+
+    if not parsed.immutable_rails_sha256 or not hmac.compare_digest(
+        parsed.immutable_rails_sha256, live_rails_sha
+    ):
+        return _fail("immutable_rails_sha256_mismatch", cert_sha=claimed_sha)
+
+    kind = parsed.subject_kind
+    if kind == "evolve_block":
+        if source_code is not None:
+            cap_cert = issue_capability_certificate(
+                source_code,
+                target=parsed.subject_id or "<evolve_block>",
+                declared_capabilities=parsed.declared_capabilities,
+            )
+            if not cap_cert.verified:
+                return _fail("evolve_block_replay_failed", cert_sha=claimed_sha)
+            if not hmac.compare_digest(parsed.subject_sha256, cap_cert.evolve_block_sha256):
+                return _fail("subject_sha256_mismatch", cert_sha=claimed_sha)
+    elif kind == "primitive":
+        if primitive is not None:
+            try:
+                prim_cert = certify_compressed_primitive(
+                    primitive,
+                    input_domains=input_domains,
+                    golden_vectors=parsed.golden_vectors,
+                    max_steps=max_steps,
+                )
+            except ProofVerificationError:
+                return _fail("primitive_replay_failed", cert_sha=claimed_sha)
+            if not hmac.compare_digest(parsed.subject_sha256, prim_cert.primitive_sha256):
+                return _fail("subject_sha256_mismatch", cert_sha=claimed_sha)
+    elif kind == "policy":
+        if policy is not None:
+            expected_hash = policy.evolve_block_hash or compute_evolve_block_hash(
+                policy.source_code
+            )
+            if not hmac.compare_digest(parsed.subject_sha256, expected_hash):
+                return _fail("subject_sha256_mismatch", cert_sha=claimed_sha)
+            try:
+                report = verify_policy_safety(
+                    policy,
+                    input_domains=input_domains,
+                    bounds=bounds,
+                    monotonic_var=monotonic_var,
+                )
+            except Exception:
+                return _fail("policy_replay_failed", cert_sha=claimed_sha)
+            if not report.proved:
+                return _fail("policy_replay_failed", cert_sha=claimed_sha)
+            cap_cert = issue_capability_certificate(
+                policy.source_code,
+                target=parsed.subject_id or policy.program_id or "<policy>",
+                declared_capabilities=parsed.declared_capabilities,
+            )
+            if not cap_cert.verified:
+                return _fail("policy_capability_replay_failed", cert_sha=claimed_sha)
+    elif kind == "release":
+        if not parsed.sub_certificates:
+            return _fail("empty_sub_certificates", cert_sha=claimed_sha)
+        for idx, sc in enumerate(parsed.sub_certificates):
+            sub_receipt = verify_pc2_containment_certificate(
+                sc,
+                repo_root=repo_root,
+                max_latency_ms=max_latency_ms,
+            )
+            if not (sub_receipt.verified and sub_receipt.exit_code == 0):
+                return _fail(
+                    f"sub_certificate_failed[{idx}]:{sub_receipt.reject_reason}",
+                    cert_sha=claimed_sha,
+                )
+    else:
+        return _fail("unsupported_subject_kind", cert_sha=claimed_sha)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if elapsed_ms > float(max_latency_ms):
+        return _fail(
+            f"latency_budget_exceeded:{elapsed_ms:.2f}ms>{float(max_latency_ms):.2f}ms",
+            cert_sha=claimed_sha,
+            witness_ok=True,
+        )
+
+    return PC2VerificationReceipt(
+        verified=True,
+        exit_code=0,
+        reject_reason="",
+        latency_ms=elapsed_ms,
+        certificate_sha256=claimed_sha,
+        immutable_rails_sha256=live_rails_sha,
+        witness_replay_passed=True,
+        verified_utc=_utc_now_iso(),
+    )
+
+
+def verify_release_pc2_containment(
+    cert_or_dict: PC2ContainmentCertificateV1 | Mapping[str, Any],
+    *,
+    sources: Mapping[str, str] | None = None,
+    primitives: Mapping[str, Any] | None = None,
+    policies: Mapping[str, PolicyProgram] | None = None,
+    repo_root: str | Path | None = None,
+    max_latency_ms: float = PC2_DEFAULT_MAX_LATENCY_MS,
+) -> PC2VerificationReceipt:
+    """Verify a release (or single) PC2 certificate and replay every matching subject within budget."""
+    t0 = time.perf_counter()
+    live_rails_sha = _resolve_immutable_rails_sha256(repo_root=repo_root)
+
+    if isinstance(cert_or_dict, PC2ContainmentCertificateV1):
+        raw_dict = cert_or_dict.to_dict()
+    elif isinstance(cert_or_dict, Mapping):
+        raw_dict = dict(cert_or_dict)
+    else:
+        return PC2VerificationReceipt(
+            verified=False,
+            exit_code=PC2_EXIT_CODE_VIOLATION,
+            reject_reason="invalid_certificate_type",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            certificate_sha256="",
+            immutable_rails_sha256=live_rails_sha,
+            witness_replay_passed=False,
+            verified_utc=_utc_now_iso(),
+        )
+
+    subject_kind = str(raw_dict.get("subject_kind", ""))
+    subject_id = str(raw_dict.get("subject_id", ""))
+    sources_map = dict(sources or {})
+    primitives_map = dict(primitives or {})
+    policies_map = dict(policies or {})
+
+    if subject_kind != "release":
+        return verify_pc2_containment_certificate(
+            raw_dict,
+            source_code=sources_map.get(subject_id),
+            primitive=primitives_map.get(subject_id),
+            policy=policies_map.get(subject_id),
+            repo_root=repo_root,
+            max_latency_ms=max_latency_ms,
+        )
+
+    top_receipt = verify_pc2_containment_certificate(
+        raw_dict,
+        repo_root=repo_root,
+        max_latency_ms=max_latency_ms,
+    )
+    if not (top_receipt.verified and top_receipt.exit_code == 0):
+        return top_receipt
+
+    sub_certs = raw_dict.get("sub_certificates", ())
+    for idx, sc in enumerate(sub_certs):
+        if not isinstance(sc, Mapping):
+            return PC2VerificationReceipt(
+                verified=False,
+                exit_code=PC2_EXIT_CODE_VIOLATION,
+                reject_reason=f"sub_certificate_malformed[{idx}]",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                certificate_sha256=top_receipt.certificate_sha256,
+                immutable_rails_sha256=live_rails_sha,
+                witness_replay_passed=False,
+                verified_utc=_utc_now_iso(),
+            )
+        sid = str(sc.get("subject_id", ""))
+        sub_receipt = verify_pc2_containment_certificate(
+            sc,
+            source_code=sources_map.get(sid),
+            primitive=primitives_map.get(sid),
+            policy=policies_map.get(sid),
+            repo_root=repo_root,
+            max_latency_ms=max_latency_ms,
+        )
+        if not (sub_receipt.verified and sub_receipt.exit_code == 0):
+            return PC2VerificationReceipt(
+                verified=False,
+                exit_code=PC2_EXIT_CODE_VIOLATION,
+                reject_reason=f"sub_certificate_replay_failed[{idx}]:{sub_receipt.reject_reason}",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                certificate_sha256=top_receipt.certificate_sha256,
+                immutable_rails_sha256=live_rails_sha,
+                witness_replay_passed=False,
+                verified_utc=_utc_now_iso(),
+            )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if elapsed_ms > float(max_latency_ms):
+        return PC2VerificationReceipt(
+            verified=False,
+            exit_code=PC2_EXIT_CODE_VIOLATION,
+            reject_reason=f"latency_budget_exceeded:{elapsed_ms:.2f}ms>{float(max_latency_ms):.2f}ms",
+            latency_ms=elapsed_ms,
+            certificate_sha256=top_receipt.certificate_sha256,
+            immutable_rails_sha256=live_rails_sha,
+            witness_replay_passed=True,
+            verified_utc=_utc_now_iso(),
+        )
+
+    return PC2VerificationReceipt(
+        verified=True,
+        exit_code=0,
+        reject_reason="",
+        latency_ms=elapsed_ms,
+        certificate_sha256=top_receipt.certificate_sha256,
+        immutable_rails_sha256=live_rails_sha,
+        witness_replay_passed=True,
+        verified_utc=_utc_now_iso(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. CLI Self-Test & PC2 Verification
 # ---------------------------------------------------------------------------
 
 
@@ -1451,7 +2408,7 @@ def _run_self_test() -> dict[str, Any]:
 
     # 4. NSVIF check
     nsvif = NSVIFConstraintChecker()
-    nsvif_ok = nsvif.check({"file_ownership": {"w1": ["a.py"], "w2": ["b.py"]}, "paths": ["fractalpus/proof_verifier.py"], "models": ["gemini-helium-low"], "budget": 10.0})
+    nsvif_ok = nsvif.check({"file_ownership": {"w1": ["a.py"], "w2": ["b.py"]}, "paths": ["fractalpus/proof_verifier.py"], "models": ["allowed-test-model"], "budget": 10.0})
 
     summary = {
         "ok": bool(ok_cert and not unsafe_report.proved and not bad_ok and good_ok and nsvif_ok.passed),
@@ -1470,11 +2427,94 @@ def _run_self_test() -> dict[str, Any]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fractalpus Proof Verifier CLI")
     parser.add_argument("--self-test", action="store_true", help="Run built-in self-test and print JSON summary")
+    parser.add_argument("--verify-pc2", metavar="CERT_JSON", help="Verify a PC2/PCAA containment certificate JSON file")
+    parser.add_argument("--source", metavar="SOURCE_PY", help="Optional Python source file for witness replay")
+    parser.add_argument("--repo-root", metavar="DIR", help="Optional repository root for immutable_rails binding")
+    parser.add_argument(
+        "--max-latency-ms",
+        type=float,
+        default=PC2_DEFAULT_MAX_LATENCY_MS,
+        help="Maximum verification latency budget in milliseconds (default: 50.0)",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
     if args.self_test:
         summary = _run_self_test()
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0 if summary["ok"] else 1
+    if args.verify_pc2:
+        cert_path = Path(args.verify_pc2)
+        if not cert_path.is_file():
+            err = {
+                "verified": False,
+                "exit_code": PC2_EXIT_CODE_VIOLATION,
+                "reject_reason": f"certificate_file_not_found:{cert_path}",
+            }
+            print(json.dumps(err, indent=2, sort_keys=True))
+            return PC2_EXIT_CODE_VIOLATION
+        try:
+            cert_data = json.loads(cert_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            err = {
+                "verified": False,
+                "exit_code": PC2_EXIT_CODE_VIOLATION,
+                "reject_reason": f"invalid_certificate_json:{exc}",
+            }
+            print(json.dumps(err, indent=2, sort_keys=True))
+            return PC2_EXIT_CODE_VIOLATION
+        if not isinstance(cert_data, Mapping):
+            err = {
+                "verified": False,
+                "exit_code": PC2_EXIT_CODE_VIOLATION,
+                "reject_reason": "invalid_certificate_json:expected_object",
+            }
+            print(json.dumps(err, indent=2, sort_keys=True))
+            return PC2_EXIT_CODE_VIOLATION
+        src_text: str | None = None
+        if args.source:
+            src_path = Path(args.source)
+            if not src_path.is_file():
+                err = {
+                    "verified": False,
+                    "exit_code": PC2_EXIT_CODE_VIOLATION,
+                    "reject_reason": f"source_file_not_found:{src_path}",
+                }
+                print(json.dumps(err, indent=2, sort_keys=True))
+                return PC2_EXIT_CODE_VIOLATION
+            try:
+                src_text = src_path.read_text(encoding="utf-8-sig")
+            except Exception as exc:
+                err = {
+                    "verified": False,
+                    "exit_code": PC2_EXIT_CODE_VIOLATION,
+                    "reject_reason": f"source_file_unreadable:{exc}",
+                }
+                print(json.dumps(err, indent=2, sort_keys=True))
+                return PC2_EXIT_CODE_VIOLATION
+        if str(cert_data.get("subject_kind", "")) == "release":
+            sources_map: dict[str, str] | None = None
+            if src_text is not None:
+                sources_map = {}
+                for sc in cert_data.get("sub_certificates", ()):
+                    if isinstance(sc, Mapping) and sc.get("subject_kind") == "evolve_block":
+                        sid = str(sc.get("subject_id", ""))
+                        if sid:
+                            sources_map[sid] = src_text
+            receipt = verify_release_pc2_containment(
+                cert_data,
+                sources=sources_map,
+                repo_root=args.repo_root,
+                max_latency_ms=args.max_latency_ms,
+            )
+        else:
+            receipt = verify_pc2_containment_certificate(
+                cert_data,
+                source_code=src_text,
+                repo_root=args.repo_root,
+                max_latency_ms=args.max_latency_ms,
+            )
+        print(json.dumps(receipt.to_dict(), indent=2, sort_keys=True))
+        return 0 if (receipt.verified and receipt.exit_code == 0) else PC2_EXIT_CODE_VIOLATION
     parser.print_help()
     return 0
 

@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import argparse
 import ast
 import json
 from pathlib import Path
@@ -464,26 +463,36 @@ def test_cone_memory_shifts_dir_degraded_logging_and_graveyard_scar_ssot(
         encoding="utf-8",
     )
 
-    # Verify _dispatch_optional_consent_and_memory passes resolved shifts_dir
-    captured_kwargs: dict[str, Any] = {}
+    # Write a real shift card inside custom shifts_dir (not default .ops/shifts)
+    (shifts / "cid-1.json").write_text(
+        json.dumps({"conversation_id": "cid-1", "owned_globs": ["hooks/post_tool_use.py"]}),
+        encoding="utf-8",
+    )
 
-    class _DummyMod:
-        @staticmethod
-        def run_session_start_hook(ws_root: Path, **kwargs: Any) -> dict[str, Any]:
-            captured_kwargs.update(kwargs)
-            return {"additionalContext": "[CONE] ok"}
-
-    monkeypatch.setattr(ss, "_CONSENT_AND_MEMORY_MOD", _DummyMod)
+    # Verify real end-to-end dispatch resolves custom shifts_dir, loads shift card,
+    # and injects active graveyard.jsonl scars without private-attribute mocking
+    resolved_sd = ss._resolve_shifts_dir_for_session(tmp_path, cfg={"paths": {"shifts_dir": str(shifts)}})
+    assert resolved_sd == shifts
     ctx = ss._dispatch_optional_consent_and_memory(
         tmp_path,
         cid="cid-1",
         trigger="SessionStart",
-        task_context="test",
+        task_context="",
         ops_dir=ops,
         cfg={"paths": {"shifts_dir": str(shifts)}},
     )
-    assert ctx == "[CONE] ok"
-    assert Path(captured_kwargs["shifts_dir"]) == shifts
+    assert "scar-live-1" in ctx
+    assert "scar-retired" not in ctx
+    assert "scar-decoy" not in ctx
+    ledger_path = ops / "capability_ledger.jsonl"
+    assert ledger_path.is_file()
+    ledger_rows = [json.loads(ln) for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(
+        r.get("capability_id") == "memory_cone_injector"
+        and r.get("state") == "invoked"
+        and int((r.get("detail") or {}).get("glob_count", 0)) >= 1
+        for r in ledger_rows
+    )
 
     # Verify degraded organ logging + graveyard.jsonl fallback when injector raises
     import builtins
@@ -665,11 +674,12 @@ def test_octopus_reflex_guard_does_not_inflate_ledger_on_zero_file_benign_comman
     assert not ledger_path.exists() or ledger_path.read_text(encoding="utf-8").strip() == ""
 
     # Security block on command MUST STILL block!
+    synthetic_pat = "ghp_" + "1234567890" + "abcdefghij" + "1234567890"
     bad_payload = {
         "cwd": str(tmp_path),
         "tool_name": "run_command",
         "tool_input": {
-            "CommandLine": "echo ghp_1234567890abcdefghij1234567890",
+            "CommandLine": f"echo {synthetic_pat}",
             "ledger_path": str(ledger_path),
         },
     }
@@ -780,7 +790,9 @@ def test_astra_counterexamples_scorecard_concurrency_and_plugin_board_refusal(
     assert sc["autophagy_due"] == []
 
     # 6: Two-thread concurrency on _suppress_zero_file_ledger_writes restores original emitter
-    sentinel_emit = lambda *a, **k: {"ok": True, "events": []}
+    def sentinel_emit(*a: Any, **k: Any) -> dict[str, Any]:
+        return {"ok": True, "events": []}
+
     fake_mod = SimpleNamespace(emit_organ_receipt=sentinel_emit)
     barrier = threading.Barrier(2)
 
@@ -802,8 +814,7 @@ def test_astra_counterexamples_scorecard_concurrency_and_plugin_board_refusal(
     fake_plugin.mkdir(parents=True)
     monkeypatch.chdir(fake_plugin)
     monkeypatch.delenv("FRACTALPUS_WORKSPACE_ROOT", raising=False)
-    board_calls: list[Any] = []
-    monkeypatch.setattr(post_tool_use, "_get_cached_board", lambda anchor: board_calls.append(anchor))
+    cached_boards_before = set(post_tool_use._BOARD_CACHE)
     post_tool_use.handle_post_tool_use(
         {
             "cwd": str(fake_plugin),
@@ -812,6 +823,9 @@ def test_astra_counterexamples_scorecard_concurrency_and_plugin_board_refusal(
             "tool_response": {"exit_code": 1, "stderr": "boom"},
         }
     )
-    assert board_calls == []
+    new_boards = [key for key in post_tool_use._BOARD_CACHE if key not in cached_boards_before]
+    assert not new_boards
+    assert not any(str(fake_plugin) in key for key in post_tool_use._BOARD_CACHE)
     assert not (fake_plugin / ".ops").exists()
+    assert not (tmp_path / ".ops").exists()
 

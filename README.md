@@ -100,8 +100,8 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | :--- | :--- | :--- |
 | **Version** | `v3.9.1` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `84` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `18` | `skills/*/SKILL.md` |
-| **PCP Matrix** | `5 × 9` (`5` levels × `9` core roles) | `pcp/levels/` × `pcp/roles/` |
+| **Bundled Skills** | `19` | `skills/*/SKILL.md` |
+| **PCP Matrix** | `5 × 10` (`5` levels × `10` core roles) | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `65` | `scripts/*.py` |
 | **Core Python Modules** | `440` | `fractalpus/**/*.py` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
@@ -111,11 +111,11 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: 20` | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Live Inventory (84 CLI commands · 9 PCP roles · 18 skills)</summary>
+<summary>Live Inventory (84 CLI commands · 10 PCP roles · 19 skills)</summary>
 
-- **PCP Roles (9):** `architect` · `builder` · `chief_of_staff` · `coordinator` · `integrator` · `mutation_verifier` · `researcher` · `skeptic` · `verifier`
-- **Skills (18):** `/astra-sniper` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/init-org` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/research-plan`
-  `/rsi-loop` · `/shift-handoff` · `/upgrade`
+- **PCP Roles (10):** `architect` · `blood_worker` · `builder` · `chief_of_staff` · `coordinator` · `integrator` · `mutation_verifier` · `researcher` · `skeptic` · `verifier`
+- **Skills (19):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/init-org` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer`
+  `/research-plan` · `/rsi-loop` · `/shift-handoff` · `/upgrade`
 - **CLI Commands (84):** `fractalpus architect` · `fractalpus auction` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus benchmark` · `fractalpus blackboard`
   `fractalpus board` · `fractalpus bon-mav` · `fractalpus bus` · `fractalpus capabilities` · `fractalpus capsule` · `fractalpus cartridge` · `fractalpus causal-replay` · `fractalpus ci` · `fractalpus ci-local`
   `fractalpus ci-triage` · `fractalpus config` · `fractalpus contribute` · `fractalpus crosscheck` · `fractalpus cul` · `fractalpus discover` · `fractalpus doctor` · `fractalpus dogfood` · `fractalpus eval`

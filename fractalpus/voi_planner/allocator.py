@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 import math
 import os
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -23,6 +23,7 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.jev_adapter import ask_pack
+from fractalpus.voi_planner.token_accounting import count_tokens_exact
 
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -155,6 +156,9 @@ class ScoutTarget:
     beta: float | None = None
     prior_strength: float = 2.0
     observations: int = 0
+    fan_out: int = 0
+    centrality_score: float = 0.0
+    token_accounting_method: str = "deterministic_bpe_proxy"
 
     def __post_init__(self) -> None:
         self.prior_risk_prob = _clamp_prob(self.prior_risk_prob)
@@ -177,6 +181,13 @@ class ScoutTarget:
         return a / (a + b)
 
     @property
+    def posterior_variance(self) -> float:
+        a = float(self.alpha or 1.0)
+        b = float(self.beta or 1.0)
+        total = a + b
+        return (a * b) / ((total * total) * (total + 1.0))
+
+    @property
     def entropy_bits(self) -> float:
         return shannon_entropy(self.posterior_risk_prob)
 
@@ -190,6 +201,7 @@ class ScoutTarget:
             "path_or_topic": self.path_or_topic,
             "prior_risk_prob": round(self.prior_risk_prob, 6),
             "posterior_risk_prob": round(self.posterior_risk_prob, 6),
+            "posterior_variance": round(self.posterior_variance, 6),
             "alpha": round(float(self.alpha or 1.0), 6),
             "beta": round(float(self.beta or 1.0), 6),
             "entropy_bits": round(self.entropy_bits, 6),
@@ -197,6 +209,9 @@ class ScoutTarget:
             "estimated_tokens": self.estimated_tokens,
             "estimated_seconds": round(self.estimated_seconds, 3),
             "fan_in": self.fan_in,
+            "fan_out": self.fan_out,
+            "centrality_score": round(self.centrality_score, 6),
+            "token_accounting_method": self.token_accounting_method,
             "ast_complexity": self.ast_complexity,
             "tags": list(self.tags),
             "neighbors": list(self.neighbors),
@@ -224,12 +239,15 @@ class TargetValuation:
     estimated_seconds: float
     impact_weight: float
     observations: int
+    voi_per_token: float = 0.0
+    posterior_variance: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "target_id": self.target_id,
             "path_or_topic": self.path_or_topic,
             "posterior_risk_prob": round(self.posterior_risk_prob, 6),
+            "posterior_variance": round(self.posterior_variance, 6),
             "entropy_bits": round(self.entropy_bits, 6),
             "eig_bits": round(self.eig_bits, 6),
             "evsi": round(self.evsi, 6),
@@ -239,6 +257,7 @@ class TargetValuation:
             "total_cost": round(self.total_cost, 6),
             "net_voi": round(self.net_voi, 6),
             "voi_per_cost": round(self.voi_per_cost, 6),
+            "voi_per_token": round(self.voi_per_token, 8),
             "estimated_tokens": self.estimated_tokens,
             "estimated_seconds": round(self.estimated_seconds, 3),
             "impact_weight": round(self.impact_weight, 6),
@@ -293,6 +312,69 @@ class ObservationResult:
     posterior_entropy_bits: float
     entropy_reduction_bits: float
     neighbor_updates: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class StoppingReceipt:
+    """Deterministic receipt documenting optimal stopping of a VoI loop."""
+
+    stopped: bool
+    stop_reason: str
+    marginal_voi: float
+    scouting_cost: float
+    tokens_used: int
+    tokens_baseline_checklist: int
+    token_reduction_pct: float
+    dependency_recall: float
+    receipt_kind: str = "deterministic_offline_parity"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stopped": self.stopped,
+            "stop_reason": self.stop_reason,
+            "marginal_voi": round(self.marginal_voi, 6),
+            "scouting_cost": round(self.scouting_cost, 6),
+            "tokens_used": self.tokens_used,
+            "tokens_baseline_checklist": self.tokens_baseline_checklist,
+            "token_reduction_pct": round(self.token_reduction_pct, 4),
+            "dependency_recall": round(self.dependency_recall, 6),
+            "receipt_kind": self.receipt_kind,
+        }
+
+
+@dataclass(frozen=True)
+class VoILoopResult:
+    """Full execution receipt for ``VoIScoutAllocator.run_active_inference_loop``."""
+
+    scouted_target_ids: list[str]
+    skipped_target_ids: list[str]
+    rounds: int
+    observations: list[ObservationResult]
+    stopping_receipt: StoppingReceipt
+    final_decision: AllocationDecision
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scouted_target_ids": list(self.scouted_target_ids),
+            "skipped_target_ids": list(self.skipped_target_ids),
+            "rounds": self.rounds,
+            "observations": [
+                {
+                    "target_id": o.target_id,
+                    "prior_risk_prob": round(o.prior_risk_prob, 6),
+                    "posterior_risk_prob": round(o.posterior_risk_prob, 6),
+                    "prior_entropy_bits": round(o.prior_entropy_bits, 6),
+                    "posterior_entropy_bits": round(o.posterior_entropy_bits, 6),
+                    "entropy_reduction_bits": round(o.entropy_reduction_bits, 6),
+                    "neighbor_updates": {
+                        k: round(v, 6) for k, v in o.neighbor_updates.items()
+                    },
+                }
+                for o in self.observations
+            ],
+            "stopping_receipt": self.stopping_receipt.to_dict(),
+            "final_decision": self.final_decision.to_dict(),
+        }
 
 
 def _analyze_python_source(source: str) -> tuple[int, set[str], float]:
@@ -376,8 +458,7 @@ def scan_repo_targets(
         except OSError:
             continue
 
-        chars = len(text)
-        est_tokens = max(80, chars // 4)
+        est_tokens, accounting_method = count_tokens_exact(text)
         est_seconds = max(0.5, est_tokens / 400.0)
         complexity = 0
         imports: set[str] = set()
@@ -395,6 +476,7 @@ def scan_repo_targets(
             "path": rel,
             "est_tokens": est_tokens,
             "est_seconds": est_seconds,
+            "token_accounting_method": accounting_method,
             "complexity": complexity,
             "imports": imports,
             "undoc_ratio": undoc_ratio,
@@ -407,8 +489,9 @@ def scan_repo_targets(
         if module_dotted:
             stem_to_ids.setdefault(module_dotted, []).append(rel)
 
-    # Compute fan_in and undirected coupling neighbors from imports
+    # Compute fan_in, fan_out, and undirected coupling neighbors from imports
     fan_in_map: dict[str, int] = {tid: 0 for tid in file_meta}
+    fan_out_map: dict[str, set[str]] = {tid: set() for tid in file_meta}
     neighbors_map: dict[str, set[str]] = {tid: set() for tid in file_meta}
 
     for tid, meta in file_meta.items():
@@ -416,14 +499,34 @@ def scan_repo_targets(
             for target_match in stem_to_ids.get(imp, ()):
                 if target_match != tid:
                     fan_in_map[target_match] += 1
+                    fan_out_map[tid].add(target_match)
                     neighbors_map[tid].add(target_match)
                     neighbors_map[target_match].add(tid)
+
+    # 2-hop undirected reachability combined with normalized fan-in hub centrality in [0.0, 1.0]
+    node_count = len(file_meta)
+    denom = float(max(1, node_count - 1))
+    centrality_map: dict[str, float] = {}
+    for tid in file_meta:
+        if node_count <= 1:
+            centrality_map[tid] = 0.0
+            continue
+        one_hop = neighbors_map[tid]
+        two_hop = set(one_hop)
+        for nb in one_hop:
+            two_hop.update(neighbors_map[nb])
+        two_hop.discard(tid)
+        reach_ratio = len(two_hop) / denom
+        hub_ratio = min(1.0, fan_in_map[tid] / denom)
+        centrality_map[tid] = max(0.0, min(1.0, 0.5 * reach_ratio + 0.5 * hub_ratio))
 
     targets: list[ScoutTarget] = []
     for tid in sorted(file_meta):
         meta = file_meta[tid]
         comp = int(meta["complexity"])
         fi = int(fan_in_map[tid])
+        fo = len(fan_out_map[tid])
+        cent = float(centrality_map[tid])
         undoc = float(meta["undoc_ratio"])
 
         # Calibrate prior risk probability:
@@ -450,6 +553,9 @@ def scan_repo_targets(
                 estimated_tokens=int(meta["est_tokens"]),
                 estimated_seconds=float(meta["est_seconds"]),
                 fan_in=fi,
+                fan_out=fo,
+                centrality_score=cent,
+                token_accounting_method=str(meta["token_accounting_method"]),
                 ast_complexity=comp,
                 tags=tuple(tags),
                 neighbors=tuple(sorted(neighbors_map[tid])),
@@ -581,6 +687,7 @@ class VoIScoutAllocator:
         total_cost = token_cost_usd + time_cost
         net_voi = expected_voi - total_cost
         voi_per_cost = expected_voi / max(total_cost, 1e-12)
+        voi_per_token = expected_voi / max(1, target.estimated_tokens)
 
         return TargetValuation(
             target_id=target.target_id,
@@ -599,6 +706,8 @@ class VoIScoutAllocator:
             estimated_seconds=target.estimated_seconds,
             impact_weight=target.impact_weight,
             observations=target.observations,
+            voi_per_token=voi_per_token,
+            posterior_variance=target.posterior_variance,
         )
 
     def select_next_batch(
@@ -756,6 +865,159 @@ class VoIScoutAllocator:
             neighbor_updates=neighbor_updates,
         )
 
+    def run_active_inference_loop(
+        self,
+        oracle_fn: Callable[[ScoutTarget], Any],
+        *,
+        budget_tokens: int | None = None,
+        min_net_voi: float = 0.0,
+        max_rounds: int | None = None,
+        critical_target_ids: Sequence[str] | None = None,
+    ) -> VoILoopResult:
+        """Sequentially select and observe targets until VoI optimal stopping triggers.
+
+        ``oracle_fn(target)`` may return:
+        - ``float`` / ``int``: finding signal in ``[0.0, 1.0]``
+        - ``(signal, confidence)`` tuple/list
+        - ``dict`` with keys ``signal`` (or ``finding_signal``), optional
+          ``confidence``, and optional ``actual_tokens`` / ``actual_seconds``.
+        """
+        tokens_baseline_checklist = sum(
+            t.estimated_tokens for t in self._targets.values()
+        )
+        scouted_ids: list[str] = []
+        scouted_set: set[str] = set()
+        observations: list[ObservationResult] = []
+        tokens_used = 0
+        rounds = 0
+        stop_reason = "all_targets_scouted"
+        marginal_voi = 0.0
+        scouting_cost = 0.0
+
+        while True:
+            unscouted = [
+                self.evaluate_target(t)
+                for tid, t in self._targets.items()
+                if tid not in scouted_set
+            ]
+            if not unscouted:
+                stop_reason = "all_targets_scouted"
+                marginal_voi = 0.0
+                scouting_cost = 0.0
+                break
+
+            unscouted.sort(key=lambda v: (-v.voi_per_cost, -v.net_voi, v.target_id))
+            positive = [v for v in unscouted if v.net_voi > min_net_voi]
+            if not positive:
+                best_rejected = max(
+                    unscouted, key=lambda v: (v.net_voi, v.expected_voi, -v.total_cost)
+                )
+                stop_reason = "marginal_voi_below_cost"
+                marginal_voi = best_rejected.expected_voi
+                scouting_cost = best_rejected.total_cost
+                break
+
+            if max_rounds is not None and rounds >= max_rounds:
+                stop_reason = "max_rounds_reached"
+                marginal_voi = positive[0].expected_voi
+                scouting_cost = positive[0].total_cost
+                break
+
+            remaining_budget = (
+                None if budget_tokens is None else max(0, budget_tokens - tokens_used)
+            )
+            fitting = [
+                v
+                for v in positive
+                if remaining_budget is None or v.estimated_tokens <= remaining_budget
+            ]
+            if not fitting:
+                stop_reason = "budget_exhausted"
+                marginal_voi = positive[0].expected_voi
+                scouting_cost = positive[0].total_cost
+                break
+
+            chosen = fitting[0]
+            target = self._targets[chosen.target_id]
+            raw_result = oracle_fn(target)
+
+            actual_tokens: int | None = None
+            actual_seconds: float | None = None
+            if isinstance(raw_result, dict):
+                signal = float(
+                    raw_result.get("signal", raw_result.get("finding_signal", 0.0))
+                )
+                confidence = float(
+                    raw_result.get("confidence", self.scout_sensitivity)
+                )
+                if raw_result.get("actual_tokens") is not None:
+                    actual_tokens = int(raw_result["actual_tokens"])
+                if raw_result.get("actual_seconds") is not None:
+                    actual_seconds = float(raw_result["actual_seconds"])
+            elif isinstance(raw_result, (tuple, list)) and len(raw_result) >= 2:
+                signal = float(raw_result[0])
+                confidence = float(raw_result[1])
+            else:
+                signal = float(raw_result)
+                confidence = self.scout_sensitivity
+
+            obs = self.observe(
+                chosen.target_id,
+                signal,
+                confidence=confidence,
+                actual_tokens=actual_tokens,
+                actual_seconds=actual_seconds,
+            )
+            observations.append(obs)
+            scouted_ids.append(chosen.target_id)
+            scouted_set.add(chosen.target_id)
+            tokens_used += (
+                actual_tokens if actual_tokens is not None else target.estimated_tokens
+            )
+            rounds += 1
+
+        skipped_ids = sorted(tid for tid in self._targets if tid not in scouted_set)
+        token_reduction_pct = (
+            ((tokens_baseline_checklist - tokens_used) / tokens_baseline_checklist)
+            * 100.0
+            if tokens_baseline_checklist > 0
+            else 0.0
+        )
+        if critical_target_ids:
+            crit_set = set(critical_target_ids)
+            dependency_recall = len(crit_set & scouted_set) / len(crit_set)
+        elif self._targets:
+            dependency_recall = len(scouted_set) / len(self._targets)
+        else:
+            dependency_recall = 1.0
+
+        remaining_after = (
+            None if budget_tokens is None else max(0, budget_tokens - tokens_used)
+        )
+        final_decision = self.select_next_batch(
+            budget_tokens=remaining_after,
+            min_net_voi=min_net_voi,
+        )
+        receipt = StoppingReceipt(
+            stopped=True,
+            stop_reason=stop_reason,
+            marginal_voi=marginal_voi,
+            scouting_cost=scouting_cost,
+            tokens_used=tokens_used,
+            tokens_baseline_checklist=tokens_baseline_checklist,
+            token_reduction_pct=token_reduction_pct,
+            dependency_recall=dependency_recall,
+            receipt_kind="deterministic_offline_parity",
+        )
+        return VoILoopResult(
+            scouted_target_ids=scouted_ids,
+            skipped_target_ids=skipped_ids,
+            rounds=rounds,
+            observations=observations,
+            stopping_receipt=receipt,
+            final_decision=final_decision,
+        )
+
     def format_markdown(self, decision: AllocationDecision) -> str:
         """Render a crisp /research-plan scout allocation schedule in Markdown."""
         lines: list[str] = [
@@ -798,3 +1060,8 @@ class VoIScoutAllocator:
                 ]
             )
         return "\n".join(lines)
+
+
+from fractalpus.voi_planner.manifest_compiler import (  # noqa: E402, F401
+    compile_voi_scout_manifest,
+)

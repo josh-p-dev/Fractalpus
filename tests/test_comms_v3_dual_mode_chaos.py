@@ -31,7 +31,13 @@ STOP_PUSH_HOOK_PATH = HOOKS_DIR / "_stop_push_hook.py"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from fractalpus.comms.directory import list_inbox, register_entry
+from fractalpus.comms.directory import (
+    drain_inbox_for_session_start,
+    get_inbox_cursor,
+    list_inbox,
+    rebind_logical_role,
+    register_entry,
+)
 from fractalpus.comms.envelope import CommsEnvelopeV1, make_envelope
 from fractalpus.comms.router import send_comms_message
 from hooks import _stop_push_hook
@@ -825,3 +831,129 @@ def test_stop_push_hook_ops_dir_redaction_alias_and_fail_open(
         resp = _parse_stdout_json(proc)
         assert not _is_deny(resp)
         assert b"Traceback" not in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# 5. End-to-End Cross-Lane Triad Test (HTTP 404 -> Hook Drain -> Rotate -> SessionStart)
+# ---------------------------------------------------------------------------
+
+
+def test_end_to_end_cross_lane_triad_http404_hook_drain_rotate_session_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full cross-lane triad: real HTTP 404 -> M1-C subprocess urgent drain -> M1-A rotate -> SessionStart drain."""
+    monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_HOOKS", "1")
+    old_cid = "cid-cos-triad-old-001"
+    new_cid = "cid-cos-triad-new-002"
+    ops_dir = tmp_path / ".ops"
+
+    register_entry("@cos", old_cid, role="chief_of_staff", ops_dir=ops_dir)
+
+    # 1. Real localhost HTTP 404 -> send_comms_message spools URGENT + NORMAL + DIGEST for @cos (old_cid).
+    server, thread, recorded_posts, port = _start_404_http_server()
+    try:
+        http_transport = _make_real_http_transport(port)
+
+        res_urgent = send_comms_message(
+            "@cos",
+            "BLOCKED",
+            message="Triad URGENT blocker for CoS",
+            sender_cid="worker-triad-1",
+            sender_role="builder",
+            idempotency_key="idem-triad-urgent-1",
+            ops_dir=ops_dir,
+            transport=http_transport,
+        )
+        res_normal = send_comms_message(
+            "@cos",
+            "DONE",
+            message="Triad NORMAL completion for CoS",
+            sender_cid="worker-triad-2",
+            sender_role="builder",
+            idempotency_key="idem-triad-normal-1",
+            ops_dir=ops_dir,
+            transport=http_transport,
+        )
+        res_digest = send_comms_message(
+            "@cos",
+            "PROGRESS",
+            message="Triad DIGEST wave summary for CoS",
+            sender_cid="worker-triad-3",
+            sender_role="builder",
+            idempotency_key="idem-triad-digest-1",
+            ops_dir=ops_dir,
+            transport=http_transport,
+            wave_complete=True,
+        )
+
+        assert len(recorded_posts) == 3
+        assert all(p["status"] == 404 and p["path"] == "/send" for p in recorded_posts)
+        for res in (res_urgent, res_normal, res_digest):
+            assert res["delivery_state"] == "spooled_inbox"
+            assert res["spooled_count"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    assert len(list_inbox(old_cid, ops_dir=ops_dir)) == 3
+
+    # 2. Real subprocess hooks/pre_tool_use_dispatcher.py drains URGENT mid-session and updates old_cid cursor.
+    hook_payload = json.dumps(
+        {
+            "conversationId": old_cid,
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "read_file", "args": {"Path": "README.md"}},
+        }
+    )
+    proc, _ = _run_hook_subprocess(
+        PRE_DISPATCHER_PATH,
+        hook_payload,
+        extra_env={"FRACTALPUS_DISABLE_NATIVE_HOOKS": "1"},
+        cwd=tmp_path,
+    )
+    assert proc.returncode == 0
+    resp = _parse_stdout_json(proc)
+    assert not _is_deny(resp)
+    ctx = _extract_additional_context(resp)
+    assert "[COMMS-V2-INBOX]" in ctx
+    assert "Triad URGENT blocker for CoS" in ctx
+    assert "Triad NORMAL completion for CoS" not in ctx
+    assert "Triad DIGEST wave summary for CoS" not in ctx
+
+    old_cursor_path = ops_dir / "bus_inbox" / f"{old_cid}.cursor.json"
+    assert old_cursor_path.is_file()
+    old_cursor = json.loads(old_cursor_path.read_text(encoding="utf-8"))
+    assert REQUIRED_CURSOR_KEYS.issubset(old_cursor.keys())
+    assert "idem-triad-urgent-1" in old_cursor["acked_idempotency_keys"]
+    assert "idem-triad-normal-1" not in old_cursor["acked_idempotency_keys"]
+    assert "idem-triad-digest-1" not in old_cursor["acked_idempotency_keys"]
+
+    # 3. M1-A rebind_logical_role rotates @cos from old_cid to new_cid.
+    rebind_res = rebind_logical_role("@cos", new_cid, old_cid=old_cid, ops_dir=ops_dir)
+    assert rebind_res["conversation_id"] == new_cid
+    assert old_cid in rebind_res["previous_cids"]
+    assert rebind_res["migrated_count"] == 2
+
+    # Inherited acked_idempotency_keys must include the hook-drained URGENT key on new_cid cursor.
+    new_cursor = get_inbox_cursor(new_cid, ops_dir=ops_dir)
+    assert "idem-triad-urgent-1" in new_cursor["acked_idempotency_keys"]
+
+    # 4. M1-A drain_inbox_for_session_start drains ONLY NORMAL + DIGEST (0 drops, 0 duplicates).
+    drained = drain_inbox_for_session_start(new_cid, role="chief_of_staff", ops_dir=ops_dir)
+    assert drained["drained_count"] == 2
+    drained_idems = {env["idempotency_key"] for env in drained["envelopes"]}
+    drained_kinds = {env["kind"] for env in drained["envelopes"]}
+    drained_priorities = {env["priority"] for env in drained["envelopes"]}
+    assert drained_kinds == {"DONE", "DIGEST"}
+    assert drained_priorities.issubset({"NORMAL", "DIGEST"})
+    assert "idem-triad-normal-1" in drained_idems
+    assert "idem-triad-urgent-1" not in drained_idems
+    assert "Triad NORMAL completion for CoS" in drained["rendered_summary"]
+    assert "Triad DIGEST wave summary for CoS" in drained["rendered_summary"]
+    assert "Triad URGENT blocker for CoS" not in drained["rendered_summary"]
+
+    # Subsequent SessionStart drain yields 0 envelopes (idempotent).
+    drained_again = drain_inbox_for_session_start(new_cid, role="chief_of_staff", ops_dir=ops_dir)
+    assert drained_again["drained_count"] == 0

@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator
+import urllib.parse
 
 from fractalpus.comms.directory import resolve_comms_ops_dir
 from fractalpus.comms.envelope import (
@@ -234,10 +235,23 @@ def _append_jsonl_locked(
             os.fsync(fh.fileno())
 
 
+def _unquote_until_stable(value: str, *, max_rounds: int = 16) -> str:
+    current = value
+    for _ in range(max_rounds):
+        unquoted = urllib.parse.unquote(current)
+        if unquoted == current:
+            return current
+        current = unquoted
+    return current
+
+
 def _check_forbidden_path_parts(raw: str) -> None:
     normalized = raw.replace("\\", "/")
     for segment in normalized.split("/"):
-        if segment.strip() == "..":
+        stripped_seg = segment.strip()
+        if stripped_seg == ".." or (
+            stripped_seg and not stripped_seg.rstrip(". ") and stripped_seg.count(".") >= 2
+        ):
             raise ValueError(
                 f"Path traversal ('..') is forbidden in federation path: {raw!r}"
             )
@@ -303,11 +317,14 @@ def validate_federation_path(
         remote_body = cleaned[len("remote://"):]
         if not remote_body.strip():
             raise ValueError("Remote URI path must include a non-empty target")
-        if ":" in remote_body:
+        decoded_body = _unquote_until_stable(remote_body)
+        if "\x00" in decoded_body:
+            raise ValueError("Federation path must not contain null bytes")
+        if ":" in decoded_body:
             raise ValueError(
                 f"Colon / NTFS Alternate Data Stream path is forbidden in remote URI: {cleaned!r}"
             )
-        _check_forbidden_path_parts(remote_body)
+        _check_forbidden_path_parts(decoded_body)
         return cleaned
 
     if _DRIVE_REL_RE.match(cleaned):

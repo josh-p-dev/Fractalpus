@@ -46,6 +46,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import sys
+import threading
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,6 +68,7 @@ class CommandSpec:
     priority: int = 100
 
 
+_DISCOVERY_LOCK = threading.RLock()
 _REGISTRY: dict[str, CommandSpec] = {}
 _ALIAS_MAP: dict[str, str] = {}
 _DISCOVERY_ERRORS: list[dict[str, str]] = []
@@ -96,10 +98,11 @@ def _coerce_spec(raw: CommandSpec | dict[str, Any]) -> CommandSpec:
 
 
 def _store_spec(spec: CommandSpec, target_registry: dict[str, CommandSpec]) -> None:
-    target_registry[spec.name] = spec
-    if target_registry is _REGISTRY:
-        for alias in spec.aliases:
-            _ALIAS_MAP[alias] = spec.name
+    with _DISCOVERY_LOCK:
+        target_registry[spec.name] = spec
+        if target_registry is _REGISTRY:
+            for alias in spec.aliases:
+                _ALIAS_MAP[alias] = spec.name
 
 
 def register_command(
@@ -149,7 +152,8 @@ def _record_error(module_name: str, path: Path, exc: BaseException, *, strict: b
         "type": type(exc).__name__,
         "error": str(exc),
     }
-    _DISCOVERY_ERRORS.append(entry)
+    with _DISCOVERY_LOCK:
+        _DISCOVERY_ERRORS.append(entry)
     msg = f"Failed to load CLI command cell '{module_name}' ({path}): {type(exc).__name__}: {exc}"
     warnings.warn(msg, RuntimeWarning, stacklevel=3)
     if strict:
@@ -184,159 +188,164 @@ def discover_commands(
     is_default = package_dir is None
     scan_dir = Path(__file__).resolve().parent if is_default else Path(package_dir).resolve()
 
-    if is_default and _DISCOVERED_DEFAULT and not reload:
-        return dict(_REGISTRY)
+    with _DISCOVERY_LOCK:
+        if is_default and _DISCOVERED_DEFAULT and not reload:
+            return dict(_REGISTRY)
 
-    if is_default and reload:
-        _REGISTRY.clear()
-        _ALIAS_MAP.clear()
-        _DISCOVERY_ERRORS.clear()
-        _LOADED_MODULES.clear()
-
-    if not is_default:
-        # Clear errors from prior scans only when reloading explicitly
-        if reload:
+        if is_default and reload:
+            _REGISTRY.clear()
+            _ALIAS_MAP.clear()
             _DISCOVERY_ERRORS.clear()
+            _LOADED_MODULES.clear()
 
-    snapshot: dict[str, CommandSpec] = {} if not is_default else _REGISTRY
+        if not is_default:
+            # Clear errors from prior scans only when reloading explicitly
+            if reload:
+                _DISCOVERY_ERRORS.clear()
 
-    if not scan_dir.is_dir():
+        snapshot: dict[str, CommandSpec] = {} if not is_default else _REGISTRY
+
+        if not scan_dir.is_dir():
+            return dict(snapshot)
+
+        py_files = sorted(
+            p for p in scan_dir.iterdir()
+            if p.is_file() and p.suffix == ".py" and not p.name.startswith("_")
+        )
+
+        for py_file in py_files:
+            stem = py_file.stem
+            if is_default:
+                full_name = f"{__name__}.{stem}"
+                if full_name in _LOADED_MODULES and not reload:
+                    continue
+                try:
+                    if full_name in sys.modules and reload:
+                        mod = importlib.reload(sys.modules[full_name])
+                    elif stem in _BUILTIN_COMMAND_LOADERS:
+                        mod = _BUILTIN_COMMAND_LOADERS[stem]()
+                    else:
+                        mod = importlib.import_module(full_name)
+                    _LOADED_MODULES.add(full_name)
+                except Exception as exc:
+                    _record_error(full_name, py_file, exc, strict=strict)
+                    continue
+            else:
+                temp_mod_name = f"_fractalpus_cmd_cell_{abs(hash(str(scan_dir)))}_{stem}"
+                try:
+                    spec_obj = importlib.util.spec_from_file_location(temp_mod_name, py_file)
+                    if spec_obj is None or spec_obj.loader is None:
+                        raise ImportError(f"Could not create module spec for {py_file}")
+                    mod = importlib.util.module_from_spec(spec_obj)
+                    # Snapshot keys before exec so we can capture @register_command calls
+                    # into the isolated snapshot without leaking temp cells into _REGISTRY.
+                    before_keys = set(_REGISTRY.keys())
+                    before_aliases = set(_ALIAS_MAP.keys())
+                    sys.modules[temp_mod_name] = mod
+                    try:
+                        spec_obj.loader.exec_module(mod)
+                    finally:
+                        new_keys = set(_REGISTRY.keys()) - before_keys
+                        for k in new_keys:
+                            snapshot[k] = _REGISTRY.pop(k)
+                        for a in set(_ALIAS_MAP.keys()) - before_aliases:
+                            _ALIAS_MAP.pop(a, None)
+                        sys.modules.pop(temp_mod_name, None)
+                except Exception as exc:
+                    _record_error(temp_mod_name, py_file, exc, strict=strict)
+                    continue
+
+            raw_spec = getattr(mod, "COMMAND_SPEC", None)
+            if raw_spec is not None:
+                try:
+                    coerced = _coerce_spec(raw_spec)
+                    _store_spec(coerced, snapshot)
+                except Exception as exc:
+                    _record_error(getattr(mod, "__name__", stem), py_file, exc, strict=strict)
+
+        if is_default:
+            _DISCOVERED_DEFAULT = True
+
         return dict(snapshot)
 
-    py_files = sorted(
-        p for p in scan_dir.iterdir()
-        if p.is_file() and p.suffix == ".py" and not p.name.startswith("_")
-    )
 
-    for py_file in py_files:
-        stem = py_file.stem
-        if is_default:
-            full_name = f"{__name__}.{stem}"
-            if full_name in _LOADED_MODULES and not reload:
+def get_command_registry() -> dict[str, CommandSpec]:
+    """Return a shallow copy of the discovered command registry."""
+    with _DISCOVERY_LOCK:
+        if not _DISCOVERED_DEFAULT:
+            discover_commands()
+        return dict(_REGISTRY)
+
+
+def _try_load_single_command_module(name: str) -> CommandSpec | None:
+    """Lazily load a single command cell by name without full package discovery."""
+    with _DISCOVERY_LOCK:
+        if _DISCOVERED_DEFAULT:
+            return None
+        name_norm = name.strip().replace("-", "_")
+        if not name_norm or not name_norm.isidentifier() or name_norm.startswith("_"):
+            return None
+
+        scan_dir = Path(__file__).resolve().parent
+        for stem in (f"{name_norm}_cmd", name_norm):
+            py_file = scan_dir / f"{stem}.py"
+            if not py_file.is_file():
                 continue
+            full_name = f"{__name__}.{stem}"
             try:
-                if full_name in sys.modules and reload:
-                    mod = importlib.reload(sys.modules[full_name])
-                elif stem in _BUILTIN_COMMAND_LOADERS:
+                if stem in _BUILTIN_COMMAND_LOADERS:
                     mod = _BUILTIN_COMMAND_LOADERS[stem]()
                 else:
                     mod = importlib.import_module(full_name)
                 _LOADED_MODULES.add(full_name)
             except Exception as exc:
-                _record_error(full_name, py_file, exc, strict=strict)
+                _record_error(full_name, py_file, exc, strict=False)
                 continue
-        else:
-            temp_mod_name = f"_fractalpus_cmd_cell_{abs(hash(str(scan_dir)))}_{stem}"
-            try:
-                spec_obj = importlib.util.spec_from_file_location(temp_mod_name, py_file)
-                if spec_obj is None or spec_obj.loader is None:
-                    raise ImportError(f"Could not create module spec for {py_file}")
-                mod = importlib.util.module_from_spec(spec_obj)
-                # Snapshot keys before exec so we can capture @register_command calls
-                # into the isolated snapshot without leaking temp cells into _REGISTRY.
-                before_keys = set(_REGISTRY.keys())
-                before_aliases = set(_ALIAS_MAP.keys())
-                sys.modules[temp_mod_name] = mod
+
+            raw_spec = getattr(mod, "COMMAND_SPEC", None)
+            if raw_spec is not None:
                 try:
-                    spec_obj.loader.exec_module(mod)
-                finally:
-                    new_keys = set(_REGISTRY.keys()) - before_keys
-                    for k in new_keys:
-                        snapshot[k] = _REGISTRY.pop(k)
-                    for a in set(_ALIAS_MAP.keys()) - before_aliases:
-                        _ALIAS_MAP.pop(a, None)
-                    sys.modules.pop(temp_mod_name, None)
-            except Exception as exc:
-                _record_error(temp_mod_name, py_file, exc, strict=strict)
-                continue
+                    coerced = _coerce_spec(raw_spec)
+                    _store_spec(coerced, _REGISTRY)
+                except Exception as exc:
+                    _record_error(getattr(mod, "__name__", stem), py_file, exc, strict=False)
 
-        raw_spec = getattr(mod, "COMMAND_SPEC", None)
-        if raw_spec is not None:
-            try:
-                coerced = _coerce_spec(raw_spec)
-                _store_spec(coerced, snapshot)
-            except Exception as exc:
-                _record_error(getattr(mod, "__name__", stem), py_file, exc, strict=strict)
-
-    if is_default:
-        _DISCOVERED_DEFAULT = True
-
-    return dict(snapshot)
-
-
-def get_command_registry() -> dict[str, CommandSpec]:
-    """Return a shallow copy of the discovered command registry."""
-    if not _DISCOVERED_DEFAULT:
-        discover_commands()
-    return dict(_REGISTRY)
-
-
-def _try_load_single_command_module(name: str) -> CommandSpec | None:
-    """Lazily load a single command cell by name without full package discovery."""
-    if _DISCOVERED_DEFAULT:
+            if name in _REGISTRY:
+                return _REGISTRY[name]
+            target = _ALIAS_MAP.get(name)
+            if target is not None:
+                return _REGISTRY.get(target)
         return None
-    name_norm = name.strip().replace("-", "_")
-    if not name_norm or not name_norm.isidentifier() or name_norm.startswith("_"):
-        return None
-
-    scan_dir = Path(__file__).resolve().parent
-    for stem in (f"{name_norm}_cmd", name_norm):
-        py_file = scan_dir / f"{stem}.py"
-        if not py_file.is_file():
-            continue
-        full_name = f"{__name__}.{stem}"
-        try:
-            if stem in _BUILTIN_COMMAND_LOADERS:
-                mod = _BUILTIN_COMMAND_LOADERS[stem]()
-            else:
-                mod = importlib.import_module(full_name)
-            _LOADED_MODULES.add(full_name)
-        except Exception as exc:
-            _record_error(full_name, py_file, exc, strict=False)
-            continue
-
-        raw_spec = getattr(mod, "COMMAND_SPEC", None)
-        if raw_spec is not None:
-            try:
-                coerced = _coerce_spec(raw_spec)
-                _store_spec(coerced, _REGISTRY)
-            except Exception as exc:
-                _record_error(getattr(mod, "__name__", stem), py_file, exc, strict=False)
-
-        if name in _REGISTRY:
-            return _REGISTRY[name]
-        target = _ALIAS_MAP.get(name)
-        if target is not None:
-            return _REGISTRY.get(target)
-    return None
 
 
 def get_command_spec(name: str) -> CommandSpec | None:
     """Look up a command spec by canonical name or alias."""
-    if name in _REGISTRY:
-        return _REGISTRY[name]
-    target = _ALIAS_MAP.get(name)
-    if target is not None:
-        return _REGISTRY.get(target)
-    if not _DISCOVERED_DEFAULT:
-        spec = _try_load_single_command_module(name)
-        if spec is not None:
-            return spec
-        discover_commands()
+    with _DISCOVERY_LOCK:
         if name in _REGISTRY:
             return _REGISTRY[name]
         target = _ALIAS_MAP.get(name)
         if target is not None:
             return _REGISTRY.get(target)
-    return None
+        if not _DISCOVERED_DEFAULT:
+            spec = _try_load_single_command_module(name)
+            if spec is not None:
+                return spec
+            discover_commands()
+            if name in _REGISTRY:
+                return _REGISTRY[name]
+            target = _ALIAS_MAP.get(name)
+            if target is not None:
+                return _REGISTRY.get(target)
+        return None
 
 
 def register_all_commands(subparsers: Any) -> set[str]:
     """Register all discovered command cells into an argparse subparsers object."""
-    if not _DISCOVERED_DEFAULT:
-        discover_commands()
+    with _DISCOVERY_LOCK:
+        if not _DISCOVERED_DEFAULT:
+            discover_commands()
+        ordered = sorted(_REGISTRY.values(), key=lambda s: (s.priority, s.name))
     registered: set[str] = set()
-    ordered = sorted(_REGISTRY.values(), key=lambda s: (s.priority, s.name))
     for spec in ordered:
         if spec.register_parser is not None:
             spec.register_parser(subparsers)
@@ -359,7 +368,8 @@ def dispatch_passthrough(name: str, argv: list[str]) -> int | None:
 
 def get_discovery_errors() -> list[dict[str, str]]:
     """Return a copy of recorded command-cell discovery errors."""
-    return [dict(entry) for entry in _DISCOVERY_ERRORS]
+    with _DISCOVERY_LOCK:
+        return [dict(entry) for entry in _DISCOVERY_ERRORS]
 
 
 def get_primary_cli_domains() -> list[dict[str, Any]]:

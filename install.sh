@@ -12,6 +12,8 @@ SKIP_PATH_UPDATE=0
 STAGING_DIR=""
 STAGING_PARENT=""
 PREV_DIR=""
+LOCK_DIR=""
+LOCK_HELD=0
 ROLLBACK_ARMED=0
 HAD_PREV_BIN=0
 HAD_PREV_ALIAS_TYPE="none"
@@ -50,6 +52,11 @@ require_value() {
     if [ -z "$val" ]; then
         die "Option ${opt} requires a non-empty argument."
     fi
+    case "$val" in
+        -*)
+            die "Option ${opt} received flag-like value '${val}'; pass an explicit value."
+            ;;
+    esac
 }
 
 parse_args() {
@@ -340,51 +347,49 @@ is_valid_decision_json() {
 
 run_canary() {
     local bin="$1"
-    local subcmd="hook"
     local benign_payload secret_token secret_payload
-    local benign_out benign_rc secret_out secret_rc
+    local self_test_out benign_out benign_rc secret_out secret_rc
 
     chmod +x "$bin" || die "Failed to mark staged binary executable: ${bin}"
 
-    # Step 1: self-test --json must exit 0
-    if ! "$bin" self-test --json >/dev/null; then
-        die "Pre-activation canary failed: 'self-test --json' exited non-zero."
+    # Step 1: self-test --json must exit 0 and emit JSON with ok=true
+    self_test_out="$("$bin" self-test --json)" \
+        || die "Pre-activation canary failed: 'self-test --json' exited non-zero."
+    if ! printf '%s' "$self_test_out" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; then
+        die "Pre-activation canary failed: 'self-test --json' did not report ok=true."
     fi
 
-    # Step 2: safety hook canary (hook safety, fallback to hooks safety ONLY if
-    # first invocation exits non-zero AND emits no valid JSON decision).
+    # Step 2: benign safety hook probe on production route 'hooks safety'
+    # Must exit 0 AND return explicit structured allow JSON.
     benign_payload='{"tool_name":"run_command","tool_input":{"CommandLine":"git status"}}'
     set +e
-    benign_out="$(printf '%s' "$benign_payload" | "$bin" hook safety 2>/dev/null)"
+    benign_out="$(printf '%s' "$benign_payload" | "$bin" hooks safety 2>/dev/null)"
     benign_rc=$?
     set -e
 
-    if [ "$benign_rc" -ne 0 ] && ! is_valid_decision_json "$benign_out"; then
-        subcmd="hooks"
-        set +e
-        benign_out="$(printf '%s' "$benign_payload" | "$bin" hooks safety 2>/dev/null)"
-        benign_rc=$?
-        set -e
-    fi
-
     if [ "$benign_rc" -ne 0 ]; then
-        die "Pre-activation canary failed: benign '${subcmd} safety' exited with code ${benign_rc}."
+        die "Pre-activation canary failed: benign 'hooks safety' exited with code ${benign_rc}."
     fi
-    if is_deny_json "$benign_out"; then
-        die "Pre-activation canary failed: benign '${subcmd} safety' unexpectedly denied 'git status'."
+    if ! is_allow_json "$benign_out" || is_deny_json "$benign_out"; then
+        die "Pre-activation canary failed: benign 'hooks safety' did not return explicit allow JSON."
     fi
 
-    # Dynamically assemble canary token so no literal token exists in install.sh
+    # Step 3: secret-leak probe on production route 'hooks safety'
+    # Dynamically assemble canary token so no literal token exists in install.sh.
+    # Must exit 0 AND return explicit structured deny/block JSON (never treat crashes as denials).
     secret_token="$(printf 'sk-%s-%s' 'ant-canary' '00000000000000000000000000000000')"
     secret_payload="$(printf '{"tool_name":"run_command","tool_input":{"CommandLine":"echo %s"}}' "$secret_token")"
 
     set +e
-    secret_out="$(printf '%s' "$secret_payload" | "$bin" "$subcmd" safety 2>/dev/null)"
+    secret_out="$(printf '%s' "$secret_payload" | "$bin" hooks safety 2>/dev/null)"
     secret_rc=$?
     set -e
 
-    if [ "$secret_rc" -eq 0 ] && ! is_deny_json "$secret_out"; then
-        die "Pre-activation canary failed: secret-leak '${subcmd} safety' did not deny canary token."
+    if [ "$secret_rc" -ne 0 ]; then
+        die "Pre-activation canary failed: secret-leak 'hooks safety' exited with code ${secret_rc} instead of structured deny JSON."
+    fi
+    if ! is_deny_json "$secret_out"; then
+        die "Pre-activation canary failed: secret-leak 'hooks safety' did not emit structured deny/block JSON."
     fi
 }
 
@@ -566,11 +571,44 @@ restore_from_prev() {
     fi
 }
 
+acquire_install_lock() {
+    local install_root="$1"
+    LOCK_DIR="${install_root}/.install.lock.d"
+    mkdir -p "$install_root"
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+        LOCK_HELD=1
+        return 0
+    fi
+    # Check for stale lock from a dead PID
+    if [ -f "${LOCK_DIR}/pid" ]; then
+        local holder_pid
+        holder_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+        if [ -n "$holder_pid" ] && ! kill -0 "$holder_pid" 2>/dev/null; then
+            rm -rf "$LOCK_DIR"
+            if mkdir "$LOCK_DIR" 2>/dev/null; then
+                printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+                LOCK_HELD=1
+                return 0
+            fi
+        fi
+    fi
+    die "Another Fractalpus installation/upgrade holds the exclusive lock at ${LOCK_DIR}."
+}
+
+release_install_lock() {
+    if [ "${LOCK_HELD:-0}" -eq 1 ] && [ -n "${LOCK_DIR:-}" ] && [ -d "$LOCK_DIR" ]; then
+        rm -rf "$LOCK_DIR"
+        LOCK_HELD=0
+    fi
+}
+
 cleanup() {
     local exit_code=$?
     if [ "${ROLLBACK_ARMED:-0}" -eq 1 ]; then
         restore_from_prev
     fi
+    release_install_lock
     if [ -n "${STAGING_DIR:-}" ] && [ -d "$STAGING_DIR" ]; then
         rm -rf "$STAGING_DIR"
     fi
@@ -694,29 +732,22 @@ main() {
     detect_sha256_tool
 
     STAGING_PARENT="${install_root}/.staging"
-    STAGING_DIR="${STAGING_PARENT}/$$-${RANDOM}"
-    mkdir -p "$STAGING_DIR"
+    mkdir -p "$STAGING_PARENT"
+    STAGING_DIR="$(mktemp -d "${STAGING_PARENT}/stage.XXXXXX")" \
+        || die "Failed to create unique staging directory under ${STAGING_PARENT}."
     trap cleanup EXIT
 
     # Download SHA256SUMS.txt
     local sums_file="${STAGING_DIR}/SHA256SUMS.txt"
     fetch_asset "SHA256SUMS.txt" "$sums_file"
 
-    # Locate primary binary asset in SHA256SUMS.txt
-    local bin_asset="" bin_hash="" cand
-    for cand in \
-        "fractalpus-native-${OS}-${ARCH}" \
-        "fractalpus-${ver}-${OS}-${ARCH}" \
-        "fractalpus-${RESOLVED_TAG}-${OS}-${ARCH}"; do
-        if lookup_checksum_strict "$sums_file" "$cand"; then
-            bin_asset="$cand"
-            bin_hash="$LOOKUP_HASH"
-            break
-        fi
-    done
-
-    if [ -z "$bin_asset" ]; then
-        die "No matching binary asset found in SHA256SUMS.txt for ${OS}-${ARCH} (tag: ${RESOLVED_TAG}). Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64."
+    # Strictly locate canonical unversioned binary asset in SHA256SUMS.txt (no legacy versioned fallback)
+    local bin_asset="fractalpus-native-${OS}-${ARCH}"
+    local bin_hash=""
+    if lookup_checksum_strict "$sums_file" "$bin_asset"; then
+        bin_hash="$LOOKUP_HASH"
+    else
+        die "Canonical binary asset '${bin_asset}' is absent from SHA256SUMS.txt (tag: ${RESOLVED_TAG}). Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64."
     fi
 
     # Download & verify primary binary
@@ -746,9 +777,12 @@ main() {
         log "Verified SHA-256 checksum for ${plugin_asset}."
     fi
 
-    # Run pre-activation canary before touching .prev_known_good or live dirs
+    # Run pre-activation canary before acquiring activation lock or mutating live dirs
     run_canary "$staged_bin"
     log "Pre-activation canary passed."
+
+    # Acquire exclusive installation lock through snapshot, swap, verification, and rollback
+    acquire_install_lock "$install_root"
 
     # Snapshot previous known-good state
     snapshot_prev_known_good

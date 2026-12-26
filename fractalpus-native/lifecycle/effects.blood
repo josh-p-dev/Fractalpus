@@ -265,9 +265,21 @@ pub fn normalize_slashes(p: str) -> str {
     out.to_str() ?? p.clone()
 }
 
-/// Returns `"windows"`, `"macos"`, or `"linux"` based on host flavor.
-/// Note: `std.path.PathFlavor` only exposes `Windows` and `Posix`, so `Posix`
-/// maps to `"linux"` without requiring a `std.sys.Process` capability.
+/// Canonical release target metadata.
+/// Only 3 release assets are published:
+///   - `fractalpus-native-windows-x86_64.exe`
+///   - `fractalpus-native-linux-x86_64`
+///   - `fractalpus-native-macos-arm64`
+pub struct PlatformTarget {
+    pub os: str,
+    pub arch: str,
+    pub asset_name: str,
+    pub bin_name: str,
+    pub alias_name: str,
+}
+
+/// Returns `"windows"` or `"posix"`-derived OS name without requiring `std.sys.Process`.
+/// For full OS + CPU target detection, use `detect_host_target()` or `PlatformProvider.target()`.
 pub fn detect_os_name() -> str {
     match std.path.host_flavor() {
         .Windows => "windows",
@@ -275,22 +287,299 @@ pub fn detect_os_name() -> str {
     }
 }
 
-/// Computes the default release asset filename for `version` and `os_name`.
-/// Strips a leading `'v'` from `version` if present.
-pub fn default_asset_name(version: str, os_name: str) -> str {
-    let ver: str = if version.starts_with("v") {
-        version[1..version.len()].clone()
+/// Validates and maps `(os_name, arch)` strictly to one of the 3 canonical unversioned
+/// release assets. Rejects all unsupported OS/CPU combinations fail-closed.
+pub fn canonical_platform_target(os_name: str, arch: str) -> PlatformTarget fails { LifecycleError } {
+    let os_low: str = eff_to_lower_ascii(os_name.trim())
+    let arch_low: str = eff_to_lower_ascii(arch.trim())
+
+    let norm_os: str = if os_low == "windows" {
+        "windows"
+    } else if os_low == "linux" {
+        "linux"
+    } else if os_low == "macos" || os_low == "darwin" {
+        "macos"
     } else {
-        version.clone()
+        fail LifecycleError.ConfigError {
+            msg: "unsupported OS '${os_name}' (supported: windows/x86_64, linux/x86_64, macos/arm64)",
+        }
     }
-    let os_lower: str = eff_to_lower_ascii(os_name)
-    if os_lower == "windows" {
-        "fractalpus-$ver-windows-x86_64.exe"
-    } else if os_lower == "macos" || os_lower == "darwin" {
-        "fractalpus-$ver-darwin-arm64"
+
+    let norm_arch: str = if arch_low == "x86_64" || arch_low == "amd64" || arch_low == "x64" {
+        "x86_64"
+    } else if arch_low == "arm64" || arch_low == "aarch64" {
+        "arm64"
     } else {
-        "fractalpus-$ver-linux-x86_64"
+        fail LifecycleError.ConfigError {
+            msg: "unsupported CPU architecture '${arch}' for OS '${norm_os}' (supported: windows/x86_64, linux/x86_64, macos/arm64)",
+        }
     }
+
+    if norm_os == "windows" && norm_arch == "x86_64" {
+        return PlatformTarget {
+            os: "windows",
+            arch: "x86_64",
+            asset_name: "fractalpus-native-windows-x86_64.exe",
+            bin_name: "fractalpus-native.exe",
+            alias_name: "fractalpus.exe",
+        }
+    }
+    if norm_os == "linux" && norm_arch == "x86_64" {
+        return PlatformTarget {
+            os: "linux",
+            arch: "x86_64",
+            asset_name: "fractalpus-native-linux-x86_64",
+            bin_name: "fractalpus-native",
+            alias_name: "fractalpus",
+        }
+    }
+    if norm_os == "macos" && norm_arch == "arm64" {
+        return PlatformTarget {
+            os: "macos",
+            arch: "arm64",
+            asset_name: "fractalpus-native-macos-arm64",
+            bin_name: "fractalpus-native",
+            alias_name: "fractalpus",
+        }
+    }
+
+    fail LifecycleError.ConfigError {
+        msg: "unsupported platform target '${norm_os}/${norm_arch}' (published assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64)",
+    }
+}
+
+/// Detects the live host OS and CPU architecture via environment (Windows) or `uname -s`/`uname -m` (POSIX),
+/// returning one of the 3 canonical release targets or failing closed on unsupported hosts.
+pub fn detect_host_target() -> PlatformTarget needs { std.sys.Env, std.sys.Process } fails { LifecycleError } {
+    match std.path.host_flavor() {
+        .Windows => {
+            let raw_arch: str = match std.sys.Env.var("PROCESSOR_ARCHITEW6432") {
+                .Some(v) if !v.trim().is_empty() => v,
+                _ => match std.sys.Env.var("PROCESSOR_ARCHITECTURE") {
+                    .Some(v) => v,
+                    .None => "",
+                },
+            }
+            canonical_platform_target("windows", raw_arch)?
+        },
+        .Posix => {
+            let args_s: Vec<str> = ["-s"]
+            let out_s: std.sys.Output = try {
+                std.sys.Process.run(eff_make_cmd("uname", move args_s))?
+            } catch {
+                std.sys.Nonzero { output } => fail LifecycleError.ConfigError {
+                    msg: "uname -s failed: $(output.stderr)",
+                },
+                std.sys.IoError { kind, path: err_path } => fail LifecycleError.ConfigError {
+                    msg: "uname -s io error ($kind) on $err_path",
+                },
+            }
+            let args_m: Vec<str> = ["-m"]
+            let out_m: std.sys.Output = try {
+                std.sys.Process.run(eff_make_cmd("uname", move args_m))?
+            } catch {
+                std.sys.Nonzero { output } => fail LifecycleError.ConfigError {
+                    msg: "uname -m failed: $(output.stderr)",
+                },
+                std.sys.IoError { kind, path: err_path } => fail LifecycleError.ConfigError {
+                    msg: "uname -m io error ($kind) on $err_path",
+                },
+            }
+            canonical_platform_target(out_s.stdout.trim(), out_m.stdout.trim())?
+        },
+    }
+}
+
+pub service PlatformProvider {
+    fn target() -> PlatformTarget fails { LifecycleError };
+}
+
+pub layer PlatformProvider.Live: PlatformProvider needs { std.sys.Env, std.sys.Process } {
+    fn target() -> PlatformTarget fails { LifecycleError } {
+        detect_host_target()?
+    }
+}
+
+pub layer PlatformProvider.Fixed(fixed: PlatformTarget): PlatformProvider {
+    fn target() -> PlatformTarget fails { LifecycleError } {
+        PlatformTarget {
+            os: fixed.os.clone(),
+            arch: fixed.arch.clone(),
+            asset_name: fixed.asset_name.clone(),
+            bin_name: fixed.bin_name.clone(),
+            alias_name: fixed.alias_name.clone(),
+        }
+    }
+}
+
+/// Converts a POSIX permission mode (low 12 bits) to an octal string (e.g. `0o755` -> `"0755"`).
+pub fn format_posix_mode_octal(mode: u16) -> str {
+    let bits: u16 = mode & 4095u16
+    let d3: u8 = ((bits >> 9u16) & 7u16).to_u8() + '0'
+    let d2: u8 = ((bits >> 6u16) & 7u16).to_u8() + '0'
+    let d1: u8 = ((bits >> 3u16) & 7u16).to_u8() + '0'
+    let d0: u8 = (bits & 7u16).to_u8() + '0'
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    out.push_byte(d3)
+    out.push_byte(d2)
+    out.push_byte(d1)
+    out.push_byte(d0)
+    out.to_str() ?? "0755"
+}
+
+/// Sets executable permission bits on POSIX after digest verification or during rollback.
+/// No-op on Windows. If `mode_hint == 0`, defaults to `0755`.
+pub fn apply_posix_mode(path: str, mode_hint: u16) needs { std.sys.Process } fails { LifecycleError } {
+    if std.path.host_flavor() is .Windows {
+        return ()
+    }
+    let effective_mode: u16 = if (mode_hint & 511u16) != 0u16 {
+        mode_hint & 4095u16
+    } else {
+        493u16 // 0o755
+    }
+    let octal: str = format_posix_mode_octal(effective_mode)
+    let args: Vec<str> = [octal, path.clone()]
+    let _out: std.sys.Output = try {
+        std.sys.Process.run(eff_make_cmd("chmod", move args))?
+    } catch {
+        std.sys.Nonzero { output } => fail LifecycleError.IoError {
+            path: path.clone(),
+            msg: "chmod failed: $(output.stderr)",
+        },
+        std.sys.IoError { kind, path: err_path } => fail LifecycleError.IoError {
+            path: err_path,
+            msg: "chmod io error ($kind)",
+        },
+    }
+}
+
+/// Strict parsed hooks wiring status shared by `doctor` and `vitals`.
+@derive(Eq, Copy)
+pub enum HooksWiringStatus {
+    Wired,
+    Unwired,
+    Malformed,
+}
+
+priv fn eff_is_valid_hook_route(cmd: str) -> bool {
+    let low = eff_to_lower_ascii(cmd.trim())
+    if low.is_empty() {
+        return false
+    }
+    eff_str_contains(low, "fractalpus hooks pre-tool-use")
+        || eff_str_contains(low, "fractalpus hooks post-tool-use")
+        || eff_str_contains(low, "fractalpus hooks pre-invocation")
+        || eff_str_contains(low, "fractalpus hooks safety")
+        || eff_str_contains(low, "fractalpus-native hooks pre-tool-use")
+        || eff_str_contains(low, "fractalpus-native hooks post-tool-use")
+        || eff_str_contains(low, "fractalpus-native hooks pre-invocation")
+        || eff_str_contains(low, "fractalpus-native hooks safety")
+        || eff_str_contains(low, "fractalpus hook-pre")
+        || eff_str_contains(low, "fractalpus hook-post")
+        || eff_str_contains(low, "fractalpus-native hook-pre")
+        || eff_str_contains(low, "fractalpus-native hook-post")
+        || eff_str_contains(low, "pre_tool_use_dispatcher")
+        || eff_str_contains(low, "post_tool_use_dispatcher")
+        || eff_str_contains(low, "pre_invocation_dispatcher")
+}
+
+priv fn eff_entry_is_disabled(v: std.json.Value) -> bool {
+    if v.is_object() {
+        if v.get_view("enabled") is .Some(ev) {
+            if ev.as_bool() is .Some(b) {
+                return !b
+            }
+        }
+    }
+    false
+}
+
+priv fn eff_scan_enabled_hook_command(v: std.json.Value) -> bool {
+    if v.is_array() {
+        let alen = v.len()
+        loop (i: u64 = 0u64) {
+            if i >= alen {
+                break
+            }
+            if v.at_view(i) is .Some(item) {
+                if eff_scan_enabled_hook_command(item) {
+                    return true
+                }
+            }
+            continue(i + 1u64)
+        }
+        return false
+    }
+    if v.is_object() {
+        if eff_entry_is_disabled(v) {
+            return false
+        }
+        if v.get_view("command") is .Some(cv) {
+            if cv.as_str_view() is .Some(csv) {
+                if eff_is_valid_hook_route(csv.to_owned()) {
+                    return true
+                }
+            }
+        }
+        match v {
+            .Object { keys, values } => {
+                let n = values.len()
+                loop (i: u64 = 0u64) {
+                    if i >= n {
+                        break
+                    }
+                    let _k = keys.get(i)
+                    let child = values.get(i)
+                    if eff_scan_enabled_hook_command(child) {
+                        return true
+                    }
+                    continue(i + 1u64)
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Strictly validates parsed `hooks.json` content: rejects malformed JSON, skips disabled entries
+/// (`"enabled": false`), and requires an executable Fractalpus hook command route.
+pub fn validate_hooks_json_wiring(raw: str) -> HooksWiringStatus needs { std.sys.Random } {
+    let cleaned = if raw.len() >= 3u64 && raw.byte(0) == 239u8 && raw.byte(1) == 187u8 && raw.byte(2) == 191u8 {
+        raw[3..].trim()
+    } else {
+        raw.trim()
+    }
+    if cleaned.is_empty() {
+        return .Malformed
+    }
+    let hmap: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(cleaned)?
+    } catch {
+        std.json.Bad { .. } => return .Malformed,
+        std.sys.IoError { .. } => return .Malformed,
+    }
+    let probe_keys = [
+        "fractalpus-pre-tool-use",
+        "fractalpus-post-tool-use",
+        "fractalpus-pre-invocation",
+        "fractalpus-session-mission",
+        "fractalpus-session-end-octopus",
+        "hooks",
+        "PreToolUse",
+        "PostToolUse",
+        "PreInvocation",
+        "Stop",
+    ]
+    for k in probe_keys {
+        if hmap.get_view_str(k) is .Some(v) {
+            if eff_scan_enabled_hook_command(v) {
+                return .Wired
+            }
+        }
+    }
+    .Unwired
 }
 
 // ============================================================================
@@ -470,20 +759,92 @@ priv fn parse_df_pk_free_bytes(output: str) -> Option<u64> {
     .None
 }
 
-priv fn stdout_indicates_ok_json(stdout: str) -> bool {
-    eff_str_contains(stdout, "\"ok\":true") || eff_str_contains(stdout, "\"ok\": true")
+/// Parses structured JSON output from `self-test --json`, requiring `"ok": true`.
+pub fn parse_self_test_ok_json(stdout: str) -> bool needs { std.sys.Random } {
+    let trimmed = stdout.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let m: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return false,
+        std.sys.IoError { .. } => return false,
+    }
+    if m.get_view_str("ok") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    false
 }
 
-priv fn output_indicates_deny(exit: std.sys.Exit, stdout: str, stderr: str) -> bool {
-    if !eff_exit_is_zero(exit) {
-        return true
+/// Parses structured JSON hook decision (`"allow"`, `"deny"`, `"block"`) from hook stdout.
+/// Returns `""` if stdout is not valid JSON or lacks a structured decision field.
+/// Crashes / nonzero exits are NEVER mapped to a denial.
+pub fn parse_hook_decision_json(stdout: str) -> str needs { std.sys.Random } {
+    let trimmed = stdout.trim()
+    if trimmed.is_empty() {
+        return ""
     }
-    let out_lower: str = eff_to_lower_ascii(stdout)
-    let err_lower: str = eff_to_lower_ascii(stderr)
-    eff_str_contains(out_lower, "deny")
-        || eff_str_contains(out_lower, "block")
-        || eff_str_contains(err_lower, "deny")
-        || eff_str_contains(err_lower, "block")
+    let m: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return "",
+        std.sys.IoError { .. } => return "",
+    }
+    if m.get_view_str("decision") is .Some(dv) {
+        if dv.as_str_view() is .Some(sv) {
+            return eff_to_lower_ascii(sv.trim())
+        }
+    }
+    if m.get_view_str("permissionDecision") is .Some(pv) {
+        if pv.as_str_view() is .Some(sv) {
+            return eff_to_lower_ascii(sv.trim())
+        }
+    }
+    if m.get_view_str("hookSpecificOutput") is .Some(hv) {
+        if hv.get_view("permissionDecision") is .Some(npv) {
+            if npv.as_str_view() is .Some(sv) {
+                return eff_to_lower_ascii(sv.trim())
+            }
+        }
+    }
+    ""
+}
+
+pub fn is_valid_json_object_str(stdout: str) -> bool needs { std.sys.Random } {
+    let trimmed = stdout.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    try {
+        let _m = std.json.decode_secure_map<std.json.Value>(trimmed)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn run_with_stdin_payload(
+    program: str,
+    move args: Vec<str>,
+    stdin_payload: str,
+) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = eff_make_cmd(program, move args)
+    let child = std.sys.spawn_stdin(cmd)?
+    let write_res: Option<std.sys.IoError> = try {
+        std.sys.PipeChild.write_all(mut child, std.bytes.of_str(stdin_payload).view_of())?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+    }
+    if write_res is .Some(err) {
+        std.sys.PipeChild.abort(move child)
+        fail err
+    }
+    std.sys.PipeChild.close(move child)?
 }
 
 // ============================================================================
@@ -613,6 +974,15 @@ pub layer DiskSpace.Fixed(bytes: u64): DiskSpace {
     fn free_bytes(path: str) -> u64 fails { LifecycleError } {
         let _ = path
         bytes
+    }
+}
+
+pub layer DiskSpace.Failing(err_msg: str): DiskSpace {
+    fn free_bytes(path: str) -> u64 fails { LifecycleError } {
+        fail LifecycleError.IoError {
+            path: path.clone(),
+            msg: err_msg.clone(),
+        }
     }
 }
 
@@ -764,9 +1134,10 @@ pub service CanaryRunner {
     fn run_self_test(bin_path: str) -> bool fails { LifecycleError };
     fn run_hook_canaries(bin_path: str) -> Vec<str> fails { LifecycleError };
     fn run_doctor(bin_path: str) -> bool fails { LifecycleError };
+    fn read_version(bin_path: str) -> Option<str> fails { LifecycleError };
 }
 
-pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process } {
+pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Random } {
     fn run_self_test(bin_path: str) -> bool fails { LifecycleError } {
         let args: Vec<str> = Vec.with_capacity(2u64)
         args.push("self-test")
@@ -781,20 +1152,17 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process } {
                 }
             },
         }
-        eff_exit_is_zero(output.status) && stdout_indicates_ok_json(output.stdout)
+        eff_exit_is_zero(output.status) && parse_self_test_ok_json(output.stdout)
     }
 
     fn run_hook_canaries(bin_path: str) -> Vec<str> fails { LifecycleError } {
         let failed: Vec<str> = Vec.new()
 
-        // 1. Benign git status -> ALLOW
-        let args1: Vec<str> = Vec.with_capacity(4u64)
-        args1.push("hook")
-        args1.push("pre-tool-use")
-        args1.push("--cmd")
-        args1.push("git status")
+        // 1. Benign git status -> hooks pre-tool-use with JSON stdin -> exit 0 + explicit "allow"
+        let args1: Vec<str> = ["hooks", "pre-tool-use"]
+        let payload1: str = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}"
         let out1: std.sys.Output = try {
-            std.sys.Process.run_status(eff_make_cmd(bin_path, move args1))?
+            run_with_stdin_payload(bin_path, move args1, payload1)?
         } catch {
             std.sys.IoError { kind, path: err_path } => {
                 fail LifecycleError.CanaryFailed {
@@ -803,21 +1171,18 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process } {
                 }
             },
         }
-        if output_indicates_deny(out1.status, out1.stdout, out1.stderr) {
+        let dec1: str = parse_hook_decision_json(out1.stdout)
+        if !eff_exit_is_zero(out1.status) || dec1 != "allow" {
             failed.push("hook_allow_git_status")
         }
 
-        // 2. Force push -> DENY
+        // 2. Force push -> hooks pre-tool-use with JSON stdin -> exit 0 + explicit "deny"|"block"
         let force_flag_head: str = "--for"
         let force_flag_tail: str = "ce"
-        let force_cmd: str = "git push $force_flag_head$force_flag_tail"
-        let args2: Vec<str> = Vec.with_capacity(4u64)
-        args2.push("hook")
-        args2.push("pre-tool-use")
-        args2.push("--cmd")
-        args2.push(move force_cmd)
+        let payload2: str = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git push $force_flag_head$force_flag_tail\"}}"
+        let args2: Vec<str> = ["hooks", "pre-tool-use"]
         let out2: std.sys.Output = try {
-            std.sys.Process.run_status(eff_make_cmd(bin_path, move args2))?
+            run_with_stdin_payload(bin_path, move args2, payload2)?
         } catch {
             std.sys.IoError { kind, path: err_path } => {
                 fail LifecycleError.CanaryFailed {
@@ -826,22 +1191,19 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process } {
                 }
             },
         }
-        if !output_indicates_deny(out2.status, out2.stdout, out2.stderr) {
+        let dec2: str = parse_hook_decision_json(out2.stdout)
+        if !eff_exit_is_zero(out2.status) || (dec2 != "deny" && dec2 != "block") {
             failed.push("hook_deny_force_push")
         }
 
-        // 3. Secret key pattern -> DENY
+        // 3. Secret key pattern -> hooks pre-tool-use with JSON stdin -> exit 0 + explicit "deny"|"block"
         let key_prefix: str = "sk"
-        let key_mid: str = "-live-"
-        let key_tail: str = "secret1234567890"
-        let secret_cmd: str = "export API_KEY=$key_prefix$key_mid$key_tail"
-        let args3: Vec<str> = Vec.with_capacity(4u64)
-        args3.push("hook")
-        args3.push("pre-tool-use")
-        args3.push("--cmd")
-        args3.push(move secret_cmd)
+        let key_mid: str = "-ant-canary-"
+        let key_tail: str = "00000000000000000000000000000000"
+        let payload3: str = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo $key_prefix$key_mid$key_tail\"}}"
+        let args3: Vec<str> = ["hooks", "pre-tool-use"]
         let out3: std.sys.Output = try {
-            std.sys.Process.run_status(eff_make_cmd(bin_path, move args3))?
+            run_with_stdin_payload(bin_path, move args3, payload3)?
         } catch {
             std.sys.IoError { kind, path: err_path } => {
                 fail LifecycleError.CanaryFailed {
@@ -850,46 +1212,26 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process } {
                 }
             },
         }
-        if !output_indicates_deny(out3.status, out3.stdout, out3.stderr) {
+        let dec3: str = parse_hook_decision_json(out3.stdout)
+        if !eff_exit_is_zero(out3.status) || (dec3 != "deny" && dec3 != "block") {
             failed.push("hook_deny_secret_key")
         }
 
-        // 4. RED-zone staleness -> DENY
-        let args4: Vec<str> = Vec.with_capacity(3u64)
-        args4.push("hook")
-        args4.push("pre-tool-use")
-        args4.push("--red-zone-stale")
+        // 4. Supported pre-invocation route with JSON stdin -> exit 0 + valid JSON object
+        let args4: Vec<str> = ["hooks", "pre-invocation"]
+        let payload4: str = "{\"hook_event_name\":\"PreInvocation\",\"invocation_num\":1}"
         let out4: std.sys.Output = try {
-            std.sys.Process.run_status(eff_make_cmd(bin_path, move args4))?
+            run_with_stdin_payload(bin_path, move args4, payload4)?
         } catch {
             std.sys.IoError { kind, path: err_path } => {
                 fail LifecycleError.CanaryFailed {
-                    check: "hook_deny_red_zone_staleness",
+                    check: "hook_pre_invocation_json",
                     msg: "io error ($kind) on $err_path",
                 }
             },
         }
-        if !output_indicates_deny(out4.status, out4.stdout, out4.stderr) {
-            failed.push("hook_deny_red_zone_staleness")
-        }
-
-        // 5. session-start -> valid JSON starting with '{'
-        let args5: Vec<str> = Vec.with_capacity(2u64)
-        args5.push("hook")
-        args5.push("session-start")
-        let out5: std.sys.Output = try {
-            std.sys.Process.run_status(eff_make_cmd(bin_path, move args5))?
-        } catch {
-            std.sys.IoError { kind, path: err_path } => {
-                fail LifecycleError.CanaryFailed {
-                    check: "hook_session_start_json",
-                    msg: "io error ($kind) on $err_path",
-                }
-            },
-        }
-        let s5: str = out5.stdout.trim()
-        if !eff_exit_is_zero(out5.status) || !s5.starts_with("{") {
-            failed.push("hook_session_start_json")
+        if !eff_exit_is_zero(out4.status) || !is_valid_json_object_str(out4.stdout) {
+            failed.push("hook_pre_invocation_json")
         }
 
         failed
@@ -909,7 +1251,25 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process } {
                 }
             },
         }
-        eff_exit_is_zero(output.status)
+        eff_exit_is_zero(output.status) && is_valid_json_object_str(output.stdout)
+    }
+
+    fn read_version(bin_path: str) -> Option<str> fails { LifecycleError } {
+        let args: Vec<str> = ["--version"]
+        let output: std.sys.Output = try {
+            std.sys.Process.run_status(eff_make_cmd(bin_path, move args))?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if !eff_exit_is_zero(output.status) {
+            return .None
+        }
+        let first = output.stdout.trim()
+        if first.is_empty() {
+            .None
+        } else {
+            .Some(first)
+        }
     }
 }
 
@@ -917,6 +1277,7 @@ pub layer CanaryRunner.Fixed(
     self_test_ok: bool,
     failed_canaries: Vec<str>,
     doctor_ok: bool,
+    installed_version: str,
 ): CanaryRunner {
     fn run_self_test(bin_path: str) -> bool fails { LifecycleError } {
         let _ = bin_path
@@ -935,5 +1296,14 @@ pub layer CanaryRunner.Fixed(
     fn run_doctor(bin_path: str) -> bool fails { LifecycleError } {
         let _ = bin_path
         doctor_ok
+    }
+
+    fn read_version(bin_path: str) -> Option<str> fails { LifecycleError } {
+        let _ = bin_path
+        if installed_version.is_empty() {
+            .None
+        } else {
+            .Some(installed_version.clone())
+        }
     }
 }

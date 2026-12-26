@@ -1,3 +1,11 @@
+// Fractalpus Lifecycle Crate Entrypoint (`fractalpus_lifecycle`)
+//
+// Stage-3 Unified CLI Wiring Handoff (strictly disjoint from BB-3 to avoid workspace merge conflicts):
+//   1. Add `"lifecycle"` to `fractalpus-native/workspace.blood` members.
+//   2. Add `fractalpus_lifecycle` dependency to `fractalpus-native/cli/package.blood`.
+//   3. Dispatch `"init" | "upgrade" | "doctor" | "vitals"` in `fractalpus-native/cli/main.blood`
+//      to `fractalpus_lifecycle.run_cli_args(args)` (or `run_init_cli`, `run_upgrade_cli`,
+//      `run_doctor_cli`, `run_vitals_cli`) and add `smoke_lifecycle()` to `run_self_test`.
 namespace fractalpus_lifecycle
 
 priv fn write_stdout_main(text: str) needs { std.sys.Stdio } {
@@ -22,11 +30,87 @@ priv fn has_flag_main(args: [str], flag: str) -> bool {
 }
 
 priv fn usage_text() -> str {
-    "fractalpus-lifecycle 0.1.0 (blood-native)\n\nUsage:\n  fractalpus-lifecycle <command> [options]\n\nCommands:\n  init       Initialize Fractalpus scaffolding in a repository\n  upgrade    Check or perform verified A/B self-upgrade\n  doctor     Run repository and runtime health diagnostics\n  vitals     Show concise runtime and repository vitals\n  self-test  Run built-in crate self-test (--json supported)\n  version    Print version information (--version, -V)\n  help       Show this help message (--help, -h)\n"
+    "fractalpus-lifecycle 0.1.0 (blood-native)\n\nUsage:\n  fractalpus-lifecycle <command> [options]\n\nCommands:\n  init       Initialize Fractalpus scaffolding in a repository\n  upgrade    Check or perform verified A/B self-upgrade\n  doctor     Run repository and runtime health diagnostics\n  vitals     Show concise runtime and repository vitals\n  self-test  Run built-in behavioral smoke checks (--json supported)\n  version    Print version information (--version, -V)\n  help       Show this help message (--help, -h)\n"
 }
 
-pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random } {
-    provide { ExternalHttps.Live, AuditedCrypto.Live, CanaryRunner.Live, DiskSpace.Live } {
+priv fn check_target_asset(os: str, arch: str, expected: str) -> bool {
+    try {
+        let t = canonical_platform_target(os, arch)?
+        t.asset_name == expected
+    } catch {
+        LifecycleError.ConfigError { .. }
+        | LifecycleError.IoError { .. }
+        | LifecycleError.CryptoError { .. }
+        | LifecycleError.NetworkError { .. }
+        | LifecycleError.IntegrityMismatch { .. }
+        | LifecycleError.CanaryFailed { .. }
+        | LifecycleError.RollbackFailed { .. }
+        | LifecycleError.InvalidArgs { .. } => false,
+    }
+}
+
+/// Executes real behavioral smoke checks for the lifecycle crate (no unconditional true stubs).
+pub fn run_lifecycle_self_test() -> bool needs { std.sys.Random } {
+    // 1. Canonical 3-target platform resolution + fail-closed unsupported target rejection.
+    let win_ok = check_target_asset("windows", "AMD64", "fractalpus-native-windows-x86_64.exe")
+    let lin_ok = check_target_asset("Linux", "x86_64", "fractalpus-native-linux-x86_64")
+    let mac_ok = check_target_asset("Darwin", "arm64", "fractalpus-native-macos-arm64")
+    let bad_rejected = try {
+        let _t = canonical_platform_target("Linux", "arm64")?
+        false
+    } catch {
+        LifecycleError.ConfigError { .. } => true,
+        LifecycleError.IoError { .. }
+        | LifecycleError.CryptoError { .. }
+        | LifecycleError.NetworkError { .. }
+        | LifecycleError.IntegrityMismatch { .. }
+        | LifecycleError.CanaryFailed { .. }
+        | LifecycleError.RollbackFailed { .. }
+        | LifecycleError.InvalidArgs { .. } => false,
+    }
+    if !win_ok || !lin_ok || !mac_ok || !bad_rejected {
+        return false
+    }
+
+    // 2. SHA256SUMS parser accepts valid 64-hex digest and rejects malformed lines.
+    let sha_ok = try {
+        let good = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  fractalpus-native-linux-x86_64\nbadhex  fractalpus-native-macos-arm64\n"
+        let parsed = parse_sha256sums(good)?
+        let has_good = std.SecureMap.get_view_str<str>(parsed, "fractalpus-native-linux-x86_64").is_some()
+        let lacks_bad = std.SecureMap.get_view_str<str>(parsed, "fractalpus-native-macos-arm64").is_none()
+        has_good && lacks_bad
+    } catch { std.sys.IoError { .. } => false }
+    if !sha_ok {
+        return false
+    }
+
+    // 3. Hook decision parser distinguishes allow vs deny vs malformed/empty JSON.
+    let allow_d = parse_hook_decision_json("{\"decision\":\"allow\"}")
+    let deny_d = parse_hook_decision_json("{\"decision\":\"deny\",\"reason\":\"secret\"}")
+    let empty_d = parse_hook_decision_json("not-json")
+    if allow_d != "allow" || deny_d != "deny" || !empty_d.is_empty() {
+        return false
+    }
+
+    // 4. Upgrade arg parser rejects flag-shaped option values.
+    let flag_guard_ok = try {
+        let _o = parse_upgrade_args(["--install-root", "--dry-run"])?
+        false
+    } catch {
+        LifecycleError.InvalidArgs { .. } => true,
+        LifecycleError.IoError { .. }
+        | LifecycleError.CryptoError { .. }
+        | LifecycleError.NetworkError { .. }
+        | LifecycleError.IntegrityMismatch { .. }
+        | LifecycleError.CanaryFailed { .. }
+        | LifecycleError.RollbackFailed { .. }
+        | LifecycleError.ConfigError { .. } => false,
+    }
+    flag_guard_ok
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    provide { PlatformProvider.Live, ExternalHttps.Live, AuditedCrypto.Live, CanaryRunner.Live, DiskSpace.Live } {
         if args.is_empty() {
             write_stdout_main(usage_text())
             return 0u8
@@ -43,12 +127,15 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                 0u8
             }
             "self-test" => {
+                let ok = run_lifecycle_self_test()
+                let ok_s = if ok { "true" } else { "false" }
                 if has_flag_main(rest, "--json") {
-                    write_stdout_main("{\"ok\":true,\"crate\":\"fractalpus_lifecycle\",\"version\":\"0.1.0\",\"pure_blood\":true}\n")
+                    write_stdout_main("{\"ok\":${ok_s},\"crate\":\"fractalpus_lifecycle\",\"version\":\"0.1.0\",\"pure_blood\":true}\n")
                 } else {
-                    write_stdout_main("fractalpus-lifecycle self-test: OK (0.1.0, pure_blood=true)\n")
+                    let lbl = if ok { "OK" } else { "FAIL" }
+                    write_stdout_main("fractalpus-lifecycle self-test: ${lbl} (0.1.0, pure_blood=true)\n")
                 }
-                0u8
+                if ok { 0u8 } else { 1u8 }
             }
             "init" => run_init_cli(rest),
             "upgrade" => run_upgrade_cli(rest),

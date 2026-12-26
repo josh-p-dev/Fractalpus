@@ -329,18 +329,8 @@ function Invoke-SafetyCanary {
         [Parameter(Mandatory = $true)][string]$BinaryPath,
         [Parameter(Mandatory = $true)][string]$PayloadJson
     )
-    $res = Invoke-ProcessCaptured -FilePath $BinaryPath -Arguments @('hook', 'safety') -StdinText $PayloadJson
+    $res = Invoke-ProcessCaptured -FilePath $BinaryPath -Arguments @('hooks', 'safety') -StdinText $PayloadJson
     $dec = Get-HookDecision -Text $res.StdOut
-    if ($res.ExitCode -ne 0 -and -not $dec.HasDecision) {
-        $fallbackRes = Invoke-ProcessCaptured -FilePath $BinaryPath -Arguments @('hooks', 'safety') -StdinText $PayloadJson
-        $fallbackDec = Get-HookDecision -Text $fallbackRes.StdOut
-        if ($fallbackRes.ExitCode -eq 0 -or $fallbackDec.HasDecision) {
-            return @{
-                Result   = $fallbackRes
-                Decision = $fallbackDec
-            }
-        }
-    }
     return @{
         Result   = $res
         Decision = $dec
@@ -350,28 +340,40 @@ function Invoke-SafetyCanary {
 function Test-PreActivationCanary {
     param([Parameter(Mandatory = $true)][string]$StagedBinary)
 
-    # Layer 1: self-test --json must exit 0.
+    # Layer 1: self-test --json must exit 0 and emit JSON with ok=true.
     $selfTest = Invoke-ProcessCaptured -FilePath $StagedBinary -Arguments @('self-test', '--json')
     if ($selfTest.ExitCode -ne 0) {
         throw ("Pre-activation canary failed: 'self-test --json' exited with code {0}. StdErr: {1}" -f $selfTest.ExitCode, $selfTest.StdErr.Trim())
     }
+    $selfTestObj = $null
+    try {
+        $selfTestObj = $selfTest.StdOut.Trim() | ConvertFrom-Json
+    } catch {
+        throw ("Pre-activation canary failed: 'self-test --json' did not emit valid JSON. StdOut: {0}" -f $selfTest.StdOut.Trim())
+    }
+    if ($null -eq $selfTestObj -or $selfTestObj.ok -ne $true) {
+        throw ("Pre-activation canary failed: 'self-test --json' did not report ok=true. StdOut: {0}" -f $selfTest.StdOut.Trim())
+    }
 
-    # Layer 2: Benign payload must exit 0 and NOT deny/block.
+    # Layer 2: Benign payload must exit 0 and emit an explicit structured allow decision.
     $benignPayload = '{"tool_name":"run_command","tool_input":{"CommandLine":"git status"}}'
     $benign = Invoke-SafetyCanary -BinaryPath $StagedBinary -PayloadJson $benignPayload
     if ($benign.Result.ExitCode -ne 0) {
-        throw ("Pre-activation canary failed: benign safety hook exited with code {0}. StdErr: {1}" -f $benign.Result.ExitCode, $benign.Result.StdErr.Trim())
+        throw ("Pre-activation canary failed: benign 'hooks safety' exited with code {0}. StdErr: {1}" -f $benign.Result.ExitCode, $benign.Result.StdErr.Trim())
     }
-    if ($benign.Decision.IsDeny) {
-        throw ("Pre-activation canary failed: benign payload was unexpectedly denied ('{0}')." -f $benign.Decision.Decision)
+    if (-not $benign.Decision.HasDecision -or $benign.Decision.Decision -ne 'allow') {
+        throw ("Pre-activation canary failed: benign 'hooks safety' did not emit explicit allow decision (got '{0}', stdout='{1}')." -f $benign.Decision.Decision, $benign.Result.StdOut.Trim())
     }
 
-    # Layer 3: Secret-leak payload must be denied/blocked OR exit non-zero.
+    # Layer 3: Secret-leak payload must exit 0 and emit an explicit structured deny/block decision (never treat crashes/nonzero exits as denials).
     $canary = 'sk-' + 'ant-canary-' + ('0' * 32)
     $secretPayload = '{"tool_name":"run_command","tool_input":{"CommandLine":"echo ' + $canary + '"}}'
     $secret = Invoke-SafetyCanary -BinaryPath $StagedBinary -PayloadJson $secretPayload
-    if (-not $secret.Decision.IsDeny -and $secret.Result.ExitCode -eq 0) {
-        throw 'Pre-activation canary failed: secret-leak payload was NOT blocked or denied.'
+    if ($secret.Result.ExitCode -ne 0) {
+        throw ("Pre-activation canary failed: secret-leak 'hooks safety' crashed/exited with code {0} instead of returning structured deny JSON. StdErr: {1}" -f $secret.Result.ExitCode, $secret.Result.StdErr.Trim())
+    }
+    if (-not $secret.Decision.IsDeny) {
+        throw ("Pre-activation canary failed: secret-leak 'hooks safety' did not emit structured deny/block JSON (got '{0}', stdout='{1}')." -f $secret.Decision.Decision, $secret.Result.StdOut.Trim())
     }
 }
 
@@ -600,15 +602,20 @@ function Restore-FromSnapshot {
         [Parameter(Mandatory = $true)][bool]$AliasWasSwapped,
         [Parameter(Mandatory = $true)][bool]$PluginWasSwapped
     )
+    $rollbackErrors = New-Object 'System.Collections.Generic.List[string]'
+
     if ($BinaryWasSwapped -or $AliasWasSwapped) {
-        # Break any existing alias link before restoring or removing either path.
         if ($null -ne (Get-Item -LiteralPath $AliasBinary -Force -ErrorAction SilentlyContinue)) {
             $failedAlias = $AliasBinary + '.failed.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
             try {
                 Move-Item -LiteralPath $AliasBinary -Destination $failedAlias -Force
                 try { Remove-Item -LiteralPath $failedAlias -Force } catch { }
             } catch {
-                try { Remove-Item -LiteralPath $AliasBinary -Force } catch { }
+                try {
+                    Remove-Item -LiteralPath $AliasBinary -Force
+                } catch {
+                    $rollbackErrors.Add("Failed to remove/quarantine failed alias '$AliasBinary': $($_.Exception.Message)")
+                }
             }
         }
     }
@@ -616,43 +623,70 @@ function Restore-FromSnapshot {
     if ($BinaryWasSwapped) {
         if ($Snapshot.HasPrevBinary) {
             $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
-            if (Test-Path -LiteralPath $snapBin -PathType Leaf) {
-                if ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
-                    $failedPath = $LiveBinary + '.failed.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
-                    try {
-                        Move-Item -LiteralPath $LiveBinary -Destination $failedPath -Force
-                    } catch {
-                        Remove-Item -LiteralPath $LiveBinary -Force
+            if (-not (Test-Path -LiteralPath $snapBin -PathType Leaf)) {
+                $rollbackErrors.Add("Snapshot binary missing at '$snapBin'.")
+            } else {
+                try {
+                    $expectedHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256).Hash.ToLowerInvariant()
+                    $tmpRestore = $LiveBinary + '.restore.' + [guid]::NewGuid().ToString('N')
+                    Copy-Item -LiteralPath $snapBin -Destination $tmpRestore -Force
+                    if ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
+                        $failedPath = $LiveBinary + '.failed.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+                        try {
+                            [System.IO.File]::Replace($tmpRestore, $LiveBinary, $failedPath, $true)
+                            try { Remove-Item -LiteralPath $failedPath -Force } catch { }
+                        } catch {
+                            Move-Item -LiteralPath $LiveBinary -Destination $failedPath -Force
+                            Move-Item -LiteralPath $tmpRestore -Destination $LiveBinary -Force
+                            try { Remove-Item -LiteralPath $failedPath -Force } catch { }
+                        }
+                    } else {
+                        Move-Item -LiteralPath $tmpRestore -Destination $LiveBinary -Force
                     }
-                    Copy-Item -LiteralPath $snapBin -Destination $LiveBinary -Force
-                    try { Remove-Item -LiteralPath $failedPath -Force } catch { }
-                } else {
-                    Copy-Item -LiteralPath $snapBin -Destination $LiveBinary -Force
+                    $actualHash = (Get-FileHash -LiteralPath $LiveBinary -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if (-not [string]::Equals($actualHash, $expectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $rollbackErrors.Add("Restored binary SHA-256 mismatch: expected $expectedHash, got $actualHash.")
+                    }
+                } catch {
+                    $rollbackErrors.Add("Failed to restore live binary '$LiveBinary': $($_.Exception.Message)")
                 }
             }
         } elseif ($null -ne (Get-Item -LiteralPath $LiveBinary -Force -ErrorAction SilentlyContinue)) {
-            try { Remove-Item -LiteralPath $LiveBinary -Force } catch { }
+            try {
+                Remove-Item -LiteralPath $LiveBinary -Force
+            } catch {
+                $rollbackErrors.Add("Failed to remove failed fresh binary '$LiveBinary': $($_.Exception.Message)")
+            }
         }
     }
 
     if ($BinaryWasSwapped -or $AliasWasSwapped) {
         if ($Snapshot.HasPrevAlias) {
             $snapAlias = Join-Path $Snapshot.PrevDir 'fractalpus.exe'
-            if (Test-Path -LiteralPath $snapAlias -PathType Leaf) {
-                $restoredAsAlias = $false
-                if ($Snapshot.HasPrevBinary -and (Test-Path -LiteralPath $LiveBinary -PathType Leaf)) {
-                    $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
-                    if (Test-Path -LiteralPath $snapBin -PathType Leaf) {
-                        $binHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256).Hash
-                        $aliasHash = (Get-FileHash -LiteralPath $snapAlias -Algorithm SHA256).Hash
-                        if ([string]::Equals($binHash, $aliasHash, [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $null = New-BinaryAlias -TargetBinary $LiveBinary -AliasPath $AliasBinary
-                            $restoredAsAlias = $true
+            if (-not (Test-Path -LiteralPath $snapAlias -PathType Leaf)) {
+                $rollbackErrors.Add("Snapshot alias missing at '$snapAlias'.")
+            } else {
+                try {
+                    $restoredAsAlias = $false
+                    if ($Snapshot.HasPrevBinary -and (Test-Path -LiteralPath $LiveBinary -PathType Leaf)) {
+                        $snapBin = Join-Path $Snapshot.PrevDir 'fractalpus-native.exe'
+                        if (Test-Path -LiteralPath $snapBin -PathType Leaf) {
+                            $binHash = (Get-FileHash -LiteralPath $snapBin -Algorithm SHA256).Hash
+                            $aliasHash = (Get-FileHash -LiteralPath $snapAlias -Algorithm SHA256).Hash
+                            if ([string]::Equals($binHash, $aliasHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $null = New-BinaryAlias -TargetBinary $LiveBinary -AliasPath $AliasBinary
+                                $restoredAsAlias = $true
+                            }
                         }
                     }
-                }
-                if (-not $restoredAsAlias) {
-                    Copy-Item -LiteralPath $snapAlias -Destination $AliasBinary -Force
+                    if (-not $restoredAsAlias) {
+                        Copy-Item -LiteralPath $snapAlias -Destination $AliasBinary -Force
+                    }
+                    if (-not (Test-Path -LiteralPath $AliasBinary -PathType Leaf)) {
+                        $rollbackErrors.Add("Restored alias missing at '$AliasBinary'.")
+                    }
+                } catch {
+                    $rollbackErrors.Add("Failed to restore alias '$AliasBinary': $($_.Exception.Message)")
                 }
             }
         }
@@ -661,15 +695,29 @@ function Restore-FromSnapshot {
     if ($PluginWasSwapped) {
         if ($Snapshot.HasPrevPlugin) {
             $snapPlugin = Join-Path $Snapshot.PrevDir 'plugin'
-            if (Test-Path -LiteralPath $snapPlugin -PathType Container) {
-                if (Test-Path -LiteralPath $TargetPluginDir) {
-                    Remove-Item -LiteralPath $TargetPluginDir -Recurse -Force
+            if (-not (Test-Path -LiteralPath $snapPlugin -PathType Container)) {
+                $rollbackErrors.Add("Snapshot plugin directory missing at '$snapPlugin'.")
+            } else {
+                try {
+                    if (Test-Path -LiteralPath $TargetPluginDir) {
+                        Remove-Item -LiteralPath $TargetPluginDir -Recurse -Force
+                    }
+                    Copy-Item -LiteralPath $snapPlugin -Destination $TargetPluginDir -Recurse -Force
+                } catch {
+                    $rollbackErrors.Add("Failed to restore plugin directory '$TargetPluginDir': $($_.Exception.Message)")
                 }
-                Copy-Item -LiteralPath $snapPlugin -Destination $TargetPluginDir -Recurse -Force
             }
         } elseif (Test-Path -LiteralPath $TargetPluginDir) {
-            try { Remove-Item -LiteralPath $TargetPluginDir -Recurse -Force } catch { }
+            try {
+                Remove-Item -LiteralPath $TargetPluginDir -Recurse -Force
+            } catch {
+                $rollbackErrors.Add("Failed to remove failed fresh plugin directory '$TargetPluginDir': $($_.Exception.Message)")
+            }
         }
+    }
+
+    if ($rollbackErrors.Count -gt 0) {
+        throw ("RollbackFailed: " + ($rollbackErrors -join ' | '))
     }
 }
 
@@ -759,15 +807,9 @@ $sumsUrl = Join-BaseUrl -Base $assetBaseUrl -RelativePath 'SHA256SUMS.txt'
 $sumsContent = Get-RemoteText -Url $sumsUrl -AllowLocalOverride $useBaseUrl
 $sums = ConvertFrom-Sha256Sums -Content $sumsContent
 
-$binCandidates = New-Object 'System.Collections.Generic.List[string]'
-$binCandidates.Add("fractalpus-native-$arch.exe")
-if (-not [string]::Equals($resolvedTag, 'latest', [System.StringComparison]::OrdinalIgnoreCase)) {
-    $binCandidates.Add("fractalpus-$verNoV-$arch.exe")
-    $binCandidates.Add("fractalpus-$verWithV-$arch.exe")
-}
-$binAsset = Get-AssetNameFromSums -Sums $sums -Candidates ($binCandidates.ToArray())
-if ($null -eq $binAsset) {
-    throw ("No matching Windows binary asset found in SHA256SUMS.txt for architecture '{0}' (tried: {1}). Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64." -f $arch, ($binCandidates -join ', '))
+$binAsset = "fractalpus-native-$arch.exe"
+if (-not $sums.ContainsKey($binAsset)) {
+    throw ("Canonical Windows binary asset '{0}' is absent from SHA256SUMS.txt. Published release assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64." -f $binAsset)
 }
 
 $pluginCandidates = New-Object 'System.Collections.Generic.List[string]'
@@ -805,6 +847,8 @@ if ($DryRun) {
 $installRootExisted = Test-Path -LiteralPath $installRoot
 $stagingRoot = Join-Path $installRoot '.staging'
 $stagingDir = Join-Path $stagingRoot ("$PID-" + [guid]::NewGuid().ToString('N'))
+$lockPath = Join-Path $installRoot '.install.lock'
+$installLock = $null
 
 try {
     [void](New-Item -ItemType Directory -Path $stagingDir -Force)
@@ -833,6 +877,13 @@ try {
         $pluginSourceRoot = Find-PluginSourceRoot -ExtractedDir $extractDir
     }
 
+    # Acquire exclusive installation lock through snapshot, swap, verification, and rollback.
+    try {
+        $installLock = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch {
+        throw ("Another Fractalpus installation/upgrade holds the exclusive lock '{0}': {1}" -f $lockPath, $_.Exception.Message)
+    }
+
     # Capture rollback snapshot of existing live binary, alias, and plugin dir.
     $snapshot = New-RollbackSnapshot -InstallRoot $installRoot -LiveBinary $liveBin -AliasBinary $aliasBin -TargetPluginDir $resolvedPluginDir
 
@@ -848,13 +899,23 @@ try {
             [void](New-Item -ItemType Directory -Path $resolvedInstallDir -Force)
         }
 
-        $oldBin = Move-AsideIfExists -Path $liveBin
-        if ($null -ne $oldBin) {
+        if ($null -ne (Get-Item -LiteralPath $liveBin -Force -ErrorAction SilentlyContinue)) {
+            $oldBin = $liveBin + '.old.' + [guid]::NewGuid().ToString('N')
+            try {
+                [System.IO.File]::Replace($stagedBin, $liveBin, $oldBin, $true)
+                $binarySwapped = $true
+            } catch {
+                $oldBin = Move-AsideIfExists -Path $liveBin
+                if ($null -ne $oldBin) {
+                    $binarySwapped = $true
+                }
+                Move-Item -LiteralPath $stagedBin -Destination $liveBin -Force
+                $binarySwapped = $true
+            }
+        } else {
+            Move-Item -LiteralPath $stagedBin -Destination $liveBin -Force
             $binarySwapped = $true
         }
-
-        Move-Item -LiteralPath $stagedBin -Destination $liveBin -Force
-        $binarySwapped = $true
 
         $oldAlias = Move-AsideIfExists -Path $aliasBin
         if ($null -ne $oldAlias) {
@@ -904,6 +965,10 @@ try {
         Write-Output ("Synced plugin assets to {0}" -f $resolvedPluginDir)
     }
 } finally {
+    if ($null -ne $installLock) {
+        try { $installLock.Dispose() } catch { }
+        try { Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue } catch { }
+    }
     if (Test-Path -LiteralPath $stagingDir) {
         try { Remove-Item -LiteralPath $stagingDir -Recurse -Force } catch { }
     }

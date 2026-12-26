@@ -28,13 +28,12 @@ pub struct UpgradeReport {
 }
 
 pub fn default_upgrade_options() -> UpgradeOptions {
-    let default_bin = if detect_os_name() == "windows" { "fractalpus.exe" } else { "fractalpus" }
     UpgradeOptions {
         repo: "josh-p-dev/Fractalpus",
         tag: "",
-        current_version: "v0.1.0",
-        install_root: ".fractalpus/bin",
-        bin_name: default_bin,
+        current_version: "",
+        install_root: "",
+        bin_name: "",
         check_only: false,
         dry_run: false,
         json_out: false,
@@ -187,7 +186,7 @@ priv fn ensure_dir_upgrade(path: str) needs { std.sys.Fs } fails { LifecycleErro
     try {
         std.sys.Fs.make_dir_all(path)?
     } catch {
-        std.sys.IoError { .. } => fail .IoError { path: path.clone(), msg: "failed to create directory" },
+        std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to create directory ($kind)" },
     }
 }
 
@@ -200,12 +199,25 @@ priv fn best_effort_remove(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn best_effort_rename(src: str, dst: str) -> bool needs { std.sys.Fs } {
+priv fn best_effort_remove_tree(path: str) -> bool needs { std.sys.Fs } {
     try {
-        std.sys.Fs.rename(src, dst)?
+        std.sys.Fs.remove_tree(path)?
         return true
     } catch {
         std.sys.IoError { .. } => return false,
+    }
+}
+
+priv fn path_exists_strict(path: str) -> bool needs { std.sys.Fs } fails { LifecycleError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                return false
+            }
+            fail .IoError { path: ep, msg: "failed to stat path ($kind)" }
+        },
     }
 }
 
@@ -213,25 +225,129 @@ priv fn write_atomic_from_file(src: str, dst: str) needs { std.sys.Fs } fails { 
     let data: std.Vec<u8> = try {
         std.sys.Fs.read(src)?
     } catch {
-        std.sys.IoError { .. } => fail .IoError { path: src.clone(), msg: "failed to read file bytes" },
+        std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read file bytes ($kind)" },
     }
     try {
-        std.sys.Fs.write_atomic(dst, data)?
+        std.sys.Fs.write_atomic(dst, data.view_of())?
     } catch {
-        std.sys.IoError { .. } => fail .IoError { path: dst.clone(), msg: "failed to atomically write file" },
+        std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to atomically write file ($kind)" },
     }
 }
 
 priv fn copy_snapshot(src: str, dst: str) needs { std.sys.Fs } fails { LifecycleError } {
-    let copied = try {
-        std.sys.Fs.copy_file(src, dst)?
+    write_atomic_from_file(src, dst)?
+}
+
+priv fn bytes_equal_exact(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let n = a.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if a[i] != b[i] {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+priv fn random_hex_nonce() -> str needs { std.sys.Random } fails { LifecycleError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(8u64)?
     } catch {
-        std.sys.IoError { .. } => {
-            write_atomic_from_file(src, dst)?
-            return ()
+        std.os.Errno { code } => fail .IoError { path: "<random>", msg: "random nonce error (errno=$code)" },
+    }
+    let hex_chars: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    loop (i: u64 = 0u64) {
+        if i >= 8u64 {
+            break
+        }
+        let b = raw[i]
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push_byte(hex_chars.byte(hi))
+        out.push_byte(hex_chars.byte(lo))
+        continue(i + 1u64)
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+/// Resolves the canonical installation directory without ever defaulting to a CWD-relative path.
+/// Order: explicit `--install-root` -> resolved parent of `self_path()` -> platform standard bin dir.
+pub fn resolve_install_root(explicit_root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LifecycleError } {
+    let trimmed = trim_trailing_slashes(trim_ascii_ws(explicit_root))
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    let self_dir: Option<str> = try {
+        let sp = std.sys.Process.self_path()?
+        let resolved = std.sys.Fs.resolve(sp) catch {
+            std.sys.IoError { .. } => sp,
+        }
+        let parent = std.path.parent(resolved)?
+        if !parent.is_empty() {
+            .Some(trim_trailing_slashes(parent))
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        NotFound { .. } => .None,
+    }
+    if self_dir is .Some(d) {
+        return d
+    }
+    match std.path.host_flavor() {
+        .Windows => {
+            if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+                let clean = trim_trailing_slashes(la.trim())
+                if !clean.is_empty() {
+                    return join_path(clean, "Programs/Fractalpus/bin")
+                }
+            }
+            fail .ConfigError { msg: "unable to resolve canonical install directory (set LOCALAPPDATA or pass --install-root)" }
+        },
+        .Posix => {
+            if std.sys.Env.var("HOME") is .Some(h) {
+                let clean = trim_trailing_slashes(h.trim())
+                if !clean.is_empty() {
+                    return join_path(clean, ".local/bin")
+                }
+            }
+            fail .ConfigError { msg: "unable to resolve canonical install directory (set HOME or pass --install-root)" }
         },
     }
-    let _unused = copied
+}
+
+/// Validates that `--bin-name` (if supplied) is strictly a canonical basename with no path separators or traversal.
+pub fn validate_canonical_bin_name(raw_name: str, target: PlatformTarget) -> str fails { LifecycleError } {
+    let trimmed = trim_ascii_ws(raw_name)
+    if trimmed.is_empty() {
+        return target.bin_name.clone()
+    }
+    let n = trimmed.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = trimmed.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == 0u8 {
+            fail .InvalidArgs { msg: "unsafe --bin-name '${trimmed}': must be a canonical basename without path separators" }
+        }
+        continue(i + 1u64)
+    }
+    if trimmed.contains("..") {
+        fail .InvalidArgs { msg: "unsafe --bin-name '${trimmed}': path traversal forbidden" }
+    }
+    if trimmed != target.bin_name {
+        fail .InvalidArgs { msg: "non-canonical --bin-name '${trimmed}': expected '${target.bin_name}'" }
+    }
+    trimmed
 }
 
 priv fn extract_latest_tag(release_json: str, url: str) -> str needs { std.sys.Random } fails { LifecycleError } {
@@ -265,6 +381,9 @@ priv fn require_flag_value(args: [str], idx: u64, flag: str) -> str fails { Life
     let val = args[next_idx]
     if val.len() == 0u64 {
         fail .InvalidArgs { msg: "empty value for flag ${flag}" }
+    }
+    if val.starts_with("-") {
+        fail .InvalidArgs { msg: "flag ${flag} received flag-shaped value '${val}' instead of an explicit argument" }
     }
     val.clone()
 }
@@ -339,8 +458,312 @@ pub fn format_upgrade_report(report: UpgradeReport, json_out: bool) -> str {
     "Fractalpus upgrade [${status}] (mode=${report.mode})\n  Current: ${report.current_version}\n  Target: ${report.target_tag}\n  Asset: ${report.asset_name}\n  SHA-256 verified: ${sha_line}\n  Canary passed: ${canary_line}\n  Swapped: ${swapped_line}\n  Rolled back: ${rolled_line}\n  Message: ${report.message}\n"
 }
 
-pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Fs, std.sys.Random, ExternalHttps, AuditedCrypto, CanaryRunner } fails { LifecycleError } {
-    // Step 1: Resolve target tag via GitHub Releases latest API if opts.tag is empty.
+priv struct ActivationPlan {
+    target: PlatformTarget,
+    target_tag: str,
+    current_version: str,
+    install_root: str,
+    effective_bin_name: str,
+    live_bin: str,
+    alias_bin: str,
+    staged_bin: str,
+    nonce: str,
+}
+
+/// Ensures the `fractalpus[.exe]` alias points to `fractalpus-native[.exe]`.
+priv fn update_binary_alias(plan: ActivationPlan) needs { std.sys.Fs } fails { LifecycleError } {
+    if std.path.host_flavor() is .Posix {
+        let tmp_link = "${plan.alias_bin}.tmp.${plan.nonce}"
+        let _rm = best_effort_remove(tmp_link)
+        try {
+            std.sys.Fs.symlink(plan.effective_bin_name, tmp_link)?
+            std.sys.Fs.rename(tmp_link, plan.alias_bin)?
+            return ()
+        } catch {
+            std.sys.IoError { .. } => {
+                let _rm2 = best_effort_remove(tmp_link)
+            },
+        }
+    }
+    // Windows (or POSIX fallback when symlink is unavailable): atomic copy to alias path.
+    write_atomic_from_file(plan.live_bin, plan.alias_bin)?
+}
+
+priv fn restore_alias_snapshot(
+    alias_bin: str,
+    prev_alias_bin: str,
+    had_prev_alias: bool,
+    prev_alias_symlink_target: str,
+    nonce: str,
+) needs { std.sys.Fs } fails { LifecycleError } {
+    if !had_prev_alias {
+        if path_exists_strict(alias_bin)? {
+            try {
+                std.sys.Fs.remove(alias_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                    msg: "failed to remove fresh alias ${ep} during rollback ($kind)",
+                },
+            }
+        }
+        return ()
+    }
+    if !prev_alias_symlink_target.is_empty() {
+        let tmp_link = "${alias_bin}.rb.${nonce}"
+        let _rm = best_effort_remove(tmp_link)
+        try {
+            std.sys.Fs.symlink(prev_alias_symlink_target, tmp_link)?
+            std.sys.Fs.rename(tmp_link, alias_bin)?
+            return ()
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                let _rm2 = best_effort_remove(tmp_link)
+                fail .RollbackFailed {
+                    msg: "failed to restore alias symlink ${ep} -> ${prev_alias_symlink_target} ($kind)",
+                }
+            },
+        }
+    }
+    write_atomic_from_file(prev_alias_bin, alias_bin) catch {
+        e => fail .RollbackFailed {
+            msg: "failed to restore alias file ${alias_bin}: ${format_upgrade_error(e)}",
+        },
+    }
+}
+
+priv fn run_upgrade_activation_locked(
+    plan: ActivationPlan,
+) -> UpgradeReport needs { std.sys.Fs, std.sys.Process, CanaryRunner } fails { LifecycleError } {
+    let prev_dir = join_path(plan.install_root, ".prev_known_good")
+    let prev_bin = join_path(prev_dir, plan.effective_bin_name)
+    let prev_alias_bin = join_path(prev_dir, plan.target.alias_name)
+    let failed_bin = "${plan.live_bin}.failed.${plan.nonce}"
+    let old_live_bin = "${plan.live_bin}.old.${plan.nonce}"
+
+    // Step 10: Snapshot previous known-good binary + alias + POSIX mode (strict stat error propagation).
+    let had_prev = path_exists_strict(plan.live_bin)?
+    let prev_mode: u16 = 493u16
+    if had_prev {
+        let st = try {
+            std.sys.Fs.stat(plan.live_bin)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to stat existing live binary ($kind)" },
+        }
+        if st.mode != 0u16 {
+            prev_mode = st.mode
+        }
+        ensure_dir_upgrade(prev_dir)?
+        copy_snapshot(plan.live_bin, prev_bin)?
+    }
+
+    let had_prev_alias = path_exists_strict(plan.alias_bin)?
+    let prev_alias_symlink_target = ""
+    if had_prev_alias {
+        ensure_dir_upgrade(prev_dir)?
+        let ast = try {
+            std.sys.Fs.lstat(plan.alias_bin)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to lstat existing alias ($kind)" },
+        }
+        if ast.kind == std.sys.FileKind.Symlink {
+            prev_alias_symlink_target = try {
+                std.sys.Fs.read_link(plan.alias_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing alias symlink ($kind)" },
+            }
+        } else {
+            copy_snapshot(plan.alias_bin, prev_alias_bin)?
+        }
+    }
+
+    // Step 11: Atomic A/B replacement without unnecessary missing-binary window.
+    ensure_dir_upgrade(plan.install_root)?
+    let direct_swapped = try {
+        std.sys.Fs.rename(plan.staged_bin, plan.live_bin)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let displaced = false
+    if !direct_swapped {
+        let atomic_written = try {
+            write_atomic_from_file(plan.staged_bin, plan.live_bin)?
+            let _rm = best_effort_remove(plan.staged_bin)
+            true
+        } catch {
+            LifecycleError.IoError { .. }
+            | LifecycleError.CryptoError { .. }
+            | LifecycleError.NetworkError { .. }
+            | LifecycleError.IntegrityMismatch { .. }
+            | LifecycleError.CanaryFailed { .. }
+            | LifecycleError.RollbackFailed { .. }
+            | LifecycleError.InvalidArgs { .. }
+            | LifecycleError.ConfigError { .. } => false,
+        }
+        if !atomic_written {
+            if had_prev {
+                let _rm_old = best_effort_remove(old_live_bin)
+                try {
+                    std.sys.Fs.rename(plan.live_bin, old_live_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to displace locked live binary ($kind)" },
+                }
+                displaced = true
+            }
+            try {
+                std.sys.Fs.rename(plan.staged_bin, plan.live_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    if displaced {
+                        try {
+                            std.sys.Fs.rename(old_live_bin, plan.live_bin)?
+                        } catch {
+                            std.sys.IoError { kind: rk, path: rep } => fail .RollbackFailed {
+                                msg: "swap failed ($kind on $ep) AND restore of displaced binary $rep failed ($rk)",
+                            },
+                        }
+                    }
+                    fail .IoError { path: ep, msg: "failed to move staged binary into place ($kind)" }
+                },
+            }
+        }
+    }
+    apply_posix_mode(plan.live_bin, 493u16)?
+
+    // Update or create fractalpus[.exe] alias pointing to canonical fractalpus-native[.exe].
+    let alias_err: Option<LifecycleError> = try {
+        update_binary_alias(plan)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    // Step 12: Post-swap verification (Layer 3) with verified rollback on failure.
+    let doctor_ok = if alias_err.is_some() {
+        false
+    } else {
+        try {
+            CanaryRunner.run_doctor(plan.live_bin)?
+        } catch {
+            LifecycleError.CanaryFailed { .. }
+            | LifecycleError.IoError { .. }
+            | LifecycleError.CryptoError { .. }
+            | LifecycleError.NetworkError { .. }
+            | LifecycleError.IntegrityMismatch { .. }
+            | LifecycleError.RollbackFailed { .. }
+            | LifecycleError.InvalidArgs { .. }
+            | LifecycleError.ConfigError { .. } => false,
+        }
+    }
+
+    if !doctor_ok {
+        // Quarantine failed new binary (checked).
+        let _rm_f = best_effort_remove(failed_bin)
+        if path_exists_strict(plan.live_bin)? {
+            try {
+                std.sys.Fs.rename(plan.live_bin, failed_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                    msg: "post-swap verification failed and quarantine of ${ep} -> ${failed_bin} failed ($kind)",
+                },
+            }
+        }
+
+        if had_prev {
+            write_atomic_from_file(prev_bin, plan.live_bin) catch {
+                e => fail .RollbackFailed {
+                    msg: "post-swap verification failed and restore from ${prev_bin} to ${plan.live_bin} failed: ${format_upgrade_error(e)}",
+                },
+            }
+            apply_posix_mode(plan.live_bin, prev_mode) catch {
+                e => fail .RollbackFailed {
+                    msg: "restored ${plan.live_bin} but failed to restore POSIX permissions: ${format_upgrade_error(e)}",
+                },
+            }
+            // Verify restored live_bin bytes match prev_bin snapshot byte-for-byte.
+            let expected_bytes = try {
+                std.sys.Fs.read(prev_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                    msg: "failed to read snapshot ${ep} for rollback verification ($kind)",
+                },
+            }
+            let actual_bytes = try {
+                std.sys.Fs.read(plan.live_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                    msg: "failed to read restored ${ep} for rollback verification ($kind)",
+                },
+            }
+            if !bytes_equal_exact(expected_bytes, actual_bytes) {
+                fail .RollbackFailed {
+                    msg: "restored binary ${plan.live_bin} failed byte-for-byte verification against ${prev_bin}",
+                }
+            }
+        }
+
+        restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, prev_alias_symlink_target, plan.nonce)?
+
+        let fail_msg = if had_prev {
+            "Post-swap verification failed; rolled back and verified previous known-good binary and alias"
+        } else {
+            "Post-swap verification failed; quarantined failed new binary (no previous binary to restore)"
+        }
+        return UpgradeReport {
+            ok: false,
+            mode: "apply",
+            current_version: plan.current_version.clone(),
+            target_tag: plan.target_tag.clone(),
+            asset_name: plan.target.asset_name.clone(),
+            sha256_verified: true,
+            canary_passed: false,
+            swapped: true,
+            rolled_back: had_prev,
+            message: fail_msg,
+        }
+    }
+
+    if displaced {
+        let _rm_old = best_effort_remove(old_live_bin)
+    }
+
+    UpgradeReport {
+        ok: true,
+        mode: "apply",
+        current_version: plan.current_version.clone(),
+        target_tag: plan.target_tag.clone(),
+        asset_name: plan.target.asset_name.clone(),
+        sha256_verified: true,
+        canary_passed: true,
+        swapped: true,
+        rolled_back: false,
+        message: "Upgraded to ${plan.target_tag} (${plan.target.asset_name}) with SHA-256, alias preservation, and 3-layer canary verification",
+    }
+}
+
+pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, PlatformProvider, ExternalHttps, AuditedCrypto, CanaryRunner } fails { LifecycleError } {
+    // Step 1: Detect canonical host platform target (strictly 3 published unversioned assets).
+    let target = PlatformProvider.target()?
+    let effective_bin_name = validate_canonical_bin_name(opts.bin_name, target)?
+
+    // Step 2: Resolve canonical installation root (never CWD-relative).
+    let install_root = resolve_install_root(opts.install_root)?
+    let live_bin = join_path(install_root, effective_bin_name)
+    let alias_bin = join_path(install_root, target.alias_name)
+
+    // Step 3: Resolve installed current version dynamically (never hardcoded v0.1.0).
+    let current_version = if !trim_ascii_ws(opts.current_version).is_empty() {
+        trim_ascii_ws(opts.current_version)
+    } else if path_exists_strict(live_bin)? {
+        match CanaryRunner.read_version(live_bin)? {
+            .Some(v) => v,
+            .None => "unknown",
+        }
+    } else {
+        "not-installed"
+    }
+
+    // Step 4: Resolve target tag via GitHub Releases latest API if opts.tag is empty.
     let target_tag = if trim_ascii_ws(opts.tag).len() > 0u64 {
         trim_ascii_ws(opts.tag)
     } else {
@@ -349,20 +772,19 @@ pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Fs, st
         extract_latest_tag(release_json, latest_url)?
     }
 
-    // Step 2: Compute platform asset name.
-    let asset_name = default_asset_name(target_tag, detect_os_name())
+    let asset_name = target.asset_name.clone()
 
-    // Step 3: Check-only mode (zero disk mutation).
+    // Step 5: Check-only mode (zero disk mutation).
     if opts.check_only {
-        let check_msg = if opts.current_version == target_tag {
+        let check_msg = if current_version == target_tag {
             "Already up to date at ${target_tag}"
         } else {
-            "Update available: ${opts.current_version} -> ${target_tag} (${asset_name})"
+            "Update available: ${current_version} -> ${target_tag} (${asset_name})"
         }
         return UpgradeReport {
             ok: true,
             mode: "check",
-            current_version: opts.current_version.clone(),
+            current_version: current_version,
             target_tag: target_tag,
             asset_name: asset_name,
             sha256_verified: false,
@@ -373,22 +795,19 @@ pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Fs, st
         }
     }
 
-    let install_root = trim_trailing_slashes(opts.install_root)
-    let live_bin = join_path(install_root, opts.bin_name)
-    let staging_dir = join_path(install_root, ".staging")
-    let staged_bin = join_path(staging_dir, opts.bin_name)
-    let prev_dir = join_path(install_root, ".prev_known_good")
-    let prev_bin = join_path(prev_dir, opts.bin_name)
-    let failed_bin = "${staged_bin}.failed"
-    let old_live_bin = "${live_bin}.old"
+    let pid = std.sys.Process.pid()
+    let nonce = random_hex_nonce()?
+    let staging_dir = join_path(install_root, ".staging-${pid}-${nonce}")
+    let staged_bin = join_path(staging_dir, effective_bin_name)
+    let prev_bin = join_path(join_path(install_root, ".prev_known_good"), effective_bin_name)
 
-    // Step 4: Dry-run mode (full plan without downloading or mutating disk).
+    // Step 6: Dry-run mode (full plan without downloading or mutating disk).
     if opts.dry_run {
-        let plan_msg = "Dry run: would download ${asset_name} (${target_tag}), verify SHA256SUMS.txt, stage at ${staged_bin}, run pre-swap canaries, snapshot ${prev_bin}, swap ${live_bin}, and run post-swap doctor"
+        let plan_msg = "Dry run: would download ${asset_name} (${target_tag}), verify SHA256SUMS.txt, stage at ${staged_bin}, run pre-swap canaries, acquire exclusive lock, snapshot ${prev_bin}, swap ${live_bin} (alias ${alias_bin}), and run post-swap doctor"
         return UpgradeReport {
             ok: true,
             mode: "dry-run",
-            current_version: opts.current_version.clone(),
+            current_version: current_version,
             target_tag: target_tag,
             asset_name: asset_name,
             sha256_verified: false,
@@ -399,11 +818,11 @@ pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Fs, st
         }
     }
 
-    // Step 5: Fetch SHA256SUMS.txt for the target release tag.
+    // Step 7: Fetch SHA256SUMS.txt for the target release tag.
     let sums_url = "https://github.com/${opts.repo}/releases/download/${target_tag}/SHA256SUMS.txt"
     let sums_text = ExternalHttps.get_text(sums_url)?
 
-    // Step 6: Parse SHA256SUMS.txt safely using keyed SipHash SecureMap; fail closed if missing/malformed.
+    // Step 8: Parse SHA256SUMS.txt safely using keyed SipHash SecureMap; fail closed if missing/malformed.
     let sums_map: std.SecureMap<str, str> = try {
         parse_sha256sums(sums_text)?
     } catch {
@@ -425,15 +844,24 @@ pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Fs, st
         }
     }
 
-    // Step 7: Ensure staging dir exists and download asset to staging path.
+    // Step 9: Unique staging directory -> download -> SHA-256 verify -> POSIX chmod +x -> pre-swap canaries.
     ensure_dir_upgrade(staging_dir)?
     let asset_url = "https://github.com/${opts.repo}/releases/download/${target_tag}/${asset_name}"
-    let _downloaded = ExternalHttps.download_file(asset_url, staged_bin)?
+    let _downloaded = ExternalHttps.download_file(asset_url, staged_bin) catch {
+        e => {
+            let _c = best_effort_remove_tree(staging_dir)
+            fail e
+        },
+    }
 
-    // Step 8: Compute SHA-256 of staged binary and verify case-insensitively.
-    let actual_sha = AuditedCrypto.sha256_file(staged_bin)?
+    let actual_sha = AuditedCrypto.sha256_file(staged_bin) catch {
+        e => {
+            let _c = best_effort_remove_tree(staging_dir)
+            fail e
+        },
+    }
     if !sha256_hex_eq_ci(expected_sha, actual_sha) {
-        let _removed = best_effort_remove(staged_bin)
+        let _c = best_effort_remove_tree(staging_dir)
         fail .IntegrityMismatch {
             path: staged_bin,
             expected: expected_sha,
@@ -441,33 +869,36 @@ pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Fs, st
         }
     }
 
-    // Step 9: Pre-swap Gate (3-Layer Anti-Brick Shield — Layer 1).
-    let self_test_ok = try {
-        CanaryRunner.run_self_test(staged_bin)?
-    } catch {
+    // Mark executable on POSIX AFTER SHA-256 verification and BEFORE running pre-swap canaries.
+    apply_posix_mode(staged_bin, 493u16) catch {
         e => {
-            let _removed = best_effort_remove(staged_bin)
+            let _c = best_effort_remove_tree(staging_dir)
+            fail e
+        },
+    }
+
+    let self_test_ok = CanaryRunner.run_self_test(staged_bin) catch {
+        e => {
+            let _c = best_effort_remove_tree(staging_dir)
             fail e
         },
     }
     if !self_test_ok {
-        let _removed = best_effort_remove(staged_bin)
+        let _c = best_effort_remove_tree(staging_dir)
         fail .CanaryFailed {
             check: "self-test",
             msg: "staged binary failed pre-swap self-test",
         }
     }
 
-    let failed_hooks: Vec<str> = try {
-        CanaryRunner.run_hook_canaries(staged_bin)?
-    } catch {
+    let failed_hooks: Vec<str> = CanaryRunner.run_hook_canaries(staged_bin) catch {
         e => {
-            let _removed = best_effort_remove(staged_bin)
+            let _c = best_effort_remove_tree(staging_dir)
             fail e
         },
     }
     if !failed_hooks.is_empty() {
-        let _removed = best_effort_remove(staged_bin)
+        let _c = best_effort_remove_tree(staging_dir)
         let hook_list = join_canary_names(failed_hooks)
         fail .CanaryFailed {
             check: "hook-canaries",
@@ -475,96 +906,38 @@ pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Fs, st
         }
     }
 
-    // Step 10: Snapshot previous known-good binary (Layer 2).
-    let had_prev = try {
-        std.sys.Fs.exists(live_bin)?
+    // Acquire exclusive installation lock through snapshot, swap, verification, and rollback.
+    let lock_path = join_path(install_root, ".upgrade.lock")
+    let lock = try {
+        std.sys.Fs.lock_path(lock_path, .Exclusive)?
     } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if had_prev {
-        ensure_dir_upgrade(prev_dir)?
-        copy_snapshot(live_bin, prev_bin)?
-    }
-
-    // Step 11: Windows-safe atomic A/B swap.
-    ensure_dir_upgrade(install_root)?
-    let displaced = if had_prev {
-        let _removed = best_effort_remove(old_live_bin)
-        best_effort_rename(live_bin, old_live_bin)
-    } else {
-        false
-    }
-    let renamed = best_effort_rename(staged_bin, live_bin)
-    if !renamed {
-        try {
-            write_atomic_from_file(staged_bin, live_bin)?
-        } catch {
-            e => {
-                if displaced {
-                    let _restored_old = best_effort_rename(old_live_bin, live_bin)
-                }
-                fail e
-            },
-        }
-        let _removed = best_effort_remove(staged_bin)
+        std.sys.IoError { kind, path: ep } => {
+            let _c = best_effort_remove_tree(staging_dir)
+            fail .IoError { path: ep, msg: "failed to acquire exclusive upgrade lock ($kind)" }
+        },
     }
 
-    // Step 12: Post-swap verification (Layer 3) with immediate rollback on failure.
-    let doctor_ok = try {
-        CanaryRunner.run_doctor(live_bin)?
-    } catch {
-        LifecycleError.CanaryFailed { .. }
-        | LifecycleError.IoError { .. }
-        | LifecycleError.CryptoError { .. }
-        | LifecycleError.NetworkError { .. }
-        | LifecycleError.IntegrityMismatch { .. }
-        | LifecycleError.RollbackFailed { .. }
-        | LifecycleError.InvalidArgs { .. }
-        | LifecycleError.ConfigError { .. } => false,
+    let plan = ActivationPlan {
+        target,
+        target_tag,
+        current_version,
+        install_root,
+        effective_bin_name,
+        live_bin,
+        alias_bin,
+        staged_bin,
+        nonce,
     }
-    if !doctor_ok {
-        let _removed = best_effort_remove(failed_bin)
-        let _quarantined = best_effort_rename(live_bin, failed_bin)
-        if had_prev {
-            try {
-                write_atomic_from_file(prev_bin, live_bin)?
-            } catch {
-                _ => fail .RollbackFailed {
-                    msg: "post-swap doctor failed and restore from ${prev_bin} to ${live_bin} failed",
-                },
-            }
-        }
-        let fail_msg = if had_prev {
-            "Post-swap doctor failed; rolled back to previous known-good binary"
-        } else {
-            "Post-swap doctor failed; quarantined failed new binary (no previous binary to restore)"
-        }
-        return UpgradeReport {
-            ok: false,
-            mode: "apply",
-            current_version: opts.current_version.clone(),
-            target_tag: target_tag,
-            asset_name: asset_name,
-            sha256_verified: true,
-            canary_passed: false,
-            swapped: true,
-            rolled_back: had_prev,
-            message: fail_msg,
-        }
+    let report = run_upgrade_activation_locked(plan) catch {
+        e => {
+            std.sys.Fs.Lock.release(move lock)
+            let _c = best_effort_remove_tree(staging_dir)
+            fail e
+        },
     }
-
-    UpgradeReport {
-        ok: true,
-        mode: "apply",
-        current_version: opts.current_version.clone(),
-        target_tag: target_tag,
-        asset_name: asset_name,
-        sha256_verified: true,
-        canary_passed: true,
-        swapped: true,
-        rolled_back: false,
-        message: "Upgraded to ${target_tag} (${asset_name}) with SHA-256 and 3-layer canary verification",
-    }
+    std.sys.Fs.Lock.release(move lock)
+    let _c = best_effort_remove_tree(staging_dir)
+    report
 }
 
 priv fn write_stdout_upgrade(text: str) needs { std.sys.Stdio } {
@@ -575,7 +948,7 @@ priv fn write_stdout_upgrade(text: str) needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_upgrade_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, ExternalHttps, AuditedCrypto, CanaryRunner } {
+pub fn run_upgrade_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random, PlatformProvider, ExternalHttps, AuditedCrypto, CanaryRunner } {
     let opts = parse_upgrade_args(args) catch {
         e => {
             std.sys.Stdio.eprintln("error: ${format_upgrade_error(e)}")

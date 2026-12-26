@@ -91,16 +91,32 @@ priv fn doc_fs_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn doc_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
-    if !doc_fs_exists(path) {
-        return .None
-    }
+priv enum DocFileRead {
+    Missing,
+    Unreadable { msg: str },
+    Present { content: str },
+}
+
+priv fn doc_read_file_strict(path: str) -> DocFileRead needs { std.sys.Fs } {
     try {
         let content = std.sys.Fs.read_text(path)?
-        .Some(content)
+        .Present { content }
     } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .Missing
+            } else {
+                .Unreadable { msg: "io error ($kind)" }
+            }
+        }
+        std.Malformed { .. } => .Unreadable { msg: "invalid UTF-8" },
+    }
+}
+
+priv fn doc_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    match doc_read_file_strict(path) {
+        .Present { content } => .Some(content),
+        _ => .None,
     }
 }
 
@@ -457,7 +473,38 @@ priv fn doc_hooks_map_is_wired(m: std.SecureMap<str, std.json.Value>) -> bool {
 }
 
 priv fn doc_minimal_native_hooks_json() -> str {
-    "{\n  \"fractalpus-pre-tool-use\": {\n    \"enabled\": true,\n    \"PreToolUse\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"fractalpus hook pre-tool-use\",\n        \"timeout\": 5\n      }\n    ]\n  },\n  \"fractalpus-post-tool-use\": {\n    \"enabled\": true,\n    \"PostToolUse\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"fractalpus hook post-tool-use\",\n        \"timeout\": 10\n      }\n    ]\n  }\n}\n"
+    "{\n  \"fractalpus-pre-tool-use\": {\n    \"enabled\": true,\n    \"PreToolUse\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"fractalpus hooks pre-tool-use\",\n        \"timeout\": 5\n      }\n    ]\n  },\n  \"fractalpus-post-tool-use\": {\n    \"enabled\": true,\n    \"PostToolUse\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"fractalpus hooks post-tool-use\",\n        \"timeout\": 10\n      }\n    ]\n  }\n}\n"
+}
+
+priv fn doc_merge_managed_hooks_json(existing_raw: str) -> Option<str> needs { std.sys.Random } {
+    let existing_opt = doc_parse_json_map(existing_raw)
+    let .Some(existing_map) = existing_opt else { return .None }
+    let managed_opt = doc_parse_json_map(doc_minimal_native_hooks_json())
+    let .Some(managed_map) = managed_opt else { return .None }
+
+    if managed_map.get_view_str("fractalpus-pre-tool-use") is .Some(pre_v) {
+        existing_map.insert("fractalpus-pre-tool-use", pre_v.to_owned())
+    }
+    if managed_map.get_view_str("fractalpus-post-tool-use") is .Some(post_v) {
+        existing_map.insert("fractalpus-post-tool-use", post_v.to_owned())
+    }
+
+    let compact = std.json.encode_secure_map<std.json.Value>(existing_map)
+    let pretty = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+    .Some("$pretty\n")
+}
+
+priv fn doc_write_atomic_text(path: str, content: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }
 
 priv fn doc_resolve_hooks_path(opts: DoctorOptions) -> str needs { std.sys.Fs } {
@@ -479,66 +526,72 @@ priv fn doc_resolve_hooks_path(opts: DoctorOptions) -> str needs { std.sys.Fs } 
 
 priv fn doc_check_hooks_wiring(opts: DoctorOptions) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
     let target_path = doc_resolve_hooks_path(opts)
-    let raw_opt = doc_read_text_opt(target_path)
 
-    if raw_opt is .Some(raw) {
-        if doc_parse_json_map(raw) is .Some(hmap) {
-            if doc_hooks_map_is_wired(hmap) {
-                return doc_make_check("hooks_wiring", "pass", "wired at $target_path", false)
-            }
-        }
-        // Raw fallback for dispatcher or direct-native tokens in valid non-empty JSON
-        let low = doc_ascii_lower(raw)
-        if low.contains("fractalpus hook") || low.contains("pre_tool_use_dispatcher") || low.contains("post_tool_use_dispatcher") {
-            return doc_make_check("hooks_wiring", "pass", "dispatcher wired at $target_path", false)
-        }
-        if opts.fix && !target_path.is_empty() {
-            let wrote = try {
-                std.sys.write_text(target_path, doc_minimal_native_hooks_json())?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if wrote {
-                return doc_make_check(
-                    "hooks_wiring",
-                    "pass",
-                    "repaired native hooks wiring at $target_path",
-                    true,
-                )
-            }
-        }
-        return doc_make_check(
-            "hooks_wiring",
-            "fail",
-            "COMPOUNDING_HOOKS_UNWIRED: hooks.json present but unwired at $target_path",
-            false,
-        )
-    }
-
-    if opts.fix && !target_path.is_empty() {
-        let wrote = try {
-            std.sys.write_text(target_path, doc_minimal_native_hooks_json())?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if wrote {
+    match doc_read_file_strict(target_path) {
+        .Unreadable { msg } => {
+            // Never overwrite unreadable files even when --fix is enabled.
             return doc_make_check(
                 "hooks_wiring",
-                "pass",
-                "created native hooks.json at $target_path",
-                true,
+                "fail",
+                "unreadable hooks.json at $target_path ($msg); refusing destructive repair",
+                false,
+            )
+        }
+        .Present { content } => {
+            match validate_hooks_json_wiring(content) {
+                .Wired => {
+                    return doc_make_check("hooks_wiring", "pass", "wired at $target_path", false)
+                }
+                .Malformed => {
+                    // Never overwrite malformed JSON files even when --fix is enabled.
+                    return doc_make_check(
+                        "hooks_wiring",
+                        "fail",
+                        "malformed hooks.json at $target_path; refusing destructive repair",
+                        false,
+                    )
+                }
+                .Unwired => {
+                    if opts.fix && !target_path.is_empty() {
+                        if doc_merge_managed_hooks_json(content) is .Some(merged) {
+                            if doc_write_atomic_text(target_path, merged) {
+                                return doc_make_check(
+                                    "hooks_wiring",
+                                    "pass",
+                                    "merged managed native hooks atomically into $target_path",
+                                    true,
+                                )
+                            }
+                        }
+                    }
+                    return doc_make_check(
+                        "hooks_wiring",
+                        "fail",
+                        "COMPOUNDING_HOOKS_UNWIRED: hooks.json present but unwired at $target_path",
+                        false,
+                    )
+                }
+            }
+        }
+        .Missing => {
+            if opts.fix && !target_path.is_empty() {
+                if doc_write_atomic_text(target_path, doc_minimal_native_hooks_json()) {
+                    return doc_make_check(
+                        "hooks_wiring",
+                        "pass",
+                        "created native hooks.json atomically at $target_path",
+                        true,
+                    )
+                }
+            }
+            return doc_make_check(
+                "hooks_wiring",
+                "warn",
+                "COMPOUNDING_HOOKS_UNWIRED: missing hooks.json at $target_path",
+                false,
             )
         }
     }
-
-    doc_make_check(
-        "hooks_wiring",
-        "warn",
-        "COMPOUNDING_HOOKS_UNWIRED: missing hooks.json at $target_path",
-        false,
-    )
 }
 
 // --- Check 4: mission_authority ---
@@ -800,8 +853,8 @@ pub fn parse_doctor_args(args: [str]) -> DoctorOptions fails { LifecycleError } 
         let arg = args[idx].clone()
         match arg {
             "--repo" => {
-                if idx + 1u64 >= n {
-                    fail .InvalidArgs { msg: "missing value for --repo" }
+                if idx + 1u64 >= n || args[idx + 1u64].is_empty() || args[idx + 1u64].starts_with("-") {
+                    fail .InvalidArgs { msg: "missing or flag-shaped value for --repo" }
                 }
                 repo_root = args[idx + 1u64].clone()
                 continue(idx + 2u64)
@@ -819,15 +872,15 @@ pub fn parse_doctor_args(args: [str]) -> DoctorOptions fails { LifecycleError } 
                 continue(idx + 1u64)
             }
             "--plugin-dir" => {
-                if idx + 1u64 >= n {
-                    fail .InvalidArgs { msg: "missing value for --plugin-dir" }
+                if idx + 1u64 >= n || args[idx + 1u64].is_empty() || args[idx + 1u64].starts_with("-") {
+                    fail .InvalidArgs { msg: "missing or flag-shaped value for --plugin-dir" }
                 }
                 plugin_dir = args[idx + 1u64].clone()
                 continue(idx + 2u64)
             }
             "--hooks-path" => {
-                if idx + 1u64 >= n {
-                    fail .InvalidArgs { msg: "missing value for --hooks-path" }
+                if idx + 1u64 >= n || args[idx + 1u64].is_empty() || args[idx + 1u64].starts_with("-") {
+                    fail .InvalidArgs { msg: "missing or flag-shaped value for --hooks-path" }
                 }
                 hooks_path = args[idx + 1u64].clone()
                 continue(idx + 2u64)

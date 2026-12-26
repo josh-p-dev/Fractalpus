@@ -17,7 +17,8 @@ pub struct VitalsReport {
     pub binary_mode: str,
     pub stacks: Vec<str>,
     pub hooks_wired: bool,
-    pub disk_free_bytes: u64,
+    pub disk_free_bytes: Option<u64>,
+    pub disk_probe_error: str,
     pub smartscripts_count: u64,
     pub ledger_total: u64,
     pub ledger_invoked: u64,
@@ -27,24 +28,6 @@ pub struct VitalsReport {
 }
 
 // --- Private helpers (prefixed vit_ to avoid namespace collisions) ---
-
-priv fn vit_ascii_lower(s: str) -> str {
-    let n = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    loop (i: u64 = 0) {
-        if i >= n {
-            break
-        }
-        let b = s.byte(i)
-        if b >= 65 && b <= 90 {
-            out.push_byte(b + 32)
-        } else {
-            out.push_byte(b)
-        }
-        continue(i + 1)
-    }
-    out.to_str() ?? s.clone()
-}
 
 priv fn vit_strip_utf8_bom(s: str) -> str {
     if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
@@ -115,69 +98,6 @@ priv fn vit_value_is_truthy(v: std.json.Value) -> bool {
     false
 }
 
-priv fn vit_is_hook_command_wired(cmd: str) -> bool {
-    let low = vit_ascii_lower(cmd.trim())
-    if low.is_empty() {
-        return false
-    }
-    low.contains("fractalpus hook")
-        || low.contains("fractalpus-native")
-        || low.contains("pre_tool_use_dispatcher")
-        || low.contains("post_tool_use_dispatcher")
-        || low.contains("pre_invocation_dispatcher")
-        || low.contains("session_start")
-        || low.contains("session_end_octopus_hook")
-        || low.contains("dispatcher")
-}
-
-priv fn vit_scan_hooks_value(v: std.json.Value) -> bool {
-    if v.as_str_view() is .Some(sv) {
-        return vit_is_hook_command_wired(sv.to_owned())
-    }
-    if v.is_array() {
-        let alen = v.len()
-        loop (i: u64 = 0) {
-            if i >= alen {
-                break
-            }
-            if v.at_view(i) is .Some(item) {
-                if vit_scan_hooks_value(item) {
-                    return true
-                }
-            }
-            continue(i + 1)
-        }
-        return false
-    }
-    if v.is_object() {
-        if v.get_view("command") is .Some(cv) {
-            if cv.as_str_view() is .Some(csv) {
-                if vit_is_hook_command_wired(csv.to_owned()) {
-                    return true
-                }
-            }
-        }
-        match v {
-            .Object { keys, values } => {
-                let n = values.len()
-                loop (i: u64 = 0) {
-                    if i >= n {
-                        break
-                    }
-                    let _k = keys.get(i)
-                    let child = values.get(i)
-                    if vit_scan_hooks_value(child) {
-                        return true
-                    }
-                    continue(i + 1)
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 priv fn vit_check_hooks_wired(opts: VitalsOptions) -> bool needs { std.sys.Fs, std.sys.Random } {
     let target_path = if !opts.hooks_path.is_empty() {
         opts.hooks_path.clone()
@@ -194,34 +114,7 @@ priv fn vit_check_hooks_wired(opts: VitalsOptions) -> bool needs { std.sys.Fs, s
 
     let raw_opt = vit_read_text_opt(target_path)
     let .Some(raw) = raw_opt else { return false }
-
-    if vit_parse_json_map(raw) is .Some(hmap) {
-        let probe_keys = [
-            "fractalpus-pre-tool-use",
-            "fractalpus-post-tool-use",
-            "fractalpus-pre-invocation",
-            "fractalpus-session-mission",
-            "fractalpus-session-end-octopus",
-            "hooks",
-            "PreToolUse",
-            "PostToolUse",
-            "PreInvocation",
-            "SessionStart",
-            "Stop",
-        ]
-        for k in probe_keys {
-            if hmap.get_view_str(k) is .Some(v) {
-                if vit_scan_hooks_value(v) {
-                    return true
-                }
-            }
-        }
-    }
-
-    let low = vit_ascii_lower(raw)
-    low.contains("fractalpus hook")
-        || low.contains("pre_tool_use_dispatcher")
-        || low.contains("post_tool_use_dispatcher")
+    validate_hooks_json_wiring(raw) == HooksWiringStatus.Wired
 }
 
 priv fn vit_count_smartscripts(repo_root: str) -> u64 needs { std.sys.Fs } {
@@ -418,17 +311,20 @@ pub fn run_vitals(opts: VitalsOptions) -> VitalsReport needs { std.sys.Fs, std.s
     let os = detect_os_name()
     let stacks = detect_stacks(opts.repo_root)
     let hooks_wired = vit_check_hooks_wired(opts)
-    let disk_free_bytes = try {
-        DiskSpace.free_bytes(opts.repo_root)?
+    let disk_free_bytes: Option<u64> = .None
+    let disk_probe_error = ""
+    try {
+        let free_b = DiskSpace.free_bytes(opts.repo_root)?
+        disk_free_bytes = .Some(free_b)
     } catch {
-        LifecycleError.IoError { .. } => 0u64,
-        LifecycleError.CryptoError { .. } => 0u64,
-        LifecycleError.NetworkError { .. } => 0u64,
-        LifecycleError.IntegrityMismatch { .. } => 0u64,
-        LifecycleError.CanaryFailed { .. } => 0u64,
-        LifecycleError.RollbackFailed { .. } => 0u64,
-        LifecycleError.InvalidArgs { .. } => 0u64,
-        LifecycleError.ConfigError { .. } => 0u64,
+        LifecycleError.IoError { msg, .. } => { disk_probe_error = msg },
+        LifecycleError.CryptoError { msg } => { disk_probe_error = msg },
+        LifecycleError.NetworkError { msg, .. } => { disk_probe_error = msg },
+        LifecycleError.IntegrityMismatch { .. } => { disk_probe_error = "integrity mismatch" },
+        LifecycleError.CanaryFailed { msg, .. } => { disk_probe_error = msg },
+        LifecycleError.RollbackFailed { msg } => { disk_probe_error = msg },
+        LifecycleError.InvalidArgs { msg } => { disk_probe_error = msg },
+        LifecycleError.ConfigError { msg } => { disk_probe_error = msg },
     }
     let smartscripts_count = vit_count_smartscripts(opts.repo_root)
     let ledger = vit_read_ledger_stats(opts.repo_root)
@@ -442,6 +338,7 @@ pub fn run_vitals(opts: VitalsOptions) -> VitalsReport needs { std.sys.Fs, std.s
         stacks,
         hooks_wired,
         disk_free_bytes,
+        disk_probe_error,
         smartscripts_count,
         ledger_total: ledger.total,
         ledger_invoked: ledger.invoked,
@@ -458,9 +355,19 @@ pub fn format_vitals_report(report: VitalsReport, json_out: bool) -> str {
         let mode_e = json_escape(report.binary_mode)
         let stacks_j = vit_json_str_array(report.stacks)
         let hooks_s = if report.hooks_wired { "true" } else { "false" }
+        let disk_j = match report.disk_free_bytes {
+            .Some(b) => "$b",
+            .None => "null",
+        }
+        let disk_err_j = if report.disk_probe_error.is_empty() {
+            "null"
+        } else {
+            let err_e = json_escape(report.disk_probe_error)
+            "\"$err_e\""
+        }
         let fed_e = json_escape(report.federation_consent)
         let mission_s = if report.mission_active { "true" } else { "false" }
-        return "{\"os\":\"$os_e\",\"repo_root\":\"$repo_e\",\"binary_mode\":\"$mode_e\",\"stacks\":$stacks_j,\"hooks_wired\":$hooks_s,\"disk_free_bytes\":${report.disk_free_bytes},\"smartscripts_count\":${report.smartscripts_count},\"ledger_total\":${report.ledger_total},\"ledger_invoked\":${report.ledger_invoked},\"ledger_effective\":${report.ledger_effective},\"federation_consent\":\"$fed_e\",\"mission_active\":$mission_s}"
+        return "{\"os\":\"$os_e\",\"repo_root\":\"$repo_e\",\"binary_mode\":\"$mode_e\",\"stacks\":$stacks_j,\"hooks_wired\":$hooks_s,\"disk_free_bytes\":$disk_j,\"disk_probe_error\":$disk_err_j,\"smartscripts_count\":${report.smartscripts_count},\"ledger_total\":${report.ledger_total},\"ledger_invoked\":${report.ledger_invoked},\"ledger_effective\":${report.ledger_effective},\"federation_consent\":\"$fed_e\",\"mission_active\":$mission_s}"
     }
 
     let stacks_str = if report.stacks.is_empty() {
@@ -468,10 +375,19 @@ pub fn format_vitals_report(report: VitalsReport, json_out: bool) -> str {
     } else {
         vit_join_str_vec(report.stacks, ", ")
     }
-    let free_mb = report.disk_free_bytes / 1048576u64
+    let disk_str = match report.disk_free_bytes {
+        .Some(b) => {
+            let free_mb = b / 1048576u64
+            "${free_mb}MB ($b bytes)"
+        }
+        .None => {
+            let err_msg = if report.disk_probe_error.is_empty() { "unknown error" } else { report.disk_probe_error.clone() }
+            "unavailable ($err_msg)"
+        }
+    }
     let hooks_s = if report.hooks_wired { "wired" } else { "unwired" }
     let mission_s = if report.mission_active { "active" } else { "inactive" }
-    "fractalpus vitals (${report.binary_mode})\n  os: ${report.os}\n  repo_root: ${report.repo_root}\n  stacks: $stacks_str\n  hooks: $hooks_s\n  disk_free: ${free_mb}MB (${report.disk_free_bytes} bytes)\n  smartscripts: ${report.smartscripts_count}\n  ledger: total=${report.ledger_total} invoked=${report.ledger_invoked} effective=${report.ledger_effective}\n  federation_consent: ${report.federation_consent}\n  mission: $mission_s\n"
+    "fractalpus vitals (${report.binary_mode})\n  os: ${report.os}\n  repo_root: ${report.repo_root}\n  stacks: $stacks_str\n  hooks: $hooks_s\n  disk_free: $disk_str\n  smartscripts: ${report.smartscripts_count}\n  ledger: total=${report.ledger_total} invoked=${report.ledger_invoked} effective=${report.ledger_effective}\n  federation_consent: ${report.federation_consent}\n  mission: $mission_s\n"
 }
 
 pub fn run_vitals_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, DiskSpace } {
@@ -489,6 +405,7 @@ pub fn run_vitals_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     }
 
     let report = run_vitals(opts)
+    let disk_ok = report.disk_free_bytes.is_some()
     let body = format_vitals_report(report, opts.json_out)
     let _wrote = try {
         if opts.json_out {
@@ -500,5 +417,5 @@ pub fn run_vitals_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     } catch {
         std.sys.IoError { .. } => false,
     }
-    0u8
+    if disk_ok { 0u8 } else { 1u8 }
 }

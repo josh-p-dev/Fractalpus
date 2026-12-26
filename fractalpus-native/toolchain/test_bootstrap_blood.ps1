@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Self-contained zero-Python behavioral regression suite for bootstrap_blood.ps1 and bootstrap_blood.sh.
 

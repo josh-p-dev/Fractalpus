@@ -499,6 +499,8 @@ def test_local_self_upgrade_swaps_preserves_backup_recycles_only_lagging_mcp_and
         {"pid": 77778, "cmdline": "python -m fractalpus mcp serve --version 3.10.0", "stale": True},  # newer+stale: preserve
         {"pid": 77779, "cmdline": "python -m fractalpus mcp serve --log-dir /fractalpus-1.0.0/logs"},  # path ver: preserve
         {"pid": 77780, "cmdline": "python -m fractalpus mcp serve --version 3.8.0rc1"},  # malformed semver: preserve
+        {"pid": 77781, "cmdline": "python -m fractalpus mcp serve --version 3.8.0 --version 3.10.0"},  # conflicting: preserve
+        {"pid": 77782, "cmdline": "python -m fractalpus mcp serve --version 3.8.0", "version": "3.10.0"},  # conflicting field: preserve
         {"pid": os.getpid(), "cmdline": "python -m fractalpus mcp serve --version 1.0.0"},
     ]
 
@@ -604,9 +606,12 @@ def test_local_self_upgrade_fresh_install_rollback_and_staging_collision_guard(
     repo_dir = tmp_path / "repo_fresh_rb"
     _init_mini_plugin_repo(repo_dir, branch="main", version="3.9.9")
 
-    # 1. Fresh install (no prior live plugin): downstream native failure must remove live_plugin and roll back.
+    # 1. Fresh install (no prior live plugin, even with orphaned backup): downstream failure removes live_plugin.
     fresh_plugins = tmp_path / "fresh_plugins"
     fresh_live = fresh_plugins / "fractalpus"
+    orphaned_backup = fresh_plugins / ".fractalpus.prev_known_good"
+    orphaned_backup.mkdir(parents=True)
+    (orphaned_backup / "ORPHAN.txt").write_text("stale-orphan", encoding="utf-8")
     assert not fresh_live.exists()
     monkeypatch.setattr(
         lsu,
@@ -623,6 +628,30 @@ def test_local_self_upgrade_fresh_install_rollback_and_staging_collision_guard(
     assert rec_fresh["ok"] is False
     assert rec_fresh["rolled_back"] is True
     assert not fresh_live.exists()
+    assert (orphaned_backup / "ORPHAN.txt").read_text(encoding="utf-8") == "stale-orphan"
+
+    # 1b. Fresh install deletion failure must NOT falsely report rolled_back=True.
+    fail_plugins = tmp_path / "fail_rm_plugins"
+    fail_live = fail_plugins / "fractalpus"
+    real_rmtree = lsu.shutil.rmtree
+
+    def _fail_rmtree(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == fail_live:
+            raise PermissionError("simulated locked plugin dir")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(lsu.shutil, "rmtree", _fail_rmtree)
+    rec_fail_rm = lsu.run_local_self_upgrade(
+        repo_dir,
+        plugins_dir=fail_plugins,
+        skip_native=False,
+        skip_wheel=True,
+        probe_where=False,
+    )
+    monkeypatch.setattr(lsu.shutil, "rmtree", real_rmtree)
+    assert rec_fail_rm["ok"] is False
+    assert rec_fail_rm["rolled_back"] is False
+    assert "PermissionError" in str(rec_fail_rm.get("rollback_error") or "")
 
     # 2. Pre-existing staging directory collision must NOT be deleted by cleanup.
     coll_plugins = tmp_path / "coll_plugins"

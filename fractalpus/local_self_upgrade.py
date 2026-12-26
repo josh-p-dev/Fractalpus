@@ -1138,16 +1138,24 @@ def _default_kill_pid(pid: int) -> bool:
 
 
 def _extract_version_from_proc(entry: dict[str, Any]) -> str:
+    declared: list[str] = []
     raw_ver = entry.get("version")
     if isinstance(raw_ver, str) and raw_ver.strip():
-        return raw_ver.strip()
+        declared.append(raw_ver.strip())
     tokens = _split_cmdline_tokens(str(entry.get("cmdline") or ""))
     for idx, tok in enumerate(tokens):
-        if tok == "--version" and idx + 1 < len(tokens):
-            return tokens[idx + 1].strip()
-        if tok.startswith("--version="):
-            return tok.split("=", 1)[1].strip()
-    return ""
+        if tok == "--version":
+            if idx + 1 < len(tokens) and tokens[idx + 1].strip():
+                declared.append(tokens[idx + 1].strip())
+        elif tok.startswith("--version="):
+            val = tok.split("=", 1)[1].strip()
+            if val:
+                declared.append(val)
+    if not declared:
+        return ""
+    if len(set(declared)) != 1:
+        return ""
+    return declared[0]
 
 
 def recycle_stale_mcp_processes(
@@ -1294,11 +1302,15 @@ def run_local_self_upgrade(
         if not swapped_copy_slot or is_link(live_plugin):
             return
         try:
-            if backup_slot.exists() and not is_link(backup_slot):
+            if not had_live_before:
+                if live_plugin.exists():
+                    shutil.rmtree(live_plugin)
+                if not live_plugin.exists():
+                    receipt["rolled_back"] = True
+                else:
+                    receipt["rollback_error"] = f"fresh install removal incomplete: {live_plugin}"
+            elif backup_slot.exists() and not is_link(backup_slot):
                 quarantine_and_restore(live_plugin, backup_slot)
-                receipt["rolled_back"] = True
-            elif not had_live_before and live_plugin.exists():
-                _rmtree_safe(live_plugin)
                 receipt["rolled_back"] = True
         except OSError as rb_exc:
             receipt["rollback_error"] = f"{type(rb_exc).__name__}: {rb_exc}"

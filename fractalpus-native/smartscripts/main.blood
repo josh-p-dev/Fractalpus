@@ -7,14 +7,14 @@ priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
     } catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"stdout_write_failed\"}"),
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"stdout_write_failed\",\"effective\":0,\"tokens_saved\":0}"),
     }
 }
 
 priv fn write_error_json(kind: str, message: str) needs { std.sys.Stdio } {
     let k_json = std.json.encode(kind)
     let m_json = std.json.encode(message)
-    write_stdout_line("{\"ok\":false,\"error\":${k_json},\"message\":${m_json}}")
+    write_stdout_line("{\"ok\":false,\"error\":${k_json},\"message\":${m_json},\"effective\":0,\"tokens_saved\":0}")
 }
 
 priv fn parse_u64_arg(s: str, fallback: u64) -> u64 {
@@ -227,11 +227,12 @@ priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys
         }
     }
 
+    let ok_str = if res.exit_code == 0 { "true" } else { "false" }
     let dry_str = if res.dry_run { "true" } else { "false" }
     let deg_str = if res.degraded_triggered { "true" } else { "false" }
     let skill_json = std.json.encode(skill_id)
     write_stdout_line(
-        "{\"ok\":true,\"skill_id\":${skill_json},\"dry_run\":${dry_str},\"exit_code\":${res.exit_code},\"steps_executed\":${res.steps_executed},\"degraded_triggered\":${deg_str},\"inputs\":${inputs_json},\"latency_us\":${latency_us},\"tokens_saved\":${tokens_saved},\"invoked\":1,\"executed\":${executed},\"effective\":${effective}}"
+        "{\"ok\":${ok_str},\"skill_id\":${skill_json},\"dry_run\":${dry_str},\"exit_code\":${res.exit_code},\"steps_executed\":${res.steps_executed},\"degraded_triggered\":${deg_str},\"inputs\":${inputs_json},\"latency_us\":${latency_us},\"tokens_saved\":${tokens_saved},\"invoked\":1,\"executed\":${executed},\"effective\":${effective}}"
     )
     if res.exit_code == 0 { 0 } else { 1 }
 }

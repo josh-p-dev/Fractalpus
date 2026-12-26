@@ -420,6 +420,44 @@ test "execute_manifest: live in-memory execution runs argv steps and records led
     }
 }
 
+test "execute_manifest: optional mismatches latch the first failure and revoke ledger savings" {
+    provide { std.sys.Random.Fixed } {
+        let manifest = parse_manifest_json("""
+        {
+          "skill_id": "optional-mismatches",
+          "workflow_name": "Optional mismatches",
+          "steps": [
+            {"action": "before", "avg_tokens_used": 320},
+            {"action": "fails", "optional": true},
+            {"action": "unexpected_zero", "optional": true, "expected_exit_code": 1},
+            {"action": "after", "avg_tokens_used": 100}
+          ]
+        }
+        """)?
+        let inputs = parse_input_pairs([], manifest.input_schema)?
+        let proc = MemProcessState.new()
+        proc.with_response("fails", ExecOutput { exit_code: 7, stdout: "", stderr: "" })
+        let ledger_state = MemLedgerState.new().into_shared()
+        let ledger_check = ledger_state.share()
+        defer std.sync.Shared.release_mutex<MemLedgerState>(move ledger_check)
+
+        let result = provide {
+            SmartProcess.MemWith(proc),
+            SmartFs.Mem,
+            SmartLedger.MemShared(move ledger_state),
+        } {
+            execute_manifest(manifest, inputs, false)?
+        }
+        assert result.steps_executed == 4
+        assert result.exit_code == 7
+        assert result.tokens_saved == 0
+        let failed_without_credit = std.sync.Shared.with_mutex<MemLedgerState, bool>(ledger_check, { mut st: MemLedgerState =>
+            st.entries.len() == 1 && st.entries[0].exit_code == 7 && st.entries[0].tokens_saved == 0
+        })
+        assert failed_without_credit
+    }
+}
+
 test "execute_manifest: precondition failure and disabled manifest fail closed" {
     provide { std.sys.Random.Fixed } {
         let manifest = parse_manifest_json(make_ci_unblock_json())?

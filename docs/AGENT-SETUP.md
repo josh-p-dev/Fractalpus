@@ -119,7 +119,7 @@ Files stamped by `fractalpus init`:
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `84` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `19` bundled skills · `67` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `85` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `19` bundled skills · `67` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v3.9.2` from `CHANGELOG.md`):**
 >   - **Blood Wave 1 (`5/5` Complete, Epic `#2292`):** 1A Effect Kernel & `culd` Tier-A/B (`#2337`), 1B `<5ms` 1-process Native Hooks & 128-vector Bucket A parity (`#2341`), 1C Native `status`/Bus/Push-Comms v2…
 >   - **Frontier Mega-Tracks (`M1–M6` Complete, Epic `#2292`):** M1 Zero-Latency Reactive Nervous Mesh & Multi-Repo MCP Federation (`#2404`), M2 Lights-Out PR Factory (`#2338`), M3 Nocturnal Shadow-RSI &…
@@ -132,13 +132,13 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 84 Top-Level Commands — v3.9.2)
+## 4. Native CLI Reference (All 85 Top-Level Commands — v3.9.2)
 
-Fractalpus `v3.9.2` exposes **84 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v3.9.2` exposes **85 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
-`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 84 top-level and backward-compatible legacy commands documented in the complete table below.
+`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 85 top-level and backward-compatible legacy commands documented in the complete table below.
 
 | Group | Domain Verb | Purpose |
 | :--- | :--- | :--- |
@@ -206,6 +206,7 @@ Key nested v3 surfaces:
 | `fractalpus quorum` | `[--json]` | Run quorum consensus and voting checks |
 | `fractalpus shadow-rsi` | `[--json]` | Run shadow RSI cycle and telemetry checks |
 | `fractalpus ship` | `[options]` | End-to-end feature-branch ship workflow (tests, hygiene, PR, and merge-train readiness) |
+| `fractalpus ship-sharded` | `status\|scale\|claim\|renew\|release\|reap\|route\|verify` | Sharded Chief-of-Staff (CoS) pool operations, atomic PR leases, `#pr-ready` routing, and shard pre-checks |
 | `fractalpus experiment-scientist` | `--baseline <path> --candidate <path> --output <path>` | Run pre-registered, paired randomized blind evaluation with anytime-valid `SymmetricEProcess` |
 | `fractalpus topology` | `[--task-json <json>] [--use-jev] [--state-path <path>] [--self-test]` | Route tasks via Adaptive Topology Gearing Router (`AdaptOrch` + `AgentConductor` + `LinUCBBandit`) |
 | `fractalpus autocurriculum` | `[args...]` | Adaptive task curriculum runner (`fractalpus.learning`) |

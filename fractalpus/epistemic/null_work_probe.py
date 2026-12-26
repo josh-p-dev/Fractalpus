@@ -1,10 +1,9 @@
 """Executable Null-Work Counterexample Gate for SmartScriptRuntime.
 
-Runs 5 adversarial null-work specimens against a real (or injected)
-SmartScriptRuntime in isolated temporary directories and returns a
-``FalsificationDiff`` asserting zero ``effective`` ledger events,
-zero ``tokens_saved_est`` / ``baseline_tokens_saved``, and zero
-``total_runs`` on ``dry_run``.
+Runs isolated adversarial specimens against a real (or injected)
+SmartScriptRuntime. Only the mixed live/skipped specimen can emit
+an effective event. All specimens must report zero savings and dry
+runs must leave the run count at zero.
 """
 
 from __future__ import annotations
@@ -24,12 +23,16 @@ from typing import Any
 from fractalpus.epistemic.arrival_tablets import FalsificationDiff, TabletVerdict
 from fractalpus.smartscripts._primitives import SkillCondition
 from fractalpus.smartscripts.compiler import SmartScriptManifest, SmartScriptStep
+from fractalpus.smartscripts.recorder import (
+    CAPABILITY_LEDGER_EXTENSION_STATES,
+    CAPABILITY_LEDGER_STATES,
+)
 from fractalpus.smartscripts.runtime import SmartScriptRuntime
 
 _PROBE_ID = "T-PROBE-NULL-WORK"
 _PROBE_ASSUMPTION = (
-    "null-work and dry-run SmartScript executions never earn effective events, "
-    "tokens_saved > 0, or dry_run total_runs > 0"
+    "null work and dry runs never earn effective events, skipped and null "
+    "steps save zero tokens, and dry runs never increase total_runs"
 )
 _DEFAULT_EXPIRY_UTC = (datetime.now(timezone.utc) + timedelta(days=90)).strftime(
     "%Y-%m-%dT%H:%M:%SZ"
@@ -83,21 +86,60 @@ def _write_sealed_skill(
     )
 
 
-def _count_effective_events(ledger_path: Path) -> int:
-    if not ledger_path.is_file():
-        return 0
-    count = 0
-    for line in ledger_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict) and event.get("state") == "effective":
-            count += 1
-    return count
+_SAVINGS_FIELDS = ("tokens_saved_est", "baseline_tokens_saved", "tokens_saved")
+_LEDGER_STATES = CAPABILITY_LEDGER_STATES | CAPABILITY_LEDGER_EXTENSION_STATES
+
+
+def _is_zero_counter(value: Any) -> bool:
+    # int(value) would silently truncate fractions and throw on NaN/inf.
+    return type(value) is int and value == 0
+
+
+def _reject_nonfinite(value: str) -> None:
+    raise ValueError(f"invalid JSON number {value}")
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
+
+
+def _ledger_findings(ledger_path: Path, *, allow_effective: bool) -> list[str]:
+    findings: list[str] = []
+    line_no = 0
+    try:
+        with ledger_path.open("rb") as ledger:
+            for line_no, line in enumerate(ledger, 1):
+                event = json.loads(
+                    line.decode("utf-8"),
+                    parse_constant=_reject_nonfinite,
+                    object_pairs_hook=_unique_fields,
+                )
+                if not isinstance(event, dict):
+                    raise ValueError("expected event object")
+                # Python uses state and detail, Blood uses event and flat counters.
+                state = event.get("state", event.get("event"))
+                if not isinstance(state, str) or state not in _LEDGER_STATES:
+                    raise ValueError("invalid state or event")
+                if event.get("event", state) != state:
+                    raise ValueError("conflicting state and event")
+                if state == "effective" and not allow_effective:
+                    findings.append(f"line {line_no}: emitted 'effective' event")
+                detail = event.get("detail", {})
+                if not isinstance(detail, dict):
+                    raise ValueError("invalid event detail")
+                for fields in (event, detail):
+                    for key in _SAVINGS_FIELDS:
+                        if key in fields and not _is_zero_counter(fields[key]):
+                            findings.append(f"line {line_no}: {key}={fields[key]!r} (expected 0)")
+    except FileNotFoundError:
+        # A dry run can legitimately leave no ledger at all.
+        return []
+    except (OSError, ValueError, RecursionError) as exc:
+        findings.append(f"malformed or unreadable ledger at line {line_no}: {exc}")
+    return findings
 
 
 def _invoke_runtime_factory(
@@ -138,10 +180,26 @@ def _invoke_runtime_factory(
 
 
 def _specimen_specs() -> list[tuple[str, list[SmartScriptStep] | None, dict[str, Any], bool]]:
-    """Return the 5 adversarial null-work specimens.
+    """Return the adversarial null-work and skipped-baseline specimens.
 
     Each tuple is ``(specimen_name, steps_or_none_for_missing, inputs, dry_run)``.
     """
+    def skipped_step(index: int) -> SmartScriptStep:
+        return SmartScriptStep(
+            step_index=index,
+            step_kind="shell",
+            modality="cli",
+            action="skipped_step",
+            params={"argv": [sys.executable, "-c", "raise SystemExit(1)"]},
+            when=SkillCondition(
+                name="skip_guard",
+                field_path="inputs.mode",
+                operator="equals",
+                expected="run",
+            ),
+            avg_tokens_used=250,
+        )
+
     return [
         (
             "dry_run_valid",
@@ -166,22 +224,7 @@ def _specimen_specs() -> list[tuple[str, list[SmartScriptStep] | None, dict[str,
         ),
         (
             "all_skipped_when",
-            [
-                SmartScriptStep(
-                    step_index=0,
-                    step_kind="shell",
-                    modality="cli",
-                    action="skipped_step",
-                    params={"argv": [sys.executable, "-c", "print('should_not_run')"]},
-                    when=SkillCondition(
-                        name="skip_guard",
-                        field_path="inputs.mode",
-                        operator="equals",
-                        expected="run",
-                    ),
-                    avg_tokens_used=250,
-                )
-            ],
+            [skipped_step(0)],
             {"mode": "skip"},
             False,
         ),
@@ -210,11 +253,43 @@ def _specimen_specs() -> list[tuple[str, list[SmartScriptStep] | None, dict[str,
             False,
         ),
         (
+            "wrapped_noop",
+            [
+                SmartScriptStep(
+                    step_index=0,
+                    step_kind="shell",
+                    modality="cli",
+                    action="run_python",
+                    params={"argv": [sys.executable, "-c", "pass"]},
+                    avg_tokens_used=200,
+                )
+            ],
+            {},
+            False,
+        ),
+        (
+            "skipped_baseline",
+            [
+                SmartScriptStep(
+                    step_index=0,
+                    step_kind="shell",
+                    modality="cli",
+                    action="read_cwd",
+                    params={"argv": [sys.executable, "-c", "import os; print(os.getcwd())"]},
+                    avg_tokens_used=0,
+                ),
+                skipped_step(1),
+            ],
+            {"mode": "skip"},
+            False,
+        ),
+        (
             "missing_skill",
             None,
             {},
             False,
         ),
+        ("dry_run_missing", None, {}, True),
     ]
 
 
@@ -241,28 +316,31 @@ def _run_specimens(
         )
         receipt = runtime.run(skill_id, inputs, dry_run=dry_run)
 
-        effective_events = _count_effective_events(ledger_path)
-        if effective_events > 0:
-            evidence.append(
-                f"{name}: emitted {effective_events} 'effective' event(s) in capability_ledger.jsonl"
-            )
+        mixed = name == "skipped_baseline"
+        if mixed and hasattr(receipt, "step_outputs"):
+            outputs = receipt.step_outputs
+            if not (
+                getattr(receipt, "success", False)
+                and isinstance(outputs, list)
+                and len(outputs) == 2
+                and all(isinstance(step, dict) for step in outputs)
+                and outputs[0].get("succeeded")
+                and not outputs[0].get("skipped")
+                and outputs[1].get("skipped")
+            ):
+                evidence.append(f"{name}: expected one live success followed by one skip")
+        for finding in _ledger_findings(ledger_path, allow_effective=mixed):
+            evidence.append(f"{name}: capability_ledger.jsonl {finding}")
 
-        tokens_saved_est = int(getattr(receipt, "tokens_saved_est", 0) or 0)
-        if tokens_saved_est != 0:
-            evidence.append(
-                f"{name}: receipt.tokens_saved_est={tokens_saved_est} (expected 0)"
-            )
-
-        baseline_saved = int(getattr(receipt, "baseline_tokens_saved", 0) or 0)
-        if baseline_saved != 0:
-            evidence.append(
-                f"{name}: receipt.baseline_tokens_saved={baseline_saved} (expected 0)"
-            )
+        for key in _SAVINGS_FIELDS:
+            value = getattr(receipt, key, 0)
+            if not _is_zero_counter(value):
+                evidence.append(f"{name}: receipt.{key}={value!r} (expected 0)")
 
         if dry_run:
             stats = runtime.get_stats()
-            total_runs = int(stats.get("total_runs", 0) or 0)
-            if total_runs != 0:
+            total_runs = stats.get("total_runs")
+            if not _is_zero_counter(total_runs):
                 evidence.append(
                     f"{name}: dry_run recorded get_stats()['total_runs']={total_runs} (expected 0)"
                 )
@@ -299,7 +377,7 @@ def probe_custom_runtime(
     *,
     work_dir: Path | str | None = None,
 ) -> FalsificationDiff:
-    """Run all 5 adversarial null-work specimens against ``runtime_factory``."""
+    """Run the adversarial specimens against ``runtime_factory``."""
     if work_dir is not None:
         base = Path(work_dir)
         base.mkdir(parents=True, exist_ok=True)
@@ -317,7 +395,7 @@ def run_null_work_probe(work_dir: Path | str | None = None) -> FalsificationDiff
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.epistemic.null_work_probe",
-        description="Run the 5-specimen Null-Work Counterexample Gate.",
+        description="Run the Null-Work Counterexample Gate.",
     )
     parser.add_argument(
         "--work-dir",

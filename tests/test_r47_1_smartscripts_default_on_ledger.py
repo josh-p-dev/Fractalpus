@@ -7,22 +7,30 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import fractalpus.capability_discovery as capability_discovery
+import fractalpus.smartscripts.runtime as runtime_module
 from fractalpus.smartscripts import (
+    RepairProposal,
+    SelfHealingEngine,
     SmartScriptManifest,
     SmartScriptRuntime,
     SmartScriptStep,
+    get_skill_status,
+    retire_skill,
 )
 from fractalpus.smartscripts.compiler import (
     _write_version_artifacts,
     generate_script_source,
 )
+from fractalpus.smartscripts.healer import _get_health_lock
 from fractalpus.smartscripts.ledger_bridge import (
     SAVINGS_PRICING_BASIS,
     record_execution_outcome,
@@ -344,6 +352,151 @@ def test_ledger_savings_respect_explicit_values_and_ignore_placeholders(
 # ---------------------------------------------------------------------------
 # 3. Failed, dry_run, and synthetic_test runs NEVER increment effective/savings
 # ---------------------------------------------------------------------------
+
+
+def test_failed_dry_runs_preserve_identity_and_skip_stats_and_ledger(tmp_path: Path) -> None:
+    store = tmp_path / ".ops" / "smartscripts"
+    ledger = tmp_path / ".ops" / "capability_ledger.jsonl"
+    runtime = SmartScriptRuntime(store, ledger_path=ledger)
+    step = SmartScriptStep(0, "python_callable", "python", "compute", avg_tokens_used=200)
+    _materialize_custom_skill(store, "disabled", [step], enabled=False)
+    _materialize_custom_skill(store, "blocked", [step], health_state="quarantined")
+    _materialize_custom_skill(store, "synthetic", [step], provenance=PROVENANCE_SYNTHETIC)
+    _, script, _ = _materialize_custom_skill(store, "modified", [step])
+    script.write_text("raise RuntimeError()", encoding="utf-8")
+    step.params = {"key": "{{inputs.missing}}"}
+    _materialize_custom_skill(store, "template", [step])
+    for skill_id, reason in (
+        ("missing", "load_failed"), ("disabled", "skill_disabled"),
+        ("blocked", "health_quarantined"), ("synthetic", "synthetic_provenance_rejected"),
+        ("modified", "integrity_failed"), ("template", "template_render_failed"),
+    ):
+        receipt = runtime.run(skill_id, {}, dry_run=True)
+        assert not receipt.success and receipt.fallback_reason == reason
+        assert receipt.execution_mode == receipt.hit_or_miss == "dry_run"
+        assert not receipt.fallback_to_system2
+        assert receipt.tokens_saved_est == receipt.baseline_tokens_saved == 0
+    assert len(_read_jsonl(store / "exec_receipts.jsonl")) == 6
+    assert runtime.get_stats()["total_runs"] == 0
+    assert _read_jsonl(ledger) == []
+
+
+@pytest.mark.parametrize("source", ["health.json", "active.json"])
+@pytest.mark.parametrize("state", ["retired", "quarantined"])
+def test_either_state_file_can_veto_dispatch_and_recovery(
+    tmp_path: Path, source: str, state: str,
+) -> None:
+    store = tmp_path / ".ops" / "smartscripts"
+    skill = store / "guarded"
+    calls = []
+    step = SmartScriptStep(0, "python_callable", "python", "compute", avg_tokens_used=200)
+    _materialize_custom_skill(store, skill.name, [step], health_state="degraded")
+    path = skill / source
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["health_state"] = state
+    path.write_text(json.dumps(data), encoding="utf-8")
+    runtime = SmartScriptRuntime(store, callable_registry={"compute": lambda: calls.append(1)})
+    receipt = runtime.run(skill.name, {})
+    assert not receipt.success and receipt.fallback_reason == f"health_{state}"
+    assert receipt.tokens_saved_est == 0 and calls == []
+    assert not runtime._update_health_on_success(skill.name, 1)
+    assert get_skill_status(skill.name, store_dir=store)["health_state"] == state
+    assert json.loads(path.read_text(encoding="utf-8")) == data
+
+
+def test_retirement_stops_retries_before_redispatch(tmp_path: Path) -> None:
+    store = tmp_path / ".ops" / "smartscripts"
+    step = SmartScriptStep(0, "python_callable", "python", "compute", retry_max=1, retry_backoff_s=0)
+    _materialize_custom_skill(store, "retrying", [step])
+    calls = []
+
+    def compute() -> dict[str, int]:
+        calls.append(1)
+        retire_skill("retrying", store_dir=store)
+        return {"exit_code": 1}
+
+    runtime = SmartScriptRuntime(store, callable_registry={"compute": compute})
+    receipt = runtime.run("retrying", {})
+    assert calls == [1] and receipt.fallback_reason == "health_retired"
+    assert receipt.tokens_saved_est == 0 and receipt.step_outputs[0]["attempts"] == 1
+
+
+def test_stale_version_cannot_clear_or_degrade_new_active_version(tmp_path: Path) -> None:
+    store = tmp_path / ".ops" / "smartscripts"
+    skill = store / "upgraded"
+    step = SmartScriptStep(0, "python_callable", "python", "compute")
+    _materialize_custom_skill(store, skill.name, [step])
+    _materialize_custom_skill(store, skill.name, [step], version=2, health_state="degraded")
+    health, active = skill / "health.json", skill / "active.json"
+    before = (health.read_bytes(), active.read_bytes())
+    runtime = SmartScriptRuntime(store)
+    assert not runtime._update_health_on_success(skill.name, 1)
+    runtime._update_health_on_failure(skill.name, 1, "stale failure")
+    assert (health.read_bytes(), active.read_bytes()) == before
+
+
+@pytest.mark.parametrize("retire_at", ["failure", "repair"])
+def test_retirement_during_heal_blocks_replay_or_activation(tmp_path: Path, retire_at: str) -> None:
+    store = tmp_path / ".ops" / "smartscripts"
+    step = SmartScriptStep(0, "python_callable", "python", "compute", avg_tokens_used=200)
+    _materialize_custom_skill(store, "healing", [step])
+    calls = []
+
+    def compute() -> dict[str, Any]:
+        phase = "repair" if calls else "failure"
+        calls.append(phase)
+        if phase == retire_at:
+            retire_skill("healing", store_dir=store)
+        if phase == "failure":
+            return {"exit_code": 1, "succeeded": False, "error_message": "broken"}
+        return {"outputs": {"value": 1}}
+
+    healer = SelfHealingEngine(repair_callback=lambda ctx, manifest: RepairProposal(step, "retry", {}))
+    runtime = SmartScriptRuntime(store, callable_registry={"compute": compute}, healer=healer)
+    receipt = runtime.run("healing", {}, auto_heal=True)
+    assert calls == (["failure"] if retire_at == "failure" else ["failure", "repair"])
+    assert receipt.fallback_reason == "health_retired" and receipt.tokens_saved_est == 0
+    status = get_skill_status("healing", store_dir=store)
+    assert status["health_state"] == "retired" and status["versions"] == [1]
+
+
+def test_retirement_serializes_with_recovery_and_survives_late_healer_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = tmp_path / ".ops" / "smartscripts"
+    skill = store / "racing"
+    step = SmartScriptStep(0, "python_callable", "python", "compute")
+    _materialize_custom_skill(store, skill.name, [step], health_state="degraded")
+    runtime = SmartScriptRuntime(store)
+    first_write = threading.Event()
+    retiring = threading.Event()
+    write = runtime_module._atomic_write_json
+
+    def checked_write(path: Path, payload: dict[str, Any]) -> None:
+        if path == skill / "health.json" and payload["health_state"] == "healthy":
+            assert _get_health_lock(skill).locked()
+            first_write.set()
+            assert retiring.wait(timeout=5)
+        write(path, payload)
+
+    def retire() -> dict[str, Any]:
+        assert first_write.wait(timeout=5)
+        retiring.set()
+        return retire_skill(skill.name, store_dir=store, reason="operator")
+
+    monkeypatch.setattr(runtime_module, "_atomic_write_json", checked_write)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(retire)
+        assert runtime._update_health_on_success(skill.name, 1)
+        assert result.result(timeout=5)["retired"]
+    healer = SelfHealingEngine()
+    healer._reset_health(skill, skill.name, 1)
+    healer._record_failure(skill, skill.name, 1, "late failure")
+    assert not runtime._update_health_on_success(skill.name, 1)
+    runtime._update_health_on_failure(skill.name, 1, "late failure")
+    for path in (skill / "health.json", skill / "active.json"):
+        assert json.loads(path.read_text(encoding="utf-8"))["health_state"] == "retired"
+    assert runtime.run(skill.name, {}).fallback_reason == "health_retired"
 
 
 def test_failed_dry_run_and_synthetic_never_increment_effective_or_savings(

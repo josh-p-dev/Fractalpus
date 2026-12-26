@@ -9,10 +9,12 @@ telemetry persistence.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Callable, Sequence
 import contextvars
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -45,8 +47,7 @@ _DEFAULT_HOT_PATHS: dict[str, tuple[str, ...]] = {
         "fractalpus-native/bus_comms/main.blood",
     ),
     "T-P0-BLOOD-UNSCOPED-DB": (
-        "scripts/verify_blood.py",
-        "scripts/build_native.py",
+        "fractalpus-native/toolchain/bootstrap_blood.py",
     ),
     "T-P0-BASH-SECRET-BYPASS": (
         "fractalpus/smartscripts/runtime.py",
@@ -65,14 +66,16 @@ _DEFAULT_HOT_PATHS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+_SUFFIXES = {
+    "T-P0-NULL-WORK-DRY-RUN": frozenset({".py", ".blood"}),
+    "T-P0-BLOOD-RANDOM-FIXED-PROD": frozenset({".blood"}),
+    "T-P0-BLOOD-UNSCOPED-DB": frozenset({".py", ".sh", ".ps1", ".yml", ".yaml"}),
+    "T-P0-BASH-SECRET-BYPASS": frozenset({".py", ".blood", ".sh", ".ps1"}),
+    "T-P0-MCP-PATH-TRAVERSAL": frozenset({".py", ".blood"}),
+    "T-P0-MISSING-REPO-FAKE-CREDITS": frozenset({".py", ".blood"}),
+}
+
 # Precompiled patterns for <5ms probe execution.
-_PY_MAX_ONE_TOKENS_RE = re.compile(
-    r"\b(?:tokens_saved_est|baseline_tokens_saved)\s*=\s*max\(\s*1\s*,"
-)
-_PY_DRY_RUN_MODE_RE = re.compile(r'execution_mode\s*=\s*["\']dry_run["\']')
-_PY_NONZERO_TOKENS_RE = re.compile(
-    r"\b(?:tokens_saved_est|baseline_tokens_saved)\s*=\s*(?!0\b)([A-Za-z_][A-Za-z0-9_]*|[1-9][0-9]*)"
-)
 _BLOOD_TOKENS_SAVED_INC_RE = re.compile(r"\btokens_saved\s*\+=")
 _BLOOD_IF_DRY_RUN_RE = re.compile(r"\bif\s+(?:\(\s*)?dry_run\b")
 _BLOOD_EFFECTIVE_NO_DRY_RE = re.compile(
@@ -86,7 +89,7 @@ _BLOOD_BENCH_FN_RE = re.compile(r"\bfn\s+cmd_bench\b")
 
 _BLOOD_CLI_CMD_RE = re.compile(r"\bblood\s+(?:check|lint|test|build)\b")
 _BLOOD_CLI_ARGV_RE = re.compile(
-    r'["\']blood["\']\s*,\s*["\'](?:check|lint|test|build)["\']'
+    r'(?:["\']blood(?:\.exe)?["\']|\bblood_bin|\bresolved_bin)\s*,\s*["\'](?:check|lint|test|build)["\']'
 )
 
 _SECRET_TOKEN_RE = re.compile(
@@ -185,6 +188,7 @@ class TabletSuiteReport:
     blocked_p0: int
     expired: int
     diffs: list[FalsificationDiff]
+    errors: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -196,6 +200,7 @@ class TabletSuiteReport:
             "blocked_p0": self.blocked_p0,
             "expired": self.expired,
             "diffs": [d.to_dict() for d in self.diffs],
+            "errors": list(self.errors),
         }
 
 
@@ -214,62 +219,65 @@ def _parse_utc(ts: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def _display_rel(path: Path, repo_root: Path) -> str:
-    try:
-        return path.relative_to(repo_root).as_posix()
-    except ValueError:
-        try:
-            return path.resolve().relative_to(repo_root.resolve()).as_posix()
-        except ValueError:
-            return path.as_posix()
-
-
-def _resolve_targets(
-    repo_root: Path,
-    tablet_id: str,
-    target_paths: Sequence[Path] | None,
-    suffixes: frozenset[str] | None = None,
-) -> list[Path]:
-    if target_paths is not None:
-        resolved: list[Path] = []
-        for raw in target_paths:
-            p = raw if raw.is_absolute() else repo_root / raw
-            if (suffixes is None or p.suffix.lower() in suffixes) and p.is_file():
-                resolved.append(p)
-        return resolved
-
-    defaults = _DEFAULT_HOT_PATHS.get(tablet_id, ())
-    resolved = []
-    for rel in defaults:
-        p = repo_root / rel
-        if (suffixes is None or p.suffix.lower() in suffixes) and p.is_file():
-            resolved.append(p)
-    return resolved
-
-
-_RUN_FILE_CACHE: contextvars.ContextVar[dict[Path, tuple[str, list[str]]] | None] = (
-    contextvars.ContextVar("_arrival_tablets_file_cache", default=None)
+_Sources = tuple[tuple[Path, str], ...]
+_Result = tuple[TabletVerdict, list[str]]
+_Probe = Callable[[Path, Sequence[Path] | None], _Result]
+_Scanner = Callable[[_Sources], _Result]
+_RUN_FILE_CACHE: contextvars.ContextVar[dict[Path, bytes] | None] = contextvars.ContextVar(
+    "_arrival_tablets_file_cache", default=None
 )
 
 
-def _read_text_and_lines_fast(path: Path) -> tuple[str, list[str]]:
+def _eligible(tablet_id: str, rel: Path) -> bool:
+    if tablet_id not in _SUFFIXES:
+        return True  # custom probe
+    if rel.suffix.lower() not in _SUFFIXES[tablet_id]:
+        return False
+    if tablet_id == "T-P0-BLOOD-RANDOM-FIXED-PROD":
+        return not _is_blood_excluded_path(rel.as_posix())
+    return not _is_self_guard_file(rel)
+
+
+def _read_source(path: Path) -> bytes:
     cache = _RUN_FILE_CACHE.get()
-    if cache is not None:
-        cached = cache.get(path)
-        if cached is not None:
-            return cached
-    try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        text = ""
-    pair = (text, text.splitlines())
-    if cache is not None:
-        cache[path] = pair
-    return pair
+    if cache is None:
+        return path.read_bytes()
+    if path not in cache:
+        cache[path] = path.read_bytes()
+    return cache[path]
 
 
-def _read_lines_fast(path: Path) -> list[str]:
-    return _read_text_and_lines_fast(path)[1]
+def _file_probe(tablet_id: str) -> Callable[[_Scanner], _Probe]:
+    """Cache only deterministic analysis, keyed by paths and actual source content."""
+
+    def decorate(scan: _Scanner) -> _Probe:
+        @lru_cache(maxsize=8)
+        def cached(files: tuple[tuple[Path, bytes], ...]) -> _Result:
+            return scan(tuple((path, data.decode("utf-8-sig")) for path, data in files))
+
+        def probe(root: Path, targets: Sequence[Path] | None) -> _Result:
+            paths = targets if targets is not None else _DEFAULT_HOT_PATHS[tablet_id]
+            sources = []
+            try:
+                if targets is not None:
+                    root = root.resolve(strict=True)
+                for target in paths:
+                    path = root / target
+                    if targets is not None:
+                        path = path.resolve(strict=True)
+                    rel = path.relative_to(root)
+                    if _eligible(tablet_id, rel):
+                        sources.append((rel, _read_source(path)))
+                if not sources:
+                    return "BLOCKED_P0", ["No eligible source files"]
+                verdict, evidence = cached(tuple(sources))
+                return verdict, list(evidence)
+            except (OSError, SyntaxError, ValueError, RecursionError) as exc:
+                return "BLOCKED_P0", [f"Cannot inspect source: {exc}"]
+
+        return probe
+
+    return decorate
 
 
 def _is_comment(line: str, suffix: str) -> bool:
@@ -296,12 +304,16 @@ def _is_blood_excluded_path(rel_posix: str) -> bool:
     return False
 
 
+def _counter(value: object) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
 def _load_stats(stats_path: Path | None) -> dict[str, dict[str, int]]:
     if stats_path is None or not stats_path.is_file():
         return {}
     try:
         raw = json.loads(stats_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
     if not isinstance(raw, dict):
         return {}
@@ -309,8 +321,8 @@ def _load_stats(stats_path: Path | None) -> dict[str, dict[str, int]]:
     for key, val in raw.items():
         if isinstance(key, str) and isinstance(val, dict):
             parsed[key] = {
-                "firing_count": int(val.get("firing_count", 0) or 0),
-                "prevented_count": int(val.get("prevented_count", 0) or 0),
+                "firing_count": _counter(val.get("firing_count")),
+                "prevented_count": _counter(val.get("prevented_count")),
             }
     return parsed
 
@@ -336,7 +348,7 @@ def _save_stats(stats_path: Path, stats: dict[str, dict[str, int]]) -> None:
 
 
 def _aggregate_verdict(diffs: Sequence[FalsificationDiff]) -> TabletVerdict:
-    if any(d.verdict == "BLOCKED_P0" for d in diffs):
+    if not diffs or any(d.expired or d.verdict == "BLOCKED_P0" for d in diffs):
         return "BLOCKED_P0"
     if any(d.verdict == "FALSIFIED" for d in diffs):
         return "FALSIFIED"
@@ -348,48 +360,71 @@ def _aggregate_verdict(diffs: Sequence[FalsificationDiff]) -> TabletVerdict:
 # ---------------------------------------------------------------------------
 
 
-def _probe_null_work_dry_run(
-    repo_root: Path, target_paths: Sequence[Path] | None
-) -> tuple[TabletVerdict, list[str]]:
-    files = _resolve_targets(
-        repo_root,
-        "T-P0-NULL-WORK-DRY-RUN",
-        target_paths,
-        frozenset({".py", ".blood"}),
-    )
-    evidence: list[str] = []
-    for fpath in files:
-        if _is_self_guard_file(fpath):
+@lru_cache(maxsize=4)
+def _python_tree(text: str) -> ast.Module:
+    return ast.parse(text)
+
+
+def _name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Subscript):
+        return _name(node.slice)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _python_null_work(text: str, rel: str) -> list[str]:
+    evidence = []
+    dry_nodes: set[ast.AST] = set()
+    for node in ast.walk(_python_tree(text)):
+        if isinstance(node, ast.If) and _name(node.test) == "dry_run":
+            dry_nodes.update(n for stmt in node.body for n in ast.walk(stmt))
             continue
-        rel = _display_rel(fpath, repo_root)
+        if isinstance(node, ast.Call):
+            fields = {kw.arg: kw.value for kw in node.keywords}
+        elif isinstance(node, ast.Dict):
+            fields = {_name(k): v for k, v in zip(node.keys, node.values) if k}
+        elif isinstance(node, ast.Assign):
+            fields = {_name(t): node.value for t in node.targets}
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            fields = {_name(node.target): node.value}
+        else:
+            continue
+        dry = node in dry_nodes or any(
+            isinstance(fields.get(key), ast.Constant) and fields[key].value == marker
+            for key, marker in (("execution_mode", "dry_run"), ("hit_or_miss", "dry_run"), ("dry_run", True))
+        )
+        for key in ("tokens_saved_est", "baseline_tokens_saved", "tokens_saved"):
+            value = fields.get(key)
+            if value is None:
+                continue
+            if (isinstance(value, ast.Call) and _name(value.func) == "max"
+                    and value.args and isinstance(value.args[0], ast.Constant)
+                    and value.args[0].value == 1):
+                evidence.append(f"{rel}:{value.lineno}: fabricated {key} via max(1, ...)")
+            if dry and not (isinstance(value, ast.Constant) and value.value == 0):
+                evidence.append(f"{rel}:{value.lineno}: dry_run receipt assigns non-zero {key}")
+            if len(evidence) >= _MAX_EVIDENCE_PER_TABLET:
+                return evidence
+    return evidence
+
+
+@_file_probe("T-P0-NULL-WORK-DRY-RUN")
+def _probe_null_work_dry_run(files: _Sources) -> _Result:
+    evidence: list[str] = []
+    for fpath, text in files:
+        rel = fpath.as_posix()
         suffix = fpath.suffix.lower()
-        text, lines = _read_text_and_lines_fast(fpath)
+        lines = text.splitlines()
 
         if suffix == ".py":
             if "tokens_saved" not in text and "dry_run" not in text:
                 continue
-            for idx, line in enumerate(lines, start=1):
-                if "tokens_saved" not in line and "dry_run" not in line:
-                    continue
-                if _is_comment(line, suffix):
-                    continue
-                if _PY_MAX_ONE_TOKENS_RE.search(line):
-                    evidence.append(
-                        f"{rel}:{idx}: fabricated tokens_saved via max(1, ...): {line.strip()}"
-                    )
-                if _PY_DRY_RUN_MODE_RE.search(line):
-                    window_end = min(len(lines), idx + 25)
-                    for j in range(idx, window_end):
-                        wline = lines[j]
-                        if _is_comment(wline, suffix):
-                            continue
-                        if _PY_NONZERO_TOKENS_RE.search(wline):
-                            evidence.append(
-                                f"{rel}:{j + 1}: dry_run receipt assigns non-zero tokens_saved: {wline.strip()}"
-                            )
-                            break
-                        if wline.strip() == ")":
-                            break
+            evidence.extend(_python_null_work(text, rel))
         elif suffix == ".blood":
             if "tokens_saved" not in text and "effective" not in text:
                 continue
@@ -452,21 +487,12 @@ def _probe_null_work_dry_run(
     return "CONFIRMED", []
 
 
-def _probe_blood_random_fixed_prod(
-    repo_root: Path, target_paths: Sequence[Path] | None
-) -> tuple[TabletVerdict, list[str]]:
-    files = _resolve_targets(
-        repo_root,
-        "T-P0-BLOOD-RANDOM-FIXED-PROD",
-        target_paths,
-        frozenset({".blood"}),
-    )
+@_file_probe("T-P0-BLOOD-RANDOM-FIXED-PROD")
+def _probe_blood_random_fixed_prod(files: _Sources) -> _Result:
     evidence: list[str] = []
-    for fpath in files:
-        rel = _display_rel(fpath, repo_root)
-        if _is_blood_excluded_path(rel):
-            continue
-        text, lines = _read_text_and_lines_fast(fpath)
+    for fpath, text in files:
+        rel = fpath.as_posix()
+        lines = text.splitlines()
         if "Random.Fixed" not in text:
             continue
         brace_depth = 0
@@ -500,26 +526,17 @@ def _probe_blood_random_fixed_prod(
     return "CONFIRMED", []
 
 
-def _probe_blood_unscoped_db(
-    repo_root: Path, target_paths: Sequence[Path] | None
-) -> tuple[TabletVerdict, list[str]]:
-    files = _resolve_targets(
-        repo_root,
-        "T-P0-BLOOD-UNSCOPED-DB",
-        target_paths,
-        frozenset({".py", ".sh", ".ps1", ".yml", ".yaml"}),
-    )
+@_file_probe("T-P0-BLOOD-UNSCOPED-DB")
+def _probe_blood_unscoped_db(files: _Sources) -> _Result:
     evidence: list[str] = []
-    for fpath in files:
-        if _is_self_guard_file(fpath):
-            continue
-        rel = _display_rel(fpath, repo_root)
+    for fpath, text in files:
+        rel = fpath.as_posix()
         suffix = fpath.suffix.lower()
-        text, lines = _read_text_and_lines_fast(fpath)
+        lines = text.splitlines()
         if "blood" not in text:
             continue
         for idx, line in enumerate(lines, start=1):
-            if "blood" not in line or _is_comment(line, suffix):
+            if ("blood" not in line and "resolved_bin" not in line) or _is_comment(line, suffix):
                 continue
             if _BLOOD_CLI_ARGV_RE.search(line):
                 window = "\n".join(lines[idx - 1 : min(len(lines), idx + 8)])
@@ -551,22 +568,13 @@ def _probe_blood_unscoped_db(
     return "CONFIRMED", []
 
 
-def _probe_bash_secret_bypass(
-    repo_root: Path, target_paths: Sequence[Path] | None
-) -> tuple[TabletVerdict, list[str]]:
-    files = _resolve_targets(
-        repo_root,
-        "T-P0-BASH-SECRET-BYPASS",
-        target_paths,
-        frozenset({".py", ".blood", ".sh", ".ps1"}),
-    )
+@_file_probe("T-P0-BASH-SECRET-BYPASS")
+def _probe_bash_secret_bypass(files: _Sources) -> _Result:
     evidence: list[str] = []
-    for fpath in files:
-        if _is_self_guard_file(fpath):
-            continue
-        rel = _display_rel(fpath, repo_root)
+    for fpath, text in files:
+        rel = fpath.as_posix()
         suffix = fpath.suffix.lower()
-        text, lines = _read_text_and_lines_fast(fpath)
+        lines = text.splitlines()
         text_low = text.lower()
         has_secret_candidate = any(
             tok in text_low
@@ -618,22 +626,78 @@ def _probe_bash_secret_bypass(
     return "CONFIRMED", []
 
 
-def _probe_mcp_path_traversal(
-    repo_root: Path, target_paths: Sequence[Path] | None
-) -> tuple[TabletVerdict, list[str]]:
-    files = _resolve_targets(
-        repo_root,
-        "T-P0-MCP-PATH-TRAVERSAL",
-        target_paths,
-        frozenset({".py", ".blood"}),
-    )
-    evidence: list[str] = []
-    for fpath in files:
-        if _is_self_guard_file(fpath):
+_PATH_ROOTS = {"store_dir", "repo_root", "base_dir", "skills_dir", "root"}
+_PATH_INPUTS = {"skill_id", "rel_path", "user_path", "path_arg", "candidate", "name", "subpath"}
+
+
+def _joined_input(node: ast.AST) -> str | None:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        if _name(node.left) in _PATH_ROOTS and _name(node.right) in _PATH_INPUTS:
+            return _name(node.right)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if node.func.attr == "join" and _name(node.func.value) == "path":
+            return next((_name(arg) for arg in node.args if _name(arg) in _PATH_INPUTS), None)
+    return None
+
+
+def _rejects_path(stmt: ast.stmt, name: str) -> bool:
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        call = stmt.value
+        if _name(call.func) == "validate_safe_repo_path":
+            return any(_name(arg) == name for arg in call.args)
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "relative_to":
+            return _name(call.func.value) == name
+    if not isinstance(stmt, ast.If) or not any(isinstance(s, (ast.Raise, ast.Return)) for s in stmt.body):
+        return False
+    for test in ast.walk(stmt.test):
+        if (isinstance(test, ast.Compare) and _name(test.left) == ".."
+                and isinstance(test.ops[0], (ast.In, ast.Eq))
+                and any(_name(n) == name for n in ast.walk(test.comparators[0]))):
+            return True
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            call = test.operand
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "is_relative_to" and _name(call.func.value) == name):
+                return True
+    return False
+
+
+def _python_traversal(text: str, rel: str) -> list[str]:
+    tree = _python_tree(text)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    evidence = []
+    for node in parents:
+        name = _joined_input(node)
+        if not name:
             continue
-        rel = _display_rel(fpath, repo_root)
+        # Only executable guards in the same statement block can protect the join.
+        stmt = node
+        while not isinstance(stmt, ast.stmt):
+            stmt = parents[stmt]
+        block = next(
+            body for _, body in ast.iter_fields(parents[stmt])
+            if isinstance(body, list) and stmt in body
+        )
+        index = block.index(stmt)
+        if any(_rejects_path(s, name) for s in block[:index]):
+            continue
+        if isinstance(stmt, ast.Assign) and index + 1 < len(block):
+            result = _name(stmt.targets[0])
+            if result and _rejects_path(block[index + 1], result):
+                continue
+        evidence.append(f"{rel}:{node.lineno}: path join without containment guard: {ast.unparse(node)}")
+        if len(evidence) >= _MAX_EVIDENCE_PER_TABLET:
+            break
+    return evidence
+
+
+@_file_probe("T-P0-MCP-PATH-TRAVERSAL")
+def _probe_mcp_path_traversal(files: _Sources) -> _Result:
+    evidence: list[str] = []
+    for fpath, text in files:
+        rel = fpath.as_posix()
         suffix = fpath.suffix.lower()
-        text, lines = _read_text_and_lines_fast(fpath)
+        lines = text.splitlines()
         if not lines:
             continue
         if "/" not in text and "os.path.join" not in text:
@@ -641,6 +705,11 @@ def _probe_mcp_path_traversal(
         if not any(
             k in text for k in ("skill_id", "rel_path", "user_path", "path_arg", "candidate", "subpath", "name")
         ):
+            continue
+        if suffix == ".py":
+            evidence.extend(_python_traversal(text, rel))
+            if len(evidence) >= _MAX_EVIDENCE_PER_TABLET:
+                return "BLOCKED_P0", evidence[:_MAX_EVIDENCE_PER_TABLET]
             continue
         # Segment into enclosing function spans lazily only when a join actually hits.
         fn_starts: list[int] | None = None
@@ -676,22 +745,13 @@ def _probe_mcp_path_traversal(
     return "CONFIRMED", []
 
 
-def _probe_missing_repo_fake_credits(
-    repo_root: Path, target_paths: Sequence[Path] | None
-) -> tuple[TabletVerdict, list[str]]:
-    files = _resolve_targets(
-        repo_root,
-        "T-P0-MISSING-REPO-FAKE-CREDITS",
-        target_paths,
-        frozenset({".py", ".blood"}),
-    )
+@_file_probe("T-P0-MISSING-REPO-FAKE-CREDITS")
+def _probe_missing_repo_fake_credits(files: _Sources) -> _Result:
     evidence: list[str] = []
-    for fpath in files:
-        if _is_self_guard_file(fpath):
-            continue
-        rel = _display_rel(fpath, repo_root)
+    for fpath, text in files:
+        rel = fpath.as_posix()
         suffix = fpath.suffix.lower()
-        text, lines = _read_text_and_lines_fast(fpath)
+        lines = text.splitlines()
         if "effective" not in text and "tokens_saved" not in text:
             continue
         for idx, line in enumerate(lines, start=1):
@@ -825,13 +885,46 @@ def run_arrival_tablets(
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
 
-    norm_targets: list[Path] | None = (
-        [Path(p) for p in target_paths] if target_paths is not None else None
-    )
+    norm_targets: list[Path] | None = None
+    errors: list[str] = []
     selected_ids = set(tablet_ids) if tablet_ids is not None else None
     active_tablets = list(tablets) if tablets is not None else default_arrival_tablets()
     if selected_ids is not None:
+        unknown = selected_ids.difference(t.tablet_id for t in active_tablets)
+        if unknown:
+            errors.append(f"Unknown tablet IDs: {', '.join(sorted(unknown))}")
         active_tablets = [t for t in active_tablets if t.tablet_id in selected_ids]
+    if not active_tablets:
+        errors.append("No tablets selected")
+
+    if target_paths is not None:
+        norm_targets = []
+        try:
+            root = root.resolve(strict=True)
+            for raw in target_paths:
+                path = (root / raw).resolve(strict=True)
+                if not path.is_relative_to(root) or not path.is_file():
+                    errors.append(f"Expected a file inside {root}: {raw}")
+                else:
+                    norm_targets.append(path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"Cannot resolve target: {exc}")
+        if not target_paths:
+            errors.append("No files supplied")
+        if selected_ids is None:
+            active_tablets = [
+                t for t in active_tablets
+                if any(_eligible(t.tablet_id, path.relative_to(root)) for path in norm_targets)
+            ]
+            if not active_tablets:
+                errors.append("No eligible checks for these files")
+
+    if errors:
+        return TabletSuiteReport(
+            verdict="BLOCKED_P0", total_elapsed_ms=(time.perf_counter() - suite_start) * 1000,
+            checked=0, confirmed=0, falsified=0, blocked_p0=0, expired=0, diffs=[],
+            errors=tuple(errors),
+        )
 
     stats_file = Path(stats_path) if stats_path is not None else None
     persisted = _load_stats(stats_file)
@@ -850,16 +943,16 @@ def run_arrival_tablets(
             is_expired = now >= expiry_dt
 
             entry = persisted.get(tablet.tablet_id)
-            firing = entry["firing_count"] if entry is not None else tablet.firing_count
-            prevented = entry["prevented_count"] if entry is not None else tablet.prevented_count
-
-            verdict, evidence = tablet.probe(root, norm_targets)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            firing = entry["firing_count"] if entry is not None else _counter(tablet.firing_count)
+            prevented = entry["prevented_count"] if entry is not None else _counter(tablet.prevented_count)
 
             if not is_expired:
+                verdict, evidence = tablet.probe(root, norm_targets)
                 firing += 1
             else:
+                verdict, evidence = "BLOCKED_P0", [f"Tablet expired at {tablet.expiry_utc}"]
                 expired_count += 1
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
             if verdict in ("BLOCKED_P0", "FALSIFIED"):
                 prevented += 1
@@ -927,6 +1020,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional subset of files to scan (defaults to targeted hot-path files).",
     )
     parser.add_argument(
+        "--tablet-ids",
+        nargs="*",
+        help="Run only the specified tablet IDs (unknown or empty selections fail).",
+    )
+    parser.add_argument(
         "--stats-path",
         default=None,
         help="Optional JSON file persisting firing_count and prevented_count per tablet.",
@@ -949,6 +1047,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = run_arrival_tablets(
         args.repo_root,
         target_paths=args.files,
+        tablet_ids=args.tablet_ids,
         stats_path=args.stats_path,
     )
     if args.json:
@@ -960,6 +1059,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"blocked_p0={report.blocked_p0} expired={report.expired} "
             f"elapsed_ms={report.total_elapsed_ms:.3f}"
         )
+        for error in report.errors:
+            print(f"  - {error}")
         for diff in report.diffs:
             if diff.verdict != "CONFIRMED":
                 print(f"  - {diff.tablet_id} ({diff.verdict}): {diff.falsifies_assumption}")

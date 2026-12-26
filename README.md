@@ -63,7 +63,7 @@ fractalpus capabilities --verify-live
 
 | Capability | Verified Win |
 | :--- | :--- |
-| **Unified Living CLI** | `fractalpus --help` organizes **15 domain verbs** across *Core Workflow*, *Actuation, Memory & Autonomy*, and *Configuration, Evaluation & Surgery* (including `fractalpus config` and `fractalpus stack-profile`), with `--all` exposing all **84** compatibility commands. |
+| **Unified Living CLI** | `fractalpus --help` organizes **15 domain verbs** across *Core Workflow*, *Actuation, Memory & Autonomy*, and *Configuration, Evaluation & Surgery* (including `fractalpus config` and `fractalpus stack-profile`), with `--all` exposing all **85** compatibility commands. |
 | **Living Organism Runtime** | **`10/10 ACTIVE_LIVE`** registered organ probes and **`44/44`** wired default control-plane loops. |
 | **Latency & Hook Consolidation** | **`5.17x` faster `fractalpus status`** (`277ms`) and **`1-process-per-phase`** hook consolidation for crisp turn overhead. |
 | **Rev 43 Push-First Comms v2** | Event-driven `send_message`, `fractalpus bus send\|directory\|inbox\|done`, `@role`/`#topic` routing, and singleton `autopilot` heartbeat — **ZERO `bus watch` polling**. |
@@ -99,11 +99,11 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
 | **Version** | `v3.9.2` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `84` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Top-Level CLI Commands** | `85` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `19` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 10` (`5` levels × `10` core roles) | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `67` | `scripts/*.py` |
-| **Core Python Modules** | `466` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `501` | `fractalpus/**/*.py` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (Rev 40)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |
@@ -111,21 +111,21 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: 20` | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Live Inventory (84 CLI commands · 10 PCP roles · 19 skills)</summary>
+<summary>Live Inventory (85 CLI commands · 10 PCP roles · 19 skills)</summary>
 
 - **PCP Roles (10):** `architect` · `blood_worker` · `builder` · `chief_of_staff` · `coordinator` · `integrator` · `mutation_verifier` · `researcher` · `skeptic` · `verifier`
 - **Skills (19):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/init-org` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer`
   `/research-plan` · `/rsi-loop` · `/shift-handoff` · `/upgrade`
-- **CLI Commands (84):** `fractalpus architect` · `fractalpus auction` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus benchmark` · `fractalpus blackboard`
+- **CLI Commands (85):** `fractalpus architect` · `fractalpus auction` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus benchmark` · `fractalpus blackboard`
   `fractalpus board` · `fractalpus bon-mav` · `fractalpus bus` · `fractalpus capabilities` · `fractalpus capsule` · `fractalpus cartridge` · `fractalpus causal-replay` · `fractalpus ci` · `fractalpus ci-local`
   `fractalpus ci-triage` · `fractalpus config` · `fractalpus contribute` · `fractalpus crosscheck` · `fractalpus cul` · `fractalpus discover` · `fractalpus doctor` · `fractalpus dogfood` · `fractalpus eval`
   `fractalpus evo-daemon` · `fractalpus exorcise` · `fractalpus experiment-scientist` · `fractalpus fleet` · `fractalpus gear` · `fractalpus gh-browser-farm` · `fractalpus gh-cerebellum` · `fractalpus gh-gauntlet`
   `fractalpus gh-screenspot` · `fractalpus gh-som-zoom` · `fractalpus graveyard` · `fractalpus hands` · `fractalpus init` · `fractalpus install` · `fractalpus jev` · `fractalpus jit` · `fractalpus leaderboard`
   `fractalpus live-probes` · `fractalpus mcp` · `fractalpus memory` · `fractalpus merkle` · `fractalpus metrics` · `fractalpus models` · `fractalpus neuro-pbt` · `fractalpus onboard` · `fractalpus oss-shield`
   `fractalpus peer-review` · `fractalpus pheromones` · `fractalpus preset` · `fractalpus profile` · `fractalpus proof-verify` · `fractalpus quorum` · `fractalpus race` · `fractalpus route` · `fractalpus rsi`
-  `fractalpus scar` · `fractalpus script` · `fractalpus shadow-rsi` · `fractalpus ship` · `fractalpus smartscripts` · `fractalpus specialization` · `fractalpus stack-profile` · `fractalpus status`
-  `fractalpus stigmergic-board` · `fractalpus stigmergy` · `fractalpus supervisor-daemon` · `fractalpus tablets` · `fractalpus team` · `fractalpus top` · `fractalpus topology` · `fractalpus train` · `fractalpus upgrade`
-  `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch` · `fractalpus wire` · `fractalpus worktree`
+  `fractalpus scar` · `fractalpus script` · `fractalpus shadow-rsi` · `fractalpus ship` · `fractalpus ship-sharded` · `fractalpus smartscripts` · `fractalpus specialization` · `fractalpus stack-profile`
+  `fractalpus status` · `fractalpus stigmergic-board` · `fractalpus stigmergy` · `fractalpus supervisor-daemon` · `fractalpus tablets` · `fractalpus team` · `fractalpus top` · `fractalpus topology` · `fractalpus train`
+  `fractalpus upgrade` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch` · `fractalpus wire` · `fractalpus worktree`
 
 </details>
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->

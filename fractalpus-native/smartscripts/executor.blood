@@ -256,7 +256,9 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                 if !step.optional {
                     fail .StepFailed("step ${step.step_index} ('${step.action}') missing file '${target_path}'")
                 }
-                exit_code = 1
+                if exit_code == 0 {
+                    exit_code = 1
+                }
             } else {
                 let content = SmartFs.read_file(target_path) catch {
                     e => fail .EffectErr(e),
@@ -281,7 +283,11 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                 if !step.optional {
                     fail .StepFailed("step ${step.step_index} ('${step.action}') exited with ${step_out.exit_code}, expected ${step.expected_exit_code}")
                 }
-                exit_code = step_out.exit_code
+                // Optional allows continuation. Keep the first failure even
+                // when the unexpected process exit itself was zero.
+                if exit_code == 0 {
+                    exit_code = if step_out.exit_code == 0 { 1 } else { step_out.exit_code }
+                }
             } else {
                 tokens_saved += step.avg_tokens_used
             }
@@ -311,6 +317,10 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
         elapsed_ns / 1000u64
     }
 
+    // A failed run cannot retain partial credit in either ledger or result.
+    if exit_code != 0 {
+        tokens_saved = 0
+    }
     let entry = LedgerEntry {
         skill_id: manifest.skill_id.clone(),
         exit_code: exit_code,

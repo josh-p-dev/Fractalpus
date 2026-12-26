@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+from statistics import median
 import subprocess
 import sys
 import time
@@ -23,8 +24,9 @@ from fractalpus.epistemic import (
     run_arrival_tablets,
     run_null_work_probe,
 )
+from fractalpus.smartscripts._primitives import SkillCondition
 from fractalpus.smartscripts.compiler import SmartScriptManifest, SmartScriptStep
-from fractalpus.smartscripts.runtime import SmartScriptRuntime
+from fractalpus.smartscripts.runtime import SmartScriptRuntime, _is_noop_command
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -91,7 +93,68 @@ def test_arrival_tablets_repo_hot_path_confirmed_and_fast() -> None:
     assert report.blocked_p0 == 0
     assert report.expired == 0
     assert report.total_elapsed_ms > 0.0
-    assert report.total_elapsed_ms < 50.0
+    elapsed = []
+    for _ in range(30):
+        start = time.perf_counter_ns()
+        warm = run_arrival_tablets(REPO_ROOT)
+        elapsed.append((time.perf_counter_ns() - start) / 1e6)
+        assert warm.confirmed == warm.checked == 6
+    assert median(elapsed) < 5.0
+
+
+def test_no_confirmation_without_current_coverage(tmp_path: Path) -> None:
+    expired = run_arrival_tablets(REPO_ROOT, now_utc=datetime(2099, 1, 1, tzinfo=timezone.utc))
+    assert expired.expired == expired.checked == 6
+    assert expired.confirmed == 0
+    assert expired.verdict == "BLOCKED_P0"
+    for ids in ([], ["unknown"], ["T-P0-NULL-WORK-DRY-RUN", "unknown"]):
+        assert run_arrival_tablets(REPO_ROOT, tablet_ids=ids).verdict == "BLOCKED_P0"
+    assert run_arrival_tablets(tmp_path).verdict == "BLOCKED_P0"
+    assert run_arrival_tablets(REPO_ROOT, target_paths=[]).verdict == "BLOCKED_P0"
+
+
+@pytest.mark.parametrize("target", ["missingxyz.py", "../outside.py", "absolute"])
+def test_tablet_cli_rejects_missing_or_external_files(tmp_path: Path, target: str) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("pass\n", encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.epistemic.arrival_tablets",
+         "--repo-root", str(repo), "--files", str(outside) if target == "absolute" else target,
+         "--json"],
+        capture_output=True, text=True, cwd=REPO_ROOT,
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert json.loads(proc.stdout)["verdict"] == "BLOCKED_P0"
+
+
+@pytest.mark.parametrize("invalid", [-8, float("nan"), float("inf"), -float("inf")])
+def test_invalid_telemetry_resets_before_increment(tmp_path: Path, invalid: float) -> None:
+    key = "T-P0-NULL-WORK-DRY-RUN"
+    stats = tmp_path / "stats.json"
+    stats.write_text(json.dumps({key: {"firing_count": invalid, "prevented_count": invalid}}))
+    result = run_arrival_tablets(REPO_ROOT, tablet_ids=[key], stats_path=stats)
+    assert result.verdict == "CONFIRMED"
+    assert json.loads(stats.read_text())[key] == {"firing_count": 1, "prevented_count": 0}
+
+
+@pytest.mark.parametrize(("tablet", "source"), [
+    ("T-P0-NULL-WORK-DRY-RUN", "tokens_saved_est = max(\n    1, 0)\n"),
+    ("T-P0-NULL-WORK-DRY-RUN", "if dry_run: receipt.tokens_saved_est = 99\n"),
+    ("T-P0-NULL-WORK-DRY-RUN", "return Receipt(execution_mode='dry_run', tokens_saved_est=99)\n"),
+    ("T-P0-MCP-PATH-TRAVERSAL", "# TODO reject ..\n    return root / skill_id\n"),
+])
+def test_tablet_checks_executable_code_after_warmup(tmp_path: Path, tablet: str, source: str) -> None:
+    path = tmp_path / "runtime.py"
+    bad = "def run(root, skill_id, dry_run):\n    " + source
+    clean = "def run(root, skill_id, dry_run):\n    pass\n"
+    path.write_bytes(clean.ljust(len(bad)).encode())
+    assert run_arrival_tablets(tmp_path, target_paths=[path], tablet_ids=[tablet]).verdict == "CONFIRMED"
+    path.write_bytes(bad.encode())
+    result = run_arrival_tablets(tmp_path, target_paths=[path], tablet_ids=[tablet])
+    assert result.verdict == "BLOCKED_P0"
+    assert result.diffs[0].evidence
 
 
 def test_tablet_null_work_dry_run_catches_python_and_blood_regressions(tmp_path: Path) -> None:
@@ -415,6 +478,49 @@ def test_null_work_probe_confirms_real_smartscript_runtime(tmp_path: Path) -> No
     assert diff.evidence == []
     assert diff.elapsed_ms > 0.0
     assert diff.prevented_count == 0
+    for name in ("wrapped_noop", "skipped_baseline", "dry_run_missing"):
+        log = tmp_path / "nullwork" / name / "exec_receipts.jsonl"
+        row = json.loads(log.read_text(encoding="utf-8"))
+        assert row["tokens_saved_est"] == row["baseline_tokens_saved"] == 0
+        if name == "wrapped_noop":
+            assert row["fallback_reason"] == "trivial_noop_step_rejected"
+        elif name == "skipped_baseline":
+            assert row["success"] and row["step_outputs"][1]["skipped"]
+        else:
+            assert row["execution_mode"] == "dry_run"
+
+
+@pytest.mark.parametrize(("ledger", "value", "finding"), [
+    (b'{"state":"invoked"}\n{"state":"effective"', 0, "malformed"),
+    (b'{"event":"invoked"}\n\xff', 0, "malformed"),
+    (b'{"state":"effective"}\n', 0, "effective"),
+    (b'{"event":"effective","tokens_saved":92}\n', 0, "effective"),
+    (b'{"event":"effective","tokens_saved":0}\n', 0, "effective"),
+    (b'{"state":"invoked","detail":{"tokens_saved_est":0.5}}\n', 0, "tokens_saved_est"),
+    (b'{"event":"invoked","tokens_saved":NaN}\n', 0, "malformed"),
+    (b"", 0.5, "tokens_saved_est"),
+    (b"", -0.5, "tokens_saved_est"),
+    (b"", float("nan"), "tokens_saved_est"),
+    (b"", float("inf"), "tokens_saved_est"),
+    (b"", -1, "tokens_saved_est"),
+])
+def test_null_work_probe_blocks_invalid_evidence(
+    tmp_path: Path, ledger: bytes, value: float, finding: str,
+) -> None:
+    class InvalidEvidence:
+        def __init__(self, ledger_path: Path, **kwargs):
+            self.ledger_path = ledger_path
+
+        def run(self, skill_id, inputs, *, dry_run):
+            self.ledger_path.write_bytes(ledger)
+            return SimpleNamespace(tokens_saved_est=value, baseline_tokens_saved=0)
+
+        def get_stats(self):
+            return {"total_runs": 0}
+
+    diff = probe_custom_runtime(InvalidEvidence, work_dir=tmp_path)
+    assert diff.verdict == "BLOCKED_P0"
+    assert any(finding in item for item in diff.evidence)
 
 
 def test_null_work_probe_catches_broken_runtime_fabricating_dry_run_savings(
@@ -447,6 +553,62 @@ def test_null_work_probe_catches_broken_runtime_fabricating_dry_run_savings(
 # ---------------------------------------------------------------------------
 # 3. Sticky degradation recovery on real SmartScriptRuntime
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("argv", [
+    ["/bin/sh", "-c", "true"],
+    ["bash", "-lc", "python3 -c 'pass'"],
+    ["cmd.exe", "/C", "echo ok"],
+    ["pwsh", "-Command", "echo ok"],
+])
+def test_shell_wrappers_are_recognized_across_platforms(argv: list[str]) -> None:
+    assert _is_noop_command(argv)
+    assert not _is_noop_command(["sh", "-c", "echo start && make"])
+
+
+@pytest.mark.parametrize("argv", [
+    [sys.executable, "-c", "pass"],
+    [sys.executable, "-B", "-c", "pass; pass  # still inert"],
+    ["cmd.exe", "/c", "echo", "ok"] if sys.platform == "win32" else ["sh", "-c", "true"],
+])
+def test_wrapped_noop_cannot_recover_or_earn_credit(tmp_path: Path, argv: list[str]) -> None:
+    skill = _write_sealed_live_skill(tmp_path, "inert", argv)
+    health = skill / "health.json"
+    health.write_text('{"health_state":"degraded","consecutive_failures":2}')
+    ledger = tmp_path / "ledger.jsonl"
+    runtime = SmartScriptRuntime(tmp_path, ledger_path=ledger)
+    result = runtime.run("inert", {})
+    assert result.fallback_reason == "trivial_noop_step_rejected"
+    assert result.tokens_saved_est == result.baseline_tokens_saved == 0
+    assert json.loads(health.read_text())["health_state"] == "degraded"
+    assert all(json.loads(line)["state"] != "effective" for line in ledger.read_text().splitlines())
+
+
+@pytest.mark.parametrize("baseline", [0, 42])
+def test_live_work_excludes_skips_trivial_and_failed_steps(tmp_path: Path, baseline: int) -> None:
+    skill = _write_sealed_live_skill(
+        tmp_path, "mixed", [sys.executable, "-c", "pass; print(42)"], avg_tokens_used=baseline,
+    )
+    path = skill / "v1.manifest.json"
+    manifest = SmartScriptManifest.load(path)
+    manifest.steps.extend([
+        SmartScriptStep(1, "shell", "cli", "run_python",
+                        params={"argv": [sys.executable, "-c", "pass"]}, avg_tokens_used=200),
+        SmartScriptStep(2, "shell", "cli", "skip",
+                        params={"argv": [sys.executable, "-c", "print(42)"]},
+                        when=SkillCondition("skip", "inputs.mode", "equals", "live"), avg_tokens_used=250),
+        SmartScriptStep(3, "python_callable", "python", "unregistered", optional=True, avg_tokens_used=100),
+    ])
+    manifest.manifest_sha256 = manifest.compute_sha256()
+    manifest.save(path)
+    ledger = tmp_path / "ledger.jsonl"
+    runtime = SmartScriptRuntime(tmp_path, ledger_path=ledger)
+    result = runtime.run("mixed", {"mode": "skip"})
+    assert result.success and result.step_outputs[0]["stdout"].strip() == "42"
+    assert result.step_outputs[2]["skipped"] and not result.step_outputs[3]["succeeded"]
+    assert result.tokens_saved_est == result.baseline_tokens_saved == baseline
+    assert runtime.get_stats()["baseline_tokens_saved"] == baseline
+    assert json.loads(ledger.read_text().splitlines()[-1])["detail"]["tokens_saved_est"] == baseline
 
 
 def test_smartscript_runtime_recovers_from_degraded_on_real_live_step(

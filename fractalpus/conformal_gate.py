@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import time
 from typing import Any
 
 RISK_TIERS: tuple[str, ...] = (
@@ -47,6 +48,46 @@ def _is_valid_number(value: Any) -> bool:
 
 def _clip(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
+
+
+def _safe_unlink(
+    path: Path | str,
+    max_attempts: int = 4,
+    base_delay: float = 0.01,
+) -> None:
+    """Remove a path with bounded retries for Windows lock contention."""
+    target = os.fspath(path)
+    attempts = max(1, max_attempts)
+    for attempt in range(attempts):
+        try:
+            os.unlink(target)
+            return
+        except FileNotFoundError:
+            return
+        except (PermissionError, OSError):
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(base_delay * (2**attempt))
+
+
+def _atomic_replace_with_retry(
+    src: Path | str,
+    dst: Path | str,
+    max_attempts: int = 8,
+    base_delay: float = 0.01,
+) -> None:
+    """Atomically replace dst with src, retrying transient Windows lock errors."""
+    src_path = os.fspath(src)
+    dst_path = os.fspath(dst)
+    attempts = max(1, max_attempts)
+    for attempt in range(attempts):
+        try:
+            os.replace(src_path, dst_path)
+            return
+        except (PermissionError, OSError):
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(base_delay * (2**attempt))
 
 
 @dataclass(frozen=True)
@@ -292,14 +333,17 @@ class ConformalGate:
         payload = json.dumps(self.state_dict(), indent=2, sort_keys=True) + "\n"
         fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".conformal_", suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp_name, target)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
+            _atomic_replace_with_retry(tmp_name, target)
+        except BaseException:
+            try:
+                _safe_unlink(tmp_name)
+            except OSError:
+                # Preserve the primary write/replace exception if temp cleanup fails.
+                pass
             raise
         return target
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
+import dataclasses
 from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
@@ -834,8 +835,8 @@ def _collect_open_friction_specs(
                 }
             )
 
-    # 2. Deduplicated candidates from .ops/runtime/friction_candidates.jsonl
-    cand_path = runtime_dir / "friction_candidates.jsonl"
+    # 2. Deduplicated candidates from unified friction_candidates.jsonl path
+    cand_path = _resolve_friction_candidates_path(ops_path)
     if cand_path.is_file():
         counts: Counter[str] = Counter()
         latest: dict[str, dict[str, Any]] = {}
@@ -1323,6 +1324,259 @@ def _has_nonempty_file(path: Path) -> bool:
         return False
 
 
+def _resolve_friction_candidates_path(ops_path: Path) -> Path:
+    """Prefer ``ops_path/runtime/friction_candidates.jsonl`` when non-empty, else ``ops_path/friction_candidates.jsonl``."""
+    runtime_cand = ops_path / "runtime" / "friction_candidates.jsonl"
+    if _has_nonempty_file(runtime_cand):
+        return runtime_cand
+    return ops_path / "friction_candidates.jsonl"
+
+
+_ALLOWED_EVOLUTION_OVERRIDES: frozenset[str] = frozenset(
+    {
+        "evaluator",
+        "baseline_receipt",
+        "candidate_after_texts",
+        "candidate_target_paths",
+        "candidate_paired_samples",
+        "e_value_threshold",
+        "target_path",
+        "artifact_kind",
+        "holdout_instances",
+        "holdout_texts",
+        "state_dir",
+        "ledger_path",
+        "require_evalue_promote",
+        "eval_firewall_hook",
+        "rails_checker",
+        "auto_revert_hook",
+        "contamination_threshold",
+    }
+)
+
+
+def _build_evolution_config(
+    base_kwargs: Mapping[str, Any],
+    overrides: Mapping[str, Any] | None,
+) -> EvolutionDaemonConfig:
+    """Build ``EvolutionDaemonConfig`` filtering kwargs to live dataclass fields."""
+    valid_fields = {f.name for f in dataclasses.fields(EvolutionDaemonConfig)}
+    merged: dict[str, Any] = {k: v for k, v in base_kwargs.items() if k in valid_fields}
+    if overrides:
+        for key, value in overrides.items():
+            if key in _ALLOWED_EVOLUTION_OVERRIDES and key in valid_fields:
+                merged[key] = value
+    return EvolutionDaemonConfig(**merged)
+
+
+def _run_autophagy_stagnation_step(
+    ops_path: Path,
+    *,
+    enabled: bool,
+    max_non_dominating_releases: int,
+) -> dict[str, Any]:
+    """Run autophagy stagnation composting for non-dominating overlays/organs."""
+    if not enabled:
+        return {
+            "enabled": False,
+            "status": "disabled",
+            "stagnant_overlays": [],
+            "stagnant_organs": [],
+        }
+    try:
+        from fractalpus.consolidation import autophagy as _autophagy_mod
+
+        detector = getattr(_autophagy_mod, "detect_stagnant_overlays_and_organs", None)
+        if detector is None:
+            return {
+                "enabled": True,
+                "status": "unavailable",
+                "stagnant_overlays": [],
+                "stagnant_organs": [],
+            }
+        result = detector(
+            ops_path,
+            max_non_dominating_releases=max_non_dominating_releases,
+        )
+        return {"enabled": True, "status": "ok", **dict(result)}
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "enabled": True,
+            "status": "warning",
+            "warning": f"autophagy_stagnation_failed:{type(exc).__name__}:{exc}",
+            "stagnant_overlays": [],
+            "stagnant_organs": [],
+        }
+
+
+def _extract_trace_examples(traces_file: Path) -> list[Any]:
+    """Extract distinct ``(exit_code, duration_ms) -> passed`` TraceExamples."""
+    if not traces_file.is_file():
+        return []
+    from fractalpus.invention_synthesizer import TraceExample
+
+    seen: set[tuple[int, int]] = set()
+    examples: list[Any] = []
+    for row in _iter_jsonl_safe(traces_file):
+        raw_exit = row.get("exit_code")
+        if raw_exit is None or isinstance(raw_exit, bool):
+            continue
+        try:
+            exit_code = int(raw_exit)
+            duration_ms = int(float(row.get("duration_ms") or 0))
+        except (TypeError, ValueError):
+            continue
+        key = (exit_code, duration_ms)
+        if key in seen:
+            continue
+        seen.add(key)
+        examples.append(
+            TraceExample(
+                inputs={"exit_code": exit_code, "duration_ms": duration_ms},
+                output=(exit_code == 0),
+            )
+        )
+    return examples
+
+
+def _run_invention_synthesizer_step(
+    ops_path: Path,
+    *,
+    traces_path: Path | str | None,
+    enabled: bool,
+    dry_run: bool,
+    repo_id: str,
+) -> dict[str, Any]:
+    """Mine repeated trace/gate motifs into a verified Tier-2 SmartScript capsule."""
+    if not enabled:
+        return {
+            "enabled": False,
+            "status": "disabled",
+            "examples_extracted": 0,
+            "verified": False,
+            "candidate": None,
+        }
+    traces_file = (
+        Path(traces_path) if traces_path is not None else ops_path / "cognitive_traces.jsonl"
+    )
+    try:
+        from fractalpus import invention_synthesizer as _inv_mod
+
+        synth_fn = getattr(_inv_mod, "synthesize_tier2_smartscript_candidate", None)
+        if synth_fn is None:
+            return {
+                "enabled": True,
+                "status": "unavailable",
+                "examples_extracted": 0,
+                "verified": False,
+                "candidate": None,
+            }
+        examples = _extract_trace_examples(traces_file)
+        if len(examples) < 2:
+            return {
+                "enabled": True,
+                "status": "skipped_insufficient_examples",
+                "examples_extracted": len(examples),
+                "verified": False,
+                "candidate": None,
+            }
+        safe_repo_id = _slugify(repo_id, 64) or "fractalpus"
+        capsule_dir = None if dry_run else (ops_path / "evolution" / "capsules")
+        result = synth_fn(
+            examples,
+            ("exit_code", "duration_ms"),
+            name="sleep_trace_gate",
+            repo_id=safe_repo_id,
+            archive_dir=capsule_dir,
+        )
+        return {
+            "enabled": True,
+            "status": "ok" if result.get("verified") else "unverified",
+            "examples_extracted": len(examples),
+            **dict(result),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "enabled": True,
+            "status": "warning",
+            "warning": f"invention_synthesizer_failed:{type(exc).__name__}:{exc}",
+            "examples_extracted": 0,
+            "verified": False,
+            "candidate": None,
+        }
+
+
+def _run_evolution_step(
+    effective_repo: Path,
+    ops_path: Path,
+    *,
+    dry_run: bool,
+    shadow_active: bool,
+    generations: int,
+    overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run bounded GEPA+DGM evolution with optional shadow-worktree isolation."""
+    bounded_generations = max(0, int(generations))
+    use_shadow_wt = bool(shadow_active and not dry_run)
+    try:
+        if dry_run:
+            with tempfile.TemporaryDirectory(prefix="fp_evo_") as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                cfg = _build_evolution_config(
+                    {
+                        "repo_root": effective_repo,
+                        "ops_dir": ops_path,
+                        "state_dir": tmp_path / "state",
+                        "ledger_path": tmp_path / "evolution_daemon_ledger.jsonl",
+                        "generations": bounded_generations,
+                        "dry_run": True,
+                        "open_pr": False,
+                        "no_jev": True,
+                        "shadow_mode": shadow_active,
+                        "use_shadow_worktree": False,
+                    },
+                    overrides,
+                )
+                return run_evolution_daemon(cfg).to_dict()
+        cfg = _build_evolution_config(
+            {
+                "repo_root": effective_repo,
+                "ops_dir": ops_path,
+                "state_dir": ops_path / "evolution" / "state",
+                "ledger_path": ops_path / "evolution_daemon_ledger.jsonl",
+                "generations": bounded_generations,
+                "dry_run": False,
+                "open_pr": False,
+                "no_jev": True,
+                "shadow_mode": shadow_active,
+                "use_shadow_worktree": use_shadow_wt,
+            },
+            overrides,
+        )
+        return run_evolution_daemon(cfg).to_dict()
+    except ValueError:
+        if shadow_active and not dry_run:
+            raise
+        return {
+            "enabled": True,
+            "status": "warning",
+            "error_type": "ValueError",
+            "failed_closed": True,
+            "generations_completed": 0,
+            "promoted_count": 0,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "enabled": True,
+            "status": "warning",
+            "error_type": type(exc).__name__,
+            "failed_closed": True,
+            "warning": f"evolution_daemon_failed:{type(exc).__name__}:{exc}",
+            "generations_completed": 0,
+            "promoted_count": 0,
+        }
+
+
 def run_sleep_consolidation(
     ops_dir: Path | str,
     shifts_dir: Path | str | None = None,
@@ -1347,6 +1601,12 @@ def run_sleep_consolidation(
     enable_evolution: bool = True,
     enable_pareto_radar: bool = True,
     evolution_generations: int = 1,
+    shadow_mode: bool = False,
+    live_evolution: bool = False,
+    enable_autophagy_stagnation: bool = True,
+    max_non_dominating_releases: int = 2,
+    enable_invention_synthesizer: bool = True,
+    evolution_config_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run all consolidation loops and emit a SHA-256-sealed unified receipt."""
     if arena_mode not in VALID_ARENA_MODES:
@@ -1450,7 +1710,7 @@ def run_sleep_consolidation(
     # 7. Friction-to-PR Immune Engine
     immune_loop_dict: dict[str, Any]
     if enable_immune_loop:
-        friction_candidates_path = ops_path / "friction_candidates.jsonl"
+        friction_candidates_path = _resolve_friction_candidates_path(ops_path)
         if not _has_nonempty_file(friction_candidates_path):
             immune_loop_dict = {
                 "enabled": True,
@@ -1491,49 +1751,49 @@ def run_sleep_consolidation(
             "packets": [],
         }
 
+    # 7b. Autophagy Stagnation Composting & Invention Synthesizer Candidate Mining
+    autophagy_stagnation_dict = _run_autophagy_stagnation_step(
+        ops_path,
+        enabled=enable_autophagy_stagnation,
+        max_non_dominating_releases=max_non_dominating_releases,
+    )
+    invention_synthesizer_dict = _run_invention_synthesizer_step(
+        ops_path,
+        traces_path=traces_path,
+        enabled=enable_invention_synthesizer,
+        dry_run=dry_run,
+        repo_id=effective_repo.name or "fractalpus",
+    )
+
     # 8. Bounded GEPA+DGM Evolution Cycle
     evolution_dict: dict[str, Any]
     if enable_evolution:
-        try:
-            bounded_generations = max(0, int(evolution_generations))
-            if dry_run:
-                with tempfile.TemporaryDirectory(prefix="fp_evo_") as tmp_dir:
-                    tmp_path = Path(tmp_dir)
-                    evo_report = run_evolution_daemon(
-                        EvolutionDaemonConfig(
-                            repo_root=effective_repo,
-                            ops_dir=ops_path,
-                            state_dir=tmp_path / "state",
-                            ledger_path=tmp_path / "evolution_daemon_ledger.jsonl",
-                            generations=bounded_generations,
-                            dry_run=True,
-                            open_pr=False,
-                            no_jev=True,
-                        )
-                    )
-                    evolution_dict = evo_report.to_dict()
-            else:
-                evo_report = run_evolution_daemon(
-                    EvolutionDaemonConfig(
-                        repo_root=effective_repo,
-                        ops_dir=ops_path,
-                        state_dir=ops_path / "evolution" / "state",
-                        ledger_path=ops_path / "evolution_daemon_ledger.jsonl",
-                        generations=bounded_generations,
-                        dry_run=False,
-                        open_pr=False,
-                        no_jev=True,
-                    )
-                )
-                evolution_dict = evo_report.to_dict()
-        except Exception as exc:  # noqa: BLE001
-            evolution_dict = {
-                "enabled": True,
-                "status": "warning",
-                "warning": f"evolution_daemon_failed:{type(exc).__name__}:{exc}",
-                "generations_completed": 0,
-                "promoted_count": 0,
-            }
+        effective_overrides = dict(evolution_config_overrides or {})
+        synth_cand = invention_synthesizer_dict.get("candidate")
+        if (
+            live_evolution
+            and invention_synthesizer_dict.get("verified")
+            and isinstance(synth_cand, Mapping)
+            and "candidate_after_texts" not in effective_overrides
+        ):
+            cand_text = synth_cand.get("candidate_text")
+            cand_target = synth_cand.get("target_path")
+            if isinstance(cand_text, str) and cand_text:
+                effective_overrides["candidate_after_texts"] = (cand_text,)
+            if isinstance(cand_target, str) and cand_target:
+                effective_overrides.setdefault("candidate_target_paths", (cand_target,))
+                effective_overrides.setdefault("target_path", cand_target)
+            effective_overrides.setdefault(
+                "artifact_kind", str(synth_cand.get("artifact_kind") or "smartscript_param")
+            )
+        evolution_dict = _run_evolution_step(
+            effective_repo,
+            ops_path,
+            dry_run=dry_run,
+            shadow_active=bool(shadow_mode or live_evolution),
+            generations=evolution_generations,
+            overrides=effective_overrides,
+        )
     else:
         evolution_dict = {
             "enabled": False,
@@ -1620,6 +1880,8 @@ def run_sleep_consolidation(
         "next_wave_plan": next_wave_plan,
         "entropy_reaper": entropy_reaper_dict,
         "immune_loop": immune_loop_dict,
+        "autophagy_stagnation": autophagy_stagnation_dict,
+        "invention_synthesizer": invention_synthesizer_dict,
         "evolution": evolution_dict,
         "pareto_radar": pareto_radar_dict,
         "pareto_bandit": pareto_bandit_dict,

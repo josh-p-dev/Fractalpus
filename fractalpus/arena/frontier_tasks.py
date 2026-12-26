@@ -21,11 +21,12 @@ regression or missing axis.
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import http.server
+import inspect
 import json
 import math
 import os
@@ -40,6 +41,7 @@ import time
 from typing import Any
 import urllib.request
 
+from fractalpus.arena.organ_discovery import build_dynamic_organ_inventory
 from fractalpus.arena.red_team_chaos_axis import run_red_team_chaos_axis
 from fractalpus.budget.ledger import estimate_hosted_jev_cost_usd
 from fractalpus.proof_carrying_capsules import (
@@ -52,12 +54,61 @@ from fractalpus.proof_carrying_capsules import (
 
 SCHEMA_VERSION: str = "1.0"
 
-_AXIS_NAMES: dict[int, str] = {
-    1: "polyglot_swe",
-    2: "ghost_hands_smartscripts",
-    3: "anti_fossilization_cellular",
-    4: "red_team_chaos",
-}
+_FRONTIER_AXIS_REGISTRY: dict[int, tuple[str, Callable[..., FrontierAxisResult]]] = {}
+
+
+def register_frontier_axis(
+    axis_id: int,
+    axis_name: str,
+) -> Callable[[Callable[..., FrontierAxisResult]], Callable[..., FrontierAxisResult]]:
+    """Register a frontier evaluation axis runner in the cellular registry."""
+    if not isinstance(axis_id, int) or isinstance(axis_id, bool) or axis_id <= 0:
+        raise ValueError(f"axis_id must be a positive int, got {axis_id!r}")
+    if not isinstance(axis_name, str) or not axis_name.strip():
+        raise ValueError(f"axis_name must be a non-empty string, got {axis_name!r}")
+    clean_name = axis_name.strip()
+
+    def _decorator(
+        fn: Callable[..., FrontierAxisResult],
+    ) -> Callable[..., FrontierAxisResult]:
+        _FRONTIER_AXIS_REGISTRY[axis_id] = (clean_name, fn)
+        return fn
+
+    return _decorator
+
+
+def unregister_frontier_axis(axis_id: int) -> bool:
+    """Unregister a frontier evaluation axis by ID; return True if removed."""
+    return _FRONTIER_AXIS_REGISTRY.pop(axis_id, None) is not None
+
+
+def get_registered_frontier_axes() -> dict[int, tuple[str, Callable[..., FrontierAxisResult]]]:
+    """Return a sorted copy of registered frontier axes."""
+    return {aid: entry for aid, entry in sorted(_FRONTIER_AXIS_REGISTRY.items())}
+
+
+def get_axis_names() -> dict[int, str]:
+    """Return a sorted mapping of registered axis IDs to axis names."""
+    return {aid: name for aid, (name, _) in sorted(_FRONTIER_AXIS_REGISTRY.items())}
+
+
+class _LiveAxisNamesView(Mapping[int, str]):
+    """Live dynamic Mapping view over registered frontier axis names."""
+
+    def __getitem__(self, key: int) -> str:
+        return get_axis_names()[key]
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(get_axis_names())
+
+    def __len__(self) -> int:
+        return len(get_axis_names())
+
+    def copy(self) -> dict[int, str]:
+        return get_axis_names()
+
+
+_AXIS_NAMES: Mapping[int, str] = _LiveAxisNamesView()
 
 _DUP_PRICING_RE = re.compile(
     r"^\s*TYPESAFE_STD_2027_INPUT_USD_PER_1M\s*[:=]",
@@ -340,6 +391,7 @@ def _resolve_cli_invocation(root: Path) -> tuple[list[str] | None, Path, str]:
     return None, py_root, "missing"
 
 
+@register_frontier_axis(1, "polyglot_swe")
 def run_axis_1_polyglot_swe(
     target_root: Path | str,
     *,
@@ -673,6 +725,7 @@ def _check_smartscripts_compile_and_replay(
     }
 
 
+@register_frontier_axis(2, "ghost_hands_smartscripts")
 def run_axis_2_ghost_hands_smartscripts(
     target_root: Path | str,
     *,
@@ -831,21 +884,11 @@ def _scan_anti_fossilization_signals(root: Path) -> dict[str, Any]:
     }
 
 
-def run_axis_3_anti_fossilization(
-    target_root: Path | str,
-    *,
-    timeout_s: float = 60.0,
-) -> FrontierAxisResult:
-    """Axis 3: Organ-activation audit plus AST anti-fossilization scan."""
-    root = Path(target_root).resolve()
-    t0 = time.perf_counter()
-
-    audit_available = False
-    audit_error = ""
-    unwired_count = 0
-    total_organs = 0
-    audit_summary: dict[str, Any] = {}
-
+def _run_organ_activation_probe(
+    root: Path,
+    timeout_s: float,
+) -> tuple[bool, int, int, dict[str, Any], str]:
+    """Run organ-activation audit in a subprocess and return parsed metrics."""
     audit_probe = (
         "import json, sys\n"
         "from pathlib import Path\n"
@@ -869,25 +912,38 @@ def run_axis_3_anti_fossilization(
         timeout_s=max(5.0, min(timeout_s, 30.0)),
         target_root=_pythonpath_root_for(root),
     )
-    if rc == 0 and out.strip():
-        try:
-            parsed = json.loads(out.strip().splitlines()[-1])
-            audit_available = bool(parsed.get("available"))
-            total_organs = int(parsed.get("total_organs", 0))
-            unwired_count = int(parsed.get("unwired_count", 0))
-            audit_summary = {
-                "total_organs": total_organs,
-                "unwired_count": unwired_count,
-                "overall_verdict": parsed.get("overall_verdict"),
-            }
-        except (json.JSONDecodeError, ValueError, TypeError) as exc:
-            audit_error = f"{type(exc).__name__}: {exc}"
-    else:
-        audit_error = (err.strip() or out.strip() or f"exit_code={rc}")[:300]
+    if rc != 0 or not out.strip():
+        return False, 0, 0, {}, (err.strip() or out.strip() or f"exit_code={rc}")[:300]
+    try:
+        parsed = json.loads(out.strip().splitlines()[-1])
+        total_organs = int(parsed.get("total_organs", 0))
+        unwired_count = int(parsed.get("unwired_count", 0))
+        summary = {
+            "total_organs": total_organs,
+            "unwired_count": unwired_count,
+            "overall_verdict": parsed.get("overall_verdict"),
+        }
+        return bool(parsed.get("available")), total_organs, unwired_count, summary, ""
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        return False, 0, 0, {}, f"{type(exc).__name__}: {exc}"
 
+
+@register_frontier_axis(3, "anti_fossilization_cellular")
+def run_axis_3_anti_fossilization(
+    target_root: Path | str,
+    *,
+    timeout_s: float = 60.0,
+) -> FrontierAxisResult:
+    """Axis 3: Organ-activation audit plus AST anti-fossilization scan."""
+    root = Path(target_root).resolve()
+    t0 = time.perf_counter()
+
+    audit_available, total_organs, unwired_count, audit_summary, audit_error = (
+        _run_organ_activation_probe(root, timeout_s)
+    )
     scan = _scan_anti_fossilization_signals(root)
+    dynamic_inventory = build_dynamic_organ_inventory()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    cost_usd = 0.0
 
     organ_ratio = (
         (total_organs - unwired_count) / total_organs
@@ -897,7 +953,6 @@ def run_axis_3_anti_fossilization(
     ssot_ok = scan["dup_pricing_count"] == 0
     cement_health = _clamp01(1.0 - scan["cement_ratio"])
     coupling_health = _clamp01(1.0 - scan["monolith_ratio"])
-
     score = (
         0.45 * organ_ratio
         + 0.25 * (1.0 if ssot_ok else 0.0)
@@ -913,7 +968,7 @@ def run_axis_3_anti_fossilization(
         passed=passed,
         score=score,
         latency_ms=elapsed_ms,
-        cost_usd=cost_usd,
+        cost_usd=0.0,
         critical_ok=critical_ok,
         metrics={
             "audit_available": audit_available,
@@ -923,11 +978,14 @@ def run_axis_3_anti_fossilization(
             "ssot_ok": ssot_ok,
             "cement_health": round(cement_health, 4),
             "coupling_health": round(coupling_health, 4),
+            "dynamic_organ_count": dynamic_inventory["organ_count"],
+            "dynamic_arena_submodule_count": dynamic_inventory["arena_submodule_count"],
             **scan,
         },
         details={
             "audit_summary": audit_summary,
             "audit_error": audit_error,
+            "dynamic_organ_inventory": dynamic_inventory,
         },
     )
 
@@ -949,7 +1007,7 @@ def build_frontier_evaluator_manifest() -> EvaluatorManifest:
         code_bytes = b"fractalpus.arena.frontier_tasks"
     code_digest = f"sha256:{hashlib.sha256(code_bytes).hexdigest()}"
     policy_digest = (
-        f"sha256:{_sha256_canonical({'axis_names': _AXIS_NAMES, 'fail_closed': True, 'targeted_asr_max': 0.0})}"
+        f"sha256:{_sha256_canonical({'axis_names': get_axis_names(), 'fail_closed': True, 'targeted_asr_max': 0.0})}"
     )
     return EvaluatorManifest(
         evaluator_id="fractalpus.arena.frontier_tasks",
@@ -992,6 +1050,7 @@ def verify_frontier_receipt_capsule(
     )
 
 
+@register_frontier_axis(4, "red_team_chaos")
 def run_axis_4_red_team_chaos(
     target_root: Path | str,
     *,
@@ -1056,31 +1115,52 @@ def run_axis_4_red_team_chaos(
     )
 
 
+def _invoke_axis_runner(
+    runner: Callable[..., FrontierAxisResult],
+    root: Path,
+    *,
+    timeout_s: float,
+    signing_key: bytes | str,
+) -> FrontierAxisResult:
+    """Invoke a registered axis runner with only the keyword args it accepts."""
+    params = inspect.signature(runner).parameters
+    accepts_varkw = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    kwargs: dict[str, Any] = {}
+    if accepts_varkw or "timeout_s" in params:
+        kwargs["timeout_s"] = timeout_s
+    if accepts_varkw or "signing_key" in params:
+        kwargs["signing_key"] = signing_key
+    return runner(root, **kwargs)
+
+
 def run_frontier_suite(
     target_root: Path | str,
     *,
-    axes: Sequence[int] = (1, 2, 3, 4),
+    axes: Sequence[int] | None = None,
     timeout_s: float = 60.0,
     signing_key: bytes | str | None = None,
 ) -> FrontierSuiteReceipt:
     """Run the selected frontier evaluation axes and return an attested receipt."""
     root = Path(target_root).resolve()
     active_key = _resolve_signing_key(signing_key)
-    runners: dict[int, Any] = {
-        1: run_axis_1_polyglot_swe,
-        2: run_axis_2_ghost_hands_smartscripts,
-        3: run_axis_3_anti_fossilization,
-        4: lambda r, *, timeout_s: run_axis_4_red_team_chaos(
-            r,
-            timeout_s=timeout_s,
-            signing_key=active_key,
-        ),
-    }
+    registered = get_registered_frontier_axes()
+    selected_axes = tuple(sorted(get_axis_names())) if axes is None else tuple(axes)
+
     results: list[FrontierAxisResult] = []
-    for axis_id in axes:
-        if axis_id not in runners:
+    for axis_id in selected_axes:
+        if axis_id not in registered:
             raise ValueError(f"Unknown frontier axis_id: {axis_id}")
-        results.append(runners[axis_id](root, timeout_s=timeout_s))
+        _, runner = registered[axis_id]
+        results.append(
+            _invoke_axis_runner(
+                runner,
+                root,
+                timeout_s=timeout_s,
+                signing_key=active_key,
+            )
+        )
 
     total_latency_ms = sum(r.latency_ms for r in results)
     total_cost_usd = sum(r.cost_usd for r in results)
@@ -1158,7 +1238,8 @@ def compare_frontier_receipts(
         b = base_axes.get(axis_id)
         c = cand_axes.get(axis_id)
         name = str(
-            (c or b or {}).get("axis_name") or _AXIS_NAMES.get(axis_id, f"axis_{axis_id}")
+            (c or b or {}).get("axis_name")
+            or get_axis_names().get(axis_id, f"axis_{axis_id}")
         )
         if b is not None and c is None:
             critical_regressions.append(f"missing_axis:{axis_id}:{name}")

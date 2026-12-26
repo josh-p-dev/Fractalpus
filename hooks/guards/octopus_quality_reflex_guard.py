@@ -44,6 +44,7 @@ _FORBIDDEN_NAMES = {
     ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials.json", "secrets.json",
     "application_default_credentials.json",
 }
+_SAFE_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
 
 
 def _forbidden_path(path: str) -> bool:
@@ -53,7 +54,7 @@ def _forbidden_path(path: str) -> bool:
     return any(
         name in _FORBIDDEN_NAMES
         or (name == "credentials" and target.parent.name.lower().rstrip(" .") == ".aws")
-        or name.startswith(".env.")
+        or (name.startswith(".env.") and name not in _SAFE_ENV_TEMPLATES)
         or name.endswith((".pem", ".key", ".p12", ".pfx"))
         for name in (basename, basename.partition(":")[0].rstrip(" ."))
     )

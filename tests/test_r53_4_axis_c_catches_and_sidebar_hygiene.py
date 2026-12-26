@@ -119,8 +119,8 @@ def test_immutable_bucket_a_floor_unions_custom_patterns_and_allows_safe_paths(t
 
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize("target", [
-    ".aws/credentials", ".config/gcloud/application_default_credentials.json", ".env.example",
-    "DONE.json",
+    ".aws/credentials", ".config/gcloud/application_default_credentials.json", ".env.local",
+    ".env.prod", ".env.example", ".env.sample", ".env.template", "DONE.json",
 ])
 def test_reflex_guard_cross_drive_floor(tmp_path: Path, fallback: bool, target: str) -> None:
     root = tmp_path / "repo"
@@ -136,7 +136,7 @@ def test_reflex_guard_cross_drive_floor(tmp_path: Path, fallback: bool, target: 
         payload["ledger_path"] = str(tmp_path / "ledger.jsonl")
     result = octopus_quality_reflex_guard.evaluate_pre_tool_use(payload)
     assert result["reflex"].get("path_fallback", False) is fallback
-    if target == "DONE.json":
+    if target in {"DONE.json", ".env.example", ".env.sample", ".env.template"}:
         assert result["decision"] == "allow"
     else:
         assert result["decision"] == "block"

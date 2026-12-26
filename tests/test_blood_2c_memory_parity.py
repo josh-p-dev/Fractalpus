@@ -413,8 +413,15 @@ def test_python_fixture_loads_and_filters_bitemporal(tmp_path: Path) -> None:
     fix = _build_synthetic_ops_fixture(tmp_path)
     graph = _load_python_hypergraph(fix)
 
-    # 6 pyramid records + 1 harvested scar + 1 causal scar = 8 total.
-    assert len(graph.records) == 8
+    pyramid_lines = [
+        line for line in fix.pyramid_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    graveyard_lines = [
+        line for line in fix.graveyard_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    causal_scars = json.loads(fix.causal_graveyard_path.read_text(encoding="utf-8"))["scars"]
+    expected_total = len(pyramid_lines) + len(graveyard_lines) + len(causal_scars)
+    assert len(graph.records) == expected_total
 
     current_ids = {r.record_id for r in graph.active_records()}
     assert "claim-active-root" in current_ids

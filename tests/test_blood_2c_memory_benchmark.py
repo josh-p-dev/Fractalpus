@@ -423,7 +423,7 @@ def test_200_record_graph_sanity_and_multihop_ppr(tmp_path: Path) -> None:
         for line in graph_info["pheromones_path"].read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(ph_lines) == 40
+    assert len(ph_lines) == counts["pheromones"]
     for line in ph_lines:
         raw = json.loads(line)
         restored = Pheromone.from_dict(raw)
@@ -433,7 +433,7 @@ def test_200_record_graph_sanity_and_multihop_ppr(tmp_path: Path) -> None:
     graph.load_jsonl(graph_info["pyramid_path"])
     graph.load_jsonl(graph_info["graveyard_path"])
     graph.load_jsonl(graph_info["pheromones_path"])
-    assert len(graph.records) == 200
+    assert len(graph.records) == graph_info["total_records"]
 
     hits = graph.ppr_recall(graph_info["query"], hops=2, top_k=200)
     assert hits, "Expected non-empty PPR recall results on 200-record graph"

@@ -4,9 +4,76 @@ import argparse
 from datetime import datetime, timezone
 import json
 import pathlib
+import sys
 from typing import Any
 
 from ._shared import get_org_bus
+
+
+def _enqueue_done_audit_recheck(
+    ops_dir: pathlib.Path,
+    *,
+    done_path: pathlib.Path,
+    done_data: dict[str, Any] | None,
+    audit_result: dict[str, Any],
+    source: str = "bus_validate",
+) -> pathlib.Path | None:
+    """Enqueue a structured recheck item + stderr warning when done_audit detects a mismatch."""
+    claims_match = audit_result.get("claims_match_receipts")
+    unit_claiming_live = audit_result.get("unit_only_claiming_live") is True
+    if claims_match is not False and not unit_claiming_live:
+        return None
+
+    data = done_data if isinstance(done_data, dict) else {}
+    queue_path = ops_dir / "rsi" / "done_audit_recheck_queue.jsonl"
+    raw_missing = audit_result.get("missing_deliverables")
+    if isinstance(raw_missing, (list, tuple)):
+        missing = [str(item) for item in raw_missing if str(item).strip()]
+    elif raw_missing:
+        missing = [str(raw_missing)]
+    else:
+        missing = []
+
+    raw_reasons = audit_result.get("reasons")
+    if isinstance(raw_reasons, (list, tuple)):
+        reasons = [str(item) for item in raw_reasons if str(item).strip()]
+    elif isinstance(raw_reasons, str) and raw_reasons.strip():
+        reasons = [raw_reasons.strip()]
+    else:
+        reasons = []
+        if claims_match is False:
+            reasons.append("claims_match_receipts=False")
+        if unit_claiming_live:
+            reasons.append("unit_only_claiming_live=True")
+
+    entry = {
+        "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "source": source,
+        "file": str(done_path),
+        "conversation_id": str(data.get("conversation_id") or "").strip(),
+        "slot": str(data.get("slot") or "").strip() or done_path.parent.name,
+        "claims_match_receipts": claims_match,
+        "unit_only_claiming_live": unit_claiming_live,
+        "status": str(audit_result.get("status") or "mismatch").strip(),
+        "missing_deliverables": missing,
+        "reasons": reasons,
+        "action_required": "recheck_receipts",
+    }
+    try:
+        queue_path.parent.mkdir(parents=True, exist_ok=True)
+        with queue_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        print(f"[DONE_AUDIT_RECHECK] failed to append queue {queue_path}: {exc}", file=sys.stderr)
+        return None
+
+    print(
+        f"[DONE_AUDIT_RECHECK] slot={entry['slot']} cid={entry['conversation_id'] or 'unknown'} "
+        f"claims_match_receipts={claims_match} unit_only_claiming_live={unit_claiming_live} "
+        f"queued={queue_path}",
+        file=sys.stderr,
+    )
+    return queue_path
 
 
 def cmd_done(args: argparse.Namespace) -> int:
@@ -182,6 +249,22 @@ def cmd_validate(args: argparse.Namespace) -> int:
         _jev_audit = ob._maybe_run_jev_done_audit(path, data)
         if _jev_audit is not None:
             out["jev_done_audit"] = _jev_audit
+            if isinstance(_jev_audit, dict):
+                _recheck_ops_dir = pathlib.Path.cwd() / ".ops"
+                _queue_path = _enqueue_done_audit_recheck(
+                    _recheck_ops_dir,
+                    done_path=path,
+                    done_data=data,
+                    audit_result=_jev_audit,
+                    source="bus_validate",
+                )
+                if _queue_path is not None:
+                    out["done_audit_recheck_queued"] = True
+                    out["done_audit_recheck_queue_path"] = str(_queue_path)
+                    out.setdefault("warnings", []).append(
+                        "[DONE_AUDIT_RECHECK] claims_match_receipts=False or unit_only_claiming_live=True; "
+                        f"queued recheck at {_queue_path}"
+                    )
         if data is not None:
             _val_ops_dir = pathlib.Path.cwd() / ".ops"
             _ver_d = ob._safe_dict(data.get("verification"))

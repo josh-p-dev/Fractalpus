@@ -1,0 +1,744 @@
+"""6-KPI Anti-Theater Wave RSI Scorecard.
+
+Computes verifiable wave-level engineering health metrics strictly from
+primary-source receipts, refusing synthetic, dry-run, unverified, or
+pass-2-rewritten theater:
+
+  1. ``pass1_astra_pass_rate``: audited PRs where ``pass_index == 1`` AND
+     ``verdict == "PASS"`` AND ``sha == initial_pr_sha`` (excluding dry_run,
+     skipped, and Pass-2+ retries).
+  2. ``median_pr_open_to_merge_min`` + ``first_commit_to_merge_min``: median
+     minutes from PR open and first commit to merge across non-draft merged PRs.
+  3. ``organ_effective_ratio`` + ``live_effective_organs_count``: live organs
+     with verified positive signal (measured savings, caught violations, or
+     security blocks), excluding ``state == "discovered"``, ``dry_run``,
+     ``fixture``, ``synthetic_test``, ``files_checked == 0``, and zero-benefit
+     rows; also tracks ``autophagy_due`` across consecutive waves.
+  4. ``host_self_upgrade_lag_min``: median minutes from merge commit to live
+     host swap, strictly requiring ``canary_5of5_ok is True``.
+  5. ``autonomous_reap_false_positive_count``: reaps where the target was
+     ``RUNNING``, ``rescue_rc not in (0, None)``, or subsequent activity /
+     DONE.json production occurred.
+  6. ``zero_dollar_smartscript_share``: ``non_noop_zero_dollar_ops /
+     total_mechanical_ops`` counting only ``execution_mode in {"system1",
+     "native_blood"}`` with ``success is True``, ``non_noop is not False``,
+     and ``dry_run is not True``.
+
+Pure Python 3.10+ stdlib (with optional ``fractalpus.effective_work`` reuse).
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import sys
+import tempfile
+from typing import Any
+
+try:
+    from fractalpus.effective_work import (
+        is_live_event as _ew_is_live_event,
+        observed_savings as _ew_observed_savings,
+    )
+except Exception:  # noqa: BLE001
+    _ew_is_live_event = None
+    _ew_observed_savings = None
+
+
+SCHEMA_VERSION = "1.0"
+DEFAULT_BANNER_MAX_CHARS = 320
+_ZERO_DOLLAR_MODES: frozenset[str] = frozenset({"system1", "native_blood"})
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+    except OSError:
+        return []
+    return rows
+
+
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _append_jsonl_atomic(path: Path, record: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+
+
+def _is_live_event(row: Mapping[str, Any]) -> bool:
+    if _ew_is_live_event is not None:
+        return bool(_ew_is_live_event(row))
+    provenance = row.get("provenance")
+    source = provenance.get("source") if isinstance(provenance, Mapping) else provenance
+    if source != "live_execution":
+        return False
+    return not any(
+        data.get(flag)
+        for data in (row, provenance, row.get("detail"))
+        if isinstance(data, Mapping)
+        for flag in ("dry_run", "fixture", "synthetic_test")
+    )
+
+
+def _observed_savings(row: Mapping[str, Any]) -> dict[str, float]:
+    if _ew_observed_savings is not None:
+        return dict(_ew_observed_savings(row))
+    sources = [
+        data
+        for data in (row.get("detail"), row.get("provenance"), row)
+        if isinstance(data, Mapping)
+    ]
+    if any(
+        data.get("estimated")
+        or data.get("is_estimate")
+        or data.get("effective") == 0
+        or data.get("effective_count") == 0
+        for data in sources
+    ):
+        return {}
+    measured = [data["measured_benefit"] for data in sources if "measured_benefit" in data]
+    if measured:
+        sources = [data for data in measured if isinstance(data, Mapping)]
+    elif any(data.get("dogfood") for data in sources):
+        return {}
+    savings_keys = {
+        "saved_ms": ("saved_ms",),
+        "tokens_saved": ("tokens_saved", "saved_tokens"),
+        "usd_saved": ("usd_saved", "cost_saved_usd", "saved_usd"),
+    }
+    out: dict[str, float] = {}
+    for data in sources:
+        if data.get("estimated") or data.get("is_estimate"):
+            continue
+        for key, aliases in savings_keys.items():
+            val = next((data[a] for a in aliases if a in data), None)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                continue
+            num = float(val)
+            if key == "tokens_saved" and not num.is_integer():
+                continue
+            if num > 0 and math.isfinite(num):
+                out.setdefault(key, num)
+    return out
+
+
+def _as_int(value: Any, default: int | None = None) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value: Any, default: float | None = None) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _load_astra_receipts(ops_dir: Path) -> list[dict[str, Any]]:
+    receipts: list[dict[str, Any]] = []
+    pre_pr_dir = ops_dir / "pre_pr_receipts"
+    if pre_pr_dir.is_dir():
+        for path in sorted(pre_pr_dir.glob("*.json")):
+            data = _read_json_file(path)
+            if data is not None:
+                data.setdefault("_source_file", str(path))
+                receipts.append(data)
+    astra_dir = ops_dir / "astra_runs"
+    if astra_dir.is_dir():
+        for path in sorted(astra_dir.rglob("*.json")):
+            data = _read_json_file(path)
+            if data is not None:
+                data.setdefault("_source_file", str(path))
+                receipts.append(data)
+    return receipts
+
+
+def _compute_pass1_astra_kpi(
+    receipts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute Pass-1 Astra pass rate strictly excluding Pass-2+ retries and dry runs."""
+    # Group by PR identity so Pass-2+ retries can NEVER overwrite a Pass-1 FAIL.
+    pr_pass1_verdicts: dict[str, bool] = {}
+
+    for idx, rec in enumerate(receipts):
+        if not isinstance(rec, Mapping):
+            continue
+        if rec.get("dry_run") is True or rec.get("skipped") is True:
+            continue
+        verdict = str(rec.get("verdict") or rec.get("status") or "").strip().upper()
+        if verdict in ("", "SKIPPED", "DRY_RUN"):
+            continue
+        pass_index = _as_int(rec.get("pass_index"), default=None)
+        if pass_index is None:
+            pass_index = _as_int(rec.get("pass"), default=None)
+        if pass_index != 1:
+            # Strictly exclude Pass-2+ retries or unindexed receipts.
+            continue
+
+        pr_key = str(
+            rec.get("pr_number")
+            or rec.get("pr_url")
+            or rec.get("pr_id")
+            or rec.get("branch")
+            or rec.get("initial_pr_sha")
+            or rec.get("_source_file")
+            or f"receipt_{idx}"
+        ).strip()
+
+        sha = str(rec.get("sha") or rec.get("head_sha") or "").strip()
+        initial_sha = str(rec.get("initial_pr_sha") or "").strip()
+        sha_matches = True
+        if initial_sha:
+            sha_matches = bool(sha) and sha == initial_sha
+
+        is_pass = verdict == "PASS" and sha_matches
+        if pr_key in pr_pass1_verdicts:
+            # Fail-closed: if any Pass-1 receipt for the same PR failed, keep FAIL.
+            pr_pass1_verdicts[pr_key] = pr_pass1_verdicts[pr_key] and is_pass
+        else:
+            pr_pass1_verdicts[pr_key] = is_pass
+
+    total = len(pr_pass1_verdicts)
+    passed = sum(1 for v in pr_pass1_verdicts.values() if v)
+    rate = round(passed / total, 4) if total > 0 else None
+    return {
+        "pass1_astra_pass_rate": rate,
+        "pass1_astra_passed": passed,
+        "pass1_astra_total": total,
+    }
+
+
+def _compute_pr_merge_kpi(
+    merged_prs: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute median PR open->merge and first_commit->merge minutes across non-draft PRs."""
+    open_to_merge: list[float] = []
+    commit_to_merge: list[float] = []
+    counted = 0
+
+    for pr in merged_prs:
+        if not isinstance(pr, Mapping):
+            continue
+        if pr.get("isDraft") is True or pr.get("is_draft") is True or pr.get("draft") is True:
+            continue
+        merged_dt = _parse_iso_utc(pr.get("mergedAt") or pr.get("merged_at"))
+        created_dt = _parse_iso_utc(pr.get("createdAt") or pr.get("created_at"))
+        if merged_dt is None or created_dt is None:
+            continue
+        open_min = (merged_dt - created_dt).total_seconds() / 60.0
+        if open_min < 0.0:
+            continue
+        counted += 1
+        open_to_merge.append(open_min)
+
+        first_commit_dt = _parse_iso_utc(
+            pr.get("firstCommitAt") or pr.get("first_commit_at")
+        )
+        if first_commit_dt is not None:
+            commit_min = (merged_dt - first_commit_dt).total_seconds() / 60.0
+            if commit_min >= 0.0:
+                commit_to_merge.append(commit_min)
+
+    return {
+        "median_pr_open_to_merge_min": round(statistics.median(open_to_merge), 2)
+        if open_to_merge
+        else None,
+        "first_commit_to_merge_min": round(statistics.median(commit_to_merge), 2)
+        if commit_to_merge
+        else None,
+        "merged_pr_count": counted,
+    }
+
+
+def _compute_organ_effectiveness_kpi(
+    ledger_events: Sequence[Mapping[str, Any]],
+    *,
+    prev_scorecard: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute live organ effectiveness strictly excluding theater/zero-benefit rows."""
+    organ_invoked: dict[str, int] = {}
+    organ_effective: dict[str, int] = {}
+    known_organs: set[str] = set()
+    live_invoked_events = 0
+    live_effective_events = 0
+
+    for row in ledger_events:
+        if not isinstance(row, Mapping):
+            continue
+        organ = str(row.get("organ") or row.get("capability") or "").strip()
+        if not organ:
+            continue
+        state = str(row.get("state") or "").strip().lower()
+        if state == "discovered":
+            known_organs.add(organ)
+            continue
+        if not _is_live_event(row):
+            continue
+
+        detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
+        files_checked = _as_int(
+            detail.get("files_checked") if "files_checked" in detail else row.get("files_checked"),
+            default=None,
+        )
+        violations_caught = _as_int(
+            detail.get("violations_caught")
+            if "violations_caught" in detail
+            else row.get("violations_caught"),
+            default=0,
+        ) or 0
+        blocked = bool(detail.get("blocked") or row.get("blocked"))
+
+        # Exclude files_checked == 0 probes unless they actually caught a violation or blocked.
+        if files_checked == 0 and violations_caught <= 0 and not blocked:
+            known_organs.add(organ)
+            continue
+
+        known_organs.add(organ)
+        organ_invoked[organ] = organ_invoked.get(organ, 0) + 1
+        live_invoked_events += 1
+
+        savings = _observed_savings(row)
+        has_verified_benefit = bool(savings) or violations_caught > 0 or blocked
+        if has_verified_benefit:
+            organ_effective[organ] = organ_effective.get(organ, 0) + 1
+            live_effective_events += 1
+
+    live_invoked_organs = len(organ_invoked)
+    live_effective_organs = len(organ_effective)
+    ratio = (
+        round(live_effective_organs / live_invoked_organs, 4)
+        if live_invoked_organs > 0
+        else None
+    )
+
+    per_organ_summary = {
+        organ: {
+            "invoked": organ_invoked.get(organ, 0),
+            "effective_with_benefit": organ_effective.get(organ, 0),
+        }
+        for organ in sorted(known_organs)
+    }
+
+    # Autophagy due: organs with invoked == 0 or effective_with_benefit == 0
+    # across 2 consecutive waves (current + prev_scorecard).
+    autophagy_due: list[str] = []
+    prev_organs = (
+        prev_scorecard.get("organ_breakdown")
+        if isinstance(prev_scorecard, Mapping)
+        and isinstance(prev_scorecard.get("organ_breakdown"), Mapping)
+        else {}
+    )
+    if prev_organs:
+        all_tracked = sorted(known_organs | set(str(k) for k in prev_organs.keys()))
+        for organ in all_tracked:
+            cur_info = per_organ_summary.get(organ, {"invoked": 0, "effective_with_benefit": 0})
+            prev_info = prev_organs.get(organ)
+            if not isinstance(prev_info, Mapping):
+                continue
+            cur_zero = cur_info["invoked"] == 0 or cur_info["effective_with_benefit"] == 0
+            prev_zero = (
+                (_as_int(prev_info.get("invoked"), 0) or 0) == 0
+                or (_as_int(prev_info.get("effective_with_benefit"), 0) or 0) == 0
+            )
+            if cur_zero and prev_zero:
+                autophagy_due.append(organ)
+
+    return {
+        "organ_effective_ratio": ratio,
+        "live_effective_organs_count": live_effective_organs,
+        "live_invoked_organs_count": live_invoked_organs,
+        "live_effective_events": live_effective_events,
+        "live_invoked_events": live_invoked_events,
+        "organ_breakdown": per_organ_summary,
+        "autophagy_due": autophagy_due,
+    }
+
+
+def _compute_host_upgrade_lag_kpi(
+    receipts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute median host self-upgrade lag (minutes), strictly requiring canary_5of5_ok=True."""
+    lags: list[float] = []
+    for rec in receipts:
+        if not isinstance(rec, Mapping):
+            continue
+        if rec.get("canary_5of5_ok") is not True:
+            continue
+        lag = _as_float(rec.get("lag_min"), default=None)
+        if lag is None:
+            swap_dt = _parse_iso_utc(rec.get("live_swap_utc"))
+            merge_dt = _parse_iso_utc(rec.get("merge_commit_utc"))
+            if swap_dt is not None and merge_dt is not None:
+                lag = (swap_dt - merge_dt).total_seconds() / 60.0
+        if lag is not None and lag >= 0.0:
+            lags.append(lag)
+
+    return {
+        "host_self_upgrade_lag_min": round(statistics.median(lags), 2) if lags else None,
+        "verified_host_upgrades_count": len(lags),
+    }
+
+
+def _compute_reap_false_positive_kpi(
+    reap_events: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Count autonomous reap false positives from reap_audit.jsonl."""
+    total = 0
+    false_positives = 0
+    for rec in reap_events:
+        if not isinstance(rec, Mapping):
+            continue
+        total += 1
+        live_state = str(rec.get("live_state_at_reap") or "").strip().upper()
+        rescue_rc = rec.get("rescue_rc")
+        bad_rescue = (
+            rescue_rc is not None
+            and not isinstance(rescue_rc, bool)
+            and _as_int(rescue_rc, default=0) != 0
+        )
+        is_fp = (
+            live_state == "RUNNING"
+            or bad_rescue
+            or rec.get("subsequent_activity") is True
+            or rec.get("produced_done_after_reap") is True
+            or rec.get("false_positive") is True
+        )
+        if is_fp:
+            false_positives += 1
+
+    return {
+        "autonomous_reap_false_positive_count": false_positives,
+        "autonomous_reap_total_count": total,
+    }
+
+
+def _compute_zero_dollar_smartscript_kpi(
+    smartscript_receipts: Sequence[Mapping[str, Any]],
+    mechanical_ops_receipts: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Compute non-noop $0 SmartScript share over all non-dry-run mechanical ops."""
+    zero_dollar_ops = 0
+    total_mechanical_ops = 0
+
+    for rec in smartscript_receipts:
+        if not isinstance(rec, Mapping):
+            continue
+        if rec.get("dry_run") is True:
+            continue
+        total_mechanical_ops += 1
+        mode = str(rec.get("execution_mode") or "").strip().lower()
+        success = rec.get("success") is True
+        non_noop = rec.get("non_noop") is not False
+        if mode in _ZERO_DOLLAR_MODES and success and non_noop:
+            zero_dollar_ops += 1
+
+    for rec in mechanical_ops_receipts:
+        if not isinstance(rec, Mapping):
+            continue
+        if rec.get("dry_run") is True:
+            continue
+        total_mechanical_ops += 1
+        mode = str(rec.get("execution_mode") or "").strip().lower()
+        success = rec.get("success") is True
+        non_noop = rec.get("non_noop") is not False
+        if mode in _ZERO_DOLLAR_MODES and success and non_noop:
+            zero_dollar_ops += 1
+
+    share = (
+        round(zero_dollar_ops / total_mechanical_ops, 4)
+        if total_mechanical_ops > 0
+        else None
+    )
+    return {
+        "zero_dollar_smartscript_share": share,
+        "zero_dollar_ops_count": zero_dollar_ops,
+        "total_mechanical_ops_count": total_mechanical_ops,
+    }
+
+
+def _load_previous_scorecard(ops_dir: Path) -> dict[str, Any] | None:
+    history = _read_jsonl(ops_dir / "rsi" / "wave_scorecard.jsonl")
+    if history:
+        return history[-1]
+    return _read_json_file(ops_dir / "rsi" / "latest_wave_scorecard.json")
+
+
+def compute_wave_scorecard(
+    repo_root: str | Path,
+    *,
+    wave_id: str = "wave-current",
+    ops_dir: str | Path | None = None,
+    astra_receipts: Sequence[Mapping[str, Any]] | None = None,
+    merged_prs: Sequence[Mapping[str, Any]] | None = None,
+    ledger_events: Sequence[Mapping[str, Any]] | None = None,
+    host_upgrade_receipts: Sequence[Mapping[str, Any]] | None = None,
+    reap_events: Sequence[Mapping[str, Any]] | None = None,
+    smartscript_receipts: Sequence[Mapping[str, Any]] | None = None,
+    mechanical_ops_receipts: Sequence[Mapping[str, Any]] | None = None,
+    prev_scorecard: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute the 6-KPI anti-theater Wave RSI Scorecard from receipts."""
+    root = Path(repo_root)
+    resolved_ops = Path(ops_dir) if ops_dir is not None else (root / ".ops")
+
+    eff_prev = (
+        dict(prev_scorecard)
+        if isinstance(prev_scorecard, Mapping)
+        else _load_previous_scorecard(resolved_ops)
+    )
+
+    eff_astra = (
+        list(astra_receipts)
+        if astra_receipts is not None
+        else _load_astra_receipts(resolved_ops)
+    )
+    eff_prs = (
+        list(merged_prs)
+        if merged_prs is not None
+        else _read_jsonl(resolved_ops / "rsi" / "merged_prs.jsonl")
+    )
+    eff_ledger = (
+        list(ledger_events)
+        if ledger_events is not None
+        else _read_jsonl(resolved_ops / "capability_ledger.jsonl")
+    )
+    eff_upgrades = (
+        list(host_upgrade_receipts)
+        if host_upgrade_receipts is not None
+        else _read_jsonl(resolved_ops / "rsi" / "host_upgrade_receipts.jsonl")
+    )
+    eff_reaps = (
+        list(reap_events)
+        if reap_events is not None
+        else _read_jsonl(resolved_ops / "autopilot" / "reap_audit.jsonl")
+    )
+    eff_ss = (
+        list(smartscript_receipts)
+        if smartscript_receipts is not None
+        else _read_jsonl(resolved_ops / "smartscripts" / "exec_receipts.jsonl")
+    )
+    eff_mech = (
+        list(mechanical_ops_receipts)
+        if mechanical_ops_receipts is not None
+        else _read_jsonl(resolved_ops / "rsi" / "mechanical_ops.jsonl")
+    )
+
+    kpi1 = _compute_pass1_astra_kpi(eff_astra)
+    kpi2 = _compute_pr_merge_kpi(eff_prs)
+    kpi3 = _compute_organ_effectiveness_kpi(eff_ledger, prev_scorecard=eff_prev)
+    kpi4 = _compute_host_upgrade_lag_kpi(eff_upgrades)
+    kpi5 = _compute_reap_false_positive_kpi(eff_reaps)
+    kpi6 = _compute_zero_dollar_smartscript_kpi(eff_ss, eff_mech)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "wave_id": str(wave_id or "wave-current"),
+        "computed_utc": _utc_now_iso(),
+        **kpi1,
+        **kpi2,
+        **kpi3,
+        **kpi4,
+        **kpi5,
+        **kpi6,
+    }
+
+
+def record_wave_scorecard(
+    repo_root: str | Path,
+    *,
+    wave_id: str = "wave-current",
+    ops_dir: str | Path | None = None,
+    **kwargs: Any,
+) -> tuple[dict[str, Any], Path, Path]:
+    """Compute and atomically persist the Wave RSI Scorecard to JSONL + latest JSON."""
+    root = Path(repo_root)
+    resolved_ops = Path(ops_dir) if ops_dir is not None else (root / ".ops")
+    scorecard = compute_wave_scorecard(
+        root,
+        wave_id=wave_id,
+        ops_dir=resolved_ops,
+        **kwargs,
+    )
+    history_path = resolved_ops / "rsi" / "wave_scorecard.jsonl"
+    latest_path = resolved_ops / "rsi" / "latest_wave_scorecard.json"
+    _append_jsonl_atomic(history_path, scorecard)
+    _atomic_write_json(latest_path, scorecard)
+    return scorecard, history_path, latest_path
+
+
+def _fmt_pct(val: Any) -> str:
+    num = _as_float(val, default=None)
+    if num is None:
+        return "n/a"
+    return f"{round(num * 100.0)}%"
+
+
+def _fmt_min(val: Any) -> str:
+    num = _as_float(val, default=None)
+    if num is None:
+        return "n/a"
+    if num.is_integer():
+        return f"{int(num)}m"
+    return f"{num:.1f}m"
+
+
+def format_scorecard_banner(
+    scorecard: Mapping[str, Any],
+    prev_scorecard: Mapping[str, Any] | None = None,
+    max_chars: int = DEFAULT_BANNER_MAX_CHARS,
+) -> str:
+    """Format a compact single-line ``[RSI-SCORECARD ...]`` banner guaranteed <= max_chars."""
+    if not isinstance(scorecard, Mapping) or max_chars <= 0:
+        return ""
+    _ = prev_scorecard
+    wave_id = str(scorecard.get("wave_id") or "wave").strip() or "wave"
+    pass1 = _fmt_pct(scorecard.get("pass1_astra_pass_rate"))
+    merge_p50 = _fmt_min(scorecard.get("median_pr_open_to_merge_min"))
+    organ_eff = _fmt_pct(scorecard.get("organ_effective_ratio"))
+    live_n = _as_int(scorecard.get("live_effective_organs_count"), 0) or 0
+    upgrade_lag = _fmt_min(scorecard.get("host_self_upgrade_lag_min"))
+    false_reaps = _as_int(scorecard.get("autonomous_reap_false_positive_count"), 0) or 0
+    zero_share = _fmt_pct(scorecard.get("zero_dollar_smartscript_share"))
+
+    base = (
+        f"[RSI-SCORECARD {wave_id}] "
+        f"pass1_astra={pass1} | "
+        f"pr_merge_p50={merge_p50} | "
+        f"organ_eff={organ_eff}({live_n} live) | "
+        f"upgrade_lag={upgrade_lag} | "
+        f"false_reaps={false_reaps} | "
+        f"$0_share={zero_share}"
+    )
+
+    autophagy = scorecard.get("autophagy_due")
+    if isinstance(autophagy, Sequence) and not isinstance(autophagy, (str, bytes)):
+        names = [str(x).strip() for x in autophagy if str(x).strip()]
+        if names:
+            suffix = f" | autophagy_due=[{','.join(names[:4])}]"
+            if len(base) + len(suffix) <= max_chars:
+                base += suffix
+
+    if len(base) > max_chars:
+        if max_chars <= 3:
+            return base[:max_chars]
+        return base[: max_chars - 3].rstrip() + "..."
+    return base
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="wave_scorecard",
+        description="Compute and optionally persist the 6-KPI anti-theater Wave RSI Scorecard.",
+    )
+    parser.add_argument("--repo", default=".", help="Repository root path.")
+    parser.add_argument("--wave-id", default="wave-current", help="Wave identifier.")
+    parser.add_argument(
+        "--write",
+        action="store_true",
+        help="Persist scorecard to .ops/rsi/wave_scorecard.jsonl and latest_wave_scorecard.json.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit full scorecard JSON to stdout.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    if args.write:
+        scorecard, _, _ = record_wave_scorecard(args.repo, wave_id=args.wave_id)
+    else:
+        scorecard = compute_wave_scorecard(args.repo, wave_id=args.wave_id)
+    if args.json:
+        sys.stdout.write(json.dumps(scorecard, indent=2, ensure_ascii=False) + "\n")
+    else:
+        sys.stdout.write(format_scorecard_banner(scorecard) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

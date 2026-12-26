@@ -8,7 +8,6 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -409,16 +408,49 @@ def test_unpinned_peer_or_redirect_is_blocked(
     assert "must stay hidden" not in proc.stdout
 
 
-def test_pinned_transport_rejects_changed_peer_before_tls() -> None:
+def test_pinned_transport_rejects_changed_peer_before_tls(monkeypatch: pytest.MonkeyPatch) -> None:
     fetch = runpy.run_path(str(PKG_DIR / "pinned_fetch.py"))["fetch"]
-    with patch("ssl.create_default_context") as tls, patch("socket.socket") as sock:
-        raw = sock.return_value
-        raw.getpeername.return_value = ("127.0.0.1", 443)
-        with pytest.raises(ValueError, match="unexpected peer"):
-            fetch(url=PUBLIC_URL, headers={}, connect_ip="8.8.8.8", follow_redirects=False)
-        raw.connect.assert_called_once_with(("8.8.8.8", 443))
-        tls.assert_not_called()
-        raw.sendall.assert_not_called()
+    events: dict[str, object] = {
+        "families": [],
+        "timeout": None,
+        "connected": [],
+        "sent": [],
+        "closed": False,
+        "tls_called": False,
+    }
+
+    class _FakeSocket:
+        def __init__(self, family: int) -> None:
+            events["families"].append(family)  # type: ignore[union-attr]
+
+        def settimeout(self, timeout: float) -> None:
+            events["timeout"] = timeout
+
+        def connect(self, address: tuple[str, int]) -> None:
+            events["connected"].append(address)  # type: ignore[union-attr]
+
+        def getpeername(self) -> tuple[str, int]:
+            return ("127.0.0.1", 443)
+
+        def sendall(self, data: bytes) -> None:
+            events["sent"].append(data)  # type: ignore[union-attr]
+
+        def close(self) -> None:
+            events["closed"] = True
+
+    def _forbid_tls() -> object:
+        events["tls_called"] = True
+        raise AssertionError("TLS context must not be created for an unexpected peer")
+
+    monkeypatch.setattr("socket.socket", _FakeSocket)
+    monkeypatch.setattr("ssl.create_default_context", _forbid_tls)
+    with pytest.raises(ValueError, match="unexpected peer"):
+        fetch(url=PUBLIC_URL, headers={}, connect_ip="8.8.8.8", follow_redirects=False)
+    assert events["connected"] == [("8.8.8.8", 443)]
+    assert events["timeout"] == 10
+    assert events["tls_called"] is False
+    assert events["sent"] == []
+    assert events["closed"] is True
 
 
 def test_pinned_transport_socket_boundary(browser_mcp_bin: Path, tmp_path: Path) -> None:

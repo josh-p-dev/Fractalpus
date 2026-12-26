@@ -1,0 +1,139 @@
+/// Pheromone decay/reinforcement scoring and path glob matching helpers.
+namespace memory
+
+/// Default exponential decay rate (per second).
+pub const DEFAULT_DECAY_LAMBDA: f64 = 0.0005
+
+/// Default logarithmic reinforcement weight for access count.
+pub const DEFAULT_REINFORCE_ALPHA: f64 = 1.0
+
+/// Default pheromone TTL in seconds.
+pub const DEFAULT_TTL_SECONDS: f64 = 3600.0
+
+/// Computes the effective pheromone strength at timestamp `now`.
+///
+/// Superseded, non-positive, or TTL-expired records return `0.0`.
+pub fn effective_strength(
+    strength: f64,
+    created_at: f64,
+    ttl_seconds: f64,
+    access_count: u64,
+    superseded: bool,
+    now: f64,
+    decay_lambda: f64,
+    reinforce_alpha: f64,
+) -> f64 {
+    if superseded || !std.f64.is_finite(strength) || ttl_seconds <= 0.0 || now >= created_at + ttl_seconds {
+        return 0.0
+    }
+    let s: f64 = std.f64.clamp(strength, 0.0, 1.0)
+    let dt: f64 = std.f64.max(0.0, now - created_at)
+    if dt == 0.0 {
+        return s
+    }
+    let lam: f64 = std.f64.max(0.0, decay_lambda)
+    let alpha: f64 = std.f64.max(0.0, reinforce_alpha)
+    let denom: f64 = 1.0 + alpha * std.f64.ln(1.0 + access_count.to_f64())
+    let decayed: f64 = s * std.f64.exp((0.0 - (lam * dt)) / denom)
+    std.f64.clamp(decayed, 0.0, 1.0)
+}
+
+/// Normalizes path separators (`\` -> `/`) and strips leading `./` prefixes.
+priv fn normalize_glob_path(p: str) -> str {
+    let replaced: str = p.replace("\\", "/")
+    let n: u64 = replaced.len()
+    let start: u64 = 0u64
+    while start + 1u64 < n && replaced.byte(start) == '.' && replaced.byte(start + 1u64) == '/' {
+        start += 2u64
+    }
+    while start < n && replaced.byte(start) == '/' {
+        start += 1u64
+    }
+    let slice: view str = replaced[start..n]
+    slice.to_owned()
+}
+
+/// Matches `pat[pi..]` against `txt[ti..]` with `*`, `**`, and `?` support.
+priv fn glob_match_rec(pat: str, pi: u64, txt: str, ti: u64) -> bool {
+    let plen: u64 = pat.len()
+    let tlen: u64 = txt.len()
+
+    let p: u64 = pi
+    let t: u64 = ti
+    while p < plen {
+        let pb: u8 = pat.byte(p)
+        if pb == '*' {
+            let is_double: bool = p + 1u64 < plen && pat.byte(p + 1u64) == '*'
+            if is_double {
+                let next_p: u64 = p + 2u64
+                while next_p < plen && pat.byte(next_p) == '*' {
+                    next_p += 1u64
+                }
+                // `**/` matches zero or more directory segments.
+                if next_p < plen && pat.byte(next_p) == '/' {
+                    let after_slash: u64 = next_p + 1u64
+                    if glob_match_rec(pat, after_slash, txt, t) {
+                        return true
+                    }
+                    let scan: u64 = t
+                    while scan < tlen {
+                        if txt.byte(scan) == '/' {
+                            if glob_match_rec(pat, after_slash, txt, scan + 1u64) {
+                                return true
+                            }
+                        }
+                        scan += 1u64
+                    }
+                    return false
+                }
+                // Trailing or inline `**` matches any sequence including `/`.
+                let scan: u64 = t
+                while scan <= tlen {
+                    if glob_match_rec(pat, next_p, txt, scan) {
+                        return true
+                    }
+                    scan += 1u64
+                }
+                return false
+            } else {
+                // Single `*` matches any sequence not crossing `/`.
+                let next_p: u64 = p + 1u64
+                let scan: u64 = t
+                while scan <= tlen {
+                    if glob_match_rec(pat, next_p, txt, scan) {
+                        return true
+                    }
+                    if scan == tlen || txt.byte(scan) == '/' {
+                        break
+                    }
+                    scan += 1u64
+                }
+                return false
+            }
+        } else if pb == '?' {
+            if t >= tlen || txt.byte(t) == '/' {
+                return false
+            }
+            p += 1u64
+            t += 1u64
+        } else {
+            if t >= tlen || txt.byte(t) != pb {
+                return false
+            }
+            p += 1u64
+            t += 1u64
+        }
+    }
+    t == tlen
+}
+
+/// Returns `true` if `target` matches `pattern` after normalizing `\` -> `/` and stripping leading `./`.
+/// Supports `*` (single segment), `**` (cross-segment), and `?` (single non-`/` byte).
+pub fn glob_matches(pattern: str, target: str) -> bool {
+    let p: str = normalize_glob_path(pattern)
+    let t: str = normalize_glob_path(target)
+    if p.is_empty() {
+        return t.is_empty()
+    }
+    glob_match_rec(p, 0u64, t, 0u64)
+}

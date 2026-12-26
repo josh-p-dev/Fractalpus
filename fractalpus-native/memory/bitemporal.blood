@@ -1,0 +1,554 @@
+/// Bi-temporal record model, timestamp parsing, entity extraction, and JSON normalization.
+namespace memory
+
+/// Normalized bi-temporal memory record.
+pub struct BiTemporalRecord {
+    pub record_id: str,
+    pub kind: str,
+    pub capsule_kind: str,
+    pub summary: str,
+    pub t_valid: str,
+    pub t_invalid: Option<str>,
+    pub t_tx_ingested: str,
+    pub superseded_by: Option<str>,
+    pub parent_record_ids: Vec<str>,
+    pub entities: Vec<str>,
+    pub tags: Vec<str>,
+    pub strength: f64,
+    pub ttl_seconds: f64,
+    pub access_count: u64,
+    pub created_at: f64,
+    pub scope: str,
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn parse_fixed_u64(s: str, start: u64, count: u64) -> Option<u64> {
+    if start + count > s.len() || count == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let b: u8 = s.byte(start + i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12 {
+        31
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else if m == 2 {
+        if is_leap_year(y) { 29 } else { 28 }
+    } else {
+        0
+    }
+}
+
+/// Howard Hinnant's civil-to-Unix-day conversion for Gregorian dates.
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y_adj: i64 = if m <= 2 { y - 1 } else { y }
+    let era: i64 = (if y_adj >= 0 { y_adj } else { y_adj - 399 }) / 400
+    let yoe: i64 = y_adj - era * 400
+    let mp: i64 = if m > 2 { m - 3 } else { m + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Parses a numeric epoch seconds string or ISO-8601 UTC timestamp
+/// (`YYYY-MM-DDTHH:MM:SS[.fff]Z`, `+00:00`, `-00:00`, or `YYYY-MM-DDTHH:MM:SS`).
+pub fn parse_timestamp(raw: str) -> Option<f64> {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    // Try direct numeric epoch seconds first.
+    let as_num: Option<f64> = try {
+        let v: f64 = std.num.parse_f64(s)?
+        if std.f64.is_finite(v) { .Some(v) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if as_num is .Some(v) {
+        return .Some(v)
+    }
+
+    // ISO-8601 UTC: minimum length 19 ("YYYY-MM-DDTHH:MM:SS").
+    let n: u64 = s.len()
+    if n < 19u64 {
+        return .None
+    }
+    if s.byte(4u64) != '-' || s.byte(7u64) != '-' {
+        return .None
+    }
+    let sep: u8 = s.byte(10u64)
+    if sep != 'T' && sep != 't' && sep != ' ' {
+        return .None
+    }
+    if s.byte(13u64) != ':' || s.byte(16u64) != ':' {
+        return .None
+    }
+
+    let year_u: u64 = match parse_fixed_u64(s, 0u64, 4u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let month_u: u64 = match parse_fixed_u64(s, 5u64, 2u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let day_u: u64 = match parse_fixed_u64(s, 8u64, 2u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let hour_u: u64 = match parse_fixed_u64(s, 11u64, 2u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let min_u: u64 = match parse_fixed_u64(s, 14u64, 2u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sec_u: u64 = match parse_fixed_u64(s, 17u64, 2u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+
+    let year: i64 = year_u.to_i64()
+    let month: i64 = month_u.to_i64()
+    let day: i64 = day_u.to_i64()
+    let hour: i64 = hour_u.to_i64()
+    let min: i64 = min_u.to_i64()
+    let sec: i64 = sec_u.to_i64()
+
+    if month < 1 || month > 12 {
+        return .None
+    }
+    let max_day: i64 = days_in_month(year, month)
+    if day < 1 || day > max_day {
+        return .None
+    }
+    if hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 {
+        return .None
+    }
+
+    let pos: u64 = 19u64
+    let frac: f64 = 0.0
+    if pos < n && s.byte(pos) == '.' {
+        pos += 1u64
+        let frac_start: u64 = pos
+        let scale: f64 = 0.1
+        while pos < n && is_ascii_digit(s.byte(pos)) {
+            let d: f64 = (s.byte(pos) - 48u8).to_f64()
+            frac = frac + d * scale
+            scale = scale * 0.1
+            pos += 1u64
+        }
+        if pos == frac_start {
+            return .None
+        }
+    }
+
+    if pos < n {
+        let rest: view str = s[pos..n]
+        if rest != "Z" && rest != "z" && rest != "+00:00" && rest != "-00:00" {
+            return .None
+        }
+    }
+
+    let days: i64 = days_from_civil(year, month, day)
+    let total_secs: i64 = days * 86400 + hour * 3600 + min * 60 + sec
+    .Some(total_secs.to_f64() + frac)
+}
+
+/// Returns `true` when `rec` is active at optional valid-time `as_of` and transaction-time `tx_as_of`.
+pub fn is_record_active(rec: BiTemporalRecord, as_of: Option<f64>, tx_as_of: Option<f64>) -> bool {
+    if tx_as_of is .Some(tx_cutoff) {
+        if !rec.t_tx_ingested.trim().is_empty() {
+            if parse_timestamp(rec.t_tx_ingested) is .Some(t_tx) {
+                if t_tx > tx_cutoff {
+                    return false
+                }
+            }
+        }
+    }
+
+    let has_invalid: bool = match rec.t_invalid {
+        .Some(inv) => !inv.trim().is_empty(),
+        .None => false,
+    }
+    let has_superseded: bool = match rec.superseded_by {
+        .Some(sup) => !sup.trim().is_empty(),
+        .None => false,
+    }
+
+    match as_of {
+        .Some(cutoff) => {
+            if !rec.t_valid.trim().is_empty() {
+                if parse_timestamp(rec.t_valid) is .Some(t_val) {
+                    if t_val > cutoff {
+                        return false
+                    }
+                }
+            }
+            if has_invalid {
+                if rec.t_invalid is .Some(inv) {
+                    if parse_timestamp(inv) is .Some(t_inv) {
+                        if t_inv <= cutoff {
+                            return false
+                        }
+                    } else {
+                        return false
+                    }
+                }
+            } else if has_superseded {
+                return false
+            }
+            true
+        },
+        .None => {
+            if has_invalid || has_superseded {
+                return false
+            }
+            true
+        },
+    }
+}
+
+priv fn is_token_body_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '.' || b == '/' || b == ':' || b == '-'
+}
+
+priv fn is_trim_punct(b: u8) -> bool {
+    b == '.' || b == ',' || b == ';' || b == ':'
+        || b == '(' || b == ')' || b == '[' || b == ']'
+        || b == '{' || b == '}' || b == '"' || b == 39u8 || b == 96u8
+}
+
+priv fn is_split_delim(b: u8) -> bool {
+    b == '/' || b == '_' || b == '-' || b == '.' || b == ':'
+}
+
+priv fn is_stopword(w: str) -> bool {
+    w == "the" || w == "and" || w == "for" || w == "with" || w == "that"
+        || w == "this" || w == "from" || w == "into" || w == "when" || w == "what"
+        || w == "where" || w == "which" || w == "who" || w == "how" || w == "does"
+        || w == "use" || w == "uses" || w == "used" || w == "using" || w == "are"
+        || w == "was" || w == "were" || w == "will" || w == "would" || w == "could"
+        || w == "should" || w == "have" || w == "has" || w == "had" || w == "not"
+        || w == "but" || w == "can" || w == "all" || w == "any" || w == "its"
+        || w == "our" || w == "their" || w == "then" || w == "than" || w == "also"
+        || w == "been" || w == "being" || w == "about" || w == "after" || w == "before"
+        || w == "between" || w == "over" || w == "under" || w == "only" || w == "such"
+        || w == "more" || w == "most" || w == "other" || w == "some" || w == "each"
+        || w == "both" || w == "very" || w == "just"
+}
+
+priv fn strip_punct(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && is_trim_punct(s.byte(start)) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && is_trim_punct(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let slice: view str = s[start..end]
+    slice.to_owned()
+}
+
+priv fn vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_unique_entity(mut out: Vec<str>, candidate: str, min_len: u64) {
+    if candidate.len() < min_len {
+        return
+    }
+    if is_stopword(candidate) {
+        return
+    }
+    if !vec_contains_str(out, candidate) {
+        out.push(candidate.clone())
+    }
+}
+
+priv fn push_token_and_parts(mut out: Vec<str>, raw_tok: str) {
+    let lowered: str = to_ascii_lower(raw_tok)
+    let cleaned: str = strip_punct(lowered)
+    if cleaned.len() < 2u64 || is_stopword(cleaned) {
+        return
+    }
+    push_unique_entity(mut out, cleaned, 2u64)
+
+    let n: u64 = cleaned.len()
+    let part_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end: bool = i == n
+        let is_delim: bool = !at_end && is_split_delim(cleaned.byte(i))
+        if at_end || is_delim {
+            if i > part_start {
+                let slice: view str = cleaned[part_start..i]
+                let part: str = slice.to_owned()
+                push_unique_entity(mut out, part, 3u64)
+            }
+            part_start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Extracts normalized, deduplicated entities from `text` and `extra` preserving first-seen order.
+pub fn extract_entities(text: str, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_ascii_alnum(text.byte(i)) {
+            let start: u64 = i
+            let j: u64 = i + 1u64
+            while j < n && is_token_body_byte(text.byte(j)) {
+                j += 1u64
+            }
+            if j - start >= 3u64 {
+                let slice: view str = text[start..j]
+                let tok: str = slice.to_owned()
+                push_token_and_parts(mut out, tok)
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    for ex in extra {
+        push_token_and_parts(mut out, ex)
+    }
+    out
+}
+
+/// Maps a raw record kind into a normalized capsule kind.
+pub fn map_capsule_kind(kind: str) -> str {
+    let low: str = to_ascii_lower(kind.trim())
+    if low == "causal_scar" || low == "harvested_scar" || low == "scar" {
+        "scar"
+    } else if low == "pyramid_claim" || low == "prior_art" {
+        "prior_art"
+    } else if low == "pheromone" || low == "repel" || low == "attract" || low == "claim" {
+        "pheromone"
+    } else {
+        "episode"
+    }
+}
+
+priv fn read_str_field(map: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    match map.get_view_str(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(sv) => .Some(sv.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn read_nonempty_str_field(map: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    match read_str_field(map, key) {
+        .Some(s) => {
+            if s.trim().is_empty() {
+                .None
+            } else {
+                .Some(s)
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn read_str_vec_field(map: std.SecureMap<str, std.json.Value>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match map.get_view_str(key) {
+        .Some(v) => {
+            if v.is_array() {
+                let alen: u64 = v.len()
+                for i in 0u64..alen {
+                    if v.at_view(i) is .Some(item) {
+                        if item.as_str_view() is .Some(sv) {
+                            let s: str = sv.to_owned()
+                            if !s.is_empty() {
+                                out.push(move s)
+                            }
+                        }
+                    }
+                }
+            } else if v.as_str_view() is .Some(sv) {
+                let s: str = sv.to_owned()
+                if !s.is_empty() {
+                    out.push(move s)
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn read_f64_field(map: std.SecureMap<str, std.json.Value>, key: str) -> Option<f64> {
+    match map.get_view_str(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(n) => if std.f64.is_finite(n) { .Some(n) } else { .None },
+            .None => match v {
+                .Number { value } => try {
+                    let n: f64 = std.num.parse_f64(value.text)?
+                    if std.f64.is_finite(n) { .Some(n) } else { .None }
+                } catch {
+                    std.Malformed { .. } => .None,
+                },
+                .Str { value } => parse_timestamp(value),
+                .Null | .Bool { .. } | .List { .. } | .Object { .. } => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+priv fn read_u64_field(map: std.SecureMap<str, std.json.Value>, key: str) -> Option<u64> {
+    match map.get_view_str(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => .Some(n),
+            .None => match v.as_f64() {
+                .Some(f) => if std.f64.is_finite(f) && f >= 0.0 { .Some(f.to_u64()) } else { .None },
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+/// Decodes an untrusted JSON object via `std.SecureMap` and normalizes it into a `BiTemporalRecord`.
+pub fn normalize_json_record(raw_json: str) -> BiTemporalRecord needs { std.sys.Random } fails { MemoryError } {
+    let trimmed: str = raw_json.trim()
+    if trimmed.is_empty() {
+        fail MemoryError.MalformedJson { detail: "record JSON is empty" }
+    }
+    let map: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { at, .. } => {
+            fail MemoryError.MalformedJson { detail: "malformed record JSON at byte $at" }
+        },
+        std.sys.IoError { kind, .. } => {
+            fail MemoryError.IoFailed { detail: "random seed error ($kind)" }
+        },
+    }
+
+    let record_id: str = read_nonempty_str_field(map, "record_id")
+        ?? read_nonempty_str_field(map, "id")
+        ?? ""
+    let kind: str = read_nonempty_str_field(map, "kind")
+        ?? read_nonempty_str_field(map, "type")
+        ?? "episode"
+    let capsule_kind: str = match read_nonempty_str_field(map, "capsule_kind") {
+        .Some(ck) => ck,
+        .None => map_capsule_kind(kind),
+    }
+    let summary: str = read_nonempty_str_field(map, "summary")
+        ?? read_nonempty_str_field(map, "content")
+        ?? read_nonempty_str_field(map, "text")
+        ?? ""
+    let t_valid: str = read_nonempty_str_field(map, "t_valid")
+        ?? read_nonempty_str_field(map, "valid_from")
+        ?? ""
+    let t_invalid: Option<str> = match read_nonempty_str_field(map, "t_invalid") {
+        .Some(v) => .Some(v),
+        .None => read_nonempty_str_field(map, "valid_to"),
+    }
+    let t_tx_ingested: str = read_nonempty_str_field(map, "t_tx_ingested")
+        ?? read_nonempty_str_field(map, "ingested_at")
+        ?? t_valid.clone()
+    let superseded_by: Option<str> = read_nonempty_str_field(map, "superseded_by")
+
+    let parent_record_ids: Vec<str> = {
+        let p1 = read_str_vec_field(map, "parent_record_ids")
+        if !p1.is_empty() { p1 } else { read_str_vec_field(map, "parents") }
+    }
+    let raw_entities: Vec<str> = read_str_vec_field(map, "entities")
+    if read_nonempty_str_field(map, "source_url") is .Some(v) { raw_entities.push(move v) }
+    if read_nonempty_str_field(map, "signature") is .Some(v) { raw_entities.push(move v) }
+    if read_nonempty_str_field(map, "file_line") is .Some(v) { raw_entities.push(move v) }
+    if read_nonempty_str_field(map, "command") is .Some(v) { raw_entities.push(move v) }
+    if read_nonempty_str_field(map, "episode_id") is .Some(v) { raw_entities.push(move v) }
+    if read_nonempty_str_field(map, "scope") is .Some(v) { raw_entities.push(move v) }
+    let entities: Vec<str> = extract_entities(summary, raw_entities)
+    let tags: Vec<str> = read_str_vec_field(map, "tags")
+
+    let strength: f64 = read_f64_field(map, "strength") ?? 1.0
+    if !std.f64.is_finite(strength) || strength < 0.0 {
+        fail MemoryError.NegativeStrength { detail: "strength must be finite and >= 0.0" }
+    }
+
+    let ttl_seconds: f64 = read_f64_field(map, "ttl_seconds")
+        ?? read_f64_field(map, "ttl")
+        ?? DEFAULT_TTL_SECONDS
+    let access_count: u64 = read_u64_field(map, "access_count") ?? 0u64
+    let created_at: f64 = read_f64_field(map, "created_at") ?? 0.0
+    let scope: str = read_str_field(map, "scope") ?? ""
+
+    BiTemporalRecord {
+        record_id,
+        kind,
+        capsule_kind,
+        summary,
+        t_valid,
+        t_invalid,
+        t_tx_ingested,
+        superseded_by,
+        parent_record_ids,
+        entities,
+        tags,
+        strength,
+        ttl_seconds,
+        access_count,
+        created_at,
+        scope,
+    }
+}

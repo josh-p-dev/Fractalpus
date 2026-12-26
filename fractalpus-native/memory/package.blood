@@ -1,0 +1,6 @@
+Package {
+    name: "memory"
+    version: "0.1.0"
+    entry: "memory.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+}

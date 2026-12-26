@@ -1,0 +1,845 @@
+/// Native CLI entry point for Fractalpus memory engine (`fractalpus-memory`).
+/// Provides `std.sys.Host`, `MemoryRead.Live`, and `MemoryWrite.Live`.
+namespace memory
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("stdout write failed"),
+    }
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn json_err(code: str, detail: str) -> str {
+    let c = std.json.encode(code)
+    let d = std.json.encode(detail)
+    "{\"ok\":false,\"error\":$c,\"detail\":$d}"
+}
+
+priv fn memory_error_code(err: MemoryError) -> str {
+    match err {
+        MemoryError.InvalidInterval { .. } => "InvalidInterval",
+        MemoryError.InvalidBudget { .. } => "InvalidBudget",
+        MemoryError.InvalidHops { .. } => "InvalidHops",
+        MemoryError.InvalidAddress { .. } => "InvalidAddress",
+        MemoryError.InvalidOp { .. } => "InvalidOp",
+        MemoryError.InvalidParams { .. } => "InvalidParams",
+        MemoryError.MalformedJson { .. } => "MalformedJson",
+        MemoryError.IoFailed { .. } => "IoFailed",
+        MemoryError.RpcFailed { .. } => "RpcFailed",
+        MemoryError.RequestIdMismatch { .. } => "RequestIdMismatch",
+        MemoryError.NegativeStrength { .. } => "NegativeStrength",
+    }
+}
+
+priv fn memory_error_detail(err: MemoryError) -> str {
+    match err {
+        MemoryError.InvalidInterval { detail } => detail.clone(),
+        MemoryError.InvalidBudget { detail } => detail.clone(),
+        MemoryError.InvalidHops { detail } => detail.clone(),
+        MemoryError.InvalidAddress { detail } => detail.clone(),
+        MemoryError.InvalidOp { op } => "invalid op: $op",
+        MemoryError.InvalidParams { detail } => detail.clone(),
+        MemoryError.MalformedJson { detail } => detail.clone(),
+        MemoryError.IoFailed { detail } => detail.clone(),
+        MemoryError.RpcFailed { detail } => detail.clone(),
+        MemoryError.RequestIdMismatch { expected, actual } => "expected $expected, got $actual",
+        MemoryError.NegativeStrength { detail } => detail.clone(),
+    }
+}
+
+priv fn emit_error(json_mode: bool, code: str, detail: str, exit_code: u8) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        write_line(json_err(code, detail))
+    } else {
+        write_err("$code: $detail")
+    }
+    exit_code
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let parts = raw.split(",")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn opt_str_to_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => std.json.encode(s),
+        .None => "null",
+    }
+}
+
+priv fn vec_str_to_json(xs: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    let n = xs.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if i > 0u64 {
+            buf.push_byte(',')
+        }
+        buf.push_str(std.json.encode(xs[i]))
+        continue(i + 1u64)
+    }
+    buf.push_byte(']')
+    buf.to_str() ?? "[]"
+}
+
+priv fn record_to_json(r: BiTemporalRecord) -> str {
+    let rid = std.json.encode(r.record_id)
+    let kind = std.json.encode(r.kind)
+    let ckind = std.json.encode(r.capsule_kind)
+    let summary = std.json.encode(r.summary)
+    let tv = std.json.encode(r.t_valid)
+    let ti = opt_str_to_json(r.t_invalid)
+    let tx = std.json.encode(r.t_tx_ingested)
+    let sup = opt_str_to_json(r.superseded_by)
+    let parents = vec_str_to_json(r.parent_record_ids)
+    let ents = vec_str_to_json(r.entities)
+    let tags = vec_str_to_json(r.tags)
+    let scope = std.json.encode(r.scope)
+    let st = r.strength
+    let ttl = r.ttl_seconds
+    let ac = r.access_count
+    let ca = r.created_at
+    "{\"record_id\":$rid,\"kind\":$kind,\"capsule_kind\":$ckind,\"summary\":$summary,\"t_valid\":$tv,\"t_invalid\":$ti,\"t_tx_ingested\":$tx,\"superseded_by\":$sup,\"parent_record_ids\":$parents,\"entities\":$ents,\"tags\":$tags,\"strength\":$st,\"ttl_seconds\":$ttl,\"access_count\":$ac,\"created_at\":$ca,\"scope\":$scope}"
+}
+
+priv fn ppr_result_to_json(r: PprResult) -> str {
+    let rec_json = record_to_json(r.record)
+    let sc = r.score
+    let hd = r.hop_distance
+    let me = vec_str_to_json(r.matched_entities)
+    "{\"record\":$rec_json,\"score\":$sc,\"hop_distance\":$hd,\"matched_entities\":$me}"
+}
+
+priv fn ppr_results_to_json(results: Vec<PprResult>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    let n = results.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if i > 0u64 {
+            buf.push_byte(',')
+        }
+        buf.push_str(ppr_result_to_json(results[i].clone()))
+        continue(i + 1u64)
+    }
+    buf.push_byte(']')
+    buf.to_str() ?? "[]"
+}
+
+priv fn sort_u64_vec(xs: Vec<u64>) -> Vec<u64> {
+    let out = xs.clone()
+    let n = out.len()
+    if n <= 1u64 {
+        return out
+    }
+    // Shell sort: deterministic, allocation-free, fast for benchmark sample vectors.
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let key = out[i]
+            let j = i
+            while j >= gap && out[j - gap] > key {
+                out[j] = out[j - gap]
+                j -= gap
+            }
+            out[j] = key
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+    out
+}
+
+priv fn percentile_u64(sorted: Vec<u64>, p_num: u64, p_den: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    if n == 1u64 {
+        return sorted[0u64]
+    }
+    let idx = ((n - 1u64) * p_num) / p_den
+    if idx >= n {
+        sorted[n - 1u64]
+    } else {
+        sorted[idx]
+    }
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    let n = args.len()
+    loop (i: u64 = 1u64) {
+        if i >= n {
+            break false
+        }
+        if args[i] == flag {
+            break true
+        }
+        continue(i + 1u64)
+    }
+}
+
+// ── query subcommand ─────────────────────────────────────────────────────────
+
+priv fn cmd_query(args: Vec<str>) -> u8 needs { MemoryRead, std.sys.Random, std.sys.Stdio } {
+    let json_mode = has_flag(args, "--json")
+    let query_text: str = ""
+    let as_of: Option<f64> = .None
+    let tx_as_of: Option<f64> = .None
+    let now_ts: Option<f64> = .None
+    let hops: u64 = 2u64
+    let top_k: u64 = 10u64
+    let budget_chars: u64 = DEFAULT_INJECTION_BUDGET_CHARS
+    let globs: Vec<str> = []
+    let pyramid: str = ""
+    let graveyard: str = ""
+    let causal_graveyard: str = ""
+    let pheromones: str = ""
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+        } else if a == "--as-of" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --as-of", 2u8)
+            }
+            match parse_timestamp(args[i + 1u64]) {
+                .Some(ts) => as_of = .Some(ts),
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid timestamp for --as-of", 2u8),
+            }
+            i += 2u64
+        } else if a == "--tx-as-of" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --tx-as-of", 2u8)
+            }
+            match parse_timestamp(args[i + 1u64]) {
+                .Some(ts) => tx_as_of = .Some(ts),
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid timestamp for --tx-as-of", 2u8),
+            }
+            i += 2u64
+        } else if a == "--now-ts" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --now-ts", 2u8)
+            }
+            match parse_timestamp(args[i + 1u64]) {
+                .Some(ts) => now_ts = .Some(ts),
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid timestamp for --now-ts", 2u8),
+            }
+            i += 2u64
+        } else if a == "--hops" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --hops", 2u8)
+            }
+            let p: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match p {
+                .Some(v) => hops = v,
+                .None => return emit_error(json_mode, "InvalidHops", "invalid integer for --hops", 2u8),
+            }
+            i += 2u64
+        } else if a == "--top-k" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --top-k", 2u8)
+            }
+            let p: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match p {
+                .Some(v) => top_k = v,
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid integer for --top-k", 2u8),
+            }
+            i += 2u64
+        } else if a == "--budget-chars" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --budget-chars", 2u8)
+            }
+            let p: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match p {
+                .Some(v) => budget_chars = v,
+                .None => return emit_error(json_mode, "InvalidBudget", "invalid integer for --budget-chars", 2u8),
+            }
+            i += 2u64
+        } else if a == "--globs" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --globs", 2u8)
+            }
+            let parts = split_csv(args[i + 1u64])
+            for g in parts {
+                globs.push(g.clone())
+            }
+            i += 2u64
+        } else if a == "--pyramid" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --pyramid", 2u8)
+            }
+            pyramid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--graveyard" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --graveyard", 2u8)
+            }
+            graveyard = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--causal-graveyard" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --causal-graveyard", 2u8)
+            }
+            causal_graveyard = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--pheromones" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --pheromones", 2u8)
+            }
+            pheromones = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--") {
+            return emit_error(json_mode, "InvalidArgs", "unknown flag: $a", 2u8)
+        } else if query_text.is_empty() {
+            query_text = a.clone()
+            i += 1u64
+        } else {
+            query_text = "$query_text $a"
+            i += 1u64
+        }
+    }
+
+    if query_text.trim().is_empty() {
+        return emit_error(json_mode, "InvalidArgs", "query text must not be empty", 2u8)
+    }
+    if hops < 1u64 {
+        return emit_error(json_mode, "InvalidHops", "hops must be >= 1", 2u8)
+    }
+    if budget_chars < 1u64 || budget_chars > DEFAULT_INJECTION_BUDGET_CHARS {
+        return emit_error(json_mode, "InvalidBudget", "budget_chars must be in 1..=799", 2u8)
+    }
+
+    let load_res: Result<Vec<BiTemporalRecord>, MemoryError> = try load_all_sources(MemorySourcePaths {
+        pyramid: move pyramid,
+        graveyard: move graveyard,
+        causal_graveyard: move causal_graveyard,
+        pheromones: move pheromones,
+    })
+    let records = match load_res {
+        .Ok(rs) => rs,
+        .Err(err) => return emit_error(json_mode, memory_error_code(err.clone()), memory_error_detail(err), 1u8),
+    }
+
+    let opts = PprOptions {
+        as_of: as_of,
+        tx_as_of: tx_as_of,
+        now_ts: now_ts,
+        hops: hops,
+        top_k: top_k,
+        owned_globs: move globs,
+        damping: 0.85,
+        max_iter: 30u64,
+        tol: 0.000001,
+    }
+
+    let recall_res: Result<Vec<PprResult>, MemoryError> = try ppr_recall(records, query_text, opts)
+    let results = match recall_res {
+        .Ok(rs) => rs,
+        .Err(err) => return emit_error(json_mode, memory_error_code(err.clone()), memory_error_detail(err), 1u8),
+    }
+
+    let render_res: Result<str, MemoryError> = try render_budgeted_injection(results.clone(), budget_chars)
+    let injection = match render_res {
+        .Ok(s) => s,
+        .Err(err) => return emit_error(json_mode, memory_error_code(err.clone()), memory_error_detail(err), 1u8),
+    }
+
+    if json_mode {
+        let q_json = std.json.encode(query_text)
+        let inj_json = std.json.encode(injection)
+        let res_json = ppr_results_to_json(results.clone())
+        let count = results.len()
+        write_line("{\"ok\":true,\"query\":$q_json,\"count\":$count,\"hops\":$hops,\"top_k\":$top_k,\"budget_chars\":$budget_chars,\"injection\":$inj_json,\"results\":$res_json}")
+    } else {
+        write_line(injection)
+    }
+    0u8
+}
+
+// ── benchmark subcommand ─────────────────────────────────────────────────────
+
+priv fn cmd_benchmark(args: Vec<str>) -> u8 needs { MemoryRead, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let json_mode = has_flag(args, "--json")
+    let pyramid: str = ""
+    let graveyard: str = ""
+    let causal_graveyard: str = ""
+    let pheromones: str = ""
+    let query_text: str = ""
+    let globs: Vec<str> = []
+    let iters: u64 = 100u64
+    let hops: u64 = 2u64
+    let top_k: u64 = 10u64
+    let budget_chars: u64 = DEFAULT_INJECTION_BUDGET_CHARS
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+        } else if a == "--pyramid" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --pyramid", 2u8)
+            }
+            pyramid = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--graveyard" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --graveyard", 2u8)
+            }
+            graveyard = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--causal-graveyard" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --causal-graveyard", 2u8)
+            }
+            causal_graveyard = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--pheromones" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --pheromones", 2u8)
+            }
+            pheromones = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--query" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --query", 2u8)
+            }
+            query_text = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--globs" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --globs", 2u8)
+            }
+            let parts = split_csv(args[i + 1u64])
+            for g in parts {
+                globs.push(g.clone())
+            }
+            i += 2u64
+        } else if a == "--iters" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --iters", 2u8)
+            }
+            let p: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match p {
+                .Some(v) => iters = v,
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid integer for --iters", 2u8),
+            }
+            i += 2u64
+        } else if a == "--hops" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --hops", 2u8)
+            }
+            let p: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match p {
+                .Some(v) => hops = v,
+                .None => return emit_error(json_mode, "InvalidHops", "invalid integer for --hops", 2u8),
+            }
+            i += 2u64
+        } else if a == "--top-k" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --top-k", 2u8)
+            }
+            let p: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match p {
+                .Some(v) => top_k = v,
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid integer for --top-k", 2u8),
+            }
+            i += 2u64
+        } else if a == "--budget-chars" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --budget-chars", 2u8)
+            }
+            let p: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match p {
+                .Some(v) => budget_chars = v,
+                .None => return emit_error(json_mode, "InvalidBudget", "invalid integer for --budget-chars", 2u8),
+            }
+            i += 2u64
+        } else {
+            return emit_error(json_mode, "InvalidArgs", "unknown argument: $a", 2u8)
+        }
+    }
+
+    if query_text.trim().is_empty() {
+        return emit_error(json_mode, "InvalidArgs", "--query is required and must be non-empty", 2u8)
+    }
+    if iters < 1u64 {
+        return emit_error(json_mode, "InvalidArgs", "--iters must be >= 1", 2u8)
+    }
+    if hops < 1u64 {
+        return emit_error(json_mode, "InvalidHops", "--hops must be >= 1", 2u8)
+    }
+    if budget_chars < 1u64 || budget_chars > DEFAULT_INJECTION_BUDGET_CHARS {
+        return emit_error(json_mode, "InvalidBudget", "--budget-chars must be in 1..=799", 2u8)
+    }
+
+    // Load graph ONCE before timing iterations.
+    let load_res: Result<Vec<BiTemporalRecord>, MemoryError> = try load_all_sources(MemorySourcePaths {
+        pyramid: move pyramid,
+        graveyard: move graveyard,
+        causal_graveyard: move causal_graveyard,
+        pheromones: move pheromones,
+    })
+    let records = match load_res {
+        .Ok(rs) => rs,
+        .Err(err) => return emit_error(json_mode, memory_error_code(err.clone()), memory_error_detail(err), 1u8),
+    }
+
+    let timings_us: Vec<u64> = []
+    let sum_us: u64 = 0u64
+    let result_count: u64 = 0u64
+
+    loop (iter: u64 = 0u64) {
+        if iter >= iters {
+            break
+        }
+        let opts = PprOptions {
+            as_of: .None,
+            tx_as_of: .None,
+            now_ts: .None,
+            hops: hops,
+            top_k: top_k,
+            owned_globs: globs.clone(),
+            damping: 0.85,
+            max_iter: 30u64,
+            tol: 0.000001,
+        }
+        let t0 = std.sys.Clock.now()
+        let recall_res: Result<Vec<PprResult>, MemoryError> = try ppr_recall(records, query_text, opts)
+        let t1 = std.sys.Clock.now()
+        let results = match recall_res {
+            .Ok(rs) => rs,
+            .Err(err) => return emit_error(json_mode, memory_error_code(err.clone()), memory_error_detail(err), 1u8),
+        }
+        result_count = results.len()
+        let elapsed_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+        timings_us.push(elapsed_us)
+        sum_us += elapsed_us
+        continue(iter + 1u64)
+    }
+
+    let sorted = sort_u64_vec(timings_us)
+    let min_us = sorted[0u64]
+    let p50_us = percentile_u64(sorted, 50u64, 100u64)
+    let p95_us = percentile_u64(sorted, 95u64, 100u64)
+    let max_us = sorted[sorted.len() - 1u64]
+    let mean_us = sum_us.to_f64() / iters.to_f64()
+    let mean_ms = mean_us / 1000.0
+
+    if json_mode {
+        write_line("{\"ok\":true,\"iters\":$iters,\"result_count\":$result_count,\"min_us\":$min_us,\"p50_us\":$p50_us,\"p95_us\":$p95_us,\"max_us\":$max_us,\"mean_us\":$mean_us,\"mean_ms\":$mean_ms}")
+    } else {
+        write_line("iters=$iters result_count=$result_count min_us=$min_us p50_us=$p50_us p95_us=$p95_us max_us=$max_us mean_us=$mean_us mean_ms=$mean_ms")
+    }
+    0u8
+}
+
+// ── append-journal subcommand ────────────────────────────────────────────────
+
+priv fn cmd_append_journal(args: Vec<str>) -> u8 needs { MemoryRead, MemoryWrite, std.sys.Random, std.sys.Stdio } {
+    let json_mode = has_flag(args, "--json")
+    let path: str = ""
+    let record_json: str = ""
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+        } else if a == "--path" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --path", 2u8)
+            }
+            path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--record-json" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --record-json", 2u8)
+            }
+            record_json = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return emit_error(json_mode, "InvalidArgs", "unknown argument: $a", 2u8)
+        }
+    }
+
+    if path.trim().is_empty() || record_json.trim().is_empty() {
+        return emit_error(json_mode, "InvalidArgs", "--path and --record-json are required", 2u8)
+    }
+
+    let res: Result<BiTemporalRecord, MemoryError> = try append_journal(path, record_json)
+    match res {
+        .Ok(rec) => {
+            if json_mode {
+                let p_json = std.json.encode(path)
+                let r_json = record_to_json(rec)
+                write_line("{\"ok\":true,\"path\":$p_json,\"record\":$r_json}")
+            } else {
+                let rid = rec.record_id
+                write_line("appended $rid to $path")
+            }
+            0u8
+        },
+        .Err(err) => emit_error(json_mode, memory_error_code(err.clone()), memory_error_detail(err), 1u8),
+    }
+}
+
+// ── rpc-mutate subcommand ────────────────────────────────────────────────────
+
+priv fn cmd_rpc_mutate(args: Vec<str>) -> u8 needs { MemoryWrite, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let json_mode = has_flag(args, "--json")
+    let addr: str = ""
+    let op: str = ""
+    let params_json: str = ""
+    let request_id: str = ""
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+        } else if a == "--addr" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --addr", 2u8)
+            }
+            addr = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--op" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --op", 2u8)
+            }
+            op = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--params-json" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --params-json", 2u8)
+            }
+            params_json = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--request-id" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --request-id", 2u8)
+            }
+            request_id = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return emit_error(json_mode, "InvalidArgs", "unknown argument: $a", 2u8)
+        }
+    }
+
+    if addr.trim().is_empty() || op.trim().is_empty() || params_json.trim().is_empty() {
+        return emit_error(json_mode, "InvalidArgs", "--addr, --op, and --params-json are required", 2u8)
+    }
+
+    let eff_req_id = if request_id.trim().is_empty() {
+        let ts = std.sys.Clock.now()
+        "mem-$ts"
+    } else {
+        request_id
+    }
+
+    let res: Result<str, MemoryError> = try rpc_mutate(RpcMutateRequest {
+        addr: move addr,
+        op: move op,
+        params_json: move params_json,
+        request_id: move eff_req_id,
+    })
+    match res {
+        .Ok(resp) => {
+            write_line(resp)
+            0u8
+        },
+        .Err(err) => emit_error(json_mode, memory_error_code(err.clone()), memory_error_detail(err), 1u8),
+    }
+}
+
+// ── decay subcommand ─────────────────────────────────────────────────────────
+
+priv fn cmd_decay(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let json_mode = has_flag(args, "--json")
+    let strength: Option<f64> = .None
+    let created_at: Option<f64> = .None
+    let now: Option<f64> = .None
+    let ttl: Option<f64> = .None
+    let access_count: u64 = 0u64
+    let decay_lambda: f64 = DEFAULT_DECAY_LAMBDA
+    let reinforce_alpha: f64 = DEFAULT_REINFORCE_ALPHA
+    let superseded: bool = false
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+        } else if a == "--superseded" {
+            superseded = true
+            i += 1u64
+        } else if a == "--strength" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --strength", 2u8)
+            }
+            let p: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match p {
+                .Some(v) => strength = .Some(v),
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid float for --strength", 2u8),
+            }
+            i += 2u64
+        } else if a == "--created-at" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --created-at", 2u8)
+            }
+            let p: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match p {
+                .Some(v) => created_at = .Some(v),
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid float for --created-at", 2u8),
+            }
+            i += 2u64
+        } else if a == "--now" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --now", 2u8)
+            }
+            let p: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match p {
+                .Some(v) => now = .Some(v),
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid float for --now", 2u8),
+            }
+            i += 2u64
+        } else if a == "--ttl" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --ttl", 2u8)
+            }
+            let p: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match p {
+                .Some(v) => ttl = .Some(v),
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid float for --ttl", 2u8),
+            }
+            i += 2u64
+        } else if a == "--access-count" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --access-count", 2u8)
+            }
+            let p: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match p {
+                .Some(v) => access_count = v,
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid integer for --access-count", 2u8),
+            }
+            i += 2u64
+        } else if a == "--decay-lambda" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --decay-lambda", 2u8)
+            }
+            let p: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match p {
+                .Some(v) => decay_lambda = v,
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid float for --decay-lambda", 2u8),
+            }
+            i += 2u64
+        } else if a == "--reinforce-alpha" {
+            if i + 1u64 >= n {
+                return emit_error(json_mode, "InvalidArgs", "missing value for --reinforce-alpha", 2u8)
+            }
+            let p: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match p {
+                .Some(v) => reinforce_alpha = v,
+                .None => return emit_error(json_mode, "InvalidArgs", "invalid float for --reinforce-alpha", 2u8),
+            }
+            i += 2u64
+        } else {
+            return emit_error(json_mode, "InvalidArgs", "unknown argument: $a", 2u8)
+        }
+    }
+
+    let s = match strength {
+        .Some(v) => v,
+        .None => return emit_error(json_mode, "InvalidArgs", "--strength is required", 2u8),
+    }
+    let ca = match created_at {
+        .Some(v) => v,
+        .None => return emit_error(json_mode, "InvalidArgs", "--created-at is required", 2u8),
+    }
+    let nw = match now {
+        .Some(v) => v,
+        .None => return emit_error(json_mode, "InvalidArgs", "--now is required", 2u8),
+    }
+    let t = match ttl {
+        .Some(v) => v,
+        .None => return emit_error(json_mode, "InvalidArgs", "--ttl is required", 2u8),
+    }
+
+    if s < 0.0 {
+        return emit_error(json_mode, "NegativeStrength", "strength must be >= 0.0", 2u8)
+    }
+
+    let eff = effective_strength(s, ca, t, access_count, superseded, nw, decay_lambda, reinforce_alpha)
+    if json_mode {
+        write_line("{\"ok\":true,\"effective_strength\":$eff,\"strength\":$s,\"created_at\":$ca,\"now\":$nw,\"ttl_seconds\":$t,\"access_count\":$access_count,\"decay_lambda\":$decay_lambda,\"reinforce_alpha\":$reinforce_alpha,\"superseded\":$superseded}")
+    } else {
+        write_line("$eff")
+    }
+    0u8
+}
+
+// ── CLI dispatch & entrypoint ────────────────────────────────────────────────
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { MemoryRead, MemoryWrite, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() {
+        write_err("usage: fractalpus-memory <query|benchmark|append-journal|rpc-mutate|decay>")
+        return 2u8
+    }
+    let cmd = args[0u64]
+    if cmd == "query" {
+        cmd_query(args)
+    } else if cmd == "benchmark" {
+        cmd_benchmark(args)
+    } else if cmd == "append-journal" {
+        cmd_append_journal(args)
+    } else if cmd == "rpc-mutate" {
+        cmd_rpc_mutate(args)
+    } else if cmd == "decay" {
+        cmd_decay(args)
+    } else {
+        let json_mode = has_flag(args, "--json")
+        emit_error(json_mode, "InvalidArgs", "unknown subcommand: $cmd", 2u8)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        provide { MemoryRead.Live, MemoryWrite.Live } {
+            run_cli(args)
+        }
+    }
+}

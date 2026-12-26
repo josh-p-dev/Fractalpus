@@ -1,0 +1,204 @@
+/// Loopback JSON-Lines v1 RPC client for Fractalpus bi-temporal memory mutations.
+///
+/// Speaks newline-delimited JSON over loopback TCP only (`127.0.0.1:<port>`,
+/// `localhost:<port>`, `[::1]:<port>` with port `1..=65535`). Untrusted JSON
+/// responses are decoded exclusively through `std.SecureMap` (SipHash-1-3 keyed
+/// via `std.sys.Random`), never unseeded `std.Map`/`std.Set`/`std.OrderedMap`.
+namespace memory
+
+/// JSON-Lines protocol schema version sent in every memory RPC request envelope.
+priv const MEMORY_RPC_SCHEMA_VERSION: str = "1.0"
+
+/// Parses a strict TCP port in `1..=65535` from ASCII decimal digits (no sign or leading zero).
+priv fn parse_memory_port_nonzero(s: str) -> u16 fails { MemoryError } {
+    let n: u64 = s.len()
+    if n == 0 || n > 5 {
+        fail MemoryError.InvalidAddress { detail: "port must be in 1..=65535" }
+    }
+    let b0: u8 = s.byte(0)
+    if b0 < '1' || b0 > '9' {
+        fail MemoryError.InvalidAddress { detail: "port must be in 1..=65535 with no leading zero" }
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            fail MemoryError.InvalidAddress { detail: "port contains non-digit character" }
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    if acc == 0 || acc > 65535 {
+        fail MemoryError.InvalidAddress { detail: "port must be in 1..=65535" }
+    }
+    acc.to_u16()
+}
+
+/// Validates that `addr` is a loopback TCP endpoint (`127.0.0.1:<port>`,
+/// `localhost:<port>`, or `[::1]:<port>` with port `1..=65535`).
+/// Refuses non-loopback hosts and port `0`.
+pub fn validate_loopback_addr(addr: str) -> () fails { MemoryError } {
+    let trimmed: str = addr.trim()
+    if trimmed.is_empty() {
+        fail MemoryError.InvalidAddress { detail: "address is empty" }
+    }
+    if trimmed.starts_with("localhost:") {
+        let port_part: view str = trimmed[10..trimmed.len()]
+        let _: u16 = parse_memory_port_nonzero(port_part)?
+        return ()
+    }
+    let sock_addr: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => {
+            fail MemoryError.InvalidAddress { detail: "invalid loopback address: $trimmed" }
+        },
+    }
+    match sock_addr {
+        .V4 { ip, port } => {
+            if ip != std.sys.Ipv4Addr.LOCALHOST {
+                fail MemoryError.InvalidAddress { detail: "non-loopback IPv4 host refused" }
+            }
+            if port == 0u16 {
+                fail MemoryError.InvalidAddress { detail: "port 0 refused" }
+            }
+            ()
+        },
+        .V6 { ip, port, scope_id } => {
+            if ip != std.sys.Ipv6Addr.LOCALHOST || scope_id != 0u32 {
+                fail MemoryError.InvalidAddress { detail: "non-loopback IPv6 host refused" }
+            }
+            if port == 0u16 {
+                fail MemoryError.InvalidAddress { detail: "port 0 refused" }
+            }
+            ()
+        },
+    }
+}
+
+/// Returns `true` when `op` is one of the 5 allowed memory RPC operations.
+priv fn is_valid_memory_op(op: str) -> bool {
+    op == "ping"
+        || op == "summary"
+        || op == "memory_append"
+        || op == "memory_supersede"
+        || op == "pheromone_deposit"
+}
+
+/// Builds a validated JSON-Lines v1 request line ending with `'\n'`.
+pub fn build_rpc_request(request_id: str, op: str, params_json: str) -> str fails { MemoryError } {
+    if !is_valid_memory_op(op) {
+        fail MemoryError.InvalidOp { op: op.clone() }
+    }
+    let trimmed_params: str = params_json.trim()
+    let safe_params: str = if trimmed_params.is_empty() {
+        "{}"
+    } else {
+        let parsed: std.json.Value = try {
+            std.json.Value.parse(trimmed_params)?
+        } catch {
+            std.json.Bad { at, .. } => {
+                fail MemoryError.InvalidParams { detail: "params_json is not valid JSON at byte $at" }
+            },
+        }
+        if !parsed.is_object() {
+            fail MemoryError.InvalidParams { detail: "params_json must be a JSON object" }
+        }
+        trimmed_params
+    }
+    let enc_id: str = std.json.encode<str>(request_id)
+    let enc_op: str = std.json.encode<str>(op)
+    let enc_ver: str = std.json.encode<str>(MEMORY_RPC_SCHEMA_VERSION)
+    let out: str = "{\"schema_version\":"
+    out.push(enc_ver)
+    out.push(",\"request_id\":")
+    out.push(enc_id)
+    out.push(",\"op\":")
+    out.push(enc_op)
+    out.push(",\"params\":")
+    out.push(safe_params)
+    out.push("}\n")
+    out
+}
+
+/// Helper to read an optional string field from a `SecureMap<str, std.json.Value>`.
+priv fn read_rpc_opt_str(
+    map: std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> Option<str> fails { MemoryError } {
+    match map.get_view_str(key) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                match v.as_str() {
+                    .Some(s) => .Some(s),
+                    .None => {
+                        fail MemoryError.MalformedJson { detail: "field '$key' must be a string" }
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Request parameters for `rpc_mutate`.
+pub struct RpcMutateRequest {
+    pub addr: str,
+    pub op: str,
+    pub params_json: str,
+    pub request_id: str,
+}
+
+/// Executes a loopback JSON-Lines v1 memory mutation RPC via `MemoryWrite.rpc_roundtrip`.
+///
+/// Validates loopback address, operation, and JSON object `params_json`; decodes the
+/// response via `std.SecureMap`; verifies `ok == true` and matching `request_id`.
+pub fn rpc_mutate(
+    req: RpcMutateRequest,
+) -> str needs { MemoryWrite, std.sys.Random } fails { MemoryError } {
+    validate_loopback_addr(req.addr)?
+    let request_line: str = build_rpc_request(req.request_id, req.op, req.params_json)?
+    let resp_line: str = MemoryWrite.rpc_roundtrip(req.addr, request_line)?
+    let trimmed: str = resp_line.trim()
+    if trimmed.is_empty() {
+        fail MemoryError.MalformedJson { detail: "response line is empty" }
+    }
+    let map: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { at, .. } => {
+            fail MemoryError.MalformedJson { detail: "malformed JSON response at byte $at" }
+        },
+        std.sys.IoError { kind, .. } => {
+            fail MemoryError.RpcFailed { detail: "random seed error ($kind)" }
+        },
+    }
+    let ok: bool = match map.get_view_str("ok") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => {
+                fail MemoryError.MalformedJson { detail: "response field 'ok' must be boolean" }
+            },
+        },
+        .None => {
+            fail MemoryError.MalformedJson { detail: "response missing required field 'ok'" }
+        },
+    }
+    let resp_request_id: str = read_rpc_opt_str(map, "request_id")? ?? ""
+    if !resp_request_id.is_empty() && !req.request_id.is_empty() && resp_request_id != req.request_id {
+        fail MemoryError.RequestIdMismatch {
+            expected: req.request_id.clone(),
+            actual: resp_request_id,
+        }
+    }
+    let err_opt: Option<str> = read_rpc_opt_str(map, "error")?
+    if !ok {
+        let message: str = match err_opt {
+            .Some(msg) => msg,
+            .None => "remote memory RPC error",
+        }
+        fail MemoryError.RpcFailed { detail: message }
+    }
+    trimmed
+}

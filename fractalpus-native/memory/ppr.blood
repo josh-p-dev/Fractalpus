@@ -1,0 +1,569 @@
+/// HippoRAG-2 Personalized PageRank (PPR) recall and budgeted prompt injection.
+namespace memory
+
+/// Hard upper bound for rendered memory injection blocks.
+pub const DEFAULT_INJECTION_BUDGET_CHARS: u64 = 799u64
+
+/// Weight assigned to provenance edges (`record <-> parent_record`).
+priv const PROVENANCE_EDGE_WEIGHT: f64 = 1.5
+
+/// Multiplicative boost applied to records matching an `owned_globs` cone.
+priv const CONE_BOOST_FACTOR: f64 = 1.5
+
+/// Sentinel hop distance for unreachable records during BFS.
+priv const UNREACHED_HOP: u64 = 1000000000u64
+
+/// Options controlling bi-temporal filtering, PPR diffusion, and glob-cone boosting.
+pub struct PprOptions {
+    pub as_of: Option<f64>,
+    pub tx_as_of: Option<f64>,
+    pub now_ts: Option<f64>,
+    pub hops: u64,
+    pub top_k: u64,
+    pub owned_globs: Vec<str>,
+    pub damping: f64,
+    pub max_iter: u64,
+    pub tol: f64,
+}
+
+/// Ranked PPR recall result for a single active bi-temporal record.
+pub struct PprResult {
+    pub record: BiTemporalRecord,
+    pub score: f64,
+    pub hop_distance: u64,
+    pub matched_entities: Vec<str>,
+}
+
+/// Creates an empty `std.SecureMap<str, u64>` seeded from `std.sys.Random`.
+priv fn new_str_u64_map() -> std.SecureMap<str, u64> needs { std.sys.Random } fails { MemoryError } {
+    try {
+        std.SecureMap.new<str, u64>()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail MemoryError.IoFailed { detail: "SecureMap random seed failed ($kind)" }
+        },
+    }
+}
+
+/// Lowercases ASCII letters in `s` without allocating when unnecessary.
+priv fn ppr_lower_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? s.clone()
+}
+
+/// Returns `true` if the byte is ASCII whitespace.
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// Collapses runs of ASCII whitespace into single spaces and trims ends.
+priv fn collapse_whitespace(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_ws: bool = false
+    let emitted: bool = false
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if is_ws_byte(b) {
+            if emitted {
+                in_ws = true
+            }
+        } else {
+            if in_ws {
+                out.push_byte(32u8)
+                in_ws = false
+            }
+            out.push_byte(b)
+            emitted = true
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? s.trim()
+}
+
+/// Appends an undirected edge `(u, v)` with weight `w` to flat linked adjacency arrays.
+priv fn add_directed_edge(
+    mut head: Vec<i64>,
+    mut to: Vec<u64>,
+    mut weight: Vec<f64>,
+    mut next: Vec<i64>,
+    u: u64,
+    v: u64,
+    w: f64,
+) {
+    let e_idx: i64 = to.len().to_i64()
+    to.push(v)
+    weight.push(w)
+    next.push(head[u])
+    head[u] = e_idx
+}
+
+/// Returns `true` if a record is active under bi-temporal bounds and FadeMem pheromone expiry.
+priv fn is_eligible_record(rec: BiTemporalRecord, opts: PprOptions) -> bool {
+    if !is_record_active(rec, opts.as_of, opts.tx_as_of) {
+        return false
+    }
+    if rec.capsule_kind == "pheromone" {
+        if opts.now_ts is .Some(now) {
+            let eff: f64 = effective_strength(
+                rec.strength,
+                rec.created_at,
+                rec.ttl_seconds,
+                rec.access_count,
+                rec.superseded_by.is_some(),
+                now,
+                DEFAULT_DECAY_LAMBDA,
+                DEFAULT_REINFORCE_ALPHA,
+            )
+            if eff <= 0.0 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` if any glob in `owned_globs` matches the record's scope, tags, or entities.
+priv fn record_matches_globs(rec: BiTemporalRecord, owned_globs: Vec<str>) -> bool {
+    if owned_globs.is_empty() {
+        return false
+    }
+    for g in owned_globs {
+        if !rec.scope.is_empty() && glob_matches(g, rec.scope) {
+            return true
+        }
+        for t in rec.tags {
+            if glob_matches(g, t) {
+                return true
+            }
+        }
+        for e in rec.entities {
+            if glob_matches(g, e) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Runs HippoRAG-2 Personalized PageRank recall over bi-temporal records.
+///
+/// Uses integer node IDs mapped via `std.SecureMap<str, u64>` (HashDoS-safe) and flat
+/// linked adjacency arrays for fast native power iteration.
+pub fn ppr_recall(
+    records: Vec<BiTemporalRecord>,
+    query: str,
+    opts: PprOptions,
+) -> Vec<PprResult> needs { std.sys.Random } fails { MemoryError } {
+    if opts.hops < 1u64 {
+        fail MemoryError.InvalidHops { detail: "hops must be >= 1" }
+    }
+    if opts.top_k == 0u64 || records.is_empty() {
+        return []
+    }
+
+    // 1. Filter active records and deduplicate by record_id (HashDoS-safe SecureMap).
+    let rec_map: std.SecureMap<str, u64> = new_str_u64_map()?
+    let active: Vec<BiTemporalRecord> = []
+    for rec in records {
+        if is_eligible_record(rec, opts) {
+            let rid: str = rec.record_id.clone()
+            match std.SecureMap.get_cloned_str(rec_map, rid) {
+                .Some(existing_idx) => {
+                    active[existing_idx] = rec.clone()
+                },
+                .None => {
+                    let idx: u64 = active.len()
+                    std.SecureMap.insert(mut rec_map, move rid, idx)
+                    active.push(rec.clone())
+                },
+            }
+        }
+    }
+    let n_rec: u64 = active.len()
+    if n_rec == 0u64 {
+        return []
+    }
+
+    // 2. Build seed entity set from query + owned_globs path tokens.
+    let seed_map: std.SecureMap<str, u64> = new_str_u64_map()?
+    let seed_list: Vec<str> = []
+    let q_ents: Vec<str> = extract_entities(query, [])
+    for e in q_ents {
+        let low: str = ppr_lower_ascii(e.trim())
+        if !low.is_empty() && !std.SecureMap.contains_str(seed_map, low) {
+            let idx: u64 = seed_list.len()
+            let key: str = low.clone()
+            std.SecureMap.insert(mut seed_map, move key, idx)
+            seed_list.push(move low)
+        }
+    }
+    for g in opts.owned_globs {
+        let g_ents: Vec<str> = extract_entities(g, [])
+        for e in g_ents {
+            let low: str = ppr_lower_ascii(e.trim())
+            if !low.is_empty() && !std.SecureMap.contains_str(seed_map, low) {
+                let idx: u64 = seed_list.len()
+                let key: str = low.clone()
+                std.SecureMap.insert(mut seed_map, move key, idx)
+                seed_list.push(move low)
+            }
+        }
+    }
+    if seed_list.is_empty() {
+        return []
+    }
+
+    // 3. Assign integer entity node IDs and compute document frequency per entity.
+    let ent_map: std.SecureMap<str, u64> = new_str_u64_map()?
+    let ent_df: Vec<u64> = []
+    let rec_ent_ids: Vec<Vec<u64>> = []
+    let rec_ent_names: Vec<Vec<str>> = []
+
+    for r_idx in 0u64..n_rec {
+        let rec: BiTemporalRecord = active[r_idx].clone()
+        let seen_ent: std.SecureMap<str, u64> = new_str_u64_map()?
+        let local_ids: Vec<u64> = []
+        let local_names: Vec<str> = []
+
+        let source_ents: Vec<str> = if rec.entities.is_empty() {
+            extract_entities(rec.summary, rec.tags)
+        } else {
+            rec.entities.clone()
+        }
+
+        for raw_ent in source_ents {
+            let low: str = ppr_lower_ascii(raw_ent.trim())
+            if low.is_empty() || std.SecureMap.contains_str(seen_ent, low) {
+                continue
+            }
+            let seen_k: str = low.clone()
+            std.SecureMap.insert(mut seen_ent, move seen_k, 1u64)
+
+            let e_local: u64 = match std.SecureMap.get_cloned_str(ent_map, low) {
+                .Some(id) => id,
+                .None => {
+                    let id: u64 = ent_df.len()
+                    let key: str = low.clone()
+                    std.SecureMap.insert(mut ent_map, move key, id)
+                    ent_df.push(0u64)
+                    id
+                },
+            }
+            ent_df[e_local] = ent_df[e_local] + 1u64
+            local_ids.push(e_local)
+            local_names.push(move low)
+        }
+        rec_ent_ids.push(move local_ids)
+        rec_ent_names.push(move local_names)
+    }
+
+    let n_ent: u64 = ent_df.len()
+    let n_nodes: u64 = n_rec + n_ent
+    let n_f: f64 = n_rec.to_f64()
+
+    // 4. Compute IDF weights: ln((N + 1) / (df + 1)) + 1.0.
+    let ent_idf: Vec<f64> = []
+    for e_local in 0u64..n_ent {
+        let df_f: f64 = ent_df[e_local].to_f64()
+        let w: f64 = std.f64.ln((n_f + 1.0) / (df_f + 1.0)) + 1.0
+        ent_idf.push(w)
+    }
+
+    // 5. Build flat undirected adjacency lists.
+    let head: Vec<i64> = []
+    let out_weight: Vec<f64> = []
+    for _i in 0u64..n_nodes {
+        head.push(-1i64)
+        out_weight.push(0.0)
+    }
+    let edge_to: Vec<u64> = []
+    let edge_w: Vec<f64> = []
+    let edge_next: Vec<i64> = []
+
+    // Bipartite edges: r:<id> <-> e:<ent> with weight idf(ent).
+    for r_idx in 0u64..n_rec {
+        let ents: Vec<u64> = rec_ent_ids[r_idx].clone()
+        for e_local in ents {
+            let e_node: u64 = n_rec + e_local
+            let w: f64 = ent_idf[e_local]
+            add_directed_edge(mut head, mut edge_to, mut edge_w, mut edge_next, r_idx, e_node, w)
+            add_directed_edge(mut head, mut edge_to, mut edge_w, mut edge_next, e_node, r_idx, w)
+            out_weight[r_idx] = out_weight[r_idx] + w
+            out_weight[e_node] = out_weight[e_node] + w
+        }
+    }
+
+    // Provenance edges: r:<id> <-> r:<parent_id> with weight 1.5.
+    for r_idx in 0u64..n_rec {
+        let parents: Vec<str> = active[r_idx].parent_record_ids.clone()
+        for pid in parents {
+            if std.SecureMap.get_cloned_str(rec_map, pid) is .Some(p_idx) {
+                if p_idx != r_idx {
+                    add_directed_edge(
+                        mut head,
+                        mut edge_to,
+                        mut edge_w,
+                        mut edge_next,
+                        r_idx,
+                        p_idx,
+                        PROVENANCE_EDGE_WEIGHT,
+                    )
+                    add_directed_edge(
+                        mut head,
+                        mut edge_to,
+                        mut edge_w,
+                        mut edge_next,
+                        p_idx,
+                        r_idx,
+                        PROVENANCE_EDGE_WEIGHT,
+                    )
+                    out_weight[r_idx] = out_weight[r_idx] + PROVENANCE_EDGE_WEIGHT
+                    out_weight[p_idx] = out_weight[p_idx] + PROVENANCE_EDGE_WEIGHT
+                }
+            }
+        }
+    }
+
+    // 6. Initialize personalization vector from matched seed entities.
+    let pers: Vec<f64> = []
+    for _i in 0u64..n_nodes {
+        pers.push(0.0)
+    }
+    let seed_ent_nodes: Vec<u64> = []
+    let ent_visited: Vec<bool> = []
+    for _e in 0u64..n_ent {
+        ent_visited.push(false)
+    }
+    let pers_sum: f64 = 0.0
+    for s_ent in seed_list {
+        if std.SecureMap.get_cloned_str(ent_map, s_ent) is .Some(e_local) {
+            let e_node: u64 = n_rec + e_local
+            let w: f64 = ent_idf[e_local]
+            pers[e_node] = pers[e_node] + w
+            pers_sum += w
+            if !ent_visited[e_local] {
+                ent_visited[e_local] = true
+                seed_ent_nodes.push(e_node)
+            }
+        }
+    }
+    if pers_sum <= 0.0 {
+        return []
+    }
+    for i in 0u64..n_nodes {
+        pers[i] = pers[i] / pers_sum
+    }
+
+    // 7. Power iteration with dangling-mass redistribution.
+    let damping: f64 = opts.damping
+    let p: Vec<f64> = pers.clone()
+    let max_iter: u64 = opts.max_iter
+    let tol: f64 = opts.tol
+
+    for _iter in 0u64..max_iter {
+        let dangling_mass: f64 = 0.0
+        for u in 0u64..n_nodes {
+            if out_weight[u] <= 0.0 {
+                dangling_mass += p[u]
+            }
+        }
+        let teleport: f64 = (1.0 - damping) + damping * dangling_mass
+        let next_p: Vec<f64> = []
+        for i in 0u64..n_nodes {
+            next_p.push(teleport * pers[i])
+        }
+        for u in 0u64..n_nodes {
+            let ow: f64 = out_weight[u]
+            if ow > 0.0 {
+                let share: f64 = damping * p[u] / ow
+                let ei: i64 = head[u]
+                while ei >= 0i64 {
+                    let idx: u64 = ei.to_u64()
+                    let v: u64 = edge_to[idx]
+                    next_p[v] = next_p[v] + share * edge_w[idx]
+                    ei = edge_next[idx]
+                }
+            }
+        }
+        let l1_diff: f64 = 0.0
+        for i in 0u64..n_nodes {
+            l1_diff += std.f64.abs(next_p[i] - p[i])
+        }
+        p = move next_p
+        if l1_diff < tol {
+            break
+        }
+    }
+
+    // 8. Compute logical BFS hop distance up to opts.hops.
+    //    Seed entity -> record = hop 1; record -> parent/entity-sibling record = hop 2, etc.
+    let rec_hop: Vec<u64> = []
+    for _r in 0u64..n_rec {
+        rec_hop.push(UNREACHED_HOP)
+    }
+    let frontier_rec: Vec<u64> = []
+    for e_node in seed_ent_nodes {
+        let ei: i64 = head[e_node]
+        while ei >= 0i64 {
+            let idx: u64 = ei.to_u64()
+            let v: u64 = edge_to[idx]
+            if v < n_rec && rec_hop[v] == UNREACHED_HOP {
+                rec_hop[v] = 1u64
+                frontier_rec.push(v)
+            }
+            ei = edge_next[idx]
+        }
+    }
+
+    let hop: u64 = 2u64
+    while hop <= opts.hops && !frontier_rec.is_empty() {
+        let next_rec: Vec<u64> = []
+        let next_ents: Vec<u64> = []
+        for r_idx in frontier_rec {
+            let ei: i64 = head[r_idx]
+            while ei >= 0i64 {
+                let idx: u64 = ei.to_u64()
+                let v: u64 = edge_to[idx]
+                if v < n_rec {
+                    if rec_hop[v] == UNREACHED_HOP {
+                        rec_hop[v] = hop
+                        next_rec.push(v)
+                    }
+                } else {
+                    let e_local: u64 = v - n_rec
+                    if !ent_visited[e_local] {
+                        ent_visited[e_local] = true
+                        next_ents.push(v)
+                    }
+                }
+                ei = edge_next[idx]
+            }
+        }
+        for e_node in next_ents {
+            let ei: i64 = head[e_node]
+            while ei >= 0i64 {
+                let idx: u64 = ei.to_u64()
+                let v: u64 = edge_to[idx]
+                if v < n_rec && rec_hop[v] == UNREACHED_HOP {
+                    rec_hop[v] = hop
+                    next_rec.push(v)
+                }
+                ei = edge_next[idx]
+            }
+        }
+        frontier_rec = move next_rec
+        hop += 1u64
+    }
+
+    // 9. Collect reachable scored records, apply cone boost, sort, and truncate.
+    let results: Vec<PprResult> = []
+    for r_idx in 0u64..n_rec {
+        let d: u64 = rec_hop[r_idx]
+        if d <= opts.hops && p[r_idx] > 0.0 {
+            let rec: BiTemporalRecord = active[r_idx].clone()
+            let boost: f64 = if record_matches_globs(rec, opts.owned_globs) {
+                CONE_BOOST_FACTOR
+            } else {
+                1.0
+            }
+            let score: f64 = p[r_idx] * boost
+            let matched: Vec<str> = []
+            let names: Vec<str> = rec_ent_names[r_idx].clone()
+            for ent_name in names {
+                if std.SecureMap.contains_str(seed_map, ent_name) {
+                    matched.push(ent_name.clone())
+                }
+            }
+            results.push(PprResult {
+                record: move rec,
+                score,
+                hop_distance: d,
+                matched_entities: move matched,
+            })
+        }
+    }
+
+    results.sort_by(|a: PprResult, b: PprResult| -> std.Ordering {
+        if a.score > b.score {
+            std.Ordering.Less
+        } else if a.score < b.score {
+            std.Ordering.Greater
+        } else if a.hop_distance < b.hop_distance {
+            std.Ordering.Less
+        } else if a.hop_distance > b.hop_distance {
+            std.Ordering.Greater
+        } else {
+            a.record.record_id.cmp(b.record.record_id)
+        }
+    })
+
+    if results.len() > opts.top_k {
+        results.truncate(opts.top_k)
+    }
+    results
+}
+
+/// Renders ranked PPR results into a bounded injection block using
+/// `[<capsule_kind>:<record_id>] <summary>` lines, never exceeding `budget_chars`.
+///
+/// Enforces `1 <= budget_chars <= DEFAULT_INJECTION_BUDGET_CHARS (799)`.
+pub fn render_budgeted_injection(
+    results: Vec<PprResult>,
+    budget_chars: u64,
+) -> str fails { MemoryError } {
+    if budget_chars < 1u64 || budget_chars > DEFAULT_INJECTION_BUDGET_CHARS {
+        fail MemoryError.InvalidBudget {
+            detail: "budget_chars must be in 1..=$DEFAULT_INJECTION_BUDGET_CHARS",
+        }
+    }
+    let out: str = ""
+    for item in results {
+        let cur_len: u64 = out.len()
+        if cur_len >= budget_chars {
+            break
+        }
+        let sep_len: u64 = if cur_len > 0u64 { 1u64 } else { 0u64 }
+        if cur_len + sep_len >= budget_chars {
+            break
+        }
+        let remaining: u64 = budget_chars - cur_len - sep_len
+
+        let line: str = "["
+        line.push(item.record.capsule_kind)
+        line.push(":")
+        line.push(item.record.record_id)
+        line.push("] ")
+        line.push(collapse_whitespace(item.record.summary))
+
+        let line_len: u64 = line.len()
+        if line_len <= remaining {
+            if sep_len > 0u64 {
+                out.push("\n")
+            }
+            out.push(line)
+        } else if remaining >= 3u64 {
+            if sep_len > 0u64 {
+                out.push("\n")
+            }
+            let keep: u64 = remaining - 3u64
+            if keep > 0u64 {
+                let prefix: view str = line[0u64..keep]
+                out.push(prefix)
+            }
+            out.push("...")
+            break
+        } else {
+            break
+        }
+    }
+    out
+}

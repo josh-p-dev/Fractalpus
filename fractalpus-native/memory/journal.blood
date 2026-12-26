@@ -1,0 +1,216 @@
+/// Read-only bi-temporal memory loaders and atomic JSONL journal appender.
+///
+/// Enforces capability separation: loaders require only `MemoryRead` (never
+/// `MemoryWrite`), while `append_journal` requires `MemoryRead` + `MemoryWrite`.
+/// Untrusted JSON keys and deduplication maps use `std.SecureMap` exclusively
+/// (never unseeded `std.Map`/`std.Set`/`std.OrderedMap`).
+namespace memory
+
+/// Returns `true` if `s` contains an ASCII newline (`'\n'` or `'\r'`).
+priv fn has_line_break(s: str) -> bool {
+    let n: u64 = s.len()
+    for i in 0..n {
+        let b: u8 = s.byte(i)
+        if b == '\n' || b == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+/// Loads bi-temporal records from a JSONL file.
+///
+/// Read-only (`MemoryRead`, never `MemoryWrite`). Returns an empty `Vec` if the
+/// file does not exist; skips blank lines and malformed/invalid lines gracefully.
+pub fn load_jsonl_records(
+    path: str,
+) -> Vec<BiTemporalRecord> needs { MemoryRead, std.sys.Random } fails { MemoryError } {
+    let out: Vec<BiTemporalRecord> = []
+    if path.is_empty() || !MemoryRead.file_exists(path) {
+        return out
+    }
+    let content: str = MemoryRead.read_text(path)?
+    for raw_line in content.lines() {
+        let line: str = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let rec_opt: Option<BiTemporalRecord> = try normalize_json_record(line)
+        if rec_opt is .Some(rec) {
+            out.push(move rec)
+        }
+    }
+    out
+}
+
+/// Loads bi-temporal records from a causal graveyard JSON file (`{"scars":[...]}`).
+///
+/// Read-only (`MemoryRead`, never `MemoryWrite`). Returns an empty `Vec` if the
+/// file does not exist. Top-level JSON is decoded via `std.SecureMap`.
+pub fn load_causal_graveyard_json(
+    path: str,
+) -> Vec<BiTemporalRecord> needs { MemoryRead, std.sys.Random } fails { MemoryError } {
+    let out: Vec<BiTemporalRecord> = []
+    if path.is_empty() || !MemoryRead.file_exists(path) {
+        return out
+    }
+    let content: str = MemoryRead.read_text(path)?
+    let trimmed: str = content.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let root: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { at, .. } => {
+            fail MemoryError.MalformedJson { detail: "malformed causal graveyard JSON at byte $at" }
+        },
+        std.sys.IoError { kind, .. } => {
+            fail MemoryError.IoFailed { detail: "random seed error ($kind)" }
+        },
+    }
+    match root.get_view_str("scars") {
+        .Some(v) => match v {
+            .List { items } => {
+                for idx in 0u64..items.len() {
+                    let encoded: str = std.json.Value.encode(items[idx])
+                    let rec_opt: Option<BiTemporalRecord> = try normalize_json_record(encoded)
+                    if rec_opt is .Some(rec) {
+                        out.push(move rec)
+                    }
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Appends records from `batch` into `out`, deduplicating by `record_id` via `seen_idx`.
+/// Last-write wins while preserving first-seen slot ordering.
+priv fn merge_records_dedup(
+    mut out: Vec<BiTemporalRecord>,
+    mut seen_idx: std.SecureMap<str, u64>,
+    batch: Vec<BiTemporalRecord>,
+) {
+    for rec in batch {
+        let id: str = rec.record_id.clone()
+        match seen_idx.get_view_str(id) {
+            .Some(idx_view) => {
+                let idx: u64 = idx_view.to_owned()
+                out[idx] = rec.clone()
+            },
+            .None => {
+                let next_idx: u64 = out.len()
+                out.push(rec.clone())
+                seen_idx.insert(move id, next_idx)
+            },
+        }
+    }
+}
+
+/// Source file paths for `load_all_sources`.
+pub struct MemorySourcePaths {
+    pub pyramid: str,
+    pub graveyard: str,
+    pub causal_graveyard: str,
+    pub pheromones: str,
+}
+
+/// Loads all non-empty memory sources and deduplicates by `record_id` (last-write wins,
+/// preserving first-seen order).
+///
+/// Read-only (`MemoryRead`, never `MemoryWrite`).
+pub fn load_all_sources(
+    paths: MemorySourcePaths,
+) -> Vec<BiTemporalRecord> needs { MemoryRead, std.sys.Random } fails { MemoryError } {
+    let out: Vec<BiTemporalRecord> = []
+    let seen_idx: std.SecureMap<str, u64> = try {
+        std.SecureMap.new<str, u64>()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail MemoryError.IoFailed { detail: "random seed error ($kind)" }
+        },
+    }
+    if !paths.pyramid.is_empty() {
+        let recs: Vec<BiTemporalRecord> = load_jsonl_records(paths.pyramid)?
+        merge_records_dedup(mut out, mut seen_idx, recs)
+    }
+    if !paths.graveyard.is_empty() {
+        let recs: Vec<BiTemporalRecord> = load_jsonl_records(paths.graveyard)?
+        merge_records_dedup(mut out, mut seen_idx, recs)
+    }
+    if !paths.causal_graveyard.is_empty() {
+        let recs: Vec<BiTemporalRecord> = load_causal_graveyard_json(paths.causal_graveyard)?
+        merge_records_dedup(mut out, mut seen_idx, recs)
+    }
+    if !paths.pheromones.is_empty() {
+        let recs: Vec<BiTemporalRecord> = load_jsonl_records(paths.pheromones)?
+        merge_records_dedup(mut out, mut seen_idx, recs)
+    }
+    out
+}
+
+/// Validates and atomically appends a single JSONL record to `path`.
+///
+/// Normalizes `record_json` via `normalize_json_record`, enforces `t_valid < t_invalid`
+/// whenever both timestamps are present and parseable, and writes via `MemoryWrite.write_atomic`.
+pub fn append_journal(
+    path: str,
+    record_json: str,
+) -> BiTemporalRecord needs { MemoryRead, MemoryWrite, std.sys.Random } fails { MemoryError } {
+    let rec: BiTemporalRecord = normalize_json_record(record_json)?
+    match rec.t_invalid {
+        .Some(inv_raw) => {
+            match parse_timestamp(rec.t_valid) {
+                .Some(valid_ts) => match parse_timestamp(inv_raw) {
+                    .Some(invalid_ts) => {
+                        if !(valid_ts < invalid_ts) {
+                            fail MemoryError.InvalidInterval {
+                                detail: "valid_from ($valid_ts) must be strictly less than valid_to ($invalid_ts)",
+                            }
+                        }
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let trimmed: str = record_json.trim()
+    let line: str = if has_line_break(trimmed) {
+        let parsed: std.json.Value = try {
+            std.json.Value.parse(trimmed)?
+        } catch {
+            std.json.Bad { at, .. } => {
+                fail MemoryError.MalformedJson { detail: "malformed JSON record at byte $at" }
+            },
+        }
+        std.json.Value.encode(parsed)
+    } else {
+        trimmed
+    }
+    let updated: str = if MemoryRead.file_exists(path) {
+        let existing: str = MemoryRead.read_text(path)?
+        if existing.is_empty() || existing.ends_with("\n") {
+            let buf: str = existing
+            buf.push(line)
+            buf.push("\n")
+            buf
+        } else {
+            let buf: str = existing
+            buf.push("\n")
+            buf.push(line)
+            buf.push("\n")
+            buf
+        }
+    } else {
+        let buf: str = line
+        buf.push("\n")
+        buf
+    }
+    MemoryWrite.write_atomic(path, updated)?
+    rec
+}

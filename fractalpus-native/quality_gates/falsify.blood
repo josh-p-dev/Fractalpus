@@ -32,6 +32,7 @@ priv struct MutationSite {
     pub line_no: u64,
     pub func_name: str,
     pub line_text: str,
+    pub mutated_source: str,
 }
 
 // ============================================================================
@@ -272,6 +273,46 @@ priv fn extract_added_diff_lines(diff_text: str) -> str {
     out.to_str() ?? ""
 }
 
+priv fn fl_normalize_exec_line(s: str) -> str {
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_space = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = trimmed.byte(i)
+        if fl_is_space(b) {
+            if !prev_space {
+                out.push_byte(32)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? trimmed
+}
+
+priv fn fl_hunk_has_real_work(removed_exec: [str], added_exec: [str]) -> bool {
+    let rn = removed_exec.len()
+    let an = added_exec.len()
+    if rn == 0 && an == 0 {
+        return false
+    }
+    if rn != an {
+        return true
+    }
+    loop (i: u64 = 0) {
+        if i >= rn { return false }
+        if removed_exec[i] != added_exec[i] {
+            return true
+        }
+        continue(i + 1)
+    }
+}
+
 priv fn check_noop_diff(diff_text: str, mut findings: Vec<FalsifyFinding>) {
     let trimmed_all = diff_text.trim()
     if trimmed_all.is_empty() {
@@ -288,10 +329,20 @@ priv fn check_noop_diff(diff_text: str, mut findings: Vec<FalsifyFinding>) {
 
     let lines = diff_text.lines()
     let non_header_lines: u64 = 0
-    let exec_added_lines: u64 = 0
-    let comment_or_ws_added: u64 = 0
+    let comment_or_ws_only: u64 = 0
+    let real_work_hunks: u64 = 0
+    let removed_exec: Vec<str> = []
+    let added_exec: Vec<str> = []
 
     for raw_line in lines {
+        if raw_line.starts_with("@@ ") {
+            if fl_hunk_has_real_work(removed_exec.view_of(), added_exec.view_of()) {
+                real_work_hunks += 1
+            }
+            removed_exec.clear()
+            added_exec.clear()
+            continue
+        }
         let t = raw_line.trim()
         if t.is_empty() || is_diff_header_line(raw_line) {
             continue
@@ -299,21 +350,25 @@ priv fn check_noop_diff(diff_text: str, mut findings: Vec<FalsifyFinding>) {
         non_header_lines += 1
         if raw_line.starts_with("+") && !raw_line.starts_with("+++") {
             let added_tail: view str = raw_line[1..]
-            let added_trim = added_tail.trim()
-            if added_trim.is_empty() || is_comment_line(added_trim) {
-                comment_or_ws_added += 1
+            let norm = fl_normalize_exec_line(added_tail.to_owned())
+            if norm.is_empty() || is_comment_line(norm) {
+                comment_or_ws_only += 1
             } else {
-                exec_added_lines += 1
+                added_exec.push(norm)
             }
         } else if raw_line.starts_with("-") && !raw_line.starts_with("---") {
             let del_tail: view str = raw_line[1..]
-            let del_trim = del_tail.trim()
-            if !del_trim.is_empty() && !is_comment_line(del_trim) {
-                // Deleting real code without adding replacement still counts only
-                // if there are zero added executable lines; leave exec_added_lines unchanged.
-                comment_or_ws_added += 0
+            let norm = fl_normalize_exec_line(del_tail.to_owned())
+            if norm.is_empty() || is_comment_line(norm) {
+                comment_or_ws_only += 1
+            } else {
+                removed_exec.push(norm)
             }
         }
+    }
+
+    if fl_hunk_has_real_work(removed_exec.view_of(), added_exec.view_of()) {
+        real_work_hunks += 1
     }
 
     if non_header_lines == 0 {
@@ -325,11 +380,11 @@ priv fn check_noop_diff(diff_text: str, mut findings: Vec<FalsifyFinding>) {
             "diff",
             "diff contains only headers with no executable changes",
         )
-    } else if exec_added_lines == 0 {
-        let msg = if comment_or_ws_added > 0 {
-            "diff contains only whitespace or comment-only added lines"
+    } else if real_work_hunks == 0 {
+        let msg = if comment_or_ws_only > 0 {
+            "diff contains only whitespace, comment-only, or identical no-op hunk lines"
         } else {
-            "diff contains zero added executable statements"
+            "diff contains only identical removed/added no-op hunk lines"
         }
         fl_push_finding(mut findings, "null_work", "NULL_WORK_NOOP_DIFF", "P0", "diff", msg)
     }
@@ -388,16 +443,144 @@ priv fn has_empty_test_body(code: str) -> bool {
     false
 }
 
+priv fn fl_is_literal_truthy(expr: str) -> bool {
+    let c = fl_lower(fl_strip_spaces(expr))
+    c == "true" || c == "1" || c == "(true)" || c == "(1)"
+}
+
+priv fn fl_is_const_literal(expr: str) -> bool {
+    let c = fl_lower(expr.trim())
+    if c.is_empty() { return false }
+    if c == "true" || c == "false" || c == "none" || c == "null" {
+        return true
+    }
+    if (c.starts_with("\"") && c.ends_with("\"") && c.len() >= 2)
+        || (c.starts_with("'") && c.ends_with("'") && c.len() >= 2)
+    {
+        return true
+    }
+    let start: u64 = if c.byte(0) == 45 && c.len() > 1 { 1 } else { 0 }
+    loop (i: u64 = start) {
+        if i >= c.len() { return true }
+        if !fl_is_digit(c.byte(i)) { return false }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_extract_paren_inner(s: str, open_idx: u64) -> Option<str> {
+    let n = s.len()
+    if open_idx >= n || s.byte(open_idx) != 40 {
+        return .None
+    }
+    let depth: u64 = 0
+    loop (i: u64 = open_idx) {
+        if i >= n { return .None }
+        let b = s.byte(i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+            if depth == 0 {
+                return .Some(fl_slice_owned(s, open_idx + 1, i))
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_split_top_level_comma(s: str) -> Option<(str, str)> {
+    let n = s.len()
+    let depth: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        let b = s.byte(i)
+        if b == 40 || b == 91 || b == 123 {
+            depth += 1
+        } else if (b == 41 || b == 93 || b == 125) && depth > 0 {
+            depth -= 1
+        } else if b == 44 && depth == 0 {
+            let lhs = fl_slice_owned(s, 0, i).trim()
+            let rhs = fl_slice_owned(s, i + 1, n).trim()
+            return .Some((lhs, rhs))
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_find_substr(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+priv fn fl_is_tautology_expr(expr: str) -> bool {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() { return false }
+    if fl_is_literal_truthy(trimmed) {
+        return true
+    }
+    // Check `lhs == rhs` where both sides are identical constant literals (e.g. `1 == 1`, `true == true`)
+    if fl_find_substr(trimmed, "==") is .Some(eq_pos) {
+        let lhs = fl_slice_owned(trimmed, 0, eq_pos).trim()
+        let rhs = fl_slice_owned(trimmed, eq_pos + 2, trimmed.len()).trim()
+        if fl_is_const_literal(lhs) && fl_lower(lhs) == fl_lower(rhs) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn has_tautology_assert(line: str) -> bool {
-    let low = fl_lower(line.trim())
-    let compact = fl_strip_spaces(low)
-    compact.contains("asserttrue")
-        || low.contains("assert true")
-        || compact.contains("assert_eq!(1,1)")
-        || compact.contains("assert_eq!(true,true)")
-        || compact.contains("1==1")
-        || compact == "assert(true)"
-        || compact == "assert(true);"
+    let t = line.trim()
+    if t.is_empty() || is_comment_line(t) { return false }
+    let low = fl_lower(t)
+
+    // 1. assertTrue(...) / self.assertTrue(...) -> inspect actual operand!
+    if fl_find_substr(low, "asserttrue(") is .Some(pos) {
+        let open_idx = pos + 10
+        if fl_extract_paren_inner(t, open_idx) is .Some(inner) {
+            return fl_is_tautology_expr(inner)
+        }
+        return false
+    }
+
+    // 2. assert_eq!(lhs, rhs) / assertEqual(lhs, rhs)
+    if fl_find_substr(low, "assert_eq!(") is .Some(pos) {
+        if fl_extract_paren_inner(t, pos + 10) is .Some(inner) {
+            if fl_split_top_level_comma(inner) is .Some(pair) {
+                return fl_is_const_literal(pair.0) && fl_lower(pair.0) == fl_lower(pair.1)
+            }
+        }
+        return false
+    }
+    if fl_find_substr(low, "assertequal(") is .Some(pos) {
+        if fl_extract_paren_inner(t, pos + 11) is .Some(inner) {
+            if fl_split_top_level_comma(inner) is .Some(pair) {
+                return fl_is_const_literal(pair.0) && fl_lower(pair.0) == fl_lower(pair.1)
+            }
+        }
+        return false
+    }
+
+    // 3. `assert <expr>` or `assert(<expr>)`
+    if low.starts_with("assert(") {
+        if fl_extract_paren_inner(t, 6) is .Some(inner) {
+            return fl_is_tautology_expr(inner)
+        }
+        return false
+    }
+    if low.starts_with("assert ") {
+        let rest = fl_slice_owned(t, 7, t.len()).trim()
+        let clean = if rest.ends_with(";") {
+            fl_slice_owned(rest, 0, rest.len() - 1).trim()
+        } else {
+            rest
+        }
+        return fl_is_tautology_expr(clean)
+    }
+    false
 }
 
 priv fn check_skipped_or_empty_test(
@@ -570,6 +753,7 @@ pub fn win32_adversarial_fuzz_paths() -> Vec<str> {
 
     [
         "C:/**",
+        "C:CON",
         "..",
         "..\\etc\\passwd",
         "../secret",
@@ -589,7 +773,7 @@ pub fn win32_adversarial_fuzz_paths() -> Vec<str> {
         "foo ",
         "a/b\\c",
         raw_nul_path,
-        "foo\\0bar",
+        "foo\\u0000bar",
         "foo%00bar",
         "\\\\server\\share",
         "\\\\?\\C:\\foo",
@@ -687,17 +871,36 @@ priv fn has_ads_colon(path: str) -> bool {
     }
 }
 
+priv fn strip_win32_drive_prefix(path: str) -> str {
+    let n = path.len()
+    if n >= 6
+        && (path.starts_with("\\\\?\\") || path.starts_with("//?/"))
+        && fl_is_alpha(path.byte(4))
+        && path.byte(5) == 58
+    {
+        return fl_slice_owned(path, 6, n)
+    }
+    if n >= 4 && (path.starts_with("\\\\?\\") || path.starts_with("//?/")) {
+        return fl_slice_owned(path, 4, n)
+    }
+    if n >= 2 && fl_is_alpha(path.byte(0)) && path.byte(1) == 58 {
+        return fl_slice_owned(path, 2, n)
+    }
+    path.clone()
+}
+
 priv fn has_nul_byte_or_escape(path: str) -> bool {
     let n = path.len()
     loop (i: u64 = 0) {
         if i >= n { break }
+        // Actual decoded NUL byte (0x00)
         if path.byte(i) == 0 { return true }
-        if path.byte(i) == 92 && i + 1 < n && path.byte(i + 1) == 48 {
-            return true
-        }
         continue(i + 1)
     }
+    // Explicit encoded NUL sequences only (never path separator + digit like `logs\01.txt`)
     fl_contains_ci(path, "%00")
+        || fl_contains_ci(path, "\\u0000")
+        || fl_contains_ci(path, "\\x00")
 }
 
 /// Scans a single path against all 7 Win32 adversarial path rules.
@@ -721,7 +924,9 @@ pub fn scan_win32_path(path: str) -> Vec<FalsifyFinding> {
 
     // 2. WIN32_TRAVERSAL (exact .., segment .., UNC \\server\share, extended \\?\ / //?/)
     let is_unc_or_ext = path.starts_with("\\\\") || path.starts_with("//?/")
-    let segs = split_path_segments(path)
+    // Strip drive prefix (`C:`, `\\?\C:`) BEFORE segment validation so `C:CON` is caught!
+    let stripped_path = strip_win32_drive_prefix(path)
+    let segs = split_path_segments(stripped_path)
     let has_dotdot = false
     for seg in segs {
         if seg == ".." {
@@ -1185,36 +1390,88 @@ priv fn has_site_op(sites: [MutationSite], op: str, line_no: u64) -> bool {
     false
 }
 
-priv fn has_isolated_lt(line: str) -> bool {
+priv fn fl_find_isolated_lt(line: str) -> Option<u64> {
     let n = line.len()
     loop (i: u64 = 0) {
-        if i >= n { return false }
+        if i >= n { return .None }
         if line.byte(i) == 60 {
             let prev_is_lt = i > 0 && line.byte(i - 1) == 60
             let prev_is_dash_eq = i > 0 && (line.byte(i - 1) == 45 || line.byte(i - 1) == 61)
             let next_is_bad = i + 1 < n && (line.byte(i + 1) == 60 || line.byte(i + 1) == 61)
             if !prev_is_lt && !prev_is_dash_eq && !next_is_bad {
-                return true
+                return .Some(i)
             }
         }
         continue(i + 1)
     }
 }
 
-priv fn has_isolated_gt(line: str) -> bool {
+priv fn fl_find_isolated_gt(line: str) -> Option<u64> {
     let n = line.len()
     loop (i: u64 = 0) {
-        if i >= n { return false }
+        if i >= n { return .None }
         if line.byte(i) == 62 {
             let prev_is_arrow = i > 0 && (line.byte(i - 1) == 45 || line.byte(i - 1) == 61)
             let prev_is_gt = i > 0 && line.byte(i - 1) == 62
             let next_is_bad = i + 1 < n && (line.byte(i + 1) == 62 || line.byte(i + 1) == 61)
             if !prev_is_arrow && !prev_is_gt && !next_is_bad {
-                return true
+                return .Some(i)
             }
         }
         continue(i + 1)
     }
+}
+
+priv fn fl_replace_at(line: str, pos: u64, old_len: u64, new_tok: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len() + new_tok.len())
+    out.push_str(fl_slice_owned(line, 0, pos))
+    out.push_str(new_tok)
+    out.push_str(fl_slice_owned(line, pos + old_len, line.len()))
+    out.to_str() ?? line.clone()
+}
+
+priv fn fl_rebuild_source_with_line(lines: [str], target_idx: u64, new_line: str) -> str {
+    let n = lines.len()
+    let out = std.bytes.Bytes.with_capacity(n * 40)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(10)
+        }
+        if i == target_idx {
+            out.push_str(new_line)
+        } else {
+            out.push_str(lines[i])
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fl_leading_spaces(s: str) -> u64 {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n || !fl_is_space(s.byte(i)) { return i }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_invert_if_line(raw_line: str) -> Option<str> {
+    let t = raw_line.trim()
+    if !t.starts_with("if ") { return .None }
+    let indent_len = fl_leading_spaces(raw_line)
+    let indent = fl_slice_owned(raw_line, 0, indent_len)
+    if t.ends_with("{") {
+        let cond = fl_slice_owned(t, 3, t.len() - 1).trim()
+        if cond.is_empty() { return .None }
+        return .Some("${indent}if !($cond) {")
+    }
+    if t.ends_with(":") {
+        let cond = fl_slice_owned(t, 3, t.len() - 1).trim()
+        if cond.is_empty() { return .None }
+        return .Some("${indent}if not ($cond):")
+    }
+    .None
 }
 
 priv fn generate_mutants(source_code: str) -> Vec<MutationSite> {
@@ -1222,257 +1479,866 @@ priv fn generate_mutants(source_code: str) -> Vec<MutationSite> {
     if source_code.trim().is_empty() { return sites }
 
     let lines = source_code.lines()
+    let n_lines = lines.len()
     let current_fn = ""
-    let line_no: u64 = 0
 
-    for raw_line in lines {
-        line_no += 1
+    loop (idx: u64 = 0) {
+        if idx >= n_lines || idx >= 2000u64 || sites.len() >= 5u64 { break }
+        let raw_line = lines[idx]
+        let line_no = idx + 1
         let t = raw_line.trim()
-        if t.is_empty() || is_comment_line(t) { continue }
+        if t.is_empty() || is_comment_line(t) { continue(idx + 1) }
         if extract_func_name_from_line(t) is .Some(fname) {
             current_fn = fname
+            continue(idx + 1)
         }
-        if sites.len() >= 5 { break }
 
         // Rule 1: == <-> !=
-        if t.contains("==") && !has_site_op(sites, "==", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: "==",
-                mutated_op: "!=",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        } else if t.contains("!=") && !has_site_op(sites, "!=", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: "!=",
-                mutated_op: "==",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        }
-
-        if sites.len() >= 5 { break }
-        // Rule 2: < -> >= (or <= -> >)
-        if t.contains("<=") && !has_site_op(sites, "<=", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: "<=",
-                mutated_op: ">",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        } else if has_isolated_lt(t) && !has_site_op(sites, "<", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: "<",
-                mutated_op: ">=",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        }
-
-        if sites.len() >= 5 { break }
-        // Rule 3: > -> <= (or >= -> <)
-        if t.contains(">=") && !has_site_op(sites, ">=", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: ">=",
-                mutated_op: "<",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        } else if has_isolated_gt(t) && !has_site_op(sites, ">", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: ">",
-                mutated_op: "<=",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        }
-
-        if sites.len() >= 5 { break }
-        // Rule 4: && <-> ||
-        if t.contains("&&") && !has_site_op(sites, "&&", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: "&&",
-                mutated_op: "||",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        } else if t.contains("||") && !has_site_op(sites, "||", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: "||",
-                mutated_op: "&&",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        }
-
-        if sites.len() >= 5 { break }
-        // Rule 5: true <-> false (word-boundary safe)
-        if fl_contains_word(t, "true") && !has_site_op(sites, "true", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: "true",
-                mutated_op: "false",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        } else if fl_contains_word(t, "false")
-            && !has_site_op(sites, "false", line_no)
-            && sites.len() < 5
-        {
-            sites.push(MutationSite {
-                op: "false",
-                mutated_op: "true",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        }
-
-        if sites.len() >= 5 { break }
-        // Rule 6: + 1 -> + 0 or - 1 -> - 0
-        if t.contains("+ 1") && !has_site_op(sites, "+ 1", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: "+ 1",
-                mutated_op: "+ 0",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        } else if t.contains("- 1") && !has_site_op(sites, "- 1", line_no) && sites.len() < 5 {
-            sites.push(MutationSite {
-                op: "- 1",
-                mutated_op: "- 0",
-                line_no: line_no,
-                func_name: current_fn.clone(),
-                line_text: t.clone(),
-            })
-        }
-    }
-
-    // Rule 7: if condition negation fallback if fewer than 3 mutants found
-    if sites.len() < 3 {
-        let ln2: u64 = 0
-        let cur_fn2 = ""
-        for raw_line in lines {
-            ln2 += 1
-            let t = raw_line.trim()
-            if t.is_empty() || is_comment_line(t) { continue }
-            if extract_func_name_from_line(t) is .Some(fname) {
-                cur_fn2 = fname
-            }
-            if sites.len() >= 3 { break }
-            if (t.starts_with("if ") || t.contains(" if ")) && !has_site_op(sites, "if_cond", ln2) {
+        if sites.len() < 5u64 && !has_site_op(sites, "==", line_no) {
+            if fl_find_substr(raw_line, "==") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "!=")
                 sites.push(MutationSite {
-                    op: "if_cond",
-                    mutated_op: "if !(...)",
-                    line_no: ln2,
-                    func_name: cur_fn2.clone(),
+                    op: "==",
+                    mutated_op: "!=",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
                     line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
                 })
             }
+        }
+        if sites.len() < 5u64 && !has_site_op(sites, "!=", line_no) {
+            if fl_find_substr(raw_line, "!=") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "==")
+                sites.push(MutationSite {
+                    op: "!=",
+                    mutated_op: "==",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 2: <= -> > or < -> >=
+        if sites.len() < 5u64 && !has_site_op(sites, "<=", line_no) {
+            if fl_find_substr(raw_line, "<=") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, ">")
+                sites.push(MutationSite {
+                    op: "<=",
+                    mutated_op: ">",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_isolated_lt(raw_line) is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 1u64, ">=")
+                sites.push(MutationSite {
+                    op: "<",
+                    mutated_op: ">=",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 3: >= -> < or > -> <=
+        if sites.len() < 5u64 && !has_site_op(sites, ">=", line_no) {
+            if fl_find_substr(raw_line, ">=") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "<")
+                sites.push(MutationSite {
+                    op: ">=",
+                    mutated_op: "<",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_isolated_gt(raw_line) is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 1u64, "<=")
+                sites.push(MutationSite {
+                    op: ">",
+                    mutated_op: "<=",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 4: && <-> || (and Python `and` <-> `or`)
+        if sites.len() < 5u64 && !has_site_op(sites, "&&", line_no) {
+            if fl_find_substr(raw_line, "&&") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "||")
+                sites.push(MutationSite {
+                    op: "&&",
+                    mutated_op: "||",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_substr(raw_line, "||") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "&&")
+                sites.push(MutationSite {
+                    op: "||",
+                    mutated_op: "&&",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "and") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 3u64, "or")
+                sites.push(MutationSite {
+                    op: "and",
+                    mutated_op: "or",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "or") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "and")
+                sites.push(MutationSite {
+                    op: "or",
+                    mutated_op: "and",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 5: true <-> false / True <-> False (return-value / boolean flip)
+        if sites.len() < 5u64 && !has_site_op(sites, "bool_flip", line_no) {
+            if fl_find_word_pos(raw_line, "true") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 4u64, "false")
+                sites.push(MutationSite {
+                    op: "true",
+                    mutated_op: "false",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "false") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 5u64, "true")
+                sites.push(MutationSite {
+                    op: "false",
+                    mutated_op: "true",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "True") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 4u64, "False")
+                sites.push(MutationSite {
+                    op: "True",
+                    mutated_op: "False",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "False") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 5u64, "True")
+                sites.push(MutationSite {
+                    op: "False",
+                    mutated_op: "True",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 6: + 1 -> + 0 or - 1 -> - 0
+        if sites.len() < 5u64 && !has_site_op(sites, "+ 1", line_no) {
+            if fl_find_substr(raw_line, "+ 1") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 3u64, "+ 0")
+                sites.push(MutationSite {
+                    op: "+ 1",
+                    mutated_op: "+ 0",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_substr(raw_line, "- 1") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 3u64, "- 0")
+                sites.push(MutationSite {
+                    op: "- 1",
+                    mutated_op: "- 0",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        continue(idx + 1)
+    }
+
+    // Rule 7: Guard inversion (`if cond` -> `if !(cond)`) if fewer than 3 mutants found
+    if sites.len() < 3u64 {
+        let cur_fn2 = ""
+        loop (idx: u64 = 0) {
+            if idx >= n_lines || idx >= 2000u64 || sites.len() >= 3u64 { break }
+            let raw_line = lines[idx]
+            let line_no = idx + 1
+            let t = raw_line.trim()
+            if t.is_empty() || is_comment_line(t) { continue(idx + 1) }
+            if extract_func_name_from_line(t) is .Some(fname) {
+                cur_fn2 = fname
+                continue(idx + 1)
+            }
+            if !has_site_op(sites, "if_cond", line_no) {
+                if fl_invert_if_line(raw_line) is .Some(mut_line) {
+                    sites.push(MutationSite {
+                        op: "if_cond",
+                        mutated_op: "if !(...)",
+                        line_no: line_no,
+                        func_name: cur_fn2.clone(),
+                        line_text: t.clone(),
+                        mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                    })
+                }
+            }
+            continue(idx + 1)
         }
     }
 
     sites
 }
 
-priv fn is_keyword_ident(tok: str) -> bool {
-    tok == "fn"
-        || tok == "pub"
-        || tok == "priv"
-        || tok == "let"
-        || tok == "mut"
-        || tok == "if"
-        || tok == "else"
-        || tok == "return"
-        || tok == "def"
-        || tok == "and"
-        || tok == "or"
-        || tok == "not"
-        || tok == "true"
-        || tok == "false"
-        || tok == "True"
-        || tok == "False"
-        || tok == "None"
-        || tok == "for"
-        || tok == "in"
-        || tok == "while"
-        || tok == "bool"
-        || tok == "str"
-        || tok == "i64"
-        || tok == "u64"
-        || tok == "f64"
+// Deterministic bounded expression & function evaluator for differential mutation kills
+// (pure Blood, zero external runtime, strictly bounded steps).
+
+priv enum FlEvalVal {
+    Int { v: i64 },
+    Bool { v: bool },
 }
 
-priv fn test_references_site(test_code: str, site: MutationSite) -> bool {
-    if !site.func_name.is_empty() && fl_contains_word(test_code, site.func_name) {
-        return true
+priv struct FlBinding {
+    pub name: str,
+    pub val: FlEvalVal,
+}
+
+priv struct FlParsedFunc {
+    pub name: str,
+    pub params: Vec<str>,
+    pub body_lines: Vec<str>,
+}
+
+priv struct FlParsedAssert {
+    pub func_name: str,
+    pub args: Vec<FlEvalVal>,
+    pub expected: FlEvalVal,
+    pub expect_eq: bool,
+}
+
+priv fn fl_val_clone(v: FlEvalVal) -> FlEvalVal {
+    match v {
+        .Int { v: n } => .Int { v: n }
+        .Bool { v: b } => .Bool { v: b }
     }
-    let line = site.line_text
-    let n = line.len()
+}
+
+priv fn fl_val_eq(a: FlEvalVal, b: FlEvalVal) -> bool {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => x == y
+        (.Bool { v: x }, .Bool { v: y }) => x == y
+        _ => false
+    }
+}
+
+priv fn fl_tokenize_expr(expr: str) -> Vec<str> {
+    let toks: Vec<str> = []
+    let n = expr.len()
     let i: u64 = 0
-    while i < n {
-        if fl_is_alpha(line.byte(i)) || line.byte(i) == 95 {
+    while i < n && toks.len() < 128u64 {
+        let b = expr.byte(i)
+        if fl_is_space(b) {
+            i += 1
+            continue
+        }
+        // Two-char operators
+        if i + 1 < n {
+            let b2 = expr.byte(i + 1)
+            if (b == 61 && b2 == 61)
+                || (b == 33 && b2 == 61)
+                || (b == 60 && b2 == 61)
+                || (b == 62 && b2 == 61)
+                || (b == 38 && b2 == 38)
+                || (b == 124 && b2 == 124)
+            {
+                toks.push(fl_slice_owned(expr, i, i + 2))
+                i += 2
+                continue
+            }
+        }
+        if b == 40 || b == 41 || b == 43 || b == 45 || b == 42 || b == 33 || b == 60 || b == 62 {
+            toks.push(fl_slice_owned(expr, i, i + 1))
+            i += 1
+            continue
+        }
+        if fl_is_digit(b) {
             let start = i
-            while i < n && fl_is_word(line.byte(i)) {
+            while i < n && fl_is_digit(expr.byte(i)) {
                 i += 1
             }
-            let tok = fl_slice_owned(line, start, i)
-            if tok.len() >= 2 && !is_keyword_ident(tok) && fl_contains_word(test_code, tok) {
-                return true
-            }
-        } else {
-            i += 1
+            toks.push(fl_slice_owned(expr, start, i))
+            continue
         }
+        if fl_is_alpha(b) || b == 95 {
+            let start = i
+            while i < n && fl_is_word(expr.byte(i)) {
+                i += 1
+            }
+            toks.push(fl_slice_owned(expr, start, i))
+            continue
+        }
+        // Unknown char: advance
+        i += 1
     }
-    false
+    toks
 }
 
-priv fn analyze_test_theater(test_code: str) -> (bool, bool) {
-    // Returns (is_theater, has_real_assert)
-    if test_code.trim().is_empty() {
-        return (true, false)
+priv fn fl_lookup_binding(env: [FlBinding], name: str) -> Option<FlEvalVal> {
+    let n = env.len()
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        if env[i].name == name {
+            return .Some(fl_val_clone(env[i].val))
+        }
+        continue(i + 1)
     }
-    let low = fl_lower(test_code)
-    let has_mock_theater = low.contains("monkeypatch.setattr")
-        || low.contains("magicmock")
-        || low.contains("mock.patch")
-        || low.contains("sinon.stub")
-        || low.contains("jest.mock")
-        || low.contains("return_value")
+}
 
-    let real_assert_count: u64 = 0
-    let tautology_count: u64 = 0
+priv fn fl_set_binding(mut env: Vec<FlBinding>, name: str, val: FlEvalVal) {
+    let n = env.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if env[i].name == name {
+            env[i] = FlBinding { name: name.clone(), val: fl_val_clone(val) }
+            return
+        }
+        continue(i + 1)
+    }
+    env.push(FlBinding { name: name.clone(), val: fl_val_clone(val) })
+}
 
+priv fn fl_eval_primary(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    if steps >= 256u64 || pos >= toks.len() { return .None }
+    steps += 1
+    let tok = toks[pos]
+    if tok == "(" {
+        pos += 1
+        let inner = fl_eval_or(toks, mut pos, mut steps, env)
+        if pos < toks.len() && toks[pos] == ")" {
+            pos += 1
+            return inner
+        }
+        return .None
+    }
+    if tok == "true" || tok == "True" {
+        pos += 1
+        return .Some(.Bool { v: true })
+    }
+    if tok == "false" || tok == "False" {
+        pos += 1
+        return .Some(.Bool { v: false })
+    }
+    if !tok.is_empty() && fl_is_digit(tok.byte(0)) {
+        let parsed = std.num.parse_i64(tok) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        pos += 1
+        return .Some(.Int { v: parsed })
+    }
+    if fl_lookup_binding(env, tok) is .Some(bound) {
+        pos += 1
+        return .Some(bound)
+    }
+    .None
+}
+
+priv fn fl_eval_unary(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    if steps >= 256u64 || pos >= toks.len() { return .None }
+    steps += 1
+    let tok = toks[pos]
+    if tok == "!" || tok == "not" {
+        pos += 1
+        let .Some(inner) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+        return match inner {
+            .Bool { v: b } => .Some(.Bool { v: !b })
+            .Int { .. } => .None
+        }
+    }
+    if tok == "-" {
+        pos += 1
+        let .Some(inner) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+        return match inner {
+            .Int { v: n } => if n == std.i64.MIN { .None } else { .Some(.Int { v: 0 - n }) }
+            .Bool { .. } => .None
+        }
+    }
+    fl_eval_primary(toks, mut pos, mut steps, env)
+}
+
+@overflow(wrap)
+priv fn fl_eval_mul(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && toks[pos] == "*" {
+        steps += 1
+        pos += 1
+        let .Some(rhs) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Int { v: a }, .Int { v: b }) => .Int { v: a * b }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+@overflow(wrap)
+priv fn fl_eval_add(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_mul(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && (toks[pos] == "+" || toks[pos] == "-") {
+        steps += 1
+        let op = toks[pos]
+        pos += 1
+        let .Some(rhs) = fl_eval_mul(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Int { v: a }, .Int { v: b }) => if op == "+" { .Int { v: a + b } } else { .Int { v: a - b } }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn fl_eval_cmp(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_add(toks, mut pos, mut steps, env) else { return .None }
+    if pos < toks.len() && steps < 256u64 {
+        let op = toks[pos]
+        if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+            steps += 1
+            pos += 1
+            let .Some(rhs) = fl_eval_add(toks, mut pos, mut steps, env) else { return .None }
+            if op == "==" {
+                return .Some(.Bool { v: fl_val_eq(lhs, rhs) })
+            }
+            if op == "!=" {
+                return .Some(.Bool { v: !fl_val_eq(lhs, rhs) })
+            }
+            return match (lhs, rhs) {
+                (.Int { v: a }, .Int { v: b }) => {
+                    let r = if op == "<" { a < b }
+                        else if op == "<=" { a <= b }
+                        else if op == ">" { a > b }
+                        else { a >= b }
+                    .Some(.Bool { v: r })
+                }
+                _ => .None
+            }
+        }
+    }
+    .Some(lhs)
+}
+
+priv fn fl_eval_and(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_cmp(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && (toks[pos] == "&&" || toks[pos] == "and") {
+        steps += 1
+        pos += 1
+        let .Some(rhs) = fl_eval_cmp(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Bool { v: a }, .Bool { v: b }) => .Bool { v: a && b }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn fl_eval_or(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_and(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && (toks[pos] == "||" || toks[pos] == "or") {
+        steps += 1
+        pos += 1
+        let .Some(rhs) = fl_eval_and(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Bool { v: a }, .Bool { v: b }) => .Bool { v: a || b }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn fl_eval_expr(expr: str, env: [FlBinding]) -> Option<FlEvalVal> {
+    let toks = fl_tokenize_expr(expr)
+    if toks.is_empty() { return .None }
+    let pos: u64 = 0
+    let steps: u64 = 0
+    let res = fl_eval_or(toks.view_of(), mut pos, mut steps, env)
+    if pos != toks.len() {
+        return .None
+    }
+    res
+}
+
+priv fn fl_parse_param_names(sig_line: str) -> Vec<str> {
+    let params: Vec<str> = []
+    let .Some(open_idx) = fl_find_substr(sig_line, "(") else { return params }
+    let .Some(inner) = fl_extract_paren_inner(sig_line, open_idx) else { return params }
+    for part in inner.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        // Strip optional `mut ` and `: type`
+        let clean = if p.starts_with("mut ") {
+            fl_slice_owned(p, 4, p.len()).trim()
+        } else {
+            p
+        }
+        let name_end = if fl_find_substr(clean, ":") is .Some(ci) { ci } else { clean.len() }
+        let pname = fl_slice_owned(clean, 0, name_end).trim()
+        if !pname.is_empty() && pname != "self" {
+            params.push(pname)
+        }
+    }
+    params
+}
+
+priv fn fl_parse_functions(source_code: str) -> Vec<FlParsedFunc> {
+    let funcs: Vec<FlParsedFunc> = []
+    let lines = source_code.lines()
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n && i < 2000u64 {
+        let t = lines[i].trim()
+        if extract_func_name_from_line(t) is .Some(fname) {
+            let params = fl_parse_param_names(t)
+            let body: Vec<str> = []
+            let is_braced = t.ends_with("{")
+            let brace_depth: u64 = if is_braced { 1u64 } else { 0u64 }
+            let fn_indent = fl_leading_spaces(lines[i])
+            i += 1
+            while i < n && body.len() < 128u64 {
+                let bl = lines[i]
+                let bt = bl.trim()
+                if is_braced {
+                    // Track braces on line
+                    let ln = bt.len()
+                    loop (k: u64 = 0) {
+                        if k >= ln { break }
+                        if bt.byte(k) == 123 { brace_depth += 1 }
+                        else if bt.byte(k) == 125 && brace_depth > 0 { brace_depth -= 1 }
+                        continue(k + 1)
+                    }
+                    if brace_depth == 0 {
+                        i += 1
+                        break
+                    }
+                    body.push(bl.clone())
+                    i += 1
+                } else {
+                    if bt.is_empty() || is_comment_line(bt) {
+                        i += 1
+                        continue
+                    }
+                    let cur_indent = fl_leading_spaces(bl)
+                    if cur_indent <= fn_indent {
+                        break
+                    }
+                    body.push(bl.clone())
+                    i += 1
+                }
+            }
+            funcs.push(FlParsedFunc { name: fname, params: params, body_lines: body })
+            continue
+        }
+        i += 1
+    }
+    funcs
+}
+
+priv fn fl_find_func_by_name(funcs: [FlParsedFunc], name: str) -> Option<u64> {
+    let n = funcs.len()
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        if funcs[i].name == name { return .Some(i) }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_exec_func(func: FlParsedFunc, args: [FlEvalVal]) -> Option<FlEvalVal> {
+    if func.params.len() != args.len() { return .None }
+    let env: Vec<FlBinding> = []
+    loop (p: u64 = 0) {
+        if p >= func.params.len() { break }
+        env.push(FlBinding { name: func.params[p].clone(), val: fl_val_clone(args[p]) })
+        continue(p + 1)
+    }
+
+    let lines = func.body_lines
+    let n = lines.len()
+    let i: u64 = 0
+    let last_val: Option<FlEvalVal> = .None
+
+    while i < n {
+        let raw = lines[i]
+        let t = raw.trim()
+        if t.is_empty() || is_comment_line(t) || t == "}" {
+            i += 1
+            continue
+        }
+
+        // `if <cond> {` or `if <cond>:`
+        if t.starts_with("if ") && (t.ends_with("{") || t.ends_with(":")) {
+            let is_braced = t.ends_with("{")
+            let if_indent = fl_leading_spaces(raw)
+            let cond_str = fl_slice_owned(t, 3, t.len() - 1).trim()
+            let .Some(cond_val) = fl_eval_expr(cond_str, env.view_of()) else { return .None }
+            let cond_true = match cond_val {
+                .Bool { v: b } => b
+                .Int { v: k } => k != 0
+            }
+            i += 1
+            if !cond_true {
+                // Skip if block
+                if is_braced {
+                    let depth: u64 = 1
+                    while i < n && depth > 0 {
+                        let bt = lines[i].trim()
+                        loop (k: u64 = 0) {
+                            if k >= bt.len() { break }
+                            if bt.byte(k) == 123 { depth += 1 }
+                            else if bt.byte(k) == 125 && depth > 0 { depth -= 1 }
+                            continue(k + 1)
+                        }
+                        i += 1
+                    }
+                } else {
+                    while i < n {
+                        let bt = lines[i].trim()
+                        if bt.is_empty() || is_comment_line(bt) {
+                            i += 1
+                            continue
+                        }
+                        let cur_indent = fl_leading_spaces(lines[i])
+                        if cur_indent <= if_indent { break }
+                        i += 1
+                    }
+                }
+            }
+            continue
+        }
+
+        // `return <expr>`
+        if t.starts_with("return ") {
+            let expr = fl_slice_owned(t, 7, t.len()).trim()
+            let clean = if expr.ends_with(";") { fl_slice_owned(expr, 0, expr.len() - 1).trim() } else { expr }
+            return fl_eval_expr(clean, env.view_of())
+        }
+
+        // `let x = <expr>` or `x = <expr>` (ensure `=` is not `==`, `!=`, `<=`, `>=`)
+        let stmt = if t.starts_with("let ") {
+            fl_slice_owned(t, 4, t.len()).trim()
+        } else {
+            t.clone()
+        }
+        let assign_eq: Option<u64> = .None
+        loop (k: u64 = 0) {
+            if k >= stmt.len() { break }
+            if stmt.byte(k) == 61 {
+                let prev_op = k > 0 && (stmt.byte(k - 1) == 61 || stmt.byte(k - 1) == 33 || stmt.byte(k - 1) == 60 || stmt.byte(k - 1) == 62)
+                let next_eq = k + 1 < stmt.len() && stmt.byte(k + 1) == 61
+                if !prev_op && !next_eq {
+                    assign_eq = .Some(k)
+                    break
+                }
+            }
+            continue(k + 1)
+        }
+        if assign_eq is .Some(eq_pos) {
+            let lhs_raw = fl_slice_owned(stmt, 0, eq_pos).trim()
+            let name_end = if fl_find_substr(lhs_raw, ":") is .Some(ci) { ci } else { lhs_raw.len() }
+            let var_name = fl_slice_owned(lhs_raw, 0, name_end).trim()
+            let rhs_raw = fl_slice_owned(stmt, eq_pos + 1, stmt.len()).trim()
+            let rhs = if rhs_raw.ends_with(";") { fl_slice_owned(rhs_raw, 0, rhs_raw.len() - 1).trim() } else { rhs_raw }
+            let .Some(val) = fl_eval_expr(rhs, env.view_of()) else { return .None }
+            fl_set_binding(mut env, var_name, val)
+            i += 1
+            continue
+        }
+
+        // Trailing expression (e.g. `false` or `a + b`)
+        let clean_expr = if t.ends_with(";") { fl_slice_owned(t, 0, t.len() - 1).trim() } else { t }
+        last_val = fl_eval_expr(clean_expr, env.view_of())
+        i += 1
+    }
+
+    last_val
+}
+
+priv fn fl_parse_call_expr(call_str: str) -> Option<(str, Vec<FlEvalVal>)> {
+    let t = call_str.trim()
+    let .Some(open_idx) = fl_find_substr(t, "(") else { return .None }
+    let fname = fl_slice_owned(t, 0, open_idx).trim()
+    if fname.is_empty() { return .None }
+    let .Some(inner) = fl_extract_paren_inner(t, open_idx) else { return .None }
+    let empty_env: Vec<FlBinding> = []
+    let args: Vec<FlEvalVal> = []
+    if !inner.trim().is_empty() {
+        for part in inner.split(",") {
+            let .Some(av) = fl_eval_expr(part.trim(), empty_env.view_of()) else { return .None }
+            args.push(av)
+        }
+    }
+    .Some((fname, args))
+}
+
+priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
+    let out: Vec<FlParsedAssert> = []
+    let empty_env: Vec<FlBinding> = []
     for raw_line in test_code.lines() {
         let t = raw_line.trim()
         if t.is_empty() || is_comment_line(t) { continue }
-        let line_low = fl_lower(t)
-        let is_assert_line = line_low.starts_with("assert ")
-            || line_low.starts_with("assert(")
-            || line_low.starts_with("assert_eq")
-            || line_low.contains("expect(")
-            || line_low.contains("verify_")
-        if is_assert_line {
-            if has_tautology_assert(t) {
-                tautology_count += 1
-            } else {
-                real_assert_count += 1
+        let clean = if t.ends_with(";") { fl_slice_owned(t, 0, t.len() - 1).trim() } else { t }
+        let low = fl_lower(clean)
+
+        // assert_eq!(call, expected) or assertEqual(call, expected)
+        if fl_find_substr(low, "assert_eq!(") is .Some(pos) {
+            if fl_extract_paren_inner(clean, pos + 10) is .Some(inner) {
+                if fl_split_top_level_comma(inner) is .Some(pair) {
+                    if fl_parse_call_expr(pair.0) is .Some(call_p) {
+                        if fl_eval_expr(pair.1, empty_env.view_of()) is .Some(exp) {
+                            out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: exp, expect_eq: true })
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if fl_find_substr(low, "assertequal(") is .Some(pos) {
+            if fl_extract_paren_inner(clean, pos + 11) is .Some(inner) {
+                if fl_split_top_level_comma(inner) is .Some(pair) {
+                    if fl_parse_call_expr(pair.0) is .Some(call_p) {
+                        if fl_eval_expr(pair.1, empty_env.view_of()) is .Some(exp) {
+                            out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: exp, expect_eq: true })
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if fl_find_substr(low, "asserttrue(") is .Some(pos) {
+            if fl_extract_paren_inner(clean, pos + 10) is .Some(inner) {
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: true }, expect_eq: true })
+                }
+            }
+            continue
+        }
+        if fl_find_substr(low, "assertfalse(") is .Some(pos) {
+            if fl_extract_paren_inner(clean, pos + 11) is .Some(inner) {
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: false }, expect_eq: true })
+                }
+            }
+            continue
+        }
+
+        // `assert <expr>`
+        if low.starts_with("assert ") {
+            let body = fl_slice_owned(clean, 7, clean.len()).trim()
+            if fl_find_substr(body, "==") is .Some(eq_pos) {
+                let lhs = fl_slice_owned(body, 0, eq_pos).trim()
+                let rhs = fl_slice_owned(body, eq_pos + 2, body.len()).trim()
+                if fl_parse_call_expr(lhs) is .Some(call_p) {
+                    if fl_eval_expr(rhs, empty_env.view_of()) is .Some(exp) {
+                        out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: exp, expect_eq: true })
+                    }
+                }
+            } else if fl_find_substr(body, "!=") is .Some(ne_pos) {
+                let lhs = fl_slice_owned(body, 0, ne_pos).trim()
+                let rhs = fl_slice_owned(body, ne_pos + 2, body.len()).trim()
+                if fl_parse_call_expr(lhs) is .Some(call_p) {
+                    if fl_eval_expr(rhs, empty_env.view_of()) is .Some(exp) {
+                        out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: exp, expect_eq: false })
+                    }
+                }
+            } else if body.starts_with("not ") {
+                let inner = fl_slice_owned(body, 4, body.len()).trim()
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: false }, expect_eq: true })
+                }
+            } else if body.starts_with("!") {
+                let inner = fl_slice_owned(body, 1, body.len()).trim()
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: false }, expect_eq: true })
+                }
+            } else if fl_parse_call_expr(body) is .Some(call_p) {
+                out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: true }, expect_eq: true })
             }
         }
     }
+    out
+}
 
-    let has_real_assert = real_assert_count > 0
-    let is_theater = has_mock_theater || !has_real_assert || (tautology_count > 0 && real_assert_count == 0)
-    (is_theater, has_real_assert)
+priv fn fl_assert_passes(func: FlParsedFunc, a: FlParsedAssert) -> bool {
+    let .Some(actual) = fl_exec_func(func, a.args.view_of()) else { return false }
+    let eq = fl_val_eq(actual, a.expected)
+    if a.expect_eq { eq } else { !eq }
 }
 
 priv fn run_mutation_witness_engine(
@@ -1485,72 +2351,153 @@ priv fn run_mutation_witness_engine(
     }
 
     let sites = generate_mutants(source_code)
-    let theater_info = analyze_test_theater(test_code)
-    let is_theater = theater_info.0
-    let has_real_assert = theater_info.1
+    let base_funcs = fl_parse_functions(source_code)
+    let asserts = fl_extract_assertions(test_code)
 
     let generated = sites.len()
     let killed: u64 = 0
     let survived: u64 = 0
 
     for site in sites {
-        let refs = test_references_site(test_code, site)
-        if !is_theater && has_real_assert && refs {
+        let mut_killed = false
+        let survival_reason = "no executable assertions target mutated function"
+
+        if !site.func_name.is_empty() {
+            if fl_find_func_by_name(base_funcs.view_of(), site.func_name) is .Some(b_idx) {
+                let base_fn = base_funcs[b_idx]
+                let mut_funcs = fl_parse_functions(site.mutated_source)
+                let m_idx_opt = fl_find_func_by_name(mut_funcs.view_of(), site.func_name)
+
+                let matching_asserts: u64 = 0
+                let base_all_pass = true
+                let any_mut_fail = false
+
+                for a in asserts {
+                    if a.func_name != site.func_name { continue }
+                    matching_asserts += 1
+                    if !fl_assert_passes(base_fn, a) {
+                        base_all_pass = false
+                    } else if m_idx_opt is .Some(m_idx) {
+                        if !fl_assert_passes(mut_funcs[m_idx], a) {
+                            any_mut_fail = true
+                        }
+                    } else {
+                        any_mut_fail = true
+                    }
+                }
+
+                if matching_asserts == 0u64 {
+                    survival_reason = "no executable assertions call mutated function '${site.func_name}'"
+                } else if !base_all_pass {
+                    survival_reason = "baseline assertions failed before applying mutant"
+                } else if any_mut_fail {
+                    mut_killed = true
+                } else {
+                    survival_reason = "mutant passed all baseline-passing assertions (survived)"
+                }
+            }
+        }
+
+        if mut_killed {
             killed += 1
         } else {
             survived += 1
-            let reason = if is_theater {
-                "TDD theater test failed to kill mutant"
-            } else if !has_real_assert {
-                "test lacks non-tautology assertion to kill mutant"
-            } else {
-                "test does not reference mutated function or expression"
-            }
             fl_push_finding(
                 mut findings,
                 "mutation_witness",
                 "MUTATION_SURVIVED_TDD_THEATER",
                 "P1",
                 "line:${site.line_no} (${site.op} -> ${site.mutated_op})",
-                reason,
+                survival_reason,
             )
         }
     }
 
-    let tdd_theater_detected = is_theater
+    let tdd_theater_detected = generated > 0u64 && killed == 0u64
     (generated, killed, survived, tdd_theater_detected)
 }
 
 // ============================================================================
-// 6. SecureMap JSON Extraction & Report Encoding
+// 6. Fail-Closed SecureMap JSON Extraction & Report Encoding
 // ============================================================================
 
-priv fn sm_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
-    let v_opt = m.get_view_str(key)
-    let .Some(v) = v_opt else { return .None }
+priv fn sm_require_opt_str(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
     match v.as_str_view() {
         .Some(sv) => .Some(sv.to_owned()),
-        .None => .None,
+        .None => {
+            fl_push_finding(
+                mut findings,
+                "payload",
+                "INVALID_SCHEMA",
+                "P0",
+                key,
+                "field '$key' must be a JSON string",
+            )
+            .None
+        }
     }
 }
 
-priv fn sm_get_bool(m: std.SecureMap<str, std.json.Value>, key: str) -> bool {
-    let v_opt = m.get_view_str(key)
-    let .Some(v) = v_opt else { return false }
-    v.as_bool() ?? false
+priv fn sm_require_opt_bool(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> bool {
+    let .Some(v) = m.get_view_str(key) else { return false }
+    match v.as_bool() {
+        .Some(b) => b,
+        .None => {
+            fl_push_finding(
+                mut findings,
+                "payload",
+                "INVALID_SCHEMA",
+                "P0",
+                key,
+                "field '$key' must be a JSON boolean",
+            )
+            false
+        }
+    }
 }
 
-priv fn sm_get_str_vec(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<str> {
+priv fn sm_require_opt_str_vec(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> Vec<str> {
     let out: Vec<str> = []
-    let v_opt = m.get_view_str(key)
-    let .Some(v) = v_opt else { return out }
-    if !v.is_array() { return out }
+    let .Some(v) = m.get_view_str(key) else { return out }
+    if !v.is_array() {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "INVALID_SCHEMA",
+            "P0",
+            key,
+            "field '$key' must be a JSON array of strings",
+        )
+        return out
+    }
     let n = v.len()
     loop (i: u64 = 0) {
         if i >= n { break }
         if v.at_view(i) is .Some(elem) {
             if elem.as_str_view() is .Some(sv) {
                 out.push(sv.to_owned())
+            } else {
+                fl_push_finding(
+                    mut findings,
+                    "payload",
+                    "INVALID_SCHEMA",
+                    "P0",
+                    "$key[$i]",
+                    "element $i of '$key' must be a JSON string",
+                )
             }
         }
         continue(i + 1)
@@ -1558,11 +2505,24 @@ priv fn sm_get_str_vec(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<s
     out
 }
 
-priv fn sm_get_numeric_token_vec(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<str> {
+priv fn sm_require_opt_numeric_token_vec(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> Vec<str> {
     let out: Vec<str> = []
-    let v_opt = m.get_view_str(key)
-    let .Some(v) = v_opt else { return out }
-    if !v.is_array() { return out }
+    let .Some(v) = m.get_view_str(key) else { return out }
+    if !v.is_array() {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "INVALID_SCHEMA",
+            "P0",
+            key,
+            "field '$key' must be a JSON array of strings or numbers",
+        )
+        return out
+    }
     let n = v.len()
     loop (i: u64 = 0) {
         if i >= n { break }
@@ -1571,6 +2531,15 @@ priv fn sm_get_numeric_token_vec(m: std.SecureMap<str, std.json.Value>, key: str
                 out.push(sv.to_owned())
             } else if elem.is_number() {
                 out.push(elem.encode())
+            } else {
+                fl_push_finding(
+                    mut findings,
+                    "payload",
+                    "INVALID_SCHEMA",
+                    "P0",
+                    "$key[$i]",
+                    "element $i of '$key' must be a JSON string or number",
+                )
             }
         }
         continue(i + 1)
@@ -1578,23 +2547,54 @@ priv fn sm_get_numeric_token_vec(m: std.SecureMap<str, std.json.Value>, key: str
     out
 }
 
-priv fn sm_get_f64_vec(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<f64> {
+priv fn sm_require_opt_f64_vec(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> Vec<f64> {
     let out: Vec<f64> = []
-    let v_opt = m.get_view_str(key)
-    let .Some(v) = v_opt else { return out }
+    let .Some(v) = m.get_view_str(key) else { return out }
     if v.is_number() {
         if v.as_f64() is .Some(num) {
             out.push(num)
+            return out
         }
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "INVALID_SCHEMA",
+            "P0",
+            key,
+            "field '$key' is not a valid finite f64 number",
+        )
         return out
     }
-    if !v.is_array() { return out }
+    if !v.is_array() {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "INVALID_SCHEMA",
+            "P0",
+            key,
+            "field '$key' must be a JSON number or array of numbers",
+        )
+        return out
+    }
     let n = v.len()
     loop (i: u64 = 0) {
         if i >= n { break }
         if v.at_view(i) is .Some(elem) {
-            if elem.as_f64() is .Some(num) {
+            if elem.is_number() && elem.as_f64() is .Some(num) {
                 out.push(num)
+            } else {
+                fl_push_finding(
+                    mut findings,
+                    "payload",
+                    "INVALID_SCHEMA",
+                    "P0",
+                    "$key[$i]",
+                    "element $i of '$key' must be a JSON number",
+                )
             }
         }
         continue(i + 1)
@@ -1602,17 +2602,39 @@ priv fn sm_get_f64_vec(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<f
     out
 }
 
-priv fn sm_get_i64_vec(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<i64> {
+priv fn sm_require_opt_i64_vec(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> Vec<i64> {
     let out: Vec<i64> = []
-    let v_opt = m.get_view_str(key)
-    let .Some(v) = v_opt else { return out }
-    if !v.is_array() { return out }
+    let .Some(v) = m.get_view_str(key) else { return out }
+    if !v.is_array() {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "INVALID_SCHEMA",
+            "P0",
+            key,
+            "field '$key' must be a JSON array of 64-bit integers",
+        )
+        return out
+    }
     let n = v.len()
     loop (i: u64 = 0) {
         if i >= n { break }
         if v.at_view(i) is .Some(elem) {
-            if elem.as_i64() is .Some(num) {
+            if elem.is_number() && elem.as_i64() is .Some(num) {
                 out.push(num)
+            } else {
+                fl_push_finding(
+                    mut findings,
+                    "payload",
+                    "INVALID_SCHEMA",
+                    "P0",
+                    "$key[$i]",
+                    "element $i of '$key' must be a 64-bit JSON integer",
+                )
             }
         }
         continue(i + 1)
@@ -1765,14 +2787,21 @@ pub fn evaluate_falsify_payload(raw_json: str) -> FalsifyReport needs { std.sys.
 
     let findings: Vec<FalsifyFinding> = []
 
-    // Engine 1: Null-Work Integrity Trap
-    let diff_opt = sm_get_str(root, "diff")
+    // Engine 1: Null-Work Integrity Trap (fail-closed schema validation on present fields)
+    let diff_opt = sm_require_opt_str(root, "diff", mut findings)
     let has_diff = diff_opt.is_some()
     let diff_text = diff_opt ?? ""
-    let source_code = sm_get_str(root, "source_code") ?? ""
-    let wrapper_code = sm_get_str(root, "wrapper_code") ?? ""
-    let generic_code = sm_get_str(root, "code") ?? ""
-    let test_code = sm_get_str(root, "test_code") ?? ""
+    let source_code = sm_require_opt_str(root, "source_code", mut findings) ?? ""
+    let wrapper_code = sm_require_opt_str(root, "wrapper_code", mut findings) ?? ""
+    let generic_code = sm_require_opt_str(root, "code", mut findings) ?? ""
+    let test_code = sm_require_opt_str(root, "test_code", mut findings) ?? ""
+    // Validate optional witness/target string fields if present
+    let _tp = sm_require_opt_str(root, "target_path", mut findings)
+    let _fp = sm_require_opt_str(root, "file_path", mut findings)
+    let _tc = sm_require_opt_str(root, "target_content", mut findings)
+    let _gj = sm_require_opt_str(root, "graveyard_jsonl", mut findings)
+    let _wj = sm_require_opt_str(root, "witnesses_jsonl", mut findings)
+    let _aj = sm_require_opt_str(root, "astra_receipts_jsonl", mut findings)
 
     run_null_work_engine(
         has_diff,
@@ -1785,7 +2814,7 @@ pub fn evaluate_falsify_payload(raw_json: str) -> FalsifyReport needs { std.sys.
     )
 
     // Engine 2: Win32 Adversarial Path Fuzz Pack
-    let paths = sm_get_str_vec(root, "paths")
+    let paths = sm_require_opt_str_vec(root, "paths", mut findings)
     let path_findings = run_win32_path_fuzz_pack(paths.view_of())
     for f in path_findings {
         findings.push(FalsifyFinding {
@@ -1797,7 +2826,7 @@ pub fn evaluate_falsify_payload(raw_json: str) -> FalsifyReport needs { std.sys.
         })
     }
 
-    let include_builtin_fuzz = sm_get_bool(root, "include_builtin_fuzz")
+    let include_builtin_fuzz = sm_require_opt_bool(root, "include_builtin_fuzz", mut findings)
     if include_builtin_fuzz {
         let seeded_paths = win32_adversarial_fuzz_paths()
         for sp in seeded_paths {
@@ -1826,21 +2855,21 @@ pub fn evaluate_falsify_payload(raw_json: str) -> FalsifyReport needs { std.sys.
     }
 
     // Engine 3: Numeric Boundary Fuzz Pack
-    let num_values = sm_get_numeric_token_vec(root, "numeric_values")
+    let num_values = sm_require_opt_numeric_token_vec(root, "numeric_values", mut findings)
     if num_values.is_empty() {
-        num_values = sm_get_numeric_token_vec(root, "numbers")
+        num_values = sm_require_opt_numeric_token_vec(root, "numbers", mut findings)
     }
-    let durations_ms = sm_get_f64_vec(root, "durations_ms")
+    let durations_ms = sm_require_opt_f64_vec(root, "durations_ms", mut findings)
     if durations_ms.is_empty() {
-        durations_ms = sm_get_f64_vec(root, "duration_ms")
+        durations_ms = sm_require_opt_f64_vec(root, "duration_ms", mut findings)
     }
-    let elapsed_ns = sm_get_f64_vec(root, "elapsed_ns")
-    let deltas = sm_get_i64_vec(root, "net_savings_deltas")
+    let elapsed_ns = sm_require_opt_f64_vec(root, "elapsed_ns", mut findings)
+    let deltas = sm_require_opt_i64_vec(root, "net_savings_deltas", mut findings)
     if deltas.is_empty() {
-        deltas = sm_get_i64_vec(root, "deltas")
+        deltas = sm_require_opt_i64_vec(root, "deltas", mut findings)
     }
 
-    if sm_get_bool(root, "include_builtin_numeric_fuzz") {
+    if sm_require_opt_bool(root, "include_builtin_numeric_fuzz", mut findings) {
         let seeded_nums = [
             "NaN",
             "Inf",

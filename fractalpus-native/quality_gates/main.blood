@@ -95,11 +95,16 @@ priv fn cli_is_invalid_json_output(subcmd: str, output: str) -> bool {
     if subcmd == "proof-causal" || subcmd == "all" {
         return cli_str_field_eq(report, "error", "invalid_json")
     }
-    if subcmd == "falsify" {
+    if subcmd == "falsify" || subcmd == "verify" {
         return cli_str_field_eq(report, "error", "invalid_json")
             || cli_str_field_eq(report, "error", "invalid_args")
             || cli_str_field_eq(report, "error", "invalid_stdin")
             || cli_str_field_eq(report, "error", "clock_required")
+            || cli_str_field_eq(report, "error", "witness_decode_error")
+            || cli_str_field_eq(report, "error", "witness_io_error")
+            || cli_str_field_eq(report, "error", "witness_lock_failed")
+            || cli_str_field_eq(report, "error", "witness_write_failed")
+            || cli_str_field_eq(report, "error", "budget_exceeded")
     }
     if subcmd == "elegance" {
         return cli_array_has_code(report, "issues", "invalid_json")
@@ -303,6 +308,36 @@ priv fn cli_falsify_error_json(err_code: str, repo: str, elapsed_ms: u64) -> str
     out.to_str() ?? "{\"ok\":false,\"error\":\"invalid_json\",\"repo\":\".\",\"elapsed_ms\":0,\"budget_ms\":5000}"
 }
 
+priv fn cli_falsify_decode_error_json(err: WitnessDecodeError, repo: str, elapsed_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(224)
+    out.push_str("{\"ok\":false,\"error\":\"witness_decode_error\",\"code\":")
+    std.json.push_str(mut out, err.code)
+    out.push_str(",\"line\":")
+    out.push_u64(err.line)
+    out.push_str(",\"detail\":")
+    std.json.push_str(mut out, err.detail)
+    out.push_str(",\"repo\":")
+    std.json.push_str(mut out, repo)
+    out.push_str(",\"elapsed_ms\":")
+    out.push_u64(elapsed_ms)
+    out.push_str(",\"budget_ms\":5000}")
+    out.to_str() ?? "{\"ok\":false,\"error\":\"witness_decode_error\",\"budget_ms\":5000}"
+}
+
+priv fn cli_falsify_io_error_json(err_code: str, detail: str, repo: str, elapsed_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(224)
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, err_code)
+    out.push_str(",\"detail\":")
+    std.json.push_str(mut out, detail)
+    out.push_str(",\"repo\":")
+    std.json.push_str(mut out, repo)
+    out.push_str(",\"elapsed_ms\":")
+    out.push_u64(elapsed_ms)
+    out.push_str(",\"budget_ms\":5000}")
+    out.to_str() ?? "{\"ok\":false,\"error\":\"witness_io_error\",\"budget_ms\":5000}"
+}
+
 priv fn cli_falsify_envelope_json(
     ok: bool,
     self_check: bool,
@@ -312,12 +347,15 @@ priv fn cli_falsify_envelope_json(
     replay_json: str,
     purged_spam_count: u64,
     updated_witnesses_jsonl: str,
+    persisted_to_repo: bool,
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(512 + falsify_json.len() + replay_json.len() + updated_witnesses_jsonl.len())
     out.push_str("{\"ok\":")
     out.push_str(if ok { "true" } else { "false" })
     out.push_str(",\"self_check\":")
     out.push_str(if self_check { "true" } else { "false" })
+    out.push_str(",\"persisted_to_repo\":")
+    out.push_str(if persisted_to_repo { "true" } else { "false" })
     out.push_str(",\"repo\":")
     std.json.push_str(mut out, repo)
     out.push_str(",\"elapsed_ms\":")
@@ -333,8 +371,43 @@ priv fn cli_falsify_envelope_json(
     out.to_str() ?? "{\"ok\":false,\"error\":\"encode_failed\",\"budget_ms\":5000}"
 }
 
-/// Runs the `falsify` CLI subcommand over raw stdin text for a target repository path.
+priv fn cli_finalize_falsify_envelope(
+    start_ns: u64,
+    core_ok: bool,
+    self_check: bool,
+    repo: str,
+    falsify_json: str,
+    replay_json: str,
+    purged_spam_count: u64,
+    updated_witnesses_jsonl: str,
+    persisted_to_repo: bool,
+) -> str needs { std.sys.Clock } {
+    let pre_end_ns = std.sys.Clock.now()
+    let elapsed_ms = cli_falsify_elapsed_ms(start_ns, pre_end_ns)
+    let overall_ok = core_ok && elapsed_ms < 5000u64
+    let encoded = cli_falsify_envelope_json(
+        overall_ok,
+        self_check,
+        repo,
+        elapsed_ms,
+        falsify_json,
+        replay_json,
+        purged_spam_count,
+        updated_witnesses_jsonl,
+        persisted_to_repo,
+    )
+    // Measure full end-to-end wall latency INCLUDING final JSON serialization.
+    let post_end_ns = std.sys.Clock.now()
+    let full_elapsed_ms = cli_falsify_elapsed_ms(start_ns, post_end_ns)
+    if full_elapsed_ms >= 5000u64 {
+        return cli_falsify_error_json("budget_exceeded", repo, full_elapsed_ms)
+    }
+    encoded
+}
+
+/// Runs the `falsify` CLI subcommand over raw stdin text (in-memory / self-check mode).
 pub fn run_falsify_cli_payload(raw_json: str, repo: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let start_ns = std.sys.Clock.now()
     let no_bom = cli_strip_utf8_bom(raw_json)
     let cleaned = no_bom.trim()
     if cleaned.is_empty() {
@@ -353,7 +426,6 @@ pub fn run_falsify_cli_payload(raw_json: str, repo: str) -> str needs { std.sys.
             && rep.mutants_generated >= 3u64
             && rep.tdd_theater_detected
             && !has_win32_fuzz_escape
-        let elapsed_ms = rep.elapsed_ms
         let falsify_json = encode_falsify_report_json(rep)
         let empty_replay = WitnessReplayResult {
             ok: true,
@@ -364,19 +436,19 @@ pub fn run_falsify_cli_payload(raw_json: str, repo: str) -> str needs { std.sys.
             updated_jsonl: "",
         }
         let replay_json = encode_witness_replay_json(empty_replay, 0u64)
-        return cli_falsify_envelope_json(
+        return cli_finalize_falsify_envelope(
+            start_ns,
             self_check_ok,
             true,
             repo,
-            elapsed_ms,
             falsify_json,
             replay_json,
             0u64,
             "",
+            false,
         )
     }
 
-    let start_ns = std.sys.Clock.now()
     if !cleaned.starts_with("{") {
         let end_ns = std.sys.Clock.now()
         return cli_falsify_error_json("invalid_json", repo, cli_falsify_elapsed_ms(start_ns, end_ns))
@@ -399,7 +471,16 @@ pub fn run_falsify_cli_payload(raw_json: str, repo: str) -> str needs { std.sys.
     let purged_spam_count: u64 = 0u64
     let purged_cleaned = ""
     if !graveyard_jsonl.is_empty() {
-        let purged = purge_zero_catch_spam_jsonl(graveyard_jsonl)
+        let purged = purge_zero_catch_spam_jsonl(graveyard_jsonl) catch {
+            WitnessDecodeError { line, code, detail } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_decode_error_json(
+                    WitnessDecodeError { line: line, code: code, detail: detail },
+                    repo,
+                    cli_falsify_elapsed_ms(start_ns, end_ns),
+                )
+            }
+        }
         purged_spam_count = purged.purged_count
         purged_cleaned = purged.cleaned_jsonl
     }
@@ -429,31 +510,306 @@ pub fn run_falsify_cli_payload(raw_json: str, repo: str) -> str needs { std.sys.
         } else {
             ""
         }
-        witnesses = compile_astra_receipts_jsonl(astra_receipts_jsonl, existing_src)
+        witnesses = compile_astra_receipts_jsonl(astra_receipts_jsonl, existing_src) catch {
+            WitnessDecodeError { line, code, detail } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_decode_error_json(
+                    WitnessDecodeError { line: line, code: code, detail: detail },
+                    repo,
+                    cli_falsify_elapsed_ms(start_ns, end_ns),
+                )
+            }
+        }
     } else if !witnesses_jsonl.is_empty() {
-        witnesses = parse_witnesses_jsonl(witnesses_jsonl)
+        witnesses = parse_witnesses_jsonl(witnesses_jsonl) catch {
+            WitnessDecodeError { line, code, detail } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_decode_error_json(
+                    WitnessDecodeError { line: line, code: code, detail: detail },
+                    repo,
+                    cli_falsify_elapsed_ms(start_ns, end_ns),
+                )
+            }
+        }
     } else if !graveyard_jsonl.is_empty() {
-        witnesses = parse_witnesses_jsonl(purged_cleaned)
+        witnesses = parse_witnesses_jsonl(purged_cleaned) catch {
+            WitnessDecodeError { line, code, detail } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_decode_error_json(
+                    WitnessDecodeError { line: line, code: code, detail: detail },
+                    repo,
+                    cli_falsify_elapsed_ms(start_ns, end_ns),
+                )
+            }
+        }
     }
 
     let replay_result = replay_witnesses(witnesses.view_of(), target_path, target_content)
-    let end_ns = std.sys.Clock.now()
-    let total_elapsed_ms = cli_falsify_elapsed_ms(start_ns, end_ns)
-    let overall_ok = falsify_report.ok && replay_result.ok && total_elapsed_ms < 5000u64
-
+    let core_ok = falsify_report.ok && replay_result.ok
     let falsify_json = encode_falsify_report_json(falsify_report)
     let updated_jsonl = replay_result.updated_jsonl.clone()
     let replay_json = encode_witness_replay_json(replay_result, purged_spam_count)
-    cli_falsify_envelope_json(
-        overall_ok,
+    cli_finalize_falsify_envelope(
+        start_ns,
+        core_ok,
         false,
         repo,
-        total_elapsed_ms,
         falsify_json,
         replay_json,
         purged_spam_count,
         updated_jsonl,
+        false,
     )
+}
+
+priv fn cli_falsify_repo_locked(
+    start_ns: u64,
+    cleaned: str,
+    repo: str,
+    witness_path: str,
+) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let has_payload = !cleaned.is_empty()
+    let falsify_report = if has_payload {
+        evaluate_falsify_payload(cleaned)
+    } else {
+        FalsifyReport {
+            ok: true,
+            elapsed_ms: 0u64,
+            budget_ms: 5000u64,
+            null_work_findings: 0u64,
+            win32_path_findings: 0u64,
+            numeric_findings: 0u64,
+            mutants_generated: 0u64,
+            mutants_killed: 0u64,
+            mutants_survived: 0u64,
+            tdd_theater_detected: false,
+            findings: [],
+        }
+    }
+
+    let astra_receipts_jsonl = ""
+    let target_path = ""
+    let target_content = ""
+    if has_payload {
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_error_json("invalid_json", repo, cli_falsify_elapsed_ms(start_ns, end_ns))
+            }
+            std.sys.IoError { .. } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_error_json("randomness_error", repo, cli_falsify_elapsed_ms(start_ns, end_ns))
+            }
+        }
+        astra_receipts_jsonl = cli_map_get_str(root, "astra_receipts_jsonl")
+        target_path = cli_map_get_str(root, "target_path")
+        if target_path.is_empty() {
+            target_path = cli_map_get_str(root, "file_path")
+        }
+        target_content = cli_map_get_str(root, "target_content")
+        if target_content.is_empty() {
+            target_content = cli_map_get_str(root, "diff")
+        }
+        if target_content.is_empty() {
+            target_content = cli_map_get_str(root, "source_code")
+        }
+    }
+
+    // 1. Load existing `.ops/graveyard_witnesses.jsonl` from the repository (fail closed on read error).
+    let witness_exists = std.sys.Fs.exists(witness_path) catch {
+        std.sys.IoError { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return cli_falsify_io_error_json(
+                "witness_io_error",
+                "failed to stat repository graveyard_witnesses.jsonl",
+                repo,
+                cli_falsify_elapsed_ms(start_ns, end_ns),
+            )
+        }
+    }
+    let disk_jsonl = if witness_exists {
+        std.sys.Fs.read_text(witness_path) catch {
+            std.sys.IoError { .. } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_io_error_json(
+                    "witness_io_error",
+                    "failed to read repository graveyard_witnesses.jsonl",
+                    repo,
+                    cli_falsify_elapsed_ms(start_ns, end_ns),
+                )
+            }
+            std.Malformed { .. } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_io_error_json(
+                    "witness_io_error",
+                    "repository graveyard_witnesses.jsonl is not valid UTF-8",
+                    repo,
+                    cli_falsify_elapsed_ms(start_ns, end_ns),
+                )
+            }
+        }
+    } else {
+        ""
+    }
+
+    // 2. Strict spam purge (fails closed on malformed JSONL; never overwrites disk on decode error).
+    let purged_spam_count: u64 = 0u64
+    let purged_jsonl = ""
+    if !disk_jsonl.trim().is_empty() {
+        let purged = purge_zero_catch_spam_jsonl(disk_jsonl) catch {
+            WitnessDecodeError { line, code, detail } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_decode_error_json(
+                    WitnessDecodeError { line: line, code: code, detail: detail },
+                    repo,
+                    cli_falsify_elapsed_ms(start_ns, end_ns),
+                )
+            }
+        }
+        purged_spam_count = purged.purged_count
+        purged_jsonl = purged.cleaned_jsonl
+    }
+
+    // 3. Compile any incoming Astra receipts or parse persisted witnesses strictly.
+    let witnesses = if !astra_receipts_jsonl.is_empty() {
+        compile_astra_receipts_jsonl(astra_receipts_jsonl, purged_jsonl) catch {
+            WitnessDecodeError { line, code, detail } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_decode_error_json(
+                    WitnessDecodeError { line: line, code: code, detail: detail },
+                    repo,
+                    cli_falsify_elapsed_ms(start_ns, end_ns),
+                )
+            }
+        }
+    } else if !purged_jsonl.trim().is_empty() {
+        parse_witnesses_jsonl(purged_jsonl) catch {
+            WitnessDecodeError { line, code, detail } => {
+                let end_ns = std.sys.Clock.now()
+                return cli_falsify_decode_error_json(
+                    WitnessDecodeError { line: line, code: code, detail: detail },
+                    repo,
+                    cli_falsify_elapsed_ms(start_ns, end_ns),
+                )
+            }
+        }
+    } else {
+        []
+    }
+
+    // 4. Replay active witnesses against target.
+    let replay_result = replay_witnesses(witnesses.view_of(), target_path, target_content)
+
+    // 5. Persist updated witnesses atomically (temp + rename; original bytes preserved on failure).
+    let persist_bytes = std.bytes.Bytes.with_capacity(replay_result.updated_jsonl.len() + 1)
+    if !replay_result.updated_jsonl.is_empty() {
+        persist_bytes.push_str(replay_result.updated_jsonl)
+        persist_bytes.push_byte(10)
+    }
+    let write_ok = try {
+        std.sys.Fs.write_atomic(witness_path, persist_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        let end_ns = std.sys.Clock.now()
+        return cli_falsify_io_error_json(
+            "witness_write_failed",
+            "atomic write to .ops/graveyard_witnesses.jsonl failed; original bytes preserved",
+            repo,
+            cli_falsify_elapsed_ms(start_ns, end_ns),
+        )
+    }
+
+    let core_ok = falsify_report.ok && replay_result.ok
+    let falsify_json = encode_falsify_report_json(falsify_report)
+    let updated_jsonl = replay_result.updated_jsonl.clone()
+    let replay_json = encode_witness_replay_json(replay_result, purged_spam_count)
+    cli_finalize_falsify_envelope(
+        start_ns,
+        core_ok,
+        false,
+        repo,
+        falsify_json,
+        replay_json,
+        purged_spam_count,
+        updated_jsonl,
+        true,
+    )
+}
+
+/// Runs repository-backed `falsify` / `verify --falsify` against `<repo>/.ops/graveyard_witnesses.jsonl`
+/// with exclusive file locking, strict JSONL decoding, replay, and atomic persistence.
+pub fn run_falsify_repo_payload(
+    raw_json: str,
+    repo: str,
+) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let start_ns = std.sys.Clock.now()
+    let no_bom = cli_strip_utf8_bom(raw_json)
+    let cleaned = no_bom.trim()
+    if !cleaned.is_empty() && !cleaned.starts_with("{") {
+        let end_ns = std.sys.Clock.now()
+        return cli_falsify_error_json("invalid_json", repo, cli_falsify_elapsed_ms(start_ns, end_ns))
+    }
+
+    let ops_dir = std.path.join(repo, ".ops")
+    let witness_path = std.path.join(ops_dir, "graveyard_witnesses.jsonl")
+    let lock_path = std.path.join(ops_dir, "graveyard_witnesses.jsonl.lock")
+
+    let ops_exists = std.sys.Fs.exists(ops_dir) catch {
+        std.sys.IoError { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return cli_falsify_io_error_json(
+                "witness_io_error",
+                "failed to stat .ops directory in repository",
+                repo,
+                cli_falsify_elapsed_ms(start_ns, end_ns),
+            )
+        }
+    }
+    if !ops_exists {
+        let mkdir_ok = try {
+            std.sys.Fs.make_dir_all(ops_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mkdir_ok {
+            let end_ns = std.sys.Clock.now()
+            return cli_falsify_io_error_json(
+                "witness_io_error",
+                "failed to create .ops directory in repository",
+                repo,
+                cli_falsify_elapsed_ms(start_ns, end_ns),
+            )
+        }
+    }
+
+    let lock_opt = std.sys.Fs.try_lock_path(lock_path, .Exclusive) catch {
+        std.sys.IoError { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return cli_falsify_io_error_json(
+                "witness_lock_failed",
+                "failed to open exclusive graveyard witness lock file",
+                repo,
+                cli_falsify_elapsed_ms(start_ns, end_ns),
+            )
+        }
+    }
+    let .Some(lock) = lock_opt else {
+        let end_ns = std.sys.Clock.now()
+        return cli_falsify_io_error_json(
+            "witness_lock_failed",
+            "graveyard witness store is locked by another process; original bytes preserved",
+            repo,
+            cli_falsify_elapsed_ms(start_ns, end_ns),
+        )
+    }
+
+    let out = cli_falsify_repo_locked(start_ns, cleaned, repo, witness_path)
+    std.sys.Fs.Lock.release(move lock)
+    out
 }
 
 /// Dispatches a CLI subcommand against a raw JSON payload string.
@@ -539,6 +895,105 @@ priv fn cli_bench_report(iters: u64) -> str needs { std.sys.Clock, std.sys.Rando
     out.to_str() ?? "{\"ok\":false,\"error\":\"encode_failed\"}"
 }
 
+priv struct CliFalsifyParsedArgs {
+    pub ok: bool,
+    pub error_detail: str,
+    pub repo: str,
+    pub has_repo: bool,
+    pub self_check: bool,
+}
+
+priv fn cli_is_valid_repo_arg(val: str) -> bool {
+    let t = val.trim()
+    !t.is_empty() && !t.starts_with("-")
+}
+
+priv fn cli_parse_falsify_args(args: [str], require_falsify_flag: bool) -> CliFalsifyParsedArgs {
+    let repo = "."
+    let has_repo = false
+    let self_check = false
+    let saw_falsify_flag = !require_falsify_flag
+    let n = args.len()
+    loop (i: u64 = 1) {
+        if i >= n { break }
+        let arg = args[i]
+        if arg == "--repo" {
+            if i + 1 >= n {
+                return CliFalsifyParsedArgs {
+                    ok: false,
+                    error_detail: "missing value for --repo",
+                    repo: repo,
+                    has_repo: has_repo,
+                    self_check: self_check,
+                }
+            }
+            let next_val = args[i + 1]
+            if !cli_is_valid_repo_arg(next_val) {
+                return CliFalsifyParsedArgs {
+                    ok: false,
+                    error_detail: "invalid value for --repo: '$next_val' (must be non-empty and not option-shaped)",
+                    repo: repo,
+                    has_repo: has_repo,
+                    self_check: self_check,
+                }
+            }
+            repo = next_val.clone()
+            has_repo = true
+            continue(i + 2)
+        }
+        if arg.starts_with("--repo=") {
+            let tail: view str = arg[7..]
+            let val = tail.to_owned()
+            if !cli_is_valid_repo_arg(val) {
+                return CliFalsifyParsedArgs {
+                    ok: false,
+                    error_detail: "invalid value for --repo=: '$val' (must be non-empty and not option-shaped)",
+                    repo: repo,
+                    has_repo: has_repo,
+                    self_check: self_check,
+                }
+            }
+            repo = val
+            has_repo = true
+            continue(i + 1)
+        }
+        if arg == "--json" {
+            continue(i + 1)
+        }
+        if arg == "--self-check" {
+            self_check = true
+            continue(i + 1)
+        }
+        if arg == "--falsify" && require_falsify_flag {
+            saw_falsify_flag = true
+            continue(i + 1)
+        }
+        return CliFalsifyParsedArgs {
+            ok: false,
+            error_detail: "unexpected argument: $arg",
+            repo: repo,
+            has_repo: has_repo,
+            self_check: self_check,
+        }
+    }
+    if !saw_falsify_flag {
+        return CliFalsifyParsedArgs {
+            ok: false,
+            error_detail: "verify subcommand requires --falsify",
+            repo: repo,
+            has_repo: has_repo,
+            self_check: self_check,
+        }
+    }
+    CliFalsifyParsedArgs {
+        ok: true,
+        error_detail: "",
+        repo: repo,
+        has_repo: has_repo,
+        self_check: self_check,
+    }
+}
+
 priv fn cli_run_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     if args.is_empty() {
         let _ok = cli_write_line(cli_unknown_subcommand_json(""))
@@ -554,37 +1009,17 @@ priv fn cli_run_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Random, s
         if !cli_write_line(report) || !cli_gate_output_ok("all", report) { return 1 }
         return 0
     }
-    if subcmd == "falsify" {
-        let repo = "."
-        let n = args.len()
-        loop (i: u64 = 1) {
-            if i >= n { break }
-            let arg = args[i]
-            if arg == "--repo" {
-                if i + 1 >= n {
-                    let _ok = cli_write_line(cli_falsify_args_error_json("missing value for --repo", repo))
-                    return 1
-                }
-                repo = args[i + 1].clone()
-                continue(i + 2)
-            }
-            if arg.starts_with("--repo=") {
-                let tail: view str = arg[7..]
-                repo = tail.to_owned()
-                continue(i + 1)
-            }
-            if arg == "--json" {
-                continue(i + 1)
-            }
-            let detail = "unexpected argument: $arg"
-            let _ok = cli_write_line(cli_falsify_args_error_json(detail, repo))
+    if subcmd == "falsify" || subcmd == "verify" {
+        let parsed = cli_parse_falsify_args(args, subcmd == "verify")
+        if !parsed.ok {
+            let _ok = cli_write_line(cli_falsify_args_error_json(parsed.error_detail, parsed.repo))
             return 1
         }
         let .Some(raw_json) = cli_read_stdin_text() else {
             let _ok = cli_write_line("{\"ok\":false,\"error\":\"invalid_stdin\"}")
             return 1
         }
-        let output = run_falsify_cli_payload(raw_json, repo)
+        let output = run_falsify_cli_payload(raw_json, parsed.repo)
         let wrote = cli_write_line(output)
         if !wrote || !cli_gate_output_ok("falsify", output) {
             return 1
@@ -614,6 +1049,35 @@ priv fn cli_run_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Random, s
 }
 
 pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    cli_run_args(args)
+}
+
+/// Full filesystem-backed CLI entrypoint supporting repository-persisted
+/// `verify --falsify --repo <dir>` and `falsify --repo <dir>`.
+pub fn run_cli_args_with_fs(
+    args: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    if !args.is_empty() && (args[0] == "falsify" || args[0] == "verify") {
+        let parsed = cli_parse_falsify_args(args, args[0] == "verify")
+        if !parsed.ok {
+            let _ok = cli_write_line(cli_falsify_args_error_json(parsed.error_detail, parsed.repo))
+            return 1
+        }
+        let .Some(raw_json) = cli_read_stdin_text() else {
+            let _ok = cli_write_line("{\"ok\":false,\"error\":\"invalid_stdin\"}")
+            return 1
+        }
+        let output = if parsed.has_repo && !parsed.self_check {
+            run_falsify_repo_payload(raw_json, parsed.repo)
+        } else {
+            run_falsify_cli_payload(raw_json, parsed.repo)
+        }
+        let wrote = cli_write_line(output)
+        if !wrote || !cli_gate_output_ok("falsify", output) {
+            return 1
+        }
+        return 0
+    }
     cli_run_args(args)
 }
 

@@ -1,0 +1,9 @@
+Package {
+    name: "autopilot"
+    version: "0.1.0"
+    entry: "autopilot.main"
+    deps: [
+        Dep { name: "verify", source: .Blood },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+    ]
+}

@@ -16,6 +16,7 @@ Matches the line-delimited wire protocol in
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import os
@@ -467,6 +468,232 @@ class CuldClient:
             )
         reply = self.send_command(f"POST_MESSAGE {surface_id} WM_CHAR {char_code}")
         return _parse_ok_kv_str(reply, "POST_MESSAGE")
+
+    def tier_contract_info(self) -> dict[str, Any]:
+        """Return frozen ``culd-ipc`` v1 Ghost Hands Tier-A/B contract metadata."""
+        return self.call_v1("tier_contract_info", {})
+
+    def tier_a_actuate(
+        self,
+        *,
+        action: str,
+        target: str = "",
+        surface: str = "desktop",
+        desktop_tier: str = "isolated_hdesk",
+        desktop_name: str | None = None,
+        hwnd: int | None = None,
+        input_spec: dict[str, Any] | None = None,
+        output_path: str | None = None,
+        dry_run: bool = False,
+        arm_foreground_copilot: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a Tier-A actuation request over fail-closed ``culd-ipc`` v1."""
+        if not isinstance(action, str) or not action:
+            raise ValueError(f"action must be a non-empty str, got {action!r}")
+        if not isinstance(target, str):
+            raise ValueError(f"target must be a str, got {type(target).__name__}")
+        if not isinstance(surface, str) or not surface:
+            raise ValueError(f"surface must be a non-empty str, got {surface!r}")
+        if not isinstance(desktop_tier, str) or not desktop_tier:
+            raise ValueError(f"desktop_tier must be a non-empty str, got {desktop_tier!r}")
+        if desktop_name is not None and not isinstance(desktop_name, str):
+            raise ValueError(f"desktop_name must be a str or None, got {type(desktop_name).__name__}")
+        if hwnd is not None and (isinstance(hwnd, bool) or not isinstance(hwnd, int) or hwnd < 0):
+            raise ValueError(f"hwnd must be a non-negative int or None, got {hwnd!r}")
+        if input_spec is not None and not isinstance(input_spec, dict):
+            raise ValueError(f"input_spec must be a dict or None, got {type(input_spec).__name__}")
+        if output_path is not None and not isinstance(output_path, str):
+            raise ValueError(f"output_path must be a str or None, got {type(output_path).__name__}")
+        if not isinstance(dry_run, bool):
+            raise ValueError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        if not isinstance(arm_foreground_copilot, bool):
+            raise ValueError(
+                f"arm_foreground_copilot must be a bool, got {type(arm_foreground_copilot).__name__}"
+            )
+
+        params: dict[str, Any] = {
+            "action": action,
+            "target": target,
+            "surface": surface,
+            "desktop_tier": desktop_tier,
+            "dry_run": dry_run,
+            "arm_foreground_copilot": arm_foreground_copilot,
+        }
+        if desktop_name is not None:
+            params["desktop_name"] = desktop_name
+        if hwnd is not None:
+            params["hwnd"] = hwnd
+        if input_spec is not None:
+            params["input"] = input_spec
+        if output_path is not None:
+            params["output_path"] = output_path
+        return self.call_v1("tier_a_actuate", params)
+
+    def tier_b_confirm(
+        self,
+        *,
+        action: str,
+        target: str,
+        surface: str = "browser",
+        reason: str = "",
+        human_approved: bool = False,
+        ttl_ms: int = 30_000,
+        output_path: str | None = None,
+        challenge_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Request a single-use Tier-B authorization token over ``culd-ipc`` v1."""
+        if not isinstance(action, str) or not action:
+            raise ValueError(f"action must be a non-empty str, got {action!r}")
+        if not isinstance(target, str) or not target:
+            raise ValueError(f"target must be a non-empty str, got {target!r}")
+        if not isinstance(surface, str) or not surface:
+            raise ValueError(f"surface must be a non-empty str, got {surface!r}")
+        if not isinstance(reason, str):
+            raise ValueError(f"reason must be a str, got {type(reason).__name__}")
+        if not isinstance(human_approved, bool):
+            raise ValueError(f"human_approved must be a bool, got {type(human_approved).__name__}")
+        if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int) or ttl_ms <= 0:
+            raise ValueError(f"ttl_ms must be a positive int, got {ttl_ms!r}")
+        if output_path is not None and not isinstance(output_path, str):
+            raise ValueError(f"output_path must be a str or None, got {type(output_path).__name__}")
+        if challenge_type is not None and not isinstance(challenge_type, str):
+            raise ValueError(
+                f"challenge_type must be a str or None, got {type(challenge_type).__name__}"
+            )
+
+        params: dict[str, Any] = {
+            "action": action,
+            "target": target,
+            "surface": surface,
+            "reason": reason,
+            "human_approved": human_approved,
+            "ttl_ms": ttl_ms,
+        }
+        if output_path is not None:
+            params["output_path"] = output_path
+        if challenge_type is not None:
+            params["challenge_type"] = challenge_type
+        return self.call_v1("tier_b_confirm", params)
+
+    def tier_b_actuate(
+        self,
+        *,
+        token: str,
+        action: str,
+        target: str,
+        surface: str = "browser",
+        desktop_tier: str = "isolated_hdesk",
+        desktop_name: str | None = None,
+        hwnd: int | None = None,
+        input_spec: dict[str, Any] | None = None,
+        output_path: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Consume a single-use Tier-B token to execute an authorized actuation."""
+        if not isinstance(token, str) or not token:
+            raise ValueError(f"token must be a non-empty str, got {token!r}")
+        if not isinstance(action, str) or not action:
+            raise ValueError(f"action must be a non-empty str, got {action!r}")
+        if not isinstance(target, str) or not target:
+            raise ValueError(f"target must be a non-empty str, got {target!r}")
+        if not isinstance(surface, str) or not surface:
+            raise ValueError(f"surface must be a non-empty str, got {surface!r}")
+        if not isinstance(desktop_tier, str) or not desktop_tier:
+            raise ValueError(f"desktop_tier must be a non-empty str, got {desktop_tier!r}")
+        if desktop_name is not None and not isinstance(desktop_name, str):
+            raise ValueError(f"desktop_name must be a str or None, got {type(desktop_name).__name__}")
+        if hwnd is not None and (isinstance(hwnd, bool) or not isinstance(hwnd, int) or hwnd < 0):
+            raise ValueError(f"hwnd must be a non-negative int or None, got {hwnd!r}")
+        if input_spec is not None and not isinstance(input_spec, dict):
+            raise ValueError(f"input_spec must be a dict or None, got {type(input_spec).__name__}")
+        if output_path is not None and not isinstance(output_path, str):
+            raise ValueError(f"output_path must be a str or None, got {type(output_path).__name__}")
+        if not isinstance(dry_run, bool):
+            raise ValueError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+
+        params: dict[str, Any] = {
+            "token": token,
+            "action": action,
+            "target": target,
+            "surface": surface,
+            "desktop_tier": desktop_tier,
+            "dry_run": dry_run,
+        }
+        if desktop_name is not None:
+            params["desktop_name"] = desktop_name
+        if hwnd is not None:
+            params["hwnd"] = hwnd
+        if input_spec is not None:
+            params["input"] = input_spec
+        if output_path is not None:
+            params["output_path"] = output_path
+        return self.call_v1("tier_b_actuate", params)
+
+    def tier_b_revoke(self, token: str) -> dict[str, Any]:
+        """Revoke an active single-use Tier-B authorization token."""
+        if not isinstance(token, str) or not token:
+            raise ValueError(f"token must be a non-empty str, got {token!r}")
+        return self.call_v1("tier_b_revoke", {"token": token})
+
+    def perception_batch_diff(
+        self,
+        *,
+        surface_id: int,
+        width: int,
+        height: int,
+        pixels_rgba: bytes,
+        tile_size: int = 64,
+        max_hamming: int = 4,
+    ) -> dict[str, Any]:
+        """Run native batched FNV-1a + 64-bit dHash dirty-tile diff in ``culd``."""
+        if isinstance(surface_id, bool) or not isinstance(surface_id, int) or surface_id < 0:
+            raise ValueError(f"surface_id must be a non-negative int, got {surface_id!r}")
+        if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
+            raise ValueError(f"width must be a positive int, got {width!r}")
+        if isinstance(height, bool) or not isinstance(height, int) or height <= 0:
+            raise ValueError(f"height must be a positive int, got {height!r}")
+        if isinstance(tile_size, bool) or not isinstance(tile_size, int) or tile_size <= 0:
+            raise ValueError(f"tile_size must be a positive int, got {tile_size!r}")
+        if isinstance(max_hamming, bool) or not isinstance(max_hamming, int) or max_hamming < 0:
+            raise ValueError(f"max_hamming must be a non-negative int, got {max_hamming!r}")
+        if not isinstance(pixels_rgba, (bytes, bytearray)):
+            raise ValueError(
+                f"pixels_rgba must be bytes or bytearray, got {type(pixels_rgba).__name__}"
+            )
+        expected_len = width * height * 4
+        if len(pixels_rgba) != expected_len:
+            raise ValueError(
+                f"pixels_rgba length mismatch: expected {expected_len} bytes for "
+                f"{width}x{height} RGBA, got {len(pixels_rgba)}"
+            )
+
+        params: dict[str, Any] = {
+            "surface_id": surface_id,
+            "width": width,
+            "height": height,
+            "tile_size": tile_size,
+            "max_hamming": max_hamming,
+            "pixels_rgba_b64": base64.b64encode(pixels_rgba).decode("ascii"),
+        }
+        return self.call_v1("perception_batch_diff", params)
+
+    def axtree_delta(
+        self,
+        *,
+        surface_id: int,
+        nodes: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Compute a native structural AXTree delta snapshot in ``culd``."""
+        if isinstance(surface_id, bool) or not isinstance(surface_id, int) or surface_id < 0:
+            raise ValueError(f"surface_id must be a non-negative int, got {surface_id!r}")
+        if not isinstance(nodes, list):
+            raise ValueError(f"nodes must be a list of dicts, got {type(nodes).__name__}")
+        for idx, node in enumerate(nodes):
+            if not isinstance(node, dict):
+                raise ValueError(
+                    f"nodes[{idx}] must be a dict, got {type(node).__name__}"
+                )
+        return self.call_v1("axtree_delta", {"surface_id": surface_id, "nodes": nodes})
 
     def shutdown(self) -> str:
         """Send ``SHUTDOWN``, verify ``OK BYE``, and close the socket."""

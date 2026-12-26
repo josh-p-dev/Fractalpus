@@ -65,6 +65,7 @@ def _mint_pcp_card(
     level: str = "L1",
     role: str | None = None,
 ) -> Path:
+    (ws_root / ".ops").mkdir(parents=True, exist_ok=True)
     card_path = artifact_dir / "scratch" / "pcp_card.json"
     card_path.parent.mkdir(parents=True, exist_ok=True)
     card: dict[str, Any] = {
@@ -451,11 +452,36 @@ def test_pre_pr_zero_red_x_advisory_is_non_blocking(tmp_path: Path) -> None:
         tool_name="run_command",
         tool_input={"CommandLine": 'gh pr create --title "feat: test" --body "ok"'},
     )
+    # 1. Non-git workspace: gh pr create is allowed and legacy [IMPULSE-GATE whisperer is gone (Exorcism E1)
     resp = guard.handle_payload(payload)
-    assert not _is_denied(resp), f"Pre-PR advisory must be non-blocking: {_resp_text(resp)}"
-    text = _resp_text(resp)
-    assert "[IMPULSE-GATE" in text
-    assert "CURE THE SOURCE" in text
+    assert not _is_denied(resp), f"Clean non-git gh pr create must be non-blocking: {_resp_text(resp)}"
+    assert "[IMPULSE-GATE" not in _resp_text(resp)
+
+    # 2. Real git repo with no dirty diff: gh pr create stays non-blocking
+    subprocess.run(["git", "-C", str(ws_root), "init"], capture_output=True, check=True)
+    subprocess.run(["git", "-C", str(ws_root), "config", "user.name", "Test User"], capture_output=True, check=True)
+    subprocess.run(
+        ["git", "-C", str(ws_root), "config", "user.email", "test@example.invalid"],
+        capture_output=True,
+        check=True,
+    )
+    app_py = ws_root / "app.py"
+    app_py.write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(ws_root), "add", "app.py"], capture_output=True, check=True)
+    subprocess.run(["git", "-C", str(ws_root), "commit", "-m", "init"], capture_output=True, check=True)
+
+    clean_resp = guard.handle_payload(payload)
+    assert not _is_denied(clean_resp), f"Clean git gh pr create must be non-blocking: {_resp_text(clean_resp)}"
+    assert "[IMPULSE-GATE" not in _resp_text(clean_resp)
+
+    # 3. Real diff-scoped hygiene violation: fail-closed pre-PR gate blocks gh pr create
+    bad_local_path = "C:" + chr(92) + "Users" + chr(92) + "alice" + chr(92) + "secret.txt"
+    app_py.write_text(f"LEAKED = {bad_local_path!r}\n", encoding="utf-8")
+    blocked_resp = guard.handle_payload(payload)
+    assert _is_denied(blocked_resp), f"Hygiene-violating diff must fail closed: {_resp_text(blocked_resp)}"
+    blocked_text = _resp_text(blocked_resp)
+    assert "[PRE-PR GATE" in blocked_text
+    assert "windows_user_path" in blocked_text
 
 
 @pytest.mark.parametrize("subargs", [["doctor", "--json"], ["status"]])

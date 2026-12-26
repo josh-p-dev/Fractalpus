@@ -1,0 +1,14 @@
+namespace neg_net
+
+pub fn evaluate_pure(_host: str) -> bool {
+    try {
+        let addrs = std.sys.Net.local_addrs()?
+        addrs.len() > 0
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    if evaluate_pure("127.0.0.1") { 0 } else { 1 }
+}

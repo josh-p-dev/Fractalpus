@@ -1,0 +1,15 @@
+namespace neg_process
+
+pub fn evaluate_pure(_cmd: str) -> bool {
+    try {
+        let _out = std.sys.Process.run(std.sys.command("echo"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    if evaluate_pure("echo") { 0 } else { 1 }
+}

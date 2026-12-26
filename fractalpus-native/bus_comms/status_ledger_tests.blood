@@ -1,0 +1,850 @@
+/// Tests for `bus_comms.status` and `bus_comms.ledger`.
+/// Covers zero-mock `MemFs` status loading, dynamic `paths.shifts_dir` config,
+/// `read_shift_cards_json`, all formatters (including Dad-mode hygiene and UTF-8
+/// summary truncation), all 6 `LedgerClient` RPC ops, fail-closed error paths,
+/// live loopback TCP JSON-lines round-trip, and 200+ trial `std.Tape` PBTs.
+namespace bus_comms.status_ledger_tests
+
+// ── Pure helpers (priv, zero unseeded maps) ───────────────────────────────
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn has_uuid_36(s: str) -> bool {
+    let n = s.len()
+    if n < 36 {
+        return false
+    }
+    let last = n - 36
+    loop (i: u64 = 0) {
+        if i > last {
+            break false
+        }
+        let ok_dashes = s.byte(i + 8) == '-'
+            && s.byte(i + 13) == '-'
+            && s.byte(i + 18) == '-'
+            && s.byte(i + 23) == '-'
+        if ok_dashes {
+            let all_hex = true
+            loop (k: u64 = 0) {
+                if k >= 36 {
+                    break
+                }
+                if k != 8 && k != 13 && k != 18 && k != 23 {
+                    if !is_hex_byte(s.byte(i + k)) {
+                        all_hex = false
+                        break
+                    }
+                }
+                continue(k + 1)
+            }
+            if all_hex {
+                break true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn count_lines(s: str) -> u64 {
+    if s.is_empty() {
+        return 0
+    }
+    let lines: u64 = 1
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if s.byte(i) == '\n' {
+            lines += 1
+        }
+        continue(i + 1)
+    }
+    if s.byte(n - 1) == '\n' {
+        lines -= 1
+    }
+    lines
+}
+
+priv fn json_field_str(raw: str, key: str) -> str {
+    let got: Option<str> = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+        let f = cur.get_field(key)?
+        match f {
+            .Some(v) => .Some(v.as_str()?),
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    got ?? ""
+}
+
+priv fn check_dad_clean(text: str) {
+    assert !text.contains("{")
+    assert !text.contains("}")
+    assert !has_uuid_36(text)
+    assert !text.contains("pcp_card")
+    assert !text.contains("headRefOid")
+    assert !text.contains("MAST")
+}
+
+priv fn check_summary_bounds(summary: str) {
+    assert summary.len() <= 2047
+    let bs = std.bytes.of_str(summary)
+    assert (try std.bytes.validate_utf8(bs.view_of())).is_ok()
+}
+
+priv fn mock_ledger_response_for(request_line: str) -> str {
+    let trimmed = request_line.trim()
+    let op = json_field_str(trimmed, "op")
+    let req_id = json_field_str(trimmed, "request_id")
+    let esc_op = std.json.encode(op)
+    let esc_id = std.json.encode(req_id)
+    let result_json = if op == "ping" {
+        "{\"pong\":true,\"status\":\"ok\"}"
+    } else if op == "summary" {
+        "{\"spent_usd\":1.25,\"active_reserved_usd\":0.50,\"available_usd\":8.25,\"cap_usd\":10.00,\"detail\":\"ok\"}"
+    } else if op == "reserve" {
+        "{\"reservation_id\":\"res-001\",\"status\":\"reserved\",\"estimated_usd\":0.25}"
+    } else if op == "commit" {
+        "{\"reservation_id\":\"res-001\",\"status\":\"committed\",\"actual_usd\":0.19}"
+    } else if op == "rollback" {
+        "{\"reservation_id\":\"res-001\",\"status\":\"rolled_back\"}"
+    } else if op == "expire_settle" {
+        "{\"settled_count\":2,\"status\":\"settled\"}"
+    } else {
+        "{\"error\":\"unknown op\"}"
+    }
+    "{\"schema_version\":\"1.0\",\"ok\":true,\"op\":$esc_op,\"request_id\":$esc_id,\"result\":$result_json}\n"
+}
+
+// ── In-memory LedgerRpcTransport mock layers ──────────────────────────────
+
+priv layer MockLedgerOk: bus_comms.ledger.LedgerRpcTransport {
+    fn roundtrip(_addr: str, request_line: str) -> str fails { bus_comms.ledger.LedgerError } {
+        mock_ledger_response_for(request_line)
+    }
+}
+
+priv layer MockLedgerMalformed: bus_comms.ledger.LedgerRpcTransport {
+    fn roundtrip(_addr: str, _request_line: str) -> str fails { bus_comms.ledger.LedgerError } {
+        "{not valid json\n"
+    }
+}
+
+priv layer MockLedgerEmpty: bus_comms.ledger.LedgerRpcTransport {
+    fn roundtrip(_addr: str, _request_line: str) -> str fails { bus_comms.ledger.LedgerError } {
+        ""
+    }
+}
+
+priv layer MockLedgerRemoteErr: bus_comms.ledger.LedgerRpcTransport {
+    fn roundtrip(_addr: str, request_line: str) -> str fails { bus_comms.ledger.LedgerError } {
+        let req_id = json_field_str(request_line.trim(), "request_id")
+        let esc_id = std.json.encode(req_id)
+        "{\"schema_version\":\"1.0\",\"ok\":false,\"op\":\"ping\",\"request_id\":$esc_id,\"error\":\"budget exceeded\"}\n"
+    }
+}
+
+priv layer MockLedgerIdMismatch: bus_comms.ledger.LedgerRpcTransport {
+    fn roundtrip(_addr: str, _request_line: str) -> str fails { bus_comms.ledger.LedgerError } {
+        "{\"schema_version\":\"1.0\",\"ok\":true,\"op\":\"ping\",\"request_id\":\"wrong-id-999\",\"result\":{\"pong\":true}}\n"
+    }
+}
+
+// ── Fixture seeders for MemFs ─────────────────────────────────────────────
+
+priv fn seed_valid_repo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ops = std.path.join(root, ".ops")
+    let shifts = std.path.join(ops, "shifts")
+    let inbox = std.path.join(ops, "bus_inbox")
+    let ss = std.path.join(ops, "smartscripts")
+    let card_dir = std.path.join(shifts, "shift-alpha")
+    std.sys.Fs.make_dir_all(card_dir)?
+    std.sys.Fs.make_dir_all(inbox)?
+    std.sys.Fs.make_dir_all(ss)?
+
+    std.sys.write_text(
+        std.path.join(ops, "MISSION.json"),
+        "{\"title\":\"Native Status Parity\",\"state\":\"ACTIVE\",\"objective\":\"Ship blood-1c status reader\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "CURRENT.md"),
+        "# Current\nStatus reader work in progress.\n",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "fractalpus.json"),
+        "{\"schema_version\":\"1.0\",\"paths\":{\"shifts_dir\":\".ops/shifts\"}}",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "board_audit_cache.json"),
+        "{\"schema_version\":\"1.0\",\"issues\":[]}",
+    )?
+
+    // Shifts: DONE, WORK, STUCK
+    std.sys.write_text(
+        std.path.join(shifts, "shift_done.json"),
+        "{\"name\":\"lane-done\",\"state\":\"merged\",\"model\":\"gemini-4-neon-medium\",\"cost_usd\":0.40,\"timestamp\":\"2026-12-25T10:00:00Z\",\"summary\":\"Completed parser\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(shifts, "shift_work.json"),
+        "{\"name\":\"lane-work\",\"state\":\"running\",\"model\":\"gemini-helium-medium\",\"timestamp\":\"2026-12-25T10:05:00Z\",\"summary\":\"Writing tests\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(card_dir, "pcp_card.json"),
+        "{\"name\":\"lane-stuck\",\"state\":\"blocked\",\"model\":\"gemini-4-neon-medium\",\"cost_usd\":0.10,\"timestamp\":\"2026-12-25T10:10:00Z\",\"summary\":\"Waiting on lock\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(card_dir, "DONE.json"),
+        "{\"schema_version\":\"1.0\",\"name\":\"lane-card-done\",\"state\":\"done\",\"model\":\"gemini-4-neon-medium\",\"cost_usd\":0.25,\"timestamp\":\"2026-12-25T10:15:00Z\",\"summary\":\"Card complete\"}",
+    )?
+
+    // Telemetry JSONL
+    std.sys.write_text(
+        std.path.join(ops, "routing_ledger.jsonl"),
+        "{\"timestamp\":\"2026-12-25T10:20:00Z\",\"summary\":\"routed worker\"}\n{\"timestamp\":\"2026-12-25T10:21:00Z\",\"summary\":\"routed verifier\"}\n",
+    )?
+
+    // Optional receipts: Jev + SmartScripts
+    std.sys.write_text(
+        std.path.join(ops, "jev_receipts.jsonl"),
+        "{\"cost_usd_est\":0.15,\"model\":\"jev-1.16.0\"}\n{\"cost_usd_est\":0.05,\"model\":\"jev-1.16.0\"}\n",
+    )?
+    std.sys.write_text(
+        std.path.join(ss, "exec_receipts.jsonl"),
+        "{\"script\":\"lint\",\"ok\":true}\n{\"script\":\"check\",\"ok\":true}\n",
+    )?
+
+    // Bus inbox queue
+    std.sys.write_text(
+        std.path.join(inbox, "coordinator.jsonl"),
+        "{\"id\":\"m1\",\"to\":\"coordinator\"}\n{\"id\":\"m2\",\"to\":\"coordinator\"}\n",
+    )?
+
+    // Presence marker for budget_ledger.db (never opened as SQLite)
+    std.sys.write_text(
+        std.path.join(ops, "budget_ledger.db"),
+        "placeholder-not-opened",
+    )?
+}
+
+// ── 1. Zero-mock MemFs + LedgerRpcTransport Tests ─────────────────────────
+
+test "MemFs valid repo returns status_view.v1 JSON with delegated ledger" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MockLedgerOk } {
+            let root = "/repo"
+            seed_valid_repo(root)?
+
+            let opts = bus_comms.status.StatusOptions {
+                repo_root: root,
+                ops_dir: "",
+                shifts_dir: "",
+                ledger_addr: "",
+                include_telemetry: true,
+            }
+            let view = bus_comms.status.read_status(opts)
+            assert view.exit_code == 0
+            assert view.mission_state == "ACTIVE"
+            assert view.mission_title == "Native Status Parity"
+            assert view.done_lanes == 2
+            assert view.working_lanes == 1
+            assert view.stuck_lanes == 1
+            assert view.total_lanes == 4
+            assert view.cost_state == "measured"
+            assert view.jev_calls == 2
+            assert view.smartscript_runs == 2
+            assert view.bus_inbox_queues == 1
+            assert view.bus_inbox_pending == 2
+            assert view.recent_events.len() == 2
+
+            let j = bus_comms.status.format_json(view)
+            assert j.contains("\"schema_version\":\"status_view.v1\"")
+            assert j.contains("\"command\":\"fractalpus status\"")
+            assert j.contains("\"mission\":")
+            assert j.contains("\"progress\":")
+            assert j.contains("\"lanes\":")
+            assert j.contains("\"blockers\":")
+            assert j.contains("\"recent_events\":")
+            assert j.contains("\"cost\":")
+            assert j.contains("\"source_status\":")
+            assert j.contains("\"schema_warnings\":")
+            assert j.contains("\"bus_inbox\":")
+            assert j.contains("\"delegated\"")
+            assert j.contains("\"state\":\"measured\"")
+        }
+    }
+}
+
+test "MemFs valid repo with ledger_addr queries RPC and marks ok" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MockLedgerOk } {
+            let root = "/repo-rpc"
+            seed_valid_repo(root)?
+
+            let opts = bus_comms.status.StatusOptions {
+                repo_root: root,
+                ops_dir: "",
+                shifts_dir: "",
+                ledger_addr: "127.0.0.1:49152",
+                include_telemetry: true,
+            }
+            let view = bus_comms.status.read_status(opts)
+            assert view.exit_code == 0
+            assert view.cost_state == "measured"
+            assert view.ledger_spend_usd is .Some(spend) && spend > 1.24 && spend < 1.26
+            assert view.json.contains("\"budget_ledger.db\"")
+            assert view.json.contains("\"ok\"")
+            assert !view.json.contains("\"delegated\"")
+        }
+    }
+}
+
+test "MemFs missing MISSION.json yields exit_code 1 and STUCK in format_dad" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MockLedgerOk } {
+            let root = "/empty-repo"
+            std.sys.Fs.make_dir_all(std.path.join(root, ".ops"))?
+
+            let opts = bus_comms.status.StatusOptions {
+                repo_root: root,
+                ops_dir: "",
+                shifts_dir: "",
+                ledger_addr: "",
+                include_telemetry: true,
+            }
+            let view = bus_comms.status.read_status(opts)
+            assert view.exit_code == 1
+            assert view.mission_state == "missing"
+
+            let dad = bus_comms.status.format_dad(view)
+            assert dad.contains("[STUCK]")
+            assert count_lines(dad) <= 15
+            check_dad_clean(dad)
+        }
+    }
+}
+
+test "MemFs corrupt MISSION.json, shift JSON, and telemetry line degrade without crash" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MockLedgerOk } {
+            let root = "/corrupt-repo"
+            let ops = std.path.join(root, ".ops")
+            let shifts = std.path.join(ops, "shifts")
+            std.sys.Fs.make_dir_all(shifts)?
+
+            std.sys.write_text(std.path.join(ops, "MISSION.json"), "{broken json")?
+            std.sys.write_text(std.path.join(shifts, "bad_shift.json"), "[not an object")?
+            std.sys.write_text(std.path.join(ops, "routing_ledger.jsonl"), "{corrupt-line\n{\"timestamp\":\"2026-12-25T11:00:00Z\",\"summary\":\"ok\"}\n")?
+
+            let opts = bus_comms.status.StatusOptions {
+                repo_root: root,
+                ops_dir: "",
+                shifts_dir: "",
+                ledger_addr: "",
+                include_telemetry: true,
+            }
+            let view = bus_comms.status.read_status(opts)
+            assert view.exit_code == 1
+            let saw_degraded = false
+            let saw_warn = false
+            for b in view.blockers {
+                if b.severity == "DEGRADED" {
+                    saw_degraded = true
+                }
+                if b.severity == "WARN" {
+                    saw_warn = true
+                }
+            }
+            assert saw_degraded
+            assert saw_warn
+        }
+    }
+}
+
+test "MemFs config-driven paths.shifts_dir from fractalpus.json" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MockLedgerOk } {
+            let root = "/custom-shifts-repo"
+            let ops = std.path.join(root, ".ops")
+            let custom = std.path.join(root, "custom_work/lanes")
+            std.sys.Fs.make_dir_all(ops)?
+            std.sys.Fs.make_dir_all(custom)?
+
+            std.sys.write_text(
+                std.path.join(ops, "MISSION.json"),
+                "{\"title\":\"Custom Shifts\",\"state\":\"ACTIVE\",\"objective\":\"Dynamic paths\"}",
+            )?
+            std.sys.write_text(
+                std.path.join(ops, "fractalpus.json"),
+                "{\"paths\":{\"shifts_dir\":\"custom_work/lanes\"}}",
+            )?
+            std.sys.write_text(
+                std.path.join(custom, "lane_one.json"),
+                "{\"name\":\"custom-lane\",\"state\":\"done\",\"model\":\"gemini-4-neon-medium\",\"summary\":\"found via config\"}",
+            )?
+
+            let opts = bus_comms.status.StatusOptions {
+                repo_root: root,
+                ops_dir: "",
+                shifts_dir: "",
+                ledger_addr: "",
+                include_telemetry: false,
+            }
+            let view = bus_comms.status.read_status(opts)
+            assert view.exit_code == 0
+            assert view.total_lanes == 1
+            assert view.done_lanes == 1
+            assert view.lanes[0].name == "custom-lane"
+        }
+    }
+}
+
+test "MemFs read_shift_cards_json returns valid JSON array" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let root = "/cards-repo"
+            let ops = std.path.join(root, ".ops")
+            let shifts = std.path.join(ops, "shifts")
+            let sub = std.path.join(shifts, "s1")
+            std.sys.Fs.make_dir_all(sub)?
+            std.sys.write_text(
+                std.path.join(sub, "pcp_card.json"),
+                "{\"name\":\"s1\",\"state\":\"done\",\"model\":\"gemini-4-neon-medium\"}",
+            )?
+            std.sys.write_text(
+                std.path.join(shifts, "s2.json"),
+                "{\"name\":\"s2\",\"state\":\"working\",\"model\":\"gemini-helium-medium\"}",
+            )?
+
+            let out = bus_comms.status.read_shift_cards_json(shifts, ops)
+            assert out.starts_with("[")
+            assert out.ends_with("]")
+            assert out.contains("\"s1\"")
+            assert out.contains("\"s2\"")
+            let cur = std.json.Cursor.new(std.bytes.of_str(out))
+            let count: u64 = 0
+            while cur.next_elem()? is .Some(_) {
+                count += 1
+            }
+            assert count >= 2
+        }
+    }
+}
+
+test "formatters dad, tree, swarm, verbose, and UTF-8 bounded summary" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MockLedgerOk } {
+            let root = "/fmt-repo"
+            let ops = std.path.join(root, ".ops")
+            let shifts = std.path.join(ops, "shifts")
+            std.sys.Fs.make_dir_all(shifts)?
+
+            let long_utf8 = ""
+            loop (i: u64 = 0) {
+                if i >= 80 {
+                    break
+                }
+                long_utf8.push("λ-🚀-status-{braced}-123e4567-e89b-12d3-a456-426614174000-pcp_card-headRefOid-MAST ")
+                continue(i + 1)
+            }
+            let esc_obj = std.json.encode(long_utf8)
+            std.sys.write_text(
+                std.path.join(ops, "MISSION.json"),
+                "{\"title\":$esc_obj,\"state\":\"ACTIVE\",\"objective\":$esc_obj}",
+            )?
+            std.sys.write_text(
+                std.path.join(shifts, "a.json"),
+                "{\"name\":\"worker-a\",\"state\":\"done\",\"model\":\"gemini-helium-medium\",\"summary\":\"pcp_card headRefOid MAST 123e4567-e89b-12d3-a456-426614174000 {ok}\"}",
+            )?
+            loop (k: u64 = 0) {
+                if k >= 6 {
+                    break
+                }
+                std.sys.write_text(
+                    std.path.join(shifts, "extra_$k.json"),
+                    "{\"name\":\"worker-extra-$k\",\"state\":\"working\",\"model\":\"gemini-helium-medium\",\"summary\":$esc_obj}",
+                )?
+                continue(k + 1)
+            }
+
+            let opts = bus_comms.status.StatusOptions {
+                repo_root: root,
+                ops_dir: "",
+                shifts_dir: "",
+                ledger_addr: "",
+                include_telemetry: true,
+            }
+            let view = bus_comms.status.read_status(opts)
+
+            let dad = bus_comms.status.format_dad(view)
+            assert count_lines(dad) <= 15
+            check_dad_clean(dad)
+
+            let tree = bus_comms.status.format_tree(view)
+            assert !tree.is_empty()
+            assert tree.contains("worker-a")
+
+            let swarm = bus_comms.status.format_swarm(view)
+            assert !swarm.is_empty()
+            assert swarm.contains("worker-a")
+
+            let verbose = bus_comms.status.format_verbose(view)
+            assert !verbose.is_empty()
+            assert verbose.contains("status")
+
+            let summary = bus_comms.status.format_summary(view)
+            check_summary_bounds(summary)
+            assert summary.ends_with("...")
+        }
+    }
+}
+
+// ── 2. LedgerClient All 6 Ops & Fail-Closed Error Tests ───────────────────
+
+test "LedgerClient round-trips all 6 ops over mock transport" {
+    provide { std.sys.Host } {
+        provide { MockLedgerOk } {
+            let addr = "127.0.0.1:41234"
+            let r_ping = bus_comms.ledger.ping(addr, "req-ping")?
+            assert r_ping.contains("\"ok\":true") && r_ping.contains("\"pong\":true")
+
+            let r_sum = bus_comms.ledger.summary(addr, "scope-a", "req-sum")?
+            assert r_sum.contains("\"ok\":true") && r_sum.contains("spent_usd")
+
+            let r_res = bus_comms.ledger.reserve(addr, "agent-1", "scope-a", 0.25, 60.0, "req-res")?
+            assert r_res.contains("\"ok\":true") && r_res.contains("res-001")
+
+            let r_com = bus_comms.ledger.commit(addr, "res-001", 0.19, "req-com")?
+            assert r_com.contains("\"ok\":true") && r_com.contains("committed")
+
+            let r_rb = bus_comms.ledger.rollback(bus_comms.ledger.RollbackRequest {
+                addr: addr.clone(),
+                reservation_id: "res-001",
+                reason: "cancelled",
+                request_id: "req-rb",
+            })?
+            assert r_rb.contains("\"ok\":true") && r_rb.contains("rolled_back")
+
+            let r_exp = bus_comms.ledger.expire_settle(addr, "scope-a", 1700000000.0, "req-exp")?
+            assert r_exp.contains("\"ok\":true") && r_exp.contains("settled_count")
+
+            let q = bus_comms.ledger.query_summary(addr, "scope-a")
+            assert q.ok
+            assert q.spent_usd is .Some(v) && v > 1.24 && v < 1.26
+        }
+    }
+}
+
+test "LedgerClient rejects non-loopback hosts and port 0" {
+    let bad1 = try {
+        let _ = bus_comms.ledger.parse_loopback_addr("example.com:8080")?
+        false
+    } catch {
+        bus_comms.ledger.LedgerError.InvalidAddress { .. } => true,
+        bus_comms.ledger.LedgerError.InvalidOp { .. }
+        | bus_comms.ledger.LedgerError.InvalidParams { .. }
+        | bus_comms.ledger.LedgerError.MalformedResponse { .. }
+        | bus_comms.ledger.LedgerError.RemoteError { .. }
+        | bus_comms.ledger.LedgerError.RequestIdMismatch { .. }
+        | bus_comms.ledger.LedgerError.TransportError { .. } => false,
+    }
+    assert bad1
+
+    let bad2 = try {
+        let _ = bus_comms.ledger.parse_loopback_addr("198.51.100.1:8080")?
+        false
+    } catch {
+        bus_comms.ledger.LedgerError.InvalidAddress { .. } => true,
+        bus_comms.ledger.LedgerError.InvalidOp { .. }
+        | bus_comms.ledger.LedgerError.InvalidParams { .. }
+        | bus_comms.ledger.LedgerError.MalformedResponse { .. }
+        | bus_comms.ledger.LedgerError.RemoteError { .. }
+        | bus_comms.ledger.LedgerError.RequestIdMismatch { .. }
+        | bus_comms.ledger.LedgerError.TransportError { .. } => false,
+    }
+    assert bad2
+
+    let bad3 = try {
+        let _ = bus_comms.ledger.parse_loopback_addr("127.0.0.1:0")?
+        false
+    } catch {
+        bus_comms.ledger.LedgerError.InvalidAddress { .. } => true,
+        bus_comms.ledger.LedgerError.InvalidOp { .. }
+        | bus_comms.ledger.LedgerError.InvalidParams { .. }
+        | bus_comms.ledger.LedgerError.MalformedResponse { .. }
+        | bus_comms.ledger.LedgerError.RemoteError { .. }
+        | bus_comms.ledger.LedgerError.RequestIdMismatch { .. }
+        | bus_comms.ledger.LedgerError.TransportError { .. } => false,
+    }
+    assert bad3
+
+    let ok1 = bus_comms.ledger.parse_loopback_addr("127.0.0.1:5000")?
+    assert ok1.port() == 5000
+    let ok2 = bus_comms.ledger.parse_loopback_addr("localhost:5001")?
+    assert ok2.port() == 5001
+    let ok3 = bus_comms.ledger.parse_loopback_addr("[::1]:5002")?
+    assert ok3.port() == 5002
+}
+
+test "LedgerClient fail-closed on malformed JSON, empty, remote error, and id mismatch" {
+    provide { std.sys.Host } {
+        let addr = "127.0.0.1:41234"
+
+        let e_malformed = provide { MockLedgerMalformed } {
+            try {
+                let _ = bus_comms.ledger.ping(addr, "r1")?
+                false
+            } catch {
+                bus_comms.ledger.LedgerError.MalformedResponse { .. } => true,
+                bus_comms.ledger.LedgerError.InvalidAddress { .. }
+                | bus_comms.ledger.LedgerError.InvalidOp { .. }
+                | bus_comms.ledger.LedgerError.InvalidParams { .. }
+                | bus_comms.ledger.LedgerError.RemoteError { .. }
+                | bus_comms.ledger.LedgerError.RequestIdMismatch { .. }
+                | bus_comms.ledger.LedgerError.TransportError { .. } => false,
+            }
+        }
+        assert e_malformed
+
+        let e_empty = provide { MockLedgerEmpty } {
+            try {
+                let _ = bus_comms.ledger.ping(addr, "r2")?
+                false
+            } catch {
+                bus_comms.ledger.LedgerError.MalformedResponse { .. } => true,
+                bus_comms.ledger.LedgerError.InvalidAddress { .. }
+                | bus_comms.ledger.LedgerError.InvalidOp { .. }
+                | bus_comms.ledger.LedgerError.InvalidParams { .. }
+                | bus_comms.ledger.LedgerError.RemoteError { .. }
+                | bus_comms.ledger.LedgerError.RequestIdMismatch { .. }
+                | bus_comms.ledger.LedgerError.TransportError { .. } => false,
+            }
+        }
+        assert e_empty
+
+        let e_remote = provide { MockLedgerRemoteErr } {
+            try {
+                let _ = bus_comms.ledger.ping(addr, "r3")?
+                false
+            } catch {
+                bus_comms.ledger.LedgerError.RemoteError { message } => message.contains("budget exceeded"),
+                bus_comms.ledger.LedgerError.InvalidAddress { .. }
+                | bus_comms.ledger.LedgerError.InvalidOp { .. }
+                | bus_comms.ledger.LedgerError.InvalidParams { .. }
+                | bus_comms.ledger.LedgerError.MalformedResponse { .. }
+                | bus_comms.ledger.LedgerError.RequestIdMismatch { .. }
+                | bus_comms.ledger.LedgerError.TransportError { .. } => false,
+            }
+        }
+        assert e_remote
+
+        let e_mismatch = provide { MockLedgerIdMismatch } {
+            try {
+                let _ = bus_comms.ledger.ping(addr, "expected-id-123")?
+                false
+            } catch {
+                bus_comms.ledger.LedgerError.RequestIdMismatch { expected, actual } => expected == "expected-id-123" && actual == "wrong-id-999",
+                bus_comms.ledger.LedgerError.InvalidAddress { .. }
+                | bus_comms.ledger.LedgerError.InvalidOp { .. }
+                | bus_comms.ledger.LedgerError.InvalidParams { .. }
+                | bus_comms.ledger.LedgerError.MalformedResponse { .. }
+                | bus_comms.ledger.LedgerError.RemoteError { .. }
+                | bus_comms.ledger.LedgerError.TransportError { .. } => false,
+            }
+        }
+        assert e_mismatch
+    }
+}
+
+// ── 3. Live Loopback TCP Round-Trip Test ──────────────────────────────────
+
+test "LedgerRpcTransport.Live round-trips real loopback TCP JSON-lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port > 0
+        let addr = "127.0.0.1:$port"
+
+        let resp_raw = ""
+        scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                loop {
+                    let n = std.sys.Net.recv_upto(conn, mut rx, 4096)?
+                    if n == 0 {
+                        break
+                    }
+                    let txt = rx.to_str() ?? ""
+                    if txt.contains("\n") {
+                        break
+                    }
+                }
+                let req_line = rx.to_str() ?? ""
+                let reply = mock_ledger_response_for(req_line)
+                std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())?
+            }
+
+            let res = try {
+                provide { bus_comms.ledger.LedgerRpcTransport.Live } {
+                    bus_comms.ledger.ping(addr, "live-tcp-001")?
+                }
+            }
+            let _ = std.tasks.Task.join(move srv)
+            resp_raw = res?
+        }
+
+        assert resp_raw.contains("\"ok\":true")
+        assert resp_raw.contains("\"request_id\":\"live-tcp-001\"")
+        assert resp_raw.contains("\"pong\":true")
+    }
+}
+
+// ── 4. Property-Based Tests (std.Tape, 200+ trials each) ──────────────────
+
+test "property: clean_dad_text and format_dad strip UUIDs, braces, and jargon over 220 trials" {
+    loop (seed: u64 = 1) {
+        if seed > 220 {
+            break
+        }
+        let t = std.tape.fresh(seed)
+        let p1 = t.ascii(16)
+        let p2 = t.ascii(16)
+        let dirty = "$p1 {123e4567-e89b-12d3-a456-426614174000} pcp_card headRefOid MAST $p2"
+        let cleaned = bus_comms.status.clean_dad_text(dirty)
+        check_dad_clean(cleaned)
+
+        let view = bus_comms.status.StatusView {
+            json: "{}",
+            exit_code: 0,
+            read_ms: 1.0,
+            mission_title: dirty.clone(),
+            mission_state: "ACTIVE",
+            mission_objective: dirty.clone(),
+            total_lanes: 1,
+            done_lanes: 1,
+            working_lanes: 0,
+            stuck_lanes: 0,
+            cost_state: "unmeasured",
+            total_usd: .None,
+            ledger_spend_usd: .None,
+            jev_cost_usd: 0.0,
+            jev_calls: 0,
+            smartscript_runs: 0,
+            bus_inbox_queues: 0,
+            bus_inbox_pending: 0,
+            lanes: [
+                bus_comms.status.LaneInfo {
+                    name: "lane-$seed",
+                    state: "DONE",
+                    model: "gemini-helium-medium",
+                    cost_usd: .None,
+                    timestamp: "2026-12-25T12:00:00Z",
+                    summary: dirty.clone(),
+                    source: "shift.json",
+                },
+            ],
+            blockers: [
+                bus_comms.status.BlockerInfo {
+                    severity: "WARN",
+                    message: dirty.clone(),
+                    fix: dirty.clone(),
+                },
+            ],
+            recent_events: [],
+            schema_warnings: [],
+        }
+        let dad = bus_comms.status.format_dad(view)
+        assert count_lines(dad) <= 15
+        check_dad_clean(dad)
+        continue(seed + 1)
+    }
+}
+
+test "property: format_summary always valid UTF-8 and <= 2047 bytes over 220 trials" {
+    loop (seed: u64 = 1) {
+        if seed > 220 {
+            break
+        }
+        let t = std.tape.fresh(seed)
+        let reps = t.uint_span(1, 140)
+        let chunk = t.ascii(20)
+        let big = ""
+        loop (i: u64 = 0) {
+            if i >= reps {
+                break
+            }
+            if (i % 3) == 0 {
+                big.push("λ🚀")
+            } else {
+                big.push(chunk)
+            }
+            continue(i + 1)
+        }
+        let view = bus_comms.status.StatusView {
+            json: "{}",
+            exit_code: 0,
+            read_ms: 0.5,
+            mission_title: big.clone(),
+            mission_state: "ACTIVE",
+            mission_objective: big.clone(),
+            total_lanes: 0,
+            done_lanes: 0,
+            working_lanes: 0,
+            stuck_lanes: 0,
+            cost_state: "unmeasured",
+            total_usd: .None,
+            ledger_spend_usd: .None,
+            jev_cost_usd: 0.0,
+            jev_calls: 0,
+            smartscript_runs: 0,
+            bus_inbox_queues: 0,
+            bus_inbox_pending: 0,
+            lanes: [],
+            blockers: [],
+            recent_events: [],
+            schema_warnings: [],
+        }
+        let summary = bus_comms.status.format_summary(view)
+        check_summary_bounds(summary)
+        continue(seed + 1)
+    }
+}
+
+test "property: LedgerClient build_request_line and parse_response_line round-trip over 220 trials" {
+    provide { std.sys.Host } {
+        loop (seed: u64 = 1) {
+            if seed > 220 {
+                break
+            }
+            let t = std.tape.fresh(seed)
+            let req_id = "req_${seed}_${t.ascii(10)}"
+            let scope_key = "scope_${t.ascii(8)}"
+            let agent_id = "agent_${t.ascii(8)}"
+            let cents = t.uint_span(0, 100000)
+            let amount_usd = cents.to_f64() / 100.0
+
+            let esc_scope = std.json.encode(scope_key)
+            let esc_agent = std.json.encode(agent_id)
+            let params = "{\"scope_key\":$esc_scope,\"agent_id\":$esc_agent,\"estimated_usd\":$amount_usd}"
+            let req_line = bus_comms.ledger.build_request_line(req_id, "reserve", params)?
+            assert req_line.ends_with("\n")
+            assert req_line.contains("\"schema_version\":\"1.0\"")
+            assert req_line.contains("\"op\":\"reserve\"")
+
+            let esc_id = std.json.encode(req_id)
+            let resp_line = "{\"schema_version\":\"1.0\",\"ok\":true,\"op\":\"reserve\",\"request_id\":$esc_id,\"result\":{\"estimated_usd\":$amount_usd}}\n"
+            let parsed = bus_comms.ledger.parse_response_line(resp_line, "reserve", req_id)?
+            assert parsed.ok
+            assert parsed.op == "reserve"
+            assert parsed.request_id == req_id
+            continue(seed + 1)
+        }
+    }
+}

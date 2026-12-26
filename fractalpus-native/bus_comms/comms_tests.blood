@@ -1,0 +1,820 @@
+namespace bus_comms.comms_tests
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+priv fn empty_payload() -> std.SecureMap<str, bus_comms.envelope.JsonVal> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+}
+
+priv fn json_get_bool(obj: std.SecureMap<str, bus_comms.envelope.JsonVal>, key: str) -> bool {
+    let .Some(v) = obj.get_view_str(key) else {
+        return false
+    }
+    match v {
+        bus_comms.envelope.JsonVal.Bool(b) => b,
+        _ => false,
+    }
+}
+
+priv fn make_simple_env(
+    to: str,
+    kind_str: str,
+    priority_opt: Option<str>,
+    message: str,
+    sender_cid: str,
+) -> bus_comms.envelope.CommsEnvelopeV1 needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let payload = empty_payload()?
+    let meta = bus_comms.envelope.EnvelopeMeta {
+        sender_cid: sender_cid.clone(),
+        sender_role: "",
+        sender_slot: "",
+        envelope_id: "",
+        timestamp_utc: "",
+        idempotency_key: "",
+        correlation_id: "",
+        ttl_s: .None,
+        schema_version: "1.0",
+    }
+    bus_comms.envelope.make_envelope(
+        to,
+        kind_str,
+        priority_opt,
+        message,
+        payload,
+        meta,
+    )?
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(par) {
+        if !par.is_empty() {
+            std.sys.Fs.make_dir_all(par)?
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(content.len())
+    buf.push_str(content)
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+}
+
+// ============================================================================
+// 1. SHA-256 & Python Parity Golden Vectors
+// ============================================================================
+
+test "sha256 NIST FIPS-180-4 golden vectors" {
+    assert bus_comms.envelope.sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert bus_comms.envelope.sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert bus_comms.envelope.sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "idempotency_key Python parity golden vectors" {
+    provide { std.sys.Random.Fixed } {
+        // v1: nested JSON payload with unsorted keys
+        let inner_arr: Vec<bus_comms.envelope.JsonVal> = [
+            bus_comms.envelope.json_int(3i64),
+            bus_comms.envelope.json_int(2i64),
+            bus_comms.envelope.json_int(1i64),
+        ]
+        let inner_obj = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+        inner_obj.insert("d", bus_comms.envelope.json_bool(true))
+        inner_obj.insert("b", bus_comms.envelope.json_arr(move inner_arr))
+
+        let p1 = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+        p1.insert("z", bus_comms.envelope.json_int(1i64))
+        p1.insert("a", bus_comms.envelope.json_obj_from(move inner_obj))
+        p1.insert("m", bus_comms.envelope.json_str("hello"))
+
+        let k1 = bus_comms.envelope.compute_idempotency_key(
+            "#pr-ready",
+            bus_comms.envelope.EnvelopeKind.PrReady,
+            "cid-sender-1",
+            "corr-42",
+            "PR #42 ready: All checks green",
+            p1,
+        )?
+        assert k1 == "5a00ece78dd4507a409dd4c59984c37f3759123d88a2638248e34ca2e565c35d"
+
+        // v2: unicode text
+        let p2 = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+        p2.insert("note", bus_comms.envelope.json_str("café"))
+        p2.insert("count", bus_comms.envelope.json_int(0i64))
+
+        let k2 = bus_comms.envelope.compute_idempotency_key(
+            "@l0",
+            bus_comms.envelope.EnvelopeKind.HeartbeatAlert,
+            "cid-unicode",
+            "",
+            "Alerta café 🚀 — 日本語テスト",
+            p2,
+        )?
+        assert k2 == "739e6dffd066539c51d8e56c7202839da7500997baa3d0104defce9ece8ddfb3"
+
+        // v3: empty payload
+        let p3 = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+        let k3 = bus_comms.envelope.compute_idempotency_key(
+            "@cos",
+            bus_comms.envelope.EnvelopeKind.Done,
+            "",
+            "",
+            "",
+            p3,
+        )?
+        assert k3 == "7909318a54c8d3f8428c79966e1a5d6d8d1d6ceb1c8f6451e8f450d50f1654a4"
+    }
+}
+
+// ============================================================================
+// 2. Envelope Unit Tests
+// ============================================================================
+
+test "envelope kinds, priorities, defaults, and case-insensitive coercion" {
+    assert bus_comms.envelope.kind_to_str(bus_comms.envelope.coerce_kind("blocked")?) == "BLOCKED"
+    assert bus_comms.envelope.kind_to_str(bus_comms.envelope.coerce_kind("glob-request")?) == "GLOB_REQUEST"
+    assert bus_comms.envelope.kind_to_str(bus_comms.envelope.coerce_kind("contract change")?) == "CONTRACT_CHANGE"
+    assert bus_comms.envelope.kind_to_str(bus_comms.envelope.coerce_kind("  pr-ready ")?) == "PR_READY"
+    assert bus_comms.envelope.kind_to_str(bus_comms.envelope.coerce_kind("MERGED")?) == "MERGED"
+    assert bus_comms.envelope.kind_to_str(bus_comms.envelope.coerce_kind("Done")?) == "DONE"
+    assert bus_comms.envelope.kind_to_str(bus_comms.envelope.coerce_kind("handoff")?) == "HANDOFF"
+    assert bus_comms.envelope.kind_to_str(bus_comms.envelope.coerce_kind("heartbeat-alert")?) == "HEARTBEAT_ALERT"
+    assert bus_comms.envelope.kind_to_str(bus_comms.envelope.coerce_kind("progress")?) == "PROGRESS"
+    assert bus_comms.envelope.kind_to_str(bus_comms.envelope.coerce_kind("digest")?) == "DIGEST"
+
+    assert bus_comms.envelope.priority_to_str(bus_comms.envelope.coerce_priority("urgent")?) == "URGENT"
+    assert bus_comms.envelope.priority_to_str(bus_comms.envelope.coerce_priority(" Normal ")?) == "NORMAL"
+    assert bus_comms.envelope.priority_to_str(bus_comms.envelope.coerce_priority("DIGEST")?) == "DIGEST"
+
+    assert bus_comms.envelope.default_priority_for_kind(bus_comms.envelope.EnvelopeKind.Blocked) == bus_comms.envelope.EnvelopePriority.Urgent
+    assert bus_comms.envelope.default_priority_for_kind(bus_comms.envelope.EnvelopeKind.GlobRequest) == bus_comms.envelope.EnvelopePriority.Urgent
+    assert bus_comms.envelope.default_priority_for_kind(bus_comms.envelope.EnvelopeKind.ContractChange) == bus_comms.envelope.EnvelopePriority.Urgent
+    assert bus_comms.envelope.default_priority_for_kind(bus_comms.envelope.EnvelopeKind.HeartbeatAlert) == bus_comms.envelope.EnvelopePriority.Urgent
+    assert bus_comms.envelope.default_priority_for_kind(bus_comms.envelope.EnvelopeKind.Handoff) == bus_comms.envelope.EnvelopePriority.Urgent
+    assert bus_comms.envelope.default_priority_for_kind(bus_comms.envelope.EnvelopeKind.PrReady) == bus_comms.envelope.EnvelopePriority.Normal
+    assert bus_comms.envelope.default_priority_for_kind(bus_comms.envelope.EnvelopeKind.Done) == bus_comms.envelope.EnvelopePriority.Normal
+    assert bus_comms.envelope.default_priority_for_kind(bus_comms.envelope.EnvelopeKind.Merged) == bus_comms.envelope.EnvelopePriority.Digest
+    assert bus_comms.envelope.default_priority_for_kind(bus_comms.envelope.EnvelopeKind.Progress) == bus_comms.envelope.EnvelopePriority.Digest
+    assert bus_comms.envelope.default_priority_for_kind(bus_comms.envelope.EnvelopeKind.Digest) == bus_comms.envelope.EnvelopePriority.Digest
+
+    let bad_kind: Option<bus_comms.envelope.EnvelopeKind> = try bus_comms.envelope.coerce_kind("NO_SUCH_KIND")
+    assert bad_kind is .None
+    let bad_prio: Option<bus_comms.envelope.EnvelopePriority> = try bus_comms.envelope.coerce_priority("CRITICAL")
+    assert bad_prio is .None
+}
+
+test "envelope all 6 secret redaction rules and char-count truncation" {
+    provide { std.sys.Random.Fixed } {
+        // 1. Private key block
+        let pem = "prefix "
+        pem.push("-----BEGIN ")
+        pem.push("RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END ")
+        pem.push("RSA PRIVATE KEY----- suffix")
+        let r1 = bus_comms.envelope.redact_secret_text(pem, 0u64)
+        assert r1 == "prefix [REDACTED_PRIVATE_KEY] suffix"
+
+        // 2. GitHub tokens
+        let gh = "tok1="
+        gh.push("ghp")
+        gh.push("_1234567890abcdef1234 tok2=")
+        gh.push("github_pat")
+        gh.push("_1234567890abcdefghij12")
+        let r2 = bus_comms.envelope.redact_secret_text(gh, 0u64)
+        assert r2 == "tok1=[REDACTED_TOKEN] tok2=[REDACTED_TOKEN]"
+
+        // 3. API keys
+        let ak = "a="
+        ak.push("sk-ant")
+        ak.push("-abcdefghijkl1234 b=")
+        ak.push("sk")
+        ak.push("-1234567890abcdefghijkl c=")
+        ak.push("AI")
+        ak.push("zaSyA1234567890abcdefghij")
+        let r3 = bus_comms.envelope.redact_secret_text(ak, 0u64)
+        assert r3 == "a=[REDACTED_API_KEY] b=[REDACTED_API_KEY] c=[REDACTED_API_KEY]"
+
+        // 4. Bearer token
+        let bt = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig ok"
+        let r4 = bus_comms.envelope.redact_secret_text(bt, 0u64)
+        assert r4 == "Authorization: Bearer [REDACTED] ok"
+
+        // 5. KV secrets
+        let kv = "password=supersecret123, api_key: \"my-secret-val\"; ok=1"
+        let r5 = bus_comms.envelope.redact_secret_text(kv, 0u64)
+        assert r5 == "password=[REDACTED], api_key: [REDACTED]; ok=1"
+
+        // 6. Recursive payload secret key redaction
+        let nested = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+        nested.insert("client_secret", bus_comms.envelope.json_str("top-secret"))
+        nested.insert("safe_msg", bus_comms.envelope.json_str("Bearer abcdefgh123456"))
+        let root = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+        root.insert("api_key", bus_comms.envelope.json_str("raw-key"))
+        root.insert("nested", bus_comms.envelope.json_obj_from(move nested))
+        let redacted_map = bus_comms.envelope.redact_payload_map(root)?
+        assert bus_comms.envelope.json_get_str(redacted_map, "api_key") == "[REDACTED]"
+        let r_nested = bus_comms.envelope.json_get_obj(redacted_map, "nested")?
+        assert bus_comms.envelope.json_get_str(r_nested, "client_secret") == "[REDACTED]"
+        assert bus_comms.envelope.json_get_str(r_nested, "safe_msg") == "Bearer [REDACTED]"
+
+        // Char-count truncation
+        let trunc = bus_comms.envelope.redact_secret_text("abcdefghij", 7u64)
+        assert trunc == "abcd..."
+    }
+}
+
+test "render_push_text parity and payload 400-char truncation" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Without message, without payload, unknown sender
+        let env1 = bus_comms.envelope.make_envelope(
+            "@l0", "DONE", .None, "", empty_payload()?,
+            bus_comms.envelope.EnvelopeMeta {
+                sender_cid: "", sender_role: "", sender_slot: "",
+                envelope_id: "eid-1", timestamp_utc: "2026-01-01T00:00:00Z",
+                idempotency_key: "", correlation_id: "", ttl_s: .None, schema_version: "1.0",
+            },
+        )?
+        assert bus_comms.envelope.render_push_text(env1) == "[COMMS:NORMAL:DONE] to=@l0 from=unknown id=eid-1"
+
+        // With message, with payload, full sender
+        let p2 = empty_payload()?
+        p2.insert("pr", bus_comms.envelope.json_int(42i64))
+        let env2 = bus_comms.envelope.make_envelope(
+            "#pr-ready", "PR_READY", .None, "Ready to review", p2,
+            bus_comms.envelope.EnvelopeMeta {
+                sender_cid: "cid-1", sender_role: "l2", sender_slot: "slot-a",
+                envelope_id: "eid-2", timestamp_utc: "2026-01-01T00:00:00Z",
+                idempotency_key: "", correlation_id: "", ttl_s: .None, schema_version: "1.0",
+            },
+        )?
+        assert bus_comms.envelope.render_push_text(env2) == "[COMMS:NORMAL:PR_READY] to=#pr-ready from=l2/slot-a/cid-1 id=eid-2\nReady to review\npayload={\"pr\":42}"
+
+        // Payload > 400 chars truncates to 397 + "..."
+        let long_buf = std.bytes.Bytes.with_capacity(500u64)
+        for _ in 0u64..450u64 {
+            long_buf.push_byte(97u8)
+        }
+        let p3 = empty_payload()?
+        p3.insert("blob", bus_comms.envelope.json_str(long_buf.to_str() ?? ""))
+        let env3 = bus_comms.envelope.make_envelope(
+            "@l0", "BLOCKED", .None, "", p3,
+            bus_comms.envelope.EnvelopeMeta {
+                sender_cid: "cid-2", sender_role: "", sender_slot: "",
+                envelope_id: "eid-3", timestamp_utc: "2026-01-01T00:00:00Z",
+                idempotency_key: "", correlation_id: "", ttl_s: .None, schema_version: "1.0",
+            },
+        )?
+        let rendered3 = bus_comms.envelope.render_push_text(env3)
+        let lines = rendered3.lines()
+        assert lines.len() == 2u64
+        let payload_line = lines[1u64]
+        assert payload_line.starts_with("payload=")
+        assert payload_line.ends_with("...")
+        // "payload=" (8) + 397 + "..." (3) = 408
+        assert payload_line.len() == 408u64
+    }
+}
+
+test "parse_envelope_json and round-trip" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let raw = "{\"to\":\"#pr-ready\",\"kind\":\"pr-ready\",\"message\":\"hi\",\"payload\":{\"x\":1},\"sender_cid\":\"cid-9\",\"ttl_s\":60}"
+        let out1 = bus_comms.envelope.parse_envelope_json(raw)?
+        let out2 = bus_comms.envelope.parse_envelope_json(out1)?
+        assert out1 == out2
+        assert out1.contains("\"kind\":\"PR_READY\"")
+        assert out1.contains("\"priority\":\"NORMAL\"")
+        assert out1.contains("\"ttl_s\":60")
+    }
+}
+
+// ============================================================================
+// 3. Directory, Shift Cards & Durable Inbox Tests
+// ============================================================================
+
+test "safe_cid and glob_matches edge cases" {
+    assert bus_comms.directory.safe_cid("abc-123_def.json") == "abc-123_def.json"
+    assert bus_comms.directory.safe_cid("../../etc/passwd") == "etc_passwd"
+    assert bus_comms.directory.safe_cid("...___---") == "unknown"
+    assert bus_comms.directory.safe_cid("") == "unknown"
+    let long_cid = std.bytes.Bytes.with_capacity(200u64)
+    for _ in 0u64..160u64 {
+        long_cid.push_byte(120u8)
+    }
+    assert bus_comms.directory.safe_cid(long_cid.to_str() ?? "").len() == 128u64
+
+    assert bus_comms.directory.glob_matches("src/**", "src/a/b/c.blood")
+    assert bus_comms.directory.glob_matches("src/*.blood", "src/main.blood")
+    assert bus_comms.directory.glob_matches("src/?.blood", "src/a.blood")
+    assert !bus_comms.directory.glob_matches("src/?.blood", "src/ab.blood")
+    assert bus_comms.directory.glob_matches("src\\comms\\**", "./src/comms/router.blood")
+    assert bus_comms.directory.glob_matches("docs/", "docs/guide.md")
+}
+
+test "directory CRUD and rebind_logical_role" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops"
+        let _ = bus_comms.directory.register_entry(
+            "@cos", "cid-cos-1",
+            bus_comms.directory.EntryMeta {
+                slot: "cos-slot", role: "chief_of_staff", level: "L1", parent_cid: "cid-l0-1",
+                owned_globs: ["docs/**"], topics: ["pr-ready"],
+            },
+            ops,
+        )?
+        let _ = bus_comms.directory.subscribe_topic("alerts", "@cos", ops)?
+
+        // Rebind preserves metadata, appends previous_cids, sets rebound_at_utc
+        let rebound = bus_comms.directory.rebind_logical_role(
+            bus_comms.directory.RebindArgs { role_key: "@cos", new_cid: "cid-cos-2", old_cid: "cid-cos-0" },
+            ops,
+        )?
+        match rebound {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_str(m, "conversation_id") == "cid-cos-2"
+                assert bus_comms.envelope.json_get_str(m, "slot") == "cos-slot"
+                assert bus_comms.envelope.json_get_str(m, "role") == "chief_of_staff"
+                assert !bus_comms.envelope.json_get_str(m, "rebound_at_utc").is_empty()
+                let prev = bus_comms.envelope.json_get_str_list(m, "previous_cids")
+                assert prev.len() == 2u64
+            },
+            _ => assert false,
+        }
+
+        let unsub = bus_comms.directory.unsubscribe_topic("#alerts", "@cos", ops)?
+        match unsub {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_str_list(m, "subscribers").is_empty()
+            },
+            _ => assert false,
+        }
+
+        let unreg = bus_comms.directory.unregister_entry("cid-cos-2", ops)?
+        match unreg {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_opt_i64(m, "count") == .Some(1i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "discover_shift_cards skips manifests, dedups CIDs, reads fractalpus.json" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops"
+        write_text_file("/ops/fractalpus.json", "{\"paths\":{\"shifts_dir\":\"/custom_shifts\"}}")?
+        write_text_file("/ops/shifts/manifest.json", "{\"conversation_id\":\"cid-skip-1\"}")?
+        write_text_file("/ops/shifts/index.json", "{\"conversation_id\":\"cid-skip-2\"}")?
+        write_text_file("/ops/shifts/config.json", "{\"conversation_id\":\"cid-skip-3\"}")?
+        write_text_file("/ops/shifts/l0.json", "{\"conversation_id\":\"cid-l0\",\"level\":\"L0\",\"role\":\"l0\"}")?
+        write_text_file("/custom_shifts/dup_l0.json", "{\"conversation_id\":\"cid-l0\",\"level\":\"L0\"}")?
+        write_text_file("/custom_shifts/worker.json", "{\"conversation_id\":\"cid-w1\",\"role\":\"builder\",\"slot\":\"lane-a\"}")?
+
+        let cards = bus_comms.directory.discover_shift_cards(ops, [])?
+        assert cards.len() == 2u64
+        for c in cards {
+            match c {
+                bus_comms.envelope.JsonVal.Obj(cm) => {
+                    assert !bus_comms.envelope.json_get_str(cm, "_source_path").is_empty()
+                },
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "resolve_address all 9 branches plus cycle safety and CID dedup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops"
+        let uuid_known = "11111111-2222-3333-4444-555555555555"
+        let uuid_unknown = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+        let _ = bus_comms.directory.register_entry("@l0", "cid-l0", bus_comms.directory.EntryMeta { slot: "l0", role: "l0", level: "L0", parent_cid: "", owned_globs: [], topics: [] }, ops)?
+        let _ = bus_comms.directory.register_entry("@cos", uuid_known, bus_comms.directory.EntryMeta { slot: "cos", role: "chief_of_staff", level: "L1", parent_cid: "cid-l0", owned_globs: [], topics: [] }, ops)?
+        let _ = bus_comms.directory.register_entry("worker-1", "cid-w1", bus_comms.directory.EntryMeta { slot: "lane-alpha", role: "reviewer", level: "L2", parent_cid: uuid_known.clone(), owned_globs: ["src/comms/**"], topics: ["#review"] }, ops)?
+        let _ = bus_comms.directory.register_entry("worker-orphan", "cid-w2", bus_comms.directory.EntryMeta { slot: "lane-beta", role: "tester", level: "L2", parent_cid: "", owned_globs: [], topics: [] }, ops)?
+
+        // 1. #topic (default #pr-ready -> @cos)
+        let r1 = bus_comms.directory.resolve_address("#pr-ready", "", ops, [])?
+        assert r1.len() == 1u64 && r1[0u64].conversation_id == uuid_known
+
+        // 2. raw UUID (known + unknown)
+        let r2a = bus_comms.directory.resolve_address(uuid_known, "", ops, [])?
+        assert r2a.len() == 1u64 && r2a[0u64].source == "directory"
+        let r2b = bus_comms.directory.resolve_address(uuid_unknown, "", ops, [])?
+        assert r2b.len() == 1u64 && r2b[0u64].source == "raw_uuid" && r2b[0u64].conversation_id == uuid_unknown
+
+        // 3. direct key
+        let r3 = bus_comms.directory.resolve_address("worker-1", "", ops, [])?
+        assert r3.len() == 1u64 && r3[0u64].conversation_id == "cid-w1"
+
+        // 4. @l0
+        let r4 = bus_comms.directory.resolve_address("@l0", "", ops, [])?
+        assert r4.len() == 1u64 && r4[0u64].conversation_id == "cid-l0"
+
+        // 5. @cos
+        let r5 = bus_comms.directory.resolve_address("@cos", "", ops, [])?
+        assert r5.len() == 1u64 && r5[0u64].conversation_id == uuid_known
+
+        // 6. @parent (known parent + @l0 fallback)
+        let r6a = bus_comms.directory.resolve_address("@parent", "cid-w1", ops, [])?
+        assert r6a.len() == 1u64 && r6a[0u64].conversation_id == uuid_known
+        let r6b = bus_comms.directory.resolve_address("@parent", "cid-w2", ops, [])?
+        assert r6b.len() == 1u64 && r6b[0u64].conversation_id == "cid-l0"
+
+        // 7. @lane:<slot>
+        let r7 = bus_comms.directory.resolve_address("@lane:lane-alpha", "", ops, [])?
+        assert r7.len() == 1u64 && r7[0u64].conversation_id == "cid-w1"
+
+        // 8. @role:<role>
+        let r8 = bus_comms.directory.resolve_address("@role:reviewer", "", ops, [])?
+        assert r8.len() == 1u64 && r8[0u64].conversation_id == "cid-w1"
+
+        // 9. @owner:<path>
+        let r9 = bus_comms.directory.resolve_address("@owner:src/comms/router.blood", "", ops, [])?
+        assert r9.len() == 1u64 && r9[0u64].conversation_id == "cid-w1"
+
+        // Cycle safety & CID dedup
+        let _ = bus_comms.directory.subscribe_topic("#cyc-a", "#cyc-b", ops)?
+        let _ = bus_comms.directory.subscribe_topic("#cyc-b", "#cyc-a", ops)?
+        let _ = bus_comms.directory.subscribe_topic("#cyc-b", "@cos", ops)?
+        let _ = bus_comms.directory.subscribe_topic("#cyc-a", uuid_known, ops)?
+        let r_cyc = bus_comms.directory.resolve_address("#cyc-a", "", ops, [])?
+        assert r_cyc.len() == 1u64 && r_cyc[0u64].conversation_id == uuid_known
+    }
+}
+
+test "durable inbox spool, list, drain(ack=false/true), and session_start" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops"
+        let env1 = make_simple_env("@cos", "PR_READY", .None, "PR 1", "cid-s1")?
+        let s1 = bus_comms.directory.spool_to_inbox("@cos", env1, ops, "offline")?
+        match s1 {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert json_get_bool(m, "spooled")
+                assert !json_get_bool(m, "duplicate")
+            },
+            _ => assert false,
+        }
+
+        // Duplicate spool rejected
+        let s2 = bus_comms.directory.spool_to_inbox("@cos", env1, ops, "offline")?
+        match s2 {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert !json_get_bool(m, "spooled")
+                assert json_get_bool(m, "duplicate")
+            },
+            _ => assert false,
+        }
+
+        assert bus_comms.directory.list_inbox(["@cos"], ops)?.len() == 1u64
+        // ack=false leaves inbox intact
+        assert bus_comms.directory.drain_inbox(["@cos"], ops, false)?.len() == 1u64
+        assert bus_comms.directory.list_inbox(["@cos"], ops)?.len() == 1u64
+
+        // drain_inbox_for_session_start drains & acks across cid + @cos + @role + @lane
+        let env2 = make_simple_env("cid-cos-1", "BLOCKED", .None, "Need help", "cid-s2")?
+        let _ = bus_comms.directory.spool_to_inbox("cid-cos-1", env2, ops, "offline")?
+        let start_res = bus_comms.directory.drain_inbox_for_session_start(
+            bus_comms.directory.SessionStartArgs { cid: "cid-cos-1", role: "chief_of_staff", slot: "cos-slot", level: "L1" },
+            ops,
+        )?
+        match start_res {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_opt_i64(m, "drained_count") == .Some(2i64)
+                assert !bus_comms.envelope.json_get_str(m, "rendered_summary").is_empty()
+            },
+            _ => assert false,
+        }
+        assert bus_comms.directory.list_inbox(["@cos", "cid-cos-1"], ops)?.is_empty()
+    }
+}
+
+// ============================================================================
+// 4. Digest Coalescer & Priority Router Tests
+// ============================================================================
+
+test "digest coalescer append, dedup pending & flushed_keys, and flush_digest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops"
+        // Empty flush -> .None
+        assert bus_comms.coalescer.flush_digest(ops, bus_comms.coalescer.FlushOptions { reason: "explicit", sender_cid: "", target: "@l0" })? is .None
+
+        let e1 = make_simple_env("@l0", "PROGRESS", .None, "step 1", "cid-w1")?
+        let r1 = bus_comms.coalescer.append_digest(e1, ops, false, 3u64)?
+        assert r1.coalesced && !r1.duplicate && r1.pending_count == 1u64 && !r1.should_flush
+
+        // Dedup against pending
+        let r1_dup = bus_comms.coalescer.append_digest(e1, ops, false, 3u64)?
+        assert r1_dup.duplicate && r1_dup.pending_count == 1u64
+
+        assert bus_comms.coalescer.list_pending_digests(ops)?.len() == 1u64
+
+        // Flush produces canonical DIGEST envelope with NORMAL priority & sender_role="comms_coalescer"
+        let flushed = bus_comms.coalescer.flush_digest(ops, bus_comms.coalescer.FlushOptions { reason: "milestone", sender_cid: "cid-w1", target: "@l0" })?
+        match flushed {
+            .Some(fenv) => {
+                assert fenv.kind == bus_comms.envelope.EnvelopeKind.Digest
+                assert fenv.priority == bus_comms.envelope.EnvelopePriority.Normal
+                assert fenv.sender_role == "comms_coalescer"
+                assert fenv.to == "@l0"
+            },
+            .None => assert false,
+        }
+        assert bus_comms.coalescer.list_pending_digests(ops)?.is_empty()
+
+        // Dedup against flushed_keys
+        let r1_after = bus_comms.coalescer.append_digest(e1, ops, false, 3u64)?
+        assert r1_after.duplicate && r1_after.pending_count == 0u64
+    }
+}
+
+test "router DIGEST coalescing and batch/wave_complete flush" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        bus_comms.router.LiveMockTransport,
+    } {
+        let ops = "/ops"
+        let _ = bus_comms.directory.register_entry("@l0", "cid-l0", bus_comms.directory.EntryMeta { slot: "l0", role: "l0", level: "L0", parent_cid: "", owned_globs: [], topics: [] }, ops)?
+
+        let e1 = make_simple_env("@l0", "PROGRESS", .None, "tick 1", "cid-w1")?
+        let res1 = bus_comms.router.route_envelope(e1, ops, false, 2u64, [])?
+        match res1 {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_str(m, "delivery_state") == "coalesced_digest"
+                assert !json_get_bool(m, "woke_l0")
+            },
+            _ => assert false,
+        }
+
+        // Second item hits milestone_batch_size=2 -> flushes and pushes to @l0
+        let e2 = make_simple_env("@l0", "MERGED", .None, "tick 2", "cid-w1")?
+        let res2 = bus_comms.router.route_envelope(e2, ops, false, 2u64, [])?
+        match res2 {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_str(m, "delivery_state") == "pushed_live"
+                assert json_get_bool(m, "woke_l0")
+                assert !bus_comms.envelope.json_get_str(m, "flushed_envelope_id").is_empty()
+            },
+            _ => assert false,
+        }
+
+        // wave_complete=true flushes immediately even with batch_size=5
+        let e3 = make_simple_env("@l0", "PROGRESS", .None, "final tick", "cid-w1")?
+        let res3 = bus_comms.router.route_envelope(e3, ops, true, 5u64, [])?
+        match res3 {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_str(m, "delivery_state") == "pushed_live"
+                assert json_get_bool(m, "woke_l0")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "router NORMAL PR_READY non-L0-wake and fail-open fallback" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        bus_comms.router.LiveMockTransport,
+    } {
+        let ops = "/ops"
+        let _ = bus_comms.directory.register_entry("@l0", "cid-l0", bus_comms.directory.EntryMeta { slot: "l0", role: "l0", level: "L0", parent_cid: "", owned_globs: [], topics: [] }, ops)?
+
+        // No @cos registered -> fail-open fallback to @l0
+        let pr1 = make_simple_env("#pr-ready", "PR_READY", .None, "PR #1", "cid-w1")?
+        let res1 = bus_comms.router.route_envelope(pr1, ops, false, 5u64, [])?
+        match res1 {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert json_get_bool(m, "fallback_to_l0")
+                assert json_get_bool(m, "woke_l0")
+            },
+            _ => assert false,
+        }
+
+        // Register @cos and subscribe both @l0 and @cos to #pr-ready -> delivers ONLY to @cos
+        let _ = bus_comms.directory.register_entry("@cos", "cid-cos", bus_comms.directory.EntryMeta { slot: "cos", role: "chief_of_staff", level: "L1", parent_cid: "cid-l0", owned_globs: [], topics: ["#pr-ready"] }, ops)?
+        let _ = bus_comms.directory.subscribe_topic("#pr-ready", "@l0", ops)?
+
+        let pr2 = make_simple_env("#pr-ready", "PR_READY", .None, "PR #2", "cid-w1")?
+        let res2 = bus_comms.router.route_envelope(pr2, ops, false, 5u64, [])?
+        match res2 {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert !json_get_bool(m, "fallback_to_l0")
+                assert !json_get_bool(m, "woke_l0")
+                assert bus_comms.envelope.json_get_opt_i64(m, "pushed_count") == .Some(1i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "router NORMAL DONE fallback and URGENT transport failure spooling" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        bus_comms.router.FailingCidsTransport(["cid-fail"]),
+    } {
+        let ops = "/ops"
+        let _ = bus_comms.directory.register_entry("@l0", "cid-l0", bus_comms.directory.EntryMeta { slot: "l0", role: "l0", level: "L0", parent_cid: "", owned_globs: [], topics: [] }, ops)?
+        let _ = bus_comms.directory.register_entry("w-ok", "cid-ok", bus_comms.directory.EntryMeta { slot: "s1", role: "worker", level: "L2", parent_cid: "", owned_globs: [], topics: ["#urgent-all"] }, ops)?
+        let _ = bus_comms.directory.register_entry("w-fail", "cid-fail", bus_comms.directory.EntryMeta { slot: "s2", role: "worker", level: "L2", parent_cid: "", owned_globs: [], topics: ["#urgent-all"] }, ops)?
+
+        // NORMAL DONE to unresolved target -> falls back to @l0
+        let d1 = make_simple_env("@lane:nonexistent", "DONE", .None, "finished", "cid-ok")?
+        let rd = bus_comms.router.route_envelope(d1, ops, false, 5u64, [])?
+        match rd {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert json_get_bool(m, "fallback_to_l0")
+                assert json_get_bool(m, "woke_l0")
+            },
+            _ => assert false,
+        }
+
+        // URGENT to #urgent-all: cid-ok pushed, cid-fail spooled
+        let u1 = make_simple_env("#urgent-all", "BLOCKED", .None, "help", "cid-l0")?
+        let ru = bus_comms.router.route_envelope(u1, ops, false, 5u64, [])?
+        match ru {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_opt_i64(m, "pushed_count") == .Some(1i64)
+                assert bus_comms.envelope.json_get_opt_i64(m, "spooled_count") == .Some(1i64)
+            },
+            _ => assert false,
+        }
+        assert bus_comms.directory.list_inbox(["cid-fail"], ops)?.len() == 1u64
+    }
+
+    // SpoolOnlyTransport spools everything
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        bus_comms.router.SpoolOnlyTransport,
+    } {
+        let ops = "/ops2"
+        let _ = bus_comms.directory.register_entry("@l0", "cid-l0", bus_comms.directory.EntryMeta { slot: "l0", role: "l0", level: "L0", parent_cid: "", owned_globs: [], topics: [] }, ops)?
+        let u2 = make_simple_env("@l0", "HEARTBEAT_ALERT", .None, "ping", "cid-w1")?
+        let res = bus_comms.router.route_envelope(u2, ops, false, 5u64, [])?
+        match res {
+            bus_comms.envelope.JsonVal.Obj(m) => {
+                assert bus_comms.envelope.json_get_str(m, "delivery_state") == "spooled_inbox"
+                assert bus_comms.envelope.json_get_opt_i64(m, "spooled_count") == .Some(1i64)
+                assert !json_get_bool(m, "woke_l0")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// 5. Four std.Tape Property-Based Tests (200 trials each)
+// ============================================================================
+
+test "property 1: envelope parse/serialize/redact round-trip + deterministic SHA-256 idempotency_key (200 trials)" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let kinds = ["BLOCKED", "GLOB_REQUEST", "CONTRACT_CHANGE", "PR_READY", "MERGED", "DONE", "HANDOFF", "HEARTBEAT_ALERT", "PROGRESS", "DIGEST"]
+        loop (seed: u64 = 1u64) {
+            if seed > 200u64 {
+                break
+            }
+            let t = std.tape.fresh(seed)
+            let kind_str = kinds[seed % 10u64]
+            let msg_body = t.ascii(20u64)
+            let msg = "trial=$seed password=secret_$seed $msg_body"
+            let p = empty_payload()?
+            p.insert("k", bus_comms.envelope.json_str(t.ascii(12u64)))
+            p.insert("api_key", bus_comms.envelope.json_str("leak_$seed"))
+
+            let meta = bus_comms.envelope.EnvelopeMeta {
+                sender_cid: "cid-$seed", sender_role: "worker", sender_slot: "slot-$seed",
+                envelope_id: "eid-$seed", timestamp_utc: "2026-01-01T00:00:00Z",
+                idempotency_key: "", correlation_id: "corr-$seed", ttl_s: .None, schema_version: "1.0",
+            }
+            let env1 = bus_comms.envelope.make_envelope("@l0", kind_str, .None, msg, p, meta)?
+            let env2 = bus_comms.envelope.make_envelope("@l0", kind_str, .None, msg, p, meta)?
+            assert env1.idempotency_key == env2.idempotency_key
+            assert env1.idempotency_key.len() == 64u64
+            assert !env1.message.contains("secret_$seed")
+            assert bus_comms.envelope.json_get_str(env1.payload, "api_key") == "[REDACTED]"
+
+            let j1 = bus_comms.envelope.to_canonical_json(bus_comms.envelope.envelope_to_json(env1)?)
+            let j2 = bus_comms.envelope.parse_envelope_json(j1)?
+            assert j1 == j2
+            continue(seed + 1u64)
+        }
+    }
+}
+
+test "property 2: shift rotation rebind_logical_role preserves metadata & redirects #topic/@l0 (200 trials)" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops_prop2"
+        let _ = bus_comms.directory.register_entry(
+            "@l0", "cid-init",
+            bus_comms.directory.EntryMeta { slot: "l0-slot", role: "l0", level: "L0", parent_cid: "", owned_globs: ["src/**"], topics: ["#alerts"] },
+            ops,
+        )?
+        loop (seed: u64 = 1u64) {
+            if seed > 200u64 {
+                break
+            }
+            let t = std.tape.fresh(seed)
+            let suffix = bus_comms.directory.safe_cid(t.ascii(8u64))
+            let new_cid = "cid-rot-$seed-$suffix"
+            let rebound = bus_comms.directory.rebind_logical_role(
+                bus_comms.directory.RebindArgs { role_key: "@l0", new_cid: new_cid.clone(), old_cid: "" },
+                ops,
+            )?
+            match rebound {
+                bus_comms.envelope.JsonVal.Obj(m) => {
+                    assert bus_comms.envelope.json_get_str(m, "slot") == "l0-slot"
+                    assert bus_comms.envelope.json_get_str(m, "role") == "l0"
+                    assert bus_comms.envelope.json_get_str(m, "level") == "L0"
+                },
+                _ => assert false,
+            }
+            let r_l0 = bus_comms.directory.resolve_address("@l0", "", ops, [])?
+            assert r_l0.len() == 1u64 && r_l0[0u64].conversation_id == new_cid
+            let r_top = bus_comms.directory.resolve_address("#alerts", "", ops, [])?
+            assert r_top.len() == 1u64 && r_top[0u64].conversation_id == new_cid
+            continue(seed + 1u64)
+        }
+    }
+}
+
+test "property 3: idempotent inbox spool/drain duplicate rejection and zero loss (200 trials)" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/ops_prop3"
+        let key = "cid-inbox-prop"
+        loop (seed: u64 = 1u64) {
+            if seed > 200u64 {
+                break
+            }
+            let t = std.tape.fresh(seed)
+            let tag = t.ascii(10u64)
+            let env = make_simple_env(key, "DONE", .None, "msg-$seed-$tag", "cid-sender")?
+            let first = bus_comms.directory.spool_to_inbox(key, env, ops, "offline")?
+            let dup = bus_comms.directory.spool_to_inbox(key, env, ops, "offline")?
+            match first {
+                bus_comms.envelope.JsonVal.Obj(m) => assert json_get_bool(m, "spooled"),
+                _ => assert false,
+            }
+            match dup {
+                bus_comms.envelope.JsonVal.Obj(m) => assert json_get_bool(m, "duplicate"),
+                _ => assert false,
+            }
+            let drained = bus_comms.directory.drain_inbox([key.clone()], ops, true)?
+            assert drained.len() == 1u64
+            assert bus_comms.directory.list_inbox([key.clone()], ops)?.is_empty()
+            continue(seed + 1u64)
+        }
+    }
+}
+
+test "property 4: coalescing batch/wave_complete flush + PR_READY non-L0-wake invariant (200 trials)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        bus_comms.router.LiveMockTransport,
+    } {
+        let ops = "/ops_prop4"
+        let _ = bus_comms.directory.register_entry("@l0", "cid-l0", bus_comms.directory.EntryMeta { slot: "l0", role: "l0", level: "L0", parent_cid: "", owned_globs: [], topics: [] }, ops)?
+        let _ = bus_comms.directory.register_entry("@cos", "cid-cos", bus_comms.directory.EntryMeta { slot: "cos", role: "chief_of_staff", level: "L1", parent_cid: "cid-l0", owned_globs: [], topics: ["#pr-ready"] }, ops)?
+
+        loop (seed: u64 = 1u64) {
+            if seed > 200u64 {
+                break
+            }
+            let t = std.tape.fresh(seed)
+            let tag = t.ascii(8u64)
+
+            // PR_READY never wakes @l0 when @cos exists
+            let pr = make_simple_env("#pr-ready", "PR_READY", .None, "pr-$seed-$tag", "cid-w")?
+            let r_pr = bus_comms.router.route_envelope(pr, ops, false, 5u64, [])?
+            match r_pr {
+                bus_comms.envelope.JsonVal.Obj(m) => {
+                    assert !json_get_bool(m, "woke_l0")
+                    assert !json_get_bool(m, "fallback_to_l0")
+                },
+                _ => assert false,
+            }
+
+            // DIGEST coalesces on odd seeds, flushes on even seeds (batch_size=2)
+            let dig = make_simple_env("@l0", "PROGRESS", .None, "prog-$seed-$tag", "cid-w")?
+            let r_dig = bus_comms.router.route_envelope(dig, ops, false, 2u64, [])?
+            match r_dig {
+                bus_comms.envelope.JsonVal.Obj(m) => {
+                    if (seed % 2u64) == 1u64 {
+                        assert bus_comms.envelope.json_get_str(m, "delivery_state") == "coalesced_digest"
+                        assert !json_get_bool(m, "woke_l0")
+                    } else {
+                        assert bus_comms.envelope.json_get_str(m, "delivery_state") == "pushed_live"
+                        assert json_get_bool(m, "woke_l0")
+                    }
+                },
+                _ => assert false,
+            }
+            continue(seed + 1u64)
+        }
+    }
+}

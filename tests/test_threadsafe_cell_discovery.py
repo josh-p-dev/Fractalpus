@@ -226,3 +226,164 @@ def test_cold_subprocess_concurrent_doctor_pattern(tmp_path: Path) -> None:
         )
         assert "CONCURRENT_DOCTOR_OK" in proc.stdout
         assert "KeyError" not in proc.stderr
+
+
+def test_p0_no_import_lock_inversion_deadlock_subprocess() -> None:
+    """P0 #1: Ordinary import of blood_bench_cell + concurrent get_command_spec/discover_commands must not deadlock."""
+    script = (
+        "import importlib, sys, threading, time\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import fractalpus.commands as cmds\n"
+        "entered_register = threading.Event()\n"
+        "release_register = threading.Event()\n"
+        "real_register = cmds.register_command\n"
+        "def _paused_register(*args, **kwargs):\n"
+        "    if not entered_register.is_set():\n"
+        "        entered_register.set()\n"
+        "        release_register.wait(timeout=10)\n"
+        "    return real_register(*args, **kwargs)\n"
+        "cmds.register_command = _paused_register\n"
+        "errors = []\n"
+        "results = {}\n"
+        "def _thread_a():\n"
+        "    try:\n"
+        "        importlib.import_module('fractalpus.commands.blood_bench_cell')\n"
+        "    except BaseException as exc:\n"
+        "        errors.append(('A', exc))\n"
+        "def _thread_b():\n"
+        "    try:\n"
+        "        assert entered_register.wait(timeout=10), 'Thread A never reached register_command'\n"
+        "        results['spec'] = cmds.get_command_spec('blood-bench')\n"
+        "        results['all'] = cmds.discover_commands()\n"
+        "    except BaseException as exc:\n"
+        "        errors.append(('B', exc))\n"
+        "t_a = threading.Thread(target=_thread_a, daemon=True)\n"
+        "t_b = threading.Thread(target=_thread_b, daemon=True)\n"
+        "t_a.start()\n"
+        "t_b.start()\n"
+        "assert entered_register.wait(timeout=10)\n"
+        "time.sleep(0.15)\n"
+        "release_register.set()\n"
+        "t_a.join(timeout=15)\n"
+        "t_b.join(timeout=15)\n"
+        "assert not t_a.is_alive() and not t_b.is_alive(), 'ABBA import-lock deadlock detected'\n"
+        "assert not errors, f'Errors: {errors}'\n"
+        "assert results.get('spec') is not None and results['spec'].name == 'blood-bench'\n"
+        "assert 'blood-bench' in results.get('all', {})\n"
+        "print('NO_DEADLOCK_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(REPO_ROOT)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"P0 #1 deadlock regression failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "NO_DEADLOCK_OK" in proc.stdout
+
+
+def test_p0_no_partial_module_probe_drop_during_concurrent_import_subprocess() -> None:
+    """P0 #2: Concurrent discover_organ_probes() during paused ordinary import must wait and return all probes."""
+    script = (
+        "import importlib, sys, threading, time\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import fractalpus.organ_probes as op\n"
+        "paused = threading.Event()\n"
+        "release = threading.Event()\n"
+        "real_reg = op.register_organ_probe\n"
+        "def _paused_reg(*args, **kwargs):\n"
+        "    if kwargs.get('id') == 'auto_transmission' and not paused.is_set():\n"
+        "        paused.set()\n"
+        "        release.wait(timeout=10)\n"
+        "    return real_reg(*args, **kwargs)\n"
+        "op.register_organ_probe = _paused_reg\n"
+        "errors = []\n"
+        "discovered = []\n"
+        "def _thread_a():\n"
+        "    try:\n"
+        "        importlib.import_module('fractalpus.organ_probes.auto_transmission')\n"
+        "    except BaseException as exc:\n"
+        "        errors.append(('A', exc))\n"
+        "def _thread_b():\n"
+        "    try:\n"
+        "        assert paused.wait(timeout=10), 'Thread A never paused in auto_transmission'\n"
+        "        discovered.extend(op.discover_organ_probes())\n"
+        "    except BaseException as exc:\n"
+        "        errors.append(('B', exc))\n"
+        "t_a = threading.Thread(target=_thread_a, daemon=True)\n"
+        "t_b = threading.Thread(target=_thread_b, daemon=True)\n"
+        "t_a.start()\n"
+        "t_b.start()\n"
+        "assert paused.wait(timeout=10)\n"
+        "time.sleep(0.2)\n"
+        "release.set()\n"
+        "t_a.join(timeout=15)\n"
+        "t_b.join(timeout=15)\n"
+        "assert not t_a.is_alive() and not t_b.is_alive(), 'Deadlock during concurrent organ probe import'\n"
+        "assert not errors, f'Errors: {errors}'\n"
+        "ids = [r['id'] for r in discovered]\n"
+        "full_ids = [r['id'] for r in op.discover_organ_probes()]\n"
+        "assert 'auto_transmission' in ids, f'auto_transmission dropped! got {ids}'\n"
+        "assert ids == full_ids, f'Partial probe list: {ids} != {full_ids}'\n"
+        "print(f'COMPLETE_PROBES_OK count={len(ids)}')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(REPO_ROOT)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"P0 #2 partial-module regression failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "COMPLETE_PROBES_OK" in proc.stdout
+
+
+def test_p1_custom_command_dir_collision_does_not_corrupt_default_registry(tmp_path: Path) -> None:
+    """P1 #3: Custom package_dir defining a colliding command name/alias must not overwrite _REGISTRY/_ALIAS_MAP."""
+    defaults = discover_commands()
+    assert "blood-bench" in defaults
+    original_spec = defaults["blood-bench"]
+    original_aliases = dict(_ALIAS_MAP)
+
+    custom_dir = tmp_path / "colliding_cmds"
+    custom_dir.mkdir()
+    (custom_dir / "blood_bench_collision.py").write_text(
+        "from fractalpus.commands import register_command\n"
+        "@register_command(name='blood-bench', aliases=('bb_custom_alias', 'doctor'), help='Shadowed')\n"
+        "def cmd_shadowed_blood_bench(args):\n"
+        "    return 99\n",
+        encoding="utf-8",
+    )
+
+    custom_snapshot = discover_commands(package_dir=custom_dir)
+    assert "blood-bench" in custom_snapshot
+    assert custom_snapshot["blood-bench"].help == "Shadowed"
+    assert custom_snapshot["blood-bench"].handler is not original_spec.handler
+
+    # Default registry and alias map must remain completely untouched.
+    assert _REGISTRY["blood-bench"] is original_spec
+    assert "bb_custom_alias" not in _ALIAS_MAP
+    assert dict(_ALIAS_MAP) == original_aliases
+
+
+def test_p1_failed_strict_reload_preserves_existing_command_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #4: A failed discover_commands(reload=True, strict=True) must never wipe the registry."""
+    before = discover_commands()
+    assert len(before) >= 20
+    assert "doctor" in before
+
+    def _boom_reload(_mod: Any) -> Any:
+        raise RuntimeError("injected strict reload failure")
+
+    monkeypatch.setattr(importlib, "reload", _boom_reload)
+
+    with pytest.raises(RuntimeError, match="injected strict reload failure"):
+        discover_commands(reload=True, strict=True)
+
+    after = get_command_registry()
+    assert set(after.keys()) == set(before.keys())
+    assert len(after) == len(before)
+    assert after["doctor"] is before["doctor"]

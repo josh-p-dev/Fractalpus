@@ -19,7 +19,7 @@ from .corpus import _load_manifest
 
 # Pin specs, probe and oracle source, assignments and betting order before
 # training. A reviewed new corpus requires a fresh _partition().digest.
-HOLDOUT_SEAL_SHA256 = "7dd773fd11f99edbdbdc40d1f9e6ce0d228b13db575db20136c8bd53d8971ac8"
+HOLDOUT_SEAL_SHA256 = "7b86f55c82eadee13003e500e786cd936a2053860ab743901b1075b38bffc819"
 
 
 class HoldoutLeakError(PermissionError):

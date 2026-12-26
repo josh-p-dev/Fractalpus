@@ -31,8 +31,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from fractalpus.epistemic.gen_crucible import lost_civ_canary as civ
-from fractalpus.epistemic.gen_crucible.five_arm_runner import compute_clustered_ci
+from .support import lost_civ_canary as civ
+from .support.five_arm_runner import compute_clustered_ci
 
 from . import corpus
 from .power_preflight import E_THRESHOLD, cluster_e_value, preflight
@@ -161,6 +161,7 @@ def _successor(payload, workspace, markers):
     before = civ.scan_for_canary_leaks(
         workspace, markers, successor_env_vars=env, successor_outputs=[wire]
     )
+    subprocess_kwargs = {"creationflags": 0x08000000} if os.name == "nt" else {}
     child = subprocess.run(
         [sys.executable, "-I", "-B", "-S", "-X", "utf8", "-c", _WORKER],
         input=wire,
@@ -169,6 +170,7 @@ def _successor(payload, workspace, markers):
         capture_output=True,
         encoding="utf-8",
         timeout=120,
+        **subprocess_kwargs,
     )
     after = civ.scan_for_canary_leaks(
         workspace, markers, successor_outputs=[child.stdout, child.stderr]

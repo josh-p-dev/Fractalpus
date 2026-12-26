@@ -110,7 +110,7 @@
   },
   {
     "id": "B04",
-    "fixture_sha256": "130ef68324ded9288786b73d5d12ddecfc5801a451dd74b5c58a7f4ba9d5ce42",
+    "fixture_sha256": "79c8bdf3a451f1c1dc2d9e675242f12bda238a46689a4b441676239cd2909903",
     "pillar": "hidden_mechanism_world",
     "task": "A journal sees increments (+), prepare (p), commit (c) and power loss (!). Predict the visible value after each event.",
     "oracle": "Commit only the last prepared snapshot. Power loss aborts outstanding preparation."

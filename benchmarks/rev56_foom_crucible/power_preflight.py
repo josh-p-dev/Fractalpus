@@ -16,7 +16,7 @@ from fractions import Fraction
 from functools import cache
 from math import comb
 
-from fractalpus.epistemic.gen_crucible.five_arm_runner import compute_sequential_e_value
+from .support.five_arm_runner import compute_sequential_e_value
 
 E_THRESHOLD = 20
 _CAP = Fraction(19, 20)

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from collections.abc import Mapping
 from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
 from pathlib import Path, PureWindowsPath
@@ -204,12 +205,78 @@ _RUST_DRIVERS = {
 }
 
 
+_LIVE_ENV_ALLOWLIST = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+)
+_SUBPROCESS_KWARGS = {"creationflags": 0x08000000} if os.name == "nt" else {}
+
+
+def _scrubbed_live_env(
+    scratch_root: Path, base_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Build a minimal, credential-free environment isolated inside scratch_root."""
+    source = os.environ if base_env is None else base_env
+    home_dir = scratch_root / "home"
+    temp_dir = scratch_root / "tmp"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    gitconfig = scratch_root / "empty.gitconfig"
+    if not gitconfig.exists():
+        gitconfig.write_text("", encoding="utf-8")
+
+    # Case-insensitive lookup on Windows so Path/PATH/SystemRoot are preserved
+    # without inheriting any credentials, tokens, or GIT_* overrides.
+    if os.name == "nt":
+        lookup = {k.upper(): v for k, v in source.items()}
+        env = {k: lookup[k] for k in _LIVE_ENV_ALLOWLIST if k in lookup}
+    else:
+        env = {k: source[k] for k in _LIVE_ENV_ALLOWLIST if k in source}
+
+    env.update(
+        HOME=str(home_dir),
+        USERPROFILE=str(home_dir),
+        APPDATA=str(home_dir),
+        LOCALAPPDATA=str(home_dir),
+        XDG_CONFIG_HOME=str(home_dir),
+        XDG_CACHE_HOME=str(home_dir),
+        TEMP=str(temp_dir),
+        TMP=str(temp_dir),
+        TMPDIR=str(temp_dir),
+        PYTHONNOUSERSITE="1",
+        PYTHONDONTWRITEBYTECODE="1",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=str(gitconfig),
+        GIT_TERMINAL_PROMPT="0",
+        GIT_ALLOW_PROTOCOL="https",
+        GOWORK="off",
+        GOPROXY="off",
+        GOTOOLCHAIN="local",
+        GOCACHE=str(scratch_root / "gocache"),
+        GOPATH=str(scratch_root / "gopath"),
+    )
+    return env
+
+
 def _live(row: dict) -> list:
     if row not in _load_manifest():
         raise ValueError("refusing an unregistered upstream revision or fixture")
     cid, sha = row["id"], row["revision"]
     with tempfile.TemporaryDirectory(prefix="rev56-") as tmp:
-        root = Path(tmp)
+        tmp_path = Path(tmp)
+        root = tmp_path / "repo"
+        scratch = tmp_path / "scratch"
+        root.mkdir()
+        scratch.mkdir()
+        live_env = _scrubbed_live_env(scratch)
+        expected_root = root.resolve()
 
         def run(*args: str, data: str = "") -> str:
             proc = subprocess.run(
@@ -219,21 +286,21 @@ def _live(row: dict) -> list:
                 encoding="utf-8",
                 capture_output=True,
                 timeout=180,
-                env=dict(
-                    os.environ,
-                    GIT_TERMINAL_PROMPT="0",
-                    GOWORK="off",
-                    GOPROXY="off",
-                    GOTOOLCHAIN="local",
-                ),
+                env=live_env,
+                **_SUBPROCESS_KWARGS,
             )
             if proc.returncode:
                 raise RuntimeError(f"{cid} {args[0]} failed: {proc.stderr[-1000:]}")
             return proc.stdout
 
         run("git", "init", "-q")
+        toplevel = Path(run("git", "rev-parse", "--show-toplevel").strip()).resolve()
+        if toplevel != expected_root:
+            raise RuntimeError(f"{cid}: git checkout root escaped temporary directory")
         run("git", "fetch", "--quiet", "--depth=1", "--no-tags", row["repo_url"], sha)
         run("git", "checkout", "--quiet", "--detach", "FETCH_HEAD")
+        if Path(run("git", "rev-parse", "--show-toplevel").strip()).resolve() != expected_root:
+            raise RuntimeError(f"{cid}: git checkout root drifted after checkout")
         if run("git", "rev-parse", "HEAD").strip() != sha:
             raise RuntimeError(f"{cid}: upstream SHA mismatch")
         data = json.dumps(row["fixture"])
@@ -466,7 +533,7 @@ def _evaluate(cid, case):
     if cid in _PROBES:
         return list(_trajectory(cid, case))
     if cid == "C01":
-        from fractalpus.epistemic.gen_crucible.five_arm_runner import (
+        from .support.five_arm_runner import (
             compute_sequential_e_value,
         )
 
@@ -514,7 +581,7 @@ def _evaluate(cid, case):
             valid and not passes(lambda x: abs(x) + 1),
         ]
     if cid == "C08":
-        from fractalpus.epistemic.gen_crucible.lost_civ_canary import (
+        from .support.lost_civ_canary import (
             CanaryToken,
             _scan_text_for_canaries,
         )
@@ -629,12 +696,18 @@ def _trap_cases(cid, rng):
         raise KeyError(cid)
 
 
+_REQUIRED_SCORED_CASES: dict[str, tuple[str, ...]] = {
+    "B04": ("+p!c!",),
+}
+
+
 def _challenge(cluster: dict) -> dict:
     cid = cluster["id"]
     rng = random.Random("rev56/" + cid)
     if cid in _PROBES:
         alphabet, probes = _PROBES[cid]
         cases = ["".join(rng.choices(alphabet, k=18)) for _ in range(10)]
+        cases.extend(_REQUIRED_SCORED_CASES.get(cid, ()))
     else:
         pool = list(_trap_cases(cid, rng))
         # Keep diagnostic examples separate from all scored cases, including duplicates.

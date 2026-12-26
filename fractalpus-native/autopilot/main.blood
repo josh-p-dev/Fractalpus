@@ -21,7 +21,11 @@ priv fn parse_u16_arg(s: str, fallback: u16) -> u16 {
 
 priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
     let out = "$line\n"
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
 }
 
 priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random } {

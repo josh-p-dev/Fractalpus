@@ -100,7 +100,6 @@ pub fn handle_rpc_line(
             let res = ledger_init_scope(mut engine, scope_key, total_budget)?
             std.json.encode(res)
         } catch {
-            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
             e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
         }
         return (resp, false)
@@ -117,7 +116,6 @@ pub fn handle_rpc_line(
             let res = ledger_reserve(mut engine, reservation_id, agent_id, scope_key, amount, ttl_sec, now_sec)?
             std.json.encode(res)
         } catch {
-            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
             e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
         }
         return (resp, false)
@@ -131,7 +129,6 @@ pub fn handle_rpc_line(
             let res = ledger_commit(mut engine, reservation_id, actual_amount, now_sec)?
             std.json.encode(res)
         } catch {
-            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
             e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
         }
         return (resp, false)
@@ -144,7 +141,6 @@ pub fn handle_rpc_line(
             let res = ledger_rollback(mut engine, reservation_id, reason)?
             std.json.encode(res)
         } catch {
-            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
             e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
         }
         return (resp, false)
@@ -157,7 +153,6 @@ pub fn handle_rpc_line(
             let res = ledger_expire_settle(mut engine, reservation_id, now_sec)?
             std.json.encode(res)
         } catch {
-            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
             e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
         }
         return (resp, false)
@@ -169,19 +164,18 @@ pub fn handle_rpc_line(
             let res = ledger_summary(mut engine, scope_key)?
             std.json.encode(res)
         } catch {
-            std.sys.IoError { .. } => std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }),
             e => { std.sys.Stdio.eprintln("ledger_error: $e"); std.json.encode(RpcErrorPayload { ok: false, error: "ledger_error" }) },
         }
         return (resp, false)
     }
 
     if op == "heartbeat_scan" {
-        let shifts_dir = rpc_get_str(req, "shifts_dir", cfg.shifts_dir.clone())
-        let inbox_dir = rpc_get_str(req, "inbox_dir", cfg.inbox_dir.clone())
+        let shifts_dir = rpc_get_str(req, "shifts_dir", cfg.shifts_dir)
+        let inbox_dir = rpc_get_str(req, "inbox_dir", cfg.inbox_dir)
         let now_sec = rpc_get_i64(req, "now_sec", now_default)
         let nudge_sec = rpc_get_i64(req, "nudge_sec", cfg.nudge_sec)
         let rescue_sec = rpc_get_i64(req, "rescue_sec", cfg.rescue_sec)
-        let state_file = rpc_get_str(req, "state_file", cfg.state_file.clone())
+        let state_file = rpc_get_str(req, "state_file", cfg.state_file)
         let resp = try {
             let receipt = scan_shifts(shifts_dir, inbox_dir, now_sec, nudge_sec, rescue_sec, state_file)?
             std.json.encode(receipt)
@@ -231,7 +225,11 @@ priv fn serve_client(
             if !rem.is_empty() {
                 let (resp, stop) = handle_rpc_line(mut engine, cfg, rem)
                 let wire = "$resp\n"
-                let _ = try std.sys.Net.send(client, std.bytes.of_str(wire).view_of())
+                try {
+                    std.sys.Net.send(client, std.bytes.of_str(wire).view_of())?
+                } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("client_send_failed"),
+                }
                 if stop {
                     should_shutdown = true
                 }
@@ -295,7 +293,11 @@ pub fn run_rpc_server(
             lock_path: cfg.lock_path.clone(),
         })
         let out_line = "$msg\n"
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out_line).view_of())
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(out_line).view_of())?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+        }
         std.sys.Stdio.eprintln(msg)
         return 3
     }
@@ -347,7 +349,11 @@ pub fn run_rpc_server(
         let parent_res = try std.path.parent(cfg.ready_file)
         if parent_res is .Ok(parent_dir) {
             if !parent_dir.is_empty() {
-                let _ = try std.sys.Fs.make_dir_all(parent_dir)
+                try {
+                    std.sys.Fs.make_dir_all(parent_dir)?
+                } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("ready_dir_create_failed"),
+                }
             }
         }
 

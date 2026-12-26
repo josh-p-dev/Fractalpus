@@ -1,6 +1,6 @@
 namespace autopilot
 
-fn _write_str(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn _write_str(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
 }
 

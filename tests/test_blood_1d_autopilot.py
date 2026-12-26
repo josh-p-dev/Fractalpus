@@ -292,6 +292,8 @@ def test_zero_banned_hazards_in_autopilot_blood_sources() -> None:
 
 
 def test_secure_map_used_in_scanner_and_rpc_server() -> None:
+    unseeded_std_map_re = re.compile(r"\bstd\.Map\b")
+    unseeded_map_new_re = re.compile(r"(?<![A-Za-z0-9_])Map\.new\b")
     for filename in ("scanner.blood", "rpc_server.blood"):
         path = AUTOPILOT_DIR / filename
         assert path.is_file(), f"Missing {path}"
@@ -300,6 +302,12 @@ def test_secure_map_used_in_scanner_and_rpc_server() -> None:
         assert (
             "SecureMap" in content or "decode_secure_map" in content
         ), f"{filename} must use std.SecureMap / decode_secure_map"
+        assert not unseeded_std_map_re.search(
+            content
+        ), f"{filename} must not use unseeded std.Map"
+        assert not unseeded_map_new_re.search(
+            content
+        ), f"{filename} must not use unseeded Map.new"
 
 
 def test_no_l2a_formal_model_symbol_collisions() -> None:
@@ -370,6 +378,21 @@ def autopilot_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             timeout=60,
             check=False,
         )
+
+
+def test_version_cli_receipt(autopilot_binary: Path) -> None:
+    res = subprocess.run(
+        [str(autopilot_binary), "version"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, (
+        f"CLI version failed (rc={res.returncode}):\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}"
+    )
+    receipt = json.loads(res.stdout.strip().splitlines()[0])
+    assert receipt["ok"] is True
+    assert receipt["name"] == "fractalpus-autopilot"
 
 
 def test_singleton_lockfile_guard_live(autopilot_binary: Path, tmp_path: Path) -> None:

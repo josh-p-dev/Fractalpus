@@ -95,17 +95,6 @@ priv fn str_starts_with(s: str, prefix: str) -> bool {
     true
 }
 
-priv fn str_lt(a: str, b: str) -> bool {
-    let ab: [u8] = a
-    let bb: [u8] = b
-    let n = if ab.len < bb.len { ab.len } else { bb.len }
-    for i in 0u64..n {
-        if ab[i] < bb[i] { return true }
-        if ab[i] > bb[i] { return false }
-    }
-    ab.len < bb.len
-}
-
 priv fn sort_strings(mut xs: Vec<str>) {
     xs.sort()
 }
@@ -239,7 +228,7 @@ pub fn scan_shifts(
     nudge_sec: i64,
     rescue_sec: i64,
     state_file: str,
-) -> ScanReceipt needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+) -> ScanReceipt needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let actions: Vec<ScanAction> = Vec.new()
     let dir_exists = try { std.sys.Fs.exists(shifts_dir)? } catch { std.sys.IoError { .. } => false }
     if !dir_exists {
@@ -448,7 +437,9 @@ pub fn scan_shifts(
                 match cards.get_cloned_str(desc_cid) {
                     .Some(dc) => {
                         let rs_lower = ascii_lower(dc.run_state)
-                        let idle_silent = rs_lower == "idle" && dc.silence_age_sec >= nudge_sec
+                        let st_lower = ascii_lower(dc.status)
+                        let is_idle = rs_lower == "idle" || rs_lower == "run_state_idle" || st_lower == "idle" || st_lower == "run_state_idle"
+                        let idle_silent = is_idle && dc.silence_age_sec >= nudge_sec
                         let is_live = !dc.canceled && (dc.silence_age_sec < nudge_sec || (dc.silence_age_sec < rescue_sec && !idle_silent))
                         if is_live {
                             live_children.push(desc_cid.clone())

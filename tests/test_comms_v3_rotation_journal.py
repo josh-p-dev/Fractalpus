@@ -298,16 +298,18 @@ def test_twenty_rotation_stress_l0_cos_parent_zero_drop_zero_dup(tmp_path: Path)
     assert [r["conversation_id"] for r in final_parent_resolved] == [parent_cid]
 
     # Verify _rotation_journal.jsonl via get_rotation_journal
+    expected_rotations = len(l0_history) - 1
+    expected_total_entries = expected_rotations * 3
     journal = get_rotation_journal(ops_dir=ops_dir)
-    assert len(journal) == 60
-    assert [entry["rotation_seq"] for entry in journal] == list(range(1, 61))
+    assert len(journal) == expected_total_entries
+    assert [entry["rotation_seq"] for entry in journal] == list(range(1, expected_total_entries + 1))
 
     l0_journal = [e for e in journal if e["role_key"] == "@l0"]
     cos_journal = [e for e in journal if e["role_key"] == "@cos"]
     parent_journal = [e for e in journal if e["role_key"] == "@lane:parent-lead"]
-    assert len(l0_journal) == 20
-    assert len(cos_journal) == 20
-    assert len(parent_journal) == 20
+    assert len(l0_journal) == expected_rotations
+    assert len(cos_journal) == expected_rotations
+    assert len(parent_journal) == expected_rotations
     assert l0_journal[-1]["new_cid"] == l0_cid
     assert l0_journal[-1]["previous_cids"] == l0_history[:-1]
     assert all(e["migrated_count"] >= 1 for e in l0_journal)
@@ -337,7 +339,8 @@ def test_rsi_live_dogfood_120_retired_shift_cards_and_fallback(tmp_path: Path) -
         {"status": "terminated"},
     ]
 
-    for idx in range(120):
+    retired_count = 120
+    for idx in range(retired_count):
         variant = inactive_variants[idx % len(inactive_variants)]
         is_cos = idx % 2 == 0
         card: dict[str, object] = {
@@ -370,7 +373,7 @@ def test_rsi_live_dogfood_120_retired_shift_cards_and_fallback(tmp_path: Path) -
     # discover_shift_cards(include_inactive=False) excludes all 120; include_inactive=True includes all 120
     assert discover_shift_cards(ops_dir=ops_dir, include_inactive=False) == []
     all_cards = discover_shift_cards(ops_dir=ops_dir, include_inactive=True)
-    assert len(all_cards) == 120
+    assert len(all_cards) == retired_count
 
     # Superseded previous_cids must NEVER leak back even if an active shift card has that old CID
     next_cos_cid = str(uuid.uuid4())

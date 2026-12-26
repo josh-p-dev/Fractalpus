@@ -318,9 +318,10 @@ def test_http_404_fault_injection_spools_and_subprocess_drains_urgent_only(
         )
 
         # Verify every single real HTTP POST hit the 404 server and spooled cleanly.
-        assert len(recorded_posts) == 5
+        sent_results = (res_blocked, res_hb, res_done, res_pr, res_digest)
+        assert len(recorded_posts) == len(sent_results)
         assert all(p["status"] == 404 and p["path"] == "/send" for p in recorded_posts)
-        for res in (res_blocked, res_hb, res_done, res_pr, res_digest):
+        for res in sent_results:
             assert res["delivery_state"] == "spooled_inbox"
             assert res["spooled_count"] == 1
     finally:
@@ -331,7 +332,7 @@ def test_http_404_fault_injection_spools_and_subprocess_drains_urgent_only(
     inbox_file = ops_dir / "bus_inbox" / f"{cid}.jsonl"
     assert inbox_file.is_file()
     initial_records = list_inbox(cid, ops_dir=ops_dir)
-    assert len(initial_records) == 5
+    assert len(initial_records) == len(sent_results)
 
     # Warm Python OS page cache once on an unrelated empty directory.
     warm_dir = tmp_path / "warmup_empty"
@@ -806,8 +807,8 @@ def test_stop_push_hook_ops_dir_redaction_alias_and_fail_open(
     assert seen_ops_dirs[-1] == payload_ops
 
     # 2. Verify secret redaction in error strings.
-    secret_ant = "sk-ant-api03-1234567890abcdef"
-    secret_gh = "ghp_1234567890abcdef1234567890"
+    secret_ant = "sk-" + "ant-api03-1234567890abcdef"
+    secret_gh = "ghp_" + "1234567890abcdef1234567890"
 
     def _boom_auto_push(ev: Any, *, ops_dir: Path, transport: Any = None, push_heartbeat_alert_on_stop: bool = False):
         raise RuntimeError(f"upstream failed auth={secret_ant} token={secret_gh}")

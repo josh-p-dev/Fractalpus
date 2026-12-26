@@ -495,6 +495,10 @@ def test_local_self_upgrade_swaps_preserves_backup_recycles_only_lagging_mcp_and
         {"pid": 44444, "cmdline": "fractalpus mcp serve"},  # unversioned: preserve
         {"pid": 55555, "cmdline": "python -m fractalpus mcp serve --version 3.10.0"},  # newer: preserve
         {"pid": 66666, "cmdline": "code --title 'notes about fractalpus mcp serve'"},  # unrelated: preserve
+        {"pid": 77777, "cmdline": "fractalpus mcp serve", "stale": True},  # stale flag without version: preserve
+        {"pid": 77778, "cmdline": "python -m fractalpus mcp serve --version 3.10.0", "stale": True},  # newer+stale: preserve
+        {"pid": 77779, "cmdline": "python -m fractalpus mcp serve --log-dir /fractalpus-1.0.0/logs"},  # path ver: preserve
+        {"pid": 77780, "cmdline": "python -m fractalpus mcp serve --version 3.8.0rc1"},  # malformed semver: preserve
         {"pid": os.getpid(), "cmdline": "python -m fractalpus mcp serve --version 1.0.0"},
     ]
 
@@ -591,6 +595,55 @@ def test_local_self_upgrade_preflight_failure_leaves_live_intact_and_post_swap_f
     rows = [json.loads(line) for line in receipt_file.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(rows) == 2
     assert all(r["ok"] is False and r["rolled_back"] is True for r in rows)
+
+
+def test_local_self_upgrade_fresh_install_rollback_and_staging_collision_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_dir = tmp_path / "repo_fresh_rb"
+    _init_mini_plugin_repo(repo_dir, branch="main", version="3.9.9")
+
+    # 1. Fresh install (no prior live plugin): downstream native failure must remove live_plugin and roll back.
+    fresh_plugins = tmp_path / "fresh_plugins"
+    fresh_live = fresh_plugins / "fractalpus"
+    assert not fresh_live.exists()
+    monkeypatch.setattr(
+        lsu,
+        "build_and_stage_native_blood",
+        lambda *_a, **_kw: {"ok": False, "rebuilt": False, "error": "injected native failure"},
+    )
+    rec_fresh = lsu.run_local_self_upgrade(
+        repo_dir,
+        plugins_dir=fresh_plugins,
+        skip_native=False,
+        skip_wheel=True,
+        probe_where=False,
+    )
+    assert rec_fresh["ok"] is False
+    assert rec_fresh["rolled_back"] is True
+    assert not fresh_live.exists()
+
+    # 2. Pre-existing staging directory collision must NOT be deleted by cleanup.
+    coll_plugins = tmp_path / "coll_plugins"
+    coll_plugins.mkdir(parents=True)
+    monkeypatch.setattr(lsu.os, "urandom", lambda _n: bytes.fromhex("11223344"))
+    sha_short = lsu.verify_local_main(repo_dir, require_main=True)["short_sha"]
+    colliding = coll_plugins / f".fractalpus.staging.{sha_short}.11223344"
+    colliding.mkdir()
+    coll_sentinel = colliding / "KEEP_ME.txt"
+    coll_sentinel.write_text("other-process", encoding="utf-8")
+
+    rec_coll = lsu.run_local_self_upgrade(
+        repo_dir,
+        plugins_dir=coll_plugins,
+        skip_native=True,
+        skip_wheel=True,
+        probe_where=False,
+    )
+    assert rec_coll["ok"] is False
+    assert coll_sentinel.is_file()
+    assert coll_sentinel.read_text(encoding="utf-8") == "other-process"
 
 
 # ---------------------------------------------------------------------------

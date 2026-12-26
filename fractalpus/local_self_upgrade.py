@@ -80,10 +80,6 @@ _NATIVE_FALLBACK_STDERR_TOKENS: tuple[str, ...] = (
     "native hook path error",
     "native hook hash error",
 )
-_CMDLINE_VERSION_RE = re.compile(
-    r"(?:--version[=\s]+|FRACTALPUS_VERSION=|fractalpus[-/])v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)",
-    re.IGNORECASE,
-)
 
 
 def _utc_now_iso() -> str:
@@ -967,9 +963,17 @@ def run_native_deny_parity_canary(
     }
 
 
-def _copy_plugin_tree(source_root: Path, staged_dir: Path, *, commit_sha: str, version: str) -> None:
+def _copy_plugin_tree(
+    source_root: Path,
+    staged_dir: Path,
+    *,
+    commit_sha: str,
+    version: str,
+    create_dir: bool = True,
+) -> None:
     """Copy plugin runtime payload into ``staged_dir`` excluding VCS/dev/cache dirs."""
-    staged_dir.mkdir(parents=True, exist_ok=False)
+    if create_dir:
+        staged_dir.mkdir(parents=True, exist_ok=False)
 
     def _ignore(directory: str, names: list[str]) -> set[str]:
         ignored: set[str] = set()
@@ -1136,11 +1140,13 @@ def _default_kill_pid(pid: int) -> bool:
 def _extract_version_from_proc(entry: dict[str, Any]) -> str:
     raw_ver = entry.get("version")
     if isinstance(raw_ver, str) and raw_ver.strip():
-        return raw_ver.strip().lstrip("v")
-    cmdline = str(entry.get("cmdline") or "")
-    match = _CMDLINE_VERSION_RE.search(cmdline)
-    if match:
-        return match.group(1).strip().lstrip("v")
+        return raw_ver.strip()
+    tokens = _split_cmdline_tokens(str(entry.get("cmdline") or ""))
+    for idx, tok in enumerate(tokens):
+        if tok == "--version" and idx + 1 < len(tokens):
+            return tokens[idx + 1].strip()
+        if tok.startswith("--version="):
+            return tok.split("=", 1)[1].strip()
     return ""
 
 
@@ -1150,8 +1156,8 @@ def recycle_stale_mcp_processes(
     process_lister: Callable[[], list[dict[str, Any]]] | None = None,
     process_killer: Callable[[int], bool] | None = None,
 ) -> dict[str, Any]:
-    """Terminate ONLY lagging/stale ``fractalpus mcp serve`` processes by exact numeric PID."""
-    norm_target = str(target_version or "").strip().lstrip("v")
+    """Terminate ONLY proven-older ``fractalpus mcp serve`` processes by exact numeric PID."""
+    norm_target = str(target_version or "").strip()
     lister = process_lister if process_lister is not None else _default_list_mcp_processes
     killer = process_killer if process_killer is not None else _default_kill_pid
     self_pid = os.getpid()
@@ -1176,8 +1182,7 @@ def recycle_stale_mcp_processes(
             continue
 
         proc_ver = _extract_version_from_proc(entry)
-        explicit_stale = entry.get("stale") is True
-        if not explicit_stale and not _is_proven_older_version(proc_ver, norm_target):
+        if not _is_proven_older_version(proc_ver, norm_target):
             kept_pids.append(pid)
             continue
 
@@ -1282,15 +1287,21 @@ def run_local_self_upgrade(
     staged = target_plugins_dir / f".fractalpus.staging.{short_sha}.{os.urandom(4).hex()}"
     staged_created = False
     swapped_copy_slot = False
+    had_live_before = False
     backup_slot = backup_path(live_plugin)
 
     def _rollback_swapped_plugin() -> None:
-        if swapped_copy_slot and backup_slot.exists() and not is_link(live_plugin):
-            try:
+        if not swapped_copy_slot or is_link(live_plugin):
+            return
+        try:
+            if backup_slot.exists() and not is_link(backup_slot):
                 quarantine_and_restore(live_plugin, backup_slot)
                 receipt["rolled_back"] = True
-            except OSError as rb_exc:
-                receipt["rollback_error"] = f"{type(rb_exc).__name__}: {rb_exc}"
+            elif not had_live_before and live_plugin.exists():
+                _rmtree_safe(live_plugin)
+                receipt["rolled_back"] = True
+        except OSError as rb_exc:
+            receipt["rollback_error"] = f"{type(rb_exc).__name__}: {rb_exc}"
 
     try:
         # 1. Acquire plugin_lock FIRST, stage & run preflight canaries, and activate plugin atomically
@@ -1315,8 +1326,10 @@ def run_local_self_upgrade(
                         f"native_deny_parity_ok={verify_info['native_deny_parity_ok']}"
                     )
             else:
+                had_live_before = live_plugin.exists()
+                staged.mkdir(parents=True, exist_ok=False)
                 staged_created = True
-                _copy_plugin_tree(root, staged, commit_sha=merge_sha, version=version)
+                _copy_plugin_tree(root, staged, commit_sha=merge_sha, version=version, create_dir=False)
                 if stage_mutator is not None:
                     stage_mutator(staged)
 

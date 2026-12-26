@@ -103,6 +103,9 @@ pub layer DetachedProcess.Live: DetachedProcess needs { RawSys } {
     fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { SysFfiError } {
         validate_non_empty_no_nul(program, "program")?
         validate_optional_no_nul(cwd)?
+        if args.len() > std.u32.MAX.to_u64() {
+            fail SysFfiError.InvalidInput("argument count exceeds u32 max")
+        }
         let packed = pack_args(args)?
         let prog_bytes = std.bytes.of_str(program)
         let cwd_bytes = std.bytes.of_str(cwd)
@@ -128,6 +131,9 @@ pub layer DetachedProcess.Stub(next_pid: u32): DetachedProcess {
     fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { SysFfiError } {
         validate_non_empty_no_nul(program, "program")?
         validate_optional_no_nul(cwd)?
+        if args.len() > std.u32.MAX.to_u64() {
+            fail SysFfiError.InvalidInput("argument count exceeds u32 max")
+        }
         let _ = pack_args(args)?
         if next_pid == 0 {
             fail SysFfiError.InvalidInput("stub pid must be > 0")

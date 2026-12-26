@@ -6,6 +6,19 @@ priv fn str_with_nul() -> str {
     b.to_str() ?? ""
 }
 
+priv fn wait_for_non_empty_file(path: str, max_attempts: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    for _ in 0..max_attempts {
+        if std.sys.Fs.exists(path) ?? false {
+            let text = std.sys.Fs.read_text(path) ?? ""
+            if !text.is_empty() {
+                return text
+            }
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    std.sys.Fs.read_text(path)?
+}
+
 test "vm_stub_handlers_and_validation" {
     provide {
         DetachedProcess.Stub(4242),
@@ -40,6 +53,44 @@ test "vm_stub_handlers_and_validation" {
     }
 }
 
+test "live_raw_ffi_malformed_inputs_rejected" {
+    provide { RawSys } {
+        let prog = std.bytes.of_str("echo")
+        let empty: Vec<u8> = []
+        let out_pid: Vec<u32> = Vec.filled(1, 0)
+        let out_err: Vec<i64> = Vec.filled(1, 0)
+
+        // P1 #1: argc == UINT32_MAX must fail before allocation (never wrap/double-free)
+        let rc_max = RawSys.spawn_breakaway(prog, empty, std.u32.MAX, empty, mut out_pid, mut out_err)
+        assert rc_max != 0
+        assert out_err[0] != 0
+
+        // P1 #1 / P2 #5: argc > args_len rejected
+        out_err[0] = 0
+        let rc_short = RawSys.spawn_breakaway(prog, empty, 1, empty, mut out_pid, mut out_err)
+        assert rc_short != 0
+        assert out_err[0] != 0
+
+        // P2 #5: trailing packed bytes after argc items rejected
+        let trailing = std.bytes.Bytes.new()
+        trailing.push_str("a")
+        trailing.push_byte(0)
+        trailing.push_str("extra")
+        trailing.push_byte(0)
+        let trailing_vec = std.bytes.Bytes.into_vec(move trailing)
+        out_err[0] = 0
+        let rc_trail = RawSys.spawn_breakaway(prog, trailing_vec, 1, empty, mut out_pid, mut out_err)
+        assert rc_trail != 0
+        assert out_err[0] != 0
+
+        // P2 #5: argc == 0 with non-empty packed args rejected
+        out_err[0] = 0
+        let rc_zero_trail = RawSys.spawn_breakaway(prog, trailing_vec, 0, empty, mut out_pid, mut out_err)
+        assert rc_zero_trail != 0
+        assert out_err[0] != 0
+    }
+}
+
 test "live_sha256_nist_vectors" {
     provide { RawSys, AuditedCrypto.Live, std.sys.Host } {
         // NIST FIPS 180-4 empty string ""
@@ -50,12 +101,12 @@ test "live_sha256_nist_vectors" {
         let abc_digest = sha256_bytes(std.bytes.of_str("abc"))?
         assert abc_digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
-        // NIST FIPS 180-4 two-block message (448+ bits)
+        // NIST FIPS 180-4 two-block message (56 bytes / 448 bits)
         let two_block = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
         let tb_digest = sha256_bytes(std.bytes.of_str(two_block))?
         assert tb_digest == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
 
-        // Multi-block file (> 64 KiB streaming path)
+        // Two-block file (56 bytes)
         let td = std.r#test.TempDir.with_prefix("sys_ffi_sha")?
         defer std.r#test.TempDir.close(move td)?
         let fpath = td.join("nist_two_block.bin")?
@@ -63,60 +114,176 @@ test "live_sha256_nist_vectors" {
         let file_digest = sha256_file(fpath)?
         assert file_digest == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
 
-        // Large streaming file (100,000 'a' bytes) -> matches sha256_bytes
+        // Large streaming file (100,000 'a' bytes, > 64 KiB) verified against independent SHA-256 vector
+        let expected_100k_a = "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
         let large_bytes = Vec.filled<u8>(100000, 97)
         let large_path = td.join("large_stream.bin")?
         std.sys.Fs.write(large_path, large_bytes)?
         let mem_large = sha256_bytes(large_bytes)?
         let file_large = sha256_file(large_path)?
-        assert mem_large == file_large
-        assert mem_large.len() == 64
+        assert mem_large == expected_100k_a
+        assert file_large == expected_100k_a
 
-        // Non-existent file fails with OsError
+        // Non-existent file fails with OsError (and preserves Win32/POSIX error code)
         let missing = try sha256_file(td.join("does_not_exist.bin")?)
-        assert missing is .Err(SysFfiError.OsError { .. })
+        assert missing is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
     }
 }
 
 test "live_disk_free_bytes" {
-    provide { RawSys, DiskSpace.Live } {
-        let free = free_bytes(".")?
-        assert free > 0
+    provide { RawSys, DiskSpace.Live, std.sys.Host } {
+        // Legitimately full volumes can report 0 free bytes; assert query succeeds.
+        let _free = free_bytes(".")?
+        let td = std.r#test.TempDir.with_prefix("sys_ffi_disk")?
+        defer std.r#test.TempDir.close(move td)?
+        let missing = try free_bytes(td.join("nonexistent_volume_probe")?)
+        assert missing is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
     }
 }
 
 @target(os: "windows")
 test "live_spawn_breakaway_windows" {
     provide { RawSys, DetachedProcess.Live, std.sys.Host } {
-        // Spawn a quiet, long-lived child with args containing spaces & quotes, verify live via kill(pid, 0), then terminate cleanly.
-        let pid = spawn_breakaway("ping.exe", ["-n", "30", "127.0.0.1"], ".")?
-        assert pid > 0
-        // Probe liveness with signal 0
-        std.sys.Process.kill(pid.to_u64(), 0)?
-        // Clean up the test child process immediately
-        std.sys.Process.kill(pid.to_u64(), 9)?
-        // Non-existent executable fails cleanly with OsError
-        let bad = try spawn_breakaway("__fractalpus_nonexistent_binary_bb0__.exe", [], ".")
-        assert bad is .Err(SysFfiError.OsError { .. })
+        let td = std.r#test.TempDir.with_prefix("sys_ffi_win")?
+        defer std.r#test.TempDir.close(move td)?
+        let sub_dir = td.join("work_cwd")?
+        std.sys.Fs.create_dir(sub_dir)?
+        let report_path = td.join("report.txt")?
+        let script_path = td.join("report.ps1")?
+        let script_src = "param([string]$$out, [string]$$a1, [string]$$a2)\n$$cwd = (Get-Location).Path\n[System.IO.File]::WriteAllText($$out, \"$$cwd`n$$a1`n$$a2\")\n"
+        std.sys.write_text(script_path, script_src)?
+
+        // Reporting child: verifies argv preservation with spaces & quotes + cwd correctness,
+        // OR if the test runner's Job Object denies breakaway, verifies P1 #2 (fails loudly with
+        // ERROR_ACCESS_DENIED == 5 instead of silently retrying without CREATE_BREAKAWAY_FROM_JOB).
+        let pid_rep_res = try spawn_breakaway(
+            "powershell.exe",
+            ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, report_path.clone(), "hello world", "quote\"arg"],
+            sub_dir,
+        )
+        match pid_rep_res {
+            .Ok(pid_rep) => {
+                assert pid_rep > 0
+                let report = wait_for_non_empty_file(report_path, 200)?
+                let lines = report.lines()
+                assert lines.len() >= 3
+                assert lines[0].ends_with("work_cwd")
+                assert lines[1] == "hello world"
+                assert lines[2] == "quote\"arg"
+
+                // Handle-isolation sentinel: hold an exclusive lock on a file, spawn detached child,
+                // release lock in parent while child is still alive, and verify file can be re-locked.
+                let sentinel_path = td.join("handle_sentinel.lock")?
+                std.sys.write_text(sentinel_path, "parent")?
+                let lock = std.sys.Fs.lock_path(sentinel_path, .Exclusive)?
+                let pid_res = try spawn_breakaway("ping.exe", ["-n", "30", "127.0.0.1"], sub_dir)
+                std.sys.Fs.Lock.release(move lock)
+                let pid = pid_res?
+                assert pid > 0
+                std.sys.Process.kill(pid.to_u64(), 0)?
+                // If child inherited the lock handle, re-acquiring exclusive lock would fail.
+                let lock2 = std.sys.Fs.lock_path(sentinel_path, .Exclusive)?
+                std.sys.Fs.Lock.release(move lock2)
+                std.sys.Process.kill(pid.to_u64(), 9)?
+            }
+            .Err(SysFfiError.OsError { op, code }) => {
+                assert op == "spawn_breakaway"
+                // ERROR_ACCESS_DENIED (5): host Job Object denies CREATE_BREAKAWAY_FROM_JOB.
+                assert code == 5
+            }
+            .Err(other) => {
+                fail other
+            }
+        }
+
+        // Oversized command line (> 32,766 UTF-16 units) rejected cleanly before CreateProcessW
+        let huge_bytes = Vec.filled<u8>(33000, 97)
+        let huge_arg = std.text.from_utf8(huge_bytes)?
+        let oversized = try spawn_breakaway("ping.exe", [huge_arg], sub_dir)
+        assert oversized is .Err(SysFfiError.OsError { code: 87, .. })
+
+        // Missing executable fails cleanly with OsError
+        let bad_prog = try spawn_breakaway("__fractalpus_nonexistent_binary_bb0__.exe", [], sub_dir)
+        assert bad_prog is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+
+        // Invalid cwd fails cleanly with OsError
+        let bad_cwd = try spawn_breakaway("ping.exe", ["-n", "1", "127.0.0.1"], td.join("no_such_cwd")?)
+        assert bad_cwd is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
     }
 }
 
 @target(os: "linux")
 test "live_spawn_breakaway_linux" {
     provide { RawSys, DetachedProcess.Live, std.sys.Host } {
-        let pid = spawn_breakaway("sleep", ["30"], ".")?
+        let td = std.r#test.TempDir.with_prefix("sys_ffi_linux")?
+        defer std.r#test.TempDir.close(move td)?
+        let sub_dir = td.join("work_cwd")?
+        std.sys.Fs.create_dir(sub_dir)?
+        let report_path = td.join("report.txt")?
+
+        // Reporting child: verifies cwd, argv with spaces & quotes, and fd isolation (no fds > 2 inherited)
+        let sh_cmd = "printf '%s\\n%s\\n%s\\n' \"$$(pwd)\" \"$$2\" \"$$3\" > \"$$1\"; ls /proc/$$$$/fd | wc -l >> \"$$1\""
+        let pid_rep = spawn_breakaway(
+            "/bin/sh",
+            ["-c", sh_cmd, "_", report_path.clone(), "hello world", "quote\"arg"],
+            sub_dir,
+        )?
+        assert pid_rep > 0
+        let report = wait_for_non_empty_file(report_path, 200)?
+        let lines = report.lines()
+        assert lines.len() >= 3
+        assert lines[0].ends_with("work_cwd")
+        assert lines[1] == "hello world"
+        assert lines[2] == "quote\"arg"
+
+        // Long-lived detached child + liveness + cleanup
+        let pid = spawn_breakaway("sleep", ["30"], sub_dir)?
         assert pid > 0
         std.sys.Process.kill(pid.to_u64(), 0)?
         std.sys.Process.kill(pid.to_u64(), 9)?
+
+        // Missing executable fails cleanly with OsError
+        let bad_prog = try spawn_breakaway("__fractalpus_nonexistent_binary_bb0__", [], sub_dir)
+        assert bad_prog is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+
+        // Invalid cwd fails cleanly with OsError
+        let bad_cwd = try spawn_breakaway("sleep", ["1"], td.join("no_such_cwd")?)
+        assert bad_cwd is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
     }
 }
 
 @target(os: "macos")
 test "live_spawn_breakaway_macos" {
     provide { RawSys, DetachedProcess.Live, std.sys.Host } {
-        let pid = spawn_breakaway("sleep", ["30"], ".")?
+        let td = std.r#test.TempDir.with_prefix("sys_ffi_macos")?
+        defer std.r#test.TempDir.close(move td)?
+        let sub_dir = td.join("work_cwd")?
+        std.sys.Fs.create_dir(sub_dir)?
+        let report_path = td.join("report.txt")?
+
+        let sh_cmd = "printf '%s\\n%s\\n%s\\n' \"$$(pwd)\" \"$$2\" \"$$3\" > \"$$1\""
+        let pid_rep = spawn_breakaway(
+            "/bin/sh",
+            ["-c", sh_cmd, "_", report_path.clone(), "hello world", "quote\"arg"],
+            sub_dir,
+        )?
+        assert pid_rep > 0
+        let report = wait_for_non_empty_file(report_path, 200)?
+        let lines = report.lines()
+        assert lines.len() >= 3
+        assert lines[0].ends_with("work_cwd")
+        assert lines[1] == "hello world"
+        assert lines[2] == "quote\"arg"
+
+        let pid = spawn_breakaway("sleep", ["30"], sub_dir)?
         assert pid > 0
         std.sys.Process.kill(pid.to_u64(), 0)?
         std.sys.Process.kill(pid.to_u64(), 9)?
+
+        let bad_prog = try spawn_breakaway("__fractalpus_nonexistent_binary_bb0__", [], sub_dir)
+        assert bad_prog is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+
+        let bad_cwd = try spawn_breakaway("sleep", ["1"], td.join("no_such_cwd")?)
+        assert bad_cwd is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
     }
 }

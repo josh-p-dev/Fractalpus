@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* CreateProcessW lpCommandLine limit is 32,767 UTF-16 code units including NUL. */
+#define FP_WIN32_MAX_CMD_CHARS 32766u
+#define FP_WIN32_MAX_ARG_UTF8_BYTES ((size_t)FP_WIN32_MAX_CMD_CHARS * 3u)
+
 static int has_nul(const uint8_t *p, size_t n) {
     return (n > 0 && p != NULL && memchr(p, 0, n) != NULL) ? 1 : 0;
 }
@@ -41,11 +45,21 @@ static wchar_t *utf8_to_wide(const uint8_t *s, size_t len, int64_t *out_err) {
 
 typedef struct { wchar_t *buf; size_t len; size_t cap; } WBuf;
 
-static int wbuf_push(WBuf *b, wchar_t c) {
+static int wbuf_push(WBuf *b, wchar_t c, int64_t *out_err) {
+    if (b->len >= FP_WIN32_MAX_CMD_CHARS) {
+        if (out_err && *out_err == 0) *out_err = ERROR_INVALID_PARAMETER;
+        return -1;
+    }
     if (b->len + 2 > b->cap) {
-        size_t nc = b->cap ? b->cap * 2 : 128;
+        size_t max_cap = (size_t)FP_WIN32_MAX_CMD_CHARS + 1u;
+        size_t nc = b->cap ? (b->cap * 2u) : 128u;
+        if (nc < b->len + 2u) nc = b->len + 2u;
+        if (nc > max_cap) nc = max_cap;
         wchar_t *nb = (wchar_t *)realloc(b->buf, nc * sizeof(wchar_t));
-        if (!nb) return -1;
+        if (!nb) {
+            if (out_err && *out_err == 0) *out_err = ERROR_NOT_ENOUGH_MEMORY;
+            return -1;
+        }
         b->buf = nb;
         b->cap = nc;
     }
@@ -54,28 +68,34 @@ static int wbuf_push(WBuf *b, wchar_t c) {
     return 0;
 }
 
-static int wbuf_append_arg(WBuf *b, const wchar_t *arg) {
+static int wbuf_append_arg(WBuf *b, const wchar_t *arg, int64_t *out_err) {
     int quote = (*arg == L'\0');
     for (const wchar_t *p = arg; !quote && *p; ++p) {
         if (*p == L' ' || *p == L'\t' || *p == L'\n' || *p == L'\v' || *p == L'"') quote = 1;
     }
     if (!quote) {
-        for (const wchar_t *p = arg; *p; ++p) if (wbuf_push(b, *p) != 0) return -1;
+        for (const wchar_t *p = arg; *p; ++p) {
+            if (wbuf_push(b, *p, out_err) != 0) return -1;
+        }
         return 0;
     }
-    if (wbuf_push(b, L'"') != 0) return -1;
+    if (wbuf_push(b, L'"', out_err) != 0) return -1;
     for (const wchar_t *p = arg; ; ++p) {
         size_t bs = 0;
         while (*p == L'\\') { ++bs; ++p; }
         if (*p == L'\0') {
-            for (size_t i = 0; i < bs * 2; ++i) if (wbuf_push(b, L'\\') != 0) return -1;
+            for (size_t i = 0; i < bs * 2; ++i) {
+                if (wbuf_push(b, L'\\', out_err) != 0) return -1;
+            }
             break;
         }
         size_t emit = (*p == L'"') ? (bs * 2 + 1) : bs;
-        for (size_t i = 0; i < emit; ++i) if (wbuf_push(b, L'\\') != 0) return -1;
-        if (wbuf_push(b, *p) != 0) return -1;
+        for (size_t i = 0; i < emit; ++i) {
+            if (wbuf_push(b, L'\\', out_err) != 0) return -1;
+        }
+        if (wbuf_push(b, *p, out_err) != 0) return -1;
     }
-    return wbuf_push(b, L'"');
+    return wbuf_push(b, L'"', out_err);
 }
 
 static void to_hex_lower(const uint8_t digest[32], uint8_t *out_hex) {
@@ -96,7 +116,10 @@ int32_t fp_sys_spawn_breakaway(
     if (!out_pid || out_pid_len < 1 || !out_err || out_err_len < 1) return -1;
     *out_pid = 0;
     *out_err = 0;
-    if (!prog_ptr || prog_len == 0 || has_nul(prog_ptr, prog_len) || has_nul(cwd_ptr, cwd_len)) {
+    if (!prog_ptr || prog_len == 0 || prog_len > FP_WIN32_MAX_ARG_UTF8_BYTES ||
+        has_nul(prog_ptr, prog_len) ||
+        (cwd_len > 0 && !cwd_ptr) || has_nul(cwd_ptr, cwd_len) ||
+        (args_len > 0 && !args_ptr) || (size_t)argc > args_len) {
         *out_err = ERROR_INVALID_PARAMETER;
         return -1;
     }
@@ -104,17 +127,23 @@ int32_t fp_sys_spawn_breakaway(
     wchar_t *wprog = utf8_to_wide(prog_ptr, prog_len, out_err);
     wchar_t *wcwd = (cwd_len > 0) ? utf8_to_wide(cwd_ptr, cwd_len, out_err) : NULL;
     if (!wprog || (cwd_len > 0 && !wcwd)) { free(wprog); free(wcwd); return -1; }
-    int ok = (wbuf_append_arg(&cmd, wprog) == 0);
+    int ok = (wbuf_append_arg(&cmd, wprog, out_err) == 0);
     size_t off = 0;
-    for (uint32_t i = 0; ok && i < argc; ++i) {
-        if (!args_ptr || off > args_len) { *out_err = ERROR_INVALID_PARAMETER; ok = 0; break; }
+    size_t argc_sz = (size_t)argc;
+    for (size_t i = 0; ok && i < argc_sz; ++i) {
+        if (!args_ptr || off >= args_len) { *out_err = ERROR_INVALID_PARAMETER; ok = 0; break; }
         const uint8_t *end = (const uint8_t *)memchr(args_ptr + off, 0, args_len - off);
         if (!end) { *out_err = ERROR_INVALID_PARAMETER; ok = 0; break; }
         size_t alen = (size_t)(end - (args_ptr + off));
+        if (alen > FP_WIN32_MAX_ARG_UTF8_BYTES) { *out_err = ERROR_INVALID_PARAMETER; ok = 0; break; }
         wchar_t *warg = utf8_to_wide(args_ptr + off, alen, out_err);
         off = (size_t)(end - args_ptr) + 1;
-        if (!warg || wbuf_push(&cmd, L' ') != 0 || wbuf_append_arg(&cmd, warg) != 0) ok = 0;
+        if (!warg || wbuf_push(&cmd, L' ', out_err) != 0 || wbuf_append_arg(&cmd, warg, out_err) != 0) ok = 0;
         free(warg);
+    }
+    if (ok && off != args_len) {
+        *out_err = ERROR_INVALID_PARAMETER;
+        ok = 0;
     }
     if (!ok) {
         if (*out_err == 0) *out_err = ERROR_NOT_ENOUGH_MEMORY;
@@ -126,12 +155,10 @@ int32_t fp_sys_spawn_breakaway(
     ZeroMemory(&si, sizeof(si));
     ZeroMemory(&pi, sizeof(pi));
     si.cb = sizeof(si);
-    DWORD flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS;
+    /* Request CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB cleanly (never combine DETACHED_PROCESS
+       with CREATE_NO_WINDOW, and never silently retry without breakaway). */
+    DWORD flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB;
     BOOL spawned = CreateProcessW(NULL, cmd.buf, NULL, NULL, FALSE, flags, NULL, wcwd, &si, &pi);
-    if (!spawned && GetLastError() == ERROR_ACCESS_DENIED) {
-        flags = CREATE_NO_WINDOW | DETACHED_PROCESS;
-        spawned = CreateProcessW(NULL, cmd.buf, NULL, NULL, FALSE, flags, NULL, wcwd, &si, &pi);
-    }
     if (!spawned) {
         *out_err = (int64_t)GetLastError();
         free(wprog); free(wcwd); free(cmd.buf);
@@ -161,10 +188,14 @@ int32_t fp_sys_disk_free_bytes(
     ULARGE_INTEGER avail;
     avail.QuadPart = 0;
     BOOL ok = GetDiskFreeSpaceExW(wpath, &avail, NULL, NULL);
-    if (!ok) *out_err = (int64_t)GetLastError();
-    else *out_bytes = (uint64_t)avail.QuadPart;
+    DWORD err = ok ? 0 : GetLastError();
     free(wpath);
-    return ok ? 0 : -1;
+    if (!ok) {
+        *out_err = (int64_t)err;
+        return -1;
+    }
+    *out_bytes = (uint64_t)avail.QuadPart;
+    return 0;
 }
 
 static int32_t bcrypt_sha256_impl(
@@ -242,9 +273,10 @@ int32_t fp_sys_sha256_file(
         wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL
     );
+    DWORD open_err = (hf == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
     free(wpath);
     if (hf == INVALID_HANDLE_VALUE) {
-        *out_err = (int64_t)GetLastError();
+        *out_err = (int64_t)open_err;
         return -1;
     }
     int32_t rc = bcrypt_sha256_impl(NULL, 0, hf, out_hex, out_hex_len, out_err);

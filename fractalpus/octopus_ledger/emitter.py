@@ -1,0 +1,790 @@
+"""Universal capability ledger emitter (pure stdlib, atomic, fail-open).
+
+Emits Rev 49 canonical and SmartScript-compatible JSONL activation events for
+every Fractalpus organ with zero external dependencies and sub-millisecond
+typical overhead.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import functools
+import inspect
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Callable, TypeVar
+import uuid
+
+LEDGER_FILENAME = "capability_ledger.jsonl"
+SCHEMA_VERSION = "1.0"
+VALID_EVENT_TYPES = ("available", "enabled", "invoked", "effective")
+
+_VALID_EVENT_TYPE_SET = frozenset(VALID_EVENT_TYPES)
+_APPEND_FLAGS = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+_WRITE_LOCK = threading.Lock()
+_IS_WINDOWS = os.name == "nt"
+
+if _IS_WINDOWS:
+    import atexit
+    import ctypes
+    from ctypes import wintypes
+
+    _FILE_APPEND_DATA = 0x0004
+    _FILE_SHARE_ALL = 0x0001 | 0x0002 | 0x0004  # READ | WRITE | DELETE
+    _OPEN_ALWAYS = 4
+    _FILE_ATTRIBUTE_NORMAL = 0x80
+    _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+    _ERROR_FILE_NOT_FOUND = 2
+    _ERROR_PATH_NOT_FOUND = 3
+    _FILE_STANDARD_INFO_CLASS = 1
+
+    class _FILE_STANDARD_INFO(ctypes.Structure):
+        _fields_ = [
+            ("AllocationSize", ctypes.c_int64),
+            ("EndOfFile", ctypes.c_int64),
+            ("NumberOfLinks", wintypes.DWORD),
+            ("DeletePending", ctypes.c_ubyte),
+            ("Directory", ctypes.c_ubyte),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _CreateFileW = _kernel32.CreateFileW
+    _CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    _CreateFileW.restype = wintypes.HANDLE
+
+    _WriteFile = _kernel32.WriteFile
+    _WriteFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPCVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    _WriteFile.restype = wintypes.BOOL
+
+    _CloseHandle = _kernel32.CloseHandle
+    _CloseHandle.argtypes = [wintypes.HANDLE]
+    _CloseHandle.restype = wintypes.BOOL
+
+    _GetFileInfoEx = _kernel32.GetFileInformationByHandleEx
+    _GetFileInfoEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    _GetFileInfoEx.restype = wintypes.BOOL
+
+    _WIN32_HANDLE_CACHE: dict[str, int] = {}
+    _WIN32_WRITTEN = wintypes.DWORD(0)
+    _WIN32_WRITTEN_PTR = ctypes.byref(_WIN32_WRITTEN)
+    _WIN32_STD_INFO = _FILE_STANDARD_INFO()
+    _WIN32_STD_INFO_PTR = ctypes.byref(_WIN32_STD_INFO)
+    _WIN32_STD_INFO_SIZE = ctypes.sizeof(_WIN32_STD_INFO)
+
+    def _close_win32_handles() -> None:
+        with _WRITE_LOCK:
+            for handle in list(_WIN32_HANDLE_CACHE.values()):
+                try:
+                    _CloseHandle(handle)
+                except Exception:
+                    pass
+            _WIN32_HANDLE_CACHE.clear()
+
+    atexit.register(_close_win32_handles)
+
+
+def _win32_open_append_handle(path_str: str) -> int | None:
+    handle = _CreateFileW(
+        path_str,
+        _FILE_APPEND_DATA,
+        _FILE_SHARE_ALL,
+        None,
+        _OPEN_ALWAYS,
+        _FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle == _INVALID_HANDLE_VALUE:
+        err = ctypes.get_last_error()
+        if err in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+            parent = os.path.dirname(path_str)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            handle = _CreateFileW(
+                path_str,
+                _FILE_APPEND_DATA,
+                _FILE_SHARE_ALL,
+                None,
+                _OPEN_ALWAYS,
+                _FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        if handle == _INVALID_HANDLE_VALUE:
+            return None
+    return handle
+
+
+def _win32_atomic_append(path_str: str, payload: bytes) -> bool:
+    """Atomically append bytes on Windows using cached FILE_APPEND_DATA handles.
+
+    MSVCRT emulates O_APPEND as seek-to-end + write, which loses lines under
+    concurrent multi-process writes. Opening with FILE_APPEND_DATA alone makes
+    the NTFS kernel perform an atomic end-of-file append in a single WriteFile.
+    Caller must hold _WRITE_LOCK.
+    """
+    cache_key = os.path.normcase(os.path.abspath(path_str))
+    handle = _WIN32_HANDLE_CACHE.get(cache_key)
+    if handle is not None:
+        if (
+            not _GetFileInfoEx(
+                handle,
+                _FILE_STANDARD_INFO_CLASS,
+                _WIN32_STD_INFO_PTR,
+                _WIN32_STD_INFO_SIZE,
+            )
+            or _WIN32_STD_INFO.DeletePending
+            or _WIN32_STD_INFO.NumberOfLinks == 0
+        ):
+            _CloseHandle(handle)
+            _WIN32_HANDLE_CACHE.pop(cache_key, None)
+            handle = None
+
+    if handle is None:
+        handle = _win32_open_append_handle(path_str)
+        if handle is None:
+            return False
+        _WIN32_HANDLE_CACHE[cache_key] = handle
+
+    payload_len = len(payload)
+    ok = _WriteFile(handle, payload, payload_len, _WIN32_WRITTEN_PTR, None)
+    if ok and _WIN32_WRITTEN.value == payload_len:
+        return True
+
+    # Handle may have become stale; close, reopen once, and retry.
+    _CloseHandle(handle)
+    _WIN32_HANDLE_CACHE.pop(cache_key, None)
+    handle = _win32_open_append_handle(path_str)
+    if handle is None:
+        return False
+    _WIN32_HANDLE_CACHE[cache_key] = handle
+    ok = _WriteFile(handle, payload, payload_len, _WIN32_WRITTEN_PTR, None)
+    return bool(ok) and _WIN32_WRITTEN.value == payload_len
+
+_SECRET_KEY_RE = re.compile(
+    r"token|secret|password|api_key|authorization|bearer|credential|cookie|private_key",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"ghp_|github_pat_|sk-|AIza|AKIA|Bearer ",
+)
+
+_REDACTED = "[REDACTED]"
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _redact_value(value: Any) -> Any:
+    """Recursively redact secrets in dicts, lists, tuples, and strings."""
+    if isinstance(value, str):
+        if _SECRET_VALUE_RE.search(value):
+            return _REDACTED
+        return value
+    if isinstance(value, dict):
+        scrubbed: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if _SECRET_KEY_RE.search(key_str):
+                scrubbed[key_str] = _REDACTED
+            else:
+                scrubbed[key_str] = _redact_value(v)
+        return scrubbed
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(item) for item in value)
+    return value
+
+
+def _build_record(
+    *,
+    organ_id: str,
+    event_type: str,
+    phase: str,
+    latency_ms: float,
+    tokens_saved_est: int,
+    cost_usd_saved: float,
+    detail: dict[str, Any] | None,
+    execution_id: str,
+    kind: str,
+    ts_utc: str,
+) -> dict[str, Any]:
+    scrubbed_detail = _redact_value(detail) if isinstance(detail, dict) else (
+        {"value": _redact_value(detail)} if detail is not None else {}
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "event_id": uuid.uuid4().hex,
+        "execution_id": execution_id,
+        "capability_id": organ_id,
+        "organ_id": organ_id,
+        "kind": kind,
+        "event_type": event_type,
+        "state": event_type,
+        "phase": phase,
+        "ts_utc": ts_utc,
+        "timestamp_utc": ts_utc,
+        "provenance": "live_execution",
+        "latency_ms": float(latency_ms),
+        "tokens_saved_est": int(tokens_saved_est),
+        "cost_usd_saved": float(cost_usd_saved),
+        "detail": scrubbed_detail,
+    }
+
+
+def _validate_event_type(event_type: str) -> None:
+    if event_type not in _VALID_EVENT_TYPE_SET:
+        raise ValueError(
+            f"Invalid event_type {event_type!r}; expected one of {VALID_EVENT_TYPES}"
+        )
+
+
+def resolve_ledger_path(
+    ops_dir: str | Path | None = None,
+    repo_root: str | Path | None = None,
+) -> Path:
+    """Resolve the path to capability_ledger.jsonl."""
+    if ops_dir is not None:
+        return Path(ops_dir) / LEDGER_FILENAME
+    if repo_root is not None:
+        return Path(repo_root) / ".ops" / LEDGER_FILENAME
+    env_ops_dir = os.environ.get("FRACTALPUS_OPS_DIR")
+    if env_ops_dir:
+        return Path(env_ops_dir) / LEDGER_FILENAME
+    return Path.cwd() / ".ops" / LEDGER_FILENAME
+
+
+def _atomic_append_records(path: Path, records: list[dict[str, Any]]) -> bool:
+    """Atomically append one or more JSONL records in a single os.write call.
+
+    Returns True on success, False on any IO/permission/OS error (fail-open).
+    """
+    try:
+        payload = (
+            "".join(
+                json.dumps(record, separators=(",", ":"), default=str) + "\n"
+                for record in records
+            )
+        ).encode("utf-8")
+        path_str = os.fspath(path)
+        with _WRITE_LOCK:
+            if _IS_WINDOWS:
+                return _win32_atomic_append(path_str, payload)
+            try:
+                fd = os.open(path_str, _APPEND_FLAGS, 0o644)
+            except FileNotFoundError:
+                parent = os.path.dirname(path_str)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                fd = os.open(path_str, _APPEND_FLAGS, 0o644)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+        return True
+    except OSError:
+        return False
+    except Exception:
+        return False
+
+
+def emit_organ_event(
+    organ_id: str,
+    event_type: str,
+    *,
+    phase: str = "runtime",
+    latency_ms: float = 0.0,
+    tokens_saved_est: int = 0,
+    cost_usd_saved: float = 0.0,
+    detail: dict[str, Any] | None = None,
+    ops_dir: str | Path | None = None,
+    execution_id: str | None = None,
+    kind: str = "organ",
+) -> dict[str, Any] | None:
+    """Emit a single capability ledger event for an organ.
+
+    Raises ValueError if event_type is not in VALID_EVENT_TYPES.
+    Fail-open on IO/permission/OS errors: returns None without raising.
+    """
+    _validate_event_type(event_type)
+    exec_id = execution_id if execution_id is not None else uuid.uuid4().hex
+    record = _build_record(
+        organ_id=organ_id,
+        event_type=event_type,
+        phase=phase,
+        latency_ms=latency_ms,
+        tokens_saved_est=tokens_saved_est,
+        cost_usd_saved=cost_usd_saved,
+        detail=detail,
+        execution_id=exec_id,
+        kind=kind,
+        ts_utc=_utc_now_iso(),
+    )
+    path = resolve_ledger_path(ops_dir=ops_dir)
+    if not _atomic_append_records(path, [record]):
+        return None
+    return record
+
+
+def record_organ_activation(
+    organ_id: str,
+    *,
+    phase: str = "runtime",
+    event_type: str | None = None,
+    invoked: bool = True,
+    effective: bool = False,
+    latency_ms: float = 0.0,
+    tokens_saved_est: int = 0,
+    cost_usd_saved: float = 0.0,
+    detail: dict[str, Any] | None = None,
+    ops_dir: str | Path | None = None,
+    execution_id: str | None = None,
+    kind: str = "organ",
+) -> dict[str, Any] | None:
+    """Record organ activation state(s) atomically.
+
+    If event_type is given, validates and emits that single event.
+    Otherwise, when invoked=True and effective=True, emits both an ``invoked``
+    and an ``effective`` record sharing the same execution_id in a single atomic
+    write and returns the ``effective`` record.
+    """
+    if event_type is not None:
+        return emit_organ_event(
+            organ_id,
+            event_type,
+            phase=phase,
+            latency_ms=latency_ms,
+            tokens_saved_est=tokens_saved_est,
+            cost_usd_saved=cost_usd_saved,
+            detail=detail,
+            ops_dir=ops_dir,
+            execution_id=execution_id,
+            kind=kind,
+        )
+
+    exec_id = execution_id if execution_id is not None else uuid.uuid4().hex
+    ts_utc = _utc_now_iso()
+    path = resolve_ledger_path(ops_dir=ops_dir)
+
+    if invoked and effective:
+        invoked_record = _build_record(
+            organ_id=organ_id,
+            event_type="invoked",
+            phase=phase,
+            latency_ms=0.0,
+            tokens_saved_est=0,
+            cost_usd_saved=0.0,
+            detail=detail,
+            execution_id=exec_id,
+            kind=kind,
+            ts_utc=ts_utc,
+        )
+        effective_record = _build_record(
+            organ_id=organ_id,
+            event_type="effective",
+            phase=phase,
+            latency_ms=latency_ms,
+            tokens_saved_est=tokens_saved_est,
+            cost_usd_saved=cost_usd_saved,
+            detail=detail,
+            execution_id=exec_id,
+            kind=kind,
+            ts_utc=ts_utc,
+        )
+        if not _atomic_append_records(path, [invoked_record, effective_record]):
+            return None
+        return effective_record
+
+    if effective:
+        target_type = "effective"
+    elif invoked:
+        target_type = "invoked"
+    else:
+        target_type = "available"
+
+    record = _build_record(
+        organ_id=organ_id,
+        event_type=target_type,
+        phase=phase,
+        latency_ms=latency_ms,
+        tokens_saved_est=tokens_saved_est,
+        cost_usd_saved=cost_usd_saved,
+        detail=detail,
+        execution_id=exec_id,
+        kind=kind,
+        ts_utc=ts_utc,
+    )
+    if not _atomic_append_records(path, [record]):
+        return None
+    return record
+
+
+class OrganInstrumentationSpan:
+    """Dual decorator and sync/async context manager for organ instrumentation."""
+
+    def __init__(
+        self,
+        organ_id: str,
+        *,
+        phase: str = "runtime",
+        ops_dir: str | Path | None = None,
+        effective_predicate: Callable[[Any], bool] | None = None,
+        tokens_saved_est: int = 0,
+        cost_usd_saved: float = 0.0,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        self.organ_id = organ_id
+        self.phase = phase
+        self.ops_dir = ops_dir
+        self.effective_predicate = effective_predicate
+        self.tokens_saved_est = tokens_saved_est
+        self.cost_usd_saved = cost_usd_saved
+        self.detail: dict[str, Any] = dict(detail) if detail else {}
+        self.effective = False
+        self.execution_id = uuid.uuid4().hex
+        self._start_ns = 0.0
+
+    def mark_effective(
+        self,
+        *,
+        tokens_saved_est: int | None = None,
+        cost_usd_saved: float | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Mark the current span as effective and optionally attach savings/detail."""
+        self.effective = True
+        if tokens_saved_est is not None:
+            self.tokens_saved_est = tokens_saved_est
+        if cost_usd_saved is not None:
+            self.cost_usd_saved = cost_usd_saved
+        if detail:
+            self.detail.update(detail)
+
+    def _safe_record(
+        self,
+        *,
+        effective: bool,
+        latency_ms: float,
+        detail: dict[str, Any],
+        execution_id: str | None = None,
+    ) -> None:
+        try:
+            record_organ_activation(
+                self.organ_id,
+                phase=self.phase,
+                invoked=True,
+                effective=effective,
+                latency_ms=latency_ms,
+                tokens_saved_est=self.tokens_saved_est if effective else 0,
+                cost_usd_saved=self.cost_usd_saved if effective else 0.0,
+                detail=detail,
+                ops_dir=self.ops_dir,
+                execution_id=execution_id or self.execution_id,
+            )
+        except Exception:
+            # Fail-open: never break runtime callers during instrumentation teardown.
+            return
+
+    def __enter__(self) -> OrganInstrumentationSpan:
+        self.effective = False
+        self.execution_id = uuid.uuid4().hex
+        self._start_ns = time.perf_counter()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        latency_ms = (time.perf_counter() - self._start_ns) * 1000.0
+        merged_detail = dict(self.detail)
+        if exc_type is not None:
+            merged_detail["error_type"] = getattr(exc_type, "__name__", str(exc_type))
+            self._safe_record(
+                effective=False,
+                latency_ms=latency_ms,
+                detail=merged_detail,
+            )
+        else:
+            self._safe_record(
+                effective=self.effective,
+                latency_ms=latency_ms,
+                detail=merged_detail,
+            )
+        return False
+
+    async def __aenter__(self) -> OrganInstrumentationSpan:
+        return self.__enter__()
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return self.__exit__(exc_type, exc, tb)
+
+    def _evaluate_predicate(self, result: Any) -> bool:
+        if self.effective_predicate is None:
+            return True
+        try:
+            return bool(self.effective_predicate(result))
+        except Exception:
+            return False
+
+    def __call__(self, fn: _F) -> _F:
+        if inspect.iscoroutinefunction(fn):
+
+            @functools.wraps(fn)
+            async def _async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                start = time.perf_counter()
+                exec_id = uuid.uuid4().hex
+                try:
+                    result = await fn(*args, **kwargs)
+                except BaseException as exc:
+                    latency_ms = (time.perf_counter() - start) * 1000.0
+                    merged = dict(self.detail)
+                    merged["error_type"] = type(exc).__name__
+                    self._safe_record(
+                        effective=False,
+                        latency_ms=latency_ms,
+                        detail=merged,
+                        execution_id=exec_id,
+                    )
+                    raise
+                latency_ms = (time.perf_counter() - start) * 1000.0
+                effective = self._evaluate_predicate(result)
+                self._safe_record(
+                    effective=effective,
+                    latency_ms=latency_ms,
+                    detail=dict(self.detail),
+                    execution_id=exec_id,
+                )
+                return result
+
+            return _async_wrapper  # type: ignore[return-value]
+
+        @functools.wraps(fn)
+        def _sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+            start = time.perf_counter()
+            exec_id = uuid.uuid4().hex
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException as exc:
+                latency_ms = (time.perf_counter() - start) * 1000.0
+                merged = dict(self.detail)
+                merged["error_type"] = type(exc).__name__
+                self._safe_record(
+                    effective=False,
+                    latency_ms=latency_ms,
+                    detail=merged,
+                    execution_id=exec_id,
+                )
+                raise
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            effective = self._evaluate_predicate(result)
+            self._safe_record(
+                effective=effective,
+                latency_ms=latency_ms,
+                detail=dict(self.detail),
+                execution_id=exec_id,
+            )
+            return result
+
+        return _sync_wrapper  # type: ignore[return-value]
+
+
+def instrument_organ(
+    organ_id: str,
+    *,
+    phase: str = "runtime",
+    ops_dir: str | Path | None = None,
+    effective_predicate: Callable[[Any], bool] | None = None,
+    tokens_saved_est: int = 0,
+    cost_usd_saved: float = 0.0,
+    detail: dict[str, Any] | None = None,
+) -> OrganInstrumentationSpan:
+    """Create an OrganInstrumentationSpan usable as a decorator or (async) context manager."""
+    return OrganInstrumentationSpan(
+        organ_id,
+        phase=phase,
+        ops_dir=ops_dir,
+        effective_predicate=effective_predicate,
+        tokens_saved_est=tokens_saved_est,
+        cost_usd_saved=cost_usd_saved,
+        detail=detail,
+    )
+
+
+def _normalize_event(raw: dict[str, Any]) -> dict[str, Any]:
+    event = dict(raw)
+    event_type = event.get("event_type") or event.get("state")
+    if event_type is not None:
+        event["event_type"] = event_type
+    ts_utc = event.get("ts_utc") or event.get("timestamp_utc")
+    if ts_utc is not None:
+        event["ts_utc"] = ts_utc
+    organ_id = event.get("organ_id") or event.get("capability_id")
+    capability_id = event.get("capability_id") or event.get("organ_id")
+    if organ_id is not None:
+        event["organ_id"] = organ_id
+    if capability_id is not None:
+        event["capability_id"] = capability_id
+    return event
+
+
+def read_ledger_events(
+    ops_dir: str | Path | None = None,
+    *,
+    ledger_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Read and normalize events from capability_ledger.jsonl.
+
+    Fail-open on missing files, IO errors, blank lines, or corrupted JSON lines.
+    """
+    path = Path(ledger_path) if ledger_path is not None else resolve_ledger_path(ops_dir=ops_dir)
+    events: list[dict[str, Any]] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    raw = json.loads(stripped)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(raw, dict):
+                    events.append(_normalize_event(raw))
+    except OSError:
+        return []
+    return events
+
+
+def _safe_float(value: Any) -> float:
+    try:
+        return float(value) if value is not None else 0.0
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value) if value is not None else 0
+    except (ValueError, TypeError):
+        return 0
+
+
+def summarize_ledger(
+    ops_dir: str | Path | None = None,
+    *,
+    ledger_path: str | Path | None = None,
+    organ_id: str | None = None,
+    kind: str | None = None,
+) -> dict[str, Any]:
+    """Summarize capability ledger events into global and per-organ rollups."""
+    path = Path(ledger_path) if ledger_path is not None else resolve_ledger_path(ops_dir=ops_dir)
+    events = read_ledger_events(ledger_path=path)
+
+    totals: dict[str, Any] = {
+        "available": 0,
+        "enabled": 0,
+        "invoked": 0,
+        "effective": 0,
+        "latency_ms": 0.0,
+        "tokens_saved_est": 0,
+        "cost_usd_saved": 0.0,
+    }
+    by_organ: dict[str, dict[str, Any]] = {}
+    total_events = 0
+
+    for event in events:
+        ev_organ_id = event.get("organ_id")
+        ev_cap_id = event.get("capability_id")
+        ev_kind = event.get("kind")
+
+        if organ_id is not None and organ_id not in (ev_organ_id, ev_cap_id):
+            continue
+        if kind is not None and ev_kind != kind:
+            continue
+
+        total_events += 1
+        cap_key = str(ev_cap_id or ev_organ_id or "unknown")
+        ev_type = event.get("event_type")
+        latency_ms = _safe_float(event.get("latency_ms"))
+
+        detail = event.get("detail")
+        raw_tokens = event.get("tokens_saved_est")
+        if raw_tokens is None and isinstance(detail, dict):
+            raw_tokens = detail.get("tokens_saved_est")
+        tokens_saved = _safe_int(raw_tokens)
+        cost_saved = _safe_float(event.get("cost_usd_saved"))
+        ts_utc = event.get("ts_utc") or ""
+
+        if ev_type in _VALID_EVENT_TYPE_SET:
+            totals[ev_type] += 1
+        totals["latency_ms"] += latency_ms
+        totals["tokens_saved_est"] += tokens_saved
+        totals["cost_usd_saved"] += cost_saved
+
+        entry = by_organ.get(cap_key)
+        if entry is None:
+            entry = {
+                "available": 0,
+                "enabled": 0,
+                "invoked": 0,
+                "effective": 0,
+                "latency_ms": 0.0,
+                "tokens_saved_est": 0,
+                "cost_usd_saved": 0.0,
+                "kind": ev_kind or "organ",
+                "last_ts_utc": ts_utc,
+            }
+            by_organ[cap_key] = entry
+
+        if ev_type in _VALID_EVENT_TYPE_SET:
+            entry[ev_type] += 1
+        entry["latency_ms"] += latency_ms
+        entry["tokens_saved_est"] += tokens_saved
+        entry["cost_usd_saved"] += cost_saved
+        if ev_kind:
+            entry["kind"] = ev_kind
+        if ts_utc and (not entry["last_ts_utc"] or ts_utc > entry["last_ts_utc"]):
+            entry["last_ts_utc"] = ts_utc
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ledger_path": str(path),
+        "total_events": total_events,
+        "totals": totals,
+        "by_organ": by_organ,
+    }
+
+
+__all__ = [
+    "LEDGER_FILENAME",
+    "SCHEMA_VERSION",
+    "VALID_EVENT_TYPES",
+    "OrganInstrumentationSpan",
+    "emit_organ_event",
+    "instrument_organ",
+    "read_ledger_events",
+    "record_organ_activation",
+    "resolve_ledger_path",
+    "summarize_ledger",
+]

@@ -1,0 +1,254 @@
+namespace fractalpus_quality_gates
+
+// Pure native Blood tests for falsify.blood (all 4 shift-left <5s packs).
+
+priv fn test_has_code(findings: [FalsifyFinding], code: str) -> bool {
+    for f in findings {
+        if f.code == code { return true }
+    }
+    false
+}
+
+priv fn test_has_pack_code(findings: [FalsifyFinding], pack: str, code: str) -> bool {
+    for f in findings {
+        if f.pack == pack && f.code == code { return true }
+    }
+    false
+}
+
+test "falsify: clean empty JSON object passes within budget" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let rep = evaluate_falsify_payload("{}")
+        assert rep.ok
+        assert rep.budget_ms == 5000u64
+        assert rep.elapsed_ms < 5000u64
+        assert rep.null_work_findings == 0u64
+        assert rep.win32_path_findings == 0u64
+        assert rep.numeric_findings == 0u64
+        assert rep.mutants_generated == 0u64
+        assert rep.mutants_killed == 0u64
+        assert rep.mutants_survived == 0u64
+        assert !rep.tdd_theater_detected
+        assert rep.findings.is_empty()
+
+        let raw = run_falsify_json_payload("{}")
+        let parsed = std.json.decode_secure_map<std.json.Value>(raw) catch {
+            std.json.Bad { .. } => { assert false; return }
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert parsed.get_view_str("ok") is .Some(ok_v) && (ok_v.as_bool() ?? false)
+        assert parsed.get_view_str("budget_ms") is .Some(b_v) && (b_v.as_u64() ?? 0u64) == 5000u64
+        assert parsed.get_view_str("findings") is .Some(f_v) && f_v.is_array() && f_v.len() == 0u64
+    }
+}
+
+test "falsify: malformed, empty, and non-object JSON fail closed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let cases = ["", "   ", "not json", "[1,2,3]", "\"hello\"", "42"]
+        for c in cases {
+            let out = run_falsify_json_payload(c)
+            assert out.contains("\"ok\":false")
+            assert out.contains("\"error\":\"invalid_json\"")
+            assert out.contains("\"budget_ms\":5000")
+            let rep = evaluate_falsify_payload(c)
+            assert !rep.ok
+        }
+
+        // UTF-8 BOM before clean {} should still succeed.
+        let bom = std.bytes.Bytes.with_capacity(5)
+        bom.push_byte(239u8)
+        bom.push_byte(187u8)
+        bom.push_byte(191u8)
+        bom.push_str("{}")
+        let bom_str = bom.to_str() ?? "{}"
+        let bom_rep = evaluate_falsify_payload(bom_str)
+        assert bom_rep.ok
+        assert bom_rep.findings.is_empty()
+    }
+}
+
+test "falsify: null-work trap catches all 3 codes and passes clean diff" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let bad = """
+{"diff":"diff --git a/a.py b/a.py\\nindex 1..2 100644\\n--- a/a.py\\n+++ b/a.py\\n@@ -1,1 +1,2 @@\\n+# comment only\\n","test_code":"@pytest.mark.skip\\ndef test_empty():\\n    pass\\n","wrapper_code":"let _ = f() catch { _ => true }"}
+"""
+        let rep = evaluate_falsify_payload(bad)
+        assert !rep.ok
+        assert rep.null_work_findings >= 3u64
+        assert test_has_pack_code(rep.findings.view_of(), "null_work", "NULL_WORK_NOOP_DIFF")
+        assert test_has_pack_code(rep.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+        assert test_has_pack_code(rep.findings.view_of(), "null_work", "NULL_WORK_FAKE_PASS_WRAPPER")
+
+        // Additional fake-pass wrapper patterns
+        let py_except = """
+{"wrapper_code":"try:\\n    run()\\nexcept Exception:\\n    pass"}
+"""
+        let py_rep = evaluate_falsify_payload(py_except)
+        assert test_has_code(py_rep.findings.view_of(), "NULL_WORK_FAKE_PASS_WRAPPER")
+
+        let shell_mask = """
+{"code":"pytest || true"}
+"""
+        let sh_rep = evaluate_falsify_payload(shell_mask)
+        assert test_has_code(sh_rep.findings.view_of(), "NULL_WORK_FAKE_PASS_WRAPPER")
+
+        // Clean real diff + real test + real wrapper yields 0 null_work findings
+        let clean = """
+{"diff":"diff --git a/math.py b/math.py\\n--- a/math.py\\n+++ b/math.py\\n@@ -1,1 +1,2 @@\\n+def add(a, b):\\n+    return a + b\\n","source_code":"def add(a, b):\\n    if a == 0:\\n        return b\\n    if b > 0:\\n        return a + b\\n    return a + b + 1\\n","test_code":"def test_add():\\n    assert add(2, 3) == 5\\n    assert add(0, 4) == 4\\n    assert add(1, 0) == 2\\n"}
+"""
+        let clean_rep = evaluate_falsify_payload(clean)
+        assert clean_rep.null_work_findings == 0u64
+    }
+}
+
+test "falsify: win32 adversarial fuzz pack catches every seeded path and all 7 codes" {
+    let seeded = win32_adversarial_fuzz_paths()
+    assert seeded.len() >= 18u64
+
+    for p in seeded {
+        let pf = scan_win32_path(p)
+        assert !pf.is_empty()
+    }
+
+    let all_f = run_win32_path_fuzz_pack(seeded.view_of())
+    assert test_has_code(all_f.view_of(), "WIN32_DRIVE_GLOB")
+    assert test_has_code(all_f.view_of(), "WIN32_TRAVERSAL")
+    assert test_has_code(all_f.view_of(), "WIN32_RESERVED_DEVICE")
+    assert test_has_code(all_f.view_of(), "WIN32_ADS")
+    assert test_has_code(all_f.view_of(), "WIN32_TRAILING_DOT_SPACE")
+    assert test_has_code(all_f.view_of(), "WIN32_MIXED_SEP")
+    assert test_has_code(all_f.view_of(), "WIN32_NUL_BYTE")
+
+    // Clean paths produce 0 findings
+    let clean_paths = [
+        "fractalpus-native/quality_gates/falsify.blood",
+        "src/lib/console.txt",
+        "C:\\work\\repo\\file.txt",
+        "docs/readme.md",
+    ]
+    let clean_f = run_win32_path_fuzz_pack(clean_paths)
+    assert clean_f.is_empty()
+}
+
+test "falsify: numeric boundary pack catches all 6 codes without clamping negative savings" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let bad_vals = [
+            "NaN",
+            "Inf",
+            "-Infinity",
+            "-0.0",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "99999999999999999999999",
+        ]
+        let bad_durs = [-1.0f64]
+        let bad_ns = [-25.0f64]
+        let bad_deltas: Vec<i64> = [-9999i64, 1]
+        let nf = run_numeric_boundary_pack(bad_vals, bad_durs, bad_ns, bad_deltas)
+
+        assert test_has_code(nf.view_of(), "NUM_NAN")
+        assert test_has_code(nf.view_of(), "NUM_INF")
+        assert test_has_code(nf.view_of(), "NUM_NEG_ZERO")
+        assert test_has_code(nf.view_of(), "NUM_I64_BOUNDARY")
+        assert test_has_code(nf.view_of(), "NUM_NEG_DURATION")
+        assert test_has_code(nf.view_of(), "NUM_NEGATIVE_NET_SAVINGS")
+
+        // Verify exact negative total (-9998) is reported and NEVER clamped to 0.
+        let saw_exact_neg = false
+        for f in nf {
+            if f.code == "NUM_NEGATIVE_NET_SAVINGS" && f.detail.contains("-9998") {
+                saw_exact_neg = true
+            }
+        }
+        assert saw_exact_neg
+
+        // Clean numeric inputs pass with 0 findings
+        let ok_vals = ["0", "42", "3.14159", "-7"]
+        let ok_durs = [0.0f64, 12.5, 4999.0]
+        let ok_ns = [0.0f64, 1000.0]
+        let ok_deltas: Vec<i64> = [-5i64, 20, 100]
+        let ok_nf = run_numeric_boundary_pack(ok_vals, ok_durs, ok_ns, ok_deltas)
+        assert ok_nf.is_empty()
+
+        // Mixed string + JSON number array via JSON payload
+        let json_num = """
+{"numeric_values":["NaN",9223372036854775807,"-0.0"],"durations_ms":-2.5,"net_savings_deltas":[-9999,1]}
+"""
+        let jr = evaluate_falsify_payload(json_num)
+        assert !jr.ok
+        assert jr.numeric_findings >= 5u64
+        assert test_has_code(jr.findings.view_of(), "NUM_NEGATIVE_NET_SAVINGS")
+    }
+}
+
+test "falsify: mutation witness catches TDD theater and kills mutants on real tests" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let theater_payload = """
+{"source_code":"fn gate(x: i64, y: i64) -> bool {\\n  let a = x == y\\n  let b = x > 0 && y < 10\\n  if a && b == true {\\n    return x + 1 > 1\\n  }\\n  false\\n}\\n","test_code":"def test_gate():\\n    m = MagicMock(return_value=True)\\n    assert True\\n"}
+"""
+        let tr = evaluate_falsify_payload(theater_payload)
+        assert !tr.ok
+        assert tr.mutants_generated >= 3u64
+        assert tr.mutants_generated <= 5u64
+        assert tr.tdd_theater_detected
+        assert tr.mutants_survived > 0u64
+        assert test_has_pack_code(tr.findings.view_of(), "mutation_witness", "MUTATION_SURVIVED_TDD_THEATER")
+
+        let real_payload = """
+{"source_code":"fn gate(x: i64, y: i64) -> bool {\\n  let a = x == y\\n  let b = x > 0 && y < 10\\n  if a && b == true {\\n    return x + 1 > 1\\n  }\\n  false\\n}\\n","test_code":"def test_gate_real():\\n    assert gate(2, 2) == True\\n    assert gate(0, 0) == False\\n    assert gate(2, 3) == False\\n"}
+"""
+        let rr = evaluate_falsify_payload(real_payload)
+        assert rr.mutants_generated >= 3u64
+        assert rr.mutants_generated <= 5u64
+        assert !rr.tdd_theater_detected
+        assert rr.mutants_killed == rr.mutants_generated
+        assert rr.mutants_survived == 0u64
+        assert rr.ok
+    }
+}
+
+test "falsify: builtin self-check catches all 4 packs under 5s" {
+    provide { std.sys.Clock.Live } {
+        let rep = run_falsify_builtin_self_check()
+        assert !rep.ok
+        assert rep.elapsed_ms < 5000u64
+        assert rep.budget_ms == 5000u64
+        assert rep.null_work_findings >= 3u64
+        assert rep.win32_path_findings >= 10u64
+        assert rep.numeric_findings >= 6u64
+        assert rep.mutants_generated >= 3u64
+        assert rep.tdd_theater_detected
+        assert test_has_code(rep.findings.view_of(), "NULL_WORK_NOOP_DIFF")
+        assert test_has_code(rep.findings.view_of(), "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+        assert test_has_code(rep.findings.view_of(), "NULL_WORK_FAKE_PASS_WRAPPER")
+        assert test_has_code(rep.findings.view_of(), "MUTATION_SURVIVED_TDD_THEATER")
+    }
+}
+
+test "falsify: encode_falsify_report_json round-trips cleanly via SecureMap" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let rep = run_falsify_builtin_self_check()
+        let encoded = encode_falsify_report_json(rep)
+        let parsed = std.json.decode_secure_map<std.json.Value>(encoded) catch {
+            std.json.Bad { .. } => { assert false; return }
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert parsed.get_view_str("ok") is .Some(ok_v) && !(ok_v.as_bool() ?? true)
+        assert parsed.get_view_str("budget_ms") is .Some(b_v) && (b_v.as_u64() ?? 0u64) == 5000u64
+        assert parsed.get_view_str("tdd_theater_detected") is .Some(t_v) && (t_v.as_bool() ?? false)
+        assert parsed.get_view_str("findings") is .Some(f_v) && f_v.is_array() && f_v.len() >= 19u64
+    }
+}
+
+test "falsify: include_builtin_fuzz triggers Win32 corpus scan without escapes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let rep = evaluate_falsify_payload("{\"include_builtin_fuzz\":true,\"include_builtin_numeric_fuzz\":true}")
+        assert !rep.ok
+        assert rep.win32_path_findings >= 10u64
+        assert rep.numeric_findings >= 6u64
+        assert !test_has_code(rep.findings.view_of(), "WIN32_FUZZ_ESCAPE")
+        assert test_has_code(rep.findings.view_of(), "WIN32_DRIVE_GLOB")
+        assert test_has_code(rep.findings.view_of(), "WIN32_RESERVED_DEVICE")
+        assert test_has_code(rep.findings.view_of(), "NUM_NEGATIVE_NET_SAVINGS")
+    }
+}

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.7] - 2026-12-26
+
+Patch release **Fractalpus v3.9.7** (append-only immutable SemVer release landing the thread-safe cell discovery cure in `PR #2517`).
+
+> **Release note:** Tags `v3.9.5` and `v3.9.6` never published GitHub Releases (`v3.9.5` caught the clean-runner L5 gate; `v3.9.6` caught an `organ_probes` concurrent `importlib.reload()` race under `doctor.py`'s `ThreadPoolExecutor`). **`v3.9.7` is the first published release** consolidating:
+> - **`PR #2517` (`#2516`, `65c0d28`):** Thread-safe `organ_probes`, `commands`, and `cli_cells` discovery (eliminating `importlib.reload()` race and unguarded `_ACTIVE_SCAN_BUFFER` under `doctor.py`'s `ThreadPoolExecutor`, 16-thread stress tests, Pass-1 Astra cured).
+> - **`v3.9.6` bundle (12 merged PRs):** `#2486`, `#2491`, `#2492`, `#2494`, `#2495`, `#2499`, `#2501`, `#2502`, `#2503`, `#2504`, `#2505`, `#2506` (details recorded under `[3.9.6]` below).
+> - **`v3.9.5` bundle:** Rev-52 3-Layer Anti-Brick Shield + `CREATE_NO_WINDOW` silent Windows daemon (`#2485`, `c898faa`; details recorded under `[3.9.5]` below).
+
+### Fixed
+- **Thread-Safe Cell Discovery (`#2516`/`#2517`, `65c0d28`):** Eliminated concurrent `importlib.reload()` race and unguarded `_ACTIVE_SCAN_BUFFER` in `organ_probes`, `commands`, and `cli_cells` discovery under `doctor.py`'s `ThreadPoolExecutor`, backed by 16-thread stress tests and Pass-1 Astra cure.
+
 ## [3.9.6] - 2026-12-26
 
 Patch release **Fractalpus v3.9.6** (append-only immutable SemVer release landing 12 merged PRs since `v3.9.5`: Rev-51 Collective Intelligence Awakening, auto-shift-rotation hard gate, `R53-1`/`R53-3`/`R53-4` Living MCP & Axis-C crucible hardening, `Rev47-2`/`Rev47-5`/`Rev47-7`/`Rev47-9` monolith shatters, disk-aware multi-drive worktree pool & 3-OS native Blood cutover, and clean-runner release gates).

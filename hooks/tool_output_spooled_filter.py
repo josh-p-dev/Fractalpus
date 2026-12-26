@@ -400,6 +400,14 @@ def _load_raw_jev_overlay(
             jev_raw["host_supports_output_replacement"], bool
         ):
             merged["host_supports_output_replacement"] = jev_raw["host_supports_output_replacement"]
+        if "host_replacement_acknowledged" in jev_raw and isinstance(
+            jev_raw["host_replacement_acknowledged"], bool
+        ):
+            merged["host_replacement_acknowledged"] = jev_raw["host_replacement_acknowledged"]
+        elif "host_acknowledged_replacement" in jev_raw and isinstance(
+            jev_raw["host_acknowledged_replacement"], bool
+        ):
+            merged["host_replacement_acknowledged"] = jev_raw["host_acknowledged_replacement"]
         if "allow_unreplaced_spool_jev" in jev_raw and isinstance(
             jev_raw["allow_unreplaced_spool_jev"], bool
         ):
@@ -505,6 +513,15 @@ def _resolve_live_filter_settings(
     else:
         host_supports_output_replacement = False
 
+    if isinstance(raw_overlay.get("host_replacement_acknowledged"), bool):
+        host_replacement_acknowledged = raw_overlay["host_replacement_acknowledged"]
+    elif isinstance(jev_cfg.get("host_replacement_acknowledged"), bool):
+        host_replacement_acknowledged = jev_cfg["host_replacement_acknowledged"]
+    elif isinstance(jev_cfg.get("host_acknowledged_replacement"), bool):
+        host_replacement_acknowledged = jev_cfg["host_acknowledged_replacement"]
+    else:
+        host_replacement_acknowledged = False
+
     if isinstance(raw_overlay.get("allow_unreplaced_spool_jev"), bool):
         allow_unreplaced_spool_jev = raw_overlay["allow_unreplaced_spool_jev"]
     elif isinstance(jev_cfg.get("allow_unreplaced_spool_jev"), bool):
@@ -584,6 +601,7 @@ def _resolve_live_filter_settings(
         "live": live,
         "hook_enabled": hook_enabled,
         "host_supports_output_replacement": host_supports_output_replacement,
+        "host_replacement_acknowledged": host_replacement_acknowledged,
         "allow_unreplaced_spool_jev": allow_unreplaced_spool_jev,
         "budget": budget,
         "model": model,
@@ -934,6 +952,7 @@ def filter_tool_output(
     log_ledger: bool = True,
     reason: str | None = None,
     host_supports_output_replacement: bool = False,
+    host_replacement_acknowledged: bool = False,
 ) -> dict[str, Any]:
     """Filter oversized tool output into a lossless spool + compact receipt card."""
     resolved_spool_dir = Path(spool_dir) if spool_dir is not None else _resolve_default_spool_dir()
@@ -997,7 +1016,7 @@ def filter_tool_output(
             cached_out["dedup_skipped"] = True
             cached_out["spooled"] = True
             cached_out["jev_calls"] = 0
-            cached_out["host_replaced"] = bool(host_supports_output_replacement)
+            cached_out["host_replaced"] = False
             cached_out["bytes_saved_verified"] = 0
             cached_out["llm_used"] = False
             cached_out.setdefault("spool_path", str(spool_path))
@@ -1109,7 +1128,7 @@ def filter_tool_output(
         failure_reasons=keep.get("failure_reasons") or (),
     )
     card_bytes = len(card.encode("utf-8"))
-    host_replaced = bool(host_supports_output_replacement)
+    host_replaced = bool(host_supports_output_replacement and host_replacement_acknowledged)
     jev_calls = 1 if keep.get("source") == "jev" else 0
     bytes_saved_verified = max(0, original_bytes - card_bytes) if host_replaced else 0
 
@@ -1264,6 +1283,14 @@ def handle_post_tool_use(
             or _is_plugin_install_dir(effective_ledger_path.parent)
         ):
             return None
+        payload_ack = payload.get("host_replacement_acknowledged")
+        if not isinstance(payload_ack, bool):
+            payload_ack = payload.get("host_acknowledged_replacement")
+        host_replacement_acknowledged = (
+            payload_ack
+            if isinstance(payload_ack, bool)
+            else bool(settings.get("host_replacement_acknowledged", False))
+        )
         return filter_tool_output(
             raw_text,
             threshold_bytes=effective_threshold,
@@ -1277,6 +1304,7 @@ def handle_post_tool_use(
             host_supports_output_replacement=bool(
                 settings.get("host_supports_output_replacement", False)
             ),
+            host_replacement_acknowledged=host_replacement_acknowledged,
         )
     except Exception as exc:
         print(

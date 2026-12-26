@@ -336,12 +336,10 @@ def test_codex_hooks_json_static_schema_parity() -> None:
                     symbol_events["post"] = cmd
 
     expected_codex_hooks = set(_discover_non_private_hooks()) - DISPATCHER_HOOKS - DELEGATED_HOOKS
-    # wire_lexicon_guard.py was composted from hooks/ in Rev-57; allow legacy template entry until pruned.
-    composted_legacy = frozenset({"wire_lexicon_guard.py"})
-    assert (registered - composted_legacy) == expected_codex_hooks, (
+    assert registered == expected_codex_hooks, (
         f"codex_hooks.json registered set mismatch.\n"
         f"  missing={sorted(expected_codex_hooks - registered)}\n"
-        f"  extra={sorted((registered - composted_legacy) - expected_codex_hooks)}"
+        f"  extra={sorted(registered - expected_codex_hooks)}"
     )
     assert {"pre", "post"}.issubset(symbol_events), (
         f"codex_hooks.json must wire symbol_guard_hook.py with both --event pre and --event post: {symbol_events}"
@@ -407,7 +405,7 @@ def test_codex_run_hook_fails_closed_on_missing_guard_hook(tmp_path: Path) -> No
     assert "guard_universal_safety.py" in mod.FAIL_CLOSED_HOOKS
     assert "fractal_topology_guard.py" in mod.FAIL_CLOSED_HOOKS
     assert "shift_staleness_guard.py" in mod.FAIL_CLOSED_HOOKS
-    assert "wire_lexicon_guard.py" in mod.FAIL_CLOSED_HOOKS
+    assert "wire_lexicon_guard.py" not in mod.FAIL_CLOSED_HOOKS
 
 
 # ---------------------------------------------------------------------------

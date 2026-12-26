@@ -1004,16 +1004,26 @@ def build_epistemic_turn0_hint(
     radar_path = ops_dir / "capability_radar.jsonl"
     cache_path = ops_dir / "arrival_tablets_cache.json"
 
-    # Fast synchronous path: when valid cache exists and radar is absent, return in <1ms without thread overhead.
-    if cache_path.is_file() and not radar_path.is_file():
-        cached_lines = _read_arrival_tablets_cache(ops_dir, max_bytes=4096, max_chars=max_chars)
-        if cached_lines is not None:
-            if not cached_lines:
-                return ""
-            block = "\n".join(cached_lines)
-            if len(block) > max_chars:
-                block = block[: max(0, max_chars - 3)].rstrip() + "..."
-            return block
+    # Fast synchronous path: when arrival_tablets_cache.json exists (<=16KB) and radar is absent,
+    # read and parse directly on the main thread (zero threading.Thread spawn) in <1ms.
+    has_radar = radar_path.is_file()
+    if not has_radar:
+        try:
+            cache_stat = cache_path.stat()
+            cache_ok_size = cache_stat.st_size <= _ARRIVAL_TABLETS_CACHE_MAX_FILE_BYTES
+        except OSError:
+            cache_ok_size = False
+        if cache_ok_size:
+            cached_lines = _read_arrival_tablets_cache(ops_dir, max_bytes=4096, max_chars=max_chars)
+            if cached_lines is not None:
+                if not cached_lines:
+                    return ""
+                block = "\n".join(cached_lines)
+                if len(block) > max_chars:
+                    block = block[: max(0, max_chars - 3)].rstrip() + "..."
+                return block
+        if not scan_tablets:
+            return ""
 
     hint = ""
 

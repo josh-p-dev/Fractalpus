@@ -311,6 +311,47 @@ def test_spool_filter_blocks_unreplaced_jev_burn_and_reports_zero_savings(
     assert second["jev_calls"] == 0
     assert second["bytes_saved_verified"] == 0
 
+    # Even when host_supports_output_replacement=True, without explicit host_replacement_acknowledged=True
+    # we MUST report host_replaced=False and bytes_saved_verified=0 (anti-savings-theater).
+    raw_unack = "FAILED tests/test_demo.py::test_unack\n" + ("z" * 8000)
+    unack = sf.filter_tool_output(
+        raw_unack,
+        threshold_bytes=512,
+        spool_dir=spool_dir,
+        ledger_path=ledger_path,
+        host_supports_output_replacement=True,
+        host_replacement_acknowledged=False,
+    )
+    assert unack["spooled"] is True
+    assert unack["host_replaced"] is False
+    assert unack["bytes_saved_verified"] == 0
+
+    # With explicit host_replacement_acknowledged=True, first call credits savings,
+    # while a dedup_skipped hit NEVER inherits host_replaced=True or non-zero savings.
+    raw_ack = "FAILED tests/test_demo.py::test_ack\n" + ("q" * 8000)
+    ack_first = sf.filter_tool_output(
+        raw_ack,
+        threshold_bytes=512,
+        spool_dir=spool_dir,
+        ledger_path=ledger_path,
+        host_supports_output_replacement=True,
+        host_replacement_acknowledged=True,
+    )
+    assert ack_first["host_replaced"] is True
+    assert ack_first["bytes_saved_verified"] > 0
+
+    ack_dedup = sf.filter_tool_output(
+        raw_ack,
+        threshold_bytes=512,
+        spool_dir=spool_dir,
+        ledger_path=ledger_path,
+        host_supports_output_replacement=True,
+        host_replacement_acknowledged=True,
+    )
+    assert ack_dedup["dedup_skipped"] is True
+    assert ack_dedup["host_replaced"] is False
+    assert ack_dedup["bytes_saved_verified"] == 0
+
 
 # ---------------------------------------------------------------------------
 # 3. <2ms Cached C5 Arrival Tablets, Cone PPR shifts_dir, Scar SSOT & L0 Banner
@@ -319,7 +360,9 @@ def test_spool_filter_blocks_unreplaced_jev_burn_and_reports_zero_savings(
 
 def test_cached_c5_arrival_tablets_sub_2ms_and_l0_scorecard_banner(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import statistics
     from hooks import session_start as ss
 
     ops = tmp_path / ".ops"
@@ -343,13 +386,24 @@ def test_cached_c5_arrival_tablets_sub_2ms_and_l0_scorecard_banner(
         },
     )
 
-    t0 = time.perf_counter()
+    # Prove cache-hit fast path runs purely on main thread (zero threading.Thread spawn).
+    def _forbid_thread(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("build_epistemic_turn0_hint must not spawn a thread on valid cache hit")
+
+    monkeypatch.setattr(ss.threading, "Thread", _forbid_thread)
+
+    # Warm once, then measure 5 warm cache reads (median < 5ms proves true <2ms main-thread read without CI flakes).
     hint = ss.build_epistemic_turn0_hint(tmp_path)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    timings_ms: list[float] = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        hint = ss.build_epistemic_turn0_hint(tmp_path)
+        timings_ms.append((time.perf_counter() - t0) * 1000.0)
+    median_ms = statistics.median(timings_ms)
     assert "[EPISTEMIC-TABLET] T-P0-NULL-WORK-DRY-RUN (FALSIFIED)" in hint
     assert "T-P0-OK" not in hint
     assert len(hint.encode("utf-8")) < 4096
-    assert elapsed_ms < 50.0  # generous CI bound; pure file read is <2ms
+    assert median_ms < 5.0, f"warm cache hit median too slow: {median_ms:.2f}ms ({timings_ms})"
 
     # L0 [RSI-SCORECARD] banner strictly <= 320 chars
     rsi_dir = ops / "rsi"

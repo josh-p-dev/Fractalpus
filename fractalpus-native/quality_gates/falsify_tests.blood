@@ -1,0 +1,533 @@
+namespace fractalpus_quality_gates
+
+// Pure-native Blood end-to-end integration tests for the `falsify` CLI subcommand
+// and Astra-to-Graveyard Witness Compiler + Replay with real TempDir filesystem round-trips.
+
+priv struct FtCliRun {
+    code: u8
+    out: str
+}
+
+priv fn ft_run_cli(args: [str], stdin_text: str) -> FtCliRun needs { std.sys.Clock, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(stdin_text)
+        let code = run_cli_args(args)
+        let out = std.sys.Stdio.Capture.stdout_text() catch {
+            std.Malformed { .. } => {
+                assert false
+                "{\"ok\":false,\"error\":\"invalid_utf8_stdout\"}"
+            }
+        }
+        FtCliRun { code: code, out: out }
+    }
+}
+
+priv fn ft_parse_root(raw: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    let trimmed = raw.trim()
+    let parsed = std.json.decode_secure_map<std.json.Value>(trimmed) catch {
+        std.json.Bad { .. } => return .None
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(parsed)
+}
+
+priv fn ft_get_bool(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<bool> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn ft_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    let .Some(s) = v.as_str_view() else { return .None }
+    .Some(s.to_owned())
+}
+
+priv fn ft_get_u64(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<u64> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    if v is .Number { .. } {
+        let raw = v.encode()
+        let parsed = std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        return .Some(parsed)
+    }
+    .None
+}
+
+priv fn ft_val_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn ft_val_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v is .Number { .. } {
+        let raw = v.encode()
+        let parsed = std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        return .Some(parsed)
+    }
+    .None
+}
+
+priv fn ft_val_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    let .Some(s) = v.as_str_view() else { return .None }
+    .Some(s.to_owned())
+}
+
+priv fn ft_has_code(falsify_obj: std.json.Value, expected: str) -> bool {
+    let .Some(list) = falsify_obj.get_view("findings") else { return false }
+    if !list.is_array() { return false }
+    for i in 0u64..list.len() {
+        if list.at_view(i) is .Some(item) {
+            if ft_val_str(item, "code") == .Some(expected.clone()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ft_has_code_detail(falsify_obj: std.json.Value, expected: str, needle: str) -> bool {
+    let .Some(list) = falsify_obj.get_view("findings") else { return false }
+    if !list.is_array() { return false }
+    for i in 0u64..list.len() {
+        if list.at_view(i) is .Some(item) {
+            if ft_val_str(item, "code") == .Some(expected.clone()) {
+                if ft_val_str(item, "detail") is .Some(d) {
+                    if d.contains(needle) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ft_build_witness_payload(
+    graveyard_jsonl: str,
+    witnesses_jsonl: str,
+    astra_receipts_jsonl: str,
+    target_path: str,
+    target_content: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + graveyard_jsonl.len() + witnesses_jsonl.len() + astra_receipts_jsonl.len() + target_content.len())
+    out.push_str("{\"target_path\":")
+    std.json.push_str(mut out, target_path)
+    out.push_str(",\"target_content\":")
+    std.json.push_str(mut out, target_content)
+    if !graveyard_jsonl.is_empty() {
+        out.push_str(",\"graveyard_jsonl\":")
+        std.json.push_str(mut out, graveyard_jsonl)
+    }
+    if !witnesses_jsonl.is_empty() {
+        out.push_str(",\"witnesses_jsonl\":")
+        std.json.push_str(mut out, witnesses_jsonl)
+    }
+    if !astra_receipts_jsonl.is_empty() {
+        out.push_str(",\"astra_receipts_jsonl\":")
+        std.json.push_str(mut out, astra_receipts_jsonl)
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+test "falsify cli: built-in self-check fires all 4 packs under 5s budget" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let res = ft_run_cli(["falsify", "--repo", ".", "--json"], "")
+        assert res.code == 0u8
+        let .Some(root) = ft_parse_root(res.out) else { assert false; return }
+        assert ft_get_bool(root, "ok") == .Some(true)
+        assert ft_get_bool(root, "self_check") == .Some(true)
+        assert ft_get_str(root, "repo") == .Some(".")
+        let elapsed = ft_get_u64(root, "elapsed_ms") ?? 99999u64
+        assert elapsed < 5000u64
+        assert ft_get_u64(root, "budget_ms") == .Some(5000u64)
+        assert ft_get_u64(root, "purged_spam_count") == .Some(0u64)
+        assert ft_get_str(root, "updated_witnesses_jsonl") == .Some("")
+
+        let .Some(falsify_obj) = root.get_view_str("falsify") else { assert false; return }
+        assert (ft_val_u64(falsify_obj, "null_work_findings") ?? 0u64) > 0u64
+        assert (ft_val_u64(falsify_obj, "win32_path_findings") ?? 0u64) > 0u64
+        assert (ft_val_u64(falsify_obj, "numeric_findings") ?? 0u64) > 0u64
+        assert (ft_val_u64(falsify_obj, "mutants_generated") ?? 0u64) >= 3u64
+        assert ft_val_bool(falsify_obj, "tdd_theater_detected") == .Some(true)
+        assert !ft_has_code(falsify_obj, "WIN32_FUZZ_ESCAPE")
+    }
+}
+
+test "falsify cli: flag variants, error paths, and dispatch_cli_subcommand" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        // --repo=.
+        let r_eq = ft_run_cli(["falsify", "--repo=."], "")
+        assert r_eq.code == 0u8
+        let .Some(m_eq) = ft_parse_root(r_eq.out) else { assert false; return }
+        assert ft_get_bool(m_eq, "ok") == .Some(true)
+        assert ft_get_str(m_eq, "repo") == .Some(".")
+
+        // --json before --repo
+        let r_ord = ft_run_cli(["falsify", "--json", "--repo", "my-repo"], "")
+        assert r_ord.code == 0u8
+        let .Some(m_ord) = ft_parse_root(r_ord.out) else { assert false; return }
+        assert ft_get_bool(m_ord, "ok") == .Some(true)
+        assert ft_get_str(m_ord, "repo") == .Some("my-repo")
+
+        // Missing --repo value
+        let r_miss = ft_run_cli(["falsify", "--repo"], "")
+        assert r_miss.code == 1u8
+        let .Some(m_miss) = ft_parse_root(r_miss.out) else { assert false; return }
+        assert ft_get_bool(m_miss, "ok") == .Some(false)
+        assert ft_get_str(m_miss, "error") == .Some("invalid_args")
+
+        // Unknown flag --bogus
+        let r_bogus = ft_run_cli(["falsify", "--bogus"], "")
+        assert r_bogus.code == 1u8
+        let .Some(m_bogus) = ft_parse_root(r_bogus.out) else { assert false; return }
+        assert ft_get_bool(m_bogus, "ok") == .Some(false)
+        assert ft_get_str(m_bogus, "error") == .Some("invalid_args")
+
+        // Extra positional arg
+        let r_pos = ft_run_cli(["falsify", "extra-pos"], "")
+        assert r_pos.code == 1u8
+        let .Some(m_pos) = ft_parse_root(r_pos.out) else { assert false; return }
+        assert ft_get_bool(m_pos, "ok") == .Some(false)
+        assert ft_get_str(m_pos, "error") == .Some("invalid_args")
+
+        // Malformed JSON
+        let r_bad = ft_run_cli(["falsify", "--json"], "{bad")
+        assert r_bad.code == 1u8
+        let .Some(m_bad) = ft_parse_root(r_bad.out) else { assert false; return }
+        assert ft_get_bool(m_bad, "ok") == .Some(false)
+        assert ft_get_str(m_bad, "error") == .Some("invalid_json")
+        assert ft_get_u64(m_bad, "budget_ms") == .Some(5000u64)
+
+        // Non-object JSON array
+        let r_arr = ft_run_cli(["falsify", "--json"], "[1,2]")
+        assert r_arr.code == 1u8
+        let .Some(m_arr) = ft_parse_root(r_arr.out) else { assert false; return }
+        assert ft_get_bool(m_arr, "ok") == .Some(false)
+        assert ft_get_str(m_arr, "error") == .Some("invalid_json")
+
+        // Direct dispatch_cli_subcommand("falsify", "") fails closed without Clock.
+        let direct = dispatch_cli_subcommand("falsify", "")
+        let .Some(m_dir) = ft_parse_root(direct) else { assert false; return }
+        assert ft_get_bool(m_dir, "ok") == .Some(false)
+        assert ft_get_str(m_dir, "error") == .Some("clock_required")
+
+        // Direct run_falsify_cli_payload self-check succeeds when Clock is provided.
+        let payload_self = run_falsify_cli_payload("", "direct-repo")
+        let .Some(m_ps) = ft_parse_root(payload_self) else { assert false; return }
+        assert ft_get_bool(m_ps, "ok") == .Some(true)
+        assert ft_get_bool(m_ps, "self_check") == .Some(true)
+        assert ft_get_str(m_ps, "repo") == .Some("direct-repo")
+    }
+}
+
+test "falsify cli: seeded null-work payload exits 1 with all 3 codes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let payload = """
+{"diff":"diff --git a/a.py b/a.py\\n--- a/a.py\\n+++ b/a.py\\n@@ -1,1 +1,2 @@\\n+# comment only\\n","test_code":"@pytest.mark.skip\\ndef test_empty():\\n    pass\\n","wrapper_code":"let _ = f() catch { _ => true }"}
+"""
+        let res = ft_run_cli(["falsify", "--repo", ".", "--json"], payload)
+        assert res.code == 1u8
+        let .Some(root) = ft_parse_root(res.out) else { assert false; return }
+        assert ft_get_bool(root, "ok") == .Some(false)
+        assert ft_get_bool(root, "self_check") == .Some(false)
+        assert (ft_get_u64(root, "elapsed_ms") ?? 99999u64) < 5000u64
+
+        let .Some(falsify_obj) = root.get_view_str("falsify") else { assert false; return }
+        assert ft_has_code(falsify_obj, "NULL_WORK_NOOP_DIFF")
+        assert ft_has_code(falsify_obj, "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+        assert ft_has_code(falsify_obj, "NULL_WORK_FAKE_PASS_WRAPPER")
+    }
+}
+
+test "falsify cli: seeded Win32 ADS and adversarial paths exit 1 with all 7 codes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let payload = """
+{"paths":["report:old","C:/**","..","CON","NUL","foo.","foo ","a/b\\\\c","foo\\u0000bar","foo%00bar"]}
+"""
+        let res = ft_run_cli(["falsify", "--repo", ".", "--json"], payload)
+        assert res.code == 1u8
+        let .Some(root) = ft_parse_root(res.out) else { assert false; return }
+        assert ft_get_bool(root, "ok") == .Some(false)
+        assert (ft_get_u64(root, "elapsed_ms") ?? 99999u64) < 5000u64
+
+        let .Some(falsify_obj) = root.get_view_str("falsify") else { assert false; return }
+        assert ft_has_code(falsify_obj, "WIN32_ADS")
+        assert ft_has_code(falsify_obj, "WIN32_DRIVE_GLOB")
+        assert ft_has_code(falsify_obj, "WIN32_TRAVERSAL")
+        assert ft_has_code(falsify_obj, "WIN32_RESERVED_DEVICE")
+        assert ft_has_code(falsify_obj, "WIN32_TRAILING_DOT_SPACE")
+        assert ft_has_code(falsify_obj, "WIN32_MIXED_SEP")
+        assert ft_has_code(falsify_obj, "WIN32_NUL_BYTE")
+    }
+}
+
+test "falsify cli: seeded numeric boundary payload exits 1 and preserves -9998" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let payload = """
+{"numeric_values":["NaN","Inf","-Inf","-0.0","9223372036854775807","-9223372036854775808"],"durations_ms":-1.5,"net_savings_deltas":[-9999,1]}
+"""
+        let res = ft_run_cli(["falsify", "--repo", ".", "--json"], payload)
+        assert res.code == 1u8
+        let .Some(root) = ft_parse_root(res.out) else { assert false; return }
+        assert ft_get_bool(root, "ok") == .Some(false)
+        assert (ft_get_u64(root, "elapsed_ms") ?? 99999u64) < 5000u64
+
+        let .Some(falsify_obj) = root.get_view_str("falsify") else { assert false; return }
+        assert ft_has_code(falsify_obj, "NUM_NAN")
+        assert ft_has_code(falsify_obj, "NUM_INF")
+        assert ft_has_code(falsify_obj, "NUM_NEG_ZERO")
+        assert ft_has_code(falsify_obj, "NUM_I64_BOUNDARY")
+        assert ft_has_code(falsify_obj, "NUM_NEG_DURATION")
+        assert ft_has_code_detail(falsify_obj, "NUM_NEGATIVE_NET_SAVINGS", "-9998")
+    }
+}
+
+test "falsify cli: seeded mock-tautology mutant catches TDD theater" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let payload = """
+{"source_code":"fn gate(x: i64, y: i64) -> bool {\\n  let a = x == y\\n  let b = x > 0 && y < 10\\n  if a && b == true {\\n    return x + 1 > 1\\n  }\\n  false\\n}\\n","test_code":"def test_gate():\\n    m = MagicMock(return_value=True)\\n    assert True\\n"}
+"""
+        let res = ft_run_cli(["falsify", "--repo", ".", "--json"], payload)
+        assert res.code == 1u8
+        let .Some(root) = ft_parse_root(res.out) else { assert false; return }
+        assert ft_get_bool(root, "ok") == .Some(false)
+        assert (ft_get_u64(root, "elapsed_ms") ?? 99999u64) < 5000u64
+
+        let .Some(falsify_obj) = root.get_view_str("falsify") else { assert false; return }
+        assert ft_val_bool(falsify_obj, "tdd_theater_detected") == .Some(true)
+        assert (ft_val_u64(falsify_obj, "mutants_generated") ?? 0u64) >= 3u64
+        assert (ft_val_u64(falsify_obj, "mutants_survived") ?? 0u64) > 0u64
+        assert ft_has_code(falsify_obj, "MUTATION_SURVIVED_TDD_THEATER")
+    }
+}
+
+test "falsify cli: combined 4-pack adversarial payload finishes under 5s" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let payload = """
+{"diff":"diff --git a/g.py b/g.py\\n--- a/g.py\\n+++ b/g.py\\n@@ -1,1 +1,2 @@\\n+# no-op comment\\n","source_code":"fn gate(x: i64, y: i64) -> bool {\\n  let a = x == y\\n  let b = x > 0 && y < 10\\n  if a && b == true {\\n    return x + 1 > 1\\n  }\\n  false\\n}\\n","test_code":"def test_gate():\\n    m = MagicMock(return_value=True)\\n    assert True\\n","wrapper_code":"try:\\n    run()\\nexcept Exception:\\n    pass","paths":["report:old","C:/**","CON","a/b\\\\c","foo%00bar"],"numeric_values":["NaN","Inf","-0.0","9223372036854775807"],"durations_ms":-5.0,"net_savings_deltas":[-9999,1]}
+"""
+        let res = ft_run_cli(["falsify", "--repo", ".", "--json"], payload)
+        assert res.code == 1u8
+        let .Some(root) = ft_parse_root(res.out) else { assert false; return }
+        assert ft_get_bool(root, "ok") == .Some(false)
+        assert (ft_get_u64(root, "elapsed_ms") ?? 99999u64) < 5000u64
+
+        let .Some(falsify_obj) = root.get_view_str("falsify") else { assert false; return }
+        assert (ft_val_u64(falsify_obj, "null_work_findings") ?? 0u64) > 0u64
+        assert (ft_val_u64(falsify_obj, "win32_path_findings") ?? 0u64) > 0u64
+        assert (ft_val_u64(falsify_obj, "numeric_findings") ?? 0u64) > 0u64
+        assert ft_val_bool(falsify_obj, "tdd_theater_detected") == .Some(true)
+    }
+}
+
+test "falsify cli: astra-to-graveyard witness round-trip persists in TempDir" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("bb4b-witness-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let tmp_path = tmp.path()
+        let ops_dir = tmp.join(".ops") catch {
+            std.sys.IoError { .. } => {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+        }
+        let witness_path = tmp.join(".ops/graveyard_witnesses.jsonl") catch {
+            std.sys.IoError { .. } => {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+        }
+        let mkdir_ok = try {
+            std.sys.Fs.create_dir(ops_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mkdir_ok {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        // Seed graveyard file with a zero-catch sleep_autophagy spam line.
+        let initial_graveyard = "{\"source\":\"sleep_autophagy\",\"severity\":\"P0\",\"pattern\":\"spam_noise\",\"prevented_count\":0,\"replay_count\":3,\"active\":true}\n"
+        let wrote_seed = try {
+            std.sys.write_text(witness_path, initial_graveyard)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote_seed {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        let seed_from_disk = try {
+            std.sys.Fs.read_text_os(std.path.OsPath.from_str(witness_path))?
+        } catch {
+            std.sys.IoError { .. } => {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            std.Malformed { .. } => {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+        }
+
+        // Replay 1: CLEAN target + P0 astra_audit receipt + spam graveyard line from disk.
+        let astra_receipt = "{\"id\":\"astra-p0-1\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"title\":\"Forbidden bypass\",\"pattern\":\"BYPASS_GUARD_TOKEN\",\"kind\":\"substring\",\"target_glob\":\"src/**\"}\n"
+        let p1 = ft_build_witness_payload(
+            seed_from_disk,
+            "",
+            astra_receipt,
+            "src/clean.blood",
+            "fn ok() -> u64 { 42 }",
+        )
+        let r1 = ft_run_cli(["falsify", "--repo", tmp_path.clone(), "--json"], p1)
+        if r1.code != 0u8 {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        let .Some(root1) = ft_parse_root(r1.out) else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert ft_get_bool(root1, "ok") == .Some(true)
+        assert (ft_get_u64(root1, "purged_spam_count") ?? 0u64) >= 1u64
+        let .Some(wr1) = root1.get_view_str("witness_replay") else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert ft_val_u64(wr1, "total_caught") == .Some(0u64)
+        assert (ft_val_u64(wr1, "total_replayed") ?? 0u64) >= 1u64
+        let updated1 = ft_get_str(root1, "updated_witnesses_jsonl") ?? ""
+        assert updated1.contains("BYPASS_GUARD_TOKEN")
+        assert updated1.contains("\"prevented_count\":0")
+        assert updated1.contains("\"replay_count\":1")
+        assert !updated1.contains("sleep_autophagy")
+
+        let wrote_r1 = try {
+            std.sys.write_text(witness_path, updated1)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote_r1 {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        // Replay 2: Read persisted witnesses back from disk, replay MATCHING counterexample.
+        let disk_r1 = try {
+            std.sys.Fs.read_text_os(std.path.OsPath.from_str(witness_path))?
+        } catch {
+            std.sys.IoError { .. } => {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            std.Malformed { .. } => {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+        }
+        let p2 = ft_build_witness_payload(
+            "",
+            disk_r1,
+            "",
+            "src/regress.blood",
+            "fn regress() { let tag = \"BYPASS_GUARD_TOKEN\" }",
+        )
+        let r2 = ft_run_cli(["falsify", "--repo", tmp_path, "--json"], p2)
+        if r2.code != 1u8 {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        let .Some(root2) = ft_parse_root(r2.out) else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert ft_get_bool(root2, "ok") == .Some(false)
+        let .Some(wr2) = root2.get_view_str("witness_replay") else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert (ft_val_u64(wr2, "total_caught") ?? 0u64) >= 1u64
+        let updated2 = ft_get_str(root2, "updated_witnesses_jsonl") ?? ""
+        assert updated2.contains("\"prevented_count\":1")
+        assert updated2.contains("\"replay_count\":2")
+        assert r2.out.contains("\"new_prevented_count\":1")
+
+        let wrote_r2 = try {
+            std.sys.write_text(witness_path, updated2)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote_r2 {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+
+        let persisted = try {
+            std.sys.Fs.read_text_os(std.path.OsPath.from_str(witness_path))?
+        } catch {
+            std.sys.IoError { .. } => {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            std.Malformed { .. } => {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+        }
+        assert persisted.contains("\"prevented_count\":1")
+        assert persisted.contains("\"replay_count\":2")
+        assert !persisted.contains("sleep_autophagy")
+
+        tmp.close_quiet()
+    }
+}
+
+test "falsify cli: existing version and anti-sandbag subcommands remain intact" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let ver = ft_run_cli(["version"], "")
+        assert ver.code == 0u8
+        assert ver.out.contains("\"crate\":\"fractalpus_quality_gates\"")
+        assert ver.out.contains("\"version\":\"0.1.0\"")
+
+        let sb = ft_run_cli(
+            ["anti-sandbag"],
+            "{\"file_path\":\"src/ok.py\",\"content\":\"def run(items):\\n    return [i for i in items]\\n\"}",
+        )
+        assert sb.code == 0u8
+        assert sb.out.contains("\"passed\":true")
+        assert sb.out.contains("\"finding_count\":0")
+    }
+}

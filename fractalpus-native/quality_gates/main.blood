@@ -95,6 +95,12 @@ priv fn cli_is_invalid_json_output(subcmd: str, output: str) -> bool {
     if subcmd == "proof-causal" || subcmd == "all" {
         return cli_str_field_eq(report, "error", "invalid_json")
     }
+    if subcmd == "falsify" {
+        return cli_str_field_eq(report, "error", "invalid_json")
+            || cli_str_field_eq(report, "error", "invalid_args")
+            || cli_str_field_eq(report, "error", "invalid_stdin")
+            || cli_str_field_eq(report, "error", "clock_required")
+    }
     if subcmd == "elegance" {
         return cli_array_has_code(report, "issues", "invalid_json")
     }
@@ -117,7 +123,7 @@ priv fn cli_gate_output_ok(gate: str, gate_json: str) -> bool {
             && cli_true_field(interval, "covered")
             && cli_true_field(contamination, "clean")
     }
-    if gate == "proof-causal" || gate == "all" {
+    if gate == "proof-causal" || gate == "all" || gate == "falsify" {
         return cli_true_field(report, "ok")
     }
     cli_true_field(report, "passed")
@@ -259,6 +265,197 @@ pub fn run_all_gates_json_payload(raw_json: str) -> str needs { std.sys.Random }
     out.to_str() ?? "{\"ok\":false,\"error\":\"encode_failed\"}"
 }
 
+priv fn cli_map_get_str(root: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    let .Some(v) = root.get_view_str(key) else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn cli_falsify_elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns > start_ns {
+        (end_ns - start_ns) / 1000000u64
+    } else {
+        0u64
+    }
+}
+
+priv fn cli_falsify_args_error_json(detail: str, repo: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"ok\":false,\"error\":\"invalid_args\",\"detail\":")
+    std.json.push_str(mut out, detail)
+    out.push_str(",\"repo\":")
+    std.json.push_str(mut out, repo)
+    out.push_str(",\"budget_ms\":5000}")
+    out.to_str() ?? "{\"ok\":false,\"error\":\"invalid_args\",\"detail\":\"invalid_args\",\"repo\":\".\",\"budget_ms\":5000}"
+}
+
+priv fn cli_falsify_error_json(err_code: str, repo: str, elapsed_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, err_code)
+    out.push_str(",\"repo\":")
+    std.json.push_str(mut out, repo)
+    out.push_str(",\"elapsed_ms\":")
+    out.push_u64(elapsed_ms)
+    out.push_str(",\"budget_ms\":5000}")
+    out.to_str() ?? "{\"ok\":false,\"error\":\"invalid_json\",\"repo\":\".\",\"elapsed_ms\":0,\"budget_ms\":5000}"
+}
+
+priv fn cli_falsify_envelope_json(
+    ok: bool,
+    self_check: bool,
+    repo: str,
+    elapsed_ms: u64,
+    falsify_json: str,
+    replay_json: str,
+    purged_spam_count: u64,
+    updated_witnesses_jsonl: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512 + falsify_json.len() + replay_json.len() + updated_witnesses_jsonl.len())
+    out.push_str("{\"ok\":")
+    out.push_str(if ok { "true" } else { "false" })
+    out.push_str(",\"self_check\":")
+    out.push_str(if self_check { "true" } else { "false" })
+    out.push_str(",\"repo\":")
+    std.json.push_str(mut out, repo)
+    out.push_str(",\"elapsed_ms\":")
+    out.push_u64(elapsed_ms)
+    out.push_str(",\"budget_ms\":5000")
+    cli_push_raw_json_field(mut out, false, "falsify", falsify_json)
+    cli_push_raw_json_field(mut out, false, "witness_replay", replay_json)
+    out.push_str(",\"purged_spam_count\":")
+    out.push_u64(purged_spam_count)
+    out.push_str(",\"updated_witnesses_jsonl\":")
+    std.json.push_str(mut out, updated_witnesses_jsonl)
+    out.push_byte(125)
+    out.to_str() ?? "{\"ok\":false,\"error\":\"encode_failed\",\"budget_ms\":5000}"
+}
+
+/// Runs the `falsify` CLI subcommand over raw stdin text for a target repository path.
+pub fn run_falsify_cli_payload(raw_json: str, repo: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let no_bom = cli_strip_utf8_bom(raw_json)
+    let cleaned = no_bom.trim()
+    if cleaned.is_empty() {
+        let rep = run_falsify_builtin_self_check()
+        let has_win32_fuzz_escape = for f in rep.findings {
+            if f.code == "WIN32_FUZZ_ESCAPE" {
+                break true
+            }
+        } else {
+            false
+        }
+        let self_check_ok = rep.elapsed_ms < 5000u64
+            && rep.null_work_findings > 0u64
+            && rep.win32_path_findings > 0u64
+            && rep.numeric_findings > 0u64
+            && rep.mutants_generated >= 3u64
+            && rep.tdd_theater_detected
+            && !has_win32_fuzz_escape
+        let elapsed_ms = rep.elapsed_ms
+        let falsify_json = encode_falsify_report_json(rep)
+        let empty_replay = WitnessReplayResult {
+            ok: true,
+            total_replayed: 0u64,
+            total_caught: 0u64,
+            catches: [],
+            updated_witnesses: [],
+            updated_jsonl: "",
+        }
+        let replay_json = encode_witness_replay_json(empty_replay, 0u64)
+        return cli_falsify_envelope_json(
+            self_check_ok,
+            true,
+            repo,
+            elapsed_ms,
+            falsify_json,
+            replay_json,
+            0u64,
+            "",
+        )
+    }
+
+    let start_ns = std.sys.Clock.now()
+    if !cleaned.starts_with("{") {
+        let end_ns = std.sys.Clock.now()
+        return cli_falsify_error_json("invalid_json", repo, cli_falsify_elapsed_ms(start_ns, end_ns))
+    }
+
+    let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+        std.json.Bad { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return cli_falsify_error_json("invalid_json", repo, cli_falsify_elapsed_ms(start_ns, end_ns))
+        }
+        std.sys.IoError { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return cli_falsify_error_json("randomness_error", repo, cli_falsify_elapsed_ms(start_ns, end_ns))
+        }
+    }
+
+    let falsify_report = evaluate_falsify_payload(cleaned)
+
+    let graveyard_jsonl = cli_map_get_str(root, "graveyard_jsonl")
+    let purged_spam_count: u64 = 0u64
+    let purged_cleaned = ""
+    if !graveyard_jsonl.is_empty() {
+        let purged = purge_zero_catch_spam_jsonl(graveyard_jsonl)
+        purged_spam_count = purged.purged_count
+        purged_cleaned = purged.cleaned_jsonl
+    }
+
+    let witnesses_jsonl = cli_map_get_str(root, "witnesses_jsonl")
+    let astra_receipts_jsonl = cli_map_get_str(root, "astra_receipts_jsonl")
+
+    let target_path = cli_map_get_str(root, "target_path")
+    if target_path.is_empty() {
+        target_path = cli_map_get_str(root, "file_path")
+    }
+
+    let target_content = cli_map_get_str(root, "target_content")
+    if target_content.is_empty() {
+        target_content = cli_map_get_str(root, "diff")
+    }
+    if target_content.is_empty() {
+        target_content = cli_map_get_str(root, "source_code")
+    }
+
+    let witnesses: Vec<GraveyardWitness> = []
+    if !astra_receipts_jsonl.is_empty() {
+        let existing_src = if !witnesses_jsonl.is_empty() {
+            witnesses_jsonl
+        } else if !graveyard_jsonl.is_empty() {
+            purged_cleaned
+        } else {
+            ""
+        }
+        witnesses = compile_astra_receipts_jsonl(astra_receipts_jsonl, existing_src)
+    } else if !witnesses_jsonl.is_empty() {
+        witnesses = parse_witnesses_jsonl(witnesses_jsonl)
+    } else if !graveyard_jsonl.is_empty() {
+        witnesses = parse_witnesses_jsonl(purged_cleaned)
+    }
+
+    let replay_result = replay_witnesses(witnesses.view_of(), target_path, target_content)
+    let end_ns = std.sys.Clock.now()
+    let total_elapsed_ms = cli_falsify_elapsed_ms(start_ns, end_ns)
+    let overall_ok = falsify_report.ok && replay_result.ok && total_elapsed_ms < 5000u64
+
+    let falsify_json = encode_falsify_report_json(falsify_report)
+    let updated_jsonl = replay_result.updated_jsonl.clone()
+    let replay_json = encode_witness_replay_json(replay_result, purged_spam_count)
+    cli_falsify_envelope_json(
+        overall_ok,
+        false,
+        repo,
+        total_elapsed_ms,
+        falsify_json,
+        replay_json,
+        purged_spam_count,
+        updated_jsonl,
+    )
+}
+
 /// Dispatches a CLI subcommand against a raw JSON payload string.
 pub fn dispatch_cli_subcommand(subcmd: str, raw_json: str) -> str needs { std.sys.Random } {
     if subcmd == "anti-sandbag" {
@@ -278,6 +475,9 @@ pub fn dispatch_cli_subcommand(subcmd: str, raw_json: str) -> str needs { std.sy
     }
     if subcmd == "all" {
         return run_all_gates_json_payload(raw_json)
+    }
+    if subcmd == "falsify" {
+        return "{\"ok\":false,\"error\":\"clock_required\",\"subcommand\":\"falsify\",\"detail\":\"falsify requires std.sys.Clock; use run_cli_args or run_falsify_cli_payload\"}"
     }
     if subcmd == "version" || subcmd == "--version" || subcmd == "-V" {
         return cli_version_json()
@@ -352,6 +552,43 @@ priv fn cli_run_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Random, s
     if subcmd == "bench" {
         let report = run_bench_json()
         if !cli_write_line(report) || !cli_gate_output_ok("all", report) { return 1 }
+        return 0
+    }
+    if subcmd == "falsify" {
+        let repo = "."
+        let n = args.len()
+        loop (i: u64 = 1) {
+            if i >= n { break }
+            let arg = args[i]
+            if arg == "--repo" {
+                if i + 1 >= n {
+                    let _ok = cli_write_line(cli_falsify_args_error_json("missing value for --repo", repo))
+                    return 1
+                }
+                repo = args[i + 1].clone()
+                continue(i + 2)
+            }
+            if arg.starts_with("--repo=") {
+                let tail: view str = arg[7..]
+                repo = tail.to_owned()
+                continue(i + 1)
+            }
+            if arg == "--json" {
+                continue(i + 1)
+            }
+            let detail = "unexpected argument: $arg"
+            let _ok = cli_write_line(cli_falsify_args_error_json(detail, repo))
+            return 1
+        }
+        let .Some(raw_json) = cli_read_stdin_text() else {
+            let _ok = cli_write_line("{\"ok\":false,\"error\":\"invalid_stdin\"}")
+            return 1
+        }
+        let output = run_falsify_cli_payload(raw_json, repo)
+        let wrote = cli_write_line(output)
+        if !wrote || !cli_gate_output_ok("falsify", output) {
+            return 1
+        }
         return 0
     }
     let is_gate = subcmd == "anti-sandbag"

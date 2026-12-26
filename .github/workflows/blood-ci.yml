@@ -90,7 +90,21 @@ jobs:
           if [ "${MAJOR:-0}" -lt 16 ]; then
             sudo apt-get update
             sudo apt-get install -y clang-16 || sudo apt-get install -y clang
+            if command -v clang-16 >/dev/null 2>&1; then
+              LLVM_BIN="/usr/lib/llvm-16/bin"
+              if [ -d "${LLVM_BIN}" ]; then
+                printf '%s\n' "${LLVM_BIN}" >> "${GITHUB_PATH}"
+                export PATH="${LLVM_BIN}:${PATH}"
+              fi
+              export CC="clang-16"
+              printf 'CC=clang-16\n' >> "${GITHUB_ENV}"
+            fi
             clang --version
+            MAJOR=$(clang --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | cut -d. -f1 || true)
+            if [ "${MAJOR:-0}" -lt 16 ]; then
+              echo "ERROR: Clang 16+ required, found major version ${MAJOR:-0}" >&2
+              exit 1
+            fi
           fi
 
       - name: Verify Clang (macOS)
@@ -651,7 +665,7 @@ jobs:
           $cliDir = Join-Path $workspace "cli"
           $sharedDb = Join-Path $env:BLOOD_DB_ROOT "workspace"
           $smartscriptsDb = Join-Path $env:BLOOD_DB_ROOT "smartscripts"
-          $outPath = $env:UNIFIED_BIN_OUT
+          $outPath = Join-Path $env:RUNNER_TEMP "fractalpus-native${{ matrix.exe_ext }}"
 
           New-Item -ItemType Directory -Path $sharedDb -Force | Out-Null
           New-Item -ItemType Directory -Path $smartscriptsDb -Force | Out-Null
@@ -768,8 +782,8 @@ jobs:
           if [ -n "${BLOOD_BIN:-}" ] && [ -f "${BLOOD_BIN}" ]; then
             for db_dir in "${BLOOD_DB_ROOT}/workspace" "${BLOOD_DB_ROOT}/smartscripts"; do
               if [ -d "${db_dir}" ]; then
-                "${BLOOD_BIN}" cache prune --db "${db_dir}" || true
                 "${BLOOD_BIN}" daemon stop --db "${db_dir}" || true
+                "${BLOOD_BIN}" cache prune --db "${db_dir}" || true
               fi
             done
           fi
@@ -782,8 +796,8 @@ jobs:
           if ($env:BLOOD_BIN -and (Test-Path -LiteralPath $env:BLOOD_BIN -PathType Leaf)) {
             foreach ($dbDir in @((Join-Path $env:BLOOD_DB_ROOT "workspace"), (Join-Path $env:BLOOD_DB_ROOT "smartscripts"))) {
               if (Test-Path -LiteralPath $dbDir -PathType Container) {
-                & $env:BLOOD_BIN cache prune --db $dbDir
                 & $env:BLOOD_BIN daemon stop --db $dbDir
+                & $env:BLOOD_BIN cache prune --db $dbDir
               }
             }
           }

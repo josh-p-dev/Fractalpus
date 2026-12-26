@@ -292,6 +292,63 @@ def test_l2_strict_blocks_non_closeout_code_file_in_external_runs_dir(
     assert "BLOCK" in json.dumps(decision)
 
 
+def _make_l1_ctx(ws_root: Path, target_path: str) -> GuardContext:
+    return GuardContext(
+        payload={"conversationId": "test-l1-cos-shift"},
+        ws_root=ws_root,
+        topo={
+            "l2_enforce_mode": "strict",
+            "l2_direct_edit_soft_limit": 0,
+            "allowed_coordinator_edit_globs": [".ops/**"],
+        },
+        tool_name="write_file",
+        args={"Path": target_path},
+        harness="antigravity",
+        level="L1",
+        velocity_tier="",
+        is_direct_edit=True,
+        extracted_targets=[target_path],
+        l2_mode="strict",
+        law_val="strict_org_bus",
+        forbid_edit_levels={"L0", "L1"},
+        sniper_max_files=20,
+    )
+
+
+def test_l1_and_l2_allow_briefs_runs_and_brain_scratch_but_block_repo_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws_root = tmp_path / "repo"
+    ws_root.mkdir()
+    ops_runtime = tmp_path / "ops-runtime"
+    monkeypatch.setenv("FRACTALPUS_OPS_RUNTIME_DIR", str(ops_runtime))
+
+    allowed_targets = [
+        ws_root / ".ops" / "briefs" / "wave_brief.md",
+        ops_runtime / "briefs" / "l2_dispatch.md",
+        ops_runtime / "runs" / "slot-42" / "deliverable.md",
+        tmp_path / "external-fast" / "briefs" / "cos_handoff.md",
+        tmp_path / ".gemini" / "antigravity" / "brain" / "conv-123" / "scratch" / "brief.md",
+    ]
+    for target in allowed_targets:
+        l1_decision = check_edits_swarm_and_l2_delegation(_make_l1_ctx(ws_root, str(target)))
+        assert isinstance(l1_decision, dict)
+        assert l1_decision.get("decision") != "deny"
+
+        l2_decision = check_edits_swarm_and_l2_delegation(_make_l2_strict_ctx(ws_root, str(target)))
+        assert l2_decision is None
+
+    for blocked in (
+        ws_root / "fractalpus" / "cli.py",
+        ws_root / "tests" / "test_cli.py",
+        ws_root / "briefs" / "in_repo_brief.md",
+    ):
+        l1_block = check_edits_swarm_and_l2_delegation(_make_l1_ctx(ws_root, str(blocked)))
+        assert isinstance(l1_block, dict)
+        assert l1_block.get("decision") == "deny"
+
+
 def test_l2_delegation_hook_is_pure_stdlib_isolated_safe() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     proc = subprocess.run(

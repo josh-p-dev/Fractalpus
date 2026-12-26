@@ -107,12 +107,36 @@ def _resolve_worktree_ops_runtime_dir(ws_root: Path | None) -> Path | None:
     return _resolve_target_path(raw_dir, main_repo)
 
 
-def _is_allowed_l2_runtime_closeout_artifact(
+def _is_in_antigravity_brain_scratch(resolved: Path) -> bool:
+    """Return True if ``resolved`` lies under ``.gemini/antigravity/brain/<cid>/scratch/**``."""
+    parts = [part.lower() for part in resolved.parts]
+    # Need at least: ..., ".gemini", "antigravity", "brain", "<cid>", "scratch", "<file>"
+    for idx in range(len(parts) - 5):
+        if (
+            parts[idx] == ".gemini"
+            and parts[idx + 1] == "antigravity"
+            and parts[idx + 2] == "brain"
+            and parts[idx + 3] not in ("", ".", "..")
+            and parts[idx + 4] == "scratch"
+        ):
+            return True
+    return False
+
+
+def _is_allowed_coordinator_runtime_artifact(
     path_str: str,
     ws_root: Path | None,
     allowed_dirs: list[Path],
 ) -> bool:
-    """Allow L2 coordinators to write closeout/brief artifacts in external ops runtime dirs.
+    """Allow L1/L2 coordinators to write briefs, scratch, and closeout artifacts in ops runtime dirs.
+
+    Allowed targets:
+    - In-repo ``.ops/briefs/**``
+    - ``.gemini/antigravity/brain/<cid>/scratch/**`` (outside ``ws_root``)
+    - Configured ``<ops_runtime_dir>/briefs/**`` and ``<ops_runtime_dir>/runs/**``
+    - Configured ``<ops_runtime_dir>/{deliverable.md,DONE.json,SHIFT_HANDOFF.{md,json},*_brief.md}``
+    - External ``*/runs/<slot>/**/{deliverable.md,DONE.json,SHIFT_HANDOFF.{md,json},*_brief.md}``
+    - External ``*/briefs/**/*.{md,json}``
 
     Repo source, test, and config files inside ``ws_root`` remain strictly blocked.
     """
@@ -120,10 +144,10 @@ def _is_allowed_l2_runtime_closeout_artifact(
     if resolved is None:
         return False
     if ws_root is not None and _path_is_within(resolved, ws_root):
-        if not _path_is_within(resolved, ws_root / ".ops"):
-            return False
-    if not _is_l2_closeout_artifact_name(resolved.name):
-        return False
+        return _path_is_within(resolved, ws_root / ".ops" / "briefs")
+
+    if _is_in_antigravity_brain_scratch(resolved):
+        return True
 
     extra_dirs: list[Path] = list(allowed_dirs)
     env_runtime = os.environ.get("FRACTALPUS_OPS_RUNTIME_DIR", "").strip()
@@ -138,13 +162,23 @@ def _is_allowed_l2_runtime_closeout_artifact(
     for runtime_dir in extra_dirs:
         if ws_root is not None and _path_is_within(ws_root, runtime_dir):
             continue
-        if _path_is_within(resolved, runtime_dir):
+        if _path_is_within(resolved, runtime_dir / "briefs") or _path_is_within(
+            resolved, runtime_dir / "runs"
+        ):
+            return True
+        if _path_is_within(resolved, runtime_dir) and _is_l2_closeout_artifact_name(resolved.name):
             return True
 
     # External slot closeout pattern: <external>/runs/<slot>/.../<closeout_artifact>
     ancestor_parts = [part.lower() for part in resolved.parts[:-2]]
-    if "runs" in ancestor_parts:
+    if "runs" in ancestor_parts and _is_l2_closeout_artifact_name(resolved.name):
         return True
+
+    # External brief pattern: <external>/briefs/.../*.{md,json}
+    brief_ancestors = [part.lower() for part in resolved.parts[:-1]]
+    if "briefs" in brief_ancestors and resolved.name.lower().endswith((".md", ".json")):
+        return True
+
     return False
 
 
@@ -209,6 +243,8 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                 for target in extracted_targets:
                     if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
                         continue
+                    if _is_allowed_coordinator_runtime_artifact(target, ws_root, allowed_dirs):
+                        continue
                     cands = _candidate_paths(target, ws_root)
                     norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
                     if norm_target:
@@ -262,7 +298,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             for target in extracted_targets:
                 if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
                     continue
-                if _is_allowed_l2_runtime_closeout_artifact(target, ws_root, allowed_dirs):
+                if _is_allowed_coordinator_runtime_artifact(target, ws_root, allowed_dirs):
                     continue
                 cands = _candidate_paths(target, ws_root)
                 norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
@@ -282,7 +318,9 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
         for target in extracted_targets:
             if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
                 continue
-            if level == "L2" and _is_allowed_l2_runtime_closeout_artifact(target, ws_root, allowed_dirs):
+            if level in ("L1", "L2") and _is_allowed_coordinator_runtime_artifact(
+                target, ws_root, allowed_dirs
+            ):
                 continue
             return _deny_response(build_guard_message(level, "direct_edit", target, topo), harness)
         return _allow_response(harness)
@@ -310,7 +348,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             for target in extracted_targets:
                 if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
                     continue
-                if _is_allowed_l2_runtime_closeout_artifact(target, ws_root, allowed_dirs):
+                if _is_allowed_coordinator_runtime_artifact(target, ws_root, allowed_dirs):
                     continue
                 cands = _candidate_paths(target, ws_root)
                 norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
@@ -359,7 +397,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             for target in extracted_targets:
                 if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
                     continue
-                if _is_allowed_l2_runtime_closeout_artifact(target, ws_root, allowed_dirs):
+                if _is_allowed_coordinator_runtime_artifact(target, ws_root, allowed_dirs):
                     continue
                 cands = _candidate_paths(target, ws_root)
                 norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()

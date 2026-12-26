@@ -29,6 +29,10 @@ from fractalpus.cul.errors import (
     is_retryable_error,
     is_terminal_error,
 )
+from fractalpus.cul.grounding_cascade import (
+    EXECUTION_KIND_HOSTED_JEV,
+    EXECUTION_KIND_LOCAL,
+)
 from fractalpus.cul.native_bridge import NativeBridge
 from fractalpus.cul.pool_scheduler import PoolScheduler
 from fractalpus.cul.tier_policy import TierPolicy
@@ -114,6 +118,9 @@ class CulRouteStats:
     terminal_error: str | None = None
     budget_exhausted: bool = False
     estimated_cost_usd: float = 0.0
+    execution_kind: str = EXECUTION_KIND_LOCAL
+    demoted_to_cli_fs: bool = False
+    cerebellum_playbook_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable copy of the route telemetry."""
@@ -136,6 +143,9 @@ class CulRouteStats:
             "terminal_error": self.terminal_error,
             "budget_exhausted": self.budget_exhausted,
             "estimated_cost_usd": self.estimated_cost_usd,
+            "execution_kind": self.execution_kind,
+            "demoted_to_cli_fs": self.demoted_to_cli_fs,
+            "cerebellum_playbook_id": self.cerebellum_playbook_id,
         }
 
 
@@ -210,6 +220,9 @@ class CulModalityRouter:
         vision_handler: Callable[[str, str, str, str, dict[str, Any]], Any] | None = None,
         vision_pyramid: Any | None = None,
         tier_policy: TierPolicy | None = None,
+        cerebellum_runner: Any | None = None,
+        demotion_handler: Callable[..., Any] | None = None,
+        cerebellum_handler: Callable[..., Any] | None = None,
         enable_tier0_writeback: bool = True,
         default_min_confidence: float = 0.80,
         tier3_estimated_cost_usd: float = JEV_VISION_CALL_COST_USD,
@@ -223,6 +236,10 @@ class CulModalityRouter:
         self.dom_handler = dom_handler
         self.vision_pyramid = vision_pyramid
         self.tier_policy = tier_policy
+        self.cerebellum_runner = cerebellum_runner
+        self.demotion_handler = (
+            demotion_handler if demotion_handler is not None else cerebellum_handler
+        )
         self.enable_tier0_writeback = bool(enable_tier0_writeback)
         if vision_handler is None and vision_pyramid is not None:
             from fractalpus.cul.jev_vision_pyramid import make_jev_vision_handler
@@ -370,6 +387,84 @@ class CulModalityRouter:
         last_error: Exception | None = None
 
         if allow_free_tiers:
+            # Compiled Cerebellum / Demoted CLI-FS short-circuit ($0.00)
+            short_circuit_fn: Callable[..., Any] | None = None
+            if self.demotion_handler is not None:
+                short_circuit_fn = self.demotion_handler
+            elif self.cerebellum_runner is not None:
+                if callable(self.cerebellum_runner):
+                    short_circuit_fn = self.cerebellum_runner
+                elif callable(getattr(self.cerebellum_runner, "try_route", None)):
+                    short_circuit_fn = self.cerebellum_runner.try_route
+                elif callable(getattr(self.cerebellum_runner, "match", None)):
+                    short_circuit_fn = self.cerebellum_runner.match
+                elif callable(getattr(self.cerebellum_runner, "replay", None)):
+                    short_circuit_fn = self.cerebellum_runner.replay
+
+            if short_circuit_fn is not None:
+                def _run_demoted() -> Any:
+                    res = short_circuit_fn(
+                        query,
+                        normalized_origin,
+                        route_pattern,
+                        viewport_hash,
+                        req_params,
+                    )
+                    if res is not None:
+                        stats.attempts += 1
+                    return res
+
+                try:
+                    demoted_value = self.pool_scheduler.execute(
+                        wid,
+                        normalized_origin,
+                        int(CulTier.CACHED_LOCATOR),
+                        _run_demoted,
+                        estimated_cost_usd=0.0,
+                        lease_ttl_sec=lease_ttl_sec,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                        stats.terminal_error = type(exc).__name__
+                        _attach_route_stats(exc, stats)
+                        raise
+                    if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
+                        stats.budget_exhausted = True
+                        _attach_route_stats(exc, stats)
+                        raise
+                    if isinstance(exc, RetryableUIError) or is_retryable_error(exc):
+                        stats.escalations += 1
+                        last_error = exc
+                    else:
+                        raise
+                else:
+                    if demoted_value is not None:
+                        playbook_id: str | None = None
+                        if isinstance(demoted_value, Mapping):
+                            raw_pid = (
+                                demoted_value.get("playbook_id")
+                                or demoted_value.get("cerebellum_playbook_id")
+                            )
+                            if raw_pid:
+                                playbook_id = str(raw_pid)
+                        elif hasattr(demoted_value, "playbook_id"):
+                            raw_pid = getattr(demoted_value, "playbook_id", None)
+                            if raw_pid:
+                                playbook_id = str(raw_pid)
+
+                        stats.execution_kind = EXECUTION_KIND_LOCAL
+                        stats.estimated_cost_usd = 0.0
+                        stats.demoted_to_cli_fs = True
+                        stats.cerebellum_playbook_id = playbook_id
+                        stats.selected_tier = CulTier.CACHED_LOCATOR
+                        return CulRouteResult(
+                            selected_tier=CulTier.CACHED_LOCATOR,
+                            value=demoted_value,
+                            stats=stats,
+                            element_hit=None,
+                            error=None,
+                        )
+
             # Tier 0: CACHED_LOCATOR ($0.00)
             hit = self.element_store.lookup_tier0(
                 query,
@@ -614,6 +709,7 @@ class CulModalityRouter:
             def _run_t3() -> Any:
                 stats.attempts += 1
                 stats.tier3_calls += 1
+                stats.execution_kind = EXECUTION_KIND_HOSTED_JEV
                 return vision_handler(
                     query,
                     normalized_origin,

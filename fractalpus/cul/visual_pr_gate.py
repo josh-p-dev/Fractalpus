@@ -47,7 +47,9 @@ except Exception:  # pragma: no cover - optional fast-path
     _PILImageStat = None
     _PILPngImagePlugin = None
 
+from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 from fractalpus.cul.errors import BlockedOriginError, KillSwitchError
+from fractalpus.cul.grounding_cascade import EXECUTION_KIND_LOCAL
 from fractalpus.cul.jev_vision_pyramid import (
     JevVisualPyramid,
     VisionSearchBudget,
@@ -59,8 +61,15 @@ from fractalpus.cul.jev_vision_pyramid import (
 )
 from fractalpus.cul.native_bridge import NativeBridge
 from fractalpus.cul.native_probe import probe_rust_dxgi_cul
+from fractalpus.cul.privacy_rail import (
+    validate_private_capture_path,
+    validate_private_output_dir,
+)
+from fractalpus.smartscripts.trajectory_cerebellum import HOSTED_JEV_VISION_EXECUTION_KIND
 
 __all__ = [
+    "EXECUTION_KIND_LOCAL",
+    "HOSTED_JEV_VISION_EXECUTION_KIND",
     "VisualPrGateConfig",
     "TileDiffResult",
     "VisualPrReceipt",
@@ -105,6 +114,8 @@ class VisualPrGateConfig:
     cul_cli_bin: str | Path | None = None
     hwnd: str | None = None
     allow_tier3_vlm: bool = False
+    dhash_max_hamming: int = 4
+    culd_client: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +129,7 @@ class TileDiffResult:
     ncc_score: float
     mutated: bool
     shift_px: tuple[int, int] = (0, 0)
+    dhash_hamming: int = 0
 
 
 @dataclass
@@ -145,6 +157,8 @@ class VisualPrReceipt:
     dxgi_probe: dict[str, Any] | None = None
     markdown_table: str = ""
     timestamp_utc: str = ""
+    execution_kind: str = EXECUTION_KIND_LOCAL
+    dhash_pruned_tiles: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize receipt to a JSON-compatible dictionary."""
@@ -583,6 +597,127 @@ def diff_html_snapshots(baseline_html: str, candidate_html: str) -> tuple[bool, 
 # ---------------------------------------------------------------------------
 # Perceptual Tile Metrics (Pure-stdlib NCC + SSIM-proxy + ROI Shift)
 # ---------------------------------------------------------------------------
+
+
+def _rgb_to_rgba_bytes(rgb: Any, w: int, h: int) -> bytes:
+    """Convert raw RGB bytes or ``(H, W, 3)`` uint8 ndarray to tightly packed RGBA bytes."""
+    if _np is not None:
+        if isinstance(rgb, _np.ndarray):
+            arr = (
+                rgb
+                if rgb.shape == (h, w, 3) and rgb.dtype == _np.uint8
+                else _np.asarray(rgb, dtype=_np.uint8).reshape((h, w, 3))
+            )
+        else:
+            arr = _np.frombuffer(rgb, dtype=_np.uint8).reshape((h, w, 3))
+        rgba = _np.empty((h, w, 4), dtype=_np.uint8)
+        rgba[:, :, :3] = arr
+        rgba[:, :, 3] = 255
+        return rgba.tobytes()
+
+    raw = bytes(rgb)
+    out = bytearray(w * h * 4)
+    src_i = 0
+    dst_i = 0
+    total = w * h
+    for _ in range(total):
+        out[dst_i] = raw[src_i]
+        out[dst_i + 1] = raw[src_i + 1]
+        out[dst_i + 2] = raw[src_i + 2]
+        out[dst_i + 3] = 255
+        src_i += 3
+        dst_i += 4
+    return bytes(out)
+
+
+def _compute_tile_dhash_64_from_luma_2d(luma_2d: Any, x: int, y: int, w: int, h: int) -> str:
+    """Compute 64-bit horizontal gradient dHash (16-char hex) for a tile crop on a float luma grid."""
+    if w <= 0 or h <= 0:
+        return "0" * 16
+    bits = 0
+    if _np is not None and isinstance(luma_2d, _np.ndarray):
+        tile = luma_2d[y : y + h, x : x + w]
+        grid = [[0.0] * 9 for _ in range(8)]
+        for r in range(8):
+            y0 = (r * h) // 8
+            y1 = max(y0 + 1, ((r + 1) * h) // 8)
+            for c in range(9):
+                x0 = (c * w) // 9
+                x1 = max(x0 + 1, ((c + 1) * w) // 9)
+                grid[r][c] = float(tile[y0:y1, x0:x1].mean())
+        for r in range(8):
+            row = grid[r]
+            for c in range(8):
+                if row[c] > row[c + 1]:
+                    bits |= 1 << (r * 8 + c)
+        return f"{bits:016x}"
+
+    grid_s = [[0.0] * 9 for _ in range(8)]
+    for r in range(8):
+        y0 = (r * h) // 8
+        y1 = max(y0 + 1, ((r + 1) * h) // 8)
+        for c in range(9):
+            x0 = (c * w) // 9
+            x1 = max(x0 + 1, ((c + 1) * w) // 9)
+            total = 0.0
+            cnt = 0
+            for py in range(y0, min(h, y1)):
+                row_off = py * w
+                for px in range(x0, min(w, x1)):
+                    total += luma_2d[row_off + px]
+                    cnt += 1
+            grid_s[r][c] = (total / cnt) if cnt > 0 else 0.0
+    for r in range(8):
+        row = grid_s[r]
+        for c in range(8):
+            if row[c] > row[c + 1]:
+                bits |= 1 << (r * 8 + c)
+    return f"{bits:016x}"
+
+
+def _compute_tile_dhash_64_from_pil(gray_im: Any, x: int, y: int, w: int, h: int) -> str:
+    """Compute 64-bit horizontal gradient dHash (16-char hex) for a tile crop on a PIL 'L' image."""
+    if w <= 0 or h <= 0:
+        return "0" * 16
+    tile = gray_im.crop((x, y, x + w, y + h))
+    resample = getattr(getattr(_PILImage, "Resampling", _PILImage), "BOX", 4)
+    small = tile.resize((9, 8), resample=resample)
+    px = list(small.tobytes())
+    bits = 0
+    for r in range(8):
+        row_off = r * 9
+        for c in range(8):
+            if px[row_off + c] > px[row_off + c + 1]:
+                bits |= 1 << (r * 8 + c)
+    return f"{bits:016x}"
+
+
+def _compute_tile_dhash_hamming(
+    *,
+    use_np: bool,
+    use_pil: bool,
+    luma_full_a: Any,
+    luma_full_b: Any,
+    gray_full_a: Any,
+    gray_full_b: Any,
+    luma_a_flat: list[float] | None,
+    luma_b_flat: list[float] | None,
+    tx: int,
+    ty: int,
+    tw: int,
+    th: int,
+) -> int:
+    if use_np:
+        ha = _compute_tile_dhash_64_from_luma_2d(luma_full_a, tx, ty, tw, th)
+        hb = _compute_tile_dhash_64_from_luma_2d(luma_full_b, tx, ty, tw, th)
+    elif use_pil:
+        ha = _compute_tile_dhash_64_from_pil(gray_full_a, tx, ty, tw, th)
+        hb = _compute_tile_dhash_64_from_pil(gray_full_b, tx, ty, tw, th)
+    else:
+        assert luma_a_flat is not None and luma_b_flat is not None
+        ha = _compute_tile_dhash_64_from_luma_2d(luma_a_flat, tx, ty, tw, th)
+        hb = _compute_tile_dhash_64_from_luma_2d(luma_b_flat, tx, ty, tw, th)
+    return dhash_hamming_distance(ha, hb)
 
 
 def _extract_tile_luma(
@@ -1074,6 +1209,7 @@ class VisualPrGate:
             f"| Tier 0 Passed | `{receipt.tier0_passed}` |",
             f"| Tier 1 Confidence | `{receipt.tier1_confidence:.3f}` |",
             f"| Tier 3 Escalated | `{receipt.tier3_escalated}` (`${receipt.tier3_cost_usd:.4f}`) |",
+            f"| Execution Kind | `{receipt.execution_kind}` |",
             f"| Total Cost | `${receipt.total_cost_usd:.4f}` |",
             f"| Kill-Switch Clear | `{receipt.kill_switch_clear}` |",
             f"| Zero-Stealth Verified | `{receipt.zero_stealth_verified}` |",
@@ -1136,11 +1272,29 @@ class VisualPrGate:
         )
         mutated_tiles: list[TileDiffResult] = []
         tier2_shifts: dict[str, tuple[int, int]] = {}
+        dhash_pruned_tiles = 0
+
+        # Optional Rust culd perception_batch_diff fast-path probe (fail-open to local Python/NumPy dHash).
+        culd_client = self.config.culd_client
+        if culd_client is not None and hasattr(culd_client, "perception_batch_diff"):
+            try:
+                rgba_cand = _rgb_to_rgba_bytes(rgb_cand, w_cand, h_cand)
+                culd_client.perception_batch_diff(
+                    surface_id=0,
+                    width=w_cand,
+                    height=h_cand,
+                    pixels_rgba=rgba_cand,
+                    tile_size=max(16, min(w_cand, h_cand) // 4) if min(w_cand, h_cand) >= 64 else max(1, min(w_cand, h_cand)),
+                    max_hamming=int(self.config.dhash_max_hamming),
+                )
+            except Exception:
+                pass
 
         if base_sha == cand_sha and _rgb_buffers_equal(rgb_base, rgb_cand):
             # Tier 1 exact SHA-256 fast path: skip per-pixel tile math entirely
             tiles_total = len(tiles)
             tiles_pruned = tiles_total
+            dhash_pruned_tiles = tiles_total
             prune_ratio = 1.0
         else:
             tile_results: list[TileDiffResult] = []
@@ -1163,6 +1317,8 @@ class VisualPrGate:
                 gray_full_b = _rgb_to_luma_pil(rgb_cand, w_cand, h_cand)
 
             for tile_id, tx, ty, tw, th in tiles:
+                luma_a_flat: list[float] | None = None
+                luma_b_flat: list[float] | None = None
                 if use_np:
                     mad, ssim_proxy, ncc = _compute_tile_metrics_np(
                         luma_full_a, luma_full_b, tx, ty, tw, th
@@ -1172,14 +1328,35 @@ class VisualPrGate:
                         gray_full_a, gray_full_b, tx, ty, tw, th
                     )
                 else:
-                    luma_a = _extract_tile_luma(rgb_base, w_base, tx, ty, tw, th)
-                    luma_b = _extract_tile_luma(rgb_cand, w_cand, tx, ty, tw, th)
-                    mad, ssim_proxy, ncc = _compute_tile_metrics(luma_a, luma_b)
+                    luma_a_flat = _extract_tile_luma(rgb_base, w_base, tx, ty, tw, th)
+                    luma_b_flat = _extract_tile_luma(rgb_cand, w_cand, tx, ty, tw, th)
+                    mad, ssim_proxy, ncc = _compute_tile_metrics(luma_a_flat, luma_b_flat)
+
+                if mad == 0.0:
+                    tile_dhash_hamming = 0
+                else:
+                    tile_dhash_hamming = _compute_tile_dhash_hamming(
+                        use_np=use_np,
+                        use_pil=use_pil,
+                        luma_full_a=luma_full_a,
+                        luma_full_b=luma_full_b,
+                        gray_full_a=gray_full_a,
+                        gray_full_b=gray_full_b,
+                        luma_a_flat=luma_a_flat,
+                        luma_b_flat=luma_b_flat,
+                        tx=tx,
+                        ty=ty,
+                        tw=tw,
+                        th=th,
+                    )
 
                 is_mutated = (
                     mad > self.config.tile_diff_threshold
                     or ssim_proxy < self.config.ssim_min_threshold
                 )
+                if not is_mutated and tile_dhash_hamming <= self.config.dhash_max_hamming:
+                    dhash_pruned_tiles += 1
+
                 shift_px = (0, 0)
                 if is_mutated:
                     # Tier 2: Fine ROI shift localization on mutated tile only ($0.00)
@@ -1225,6 +1402,7 @@ class VisualPrGate:
                     ncc_score=round(ncc, 6),
                     mutated=is_mutated,
                     shift_px=shift_px,
+                    dhash_hamming=tile_dhash_hamming,
                 )
                 tile_results.append(td)
                 if is_mutated:
@@ -1305,6 +1483,12 @@ class VisualPrGate:
         else:
             verdict = "FAIL"
 
+        execution_kind = (
+            HOSTED_JEV_VISION_EXECUTION_KIND if tier3_escalated else EXECUTION_KIND_LOCAL
+        )
+        if not tier3_escalated:
+            tier3_cost_usd = 0.0
+
         receipt = VisualPrReceipt(
             verdict=verdict,
             mode=mode,
@@ -1325,6 +1509,8 @@ class VisualPrGate:
             zero_stealth_verified=zero_stealth,
             dxgi_probe=dxgi_probe,
             timestamp_utc=ts,
+            execution_kind=execution_kind,
+            dhash_pruned_tiles=dhash_pruned_tiles,
         )
         receipt.markdown_table = self.format_pr_markdown(receipt)
         return receipt
@@ -1492,8 +1678,6 @@ class VisualPrGate:
             return receipt
 
         if screenshot_out is not None:
-            from fractalpus.cul.visual_qa_runner import validate_private_capture_path
-
             screenshot_out = validate_private_capture_path(screenshot_out)
 
         probe = probe_rust_dxgi_cul(
@@ -2244,15 +2428,13 @@ def run_cli_auto_pr_visual_reflex(
     screenshots_dir: str | Path | None = None,
     outcomes_path: str | Path | None = None,
     receipts_path: str | Path | None = None,
-    model: str = "jev-1.16.0",
+    model: str = HOSTED_JEV_MODEL_ID,
     strict: bool = False,
     ask_pack_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run the Auto-CUL Visual PR Gate + optional Jev-1.16.0 vision reflex."""
     if screenshots_dir is not None:
-        from fractalpus.cul.visual_qa_runner import validate_private_capture_path
-
-        screenshots_dir = validate_private_capture_path(
+        screenshots_dir = validate_private_output_dir(
             screenshots_dir,
             repo_root=repo_root if (Path(repo_root) / ".git").exists() else None,
         )

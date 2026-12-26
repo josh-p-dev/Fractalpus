@@ -1,12 +1,12 @@
 {
   "name": "fractalpus",
   "displayName": "Fractalpus Org OS",
-  "version": "3.9.1",
-  "description": "Portable multi-level agent organization (4-tier L0/L1/L2/L3 /swarm conversations + atomic subagents, single-source-of-truth config, DRY 5x8 Role+LevelN /pcp post-compaction recovery, Jira-style GitHub Epics/Sub-Issues via /gh-board, shift-handoff continuity, depth/verifier RSI telemetry, and cross-harness peer sniper red-teaming) for any repository.",
+  "version": "3.9.2",
+  "description": "Octopus v4 Dual-Scale (Solo 1-agent + #unlimited L0->L3 /swarm conversations & atomic subagents) with Day-0 zero-friction awakening and Living MCP (fractalpus mcp serve). Portable Org OS featuring single-source-of-truth config, DRY 5x8 Role+LevelN /pcp post-compaction recovery, Jira-style GitHub Epics/Sub-Issues via /gh-board, shift-handoff continuity, depth/verifier RSI telemetry, and cross-harness peer sniper red-teaming for any repository.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/init-org Bootstrap Fractalpus in this repository",
-    "/l0 Orient on live repo ground truth and dispatch L1 /swarm leads",
+    "/init-org Run Day-0 zero-friction Octopus v4 awakening (Solo or #unlimited L0->L3 Swarm) in this repository",
+    "/l0 Orient on live repo ground truth via Living MCP and dispatch L1 /swarm leads",
     "/pcp Inspect or pin dynamic breadcrumbs on your DRY Post-Compaction Prompt"
   ],
   "author": {

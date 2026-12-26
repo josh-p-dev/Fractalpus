@@ -1921,3 +1921,423 @@ class CognitiveProfiler:
             baseline_pass_rate=baseline_pass_rate,
         )
         return list(report["rsi_signals"])
+
+
+_PROFILE_SKIP_DIRS = frozenset({
+    ".git",
+    ".ops",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    "target",
+    "dist",
+    "build",
+    ".tox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+})
+
+
+def _load_repo_scars(ops_dir: Path) -> list[dict[str, Any]]:
+    """Load scar records from ``.ops/scars*.jsonl`` and ``.ops/scars.json``."""
+    scars: list[dict[str, Any]] = []
+    if not ops_dir.is_dir():
+        return scars
+
+    for path in sorted(ops_dir.glob("scars*.jsonl")):
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as fh:
+                for line_no, raw_bytes in enumerate(fh, start=1):
+                    if line_no == 1 and raw_bytes.startswith(b"\xef\xbb\xbf"):
+                        raw_bytes = raw_bytes[3:]
+                    text = raw_bytes.decode("utf-8", errors="ignore").strip()
+                    if not text:
+                        continue
+                    try:
+                        parsed = json.loads(text)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict):
+                        scars.append(parsed)
+        except OSError:
+            continue
+
+    scars_json = ops_dir / "scars.json"
+    if scars_json.is_file():
+        try:
+            data = json.loads(scars_json.read_text(encoding="utf-8-sig", errors="ignore"))
+            if isinstance(data, list):
+                scars.extend(item for item in data if isinstance(item, dict))
+            elif isinstance(data, dict):
+                entries = data.get("scars") or data.get("items") or data.get("records")
+                if isinstance(entries, list):
+                    scars.extend(item for item in entries if isinstance(item, dict))
+                elif data:
+                    scars.append(data)
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return scars
+
+
+def _detect_stack_idioms_and_layout(root: Path) -> tuple[list[str], dict[str, Any]]:
+    """Detect repository stack/build/test idioms and structural layout hints."""
+    idioms: list[str] = []
+    has_tests_dir = (root / "tests").is_dir() or (root / "test").is_dir()
+    workflows_dir = root / ".github" / "workflows"
+    has_ci = False
+    if workflows_dir.is_dir():
+        try:
+            has_ci = any(
+                p.is_file() and p.suffix.lower() in {".yml", ".yaml"}
+                for p in workflows_dir.iterdir()
+            )
+        except OSError:
+            has_ci = False
+
+    if (root / "pyproject.toml").is_file():
+        idioms.append("python:pyproject")
+    if (root / "setup.py").is_file():
+        idioms.append("python:setup_py")
+    if (root / "setup.cfg").is_file():
+        idioms.append("python:setup_cfg")
+    if (root / "requirements.txt").is_file():
+        idioms.append("python:requirements")
+    if (root / "Cargo.toml").is_file():
+        idioms.append("rust:cargo")
+    if (root / "package.json").is_file():
+        idioms.append("node:package_json")
+    if (root / "tsconfig.json").is_file():
+        idioms.append("node:tsconfig")
+    if (root / "go.mod").is_file():
+        idioms.append("go:mod")
+    if has_tests_dir:
+        idioms.append("pytest:tests_dir")
+    if has_ci:
+        idioms.append("ci:github_workflows")
+    if (root / "AGENTS.md").is_file():
+        idioms.append("docs:agents_md")
+    if (root / ".ops" / "fractalpus.json").is_file():
+        idioms.append("fractalpus:ops")
+
+    # Bounded scan for *.blood files and untested Python source modules
+    has_blood = False
+    py_source_stems: list[str] = []
+    test_stems: set[str] = set()
+    max_dirs = 64
+    visited_dirs = 0
+
+    for current, dirnames, filenames in os.walk(root):
+        visited_dirs += 1
+        if visited_dirs > max_dirs:
+            break
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _PROFILE_SKIP_DIRS and not d.startswith(".")
+        )
+        cur_path = Path(current)
+        try:
+            rel_parts = cur_path.relative_to(root).parts
+        except ValueError:
+            rel_parts = ()
+        in_tests = bool(rel_parts and rel_parts[0] in {"tests", "test"})
+
+        for fname in sorted(filenames):
+            if fname.endswith(".blood"):
+                has_blood = True
+            elif fname.endswith(".py"):
+                stem = fname[:-3]
+                if in_tests or stem.startswith("test_") or stem.endswith("_test"):
+                    norm = stem
+                    if norm.startswith("test_"):
+                        norm = norm[5:]
+                    elif norm.endswith("_test"):
+                        norm = norm[:-5:]
+                    test_stems.add(norm)
+                elif stem not in {"__init__", "__main__", "setup", "conftest"}:
+                    if len(py_source_stems) < 50:
+                        py_source_stems.append(stem)
+
+    if has_blood:
+        idioms.append("blood:native")
+
+    untested_modules = sorted(
+        {stem for stem in py_source_stems if stem not in test_stems}
+    )
+
+    layout = {
+        "has_tests_dir": has_tests_dir,
+        "has_ci": has_ci,
+        "has_blood": has_blood,
+        "py_source_count": len(py_source_stems),
+        "untested_modules": untested_modules[:10],
+    }
+    return idioms, layout
+
+
+def profile_repo_cognitive_state(
+    repo_root: Path | str,
+    *,
+    execution_id: str = "",
+    emit_ledger: bool = True,
+) -> dict[str, Any]:
+    """Profile a repository's cognitive traces, scars, failure hotspots, and blindspots.
+
+    Reads ``<repo_root>/.ops/cognitive_traces.jsonl``, ``<repo_root>/.ops/scars*.jsonl``,
+    ``<repo_root>/.ops/scars.json``, and repository layout markers to surface actionable
+    stack idioms, recurring failure hotspots, and blindspots.
+
+    When *emit_ledger* is ``True``, always emits an ``"invoked"`` organ event and emits
+    an ``"effective"`` event only when profiling yields actionable data.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    ops_dir = root / ".ops"
+    exec_id = execution_id.strip() if isinstance(execution_id, str) and execution_id.strip() else f"exec_{os.urandom(8).hex()}"
+
+    # 1. Read real traces and scars
+    traces_path = ops_dir / "cognitive_traces.jsonl"
+    trace_events = load_mixed_trace_events(traces_path)
+    trace_count = len(trace_events)
+
+    scars = _load_repo_scars(ops_dir)
+    scar_count = len(scars)
+
+    # 2. Detect stack idioms and layout
+    stack_idioms, layout = _detect_stack_idioms_and_layout(root)
+
+    # 3. Aggregate failure hotspots from traces and scars
+    sig_stats: dict[str, dict[str, Any]] = {}
+
+    for ev in trace_events:
+        record_kind = ev.get("record_kind")
+        if record_kind == "cognitive_trace":
+            sig = _first_non_empty_str(ev.get("trace_signature_hash"), "unknown_trace")
+            guard_result = str(ev.get("guard_result") or "")
+            is_fail = guard_result == "bailout" or not bool(ev.get("outcome_verified", False))
+            reason = _first_non_empty_str(ev.get("bailout_reason"), guard_result)
+        else:
+            sig = _first_non_empty_str(
+                ev.get("signature"),
+                ev.get("tool_name"),
+                ev.get("event_type"),
+                "unknown_hook",
+            )
+            status = str(ev.get("status") or "").strip().lower()
+            is_fail = status in _HOOK_BAILOUT_STATUSES
+            reason = status
+
+        bucket = sig_stats.setdefault(
+            sig,
+            {
+                "signature": sig,
+                "total": 0,
+                "failures": 0,
+                "source": "trace",
+                "sample_reason": "",
+            },
+        )
+        bucket["total"] += 1
+        if is_fail:
+            bucket["failures"] += 1
+            if not bucket["sample_reason"] and reason:
+                bucket["sample_reason"] = reason
+
+    unresolved_scars: list[dict[str, Any]] = []
+    for scar in scars:
+        status = str(scar.get("status") or scar.get("state") or "open").strip().lower()
+        is_resolved = status in {"resolved", "closed", "fixed", "mitigated"} or bool(scar.get("resolved"))
+        if not is_resolved:
+            unresolved_scars.append(scar)
+
+        sig = _first_non_empty_str(
+            scar.get("signature"),
+            scar.get("pattern"),
+            scar.get("id"),
+            scar.get("scar_id"),
+            scar.get("title"),
+            "unknown_scar",
+        )
+        reason = _first_non_empty_str(
+            scar.get("reason"),
+            scar.get("summary"),
+            scar.get("message"),
+            status,
+        )
+        bucket = sig_stats.setdefault(
+            sig,
+            {
+                "signature": sig,
+                "total": 0,
+                "failures": 0,
+                "source": "scar",
+                "sample_reason": "",
+            },
+        )
+        bucket["total"] += 1
+        bucket["failures"] += 1
+        bucket["source"] = "scar" if bucket["source"] == "scar" else "trace+scar"
+        if not bucket["sample_reason"] and reason:
+            bucket["sample_reason"] = reason
+
+    _severity_rank = {"high": 0, "medium": 1, "low": 2}
+    failure_hotspots: list[dict[str, Any]] = []
+    for bucket in sig_stats.values():
+        failures = int(bucket["failures"])
+        if failures <= 0:
+            continue
+        total = max(1, int(bucket["total"]))
+        bailout_rate = round(failures / total, 4)
+        if failures >= 3 or (bucket["source"] in {"scar", "trace+scar"} and failures >= 2):
+            severity = "high"
+        elif failures >= 2 or bailout_rate >= 0.5:
+            severity = "medium"
+        else:
+            severity = "low"
+        failure_hotspots.append(
+            {
+                "signature": bucket["signature"],
+                "count": failures,
+                "total": total,
+                "bailout_rate": bailout_rate,
+                "source": bucket["source"],
+                "severity": severity,
+                "sample_reason": bucket["sample_reason"],
+            }
+        )
+
+    failure_hotspots.sort(
+        key=lambda item: (
+            _severity_rank.get(item["severity"], 9),
+            -item["count"],
+            -item["bailout_rate"],
+            item["signature"],
+        )
+    )
+
+    # 4. Identify repo blindspots
+    blindspots: list[dict[str, Any]] = []
+
+    if unresolved_scars:
+        blindspots.append(
+            {
+                "kind": "unresolved_scars",
+                "severity": "high" if len(unresolved_scars) >= 2 else "medium",
+                "count": len(unresolved_scars),
+                "summary": f"{len(unresolved_scars)} unresolved scar(s) detected in .ops/",
+            }
+        )
+
+    high_failure_sigs = [
+        h for h in failure_hotspots if h["severity"] == "high" or (h["count"] >= 2 and h["bailout_rate"] >= 0.5)
+    ]
+    for hotspot in high_failure_sigs[:10]:
+        blindspots.append(
+            {
+                "kind": "high_failure_unguarded_signature",
+                "severity": hotspot["severity"],
+                "signature": hotspot["signature"],
+                "count": hotspot["count"],
+                "bailout_rate": hotspot["bailout_rate"],
+                "summary": (
+                    f"Recurring failure signature {hotspot['signature']} "
+                    f"({hotspot['count']}/{hotspot['total']} failures)"
+                ),
+            }
+        )
+
+    has_code_or_manifest = bool(stack_idioms) or layout["py_source_count"] > 0
+    if has_code_or_manifest and not layout["has_tests_dir"]:
+        blindspots.append(
+            {
+                "kind": "missing_tests_dir",
+                "severity": "medium",
+                "summary": "Repository has project manifests or source files but no tests/ directory",
+            }
+        )
+
+    if layout["untested_modules"] and layout["has_tests_dir"]:
+        blindspots.append(
+            {
+                "kind": "untested_modules",
+                "severity": "low",
+                "modules": layout["untested_modules"],
+                "count": len(layout["untested_modules"]),
+                "summary": f"{len(layout['untested_modules'])} sampled Python module(s) lack matching test files",
+            }
+        )
+
+    if has_code_or_manifest and not layout["has_ci"]:
+        blindspots.append(
+            {
+                "kind": "missing_ci_config",
+                "severity": "medium",
+                "summary": "No GitHub Actions workflow files detected in .github/workflows/",
+            }
+        )
+
+    # 5. Compute honest savings estimates and effectiveness
+    effective = bool(
+        blindspots
+        or failure_hotspots
+        or stack_idioms
+        or trace_count > 0
+        or scar_count > 0
+    )
+
+    if effective:
+        tokens_saved_est = (
+            trace_count * 120
+            + scar_count * 180
+            + len(failure_hotspots) * 200
+            + len(blindspots) * 90
+            + len(stack_idioms) * 40
+        )
+        ms_saved = round(
+            trace_count * 15.0
+            + scar_count * 25.0
+            + len(failure_hotspots) * 40.0
+            + len(blindspots) * 20.0
+            + len(stack_idioms) * 10.0,
+            2,
+        )
+    else:
+        tokens_saved_est = 0
+        ms_saved = 0.0
+
+    # 6. Emit capability ledger events when requested
+    ledger_events_emitted = 0
+    if emit_ledger:
+        from fractalpus.octopus_brain.ledger import record_organ_result
+
+        ledger_events_emitted = record_organ_result(
+            root,
+            capability_id="cognitive_profiler",
+            execution_id=exec_id,
+            effective=effective,
+            tokens_saved_est=tokens_saved_est,
+            ms_saved=ms_saved,
+            detail={
+                "trace_count": trace_count,
+                "scar_count": scar_count,
+                "hotspot_count": len(failure_hotspots),
+                "blindspot_count": len(blindspots),
+            },
+        )
+
+    return {
+        "organ": "cognitive_profiler",
+        "execution_id": exec_id,
+        "blindspots": blindspots,
+        "failure_hotspots": failure_hotspots,
+        "stack_idioms": stack_idioms,
+        "trace_count": trace_count,
+        "scar_count": scar_count,
+        "tokens_saved_est": tokens_saved_est,
+        "ms_saved": ms_saved,
+        "effective": effective,
+        "ledger_events_emitted": ledger_events_emitted,
+    }

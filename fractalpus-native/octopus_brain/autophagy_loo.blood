@@ -783,6 +783,36 @@ priv fn ap_loo_scan_skip_value(mut sc: ApLooScanner, depth: u64) -> bool needs {
     ap_loo_scan_num_token(mut sc).is_some()
 }
 
+priv fn ap_loo_normalize_organ_id(raw: str) -> str needs {} {
+    let tr: str = raw.trim()
+    if tr.starts_with("organ:") {
+        let tail: view str = tr[6u64..]
+        let stripped: str = tail.to_owned().trim()
+        if !stripped.is_empty() {
+            return stripped
+        }
+    }
+    tr
+}
+
+priv fn ap_loo_is_non_live_execution_mode(mode_lower: str) -> bool needs {} {
+    mode_lower == "dry_run"
+        || mode_lower == "dry-run"
+        || mode_lower == "fixture"
+        || mode_lower == "synthetic"
+        || mode_lower == "synthetic_test"
+        || mode_lower == "simulated"
+        || mode_lower == "simulation"
+        || mode_lower == "mock"
+        || mode_lower == "replay"
+        || mode_lower == "estimate"
+        || mode_lower == "estimated"
+        || mode_lower == "test"
+        || mode_lower == "shadow"
+        || mode_lower == "stub"
+        || mode_lower == "fake"
+}
+
 priv fn ap_loo_parse_fields(
     mut sc: ApLooScanner,
     mut row: ApLooParsedRow,
@@ -823,7 +853,7 @@ priv fn ap_loo_parse_fields(
                 let .Some(v) = ap_loo_scan_str(mut sc) else {
                     return false
                 }
-                let tr: str = v.trim()
+                let tr: str = ap_loo_normalize_organ_id(v)
                 if !tr.is_empty() {
                     if !row.organ_id.is_empty() && row.organ_id != tr {
                         row.error_msg = "malformed ledger line: contradictory organ_id"
@@ -853,11 +883,22 @@ priv fn ap_loo_parse_fields(
                 }
                 let tr: str = ap_loo_ascii_lower(v.trim())
                 if !tr.is_empty() {
-                    if !row.state.is_empty() && row.state != tr {
-                        row.error_msg = "malformed ledger line: conflicting state/status"
-                        return false
+                    if depth == 0u64 {
+                        if !row.state.is_empty() && row.state != tr {
+                            row.error_msg = "malformed ledger line: conflicting state/status"
+                            return false
+                        }
+                        row.state = tr.clone()
+                    } else if key == "state" {
+                        let is_lifecycle: bool = tr == "invoked" || tr == "executed" || tr == "effective"
+                        if row.state.is_empty() {
+                            row.state = tr.clone()
+                        } else if is_lifecycle && row.state != tr {
+                            row.error_msg = "malformed ledger line: conflicting state/status"
+                            return false
+                        }
                     }
-                    row.state = tr.clone()
+                    // Nested detail.status (e.g. sleep_engine stage status "ok") is stage metadata, not root lifecycle state.
                 }
             }
         } else if key == "path" {
@@ -1219,7 +1260,7 @@ priv fn ap_loo_parse_fields(
                     return false
                 }
                 let tr: str = ap_loo_ascii_lower(v.trim())
-                if !tr.is_empty() && tr != "live" && tr != "live_execution" {
+                if ap_loo_is_non_live_execution_mode(tr) {
                     row.is_non_live = true
                 }
             }
@@ -1402,12 +1443,16 @@ pub fn ap_loo_score_ledger_jsonl(
     let kind_keys: Vec<str> = Vec.new()
     let waves_seen: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
     let execs_seen: std.SecureMap<str, ApLooExecSeen> = std.SecureMap.new<str, ApLooExecSeen>()?
+    let exec_to_wave: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
 
     let total_events: u64 = 0u64
     let valid_events: u64 = 0u64
     let malformed_events: u64 = 0u64
     let total_fake_effective_rejected: u64 = 0u64
 
+    // Pass 1: parse all lines and resolve per-execution wave identity across lifecycle rows
+    // before aggregating waves (prevents (e1, omitted) + (e1, w1) from counting as 2 waves).
+    let parsed_rows: Vec<ApLooParsedRow> = Vec.new()
     for i: u64 in 0u64..lines.len() {
         let trimmed: str = lines[i].trim()
         if trimmed.is_empty() {
@@ -1420,6 +1465,26 @@ pub fn ap_loo_score_ledger_jsonl(
             return ap_loo_error_json(rec.error_msg)
         }
         valid_events = ap_loo_sat_add_u64(valid_events, 1u64)
+
+        if !rec.is_non_live && !rec.execution_id.is_empty() && !rec.wave_id.is_empty() {
+            let ek: str = ap_loo_wave_key(rec.organ_id, rec.execution_id)
+            match exec_to_wave.get_view_str(ek) {
+                .None => {
+                    exec_to_wave.insert(move ek, rec.wave_id.clone())
+                },
+                .Some(existing_wave) => {
+                    if existing_wave != rec.wave_id {
+                        return ap_loo_error_json("conflicting wave_id for same execution_id")
+                    }
+                },
+            }
+        }
+        parsed_rows.push(move rec)
+    }
+
+    // Pass 2: aggregate kinds, deduplicated lifecycle executions, resolved waves, and LOO+MDL state.
+    for i: u64 in 0u64..parsed_rows.len() {
+        let rec: view ApLooParsedRow = parsed_rows[i]
 
         // Track kind coverage (100% of kinds accepted; dropped_kind_events == 0).
         match kinds_seen.index_of_str_opt(rec.kind) {
@@ -1547,11 +1612,17 @@ pub fn ap_loo_score_ledger_jsonl(
             }
         }
 
-        // Track distinct wave ID per organ: prefer explicit wave_id over execution_id regardless of JSON member order.
+        // Track distinct wave ID per organ using Pass-1 resolved (organ_id, execution_id) -> wave_id mapping.
         let effective_wave_id: str = if !rec.wave_id.is_empty() {
             rec.wave_id.clone()
+        } else if !rec.execution_id.is_empty() {
+            let ek_w: str = ap_loo_wave_key(rec.organ_id, rec.execution_id)
+            match exec_to_wave.get_view_str(ek_w) {
+                .Some(mw) => mw.to_owned(),
+                .None => rec.execution_id.clone(),
+            }
         } else {
-            rec.execution_id.clone()
+            ""
         }
         let new_wave_inc: u64 = 0u64
         if !effective_wave_id.is_empty() {

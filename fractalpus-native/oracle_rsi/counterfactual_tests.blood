@@ -1169,3 +1169,73 @@ test "Shift-Left P1 #8 and P2 #9: multiline Python docstring edits rejected whil
         assert cf_contains(r_div, "\"ok\":true")
     }
 }
+
+test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, block comments, and Python indentation" {
+    provide { std.sys.Random.Live } {
+        // P1 #4: Python effective_work.py USD aliases cost_saved_usd and saved_usd preserve negative deltas.
+        let s_csu = evaluate_savings_json("[{\"saved_ms\":1,\"cost_saved_usd\":-2}]")
+        assert !s_csu.net_positive
+        assert cf_approx_eq(s_csu.net_usd_saved, -2.0, 1e-9)
+        assert s_csu.reject_reason == "negative_net_savings_usd"
+
+        let s_su = evaluate_savings_json("[{\"saved_ms\":1,\"saved_usd\":-0.5}]")
+        assert !s_su.net_positive
+        assert cf_approx_eq(s_su.net_usd_saved, -0.5, 1e-9)
+        assert s_su.reject_reason == "negative_net_savings_usd"
+
+        let s_conf_csu = evaluate_savings_json("[{\"usd_saved\":1.0,\"cost_saved_usd\":-2.0}]")
+        assert !s_conf_csu.net_positive
+        assert s_conf_csu.reject_reason == "conflicting_savings_alias"
+
+        let root_csu = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"saved_ms\":1,\"cost_saved_usd\":-2}"
+        let r_rcsu = evaluate_counterfactual_json(root_csu)
+        assert cf_contains(r_rcsu, "\"ok\":false")
+        assert cf_contains(r_rcsu, "\"reject_reason\":\"negative_net_savings_usd\"")
+
+        // P1 #5: Nested fake-effective claim inside detail fails closed.
+        let nested_fake = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"kind\":\"organ\",\"detail\":{\"effective\":true,\"files_checked\":5,\"findings\":0}}]}"
+        let r_nf = evaluate_counterfactual_json(nested_fake)
+        assert cf_contains(r_nf, "\"ok\":false")
+        assert cf_contains(r_nf, "\"reject_reason\":\"fake_effective_inflation\"")
+        assert cf_contains(r_nf, "\"fake_effective_rejected\":1")
+
+        let nested_status_fake = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"kind\":\"organ\",\"detail\":{\"status\":\"effective\",\"files_checked\":5,\"findings\":0}}]}"
+        let r_nsf = evaluate_counterfactual_json(nested_status_fake)
+        assert cf_contains(r_nsf, "\"ok\":false")
+        assert cf_contains(r_nsf, "\"reject_reason\":\"fake_effective_inflation\"")
+
+        // sleep_engine production shape (state:"invoked", detail.status:"ok") is NOT falsely rejected.
+        let sleep_ok = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"kind\":\"organ\",\"state\":\"invoked\",\"detail\":{\"status\":\"ok\",\"wave_id\":\"w1\"}}]}"
+        let r_sok = evaluate_counterfactual_json(sleep_ok)
+        assert cf_contains(r_sok, "\"ok\":true")
+    }
+
+    // P1 #6: C/JS/Rust /* ... */ block-comment-only edits (inline and multiline) are rejected.
+    let c_inline_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,2 +1,2 @@\n-/* old */\n+/* faster */\n int x = 1;\n"
+    assert is_null_or_comment_diff(c_inline_block)
+
+    let c_multi_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,4 +1,4 @@\n /*\n- * old note\n+ * faster note\n  */\n int x = 1;\n"
+    assert is_null_or_comment_diff(c_multi_block)
+
+    let c_inline_code_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,1 +1,1 @@\n-int x = 1; /* old */\n+int x = 1; /* faster */\n"
+    assert is_null_or_comment_diff(c_inline_code_block)
+
+    // String literal containing /* ... */ is a real code change.
+    let c_str_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,1 +1,1 @@\n-const char *s = \"/* old */\";\n+const char *s = \"/* new */\";\n"
+    assert !is_null_or_comment_diff(c_str_block)
+
+    // P2 #7: Python indentation change (dedenting return out of an if block) is a real semantic change!
+    let py_dedent = "--- a/flow.py\n+++ b/flow.py\n@@ -1,4 +1,4 @@\n def f(cond):\n     if cond:\n-        return 1\n+    return 1\n     return 0\n"
+    assert !is_null_or_comment_diff(py_dedent)
+
+    provide { std.sys.Random.Live } {
+        let c_block_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"--- a/fast.c\\n+++ b/fast.c\\n@@ -1,2 +1,2 @@\\n-/* old */\\n+/* faster */\\n int x = 1;\\n\",\"provenance_source\":\"live_execution\"}"
+        let r_cb = evaluate_counterfactual_json(c_block_payload)
+        assert cf_contains(r_cb, "\"ok\":false")
+        assert cf_contains(r_cb, "\"reject_reason\":\"null_or_comment_diff\"")
+
+        let py_dedent_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"--- a/flow.py\\n+++ b/flow.py\\n@@ -1,4 +1,4 @@\\n def f(cond):\\n     if cond:\\n-        return 1\\n+    return 1\\n     return 0\\n\",\"provenance_source\":\"live_execution\"}"
+        let r_pd = evaluate_counterfactual_json(py_dedent_payload)
+        assert cf_contains(r_pd, "\"ok\":true")
+    }
+}

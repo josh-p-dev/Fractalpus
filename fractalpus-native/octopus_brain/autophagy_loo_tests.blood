@@ -827,5 +827,66 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         assert r_wcc.contains("\"ok\":false")
         assert r_wcc.contains("conflicting wave_count")
         assert !r_wcc.contains("\"action\":\"DELETE\"")
+
+        // Shift-Left Pass-2 P1 #1: Production SmartScript execution_mode ("system1", "system1_healed") is live, never fake.
+        let smartscript_live: [str] = [
+            "{\"capability_id\":\"ss_live\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/ss.py\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"execution_mode\":\"system1\",\"tokens_saved_est\":120}}",
+            "{\"capability_id\":\"ss_healed\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/ssh.py\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"execution_mode\":\"system1_healed\",\"tokens_saved_est\":80}}"
+        ]
+        let r_ss = ap_loo_score_ledger_jsonl(smartscript_live, 0.001, 3u64)?
+        assert r_ss.contains("\"ok\":true")
+        assert r_ss.contains("\"fake_effective_rejected\":0")
+        assert r_ss.contains("\"deletion_count\":0")
+        assert r_ss.contains("\"kept_count\":2")
+
+        // Non-live execution_mode="dry_run" is still excluded.
+        let smartscript_dry: [str] = [
+            "{\"capability_id\":\"ss_dry\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/ssd.py\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"execution_mode\":\"dry_run\",\"tokens_saved_est\":120}}"
+        ]
+        let r_ssd = ap_loo_score_ledger_jsonl(smartscript_dry, 0.001, 3u64)?
+        assert r_ssd.contains("\"ok\":true")
+        assert r_ssd.contains("\"fake_effective_rejected\":1")
+
+        // Shift-Left Pass-2 P1 #2: Lifecycle pairs (e1, omitted), (e1, w1), (e2, omitted), (e2, w1) count as 1 wave, not 3.
+        let split_wave_rows: [str] = [
+            "{\"organ_id\":\"sw_org\",\"path\":\"fractalpus/experimental/sw.py\",\"state\":\"invoked\",\"execution_id\":\"e1\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"sw_org\",\"path\":\"fractalpus/experimental/sw.py\",\"state\":\"executed\",\"execution_id\":\"e1\",\"wave_id\":\"w1\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"sw_org\",\"path\":\"fractalpus/experimental/sw.py\",\"state\":\"invoked\",\"execution_id\":\"e2\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"sw_org\",\"path\":\"fractalpus/experimental/sw.py\",\"state\":\"executed\",\"execution_id\":\"e2\",\"wave_id\":\"w1\",\"tokens\":2000,\"loo_loss_delta\":0.0}"
+        ]
+        let r_split = ap_loo_score_ledger_jsonl(split_wave_rows, 0.001, 3u64)?
+        assert r_split.contains("\"ok\":true")
+        assert r_split.contains("\"waves_observed\":1")
+        assert r_split.contains("\"action\":\"OBSERVE_MORE\"")
+        assert r_split.contains("\"deletion_count\":0")
+
+        // Conflicting wave_id for the same execution_id across rows fails closed.
+        let exec_wave_conflict: [str] = [
+            "{\"organ_id\":\"ewc_org\",\"path\":\"fractalpus/experimental/ewc.py\",\"state\":\"invoked\",\"execution_id\":\"e1\",\"wave_id\":\"w1\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"ewc_org\",\"path\":\"fractalpus/experimental/ewc.py\",\"state\":\"executed\",\"execution_id\":\"e1\",\"wave_id\":\"w2\",\"tokens\":2000,\"loo_loss_delta\":0.0}"
+        ]
+        let r_ewc = ap_loo_score_ledger_jsonl(exec_wave_conflict, 0.001, 3u64)?
+        assert r_ewc.contains("\"ok\":false")
+        assert r_ewc.contains("conflicting wave_id for same execution_id")
+
+        // Shift-Left Pass-2 P1 #3: Production sleep_engine (state="invoked" + detail.status="ok")
+        // and organ_activation_audit (capability_id="organ:x" + detail.organ_id="x") parse cleanly.
+        let prod_shapes: [str] = [
+            "{\"capability_id\":\"sleep_engine\",\"kind\":\"organ\",\"state\":\"invoked\",\"detail\":{\"wave_id\":\"w1\",\"elapsed_ms\":12.5,\"status\":\"ok\"}}",
+            "{\"capability_id\":\"organ:x\",\"kind\":\"organ\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"path\":\"fractalpus/experimental/x.py\",\"tokens\":500,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"organ_id\":\"x\",\"measured_benefit\":{\"saved_ms\":5.0}}}"
+        ]
+        let r_prod = ap_loo_score_ledger_jsonl(prod_shapes, 0.001, 3u64)?
+        assert r_prod.contains("\"ok\":true")
+        assert r_prod.contains("\"organ_id\":\"sleep_engine\"")
+        assert r_prod.contains("\"organ_id\":\"x\"")
+        assert r_prod.contains("\"genuine_effective\":1")
+
+        // Genuinely contradictory capability_id="organ:x" + detail.organ_id="y" still fails closed.
+        let bad_prefix_conflict: [str] = [
+            "{\"capability_id\":\"organ:x\",\"kind\":\"organ\",\"state\":\"effective\",\"detail\":{\"organ_id\":\"y\"}}"
+        ]
+        let r_bpc = ap_loo_score_ledger_jsonl(bad_prefix_conflict, 0.001, 3u64)?
+        assert r_bpc.contains("\"ok\":false")
+        assert r_bpc.contains("contradictory organ_id")
     }
 }

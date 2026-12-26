@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -34,6 +34,7 @@ from fractalpus.smartscripts.compiler import (
     _sha256_hex,
     generate_script_source,
 )
+from fractalpus.smartscripts.fleet_ops import _seed_manifest_payload
 from fractalpus.stack_profiler import profile_repo
 from fractalpus.stack_profiler.adapters import (
     RepoSnapshot,
@@ -370,8 +371,11 @@ def _exec_python_verify(root: Path, *, dry_run: bool) -> dict[str, Any]:
     syntax_errors: list[dict[str, str]] = []
     for py_path in py_files:
         try:
-            py_compile.compile(str(py_path), doraise=True)
-        except py_compile.PyCompileError as exc:
+            if dry_run:
+                compile(py_path.read_bytes(), str(py_path), "exec")
+            else:
+                py_compile.compile(str(py_path), doraise=True)
+        except (py_compile.PyCompileError, SyntaxError) as exc:
             syntax_errors.append(
                 {
                     "file": str(py_path.relative_to(root)).replace("\\", "/"),
@@ -703,10 +707,11 @@ def _exec_godot_headless_verify(root: Path, *, dry_run: bool) -> dict[str, Any]:
     godot_bin = shutil.which("godot") or shutil.which("godot4")
     if not godot_bin:
         return {
-            "ok": True,
+            "ok": False,
             "skill_id": "stack-godot-headless-verify",
             "stack": "godot",
-            "status": "manifest_verified_godot_absent",
+            "status": "godot_absent",
+            "error": "Headless verification requires godot or godot4 on PATH",
             "has_config_version": has_config_version,
             "has_application_section": has_app_section,
             "gd_count": len(gd_files),
@@ -921,11 +926,11 @@ def build_stack_pack_manifest(
                 spec.skill_id,
                 "--repo-root",
                 "{{repo_root}}",
+                "--dry-run={{dry_run}}",
+                *(["--prune={{prune}}"] if spec.supports_prune else []),
             ]
         },
         expected_exit_code=0,
-        avg_tokens_used=1400,
-        avg_latency_ms=4500.0,
     )
 
     script_filename = f"v{int(version)}_script.py"
@@ -939,8 +944,8 @@ def build_stack_pack_manifest(
         steps=[step],
         postconditions=postconditions,
         source_trajectory_ids=[f"stack_pack:{spec.skill_id}:v{int(version)}"],
-        provenance="live_execution",
-        verified_run_count=2,
+        provenance="seeded",
+        verified_run_count=0,
         enabled=True,
         degraded=False,
         compiled_at_utc=_utc_now_iso(),
@@ -986,60 +991,47 @@ def materialize_stack_packs(
 
         fresh_manifest, fresh_script = build_stack_pack_manifest(skill_id, version=1)
 
-        if not overwrite:
-            # Rule 1: If active.json points to version >= 2, leave untouched.
-            if active_path.is_file():
-                try:
-                    active_data = json.loads(active_path.read_text(encoding="utf-8"))
-                    if isinstance(active_data, dict) and int(active_data.get("active_version", 1)) >= 2:
-                        skipped.append(skill_id)
-                        continue
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                    pass
-
-            # Rule 2: If v1.manifest.json + v1_script.py + active.json all exist:
-            if manifest_path.is_file() and script_path.is_file() and active_path.is_file():
-                try:
-                    existing = SmartScriptManifest.load(manifest_path)
-                    integrity_ok, _ = existing.verify_integrity(script_path)
-                except Exception:
+        if not overwrite and (
+            active_path.exists() or script_path.exists() or any(skill_dir.glob("v*.manifest.json"))
+        ):
+            # Refresh only an intact, enabled built-in v1. Never reconstruct an
+            # unreadable pointer or overwrite the operator's rollback history.
+            try:
+                active_data = json.loads(active_path.read_text(encoding="utf-8"))
+                if not isinstance(active_data, dict) or active_data.get("active_version") != 1:
                     skipped.append(skill_id)
                     continue
-
-                if existing.script_sha256 == fresh_manifest.script_sha256 and integrity_ok:
-                    # Idempotent no-op: preserve mtime/timestamps.
-                    skipped.append(skill_id)
-                    continue
-
-                if not integrity_ok:
-                    # User hand-edited v1_script.py: do NOT clobber.
-                    skipped.append(skill_id)
-                    continue
-
-                is_builtin = bool(
-                    existing.source_trajectory_ids
-                    and str(existing.source_trajectory_ids[0]).startswith(
-                        f"stack_pack:{skill_id}:"
-                    )
-                )
-                if is_builtin and existing.script_sha256 != fresh_manifest.script_sha256:
-                    # Pristine outdated built-in v1 -> refresh atomically.
-                    _atomic_write_text(script_path, fresh_script)
-                    _atomic_write_json(manifest_path, fresh_manifest.to_dict())
-                    _atomic_write_json(
-                        active_path,
-                        {"skill_id": skill_id, "active_version": 1, "versions": [1]},
-                    )
-                    refreshed.append(skill_id)
-                    continue
-
-                # User-compiled custom v1 -> leave untouched.
+                existing = SmartScriptManifest.load(manifest_path)
+                integrity_ok, _ = existing.verify_integrity(script_path)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                skipped.append(skill_id)
+                continue
+            if (
+                not integrity_ok
+                or not existing.enabled
+                or existing.rollback_disabled
+                or existing.degraded
+                or existing.skill_id != skill_id
+                or existing.version != 1
+                or existing.source_trajectory_ids != fresh_manifest.source_trajectory_ids
+            ):
                 skipped.append(skill_id)
                 continue
 
+            # The generated script embeds its build time. Compare like-for-like
+            # so a later init doesn't count an unchanged pack as refreshed.
+            comparable = replace(fresh_manifest, compiled_at_utc=existing.compiled_at_utc)
+            if existing.script_sha256 == _sha256_hex(generate_script_source(comparable)):
+                skipped.append(skill_id)
+                continue
+            _atomic_write_text(script_path, fresh_script)
+            _atomic_write_json(manifest_path, _seed_manifest_payload(fresh_manifest))
+            refreshed.append(skill_id)
+            continue
+
         # Fresh materialization (or overwrite=True).
         _atomic_write_text(script_path, fresh_script)
-        _atomic_write_json(manifest_path, fresh_manifest.to_dict())
+        _atomic_write_json(manifest_path, _seed_manifest_payload(fresh_manifest))
         _atomic_write_json(
             active_path,
             {"skill_id": skill_id, "active_version": 1, "versions": [1]},
@@ -1061,6 +1053,13 @@ def materialize_stack_packs(
 # ---------------------------------------------------------------------------
 
 
+def _parse_bool(value: str) -> bool:
+    normalized = value.casefold()
+    if normalized in {"true", "false"}:
+        return normalized == "true"
+    raise argparse.ArgumentTypeError("expected true or false")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.smartscripts.stack_packs",
@@ -1071,10 +1070,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     exec_parser = sub.add_parser("exec", help="Execute a stack SmartScript pack.")
     exec_parser.add_argument("skill_id", help="Stack pack skill ID to execute.")
     exec_parser.add_argument("--repo-root", required=True, help="Target repository root path.")
-    exec_parser.add_argument("--dry-run", action="store_true", help="Run in dry-run mode.")
+    exec_parser.add_argument(
+        "--dry-run", nargs="?", const=True, default=False, type=_parse_bool,
+        help="Run in dry-run mode.",
+    )
     exec_parser.add_argument(
         "--prune",
-        action="store_true",
+        nargs="?", const=True, default=False, type=_parse_bool,
         help="Prune stale cache/tmp artifacts (stack-blood-verify-prune only).",
     )
 
@@ -1083,8 +1085,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = execute_stack_pack(
             args.skill_id,
             args.repo_root,
-            dry_run=bool(args.dry_run),
-            prune=bool(args.prune),
+            dry_run=args.dry_run,
+            prune=args.prune,
         )
         print(json.dumps(result, separators=(",", ":"), sort_keys=True))
         return 0 if result.get("ok") else 1

@@ -1,5 +1,5 @@
 """Behavioral tests for Fleet-Ops SmartScripts CLI parity, anti-cascade safety,
-manifest freshness versioning, and baseline token/latency savings telemetry.
+manifest freshness versioning, and unverified seed accounting.
 """
 
 from __future__ import annotations
@@ -17,12 +17,14 @@ from typing import Any
 import pytest
 
 from fractalpus.smartscripts import fleet_ops
+from fractalpus.smartscripts.fleet_starter_pack import seed_default_smartscripts
 from fractalpus.smartscripts.compiler import (
     SmartScriptManifest,
     SmartScriptStep,
     _sha256_hex,
     generate_script_source,
 )
+from fractalpus.smartscripts.ledger_bridge import summarize_capability_ledger
 from fractalpus.smartscripts.runtime import SmartScriptRuntime
 
 
@@ -162,7 +164,7 @@ def _make_boundary_runner(
         if cmd[:2] == ["git", "diff"]:
             return _done(0, "", "")
         # python -m fractalpus board audit --json
-        if "board" in cmd and "audit" in cmd:
+        if cmd == [sys.executable, "-m", "fractalpus", "board", "audit", "--json"]:
             return _done(
                 0,
                 json.dumps(
@@ -177,8 +179,19 @@ def _make_boundary_runner(
                 ),
                 "",
             )
-        # python -m fractalpus board link / bus retire / bus rebind / pre-pr scripts
-        return _done(0, "ok\n", "")
+        if cmd[:3] == [sys.executable, "-m", "fractalpus"] and tuple(cmd[3:5]) in {
+            ("board", "link"), ("bus", "retire"), ("bus", "rebind"),
+        }:
+            return _done(0, "ok\n", "")
+        if cmd[:2] == [sys.executable, "-B"] and cmd[2] in {
+            "scripts/oss_shield_check.py", "scripts/check_public_hygiene.py", "scripts/borax_stub_audit.py",
+        }:
+            return _done(0, "ok\n", "")
+        if cmd[:4] == [sys.executable, "-I", "-B", "scripts/anti_theater_guard.py"]:
+            return _done(0, "ok\n", "")
+        if cmd[:4] == [sys.executable, "-B", "-m", "fractalpus.rsi.immutable_rails"]:
+            return _done(0, "ok\n", "")
+        raise AssertionError(f"Unexpected subprocess: {cmd!r}")
 
     return _fake_subprocess_run
 
@@ -186,6 +199,13 @@ def _make_boundary_runner(
 # ---------------------------------------------------------------------------
 # 1. Real argparse parity tests (bus retire, bus rebind, board link, board audit)
 # ---------------------------------------------------------------------------
+
+
+def _write_shift_card(repo: Path, cid: str, **fields: Any) -> Path:
+    path = repo / ".ops" / "shifts" / f"{cid}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"conversation_id": cid, **fields}), encoding="utf-8")
+    return path
 
 
 def test_bus_retire_and_rebind_emitted_argv_parse_with_real_org_bus_parsers(
@@ -229,6 +249,7 @@ def test_bus_retire_and_rebind_emitted_argv_parse_with_real_org_bus_parsers(
     assert res_retire["exit_code"] == 0
 
     # 3) shift-rotate
+    _write_shift_card(repo, "cid-new-shift", active=True)
     res_shift = fleet_ops._fleet_shift_rebind_and_retire(
         repo_root=str(repo),
         old_shift_id="cid-old-shift",
@@ -332,6 +353,78 @@ def test_dry_run_planned_actions_match_canonical_cli_flags(tmp_path: Path) -> No
     assert "--no-recursive" in retire_spec.description
 
 
+@pytest.mark.parametrize("old,new", [("", "new"), ("old", " "), ("old", " old "), ("old", "../other")])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_shift_rejects_invalid_ids_before_rebind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old: str, new: str, dry_run: bool,
+) -> None:
+    _write_shift_card(tmp_path, "old", active=True)
+    _write_shift_card(tmp_path, "new", active=True)
+    monkeypatch.setattr(fleet_ops, "_run_cmd", lambda *a, **kw: pytest.fail("unexpected bus mutation"))
+    result = fleet_ops._fleet_shift_rebind_and_retire(
+        repo_root=str(tmp_path), old_shift_id=old, new_shift_id=new, dry_run=dry_run,
+    )
+    assert result["exit_code"] != 0
+
+
+@pytest.mark.parametrize("card", [
+    None,
+    "broken JSON",
+    {"conversation_id": "unrelated", "active": True},
+    {"conversation_id": "new", "active": False},
+    {"conversation_id": "new", "active": True, "retired": True},
+    {"conversation_id": "new", "active": True, "status": "archived"},
+    {"conversation_id": "new", "status": "completed"},
+])
+def test_shift_requires_active_successor_before_rebind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, card: Any,
+) -> None:
+    if card is not None:
+        path = _write_shift_card(tmp_path, "new")
+        path.write_text(card if isinstance(card, str) else json.dumps(card), encoding="utf-8")
+    monkeypatch.setattr(fleet_ops, "_run_cmd", lambda *a, **kw: pytest.fail("unexpected bus mutation"))
+    result = fleet_ops._fleet_shift_rebind_and_retire(
+        repo_root=str(tmp_path), old_shift_id="old", new_shift_id="new",
+    )
+    assert result["exit_code"] != 0
+    assert "successor" in result["error"]
+
+
+def test_shift_rechecks_successor_after_rebind_before_retiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_shift_card(tmp_path, "new", status="active")
+    commands = []
+
+    def rebind(argv: list[str], *, cwd: Path) -> tuple[int, str, str]:
+        commands.append(argv[4])
+        _write_shift_card(cwd, "new", active=False)
+        return 0, "", ""
+
+    monkeypatch.setattr(fleet_ops, "_run_cmd", rebind)
+    result = fleet_ops._fleet_shift_rebind_and_retire(
+        repo_root=str(tmp_path), old_shift_id="old", new_shift_id="new",
+    )
+    assert commands == ["rebind"]
+    assert result["exit_code"] != 0
+    assert "successor" in result["error"]
+
+
+@pytest.mark.parametrize("audit", [
+    {"p0_count": -1},
+    {"summary": {"by_severity": {"P0": -1}}},
+    {"p0_count": 0, "summary": {"by_severity": {"P0": 9}}},
+    {"p0_count": 0, "summary": {"by_severity": {"P0": False}}},
+])
+def test_board_audit_rejects_invalid_or_conflicting_counts(tmp_path: Path, audit: dict[str, Any]) -> None:
+    path = tmp_path / "audit.json"
+    path.write_text(json.dumps(audit), encoding="utf-8")
+    result = fleet_ops._fleet_seed_audit_board(repo_root=str(tmp_path), audit_json_path=str(path))
+    assert result["exit_code"] != 0
+    assert result["error"]
+    assert "p0_count" not in result
+
+
 def test_seed_audit_board_supports_live_summary_schema_and_fails_closed(tmp_path: Path) -> None:
     repo = _init_git_repo(tmp_path / "repo")
 
@@ -364,7 +457,7 @@ def test_seed_audit_board_supports_live_summary_schema_and_fails_closed(tmp_path
 # ---------------------------------------------------------------------------
 
 
-def test_all_six_fleet_smartscripts_execute_via_runtime_with_savings_and_ledger(
+def test_all_six_fleet_smartscripts_execute_via_runtime_without_inventing_savings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -395,6 +488,7 @@ def test_all_six_fleet_smartscripts_execute_via_runtime_with_savings_and_ledger(
     )
 
     (repo / "SHIFT_HANDOFF.md").write_text("# Shift Handoff\n", encoding="utf-8")
+    _write_shift_card(repo, "cid-shift-2", level="L0", created_utc="2026-12-25T00:00:00Z")
     (repo / "SHIFT_HANDOFF.json").write_text(
         json.dumps({"shift": 2, "status": "ready"}),
         encoding="utf-8",
@@ -457,8 +551,15 @@ def test_all_six_fleet_smartscripts_execute_via_runtime_with_savings_and_ledger(
         receipt = runtime.run(skill_id, skill_inputs[skill_id])
         assert receipt.success is True, f"{skill_id} failed: {receipt.error_details}"
         assert receipt.tokens_used == 0
-        assert receipt.baseline_tokens_saved > 0
-        assert receipt.tokens_saved_est > 0
+        assert receipt.baseline_tokens_saved == 0
+        seed = json.loads((store_dir / skill_id / "v1.manifest.json").read_text(encoding="utf-8"))
+        assert seed["seed_status"] == "seeded_unverified"
+        assert seed["verified_run_count"] == 0
+        assert seed.get("provenance") != "live_execution"
+
+    summary = summarize_capability_ledger(repo)
+    assert summary["savings"]["tokens_saved"] == 0
+    assert summary["counts"]["effective"] == len(fleet_ops.FLEET_SKILL_IDS)
 
     ledger_events = _read_jsonl(ledger_path)
     effective_caps = {
@@ -474,7 +575,7 @@ def test_all_six_fleet_smartscripts_execute_via_runtime_with_savings_and_ledger(
 # ---------------------------------------------------------------------------
 
 
-def test_schema_version_export_and_realistic_step_baselines() -> None:
+def test_schema_version_export_and_unmeasured_seed_baselines() -> None:
     assert "FLEET_OPS_SCHEMA_VERSION" in fleet_ops.__all__
     assert isinstance(fleet_ops.FLEET_OPS_SCHEMA_VERSION, str)
     assert fleet_ops.FLEET_OPS_SCHEMA_VERSION.strip() != ""
@@ -484,8 +585,8 @@ def test_schema_version_export_and_realistic_step_baselines() -> None:
     for skill_id, spec in catalog.items():
         assert spec.steps, f"{skill_id} has no steps"
         for step in spec.steps:
-            assert step.avg_tokens_used >= 500, f"{skill_id} step {step.step_index} tokens too low"
-            assert step.avg_latency_ms >= 1000.0, f"{skill_id} step {step.step_index} latency too low"
+            assert step.avg_tokens_used == 0
+            assert step.avg_latency_ms == 0.0
 
 
 def test_materialize_fleet_scripts_skill_id_compat_and_refresh_if_stale(tmp_path: Path) -> None:
@@ -517,7 +618,7 @@ def test_materialize_fleet_scripts_skill_id_compat_and_refresh_if_stale(tmp_path
     assert manifest_path.stat().st_mtime_ns == before_m_mtime
     assert script_path.stat().st_mtime_ns == before_s_mtime
 
-    # Write a legacy valid stale v1 manifest (avg_tokens_used=0, valid sha256)
+    # Write a legacy valid stale v1 manifest (authored estimates, valid sha256)
     stale_spec = fleet_ops.get_fleet_spec("ci-unblock")
     stale_steps = [
         SmartScriptStep(
@@ -527,7 +628,7 @@ def test_materialize_fleet_scripts_skill_id_compat_and_refresh_if_stale(tmp_path
             action=s.action,
             params=dict(s.params),
             avg_latency_ms=0.0,
-            avg_tokens_used=0,
+            avg_tokens_used=1400,
         )
         for s in stale_spec.steps
     ]
@@ -562,7 +663,7 @@ def test_materialize_fleet_scripts_skill_id_compat_and_refresh_if_stale(tmp_path
         overwrite=False,
         refresh_if_stale=False,
     )
-    assert kept_manifest.steps[0].avg_tokens_used == 0
+    assert kept_manifest.steps[0].avg_tokens_used == 1400
 
     # refresh_if_stale=True refreshes stale v1 to current built-in v1 with valid integrity
     refreshed_manifest, ref_m_path, ref_s_path = fleet_ops.materialize_fleet_skill(
@@ -572,7 +673,7 @@ def test_materialize_fleet_scripts_skill_id_compat_and_refresh_if_stale(tmp_path
         refresh_if_stale=True,
     )
     assert refreshed_manifest.schema_version == fleet_ops.FLEET_OPS_SCHEMA_VERSION
-    assert all(s.avg_tokens_used >= 500 for s in refreshed_manifest.steps)
+    assert all(s.avg_tokens_used == 0 for s in refreshed_manifest.steps)
     ok, reason = SmartScriptManifest.load(ref_m_path).verify_integrity(ref_s_path)
     assert (ok, reason) == (True, "ok")
 
@@ -615,3 +716,65 @@ def test_materialize_fleet_scripts_skill_id_compat_and_refresh_if_stale(tmp_path
     assert p_s_path.name == "v2_script.py"
     active_after = json.loads((custom_dir / "active.json").read_text(encoding="utf-8"))
     assert active_after["active_version"] == 2
+
+
+@pytest.mark.parametrize("disabled", ["skill_disabled", "rollback_disabled"])
+def test_stale_upgrade_preserves_operator_controls_and_rollback_history(
+    tmp_path: Path, disabled: str,
+) -> None:
+    store = tmp_path / ".ops" / "smartscripts"
+    sid = "ci-unblock"
+    manifest, path, script = fleet_ops.materialize_fleet_skill(sid, store)
+    manifest.schema_version = manifest.manifest_schema_version = "2.0"
+    manifest.enabled = disabled != "skill_disabled"
+    manifest.rollback_disabled = disabled == "rollback_disabled"
+    manifest.rollback_reason = "operator hold"
+    manifest.consecutive_failures = 2
+    source = generate_script_source(manifest)
+    script.write_text(source, encoding="utf-8")
+    manifest.script_sha256 = _sha256_hex(source)
+    manifest.manifest_sha256 = manifest.compute_sha256()
+    manifest.save(path)
+    runtime = SmartScriptRuntime(store_dir=store)
+    runtime.store.rollback(sid, 1, reason="operator hold")
+    pointer = path.parent / "active.json"
+    before = pointer.read_bytes()
+
+    result = seed_default_smartscripts(tmp_path)
+    assert sid not in result["all_seeded"]
+    assert pointer.read_bytes() == before
+    current = SmartScriptManifest.load(path)
+    assert current.schema_version == fleet_ops.FLEET_OPS_SCHEMA_VERSION
+    assert current.verify_integrity(script) == (True, "ok")
+    assert current.rollback_reason == "operator hold" and current.consecutive_failures == 2
+    assert not any(e["capability_id"] == sid for e in _read_jsonl(store.parent / "capability_ledger.jsonl"))
+    receipt = runtime.run(sid, {"repo_root": str(tmp_path)})
+    assert not receipt.success and receipt.fallback_reason == disabled
+
+
+@pytest.mark.parametrize("problem", ["missing", "corrupt", "wrong_version", "missing_script"])
+def test_upgrade_cannot_fall_back_to_v1_for_unresolved_custom_version(
+    tmp_path: Path, problem: str,
+) -> None:
+    store = tmp_path / ".ops" / "smartscripts"
+    sid = "merge-closeout"
+    v1, path, _ = fleet_ops.materialize_fleet_skill(sid, store)
+    directory = path.parent
+    (directory / "active.json").write_text(
+        json.dumps({"skill_id": sid, "active_version": 2}), encoding="utf-8"
+    )
+    custom, source = fleet_ops.build_fleet_manifest(sid, version=2)
+    custom_path = directory / "v2.manifest.json"
+    if problem == "corrupt":
+        custom_path.write_text("{", encoding="utf-8")
+    elif problem == "wrong_version":
+        v1.save(custom_path)
+    elif problem == "missing_script":
+        custom.save(custom_path)
+    if problem != "missing_script":
+        (directory / "v2_script.py").write_text(source, encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in directory.iterdir()}
+    with pytest.raises(ValueError, match="Cannot resolve active fleet skill"):
+        seed_default_smartscripts(tmp_path)
+    assert {p.name: p.read_bytes() for p in directory.iterdir()} == before
+    assert not (store.parent / "capability_ledger.jsonl").exists()

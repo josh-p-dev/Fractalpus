@@ -130,6 +130,7 @@ def test_record_seed_lifecycle_events_idempotency_and_states(tmp_path: Path) -> 
     repo = tmp_path / "repo"
     repo.mkdir()
     ledger_path = repo / ".ops" / "capability_ledger.jsonl"
+    _seed_smartscripts_on_disk(repo, ["alpha-str"])
 
     seeded = [
         "alpha-str",
@@ -195,7 +196,28 @@ def test_record_seed_lifecycle_events_idempotency_and_states(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
-def test_real_runtime_execution_updates_ledger_and_does_not_double_count(tmp_path: Path) -> None:
+def test_string_seed_ids_use_active_version_and_enablement(tmp_path: Path) -> None:
+    store = tmp_path / "custom-store"
+    for name in ("active", "disabled", "unhealthy"):
+        _materialize_custom_skill(
+            store, name, [SmartScriptStep(0, "python_callable", "python", "ok")],
+            version=3, enabled=name != "disabled",
+            health_state="quarantined" if name == "unhealthy" else "healthy",
+        )
+    record_seed_lifecycle_events(
+        tmp_path, ["active", "disabled", "unhealthy", "missing"], store_dir=store
+    )
+    rows = _read_jsonl(tmp_path / ".ops" / "capability_ledger.jsonl")
+    assert {(row["capability_id"], row["state"], row["detail"]["version"]) for row in rows} == {
+        ("active", "available", 3), ("active", "enabled", 3),
+        ("disabled", "available", 3), ("unhealthy", "available", 3),
+    }
+
+
+@pytest.mark.parametrize(("baseline", "used", "net"), [(1000, 300, 700), (0, 0, 0), (1, 0, 1)])
+def test_real_runtime_execution_updates_ledger_and_does_not_double_count(
+    tmp_path: Path, baseline: int, used: int, net: int,
+) -> None:
     repo = tmp_path / "repo"
     store_dir = repo / ".ops" / "smartscripts"
     ledger_path = repo / ".ops" / "capability_ledger.jsonl"
@@ -204,19 +226,19 @@ def test_real_runtime_execution_updates_ledger_and_does_not_double_count(tmp_pat
     steps = [
         SmartScriptStep(
             0,
-            "python_callable",
-            "python",
+            "cul_action",
+            "cul",
             "compute_summary",
             params={"value": "ok"},
-            avg_tokens_used=1500,
+            avg_tokens_used=baseline,
         )
     ]
     _materialize_custom_skill(store_dir, "real-exec-skill", steps, version=1)
 
     runtime = SmartScriptRuntime(
         store_dir,
-        callable_registry={
-            "compute_summary": lambda value: {"outputs": {"summary": f"done:{value}"}}
+        cul_adapter=lambda step, params: {
+            "outputs": {"summary": f"done:{params['value']}"}, "tokens_used": used,
         },
         ledger_path=ledger_path,
     )
@@ -248,9 +270,13 @@ def test_real_runtime_execution_updates_ledger_and_does_not_double_count(tmp_pat
     assert summary1["counts"]["invoked"] == 1
     assert summary1["counts"]["executed"] == 1
     assert summary1["counts"]["effective"] == 1
-    assert summary1["savings"]["tokens_saved"] > 0
+    assert receipt.tokens_used == used
+    assert receipt.baseline_tokens_saved == net
+    assert receipt.tokens_saved_est == max(1, net)
+    assert summary1["savings"]["tokens_saved"] == net
+    assert summary1["per_skill"]["real-exec-skill"]["tokens_saved"] == net
     assert summary1["savings"]["ms_saved"] > 0
-    assert summary1["savings"]["usd_saved"] > 0
+    assert summary1["savings"]["usd_saved"] == pytest.approx(net * 0.000003)
     assert summary1["savings"]["pricing_basis"] == SAVINGS_PRICING_BASIS
 
     # Re-syncing receipts and re-recording outcome must NOT double-count
@@ -261,6 +287,7 @@ def test_real_runtime_execution_updates_ledger_and_does_not_double_count(tmp_pat
     assert sync_res["skipped_existing"] == 1
 
     outcome_res = record_execution_outcome(repo, receipt, ledger_path=ledger_path)
+    assert outcome_res["savings"]["tokens_saved"] == net
     assert "effective" in outcome_res["skipped_states"]
     assert "invoked" in outcome_res["skipped_states"]
 
@@ -271,6 +298,47 @@ def test_real_runtime_execution_updates_ledger_and_does_not_double_count(tmp_pat
     assert summary2["counts"]["executed"] == 1
     assert summary2["counts"]["effective"] == 1
     assert summary2["savings"] == summary1["savings"]
+
+
+def test_all_steps_skipped_cannot_claim_execution_or_savings(tmp_path: Path) -> None:
+    result = record_execution_outcome(tmp_path, {
+        "receipt_id": "skipped", "skill_id": "conditional", "success": True,
+        "step_outputs": [{"skipped": True, "exit_code": 0}], "baseline_tokens_saved": 1000,
+    })
+    assert result["emitted_states"] == ["invoked"]
+    assert result["savings"]["tokens_saved"] == 0
+    assert summarize_capability_ledger(tmp_path)["counts"]["executed"] == 0
+
+
+def test_preflight_failure_is_only_invoked_in_ledger_and_receipts(tmp_path: Path) -> None:
+    store = tmp_path / ".ops" / "smartscripts"
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    runtime = SmartScriptRuntime(store, ledger_path=ledger_path)
+    receipt = runtime.run("missing-skill", {}, dry_run=False)
+    assert not receipt.success and receipt.fallback_reason == "load_failed"
+    assert receipt.step_outputs == []
+    assert summarize_capability_ledger(tmp_path)["counts"]["executed"] == 0
+    bridged = record_execution_outcome(tmp_path, receipt)
+    assert bridged["emitted_states"] == []
+    assert [row["state"] for row in _read_jsonl(ledger_path)] == ["invoked"]
+    counts = summarize_capability_ledger(tmp_path)["counts"]
+    assert (counts["invoked"], counts["executed"], counts["effective"]) == (1, 0, 0)
+
+
+@pytest.mark.parametrize(("fields", "net"), [
+    ({"tokens_saved": 0, "tokens_saved_est": 900}, 0),
+    ({"tokens_saved": 700, "tokens_used": 300}, 700),
+    ({"tokens_saved_est": 1}, 0),
+    ({}, 0),
+])
+def test_ledger_savings_respect_explicit_values_and_ignore_placeholders(
+    tmp_path: Path, fields: dict[str, int], net: int,
+) -> None:
+    result = record_execution_outcome(tmp_path, {
+        "receipt_id": "r", "skill_id": "skill", "success": True, **fields,
+    })
+    assert result["savings"]["tokens_saved"] == net
+    assert summarize_capability_ledger(tmp_path)["savings"]["tokens_saved"] == net
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +440,9 @@ def test_failed_dry_run_and_synthetic_never_increment_effective_or_savings(
     final_summary = summarize_capability_ledger(
         repo, ledger_path=ledger_path, receipts_path=receipts_path
     )
+    assert final_summary["counts"]["executed"] == 1
+    assert final_summary["per_skill"]["fail-skill"]["executed"] == 1
+    assert final_summary["per_skill"]["syn-skill"]["executed"] == 0
     assert final_summary["counts"]["effective"] == 0
     assert final_summary["savings"]["tokens_saved"] == 0
     assert final_summary["savings"]["ms_saved"] == 0.0

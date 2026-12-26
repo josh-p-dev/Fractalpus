@@ -44,28 +44,23 @@ def _seed_repos_for_upgrade(
                 seen.add(resolved)
                 repo_dirs.append(resolved)
 
-        if isinstance(payload, dict) and isinstance(payload.get("repos"), list):
-            for entry in payload["repos"]:
-                if not isinstance(entry, dict):
-                    continue
-                if entry.get("status") == "missing":
-                    continue
-                _add_candidate(entry.get("repo") or entry.get("path"))
-        else:
+        entries = payload.get("repos") if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
             mig = _try_load_migrations_module()
             list_fn = getattr(mig, "list_fleet_repos", None) if mig is not None else None
-            if callable(list_fn):
-                try:
-                    entries = list_fn() or []
-                except Exception:
-                    entries = []
-                for entry in entries:
-                    if isinstance(entry, dict):
-                        if entry.get("status") == "missing":
-                            continue
-                        _add_candidate(entry.get("repo") or entry.get("path"))
-                    else:
-                        _add_candidate(entry)
+            try:
+                fleet = list_fn() if callable(list_fn) else []
+            except Exception:
+                fleet = []
+            entries = fleet.get("repos", []) if isinstance(fleet, dict) else fleet
+
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, dict):
+                if entry.get("status") == "missing" or entry.get("exists") is False:
+                    continue
+                _add_candidate(entry.get("repo") or entry.get("path"))
+            elif isinstance(entry, (str, Path)):
+                _add_candidate(entry)
 
         repos_result: dict[str, Any] = {}
         seeded_count = 0

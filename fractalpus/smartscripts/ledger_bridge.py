@@ -23,7 +23,6 @@ from fractalpus.smartscripts.recorder import (
 __all__ = [
     "DEFAULT_USD_PER_1K_TOKENS",
     "SAVINGS_PRICING_BASIS",
-    "DEFAULT_BASELINE_TOKENS_PER_RUN",
     "DEFAULT_BASELINE_LATENCY_MS",
     "record_seed_lifecycle_events",
     "record_execution_outcome",
@@ -35,7 +34,6 @@ DEFAULT_USD_PER_1K_TOKENS: float = 0.003
 SAVINGS_PRICING_BASIS: str = (
     "system2_llm_ref_usd_per_1k_tokens=0.003;smartscript_local_tier_usd=0.0"
 )
-DEFAULT_BASELINE_TOKENS_PER_RUN: int = 1200
 DEFAULT_BASELINE_LATENCY_MS: float = 4500.0
 
 _CANONICAL_STATES: tuple[str, ...] = (
@@ -198,15 +196,15 @@ def _compute_savings(
             "pricing_basis": SAVINGS_PRICING_BASIS,
         }
 
-    raw_saved = max(
-        _safe_int(rec.get("baseline_tokens_saved"), 0),
-        _safe_int(rec.get("tokens_saved_est"), 0),
-    )
-    used = max(0, _safe_int(rec.get("tokens_used"), 0))
-    if raw_saved <= 1 and used == 0:
-        tokens_saved = DEFAULT_BASELINE_TOKENS_PER_RUN
-    else:
-        tokens_saved = max(0, raw_saved - used)
+    # Runtime already subtracted tokens_used. Its estimate is floored at 1
+    # even when the true net baseline is zero.
+    net = rec.get("tokens_saved")
+    if net is None:
+        net = rec.get("baseline_tokens_saved")
+    if net is None:
+        estimate = _safe_int(rec.get("tokens_saved_est"))
+        net = estimate if estimate > 1 else 0
+    tokens_saved = max(0, _safe_int(net))
 
     baseline_ms = _safe_float(rec.get("baseline_latency_ms"), 0.0)
     if baseline_ms <= 0.0:
@@ -238,6 +236,7 @@ def record_seed_lifecycle_events(
     repo_root: Path | str,
     seeded_skills: Sequence[str | Mapping[str, Any]],
     *,
+    store_dir: Path | str | None = None,
     ledger_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Emit idempotent ``available`` and ``enabled`` lifecycle events for seeded skills."""
@@ -261,17 +260,19 @@ def record_seed_lifecycle_events(
     skipped_existing = 0
     skills_processed = 0
 
+    disk_by_id: dict[str, dict[str, Any]] = {}
+    if any(isinstance(item, str) for item in seeded_skills):
+        skills, _ = _scan_smartscripts_on_disk(repo_root, store_dir=store_dir)
+        disk_by_id = {
+            skill["skill_id"]: skill for skill in skills if skill["version"] is not None
+        }
+
     for item in seeded_skills:
         if isinstance(item, str):
-            skill_id = item.strip()
-            norm_version = "1"
-            version_val: int | str = 1
-            source = "seed"
-            enabled = True
-            degraded = False
-            health_state = "healthy"
-            extra_detail: dict[str, Any] = {}
-        elif isinstance(item, Mapping):
+            if item.strip() not in disk_by_id:
+                continue
+            item = disk_by_id[item.strip()]
+        if isinstance(item, Mapping):
             skill_id = str(
                 item.get("skill_id")
                 or item.get("capability_id")
@@ -282,7 +283,7 @@ def record_seed_lifecycle_events(
             norm_version = _normalize_version(raw_ver)
             version_val = int(norm_version) if norm_version.isdigit() else norm_version
             source = str(item.get("source") or "seed")
-            enabled = bool(item.get("enabled", True))
+            enabled = item.get("enabled", True) is True and not item.get("rollback_disabled")
             degraded = bool(item.get("degraded", False))
             health_state = str(item.get("health_state") or "").strip().lower()
             extra_detail = {
@@ -311,7 +312,7 @@ def record_seed_lifecycle_events(
         if (
             enabled
             and not degraded
-            and health_state not in _INACTIVE_HEALTH_STATES
+            and health_state not in _DISABLED_HEALTH_STATES
         ):
             target_states.append("enabled")
 
@@ -350,6 +351,26 @@ def record_seed_lifecycle_events(
     }
 
 
+def _receipt_states(rec: Mapping[str, Any]) -> list[str]:
+    """Distinguish a rejected invocation from a failed execution."""
+    states = ["invoked"]
+    if _normalize_provenance(rec.get("provenance")) == PROVENANCE_SYNTHETIC:
+        return states
+    # A compact success receipt may omit step details. If the runtime
+    # supplied a trace, at least one step must actually have run.
+    steps = rec.get("step_outputs")
+    ran_step = isinstance(steps, list) and any(
+        isinstance(step, Mapping) and not step.get("skipped") and "exit_code" in step
+        for step in steps
+    )
+    success = rec.get("success") is True
+    if ran_step or (success and "step_outputs" not in rec):
+        states.append("executed")
+        if success:
+            states.append("effective")
+    return states
+
+
 def record_execution_outcome(
     repo_root: Path | str,
     receipt: Any,
@@ -367,7 +388,8 @@ def record_execution_outcome(
     receipt_id = str(rec.get("receipt_id") or "").strip()
     execution_id = str(rec.get("execution_id") or "").strip()
     execution_mode = str(rec.get("execution_mode") or "live").strip().lower()
-    success = bool(rec.get("success", False))
+    states = _receipt_states(rec)
+    success = "effective" in states
     latency_ms = max(0.0, _safe_float(rec.get("latency_ms"), 0.0))
     provenance = _normalize_provenance(rec.get("provenance"))
     parent_event_id_raw = rec.get("parent_event_id")
@@ -398,12 +420,6 @@ def record_execution_outcome(
         execution_mode=execution_mode,
         provenance=provenance,
     )
-    is_real_effective = (
-        bool(success) is True
-        and execution_mode != "dry_run"
-        and provenance != PROVENANCE_SYNTHETIC
-    )
-
     existing_by_exec: dict[tuple[str, str], str] = {}
     existing_by_receipt: dict[tuple[str, str], str] = {}
     for entry in _read_jsonl_records(target_ledger):
@@ -431,14 +447,10 @@ def record_execution_outcome(
         "pricing_basis": SAVINGS_PRICING_BASIS,
     }
 
-    target_states = ["invoked", "executed"]
-    if is_real_effective:
-        target_states.append("effective")
-
     emitted_states: list[str] = []
     skipped_states: list[str] = []
 
-    for state in target_states:
+    for state in states:
         existing_ev_id: str | None = None
         if execution_id and (execution_id, state) in existing_by_exec:
             existing_ev_id = existing_by_exec[(execution_id, state)]
@@ -512,14 +524,8 @@ def sync_receipts_to_ledger(
     skipped_ineligible = 0
 
     for rec in _read_jsonl_records(target_receipts):
-        success = bool(rec.get("success", False))
         execution_mode = str(rec.get("execution_mode") or "live").strip().lower()
-        provenance = _normalize_provenance(rec.get("provenance"))
-        if (
-            not success
-            or execution_mode == "dry_run"
-            or provenance == PROVENANCE_SYNTHETIC
-        ):
+        if execution_mode == "dry_run" or "effective" not in _receipt_states(rec):
             skipped_ineligible += 1
             continue
 
@@ -559,8 +565,12 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
 
 def _scan_smartscripts_on_disk(
     repo_root: Path | str,
+    *,
+    store_dir: Path | str | None = None,
 ) -> tuple[list[dict[str, Any]], tuple[Any, ...]]:
-    base_dir = Path(repo_root) / ".ops" / "smartscripts"
+    base_dir = (
+        Path(store_dir) if store_dir is not None else Path(repo_root) / ".ops" / "smartscripts"
+    )
     if not base_dir.is_dir():
         return ([], ())
 
@@ -577,21 +587,25 @@ def _scan_smartscripts_on_disk(
             continue
         active_path = child / "active.json"
         health_path = child / "health.json"
-        manifest_paths = sorted(child.glob("v*.manifest.json"))
-        if not active_path.is_file() and not manifest_paths:
-            continue
-
         active = _read_json_dict(active_path)
         health = _read_json_dict(health_path)
-        manifest: dict[str, Any] = {}
-        if manifest_paths:
-            active_ver = active.get("active_version") or active.get("version")
-            chosen = manifest_paths[-1]
-            if active_ver is not None:
-                candidate = child / f"v{_normalize_version(active_ver)}.manifest.json"
-                if candidate.is_file():
-                    chosen = candidate
-            manifest = _read_json_dict(chosen)
+        if active_path.is_file():
+            active_ver = _safe_int(active.get("active_version"))
+        else:
+            active_ver = max(
+                (_safe_int(path.name[1:].removesuffix(".manifest.json"))
+                 for path in child.glob("v*.manifest.json")),
+                default=0,
+            )
+            if active_ver <= 0:
+                continue
+        manifest = _read_json_dict(child / f"v{active_ver}.manifest.json")
+        resolved = (
+            active_ver > 0
+            and _safe_int(manifest.get("version")) == active_ver
+            and manifest.get("skill_id") == child.name
+            and active.get("skill_id", child.name) == child.name
+        )
 
         skill_id = str(
             active.get("skill_id")
@@ -610,19 +624,19 @@ def _scan_smartscripts_on_disk(
             or ""
         ).strip().lower()
         degraded = bool(
-            health.get("degraded", False)
-            or active.get("degraded", False)
-            or health.get("quarantined", False)
-            or health.get("retired", False)
+            any(
+                source.get("degraded") or source.get("quarantined") or source.get("retired")
+                for source in (manifest, active, health)
+            )
             or health_state in _INACTIVE_HEALTH_STATES
         )
 
-        enabled_flag = True
-        for source_map in (manifest, active, health):
-            if "enabled" in source_map and isinstance(source_map["enabled"], bool):
-                enabled_flag = source_map["enabled"]
         enabled = (
-            enabled_flag
+            resolved
+            and all(
+                source.get("enabled", True) is True and not source.get("rollback_disabled")
+                for source in (manifest, active, health)
+            )
             and not degraded
             and health_state not in _DISABLED_HEALTH_STATES
         )
@@ -630,6 +644,7 @@ def _scan_smartscripts_on_disk(
         skills.append(
             {
                 "skill_id": skill_id,
+                "version": active_ver if resolved else None,
                 "enabled": enabled,
                 "degraded": degraded,
                 "health_state": health_state or "healthy",
@@ -703,34 +718,18 @@ def _extract_effective_savings_from_ledger(
     detail: Mapping[str, Any],
     matched_receipt: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    has_explicit_tokens = "tokens_saved" in detail and detail.get("tokens_saved") is not None
-    has_explicit_ms = "ms_saved" in detail and detail.get("ms_saved") is not None
-    has_explicit_usd = "usd_saved" in detail and detail.get("usd_saved") is not None
-    tokens_val = _safe_int(detail.get("tokens_saved"), 0)
-
-    if has_explicit_tokens and has_explicit_ms and has_explicit_usd:
-        if tokens_val > 1 or detail.get("pricing_basis"):
-            return {
-                "tokens_saved": max(0, tokens_val),
-                "ms_saved": round(max(0.0, _safe_float(detail.get("ms_saved"), 0.0)), 2),
-                "usd_saved": round(max(0.0, _safe_float(detail.get("usd_saved"), 0.0)), 6),
-                "pricing_basis": SAVINGS_PRICING_BASIS,
-            }
-
-    if matched_receipt is not None:
-        return _compute_savings(
-            matched_receipt,
-            success=True,
-            execution_mode=str(matched_receipt.get("execution_mode") or "live").strip().lower(),
-            provenance=_normalize_provenance(matched_receipt.get("provenance")),
-        )
-
-    return _compute_savings(
-        detail,
+    record = dict(matched_receipt or {})
+    record.update({key: value for key, value in detail.items() if value is not None})
+    savings = _compute_savings(
+        record,
         success=True,
-        execution_mode=str(detail.get("execution_mode") or "live").strip().lower(),
-        provenance=PROVENANCE_LIVE,
+        execution_mode=str(record.get("execution_mode") or "live").strip().lower(),
+        provenance=_normalize_provenance(record.get("provenance")),
     )
+    for field, precision in (("ms_saved", 2), ("usd_saved", 6)):
+        if detail.get(field) is not None:
+            savings[field] = round(max(0.0, _safe_float(detail[field])), precision)
+    return savings
 
 
 def summarize_capability_ledger(
@@ -850,9 +849,9 @@ def summarize_capability_ledger(
             continue
 
         # state in {"invoked", "executed", "effective"}
+        if state in {"executed", "effective"} and provenance == PROVENANCE_SYNTHETIC:
+            continue
         if state == "effective":
-            if provenance == PROVENANCE_SYNTHETIC:
-                continue
             if "success" in detail and detail.get("success") is False:
                 continue
 
@@ -865,6 +864,8 @@ def summarize_capability_ledger(
             matched_receipt = receipt_by_exec[ex_id]
 
         if matched_receipt is not None:
+            if state not in _receipt_states(matched_receipt):
+                continue
             if not rc_id:
                 rc_id = str(matched_receipt.get("receipt_id") or "").strip()
             if not ex_id:
@@ -906,14 +907,10 @@ def summarize_capability_ledger(
         skill_id = str(rec.get("skill_id") or rec.get("capability_id") or "").strip()
         ex_id = str(rec.get("execution_id") or "").strip()
         rc_id = str(rec.get("receipt_id") or "").strip()
-        success = bool(rec.get("success", False))
+        success = rec.get("success") is True
         provenance = _normalize_provenance(rec.get("provenance"))
 
-        target_states = ["invoked", "executed"]
-        if success and provenance != PROVENANCE_SYNTHETIC:
-            target_states.append("effective")
-
-        for state in target_states:
+        for state in _receipt_states(rec):
             if (ex_id and ex_id in seen_exec_ids[state]) or (
                 rc_id and rc_id in seen_receipt_ids[state]
             ):

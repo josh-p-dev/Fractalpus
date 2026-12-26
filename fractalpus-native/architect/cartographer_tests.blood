@@ -1244,3 +1244,114 @@ test "python submodule and dynamic imports cross language isolation and literal 
         assert !mm.contains("app\\[1\\]")
     }
 }
+
+test "bounded python import expansion rust self resolution shared dir budget toml ml strings pm inheritance and raw cluster identity" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // (1) P1: Python import amplification (long module prefix x hundreds of identifiers)
+        // must hit CART_MAX_IMPORT_BYTES_PER_FILE / CART_MAX_IMPORTS_PER_FILE and set incomplete_scan = true.
+        let amp_root = "/py_import_amp_repo"
+        let prefix_b = std.bytes.Bytes.with_capacity(512u64)
+        for p in 0u64..40u64 {
+            if p > 0u64 { prefix_b.push_byte(46u8) }
+            prefix_b.push_str("longpkg_${p}")
+        }
+        let long_prefix = prefix_b.to_str() ?? "pkg"
+        let py_src = std.bytes.Bytes.with_capacity(4096u64)
+        py_src.push_str("from ")
+        py_src.push_str(long_prefix)
+        py_src.push_str(" import ")
+        for k in 0u64..200u64 {
+            if k > 0u64 { py_src.push_str(", ") }
+            py_src.push_str("sym_${k}")
+        }
+        py_src.push_str("\ndef run():\n    return 1\n")
+        write_file_in(amp_root, "main.py", py_src.to_str() ?? "")?
+        let amp_tab = cartograph_directory(amp_root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert amp_tab.files_scanned == 1u64
+        assert amp_tab.incomplete_scan
+
+        // (2) P2: Rust `use self::bar::run` inside `src/foo.rs` resolves to `src/foo/bar.rs`, NOT sibling `src/bar.rs`!
+        let rs_self = "/rs_self_vs_sibling"
+        write_file_in("/rs_self_vs_sibling/src", "foo.rs", "use self::bar::run;\npub fn entry() -> u32 { run() }\n")?
+        write_file_in("/rs_self_vs_sibling/src/foo", "bar.rs", "pub fn run() -> u32 { 1 }\n")?
+        write_file_in("/rs_self_vs_sibling/src", "bar.rs", "pub fn run() -> u32 { 2 }\n")?
+        let rst = cartograph_directory(rs_self, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        match cart_test_find_hub(rst.hot_hubs, "src/foo/bar.rs") {
+            .Some(h) => assert h.import_fan_in == 1u64,
+            .None => assert false,
+        }
+        for i in 0u64..rst.hot_hubs.len() {
+            if rst.hot_hubs[i].path == "src/bar.rs" {
+                assert rst.hot_hubs[i].import_fan_in == 0u64
+            }
+        }
+
+        // (3) P2: Combined discovery + traversal directory budget (root + .ops + src + 2046 subdirs = 2049 > 2048 -> incomplete_scan = true)
+        let dir_bud = "/shared_dir_budget_repo"
+        write_file_in("/shared_dir_budget_repo/.ops", "MISSION.json", "{\"ok\":true}")?
+        write_file_in("/shared_dir_budget_repo/src", "main.py", "def main():\n    return 1\n")?
+        for d in 0u64..2046u64 {
+            std.sys.Fs.make_dir_all("/shared_dir_budget_repo/src/d_${d}")?
+        }
+        let dbt = cartograph_directory(dir_bud, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert dbt.incomplete_scan
+
+        // (4) P2: TOML multiline string containing `[tool.pytest.ini_options]` must NOT emit high-confidence pytest!
+        let toml_ml = "/toml_ml_string_repo"
+        write_file_in(
+            toml_ml,
+            "pyproject.toml",
+            "[project]\nname = \"demo\"\ndescription = \"\"\"\nExample:\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n\"\"\"\n",
+        )?
+        write_file_in("/toml_ml_string_repo/rs_sub", "Cargo.toml", "[package]\nname = \"sub\"\n")?
+        let tml = cartograph_directory(toml_ml, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        for ti in 0u64..tml.test_commands.len() {
+            if tml.test_commands[ti].cwd == "." && tml.test_commands[ti].argv[0u64] == "pytest" {
+                assert tml.test_commands[ti].confidence == "low"
+            }
+        }
+        match tml.recommended_verify_cmd {
+            .Some(rec) => {
+                assert rec.cwd == "rs_sub"
+                assert rec.argv[0u64] == "cargo"
+                assert rec.confidence == "high"
+            },
+            .None => assert false,
+        }
+
+        // (5) P2: Explicit `"packageManager": "bun@1.2.0"` without lockfile AND workspace PM inheritance!
+        let pm_exp = "/pm_explicit_repo"
+        write_file_in(pm_exp, "package.json", "{\"packageManager\":\"bun@1.2.0\",\"scripts\":{\"test\":\"vitest\"}}")?
+        write_file_in(pm_exp, "index.ts", "export function ok() { return 1; }\n")?
+        let pet = cartograph_directory(pm_exp, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert cart_test_has_cmd(pet.test_commands, ".", ["bun", "run", "test"])
+
+        let pm_ws = "/pm_workspace_inherit_repo"
+        write_file_in(pm_ws, "package.json", "{\"packageManager\":\"pnpm@9.1.0\"}")?
+        write_file_in("/pm_workspace_inherit_repo/web", "package.json", "{\"scripts\":{\"test\":\"vitest\"}}")?
+        write_file_in("/pm_workspace_inherit_repo/web", "index.ts", "export function ok() { return 1; }\n")?
+        let pwt = cartograph_directory(pm_ws, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert cart_test_has_cmd(pwt.test_commands, "web", ["pnpm", "test"])
+
+        // (6) P2: Raw cluster identity preserved across bidi-sanitization collisions (`app/` vs `a<RLO>pp/`).
+        let cl_col = "/cluster_collision_repo"
+        let bidi_app_b = std.bytes.Bytes.new()
+        bidi_app_b.push_str("a")
+        bidi_app_b.push_byte(226u8)
+        bidi_app_b.push_byte(128u8)
+        bidi_app_b.push_byte(174u8)
+        bidi_app_b.push_str("pp")
+        let bidi_app = bidi_app_b.to_str() ?? "app_bidi"
+        write_file_in("/cluster_collision_repo/app", "main.py", "import helper\ndef main():\n    return 1\n")?
+        write_file_in("/cluster_collision_repo/$bidi_app", "helper.py", "def help_fn():\n    return 2\n")?
+        let clt = cartograph_directory(cl_col, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert clt.module_clusters.len() == 2u64
+        assert clt.module_clusters[0u64].name != clt.module_clusters[1u64].name
+        let total_xedges = clt.module_clusters[0u64].cross_edges + clt.module_clusters[1u64].cross_edges
+        assert total_xedges >= 1u64
+        let saw_app = clt.module_clusters[0u64].name == "app" || clt.module_clusters[1u64].name == "app"
+        let saw_app2 = clt.module_clusters[0u64].name == "app#2" || clt.module_clusters[1u64].name == "app#2"
+        assert saw_app
+        assert saw_app2
+    }
+}

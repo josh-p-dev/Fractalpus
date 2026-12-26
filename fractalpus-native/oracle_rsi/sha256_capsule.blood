@@ -2,7 +2,7 @@ namespace oracle_rsi
 
 // Pure-Blood FIPS-180-4 SHA-256, deterministic canonical JSON serializer,
 // and ProofCarryingCapsule digest + Merkle inclusion verifier.
-// Uses std.SecureMap (with std.sys.Random.Fixed) for all untrusted JSON object lookups.
+// Uses std.SecureMap (seeded by main's std.sys.Random.Live) for all untrusted JSON object lookups.
 
 priv fn sha256_k(i: u64) -> u32 {
     match i {
@@ -294,23 +294,6 @@ pub fn sha256_str_hex(s: str) -> str {
 // separators=(",", ":"), ensure_ascii=True))
 // =========================================================================
 
-priv fn try_new_secure_json_map() -> Option<std.SecureMap<str, std.json.Value>> {
-    provide { std.sys.Random.Fixed } {
-        let r = try std.SecureMap.new<str, std.json.Value>()
-        r.ok()
-    }
-}
-
-priv fn decode_secure_map_or_none(text: str) -> Option<std.SecureMap<str, std.json.Value>> {
-    provide { std.sys.Random.Fixed } {
-        let m = std.json.decode_secure_map<std.json.Value>(text) catch {
-            std.json.Bad { .. } => return .None,
-            std.sys.IoError { .. } => return .None,
-        }
-        .Some(move m)
-    }
-}
-
 priv fn push_u16_hex_escape(mut out: std.bytes.Bytes, cp: u32) {
     out.push_byte(92u8)
     out.push_byte(117u8)
@@ -435,7 +418,7 @@ priv fn write_canonical_object_map(
     mut out: std.bytes.Bytes,
     m: std.SecureMap<str, std.json.Value>,
     skip_capsule_meta: bool,
-) {
+) needs { std.sys.Random } fails { std.sys.IoError, NotFound } {
     let ks_view = m.keys_view()
     let sorted: Vec<str> = []
     for k in ks_view {
@@ -454,16 +437,13 @@ priv fn write_canonical_object_map(
         first = false
         push_canonical_str(mut out, k)
         out.push_byte(58u8)
-        if m.get_view_str(k) is .Some(v) {
-            write_canonical_value(mut out, v)
-        } else {
-            out.push_str("null")
-        }
+        let .Some(v) = m.get_view_str(k) else { fail NotFound {} }
+        write_canonical_value(mut out, v)?
     }
     out.push_byte(125u8)
 }
 
-priv fn write_canonical_value(mut out: std.bytes.Bytes, v: std.json.Value) {
+priv fn write_canonical_value(mut out: std.bytes.Bytes, v: std.json.Value) needs { std.sys.Random } fails { std.sys.IoError, NotFound } {
     match v {
         .Null => out.push_str("null"),
         .Bool { value } => {
@@ -481,41 +461,30 @@ priv fn write_canonical_value(mut out: std.bytes.Bytes, v: std.json.Value) {
                 if i > 0u64 {
                     out.push_byte(44u8)
                 }
-                write_canonical_value(mut out, items.get(i))
+                write_canonical_value(mut out, items.get(i))?
                 continue(i + 1u64)
             }
             out.push_byte(93u8)
         }
-        .Object { keys, values } => {
-            if try_new_secure_json_map() is .Some(m) {
-                let n = keys.len()
-                loop (i: u64 = 0u64) {
-                    if i >= n {
-                        break
-                    }
-                    m.insert(keys.get(i).clone(), values.get(i).clone())
-                    continue(i + 1u64)
-                }
-                write_canonical_object_map(mut out, m, false)
-            } else {
-                out.push_str("{}")
-            }
+        .Object { .. } => {
+            let .Some(m) = object_value_to_secure_map(v)? else { fail NotFound {} }
+            write_canonical_object_map(mut out, m, false)?
         }
     }
 }
 
 /// Serialize a `std.json.Value` into deterministic canonical JSON matching
 /// Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`.
-pub fn canonical_json_value(v: std.json.Value) -> str {
+pub fn canonical_json_value(v: std.json.Value) -> str needs { std.sys.Random } fails { std.sys.IoError, NotFound } {
     let out = std.bytes.Bytes.with_capacity(64u64)
-    write_canonical_value(mut out, v)
+    write_canonical_value(mut out, v)?
     out.to_str() ?? ""
 }
 
 /// Parse `input_json` and return its deterministic canonical JSON representation.
-pub fn canonical_json(input_json: str) -> str fails { std.json.Bad } {
+pub fn canonical_json(input_json: str) -> str needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError, NotFound } {
     let v = std.json.decode<std.json.Value>(input_json)?
-    canonical_json_value(v)
+    canonical_json_value(v)?
 }
 
 // =========================================================================
@@ -538,10 +507,10 @@ priv fn secure_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> O
     }
 }
 
-priv fn object_value_to_secure_map(v: std.json.Value) -> Option<std.SecureMap<str, std.json.Value>> {
+priv fn object_value_to_secure_map(v: std.json.Value) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } fails { std.sys.IoError } {
     match v {
         .Object { keys, values } => {
-            let .Some(m) = try_new_secure_json_map() else { return .None }
+            let m = std.SecureMap.new<str, std.json.Value>()?
             let n = keys.len()
             loop (i: u64 = 0u64) {
                 if i >= n {
@@ -602,7 +571,7 @@ priv fn is_valid_merkle_mode(mode: str) -> bool {
     mode == "rfc6962" || mode == "colon" || mode == "raw"
 }
 
-priv fn verify_merkle_proof_map(mp: std.SecureMap<str, std.json.Value>) -> Option<str> {
+priv fn verify_merkle_proof_map(mp: std.SecureMap<str, std.json.Value>) -> Option<str> needs { std.sys.Random } fails { std.sys.IoError, NotFound } {
     // Returns .None on success, or .Some(reason) on failure.
     let mode = match secure_map_get_str(mp, "merkle_mode") {
         .Some(s) => s,
@@ -624,6 +593,9 @@ priv fn verify_merkle_proof_map(mp: std.SecureMap<str, std.json.Value>) -> Optio
         return .Some("invalid_merkle_root_hex")
     }
 
+    if mp.contains_str("leaf_hash") && mp.contains_str("leaf_payload") {
+        return .Some("ambiguous_merkle_leaf")
+    }
     let cur_hex: str = if mp.contains_str("leaf_hash") {
         let .Some(raw_leaf) = secure_map_get_str(mp, "leaf_hash") else {
             return .Some("invalid_leaf_hash")
@@ -633,7 +605,7 @@ priv fn verify_merkle_proof_map(mp: std.SecureMap<str, std.json.Value>) -> Optio
         }
         norm_leaf
     } else if mp.get_view_str("leaf_payload") is .Some(lp_val) {
-        let lp_canon = canonical_json_value(lp_val)
+        let lp_canon = canonical_json_value(lp_val)?
         let lp_bytes = std.bytes.of_str(lp_canon)
         let .Some(lh) = merkle_hash_leaf(lp_bytes.view_of(), mode) else {
             return .Some("unknown_merkle_mode")
@@ -736,9 +708,9 @@ priv fn format_verify_result(
     out.to_str() ?? "{\"ok\":false,\"status\":\"REJECTED\",\"computed_capsule_id\":\"\",\"expected_capsule_id\":\"\",\"capsule_digest_valid\":false,\"merkle_valid\":false,\"reject_reason\":\"format_error\"}"
 }
 
-priv fn compute_capsule_id_from_map(cap_map: std.SecureMap<str, std.json.Value>) -> str {
+priv fn compute_capsule_id_from_map(cap_map: std.SecureMap<str, std.json.Value>) -> str needs { std.sys.Random } fails { std.sys.IoError, NotFound } {
     let out = std.bytes.Bytes.with_capacity(256u64)
-    write_canonical_object_map(mut out, cap_map, true)
+    write_canonical_object_map(mut out, cap_map, true)?
     let digest = sha256_hex(out.view_of())
     let res = std.bytes.Bytes.with_capacity(71u64)
     res.push_str("sha256:")
@@ -750,7 +722,7 @@ priv fn verify_capsule_with_maps(
     cap_map: std.SecureMap<str, std.json.Value>,
     wrapper_expected_id: str,
     wrapper_mp_opt: Option<view std.json.Value>,
-) -> str {
+) -> str needs { std.sys.Random } fails { std.sys.IoError, NotFound } {
     let cap_expected_id = secure_map_get_str(cap_map, "capsule_id") ?? ""
     let expected_id = if !wrapper_expected_id.is_empty() {
         wrapper_expected_id.clone()
@@ -758,7 +730,7 @@ priv fn verify_capsule_with_maps(
         cap_expected_id.clone()
     }
 
-    let computed_id = compute_capsule_id_from_map(cap_map)
+    let computed_id = compute_capsule_id_from_map(cap_map)?
     if expected_id.is_empty() {
         return format_verify_result(false, computed_id, "", false, false, "missing_expected_capsule_id")
     }
@@ -766,71 +738,52 @@ priv fn verify_capsule_with_maps(
     let ids_consistent = cap_expected_id.is_empty() || cap_expected_id == computed_id
     let digest_valid = (computed_id == expected_id) && ids_consistent
 
-    // Locate optional merkle_proof (wrapper overrides capsule).
-    let has_mp = false
-    let mp_map_opt: Option<std.SecureMap<str, std.json.Value>> = .None
-    if wrapper_mp_opt is .Some(wv) {
-        if !wv.is_null() {
-            has_mp = true
-            mp_map_opt = object_value_to_secure_map(wv)
-        }
-    } else if cap_map.get_view_str("merkle_proof") is .Some(cv) {
-        if !cv.is_null() {
-            has_mp = true
-            mp_map_opt = object_value_to_secure_map(cv)
-        }
-    }
-
-    let merkle_valid = false
-    let merkle_reason = ""
-    if !has_mp {
-        merkle_valid = digest_valid
-    } else {
-        match move mp_map_opt {
-            .Some(mp_map) => {
-                match verify_merkle_proof_map(mp_map) {
-                    .None => { merkle_valid = true }
-                    .Some(r) => {
-                        merkle_valid = false
-                        merkle_reason = r
-                    }
-                }
-            }
-            .None => {
-                merkle_valid = false
-                merkle_reason = "invalid_merkle_proof_object"
-            }
-        }
-    }
-
     if !digest_valid {
-        return format_verify_result(false, computed_id, expected_id, false, merkle_valid, "capsule_digest_mismatch")
+        return format_verify_result(false, computed_id, expected_id, false, false, "capsule_digest_mismatch")
     }
-    if !merkle_valid {
-        return format_verify_result(false, computed_id, expected_id, true, false, merkle_reason)
+
+    // A matching digest verifies the body but does not establish inclusion.
+    let proof = if wrapper_mp_opt.is_some() { wrapper_mp_opt } else { cap_map.get_view_str("merkle_proof") }
+    let .Some(value) = proof else {
+        return format_verify_result(true, computed_id, expected_id, true, false, "")
+    }
+    if value.is_null() {
+        return format_verify_result(true, computed_id, expected_id, true, false, "")
+    }
+    let .Some(mp) = object_value_to_secure_map(value)? else {
+        return format_verify_result(false, computed_id, expected_id, true, false, "invalid_merkle_proof_object")
+    }
+    if verify_merkle_proof_map(mp)? is .Some(reason) {
+        return format_verify_result(false, computed_id, expected_id, true, false, reason)
     }
     format_verify_result(true, computed_id, expected_id, true, true, "")
 }
 
 /// Verify a ProofCarryingCapsule JSON object (raw or wrapped with
 /// `expected_capsule_id` / `merkle_proof`) and return a compact JSON receipt.
-pub fn verify_capsule_json(input_json: str) -> str {
+pub fn verify_capsule_json(input_json: str) -> str needs { std.sys.Random } {
+    verify_capsule_checked(input_json) catch {
+        std.json.Bad { .. } => format_verify_result(false, "", "", false, false, "invalid_json_or_not_object"),
+        std.sys.IoError { .. } => format_verify_result(false, "", "", false, false, "rng_unavailable"),
+        NotFound { .. } => format_verify_result(false, "", "", false, false, "missing_map_key"),
+    }
+}
+
+priv fn verify_capsule_checked(input_json: str) -> str needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError, NotFound } {
     let no_bom = strip_utf8_bom_capsule(input_json)
     let cleaned = no_bom.trim()
-    let .Some(root) = decode_secure_map_or_none(cleaned) else {
-        return format_verify_result(false, "", "", false, false, "invalid_json_or_not_object")
-    }
+    let root = std.json.decode_secure_map<std.json.Value>(cleaned)?
 
     if root.contains_str("capsule") {
         let .Some(cv) = root.get_view_str("capsule") else {
             return format_verify_result(false, "", "", false, false, "invalid_capsule_object")
         }
-        let .Some(cap_map) = object_value_to_secure_map(cv) else {
+        let .Some(cap_map) = object_value_to_secure_map(cv)? else {
             return format_verify_result(false, "", "", false, false, "invalid_capsule_object")
         }
         let wrapper_expected_id = secure_map_get_str(root, "expected_capsule_id") ?? ""
-        verify_capsule_with_maps(cap_map, wrapper_expected_id, root.get_view_str("merkle_proof"))
+        verify_capsule_with_maps(cap_map, wrapper_expected_id, root.get_view_str("merkle_proof"))?
     } else {
-        verify_capsule_with_maps(root, "", .None)
+        verify_capsule_with_maps(root, "", .None)?
     }
 }

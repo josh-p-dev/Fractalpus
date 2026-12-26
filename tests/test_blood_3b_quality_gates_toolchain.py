@@ -15,14 +15,33 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CRATE_DIR = REPO_ROOT / "fractalpus-native" / "quality_gates"
 NEG_EXFIL_DIR = CRATE_DIR / "neg_compile_test" / "neg_exfil"
+_DEFAULT_BLOOD_EXE = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
+_EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def _resolve_blood_bin() -> Path:
+    for env_var in ("BLOOD_BIN", "FRACTALPUS_BLOOD_BIN"):
+        env_val = os.environ.get(env_var)
+        if env_val:
+            resolved = shutil.which(env_val)
+            if resolved:
+                return Path(resolved).resolve()
+            candidate = Path(env_val)
+            if candidate.is_file():
+                return candidate.resolve()
+            pytest.skip(f"Blood compiler unavailable ({env_var}={env_val} not found)")
+    on_path = shutil.which("blood")
+    if on_path:
+        return Path(on_path).resolve()
+    if _DEFAULT_BLOOD_EXE.is_file():
+        return _DEFAULT_BLOOD_EXE.resolve()
+    pytest.skip("Blood compiler unavailable (set BLOOD_BIN or add blood to PATH)")
 
 
 def _blood(db: Path, *args: str, cwd: Path = CRATE_DIR) -> subprocess.CompletedProcess[str]:
-    binary = shutil.which(os.environ.get("BLOOD_BIN") or "blood")
-    if not binary:
-        pytest.skip("Blood compiler unavailable (set BLOOD_BIN or add blood to PATH)")
+    binary = _resolve_blood_bin()
     return subprocess.run(
-        [str(Path(binary).resolve()), "--db", str(db), *args],
+        [str(binary), "--db", str(db), *args],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -59,7 +78,7 @@ def release_binary(request: pytest.FixtureRequest, tmp_path_factory: pytest.Temp
     if _RELEASE_BINARY in request.session.stash:
         return request.session.stash[_RELEASE_BINARY]
     build_dir = tmp_path_factory.mktemp("quality_gates_bin")
-    exe = build_dir / "fractalpus-quality-gates.exe"
+    exe = build_dir / f"fractalpus-quality-gates{_EXE_SUFFIX}"
     with _store(build_dir) as db:
         _checked(db, "build", "--release", "-o", str(exe))
     assert exe.is_file() and exe.stat().st_size > 0
@@ -154,7 +173,7 @@ pub fn main() -> u8 {
 """,
         encoding="utf-8",
     )
-    exe = tmp_path / "faults.exe"
+    exe = tmp_path / f"faults{_EXE_SUFFIX}"
     with _store(tmp_path) as db:
         proc = _blood(db, "build", "--release", "-o", str(exe), cwd=crate)
         assert proc.returncode == 0, proc.stdout + proc.stderr

@@ -11,8 +11,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import secrets
+import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -273,11 +276,16 @@ def test_classify_invention_tier_a_safe_cases(tmp_path: Path) -> None:
     {"ast": {"op": "CONST", "args": [1], "command": "echo hello"}},
 ])
 def test_unsafe_spec_never_reaches_shadow(tmp_path: Path, spec: dict, monkeypatch) -> None:
-    monkeypatch.setattr(gate, "_execute_candidate_spec", lambda *a, **kw: pytest.fail("shadow ran"))
+    monkeypatch.setattr(
+        tempfile, "TemporaryDirectory", lambda *a, **kw: pytest.fail("shadow temp dir created")
+    )
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("subprocess ran"))
     candidate = {"candidate_id": "fenced", "side_effects": "pure", **spec}
     receipt = shadow_verify_and_promote(candidate, tmp_path)
     assert receipt["tier"] == TIER_B_CONFIRM
     assert json.loads(Path(receipt["pending_path"]).read_bytes())["candidate"] == candidate
+    assert not (tmp_path / ".ops" / "octopus_tools" / "active" / "fenced.json").exists()
+    assert not (tmp_path / ".ops" / "octopus_tools" / "rollback" / "fenced.json").exists()
 
 
 def test_undeclared_effects_always_require_confirmation(tmp_path: Path) -> None:
@@ -286,19 +294,31 @@ def test_undeclared_effects_always_require_confirmation(tmp_path: Path) -> None:
 
 
 def test_exit_five_never_retries_in_repo(tmp_path: Path, monkeypatch) -> None:
-    seen = []
+    # Pure Tier-A candidates fail via real invalid input (subprocesses are fenced to TIER_B_CONFIRM).
+    real_tempdir = tempfile.TemporaryDirectory
+    seen: list[Path] = []
 
-    def fail(candidate, *, cwd):
-        seen.append(cwd)
-        return {"exit_code": 5, "elapsed_ms": 1, "stderr": "no tests", "output_sha256": ""}
+    def tracking_tempdir(*args, **kwargs):
+        td = real_tempdir(*args, **kwargs)
+        seen.append(Path(td.name))
+        return td
 
-    monkeypatch.setattr(gate, "_execute_candidate_spec", fail)
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", tracking_tempdir)
     result = shadow_verify_and_promote(
-        {"candidate_id": "exit5", "transform": "upper", "side_effects": "pure"}, tmp_path
+        {
+            "candidate_id": "exit5",
+            "transform": "json_format",
+            "sample_input": {"text": "{invalid"},
+            "side_effects": "pure",
+        },
+        tmp_path,
     )
     assert result["status"] == "rejected"
+    assert result["shadow_receipt"]["run1_exit_code"] != 0
+    assert result["shadow_receipt"]["run2_exit_code"] != 0
     assert len(seen) == len(set(seen)) == 2
-    assert tmp_path not in seen
+    assert tmp_path.resolve() not in {p.resolve() for p in seen}
+    assert not (tmp_path / ".ops" / "octopus_tools" / "active" / "exit5.json").exists()
 
 
 @pytest.mark.parametrize("name", [
@@ -799,19 +819,24 @@ def test_rollback_preflights_all_destinations_and_compensates(tmp_path: Path, mo
         assert other.read_bytes() == b"untouched"
     manifest.write_bytes(original)
     before = active.read_bytes()
-    write = gate._write_json_atomic
+    real_replace = os.replace
+    failed = False
 
-    def fail_commit(path, data):
-        if path == manifest:
+    def fail_commit(src, dst):
+        nonlocal failed
+        if not failed and Path(dst) == manifest:
+            failed = True
             assert not active.exists() and not script.exists()
             raise OSError("rollback commit failed")
-        write(path, data)
+        return real_replace(src, dst)
 
-    monkeypatch.setattr(gate, "_write_json_atomic", fail_commit)
+    monkeypatch.setattr(os, "replace", fail_commit)
     with pytest.raises(OSError, match="rollback commit failed"):
         rollback_promotion("foo", tmp_path)
+    assert failed is True
     assert active.read_bytes() == script.read_bytes() == before
     assert manifest.read_bytes() == original
+    assert not manifest.with_suffix(".journal").exists()
 
 
 # ---------------------------------------------------------------------------

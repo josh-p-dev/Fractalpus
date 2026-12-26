@@ -1,0 +1,1823 @@
+namespace fractalpus_hooks
+
+// Pure Bucket A safety policy evaluator (needs {}, ZERO effects, ZERO failures).
+// Parity target: hooks/guard_universal_safety.py + plan.md Section 3.2.
+
+// ============================================================================
+// 1. Byte & ASCII Helpers
+// ============================================================================
+
+priv fn ps_is_path_left_boundary(b: u8) -> bool {
+    b == 47 || b == 92 || is_ascii_space(b) || b == 39 || b == 34 || b == 61
+}
+
+priv fn ps_is_path_right_boundary(b: u8) -> bool {
+    is_ascii_space(b) || b == 39 || b == 34 || b == 59 || b == 124 || b == 38 || b == 40 || b == 41 || b == 123 || b == 125
+}
+
+priv fn ps_is_ssh_right_boundary(b: u8) -> bool {
+    b == 47 || b == 92 || ps_is_path_right_boundary(b)
+}
+
+priv fn ps_is_secret_alnum_dash_under(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95 || b == 45
+}
+
+priv fn ps_is_secret_alnum_under(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95
+}
+
+priv fn ps_starts_with_at_exact(s: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= nlen {
+            return true
+        }
+        if s.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_starts_with_at_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= nlen {
+            return true
+        }
+        if ascii_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_count_run_alnum(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n || !is_ascii_alnum(s.byte(i)) {
+            return i - start
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_count_run_alnum_under(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n || !ps_is_secret_alnum_under(s.byte(i)) {
+            return i - start
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_count_run_alnum_dash_under(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n || !ps_is_secret_alnum_dash_under(s.byte(i)) {
+            return i - start
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_is_word_boundary_at(text: str, pos: u64) -> bool {
+    let left = if pos > 0 { is_word_byte(text.byte(pos - 1)) } else { false }
+    let right = if pos < text.len() { is_word_byte(text.byte(pos)) } else { false }
+    left != right
+}
+
+priv fn ps_contains_word_ci(text: str, needle_lower: str) -> bool {
+    let n = text.len()
+    let m = needle_lower.len()
+    if m == 0 || m > n {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + m > n {
+            return false
+        }
+        if ps_starts_with_at_ci(text, i, needle_lower) {
+            let left_ok = i == 0 || !is_word_byte(text.byte(i - 1))
+            let right_ok = (i + m == n) || !is_word_byte(text.byte(i + m))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+// ============================================================================
+// 2. Bounded Thompson-NFA Mini-Regex Engine (O(M * N), zero ReDoS)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct RxInst {
+    op: u8,
+    a: u64,
+    b: u64,
+}
+
+@derive(Copy, Eq)
+priv struct RxClass {
+    lo: u64,
+    hi: u64,
+    negated: bool,
+    match_non_ascii: bool,
+}
+
+priv struct RxProg {
+    insts: Vec<RxInst>,
+    classes: Vec<RxClass>,
+    ok: bool,
+}
+
+priv fn rx_class_empty(negated: bool) -> RxClass {
+    RxClass {
+        lo: 0,
+        hi: 0,
+        negated: negated,
+        match_non_ascii: false,
+    }
+}
+
+priv fn rx_class_add_byte(mut cls: RxClass, raw_b: u8) {
+    let b = ascii_lower_byte(raw_b)
+    if b < 64 {
+        let shift = b.to_u64()
+        cls.lo = cls.lo | (1u64 << shift)
+    } else if b < 128 {
+        let shift = (b - 64).to_u64()
+        cls.hi = cls.hi | (1u64 << shift)
+    } else {
+        cls.match_non_ascii = true
+    }
+}
+
+priv fn rx_class_add_range(mut cls: RxClass, start_b: u8, end_b: u8) {
+    if start_b > end_b {
+        return
+    }
+    loop (cur: u64 = start_b.to_u64()) {
+        if cur > end_b.to_u64() {
+            break
+        }
+        rx_class_add_byte(mut cls, cur.to_u8())
+        continue(cur + 1)
+    }
+}
+
+priv fn rx_class_add_escape(mut cls: RxClass, esc: u8) {
+    if esc == 115 {
+        rx_class_add_byte(mut cls, 32)
+        rx_class_add_byte(mut cls, 9)
+        rx_class_add_byte(mut cls, 10)
+        rx_class_add_byte(mut cls, 13)
+        rx_class_add_byte(mut cls, 11)
+        rx_class_add_byte(mut cls, 12)
+    } else if esc == 83 {
+        loop (b: u64 = 0) {
+            if b >= 128 {
+                break
+            }
+            if !is_ascii_space(b.to_u8()) {
+                rx_class_add_byte(mut cls, b.to_u8())
+            }
+            continue(b + 1)
+        }
+        cls.match_non_ascii = true
+    } else if esc == 100 {
+        rx_class_add_range(mut cls, 48, 57)
+    } else if esc == 68 {
+        loop (b: u64 = 0) {
+            if b >= 128 {
+                break
+            }
+            if !is_ascii_digit(b.to_u8()) {
+                rx_class_add_byte(mut cls, b.to_u8())
+            }
+            continue(b + 1)
+        }
+        cls.match_non_ascii = true
+    } else if esc == 119 {
+        rx_class_add_range(mut cls, 48, 57)
+        rx_class_add_range(mut cls, 65, 90)
+        rx_class_add_range(mut cls, 97, 122)
+        rx_class_add_byte(mut cls, 95)
+    } else if esc == 87 {
+        loop (b: u64 = 0) {
+            if b >= 128 {
+                break
+            }
+            if !is_word_byte(b.to_u8()) {
+                rx_class_add_byte(mut cls, b.to_u8())
+            }
+            continue(b + 1)
+        }
+        cls.match_non_ascii = true
+    } else if esc == 110 {
+        rx_class_add_byte(mut cls, 10)
+    } else if esc == 114 {
+        rx_class_add_byte(mut cls, 13)
+    } else if esc == 116 {
+        rx_class_add_byte(mut cls, 9)
+    } else {
+        rx_class_add_byte(mut cls, esc)
+    }
+}
+
+priv fn rx_class_matches(cls: RxClass, raw_b: u8) -> bool {
+    let b = ascii_lower_byte(raw_b)
+    let in_set = if b < 64 {
+        let shift = b.to_u64()
+        ((cls.lo >> shift) & 1u64) != 0
+    } else if b < 128 {
+        let shift = (b - 64).to_u64()
+        ((cls.hi >> shift) & 1u64) != 0
+    } else {
+        cls.match_non_ascii
+    }
+    if cls.negated { !in_set } else { in_set }
+}
+
+priv fn rx_insert_at(mut insts: Vec<RxInst>, pos: u64, ins: RxInst) {
+    let old_len = insts.len()
+    insts.push(RxInst { op: 0, a: 0, b: 0 })
+    loop (i: u64 = old_len) {
+        if i <= pos {
+            break
+        }
+        let prev = insts[i - 1]
+        let adj_a = if (prev.op == 12 || prev.op == 13) && prev.a >= pos { prev.a + 1 } else { prev.a }
+        let adj_b = if prev.op == 13 && prev.b >= pos { prev.b + 1 } else { prev.b }
+        insts[i] = RxInst { op: prev.op, a: adj_a, b: adj_b }
+        continue(i - 1)
+    }
+    insts[pos] = ins
+}
+
+priv fn rx_parse_class(pat: str, mut pos: u64, mut prog: RxProg) -> bool {
+    let n = pat.len()
+    pos += 1
+    let negated = if pos < n && pat.byte(pos) == 94 {
+        pos += 1
+        true
+    } else {
+        false
+    }
+    let cls = rx_class_empty(negated)
+    let first = true
+    while pos < n {
+        let b = pat.byte(pos)
+        if b == 93 && !first {
+            pos += 1
+            let cls_idx = prog.classes.len()
+            prog.classes.push(cls)
+            prog.insts.push(RxInst { op: 11, a: cls_idx, b: 0 })
+            return true
+        }
+        first = false
+        if b == 92 && pos + 1 < n {
+            let esc = pat.byte(pos + 1)
+            pos += 2
+            rx_class_add_escape(mut cls, esc)
+        } else if pos + 2 < n && pat.byte(pos + 1) == 45 && pat.byte(pos + 2) != 93 {
+            let end_b = if pat.byte(pos + 2) == 92 && pos + 3 < n {
+                let e = pat.byte(pos + 3)
+                pos += 4
+                e
+            } else {
+                let e = pat.byte(pos + 2)
+                pos += 3
+                e
+            }
+            rx_class_add_range(mut cls, b, end_b)
+        } else {
+            rx_class_add_byte(mut cls, b)
+            pos += 1
+        }
+    }
+    false
+}
+
+priv fn rx_parse_atom(pat: str, mut pos: u64, mut prog: RxProg, depth: u64) -> bool {
+    if depth > 32 || prog.insts.len() > 2048 || pos >= pat.len() {
+        return false
+    }
+    let b = pat.byte(pos)
+    if b == 40 {
+        pos += 1
+        if pos + 1 < pat.len() && pat.byte(pos) == 63 {
+            let next = pat.byte(pos + 1)
+            if next == 58 {
+                pos += 2
+            } else if next == 105 || next == 109 || next == 115 {
+                pos += 1
+                while pos < pat.len() && (pat.byte(pos) == 105 || pat.byte(pos) == 109 || pat.byte(pos) == 115) {
+                    pos += 1
+                }
+                if pos < pat.len() && pat.byte(pos) == 41 {
+                    pos += 1
+                    return true
+                }
+                if pos < pat.len() && pat.byte(pos) == 58 {
+                    pos += 1
+                }
+            }
+        }
+        if !rx_parse_alt(pat, mut pos, mut prog, depth + 1) {
+            return false
+        }
+        if pos >= pat.len() || pat.byte(pos) != 41 {
+            return false
+        }
+        pos += 1
+        return true
+    }
+    if b == 91 {
+        return rx_parse_class(pat, mut pos, mut prog)
+    }
+    if b == 46 {
+        pos += 1
+        prog.insts.push(RxInst { op: 2, a: 0, b: 0 })
+        return true
+    }
+    if b == 94 {
+        pos += 1
+        prog.insts.push(RxInst { op: 8, a: 0, b: 0 })
+        return true
+    }
+    if b == 36 {
+        pos += 1
+        prog.insts.push(RxInst { op: 9, a: 0, b: 0 })
+        return true
+    }
+    if b == 92 {
+        if pos + 1 >= pat.len() {
+            return false
+        }
+        let esc = pat.byte(pos + 1)
+        pos += 2
+        if esc == 115 {
+            prog.insts.push(RxInst { op: 3, a: 0, b: 0 })
+        } else if esc == 83 {
+            prog.insts.push(RxInst { op: 4, a: 0, b: 0 })
+        } else if esc == 100 {
+            prog.insts.push(RxInst { op: 5, a: 0, b: 0 })
+        } else if esc == 68 {
+            prog.insts.push(RxInst { op: 14, a: 0, b: 0 })
+        } else if esc == 119 {
+            prog.insts.push(RxInst { op: 6, a: 0, b: 0 })
+        } else if esc == 87 {
+            prog.insts.push(RxInst { op: 7, a: 0, b: 0 })
+        } else if esc == 98 {
+            prog.insts.push(RxInst { op: 10, a: 0, b: 0 })
+        } else if esc == 110 {
+            prog.insts.push(RxInst { op: 1, a: 10, b: 0 })
+        } else if esc == 114 {
+            prog.insts.push(RxInst { op: 1, a: 13, b: 0 })
+        } else if esc == 116 {
+            prog.insts.push(RxInst { op: 1, a: 9, b: 0 })
+        } else {
+            prog.insts.push(RxInst { op: 1, a: ascii_lower_byte(esc).to_u64(), b: 0 })
+        }
+        return true
+    }
+    pos += 1
+    prog.insts.push(RxInst { op: 1, a: ascii_lower_byte(b).to_u64(), b: 0 })
+    true
+}
+
+priv fn rx_clone_atom(mut insts: Vec<RxInst>, atom_start: u64, atom_end: u64) {
+    let dest_start = insts.len()
+    let atom_len = atom_end - atom_start
+    if dest_start + atom_len > 2048 {
+        return
+    }
+    let delta = dest_start - atom_start
+    loop (i: u64 = 0) {
+        if i >= atom_len {
+            break
+        }
+        let orig = insts[atom_start + i]
+        let adj_a = if orig.op == 12 || orig.op == 13 { orig.a + delta } else { orig.a }
+        let adj_b = if orig.op == 13 { orig.b + delta } else { orig.b }
+        insts.push(RxInst { op: orig.op, a: adj_a, b: adj_b })
+        continue(i + 1)
+    }
+}
+
+@derive(Copy)
+priv struct RxQuantBound {
+    ok: bool,
+    min_rep: u64,
+    has_max: bool,
+    max_rep: u64,
+    next_pos: u64,
+}
+
+priv fn rx_parse_quant_braces(pat: str, brace_pos: u64) -> RxQuantBound {
+    let n = pat.len()
+    let p = brace_pos + 1
+    if p >= n || !is_ascii_digit(pat.byte(p)) {
+        return RxQuantBound { ok: false, min_rep: 0, has_max: false, max_rep: 0, next_pos: brace_pos }
+    }
+    let min_val: u64 = 0
+    while p < n && is_ascii_digit(pat.byte(p)) {
+        if min_val < 1000 {
+            min_val = min_val * 10 + (pat.byte(p) - 48).to_u64()
+        }
+        p += 1
+    }
+    if p >= n {
+        return RxQuantBound { ok: false, min_rep: 0, has_max: false, max_rep: 0, next_pos: brace_pos }
+    }
+    if pat.byte(p) == 125 {
+        return RxQuantBound { ok: true, min_rep: min_val, has_max: true, max_rep: min_val, next_pos: p + 1 }
+    }
+    if pat.byte(p) != 44 {
+        return RxQuantBound { ok: false, min_rep: 0, has_max: false, max_rep: 0, next_pos: brace_pos }
+    }
+    p += 1
+    if p < n && pat.byte(p) == 125 {
+        return RxQuantBound { ok: true, min_rep: min_val, has_max: false, max_rep: 0, next_pos: p + 1 }
+    }
+    if p >= n || !is_ascii_digit(pat.byte(p)) {
+        return RxQuantBound { ok: false, min_rep: 0, has_max: false, max_rep: 0, next_pos: brace_pos }
+    }
+    let max_val: u64 = 0
+    while p < n && is_ascii_digit(pat.byte(p)) {
+        if max_val < 1000 {
+            max_val = max_val * 10 + (pat.byte(p) - 48).to_u64()
+        }
+        p += 1
+    }
+    if p >= n || pat.byte(p) != 125 || max_val < min_val {
+        return RxQuantBound { ok: false, min_rep: 0, has_max: false, max_rep: 0, next_pos: brace_pos }
+    }
+    RxQuantBound { ok: true, min_rep: min_val, has_max: true, max_rep: max_val, next_pos: p + 1 }
+}
+
+priv fn rx_parse_seq(pat: str, mut pos: u64, mut prog: RxProg, depth: u64) -> bool {
+    if depth > 32 || prog.insts.len() > 2048 {
+        return false
+    }
+    let n = pat.len()
+    while pos < n {
+        let b = pat.byte(pos)
+        if b == 41 || b == 124 {
+            break
+        }
+        if b == 42 || b == 43 || b == 63 {
+            pos += 1
+            continue
+        }
+        let atom_start = prog.insts.len()
+        if !rx_parse_atom(pat, mut pos, mut prog, depth) {
+            return false
+        }
+        let atom_end = prog.insts.len()
+        if pos < n && atom_end > atom_start {
+            let q = pat.byte(pos)
+            if q == 63 {
+                pos += 1
+                if pos < n && pat.byte(pos) == 63 {
+                    pos += 1
+                }
+                rx_insert_at(mut prog.insts, atom_start, RxInst { op: 13, a: atom_start + 1, b: atom_end + 1 })
+            } else if q == 43 {
+                pos += 1
+                if pos < n && pat.byte(pos) == 63 {
+                    pos += 1
+                }
+                prog.insts.push(RxInst { op: 13, a: atom_start, b: atom_end + 1 })
+            } else if q == 42 {
+                pos += 1
+                if pos < n && pat.byte(pos) == 63 {
+                    pos += 1
+                }
+                rx_insert_at(mut prog.insts, atom_start, RxInst { op: 13, a: atom_start + 1, b: atom_end + 2 })
+                prog.insts.push(RxInst { op: 12, a: atom_start, b: 0 })
+            } else if q == 123 {
+                let qb = rx_parse_quant_braces(pat, pos)
+                if qb.ok {
+                    pos = qb.next_pos
+                    if pos < n && pat.byte(pos) == 63 {
+                        pos += 1
+                    }
+                    let min_r: u64 = if qb.min_rep > 64 { 64 } else { qb.min_rep }
+                    if min_r == 0 {
+                        if !qb.has_max {
+                            rx_insert_at(mut prog.insts, atom_start, RxInst { op: 13, a: atom_start + 1, b: atom_end + 2 })
+                            prog.insts.push(RxInst { op: 12, a: atom_start, b: 0 })
+                        } else if qb.max_rep == 0 {
+                            prog.insts.truncate(atom_start)
+                        } else {
+                            let max_r: u64 = if qb.max_rep > 64 { 64 } else { qb.max_rep }
+                            let opt_start = atom_start
+                            let opt_end = atom_end
+                            rx_insert_at(mut prog.insts, opt_start, RxInst { op: 13, a: opt_start + 1, b: opt_end + 1 })
+                            let src_start = opt_start + 1
+                            let src_end = opt_end + 1
+                            loop (k: u64 = 1) {
+                                if k >= max_r || prog.insts.len() > 1900 {
+                                    break
+                                }
+                                let c_start = prog.insts.len()
+                                rx_clone_atom(mut prog.insts, src_start, src_end)
+                                let c_end = prog.insts.len()
+                                rx_insert_at(mut prog.insts, c_start, RxInst { op: 13, a: c_start + 1, b: c_end + 1 })
+                                continue(k + 1)
+                            }
+                        }
+                    } else {
+                        let last_start = atom_start
+                        loop (k: u64 = 1) {
+                            if k >= min_r || prog.insts.len() > 1900 {
+                                break
+                            }
+                            last_start = prog.insts.len()
+                            rx_clone_atom(mut prog.insts, atom_start, atom_end)
+                            continue(k + 1)
+                        }
+                        if !qb.has_max {
+                            let after_last = prog.insts.len()
+                            prog.insts.push(RxInst { op: 13, a: last_start, b: after_last + 1 })
+                        } else if qb.max_rep > min_r {
+                            let max_r: u64 = if qb.max_rep > 64 { 64 } else { qb.max_rep }
+                            loop (k: u64 = min_r) {
+                                if k >= max_r || prog.insts.len() > 1900 {
+                                    break
+                                }
+                                let c_start = prog.insts.len()
+                                rx_clone_atom(mut prog.insts, atom_start, atom_end)
+                                let c_end = prog.insts.len()
+                                rx_insert_at(mut prog.insts, c_start, RxInst { op: 13, a: c_start + 1, b: c_end + 1 })
+                                continue(k + 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn rx_parse_alt(pat: str, mut pos: u64, mut prog: RxProg, depth: u64) -> bool {
+    if depth > 32 || prog.insts.len() > 2048 {
+        return false
+    }
+    let s1 = prog.insts.len()
+    if !rx_parse_seq(pat, mut pos, mut prog, depth) {
+        return false
+    }
+    if pos < pat.len() && pat.byte(pos) == 124 {
+        pos += 1
+        let e1 = prog.insts.len()
+        rx_insert_at(mut prog.insts, s1, RxInst { op: 13, a: s1 + 1, b: e1 + 2 })
+        let jmp_idx = prog.insts.len()
+        prog.insts.push(RxInst { op: 12, a: 0, b: 0 })
+        if !rx_parse_alt(pat, mut pos, mut prog, depth + 1) {
+            return false
+        }
+        let e2 = prog.insts.len()
+        prog.insts[jmp_idx] = RxInst { op: 12, a: e2, b: 0 }
+    }
+    true
+}
+
+priv fn rx_compile(pat: str) -> RxProg {
+    let prog = RxProg {
+        insts: [],
+        classes: [],
+        ok: false,
+    }
+    let pos: u64 = 0
+    if rx_parse_alt(pat, mut pos, mut prog, 0) && pos == pat.len() {
+        prog.insts.push(RxInst { op: 0, a: 0, b: 0 })
+        prog.ok = true
+    }
+    prog
+}
+
+priv fn rx_inst_matches_byte(ins: RxInst, raw_b: u8, classes: Vec<RxClass>) -> bool {
+    if ins.op == 1 {
+        return ascii_lower_byte(raw_b).to_u64() == ins.a
+    }
+    if ins.op == 2 {
+        return raw_b != 10 && raw_b != 13
+    }
+    if ins.op == 3 {
+        return is_ascii_space(raw_b)
+    }
+    if ins.op == 4 {
+        return !is_ascii_space(raw_b)
+    }
+    if ins.op == 5 {
+        return is_ascii_digit(raw_b)
+    }
+    if ins.op == 14 {
+        return !is_ascii_digit(raw_b)
+    }
+    if ins.op == 6 {
+        return is_word_byte(raw_b)
+    }
+    if ins.op == 7 {
+        return !is_word_byte(raw_b)
+    }
+    if ins.op == 11 {
+        if ins.a < classes.len() {
+            return rx_class_matches(classes[ins.a], raw_b)
+        }
+        return false
+    }
+    false
+}
+
+priv fn mini_regex_search(pattern: str, text: str) -> bool {
+    if pattern.is_empty() {
+        return false
+    }
+    let prog = rx_compile(pattern)
+    if !prog.ok {
+        return ascii_lower(text).contains(ascii_lower(pattern))
+    }
+    let num_insts = prog.insts.len()
+    if num_insts == 0 {
+        return false
+    }
+    let visited = Vec.filled<u64>(num_insts, 0)
+    let curr: Vec<u64> = []
+    let next: Vec<u64> = []
+    let work: Vec<u64> = []
+    let active: Vec<u64> = []
+    let text_len = text.len()
+    let steps: u64 = 0
+    let max_steps: u64 = 200000
+
+    loop (pos: u64 = 0) {
+        if pos > text_len {
+            return false
+        }
+        let gen = pos + 1
+        work.clear()
+        active.clear()
+        work.push(0)
+        for pc in curr {
+            work.push(pc)
+        }
+        while work.len() > 0 {
+            let last_idx = work.len() - 1
+            let pc = work[last_idx]
+            work.truncate(last_idx)
+            steps += 1
+            if steps > max_steps {
+                return false
+            }
+            if pc >= num_insts || visited[pc] == gen {
+                continue
+            }
+            visited[pc] = gen
+            let ins = prog.insts[pc]
+            if ins.op == 0 {
+                return true
+            } else if ins.op == 12 {
+                work.push(ins.a)
+            } else if ins.op == 13 {
+                work.push(ins.b)
+                work.push(ins.a)
+            } else if ins.op == 8 {
+                if pos == 0 || text.byte(pos - 1) == 10 {
+                    work.push(pc + 1)
+                }
+            } else if ins.op == 9 {
+                if pos == text_len || text.byte(pos) == 10 || text.byte(pos) == 13 {
+                    work.push(pc + 1)
+                }
+            } else if ins.op == 10 {
+                if ps_is_word_boundary_at(text, pos) {
+                    work.push(pc + 1)
+                }
+            } else {
+                active.push(pc)
+            }
+        }
+        if pos == text_len {
+            return false
+        }
+        let ch = text.byte(pos)
+        next.clear()
+        for pc in active {
+            if rx_inst_matches_byte(prog.insts[pc], ch, prog.classes) {
+                next.push(pc + 1)
+            }
+        }
+        curr.clear()
+        for pc in next {
+            curr.push(pc)
+        }
+        continue(pos + 1)
+    }
+}
+
+// ============================================================================
+// 3. Bucket A Rule 1: Inline Secret / Token Prefix Detector
+// ============================================================================
+
+priv fn ps_contains_inline_secret(text: str) -> bool {
+    let n = text.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            return false
+        }
+        let b = text.byte(i)
+        if b == 115 {
+            if ps_starts_with_at_exact(text, i, "sk-ant-") {
+                if ps_count_run_alnum_dash_under(text, i + 7) >= 12 {
+                    return true
+                }
+            } else if ps_starts_with_at_exact(text, i, "sk-proj-") {
+                if ps_count_run_alnum_dash_under(text, i + 8) >= 12 {
+                    return true
+                }
+            } else if ps_starts_with_at_exact(text, i, "sk-") {
+                if ps_count_run_alnum(text, i + 3) >= 20 {
+                    return true
+                }
+            }
+        } else if b == 103 {
+            if ps_starts_with_at_exact(text, i, "ghp_")
+                || ps_starts_with_at_exact(text, i, "gho_")
+                || ps_starts_with_at_exact(text, i, "ghu_")
+                || ps_starts_with_at_exact(text, i, "ghs_")
+                || ps_starts_with_at_exact(text, i, "ghr_")
+            {
+                if ps_count_run_alnum(text, i + 4) >= 16 {
+                    return true
+                }
+            } else if ps_starts_with_at_exact(text, i, "github_pat_") {
+                if ps_count_run_alnum_under(text, i + 11) >= 20 {
+                    return true
+                }
+            }
+        } else if b == 65 {
+            if ps_starts_with_at_exact(text, i, "AIzaSy") {
+                if ps_count_run_alnum_dash_under(text, i + 6) >= 30 {
+                    return true
+                }
+            }
+        } else if b == 104 {
+            if ps_starts_with_at_exact(text, i, "hf_") {
+                if ps_count_run_alnum(text, i + 3) >= 20 {
+                    return true
+                }
+            }
+        } else if b == 45 {
+            if ps_starts_with_at_exact(text, i, "-----BEGIN ") {
+                let after = i + 11
+                if ps_starts_with_at_exact(text, after, "PRIVATE KEY")
+                    || ps_starts_with_at_exact(text, after, "RSA PRIVATE KEY")
+                    || ps_starts_with_at_exact(text, after, "EC PRIVATE KEY")
+                    || ps_starts_with_at_exact(text, after, "OPENSSH PRIVATE KEY")
+                {
+                    return true
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+// ============================================================================
+// 4. Bucket A Rule 2: Built-in Forbidden Paths (Boundary-Checked)
+// ============================================================================
+
+priv fn ps_contains_env_file_ref(text: str) -> bool {
+    let n = text.len()
+    loop (i: u64 = 0) {
+        if i + 4 > n {
+            return false
+        }
+        if text.byte(i) == 46 && ps_starts_with_at_ci(text, i, ".env") {
+            let left_ok = i == 0 || ps_is_path_left_boundary(text.byte(i - 1))
+            if left_ok {
+                let j = i + 4
+                if j == n || ps_is_path_right_boundary(text.byte(j)) {
+                    return true
+                }
+                if text.byte(j) == 46 {
+                    let k = j + 1
+                    while k < n {
+                        let ch = text.byte(k)
+                        if ch == 47 || ch == 92 || is_ascii_space(ch) || ch == 39 || ch == 34 {
+                            break
+                        }
+                        if ps_is_path_right_boundary(ch) {
+                            return true
+                        }
+                        k += 1
+                    }
+                    if k == n || ps_is_path_right_boundary(text.byte(k)) {
+                        return true
+                    }
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_contains_ssh_dir_ref(text: str) -> bool {
+    let n = text.len()
+    loop (i: u64 = 0) {
+        if i + 4 > n {
+            return false
+        }
+        if text.byte(i) == 46 && ps_starts_with_at_ci(text, i, ".ssh") {
+            let left_ok = i == 0 || ps_is_path_left_boundary(text.byte(i - 1))
+            let right_ok = (i + 4 == n) || ps_is_ssh_right_boundary(text.byte(i + 4))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_contains_bounded_token_ci(text: str, needle_lower: str) -> bool {
+    let n = text.len()
+    let m = needle_lower.len()
+    if m == 0 || m > n {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + m > n {
+            return false
+        }
+        if ps_starts_with_at_ci(text, i, needle_lower) {
+            let left_ok = i == 0 || ps_is_path_left_boundary(text.byte(i - 1))
+            let right_ok = (i + m == n) || ps_is_path_right_boundary(text.byte(i + m))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_contains_cul_capture_path(text: str) -> bool {
+    let low = ascii_lower(text)
+    if low.contains(".cul-capture.") {
+        return true
+    }
+    if low.contains(".ops/captures/") || low.contains(".ops\\captures\\") {
+        return true
+    }
+    if low.ends_with(".ops/captures") || low.ends_with(".ops\\captures") {
+        return true
+    }
+    false
+}
+
+priv fn ps_check_builtin_forbidden_path(text: str, include_captures: bool) -> Option<str> {
+    if ps_contains_env_file_ref(text) {
+        return .Some("Blocked by Fractalpus safety hook: forbidden `.env` credential path.")
+    }
+    if ps_contains_ssh_dir_ref(text) {
+        return .Some("Blocked by Fractalpus safety hook: forbidden `.ssh` credential path.")
+    }
+    if ps_contains_bounded_token_ci(text, "id_rsa") || ps_contains_bounded_token_ci(text, "id_ed25519") {
+        return .Some("Blocked by Fractalpus safety hook: forbidden SSH private key path (`id_rsa` / `id_ed25519`).")
+    }
+    if ps_contains_bounded_token_ci(text, ".aws/credentials") || ps_contains_bounded_token_ci(text, ".aws\\credentials") {
+        return .Some("Blocked by Fractalpus safety hook: forbidden AWS credentials path.")
+    }
+    if ps_contains_bounded_token_ci(text, "credentials.json") {
+        return .Some("Blocked by Fractalpus safety hook: forbidden `credentials.json` path.")
+    }
+    if include_captures && ps_contains_cul_capture_path(text) {
+        return .Some("Blocked by Fractalpus Hard Privacy Rail: access to CUL capture artifacts (`*.cul-capture.*` / `.ops/captures/`) is restricted.")
+    }
+    .None
+}
+
+priv fn ps_check_dynamic_forbidden_patterns(text: str, patterns: Vec<str>, is_file_tool: bool) -> Option<str> {
+    for pat in patterns {
+        if !pat.is_empty() && mini_regex_search(pat, text) {
+            if is_file_tool {
+                return .Some("Blocked by Fractalpus safety hook: file path matches project forbidden_path_pattern `$pat`.")
+            }
+            return .Some("Blocked by Fractalpus safety hook: command matches project forbidden_path_pattern `$pat`.")
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 5. Shell Token & Segment Classification Helpers
+// ============================================================================
+
+priv fn ps_is_env_assignment(tok: str) -> bool {
+    let n = tok.len()
+    if n < 2 {
+        return false
+    }
+    let first = tok.byte(0)
+    if !is_ascii_alpha(first) && first != 95 {
+        return false
+    }
+    loop (i: u64 = 1) {
+        if i >= n {
+            return false
+        }
+        let b = tok.byte(i)
+        if b == 61 {
+            return true
+        }
+        if !is_word_byte(b) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_skip_env_assignments_idx(tokens: Vec<str>) -> u64 {
+    let n = tokens.len()
+    loop (i: u64 = 0) {
+        if i >= n || !ps_is_env_assignment(tokens[i]) {
+            return i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_is_safe_cmd_basename(head: str) -> bool {
+    head == "git"
+        || head == "rg"
+        || head == "grep"
+        || head == "select-string"
+        || head == "findstr"
+        || head == "pytest"
+        || head == "cargo"
+        || head == "get-content"
+        || head == "cat"
+        || head == "type"
+        || head == "ls"
+        || head == "dir"
+        || head == "echo"
+        || head == "write-output"
+}
+
+priv fn ps_is_readonly_git_subcmd(sub: str) -> bool {
+    sub == "diff"
+        || sub == "grep"
+        || sub == "log"
+        || sub == "show"
+        || sub == "status"
+        || sub == "ls-files"
+        || sub == "rev-parse"
+}
+
+priv fn ps_is_safe_segment(tokens: Vec<str>) -> bool {
+    let start = ps_skip_env_assignments_idx(tokens)
+    if start >= tokens.len() {
+        return true
+    }
+    let head = cmd_basename(tokens[start])
+    if ps_is_safe_cmd_basename(head) {
+        return true
+    }
+    if head == "python" || head == "python3" {
+        let idx = start + 1
+        if idx < tokens.len() && strip_shell_quotes(tokens[idx]) == "-B" {
+            idx += 1
+        }
+        if idx + 1 < tokens.len() && strip_shell_quotes(tokens[idx]) == "-m" {
+            if ascii_lower(strip_shell_quotes(tokens[idx + 1])) == "pytest" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ps_is_readonly_inspection_segment(tokens: Vec<str>) -> bool {
+    let start = ps_skip_env_assignments_idx(tokens)
+    if start >= tokens.len() {
+        return true
+    }
+    let head = cmd_basename(tokens[start])
+    if head == "git" {
+        let i = start + 1
+        let n = tokens.len()
+        while i < n {
+            let tok = strip_shell_quotes(tokens[i])
+            if (tok == "-C" || tok == "-c" || tok == "--git-dir" || tok == "--work-tree") && i + 1 < n {
+                i += 2
+                continue
+            }
+            if tok.starts_with("-") {
+                i += 1
+                continue
+            }
+            return ps_is_readonly_git_subcmd(ascii_lower(tok))
+        }
+        return false
+    }
+    ps_is_safe_segment(tokens)
+}
+
+priv fn ps_is_delete_cmd(head: str) -> bool {
+    head == "rm"
+        || head == "remove-item"
+        || head == "ri"
+        || head == "rd"
+        || head == "rmdir"
+        || head == "del"
+        || head == "erase"
+}
+
+priv fn ps_is_ps_recurse_flag(low: str) -> bool {
+    low == "-r"
+        || low == "-re"
+        || low == "-rec"
+        || low == "-recu"
+        || low == "-recur"
+        || low == "-recurs"
+        || low == "-recurse"
+}
+
+priv fn ps_is_recursive_flag(tok: str) -> bool {
+    let low = ascii_lower(strip_shell_quotes(tok))
+    if ps_is_ps_recurse_flag(low) || low == "/s" || low == "--recursive" {
+        return true
+    }
+    if low.starts_with("-") && !low.starts_with("--") && low.len() >= 2 {
+        let has_r = false
+        let all_ok = true
+        loop (i: u64 = 1) {
+            if i >= low.len() {
+                break
+            }
+            let b = low.byte(i)
+            if b == 114 {
+                has_r = true
+            } else if b != 102 && b != 105 && b != 118 && b != 112 && b != 100 && b != 120 {
+                all_ok = false
+                break
+            }
+            continue(i + 1)
+        }
+        return has_r && all_ok
+    }
+    false
+}
+
+priv fn ps_is_destructive_or_wrapper_cmd(head: str) -> bool {
+    head == "git"
+        || head == "rm"
+        || head == "remove-item"
+        || head == "ri"
+        || head == "rd"
+        || head == "rmdir"
+        || head == "del"
+        || head == "erase"
+        || head == "pkill"
+        || head == "killall"
+        || head == "taskkill"
+        || head == "stop-process"
+        || head == "robocopy"
+        || head == "powershell"
+        || head == "pwsh"
+        || head == "cmd"
+        || head == "bash"
+        || head == "sh"
+        || head == "iex"
+        || head == "invoke-expression"
+        || head == "cul_cli"
+        || head == "fractalpus"
+}
+
+priv fn ps_is_file_tool_name(low: str) -> bool {
+    low == "read_file"
+        || low == "edit_file"
+        || low == "write_file"
+        || low == "write_to_file"
+        || low == "replace_file_content"
+        || low == "multi_replace_file_content"
+        || low == "read"
+        || low == "edit"
+        || low == "write"
+        || low == "multiedit"
+        || low == "apply_patch"
+}
+
+priv fn ps_is_shell_tool_name(low: str) -> bool {
+    low == "run_command"
+        || low == "bash"
+        || low == "execute_command"
+        || low == "powershell"
+        || low == "pwsh"
+        || low == "shell"
+        || low == "cmd"
+}
+
+// ============================================================================
+// 6. Individual Shell Safety Rule Evaluators
+// ============================================================================
+
+priv fn ps_is_self_test_cmd(raw: str) -> bool {
+    let n = raw.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = raw.byte(i)
+        if b == 59 || b == 124 || b == 38 || b == 10 || b == 13 {
+            return false
+        }
+        continue(i + 1)
+    }
+    let toks = tokenize_shell_segment(raw)
+    if !toks.ok || toks.tokens.len() < 3 || toks.tokens.len() > 4 {
+        return false
+    }
+    let head = cmd_basename(toks.tokens[0])
+    if head != "python" && head != "python3" {
+        return false
+    }
+    let idx: u64 = 1
+    if strip_shell_quotes(toks.tokens[idx]) == "-B" {
+        idx += 1
+    }
+    if idx + 2 != toks.tokens.len() {
+        return false
+    }
+    let script = ascii_lower(strip_shell_quotes(toks.tokens[idx]))
+    let flag = ascii_lower(strip_shell_quotes(toks.tokens[idx + 1]))
+    (script == "guard_universal_safety.py" || script.ends_with("/guard_universal_safety.py") || script.ends_with("\\guard_universal_safety.py")) && flag == "--self-test"
+}
+
+priv fn ps_check_ps_encoded_segment(tokens: Vec<str>) -> Option<PolicyDecision> {
+    let start = ps_skip_env_assignments_idx(tokens)
+    if start >= tokens.len() {
+        return .None
+    }
+    if !is_ps_exe(cmd_basename(tokens[start])) {
+        return .None
+    }
+    let i = start + 1
+    let n = tokens.len()
+    while i < n {
+        let flag = ascii_lower(strip_shell_quotes(tokens[i]))
+        if is_ps_encoded_flag(flag) {
+            if i + 1 >= n {
+                return .Some(deny_decision("ps_encoded_command", "Blocked: PowerShell `-EncodedCommand` is missing its payload."))
+            }
+            if decode_ps_encoded_command(tokens[i + 1]) is .None {
+                return .Some(deny_decision("ps_encoded_command", "Blocked: undecodable PowerShell `-EncodedCommand` payload (fail-closed)."))
+            }
+            return .None
+        }
+        if is_ps_value_flag(flag) {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ps_check_git_segment_rules(seg: str, tokens: Vec<str>, cfg: SafetyConfig) -> Option<PolicyDecision> {
+    let start = ps_skip_env_assignments_idx(tokens)
+    if start >= tokens.len() {
+        return .None
+    }
+    if cmd_basename(tokens[start]) != "git" {
+        return .None
+    }
+
+    let n = tokens.len()
+    let i = start + 1
+    let subcmd = ""
+    let sub_idx = n
+
+    while i < n {
+        let raw_tok = strip_shell_quotes(tokens[i])
+        let low_tok = ascii_lower(raw_tok)
+        if low_tok == "-c" && i + 1 < n {
+            let cfg_val = ascii_lower(strip_shell_quotes(tokens[i + 1]))
+            if cfg.block_no_verify && (cfg_val.starts_with("core.hookspath=") || cfg_val.starts_with("core.hookspath ")) {
+                return .Some(deny_decision("no_verify", "Blocked: never pass `--no-verify` or override `core.hooksPath`."))
+            }
+            i += 2
+            continue
+        }
+        if cfg.block_no_verify && low_tok.starts_with("-ccore.hookspath=") {
+            return .Some(deny_decision("no_verify", "Blocked: never pass `--no-verify` or override `core.hooksPath`."))
+        }
+        if (low_tok == "-c" || raw_tok == "-C" || low_tok == "--git-dir" || low_tok == "--work-tree" || low_tok == "--namespace") && i + 1 < n {
+            i += 2
+            continue
+        }
+        if low_tok.starts_with("-") {
+            i += 1
+            continue
+        }
+        subcmd = low_tok
+        sub_idx = i + 1
+        break
+    }
+
+    let low_seg = ascii_lower(seg)
+    if cfg.block_no_verify && low_seg.contains("core.hookspath") && low_seg.contains("=") {
+        if subcmd != "grep" && subcmd != "diff" && subcmd != "log" && subcmd != "show" {
+            return .Some(deny_decision("no_verify", "Blocked: never pass `--no-verify` or override `core.hooksPath`."))
+        }
+    }
+
+    if subcmd == "add" || subcmd == "commit" || subcmd == "stage" {
+        if ps_contains_cul_capture_path(seg) {
+            return .Some(deny_decision("privacy_rail", "Blocked: staging or committing CUL capture artifacts (`*.cul-capture.*` / `.ops/captures/`) violates the Hard Privacy Rail."))
+        }
+        loop (k: u64 = sub_idx) {
+            if k >= n {
+                break
+            }
+            if ps_contains_cul_capture_path(strip_shell_quotes(tokens[k])) {
+                return .Some(deny_decision("privacy_rail", "Blocked: staging or committing CUL capture artifacts (`*.cul-capture.*` / `.ops/captures/`) violates the Hard Privacy Rail."))
+            }
+            continue(k + 1)
+        }
+    }
+
+    if subcmd == "push" {
+        let pos_args: Vec<str> = []
+        loop (k: u64 = sub_idx) {
+            if k >= n {
+                break
+            }
+            let arg = ascii_lower(strip_shell_quotes(tokens[k]))
+            if cfg.block_force_push && (arg == "--force" || arg == "--force-with-lease" || arg == "-f" || arg.starts_with("--force-with-lease=")) {
+                return .Some(deny_decision("force_push", "Blocked: never force-push or rewrite shared git history."))
+            }
+            if cfg.block_no_verify && arg == "--no-verify" {
+                return .Some(deny_decision("no_verify", "Blocked: never pass `--no-verify` or override `core.hooksPath`."))
+            }
+            if !arg.is_empty() && !arg.starts_with("-") {
+                pos_args.push(move arg)
+            }
+            continue(k + 1)
+        }
+        if cfg.block_direct_main_push && pos_args.len() >= 2 && pos_args[0] == "origin" {
+            let refspec = pos_args[1].clone()
+            if refspec == "main" || refspec == "master" || refspec == "head:main" || refspec == "head:master" {
+                return .Some(deny_decision("direct_main_push", "Blocked: direct push to `origin main/master` bypasses PR review. Push a feature branch."))
+            }
+        }
+    } else if subcmd == "commit" {
+        loop (k: u64 = sub_idx) {
+            if k >= n {
+                break
+            }
+            let arg = ascii_lower(strip_shell_quotes(tokens[k]))
+            if cfg.block_no_verify && (arg == "--no-verify" || arg == "-n") {
+                return .Some(deny_decision("no_verify", "Blocked: never pass `--no-verify` or override `core.hooksPath`."))
+            }
+            continue(k + 1)
+        }
+    }
+
+    .None
+}
+
+priv fn ps_has_worktree_target(target: str) -> bool {
+    let low = ascii_lower(target)
+    if low.contains("worktree") {
+        return true
+    }
+    let n = low.len()
+    loop (i: u64 = 0) {
+        if i + 3 > n {
+            return false
+        }
+        if ps_starts_with_at_exact(low, i, "_wt") {
+            let right_ok = (i + 3 == n) || !is_word_byte(low.byte(i + 3))
+            if right_ok {
+                return true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ps_normalize_delete_target(target: str) -> str {
+    let trimmed = target.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let n = trimmed.len()
+    let prev_slash = false
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = trimmed.byte(i)
+        let norm_b = if b == 92 { 47 } else { ascii_lower_byte(b) }
+        if norm_b == 47 {
+            if !prev_slash {
+                out.push_byte(47)
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(norm_b)
+            prev_slash = false
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ps_is_destructive_root_or_home_target(target: str) -> bool {
+    let norm = ps_normalize_delete_target(target)
+    if norm.is_empty() {
+        return false
+    }
+    norm == "/"
+        || norm == "/*"
+        || norm == "~"
+        || norm == "~/"
+        || norm == "~/*"
+        || norm == "$$home"
+        || norm == "$$home/"
+        || norm == "$$home/*"
+        || norm == "$${home}"
+        || norm == "$${home}/"
+        || norm == "$${home}/*"
+        || norm == "$$env:userprofile"
+        || norm == "$$env:userprofile/"
+        || norm == "$$env:userprofile/*"
+        || norm == "$$env:home"
+        || norm == "$$env:home/"
+        || norm == "$$env:home/*"
+        || norm == "%userprofile%"
+        || norm == "%userprofile%/"
+        || norm == "%userprofile%/*"
+}
+
+priv fn ps_check_recursive_delete_segment(tokens: Vec<str>, cfg: SafetyConfig) -> Option<PolicyDecision> {
+    let start = ps_skip_env_assignments_idx(tokens)
+    if start >= tokens.len() {
+        return .None
+    }
+    let head = cmd_basename(tokens[start])
+    if !ps_is_delete_cmd(head) {
+        return .None
+    }
+    let n = tokens.len()
+    let has_rec = false
+    loop (i: u64 = start + 1) {
+        if i >= n {
+            break
+        }
+        if ps_is_recursive_flag(tokens[i]) {
+            has_rec = true
+            break
+        }
+        continue(i + 1)
+    }
+    if !has_rec {
+        return .None
+    }
+    loop (i: u64 = start + 1) {
+        if i >= n {
+            break
+        }
+        let raw_tok = tokens[i].clone()
+        let low = ascii_lower(strip_shell_quotes(raw_tok))
+        if raw_tok.is_empty() || raw_tok.starts_with("-") || low == "/s" || low == "/q" || low == "/f" {
+            continue(i + 1)
+        }
+        let target = strip_shell_quotes(raw_tok)
+        if cfg.block_rm_rf_worktree && ps_has_worktree_target(target) {
+            return .Some(deny_decision("rm_rf_worktree", "Blocked: never recursively delete a git worktree; use `git worktree remove`."))
+        }
+        if cfg.block_rm_rf_root && ps_is_destructive_root_or_home_target(target) {
+            return .Some(deny_decision("rm_rf_root", "Blocked: never recursively delete filesystem root (`/`) or home directory (`~` / `$$HOME`)."))
+        }
+        continue(i + 1)
+    }
+    .None
+}
+
+priv fn ps_check_kill_by_name_segment(tokens: Vec<str>, ok: bool) -> Option<PolicyDecision> {
+    if tokens.is_empty() {
+        return .None
+    }
+    if ok && ps_is_readonly_inspection_segment(tokens) {
+        return .None
+    }
+    let start = ps_skip_env_assignments_idx(tokens)
+    if start >= tokens.len() {
+        return .None
+    }
+    let head = cmd_basename(tokens[start])
+    if head == "pkill" || head == "killall" {
+        return .Some(deny_decision("kill_by_name", "Blocked: never kill processes by process name. Stop strictly by exact numeric PID."))
+    }
+    if head == "taskkill" {
+        loop (i: u64 = start + 1) {
+            if i >= tokens.len() {
+                break
+            }
+            if ascii_lower(strip_shell_quotes(tokens[i])) == "/im" {
+                return .Some(deny_decision("kill_by_name", "Blocked: never kill processes by process name. Stop strictly by exact numeric PID."))
+            }
+            continue(i + 1)
+        }
+    }
+    if head == "stop-process" {
+        loop (i: u64 = start + 1) {
+            if i >= tokens.len() {
+                break
+            }
+            let arg = ascii_lower(strip_shell_quotes(tokens[i]))
+            if arg == "-name" || arg.starts_with("-name:") {
+                return .Some(deny_decision("kill_by_name", "Blocked: never kill processes by process name. Stop strictly by exact numeric PID."))
+            }
+            continue(i + 1)
+        }
+    }
+    .None
+}
+
+priv fn ps_check_robocopy_segment(tokens: Vec<str>, ok: bool) -> Option<PolicyDecision> {
+    if tokens.is_empty() {
+        return .None
+    }
+    if ok && ps_is_readonly_inspection_segment(tokens) {
+        return .None
+    }
+    let start = ps_skip_env_assignments_idx(tokens)
+    if start >= tokens.len() {
+        return .None
+    }
+    if cmd_basename(tokens[start]) != "robocopy" {
+        return .None
+    }
+    let has_dangerous = false
+    let has_safe = false
+    loop (i: u64 = start + 1) {
+        if i >= tokens.len() {
+            break
+        }
+        let flag = ascii_lower(strip_shell_quotes(tokens[i]))
+        if flag == "/mir" || flag == "/purge" || flag == "-mir" || flag == "-purge" {
+            has_dangerous = true
+        }
+        if flag == "/xj" || flag == "/xjd" || flag == "-xj" || flag == "-xjd" {
+            has_safe = true
+        }
+        continue(i + 1)
+    }
+    if has_dangerous && !has_safe {
+        return .Some(deny_decision(
+            "robocopy_junction",
+            "Blocked: Windows `robocopy` with `/MIR` or `/PURGE` MUST include `/XJ` (or `/XJD`) to prevent recursive deletion across NTFS junctions/symlinks.",
+        ))
+    }
+    .None
+}
+
+priv fn ps_contains_raw_input_injection(seg: str) -> bool {
+    ps_contains_word_ci(seg, "user32.sendinput")
+        || ps_contains_word_ci(seg, "sendinput")
+        || ps_contains_word_ci(seg, "mouse_event")
+        || ps_contains_word_ci(seg, "keybd_event")
+}
+
+priv struct CulTarget {
+    found: bool,
+    kind: str,
+    subcmd: str,
+    rest_start: u64,
+}
+
+priv fn ps_extract_cul_subcmd(tokens: Vec<str>, from_idx: u64) -> CulTarget {
+    let n = tokens.len()
+    let i = from_idx
+    while i < n {
+        let tok = strip_shell_quotes(tokens[i])
+        if tok == "--kill-switch-path" {
+            i += 2
+            continue
+        }
+        if tok.starts_with("-") {
+            i += 1
+            continue
+        }
+        return CulTarget {
+            found: true,
+            kind: "",
+            subcmd: ascii_lower(tok),
+            rest_start: i + 1,
+        }
+    }
+    CulTarget {
+        found: true,
+        kind: "",
+        subcmd: "",
+        rest_start: from_idx,
+    }
+}
+
+priv fn ps_detect_cul_target(tokens: Vec<str>) -> CulTarget {
+    let start = ps_skip_env_assignments_idx(tokens)
+    let n = tokens.len()
+    if start >= n {
+        return CulTarget { found: false, kind: "", subcmd: "", rest_start: 0 }
+    }
+    let head = cmd_basename(tokens[start])
+    if head == "cul_cli" {
+        let res = ps_extract_cul_subcmd(tokens, start + 1)
+        return CulTarget { found: true, kind: "cul_cli", subcmd: res.subcmd, rest_start: res.rest_start }
+    }
+    if head == "fractalpus" {
+        if start + 1 < n && ascii_lower(strip_shell_quotes(tokens[start + 1])) == "cul" {
+            let res = ps_extract_cul_subcmd(tokens, start + 2)
+            return CulTarget { found: true, kind: "fractalpus", subcmd: res.subcmd, rest_start: res.rest_start }
+        }
+        return CulTarget { found: false, kind: "", subcmd: "", rest_start: 0 }
+    }
+    if head == "python" || head == "python3" {
+        let idx = start + 1
+        if idx < n && strip_shell_quotes(tokens[idx]) == "-B" {
+            idx += 1
+        }
+        if idx < n && cmd_basename(tokens[idx]) == "fractalpus_cli.py" {
+            if idx + 1 < n && ascii_lower(strip_shell_quotes(tokens[idx + 1])) == "cul" {
+                let res = ps_extract_cul_subcmd(tokens, idx + 2)
+                return CulTarget { found: true, kind: "fractalpus", subcmd: res.subcmd, rest_start: res.rest_start }
+            }
+        }
+    }
+    CulTarget { found: false, kind: "", subcmd: "", rest_start: 0 }
+}
+
+priv fn ps_check_cul_and_input_segment(seg: str, tokens: Vec<str>, ok: bool, cfg: SafetyConfig) -> Option<PolicyDecision> {
+    if tokens.is_empty() {
+        return .None
+    }
+    if ok && ps_is_safe_segment(tokens) {
+        return .None
+    }
+
+    if ps_contains_raw_input_injection(seg) {
+        return .Some(deny_decision(
+            "raw_input_injection",
+            "Blocked: raw OS input injection (`SendInput` / `user32.SendInput` / `mouse_event` / `keybd_event`) is forbidden outside leased CUL runtime paths.",
+        ))
+    }
+
+    let target = ps_detect_cul_target(tokens)
+    if !target.found {
+        return .None
+    }
+
+    if target.kind == "cul_cli" && target.subcmd == "operator" {
+        let has_demo = false
+        loop (i: u64 = target.rest_start) {
+            if i >= tokens.len() {
+                break
+            }
+            let arg = strip_shell_quotes(tokens[i])
+            if arg == "--owned-window-demo" || arg.starts_with("--owned-window-demo=") {
+                has_demo = true
+                break
+            }
+            continue(i + 1)
+        }
+        if !has_demo {
+            return .Some(deny_decision(
+                "cul_direct_operator",
+                "Blocked: direct `cul_cli operator` requires `--owned-window-demo`. Use `fractalpus cul operator` for non-demo operator runs.",
+            ))
+        }
+    }
+
+    if target.subcmd == "operator" || target.subcmd == "capture" {
+        if cfg.cul_kill_switch_active {
+            return .Some(deny_decision(
+                "cul_kill_switch",
+                "Blocked: CUL kill-switch sentinel is active. Run `fractalpus cul kill-switch clear` before executing operator/capture commands.",
+            ))
+        }
+    }
+
+    .None
+}
+
+priv fn ps_strip_quotes_and_paren_head(raw_head: str) -> str {
+    let cleaned = strip_shell_quotes(raw_head)
+    let out = std.bytes.Bytes.with_capacity(cleaned.len())
+    loop (i: u64 = 0) {
+        if i >= cleaned.len() {
+            break
+        }
+        let b = cleaned.byte(i)
+        if b == 40 {
+            break
+        }
+        if b != 39 && b != 34 {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    cmd_basename(out.to_str() ?? "")
+}
+
+priv fn ps_has_destructive_or_wrapper_hint(seg: str, tokens: Vec<str>) -> bool {
+    if ps_contains_raw_input_injection(seg) || ps_contains_env_file_ref(seg) {
+        return true
+    }
+    let start = ps_skip_env_assignments_idx(tokens)
+    if start < tokens.len() {
+        let h0 = ps_strip_quotes_and_paren_head(tokens[start])
+        if ps_is_destructive_or_wrapper_cmd(h0) {
+            return true
+        }
+        if tokens[start] == "&" && start + 1 < tokens.len() {
+            let h1 = ps_strip_quotes_and_paren_head(tokens[start + 1])
+            if ps_is_destructive_or_wrapper_cmd(h1) {
+                return true
+            }
+        }
+    }
+    let trimmed = seg.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    if trimmed.byte(0) == 38 {
+        i = 1
+        while i < trimmed.len() && is_ascii_space(trimmed.byte(i)) {
+            i += 1
+        }
+    }
+    let word_start = i
+    while i < trimmed.len() && !is_ascii_space(trimmed.byte(i)) {
+        i += 1
+    }
+    if i > word_start {
+        let w: view str = trimmed[word_start..i]
+        let head = ps_strip_quotes_and_paren_head(w.to_owned())
+        if ps_is_destructive_or_wrapper_cmd(head) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ps_evaluate_single_command(text: str, cfg: SafetyConfig) -> Option<PolicyDecision> {
+    if cfg.block_inline_secrets && ps_contains_inline_secret(text) {
+        return .Some(deny_decision("secret_token", "Blocked: secret or private key pattern detected in command."))
+    }
+    if ps_check_builtin_forbidden_path(text, false) is .Some(reason) {
+        return .Some(deny_decision("forbidden_path", reason))
+    }
+    if ps_check_dynamic_forbidden_patterns(text, cfg.forbidden_path_patterns, false) is .Some(reason) {
+        return .Some(deny_decision("forbidden_path", reason))
+    }
+
+    let segments = split_shell_segments(text)
+    for seg in segments {
+        let tok_res = tokenize_shell_segment(seg)
+        let tokens = tok_res.tokens
+        let ok = tok_res.ok
+
+        if ps_check_ps_encoded_segment(tokens) is .Some(dec) {
+            return .Some(dec)
+        }
+        if ps_check_cul_and_input_segment(seg, tokens, ok, cfg) is .Some(dec) {
+            return .Some(dec)
+        }
+        if ps_check_git_segment_rules(seg, tokens, cfg) is .Some(dec) {
+            return .Some(dec)
+        }
+        if ps_check_recursive_delete_segment(tokens, cfg) is .Some(dec) {
+            return .Some(dec)
+        }
+        if cfg.block_kill_by_name {
+            if ps_check_kill_by_name_segment(tokens, ok) is .Some(dec) {
+                return .Some(dec)
+            }
+        }
+        if cfg.block_unsafe_robocopy_mirror {
+            if ps_check_robocopy_segment(tokens, ok) is .Some(dec) {
+                return .Some(dec)
+            }
+        }
+        if !ok && ps_has_destructive_or_wrapper_hint(seg, tokens) {
+            return .Some(deny_decision("malformed_quoting", "Blocked: malformed quoting in destructive/wrapper command (fail-closed)."))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 7. Public Pure Policy Entrypoints (needs {})
+// ============================================================================
+
+priv fn evaluate_command_pure(cmd: str, cfg: SafetyConfig) -> PolicyDecision {
+    let raw = cmd.trim()
+    if raw.is_empty() || ps_is_self_test_cmd(raw) {
+        return allow_decision()
+    }
+    if cfg.block_inline_secrets && ps_contains_inline_secret(raw) {
+        return deny_decision("secret_token", "Blocked: secret or private key pattern detected in command.")
+    }
+    if ps_check_builtin_forbidden_path(raw, false) is .Some(reason) {
+        return deny_decision("forbidden_path", reason)
+    }
+    if ps_check_dynamic_forbidden_patterns(raw, cfg.forbidden_path_patterns, false) is .Some(reason) {
+        return deny_decision("forbidden_path", reason)
+    }
+
+    let expanded = expand_commands(raw, 5)
+    for cand in expanded {
+        if ps_evaluate_single_command(cand, cfg) is .Some(dec) {
+            return dec
+        }
+    }
+    allow_decision()
+}
+
+priv fn evaluate_safety_policy(event: HookEvent, cfg: SafetyConfig) -> PolicyDecision {
+    if event.args_is_null {
+        return allow_decision()
+    }
+    let tool = ascii_lower(event.tool_name.trim())
+
+    if ps_is_file_tool_name(tool) {
+        for p in event.file_paths {
+            if ps_check_builtin_forbidden_path(p, true) is .Some(reason) {
+                return deny_decision("forbidden_path", reason)
+            }
+            if ps_check_dynamic_forbidden_patterns(p, cfg.forbidden_path_patterns, true) is .Some(reason) {
+                return deny_decision("forbidden_path", reason)
+            }
+        }
+        if cfg.block_inline_secrets {
+            for content in event.write_contents {
+                if ps_contains_inline_secret(content) {
+                    return deny_decision("secret_token", "Blocked: inline secret or private key pattern detected in file write content.")
+                }
+            }
+        }
+        return allow_decision()
+    }
+
+    if ps_is_shell_tool_name(tool) || tool.is_empty() {
+        return evaluate_command_pure(event.command_line, cfg)
+    }
+
+    allow_decision()
+}
+
+priv fn command_mentions_cul(cmd: str) -> bool {
+    let low = ascii_lower(cmd)
+    low.contains("cul_cli") || low.contains(" cul ") || low.ends_with(" cul")
+}
+
+priv fn extract_cul_kill_switch_arg(cmd: str) -> Option<str> {
+    let expanded = expand_commands(cmd, 3)
+    for cand in expanded {
+        let segs = split_shell_segments(cand)
+        for seg in segs {
+            let tok_res = tokenize_shell_segment(seg)
+            let tokens = tok_res.tokens
+            let n = tokens.len()
+            let i: u64 = 0
+            while i < n {
+                let t = strip_shell_quotes(tokens[i])
+                if t == "--kill-switch-path" && i + 1 < n {
+                    return .Some(strip_shell_quotes(tokens[i + 1]))
+                }
+                if t.starts_with("--kill-switch-path=") {
+                    let tail: view str = t[19..]
+                    return .Some(strip_shell_quotes(tail.to_owned()))
+                }
+                i += 1
+            }
+        }
+    }
+    .None
+}

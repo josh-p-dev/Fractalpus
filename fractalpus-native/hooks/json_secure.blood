@@ -1,0 +1,691 @@
+namespace fractalpus_hooks
+
+@derive(Copy, Eq, Show)
+pub enum Harness {
+    Antigravity,
+    Codex,
+    ClaudeCode,
+    Cursor,
+    Generic,
+}
+
+@derive(Eq, Show)
+pub struct PolicyDecision {
+    pub allow: bool,
+    pub rule: str,
+    pub reason: str,
+}
+
+pub struct HookEvent {
+    pub harness: Harness,
+    pub tool_name: str,
+    pub command_line: str,
+    pub file_paths: Vec<str>,
+    pub write_contents: Vec<str>,
+    pub cwd: str,
+    pub workspace_paths: Vec<str>,
+    pub conversation_id: str,
+    pub session_id: str,
+    pub artifact_dir: str,
+    pub level_hint: str,
+    pub invocation_num: u64,
+    pub post_compact: bool,
+    pub swarm_action: str,
+    pub subagent_type: str,
+    pub args_is_null: bool,
+    pub has_tool: bool,
+}
+
+pub struct SafetyConfig {
+    pub block_inline_secrets: bool,
+    pub block_force_push: bool,
+    pub block_no_verify: bool,
+    pub block_direct_main_push: bool,
+    pub block_rm_rf_worktree: bool,
+    pub block_rm_rf_root: bool,
+    pub block_kill_by_name: bool,
+    pub block_unsafe_robocopy_mirror: bool,
+    pub cul_kill_switch_active: bool,
+    pub cul_kill_switch_path: str,
+    pub forbidden_path_patterns: Vec<str>,
+}
+
+@derive(Copy)
+pub struct TopoConfig {
+    pub enforce_topology_hook: bool,
+    pub sniper_max_files: u64,
+    pub l2_strict: bool,
+}
+
+priv fn default_safety_config() -> SafetyConfig {
+    SafetyConfig {
+        block_inline_secrets: true,
+        block_force_push: true,
+        block_no_verify: true,
+        block_direct_main_push: true,
+        block_rm_rf_worktree: true,
+        block_rm_rf_root: true,
+        block_kill_by_name: true,
+        block_unsafe_robocopy_mirror: true,
+        cul_kill_switch_active: false,
+        cul_kill_switch_path: ".ops/cul_kill_switch",
+        forbidden_path_patterns: [],
+    }
+}
+
+priv fn default_topo_config() -> TopoConfig {
+    TopoConfig {
+        enforce_topology_hook: true,
+        sniper_max_files: 20,
+        l2_strict: true,
+    }
+}
+
+priv fn allow_decision() -> PolicyDecision {
+    PolicyDecision {
+        allow: true,
+        rule: "none",
+        reason: "",
+    }
+}
+
+priv fn deny_decision(rule: str, reason: str) -> PolicyDecision {
+    PolicyDecision {
+        allow: false,
+        rule: rule.clone(),
+        reason: reason.clone(),
+    }
+}
+
+priv fn empty_hook_event() -> HookEvent {
+    HookEvent {
+        harness: .Generic,
+        tool_name: "",
+        command_line: "",
+        file_paths: [],
+        write_contents: [],
+        cwd: "",
+        workspace_paths: [],
+        conversation_id: "",
+        session_id: "",
+        artifact_dir: "",
+        level_hint: "",
+        invocation_num: 0,
+        post_compact: false,
+        swarm_action: "",
+        subagent_type: "",
+        args_is_null: false,
+        has_tool: false,
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn is_codex_or_claude(h: Harness) -> bool {
+    h == .Codex || h == .ClaudeCode
+}
+
+/// Parse an untrusted JSON object into a keyed SipHash SecureMap.
+/// Declares ONLY `std.sys.Random` (zero Fs/Net/Process/Stdio/Env).
+priv fn parse_json_object_secure(raw: str) -> std.SecureMap<str, std.json.Value> needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
+    let no_bom = strip_utf8_bom(raw)
+    let cleaned = no_bom.trim()
+    std.json.decode_secure_map<std.json.Value>(cleaned)?
+}
+
+priv fn map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    let v_opt = m.get_view_str(key)
+    let .Some(v) = v_opt else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn map_get_bool(m: std.SecureMap<str, std.json.Value>, key: str) -> bool {
+    let v_opt = m.get_view_str(key)
+    let .Some(v) = v_opt else { return false }
+    v.as_bool() ?? false
+}
+
+priv fn map_get_u64(m: std.SecureMap<str, std.json.Value>, key: str) -> u64 {
+    let v_opt = m.get_view_str(key)
+    let .Some(v) = v_opt else { return 0 }
+    v.as_u64() ?? 0
+}
+
+priv fn val_get_str(obj: std.json.Value, key: str) -> str {
+    let f_opt = obj.get_view(key)
+    let .Some(f) = f_opt else { return "" }
+    match f.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn detect_harness_secure(root: std.SecureMap<str, std.json.Value>) -> Harness {
+    let ag_keys = [
+        "toolCall", "toolResult", "conversationId", "workspacePaths",
+        "transcriptPath", "artifactDirectoryPath", "terminationBehavior", "injectSteps",
+    ]
+    for k in ag_keys {
+        if root.contains_str(k) {
+            return .Antigravity
+        }
+    }
+
+    let marker_keys = ["harness", "client", "source"]
+    for mk in marker_keys {
+        let mv = ascii_lower(map_get_str(root, mk).trim())
+        if !mv.is_empty() {
+            if mv.contains("antigravity") {
+                return .Antigravity
+            }
+            if mv.contains("cursor") {
+                return .Cursor
+            }
+            if mv.contains("codex") {
+                return .Codex
+            }
+            if mv.contains("claude") {
+                return .ClaudeCode
+            }
+        }
+    }
+
+    let cursor_keys = ["cursor_version", "composer_id", "generation_id"]
+    for ck in cursor_keys {
+        if root.contains_str(ck) {
+            return .Cursor
+        }
+    }
+
+    let ks = root.keys_view()
+    for k in ks {
+        if k.starts_with("cursor_") {
+            return .Cursor
+        }
+    }
+
+    let ev_name = ascii_lower(map_get_str(root, "hook_event_name").trim())
+    if ev_name == "beforeshellexecution" || ev_name == "aftershellexecution"
+        || ev_name == "beforereadfile" || ev_name == "afterfileedit"
+        || ev_name == "beforemcpexecution" || ev_name == "aftermcpexecution"
+        || ev_name == "beforetabfileedit" || ev_name == "aftertabfileedit"
+        || ev_name == "beforesubmitprompt" {
+        return .Cursor
+    }
+
+    let has_claude_explicit = root.contains_str("claude_code")
+        || root.contains_str("claude_code_version")
+        || root.contains_str("permission_mode")
+    let has_codex_explicit = root.contains_str("codex") || root.contains_str("turn_id")
+    let has_codex_prefix = for k in ks {
+        if k.starts_with("codex_") {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_codex_explicit || has_codex_prefix {
+        return .Codex
+    }
+    if root.contains_str("hook_event_name") && root.contains_str("model") && !has_claude_explicit {
+        return .Codex
+    }
+
+    let claude_keys = [
+        "claude_code", "claude_code_version", "permission_mode",
+        "hook_event_name", "tool_name", "tool_input", "tool_response",
+        "session_id", "transcript_path",
+    ]
+    for clk in claude_keys {
+        if root.contains_str(clk) {
+            return .ClaudeCode
+        }
+    }
+
+    .Generic
+}
+
+priv fn extract_apply_patch_paths(patch_text: str, mut paths: Vec<str>) {
+    let lines = patch_text.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("***") {
+            continue
+        }
+        let low = ascii_lower(trimmed)
+        let prefixes = [
+            "*** update file:",
+            "*** add file:",
+            "*** delete file:",
+            "*** move to:",
+        ]
+        for pref in prefixes {
+            if low.starts_with(pref) {
+                let tail: view str = trimmed[pref.len()..]
+                let p = tail.trim()
+                if !p.is_empty() {
+                    paths.push(move p)
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn is_file_path_key(k: str) -> bool {
+    k == "Path" || k == "TargetFile" || k == "AbsolutePath"
+        || k == "file_path" || k == "path" || k == "filePath" || k == "target_path"
+}
+
+priv fn is_apply_patch_key(k: str) -> bool {
+    k == "patch" || k == "input" || k == "raw_input"
+}
+
+priv fn is_write_content_key(k: str) -> bool {
+    k == "Content" || k == "Replacement" || k == "content"
+        || k == "new_str" || k == "new_string" || k == "patch"
+        || k == "input" || k == "raw_input"
+}
+
+priv fn extract_fields_from_object(
+    obj: std.json.Value,
+    mut paths: Vec<str>,
+    mut contents: Vec<str>,
+) {
+    match obj {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0) {
+                if i >= n {
+                    break
+                }
+                let k = keys.get(i)
+                let v = values.get(i)
+                if is_file_path_key(k) {
+                    if v.as_str_view() is .Some(sv) {
+                        let p = sv.trim()
+                        if !p.is_empty() {
+                            paths.push(move p)
+                        }
+                    }
+                } else if is_apply_patch_key(k) {
+                    if v.as_str_view() is .Some(sv) {
+                        let txt = sv.to_owned()
+                        if !txt.trim().is_empty() {
+                            extract_apply_patch_paths(txt, mut paths)
+                            contents.push(move txt)
+                        }
+                    }
+                } else if is_write_content_key(k) {
+                    if v.as_str_view() is .Some(sv) {
+                        let txt = sv.to_owned()
+                        if !txt.is_empty() {
+                            contents.push(move txt)
+                        }
+                    }
+                } else if v.is_array() {
+                    let alen = v.len()
+                    loop (j: u64 = 0) {
+                        if j >= alen {
+                            break
+                        }
+                        if v.at_view(j) is .Some(item) {
+                            if item.is_object() {
+                                extract_fields_from_object(item, mut paths, mut contents)
+                            }
+                        }
+                        continue(j + 1)
+                    }
+                }
+                continue(i + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn extract_cmd_from_object(obj: std.json.Value) -> str {
+    let keys = ["CommandLine", "command", "cmd", "script"]
+    for k in keys {
+        let s = val_get_str(obj, k)
+        if !s.is_empty() {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn extract_str_list_from_val(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_array() {
+        let n = v.len()
+        loop (i: u64 = 0) {
+            if i >= n {
+                break
+            }
+            if v.at_view(i) is .Some(item) {
+                if item.as_str_view() is .Some(sv) {
+                    let s = sv.to_owned()
+                    if !s.is_empty() {
+                        out.push(move s)
+                    }
+                }
+            }
+            continue(i + 1)
+        }
+    } else if v.as_str_view() is .Some(sv) {
+        let s = sv.to_owned()
+        if !s.is_empty() {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// Pure (`needs {}`) extraction of a normalized `HookEvent` from a `SecureMap`.
+priv fn extract_hook_event(root: std.SecureMap<str, std.json.Value>) -> HookEvent {
+    let ev = empty_hook_event()
+    ev.harness = detect_harness_secure(root)
+
+    let tc_opt = root.get_view_str("toolCall")
+    if ev.harness == .Antigravity {
+        if tc_opt is .Some(tc) {
+            if tc.is_object() {
+                ev.tool_name = val_get_str(tc, "name")
+                ev.has_tool = true
+            }
+        }
+    }
+    if ev.tool_name.is_empty() {
+        let tn1 = map_get_str(root, "tool_name")
+        if !tn1.is_empty() {
+            ev.tool_name = tn1
+            ev.has_tool = true
+        } else {
+            let tn2 = map_get_str(root, "tool")
+            if !tn2.is_empty() {
+                ev.tool_name = tn2
+                ev.has_tool = true
+            } else if tc_opt is .Some(tc) {
+                if tc.is_object() {
+                    ev.tool_name = val_get_str(tc, "name")
+                    if !ev.tool_name.is_empty() {
+                        ev.has_tool = true
+                    }
+                }
+            }
+        }
+    }
+
+    let found_input = false
+    if ev.harness == .Antigravity {
+        if tc_opt is .Some(tc) {
+            if tc.get_view("args") is .Some(args_v) {
+                if args_v.is_null() {
+                    ev.args_is_null = true
+                } else if args_v.is_object() {
+                    found_input = true
+                    ev.command_line = extract_cmd_from_object(args_v)
+                    extract_fields_from_object(args_v, mut ev.file_paths, mut ev.write_contents)
+                    ev.swarm_action = val_get_str(args_v, "action")
+                    ev.subagent_type = val_get_str(args_v, "TypeName")
+                    if ev.subagent_type.is_empty() {
+                        ev.subagent_type = val_get_str(args_v, "type_name")
+                    }
+                }
+            }
+        }
+    }
+    if !found_input {
+        let input_keys = ["tool_input", "input", "parameters", "args"]
+        for ik in input_keys {
+            if root.get_view_str(ik) is .Some(iv) {
+                if iv.is_null() {
+                    ev.args_is_null = true
+                } else if iv.is_object() {
+                    found_input = true
+                    ev.command_line = extract_cmd_from_object(iv)
+                    extract_fields_from_object(iv, mut ev.file_paths, mut ev.write_contents)
+                    ev.swarm_action = val_get_str(iv, "action")
+                    ev.subagent_type = val_get_str(iv, "TypeName")
+                    if ev.subagent_type.is_empty() {
+                        ev.subagent_type = val_get_str(iv, "type_name")
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if !found_input {
+        if tc_opt is .Some(tc) {
+            if tc.get_view("args") is .Some(args_v) {
+                if args_v.is_null() {
+                    ev.args_is_null = true
+                } else if args_v.is_object() {
+                    ev.command_line = extract_cmd_from_object(args_v)
+                    extract_fields_from_object(args_v, mut ev.file_paths, mut ev.write_contents)
+                    ev.swarm_action = val_get_str(args_v, "action")
+                    ev.subagent_type = val_get_str(args_v, "TypeName")
+                    if ev.subagent_type.is_empty() {
+                        ev.subagent_type = val_get_str(args_v, "type_name")
+                    }
+                }
+            }
+        }
+    }
+
+    let cid1 = map_get_str(root, "conversationId")
+    let cid2 = map_get_str(root, "conversation_id")
+    let cid3 = map_get_str(root, "composer_id")
+    ev.conversation_id = if !cid1.is_empty() {
+        cid1
+    } else if !cid2.is_empty() {
+        cid2
+    } else {
+        cid3
+    }
+
+    let sid1 = map_get_str(root, "sessionId")
+    let sid2 = map_get_str(root, "session_id")
+    ev.session_id = if !sid1.is_empty() { sid1 } else { sid2 }
+
+    let ws_keys = ["workspacePaths", "workspace_paths", "workspace_roots"]
+    for wk in ws_keys {
+        if root.get_view_str(wk) is .Some(wv) {
+            let list = extract_str_list_from_val(wv)
+            if !list.is_empty() {
+                ev.workspace_paths = list
+                break
+            }
+        }
+    }
+
+    let cwd_raw = map_get_str(root, "cwd")
+    if !cwd_raw.is_empty() {
+        ev.cwd = cwd_raw
+    } else if !ev.workspace_paths.is_empty() {
+        ev.cwd = ev.workspace_paths[0].clone()
+    }
+
+    let ad1 = map_get_str(root, "artifactDirectoryPath")
+    let ad2 = map_get_str(root, "artifact_dir")
+    ev.artifact_dir = if !ad1.is_empty() { ad1 } else { ad2 }
+
+    let lvl1 = map_get_str(root, "level")
+    let lvl2 = map_get_str(root, "caller_level")
+    ev.level_hint = if !lvl1.is_empty() { lvl1 } else { lvl2 }
+
+    let inv1 = map_get_u64(root, "invocationNum")
+    let inv2 = map_get_u64(root, "invocation_num")
+    ev.invocation_num = if inv1 > 0 { inv1 } else { inv2 }
+    ev.post_compact = map_get_bool(root, "postCompact") || map_get_bool(root, "post_compact")
+
+    ev
+}
+
+priv fn push_json_str_field(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    std.json.push_str(mut out, val)
+}
+
+/// Pure (`needs {}`) PreToolUse deny JSON formatter.
+priv fn format_pre_tool_deny(reason: str, harness: Harness) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "decision", "deny")
+    push_json_str_field(mut out, false, "reason", reason)
+    if is_codex_or_claude(harness) {
+        out.push_str(",\"hookSpecificOutput\":{")
+        push_json_str_field(mut out, true, "hookEventName", "PreToolUse")
+        push_json_str_field(mut out, false, "permissionDecision", "deny")
+        push_json_str_field(mut out, false, "permissionDecisionReason", reason)
+        out.push_byte(125)
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{\"decision\":\"deny\",\"reason\":\"Blocked\"}"
+}
+
+/// Pure (`needs {}`) PreToolUse allow JSON formatter.
+priv fn format_pre_tool_allow(additional_context: str, system_message: str, harness: Harness) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte(123)
+    push_json_str_field(mut out, true, "decision", "allow")
+    if !additional_context.is_empty() {
+        push_json_str_field(mut out, false, "additionalContext", additional_context)
+    }
+    if !system_message.is_empty() {
+        push_json_str_field(mut out, false, "systemMessage", system_message)
+    }
+    if is_codex_or_claude(harness) && !additional_context.is_empty() {
+        out.push_str(",\"hookSpecificOutput\":{")
+        push_json_str_field(mut out, true, "hookEventName", "PreToolUse")
+        push_json_str_field(mut out, false, "additionalContext", additional_context)
+        out.push_byte(125)
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{\"decision\":\"allow\"}"
+}
+
+/// Pure (`needs {}`) PostToolUse JSON formatter.
+priv fn format_post_tool_response(additional_context: str, comms_push_json: str, harness: Harness) -> str {
+    if additional_context.is_empty() && comms_push_json.is_empty() {
+        return "{}"
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    let first = true
+    if !additional_context.is_empty() {
+        push_json_str_field(mut out, first, "additionalContext", additional_context)
+        first = false
+    }
+    if is_codex_or_claude(harness) && !additional_context.is_empty() {
+        if !first {
+            out.push_byte(44)
+        }
+        out.push_str("\"hookSpecificOutput\":{")
+        push_json_str_field(mut out, true, "hookEventName", "PostToolUse")
+        push_json_str_field(mut out, false, "additionalContext", additional_context)
+        out.push_byte(125)
+        first = false
+    }
+    if !comms_push_json.is_empty() {
+        if !first {
+            out.push_byte(44)
+        }
+        out.push_str("\"commsPush\":")
+        out.push_str(comms_push_json)
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+/// Pure (`needs {}`) PreInvocation JSON formatter.
+priv fn format_pre_invocation_response(msg: str, harness: Harness) -> str {
+    if msg.is_empty() {
+        return "{}"
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    if is_codex_or_claude(harness) {
+        out.push_str("\"hookSpecificOutput\":{")
+        push_json_str_field(mut out, true, "hookEventName", "PreInvocation")
+        push_json_str_field(mut out, false, "additionalContext", msg)
+        out.push_byte(125)
+        push_json_str_field(mut out, false, "systemMessage", msg)
+        push_json_str_field(mut out, false, "additionalContext", msg)
+    } else {
+        out.push_str("\"injectSteps\":[{\"systemMessage\":{")
+        push_json_str_field(mut out, true, "systemMessage", msg)
+        out.push_str("}}],\"terminationBehavior\":\"\"")
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}

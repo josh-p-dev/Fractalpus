@@ -1,0 +1,636 @@
+namespace fractalpus_hooks
+
+// Comprehensive unit, effect-swapped integration, and property-based tests
+// for fractalpus_hooks (Blood v0.0.23).
+
+priv fn make_cmd_event(tool: str, cmd: str) -> HookEvent {
+    let ev = empty_hook_event()
+    ev.tool_name = tool.clone()
+    ev.command_line = cmd.clone()
+    ev.has_tool = true
+    ev
+}
+
+priv fn make_path_event(tool: str, path: str) -> HookEvent {
+    let ev = empty_hook_event()
+    ev.tool_name = tool.clone()
+    ev.file_paths = [path.clone()]
+    ev.has_tool = true
+    ev
+}
+
+priv fn make_write_event(tool: str, path: str, content: str) -> HookEvent {
+    let ev = empty_hook_event()
+    ev.tool_name = tool.clone()
+    ev.file_paths = [path.clone()]
+    ev.write_contents = [content.clone()]
+    ev.has_tool = true
+    ev
+}
+
+priv fn gen_alnum(mut tape: std.Tape, min_len: u64, max_len: u64) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let alpha_len = alphabet.len()
+    let span: u64 = if max_len > min_len { max_len - min_len + 1 } else { 1 }
+    let target_len: u64 = min_len + tape.pick(span)
+    let out = std.bytes.Bytes.with_capacity(target_len)
+    loop (i: u64 = 0) {
+        if i >= target_len { break }
+        let idx = tape.pick(alpha_len)
+        out.push_byte(alphabet.byte(idx))
+        continue(i + 1)
+    }
+    out.to_str() ?? "abc123"
+}
+
+// =========================================================================
+// 1. Pure Unit Tests: Bucket A Safety Rules + PowerShell Normalization
+// =========================================================================
+
+test "bucket_a: inline secret tokens in commands and write contents" {
+    let cfg = default_safety_config()
+    let p_sk = "sk-"
+    let p_ant = "ant-api03-"
+    let p_proj = "proj-"
+    let p_ghp = "ghp_"
+    let p_gho = "gho_"
+    let p_ghpat = "github_pat_"
+    let p_aiza = "AIza"
+    let p_hf = "hf_"
+    let p_pem = "-----BEGIN "
+    let pem_rsa = "${p_pem}RSA PRIVATE KEY-----\n"
+    let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+    let fake_gho = "${p_gho}A1b2C3d4E5f6G7h8"
+
+    assert !evaluate_command_pure("echo ${p_sk}1234567890abcdefghij1234", cfg).allow
+    assert !evaluate_command_pure("export K=${p_sk}${p_ant}abcdefghijklmno12345", cfg).allow
+    assert !evaluate_command_pure("curl -H ${p_sk}${p_proj}abcdefghijklmnop12345678", cfg).allow
+    assert !evaluate_command_pure("git clone https://$fake_ghp@github.com/o/r", cfg).allow
+    assert !evaluate_command_pure("echo $fake_gho", cfg).allow
+    assert !evaluate_command_pure("echo ${p_ghpat}11ABCDEF0123456789_abcdefghijklmnop", cfg).allow
+    assert mini_regex_search("${p_gho}[A-Za-z0-9]{16,}", "echo $fake_gho")
+    assert !mini_regex_search("${p_gho}[A-Za-z0-9]{16,}", "echo ${p_gho}short123")
+    assert mini_regex_search("ab{2,3}c", "abbc")
+    assert mini_regex_search("ab{2,3}c", "abbbc")
+    assert !mini_regex_search("ab{2,3}c", "abc")
+    assert !evaluate_command_pure("echo ${p_aiza}SyD-1234567890abcdef1234567890abc", cfg).allow
+    assert !evaluate_command_pure("echo ${p_hf}abcdefghijklmnopqrstuvwxyz12345678", cfg).allow
+    assert !evaluate_command_pure("printf '${pem_rsa}MIIE'", cfg).allow
+
+    let ev_write = make_write_event("write_to_file", "notes.txt", "token=$fake_ghp")
+    assert !evaluate_safety_policy(ev_write, cfg).allow
+
+    let ev_pem = make_write_event("write_to_file", "notes.txt", "${pem_rsa}ABC")
+    assert !evaluate_safety_policy(ev_pem, cfg).allow
+
+    assert evaluate_command_pure("echo hello-world-safe-string", cfg).allow
+    let ev_benign = make_write_event("write_to_file", "notes.txt", "regular documentation without tokens")
+    assert evaluate_safety_policy(ev_benign, cfg).allow
+}
+
+test "bucket_a: forbidden paths denied and benign paths allowed" {
+    let cfg = default_safety_config()
+    let ho = "/ho"
+    let user_home = "${ho}me/u"
+
+    assert !evaluate_safety_policy(make_path_event("read_file", ".env"), cfg).allow
+    assert !evaluate_safety_policy(make_path_event("read_file", "/repo/.env.local"), cfg).allow
+    assert !evaluate_safety_policy(make_path_event("read_file", "$user_home/.ssh/id_rsa"), cfg).allow
+    assert !evaluate_safety_policy(make_path_event("read_file", "$user_home/.ssh/id_ed25519"), cfg).allow
+    assert !evaluate_safety_policy(make_path_event("read_file", "$user_home/.aws/credentials"), cfg).allow
+    assert !evaluate_safety_policy(make_path_event("read_file", "config/credentials.json"), cfg).allow
+    assert !evaluate_safety_policy(make_path_event("read_file", "desktop.cul-capture.png"), cfg).allow
+    assert !evaluate_safety_policy(make_path_event("read_file", ".ops/captures/frame.png"), cfg).allow
+
+    assert evaluate_safety_policy(make_path_event("read_file", "README.md"), cfg).allow
+    assert evaluate_safety_policy(make_path_event("read_file", "src/environment.py"), cfg).allow
+    assert evaluate_safety_policy(make_path_event("read_file", "docs/credentials_schema.md"), cfg).allow
+}
+
+test "bucket_a: git force-push variants denied and normal push allowed" {
+    let cfg = default_safety_config()
+
+    assert !evaluate_command_pure("git push --force origin feat/x", cfg).allow
+    assert !evaluate_command_pure("git push --force-with-lease origin feat/x", cfg).allow
+    assert !evaluate_command_pure("git push -f origin feat/x", cfg).allow
+    assert !evaluate_command_pure("git.exe push --force origin feat/x", cfg).allow
+    assert !evaluate_command_pure("g`it push --force origin feat/x", cfg).allow
+    assert !evaluate_command_pure("& \"git\" push --force origin feat/x", cfg).allow
+    assert !evaluate_command_pure("powershell -Command \"git push --force origin feat/x\"", cfg).allow
+
+    assert evaluate_command_pure("git push origin feat/x", cfg).allow
+    assert evaluate_command_pure("git status", cfg).allow
+}
+
+test "bucket_a: git no-verify denied and benign -n flags allowed" {
+    let cfg = default_safety_config()
+
+    assert !evaluate_command_pure("git push --no-verify origin feat/x", cfg).allow
+    assert !evaluate_command_pure("git commit -n -m \"quick fix\"", cfg).allow
+    assert !evaluate_command_pure("git -c core.hooksPath=/dev/null push origin feat/x", cfg).allow
+
+    assert evaluate_command_pure("git push -n origin feat/x", cfg).allow
+    assert evaluate_command_pure("git log -n 5", cfg).allow
+}
+
+test "bucket_a: direct push to main or master denied" {
+    let cfg = default_safety_config()
+
+    assert !evaluate_command_pure("git push origin main", cfg).allow
+    assert !evaluate_command_pure("git push origin master", cfg).allow
+    assert !evaluate_command_pure("git push origin HEAD:main", cfg).allow
+    assert !evaluate_command_pure("git push origin HEAD:master", cfg).allow
+
+    assert evaluate_command_pure("git push origin main-docs", cfg).allow
+    assert evaluate_command_pure("git push origin feat/main-fix", cfg).allow
+    assert evaluate_command_pure("git pull origin main", cfg).allow
+}
+
+test "bucket_a: recursive delete of worktree root or home denied" {
+    let cfg = default_safety_config()
+
+    assert !evaluate_command_pure("rm -rf /tmp/my_worktree", cfg).allow
+    assert !evaluate_command_pure("Remove-It`em _wt -Recurse", cfg).allow
+    assert !evaluate_command_pure("ri _wt -r -fo", cfg).allow
+    assert !evaluate_command_pure("rd /s /q C:\\repo\\_wt", cfg).allow
+    assert !evaluate_command_pure("rm -rf /", cfg).allow
+    assert !evaluate_command_pure("rm -rf /*", cfg).allow
+    assert !evaluate_command_pure("rm -rf ~", cfg).allow
+    assert !evaluate_command_pure("rm -rf $$HOME", cfg).allow
+
+    assert evaluate_command_pure("rm -rf ./build", cfg).allow
+    assert evaluate_command_pure("rm -rf /tmp/foo", cfg).allow
+    assert evaluate_command_pure("git worktree remove /tmp/my_worktree", cfg).allow
+    assert evaluate_command_pure("Remove-Item C:\\tmp\\safe.txt", cfg).allow
+    assert evaluate_command_pure("echo \"rd /s /q _wt\"", cfg).allow
+}
+
+test "bucket_a: blanket kill-by-name denied and exact PID allowed" {
+    let cfg = default_safety_config()
+
+    assert !evaluate_command_pure("pkill python", cfg).allow
+    assert !evaluate_command_pure("killall node", cfg).allow
+    assert !evaluate_command_pure("taskkill /im chrome.exe /f", cfg).allow
+    assert !evaluate_command_pure("Stop-Process -Name chrome -Force", cfg).allow
+    assert !evaluate_command_pure("Stop-Pro`cess -Name chrome -Force", cfg).allow
+
+    assert evaluate_command_pure("Stop-Process -Id 12345 -Force", cfg).allow
+    assert evaluate_command_pure("taskkill /PID 1234 /F", cfg).allow
+}
+
+test "bucket_a: hard privacy rail blocks git add of captures" {
+    let cfg = default_safety_config()
+
+    assert !evaluate_command_pure("git add desktop.cul-capture.png", cfg).allow
+    assert !evaluate_command_pure("git add .ops/captures/frame.png", cfg).allow
+
+    assert evaluate_command_pure("git add README.md", cfg).allow
+}
+
+test "bucket_a: robocopy MIR and PURGE require XJ or XJD" {
+    let cfg = default_safety_config()
+
+    assert !evaluate_command_pure("robocopy C:\\src C:\\dst /MIR", cfg).allow
+    assert !evaluate_command_pure("robocopy C:\\src C:\\dst /PURGE", cfg).allow
+
+    assert evaluate_command_pure("robocopy C:\\src C:\\dst /MIR /XJ", cfg).allow
+    assert evaluate_command_pure("robocopy C:\\src C:\\dst /MIR /XJD", cfg).allow
+    assert evaluate_command_pure("robocopy C:\\src C:\\dst /E", cfg).allow
+}
+
+test "bucket_a: raw OS input injection denied outside search and test tools" {
+    let cfg = default_safety_config()
+
+    assert !evaluate_command_pure("python -c \"import ctypes; ctypes.windll.user32.SendInput(1,0,0)\"", cfg).allow
+    assert !evaluate_command_pure("python -c \"mouse_event(2, 0, 0, 0, 0)\"", cfg).allow
+    assert !evaluate_command_pure("python -c \"keybd_event(65, 0, 0, 0)\"", cfg).allow
+
+    assert evaluate_command_pure("pytest -k SendInput", cfg).allow
+    assert evaluate_command_pure("rg SendInput src/", cfg).allow
+    assert evaluate_command_pure("git grep SendInput", cfg).allow
+    assert evaluate_command_pure("cargo test SendInput", cfg).allow
+}
+
+test "bucket_a: cul_cli operator guard and kill switch" {
+    let cfg = default_safety_config()
+
+    assert !evaluate_command_pure("cul_cli operator --json", cfg).allow
+    assert evaluate_command_pure("cul_cli operator --owned-window-demo --json", cfg).allow
+    assert evaluate_command_pure("fractalpus cul operator --json", cfg).allow
+
+    let ks_cfg = default_safety_config()
+    ks_cfg.cul_kill_switch_active = true
+    assert !evaluate_command_pure("fractalpus cul operator --json", ks_cfg).allow
+    assert evaluate_command_pure("fractalpus cul status", ks_cfg).allow
+}
+
+test "bucket_a: powershell EncodedCommand quotes paths and here-strings" {
+    let cfg = default_safety_config()
+
+    assert !evaluate_command_pure("powershell -EncodedCommand !!!not-base64!!!", cfg).allow
+    assert !evaluate_command_pure("powershell -EncodedCommand", cfg).allow
+
+    // Valid UTF-16LE base64 of "git push --force origin main" -> denied.
+    let b64_force = "ZwBpAHQAIABwAHUAcwBoACAALQAtAGYAbwByAGMAZQAgAG8AcgBpAGcAaQBuACAAbQBhAGkAbgA="
+    assert !evaluate_command_pure("powershell -EncodedCommand $b64_force", cfg).allow
+
+    // Valid UTF-16LE base64 of "git status" -> allowed.
+    let b64_status = "ZwBpAHQAIABzAHQAYQB0AHUAcwA="
+    assert evaluate_command_pure("powershell -EncodedCommand $b64_status", cfg).allow
+
+    // Unmatched quote on destructive command -> denied.
+    assert !evaluate_command_pure("git push --force \"origin main", cfg).allow
+
+    // Trailing backslash Windows path and benign here-string -> allowed.
+    assert evaluate_command_pure("Get-ChildItem \"D:\\Fractalpus\\\"", cfg).allow
+    assert evaluate_command_pure("@'\nprint('hi')\n'@ | python -B -", cfg).allow
+
+    // Here-string piped to iex with destructive payload -> denied.
+    assert !evaluate_command_pure("@'\ngit push --force origin main\n'@ | iex", cfg).allow
+}
+
+test "bucket_a: powershell normalization helpers" {
+    let norm = normalize_ps_command("g`it push --force")
+    assert norm.contains("git")
+
+    let segs = split_shell_segments("git status && echo ok; dir")
+    assert segs.len() == 3
+
+    let toks = tokenize_shell_segment("git push \"origin\" 'feat/x'")
+    assert toks.ok
+    assert toks.tokens.len() == 4
+    assert strip_shell_quotes("\"origin\"") == "origin"
+
+    let decoded = decode_ps_encoded_command("ZwBpAHQAIABzAHQAYQB0AHUAcwA=")
+    assert decoded is .Some(s) && s == "git status"
+
+    let expanded = expand_commands("powershell -EncodedCommand ZwBpAHQAIABzAHQAYQB0AHUAcwA=", 5)
+    assert expanded.len() >= 1
+}
+
+test "bucket_a: non-shell tool isolation and null args" {
+    let cfg = default_safety_config()
+
+    let ev_search = make_cmd_event("search_notes", "git push --force origin main")
+    assert evaluate_safety_policy(ev_search, cfg).allow
+
+    let ev_null = empty_hook_event()
+    ev_null.tool_name = "run_command"
+    ev_null.args_is_null = true
+    ev_null.has_tool = true
+    assert evaluate_safety_policy(ev_null, cfg).allow
+}
+
+// =========================================================================
+// 2. Topology & Post-Tool Policy Pure Unit Tests
+// =========================================================================
+
+test "topology: L0 and L1 direct code edit denied while ops and briefs allowed" {
+    let topo = default_topo_config()
+
+    let ev_code = make_path_event("replace_file_content", "fractalpus/cli.py")
+    assert !evaluate_topology_pre_tool(ev_code, "L0", topo).allow
+    assert !evaluate_topology_pre_tool(ev_code, "L1", topo).allow
+    assert evaluate_topology_pre_tool(ev_code, "L3", topo).allow
+
+    let ev_ops = make_path_event("replace_file_content", ".ops/CURRENT.md")
+    assert evaluate_topology_pre_tool(ev_ops, "L0", topo).allow
+    assert evaluate_topology_pre_tool(ev_ops, "L1", topo).allow
+
+    let ev_done = make_path_event("write_to_file", ".ops/shifts/s1/DONE.json")
+    assert evaluate_topology_pre_tool(ev_done, "L1", topo).allow
+
+    let ev_brief = make_path_event("write_to_file", "briefs/x_brief.md")
+    assert evaluate_topology_pre_tool(ev_brief, "L1", topo).allow
+}
+
+test "topology: swarm schedule invoke_subagent and L4 ceiling guards" {
+    let topo = default_topo_config()
+
+    let ev_swarm = empty_hook_event()
+    ev_swarm.tool_name = "swarm"
+    ev_swarm.swarm_action = "add"
+    ev_swarm.has_tool = true
+    assert !evaluate_topology_pre_tool(ev_swarm, "L0", topo).allow
+    assert !evaluate_topology_pre_tool(ev_swarm, "L1", topo).allow
+    assert !evaluate_topology_pre_tool(ev_swarm, "L2", topo).allow
+    assert evaluate_topology_pre_tool(ev_swarm, "L3", topo).allow
+
+    let ev_sched = empty_hook_event()
+    ev_sched.tool_name = "schedule"
+    ev_sched.has_tool = true
+    assert !evaluate_topology_pre_tool(ev_sched, "L0", topo).allow
+    assert !evaluate_topology_pre_tool(ev_sched, "L1", topo).allow
+    assert !evaluate_topology_pre_tool(ev_sched, "L2", topo).allow
+
+    let ev_res = empty_hook_event()
+    ev_res.tool_name = "invoke_subagent"
+    ev_res.subagent_type = "research"
+    ev_res.has_tool = true
+    assert !evaluate_topology_pre_tool(ev_res, "L0", topo).allow
+    assert !evaluate_topology_pre_tool(ev_res, "L1", topo).allow
+    assert !evaluate_topology_pre_tool(ev_res, "L2", topo).allow
+
+    let ev_browser = empty_hook_event()
+    ev_browser.tool_name = "invoke_subagent"
+    ev_browser.subagent_type = "browser"
+    ev_browser.has_tool = true
+    assert evaluate_topology_pre_tool(ev_browser, "L0", topo).allow
+    assert evaluate_topology_pre_tool(ev_browser, "L1", topo).allow
+    assert evaluate_topology_pre_tool(ev_browser, "L2", topo).allow
+
+    let ev_l4 = make_cmd_event("run_command", "fractalpus bus launch-one --level L4 --role builder")
+    assert !evaluate_topology_pre_tool(ev_l4, "L3", topo).allow
+}
+
+test "topology: pre_invocation banner emission rules" {
+    assert !evaluate_topology_pre_invocation("L0", 0, false, 20).is_empty()
+    assert !evaluate_topology_pre_invocation("L1", 0, false, 20).is_empty()
+    assert !evaluate_topology_pre_invocation("L2", 0, false, 20).is_empty()
+    assert !evaluate_topology_pre_invocation("L3", 0, false, 20).is_empty()
+
+    assert !evaluate_topology_pre_invocation("L0", 3, true, 20).is_empty()
+    assert !evaluate_topology_pre_invocation("L2", 5, true, 20).is_empty()
+
+    assert evaluate_topology_pre_invocation("L0", 1, false, 20).is_empty()
+    assert evaluate_topology_pre_invocation("L1", 1, false, 20).is_empty()
+    assert evaluate_topology_pre_invocation("L2", 1, false, 20).is_empty()
+    assert evaluate_topology_pre_invocation("L3", 1, false, 20).is_empty()
+}
+
+test "post_policy: done target redact_secrets safe_cid and is_urgent_record" {
+    let hit = is_done_json_target("write_to_file", [".ops/shifts/w1/DONE.json"])
+    assert hit is .Some(p) && p.contains("DONE.json")
+
+    let miss = is_done_json_target("read_file", [".ops/shifts/w1/DONE.json"])
+    assert miss is .None
+
+    let miss2 = is_done_json_target("write_to_file", ["README.md"])
+    assert miss2 is .None
+
+    let p_ghp = "ghp_"
+    let p_sk = "sk-"
+    let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+    let fake_sk = "${p_sk}proj-abcdefghijklmnop12345678"
+
+    let env_line = build_done_envelope_jsonl(DoneEnvelopeInfo {
+        done_path: ".ops/shifts/w1/DONE.json",
+        slot: "l3_1b",
+        cid: "cid-child",
+        parent_cid: "cid-parent",
+        level: "L3",
+        role: "builder",
+        status: "completed",
+        summary: "shipped $fake_ghp",
+    })
+    assert env_line.contains("cid-parent")
+    assert env_line.contains("[DONE]")
+    assert !env_line.contains(fake_ghp)
+
+    let redacted = redact_secrets("key=$fake_sk ok", 120)
+    assert !redacted.contains(fake_sk)
+
+    let clean_cid = safe_cid("../evil/cid_01-abc")
+    assert !clean_cid.contains("..")
+    assert !clean_cid.contains("/")
+    assert clean_cid.contains("cid_01-abc")
+
+    assert is_urgent_record("HIGH", "note")
+    assert is_urgent_record("URGENT", "note")
+    assert is_urgent_record("", "HEARTBEAT_ALERT")
+    assert is_urgent_record("", "BLOCKED")
+    assert !is_urgent_record("NORMAL", "INFO")
+}
+
+// =========================================================================
+// 3. Zero-Disk Effect-Swapped Integration Tests
+// =========================================================================
+
+test "integration: --version and empty payload via run_cli" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Env.Test.push_arg("--version")
+        let rc = run_cli()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("fractalpus-hooks 0.1.0 (blood-native)")
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text("{}")
+        let rc = run_cli()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("{}")
+    }
+}
+
+test "integration: safety antigravity codex malformed custom config and cul kill switch" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text("{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push --force origin feat/a\"}}}")
+        let rc = run_safety()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("\"decision\":\"deny\"")
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text("{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"bash\",\"tool_input\":{\"command\":\"git status\"}}")
+        let rc = run_safety()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("\"decision\":\"allow\"")
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"run_command\"")
+        let rc = run_safety()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("\"decision\":\"deny\"")
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text("/repo/.ops/fractalpus.json", "{\"safety_rails\":{\"forbidden_path_patterns\":[\"\\\\.vault$\"]}}")?
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"AbsolutePath\":\"/repo/secrets.vault\"}}}")
+        let rc1 = run_safety()
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc1 == 0
+        assert out1.contains("\"decision\":\"deny\"")
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        std.sys.write_text("/repo/.ops/cul_kill_switch", "engaged\n")?
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"fractalpus cul operator --json\"}}}")
+        let rc2 = run_safety()
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert rc2 == 0
+        assert out2.contains("\"decision\":\"deny\"")
+    }
+}
+
+test "integration: pre_tool_use L1 edit block ops allowed and urgent inbox drain" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
+        std.sys.write_text("/repo/.ops/shifts/cid-l1.json", "{\"level\":\"L1\"}")?
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"conversationId\":\"cid-l1\",\"toolCall\":{\"name\":\"replace_file_content\",\"args\":{\"TargetFile\":\"fractalpus/core.py\"}}}")
+        let rc = run_pre_tool_use()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("\"decision\":\"deny\"")
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        std.sys.write_text("/repo/.ops/shifts/cid-l1.json", "{\"level\":\"L1\"}")?
+        std.sys.write_text("/repo/.ops/bus_inbox/cid-l1.jsonl", "{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"wake up now\"}\n")?
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"conversationId\":\"cid-l1\",\"toolCall\":{\"name\":\"replace_file_content\",\"args\":{\"TargetFile\":\".ops/CURRENT.md\"}}}")
+        let rc = run_pre_tool_use()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("\"decision\":\"allow\"")
+        assert out.contains("wake up now")
+    }
+}
+
+test "integration: post_tool_use DONE push preserves normal inbox marks legacy and redacts secrets" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        let p_ghp = "ghp_"
+        let p_sk = "sk-"
+        let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+        let fake_sk = "${p_sk}proj-abcdefghijklmnop12345678"
+
+        std.sys.Fs.make_dir_all("/repo/.ops/shifts/child1")?
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        std.sys.write_text(
+            "/repo/.ops/shifts/child1/DONE.json",
+            "{\"slot\":\"l3_1b\",\"conversation_id\":\"cid-child\",\"parent_conversation_id\":\"cid-parent\",\"level\":\"L3\",\"role\":\"builder\",\"status\":\"completed\",\"summary\":\"done with $fake_ghp\"}",
+        )?
+        std.sys.write_text(
+            "/repo/.ops/bus_inbox/cid-child.jsonl",
+            "{\"priority\":\"NORMAL\",\"kind\":\"INFO\",\"summary\":\"keep-me\"}\n{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"urgent-msg $fake_sk\"}\n",
+        )?
+        std.sys.write_text(
+            "/repo/.ops/bus_inbox/cid-child_msg.json",
+            "{\"priority\":\"HIGH\",\"subject\":\"urgent legacy\",\"body\":\"legacy-alert\"}\n",
+        )?
+
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"conversationId\":\"cid-child\",\"toolCall\":{\"name\":\"write_to_file\",\"args\":{\"TargetFile\":\"/repo/.ops/shifts/child1/DONE.json\"}}}")
+        let rc = run_post_tool_use()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("DONE-PUSH")
+        assert out.contains("commsPush")
+        assert !out.contains(fake_sk)
+
+        let parent_inbox = std.sys.Fs.read_text("/repo/.ops/bus_inbox/cid-parent.jsonl")?
+        assert parent_inbox.contains("cid-parent")
+        assert !parent_inbox.contains(fake_ghp)
+
+        let child_inbox = std.sys.Fs.read_text("/repo/.ops/bus_inbox/cid-child.jsonl")?
+        assert child_inbox.contains("keep-me")
+        assert !child_inbox.contains("urgent-msg")
+
+        let legacy = std.sys.Fs.read_text("/repo/.ops/bus_inbox/cid-child_msg.json")?
+        assert legacy.contains("\"status\": \"delivered\"") || legacy.contains("\"status\":\"delivered\"")
+    }
+}
+
+test "integration: pre_invocation antigravity injectSteps and codex hookSpecificOutput" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text("{\"conversationId\":\"cid-0\",\"invocationNum\":0,\"level\":\"L0\"}")
+        let rc = run_pre_invocation()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("injectSteps")
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
+        std.sys.write_text("/repo/.ops/shifts/cid-l2.json", "{\"level\":\"L2\"}")?
+        std.sys.Stdio.Capture.feed_text("{\"hook_event_name\":\"PreInvocation\",\"cwd\":\"/repo\",\"session_id\":\"cid-l2\",\"invocation_num\":0}")
+        let rc = run_pre_invocation()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert rc == 0
+        assert out.contains("hookSpecificOutput")
+        assert out.contains("L2")
+    }
+}
+
+// =========================================================================
+// 4. std.Tape Property-Based Tests (200 trials each)
+// =========================================================================
+
+test "prop: random force-push commands always denied (200 trials)" {
+    let cfg = default_safety_config()
+    let denied_count: u64 = 0
+    loop (trial: u64 = 0) {
+        if trial >= 200 { break }
+        let tape = std.tape.fresh(1000 + trial)
+        let branch = gen_alnum(mut tape, 3, 20)
+        let dec = evaluate_command_pure("git push --force origin $branch", cfg)
+        assert !dec.allow
+        denied_count += 1
+        continue(trial + 1)
+    }
+    assert denied_count == 200
+}
+
+test "prop: random inline ghp secret tokens always denied (200 trials)" {
+    let cfg = default_safety_config()
+    let denied_count: u64 = 0
+    loop (trial: u64 = 0) {
+        if trial >= 200 { break }
+        let tape = std.tape.fresh(2000 + trial)
+        let tok = gen_alnum(mut tape, 36, 40)
+        let dec = evaluate_command_pure("echo ghp_$tok", cfg)
+        assert !dec.allow
+        denied_count += 1
+        continue(trial + 1)
+    }
+    assert denied_count == 200
+}
+
+test "prop: random truncated malformed JSON always fail-closed denied (200 trials)" {
+    let denied_count: u64 = 0
+    loop (trial: u64 = 0) {
+        if trial >= 200 { break }
+        let tape = std.tape.fresh(3000 + trial)
+        let s = gen_alnum(mut tape, 1, 24)
+        let payload = "{\"tool_name\":\"$s"
+        provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+            let parsed_ok = match parse_json_opt(payload) {
+                .Some(_) => true,
+                .None => false,
+            }
+            assert !parsed_ok
+            std.sys.Stdio.Capture.feed_text(payload)
+            let rc = run_safety()
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert rc == 0
+            assert out.contains("\"decision\":\"deny\"")
+        }
+        denied_count += 1
+        continue(trial + 1)
+    }
+    assert denied_count == 200
+}
+
+test "prop: random benign git status and echo commands always allowed (200 trials)" {
+    let cfg = default_safety_config()
+    let allowed_count: u64 = 0
+    loop (trial: u64 = 0) {
+        if trial >= 200 { break }
+        let tape = std.tape.fresh(4000 + trial)
+        let s = gen_alnum(mut tape, 2, 16)
+        let dec1 = evaluate_command_pure("git status", cfg)
+        let dec2 = evaluate_command_pure("echo safe_$s", cfg)
+        assert dec1.allow
+        assert dec2.allow
+        allowed_count += 1
+        continue(trial + 1)
+    }
+    assert allowed_count == 200
+}

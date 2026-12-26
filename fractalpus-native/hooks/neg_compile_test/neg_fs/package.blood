@@ -1,0 +1,5 @@
+Package {
+    name: "neg_fs"
+    version: "0.1.0"
+    entry: "neg_fs.main"
+}

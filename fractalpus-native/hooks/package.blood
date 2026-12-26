@@ -1,0 +1,5 @@
+Package {
+    name: "fractalpus_hooks"
+    version: "0.1.0"
+    entry: "fractalpus_hooks.main"
+}

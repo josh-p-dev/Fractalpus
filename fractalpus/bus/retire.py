@@ -468,6 +468,96 @@ def _run_amortized_speciation_and_evolve(
     return auto_evolve_ran, speciation_ran
 
 
+def _cleanup_retired_worktree_pool(
+    *,
+    repo_root: pathlib.Path,
+    retired_cids: list[str] | tuple[str, ...],
+    slots: list[str] | tuple[str, ...] = (),
+    cards: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    ops_dir: pathlib.Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any] | None:
+    """Lazily clean up worktree pool lanes for retired conversations."""
+    try:
+        from fractalpus.bus.worktree_pool import cleanup_retired_lanes
+    except ImportError:
+        return None
+    return cleanup_retired_lanes(
+        repo_root,
+        retired_cids=retired_cids,
+        slots=slots,
+        cards=cards,
+        ops_dir=ops_dir,
+        dry_run=dry_run,
+    )
+
+
+def _prune_retired_card_hints(conversation_ids: list[str] | tuple[str, ...]) -> int | None:
+    """Lazily prune card hints cache entries for retired conversation IDs."""
+    try:
+        from fractalpus.infra.card_hints import prune_card_hints
+    except ImportError:
+        return None
+    return prune_card_hints(conversation_ids)
+
+
+def _is_expired_reservation_error(exc: BaseException) -> bool:
+    """Return True when a reservation finalize error is solely due to EXPIRED state."""
+    msg = str(exc)
+    if "in state 'EXPIRED'" in msg or 'in state "EXPIRED"' in msg:
+        return True
+    return type(exc).__name__ == "ReservationStateError" and "EXPIRED" in msg
+
+
+def _get_reservation_state_safe(budget_ledger: Any, res_id: str) -> str | None:
+    """Best-effort read of a BudgetLedger reservation state without mutating or logging."""
+    run_read = getattr(budget_ledger, "_run_read", None)
+    if not callable(run_read):
+        return None
+    try:
+        row = run_read(
+            lambda conn: conn.execute(
+                "SELECT state FROM reservations WHERE reservation_id = ?",
+                (res_id,),
+            ).fetchone()
+        )
+        if row is None:
+            return None
+        raw_state = row["state"] if isinstance(row, dict) or hasattr(row, "keys") else row[0]
+        return str(raw_state or "").strip().upper() or None
+    except Exception:
+        return None
+
+
+def _finalize_budget_reservation_on_retire(
+    ob: Any,
+    budget_ledger: Any,
+    res_id: str,
+    *,
+    passed_flag: bool,
+    actual_usd: float | None,
+    rollback_flag: bool,
+    target_ops: pathlib.Path,
+) -> bool:
+    """Finalize a launch budget reservation on retire, treating EXPIRED as a clean no-op."""
+    if passed_flag and _get_reservation_state_safe(budget_ledger, res_id) == "EXPIRED":
+        return True
+    try:
+        ob.budget_finalize_launch(
+            budget_ledger,
+            res_id,
+            ok=passed_flag,
+            actual_usd=actual_usd,
+            reason="retired" if rollback_flag else "",
+        )
+        return True
+    except Exception as exc:
+        if _is_expired_reservation_error(exc):
+            return True
+        _log_degraded_hook("budget_finalize_launch", exc, ops_dir=target_ops)
+        return False
+
+
 def _run_post_retire_hooks(
     *,
     repo_root: pathlib.Path,
@@ -537,25 +627,29 @@ def _run_post_retire_hooks(
     settled_ids: list[str] = []
     seen_res_ids: set[str] = set()
     shift_records: list[dict[str, Any]] = []
+    retired_cards_list: list[dict[str, Any]] = []
     try:
         for cid in cids:
             card = ob._resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
+            if isinstance(card, dict):
+                card_entry = dict(card)
+                card_entry.setdefault("conversation_id", cid)
+                retired_cards_list.append(card_entry)
             res_id = str(card.get("budget_reservation_id") or "").strip()
             if not res_id and len(cids) == 1 and explicit_res_id:
                 res_id = explicit_res_id
             if budget_ledger is not None and res_id and res_id not in seen_res_ids:
                 seen_res_ids.add(res_id)
-                try:
-                    ob.budget_finalize_launch(
-                        budget_ledger,
-                        res_id,
-                        ok=passed_flag,
-                        actual_usd=actual_usd_arg,
-                        reason="retired" if rollback_flag else "",
-                    )
+                if _finalize_budget_reservation_on_retire(
+                    ob,
+                    budget_ledger,
+                    res_id,
+                    passed_flag=passed_flag,
+                    actual_usd=actual_usd_arg,
+                    rollback_flag=rollback_flag,
+                    target_ops=target_ops,
+                ):
                     settled_ids.append(res_id)
-                except Exception as exc:
-                    _log_degraded_hook("budget_finalize_launch", exc, ops_dir=target_ops)
             role_val = str(card.get("composable_role") or card.get("role") or ctx.get("role") or "coordinator").strip()
             level_val = str(card.get("level") or ctx.get("level") or "L2").strip()
             model_val = str(card.get("model") or card.get("effective_model_arg") or ctx.get("model") or "").strip()
@@ -621,17 +715,16 @@ def _run_post_retire_hooks(
                     _log_degraded_hook("cage_cal", exc, ops_dir=target_ops)
         if budget_ledger is not None:
             if explicit_res_id and explicit_res_id not in seen_res_ids and not cids:
-                try:
-                    ob.budget_finalize_launch(
-                        budget_ledger,
-                        explicit_res_id,
-                        ok=passed_flag,
-                        actual_usd=actual_usd_arg,
-                        reason="retired" if rollback_flag else "",
-                    )
+                if _finalize_budget_reservation_on_retire(
+                    ob,
+                    budget_ledger,
+                    explicit_res_id,
+                    passed_flag=passed_flag,
+                    actual_usd=actual_usd_arg,
+                    rollback_flag=rollback_flag,
+                    target_ops=target_ops,
+                ):
                     settled_ids.append(explicit_res_id)
-                except Exception as exc:
-                    _log_degraded_hook("budget_finalize_launch", exc, ops_dir=target_ops)
             try:
                 budget_ledger.reap_expired()
             except Exception as exc:
@@ -667,6 +760,30 @@ def _run_post_retire_hooks(
         )
         result["auto_evolve_ran"] = auto_evolve_ran
         result["speciation_ran"] = speciation_ran
+
+    if not dry_run and not bool(ctx.get("skip_worktree_cleanup", False)) and (cids or slot):
+        try:
+            cleanup_report = _cleanup_retired_worktree_pool(
+                repo_root=repo_root,
+                retired_cids=cids,
+                slots=([slot] if slot else ()),
+                cards=retired_cards_list,
+                ops_dir=target_ops,
+                dry_run=dry_run,
+            )
+            if cleanup_report is not None:
+                result["worktree_pool_cleanup"] = cleanup_report
+        except Exception as exc:
+            result["worktree_pool_cleanup"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            _log_degraded_hook("worktree_pool_cleanup", exc, ops_dir=target_ops)
+
+    if not dry_run and cids:
+        try:
+            pruned_count = _prune_retired_card_hints(cids)
+            if pruned_count is not None:
+                result["card_hints_pruned"] = pruned_count
+        except Exception as exc:
+            _log_degraded_hook("card_hints_prune", exc, ops_dir=target_ops)
 
     result["budget_settled"] = settled_ids
     return result
@@ -895,6 +1012,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
                 "shifts_dir": shifts_dir_arg,
                 "rollback_budget": bool(getattr(args, "rollback_budget", False)),
                 "actual_usd": getattr(args, "actual_usd", None),
+                "skip_worktree_cleanup": bool(getattr(args, "no_worktree_cleanup", False)),
             },
         )
         payload = {
@@ -1055,6 +1173,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
                 "shifts_dir": shifts_dir_arg,
                 "rollback_budget": bool(getattr(args, "rollback_budget", False)),
                 "actual_usd": getattr(args, "actual_usd", None),
+                "skip_worktree_cleanup": bool(getattr(args, "no_worktree_cleanup", False)),
             },
         )
         payload = {
@@ -1149,6 +1268,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "rollback_budget": rollback_flag,
             "shifts_dir": shifts_dir_arg,
             "role": delegation_mode,
+            "skip_worktree_cleanup": bool(getattr(args, "no_worktree_cleanup", False)),
         },
     )
     if not dry_run_flag and archive_flag is not False and not _should_skip_auto_reap(args):
@@ -1182,6 +1302,13 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
             repo_root=str(getattr(args, "repo_root", "") or ""),
             dry_run=False,
         )
+    if rc == 0 and not bool(getattr(args, "dry_run", False)) and not getattr(args, "_consolidation_ran", False):
+        try:
+            from fractalpus.bus.close_wave import run_post_wave_consolidation
+            args._consolidation_ran = True
+            run_post_wave_consolidation(args)
+        except ImportError:
+            pass
     return rc
 
 
@@ -1337,6 +1464,13 @@ def register_retire_commands(subparsers, org_bus_mod=None):
         action="store_false",
         default=True,
         help="Skip automatic lightweight orphan reaping after retire",
+    )
+    p_retire.add_argument(
+        "--no-worktree-cleanup",
+        dest="no_worktree_cleanup",
+        action="store_true",
+        default=False,
+        help="Skip automatic worktree pool cleanup after retire",
     )
     p_retire.add_argument("--prefix", default="[SHIFT-ENDED]")
     p_retire.add_argument("--repo-root", default="", help="Optional repository root hint for locating shift cards")

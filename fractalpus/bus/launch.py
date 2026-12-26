@@ -16,12 +16,29 @@ from fractalpus.bus import register_bus_command, resolve_org_bus
 __all__ = [
     "_append_push_closeout_mandate",
     "_enforce_prelaunch_disk_guard",
+    "_extract_worktree_pool_metadata",
+    "_format_lane_pool_brief_section",
+    "_is_worktree_pool_disabled",
+    "_record_launch_capability_events",
+    "_register_launch_card_hint",
+    "_resolve_lane_worktree_pool",
+    "_run_preflight_architect_cones",
     "cmd_launch",
     "cmd_launch_one",
     "register_launch_commands",
 ]
 
 _PUSH_CLOSEOUT_MARKER = "## Closeout Protocol (PUSH — NEVER POLL)"
+_WORKTREE_POOL_META_KEYS = (
+    "selected_volume",
+    "spilled_over",
+    "worktree_root",
+    "worktree_path",
+    "shared_cargo_target_dir",
+    "blood_cache_dir",
+    "blood_db_path",
+    "env_vars",
+)
 
 
 def _append_push_closeout_mandate(brief_text: str, *, parent_cid: str = "") -> str:
@@ -41,12 +58,249 @@ def _append_push_closeout_mandate(brief_text: str, *, parent_cid: str = "") -> s
     return f"{brief_text.rstrip()}\n\n{mandate}\n"
 
 
+def _is_worktree_pool_disabled(args: Any = None, *, env: dict[str, str] | os._Environ[str] | None = None) -> bool:
+    """Return True if worktree pool spillover is disabled via CLI flag or env var."""
+    if bool(getattr(args, "no_worktree_pool", False)):
+        return True
+    env_map = os.environ if env is None else env
+    return str(env_map.get("FRACTALPUS_DISABLE_WORKTREE_POOL", "") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _resolve_lane_worktree_pool(
+    repo_root: str | pathlib.Path | None,
+    *,
+    slot: str = "default",
+    worker_id: str = "",
+    execution_id: str = "",
+    disabled: bool = False,
+) -> dict[str, Any] | None:
+    """Lazily resolve a multi-drive disk-aware worktree & cache pool plan (fail-open)."""
+    if disabled or not repo_root:
+        return None
+    try:
+        from fractalpus.bus.worktree_pool import resolve_worktree_pool_plan
+    except ImportError:
+        return None
+    try:
+        plan = resolve_worktree_pool_plan(
+            repo_root,
+            slot=slot,
+            worker_id=worker_id,
+            execution_id=execution_id,
+        )
+    except Exception:
+        return None
+    if not isinstance(plan, dict) or not plan:
+        return None
+    return plan
+
+
+def _format_lane_pool_brief_section(plan: dict[str, Any] | None) -> str:
+    """Format a concise Markdown worktree/cache pool section for a lane brief."""
+    if not isinstance(plan, dict) or not plan:
+        return ""
+    try:
+        from fractalpus.bus.worktree_pool import format_pool_brief_section
+
+        rendered = format_pool_brief_section(plan)
+        if isinstance(rendered, str) and rendered.strip():
+            return rendered.strip()
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    env_vars = plan.get("env_vars") if isinstance(plan.get("env_vars"), dict) else {}
+    selected_volume = str(plan.get("selected_volume") or "").strip()
+    worktree_path = str(plan.get("worktree_path") or plan.get("worktree_root") or "").strip()
+    cargo_target = str(plan.get("shared_cargo_target_dir") or env_vars.get("CARGO_TARGET_DIR") or "").strip()
+    blood_cache = str(plan.get("blood_cache_dir") or env_vars.get("BLOOD_CACHE_DIR") or "").strip()
+    blood_db = str(plan.get("blood_db_path") or env_vars.get("BLOOD_DB_PATH") or "").strip()
+
+    lines = ["## Worktree & Shared Cache Pool"]
+    if selected_volume:
+        lines.append(f"- `selected_volume`: `{selected_volume}`")
+    if worktree_path:
+        lines.append(f"- `worktree_path`: `{worktree_path}`")
+    if cargo_target:
+        lines.append(f"- `CARGO_TARGET_DIR`: `{cargo_target}`")
+    if blood_cache:
+        lines.append(f"- `BLOOD_CACHE_DIR`: `{blood_cache}`")
+    if blood_db:
+        lines.append(f"- `blood_db_path`: `{blood_db}`")
+    if len(lines) == 1:
+        return ""
+    return "\n".join(lines)
+
+
+def _extract_worktree_pool_metadata(plan: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Extract canonical worktree pool metadata subset from a resolved plan."""
+    if not isinstance(plan, dict) or not plan:
+        return None
+    meta: dict[str, Any] = {}
+    for key in _WORKTREE_POOL_META_KEYS:
+        if key in plan:
+            meta[key] = copy.deepcopy(plan[key])
+    return meta or None
+
+
+def _emit_worktree_pool_spillover_notice(
+    plan: dict[str, Any] | None,
+    *,
+    repo_root: str | pathlib.Path | None = None,
+    spillover_warning: bool = False,
+) -> None:
+    """Emit a concise [worktree-pool] spillover line to stderr."""
+    if not isinstance(plan, dict) or not plan:
+        return
+    env_vars = plan.get("env_vars") if isinstance(plan.get("env_vars"), dict) else {}
+    selected_volume = str(plan.get("selected_volume") or "").strip()
+    repo_volume = str(plan.get("repo_volume") or repo_root or "").strip()
+    cargo_target = str(plan.get("shared_cargo_target_dir") or env_vars.get("CARGO_TARGET_DIR") or "").strip()
+    blood_cache = str(plan.get("blood_cache_dir") or env_vars.get("BLOOD_CACHE_DIR") or "").strip()
+    prefix = "[worktree-pool] SPILLOVER WARNING:" if spillover_warning else "[worktree-pool]"
+    print(
+        f"{prefix} {repo_volume} -> {selected_volume} | "
+        f"CARGO_TARGET_DIR={cargo_target} | BLOOD_CACHE_DIR={blood_cache}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _run_preflight_architect_cones(
+    repo_root: str | pathlib.Path | None,
+    prepared_lanes: list[dict[str, Any]],
+    *,
+    max_depth: int = 3,
+) -> dict[str, Any] | None:
+    """Run fail-open AST conflict cone validation across >=2 lanes with owned_globs."""
+    if not repo_root:
+        return None
+    root_path = pathlib.Path(repo_root)
+    if not root_path.exists():
+        return None
+    lanes_spec: list[dict[str, Any]] = []
+    for lane in prepared_lanes or []:
+        if not isinstance(lane, dict):
+            continue
+        entry = lane.get("entry") if isinstance(lane.get("entry"), dict) else lane
+        slot = str(entry.get("slot") or lane.get("slot") or "").strip()
+        owned_globs = [str(g).strip() for g in (entry.get("owned_globs") or []) if str(g).strip()]
+        if slot and owned_globs:
+            lanes_spec.append({"lane": slot, "owned_globs": owned_globs})
+    if len(lanes_spec) < 2:
+        return None
+    try:
+        from fractalpus.architect.ast_conflict_cones import analyze_conflict_cones
+
+        report = analyze_conflict_cones(
+            root_path,
+            lanes_spec,
+            exclude_tests=True,
+            max_depth=max_depth,
+        )
+    except Exception:
+        return None
+    if not isinstance(report, dict):
+        return None
+    return {
+        "lanes_analyzed": report.get("lanes_analyzed", len(lanes_spec)),
+        "safe_for_parallel_dispatch": bool(report.get("safe_for_parallel_dispatch", True)),
+        "max_risk_score": report.get("max_risk_score", 0.0),
+        "overall_risk_band": report.get("overall_risk_band", "low"),
+        "direct_glob_overlaps": list(report.get("direct_glob_overlaps") or []),
+        "cross_lane_symbol_edges_count": len(report.get("cross_lane_symbol_edges") or []),
+        "summary": str(report.get("summary") or ""),
+    }
+
+
+def _record_launch_capability_events(
+    repo_root: str | pathlib.Path | None,
+    *,
+    capability_id: str,
+    execution_id: str,
+    provenance: dict[str, Any] | None = None,
+    ops_dir: str | pathlib.Path | None = None,
+) -> bool:
+    """Record invoked + effective capability ledger events (fail-open)."""
+    if not repo_root:
+        return False
+    root_path = pathlib.Path(repo_root)
+    if not root_path.exists():
+        return False
+    has_ops = (root_path / ".ops").is_dir() or (ops_dir is not None and pathlib.Path(ops_dir).is_dir())
+    if not has_ops:
+        return False
+    try:
+        from fractalpus.capability_discovery import record_capability_event
+
+        inv_rec = record_capability_event(
+            root_path,
+            stage="invoked",
+            capability_id=capability_id,
+            execution_id=execution_id,
+            provenance=provenance,
+        )
+        parent_id = inv_rec.get("event_id") if isinstance(inv_rec, dict) else None
+        record_capability_event(
+            root_path,
+            stage="effective",
+            capability_id=capability_id,
+            execution_id=execution_id,
+            parent_event_id=parent_id,
+            provenance=provenance,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _register_launch_card_hint(
+    *,
+    conversation_id: str,
+    card_path: str | pathlib.Path,
+    level: str = "",
+    role: str = "",
+    shifts_dir: str = "",
+    output_dir: str = "",
+    workspace_root: str = "",
+    no_central_index: bool = False,
+) -> bool:
+    """Register a card-location hint for custom --output-dir / --no-central-index launches (fail-open)."""
+    try:
+        from fractalpus.infra.card_hints import register_card_hint
+    except ImportError:
+        return False
+    try:
+        register_card_hint(
+            conversation_id=conversation_id,
+            card_path=str(card_path),
+            level=level,
+            role=role,
+            shifts_dir=shifts_dir,
+            output_dir=output_dir,
+            workspace_root=workspace_root,
+            no_central_index=no_central_index,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def _enforce_prelaunch_disk_guard(
     paths: list[str | pathlib.Path | None],
     *,
     warn_gb: float | None = None,
     block_gb: float | None = None,
     ignore_disk_guard: bool = False,
+    worktree_pool_plan: dict[str, Any] | None = None,
+    disable_worktree_pool: bool = False,
+    repo_root: str | pathlib.Path | None = None,
     org_bus_mod=None,
 ) -> tuple[bool, dict[str, Any] | None]:
     ob = resolve_org_bus(org_bus_mod)
@@ -82,6 +336,30 @@ def _enforce_prelaunch_disk_guard(
         last_report = report
         status = str(report.get("status") or "").strip().lower()
         if status == "block" and not ignore_disk_guard:
+            spilled_ok = False
+            if not disable_worktree_pool:
+                plan = worktree_pool_plan
+                if not isinstance(plan, dict) or not plan:
+                    plan = _resolve_lane_worktree_pool(repo_root or p)
+                selected_vol = str((plan or {}).get("selected_volume") or "").strip() if isinstance(plan, dict) else ""
+                if (
+                    selected_vol
+                    and ob._disk_root_dedup_key(pathlib.Path(selected_vol)) != ob._disk_root_dedup_key(p)
+                ):
+                    spill_report = ob._disk_guard.check_disk_space(
+                        pathlib.Path(selected_vol),
+                        warn_gb=warn_gb,
+                        block_gb=block_gb,
+                    )
+                    if str((spill_report or {}).get("status") or "").strip().lower() == "ok":
+                        _emit_worktree_pool_spillover_notice(
+                            plan,
+                            repo_root=p,
+                            spillover_warning=True,
+                        )
+                        spilled_ok = True
+            if spilled_ok:
+                continue
             print(
                 json.dumps(
                     {
@@ -120,11 +398,14 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     ob = resolve_org_bus(org_bus_mod)
     spec_path = pathlib.Path(args.manifest).resolve()
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
+    pool_disabled = _is_worktree_pool_disabled(args)
     _dg_ok, _ = _enforce_prelaunch_disk_guard(
         [resolved_cwd, spec_path.parent, pathlib.Path.cwd()],
         warn_gb=getattr(args, "disk_warn_gb", None),
         block_gb=getattr(args, "disk_block_gb", None),
         ignore_disk_guard=bool(getattr(args, "ignore_disk_guard", False)),
+        disable_worktree_pool=pool_disabled,
+        repo_root=resolved_cwd,
         org_bus_mod=ob,
     )
     if not _dg_ok:
@@ -339,6 +620,24 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 or snap_parent_cid
                 or ob._resolve_env_parent_cid()
             ).strip()
+            lane_pool_plan = _resolve_lane_worktree_pool(
+                resolved_cwd or pathlib.Path.cwd(),
+                slot=slot_name,
+                execution_id=str(snap_manifest.get("wave_id") or "") or slot_name,
+                disabled=pool_disabled,
+            )
+            if isinstance(lane_pool_plan, dict) and lane_pool_plan:
+                if lane_pool_plan.get("spilled_over") is True:
+                    _emit_worktree_pool_spillover_notice(
+                        lane_pool_plan,
+                        repo_root=resolved_cwd or pathlib.Path.cwd(),
+                    )
+                pool_brief = _format_lane_pool_brief_section(lane_pool_plan)
+                if pool_brief:
+                    brief_text = f"{brief_text.rstrip()}\n\n{pool_brief}\n"
+                pool_meta = _extract_worktree_pool_metadata(lane_pool_plan)
+                if pool_meta:
+                    entry["worktree_pool"] = pool_meta
             brief_text = _append_push_closeout_mandate(brief_text, parent_cid=_lane_parent_cid)
 
             resolved_model = ob.route_model_for_role(
@@ -448,6 +747,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     "model",
                     "dispatch_policy",
                     "effective_concurrency_cap",
+                    "worktree_pool",
                 ):
                     if k in pf_entry:
                         entry[k] = copy.deepcopy(pf_entry[k])
@@ -581,6 +881,24 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         print(f"[skip] {slot_name} already active -> {cid_val}", flush=True)
 
     budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
+    architect_cones_summary = _run_preflight_architect_cones(resolved_cwd, prepared_lanes)
+    _launch_exec_id = f"launch:{spec_path.stem}"
+    if architect_cones_summary is not None:
+        _record_launch_capability_events(
+            resolved_cwd,
+            capability_id="architect_cones",
+            execution_id=f"{_launch_exec_id}:architect_cones",
+            provenance={"lanes_analyzed": architect_cones_summary.get("lanes_analyzed")},
+            ops_dir=budget_ops_dir,
+        )
+    if any(isinstance(lane.get("entry", {}).get("worktree_pool"), dict) for lane in prepared_lanes):
+        _record_launch_capability_events(
+            resolved_cwd,
+            capability_id="worktree_pool",
+            execution_id=f"{_launch_exec_id}:worktree_pool",
+            provenance={"lanes_with_pool": sum(1 for lane in prepared_lanes if isinstance(lane.get("entry", {}).get("worktree_pool"), dict))},
+            ops_dir=budget_ops_dir,
+        )
     prepared_lanes, auction_warnings = ob._plan_manifest_launch_order_with_auction(
         prepared_lanes,
         repo_root=resolved_cwd,
@@ -785,6 +1103,8 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
         try:
             card_out = out_dir / "pcp_card.json"
+            no_central_index = bool(getattr(args, "no_central_index", False))
+            effective_shifts_dir = str(args.shifts_dir or "") or (str(out_dir) if no_central_index else "")
             card_obj, written_cards = ob.pcp_engine.mint_shift_card(
                 conversation_id=cid,
                 level=pcp_level,
@@ -803,7 +1123,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 custom_layers=list(entry.get("custom_layers") or []),
                 custom_pins=list(entry.get("pcp_pins") or []),
                 output_card=card_out,
-                shifts_dir=args.shifts_dir or None,
+                shifts_dir=effective_shifts_dir or None,
                 strict_index=True,
             )
             written_cards = ob._index_shift_card_to_central_dir(
@@ -811,7 +1131,17 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 written_cards,
                 ws_root=resolved_cwd,
                 explicit_shifts_dir=str(args.shifts_dir or ""),
-                no_central_index=bool(getattr(args, "no_central_index", False)),
+                no_central_index=no_central_index,
+            )
+            _register_launch_card_hint(
+                conversation_id=cid,
+                card_path=card_out,
+                level=pcp_level,
+                role=pcp_role,
+                shifts_dir=effective_shifts_dir,
+                output_dir=str(out_dir),
+                workspace_root=str(args.repo_root or ""),
+                no_central_index=no_central_index,
             )
             card_extra: dict[str, Any] = {
                 "model": used_model or resolved_model,
@@ -819,6 +1149,8 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 "effective_model_arg": used_model,
                 "launch_utc": entry["launch_utc"],
             }
+            if isinstance(entry.get("worktree_pool"), dict):
+                card_extra["worktree_pool"] = copy.deepcopy(entry["worktree_pool"])
             if ob.pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:
                 card_extra["level"] = pcp_level
             if pcp_role != pcp_engine_role:
@@ -949,6 +1281,8 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     }
     if auction_warnings:
         summary_payload["conflict_cone_warnings"] = auction_warnings
+    if architect_cones_summary is not None:
+        summary_payload["architect_cones"] = architect_cones_summary
     if voi_summary is not None:
         summary_payload["voi_allocation"] = voi_summary
     registry_out = str(getattr(args, "registry_out", "") or "").strip()
@@ -978,15 +1312,31 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     ob = resolve_org_bus(org_bus_mod)
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
+    pool_disabled = _is_worktree_pool_disabled(args)
+    lane_pool_plan = _resolve_lane_worktree_pool(
+        resolved_cwd or pathlib.Path.cwd(),
+        slot=str(getattr(args, "slot", "") or "default"),
+        execution_id=str(getattr(args, "wave_id", "") or "") or str(getattr(args, "slot", "") or ""),
+        disabled=pool_disabled,
+    )
+    worktree_pool_meta = _extract_worktree_pool_metadata(lane_pool_plan)
     _dg_ok, _ = _enforce_prelaunch_disk_guard(
         [resolved_cwd, getattr(args, "output_dir", "") or None, pathlib.Path.cwd()],
         warn_gb=getattr(args, "disk_warn_gb", None),
         block_gb=getattr(args, "disk_block_gb", None),
         ignore_disk_guard=bool(getattr(args, "ignore_disk_guard", False)),
+        worktree_pool_plan=lane_pool_plan,
+        disable_worktree_pool=pool_disabled,
+        repo_root=resolved_cwd,
         org_bus_mod=ob,
     )
     if not _dg_ok:
         return 2
+    if isinstance(lane_pool_plan, dict) and lane_pool_plan.get("spilled_over") is True:
+        _emit_worktree_pool_spillover_notice(
+            lane_pool_plan,
+            repo_root=resolved_cwd or pathlib.Path.cwd(),
+        )
     cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
     allow_unverified_parent = bool(getattr(args, "allow_unverified_parent", False))
     if cli_parent_cid and cli_parent_cid.lower() != "human":
@@ -1091,6 +1441,10 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         wave_id=str(getattr(args, "wave_id", "") or "") or None,
     )
     _one_parent_cid = str(args.parent_cid or ob._resolve_env_parent_cid()).strip()
+    if isinstance(lane_pool_plan, dict) and lane_pool_plan:
+        pool_brief = _format_lane_pool_brief_section(lane_pool_plan)
+        if pool_brief:
+            brief_text = f"{brief_text.rstrip()}\n\n{pool_brief}\n"
     brief_text = _append_push_closeout_mandate(brief_text, parent_cid=_one_parent_cid)
 
     parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
@@ -1191,6 +1545,14 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             ob._atomic_write_json(reg_path, reg)
 
     budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
+    if isinstance(lane_pool_plan, dict) and lane_pool_plan:
+        _record_launch_capability_events(
+            resolved_cwd,
+            capability_id="worktree_pool",
+            execution_id=f"launch-one:{args.slot}",
+            provenance={"selected_volume": lane_pool_plan.get("selected_volume", "")},
+            ops_dir=budget_ops_dir,
+        )
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)
     budget_handle: Any | None = None
     budget_receipt: dict[str, Any] | None = None
@@ -1302,6 +1664,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     }
     if launch_dispatch_policy:
         rec["dispatch_policy"] = launch_dispatch_policy
+    if worktree_pool_meta:
+        rec["worktree_pool"] = copy.deepcopy(worktree_pool_meta)
     if budget_receipt and budget_receipt.get("reservation_id"):
         rec["budget_reservation_id"] = budget_receipt["reservation_id"]
     if pcp_parent:
@@ -1327,6 +1691,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         )
 
     card_out = out_dir / "pcp_card.json"
+    no_central_index = bool(getattr(args, "no_central_index", False))
+    effective_shifts_dir = str(args.shifts_dir or "") or (str(out_dir) if no_central_index else "")
     card_obj, written_cards = ob.pcp_engine.mint_shift_card(
         conversation_id=cid,
         level=pcp_level,
@@ -1345,7 +1711,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         custom_layers=list(args.custom_layer or []),
         custom_pins=list(args.pcp_pin or []),
         output_card=card_out,
-        shifts_dir=args.shifts_dir or None,
+        shifts_dir=effective_shifts_dir or None,
         strict_index=True,
     )
     written_cards = ob._index_shift_card_to_central_dir(
@@ -1353,7 +1719,17 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         written_cards,
         ws_root=resolved_cwd,
         explicit_shifts_dir=str(args.shifts_dir or ""),
-        no_central_index=bool(getattr(args, "no_central_index", False)),
+        no_central_index=no_central_index,
+    )
+    _register_launch_card_hint(
+        conversation_id=cid,
+        card_path=card_out,
+        level=pcp_level,
+        role=pcp_role,
+        shifts_dir=effective_shifts_dir,
+        output_dir=str(out_dir),
+        workspace_root=str(args.repo_root or ""),
+        no_central_index=no_central_index,
     )
     card_extra: dict[str, Any] = {
         "model": used_model or resolved_model,
@@ -1361,6 +1737,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         "effective_model_arg": used_model,
         "launch_utc": launch_utc,
     }
+    if worktree_pool_meta:
+        card_extra["worktree_pool"] = copy.deepcopy(worktree_pool_meta)
     if pcp_parent:
         card_extra["parent_conversation_id"] = pcp_parent
     if ob.pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:
@@ -1531,6 +1909,7 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_launch.add_argument("--disk-warn-gb", type=float, default=None, help="Override disk guard warning threshold in GB")
     p_launch.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
     p_launch.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
+    p_launch.add_argument("--no-worktree-pool", action="store_true", default=False, help="Disable multi-drive disk-aware worktree and cache pool spillover")
     p_launch.set_defaults(func=_cmd_launch)
 
     p_one = subparsers.add_parser("launch-one", allow_abbrev=False)
@@ -1571,6 +1950,7 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_one.add_argument("--disk-warn-gb", type=float, default=None, help="Override disk guard warning threshold in GB")
     p_one.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
     p_one.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
+    p_one.add_argument("--no-worktree-pool", action="store_true", default=False, help="Disable multi-drive disk-aware worktree and cache pool spillover")
     p_one.set_defaults(func=_cmd_launch_one)
 
     p_sniper = subparsers.add_parser("launch-sniper", allow_abbrev=False, help=f"Launch a direct <={DEFAULT_SNIPER_MAX_FILES}-file L2 sniper hotfix conversation (configurable via topology.sniper_max_files; delegates to launch-one)")
@@ -1596,6 +1976,7 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_sniper.add_argument("--custom-layer", action="append", default=[])
     p_sniper.add_argument("--repo-root", default="")
     p_sniper.add_argument("--shifts-dir", default="")
+    p_sniper.add_argument("--no-central-index", action="store_true", help="Skip mirroring shift card to primary repo central .ops/shifts/ index")
     p_sniper.add_argument("--owned-glob", action="append", default=[])
     p_sniper.add_argument("--allow-glob-overlap", action="store_true")
     p_sniper.add_argument("--auto-role-layer", action="store_true")
@@ -1607,4 +1988,5 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_sniper.add_argument("--disk-warn-gb", type=float, default=None, help="Override disk guard warning threshold in GB")
     p_sniper.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
     p_sniper.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
+    p_sniper.add_argument("--no-worktree-pool", action="store_true", default=False, help="Disable multi-drive disk-aware worktree and cache pool spillover")
     p_sniper.set_defaults(func=_cmd_launch_one, sniper=True, allow_l0_model=False)

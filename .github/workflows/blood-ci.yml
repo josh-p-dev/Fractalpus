@@ -329,15 +329,12 @@ jobs:
             fi
             skip_code=0
             allow_unsafe=0
-            IFS='/' read -r -a parts <<< "${dirpart}"
-            for seg in "${parts[@]}"; do
-              if [ "${seg}" = "neg_compile_test" ]; then
-                skip_code=1
-              fi
-              if [ "${seg}" = "sys_ffi" ]; then
-                allow_unsafe=1
-              fi
-            done
+            case "/${dirpart}/" in
+              */neg_compile_test/*) skip_code=1 ;;
+            esac
+            case "/${dirpart}/" in
+              */sys_ffi/*) allow_unsafe=1 ;;
+            esac
 
             if [ "${skip_code}" -eq 0 ]; then
               if ! awk -v allow_unsafe="${allow_unsafe}" -v filepath="${file}" '

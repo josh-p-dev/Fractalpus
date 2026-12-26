@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -42,6 +45,7 @@ __all__ = [
     "CompressedPrimitive",
     "CompressionReport",
     "LibraryCompressor",
+    "compress_repo_trajectories",
     "normalize_ast_op",
     "primitive_from_dict",
     "primitive_to_dict",
@@ -615,6 +619,450 @@ class LibraryCompressor:
         if isinstance(prim, Mapping):
             prim = primitive_from_dict(prim)
         return prim, receipt
+
+
+_PATH_SUFFIX_RE = re.compile(
+    r"\.(?:py|pyi|json|jsonl|md|txt|toml|ya?ml|ini|cfg|ts|tsx|js|jsx|mjs|rs|go|sh|ps1|bat|sql|html|css|xml|csv)$",
+    re.IGNORECASE,
+)
+_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_MAX_MOTIF_STEPS = 5
+_MAX_COMPRESSED_PRIMITIVES = 32
+
+
+def _format_step_value(value: Any) -> str:
+    """Format a step dict or raw value into a compact single-line command/tool string."""
+    if isinstance(value, str):
+        return " ".join(value.strip().split())
+    if isinstance(value, Mapping):
+        for cmd_key in ("command", "cmd"):
+            raw_cmd = value.get(cmd_key)
+            if isinstance(raw_cmd, str) and raw_cmd.strip():
+                return " ".join(raw_cmd.strip().split())
+        tool = ""
+        for tool_key in ("tool", "name", "action", "op"):
+            raw_tool = value.get(tool_key)
+            if isinstance(raw_tool, str) and raw_tool.strip():
+                tool = " ".join(raw_tool.strip().split())
+                break
+        args_val = None
+        for args_key in ("args", "arguments", "params"):
+            if args_key in value and value[args_key] is not None:
+                args_val = value[args_key]
+                break
+        parts: list[str] = []
+        if tool:
+            parts.append(tool)
+        if isinstance(args_val, str) and args_val.strip():
+            parts.append(" ".join(args_val.strip().split()))
+        elif isinstance(args_val, (list, tuple)):
+            for item in args_val:
+                item_s = str(item).strip()
+                if item_s:
+                    parts.append(" ".join(item_s.split()))
+        elif isinstance(args_val, Mapping):
+            for k in sorted(args_val.keys(), key=lambda x: str(x)):
+                v = args_val[k]
+                if v is None:
+                    continue
+                parts.append(f"{k}={v}")
+        if parts:
+            return " ".join(parts)
+        for fallback_key in ("signature", "step", "summary"):
+            raw_fb = value.get(fallback_key)
+            if isinstance(raw_fb, str) and raw_fb.strip():
+                return " ".join(raw_fb.strip().split())
+        return ""
+    if value is None:
+        return ""
+    return " ".join(str(value).strip().split())
+
+
+def _read_jsonl_rows(path: Path) -> list[dict[str, Any]]:
+    """Read valid JSON object rows from a JSONL file (pure stdlib)."""
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, Mapping):
+                    rows.append(dict(obj))
+    except OSError:
+        return []
+    return rows
+
+
+def _extract_trajectory_sequences(rows: Sequence[Mapping[str, Any]]) -> list[list[str]]:
+    """Normalize heterogeneous trajectory/trace rows into lists of step strings."""
+    sequences: list[list[str]] = []
+    grouped: dict[tuple[str, str], list[str]] = {}
+    group_order: list[tuple[str, str]] = []
+
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+
+        extracted_list: list[str] | None = None
+        for list_key in ("steps", "commands", "tool_calls"):
+            raw_seq = row.get(list_key)
+            if isinstance(raw_seq, (list, tuple)) and raw_seq:
+                steps = [s for s in (_format_step_value(item) for item in raw_seq) if s]
+                if steps:
+                    extracted_list = steps
+                    break
+
+        if extracted_list is not None:
+            sequences.append(extracted_list)
+            continue
+
+        step_str = _format_step_value(row)
+        if not step_str:
+            continue
+
+        grouped_key: tuple[str, str] | None = None
+        for gkey in ("task_id", "session_id", "signature"):
+            raw_gval = row.get(gkey)
+            if raw_gval is not None and str(raw_gval).strip():
+                grouped_key = (gkey, str(raw_gval).strip())
+                break
+
+        if grouped_key is not None:
+            if grouped_key not in grouped:
+                grouped[grouped_key] = []
+                group_order.append(grouped_key)
+            grouped[grouped_key].append(step_str)
+        else:
+            sequences.append([step_str])
+
+    for gkey in group_order:
+        seq = grouped[gkey]
+        if seq:
+            sequences.append(seq)
+
+    return sequences
+
+
+def _infer_slot_kind(values: Sequence[str]) -> str:
+    """Infer a readable parameter slot prefix from varying token values."""
+    non_empty = [v for v in values if v]
+    if not non_empty:
+        return "arg"
+    if all(_NUMBER_RE.match(v) for v in non_empty):
+        return "num"
+    if all(("/" in v or "\\" in v or bool(_PATH_SUFFIX_RE.search(v))) for v in non_empty):
+        return "path"
+    if all(v.startswith("-") for v in non_empty):
+        return "flag"
+    return "arg"
+
+
+def _anti_unify_step_sequences(
+    occurrences: Sequence[tuple[tuple[str, ...], ...]],
+) -> tuple[list[str], list[str]]:
+    """Anti-unify aligned tokenized step sequences into template steps and parameter names."""
+    num_steps = len(occurrences[0])
+    step_lengths = [len(occurrences[0][s]) for s in range(num_steps)]
+    memo: dict[tuple[str, ...], str] = {}
+    parameters: list[str] = []
+    template_steps: list[str] = []
+
+    for s_idx in range(num_steps):
+        tok_out: list[str] = []
+        for t_idx in range(step_lengths[s_idx]):
+            col = tuple(occ[s_idx][t_idx] for occ in occurrences)
+            if len(set(col)) == 1:
+                tok_out.append(col[0])
+            else:
+                slot_name = memo.get(col)
+                if slot_name is None:
+                    kind = _infer_slot_kind(col)
+                    slot_name = f"{kind}_{len(parameters)}"
+                    memo[col] = slot_name
+                    parameters.append(slot_name)
+                tok_out.append("{" + slot_name + "}")
+        template_steps.append(" ".join(tok_out))
+
+    return template_steps, parameters
+
+
+def _extract_compressed_primitives(
+    sequences: Sequence[Sequence[str]],
+    *,
+    min_occurrences: int = 2,
+) -> list[dict[str, Any]]:
+    """Extract reusable parameterized sequence motifs via structural anti-unification."""
+    threshold = max(2, int(min_occurrences))
+    tokenized_seqs: list[list[tuple[str, ...]]] = []
+    for seq in sequences:
+        toks = [tuple(step.split()) for step in seq if step.strip()]
+        if toks:
+            tokenized_seqs.append(toks)
+
+    if not tokenized_seqs:
+        return []
+
+    # Bucket contiguous step subsequences by (head_0, len_0, head_1, len_1, ...).
+    buckets: dict[tuple[tuple[str, int], ...], list[tuple[int, int, tuple[tuple[str, ...], ...]]]] = {}
+    for seq_idx, toks in enumerate(tokenized_seqs):
+        n_steps = len(toks)
+        max_len = min(_MAX_MOTIF_STEPS, n_steps)
+        for length in range(1, max_len + 1):
+            for start in range(0, n_steps - length + 1):
+                window = tuple(toks[start : start + length])
+                skeleton = tuple((step[0].lower(), len(step)) for step in window)
+                buckets.setdefault(skeleton, []).append((seq_idx, start, window))
+
+    candidates: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for skeleton, entries in buckets.items():
+        # Filter overlapping windows within the same sequence to avoid double-counting.
+        length = len(skeleton)
+        non_overlapping: list[tuple[tuple[str, ...], ...]] = []
+        last_end_by_seq: dict[int, int] = {}
+        for seq_idx, start, window in entries:
+            if start < last_end_by_seq.get(seq_idx, -1):
+                continue
+            last_end_by_seq[seq_idx] = start + length
+            non_overlapping.append(window)
+
+        occ_count = len(non_overlapping)
+        if occ_count < threshold:
+            continue
+
+        template_steps, parameters = _anti_unify_step_sequences(non_overlapping)
+        # Ensure we keep at least one concrete literal token per step.
+        template_tokens = [tok for step in template_steps for tok in step.split()]
+        literal_tokens = [
+            tok for tok in template_tokens if not (tok.startswith("{") and tok.endswith("}"))
+        ]
+        if not literal_tokens:
+            continue
+
+        motif_token_weight = max(
+            1,
+            sum(len(t) for t in template_tokens) // 4 + len(template_tokens),
+        )
+        tokens_saved_est = max(
+            1,
+            (occ_count - 1) * max(1, motif_token_weight - len(parameters)),
+        )
+        ms_saved = round(
+            float((occ_count - 1) * len(template_steps) * 5.0 + tokens_saved_est * 0.5),
+            2,
+        )
+
+        pattern_str = " ; ".join(template_steps)
+        content_hash = sha256_canonical(
+            {
+                "pattern": pattern_str,
+                "parameters": parameters,
+                "steps": template_steps,
+            }
+        )
+        prim_id = f"cprim_{content_hash[:16]}"
+        if prim_id in seen_ids:
+            continue
+        seen_ids.add(prim_id)
+
+        head_slug = _NON_ALNUM_RE.sub("_", skeleton[0][0]).strip("_") or "step"
+        name = f"seq_{head_slug}_{len(template_steps)}step_{content_hash[:6]}"
+        candidates.append(
+            {
+                "primitive_id": prim_id,
+                "name": name,
+                "pattern": pattern_str,
+                "template": pattern_str,
+                "parameters": parameters,
+                "steps": template_steps,
+                "occurrences": occ_count,
+                "tokens_saved_est": int(tokens_saved_est),
+                "ms_saved": ms_saved,
+            }
+        )
+
+    # Sort longest/highest-savings first, then drop strictly subsumed sub-motifs
+    # that appear no more often than a super-motif containing them.
+    candidates.sort(
+        key=lambda item: (
+            -len(item["steps"]),
+            -item["occurrences"],
+            -item["tokens_saved_est"],
+            item["primitive_id"],
+        )
+    )
+    selected: list[dict[str, Any]] = []
+    for cand in candidates:
+        subsumed = False
+        cand_steps = cand["steps"]
+        cand_len = len(cand_steps)
+        for kept in selected:
+            kept_steps = kept["steps"]
+            if len(kept_steps) <= cand_len:
+                continue
+            if cand["occurrences"] > kept["occurrences"]:
+                continue
+            # Check contiguous step containment
+            for offset in range(len(kept_steps) - cand_len + 1):
+                if kept_steps[offset : offset + cand_len] == cand_steps:
+                    subsumed = True
+                    break
+            if subsumed:
+                break
+        if not subsumed:
+            selected.append(cand)
+
+    selected.sort(
+        key=lambda item: (
+            -item["tokens_saved_est"],
+            -len(item["steps"]),
+            -item["occurrences"],
+            item["primitive_id"],
+        )
+    )
+    return selected[:_MAX_COMPRESSED_PRIMITIVES]
+
+
+def _emit_organ_ledger_event(
+    repo_root: Path,
+    *,
+    stage: str,
+    execution_id: str,
+    detail: Mapping[str, Any],
+) -> None:
+    """Emit a capability ledger event via shared helper or pure-stdlib JSONL fallback."""
+    try:
+        from fractalpus.octopus_brain.ledger import emit_organ_event  # type: ignore[import-not-found]
+
+        try:
+            emit_organ_event(
+                repo_root,
+                capability_id="library_compressor",
+                stage=stage,
+                execution_id=execution_id,
+                provenance="live",
+                detail=dict(detail),
+            )
+            return
+        except TypeError:
+            pass
+    except ImportError:
+        pass
+
+    ledger_path = repo_root / ".ops" / "capability_ledger.jsonl"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    record: dict[str, Any] = {
+        "schema_version": "1.0",
+        "event_id": f"evt_{uuid.uuid4().hex[:16]}",
+        "execution_id": execution_id,
+        "capability_id": "library_compressor",
+        "kind": "organ",
+        "stage": stage,
+        "state": stage,
+        "provenance": "live",
+        "detail": dict(detail),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    line = json.dumps(record, sort_keys=True) + "\n"
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+
+
+def compress_repo_trajectories(
+    repo_root: Path | str,
+    *,
+    trajectories: Sequence[Mapping[str, Any]] | None = None,
+    min_occurrences: int = 2,
+    execution_id: str = "",
+    emit_ledger: bool = True,
+) -> dict[str, Any]:
+    """Compress repeated command/tool trajectories into reusable parameterized primitives.
+
+    Reads trajectories from the ``trajectories`` argument and/or
+    ``<repo_root>/.ops/trajectories.jsonl`` and ``<repo_root>/.ops/cognitive_traces.jsonl``,
+    extracts DreamCoder-style parameterized abstractions with ``count >= min_occurrences``,
+    atomically persists them to ``<repo_root>/.ops/octopus_tools/compressed_primitives.json``,
+    and emits capability ledger events when ``emit_ledger=True``.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    exec_id = execution_id.strip() if isinstance(execution_id, str) and execution_id.strip() else f"exec_{uuid.uuid4().hex[:16]}"
+
+    raw_rows: list[Mapping[str, Any]] = []
+    if trajectories is not None:
+        for item in trajectories:
+            if isinstance(item, Mapping):
+                raw_rows.append(item)
+
+    ops_dir = root / ".ops"
+    raw_rows.extend(_read_jsonl_rows(ops_dir / "trajectories.jsonl"))
+    raw_rows.extend(_read_jsonl_rows(ops_dir / "cognitive_traces.jsonl"))
+
+    sequences = _extract_trajectory_sequences(raw_rows)
+    primitives = _extract_compressed_primitives(sequences, min_occurrences=min_occurrences)
+
+    primitive_count = len(primitives)
+    trajectories_analyzed = len(sequences)
+    tokens_saved_est = int(sum(p["tokens_saved_est"] for p in primitives))
+    ms_saved = round(float(sum(p["ms_saved"] for p in primitives)), 2)
+    effective = primitive_count > 0
+
+    out_path = ops_dir / "octopus_tools" / "compressed_primitives.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        out_path,
+        {
+            "organ": "library_compressor",
+            "schema_version": "1.0",
+            "execution_id": exec_id,
+            "min_occurrences": max(2, int(min_occurrences)),
+            "trajectories_analyzed": trajectories_analyzed,
+            "primitive_count": primitive_count,
+            "tokens_saved_est": tokens_saved_est,
+            "ms_saved": ms_saved,
+            "primitives": primitives,
+        },
+    )
+
+    if emit_ledger:
+        detail = {
+            "tokens_saved_est": tokens_saved_est,
+            "ms_saved": ms_saved,
+            "primitive_count": primitive_count,
+            "trajectories_analyzed": trajectories_analyzed,
+        }
+        _emit_organ_ledger_event(
+            root,
+            stage="invoked",
+            execution_id=exec_id,
+            detail=detail,
+        )
+        if effective:
+            _emit_organ_ledger_event(
+                root,
+                stage="effective",
+                execution_id=exec_id,
+                detail=detail,
+            )
+
+    return {
+        "organ": "library_compressor",
+        "primitives": primitives,
+        "primitive_count": primitive_count,
+        "trajectories_analyzed": trajectories_analyzed,
+        "persisted_path": str(out_path),
+        "tokens_saved_est": tokens_saved_est,
+        "ms_saved": ms_saved,
+        "effective": effective,
+    }
 
 
 def _run_self_test() -> int:

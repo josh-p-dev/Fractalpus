@@ -816,6 +816,462 @@ def synthesize_tier2_smartscript_candidate(
     }
 
 
+_NETWORK_SUBSTRINGS = (
+    "http://",
+    "https://",
+    "gh ",
+    "git push",
+    "git fetch",
+    "git pull",
+    "pip install",
+)
+_NETWORK_REGEX = re.compile(r"\b(?:curl|wget|https?)\b", re.IGNORECASE)
+
+_DESTRUCTIVE_SUBSTRINGS = (
+    "rm -rf",
+    "rm -fr",
+    "--force",
+    " -f ",
+    "drop ",
+    "reset --hard",
+)
+_DESTRUCTIVE_REGEX = re.compile(r"(?:\btruncate\b|\bdelete\b|\s-f$)", re.IGNORECASE)
+
+_AUTH_SUBSTRINGS = (
+    "login",
+    "token",
+    "auth",
+    "--password",
+    "apikey",
+    "secret",
+)
+
+
+def _infer_safety_flags(
+    command_template: str,
+    steps: Sequence[Mapping[str, Any]],
+) -> dict[str, bool]:
+    """Honestly derive safety flags from command_template and step payloads."""
+    parts: list[str] = [command_template or ""]
+    for step in steps:
+        if isinstance(step, Mapping):
+            parts.append(json.dumps(step, sort_keys=True, default=str))
+        else:
+            parts.append(str(step))
+    blob = " ".join(parts).lower()
+
+    touches_network = any(sub in blob for sub in _NETWORK_SUBSTRINGS) or bool(
+        _NETWORK_REGEX.search(blob)
+    )
+    destructive = any(sub in blob for sub in _DESTRUCTIVE_SUBSTRINGS) or bool(
+        _DESTRUCTIVE_REGEX.search(blob)
+    )
+    requires_auth = any(sub in blob for sub in _AUTH_SUBSTRINGS)
+
+    return {
+        "touches_network": touches_network,
+        "destructive": destructive,
+        "requires_auth": requires_auth,
+    }
+
+
+def _emit_organ_ledger_event(
+    repo_root: Path,
+    *,
+    capability_id: str,
+    stage: str,
+    execution_id: str,
+    detail: Mapping[str, Any],
+) -> None:
+    """Emit an organ lifecycle event via octopus_brain.ledger or pure-stdlib JSONL fallback."""
+    try:
+        from fractalpus.octopus_brain.ledger import emit_organ_event  # type: ignore[import-not-found]
+
+        emit_organ_event(
+            repo_root,
+            capability_id=capability_id,
+            stage=stage,
+            execution_id=execution_id,
+            detail=dict(detail),
+        )
+        return
+    except (ImportError, TypeError):
+        pass
+
+    ledger_path = repo_root / ".ops" / "capability_ledger.jsonl"
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "schema_version": "1.0",
+            "event_id": f"evt_{uuid.uuid4().hex[:16]}",
+            "execution_id": execution_id,
+            "capability_id": capability_id,
+            "kind": "organ",
+            "stage": stage,
+            "state": stage,
+            "provenance": "live",
+            "detail": dict(detail),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        line = json.dumps(record, sort_keys=True) + "\n"
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+    except OSError:
+        pass
+
+
+def _load_compressed_primitives(repo_root: Path) -> list[Mapping[str, Any]]:
+    """Load compressed primitives from .ops/octopus_tools/compressed_primitives.json."""
+    prim_path = repo_root / ".ops" / "octopus_tools" / "compressed_primitives.json"
+    if not prim_path.is_file():
+        return []
+    try:
+        raw = json.loads(prim_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, Mapping) and isinstance(raw.get("primitives"), list):
+        items = raw["primitives"]
+    else:
+        return []
+    return [item for item in items if isinstance(item, Mapping)]
+
+
+def _slugify_candidate(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
+    return (slug[:40] or "candidate")
+
+
+def _extract_str_paths(raw: Any) -> list[str]:
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    return []
+
+
+def _build_invention_candidate(
+    *,
+    name: str,
+    description: str,
+    command_template: str,
+    steps: list[dict[str, Any]],
+    target_paths: list[str],
+    source_primitive_id: str,
+    kind: str,
+    estimated_ms_saved: float,
+    estimated_tokens_saved: int,
+) -> dict[str, Any]:
+    flags = _infer_safety_flags(command_template, steps)
+    digest = hashlib.sha256(
+        f"{source_primitive_id}|{command_template}".encode("utf-8")
+    ).hexdigest()[:8]
+    candidate_id = f"inv_{_slugify_candidate(source_primitive_id)}_{digest}"
+    normalized_kind = kind if kind in ("smartscript", "local_tool") else (
+        "smartscript" if len(steps) > 1 else "local_tool"
+    )
+    return {
+        "candidate_id": candidate_id,
+        "name": name,
+        "description": description,
+        "kind": normalized_kind,
+        "steps": steps,
+        "command_template": command_template,
+        "target_paths": target_paths,
+        "touches_network": flags["touches_network"],
+        "destructive": flags["destructive"],
+        "requires_auth": flags["requires_auth"],
+        "estimated_ms_saved": round(float(estimated_ms_saved), 2),
+        "estimated_tokens_saved": int(estimated_tokens_saved),
+        "source_primitive_id": source_primitive_id,
+    }
+
+
+def _candidate_from_primitive(
+    prim: Mapping[str, Any],
+    idx: int,
+) -> dict[str, Any]:
+    raw_id = prim.get("primitive_id") or prim.get("id") or prim.get("name") or f"prim_{idx}"
+    source_primitive_id = str(raw_id)
+    name = str(prim.get("name") or prim.get("title") or source_primitive_id)
+    description = str(
+        prim.get("description")
+        or prim.get("summary")
+        or f"Deterministic local tool synthesized from primitive {source_primitive_id}."
+    )
+
+    raw_steps = prim.get("steps")
+    steps: list[dict[str, Any]] = []
+    if isinstance(raw_steps, Sequence) and not isinstance(raw_steps, (str, bytes)):
+        for s_idx, step in enumerate(raw_steps):
+            if isinstance(step, Mapping):
+                steps.append(dict(step))
+            else:
+                steps.append({"step": s_idx + 1, "command": str(step)})
+
+    raw_cmd = prim.get("command_template") or prim.get("command") or prim.get("pattern")
+    if isinstance(raw_cmd, str) and raw_cmd.strip():
+        command_template = raw_cmd.strip()
+    elif isinstance(prim.get("commands"), Sequence) and not isinstance(
+        prim.get("commands"), (str, bytes)
+    ):
+        cmds = [str(c).strip() for c in prim["commands"] if str(c).strip()]
+        command_template = " && ".join(cmds)
+        if not steps:
+            steps = [{"step": i + 1, "command": c} for i, c in enumerate(cmds)]
+    elif steps:
+        cmd_parts = [
+            str(s.get("command") or s.get("cmd") or s.get("action") or "").strip()
+            for s in steps
+        ]
+        command_template = " && ".join(p for p in cmd_parts if p)
+    else:
+        command_template = ""
+
+    if not steps and command_template:
+        steps = [{"step": 1, "command": command_template}]
+
+    target_paths = _extract_str_paths(
+        prim.get("target_paths") or prim.get("paths") or prim.get("files")
+    )
+
+    raw_count = prim.get("occurrences") or prim.get("count") or prim.get("frequency") or 1
+    try:
+        occurrences = max(1, int(raw_count))
+    except (TypeError, ValueError):
+        occurrences = 1
+
+    raw_ms = prim.get("estimated_ms_saved")
+    if raw_ms is None:
+        raw_ms = prim.get("ms_saved")
+    if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool):
+        est_ms = float(raw_ms)
+    else:
+        est_ms = float(max(1, len(steps)) * 120.0 * occurrences)
+
+    raw_tok = prim.get("estimated_tokens_saved")
+    if raw_tok is None:
+        raw_tok = prim.get("tokens_saved")
+    if isinstance(raw_tok, (int, float)) and not isinstance(raw_tok, bool):
+        est_tokens = int(raw_tok)
+    else:
+        est_tokens = max(1, len(steps)) * 180 * occurrences
+
+    raw_kind = str(prim.get("kind") or "").strip().lower()
+    return _build_invention_candidate(
+        name=name,
+        description=description,
+        command_template=command_template,
+        steps=steps,
+        target_paths=target_paths,
+        source_primitive_id=source_primitive_id,
+        kind=raw_kind,
+        estimated_ms_saved=est_ms,
+        estimated_tokens_saved=est_tokens,
+    )
+
+
+_STACK_IDIOM_SPECS: dict[str, tuple[str, str, str]] = {
+    "python": (
+        "python_quick_check",
+        "Python syntax & targeted pytest check",
+        "python -m pytest -q",
+    ),
+    "pytest": (
+        "pytest_quick_check",
+        "Targeted pytest verification suite",
+        "python -m pytest -q tests/",
+    ),
+    "node": (
+        "node_quick_check",
+        "Node/JS test runner check",
+        "npm test",
+    ),
+    "typescript": (
+        "ts_quick_check",
+        "TypeScript typecheck & test runner",
+        "npx tsc --noEmit",
+    ),
+    "rust": (
+        "rust_quick_check",
+        "Rust cargo check",
+        "cargo check",
+    ),
+    "go": (
+        "go_quick_check",
+        "Go test runner",
+        "go test ./...",
+    ),
+}
+
+
+def _candidates_from_profile(
+    profile: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+
+    raw_hotspots = profile.get("failure_hotspots") or profile.get("hotspots")
+    if isinstance(raw_hotspots, Sequence) and not isinstance(raw_hotspots, (str, bytes)):
+        for idx, hs in enumerate(raw_hotspots):
+            if isinstance(hs, Mapping):
+                hs_path = str(
+                    hs.get("path")
+                    or hs.get("file")
+                    or hs.get("name")
+                    or hs.get("signature")
+                    or hs.get("tool")
+                    or f"hotspot_{idx}"
+                )
+                hs_cmd = str(hs.get("command") or hs.get("command_template") or "").strip()
+                target_paths = _extract_str_paths(
+                    hs.get("target_paths")
+                    or hs.get("paths")
+                    or (hs_path if ("/" in hs_path or "." in hs_path) else [])
+                )
+                steps = [{"step": 1, "action": "inspect_hotspot", "path": hs_path}]
+                if hs_cmd:
+                    steps.append({"step": 2, "command": hs_cmd})
+                candidates.append(
+                    _build_invention_candidate(
+                        name=f"hotspot_{_slugify_candidate(hs_path)}",
+                        description=str(hs.get("description") or f"Deterministic check for hotspot {hs_path}."),
+                        command_template=hs_cmd or f"python -m pytest -q {hs_path}",
+                        steps=steps,
+                        target_paths=target_paths,
+                        source_primitive_id=f"profile_hotspot_{idx}_{_slugify_candidate(hs_path)}",
+                        kind="smartscript" if len(steps) > 1 else "local_tool",
+                        estimated_ms_saved=float(hs.get("estimated_ms_saved", 150.0)),
+                        estimated_tokens_saved=int(hs.get("estimated_tokens_saved", 200)),
+                    )
+                )
+            elif isinstance(hs, str) and hs.strip():
+                hs_path = hs.strip()
+                candidates.append(
+                    _build_invention_candidate(
+                        name=f"hotspot_{_slugify_candidate(hs_path)}",
+                        description=f"Deterministic check for hotspot {hs_path}.",
+                        command_template=f"python -m pytest -q {hs_path}",
+                        steps=[{"step": 1, "action": "inspect_hotspot", "path": hs_path}],
+                        target_paths=[hs_path],
+                        source_primitive_id=f"profile_hotspot_{idx}_{_slugify_candidate(hs_path)}",
+                        kind="local_tool",
+                        estimated_ms_saved=150.0,
+                        estimated_tokens_saved=200,
+                    )
+                )
+
+    raw_langs = (
+        profile.get("stack_idioms")
+        or profile.get("languages")
+        or profile.get("stack")
+    )
+    lang_items: list[str] = []
+    if isinstance(raw_langs, str) and raw_langs.strip():
+        lang_items = [raw_langs.strip().lower()]
+    elif isinstance(raw_langs, Mapping):
+        lang_items = [str(k).strip().lower() for k, v in raw_langs.items() if v]
+    elif isinstance(raw_langs, Sequence) and not isinstance(raw_langs, (str, bytes)):
+        lang_items = [str(item).strip().lower() for item in raw_langs if str(item).strip()]
+
+    seen_specs: set[str] = set()
+    for lang in lang_items:
+        base_lang = lang.split(":", 1)[0].strip()
+        spec = _STACK_IDIOM_SPECS.get(lang) or _STACK_IDIOM_SPECS.get(base_lang)
+        if spec is None:
+            continue
+        idiom_name, idiom_desc, idiom_cmd = spec
+        if idiom_name in seen_specs:
+            continue
+        seen_specs.add(idiom_name)
+        candidates.append(
+            _build_invention_candidate(
+                name=idiom_name,
+                description=idiom_desc,
+                command_template=idiom_cmd,
+                steps=[{"step": 1, "command": idiom_cmd}],
+                target_paths=[],
+                source_primitive_id=f"profile_stack_{_slugify_candidate(lang)}",
+                kind="local_tool",
+                estimated_ms_saved=250.0,
+                estimated_tokens_saved=300,
+            )
+        )
+
+    return candidates
+
+
+def synthesize_repo_inventions(
+    repo_root: Path | str,
+    *,
+    profile: Mapping[str, Any] | None = None,
+    primitives: Sequence[Mapping[str, Any]] | None = None,
+    execution_id: str = "",
+    emit_ledger: bool = True,
+) -> dict[str, Any]:
+    """Synthesize deterministic $0 SmartScript and local tool candidate specs for a repo."""
+    root = Path(repo_root).expanduser().resolve()
+    exec_id = execution_id.strip() if isinstance(execution_id, str) and execution_id.strip() else f"synth_{uuid.uuid4().hex[:12]}"
+
+    loaded_primitives: list[Mapping[str, Any]]
+    if primitives is None:
+        loaded_primitives = _load_compressed_primitives(root)
+    else:
+        loaded_primitives = [p for p in primitives if isinstance(p, Mapping)]
+
+    candidates: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for idx, prim in enumerate(loaded_primitives):
+        cand = _candidate_from_primitive(prim, idx)
+        if cand["candidate_id"] not in seen_ids:
+            seen_ids.add(cand["candidate_id"])
+            candidates.append(cand)
+
+    if isinstance(profile, Mapping):
+        for cand in _candidates_from_profile(profile):
+            if cand["candidate_id"] not in seen_ids:
+                seen_ids.add(cand["candidate_id"])
+                candidates.append(cand)
+
+    candidate_count = len(candidates)
+    tokens_saved_est = sum(int(c["estimated_tokens_saved"]) for c in candidates)
+    ms_saved = round(sum(float(c["estimated_ms_saved"]) for c in candidates), 2)
+    effective = candidate_count > 0
+
+    if emit_ledger:
+        detail = {
+            "tokens_saved_est": tokens_saved_est,
+            "ms_saved": ms_saved,
+            "candidate_count": candidate_count,
+        }
+        _emit_organ_ledger_event(
+            root,
+            capability_id="invention_synthesizer",
+            stage="invoked",
+            execution_id=exec_id,
+            detail=detail,
+        )
+        if effective:
+            _emit_organ_ledger_event(
+                root,
+                capability_id="invention_synthesizer",
+                stage="effective",
+                execution_id=exec_id,
+                detail=detail,
+            )
+
+    return {
+        "organ": "invention_synthesizer",
+        "candidates": candidates,
+        "candidate_count": candidate_count,
+        "tokens_saved_est": tokens_saved_est,
+        "ms_saved": ms_saved,
+        "effective": effective,
+    }
+
+
 def get_library_compressor(*args: Any, **kwargs: Any) -> Any:
     """Lazily import and instantiate LibraryCompressor."""
     from fractalpus.library_compressor import LibraryCompressor

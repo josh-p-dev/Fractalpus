@@ -9,6 +9,8 @@ pub struct ScanAction {
     pub status: str,
     pub action: str,
     pub silence_age_sec: i64,
+    pub effective_silence_sec: i64,
+    pub latest_child_done_ts: i64,
     pub canceled: bool,
     pub active_child_cids: Vec<str>,
     pub alert_path: str,
@@ -19,6 +21,7 @@ pub struct ScanReceipt {
     pub ok: bool,
     pub scanned_cards: u64,
     pub waiting_parents_protected: u64,
+    pub post_child_done_grace_protected: u64,
     pub standing_by_protected: u64,
     pub nudged_120s: u64,
     pub alerted_240s: u64,
@@ -58,6 +61,8 @@ priv struct ShiftCard {
     standing_by: bool,
     canceled: bool,
     silence_age_sec: i64,
+    done_ts: i64,
+    explicit_child_done_ts: i64,
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -134,6 +139,96 @@ priv fn map_get_i64(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i
         },
         .None => .None,
     }
+}
+
+priv fn parse_uint_slice(b: [u8], start: u64, count: u64) -> Option<i64> {
+    if start + count > b.len { return .None }
+    let acc: i64 = 0
+    for i in 0u64..count {
+        let c = b[start + i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let digit: i64 = (c - 48u8).to_i64()
+        acc = acc * 10 + digit
+    }
+    .Some(acc)
+}
+
+priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn parse_rfc3339_epoch(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len < 19u64 { return .None }
+    if b[4u64] != 45u8 || b[7u64] != 45u8 { return .None }
+    let sep = b[10u64]
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 { return .None }
+    if b[13u64] != 58u8 || b[16u64] != 58u8 { return .None }
+
+    let year = match parse_uint_slice(b, 0u64, 4u64) { .Some(v) => v, .None => return .None }
+    let month = match parse_uint_slice(b, 5u64, 2u64) { .Some(v) => v, .None => return .None }
+    let day = match parse_uint_slice(b, 8u64, 2u64) { .Some(v) => v, .None => return .None }
+    let hour = match parse_uint_slice(b, 11u64, 2u64) { .Some(v) => v, .None => return .None }
+    let minute = match parse_uint_slice(b, 14u64, 2u64) { .Some(v) => v, .None => return .None }
+    let second = match parse_uint_slice(b, 17u64, 2u64) { .Some(v) => v, .None => return .None }
+
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 { return .None }
+
+    let idx: u64 = 19u64
+    if idx < b.len && b[idx] == 46u8 {
+        idx = idx + 1u64
+        while idx < b.len && b[idx] >= 48u8 && b[idx] <= 57u8 {
+            idx = idx + 1u64
+        }
+    }
+
+    let tz_offset_sec: i64 = 0
+    if idx < b.len {
+        let tz = b[idx]
+        if tz == 90u8 || tz == 122u8 {
+            tz_offset_sec = 0
+        } else if tz == 43u8 || tz == 45u8 {
+            let sign: i64 = if tz == 43u8 { 1 } else { -1 }
+            let tz_h = match parse_uint_slice(b, idx + 1u64, 2u64) { .Some(v) => v, .None => return .None }
+            let tz_m = if idx + 3u64 < b.len && b[idx + 3u64] == 58u8 {
+                match parse_uint_slice(b, idx + 4u64, 2u64) { .Some(v) => v, .None => return .None }
+            } else {
+                match parse_uint_slice(b, idx + 3u64, 2u64) { .Some(v) => v, .None => return .None }
+            }
+            tz_offset_sec = sign * (tz_h * 3600 + tz_m * 60)
+        }
+    }
+
+    let days = days_from_civil(year, month, day)
+    .Some(days * 86400 + hour * 3600 + minute * 60 + second - tz_offset_sec)
+}
+
+priv fn map_get_ts(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    match map_get_i64(m, key) {
+        .Some(n) => if n > 0 { .Some(n) } else { .None },
+        .None => {
+            let s = map_get_str(m, key)
+            if s == "" {
+                .None
+            } else {
+                match parse_rfc3339_epoch(s) {
+                    .Some(ep) => if ep > 0 { .Some(ep) } else { .None },
+                    .None => .None,
+                }
+            }
+        },
+    }
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
 }
 
 priv fn is_card_self_inactive(card: ShiftCard) -> bool needs { std.sys.Fs } {
@@ -236,6 +331,7 @@ pub fn scan_shifts(
             ok: true,
             scanned_cards: 0,
             waiting_parents_protected: 0,
+            post_child_done_grace_protected: 0,
             standing_by_protected: 0,
             nudged_120s: 0,
             alerted_240s: 0,
@@ -286,7 +382,10 @@ pub fn scan_shifts(
         let standing_by = map_get_bool(raw, "standing_by", false)
         let canceled = map_get_bool(raw, "canceled", false)
 
-        let silence_age_sec: i64 = match map_get_i64(raw, "silence_age_sec") {
+        let explicit_silence_opt = map_get_i64(raw, "silence_age_sec")
+        let has_explicit_silence = match explicit_silence_opt { .Some(_) => true, .None => false }
+
+        let silence_age_sec: i64 = match explicit_silence_opt {
             .Some(age) => if age < 0 { 0 } else { age },
             .None => match map_get_i64(raw, "last_activity_epoch") {
                 .Some(ep) => {
@@ -299,6 +398,60 @@ pub fn scan_shifts(
                     if diff < 0 { 0 } else { diff }
                 },
             },
+        }
+
+        let explicit_child_done_ts: i64 = 0
+        match map_get_ts(raw, "latest_child_done_ts") {
+            .Some(ts) => { explicit_child_done_ts = max_i64(explicit_child_done_ts, ts) },
+            .None => (),
+        }
+        match map_get_i64(raw, "child_done_age_sec") {
+            .Some(age) => {
+                let clamped = if age < 0 { 0 } else { age }
+                let ts = now_sec - clamped
+                if ts > 0 { explicit_child_done_ts = max_i64(explicit_child_done_ts, ts) }
+            },
+            .None => (),
+        }
+
+        let done_ts: i64 = explicit_child_done_ts
+        match map_get_ts(raw, "completed_epoch") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "done_epoch") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "retired_epoch") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "completed_at") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "done_at") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "retired_at") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "completed_utc") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "done_utc") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        match map_get_ts(raw, "retired_utc") { .Some(ts) => { done_ts = max_i64(done_ts, ts) }, .None => () }
+        if done_ts == 0 {
+            match map_get_ts(raw, "last_activity_epoch") { .Some(ts) => { done_ts = ts }, .None => () }
+        }
+        if done_ts == 0 {
+            if has_explicit_silence {
+                let ts = now_sec - silence_age_sec
+                if ts > 0 { done_ts = ts }
+            } else {
+                let sentinel_ts: i64 = 0
+                if done_sentinel != "" {
+                    let ex = try { std.sys.Fs.exists(done_sentinel)? } catch { std.sys.IoError { .. } => false }
+                    if ex {
+                        sentinel_ts = try { std.sys.Fs.stat(done_sentinel)?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => 0 }
+                    }
+                }
+                if sentinel_ts == 0 && output_dir != "" {
+                    let done_path = std.path.join(output_dir, "DONE.json")
+                    let ex = try { std.sys.Fs.exists(done_path)? } catch { std.sys.IoError { .. } => false }
+                    if ex {
+                        sentinel_ts = try { std.sys.Fs.stat(done_path)?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => 0 }
+                    }
+                }
+                if sentinel_ts > 0 {
+                    done_ts = sentinel_ts
+                } else {
+                    done_ts = try { std.sys.Fs.stat(fpath)?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => 0 }
+                }
+            }
         }
 
         let card = ShiftCard {
@@ -319,6 +472,8 @@ pub fn scan_shifts(
             standing_by,
             canceled,
             silence_age_sec,
+            done_ts,
+            explicit_child_done_ts,
         }
 
         if !cards.contains_str(cid) {
@@ -369,6 +524,7 @@ pub fn scan_shifts(
     let state_dirty = false
     let scanned_cards: u64 = 0
     let waiting_parents_protected: u64 = 0
+    let post_child_done_grace_protected: u64 = 0
     let standing_by_protected: u64 = 0
     let nudged_120s: u64 = 0
     let alerted_240s: u64 = 0
@@ -402,6 +558,8 @@ pub fn scan_shifts(
                 status: "standing_by",
                 action: "skip_standing_by",
                 silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: card.silence_age_sec,
+                latest_child_done_ts: 0,
                 canceled: card.canceled,
                 active_child_cids: Vec.new(),
                 alert_path: "",
@@ -428,6 +586,7 @@ pub fn scan_shifts(
         }
 
         let live_children: Vec<str> = Vec.new()
+        let latest_child_done_ts: i64 = card.explicit_child_done_ts
         while q_head < queue.len() {
             let desc_cid = queue[q_head].clone()
             q_head = q_head + 1
@@ -443,6 +602,15 @@ pub fn scan_shifts(
                         let is_live = !dc.canceled && (dc.silence_age_sec < nudge_sec || (dc.silence_age_sec < rescue_sec && !idle_silent))
                         if is_live {
                             live_children.push(desc_cid.clone())
+                        }
+                    },
+                    .None => (),
+                }
+            } else {
+                match cards.get_cloned_str(desc_cid) {
+                    .Some(dc) => {
+                        if dc.done_ts > latest_child_done_ts {
+                            latest_child_done_ts = dc.done_ts
                         }
                     },
                     .None => (),
@@ -463,6 +631,10 @@ pub fn scan_shifts(
             }
         }
 
+        let parent_last_activity = now_sec - card.silence_age_sec
+        let effective_last_activity = if latest_child_done_ts > parent_last_activity { latest_child_done_ts } else { parent_last_activity }
+        let effective_silence = if now_sec > effective_last_activity { now_sec - effective_last_activity } else { 0 }
+
         if live_children.len() > 0 {
             sort_strings(mut live_children)
             waiting_parents_protected = waiting_parents_protected + 1
@@ -474,6 +646,8 @@ pub fn scan_shifts(
                 status: "waiting_on_active_child",
                 action: "skip_waiting_on_active_child",
                 silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: effective_silence,
+                latest_child_done_ts,
                 canceled: card.canceled,
                 active_child_cids: live_children,
                 alert_path: "",
@@ -481,9 +655,29 @@ pub fn scan_shifts(
             continue
         }
 
+        if latest_child_done_ts > 0 && effective_silence < nudge_sec {
+            post_child_done_grace_protected = post_child_done_grace_protected + 1
+            waiting_parents_protected = waiting_parents_protected + 1
+            actions.push(ScanAction {
+                cid: card.cid.clone(),
+                parent_cid: card.parent_cid.clone(),
+                role: card.role.clone(),
+                level: card.level.clone(),
+                status: "post_child_done_grace",
+                action: "skip_post_child_done_grace",
+                silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: effective_silence,
+                latest_child_done_ts,
+                canceled: card.canceled,
+                active_child_cids: Vec.new(),
+                alert_path: "",
+            })
+            continue
+        }
+
         let already_nudged = nudged.get_cloned_str(cid) ?? false
 
-        if card.silence_age_sec >= rescue_sec || (card.canceled && already_nudged) {
+        if effective_silence >= rescue_sec || (card.canceled && already_nudged) {
             alerted_240s = alerted_240s + 1
             let target_parent = if card.parent_cid != "" { card.parent_cid.clone() } else { "orphan" }
             let parent_inbox = std.path.join(inbox_dir, target_parent)
@@ -520,6 +714,8 @@ pub fn scan_shifts(
                 status: card.status.clone(),
                 action: "alert_parent_240s",
                 silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: effective_silence,
+                latest_child_done_ts,
                 canceled: card.canceled,
                 active_child_cids: Vec.new(),
                 alert_path,
@@ -536,6 +732,8 @@ pub fn scan_shifts(
                 status: card.status.clone(),
                 action: "nudge",
                 silence_age_sec: card.silence_age_sec,
+                effective_silence_sec: effective_silence,
+                latest_child_done_ts,
                 canceled: card.canceled,
                 active_child_cids: Vec.new(),
                 alert_path: "",
@@ -551,6 +749,7 @@ pub fn scan_shifts(
         ok: true,
         scanned_cards,
         waiting_parents_protected,
+        post_child_done_grace_protected,
         standing_by_protected,
         nudged_120s,
         alerted_240s,

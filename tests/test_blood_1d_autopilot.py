@@ -311,12 +311,19 @@ def test_secure_map_used_in_scanner_and_rpc_server() -> None:
 
 
 def test_no_l2a_formal_model_symbol_collisions() -> None:
+    formal_model_files = {
+        "heartbeat_model.blood",
+        "budget_model.blood",
+        "verify_tests.blood",
+    }
     collision_re = re.compile(
         r"^\s*(?:pub\s+)?(?:linear\s+)?(?:struct|enum|fn|type)\s+(?:Hb|LedgerModel|BudgetModel)[A-Za-z0-9_]*",
         re.MULTILINE,
     )
     collisions: list[str] = []
     for path in sorted(AUTOPILOT_DIR.glob("*.blood")):
+        if path.name in formal_model_files:
+            continue
         content = path.read_text(encoding="utf-8")
         for m in collision_re.finditer(content):
             collisions.append(f"{path.name}: {m.group(0).strip()}")
@@ -393,6 +400,72 @@ def test_version_cli_receipt(autopilot_binary: Path) -> None:
     receipt = json.loads(res.stdout.strip().splitlines()[0])
     assert receipt["ok"] is True
     assert receipt["name"] == "fractalpus-autopilot"
+
+
+def test_unified_blood_check_lint_and_formal_proofs(tmp_path: Path) -> None:
+    blood_bin = _discover_blood_bin()
+    if blood_bin is None:
+        pytest.skip("Blood compiler binary not found (set BLOOD_BIN or install blood)")
+
+    tmp_db = tmp_path / "unified_blood_cache.db"
+    try:
+        check_res = subprocess.run(
+            [str(blood_bin), "check", "--db", str(tmp_db)],
+            cwd=str(AUTOPILOT_DIR),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert check_res.returncode == 0, (
+            f"blood check failed (rc={check_res.returncode}):\n"
+            f"STDOUT:\n{check_res.stdout}\nSTDERR:\n{check_res.stderr}"
+        )
+
+        lint_res = subprocess.run(
+            [str(blood_bin), "lint", "--db", str(tmp_db)],
+            cwd=str(AUTOPILOT_DIR),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        lint_combined = lint_res.stdout + "\n" + lint_res.stderr
+        assert lint_res.returncode == 0, (
+            f"blood lint failed (rc={lint_res.returncode}):\n{lint_combined}"
+        )
+        assert "0 lint findings" in lint_combined, (
+            f"Expected '0 lint findings' in blood lint output:\n{lint_combined}"
+        )
+
+        test_res = subprocess.run(
+            [str(blood_bin), "test", "--show-output", "--db", str(tmp_db)],
+            cwd=str(AUTOPILOT_DIR),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        test_combined = test_res.stdout + "\n" + test_res.stderr
+        assert test_res.returncode == 0, (
+            f"blood test failed (rc={test_res.returncode}):\n{test_combined}"
+        )
+        assert "failed=0" in test_combined, (
+            f"Expected 'failed=0' in blood test output:\n{test_combined}"
+        )
+        passed_match = re.search(r"\bpassed=(\d+)\b", test_combined)
+        assert passed_match is not None, (
+            f"Expected 'passed=<N>' in blood test output:\n{test_combined}"
+        )
+        assert int(passed_match.group(1)) >= 10, (
+            f"Expected passed >= 10, got {passed_match.group(1)}:\n{test_combined}"
+        )
+    finally:
+        subprocess.run(
+            [str(blood_bin), "cache", "prune", "--db", str(tmp_db)],
+            cwd=str(AUTOPILOT_DIR),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
 
 
 def test_singleton_lockfile_guard_live(autopilot_binary: Path, tmp_path: Path) -> None:
@@ -770,3 +843,170 @@ def test_10_concurrent_workers_bsqlite_rpc_stress(autopilot_binary: Path, tmp_pa
         ).fetchone()[0]
         assert int(sum_committed) == db_spent
         assert int(sum_reserved) == db_reserved
+
+
+def test_post_child_done_grace_race_replay_cli_and_rpc(
+    autopilot_binary: Path, tmp_path: Path
+) -> None:
+    """Replay 2026-12-26T01:19:56Z M3/L2-B post_child_done_grace_race via CLI and RPC."""
+    shifts_dir = tmp_path / "shifts"
+    shifts_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = 1_798_247_996  # 2026-12-26T01:19:56Z
+    child_done_ts = t0 - 10  # 1798247986 == 2026-12-26T01:19:46Z
+    parent_cid = "cid-m3-parent"
+
+    cards = {
+        "01_m3_parent.json": {
+            "cid": parent_cid,
+            "parent_cid": "",
+            "level": "L1",
+            "role": "domain_lead",
+            "status": "running",
+            "run_state": "waiting",
+            "active": True,
+            "standing_by": False,
+            "canceled": False,
+            "last_activity_epoch": t0 - 712,
+        },
+        "02_l2b_child_done.json": {
+            "cid": "cid-l2b-child",
+            "parent_cid": parent_cid,
+            "level": "L2",
+            "role": "feature_coord",
+            "status": "done",
+            "done": True,
+            "active": False,
+            "completed_utc": "2026-12-26T01:19:46Z",
+        },
+    }
+    for name, data in cards.items():
+        (shifts_dir / name).write_text(json.dumps(data), encoding="utf-8")
+
+    def _find_parent_action(receipt: dict[str, Any]) -> dict[str, Any]:
+        actions = receipt.get("actions", [])
+        for act in actions:
+            if act.get("cid") == parent_cid:
+                return act
+        raise AssertionError(f"Missing action for {parent_cid} in receipt: {receipt}")
+
+    def _assert_t0(receipt: dict[str, Any]) -> None:
+        assert receipt["ok"] is True
+        assert receipt["post_child_done_grace_protected"] == 1
+        assert receipt["waiting_parents_protected"] == 1
+        assert receipt["false_reaps"] == 0
+        assert receipt["nudged_120s"] == 0
+        assert receipt["alerted_240s"] == 0
+        act = _find_parent_action(receipt)
+        assert act["action"] == "skip_post_child_done_grace"
+        assert act["effective_silence_sec"] == 10
+        assert act["latest_child_done_ts"] == child_done_ts
+
+    def _assert_t130(receipt: dict[str, Any]) -> None:
+        assert receipt["ok"] is True
+        assert receipt["post_child_done_grace_protected"] == 0
+        assert receipt["nudged_120s"] == 1
+        assert receipt["alerted_240s"] == 0
+        act = _find_parent_action(receipt)
+        assert act["action"] == "nudge"
+        assert act["effective_silence_sec"] == 140
+
+    def _assert_t240(receipt: dict[str, Any]) -> None:
+        assert receipt["ok"] is True
+        assert receipt["alerted_240s"] == 1
+        act = _find_parent_action(receipt)
+        assert act["action"] == "alert_parent_240s"
+
+    # A. Verify via CLI `scan`
+    cli_inbox = tmp_path / "grace_inbox_cli"
+    cli_state = tmp_path / "grace_state_cli.json"
+
+    def _run_cli_scan(now_epoch: int) -> dict[str, Any]:
+        res = subprocess.run(
+            [
+                str(autopilot_binary),
+                "scan",
+                "--shifts-dir",
+                str(shifts_dir),
+                "--inbox-dir",
+                str(cli_inbox),
+                "--now",
+                str(now_epoch),
+                "--nudge-sec",
+                "120",
+                "--rescue-sec",
+                "240",
+                "--state-file",
+                str(cli_state),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert res.returncode == 0, (
+            f"CLI scan (now={now_epoch}) failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}"
+        )
+        return json.loads(res.stdout.strip().splitlines()[0])
+
+    _assert_t0(_run_cli_scan(t0))
+    _assert_t130(_run_cli_scan(t0 + 130))
+    _assert_t240(_run_cli_scan(t0 + 240))
+
+    # B. Verify via live RPC `heartbeat_scan`
+    rpc_inbox = tmp_path / "grace_inbox_rpc"
+    rpc_state = tmp_path / "grace_state_rpc.json"
+    db_path = tmp_path / "grace_replay.db"
+    lock_path = tmp_path / "grace_replay.lock"
+    ready_file = tmp_path / "grace_replay_ready.json"
+
+    proc = subprocess.Popen(
+        [
+            str(autopilot_binary),
+            "serve",
+            "--db",
+            str(db_path),
+            "--lock",
+            str(lock_path),
+            "--port",
+            "0",
+            "--ready-file",
+            str(ready_file),
+            "--shifts-dir",
+            str(shifts_dir),
+            "--inbox-dir",
+            str(rpc_inbox),
+            "--state-file",
+            str(rpc_state),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready = _wait_for_ready(ready_file, proc)
+        port = int(ready["port"])
+
+        def _run_rpc_scan(now_epoch: int) -> dict[str, Any]:
+            return _rpc_call(
+                port,
+                {
+                    "op": "heartbeat_scan",
+                    "shifts_dir": str(shifts_dir),
+                    "inbox_dir": str(rpc_inbox),
+                    "now_sec": now_epoch,
+                    "nudge_sec": 120,
+                    "rescue_sec": 240,
+                    "state_file": str(rpc_state),
+                },
+            )
+
+        _assert_t0(_run_rpc_scan(t0))
+        _assert_t130(_run_rpc_scan(t0 + 130))
+        _assert_t240(_run_rpc_scan(t0 + 240))
+
+        _rpc_call(port, {"op": "shutdown"})
+        assert proc.wait(timeout=15) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

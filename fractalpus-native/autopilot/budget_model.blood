@@ -56,7 +56,7 @@ pub struct BudgetModel {
 @derive(Copy)
 pub struct BudgetLinModel {}
 
-pub fn budget_init_state() -> BudgetModelState {
+priv fn budget_init_state() -> BudgetModelState {
     BudgetModelState {
         total_budget: 3u64,
         spent: 0u64,
@@ -390,7 +390,7 @@ impl verify.Model<BudgetModelState, BudgetLinOp> for BudgetLinModel {
     }
 }
 
-pub fn budget_linearizable_history() -> Vec<verify.Call<BudgetLinOp>> {
+priv fn budget_linearizable_history() -> Vec<verify.Call<BudgetLinOp>> {
     let out: Vec<verify.Call<BudgetLinOp>> = []
     out.push(verify.Call.completed<BudgetLinOp>(0u16, 0u64, 20u64, 0u64, BudgetLinOp.ReserveOk { slot: 0u8, amount: 1u64 }))
     out.push(verify.Call.completed<BudgetLinOp>(1u16, 10u64, 30u64, 0u64, BudgetLinOp.ReserveOk { slot: 1u8, amount: 2u64 }))
@@ -405,7 +405,7 @@ pub fn budget_linearizable_history() -> Vec<verify.Call<BudgetLinOp>> {
     out
 }
 
-pub fn budget_non_linearizable_history() -> Vec<verify.Call<BudgetLinOp>> {
+priv fn budget_non_linearizable_history() -> Vec<verify.Call<BudgetLinOp>> {
     let out: Vec<verify.Call<BudgetLinOp>> = []
     out.push(verify.Call.completed<BudgetLinOp>(0u16, 0u64, 10u64, 0u64, BudgetLinOp.ReserveOk { slot: 0u8, amount: 1u64 }))
     out.push(verify.Call.completed<BudgetLinOp>(0u16, 15u64, 25u64, 0u64, BudgetLinOp.ExpireOk { slot: 0u8 }))

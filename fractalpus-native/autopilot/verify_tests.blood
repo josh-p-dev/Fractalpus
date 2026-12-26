@@ -4,6 +4,7 @@ test "heartbeat supervisor safety proves waiting parent and standby never falsel
     let sp = verify.spec<HbModel, HbState, HbAct>(HbModel {
         inject_waiting_parent_false_reap: false,
         inject_missed_alert_liveness_bug: false,
+        inject_post_child_done_grace_race: false,
     })
     let explored = sp.try_explore(.{ name: "heartbeat_safety", deadlock: true })
     if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
@@ -17,6 +18,7 @@ test "heartbeat supervisor tarjan-scc ltl liveness proves 120s nudge and 240s al
     let sp = verify.spec<HbModel, HbState, HbAct>(HbModel {
         inject_waiting_parent_false_reap: false,
         inject_missed_alert_liveness_bug: false,
+        inject_post_child_done_grace_race: false,
     })
     let explored = sp.try_explore(.{ name: "heartbeat_liveness", deadlock: true })
     assert explored.verdict is verify.Proof.Proved { .. }
@@ -67,10 +69,11 @@ test "budget ledger wing-gong linearizability proves concurrent multi-client his
     }
 }
 
-test "scar_contract unified fail-first mutation gate catches all 5 planted mutants" {
+test "scar_contract unified fail-first mutation gate catches all 6 planted mutants" {
     let hb_reap_mutant = verify.spec<HbModel, HbState, HbAct>(HbModel {
         inject_waiting_parent_false_reap: true,
         inject_missed_alert_liveness_bug: false,
+        inject_post_child_done_grace_race: false,
     }).try_explore(.{ name: "scar_hb_reap", deadlock: true })
 
     let budget_leak_mutant = verify.spec<BudgetModel, BudgetModelState, BudgetModelAct>(BudgetModel {
@@ -86,6 +89,7 @@ test "scar_contract unified fail-first mutation gate catches all 5 planted mutan
     let hb_live_sp = verify.spec<HbModel, HbState, HbAct>(HbModel {
         inject_waiting_parent_false_reap: false,
         inject_missed_alert_liveness_bug: true,
+        inject_post_child_done_grace_race: false,
     })
     let hb_live_explored = hb_live_sp.try_explore(.{ name: "scar_hb_live", deadlock: true })
     let hb_liveness_mutant: verify.Proof<HbAct> = hb_live_sp.try_liveness(hb_live_explored.space.clone(), .{ name: "scar_hb_live" })
@@ -93,11 +97,18 @@ test "scar_contract unified fail-first mutation gate catches all 5 planted mutan
     let bad_lin_proof: verify.Proof<verify.Call<BudgetLinOp>> = verify.spec<BudgetLinModel, BudgetModelState, BudgetLinOp>(BudgetLinModel {})
         .try_linearizable(budget_non_linearizable_history(), name: "scar_bad_lin")
 
+    let grace_mutant = verify.spec<HbModel, HbState, HbAct>(HbModel {
+        inject_waiting_parent_false_reap: false,
+        inject_missed_alert_liveness_bug: false,
+        inject_post_child_done_grace_race: true,
+    }).try_explore(.{ name: "scar_grace_race", deadlock: true })
+
     verify.assert_all_break([
         verify.breaks("waiting_parent_false_reap", hb_reap_mutant.verdict, op: .Some("heartbeat"), kind: .Some(.Custom("waiting_parent_false_reap"))),
         verify.breaks("budget_leak", budget_leak_mutant.verdict, op: .Some("budget"), kind: .Some(.Custom("conservation_violated"))),
         verify.breaks("expired_double_commit", expired_commit_mutant.verdict, op: .Some("budget"), kind: .Some(.Custom("expired_double_commit"))),
         verify.breaks("stalled_leaf_missed_alert", hb_liveness_mutant, op: .Some("~>"), kind: .Some(.Liveness)),
         verify.breaks("non_linearizable_history", bad_lin_proof, op: .Some("history"), kind: .Some(.Linearizability)),
+        verify.breaks("post_child_done_grace_race", grace_mutant.verdict, op: .Some("heartbeat"), kind: .Some(.Custom("post_child_done_grace_race"))),
     ])
 }

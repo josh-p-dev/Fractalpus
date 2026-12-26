@@ -95,6 +95,7 @@ test "scanner waiting parent standing_by nudge and 240s alert" {
                     ok: false,
                     scanned_cards: 0,
                     waiting_parents_protected: 0,
+                    post_child_done_grace_protected: 0,
                     standing_by_protected: 0,
                     nudged_120s: 0,
                     alerted_240s: 0,
@@ -112,6 +113,92 @@ test "scanner waiting parent standing_by nudge and 240s alert" {
         assert receipt.alerted_240s == 1
         let alert_exists = try { std.sys.Fs.exists(alert_path)? } catch { std.sys.IoError { .. } => false }
         assert alert_exists
+    }
+}
+
+test "scanner post_child_done_grace_race protection and expiry" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_autopilot_test_grace") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let shifts_dir = std.path.join(base, "shifts")
+        let inbox_dir = std.path.join(base, "inbox")
+        let state_file = std.path.join(base, "nudge_state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts_dir)
+        let _ = try std.sys.Fs.make_dir_all(inbox_dir)
+
+        // now_sec = 1798247996 -> 2026-12-26T01:19:56Z
+        // parent last_activity_epoch = 1798247996 - 712 = 1798247284
+        // child completed_utc = "2026-12-26T01:19:46Z" (1798247986 = now_sec - 10)
+        _write_str(
+            std.path.join(shifts_dir, "01_parent.json"),
+            "{\"cid\":\"cid-parent\",\"parent_cid\":\"\",\"level\":\"L1\",\"role\":\"domain_lead\",\"status\":\"running\",\"run_state\":\"waiting\",\"active\":true,\"standing_by\":false,\"canceled\":false,\"last_activity_epoch\":1798247284}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        _write_str(
+            std.path.join(shifts_dir, "02_child_done.json"),
+            "{\"cid\":\"cid-child\",\"parent_cid\":\"cid-parent\",\"level\":\"L2\",\"role\":\"feature_coord\",\"status\":\"done\",\"done\":true,\"active\":false,\"completed_utc\":\"2026-12-26T01:19:46Z\"}"
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        let now_a: i64 = 1798247996
+        let receipt_a = scan_shifts(shifts_dir, inbox_dir, now_a, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ScanReceipt {
+                    ok: false,
+                    scanned_cards: 0,
+                    waiting_parents_protected: 0,
+                    post_child_done_grace_protected: 0,
+                    standing_by_protected: 0,
+                    nudged_120s: 0,
+                    alerted_240s: 0,
+                    false_reaps: 0,
+                    actions: [],
+                }
+            }
+        }
+
+        assert receipt_a.ok
+        assert receipt_a.post_child_done_grace_protected == 1
+        assert receipt_a.waiting_parents_protected == 1
+        assert receipt_a.nudged_120s == 0
+        assert receipt_a.alerted_240s == 0
+        assert receipt_a.false_reaps == 0
+        assert receipt_a.actions.len() == 1
+        assert receipt_a.actions[0].action == "skip_post_child_done_grace"
+        assert receipt_a.actions[0].status == "post_child_done_grace"
+        assert receipt_a.actions[0].effective_silence_sec == 10
+        assert receipt_a.actions[0].latest_child_done_ts == 1798247986
+
+        // Case B: scan at now_a + 140 (child finished 150s ago -> effective_silence == 150 >= 120, < 240)
+        let now_b: i64 = now_a + 140
+        let receipt_b = scan_shifts(shifts_dir, inbox_dir, now_b, 120, 240, state_file) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ScanReceipt {
+                    ok: false,
+                    scanned_cards: 0,
+                    waiting_parents_protected: 0,
+                    post_child_done_grace_protected: 0,
+                    standing_by_protected: 0,
+                    nudged_120s: 0,
+                    alerted_240s: 0,
+                    false_reaps: 0,
+                    actions: [],
+                }
+            }
+        }
+
+        assert receipt_b.ok
+        assert receipt_b.post_child_done_grace_protected == 0
+        assert receipt_b.nudged_120s == 1
+        assert receipt_b.alerted_240s == 0
+        assert receipt_b.false_reaps == 0
+        assert receipt_b.actions.len() == 1
+        assert receipt_b.actions[0].action == "nudge"
+        assert receipt_b.actions[0].effective_silence_sec == 150
     }
 }
 

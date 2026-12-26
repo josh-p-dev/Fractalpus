@@ -190,9 +190,11 @@ pub fn sha256_hex_eq_ci(a: str, b: str) -> bool {
 
 /// Parses a `SHA256SUMS` document (`<64-hex>  <filename>` or `<64-hex> *<filename>`).
 /// Blank lines, `#` comment lines, and malformed lines are ignored so lookups fail closed.
+/// Duplicate filename entries are removed so conflicting checksums always fail closed.
 /// All stored hex digests are normalized to lowercase.
 pub fn parse_sha256sums(content: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
     let map: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
     let n: u64 = content.len()
     loop (pos: u64 = 0) {
         if pos >= n {
@@ -240,6 +242,11 @@ pub fn parse_sha256sums(content: str) -> std.SecureMap<str, str> needs { std.sys
         if filename.is_empty() {
             continue(next_pos)
         }
+        if seen.contains_str(filename) {
+            let _removed = map.remove(filename)
+            continue(next_pos)
+        }
+        seen.insert(filename.clone(), true)
         map.insert(move filename, eff_to_lower_ascii(digest_raw))
         continue(next_pos)
     }
@@ -574,18 +581,32 @@ priv fn eff_is_valid_hook_route(cmd: str) -> bool {
         return false
     }
     if exe == "python" || exe == "python3" || exe == "python.exe" || exe == "python3.exe" || exe == "py" || exe == "py.exe" {
+        // Skip only recognized Python interpreter flags and validate the FIRST positional script operand.
         loop (i: u64 = 1u64) {
             if i >= n {
                 break
             }
-            let arg = eff_path_basename_lower(tokens[i].clone())
-            if arg == "pre_tool_use_dispatcher.py"
-                || arg == "post_tool_use_dispatcher.py"
-                || arg == "pre_invocation_dispatcher.py"
-            {
-                return true
+            let raw_tok = eff_strip_wrapping_quotes(tokens[i].clone())
+            if raw_tok.is_empty() {
+                continue(i + 1u64)
             }
-            continue(i + 1u64)
+            if raw_tok == "-W" || raw_tok == "-X" {
+                continue(i + 2u64)
+            }
+            if raw_tok == "-c" || raw_tok == "-m" || raw_tok == "-" || raw_tok == "--" {
+                return false
+            }
+            if raw_tok.starts_with("-") {
+                // Reject inline -c... / -m... forms; allow other single-token interpreter flags (-I, -B, -S, -u, -3.11, etc.).
+                if raw_tok.starts_with("-c") || raw_tok.starts_with("-m") {
+                    return false
+                }
+                continue(i + 1u64)
+            }
+            let script_base = eff_path_basename_lower(raw_tok)
+            return script_base == "pre_tool_use_dispatcher.py"
+                || script_base == "post_tool_use_dispatcher.py"
+                || script_base == "pre_invocation_dispatcher.py"
         }
     }
     false
@@ -866,10 +887,144 @@ priv fn parse_df_pk_free_bytes(output: str) -> Option<u64> {
     .None
 }
 
-/// Parses structured JSON output from `self-test --json`, requiring `"ok": true`.
+priv fn eff_decode_json_key_raw(key_raw: [u8]) -> str fails { std.json.Bad } {
+    let buf = std.bytes.Bytes.with_capacity(key_raw.len() + 2u64)
+    buf.push_byte('"')
+    buf.push_bytes(key_raw)
+    buf.push_byte('"')
+    let c = std.json.Cursor.new(buf.view_of())
+    c.as_str()?
+}
+
+/// Strictly validates a JSON value via `std.json.Cursor`, rejecting malformed RFC 8259
+/// syntax, excessive nesting, and duplicate keys (after `\uXXXX` escape decoding) at every object depth.
+priv fn eff_validate_cursor_strict(c: std.json.Cursor, depth: u64) -> bool needs { std.sys.Random } {
+    if depth > 64u64 {
+        return false
+    }
+    let kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    match kind {
+        .Object => {
+            let seen: std.SecureMap<str, bool> = try {
+                std.SecureMap.new<str, bool>()?
+            } catch {
+                std.sys.IoError { .. } => return false,
+            }
+            let oc = c
+            loop {
+                let next_f = try {
+                    oc.next_field()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                let .Some(f) = next_f else { break }
+                let key = try {
+                    eff_decode_json_key_raw(f.key_raw)?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                if seen.contains_str(key) {
+                    return false
+                }
+                seen.insert(move key, true)
+                if !eff_validate_cursor_strict(f.value, depth + 1u64) {
+                    return false
+                }
+            }
+            true
+        },
+        .Array => {
+            let ac = c
+            loop {
+                let next_e = try {
+                    ac.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                let .Some(elem) = next_e else { break }
+                if !eff_validate_cursor_strict(elem, depth + 1u64) {
+                    return false
+                }
+            }
+            true
+        },
+        .Str => {
+            try {
+                let _s = c.as_str()?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+        },
+        .Bool => {
+            try {
+                let _b = c.as_bool()?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+        },
+        .Null => {
+            try {
+                c.as_null()?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+        },
+        .Number => {
+            let nc = c
+            try {
+                nc.skip_value()?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn eff_validate_single_json_object(trimmed: str) -> bool needs { std.sys.Random } {
+    if trimmed.is_empty() {
+        return false
+    }
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(raw_bytes.view_of())
+    let doc_opt = try {
+        c.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let .Some(doc) = doc_opt else { return false }
+    let doc_kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    if doc_kind != std.json.Kind.Object {
+        return false
+    }
+    if !eff_validate_cursor_strict(doc, 0u64) {
+        return false
+    }
+    // Reject trailing documents or trailing garbage.
+    let trailing = try {
+        c.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    trailing.is_none()
+}
+
+/// Parses structured JSON output from `self-test --json`, requiring a strict single JSON object
+/// with zero duplicate keys and top-level boolean `"ok": true`.
 pub fn parse_self_test_ok_json(stdout: str) -> bool needs { std.sys.Random } {
     let trimmed = stdout.trim()
-    if trimmed.is_empty() {
+    if !eff_validate_single_json_object(trimmed) {
         return false
     }
     let m: std.SecureMap<str, std.json.Value> = try {
@@ -887,11 +1042,12 @@ pub fn parse_self_test_ok_json(stdout: str) -> bool needs { std.sys.Random } {
 }
 
 /// Parses structured JSON hook decision (`"allow"`, `"deny"`, `"block"`) from hook stdout.
-/// Returns `""` if stdout is not valid JSON or lacks a structured decision field.
-/// Crashes / nonzero exits are NEVER mapped to a denial.
+/// Enforces complete RFC 8259 grammar, zero duplicate keys (after Unicode escape decoding),
+/// and strict agreement across ALL recognized decision fields (`decision`, `permissionDecision`,
+/// and `hookSpecificOutput.permissionDecision`). Crashes / nonzero exits are NEVER mapped to a denial.
 pub fn parse_hook_decision_json(stdout: str) -> str needs { std.sys.Random } {
     let trimmed = stdout.trim()
-    if trimmed.is_empty() {
+    if !eff_validate_single_json_object(trimmed) {
         return ""
     }
     let m: std.SecureMap<str, std.json.Value> = try {
@@ -900,38 +1056,56 @@ pub fn parse_hook_decision_json(stdout: str) -> str needs { std.sys.Random } {
         std.json.Bad { .. } => return "",
         std.sys.IoError { .. } => return "",
     }
+
+    let decisions: Vec<str> = []
     if m.get_view_str("decision") is .Some(dv) {
-        if dv.as_str_view() is .Some(sv) {
-            return eff_to_lower_ascii(sv.trim())
+        let .Some(sv) = dv.as_str_view() else { return "" }
+        let norm = eff_to_lower_ascii(sv.trim())
+        if norm.is_empty() {
+            return ""
         }
+        decisions.push(move norm)
     }
     if m.get_view_str("permissionDecision") is .Some(pv) {
-        if pv.as_str_view() is .Some(sv) {
-            return eff_to_lower_ascii(sv.trim())
+        let .Some(sv) = pv.as_str_view() else { return "" }
+        let norm = eff_to_lower_ascii(sv.trim())
+        if norm.is_empty() {
+            return ""
         }
+        decisions.push(move norm)
     }
     if m.get_view_str("hookSpecificOutput") is .Some(hv) {
-        if hv.get_view("permissionDecision") is .Some(npv) {
-            if npv.as_str_view() is .Some(sv) {
-                return eff_to_lower_ascii(sv.trim())
+        if hv.is_object() {
+            if hv.get_view("permissionDecision") is .Some(npv) {
+                let .Some(sv) = npv.as_str_view() else { return "" }
+                let norm = eff_to_lower_ascii(sv.trim())
+                if norm.is_empty() {
+                    return ""
+                }
+                decisions.push(move norm)
             }
         }
     }
-    ""
+
+    if decisions.is_empty() {
+        return ""
+    }
+    let first = decisions[0].clone()
+    let dlen = decisions.len()
+    loop (i: u64 = 1u64) {
+        if i >= dlen {
+            break
+        }
+        if decisions[i] != first {
+            return ""
+        }
+        continue(i + 1u64)
+    }
+    first
 }
 
 pub fn is_valid_json_object_str(stdout: str) -> bool needs { std.sys.Random } {
-    let trimmed = stdout.trim()
-    if trimmed.is_empty() {
-        return false
-    }
-    try {
-        let _m = std.json.decode_secure_map<std.json.Value>(trimmed)?
-        true
-    } catch {
-        std.json.Bad { .. } => false,
-        std.sys.IoError { .. } => false,
-    }
+    eff_validate_single_json_object(stdout.trim())
 }
 
 priv fn run_with_stdin_payload(
@@ -1358,7 +1532,7 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
                 }
             },
         }
-        eff_exit_is_zero(output.status) && is_valid_json_object_str(output.stdout)
+        eff_exit_is_zero(output.status) && parse_self_test_ok_json(output.stdout)
     }
 
     fn read_version(bin_path: str) -> Option<str> fails { LifecycleError } {

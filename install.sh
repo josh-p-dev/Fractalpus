@@ -12,8 +12,10 @@ SKIP_PATH_UPDATE=0
 STAGING_DIR=""
 STAGING_PARENT=""
 PREV_DIR=""
-LOCK_DIR=""
+LOCK_FILE=""
 LOCK_HELD=0
+PLUGIN_LOCK_FILE=""
+PLUGIN_LOCK_HELD=0
 ROLLBACK_ARMED=0
 HAD_PREV_BIN=0
 HAD_PREV_ALIAS_TYPE="none"
@@ -334,177 +336,292 @@ verify_sha256_file() {
 }
 
 parse_json_canary() {
-    # Strict single-document JSON parser in POSIX awk (zero Python).
+    # Strict single-document RFC 8259 recursive-descent JSON parser in POSIX awk (zero Python).
+    # Rejects malformed JSON, trailing garbage, invalid escapes, lone surrogates, duplicate keys
+    # (including Unicode-escaped duplicates like "permission\u0044ecision"), and conflicting decisions.
     # Mode "self-test": outputs "OK" iff input is a single JSON object with top-level boolean "ok": true.
     # Mode "decision": outputs lowercase decision ("allow"|"deny"|"block") iff input is a single JSON
-    #   object with consistent string decision in top-level "decision", "permissionDecision", or
-    #   depth-2 "hookSpecificOutput"."permissionDecision"; rejects noise, malformed JSON, and conflicts.
+    #   object with consistent string decision across top-level "decision", "permissionDecision", and
+    #   depth-2 "hookSpecificOutput"."permissionDecision".
     local mode="$1"
     local input="$2"
-    printf '%s' "$input" | awk -v mode="$mode" '
-        BEGIN { RS = "\0"; ORS = "" }
+    printf '%s' "$input" | LC_ALL=C awk -v mode="$mode" '
+        function skip_ws() {
+            while (i <= n && substr(s, i, 1) ~ /[ \t\r\n]/) i++
+        }
+        function hex_val(ch,    idx) {
+            idx = index("0123456789abcdef", tolower(ch))
+            return (idx > 0) ? (idx - 1) : -1
+        }
+        function parse_hex4(    k, hv, acc) {
+            if (i + 3 > n) { err = 1; return -1 }
+            acc = 0
+            for (k = 0; k < 4; k++) {
+                hv = hex_val(substr(s, i + k, 1))
+                if (hv < 0) { err = 1; return -1 }
+                acc = acc * 16 + hv
+            }
+            i += 4
+            return acc
+        }
+        function encode_cp(cp,    b1, b2, b3, b4) {
+            if (cp == 0) return "\001NUL\001"
+            if (cp < 128) return sprintf("%c", cp)
+            if (cp < 2048) {
+                b1 = 192 + int(cp / 64)
+                b2 = 128 + (cp % 64)
+                return sprintf("%c%c", b1, b2)
+            }
+            if (cp < 65536) {
+                b1 = 224 + int(cp / 4096)
+                b2 = 128 + (int(cp / 64) % 64)
+                b3 = 128 + (cp % 64)
+                return sprintf("%c%c%c", b1, b2, b3)
+            }
+            b1 = 240 + int(cp / 262144)
+            b2 = 128 + (int(cp / 4096) % 64)
+            b3 = 128 + (int(cp / 64) % 64)
+            b4 = 128 + (cp % 64)
+            return sprintf("%c%c%c%c", b1, b2, b3, b4)
+        }
+        function parse_string(    ch, esc, cp, lo, out) {
+            if (i > n || substr(s, i, 1) != "\"") { err = 1; return "" }
+            i++
+            out = ""
+            while (i <= n) {
+                ch = substr(s, i, 1)
+                if (ch == "\"") {
+                    i++
+                    str_val = out
+                    return out
+                }
+                if (ch == "\\") {
+                    i++
+                    if (i > n) { err = 1; return "" }
+                    esc = substr(s, i, 1)
+                    i++
+                    if (esc == "\"") out = out "\""
+                    else if (esc == "\\") out = out "\\"
+                    else if (esc == "/") out = out "/"
+                    else if (esc == "b") out = out "\b"
+                    else if (esc == "f") out = out "\f"
+                    else if (esc == "n") out = out "\n"
+                    else if (esc == "r") out = out "\r"
+                    else if (esc == "t") out = out "\t"
+                    else if (esc == "u") {
+                        cp = parse_hex4()
+                        if (err) return ""
+                        if (cp >= 55296 && cp <= 56319) {
+                            if (i + 1 > n || substr(s, i, 2) != "\\u") { err = 1; return "" }
+                            i += 2
+                            lo = parse_hex4()
+                            if (err || lo < 56320 || lo > 57343) { err = 1; return "" }
+                            cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                        } else if (cp >= 56320 && cp <= 57343) {
+                            err = 1; return ""
+                        }
+                        out = out encode_cp(cp)
+                    } else {
+                        err = 1; return ""
+                    }
+                    continue
+                }
+                if (ch < " ") { err = 1; return "" }
+                out = out ch
+                i++
+            }
+            err = 1
+            return ""
+        }
+        function parse_number(    ch, has_digits) {
+            if (i <= n && substr(s, i, 1) == "-") i++
+            if (i > n) { err = 1; return }
+            ch = substr(s, i, 1)
+            if (ch == "0") {
+                i++
+            } else if (ch ~ /[1-9]/) {
+                i++
+                while (i <= n && substr(s, i, 1) ~ /[0-9]/) i++
+            } else {
+                err = 1; return
+            }
+            if (i <= n && substr(s, i, 1) == ".") {
+                i++
+                has_digits = 0
+                while (i <= n && substr(s, i, 1) ~ /[0-9]/) { has_digits = 1; i++ }
+                if (!has_digits) { err = 1; return }
+            }
+            if (i <= n && substr(s, i, 1) ~ /[eE]/) {
+                i++
+                if (i <= n && substr(s, i, 1) ~ /[+-]/) i++
+                has_digits = 0
+                while (i <= n && substr(s, i, 1) ~ /[0-9]/) { has_digits = 1; i++ }
+                if (!has_digits) { err = 1; return }
+            }
+        }
+        function parse_array(arr_depth,    ch) {
+            if (arr_depth > 64) { err = 1; return }
+            if (i > n || substr(s, i, 1) != "[") { err = 1; return }
+            i++
+            skip_ws()
+            if (i <= n && substr(s, i, 1) == "]") { i++; return }
+            while (1) {
+                parse_value(arr_depth, "", "")
+                if (err) return
+                skip_ws()
+                if (i > n) { err = 1; return }
+                ch = substr(s, i, 1)
+                if (ch == ",") {
+                    i++
+                    skip_ws()
+                    continue
+                }
+                if (ch == "]") {
+                    i++
+                    return
+                }
+                err = 1
+                return
+            }
+        }
+        function parse_object(obj_depth, parent_key,    oid, k, ch, is_target, lv) {
+            if (obj_depth > 64) { err = 1; return }
+            if (i > n || substr(s, i, 1) != "{") { err = 1; return }
+            i++
+            skip_ws()
+            if (i <= n && substr(s, i, 1) == "}") { i++; return }
+            oid = ++next_oid
+            while (1) {
+                if (i > n || substr(s, i, 1) != "\"") { err = 1; return }
+                k = parse_string()
+                if (err) return
+                if ((oid SUBSEP k) in seen_keys) { err = 1; return }
+                seen_keys[oid SUBSEP k] = 1
+                skip_ws()
+                if (i > n || substr(s, i, 1) != ":") { err = 1; return }
+                i++
+                skip_ws()
+                parse_value(obj_depth, parent_key, k)
+                if (err) return
+
+                if (mode == "self-test" && obj_depth == 1 && k == "ok") {
+                    ok_found = 1
+                    ok_val = (val_kind == "bool" && val_prim == "true") ? "TRUE" : "FALSE"
+                } else if (mode == "decision") {
+                    is_target = (obj_depth == 1 && (k == "decision" || k == "permissionDecision")) || (obj_depth == 2 && parent_key == "hookSpecificOutput" && k == "permissionDecision")
+                    if (is_target) {
+                        if (val_kind != "string") {
+                            dec_conflict = 1
+                        } else {
+                            lv = tolower(val_prim)
+                            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", lv)
+                            if (lv == "") {
+                                dec_conflict = 1
+                            } else if (dec_count == 0) {
+                                dec_val = lv
+                            } else if (dec_val != lv) {
+                                dec_conflict = 1
+                            }
+                            dec_count++
+                        }
+                    }
+                }
+
+                skip_ws()
+                if (i > n) { err = 1; return }
+                ch = substr(s, i, 1)
+                if (ch == ",") {
+                    i++
+                    skip_ws()
+                    continue
+                }
+                if (ch == "}") {
+                    i++
+                    return
+                }
+                err = 1
+                return
+            }
+        }
+        function parse_value(cur_depth, parent_key, field_key,    ch) {
+            if (i > n) { err = 1; return }
+            ch = substr(s, i, 1)
+            if (ch == "{") {
+                parse_object(cur_depth + 1, field_key)
+                val_kind = "object"
+                val_prim = ""
+                return
+            }
+            if (ch == "[") {
+                parse_array(cur_depth + 1)
+                val_kind = "array"
+                val_prim = ""
+                return
+            }
+            if (ch == "\"") {
+                parse_string()
+                val_kind = "string"
+                val_prim = str_val
+                return
+            }
+            if (ch == "t") {
+                if (substr(s, i, 4) == "true") {
+                    i += 4
+                    val_kind = "bool"
+                    val_prim = "true"
+                    return
+                }
+                err = 1; return
+            }
+            if (ch == "f") {
+                if (substr(s, i, 5) == "false") {
+                    i += 5
+                    val_kind = "bool"
+                    val_prim = "false"
+                    return
+                }
+                err = 1; return
+            }
+            if (ch == "n") {
+                if (substr(s, i, 4) == "null") {
+                    i += 4
+                    val_kind = "null"
+                    val_prim = "null"
+                    return
+                }
+                err = 1; return
+            }
+            if (ch == "-" || ch ~ /[0-9]/) {
+                parse_number()
+                val_kind = "number"
+                val_prim = ""
+                return
+            }
+            err = 1
+        }
+        BEGIN { ORS = ""; buf = ""; saw = 0 }
         {
-            s = $0
+            buf = (saw ? buf "\n" $0 : $0)
+            saw = 1
+        }
+        END {
+            if (!saw) { print "INVALID"; exit 0 }
+            s = buf
             n = length(s)
             i = 1
-            while (i <= n && substr(s, i, 1) ~ /[ \t\r\n]/) i++
-            if (i > n || substr(s, i, 1) != "{") { print "INVALID"; exit 0 }
-
-            depth = 0
-            in_str = 0
-            esc = 0
-            tok = ""
-            # Track stack of container types ("{" or "[") and pending key at each depth
-            expect_key[1] = 1
-            seen_colon[1] = 0
-            cur_key[1] = ""
+            err = 0
+            next_oid = 0
             ok_found = 0
             ok_val = ""
             dec_count = 0
             dec_val = ""
             dec_conflict = 0
-            done = 0
-
-            while (i <= n) {
-                ch = substr(s, i, 1)
-                if (done) {
-                    if (ch !~ /[ \t\r\n]/) { print "INVALID"; exit 0 }
-                    i++
-                    continue
-                }
-                if (ch ~ /[ \t\r\n]/) { i++; continue }
-
-                if (ch == "{") {
-                    depth++
-                    ctype[depth] = "{"
-                    expect_key[depth] = 1
-                    seen_colon[depth] = 0
-                    cur_key[depth] = ""
-                    i++
-                    continue
-                }
-                if (ch == "}") {
-                    if (depth < 1 || ctype[depth] != "{") { print "INVALID"; exit 0 }
-                    depth--
-                    if (depth == 0) {
-                        done = 1
-                    } else if (ctype[depth] == "{") {
-                        seen_colon[depth] = 0
-                        expect_key[depth] = 0
-                    }
-                    i++
-                    continue
-                }
-                if (ch == "[") {
-                    depth++
-                    ctype[depth] = "["
-                    i++
-                    continue
-                }
-                if (ch == "]") {
-                    if (depth < 1 || ctype[depth] != "[") { print "INVALID"; exit 0 }
-                    depth--
-                    if (depth > 0 && ctype[depth] == "{") {
-                        seen_colon[depth] = 0
-                        expect_key[depth] = 0
-                    }
-                    i++
-                    continue
-                }
-                if (ch == ":") {
-                    if (depth < 1 || ctype[depth] != "{" || seen_colon[depth]) { print "INVALID"; exit 0 }
-                    seen_colon[depth] = 1
-                    expect_key[depth] = 0
-                    i++
-                    continue
-                }
-                if (ch == ",") {
-                    if (depth < 1) { print "INVALID"; exit 0 }
-                    if (ctype[depth] == "{") {
-                        expect_key[depth] = 1
-                        seen_colon[depth] = 0
-                        cur_key[depth] = ""
-                    }
-                    i++
-                    continue
-                }
-                if (ch == "\"") {
-                    i++
-                    val = ""
-                    closed = 0
-                    while (i <= n) {
-                        c = substr(s, i, 1)
-                        if (c == "\\") {
-                            i++
-                            if (i > n) { print "INVALID"; exit 0 }
-                            val = val substr(s, i, 1)
-                            i++
-                            continue
-                        }
-                        if (c == "\"") {
-                            closed = 1
-                            i++
-                            break
-                        }
-                        val = val c
-                        i++
-                    }
-                    if (!closed) { print "INVALID"; exit 0 }
-
-                    if (depth >= 1 && ctype[depth] == "{") {
-                        if (expect_key[depth]) {
-                            cur_key[depth] = val
-                            expect_key[depth] = 0
-                        } else if (seen_colon[depth]) {
-                            k = cur_key[depth]
-                            if (mode == "self-test" && depth == 1 && k == "ok") {
-                                # String "true" is NOT boolean true
-                                ok_found = 1
-                                ok_val = "NONBOOL"
-                            } else if (mode == "decision") {
-                                is_target = (depth == 1 && (k == "decision" || k == "permissionDecision")) || (depth == 2 && cur_key[1] == "hookSpecificOutput" && k == "permissionDecision")
-                                if (is_target) {
-                                    lv = tolower(val)
-                                    gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", lv)
-                                    if (dec_count == 0) {
-                                        dec_val = lv
-                                    } else if (dec_val != lv) {
-                                        dec_conflict = 1
-                                    }
-                                    dec_count++
-                                }
-                            }
-                            seen_colon[depth] = 0
-                        } else {
-                            print "INVALID"; exit 0
-                        }
-                    }
-                    continue
-                }
-                # Unquoted primitive (true, false, null, number)
-                start = i
-                while (i <= n && substr(s, i, 1) !~ /[ \t\r\n,\}\]:]/) i++
-                prim = substr(s, start, i - start)
-                if (prim !~ /^(true|false|null|-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?)$/) {
-                    print "INVALID"; exit 0
-                }
-                if (depth >= 1 && ctype[depth] == "{") {
-                    if (!seen_colon[depth]) { print "INVALID"; exit 0 }
-                    k = cur_key[depth]
-                    if (mode == "self-test" && depth == 1 && k == "ok") {
-                        ok_found = 1
-                        ok_val = (prim == "true") ? "TRUE" : "FALSE"
-                    } else if (mode == "decision") {
-                        is_target = (depth == 1 && (k == "decision" || k == "permissionDecision")) || (depth == 2 && cur_key[1] == "hookSpecificOutput" && k == "permissionDecision")
-                        if (is_target) {
-                            dec_conflict = 1
-                        }
-                    }
-                    seen_colon[depth] = 0
-                }
-            }
-
-            if (!done || depth != 0) { print "INVALID"; exit 0 }
+            skip_ws()
+            if (i > n || substr(s, i, 1) != "{") { print "INVALID"; exit 0 }
+            parse_object(1, "")
+            if (err) { print "INVALID"; exit 0 }
+            skip_ws()
+            if (i <= n) { print "INVALID"; exit 0 }
             if (mode == "self-test") {
                 print (ok_found && ok_val == "TRUE") ? "OK" : "FAIL"
             } else {
@@ -641,10 +758,18 @@ sync_plugin_assets() {
         fi
     fi
 
+    if [ -L "$PLUGIN_DIR" ]; then
+        die "Refusing to sync plugin assets into symlinked plugin directory: ${PLUGIN_DIR}"
+    fi
+    if [ -e "$PLUGIN_DIR" ] && [ ! -d "$PLUGIN_DIR" ]; then
+        die "Refusing to sync plugin assets: destination exists and is not a directory: ${PLUGIN_DIR}"
+    fi
+
     mkdir -p "$PLUGIN_DIR"
 
     for item in hooks.json plugin.json; do
         if [ -f "${src_root}/${item}" ]; then
+            rm -f "${PLUGIN_DIR}/${item}"
             cp -f "${src_root}/${item}" "${PLUGIN_DIR}/${item}" \
                 || die "Failed to sync plugin file: ${item}"
         fi
@@ -659,17 +784,30 @@ sync_plugin_assets() {
     done
 
     if [ -f "${src_root}/rules/AGENTS.md" ]; then
+        if [ -L "${PLUGIN_DIR}/rules" ]; then
+            die "Refusing to sync plugin assets into symlinked directory: ${PLUGIN_DIR}/rules"
+        fi
         mkdir -p "${PLUGIN_DIR}/rules"
+        rm -f "${PLUGIN_DIR}/rules/AGENTS.md"
         cp -f "${src_root}/rules/AGENTS.md" "${PLUGIN_DIR}/rules/AGENTS.md" \
             || die "Failed to sync plugin file: rules/AGENTS.md"
     fi
 }
 
+validate_prev_dir_safe() {
+    if [ -L "$PREV_DIR" ] || { [ -e "$PREV_DIR" ] && [ ! -d "$PREV_DIR" ]; }; then
+        die "Refusing to rotate rollback snapshot path: '${PREV_DIR}' exists and is not a real directory."
+    fi
+}
+
 snapshot_prev_known_good() {
+    local include_plugin="${1:-0}"
     local prev_new="${STAGING_DIR}/prev_new"
     local prev_old="${STAGING_DIR}/prev_old"
     local native_bin="${INSTALL_DIR}/fractalpus-native"
     local alias_bin="${INSTALL_DIR}/fractalpus"
+
+    validate_prev_dir_safe
 
     mkdir -p "$prev_new"
     HAD_PREV_BIN=0
@@ -695,19 +833,27 @@ snapshot_prev_known_good() {
         HAD_PREV_ALIAS_TYPE="file"
     fi
 
-    if [ -d "$PLUGIN_DIR" ]; then
-        cp -Rp "$PLUGIN_DIR" "${prev_new}/plugin" \
-            || die "Failed to snapshot existing plugin directory into .prev_known_good."
-        HAD_PREV_PLUGIN=1
+    if [ "$include_plugin" -eq 1 ]; then
+        if [ -L "$PLUGIN_DIR" ]; then
+            die "Refusing to snapshot symlinked plugin directory: ${PLUGIN_DIR}"
+        fi
+        if [ -e "$PLUGIN_DIR" ] && [ ! -d "$PLUGIN_DIR" ]; then
+            die "Refusing to snapshot non-directory plugin path: ${PLUGIN_DIR}"
+        fi
+        if [ -d "$PLUGIN_DIR" ]; then
+            cp -Rp "$PLUGIN_DIR" "${prev_new}/plugin" \
+                || die "Failed to snapshot existing plugin directory into .prev_known_good."
+            HAD_PREV_PLUGIN=1
+        fi
     fi
 
-    if [ -e "$PREV_DIR" ]; then
+    if [ -d "$PREV_DIR" ]; then
         mv "$PREV_DIR" "$prev_old" \
             || die "Failed to rotate existing .prev_known_good directory."
     fi
 
     if ! mv "$prev_new" "$PREV_DIR"; then
-        if [ -e "$prev_old" ]; then
+        if [ -d "$prev_old" ]; then
             mv "$prev_old" "$PREV_DIR" || true
         fi
         die "Failed to commit .prev_known_good snapshot."
@@ -760,67 +906,99 @@ restore_from_prev() {
     fi
 }
 
+flock_fd_nonblocking() {
+    local fd_num="$1"
+    local lock_file="$2"
+    local rc=0
+
+    if command -v flock >/dev/null 2>&1; then
+        if flock -n "$fd_num"; then
+            return 0
+        fi
+        return 1
+    fi
+
+    if command -v perl >/dev/null 2>&1; then
+        set +e
+        perl -e 'use Fcntl qw(:flock); open(my $fh, "+<&=", $ARGV[0]) or exit 2; flock($fh, LOCK_EX | LOCK_NB) or exit 1;' "$fd_num"
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ]; then
+            return 0
+        fi
+        if [ "$rc" -eq 1 ]; then
+            return 1
+        fi
+        die "OS-backed flock via perl failed on ${lock_file} (exit ${rc})."
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        set +e
+        python3 -c 'import errno, fcntl, sys
+fd = int(sys.argv[1])
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError as exc:
+    if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+        sys.exit(1)
+    sys.exit(2)
+' "$fd_num"
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ]; then
+            return 0
+        fi
+        if [ "$rc" -eq 1 ]; then
+            return 1
+        fi
+        die "OS-backed flock via python3 failed on ${lock_file} (exit ${rc})."
+    fi
+
+    die "Exclusive OS-backed file locking requires 'flock', 'perl', or 'python3'; refusing unlocked installation at ${lock_file}."
+}
+
 acquire_install_lock() {
     local lock_root="$1"
     mkdir -p "$lock_root"
     LOCK_FILE="${lock_root}/.fractalpus-install.lock"
-    LOCK_DIR="${lock_root}/.fractalpus-install.lock.d"
-    LOCK_MODE=""
-    LOCK_TOKEN="$$-$(date +%s 2>/dev/null || echo 0)-${RANDOM:-0}"
-
-    # Shared OS-backed flock lock (same path & flock protocol as native upgrade.blood).
-    if command -v flock >/dev/null 2>&1; then
-        exec 9>"$LOCK_FILE" || die "Failed to open exclusive lock file at ${LOCK_FILE}."
-        if flock -n 9; then
-            LOCK_MODE="flock"
-            LOCK_HELD=1
-            return 0
-        fi
-        exec 9>&- || true
-        die "Another Fractalpus installation/upgrade holds the exclusive lock at ${LOCK_FILE}."
+    if [ -L "$LOCK_FILE" ] || [ -d "$LOCK_FILE" ]; then
+        die "Refusing to use non-regular lock path: ${LOCK_FILE}"
     fi
-
-    # Fallback (macOS without flock): atomic mkdir with serialized rename-based stale reclamation
-    # and owner-token verification on release.
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        printf '%s\n' "$$" > "${LOCK_DIR}/pid"
-        printf '%s\n' "$LOCK_TOKEN" > "${LOCK_DIR}/token"
-        LOCK_MODE="mkdir"
+    exec 9<>"$LOCK_FILE" || die "Failed to open exclusive lock file at ${LOCK_FILE}."
+    if flock_fd_nonblocking 9 "$LOCK_FILE"; then
         LOCK_HELD=1
         return 0
     fi
+    exec 9>&- 2>/dev/null || true
+    die "Another Fractalpus installation/upgrade holds the exclusive lock at ${LOCK_FILE}."
+}
 
-    if [ -f "${LOCK_DIR}/pid" ]; then
-        local holder_pid
-        holder_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
-        if [ -n "$holder_pid" ] && ! kill -0 "$holder_pid" 2>/dev/null; then
-            local reclaim_dir="${LOCK_DIR}.reclaim.$$.${RANDOM:-0}"
-            if mv "$LOCK_DIR" "$reclaim_dir" 2>/dev/null; then
-                rm -rf "$reclaim_dir"
-                if mkdir "$LOCK_DIR" 2>/dev/null; then
-                    printf '%s\n' "$$" > "${LOCK_DIR}/pid"
-                    printf '%s\n' "$LOCK_TOKEN" > "${LOCK_DIR}/token"
-                    LOCK_MODE="mkdir"
-                    LOCK_HELD=1
-                    return 0
-                fi
-            fi
-        fi
+acquire_plugin_lock() {
+    local plugin_dir="$1"
+    local plugin_parent plugin_leaf
+    plugin_parent="$(dirname "$plugin_dir")"
+    plugin_leaf="$(basename "$plugin_dir")"
+    mkdir -p "$plugin_parent"
+    PLUGIN_LOCK_FILE="${plugin_parent}/.fractalpus-plugin-${plugin_leaf}.lock"
+    if [ -L "$PLUGIN_LOCK_FILE" ] || [ -d "$PLUGIN_LOCK_FILE" ]; then
+        die "Refusing to use non-regular plugin lock path: ${PLUGIN_LOCK_FILE}"
     fi
-    die "Another Fractalpus installation/upgrade holds the exclusive lock at ${LOCK_DIR}."
+    exec 8<>"$PLUGIN_LOCK_FILE" || die "Failed to open exclusive plugin lock file at ${PLUGIN_LOCK_FILE}."
+    if flock_fd_nonblocking 8 "$PLUGIN_LOCK_FILE"; then
+        PLUGIN_LOCK_HELD=1
+        return 0
+    fi
+    exec 8>&- 2>/dev/null || true
+    die "Another Fractalpus installation holds the exclusive plugin lock at ${PLUGIN_LOCK_FILE}."
 }
 
 release_install_lock() {
+    if [ "${PLUGIN_LOCK_HELD:-0}" -eq 1 ]; then
+        exec 8>&- 2>/dev/null || true
+        PLUGIN_LOCK_HELD=0
+    fi
     if [ "${LOCK_HELD:-0}" -eq 1 ]; then
-        if [ "${LOCK_MODE:-}" = "flock" ]; then
-            exec 9>&- 2>/dev/null || true
-        elif [ "${LOCK_MODE:-}" = "mkdir" ] && [ -n "${LOCK_DIR:-}" ] && [ -d "$LOCK_DIR" ]; then
-            local current_token
-            current_token="$(cat "${LOCK_DIR}/token" 2>/dev/null || true)"
-            if [ "$current_token" = "${LOCK_TOKEN:-}" ]; then
-                rm -rf "$LOCK_DIR"
-            fi
-        fi
+        exec 9>&- 2>/dev/null || true
         LOCK_HELD=0
     fi
 }
@@ -901,7 +1079,7 @@ main() {
 
     local install_root
     install_root="$(dirname "$INSTALL_DIR")"
-    PREV_DIR="${install_root}/.prev_known_good"
+    PREV_DIR="${INSTALL_DIR}/.prev_known_good"
 
     if [ -n "$BASE_URL" ]; then
         normalize_base_url "$BASE_URL"
@@ -1007,15 +1185,28 @@ main() {
     if [ -e "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR" ]; then
         die "Refusing to install: destination bin path exists and is not a directory: ${INSTALL_DIR}"
     fi
-    if [ -n "$staged_plugin" ] && { [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; } && [ ! -d "$PLUGIN_DIR" ]; then
-        die "Refusing to sync plugin assets: destination exists and is not a directory: ${PLUGIN_DIR}"
+    validate_prev_dir_safe
+    if [ -n "$staged_plugin" ]; then
+        if [ -L "$PLUGIN_DIR" ]; then
+            die "Refusing to sync plugin assets into symlinked plugin directory: ${PLUGIN_DIR}"
+        fi
+        if [ -e "$PLUGIN_DIR" ] && [ ! -d "$PLUGIN_DIR" ]; then
+            die "Refusing to sync plugin assets: destination exists and is not a directory: ${PLUGIN_DIR}"
+        fi
     fi
 
-    # Acquire shared exclusive installation lock (same path as native upgrade.blood)
+    # Acquire shared exclusive installation lock (same path & flock(2) protocol as native upgrade.blood)
     acquire_install_lock "$INSTALL_DIR"
+    if [ -n "$staged_plugin" ]; then
+        acquire_plugin_lock "$PLUGIN_DIR"
+    fi
 
-    # Snapshot previous known-good state
-    snapshot_prev_known_good
+    # Snapshot previous known-good state (isolated per destination bin dir; plugin included only when syncing)
+    if [ -n "$staged_plugin" ]; then
+        snapshot_prev_known_good 1
+    else
+        snapshot_prev_known_good 0
+    fi
 
     # Atomic swap + symlink + plugin sync + post-swap verification (rollback armed)
     PLUGIN_MUTATED=0
@@ -1032,11 +1223,15 @@ main() {
         log "Synced plugin assets into ${PLUGIN_DIR}."
     fi
 
-    # Post-swap verification
+    # Post-swap verification (strictly validate structured self-test JSON too)
+    local post_self_test_out
     "$native_bin" --version >/dev/null \
         || die "Post-swap verification failed: '${native_bin} --version' exited non-zero."
-    "$native_bin" self-test --json >/dev/null \
+    post_self_test_out="$("$native_bin" self-test --json)" \
         || die "Post-swap verification failed: '${native_bin} self-test --json' exited non-zero."
+    if ! is_self_test_ok_json "$post_self_test_out"; then
+        die "Post-swap verification failed: '${native_bin} self-test --json' did not report top-level boolean ok=true."
+    fi
     "$alias_bin" --version >/dev/null \
         || die "Post-swap verification failed: '${alias_bin} --version' exited non-zero."
 

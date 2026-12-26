@@ -279,6 +279,283 @@ function Invoke-ProcessCaptured {
     }
 }
 
+function ConvertFrom-StrictJson {
+    # Strict single-document RFC 8259 recursive-descent JSON parser (PS 5.1 & 7+ compatible).
+    # Rejects malformed JSON, trailing garbage, duplicate keys (case-sensitive after \uXXXX decoding),
+    # raw control characters, lone UTF-16 surrogates, and leading-zero numbers.
+    param([Parameter(Mandatory = $true)][string]$Text)
+
+    $state = [pscustomobject]@{
+        Text = $Text
+        Len  = $Text.Length
+        Pos  = 0
+    }
+
+    function Skip-StrictJsonWs {
+        param($S)
+        while ($S.Pos -lt $S.Len) {
+            $ch = $S.Text[$S.Pos]
+            if ($ch -eq ' ' -or $ch -eq "`t" -or $ch -eq "`r" -or $ch -eq "`n") {
+                $S.Pos++
+            } else {
+                break
+            }
+        }
+    }
+
+    function Read-StrictJsonHex4 {
+        param($S)
+        if (($S.Pos + 4) -gt $S.Len) {
+            throw 'Truncated Unicode escape in JSON string.'
+        }
+        $hex = $S.Text.Substring($S.Pos, 4)
+        if ($hex -notmatch '^[0-9a-fA-F]{4}$') {
+            throw ("Invalid Unicode escape '\u{0}' in JSON string." -f $hex)
+        }
+        $S.Pos += 4
+        return [Convert]::ToInt32($hex, 16)
+    }
+
+    function Read-StrictJsonString {
+        param($S)
+        if ($S.Pos -ge $S.Len -or $S.Text[$S.Pos] -ne '"') {
+            throw 'Expected JSON string.'
+        }
+        $S.Pos++
+        $sb = New-Object System.Text.StringBuilder
+        while ($S.Pos -lt $S.Len) {
+            $ch = $S.Text[$S.Pos]
+            $S.Pos++
+            if ($ch -eq '"') {
+                return $sb.ToString()
+            }
+            if ($ch -eq '\') {
+                if ($S.Pos -ge $S.Len) {
+                    throw 'Unterminated escape sequence in JSON string.'
+                }
+                $esc = $S.Text[$S.Pos]
+                $S.Pos++
+                switch ($esc) {
+                    '"'  { [void]$sb.Append('"') }
+                    '\'  { [void]$sb.Append('\') }
+                    '/'  { [void]$sb.Append('/') }
+                    'b'  { [void]$sb.Append([char]8) }
+                    'f'  { [void]$sb.Append([char]12) }
+                    'n'  { [void]$sb.Append("`n") }
+                    'r'  { [void]$sb.Append("`r") }
+                    't'  { [void]$sb.Append("`t") }
+                    'u'  {
+                        $code = Read-StrictJsonHex4 -S $S
+                        if ($code -ge 0xD800 -and $code -le 0xDBFF) {
+                            if (($S.Pos + 2) -gt $S.Len -or $S.Text.Substring($S.Pos, 2) -ne '\u') {
+                                throw 'Unpaired high surrogate in JSON string.'
+                            }
+                            $S.Pos += 2
+                            $low = Read-StrictJsonHex4 -S $S
+                            if ($low -lt 0xDC00 -or $low -gt 0xDFFF) {
+                                throw 'Invalid low surrogate in JSON string.'
+                            }
+                            [void]$sb.Append([char]$code)
+                            [void]$sb.Append([char]$low)
+                        } elseif ($code -ge 0xDC00 -and $code -le 0xDFFF) {
+                            throw 'Unpaired low surrogate in JSON string.'
+                        } else {
+                            [void]$sb.Append([char]$code)
+                        }
+                    }
+                    default { throw ("Invalid escape sequence '\{0}' in JSON string." -f $esc) }
+                }
+                continue
+            }
+            if ([int]$ch -lt 0x20) {
+                throw 'Unescaped control character in JSON string.'
+            }
+            [void]$sb.Append($ch)
+        }
+        throw 'Unterminated JSON string.'
+    }
+
+    function Read-StrictJsonNumber {
+        param($S)
+        $start = $S.Pos
+        if ($S.Pos -lt $S.Len -and $S.Text[$S.Pos] -eq '-') {
+            $S.Pos++
+        }
+        if ($S.Pos -ge $S.Len) {
+            throw 'Invalid JSON number.'
+        }
+        $ch = $S.Text[$S.Pos]
+        if ($ch -eq '0') {
+            $S.Pos++
+        } elseif ($ch -ge '1' -and $ch -le '9') {
+            $S.Pos++
+            while ($S.Pos -lt $S.Len -and $S.Text[$S.Pos] -ge '0' -and $S.Text[$S.Pos] -le '9') {
+                $S.Pos++
+            }
+        } else {
+            throw 'Invalid JSON number.'
+        }
+        if ($S.Pos -lt $S.Len -and $S.Text[$S.Pos] -eq '.') {
+            $S.Pos++
+            $fracDigits = 0
+            while ($S.Pos -lt $S.Len -and $S.Text[$S.Pos] -ge '0' -and $S.Text[$S.Pos] -le '9') {
+                $fracDigits++
+                $S.Pos++
+            }
+            if ($fracDigits -eq 0) {
+                throw 'Invalid fractional JSON number.'
+            }
+        }
+        if ($S.Pos -lt $S.Len -and ($S.Text[$S.Pos] -eq 'e' -or $S.Text[$S.Pos] -eq 'E')) {
+            $S.Pos++
+            if ($S.Pos -lt $S.Len -and ($S.Text[$S.Pos] -eq '+' -or $S.Text[$S.Pos] -eq '-')) {
+                $S.Pos++
+            }
+            $expDigits = 0
+            while ($S.Pos -lt $S.Len -and $S.Text[$S.Pos] -ge '0' -and $S.Text[$S.Pos] -le '9') {
+                $expDigits++
+                $S.Pos++
+            }
+            if ($expDigits -eq 0) {
+                throw 'Invalid exponent in JSON number.'
+            }
+        }
+        return [double]::Parse($S.Text.Substring($start, $S.Pos - $start), [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
+    function Read-StrictJsonValue {
+        param($S, [int]$Depth)
+        if ($Depth -gt 64) {
+            throw 'JSON nesting depth exceeded.'
+        }
+        Skip-StrictJsonWs -S $S
+        if ($S.Pos -ge $S.Len) {
+            throw 'Unexpected end of JSON input.'
+        }
+        $ch = $S.Text[$S.Pos]
+        if ($ch -eq '{') {
+            $S.Pos++
+            $dict = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
+            Skip-StrictJsonWs -S $S
+            if ($S.Pos -lt $S.Len -and $S.Text[$S.Pos] -eq '}') {
+                $S.Pos++
+                return ,$dict
+            }
+            while ($true) {
+                Skip-StrictJsonWs -S $S
+                $key = Read-StrictJsonString -S $S
+                if ($dict.ContainsKey($key)) {
+                    throw ("Duplicate JSON key '{0}'." -f $key)
+                }
+                Skip-StrictJsonWs -S $S
+                if ($S.Pos -ge $S.Len -or $S.Text[$S.Pos] -ne ':') {
+                    throw "Expected ':' after JSON object key."
+                }
+                $S.Pos++
+                $val = Read-StrictJsonValue -S $S -Depth ($Depth + 1)
+                $dict.Add($key, $val)
+                Skip-StrictJsonWs -S $S
+                if ($S.Pos -ge $S.Len) {
+                    throw 'Unterminated JSON object.'
+                }
+                $sep = $S.Text[$S.Pos]
+                if ($sep -eq ',') {
+                    $S.Pos++
+                    continue
+                }
+                if ($sep -eq '}') {
+                    $S.Pos++
+                    return ,$dict
+                }
+                throw ("Unexpected token '{0}' in JSON object." -f $sep)
+            }
+        }
+        if ($ch -eq '[') {
+            $S.Pos++
+            $list = New-Object 'System.Collections.Generic.List[object]'
+            Skip-StrictJsonWs -S $S
+            if ($S.Pos -lt $S.Len -and $S.Text[$S.Pos] -eq ']') {
+                $S.Pos++
+                return ,$list
+            }
+            while ($true) {
+                $elem = Read-StrictJsonValue -S $S -Depth ($Depth + 1)
+                $list.Add($elem)
+                Skip-StrictJsonWs -S $S
+                if ($S.Pos -ge $S.Len) {
+                    throw 'Unterminated JSON array.'
+                }
+                $sep = $S.Text[$S.Pos]
+                if ($sep -eq ',') {
+                    $S.Pos++
+                    continue
+                }
+                if ($sep -eq ']') {
+                    $S.Pos++
+                    return ,$list
+                }
+                throw ("Unexpected token '{0}' in JSON array." -f $sep)
+            }
+        }
+        if ($ch -eq '"') {
+            return (Read-StrictJsonString -S $S)
+        }
+        if ($ch -eq 't') {
+            if (($S.Pos + 4) -le $S.Len -and $S.Text.Substring($S.Pos, 4) -eq 'true') {
+                $S.Pos += 4
+                return $true
+            }
+            throw 'Invalid JSON literal.'
+        }
+        if ($ch -eq 'f') {
+            if (($S.Pos + 5) -le $S.Len -and $S.Text.Substring($S.Pos, 5) -eq 'false') {
+                $S.Pos += 5
+                return $false
+            }
+            throw 'Invalid JSON literal.'
+        }
+        if ($ch -eq 'n') {
+            if (($S.Pos + 4) -le $S.Len -and $S.Text.Substring($S.Pos, 4) -eq 'null') {
+                $S.Pos += 4
+                return $null
+            }
+            throw 'Invalid JSON literal.'
+        }
+        if ($ch -eq '-' -or ($ch -ge '0' -and $ch -le '9')) {
+            return (Read-StrictJsonNumber -S $S)
+        }
+        throw ("Unexpected character '{0}' in JSON input." -f $ch)
+    }
+
+    Skip-StrictJsonWs -S $state
+    $root = Read-StrictJsonValue -S $state -Depth 0
+    Skip-StrictJsonWs -S $state
+    if ($state.Pos -lt $state.Len) {
+        throw 'Trailing non-whitespace characters after JSON document.'
+    }
+    return ,$root
+}
+
+function Test-SelfTestOkJson {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $false
+    }
+    try {
+        $obj = ConvertFrom-StrictJson -Text $Text
+    } catch {
+        return $false
+    }
+    if (-not ($obj -is [System.Collections.Generic.Dictionary[string,object]])) {
+        return $false
+    }
+    if (-not $obj.ContainsKey('ok')) {
+        return $false
+    }
+    $okVal = $obj['ok']
+    return ($okVal -is [bool]) -and ($okVal -eq $true)
+}
+
 function Get-HookDecision {
     param([string]$Text)
     $result = @{
@@ -292,38 +569,37 @@ function Get-HookDecision {
     }
     $obj = $null
     try {
-        $obj = $Text.Trim() | ConvertFrom-Json
+        $obj = ConvertFrom-StrictJson -Text $Text
     } catch {
         return $result
     }
-    if ($null -eq $obj -or -not ($obj -is [pscustomobject])) {
+    if (-not ($obj -is [System.Collections.Generic.Dictionary[string,object]])) {
         return $result
     }
     $result.ValidJson = $true
 
-    $propNames = @($obj.PSObject.Properties | ForEach-Object { $_.Name })
     $decisions = New-Object 'System.Collections.Generic.List[string]'
-    if ($propNames -contains 'decision' -and $null -ne $obj.decision) {
-        if (-not ($obj.decision -is [string])) { return $result }
-        $decisions.Add($obj.decision.Trim().ToLowerInvariant())
+    if ($obj.ContainsKey('decision')) {
+        $v = $obj['decision']
+        if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v)) { return $result }
+        $decisions.Add($v.Trim().ToLowerInvariant())
     }
-    if ($propNames -contains 'permissionDecision' -and $null -ne $obj.permissionDecision) {
-        if (-not ($obj.permissionDecision -is [string])) { return $result }
-        $decisions.Add($obj.permissionDecision.Trim().ToLowerInvariant())
+    if ($obj.ContainsKey('permissionDecision')) {
+        $v = $obj['permissionDecision']
+        if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v)) { return $result }
+        $decisions.Add($v.Trim().ToLowerInvariant())
     }
-    if ($propNames -contains 'hookSpecificOutput' -and ($obj.hookSpecificOutput -is [pscustomobject])) {
-        $nestedProps = @($obj.hookSpecificOutput.PSObject.Properties | ForEach-Object { $_.Name })
-        if ($nestedProps -contains 'permissionDecision' -and $null -ne $obj.hookSpecificOutput.permissionDecision) {
-            if (-not ($obj.hookSpecificOutput.permissionDecision -is [string])) { return $result }
-            $decisions.Add($obj.hookSpecificOutput.permissionDecision.Trim().ToLowerInvariant())
+    if ($obj.ContainsKey('hookSpecificOutput')) {
+        $hso = $obj['hookSpecificOutput']
+        if ($hso -is [System.Collections.Generic.Dictionary[string,object]] -and $hso.ContainsKey('permissionDecision')) {
+            $v = $hso['permissionDecision']
+            if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v)) { return $result }
+            $decisions.Add($v.Trim().ToLowerInvariant())
         }
     }
 
     if ($decisions.Count -gt 0) {
         $first = $decisions[0]
-        if ([string]::IsNullOrWhiteSpace($first)) {
-            return $result
-        }
         foreach ($d in $decisions) {
             if ($d -ne $first) {
                 return $result
@@ -354,20 +630,13 @@ function Invoke-SafetyCanary {
 function Test-PreActivationCanary {
     param([Parameter(Mandatory = $true)][string]$StagedBinary)
 
-    # Layer 1: self-test --json must exit 0 and emit a JSON object with top-level boolean ok=true.
+    # Layer 1: self-test --json must exit 0 and emit a strict JSON object with top-level boolean ok=true.
     $selfTest = Invoke-ProcessCaptured -FilePath $StagedBinary -Arguments @('self-test', '--json')
     if ($selfTest.ExitCode -ne 0) {
         throw ("Pre-activation canary failed: 'self-test --json' exited with code {0}. StdErr: {1}" -f $selfTest.ExitCode, $selfTest.StdErr.Trim())
     }
-    $selfTestObj = $null
-    try {
-        $selfTestObj = $selfTest.StdOut.Trim() | ConvertFrom-Json
-    } catch {
-        throw ("Pre-activation canary failed: 'self-test --json' did not emit valid JSON. StdOut: {0}" -f $selfTest.StdOut.Trim())
-    }
-    $hasTopOk = ($null -ne $selfTestObj) -and ($selfTestObj -is [pscustomobject]) -and (@($selfTestObj.PSObject.Properties | ForEach-Object { $_.Name }) -contains 'ok')
-    if (-not $hasTopOk -or -not ($selfTestObj.ok -is [bool]) -or $selfTestObj.ok -ne $true) {
-        throw ("Pre-activation canary failed: 'self-test --json' did not report top-level boolean ok=true. StdOut: {0}" -f $selfTest.StdOut.Trim())
+    if (-not (Test-SelfTestOkJson -Text $selfTest.StdOut)) {
+        throw ("Pre-activation canary failed: 'self-test --json' did not report strict top-level boolean ok=true. StdOut: {0}" -f $selfTest.StdOut.Trim())
     }
 
     # Layer 2: Benign payload must exit 0 and emit an explicit structured allow decision.
@@ -549,18 +818,38 @@ function New-BinaryAlias {
     }
 }
 
+function Assert-RealDirectoryOrMissing {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Role
+    )
+    $existing = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {
+        $isReparse = (($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+        if ((-not $existing.PSIsContainer) -or $isReparse) {
+            throw ("Refusing to use {0} path: '{1}' exists and is not a real directory." -f $Role, $Path)
+        }
+    }
+}
+
 function New-RollbackSnapshot {
     param(
-        [Parameter(Mandatory = $true)][string]$InstallRoot,
+        [Parameter(Mandatory = $true)][string]$SnapshotParent,
         [Parameter(Mandatory = $true)][string]$LiveBinary,
         [Parameter(Mandatory = $true)][string]$AliasBinary,
-        [Parameter(Mandatory = $true)][string]$TargetPluginDir
+        [Parameter(Mandatory = $true)][string]$TargetPluginDir,
+        [Parameter(Mandatory = $true)][bool]$IncludePlugin
     )
-    $prevDir = Join-Path $InstallRoot '.prev_known_good'
-    $tmpPrev = Join-Path $InstallRoot ('.prev_known_good.tmp.' + [guid]::NewGuid().ToString('N'))
+    $prevDir = Join-Path $SnapshotParent '.prev_known_good'
+    Assert-RealDirectoryOrMissing -Path $prevDir -Role 'rollback snapshot'
+    if ($IncludePlugin) {
+        Assert-RealDirectoryOrMissing -Path $TargetPluginDir -Role 'plugin destination'
+    }
+
+    $tmpPrev = Join-Path $SnapshotParent ('.prev_known_good.tmp.' + [guid]::NewGuid().ToString('N'))
     $hasPrevBin = Test-Path -LiteralPath $LiveBinary -PathType Leaf
     $hasPrevAlias = Test-Path -LiteralPath $AliasBinary -PathType Leaf
-    $hasPrevPlugin = Test-Path -LiteralPath $TargetPluginDir -PathType Container
+    $hasPrevPlugin = $IncludePlugin -and (Test-Path -LiteralPath $TargetPluginDir -PathType Container)
 
     try {
         [void](New-Item -ItemType Directory -Path $tmpPrev -Force)
@@ -586,12 +875,17 @@ function New-RollbackSnapshot {
         [System.IO.File]::WriteAllText((Join-Path $tmpPrev 'manifest.json'), $manifest, [System.Text.Encoding]::UTF8)
 
         $prevOld = $null
-        if (Test-Path -LiteralPath $prevDir) {
+        $existingPrev = Get-Item -LiteralPath $prevDir -Force -ErrorAction SilentlyContinue
+        if ($null -ne $existingPrev) {
+            $isReparse = (($existingPrev.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+            if ((-not $existingPrev.PSIsContainer) -or $isReparse) {
+                throw ("Refusing to rotate rollback snapshot path: '{0}' exists and is not a real directory." -f $prevDir)
+            }
             $prevOld = $prevDir + '.old.' + [guid]::NewGuid().ToString('N')
             Move-Item -LiteralPath $prevDir -Destination $prevOld -Force
         }
         Move-Item -LiteralPath $tmpPrev -Destination $prevDir -Force
-        if ($null -ne $prevOld -and (Test-Path -LiteralPath $prevOld)) {
+        if ($null -ne $prevOld -and (Test-Path -LiteralPath $prevOld -PathType Container)) {
             Remove-Item -LiteralPath $prevOld -Recurse -Force
         }
         return @{
@@ -840,7 +1134,7 @@ $binUrl = Join-BaseUrl -Base $assetBaseUrl -RelativePath $binAsset
 $pluginUrl = if ($null -ne $pluginAsset) { Join-BaseUrl -Base $assetBaseUrl -RelativePath $pluginAsset } else { '' }
 $liveBin = Join-Path $resolvedInstallDir 'fractalpus-native.exe'
 $aliasBin = Join-Path $resolvedInstallDir 'fractalpus.exe'
-$prevDir = Join-Path $installRoot '.prev_known_good'
+$prevDir = Join-Path $resolvedInstallDir '.prev_known_good'
 
 if ($DryRun) {
     Write-Output 'Fractalpus Installer (DryRun)'
@@ -864,13 +1158,15 @@ $stagingRoot = Join-Path $installRoot '.staging'
 $stagingDir = Join-Path $stagingRoot ("$PID-" + [guid]::NewGuid().ToString('N'))
 $lockPath = Join-Path $resolvedInstallDir '.fractalpus-install.lock'
 $installLock = $null
+$pluginLock = $null
 
 try {
     if (Test-Path -LiteralPath $resolvedInstallDir -PathType Leaf) {
         throw ("Refusing to install: destination bin path exists and is a regular file: '{0}'." -f $resolvedInstallDir)
     }
-    if (($null -ne $pluginAsset) -and (Test-Path -LiteralPath $resolvedPluginDir -PathType Leaf)) {
-        throw ("Refusing to sync plugin assets: destination exists and is a regular file: '{0}'." -f $resolvedPluginDir)
+    Assert-RealDirectoryOrMissing -Path $prevDir -Role 'rollback snapshot'
+    if ($null -ne $pluginAsset) {
+        Assert-RealDirectoryOrMissing -Path $resolvedPluginDir -Role 'plugin destination'
     }
     [void](New-Item -ItemType Directory -Path $stagingDir -Force)
 
@@ -908,8 +1204,25 @@ try {
         throw ("Another Fractalpus installation/upgrade holds the exclusive lock '{0}': {1}" -f $lockPath, $_.Exception.Message)
     }
 
-    # Capture rollback snapshot of existing live binary, alias, and plugin dir.
-    $snapshot = New-RollbackSnapshot -InstallRoot $installRoot -LiveBinary $liveBin -AliasBinary $aliasBin -TargetPluginDir $resolvedPluginDir
+    if ($null -ne $pluginSourceRoot) {
+        $pluginParent = Split-Path -Path $resolvedPluginDir -Parent
+        $pluginLeaf = Split-Path -Path $resolvedPluginDir -Leaf
+        if ([string]::IsNullOrWhiteSpace($pluginParent) -or [string]::IsNullOrWhiteSpace($pluginLeaf)) {
+            throw ("PluginDir '{0}' must have a parent directory for exclusive locking." -f $resolvedPluginDir)
+        }
+        if (-not (Test-Path -LiteralPath $pluginParent)) {
+            [void](New-Item -ItemType Directory -Path $pluginParent -Force)
+        }
+        $pluginLockPath = Join-Path $pluginParent ('.fractalpus-plugin-' + $pluginLeaf + '.lock')
+        try {
+            $pluginLock = [System.IO.File]::Open($pluginLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        } catch {
+            throw ("Another Fractalpus installation holds the exclusive plugin lock '{0}': {1}" -f $pluginLockPath, $_.Exception.Message)
+        }
+    }
+
+    # Capture per-destination rollback snapshot of existing live binary, alias, and (if syncing) plugin dir.
+    $snapshot = New-RollbackSnapshot -SnapshotParent $resolvedInstallDir -LiveBinary $liveBin -AliasBinary $aliasBin -TargetPluginDir $resolvedPluginDir -IncludePlugin ($null -ne $pluginSourceRoot)
 
     # Atomic A/B swap + alias + plugin sync + post-swap verify with automatic rollback on any failure.
     $binarySwapped = $false
@@ -950,14 +1263,12 @@ try {
         $aliasSwapped = $true
 
         if ($null -ne $pluginSourceRoot) {
-            if (Test-Path -LiteralPath $resolvedPluginDir -PathType Leaf) {
-                throw ("Refusing to sync plugin assets: destination exists and is a regular file: '{0}'." -f $resolvedPluginDir)
-            }
+            Assert-RealDirectoryOrMissing -Path $resolvedPluginDir -Role 'plugin destination'
             $pluginSwapped = $true
             Sync-PluginAssets -SourceRoot $pluginSourceRoot -TargetPluginDir $resolvedPluginDir
         }
 
-        # Post-swap verification: --version and self-test --json on fractalpus-native.exe, plus --version on alias fractalpus.exe.
+        # Post-swap verification: --version and strict self-test --json on fractalpus-native.exe, plus --version on alias fractalpus.exe.
         $verRes = Invoke-ProcessCaptured -FilePath $liveBin -Arguments @('--version')
         if ($verRes.ExitCode -ne 0) {
             throw ("Post-swap verification failed: '{0} --version' exited with code {1}. StdErr: {2}" -f $liveBin, $verRes.ExitCode, $verRes.StdErr.Trim())
@@ -965,6 +1276,9 @@ try {
         $postSelfTest = Invoke-ProcessCaptured -FilePath $liveBin -Arguments @('self-test', '--json')
         if ($postSelfTest.ExitCode -ne 0) {
             throw ("Post-swap verification failed: '{0} self-test --json' exited with code {1}. StdErr: {2}" -f $liveBin, $postSelfTest.ExitCode, $postSelfTest.StdErr.Trim())
+        }
+        if (-not (Test-SelfTestOkJson -Text $postSelfTest.StdOut)) {
+            throw ("Post-swap verification failed: '{0} self-test --json' did not report strict top-level boolean ok=true. StdOut: {1}" -f $liveBin, $postSelfTest.StdOut.Trim())
         }
         $aliasVerRes = Invoke-ProcessCaptured -FilePath $aliasBin -Arguments @('--version')
         if ($aliasVerRes.ExitCode -ne 0) {
@@ -992,9 +1306,11 @@ try {
         Write-Output ("Synced plugin assets to {0}" -f $resolvedPluginDir)
     }
 } finally {
+    if ($null -ne $pluginLock) {
+        try { $pluginLock.Dispose() } catch { }
+    }
     if ($null -ne $installLock) {
         try { $installLock.Dispose() } catch { }
-        try { Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue } catch { }
     }
     if (Test-Path -LiteralPath $stagingDir) {
         try { Remove-Item -LiteralPath $stagingDir -Recurse -Force } catch { }

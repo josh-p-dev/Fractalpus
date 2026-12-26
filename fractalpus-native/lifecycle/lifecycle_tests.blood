@@ -108,10 +108,30 @@ priv layer TestContentCrypto(expected_content: str, good_sha: str, bad_sha: str)
     }
 }
 
-/// Process layer that fails if invoked when no process should be spawned (for live HTTP rejection test).
+/// Strict process guard that returns exit 0 with sentinel stdout if ANY process is spawned.
+/// Used to prove `ExternalHttps.Live` refuses `http://` BEFORE invoking `Process.run` (zero TDD_THEATER).
+priv layer ForbidAllProcess: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0u8 },
+            stdout: "LEAKED_TO_PROCESS",
+            stderr: "",
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    fn pid() -> u32 { 4241u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+/// Process layer verifying curl is only invoked for https:// URLs and enforces --proto =https.
 priv layer RecordingHttpsProcess: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        // Verify curl is only invoked for https:// URLs and always enforces --proto =https.
         let saw_proto_https = false
         let saw_https_url = false
         let n = cmd.args.len()
@@ -126,8 +146,11 @@ priv layer RecordingHttpsProcess: std.sys.Process {
                 saw_https_url = true
             }
             if cmd.args[i].starts_with("http://") {
-                // Must NEVER reach Process.run_status for http://
-                fail std.sys.io(std.sys.IoKind.Invalid, "http_url_leaked_to_process")
+                return std.sys.Output {
+                    status: std.sys.Exit.Code { code: 0u8 },
+                    stdout: "HTTP_URL_LEAKED_TO_PROCESS",
+                    stderr: "",
+                }
             }
             continue(i + 1u64)
         }
@@ -708,42 +731,56 @@ test "cli_dispatch_version_help_selftest_and_unknown" {
 }
 
 // ============================================================================
-// 12. Live transport layer HTTP rejection with recording Process provider
+// 12. Live transport layer HTTP rejection (zero Process calls + exact refusal)
 // ============================================================================
 
 test "external_https_live_rejects_http_and_enforces_https_flags" {
+    // Under ForbidAllProcess, any accidental Process.run call would succeed with exit 0
+    // ("LEAKED_TO_PROCESS") instead of raising NetworkError — eliminating TDD_THEATER.
+    provide { ForbidAllProcess } {
+        provide { ExternalHttps.Live } {
+            let get_refusal = ""
+            try {
+                let _t = ExternalHttps.get_text("http://insecure.example.com/SHA256SUMS.txt")?
+            } catch {
+                LifecycleError.NetworkError { msg, .. } => {
+                    get_refusal = msg
+                },
+                LifecycleError.IoError { .. }
+                | LifecycleError.CryptoError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => {
+                    get_refusal = "wrong_error"
+                },
+            }
+            assert get_refusal == "refused non-HTTPS URL"
+
+            let dl_refusal = ""
+            try {
+                let _n = ExternalHttps.download_file("http://insecure.example.com/SHA256SUMS.txt", "out.bin")?
+            } catch {
+                LifecycleError.NetworkError { msg, .. } => {
+                    dl_refusal = msg
+                },
+                LifecycleError.IoError { .. }
+                | LifecycleError.CryptoError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => {
+                    dl_refusal = "wrong_error"
+                },
+            }
+            assert dl_refusal == "refused non-HTTPS URL"
+        }
+    }
+
     provide { RecordingHttpsProcess } {
         provide { ExternalHttps.Live } {
-            let get_rejected = try {
-                let _t = ExternalHttps.get_text("http://insecure.example.com/SHA256SUMS.txt")?
-                false
-            } catch {
-                LifecycleError.NetworkError { .. } => true,
-                LifecycleError.IoError { .. }
-                | LifecycleError.CryptoError { .. }
-                | LifecycleError.IntegrityMismatch { .. }
-                | LifecycleError.CanaryFailed { .. }
-                | LifecycleError.RollbackFailed { .. }
-                | LifecycleError.InvalidArgs { .. }
-                | LifecycleError.ConfigError { .. } => false,
-            }
-            assert get_rejected
-
-            let dl_rejected = try {
-                let _n = ExternalHttps.download_file("http://insecure.example.com/SHA256SUMS.txt", "out.bin")?
-                false
-            } catch {
-                LifecycleError.NetworkError { .. } => true,
-                LifecycleError.IoError { .. }
-                | LifecycleError.CryptoError { .. }
-                | LifecycleError.IntegrityMismatch { .. }
-                | LifecycleError.CanaryFailed { .. }
-                | LifecycleError.RollbackFailed { .. }
-                | LifecycleError.InvalidArgs { .. }
-                | LifecycleError.ConfigError { .. } => false,
-            }
-            assert dl_rejected
-
             let ok_body = ExternalHttps.get_text("https://secure.example.com/SHA256SUMS.txt")?
             assert ok_body == "live-https-ok"
         }
@@ -865,4 +902,263 @@ test "hook_validator_rejects_echo_and_normalizes_versions" {
     // Version normalization equates CLI version banner and v-prefixed release tag.
     assert normalize_version_token("fractalpus-native 0.2.0 (blood-native)") == "0.2.0"
     assert normalize_version_token("v0.2.0") == "0.2.0"
+
+    // P2 #1: Python hook validation checks ONLY the actual script operand (not trailing args).
+    provide { std.sys.Random.Fixed } {
+        let misleading_py = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"python other.py pre_tool_use_dispatcher.py\"}]}}"
+        assert validate_hooks_json_wiring(misleading_py) == HooksWiringStatus.Unwired
+
+        let real_py = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"python -B -I hooks/pre_tool_use_dispatcher.py\"}]}}"
+        assert validate_hooks_json_wiring(real_py) == HooksWiringStatus.Wired
+
+        // P2 #3: Duplicate checksum filenames in SHA256SUMS.txt fail closed.
+        let dup_sums = "${TEST_SHA_GOOD}  ${CANONICAL_WIN_ASSET}\n${TEST_SHA_POISON}  ${CANONICAL_WIN_ASSET}\n"
+        let parsed_dups = parse_sha256sums(dup_sums)?
+        assert parsed_dups.get_view_str(CANONICAL_WIN_ASSET).is_none()
+    }
+}
+
+// ============================================================================
+// 16. P1 #1 & P1 #3: Regular-file .prev_known_good guard & shared lock sentinel
+// ============================================================================
+
+test "upgrade_protects_regular_file_prev_known_good_and_locks_canonical_sentinel" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("install_dir")?
+        t_write_text("install_dir/fractalpus-native.exe", "LIVE_V1")?
+        t_write_text("install_dir/.prev_known_good", "UNRELATED_USER_REGULAR_FILE")?
+
+        let sums = "${TEST_SHA_GOOD}  ${CANONICAL_WIN_ASSET}\n"
+        let https_map = t_make_https_map_for_asset(CANONICAL_WIN_ASSET, sums, "NEW_V2")?
+        let empty_fails: Vec<str> = []
+
+        // P1 #1: Regular file at .prev_known_good must fail closed without destroying it or live binary.
+        provide {
+            PlatformProvider.Fixed(t_win_target()),
+            ExternalHttps.Mock(https_map.clone()),
+            TestContentCrypto("NEW_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
+            CanaryRunner.Fixed(true, empty_fails, true, "v0.1.0"),
+        } {
+            let blocked_prev = try {
+                let _r = run_upgrade(t_upgrade_opts(false, false))?
+                false
+            } catch {
+                LifecycleError.IoError { .. } => true,
+                LifecycleError.CryptoError { .. }
+                | LifecycleError.NetworkError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => false,
+            }
+            assert blocked_prev
+        }
+        assert t_read_text("install_dir/.prev_known_good")? == "UNRELATED_USER_REGULAR_FILE"
+        assert t_read_text("install_dir/fractalpus-native.exe")? == "LIVE_V1"
+
+        // Remove unrelated file and verify P1 #3: canonical sentinel `<install_dir>/.fractalpus-install.lock`
+        // blocks concurrent upgrade activation cleanly!
+        std.sys.Fs.remove("install_dir/.prev_known_good")?
+        let held = std.sys.Fs.lock_path("install_dir/fractalpus-install", .Exclusive)?
+        assert t_exists("install_dir/.fractalpus-install.lock")
+
+        let contended = false
+        provide {
+            PlatformProvider.Fixed(t_win_target()),
+            ExternalHttps.Mock(https_map.clone()),
+            TestContentCrypto("NEW_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
+            CanaryRunner.Fixed(true, empty_fails, true, "v0.1.0"),
+        } {
+            contended = try {
+                let _r = run_upgrade(t_upgrade_opts(false, false))?
+                false
+            } catch {
+                LifecycleError.IoError { .. } => true,
+                LifecycleError.CryptoError { .. }
+                | LifecycleError.NetworkError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => false,
+            }
+        }
+        std.sys.Fs.Lock.release(move held)
+        assert contended
+        assert t_read_text("install_dir/fractalpus-native.exe")? == "LIVE_V1"
+
+        provide {
+            PlatformProvider.Fixed(t_win_target()),
+            ExternalHttps.Mock(https_map),
+            TestContentCrypto("NEW_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
+            CanaryRunner.Fixed(true, empty_fails, true, "v0.1.0"),
+        } {
+            let rep = run_upgrade(t_upgrade_opts(false, false))?
+            assert rep.ok
+            assert rep.swapped
+        }
+        assert t_read_text("install_dir/fractalpus-native.exe")? == "NEW_V2"
+    }
+}
+
+// ============================================================================
+// 17. P1 #6: Strict canary JSON parsers fail closed on all Astra counterexamples
+// ============================================================================
+
+test "canary_parsers_fail_closed_on_duplicates_escapes_malformed_and_conflicts" {
+    provide { std.sys.Random.Fixed } {
+        // Malformed JSON & duplicate ok keys must fail closed.
+        assert !parse_self_test_ok_json("{\"ok\":true,\"x\":}")
+        assert !parse_self_test_ok_json("{\"ok\":false,\"ok\":true}")
+        assert !parse_self_test_ok_json("{\"\\u006fk\":false,\"ok\":true}")
+        assert !parse_self_test_ok_json("{\"ok\":true}{\"ok\":false}")
+        assert !parse_self_test_ok_json("{\"ok\":\"true\"}")
+        assert parse_self_test_ok_json("{\"ok\":true,\"checks\":3}")
+
+        // Conflicting top-level + nested decisions, Unicode-escaped keys, and duplicate keys must fail closed.
+        assert parse_hook_decision_json("{\"decision\":\"deny\",\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}") == ""
+        assert parse_hook_decision_json("{\"decision\":\"deny\",\"permission\\u0044ecision\":\"allow\"}") == ""
+        assert parse_hook_decision_json("{\"decision\":\"allow\",\"decision\":\"deny\"}") == ""
+        assert parse_hook_decision_json("{\"decision\":null,\"permissionDecision\":\"allow\"}") == ""
+        assert parse_hook_decision_json("{\"decision\":\"deny\",\"x\":}") == ""
+
+        // Unanimous agreeing fields succeed.
+        assert parse_hook_decision_json("{\"decision\":\"deny\",\"permissionDecision\":\"deny\",\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}") == "deny"
+        assert parse_hook_decision_json("{\"decision\":\"allow\",\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}") == "allow"
+    }
+}
+
+// ============================================================================
+// 18. P1 #7: Layered banned_models policy (replace, merge, unban, per-tier allow)
+// ============================================================================
+
+test "doctor_layered_banned_models_replace_unban_and_resolution_order" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, DiskSpace.Fixed(6_000_000_000u64) } {
+        // Case A (Astra counterexample): Root has allow_overrides=["gemini-4-neon-high"];
+        // .ops/fractalpus.json sets l1="gemini-4-neon-high";
+        // .ops/fractalpus.local.json uses mode="replace" banning child_only "neon-high" (dropping root allow_overrides).
+        // Doctor MUST resolve all policy layers first and FAIL on l1="gemini-4-neon-high"!
+        t_seed_healthy_repo("pol_replace")?
+        t_write_text(
+            "pol_replace/fractalpus.config.json",
+            "{\"models\":{\"l0\":\"gemini-4-neon-xhigh\",\"l1\":\"gemini-4-neon-high\"},\"banned_models\":{\"universal_substrings\":[\"claude\"],\"child_only_substrings\":[\"carbon\"],\"allow_overrides\":[\"gemini-4-neon-high\"]}}\n",
+        )?
+        t_write_text(
+            "pol_replace/.ops/fractalpus.json",
+            "{\"models\":{\"l1\":\"gemini-4-neon-high\"}}\n",
+        )?
+        t_write_text(
+            "pol_replace/.ops/fractalpus.local.json",
+            "{\"banned_models\":{\"mode\":\"replace\",\"universal_substrings\":[\"claude\"],\"child_only_substrings\":[\"neon-high\"]}}\n",
+        )?
+        let rep_a = run_doctor(DoctorOptions {
+            repo_root: "pol_replace",
+            fix: false,
+            strict: false,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert !rep_a.ok
+        let .Some(chk_a) = t_find_check(rep_a.checks, "config_banned_models") else {
+            assert false
+            return
+        }
+        assert chk_a.status == "fail"
+        assert chk_a.detail.contains("l1=gemini-4-neon-high")
+
+        // Case B: Same replace policy, but .ops/fractalpus.json overrides l1 to allowed gemini-4-neon-medium -> PASS!
+        t_write_text(
+            "pol_replace/.ops/fractalpus.json",
+            "{\"models\":{\"l1\":\"gemini-4-neon-medium\"}}\n",
+        )?
+        let rep_b = run_doctor(DoctorOptions {
+            repo_root: "pol_replace",
+            fix: false,
+            strict: false,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert rep_b.ok
+
+        // Case C: child_only_unban_substrings unbans child-only "neon-xhigh" without unbanning universal "claude".
+        t_seed_healthy_repo("pol_unban")?
+        t_write_text(
+            "pol_unban/fractalpus.config.json",
+            "{\"banned_models\":{\"universal_substrings\":[\"claude\"],\"child_only_substrings\":[\"carbon\",\"neon-xhigh\"]}}\n",
+        )?
+        t_write_text(
+            "pol_unban/.ops/fractalpus.json",
+            "{\"banned_models\":{\"mode\":\"merge\",\"child_only_unban_substrings\":[\"neon-xhigh\",\"claude\"]},\"models\":{\"l1\":\"gemini-4-neon-xhigh\"}}\n",
+        )?
+        let rep_c1 = run_doctor(DoctorOptions {
+            repo_root: "pol_unban",
+            fix: false,
+            strict: false,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert rep_c1.ok
+
+        // Still fails if l1 uses universally banned "claude" even though it was listed in child_only_unban_substrings!
+        t_write_text(
+            "pol_unban/.ops/fractalpus.local.json",
+            "{\"models\":{\"l1\":\"claude-test\"}}\n",
+        )?
+        let rep_c2 = run_doctor(DoctorOptions {
+            repo_root: "pol_unban",
+            fix: false,
+            strict: false,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert !rep_c2.ok
+
+        // Case D: universal unban_substrings removes "claude" from universal bans -> PASS!
+        t_write_text(
+            "pol_unban/.ops/fractalpus.local.json",
+            "{\"banned_models\":{\"mode\":\"merge\",\"unban_substrings\":[\"claude\"]},\"models\":{\"l1\":\"claude-test\"}}\n",
+        )?
+        let rep_d = run_doctor(DoctorOptions {
+            repo_root: "pol_unban",
+            fix: false,
+            strict: false,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert rep_d.ok
+
+        // Case E: Per-tier allow_overrides object allows l1 only, still rejects l2.
+        t_seed_healthy_repo("pol_tier_allow")?
+        t_write_text(
+            "pol_tier_allow/.ops/fractalpus.json",
+            "{\"banned_models\":{\"mode\":\"merge\",\"allow_overrides\":{\"l1\":[\"gemini-4-carbon-high\"]}},\"models\":{\"l1\":\"gemini-4-carbon-high\",\"l2\":\"gemini-4-carbon-high\"}}\n",
+        )?
+        let rep_e = run_doctor(DoctorOptions {
+            repo_root: "pol_tier_allow",
+            fix: false,
+            strict: false,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert !rep_e.ok
+        let .Some(chk_e) = t_find_check(rep_e.checks, "config_banned_models") else {
+            assert false
+            return
+        }
+        assert chk_e.detail.contains("l2=gemini-4-carbon-high")
+        assert !chk_e.detail.contains("l1=gemini-4-carbon-high")
+    }
 }

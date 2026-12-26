@@ -143,44 +143,11 @@ priv fn doc_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str 
     }
 }
 
-priv fn doc_collect_strings_recursive(v: std.json.Value, mut out: Vec<str>) {
-    if v.as_str_view() is .Some(sv) {
-        let s = sv.trim()
-        if !s.is_empty() {
-            out.push(move s)
-        }
-        return
-    }
-    if v.is_array() {
-        let alen = v.len()
-        loop (i: u64 = 0) {
-            if i >= alen {
-                break
-            }
-            if v.at_view(i) is .Some(item) {
-                doc_collect_strings_recursive(item, mut out)
-            }
-            continue(i + 1)
-        }
-        return
-    }
-    if v.is_object() {
-        match v {
-            .Object { keys, values } => {
-                let n = values.len()
-                loop (i: u64 = 0) {
-                    if i >= n {
-                        break
-                    }
-                    let _k = keys.get(i)
-                    let child = values.get(i)
-                    doc_collect_strings_recursive(child, mut out)
-                    continue(i + 1)
-                }
-            }
-            _ => {}
-        }
-    }
+priv struct DocBannedPolicy {
+    universal_substrings: Vec<str>,
+    child_only_substrings: Vec<str>,
+    allow_global: Vec<str>,
+    allow_by_tier: std.SecureMap<str, Vec<str>>,
 }
 
 priv fn doc_default_child_only_banned_models() -> Vec<str> {
@@ -190,32 +157,7 @@ priv fn doc_default_child_only_banned_models() -> Vec<str> {
     ]
 }
 
-priv fn doc_extract_banned_lists(
-    cfg: std.SecureMap<str, std.json.Value>,
-    mut universal_out: Vec<str>,
-    mut child_only_out: Vec<str>,
-    mut allow_out: Vec<str>,
-) {
-    let v_opt = cfg.get_view_str("banned_models")
-    let .Some(v) = v_opt else { return }
-    if v.is_array() {
-        doc_collect_strings_recursive(v, mut universal_out)
-        return
-    }
-    if v.is_object() {
-        if v.get_view("universal_substrings") is .Some(u) {
-            doc_collect_strings_recursive(u, mut universal_out)
-        }
-        if v.get_view("child_only_substrings") is .Some(c) {
-            doc_collect_strings_recursive(c, mut child_only_out)
-        }
-        if v.get_view("allow_overrides") is .Some(a) {
-            doc_collect_strings_recursive(a, mut allow_out)
-        }
-    }
-}
-
-priv fn doc_vec_contains_lower(items: Vec<str>, target_low: str) -> bool {
+priv fn doc_vec_contains_lower(items: [str], target_low: str) -> bool {
     let n = items.len()
     loop (i: u64 = 0) {
         if i >= n {
@@ -229,63 +171,335 @@ priv fn doc_vec_contains_lower(items: Vec<str>, target_low: str) -> bool {
     false
 }
 
-priv fn doc_check_models_in_map(
+priv fn doc_union_str_list(base: [str], extra: [str]) -> Vec<str> {
+    let merged: Vec<str> = []
+    let blen = base.len()
+    loop (i: u64 = 0u64) {
+        if i >= blen {
+            break
+        }
+        let cleaned = doc_ascii_lower(base[i].trim())
+        if !cleaned.is_empty() && !doc_vec_contains_lower(merged, cleaned) {
+            merged.push(move cleaned)
+        }
+        continue(i + 1u64)
+    }
+    let elen = extra.len()
+    loop (i: u64 = 0u64) {
+        if i >= elen {
+            break
+        }
+        let cleaned = doc_ascii_lower(extra[i].trim())
+        if !cleaned.is_empty() && !doc_vec_contains_lower(merged, cleaned) {
+            merged.push(move cleaned)
+        }
+        continue(i + 1u64)
+    }
+    merged
+}
+
+priv fn doc_clone_str_slice(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    let n = items.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        out.push(items[i].clone())
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn doc_extract_str_array_lower(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !v.is_array() {
+        return out
+    }
+    let alen = v.len()
+    loop (i: u64 = 0u64) {
+        if i >= alen {
+            break
+        }
+        if v.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(sv) {
+                let cleaned = doc_ascii_lower(sv.trim())
+                if !cleaned.is_empty() && !doc_vec_contains_lower(out, cleaned) {
+                    out.push(move cleaned)
+                }
+            }
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn doc_filter_out_str_list(items: Vec<str>, remove_list: Vec<str>) -> Vec<str> {
+    if remove_list.is_empty() {
+        return doc_clone_str_slice(items)
+    }
+    let out: Vec<str> = []
+    let n = items.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let low = doc_ascii_lower(items[i].trim())
+        if !low.is_empty() && !doc_vec_contains_lower(remove_list, low) {
+            out.push(move low)
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn doc_new_default_policy() -> DocBannedPolicy needs { std.sys.Random } fails { std.sys.IoError } {
+    let allow_map: std.SecureMap<str, Vec<str>> = std.SecureMap.new<str, Vec<str>>()?
+    DocBannedPolicy {
+        universal_substrings: doc_default_banned_models(),
+        child_only_substrings: doc_default_child_only_banned_models(),
+        allow_global: [],
+        allow_by_tier: allow_map,
+    }
+}
+
+/// Applies one `banned_models` config layer onto `policy` with exact `merge`, `replace`,
+/// `unban_substrings`, `child_only_unban_substrings`, and list/per-tier `allow_overrides`
+/// semantics matching `fractalpus.config.schema.json:70-99` and `fractalpus/doctor.py:1853-1897`.
+priv fn doc_apply_banned_models_layer(
+    mut policy: DocBannedPolicy,
     cfg: std.SecureMap<str, std.json.Value>,
-    universal_banned: Vec<str>,
-    child_only_banned: Vec<str>,
-    allow_overrides: Vec<str>,
-    label: str,
-    mut hits: Vec<str>,
+) needs { std.sys.Random } fails { std.sys.IoError } {
+    let v_opt = cfg.get_view_str("banned_models")
+    let .Some(v) = v_opt else { return }
+    if doc_is_value_null(v) {
+        return
+    }
+    if v.is_array() {
+        let extra = doc_extract_str_array_lower(v)
+        policy.universal_substrings = doc_union_str_list(policy.universal_substrings, extra)
+        return
+    }
+    if !v.is_object() {
+        return
+    }
+
+    let mode = "merge"
+    if v.get_view("mode") is .Some(mv) {
+        if mv.as_str_view() is .Some(msv) {
+            let mlow = doc_ascii_lower(msv.trim())
+            if mlow == "replace" {
+                mode = "replace"
+            }
+        }
+    }
+
+    let ov_univ: Vec<str> = if v.get_view("universal_substrings") is .Some(u) {
+        doc_extract_str_array_lower(u)
+    } else {
+        []
+    }
+    let ov_child: Vec<str> = if v.get_view("child_only_substrings") is .Some(c) {
+        doc_extract_str_array_lower(c)
+    } else {
+        []
+    }
+    let ov_unban: Vec<str> = if v.get_view("unban_substrings") is .Some(ub) {
+        doc_extract_str_array_lower(ub)
+    } else {
+        []
+    }
+    let ov_child_unban: Vec<str> = if v.get_view("child_only_unban_substrings") is .Some(cub) {
+        doc_extract_str_array_lower(cub)
+    } else {
+        []
+    }
+
+    let ov_allow_global: Vec<str> = []
+    let ov_allow_by_tier: std.SecureMap<str, Vec<str>> = std.SecureMap.new<str, Vec<str>>()?
+    if v.get_view("allow_overrides") is .Some(av) {
+        if av.is_array() {
+            ov_allow_global = doc_extract_str_array_lower(av)
+        } else if av.is_object() {
+            match av {
+                .Object { keys, values } => {
+                    let n = keys.len()
+                    loop (i: u64 = 0u64) {
+                        if i >= n {
+                            break
+                        }
+                        let tkey = doc_ascii_lower(keys.get(i).trim())
+                        if !tkey.is_empty() {
+                            let vals = doc_extract_str_array_lower(values.get(i))
+                            if tkey == "*" {
+                                ov_allow_global = doc_union_str_list(ov_allow_global, vals)
+                            } else {
+                                ov_allow_by_tier.insert(move tkey, move vals)
+                            }
+                        }
+                        continue(i + 1u64)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if mode == "replace" {
+        policy.universal_substrings = ov_univ
+        policy.child_only_substrings = ov_child
+        policy.allow_global = ov_allow_global
+        policy.allow_by_tier = ov_allow_by_tier
+    } else {
+        policy.universal_substrings = doc_union_str_list(policy.universal_substrings, ov_univ)
+        policy.child_only_substrings = doc_union_str_list(policy.child_only_substrings, ov_child)
+        policy.allow_global = doc_union_str_list(policy.allow_global, ov_allow_global)
+        // Merge per-tier allow_overrides entries into policy.allow_by_tier.
+        let tkeys = ov_allow_by_tier.keys_view()
+        let tlen = tkeys.len()
+        loop (i: u64 = 0u64) {
+            if i >= tlen {
+                break
+            }
+            let tk = tkeys[i].clone()
+            if ov_allow_by_tier.get_view_str(tk) is .Some(new_list) {
+                let merged_list = if policy.allow_by_tier.get_view_str(tk) is .Some(prev_list) {
+                    doc_union_str_list(prev_list.view_of(), new_list.view_of())
+                } else {
+                    doc_clone_str_slice(new_list.view_of())
+                }
+                policy.allow_by_tier.insert(move tk, move merged_list)
+            }
+            continue(i + 1u64)
+        }
+    }
+
+    if !ov_unban.is_empty() {
+        policy.universal_substrings = doc_filter_out_str_list(policy.universal_substrings, ov_unban)
+        policy.child_only_substrings = doc_filter_out_str_list(policy.child_only_substrings, ov_unban)
+    }
+    if !ov_child_unban.is_empty() {
+        policy.child_only_substrings = doc_filter_out_str_list(policy.child_only_substrings, ov_child_unban)
+    }
+}
+
+priv fn doc_is_model_allowed_override(policy: DocBannedPolicy, tier_key: str, mval: str) -> bool {
+    if doc_vec_contains_lower(policy.allow_global, mval) {
+        return true
+    }
+    if policy.allow_by_tier.get_view_str("*") is .Some(star_list) {
+        if doc_vec_contains_lower(star_list.view_of(), mval) {
+            return true
+        }
+    }
+    if policy.allow_by_tier.get_view_str(tier_key) is .Some(tier_list) {
+        if doc_vec_contains_lower(tier_list.view_of(), mval) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn doc_record_overridden_tiers(
+    cfg: std.SecureMap<str, std.json.Value>,
+    mut overridden: std.SecureMap<str, bool>,
 ) {
     let models_opt = cfg.get_view_str("models")
     let .Some(models_val) = models_opt else { return }
     match models_val {
         .Object { keys, values } => {
             let klen = keys.len()
-            let ulen = universal_banned.len()
-            let clen = child_only_banned.len()
-            loop (i: u64 = 0) {
+            loop (i: u64 = 0u64) {
                 if i >= klen {
                     break
                 }
                 let tier_key = doc_ascii_lower(keys.get(i).trim())
                 let v = values.get(i)
+                if !tier_key.is_empty() && !doc_is_value_null(v) {
+                    overridden.insert(move tier_key, true)
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn doc_check_models_in_map(
+    cfg: std.SecureMap<str, std.json.Value>,
+    policy: DocBannedPolicy,
+    label: str,
+    is_override_layer: bool,
+    skip_tiers: std.SecureMap<str, bool>,
+    mut hits: Vec<str>,
+) {
+    if is_override_layer {
+        if cfg.get_view_str("banned_models") is .Some(bmv) {
+            if doc_is_value_null(bmv) {
+                hits.push("$label:banned_models=null")
+            }
+        }
+    }
+    let models_opt = cfg.get_view_str("models")
+    let .Some(models_val) = models_opt else { return }
+    match models_val {
+        .Object { keys, values } => {
+            let klen = keys.len()
+            let ulen = policy.universal_substrings.len()
+            let clen = policy.child_only_substrings.len()
+            loop (i: u64 = 0u64) {
+                if i >= klen {
+                    break
+                }
+                let tier_key = doc_ascii_lower(keys.get(i).trim())
+                let v = values.get(i)
+                if !is_override_layer && skip_tiers.contains_str(tier_key) {
+                    continue(i + 1u64)
+                }
+                if is_override_layer && doc_is_value_null(v) {
+                    hits.push("$label:$tier_key=null")
+                    continue(i + 1u64)
+                }
                 if tier_key == "peer_sniper_effort"
                     || tier_key == "peer_sniper_enabled"
                     || tier_key == "aliases"
                     || tier_key == "role_overrides"
                     || tier_key.starts_with("allowed_")
                 {
-                    continue(i + 1)
+                    continue(i + 1u64)
                 }
                 if v.as_str_view() is .Some(sv) {
                     let mval = doc_ascii_lower(sv.trim())
-                    if !mval.is_empty() && !doc_vec_contains_lower(allow_overrides, mval) {
-                        loop (j: u64 = 0) {
+                    if !mval.is_empty() && !doc_is_model_allowed_override(policy, tier_key, mval) {
+                        let matched_any = false
+                        loop (j: u64 = 0u64) {
                             if j >= ulen {
                                 break
                             }
-                            let bsub = doc_ascii_lower(universal_banned[j].clone())
+                            let bsub = doc_ascii_lower(policy.universal_substrings[j].clone())
                             if !bsub.is_empty() && mval.contains(bsub) {
                                 hits.push("$label:$tier_key=$mval($bsub)")
+                                matched_any = true
+                                break
                             }
-                            continue(j + 1)
+                            continue(j + 1u64)
                         }
-                        if tier_key != "l0" {
-                            loop (j: u64 = 0) {
+                        if !matched_any && tier_key != "l0" {
+                            loop (j: u64 = 0u64) {
                                 if j >= clen {
                                     break
                                 }
-                                let csub = doc_ascii_lower(child_only_banned[j].clone())
+                                let csub = doc_ascii_lower(policy.child_only_substrings[j].clone())
                                 if !csub.is_empty() && mval.contains(csub) {
                                     hits.push("$label:$tier_key=$mval($csub)")
+                                    break
                                 }
-                                continue(j + 1)
+                                continue(j + 1u64)
                             }
                         }
                     }
                 }
-                continue(i + 1)
+                continue(i + 1u64)
             }
         }
         _ => {}
@@ -340,17 +554,15 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
         )
     }
 
-    let universal_banned: Vec<str> = doc_default_banned_models()
-    let child_only_banned: Vec<str> = doc_default_child_only_banned_models()
-    let allow_overrides: Vec<str> = []
+    let root_map: Option<std.SecureMap<str, std.json.Value>> = .None
+    let ops_map: Option<std.SecureMap<str, std.json.Value>> = .None
+    let local_map: Option<std.SecureMap<str, std.json.Value>> = .None
     let parsed_count: u64 = 0u64
-    let hits: Vec<str> = []
 
     if root_raw is .Some(rtxt) {
         if doc_parse_json_map(rtxt) is .Some(rmap) {
             parsed_count = parsed_count + 1u64
-            doc_extract_banned_lists(rmap, mut universal_banned, mut child_only_banned, mut allow_overrides)
-            doc_check_models_in_map(rmap, universal_banned, child_only_banned, allow_overrides, "fractalpus.config.json", mut hits)
+            root_map = .Some(rmap)
         } else {
             return doc_make_check(
                 "config_banned_models",
@@ -364,8 +576,7 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
     if ops_raw is .Some(otxt) {
         if doc_parse_json_map(otxt) is .Some(omap) {
             parsed_count = parsed_count + 1u64
-            doc_extract_banned_lists(omap, mut universal_banned, mut child_only_banned, mut allow_overrides)
-            doc_check_models_in_map(omap, universal_banned, child_only_banned, allow_overrides, ".ops/fractalpus.json", mut hits)
+            ops_map = .Some(omap)
         } else {
             return doc_make_check(
                 "config_banned_models",
@@ -379,8 +590,7 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
     if local_raw is .Some(ltxt) {
         if doc_parse_json_map(ltxt) is .Some(lmap) {
             parsed_count = parsed_count + 1u64
-            doc_extract_banned_lists(lmap, mut universal_banned, mut child_only_banned, mut allow_overrides)
-            doc_check_models_in_map(lmap, universal_banned, child_only_banned, allow_overrides, ".ops/fractalpus.local.json", mut hits)
+            local_map = .Some(lmap)
         } else {
             return doc_make_check(
                 "config_banned_models",
@@ -389,6 +599,81 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
                 false,
             )
         }
+    }
+
+    // Pass 1: Resolve ALL banned_models policy layers first (root -> .ops/fractalpus.json -> .ops/fractalpus.local.json).
+    let policy = try {
+        doc_new_default_policy()?
+    } catch {
+        std.sys.IoError { .. } => {
+            return doc_make_check(
+                "config_banned_models",
+                "fail",
+                "failed to initialize SecureMap for model policy evaluation",
+                false,
+            )
+        },
+    }
+    let overridden_tiers: std.SecureMap<str, bool> = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => {
+            return doc_make_check(
+                "config_banned_models",
+                "fail",
+                "failed to initialize SecureMap for model override tracking",
+                false,
+            )
+        },
+    }
+    let empty_skip: std.SecureMap<str, bool> = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => {
+            return doc_make_check(
+                "config_banned_models",
+                "fail",
+                "failed to initialize SecureMap for model evaluation",
+                false,
+            )
+        },
+    }
+
+    let policy_ok = try {
+        if root_map is .Some(rmap) {
+            doc_apply_banned_models_layer(mut policy, rmap)?
+        }
+        if ops_map is .Some(omap) {
+            doc_apply_banned_models_layer(mut policy, omap)?
+            doc_record_overridden_tiers(omap, mut overridden_tiers)
+        }
+        if local_map is .Some(lmap) {
+            doc_apply_banned_models_layer(mut policy, lmap)?
+            doc_record_overridden_tiers(lmap, mut overridden_tiers)
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !policy_ok {
+        return doc_make_check(
+            "config_banned_models",
+            "fail",
+            "failed to allocate SecureMap while resolving banned_models layers",
+            false,
+        )
+    }
+
+    // Pass 2: Evaluate model tiers against the fully resolved policy.
+    let hits: Vec<str> = []
+    if root_map is .Some(rmap) {
+        doc_check_models_in_map(rmap, policy, "fractalpus.config.json", false, overridden_tiers, mut hits)
+    }
+    if ops_map is .Some(omap) {
+        doc_check_models_in_map(omap, policy, ".ops/fractalpus.json", true, empty_skip, mut hits)
+    }
+    if local_map is .Some(lmap) {
+        doc_check_models_in_map(lmap, policy, ".ops/fractalpus.local.json", true, empty_skip, mut hits)
     }
 
     if !hits.is_empty() {

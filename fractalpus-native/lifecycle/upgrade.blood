@@ -470,8 +470,32 @@ priv struct ActivationPlan {
     nonce: str,
 }
 
+priv fn ensure_prev_dir_safe(prev_dir: str) needs { std.sys.Fs } fails { LifecycleError } {
+    let dir_state: u8 = try {
+        let st = std.sys.Fs.lstat(prev_dir)?
+        if st.kind == std.sys.FileKind.Dir { 1u8 } else { 2u8 }
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                0u8
+            } else {
+                fail .IoError { path: ep, msg: "failed to inspect rollback snapshot path ($kind)" }
+            }
+        },
+    }
+    if dir_state == 2u8 {
+        fail .IoError {
+            path: prev_dir.clone(),
+            msg: "refusing to use non-directory rollback snapshot path",
+        }
+    }
+    if dir_state == 0u8 {
+        ensure_dir_upgrade(prev_dir)?
+    }
+}
+
 /// Ensures the `fractalpus[.exe]` alias points to `fractalpus-native[.exe]`.
-priv fn update_binary_alias(plan: ActivationPlan) needs { std.sys.Fs } fails { LifecycleError } {
+priv fn update_binary_alias(plan: ActivationPlan) needs { std.sys.Fs, std.sys.Process } fails { LifecycleError } {
     if std.path.host_flavor() is .Posix {
         let tmp_link = "${plan.alias_bin}.tmp.${plan.nonce}"
         let _rm = best_effort_remove(tmp_link)
@@ -487,6 +511,7 @@ priv fn update_binary_alias(plan: ActivationPlan) needs { std.sys.Fs } fails { L
     }
     // Windows (or POSIX fallback when symlink is unavailable): atomic copy to alias path.
     write_atomic_from_file(plan.live_bin, plan.alias_bin)?
+    apply_posix_mode(plan.alias_bin, 493u16)?
 }
 
 priv fn restore_alias_snapshot(
@@ -494,8 +519,9 @@ priv fn restore_alias_snapshot(
     prev_alias_bin: str,
     had_prev_alias: bool,
     prev_alias_symlink_target: str,
+    prev_alias_mode: u16,
     nonce: str,
-) needs { std.sys.Fs } fails { LifecycleError } {
+) needs { std.sys.Fs, std.sys.Process } fails { LifecycleError } {
     if !had_prev_alias {
         if path_exists_strict(alias_bin)? {
             try {
@@ -529,6 +555,11 @@ priv fn restore_alias_snapshot(
             msg: "failed to restore alias file ${alias_bin}: ${format_upgrade_error(e)}",
         },
     }
+    apply_posix_mode(alias_bin, prev_alias_mode) catch {
+        e => fail .RollbackFailed {
+            msg: "restored alias ${alias_bin} but failed to restore POSIX permissions: ${format_upgrade_error(e)}",
+        },
+    }
 }
 
 priv fn run_upgrade_activation_locked(
@@ -539,6 +570,26 @@ priv fn run_upgrade_activation_locked(
     let prev_alias_bin = join_path(prev_dir, plan.target.alias_name)
     let failed_bin = "${plan.live_bin}.failed.${plan.nonce}"
     let old_live_bin = "${plan.live_bin}.old.${plan.nonce}"
+
+    // Fail closed if .prev_known_good exists as an unrelated regular file or symlink.
+    let prev_is_non_dir = try {
+        let pst = std.sys.Fs.lstat(prev_dir)?
+        pst.kind != std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                false
+            } else {
+                fail .IoError { path: ep, msg: "failed to inspect rollback snapshot path ($kind)" }
+            }
+        },
+    }
+    if prev_is_non_dir {
+        fail .IoError {
+            path: prev_dir,
+            msg: "refusing to use non-directory rollback snapshot path",
+        }
+    }
 
     // Step 10: Snapshot previous known-good binary + alias + POSIX mode (strict stat error propagation).
     let had_prev = path_exists_strict(plan.live_bin)?
@@ -552,14 +603,15 @@ priv fn run_upgrade_activation_locked(
         if st.mode != 0u16 {
             prev_mode = st.mode
         }
-        ensure_dir_upgrade(prev_dir)?
+        ensure_prev_dir_safe(prev_dir)?
         copy_snapshot(plan.live_bin, prev_bin)?
     }
 
     let had_prev_alias = path_exists_strict(plan.alias_bin)?
     let prev_alias_symlink_target = ""
+    let prev_alias_mode: u16 = 493u16
     if had_prev_alias {
-        ensure_dir_upgrade(prev_dir)?
+        ensure_prev_dir_safe(prev_dir)?
         let ast = try {
             std.sys.Fs.lstat(plan.alias_bin)?
         } catch {
@@ -572,6 +624,9 @@ priv fn run_upgrade_activation_locked(
                 std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing alias symlink ($kind)" },
             }
         } else {
+            if ast.mode != 0u16 {
+                prev_alias_mode = ast.mode
+            }
             copy_snapshot(plan.alias_bin, prev_alias_bin)?
         }
     }
@@ -712,7 +767,7 @@ priv fn run_upgrade_activation_locked(
             }
         }
 
-        restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, prev_alias_symlink_target, plan.nonce)?
+        restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, prev_alias_symlink_target, prev_alias_mode, plan.nonce)?
 
         let fail_msg = if had_prev {
             "Post-swap verification failed; rolled back and verified previous known-good binary and alias"
@@ -948,16 +1003,25 @@ pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Env, s
         }
     }
 
-    // Acquire shared exclusive installation lock (same path as install.sh / install.ps1) through snapshot, swap, verification, and rollback.
+    // Acquire shared exclusive installation lock on `<install_root>/.fractalpus-install.lock`
+    // (`Fs.try_lock_path` computes sibling sentinel `<dir>/.<leaf>.lock`, matching install.sh & install.ps1).
     ensure_dir_upgrade(install_root)?
-    let lock_path = join_path(install_root, ".fractalpus-install.lock")
-    let lock = try {
-        std.sys.Fs.lock_path(lock_path, .Exclusive)?
+    let lock_target = join_path(install_root, "fractalpus-install")
+    let lock_sentinel = join_path(install_root, ".fractalpus-install.lock")
+    let lock_opt: Option<std.sys.Fs.Lock> = try {
+        std.sys.Fs.try_lock_path(lock_target, .Exclusive)?
     } catch {
         std.sys.IoError { kind, path: ep } => {
             let _c = best_effort_remove_tree(staging_dir)
             fail .IoError { path: ep, msg: "failed to acquire exclusive upgrade lock ($kind)" }
         },
+    }
+    let .Some(lock) = lock_opt else {
+        let _c = best_effort_remove_tree(staging_dir)
+        fail .IoError {
+            path: lock_sentinel,
+            msg: "another Fractalpus installation/upgrade holds the exclusive lock",
+        }
     }
 
     let plan = ActivationPlan {

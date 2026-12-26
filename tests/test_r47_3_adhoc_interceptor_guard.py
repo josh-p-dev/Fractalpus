@@ -579,21 +579,27 @@ def test_decision_latency_includes_append(
     smartscript_ws: Path, monkeypatch: pytest.MonkeyPatch, mode: str, bypass: bool,
 ) -> None:
     clock = 0.0
-    append = adhoc_interceptor._atomic_append_jsonl
+    wrote_ledger = False
+    orig_write = os.write
 
-    def timed_append(path: Path, row: dict[str, Any]) -> bool:
-        nonlocal clock
-        clock += 0.005
-        return append(path, row)
+    def timed_write(fd: int, data: bytes) -> int:
+        nonlocal clock, wrote_ledger
+        if b"smartscript_adhoc_interceptor" in data:
+            clock += 0.005
+            wrote_ledger = True
+        return orig_write(fd, data)
 
     monkeypatch.setattr(adhoc_interceptor, "time", SimpleNamespace(perf_counter=lambda: clock))
-    monkeypatch.setattr(adhoc_interceptor, "_atomic_append_jsonl", timed_append)
+    monkeypatch.setattr(os, "write", timed_write)
     decision = evaluate_shell_command(
         "gh pr merge 42; git worktree prune",
         ws_root=smartscript_ws, mode=mode, payload={"allow_adhoc": bypass},
     )
+    assert wrote_ledger is True
     assert decision.action == ("allow" if bypass else "deny" if mode == "enforce" else "advisory")
     assert decision.latency_ms == pytest.approx(5.0)
+    ledger_text = (smartscript_ws / ".ops" / "capability_ledger.jsonl").read_text(encoding="utf-8")
+    assert "smartscript_adhoc_interceptor" in ledger_text
 
 
 # ---------------------------------------------------------------------------
@@ -665,17 +671,26 @@ def test_registered_advisory_defers_to_later_deny(
     smartscript_ws: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("FRACTALPUS_ADHOC_INTERCEPTOR_MODE", "advisory")
-    spec = guards._REGISTRY["smartscript_adhoc_guard"]
+    spec = next(s for s in guards.get_guards_for_phase("PreToolUse") if s.name == "smartscript_adhoc_guard")
     assert spec.priority == 45
-    monkeypatch.setattr(guards, "_REGISTRY", {spec.name: spec})
-    monkeypatch.setattr(guards, "_DISCOVERED", True)
     calls = []
     denial = {"decision": "deny", "reason": "downstream policy"}
 
-    @guards.register_guard(priority=46, name="downstream_policy")
     def deny_later(ctx: guards.GuardContext) -> dict[str, str]:
         calls.append(ctx.cmd_text)
         return denial
+
+    downstream = guards.GuardSpec(
+        name="downstream_policy",
+        priority=46,
+        phases=("PreToolUse",),
+        handler=deny_later,
+    )
+    monkeypatch.setattr(
+        guards,
+        "get_guards_for_phase",
+        lambda phase: sorted([s for s in (spec, downstream) if phase in s.phases], key=lambda s: (s.priority, s.name)),
+    )
 
     command = "gh pr merge 42; git worktree prune"
     response = handle_payload({

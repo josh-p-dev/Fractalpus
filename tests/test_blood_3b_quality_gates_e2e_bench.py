@@ -15,9 +15,6 @@ CRATE_DIR = REPO_ROOT / "fractalpus-native" / "quality_gates"
 NEG_EXFIL_DIR = CRATE_DIR / "neg_compile_test" / "neg_exfil"
 DEFAULT_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
 
-UNIFIED_DB_DIR = Path("C:/Fractalpus-ops-fast/blood_db/l2_4_e2e_bench_pytest")
-NEG_EXFIL_DB_DIR = Path("C:/Fractalpus-ops-fast/blood_db/l2_4_e2e_bench_pytest_neg_exfil")
-
 FORBIDDEN_TOKENS = (
     "std.Unsafe",
     "std.crypto",
@@ -39,16 +36,18 @@ SECURE_MAP_REQUIRED_FILES = (
 
 
 def _resolve_blood_bin() -> Path:
-    env_override = os.environ.get("BLOOD_BIN")
-    if env_override:
-        candidate = Path(env_override)
-        if candidate.is_file():
-            return candidate
-    if DEFAULT_BLOOD_BIN.is_file():
-        return DEFAULT_BLOOD_BIN
+    for env_var in ("BLOOD_BIN", "FRACTALPUS_BLOOD_BIN"):
+        env_override = os.environ.get(env_var)
+        if env_override:
+            candidate = Path(env_override)
+            if candidate.is_file():
+                return candidate
+            pytest.skip(f"blood compiler binary unavailable ({env_var}={env_override} not found)")
     which_hit = shutil.which("blood")
     if which_hit:
         return Path(which_hit)
+    if DEFAULT_BLOOD_BIN.is_file():
+        return DEFAULT_BLOOD_BIN
     pytest.skip("blood compiler binary not available (set BLOOD_BIN or install blood)")
 
 
@@ -195,19 +194,27 @@ def blood_bin() -> Path:
 
 
 @pytest.fixture(scope="module")
-def unified_db(blood_bin: Path) -> Path:
-    _cleanup_blood_db(blood_bin, UNIFIED_DB_DIR)
-    UNIFIED_DB_DIR.parent.mkdir(parents=True, exist_ok=True)
-    yield UNIFIED_DB_DIR
-    _cleanup_blood_db(blood_bin, UNIFIED_DB_DIR)
+def unified_db(
+    blood_bin: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    db_dir = tmp_path_factory.mktemp("blood_db_e2e_bench")
+    try:
+        yield db_dir
+    finally:
+        _cleanup_blood_db(blood_bin, db_dir)
 
 
 @pytest.fixture(scope="module")
-def neg_exfil_db(blood_bin: Path) -> Path:
-    _cleanup_blood_db(blood_bin, NEG_EXFIL_DB_DIR)
-    NEG_EXFIL_DB_DIR.parent.mkdir(parents=True, exist_ok=True)
-    yield NEG_EXFIL_DB_DIR
-    _cleanup_blood_db(blood_bin, NEG_EXFIL_DB_DIR)
+def neg_exfil_db(
+    blood_bin: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    db_dir = tmp_path_factory.mktemp("blood_db_e2e_bench_neg_exfil")
+    try:
+        yield db_dir
+    finally:
+        _cleanup_blood_db(blood_bin, db_dir)
 
 
 @pytest.fixture(scope="module")
@@ -217,7 +224,8 @@ def release_binary(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Path:
     out_dir = tmp_path_factory.mktemp("qg_bin")
-    exe_path = out_dir / "fractalpus-quality-gates.exe"
+    exe_suffix = ".exe" if os.name == "nt" else ""
+    exe_path = out_dir / f"fractalpus-quality-gates{exe_suffix}"
     proc = subprocess.run(
         [
             str(blood_bin),

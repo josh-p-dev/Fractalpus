@@ -2,17 +2,21 @@
 
 Covers:
 1. Static safety and contract audit of `fractalpus-native/quality_gates/`.
-2. Real Blood v0.0.23 toolchain execution (`check`, `lint`, `test`) with the
-   dedicated LMDB cache `--db C:/Fractalpus-ops-fast/blood_db/l2_1_anti_sandbag`.
+2. Real Blood v0.0.23 toolchain execution (`check`, `lint`, `test`) with a
+   temporary per-session LMDB cache directory.
 3. Direct Python parity verification against `fractalpus.anti_sandbag_auditor`.
 """
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+
+import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -26,8 +30,7 @@ _BLOOD_LINT_JSON = _QUALITY_GATES_DIR / "blood-lint.json"
 _ANTI_SANDBAG_BLOOD = _QUALITY_GATES_DIR / "anti_sandbag.blood"
 _ANTI_SANDBAG_TESTS_BLOOD = _QUALITY_GATES_DIR / "anti_sandbag_tests.blood"
 
-_BLOOD_EXE = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
-_BLOOD_DB = "C:/Fractalpus-ops-fast/blood_db/l2_1_anti_sandbag"
+_DEFAULT_BLOOD_EXE = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
 
 _EXPECTED_PACKAGE_BLOOD = (
     "Package {\n"
@@ -54,13 +57,58 @@ _REQUIRED_PUBLIC_FUNCTIONS = (
 )
 
 
-def _run_blood(subcommand: str) -> subprocess.CompletedProcess[str]:
-    assert _BLOOD_EXE.is_file(), f"Blood executable not found: {_BLOOD_EXE}"
+def _resolve_blood_bin() -> Path:
+    for env_var in ("BLOOD_BIN", "FRACTALPUS_BLOOD_BIN"):
+        env_val = os.environ.get(env_var)
+        if env_val:
+            candidate = Path(env_val)
+            if candidate.is_file():
+                return candidate
+            pytest.skip(f"Blood compiler binary unavailable ({env_var}={env_val} not found)")
+    which_hit = shutil.which("blood")
+    if which_hit:
+        return Path(which_hit)
+    if _DEFAULT_BLOOD_EXE.is_file():
+        return _DEFAULT_BLOOD_EXE
+    pytest.skip("Blood compiler binary unavailable (set BLOOD_BIN or add blood to PATH)")
+
+
+@pytest.fixture(scope="module")
+def blood_db_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    db_dir = tmp_path_factory.mktemp("blood_db_anti_sandbag")
+    try:
+        yield db_dir
+    finally:
+        blood_bin: Path | None = None
+        for env_var in ("BLOOD_BIN", "FRACTALPUS_BLOOD_BIN"):
+            env_val = os.environ.get(env_var)
+            if env_val:
+                candidate = Path(env_val)
+                blood_bin = candidate if candidate.is_file() else None
+                break
+        else:
+            which_hit = shutil.which("blood")
+            if which_hit:
+                blood_bin = Path(which_hit)
+            elif _DEFAULT_BLOOD_EXE.is_file():
+                blood_bin = _DEFAULT_BLOOD_EXE
+        if blood_bin is not None:
+            subprocess.run(
+                [str(blood_bin), "cache", "prune", "--db", str(db_dir)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        shutil.rmtree(db_dir, ignore_errors=True)
+
+
+def _run_blood(blood_bin: Path, blood_db: Path, subcommand: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
-            str(_BLOOD_EXE),
+            str(blood_bin),
             "--db",
-            _BLOOD_DB,
+            str(blood_db),
             subcommand,
         ],
         cwd=str(_QUALITY_GATES_DIR),
@@ -110,20 +158,21 @@ def test_required_public_types_and_functions_exported() -> None:
         )
 
 
-def test_blood_check_lint_and_test_pass() -> None:
-    check_proc = _run_blood("check")
+def test_blood_check_lint_and_test_pass(blood_db_dir: Path) -> None:
+    blood_bin = _resolve_blood_bin()
+    check_proc = _run_blood(blood_bin, blood_db_dir, "check")
     assert check_proc.returncode == 0, (
         f"blood check failed (rc={check_proc.returncode}):\n"
         f"STDOUT:\n{check_proc.stdout}\nSTDERR:\n{check_proc.stderr}"
     )
 
-    lint_proc = _run_blood("lint")
+    lint_proc = _run_blood(blood_bin, blood_db_dir, "lint")
     assert lint_proc.returncode == 0, (
         f"blood lint failed (rc={lint_proc.returncode}):\n"
         f"STDOUT:\n{lint_proc.stdout}\nSTDERR:\n{lint_proc.stderr}"
     )
 
-    test_proc = _run_blood("test")
+    test_proc = _run_blood(blood_bin, blood_db_dir, "test")
     assert test_proc.returncode == 0, (
         f"blood test failed (rc={test_proc.returncode}):\n"
         f"STDOUT:\n{test_proc.stdout}\nSTDERR:\n{test_proc.stderr}"

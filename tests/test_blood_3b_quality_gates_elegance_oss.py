@@ -31,9 +31,27 @@ NEG_EXFIL_PACKAGE = NEG_EXFIL_DIR / "package.blood"
 NEG_EXFIL_MAIN = NEG_EXFIL_DIR / "main.blood"
 
 DEFAULT_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
-BLOOD_BIN = Path(os.environ.get("BLOOD_BIN", str(DEFAULT_BLOOD_BIN)))
-SHARED_DB_DIR = Path("C:/Fractalpus-ops-fast/blood_db/l2_2_pytest")
-NEG_EXFIL_DB_DIR = Path("C:/Fractalpus-ops-fast/blood_db/l2_2_pytest_neg_exfil")
+
+
+def _find_blood_bin() -> Path | None:
+    for env_var in ("BLOOD_BIN", "FRACTALPUS_BLOOD_BIN"):
+        env_val = os.environ.get(env_var)
+        if env_val:
+            candidate = Path(env_val)
+            return candidate if candidate.is_file() else None
+    which_hit = shutil.which("blood")
+    if which_hit:
+        return Path(which_hit)
+    if DEFAULT_BLOOD_BIN.is_file():
+        return DEFAULT_BLOOD_BIN
+    return None
+
+
+def _resolve_blood_bin() -> Path:
+    blood_bin = _find_blood_bin()
+    if blood_bin is None:
+        pytest.skip("Blood compiler binary unavailable (set BLOOD_BIN or add blood to PATH)")
+    return blood_bin
 
 
 def _strip_line_comments(source: str) -> str:
@@ -47,9 +65,8 @@ def _strip_line_comments(source: str) -> str:
 
 
 def _run_blood(args: list[str], cwd: Path, db_dir: Path) -> subprocess.CompletedProcess[str]:
-    if not BLOOD_BIN.is_file():
-        pytest.skip(f"Blood compiler binary not found at {BLOOD_BIN}")
-    cmd = [str(BLOOD_BIN), "--db", str(db_dir), *args]
+    blood_bin = _resolve_blood_bin()
+    cmd = [str(blood_bin), "--db", str(db_dir), *args]
     return subprocess.run(
         cmd,
         cwd=str(cwd),
@@ -63,39 +80,43 @@ def _run_blood(args: list[str], cwd: Path, db_dir: Path) -> subprocess.Completed
 
 
 @pytest.fixture(scope="module")
-def blood_db_dir() -> Path:
-    db_dir = SHARED_DB_DIR
-    db_dir.mkdir(parents=True, exist_ok=True)
-    yield db_dir
-    if BLOOD_BIN.is_file():
-        subprocess.run(
-            [str(BLOOD_BIN), "cache", "prune", "--db", str(db_dir)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
-    shutil.rmtree(db_dir, ignore_errors=True)
+def blood_db_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    db_dir = tmp_path_factory.mktemp("blood_db_elegance_oss")
+    try:
+        yield db_dir
+    finally:
+        blood_bin = _find_blood_bin()
+        if blood_bin is not None:
+            subprocess.run(
+                [str(blood_bin), "cache", "prune", "--db", str(db_dir)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+        shutil.rmtree(db_dir, ignore_errors=True)
 
 
 @pytest.fixture(scope="module")
-def neg_exfil_db_dir() -> Path:
-    db_dir = NEG_EXFIL_DB_DIR
-    db_dir.mkdir(parents=True, exist_ok=True)
-    yield db_dir
-    if BLOOD_BIN.is_file():
-        subprocess.run(
-            [str(BLOOD_BIN), "cache", "prune", "--db", str(db_dir)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
-    shutil.rmtree(db_dir, ignore_errors=True)
+def neg_exfil_db_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    db_dir = tmp_path_factory.mktemp("blood_db_elegance_oss_neg_exfil")
+    try:
+        yield db_dir
+    finally:
+        blood_bin = _find_blood_bin()
+        if blood_bin is not None:
+            subprocess.run(
+                [str(blood_bin), "cache", "prune", "--db", str(db_dir)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+        shutil.rmtree(db_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

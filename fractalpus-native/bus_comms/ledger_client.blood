@@ -1,0 +1,601 @@
+/// Loopback JSON-Lines v1 RPC client for the Fractalpus SQLite-backed ledger daemon.
+///
+/// Speaks newline-delimited JSON over loopback TCP only (`127.0.0.1:<port>`,
+/// `localhost:<port>`, `[::1]:<port>` with port `1..=65535`). Untrusted JSON
+/// responses are decoded exclusively through `std.SecureMap` (SipHash-1-3 keyed
+/// via `std.sys.Random`), never unseeded `std.Map`/`std.Set`/`std.OrderedMap`.
+namespace bus_comms.ledger
+
+/// Maximum bytes accepted for a single JSON-Lines RPC response (1 MiB).
+priv const MAX_RESPONSE_BYTES: u64 = 1048576
+
+/// Connect timeout for live loopback ledger RPC connections.
+priv const CONNECT_TIMEOUT_SECS: i64 = 5
+
+/// JSON-Lines protocol schema version sent in every request envelope.
+priv const SCHEMA_VERSION: str = "1.0"
+
+/// Structured failure returned by loopback ledger RPC parsing, validation, and transport.
+@derive(Eq, Show)
+pub enum LedgerError {
+    InvalidAddress { detail: str },
+    InvalidOp { op: str },
+    InvalidParams { detail: str },
+    MalformedResponse { detail: str },
+    RemoteError { message: str },
+    RequestIdMismatch { expected: str, actual: str },
+    TransportError { detail: str },
+}
+
+/// Summary view returned by `query_summary` and `query_summary_live`.
+pub struct LedgerSummary {
+    pub ok: bool,
+    pub spent_usd: Option<f64>,
+    pub active_reserved_usd: Option<f64>,
+    pub available_usd: Option<f64>,
+    pub cap_usd: Option<f64>,
+    pub detail: str,
+    pub raw_json: str,
+}
+
+/// Parsed JSON-Lines v1 RPC response envelope.
+pub struct RpcResponse {
+    pub schema_version: str,
+    pub ok: bool,
+    pub op: str,
+    pub request_id: str,
+    pub result_json: str,
+    pub error: Option<str>,
+    pub raw_json: str,
+}
+
+/// Abstract loopback RPC transport so callers and tests can swap layers cleanly.
+pub service LedgerRpcTransport {
+    fn roundtrip(addr: str, request_line: str) -> str fails { LedgerError };
+}
+
+/// Parses a strict TCP port in `1..=65535` from ASCII decimal digits (no sign or leading zero).
+priv fn parse_port_nonzero(s: str) -> u16 fails { LedgerError } {
+    let n: u64 = s.len()
+    if n == 0 || n > 5 {
+        fail LedgerError.InvalidAddress { detail: "port must be in 1..=65535" }
+    }
+    let b0: u8 = s.byte(0)
+    if b0 < '1' || b0 > '9' {
+        fail LedgerError.InvalidAddress { detail: "port must be in 1..=65535 with no leading zero" }
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            fail LedgerError.InvalidAddress { detail: "port contains non-digit character" }
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    if acc == 0 || acc > 65535 {
+        fail LedgerError.InvalidAddress { detail: "port must be in 1..=65535" }
+    }
+    acc.to_u16()
+}
+
+/// Parses and validates a loopback TCP endpoint (`127.0.0.1:<port>`, `localhost:<port>`,
+/// or `[::1]:<port>` with port `1..=65535`). Refuses non-loopback hosts and port `0`.
+pub fn parse_loopback_addr(addr: str) -> std.sys.SocketAddr fails { LedgerError } {
+    let trimmed: str = addr.trim()
+    if trimmed.is_empty() {
+        fail LedgerError.InvalidAddress { detail: "address is empty" }
+    }
+    if trimmed.starts_with("localhost:") {
+        let port_part: view str = trimmed[10..trimmed.len()]
+        let port: u16 = parse_port_nonzero(port_part)?
+        return std.sys.SocketAddr.localhost(port)
+    }
+    let sock_addr: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => {
+            fail LedgerError.InvalidAddress { detail: "invalid loopback address: $trimmed" }
+        },
+    }
+    match sock_addr {
+        .V4 { ip, port } => {
+            if ip != std.sys.Ipv4Addr.LOCALHOST {
+                fail LedgerError.InvalidAddress { detail: "non-loopback IPv4 host refused" }
+            }
+            if port == 0u16 {
+                fail LedgerError.InvalidAddress { detail: "port 0 refused" }
+            }
+            sock_addr
+        },
+        .V6 { ip, port, scope_id } => {
+            if ip != std.sys.Ipv6Addr.LOCALHOST || scope_id != 0u32 {
+                fail LedgerError.InvalidAddress { detail: "non-loopback IPv6 host refused" }
+            }
+            if port == 0u16 {
+                fail LedgerError.InvalidAddress { detail: "port 0 refused" }
+            }
+            sock_addr
+        },
+    }
+}
+
+/// Returns `true` when `op` is one of the 6 supported ledger RPC operations.
+priv fn is_valid_op(op: str) -> bool {
+    op == "ping"
+        || op == "summary"
+        || op == "reserve"
+        || op == "commit"
+        || op == "rollback"
+        || op == "expire_settle"
+}
+
+/// Finds the byte offset of the first `'\n'` in `bs[from..to]`, or `.None` if absent.
+priv fn find_newline(bs: [u8], from: u64, to: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < to {
+        if bs[i] == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Live TCP loopback transport backed by `std.sys.Net`.
+pub layer LedgerRpcTransport.Live: LedgerRpcTransport needs { std.sys.Net } {
+    fn roundtrip(addr: str, request_line: str) -> str fails { LedgerError } {
+        let sock_addr: std.sys.SocketAddr = parse_loopback_addr(addr)?
+        let timeout: std.os.Timespec = std.os.Timespec { sec: CONNECT_TIMEOUT_SECS, nsec: 0 }
+        let fd: std.os.Fd = try {
+            std.sys.Net.connect(sock_addr, .Some(timeout))?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                fail LedgerError.TransportError { detail: "connect failed ($kind): $path" }
+            },
+        }
+        defer { let _ = try std.sys.Net.close(move fd) }
+        try {
+            std.sys.Net.send(fd, request_line)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                fail LedgerError.TransportError { detail: "send failed ($kind)" }
+            },
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+        let line_end: u64 = loop {
+            let prev_len: u64 = buf.len()
+            if prev_len >= MAX_RESPONSE_BYTES {
+                fail LedgerError.TransportError { detail: "response exceeded 1 MiB limit" }
+            }
+            let remaining: u64 = MAX_RESPONSE_BYTES - prev_len
+            let got: u64 = try {
+                std.sys.Net.recv_upto(fd, mut buf, remaining)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail LedgerError.TransportError { detail: "recv failed ($kind)" }
+                },
+            }
+            if got == 0 {
+                break buf.len()
+            }
+            let cur_len: u64 = buf.len()
+            if find_newline(buf.view_of(), prev_len, cur_len) is .Some(nl_idx) {
+                break nl_idx
+            }
+        }
+        if line_end == 0 {
+            fail LedgerError.MalformedResponse { detail: "empty response from ledger daemon" }
+        }
+        let raw_view: [u8] = buf.view_of()
+        let trim_end: u64 = if line_end > 0 && raw_view[line_end - 1] == '\r' {
+            line_end - 1
+        } else {
+            line_end
+        }
+        try {
+            std.text.from_utf8_slice(raw_view[0..trim_end])?
+        } catch {
+            std.Malformed { at } => {
+                fail LedgerError.MalformedResponse { detail: "invalid UTF-8 response at byte $at" }
+            },
+        }
+    }
+}
+
+/// Builds a validated JSON-Lines v1 request line ending with `'\n'`.
+pub fn build_request_line(request_id: str, op: str, params_json: str) -> str fails { LedgerError } {
+    if !is_valid_op(op) {
+        fail LedgerError.InvalidOp { op: op.clone() }
+    }
+    let trimmed_params: str = params_json.trim()
+    let safe_params: str = if trimmed_params.is_empty() {
+        "{}"
+    } else {
+        let parsed: std.json.Value = try {
+            std.json.Value.parse(trimmed_params)?
+        } catch {
+            std.json.Bad { at, .. } => {
+                fail LedgerError.InvalidParams { detail: "params_json is not valid JSON at byte $at" }
+            },
+        }
+        if !parsed.is_object() {
+            fail LedgerError.InvalidParams { detail: "params_json must be a JSON object" }
+        }
+        trimmed_params
+    }
+    let enc_id: str = std.json.encode<str>(request_id)
+    let enc_op: str = std.json.encode<str>(op)
+    let enc_ver: str = std.json.encode<str>(SCHEMA_VERSION)
+    let out: str = "{\"schema_version\":"
+    out.push(enc_ver)
+    out.push(",\"request_id\":")
+    out.push(enc_id)
+    out.push(",\"op\":")
+    out.push(enc_op)
+    out.push(",\"params\":")
+    out.push(safe_params)
+    out.push("}\n")
+    out
+}
+
+/// Helper to read an optional string field from a `SecureMap<str, std.json.Value>`.
+priv fn read_opt_str_field(
+    map: std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> Option<str> fails { LedgerError } {
+    match map.get_view_str(key) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                match v.as_str() {
+                    .Some(s) => .Some(s),
+                    .None => {
+                        fail LedgerError.MalformedResponse { detail: "field '$key' must be a string" }
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Parses and validates an untrusted JSON-Lines v1 response using `std.SecureMap`.
+///
+/// Fails closed on empty/malformed JSON, missing or non-bool `ok`, `ok == false`
+/// (`RemoteError`), or non-empty mismatched `request_id` (`RequestIdMismatch`).
+pub fn parse_response_line(
+    line: str,
+    expected_op: str,
+    expected_request_id: str,
+) -> RpcResponse needs { std.sys.Random } fails { LedgerError } {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() {
+        fail LedgerError.MalformedResponse { detail: "response line is empty" }
+    }
+    let map: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { at, .. } => {
+            fail LedgerError.MalformedResponse { detail: "malformed JSON response at byte $at" }
+        },
+        std.sys.IoError { kind, .. } => {
+            fail LedgerError.TransportError { detail: "random seed error ($kind)" }
+        },
+    }
+    let ok: bool = match map.get_view_str("ok") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => {
+                fail LedgerError.MalformedResponse { detail: "response field 'ok' must be boolean" }
+            },
+        },
+        .None => {
+            fail LedgerError.MalformedResponse { detail: "response missing required field 'ok'" }
+        },
+    }
+    let schema_version: str = read_opt_str_field(map, "schema_version")? ?? ""
+    let op: str = read_opt_str_field(map, "op")? ?? expected_op.clone()
+    let request_id: str = read_opt_str_field(map, "request_id")? ?? ""
+    if !request_id.is_empty() && !expected_request_id.is_empty() && request_id != expected_request_id {
+        fail LedgerError.RequestIdMismatch {
+            expected: expected_request_id.clone(),
+            actual: request_id,
+        }
+    }
+    let err_opt: Option<str> = read_opt_str_field(map, "error")?
+    if !ok {
+        let message: str = match err_opt {
+            .Some(msg) => msg,
+            .None => "remote ledger error",
+        }
+        fail LedgerError.RemoteError { message }
+    }
+    let result_json: str = match map.get_view_str("result") {
+        .Some(v) => std.json.Value.encode(v),
+        .None => "{}",
+    }
+    RpcResponse {
+        schema_version,
+        ok,
+        op,
+        request_id,
+        result_json,
+        error: err_opt,
+        raw_json: trimmed,
+    }
+}
+
+/// Validates that `v` is a finite IEEE-754 `f64` and encodes it as JSON text.
+priv fn encode_finite_f64(name: str, v: f64) -> str fails { LedgerError } {
+    if !std.f64.is_finite(v) {
+        fail LedgerError.InvalidParams { detail: "parameter '$name' must be finite" }
+    }
+    std.json.encode<f64>(v)
+}
+
+/// Parameters for a generic JSON-Lines v1 ledger RPC call.
+pub struct RpcCallRequest {
+    pub addr: str,
+    pub op: str,
+    pub params_json: str,
+    pub request_id: str,
+}
+
+/// Parameters for a `rollback` ledger RPC call.
+pub struct RollbackRequest {
+    pub addr: str,
+    pub reservation_id: str,
+    pub reason: str,
+    pub request_id: str,
+}
+
+/// Executes a ledger RPC operation over the active `LedgerRpcTransport` and returns the raw JSON line.
+pub fn rpc_call_json(
+    req: RpcCallRequest,
+) -> str needs { LedgerRpcTransport, std.sys.Random } fails { LedgerError } {
+    let request_line: str = build_request_line(req.request_id, req.op, req.params_json)?
+    let resp_line: str = LedgerRpcTransport.roundtrip(req.addr, request_line)?
+    let resp: RpcResponse = parse_response_line(resp_line, req.op, req.request_id)?
+    resp.raw_json
+}
+
+/// Executes a ledger RPC operation directly over `LedgerRpcTransport.Live` (`std.sys.Net`).
+pub fn rpc_call_live_json(
+    req: RpcCallRequest,
+) -> str needs { std.sys.Net, std.sys.Random } fails { LedgerError } {
+    provide { LedgerRpcTransport.Live } {
+        rpc_call_json(req)?
+    }
+}
+
+/// Sends a `ping` RPC request.
+pub fn ping(
+    addr: str,
+    request_id: str,
+) -> str needs { LedgerRpcTransport, std.sys.Random } fails { LedgerError } {
+    rpc_call_json(RpcCallRequest {
+        addr: addr.clone(),
+        op: "ping",
+        params_json: "{}",
+        request_id: request_id.clone(),
+    })?
+}
+
+/// Sends a `summary` RPC request for `scope_key`.
+pub fn summary(
+    addr: str,
+    scope_key: str,
+    request_id: str,
+) -> str needs { LedgerRpcTransport, std.sys.Random } fails { LedgerError } {
+    let params: str = "{\"scope_key\":"
+    params.push(std.json.encode<str>(scope_key))
+    params.push("}")
+    rpc_call_json(RpcCallRequest {
+        addr: addr.clone(),
+        op: "summary",
+        params_json: params,
+        request_id: request_id.clone(),
+    })?
+}
+
+/// Sends a `reserve` RPC request for an estimated USD spend and lease TTL in seconds.
+pub fn reserve(
+    addr: str,
+    agent_id: str,
+    scope_key: str,
+    estimated_usd: f64,
+    lease_ttl_s: f64,
+    request_id: str,
+) -> str needs { LedgerRpcTransport, std.sys.Random } fails { LedgerError } {
+    let est_text: str = encode_finite_f64("estimated_usd", estimated_usd)?
+    let ttl_text: str = encode_finite_f64("lease_ttl_s", lease_ttl_s)?
+    let params: str = "{\"agent_id\":"
+    params.push(std.json.encode<str>(agent_id))
+    params.push(",\"scope_key\":")
+    params.push(std.json.encode<str>(scope_key))
+    params.push(",\"estimated_usd\":")
+    params.push(est_text)
+    params.push(",\"lease_ttl_s\":")
+    params.push(ttl_text)
+    params.push("}")
+    rpc_call_json(RpcCallRequest {
+        addr: addr.clone(),
+        op: "reserve",
+        params_json: params,
+        request_id: request_id.clone(),
+    })?
+}
+
+/// Sends a `commit` RPC request settling a reservation with the actual USD spend.
+pub fn commit(
+    addr: str,
+    reservation_id: str,
+    actual_usd: f64,
+    request_id: str,
+) -> str needs { LedgerRpcTransport, std.sys.Random } fails { LedgerError } {
+    let actual_text: str = encode_finite_f64("actual_usd", actual_usd)?
+    let params: str = "{\"reservation_id\":"
+    params.push(std.json.encode<str>(reservation_id))
+    params.push(",\"actual_usd\":")
+    params.push(actual_text)
+    params.push("}")
+    rpc_call_json(RpcCallRequest {
+        addr: addr.clone(),
+        op: "commit",
+        params_json: params,
+        request_id: request_id.clone(),
+    })?
+}
+
+/// Sends a `rollback` RPC request releasing a reservation with a reason.
+pub fn rollback(
+    req: RollbackRequest,
+) -> str needs { LedgerRpcTransport, std.sys.Random } fails { LedgerError } {
+    let params: str = "{\"reservation_id\":"
+    params.push(std.json.encode<str>(req.reservation_id))
+    params.push(",\"reason\":")
+    params.push(std.json.encode<str>(req.reason))
+    params.push("}")
+    rpc_call_json(RpcCallRequest {
+        addr: req.addr.clone(),
+        op: "rollback",
+        params_json: params,
+        request_id: req.request_id.clone(),
+    })?
+}
+
+/// Sends an `expire_settle` RPC request settling expired leases for `scope_key` at `now_ts`.
+pub fn expire_settle(
+    addr: str,
+    scope_key: str,
+    now_ts: f64,
+    request_id: str,
+) -> str needs { LedgerRpcTransport, std.sys.Random } fails { LedgerError } {
+    let now_text: str = encode_finite_f64("now_ts", now_ts)?
+    let params: str = "{\"scope_key\":"
+    params.push(std.json.encode<str>(scope_key))
+    params.push(",\"now_ts\":")
+    params.push(now_text)
+    params.push("}")
+    rpc_call_json(RpcCallRequest {
+        addr: addr.clone(),
+        op: "expire_settle",
+        params_json: params,
+        request_id: request_id.clone(),
+    })?
+}
+
+/// Reads an optional `f64` field from a `SecureMap<str, std.json.Value>`.
+priv fn read_opt_f64(map: std.SecureMap<str, std.json.Value>, key: str) -> Option<f64> {
+    match map.get_view_str(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(n) => .Some(n),
+            .None => match v {
+                .Number { value } => try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None },
+                .Str { value } => try { .Some(std.num.parse_f64(value)?) } catch { std.Malformed { .. } => .None },
+                .Null | .Bool { .. } | .List { .. } | .Object { .. } => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+/// Formats a `LedgerError` into a human-readable detail string.
+priv fn format_ledger_error(err: LedgerError) -> str {
+    match err {
+        .InvalidAddress { detail } => "invalid address: $detail",
+        .InvalidOp { op } => "invalid op: $op",
+        .InvalidParams { detail } => "invalid params: $detail",
+        .MalformedResponse { detail } => "malformed response: $detail",
+        .RemoteError { message } => "remote error: $message",
+        .RequestIdMismatch { expected, actual } => "request_id mismatch: expected $expected, got $actual",
+        .TransportError { detail } => "transport error: $detail",
+    }
+}
+
+/// Queries ledger summary over `LedgerRpcTransport`, returning a total `LedgerSummary`.
+pub fn query_summary(
+    addr: str,
+    scope_key: str,
+) -> LedgerSummary needs { LedgerRpcTransport, std.sys.Random } {
+    let req_id: str = "summary"
+    let params: str = "{\"scope_key\":"
+    params.push(std.json.encode<str>(scope_key))
+    params.push("}")
+    let resp: RpcResponse = try {
+        let request_line: str = build_request_line(req_id, "summary", params)?
+        let resp_line: str = LedgerRpcTransport.roundtrip(addr, request_line)?
+        parse_response_line(resp_line, "summary", req_id)?
+    } catch {
+        err => {
+            return LedgerSummary {
+                ok: false,
+                spent_usd: .None,
+                active_reserved_usd: .None,
+                available_usd: .None,
+                cap_usd: .None,
+                detail: format_ledger_error(err),
+                raw_json: "",
+            }
+        },
+    }
+    let result_map: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(resp.result_json)?
+    } catch {
+        std.json.Bad { at, .. } => {
+            return LedgerSummary {
+                ok: false,
+                spent_usd: .None,
+                active_reserved_usd: .None,
+                available_usd: .None,
+                cap_usd: .None,
+                detail: "malformed result JSON at byte $at",
+                raw_json: resp.raw_json,
+            }
+        },
+        std.sys.IoError { kind, .. } => {
+            return LedgerSummary {
+                ok: false,
+                spent_usd: .None,
+                active_reserved_usd: .None,
+                available_usd: .None,
+                cap_usd: .None,
+                detail: "random seed error ($kind)",
+                raw_json: resp.raw_json,
+            }
+        },
+    }
+    let spent_usd: Option<f64> = match read_opt_f64(result_map, "spent_usd") {
+        .Some(v) => .Some(v),
+        .None => match read_opt_f64(result_map, "ledger_spend_usd") {
+            .Some(v) => .Some(v),
+            .None => match read_opt_f64(result_map, "window_spend_usd") {
+                .Some(v) => .Some(v),
+                .None => match read_opt_f64(result_map, "total_cost_usd") {
+                    .Some(v) => .Some(v),
+                    .None => read_opt_f64(result_map, "total_spent_usd"),
+                },
+            },
+        },
+    }
+    LedgerSummary {
+        ok: true,
+        spent_usd,
+        active_reserved_usd: read_opt_f64(result_map, "active_reserved_usd"),
+        available_usd: read_opt_f64(result_map, "available_usd"),
+        cap_usd: read_opt_f64(result_map, "cap_usd"),
+        detail: "",
+        raw_json: resp.raw_json,
+    }
+}
+
+/// Queries ledger summary directly over `LedgerRpcTransport.Live` (`std.sys.Net`).
+pub fn query_summary_live(
+    addr: str,
+    scope_key: str,
+) -> LedgerSummary needs { std.sys.Net, std.sys.Random } {
+    provide { LedgerRpcTransport.Live } {
+        query_summary(addr, scope_key)
+    }
+}

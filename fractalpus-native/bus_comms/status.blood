@@ -1,0 +1,1599 @@
+/// Read-only Fractalpus status reader and formatter (`status_view.v1`).
+///
+/// Mirrors `fractalpus/status_reader.py` strictly without opening SQLite:
+/// ledger spend is delegated to `bus_comms.ledger.query_summary` over loopback RPC
+/// when `ledger_addr` is configured, or reported as `"delegated"` when
+/// `budget_ledger.db` exists locally without an RPC address.
+///
+/// All untrusted JSON objects are decoded via `std.json.decode_secure_map` (HashDoS-safe).
+namespace bus_comms.status;
+
+pub const SCHEMA_VERSION: str = "status_view.v1";
+pub const COMMAND_NAME: str = "fractalpus status";
+pub const MAX_FILE_BYTES: u64 = 2097152;
+pub const JSONL_TAIL_BYTES: u64 = 262144;
+pub const MAX_SUMMARY_BYTES: u64 = 2047;
+priv const MAX_EVENT_SUMMARY_LEN: u64 = 160;
+priv const MAX_RECENT_EVENTS: u64 = 20;
+priv const MAX_EVENTS_PER_STREAM: u64 = 10;
+
+pub struct StatusOptions {
+    pub repo_root: str,
+    pub ops_dir: str,
+    pub shifts_dir: str,
+    pub ledger_addr: str,
+    pub include_telemetry: bool,
+}
+
+pub struct LaneInfo {
+    pub name: str,
+    pub state: str,
+    pub model: str,
+    pub cost_usd: Option<f64>,
+    pub timestamp: str,
+    pub summary: str,
+    pub source: str,
+}
+
+pub struct BlockerInfo {
+    pub severity: str,
+    pub message: str,
+    pub fix: str,
+}
+
+pub struct EventInfo {
+    pub stream: str,
+    pub timestamp: str,
+    pub summary: str,
+}
+
+pub struct StatusView {
+    pub json: str,
+    pub exit_code: u8,
+    pub read_ms: f64,
+    pub mission_title: str,
+    pub mission_state: str,
+    pub mission_objective: str,
+    pub total_lanes: u64,
+    pub done_lanes: u64,
+    pub working_lanes: u64,
+    pub stuck_lanes: u64,
+    pub cost_state: str,
+    pub total_usd: Option<f64>,
+    pub ledger_spend_usd: Option<f64>,
+    pub jev_cost_usd: f64,
+    pub jev_calls: u64,
+    pub smartscript_runs: u64,
+    pub bus_inbox_queues: u64,
+    pub bus_inbox_pending: u64,
+    pub lanes: Vec<LaneInfo>,
+    pub blockers: Vec<BlockerInfo>,
+    pub recent_events: Vec<EventInfo>,
+    pub schema_warnings: Vec<str>,
+}
+
+priv struct SourceEntry {
+    name: str,
+    path: str,
+    state: str,
+    required: bool,
+    detail: str,
+    has_count: bool,
+    count: u64,
+}
+
+priv struct EventRecord {
+    stream: str,
+    timestamp: str,
+    event: str,
+    summary: str,
+    cost_usd: Option<f64>,
+}
+
+priv struct BusQueueInfo {
+    queue: str,
+    path: str,
+    pending: u64,
+    corrupt_lines: u64,
+}
+
+priv struct ShiftFile {
+    kind: str,
+    path: str,
+    name: str,
+    parent_name: str,
+    at_root: bool,
+}
+
+priv struct FileReadResult {
+    text: str,
+    state: str,
+    detail: str,
+}
+
+priv struct TailReadResult {
+    text: str,
+    truncated_head: bool,
+    state: str,
+    detail: str,
+}
+
+priv struct JsonlParseResult {
+    records: Vec<std.SecureMap<str, std.json.Value>>,
+    bad_lines: u64,
+    state: str,
+    detail: str,
+}
+
+// ---------------------------------------------------------------------------
+// Small character / string helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let bs: [u8] = s
+    for i in 0u64..bs.len {
+        out.push_byte(ascii_lower_byte(bs[i]))
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let bs: [u8] = s
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    let bs: [u8] = p
+    if bs.len == 0u64 { return false }
+    if bs[0u64] == '/' || bs[0u64] == '\\' { return true }
+    bs.len >= 3u64 && is_ascii_alpha(bs[0u64]) && bs[1u64] == ':' && (bs[2u64] == '\\' || bs[2u64] == '/')
+}
+
+priv fn strip_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) && s.len() >= suffix.len() {
+        let end: u64 = s.len() - suffix.len()
+        let v: view str = s[0..end]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
+priv fn match_ci_at(bs: [u8], pos: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if pos + nb.len > bs.len { return false }
+    for i in 0u64..nb.len {
+        if ascii_lower_byte(bs[pos + i]) != ascii_lower_byte(nb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_uuid_at(bs: [u8], pos: u64) -> bool {
+    if pos + 36u64 > bs.len { return false }
+    for i in 0u64..36u64 {
+        let b: u8 = bs[pos + i]
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' { return false }
+        } else if !is_ascii_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_jargon_len(bs: [u8], pos: u64) -> u64 {
+    if pos > 0u64 && is_word_byte(bs[pos - 1u64]) {
+        return 0u64
+    }
+    if match_ci_at(bs, pos, "headRefOid") {
+        let end: u64 = pos + 10u64
+        if end == bs.len || !is_word_byte(bs[end]) { return 10u64 }
+    }
+    if match_ci_at(bs, pos, "pcp_card") {
+        let end: u64 = pos + 8u64
+        if end == bs.len || !is_word_byte(bs[end]) { return 8u64 }
+    }
+    if match_ci_at(bs, pos, "MAST") {
+        let end: u64 = pos + 4u64
+        if end == bs.len || !is_word_byte(bs[end]) { return 4u64 }
+    }
+    0u64
+}
+
+/// Strips 8-4-4-4-12 hex UUIDs, `{` and `}`, replaces whole-word case-insensitive
+/// `pcp_card`/`headRefOid`/`MAST` with `card`, and collapses whitespace.
+pub fn clean_dad_text(text: str) -> str {
+    let bs: [u8] = text
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    let pending_space: bool = false
+    while i < bs.len {
+        let b: u8 = bs[i]
+        if b == '\r' || b == '\n' || b == ' ' || b == '\t' {
+            if out.len() > 0u64 { pending_space = true }
+            i += 1u64
+            continue
+        }
+        if b == '{' || b == '}' {
+            i += 1u64
+            continue
+        }
+        if is_uuid_at(bs, i) {
+            i += 36u64
+            continue
+        }
+        let jlen: u64 = match_jargon_len(bs, i)
+        if jlen > 0u64 {
+            if pending_space {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            out.push_str("card")
+            i += jlen
+            continue
+        }
+        if pending_space {
+            out.push_byte(' ')
+            pending_space = false
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut: u64 = s.floor_char_boundary(max_bytes)
+    let v: view str = s[0..cut]
+    v.to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Cost / JSON value helpers (always SecureMap for untrusted objects)
+// ---------------------------------------------------------------------------
+
+priv fn sanitize_f64_opt(v: f64) -> Option<f64> {
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn val_to_cost(v: view std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed => .None }
+            match parsed {
+                .Some(fv) => sanitize_f64_opt(fv),
+                .None => .None,
+            }
+        },
+        .Str { value } => {
+            let t: str = value.trim()
+            if t.is_empty() { return .None }
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed => .None }
+            match parsed {
+                .Some(fv) => sanitize_f64_opt(fv),
+                .None => .None,
+            }
+        },
+        .Null | .Bool { .. } | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn val_to_display_str(v: view std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => {
+            let t: str = value.trim()
+            if t.is_empty() { .None } else { .Some(value.clone()) }
+        },
+        .Number { value } => {
+            if value.text.is_empty() { .None } else { .Some(value.text.clone()) }
+        },
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        .Null | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    val_to_display_str(v)
+}
+
+priv fn map_get_nonempty_str(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    match v {
+        .Str { value } => {
+            let t: str = value.trim()
+            if t.is_empty() { .None } else { .Some(value.clone()) }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn map_get_cost(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<f64> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    val_to_cost(v)
+}
+
+priv fn map_get_first_cost(m: std.SecureMap<str, std.json.Value>) -> Option<f64> {
+    if map_get_cost(m, "cost_usd") is .Some(c) { return .Some(c) }
+    if map_get_cost(m, "actual_cost_usd") is .Some(c) { return .Some(c) }
+    map_get_cost(m, "cost")
+}
+
+priv fn map_get_timestamp(m: std.SecureMap<str, std.json.Value>) -> str {
+    let keys: [str; 4] = ["ts_utc", "timestamp_utc", "timestamp", "ts"]
+    for i in 0u64..4u64 {
+        if map_get_str(m, keys[i]) is .Some(ts) {
+            let trimmed: str = ts.trim()
+            if !trimmed.is_empty() { return trimmed }
+        }
+    }
+    ""
+}
+
+priv fn extract_event_summary(m: std.SecureMap<str, std.json.Value>) -> str {
+    if map_get_str(m, "summary") is .Some(s) { return s }
+    if map_get_str(m, "message") is .Some(s) { return s }
+    if map_get_str(m, "note") is .Some(s) { return s }
+
+    let fields: [str; 9] = ["gate", "action", "effort", "active_gear", "mode", "jev_status", "source", "reason", "status"]
+    let parts: Vec<str> = []
+    for i in 0u64..9u64 {
+        let key: str = fields[i]
+        let .Some(v) = m.get_view_str(key) else { continue }
+        let cleaned: str = match v {
+            .Null | .List { .. } | .Object { .. } => "",
+            .Bool { value } => if value { "true" } else { "false" },
+            .Number { value } => clean_dad_text(value.text),
+            .Str { value } => {
+                if value.trim().is_empty() { "" } else { clean_dad_text(value) }
+            },
+        }
+        if !cleaned.is_empty() {
+            parts.push("${key}=${cleaned}")
+        }
+    }
+    if parts.is_empty() { return "" }
+    let joined: str = std.text.join(parts, " ")
+    if joined.len() > MAX_EVENT_SUMMARY_LEN {
+        let cut: u64 = joined.floor_char_boundary(MAX_EVENT_SUMMARY_LEN - 3u64)
+        let prefix: view str = joined[0..cut]
+        let out: str = prefix.to_owned().trim()
+        out.push("...")
+        return out
+    }
+    joined
+}
+
+priv fn map_get_event_name(m: std.SecureMap<str, std.json.Value>) -> str {
+    let keys: [str; 5] = ["event", "record_type", "event_type", "kind", "action"]
+    for i in 0u64..5u64 {
+        if map_get_str(m, keys[i]) is .Some(s) {
+            if !s.trim().is_empty() { return s }
+        }
+    }
+    "event"
+}
+
+// ---------------------------------------------------------------------------
+// Bounded read-only filesystem helpers
+// ---------------------------------------------------------------------------
+
+priv fn io_error_is_missing(err: std.sys.IoError) -> bool {
+    err.kind is .NotFound
+}
+
+priv fn read_file_bounded(path: str, max_bytes: u64) -> FileReadResult needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => {
+            if io_error_is_missing(err) {
+                return FileReadResult { text: "", state: "missing", detail: "" }
+            }
+            return FileReadResult { text: "", state: "error", detail: err.path }
+        },
+    }
+    if !(st.kind is .File) {
+        return FileReadResult { text: "", state: "missing", detail: "not a regular file" }
+    }
+    if st.len > max_bytes {
+        return FileReadResult {
+            text: "",
+            state: "oversized",
+            detail: "exceeds ${max_bytes} byte cap (${st.len} bytes)",
+        }
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep, .. } => {
+            if kind is .NotFound {
+                return FileReadResult { text: "", state: "missing", detail: "" }
+            }
+            return FileReadResult { text: "", state: "error", detail: ep }
+        },
+        std.Malformed => {
+            return FileReadResult { text: "", state: "corrupt", detail: "invalid UTF-8" }
+        },
+    }
+    FileReadResult { text, state: "ok", detail: "" }
+}
+
+priv fn read_tail_bounded(path: str, tail_bytes: u64) -> TailReadResult needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        err => {
+            if io_error_is_missing(err) {
+                return TailReadResult { text: "", truncated_head: false, state: "missing", detail: "" }
+            }
+            return TailReadResult { text: "", truncated_head: false, state: "error", detail: err.path }
+        },
+    }
+    let sz: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            return TailReadResult { text: "", truncated_head: false, state: "error", detail: err.path }
+        },
+    }
+    let truncated_head: bool = sz > tail_bytes
+    let start: u64 = if truncated_head { sz - tail_bytes } else { 0u64 }
+    let want: u64 = if truncated_head { tail_bytes } else { sz }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    let got: u64 = 0u64
+    let read_err: str = ""
+    let failed: bool = false
+    while got < want {
+        let step: u64 = try {
+            std.sys.Fs.read_at(fd, start + got, want - got, mut buf)?
+        } catch {
+            err => {
+                failed = true
+                read_err = err.path
+                0u64
+            },
+        }
+        if failed || step == 0u64 { break }
+        got += step
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed {
+        return TailReadResult { text: "", truncated_head: false, state: "error", detail: read_err }
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    let slice_start: u64 = 0u64
+    if truncated_head {
+        let bs: [u8] = raw.view_of()
+        let found_nl: bool = for i in 0u64..bs.len {
+            if bs[i] == '\n' {
+                slice_start = i + 1u64
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_nl {
+            return TailReadResult { text: "", truncated_head: true, state: "ok", detail: "" }
+        }
+    }
+    let tail_slice: [u8] = raw.view_of()[slice_start..raw.len()]
+    let text: str = try {
+        std.text.from_utf8_slice(tail_slice)?
+    } catch {
+        std.Malformed => {
+            return TailReadResult { text: "", truncated_head, state: "corrupt", detail: "invalid UTF-8" }
+        },
+    }
+    TailReadResult { text, truncated_head, state: "ok", detail: "" }
+}
+
+priv fn parse_jsonl_records(text: str) -> JsonlParseResult needs { std.sys.Random } {
+    let records: Vec<std.SecureMap<str, std.json.Value>> = []
+    let bad_lines: u64 = 0u64
+    let lines: Vec<str> = text.lines()
+    for i in 0u64..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if trimmed.is_empty() { continue }
+        let parsed: Option<std.SecureMap<str, std.json.Value>> = try {
+            let m: std.SecureMap<str, std.json.Value> = std.json.decode_secure_map<std.json.Value>(trimmed)?
+            .Some(m)
+        } catch {
+            std.json.Bad { .. } => .None,
+            std.sys.IoError { .. } => .None,
+        }
+        match parsed {
+            .Some(m) => records.push(move m),
+            .None => { bad_lines += 1u64 },
+        }
+    }
+    if bad_lines > 0u64 {
+        return JsonlParseResult {
+            records,
+            bad_lines,
+            state: "corrupt",
+            detail: "${bad_lines} corrupt JSONL line(s)",
+        }
+    }
+    JsonlParseResult { records, bad_lines: 0u64, state: "ok", detail: "" }
+}
+
+priv fn read_jsonl_tail(path: str, tail_bytes: u64) -> JsonlParseResult needs { std.sys.Fs, std.sys.Random } {
+    let tr: TailReadResult = read_tail_bounded(path, tail_bytes)
+    if tr.state != "ok" {
+        return JsonlParseResult {
+            records: [],
+            bad_lines: 0u64,
+            state: tr.state,
+            detail: tr.detail,
+        }
+    }
+    parse_jsonl_records(tr.text)
+}
+
+priv fn decode_json_object(text: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    try {
+        let m: std.SecureMap<str, std.json.Value> = std.json.decode_secure_map<std.json.Value>(text)?
+        .Some(m)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn resolve_shifts_dir(opts: StatusOptions, ops_dir: str, cfg: Option<view std.SecureMap<str, std.json.Value>>) -> str {
+    if !opts.shifts_dir.is_empty() {
+        return opts.shifts_dir.clone()
+    }
+    if cfg is .Some(m) {
+        if m.get_view_str("paths") is .Some(paths_val) {
+            if paths_val.get_view("shifts_dir") is .Some(sd_val) {
+                if sd_val.as_str_view() is .Some(raw_sd) {
+                    let sd: str = raw_sd.trim()
+                    if !sd.is_empty() {
+                        if is_abs_path(sd) {
+                            return sd
+                        }
+                        return std.path.join(opts.repo_root, sd)
+                    }
+                }
+            }
+        }
+    }
+    std.path.join(ops_dir, "shifts")
+}
+
+priv fn discover_shift_files(shifts_dir: str, include_telemetry: bool) -> Vec<ShiftFile> needs { std.sys.Fs } {
+    let out: Vec<ShiftFile> = []
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(shifts_dir)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        a.name.cmp(b.name)
+    })
+    for i in 0u64..entries.len() {
+        let entry: view std.sys.DirEntry = entries[i]
+        let full_path: str = std.path.join(shifts_dir, entry.name)
+        if entry.kind is .File {
+            if entry.name.ends_with(".json") {
+                out.push(ShiftFile {
+                    kind: "shift_card",
+                    path: full_path,
+                    name: entry.name.clone(),
+                    parent_name: "",
+                    at_root: true,
+                })
+            }
+        } else if entry.kind is .Dir {
+            let sub_entries: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(full_path)?
+            } catch {
+                std.sys.IoError { .. } => continue,
+            }
+            sub_entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+                a.name.cmp(b.name)
+            })
+            for j in 0u64..sub_entries.len() {
+                let sub: view std.sys.DirEntry = sub_entries[j]
+                if !(sub.kind is .File) { continue }
+                let fname: str = sub.name.clone()
+                if !fname.ends_with(".json") { continue }
+                let is_telemetry: bool = fname.starts_with("manifest_telemetry_")
+                if is_telemetry && !include_telemetry { continue }
+                if fname == "pcp_card.json" || fname == "DONE.json" || is_telemetry {
+                    out.push(ShiftFile {
+                        kind: fname.clone(),
+                        path: std.path.join(full_path, fname),
+                        name: fname.clone(),
+                        parent_name: entry.name.clone(),
+                        at_root: false,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn make_source(name: str, path: str, state: str, required: bool, detail: str) -> SourceEntry {
+    SourceEntry { name: name.clone(), path: path.clone(), state: state.clone(), required, detail: detail.clone(), has_count: false, count: 0u64 }
+}
+
+priv fn make_source_count(name: str, path: str, state: str, required: bool, detail: str, count: u64) -> SourceEntry {
+    SourceEntry { name: name.clone(), path: path.clone(), state: state.clone(), required, detail: detail.clone(), has_count: true, count }
+}
+
+// ---------------------------------------------------------------------------
+// JSON emission helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}
+
+priv fn push_json_opt_str(mut out: std.bytes.Bytes, s: str) {
+    if s.is_empty() { out.push_str("null") } else { push_json_str(mut out, s) }
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, v: f64) {
+    if std.f64.is_finite(v) {
+        out.push_str(std.json.encode(v))
+    } else {
+        out.push_str("null")
+    }
+}
+
+priv fn push_json_opt_f64(mut out: std.bytes.Bytes, v: Option<f64>) {
+    match v {
+        .Some(fv) => push_json_f64(mut out, fv),
+        .None => out.push_str("null"),
+    }
+}
+
+priv struct StatusJsonInput {
+    repo_root: str,
+    ops_dir: str,
+    config_path: str,
+    read_ms: f64,
+    exit_code: u8,
+    mission_title: str,
+    mission_state: str,
+    mission_objective: str,
+    mission_schema_version: str,
+    total_lanes: u64,
+    done_lanes: u64,
+    working_lanes: u64,
+    stuck_lanes: u64,
+    cost_state: str,
+    total_usd: Option<f64>,
+    total_cost_usd: f64,
+    ledger_spend_usd: f64,
+    jev_cost_usd: f64,
+    jev_calls: u64,
+    smartscript_runs: u64,
+    measured_items: u64,
+    unmeasured_items: u64,
+    bus_pending: u64,
+}
+
+priv fn encode_status_json(
+    inp: StatusJsonInput,
+    lanes: Vec<LaneInfo>,
+    blockers: Vec<BlockerInfo>,
+    recent_events: Vec<EventRecord>,
+    sources: Vec<SourceEntry>,
+    schema_warnings: Vec<str>,
+    bus_queues: Vec<BusQueueInfo>,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"schema_version\":")
+    push_json_str(mut out, SCHEMA_VERSION)
+    out.push_str(",\"command\":")
+    push_json_str(mut out, COMMAND_NAME)
+    out.push_str(",\"repo_root\":")
+    push_json_str(mut out, inp.repo_root)
+    out.push_str(",\"ops_dir\":")
+    push_json_str(mut out, inp.ops_dir)
+    out.push_str(",\"config_path\":")
+    push_json_opt_str(mut out, inp.config_path)
+    out.push_str(",\"read_ms\":")
+    push_json_f64(mut out, inp.read_ms)
+    out.push_str(",\"exit_code\":")
+    out.push_u64(inp.exit_code.to_u64())
+
+    out.push_str(",\"mission\":{\"title\":")
+    push_json_str(mut out, inp.mission_title)
+    out.push_str(",\"state\":")
+    push_json_str(mut out, inp.mission_state)
+    out.push_str(",\"objective\":")
+    push_json_str(mut out, inp.mission_objective)
+    out.push_str(",\"schema_version\":")
+    push_json_opt_str(mut out, inp.mission_schema_version)
+    out.push_str("}")
+
+    out.push_str(",\"progress\":{\"total\":")
+    out.push_u64(inp.total_lanes)
+    out.push_str(",\"done\":")
+    out.push_u64(inp.done_lanes)
+    out.push_str(",\"working\":")
+    out.push_u64(inp.working_lanes)
+    out.push_str(",\"stuck\":")
+    out.push_u64(inp.stuck_lanes)
+    out.push_str("}")
+
+    out.push_str(",\"lanes\":[")
+    for i in 0u64..lanes.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let ln: view LaneInfo = lanes[i]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, ln.name)
+        out.push_str(",\"state\":")
+        push_json_str(mut out, ln.state)
+        out.push_str(",\"model\":")
+        push_json_opt_str(mut out, ln.model)
+        out.push_str(",\"cost_usd\":")
+        push_json_opt_f64(mut out, ln.cost_usd)
+        out.push_str(",\"timestamp\":")
+        push_json_opt_str(mut out, ln.timestamp)
+        out.push_str(",\"summary\":")
+        push_json_str(mut out, ln.summary)
+        out.push_str(",\"source\":")
+        push_json_str(mut out, ln.source)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    out.push_str(",\"blockers\":[")
+    for i in 0u64..blockers.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let blk: view BlockerInfo = blockers[i]
+        out.push_str("{\"severity\":")
+        push_json_str(mut out, blk.severity)
+        out.push_str(",\"message\":")
+        push_json_str(mut out, blk.message)
+        out.push_str(",\"fix\":")
+        push_json_str(mut out, blk.fix)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    out.push_str(",\"recent_events\":[")
+    for i in 0u64..recent_events.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let ev: view EventRecord = recent_events[i]
+        out.push_str("{\"stream\":")
+        push_json_str(mut out, ev.stream)
+        out.push_str(",\"timestamp\":")
+        push_json_opt_str(mut out, ev.timestamp)
+        out.push_str(",\"event\":")
+        push_json_str(mut out, ev.event)
+        out.push_str(",\"summary\":")
+        push_json_str(mut out, ev.summary)
+        out.push_str(",\"cost_usd\":")
+        push_json_opt_f64(mut out, ev.cost_usd)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    out.push_str(",\"cost\":{\"state\":")
+    push_json_str(mut out, inp.cost_state)
+    out.push_str(",\"total_usd\":")
+    push_json_opt_f64(mut out, inp.total_usd)
+    out.push_str(",\"total_cost_usd\":")
+    push_json_f64(mut out, inp.total_cost_usd)
+    out.push_str(",\"ledger_spend_usd\":")
+    push_json_f64(mut out, inp.ledger_spend_usd)
+    out.push_str(",\"jev_cost_usd\":")
+    push_json_f64(mut out, inp.jev_cost_usd)
+    out.push_str(",\"jev_calls\":")
+    out.push_u64(inp.jev_calls)
+    out.push_str(",\"smartscript_runs\":")
+    out.push_u64(inp.smartscript_runs)
+    out.push_str(",\"measured_items\":")
+    out.push_u64(inp.measured_items)
+    out.push_str(",\"unmeasured_items\":")
+    out.push_u64(inp.unmeasured_items)
+    out.push_byte('}')
+
+    out.push_str(",\"source_status\":[")
+    for i in 0u64..sources.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let src: view SourceEntry = sources[i]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, src.name)
+        out.push_str(",\"path\":")
+        push_json_str(mut out, src.path)
+        out.push_str(",\"state\":")
+        push_json_str(mut out, src.state)
+        out.push_str(",\"required\":")
+        out.push_str(if src.required { "true" } else { "false" })
+        if !src.detail.is_empty() {
+            out.push_str(",\"detail\":")
+            push_json_str(mut out, src.detail)
+        }
+        if src.has_count {
+            out.push_str(",\"count\":")
+            out.push_u64(src.count)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    out.push_str(",\"schema_warnings\":[")
+    for i in 0u64..schema_warnings.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_json_str(mut out, schema_warnings[i])
+    }
+    out.push_byte(']')
+
+    out.push_str(",\"bus_inbox\":{\"queue_count\":")
+    out.push_u64(bus_queues.len())
+    out.push_str(",\"pending_envelopes\":")
+    out.push_u64(inp.bus_pending)
+    out.push_str(",\"queues\":[")
+    for i in 0u64..bus_queues.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let q: view BusQueueInfo = bus_queues[i]
+        out.push_str("{\"queue\":")
+        push_json_str(mut out, q.queue)
+        out.push_str(",\"path\":")
+        push_json_str(mut out, q.path)
+        out.push_str(",\"pending\":")
+        out.push_u64(q.pending)
+        out.push_str(",\"corrupt_lines\":")
+        out.push_u64(q.corrupt_lines)
+        out.push_byte('}')
+    }
+    out.push_str("]}}")
+
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Read Fractalpus status strictly read-only and return `status_view.v1`.
+pub fn read_status(opts: StatusOptions) -> StatusView needs { std.sys.Fs, std.sys.Random, bus_comms.ledger.LedgerRpcTransport } {
+    let t0_ns: u64 = std.perf.now_ns()
+
+    let root: str = if opts.repo_root.is_empty() { "." } else { opts.repo_root.clone() }
+    let ops_path: str = if opts.ops_dir.is_empty() { std.path.join(root, ".ops") } else { opts.ops_dir.clone() }
+
+    let sources: Vec<SourceEntry> = []
+    let schema_warnings: Vec<str> = []
+    let blockers: Vec<BlockerInfo> = []
+    let lanes: Vec<LaneInfo> = []
+    let event_records: Vec<EventRecord> = []
+    let exit_code: u8 = 0u8
+
+    // 1. .ops/MISSION.json (required)
+    let mission_path: str = std.path.join(ops_path, "MISSION.json")
+    let mission_file: FileReadResult = read_file_bounded(mission_path, MAX_FILE_BYTES)
+    let mission_title: str = "Unknown mission"
+    let mission_state: str = "missing"
+    let mission_objective: str = ""
+    let mission_schema_version: str = ""
+    let m_state: str = mission_file.state
+    let m_detail: str = mission_file.detail
+    if m_state == "ok" {
+        if decode_json_object(mission_file.text) is .Some(m) {
+            mission_title = map_get_nonempty_str(m, "title")
+                ?? map_get_nonempty_str(m, "name")
+                ?? map_get_nonempty_str(m, "mission")
+                ?? "Active mission"
+            mission_state = map_get_nonempty_str(m, "state")
+                ?? map_get_nonempty_str(m, "status")
+                ?? "active"
+            mission_objective = map_get_str(m, "objective")
+                ?? map_get_str(m, "summary")
+                ?? ""
+            mission_schema_version = map_get_str(m, "schema_version") ?? ""
+        } else {
+            m_state = "corrupt"
+            m_detail = "expected JSON object"
+        }
+    }
+    sources.push(make_source("MISSION.json", mission_path, m_state, true, m_detail))
+    if m_state != "ok" {
+        exit_code = 1u8
+        if m_state == "missing" {
+            blockers.push(BlockerInfo {
+                severity: "STUCK",
+                message: "Mission file is missing",
+                fix: "fractalpus init",
+            })
+        } else if m_state == "corrupt" {
+            blockers.push(BlockerInfo {
+                severity: "DEGRADED",
+                message: "Mission file is corrupt",
+                fix: "fractalpus doctor",
+            })
+        } else {
+            blockers.push(BlockerInfo {
+                severity: "DEGRADED",
+                message: "Mission file could not be read",
+                fix: "fractalpus doctor",
+            })
+        }
+    }
+
+    // 2. .ops/CURRENT.md (optional)
+    let current_path: str = std.path.join(ops_path, "CURRENT.md")
+    let current_file: FileReadResult = read_file_bounded(current_path, MAX_FILE_BYTES)
+    sources.push(make_source("CURRENT.md", current_path, current_file.state, false, current_file.detail))
+    if current_file.state == "oversized" || current_file.state == "error" {
+        exit_code = 1u8
+    }
+
+    // 3. .ops/fractalpus.json (optional; also supplies paths.shifts_dir)
+    let cfg_path: str = std.path.join(ops_path, "fractalpus.json")
+    let cfg_file: FileReadResult = read_file_bounded(cfg_path, MAX_FILE_BYTES)
+    let cfg_state: str = cfg_file.state
+    let cfg_detail: str = cfg_file.detail
+    let cfg_opt: Option<std.SecureMap<str, std.json.Value>> = .None
+    if cfg_state == "ok" {
+        if decode_json_object(cfg_file.text) is .Some(cm) {
+            cfg_opt = .Some(move cm)
+        } else {
+            cfg_state = "corrupt"
+            cfg_detail = "expected JSON object"
+        }
+    }
+    sources.push(make_source("fractalpus.json", cfg_path, cfg_state, false, cfg_detail))
+    let cfg_ok_path: str = if cfg_state == "ok" { cfg_path.clone() } else { "" }
+    if cfg_state == "corrupt" || cfg_state == "oversized" || cfg_state == "error" {
+        exit_code = 1u8
+    }
+    if cfg_state == "corrupt" {
+        blockers.push(BlockerInfo {
+            severity: "DEGRADED",
+            message: "Org config file is corrupt",
+            fix: "fractalpus doctor",
+        })
+    }
+
+    let shifts_path: str = match cfg_opt {
+        .Some(cm) => resolve_shifts_dir(opts, ops_path, .Some(cm)),
+        .None => resolve_shifts_dir(opts, ops_path, .None),
+    }
+
+    // 4. .ops/board_audit_cache.json (optional)
+    let board_path: str = std.path.join(ops_path, "board_audit_cache.json")
+    let board_file: FileReadResult = read_file_bounded(board_path, MAX_FILE_BYTES)
+    let b_state: str = board_file.state
+    let b_detail: str = board_file.detail
+    if b_state == "ok" {
+        if decode_json_object(board_file.text) is .None {
+            b_state = "corrupt"
+            b_detail = "expected JSON object"
+        }
+    }
+    sources.push(make_source("board_audit_cache.json", board_path, b_state, false, b_detail))
+    if b_state == "corrupt" || b_state == "oversized" || b_state == "error" {
+        exit_code = 1u8
+    }
+
+    // 5. Shifts (shifts_dir/*.json + shifts_dir/*/{pcp_card.json, DONE.json, manifest_telemetry_*.json})
+    let shift_files: Vec<ShiftFile> = discover_shift_files(shifts_path, opts.include_telemetry)
+    let other_measured_usd: f64 = 0.0
+    let other_measured_count: u64 = 0u64
+    let unmeasured_count: u64 = 0u64
+    let done_count: u64 = 0u64
+    let working_count: u64 = 0u64
+    let stuck_count: u64 = 0u64
+    let shift_corrupt: u64 = 0u64
+
+    for i in 0u64..shift_files.len() {
+        let sf: view ShiftFile = shift_files[i]
+        let fr: FileReadResult = read_file_bounded(sf.path, MAX_FILE_BYTES)
+        let f_state: str = fr.state
+        let f_detail: str = fr.detail
+        let obj_opt: Option<std.SecureMap<str, std.json.Value>> = .None
+        if f_state == "ok" {
+            if decode_json_object(fr.text) is .Some(om) {
+                obj_opt = .Some(move om)
+            } else {
+                f_state = "corrupt"
+                f_detail = "expected JSON object"
+            }
+        }
+        if !(obj_opt is .Some(_)) {
+            exit_code = 1u8
+            if f_state == "corrupt" { shift_corrupt += 1u64 }
+            sources.push(make_source(sf.name, sf.path, f_state, false, f_detail))
+            continue
+        }
+        let .Some(obj) = obj_opt else { continue }
+
+        if sf.kind == "DONE.json" {
+            if (map_get_str(obj, "schema_version") ?? "") == "1.0" {
+                schema_warnings.push("${sf.name}: undeclared legacy schema_version '1.0'")
+            }
+        }
+        let model_str: str = map_get_nonempty_str(obj, "model") ?? ""
+        if model_str.is_empty() {
+            schema_warnings.push("${sf.name}: missing model field")
+        }
+
+        let ts: str = map_get_timestamp(obj)
+        let cost_val: Option<f64> = map_get_first_cost(obj)
+        match cost_val {
+            .Some(cv) => {
+                other_measured_usd += cv
+                other_measured_count += 1u64
+            },
+            .None => { unmeasured_count += 1u64 },
+        }
+
+        let default_status: str = if sf.kind == "DONE.json" { "done" } else { "active" }
+        let raw_status: str = to_ascii_lower(
+            map_get_nonempty_str(obj, "status")
+                ?? map_get_nonempty_str(obj, "state")
+                ?? default_status
+        )
+        let norm_state: str = if raw_status == "done" || raw_status == "complete" || raw_status == "completed" || raw_status == "merged" || raw_status == "closed" || raw_status == "ok" {
+            done_count += 1u64
+            "DONE"
+        } else if raw_status == "stuck" || raw_status == "blocked" || raw_status == "failed" || raw_status == "error" {
+            stuck_count += 1u64
+            "STUCK"
+        } else {
+            working_count += 1u64
+            "WORK"
+        }
+
+        let fallback_lane: str = if !sf.at_root { sf.parent_name.clone() } else { strip_suffix(sf.name, ".json") }
+        let lane_name: str = map_get_nonempty_str(obj, "name")
+            ?? map_get_nonempty_str(obj, "slot")
+            ?? map_get_nonempty_str(obj, "lane")
+            ?? map_get_nonempty_str(obj, "worker")
+            ?? map_get_nonempty_str(obj, "shift_id")
+            ?? fallback_lane
+        let summary: str = map_get_str(obj, "summary") ?? map_get_str(obj, "title") ?? ""
+
+        lanes.push(LaneInfo {
+            name: lane_name,
+            state: norm_state,
+            model: model_str,
+            cost_usd: cost_val,
+            timestamp: ts,
+            summary,
+            source: sf.name.clone(),
+        })
+    }
+
+    if shift_corrupt > 0u64 {
+        blockers.push(BlockerInfo {
+            severity: "DEGRADED",
+            message: "${shift_corrupt} shift file(s) are corrupt",
+            fix: "fractalpus doctor",
+        })
+    }
+    if shift_files.is_empty() {
+        sources.push(make_source_count("shifts", shifts_path, "missing", false, "", 0u64))
+    } else {
+        sources.push(make_source_count("shifts", shifts_path, "ok", false, "", shift_files.len()))
+    }
+
+    // 6. Bounded tails of JSONL telemetry streams
+    if opts.include_telemetry {
+        let streams: [str; 5] = [
+            "routing_ledger.jsonl",
+            "cognitive_traces.jsonl",
+            "cul_outcomes.jsonl",
+            "wire_audit.jsonl",
+            "wave8_scars.jsonl",
+        ]
+        for s_idx in 0u64..5u64 {
+            let stream_name: str = streams[s_idx]
+            let stream_path: str = std.path.join(ops_path, stream_name)
+            let jr: JsonlParseResult = read_jsonl_tail(stream_path, JSONL_TAIL_BYTES)
+            if jr.state == "ok" || jr.state == "corrupt" {
+                sources.push(make_source_count(stream_name, stream_path, jr.state, false, jr.detail, jr.records.len()))
+            } else {
+                sources.push(make_source(stream_name, stream_path, jr.state, false, jr.detail))
+            }
+            if jr.state == "corrupt" || jr.state == "oversized" || jr.state == "error" {
+                exit_code = 1u8
+            }
+            if jr.state == "corrupt" {
+                blockers.push(BlockerInfo {
+                    severity: "WARN",
+                    message: "Skipped ${jr.bad_lines} bad line(s) in ${stream_name}",
+                    fix: "fractalpus doctor",
+                })
+            }
+            let total_recs: u64 = jr.records.len()
+            let start_idx: u64 = if total_recs > MAX_EVENTS_PER_STREAM { total_recs - MAX_EVENTS_PER_STREAM } else { 0u64 }
+            for r_idx in start_idx..total_recs {
+                let rec: view std.SecureMap<str, std.json.Value> = jr.records[r_idx]
+                let c_val: Option<f64> = map_get_first_cost(rec)
+                if c_val is .Some(cv) {
+                    other_measured_usd += cv
+                    other_measured_count += 1u64
+                }
+                event_records.push(EventRecord {
+                    stream: stream_name.clone(),
+                    timestamp: map_get_timestamp(rec),
+                    event: map_get_event_name(rec),
+                    summary: extract_event_summary(rec),
+                    cost_usd: c_val,
+                })
+            }
+        }
+    }
+
+    // 7. .ops/bus_inbox/*.jsonl (never degrades exit_code)
+    let bus_dir: str = std.path.join(ops_path, "bus_inbox")
+    let bus_queues: Vec<BusQueueInfo> = []
+    let bus_pending: u64 = 0u64
+    let bus_dir_state: str = "missing"
+    let bus_entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(bus_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if bus_entries_opt is .Some(bus_entries) {
+        bus_dir_state = "ok"
+        bus_entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+            a.name.cmp(b.name)
+        })
+        for i in 0u64..bus_entries.len() {
+            let entry: view std.sys.DirEntry = bus_entries[i]
+            if !(entry.kind is .File) || !entry.name.ends_with(".jsonl") { continue }
+            let q_path: str = std.path.join(bus_dir, entry.name)
+            let jr: JsonlParseResult = read_jsonl_tail(q_path, MAX_FILE_BYTES)
+            let pending: u64 = if jr.state == "ok" || jr.state == "corrupt" { jr.records.len() } else { 0u64 }
+            bus_pending += pending
+            bus_queues.push(BusQueueInfo {
+                queue: strip_suffix(entry.name, ".jsonl"),
+                path: q_path,
+                pending,
+                corrupt_lines: jr.bad_lines,
+            })
+        }
+    }
+    sources.push(make_source_count("bus_inbox", bus_dir, bus_dir_state, false, "", bus_pending))
+
+    // 8. budget_ledger.db (NEVER open SQLite!)
+    let db_path: str = std.path.join(ops_path, "budget_ledger.db")
+    let ledger_spend_opt: Option<f64> = .None
+    if !opts.ledger_addr.is_empty() {
+        let lres: bus_comms.ledger.LedgerSummary = bus_comms.ledger.query_summary(opts.ledger_addr, "")
+        if lres.ok {
+            ledger_spend_opt = lres.spent_usd
+            sources.push(make_source("budget_ledger.db", db_path, "ok", false, lres.detail))
+        } else {
+            exit_code = 1u8
+            sources.push(make_source("budget_ledger.db", db_path, "error", false, lres.detail))
+        }
+    } else {
+        let db_exists: bool = try { std.sys.Fs.exists(db_path)? } catch { std.sys.IoError { .. } => false }
+        if db_exists {
+            sources.push(make_source("budget_ledger.db", db_path, "delegated", false, "delegated to singleton ledger daemon"))
+        } else {
+            sources.push(make_source("budget_ledger.db", db_path, "missing", false, ""))
+        }
+    }
+    let ledger_spend_val: f64 = match ledger_spend_opt {
+        .Some(v) => if std.f64.is_finite(v) { v } else { 0.0 },
+        .None => 0.0,
+    }
+    let has_db_cost: bool = ledger_spend_opt.is_some()
+
+    // 9. Optional hosted Jev API and $0 SmartScript receipts (never degrade exit_code)
+    let jev_path: str = std.path.join(ops_path, "jev_receipts.jsonl")
+    let jev_jr: JsonlParseResult = read_jsonl_tail(jev_path, MAX_FILE_BYTES)
+    let jev_calls: u64 = 0u64
+    let jev_cost_usd: f64 = 0.0
+    let jev_priced_calls: u64 = 0u64
+    if jev_jr.state == "ok" || jev_jr.state == "corrupt" {
+        jev_calls = jev_jr.records.len()
+        for i in 0u64..jev_calls {
+            let rec: view std.SecureMap<str, std.json.Value> = jev_jr.records[i]
+            if map_get_cost(rec, "cost_usd_est") is .Some(cv) {
+                if cv >= 0.0 {
+                    jev_cost_usd += cv
+                    jev_priced_calls += 1u64
+                }
+            }
+        }
+        sources.push(make_source_count("jev_receipts.jsonl", jev_path, jev_jr.state, false, jev_jr.detail, jev_calls))
+    } else {
+        sources.push(make_source("jev_receipts.jsonl", jev_path, jev_jr.state, false, jev_jr.detail))
+    }
+
+    let ss_path: str = std.path.join(std.path.join(ops_path, "smartscripts"), "exec_receipts.jsonl")
+    let ss_jr: JsonlParseResult = read_jsonl_tail(ss_path, MAX_FILE_BYTES)
+    let smartscript_runs: u64 = if ss_jr.state == "ok" || ss_jr.state == "corrupt" { ss_jr.records.len() } else { 0u64 }
+    if ss_jr.state == "ok" || ss_jr.state == "corrupt" {
+        sources.push(make_source_count("smartscripts/exec_receipts.jsonl", ss_path, ss_jr.state, false, ss_jr.detail, smartscript_runs))
+    } else {
+        sources.push(make_source("smartscripts/exec_receipts.jsonl", ss_path, ss_jr.state, false, ss_jr.detail))
+    }
+
+    // Sort recent events by timestamp descending and keep newest 20
+    event_records.sort_by(|a: EventRecord, b: EventRecord| -> std.Ordering {
+        b.timestamp.cmp(a.timestamp)
+    })
+    if event_records.len() > MAX_RECENT_EVENTS {
+        event_records.truncate(MAX_RECENT_EVENTS)
+    }
+
+    let total_lanes: u64 = lanes.len()
+    let total_cost_usd: f64 = ledger_spend_val + jev_cost_usd + other_measured_usd
+    let has_measured_spend: bool = has_db_cost || other_measured_count > 0u64 || jev_priced_calls > 0u64
+    let has_receipt_activity: bool = jev_calls > 0u64 || smartscript_runs > 0u64
+    let cost_state: str = if has_measured_spend || has_receipt_activity { "measured" } else { "unmeasured" }
+    let total_usd: Option<f64> = if cost_state == "measured" { .Some(total_cost_usd) } else { .None }
+    let measured_items: u64 = other_measured_count + (if has_db_cost { 1u64 } else { 0u64 }) + jev_priced_calls
+
+    let elapsed_ns: u64 = std.perf.now_ns() - t0_ns
+    let read_ms: f64 = elapsed_ns.to_f64() / 1_000_000.0
+
+    let json: str = encode_status_json(
+        StatusJsonInput {
+            repo_root: root,
+            ops_dir: ops_path,
+            config_path: cfg_ok_path,
+            read_ms,
+            exit_code,
+            mission_title: mission_title.clone(),
+            mission_state: mission_state.clone(),
+            mission_objective: mission_objective.clone(),
+            mission_schema_version,
+            total_lanes,
+            done_lanes: done_count,
+            working_lanes: working_count,
+            stuck_lanes: stuck_count,
+            cost_state: cost_state.clone(),
+            total_usd,
+            total_cost_usd,
+            ledger_spend_usd: ledger_spend_val,
+            jev_cost_usd,
+            jev_calls,
+            smartscript_runs,
+            measured_items,
+            unmeasured_items: unmeasured_count,
+            bus_pending,
+        },
+        lanes,
+        blockers,
+        event_records,
+        sources,
+        schema_warnings,
+        bus_queues,
+    )
+
+    let recent_events: Vec<EventInfo> = []
+    for i in 0u64..event_records.len() {
+        let er: view EventRecord = event_records[i]
+        recent_events.push(EventInfo {
+            stream: er.stream.clone(),
+            timestamp: er.timestamp.clone(),
+            summary: er.summary.clone(),
+        })
+    }
+
+    StatusView {
+        json,
+        exit_code,
+        read_ms,
+        mission_title,
+        mission_state,
+        mission_objective,
+        total_lanes,
+        done_lanes: done_count,
+        working_lanes: working_count,
+        stuck_lanes: stuck_count,
+        cost_state,
+        total_usd,
+        ledger_spend_usd: ledger_spend_opt,
+        jev_cost_usd,
+        jev_calls,
+        smartscript_runs,
+        bus_inbox_queues: bus_queues.len(),
+        bus_inbox_pending: bus_pending,
+        lanes,
+        blockers,
+        recent_events,
+        schema_warnings,
+    }
+}
+
+/// Live-network wrapper around [[read_status]] using `bus_comms.ledger.LedgerRpcTransport.Live`.
+pub fn read_status_live(opts: StatusOptions) -> StatusView needs { std.sys.Fs, std.sys.Net, std.sys.Random } {
+    provide { bus_comms.ledger.LedgerRpcTransport.Live } {
+        read_status(opts)
+    }
+}
+
+/// Reads all shift cards from `shifts_dir` and returns them as a JSON array string.
+pub fn read_shift_cards_json(shifts_dir: str, _ops_dir: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let shift_files: Vec<ShiftFile> = discover_shift_files(shifts_dir, true)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('[')
+    let emitted: u64 = 0u64
+    for i in 0u64..shift_files.len() {
+        let sf: view ShiftFile = shift_files[i]
+        let fr: FileReadResult = read_file_bounded(sf.path, MAX_FILE_BYTES)
+        if fr.state != "ok" { continue }
+        if decode_json_object(fr.text) is .Some(_) {
+            if emitted > 0u64 { out.push_byte(',') }
+            out.push_str(fr.text.trim())
+            emitted += 1u64
+        }
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str(move out) ?? "[]"
+}
+
+// ---------------------------------------------------------------------------
+// Formatters
+// ---------------------------------------------------------------------------
+
+pub fn format_json(view: StatusView) -> str {
+    view.json.clone()
+}
+
+priv fn format_usd(amount: f64) -> str {
+    if !std.f64.is_finite(amount) || amount <= 0.0 {
+        return "$0.00"
+    }
+    let s: str = "$"
+    s.push(std.json.encode(amount))
+    s
+}
+
+priv fn format_cost_label(view: StatusView) -> str {
+    if view.cost_state == "unmeasured" && view.jev_calls == 0u64 && view.smartscript_runs == 0u64 {
+        return "no spend recorded (unmeasured)"
+    }
+    let usd_opt: Option<f64> = view.total_usd
+    let is_est: bool = view.jev_calls > 0u64 || view.jev_cost_usd > 0.0
+    let est_suffix: str = if is_est { " est." } else { "" }
+    if view.jev_calls > 0u64 || view.smartscript_runs > 0u64 {
+        let terms: Vec<str> = []
+        if view.jev_calls > 0u64 {
+            terms.push("${view.jev_calls} Jev API")
+        }
+        if view.smartscript_runs > 0u64 {
+            let label: str = if view.smartscript_runs == 1u64 { "1 $0 SmartScript" } else { "${view.smartscript_runs} $0 SmartScripts" }
+            terms.push(label)
+        }
+        let usd: f64 = match usd_opt {
+            .Some(v) => v,
+            .None => 0.0,
+        }
+        let joined: str = std.text.join(terms, ", ")
+        return "${format_usd(usd)}${est_suffix} (${joined})"
+    }
+    match usd_opt {
+        .Some(total) => {
+            if total == 0.0 {
+                "$0.00 (verified free)"
+            } else {
+                "${format_usd(total)}${est_suffix}"
+            }
+        },
+        .None => "no spend recorded (unmeasured)",
+    }
+}
+
+/// Compact Dad-mode status: strictly `<= 15` lines, zero UUIDs, zero `{}` braces, zero jargon.
+pub fn format_dad(view: StatusView) -> str {
+    let lines: Vec<str> = []
+    let raw_title: str = if view.mission_title.is_empty() { "Fractalpus" } else { view.mission_title.clone() }
+    let title: str = clean_dad_text(raw_title)
+    let raw_mstate: str = if view.mission_state.is_empty() { "unknown" } else { view.mission_state.clone() }
+    let m_state: str = to_ascii_upper(clean_dad_text(raw_mstate))
+    if m_state == "MISSING" {
+        lines.push("[STUCK] Mission: missing | Fix: fractalpus init")
+    } else {
+        lines.push("[OK] Mission: ${title} (${m_state})")
+    }
+
+    let cost_label: str = format_cost_label(view)
+    lines.push("[OK] Progress: ${view.done_lanes}/${view.total_lanes} done, ${view.working_lanes} working, ${view.stuck_lanes} stuck | Cost: ${cost_label}")
+
+    let blk_limit: u64 = if view.blockers.len() < 5u64 { view.blockers.len() } else { 5u64 }
+    for i in 0u64..blk_limit {
+        let blk: view BlockerInfo = view.blockers[i]
+        let raw_sev: str = if blk.severity.is_empty() { "WARN" } else { blk.severity.clone() }
+        let sev: str = to_ascii_upper(clean_dad_text(raw_sev))
+        if sev != "WARN" && sev != "STUCK" && sev != "DEGRADED" {
+            sev = "WARN"
+        }
+        let msg: str = clean_dad_text(if blk.message.is_empty() { "Issue detected" } else { blk.message.clone() })
+        let fix: str = clean_dad_text(if blk.fix.is_empty() { "fractalpus doctor" } else { blk.fix.clone() })
+        if m_state == "MISSING" && msg.contains("Mission file is missing") {
+            continue
+        }
+        lines.push("[${sev}] ${msg} | Fix: ${fix}")
+    }
+
+    let rem: u64 = if lines.len() < 14u64 { 14u64 - lines.len() } else { 0u64 }
+    let lane_cap: u64 = if rem < 5u64 { rem } else { 5u64 }
+    let lane_limit: u64 = if view.lanes.len() < lane_cap { view.lanes.len() } else { lane_cap }
+    for i in 0u64..lane_limit {
+        let ln: view LaneInfo = view.lanes[i]
+        let l_state: str = to_ascii_upper(clean_dad_text(if ln.state.is_empty() { "WORK" } else { ln.state.clone() }))
+        if l_state != "OK" && l_state != "DONE" && l_state != "WORK" && l_state != "NEXT" && l_state != "WARN" && l_state != "STUCK" && l_state != "DEGRADED" {
+            l_state = "WORK"
+        }
+        let l_name: str = clean_dad_text(if ln.name.is_empty() { "lane" } else { ln.name.clone() })
+        let l_sum: str = clean_dad_text(ln.summary)
+        if !l_sum.is_empty() {
+            let short_sum: str = truncate_utf8(l_sum, 72u64)
+            lines.push("[${l_state}] ${l_name}: ${short_sum}")
+        } else {
+            lines.push("[${l_state}] ${l_name}")
+        }
+    }
+
+    if lines.len() < 15u64 {
+        if view.blockers.is_empty() && m_state != "MISSING" {
+            lines.push("[NEXT] Run fractalpus status --tree for lane details")
+        } else {
+            lines.push("[NEXT] Run fractalpus status --verbose for details")
+        }
+    }
+    if lines.len() > 15u64 {
+        lines.truncate(15u64)
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Hierarchical tree view of mission and lanes.
+pub fn format_tree(view: StatusView) -> str {
+    let title: str = if view.mission_title.is_empty() { "Unknown" } else { view.mission_title.clone() }
+    let state: str = if view.mission_state.is_empty() { "unknown" } else { view.mission_state.clone() }
+    let lines: Vec<str> = [
+        "Mission: ${title} [${state}]",
+        "  Cost: ${format_cost_label(view)}",
+    ]
+    if view.lanes.is_empty() {
+        lines.push("  +-- (no shift lanes found)")
+    } else {
+        let n: u64 = view.lanes.len()
+        for i in 0u64..n {
+            let ln: view LaneInfo = view.lanes[i]
+            let branch: str = if i + 1u64 == n { "`--" } else { "|--" }
+            let cost_str: str = match ln.cost_usd {
+                .Some(c) => format_usd(c),
+                .None => "unmeasured",
+            }
+            let model: str = if ln.model.is_empty() { "unspecified" } else { ln.model.clone() }
+            let l_state: str = if ln.state.is_empty() { "WORK" } else { ln.state.clone() }
+            let l_name: str = if ln.name.is_empty() { "lane" } else { ln.name.clone() }
+            lines.push("  ${branch} [${l_state}] ${l_name} (model=${model}, cost=${cost_str})")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Compact swarm-oriented status table.
+pub fn format_swarm(view: StatusView) -> str {
+    let lines: Vec<str> = [
+        "SWARM | read=${std.json.encode(view.read_ms)}ms | exit=${view.exit_code} | cost=${format_cost_label(view)}",
+    ]
+    for i in 0u64..view.lanes.len() {
+        let ln: view LaneInfo = view.lanes[i]
+        let l_name: str = if ln.name.is_empty() { "lane" } else { ln.name.clone() }
+        let l_state: str = if ln.state.is_empty() { "WORK" } else { ln.state.clone() }
+        let ts: str = if ln.timestamp.is_empty() { "-" } else { ln.timestamp.clone() }
+        lines.push("- ${l_name} [${l_state}] src=${ln.source} ts=${ts}")
+    }
+    for i in 0u64..view.blockers.len() {
+        let blk: view BlockerInfo = view.blockers[i]
+        let sev: str = if blk.severity.is_empty() { "WARN" } else { blk.severity.clone() }
+        lines.push("! [${sev}] ${blk.message}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Detailed diagnostic status including `source_status` and `schema_warnings`.
+pub fn format_verbose(view: StatusView) -> str {
+    let lines: Vec<str> = [format_tree(view), "", "Sources:"]
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(view.json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if parsed_opt is .Some(root_val) {
+        if root_val.get_view("source_status") is .Some(srcs_val) {
+            let n: u64 = srcs_val.len()
+            for i in 0u64..n {
+                let .Some(src) = srcs_val.at_view(i) else { continue }
+                let s_name: str = match src.get_view("name") {
+                    .Some(v) => match v.as_str_view() {
+                        .Some(sv) => sv.to_owned(),
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                let s_state: str = match src.get_view("state") {
+                    .Some(v) => match v.as_str_view() {
+                        .Some(sv) => sv.to_owned(),
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                let detail_part: str = match src.get_view("detail") {
+                    .Some(dv) => match dv.as_str_view() {
+                        .Some(ds) => if ds.is_empty() { "" } else { " (${ds})" },
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                let cnt_part: str = match src.get_view("count") {
+                    .Some(cv) => match cv.as_u64() {
+                        .Some(cn) => " count=${cn}",
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                lines.push("  - ${s_name}: ${s_state}${cnt_part}${detail_part}")
+            }
+        }
+    }
+    if !view.schema_warnings.is_empty() {
+        lines.push("")
+        lines.push("Schema Warnings:")
+        for i in 0u64..view.schema_warnings.len() {
+            lines.push("  - ${view.schema_warnings[i]}")
+        }
+    }
+    if !view.recent_events.is_empty() {
+        lines.push("")
+        lines.push("Recent Events:")
+        let ev_limit: u64 = if view.recent_events.len() < 10u64 { view.recent_events.len() } else { 10u64 }
+        for i in 0u64..ev_limit {
+            let ev: view EventInfo = view.recent_events[i]
+            let ts: str = if ev.timestamp.is_empty() { "-" } else { ev.timestamp.clone() }
+            lines.push("  - [${ev.stream}] ${ts} event: ${ev.summary}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Single-block summary strictly capped at `MAX_SUMMARY_BYTES` (2047 UTF-8 bytes).
+pub fn format_summary(view: StatusView) -> str {
+    let dad: str = format_dad(view)
+    if dad.len() <= MAX_SUMMARY_BYTES {
+        return dad
+    }
+    let cut: u64 = dad.floor_char_boundary(MAX_SUMMARY_BYTES - 3u64)
+    let prefix: view str = dad[0..cut]
+    let out: str = prefix.to_owned().trim()
+    out.push("...")
+    out
+}

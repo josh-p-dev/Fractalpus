@@ -1,0 +1,342 @@
+namespace bus_comms.coalescer
+
+// ============================================================================
+// 1. Constants & Return Struct
+// ============================================================================
+
+pub const DEFAULT_MILESTONE_BATCH_SIZE: u64 = 5u64
+
+priv const BLACKBOARD_FILENAME: str = "comms_digest_blackboard.jsonl"
+priv const STATE_FILENAME: str = "comms_digest_state.json"
+
+@derive(Copy)
+pub struct AppendDigestResult {
+    pub coalesced: bool,
+    pub duplicate: bool,
+    pub pending_count: u64,
+    pub should_flush: bool,
+    pub blackboard_mirrored: bool,
+}
+
+pub struct FlushOptions {
+    pub reason: str,
+    pub sender_cid: str,
+    pub target: str,
+}
+
+// ============================================================================
+// 2. Internal State & File Helpers
+// ============================================================================
+
+priv struct DigestState {
+    pending: Vec<bus_comms.envelope.JsonVal>,
+    flushed_keys: Vec<str>,
+    last_flushed_at_utc: str,
+    last_flush_reason: str,
+}
+
+priv fn default_state() -> DigestState {
+    DigestState {
+        pending: [],
+        flushed_keys: [],
+        last_flushed_at_utc: "",
+        last_flush_reason: "",
+    }
+}
+
+priv fn load_state(ops_dir: str) -> DigestState needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let state_path = std.path.join(ops_dir, STATE_FILENAME)
+    if !std.sys.Fs.exists(state_path)? {
+        return default_state()
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(state_path)
+    let .Some(raw) = raw_opt else {
+        return default_state()
+    }
+    let val_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.envelope.parse_json(raw)
+    let .Some(val) = val_opt else {
+        return default_state()
+    }
+    match val {
+        bus_comms.envelope.JsonVal.Obj(m) => {
+            let pending = bus_comms.envelope.json_get_arr(m, "pending")
+            let flushed_keys = bus_comms.envelope.json_get_str_list(m, "flushed_keys")
+            let last_flushed = bus_comms.envelope.json_get_str(m, "last_flushed_at_utc")
+            let last_reason = bus_comms.envelope.json_get_str(m, "last_flush_reason")
+            DigestState {
+                pending: move pending,
+                flushed_keys: move flushed_keys,
+                last_flushed_at_utc: move last_flushed,
+                last_flush_reason: move last_reason,
+            }
+        },
+        _ => default_state(),
+    }
+}
+
+priv fn save_state(ops_dir: str, state: DigestState) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(ops_dir)?
+    let state_path = std.path.join(ops_dir, STATE_FILENAME)
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("version", bus_comms.envelope.JsonVal.Int(1i64))
+    m.insert("pending", bus_comms.envelope.JsonVal.Arr(state.pending.clone()))
+    let fk_arr: Vec<bus_comms.envelope.JsonVal> = []
+    for k in state.flushed_keys {
+        fk_arr.push(bus_comms.envelope.JsonVal.Str(k.clone()))
+    }
+    m.insert("flushed_keys", bus_comms.envelope.JsonVal.Arr(move fk_arr))
+    m.insert("last_flushed_at_utc", bus_comms.envelope.JsonVal.Str(state.last_flushed_at_utc.clone()))
+    m.insert("last_flush_reason", bus_comms.envelope.JsonVal.Str(state.last_flush_reason.clone()))
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(bus_comms.envelope.to_pretty_json(bus_comms.envelope.JsonVal.Obj(move m)))
+    out.push_byte(10u8)
+    let payload_bytes = std.bytes.Bytes.into_vec(move out)
+    std.sys.Fs.write_atomic(state_path, payload_bytes)?
+}
+
+priv fn append_blackboard_line(ops_dir: str, record: bus_comms.envelope.JsonVal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(ops_dir)?
+    let bb_path = std.path.join(ops_dir, BLACKBOARD_FILENAME)
+    let existing = std.bytes.Bytes.new()
+    if std.sys.Fs.exists(bb_path) ?? false {
+        let prev_opt: Option<Vec<u8>> = try std.sys.Fs.read(bb_path)
+        if prev_opt is .Some(prev) {
+            existing.push_bytes(prev.view_of())
+        }
+    }
+    let line = bus_comms.envelope.to_canonical_json(record)
+    existing.push_str(line)
+    existing.push_byte(10u8)
+    let data = std.bytes.Bytes.into_vec(move existing)
+    std.sys.Fs.write_atomic(bb_path, data)?
+}
+
+priv fn record_get_str(item: bus_comms.envelope.JsonVal, key: str) -> str {
+    match item {
+        bus_comms.envelope.JsonVal.Obj(m) => bus_comms.envelope.json_get_str(m, key),
+        _ => "",
+    }
+}
+
+priv fn build_digest_record(
+    env: bus_comms.envelope.CommsEnvelopeV1,
+    wave_complete: bool,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("envelope_id", bus_comms.envelope.JsonVal.Str(env.envelope_id.clone()))
+    m.insert("idempotency_key", bus_comms.envelope.JsonVal.Str(env.idempotency_key.clone()))
+    m.insert("kind", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.kind_to_str(env.kind)))
+    m.insert("priority", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.priority_to_str(env.priority)))
+    m.insert("to", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.redact_secret_text(env.to, 240u64)))
+    m.insert("sender_cid", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.redact_secret_text(env.sender_cid, 240u64)))
+    m.insert("sender_role", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.redact_secret_text(env.sender_role, 120u64)))
+    m.insert("sender_slot", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.redact_secret_text(env.sender_slot, 120u64)))
+    m.insert("correlation_id", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.redact_secret_text(env.correlation_id, 240u64)))
+    m.insert("timestamp_utc", bus_comms.envelope.JsonVal.Str(env.timestamp_utc.clone()))
+    m.insert("message", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.redact_secret_text(env.message, 2000u64)))
+    let clean_payload = bus_comms.envelope.redact_payload_map(env.payload)?
+    m.insert("payload", bus_comms.envelope.JsonVal.Obj(move clean_payload))
+    m.insert("recorded_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
+    m.insert("wave_complete", bus_comms.envelope.JsonVal.Bool(wave_complete))
+    bus_comms.envelope.JsonVal.Obj(move m)
+}
+
+// ============================================================================
+// 3. Core Coalescer Functions
+// ============================================================================
+
+pub fn append_digest(
+    env: bus_comms.envelope.CommsEnvelopeV1,
+    ops_dir: str,
+    wave_complete: bool,
+    milestone_batch_size: u64,
+) -> AppendDigestResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    if milestone_batch_size == 0u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+
+    let state = load_state(ops_dir)?
+    let seen_keys: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    for fk in state.flushed_keys {
+        seen_keys.insert(fk.clone(), true)
+    }
+    for item in state.pending {
+        let pk = record_get_str(item, "idempotency_key")
+        if !pk.is_empty() {
+            seen_keys.insert(move pk, true)
+        }
+    }
+
+    let duplicate: bool = seen_keys.contains_str(env.idempotency_key)
+    let pending_count: u64 = state.pending.len()
+
+    if !duplicate {
+        let record = build_digest_record(env, wave_complete)?
+        append_blackboard_line(ops_dir, record)?
+        state.pending.push(move record)
+        save_state(ops_dir, state)?
+        pending_count = state.pending.len()
+    }
+
+    let should_flush = pending_count > 0u64 && (wave_complete || pending_count >= milestone_batch_size)
+    AppendDigestResult {
+        coalesced: true,
+        duplicate: duplicate,
+        pending_count: pending_count,
+        should_flush: should_flush,
+        blackboard_mirrored: false,
+    }
+}
+
+pub fn list_pending_digests(
+    ops_dir: str,
+) -> Vec<bus_comms.envelope.JsonVal> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let state = load_state(ops_dir)?
+    state.pending
+}
+
+pub fn flush_digest(
+    ops_dir: str,
+    opts: FlushOptions,
+) -> Option<bus_comms.envelope.CommsEnvelopeV1> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let raw_reason = if opts.reason.is_empty() { "explicit" } else { opts.reason.clone() }
+    let safe_reason = bus_comms.envelope.redact_secret_text(raw_reason, 120u64)
+
+    let state = load_state(ops_dir)?
+    if state.pending.is_empty() {
+        return .None
+    }
+
+    let pending_items = state.pending.clone()
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    for fk in state.flushed_keys {
+        seen.insert(fk.clone(), true)
+    }
+    for item in pending_items {
+        let key = record_get_str(item, "idempotency_key")
+        if !key.is_empty() && !seen.contains_str(key) {
+            state.flushed_keys.push(key.clone())
+            seen.insert(move key, true)
+        }
+    }
+
+    state.pending = []
+    state.last_flushed_at_utc = bus_comms.envelope.utc_now_iso()
+    state.last_flush_reason = safe_reason.clone()
+    save_state(ops_dir, state)?
+
+    let kind_counts: std.SecureMap<str, i64> = std.SecureMap.new<str, i64>()?
+    let summary_parts: Vec<str> = []
+    for item in pending_items {
+        let raw_kind = record_get_str(item, "kind")
+        let kind_label = if raw_kind.is_empty() { "DIGEST" } else { raw_kind }
+        let prev_count: i64 = 0i64
+        if kind_counts.get_view_str(kind_label) is .Some(c) {
+            prev_count = c.to_owned()
+        }
+        kind_counts.insert(kind_label.clone(), prev_count + 1i64)
+
+        let raw_msg = record_get_str(item, "message")
+        let msg_trimmed = raw_msg.trim()
+        let snippet = if !msg_trimmed.is_empty() {
+            bus_comms.envelope.redact_secret_text(msg_trimmed, 120u64)
+        } else {
+            record_get_str(item, "envelope_id")
+        }
+        summary_parts.push("[$kind_label] $snippet")
+    }
+
+    let count_u64 = pending_items.len()
+    let joined_summary = std.text.join(summary_parts, "; ")
+    let raw_concise = "Coalesced $count_u64 digest update(s) (reason=$safe_reason): $joined_summary"
+    let concise_message = bus_comms.envelope.redact_secret_text(raw_concise, 2000u64)
+
+    let kinds_obj: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    let kind_keys = kind_counts.keys()
+    kind_keys.sort()
+    for kk in kind_keys {
+        if kind_counts.get_view_str(kk) is .Some(cnt) {
+            kinds_obj.insert(kk.clone(), bus_comms.envelope.JsonVal.Int(cnt.to_owned()))
+        }
+    }
+
+    let digest_payload: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    digest_payload.insert("reason", bus_comms.envelope.JsonVal.Str(safe_reason))
+    digest_payload.insert("count", bus_comms.envelope.JsonVal.Int(count_u64.to_i64()))
+    digest_payload.insert("kinds", bus_comms.envelope.JsonVal.Obj(move kinds_obj))
+    digest_payload.insert("items", bus_comms.envelope.JsonVal.Arr(move pending_items))
+    let clean_digest_payload = bus_comms.envelope.redact_payload_map(digest_payload)?
+
+    let effective_target = if opts.target.trim().is_empty() { "@l0" } else { opts.target.clone() }
+    let meta = bus_comms.envelope.EnvelopeMeta {
+        sender_cid: opts.sender_cid.clone(),
+        sender_role: "comms_coalescer",
+        sender_slot: "",
+        envelope_id: "",
+        timestamp_utc: "",
+        idempotency_key: "",
+        correlation_id: "",
+        ttl_s: .None,
+        schema_version: "1.0",
+    }
+    let env = bus_comms.envelope.make_envelope(
+        effective_target,
+        "DIGEST",
+        .Some("NORMAL"),
+        concise_message,
+        clean_digest_payload,
+        meta,
+    )?
+    .Some(move env)
+}
+
+// ============================================================================
+// 4. Clean JSON-in / JSON-out Entrypoints
+// ============================================================================
+
+pub fn append_digest_result_to_json(
+    res: AppendDigestResult,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("coalesced", bus_comms.envelope.JsonVal.Bool(res.coalesced))
+    m.insert("duplicate", bus_comms.envelope.JsonVal.Bool(res.duplicate))
+    m.insert("pending_count", bus_comms.envelope.JsonVal.Int(res.pending_count.to_i64()))
+    m.insert("should_flush", bus_comms.envelope.JsonVal.Bool(res.should_flush))
+    m.insert("blackboard_mirrored", bus_comms.envelope.JsonVal.Bool(res.blackboard_mirrored))
+    bus_comms.envelope.JsonVal.Obj(move m)
+}
+
+pub fn append_digest_json(
+    raw_env: str,
+    ops_dir: str,
+    wave_complete: bool,
+    milestone_batch_size: u64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let val = bus_comms.envelope.parse_json(raw_env)?
+    let env = bus_comms.envelope.envelope_from_json(val)?
+    let res = append_digest(env, ops_dir, wave_complete, milestone_batch_size)?
+    let j = append_digest_result_to_json(res)?
+    bus_comms.envelope.to_canonical_json(j)
+}
+
+pub fn list_pending_digests_json(
+    ops_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let items = list_pending_digests(ops_dir)?
+    bus_comms.envelope.to_canonical_json(bus_comms.envelope.JsonVal.Arr(move items))
+}
+
+pub fn flush_digest_json(
+    ops_dir: str,
+    opts: FlushOptions,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let flushed = flush_digest(ops_dir, opts)?
+    match flushed {
+        .None => "null",
+        .Some(env) => {
+            let j = bus_comms.envelope.envelope_to_json(env)?
+            bus_comms.envelope.to_canonical_json(j)
+        },
+    }
+}

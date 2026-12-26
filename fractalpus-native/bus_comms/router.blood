@@ -1,0 +1,517 @@
+namespace bus_comms.router
+
+// ============================================================================
+// 1. Injectable Effect Service & Zero-Mock Layers
+// ============================================================================
+
+pub struct TransportResult {
+    pub ok: bool,
+    pub transport: str,
+    pub cid: str,
+    pub error: str,
+}
+
+pub fn transport_result_to_json(
+    res: TransportResult,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("ok", bus_comms.envelope.JsonVal.Bool(res.ok))
+    m.insert("transport", bus_comms.envelope.JsonVal.Str(res.transport.clone()))
+    if !res.cid.is_empty() {
+        m.insert("cid", bus_comms.envelope.JsonVal.Str(res.cid.clone()))
+    }
+    if !res.error.is_empty() {
+        m.insert("error", bus_comms.envelope.JsonVal.Str(res.error.clone()))
+    }
+    bus_comms.envelope.JsonVal.Obj(move m)
+}
+
+pub shareable service CommsTransport {
+    fn send(cid: str, text: str, env: bus_comms.envelope.CommsEnvelopeV1) -> TransportResult
+}
+
+pub layer SpoolOnlyTransport: CommsTransport {
+    fn send(cid: str, text: str, env: bus_comms.envelope.CommsEnvelopeV1) -> TransportResult {
+        let _ = text
+        let _ = env
+        TransportResult {
+            ok: false,
+            transport: "unavailable",
+            cid: cid.clone(),
+            error: "spool_only_transport",
+        }
+    }
+}
+
+pub layer LiveMockTransport: CommsTransport {
+    fn send(cid: str, text: str, env: bus_comms.envelope.CommsEnvelopeV1) -> TransportResult {
+        let _ = text
+        let _ = env
+        let target_cid = cid.trim()
+        if target_cid.is_empty() {
+            return TransportResult {
+                ok: false,
+                transport: "unavailable",
+                cid: "",
+                error: "empty_conversation_id",
+            }
+        }
+        TransportResult {
+            ok: true,
+            transport: "live_mock",
+            cid: move target_cid,
+            error: "",
+        }
+    }
+}
+
+pub layer FailingCidsTransport(fail_cids: Vec<str>): CommsTransport {
+    fn send(cid: str, text: str, env: bus_comms.envelope.CommsEnvelopeV1) -> TransportResult {
+        let _ = text
+        let _ = env
+        let target_cid = cid.trim()
+        if target_cid.is_empty() {
+            return TransportResult {
+                ok: false,
+                transport: "unavailable",
+                cid: "",
+                error: "empty_conversation_id",
+            }
+        }
+        for bad in fail_cids {
+            if bad == target_cid {
+                return TransportResult {
+                    ok: false,
+                    transport: "unavailable",
+                    cid: move target_cid,
+                    error: "mock_transport_failed",
+                }
+            }
+        }
+        TransportResult {
+            ok: true,
+            transport: "live_mock",
+            cid: move target_cid,
+            error: "",
+        }
+    }
+}
+
+// ============================================================================
+// 2. Internal Helpers
+// ============================================================================
+
+priv fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_l0_recipient(rec: bus_comms.directory.ResolvedRecipient) -> bool {
+    let logical_key = to_ascii_lower(rec.logical_key.trim())
+    let role = to_ascii_lower(rec.role.trim())
+    let slot = to_ascii_lower(rec.slot.trim())
+    logical_key == "@l0" || role == "l0" || slot == "l0"
+}
+
+priv struct DeliveryOutcome {
+    deliveries: Vec<bus_comms.envelope.JsonVal>,
+    pushed_count: u64,
+    spooled_count: u64,
+    woke_l0: bool,
+}
+
+priv fn deliver_to_recipients(
+    env: bus_comms.envelope.CommsEnvelopeV1,
+    recipients: Vec<bus_comms.directory.ResolvedRecipient>,
+    fallback_spool_key: str,
+    ops_dir: str,
+) -> DeliveryOutcome needs { CommsTransport, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let push_text = bus_comms.envelope.render_push_text(env)
+    let deliveries: Vec<bus_comms.envelope.JsonVal> = []
+    let pushed_count: u64 = 0u64
+    let spooled_count: u64 = 0u64
+    let woke_l0: bool = false
+
+    if recipients.is_empty() {
+        let spool_key = if !fallback_spool_key.is_empty() {
+            fallback_spool_key.clone()
+        } else if !env.to.is_empty() {
+            env.to.clone()
+        } else {
+            "@l0"
+        }
+        let spool_res = bus_comms.directory.spool_to_inbox(
+            spool_key,
+            env,
+            ops_dir,
+            "unresolved_recipient",
+        )?
+        let redacted_spool = bus_comms.envelope.redact_json_value(spool_res, 2000u64)?
+        let item: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+        item.insert("recipient_key", bus_comms.envelope.JsonVal.Str(move spool_key))
+        item.insert("conversation_id", bus_comms.envelope.JsonVal.Str(""))
+        item.insert("state", bus_comms.envelope.JsonVal.Str("spooled_inbox"))
+        item.insert("reason", bus_comms.envelope.JsonVal.Str("unresolved_recipient"))
+        item.insert("spool", move redacted_spool)
+        deliveries.push(bus_comms.envelope.JsonVal.Obj(move item))
+        return DeliveryOutcome {
+            deliveries: move deliveries,
+            pushed_count: 0u64,
+            spooled_count: 1u64,
+            woke_l0: false,
+        }
+    }
+
+    for rec in recipients {
+        let cid = rec.conversation_id.trim()
+        let logical_key = if !rec.logical_key.is_empty() {
+            rec.logical_key.clone()
+        } else if !cid.is_empty() {
+            cid.clone()
+        } else {
+            fallback_spool_key.clone()
+        }
+        let is_l0 = is_l0_recipient(rec)
+
+        if cid.is_empty() {
+            let spool_res = bus_comms.directory.spool_to_inbox(
+                logical_key,
+                env,
+                ops_dir,
+                "unresolved_cid",
+            )?
+            let redacted_spool = bus_comms.envelope.redact_json_value(spool_res, 2000u64)?
+            spooled_count += 1u64
+            let item: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+            item.insert("recipient_key", bus_comms.envelope.JsonVal.Str(move logical_key))
+            item.insert("conversation_id", bus_comms.envelope.JsonVal.Str(""))
+            item.insert("state", bus_comms.envelope.JsonVal.Str("spooled_inbox"))
+            item.insert("reason", bus_comms.envelope.JsonVal.Str("unresolved_cid"))
+            item.insert("spool", move redacted_spool)
+            deliveries.push(bus_comms.envelope.JsonVal.Obj(move item))
+            continue
+        }
+
+        let tr = CommsTransport.send(cid, push_text, env)
+        if tr.ok {
+            pushed_count += 1u64
+            if is_l0 {
+                woke_l0 = true
+            }
+            let transport_name = if tr.transport.is_empty() { "live" } else { tr.transport.clone() }
+            let tr_json = transport_result_to_json(tr)?
+            let redacted_tr = bus_comms.envelope.redact_json_value(tr_json, 2000u64)?
+            let item: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+            item.insert("recipient_key", bus_comms.envelope.JsonVal.Str(move logical_key))
+            item.insert("conversation_id", bus_comms.envelope.JsonVal.Str(move cid))
+            item.insert("state", bus_comms.envelope.JsonVal.Str("pushed_live"))
+            item.insert("transport", bus_comms.envelope.JsonVal.Str(move transport_name))
+            item.insert("result", move redacted_tr)
+            deliveries.push(bus_comms.envelope.JsonVal.Obj(move item))
+        } else {
+            let err_msg = if tr.error.is_empty() { "transport_failed" } else { tr.error.clone() }
+            let spool_res = bus_comms.directory.spool_to_inbox(
+                cid,
+                env,
+                ops_dir,
+                "transport_failed",
+            )?
+            let redacted_spool = bus_comms.envelope.redact_json_value(spool_res, 2000u64)?
+            spooled_count += 1u64
+            let item: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+            item.insert("recipient_key", bus_comms.envelope.JsonVal.Str(move logical_key))
+            item.insert("conversation_id", bus_comms.envelope.JsonVal.Str(move cid))
+            item.insert("state", bus_comms.envelope.JsonVal.Str("spooled_inbox"))
+            item.insert("reason", bus_comms.envelope.JsonVal.Str("transport_failed"))
+            item.insert("error", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.redact_secret_text(err_msg, 240u64)))
+            item.insert("spool", move redacted_spool)
+            deliveries.push(bus_comms.envelope.JsonVal.Obj(move item))
+        }
+    }
+
+    DeliveryOutcome {
+        deliveries: move deliveries,
+        pushed_count: pushed_count,
+        spooled_count: spooled_count,
+        woke_l0: woke_l0,
+    }
+}
+
+priv fn build_route_response(
+    env: bus_comms.envelope.CommsEnvelopeV1,
+    to_field: str,
+    delivery_state: str,
+    move deliveries: Vec<bus_comms.envelope.JsonVal>,
+    woke_l0: bool,
+    fallback_to_l0: bool,
+    spooled_count: u64,
+    pushed_count: u64,
+    flushed_envelope_id: Option<str>,
+    coalesced: Option<bus_comms.envelope.JsonVal>,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, bus_comms.envelope.JsonVal> = std.SecureMap.new<str, bus_comms.envelope.JsonVal>()?
+    m.insert("ok", bus_comms.envelope.JsonVal.Bool(true))
+    m.insert("envelope_id", bus_comms.envelope.JsonVal.Str(env.envelope_id.clone()))
+    if flushed_envelope_id is .Some(feid) {
+        m.insert("flushed_envelope_id", bus_comms.envelope.JsonVal.Str(feid.clone()))
+    }
+    m.insert("idempotency_key", bus_comms.envelope.JsonVal.Str(env.idempotency_key.clone()))
+    m.insert("kind", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.kind_to_str(env.kind)))
+    m.insert("priority", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.priority_to_str(env.priority)))
+    m.insert("to", bus_comms.envelope.JsonVal.Str(to_field.clone()))
+    m.insert("delivery_state", bus_comms.envelope.JsonVal.Str(delivery_state.clone()))
+    m.insert("deliveries", bus_comms.envelope.JsonVal.Arr(move deliveries))
+    m.insert("woke_l0", bus_comms.envelope.JsonVal.Bool(woke_l0))
+    m.insert("fallback_to_l0", bus_comms.envelope.JsonVal.Bool(fallback_to_l0))
+    m.insert("spooled_count", bus_comms.envelope.JsonVal.Int(spooled_count.to_i64()))
+    m.insert("pushed_count", bus_comms.envelope.JsonVal.Int(pushed_count.to_i64()))
+    if coalesced is .Some(cval) {
+        m.insert("coalesced", cval.clone())
+    }
+    bus_comms.envelope.JsonVal.Obj(move m)
+}
+
+// ============================================================================
+// 3. Core Routing Function
+// ============================================================================
+
+pub fn route_envelope(
+    env: bus_comms.envelope.CommsEnvelopeV1,
+    ops_dir: str,
+    wave_complete: bool,
+    milestone_batch_size: u64,
+    shifts_dirs: Vec<str>,
+) -> bus_comms.envelope.JsonVal needs { CommsTransport, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    // 1. DIGEST priority (MERGED, PROGRESS, DIGEST): coalesce without waking @l0 on ticks.
+    if env.priority == bus_comms.envelope.EnvelopePriority.Digest {
+        let append_res = bus_comms.coalescer.append_digest(
+            env,
+            ops_dir,
+            wave_complete,
+            milestone_batch_size,
+        )?
+        let append_json = bus_comms.coalescer.append_digest_result_to_json(append_res)?
+        if !append_res.should_flush {
+            let empty_deliveries: Vec<bus_comms.envelope.JsonVal> = []
+            return build_route_response(
+                env,
+                env.to,
+                "coalesced_digest",
+                move empty_deliveries,
+                false,
+                false,
+                0u64,
+                0u64,
+                .None,
+                .Some(move append_json),
+            )?
+        }
+
+        let flush_reason = if wave_complete { "wave_complete" } else { "milestone_batch" }
+        let target = if env.to.is_empty() { "@l0" } else { env.to.clone() }
+        let flushed_opt = bus_comms.coalescer.flush_digest(
+            ops_dir,
+            bus_comms.coalescer.FlushOptions {
+                reason: move flush_reason,
+                sender_cid: env.sender_cid.clone(),
+                target: target.clone(),
+            },
+        )?
+        let .Some(flushed_env) = flushed_opt else {
+            let empty_deliveries: Vec<bus_comms.envelope.JsonVal> = []
+            return build_route_response(
+                env,
+                env.to,
+                "coalesced_digest",
+                move empty_deliveries,
+                false,
+                false,
+                0u64,
+                0u64,
+                .None,
+                .Some(move append_json),
+            )?
+        }
+
+        let recipients = bus_comms.directory.resolve_address(
+            target,
+            env.sender_cid,
+            ops_dir,
+            shifts_dirs,
+        )?
+        let outcome = deliver_to_recipients(
+            flushed_env,
+            recipients,
+            target,
+            ops_dir,
+        )?
+        let delivery_state = if outcome.pushed_count > 0u64 { "pushed_live" } else { "spooled_inbox" }
+        return build_route_response(
+            env,
+            target,
+            delivery_state,
+            move outcome.deliveries,
+            outcome.woke_l0,
+            false,
+            outcome.spooled_count,
+            outcome.pushed_count,
+            .Some(flushed_env.envelope_id.clone()),
+            .Some(move append_json),
+        )?
+    }
+
+    // 2. NORMAL priority PR_READY: route to #pr-ready subscribers (default @cos)
+    //    WITHOUT waking @l0 when at least one non-@l0 subscriber exists.
+    if env.priority == bus_comms.envelope.EnvelopePriority.Normal
+        && env.kind == bus_comms.envelope.EnvelopeKind.PrReady
+    {
+        let pr_target = if env.to.is_empty() { "#pr-ready" } else { env.to.clone() }
+        let resolved = bus_comms.directory.resolve_address(
+            pr_target,
+            env.sender_cid,
+            ops_dir,
+            shifts_dirs,
+        )?
+        let non_l0_recipients: Vec<bus_comms.directory.ResolvedRecipient> = []
+        for rec in resolved {
+            if !is_l0_recipient(rec) {
+                non_l0_recipients.push(rec.clone())
+            }
+        }
+
+        let recipients: Vec<bus_comms.directory.ResolvedRecipient> = []
+        let fallback_to_l0: bool = false
+        let fallback_spool_key: str = pr_target.clone()
+
+        if !non_l0_recipients.is_empty() {
+            recipients = move non_l0_recipients
+        } else {
+            recipients = bus_comms.directory.resolve_address(
+                "@l0",
+                env.sender_cid,
+                ops_dir,
+                shifts_dirs,
+            )?
+            fallback_to_l0 = true
+            fallback_spool_key = "@l0"
+        }
+
+        let outcome = deliver_to_recipients(
+            env,
+            recipients,
+            fallback_spool_key,
+            ops_dir,
+        )?
+        let delivery_state = if outcome.pushed_count > 0u64 { "pushed_live" } else { "spooled_inbox" }
+        return build_route_response(
+            env,
+            env.to,
+            delivery_state,
+            move outcome.deliveries,
+            outcome.woke_l0,
+            fallback_to_l0,
+            outcome.spooled_count,
+            outcome.pushed_count,
+            .None,
+            .None,
+        )?
+    }
+
+    // 3. NORMAL priority DONE (and any other NORMAL kind): route to envelope.to,
+    //    falling back to @l0 if unresolved.
+    if env.priority == bus_comms.envelope.EnvelopePriority.Normal {
+        let recipients = bus_comms.directory.resolve_address(
+            env.to,
+            env.sender_cid,
+            ops_dir,
+            shifts_dirs,
+        )?
+        let fallback_to_l0: bool = false
+        let fallback_spool_key = env.to.clone()
+
+        if recipients.is_empty() && to_ascii_lower(env.to.trim()) != "@l0" {
+            recipients = bus_comms.directory.resolve_address(
+                "@l0",
+                env.sender_cid,
+                ops_dir,
+                shifts_dirs,
+            )?
+            fallback_to_l0 = true
+            fallback_spool_key = "@l0"
+        }
+
+        let outcome = deliver_to_recipients(
+            env,
+            recipients,
+            fallback_spool_key,
+            ops_dir,
+        )?
+        let delivery_state = if outcome.pushed_count > 0u64 { "pushed_live" } else { "spooled_inbox" }
+        return build_route_response(
+            env,
+            env.to,
+            delivery_state,
+            move outcome.deliveries,
+            outcome.woke_l0,
+            fallback_to_l0,
+            outcome.spooled_count,
+            outcome.pushed_count,
+            .None,
+            .None,
+        )?
+    }
+
+    // 4. URGENT priority: immediate dispatch to ALL resolved recipients, spooling on
+    //    any transient failure or unresolved logical role.
+    let recipients = bus_comms.directory.resolve_address(
+        env.to,
+        env.sender_cid,
+        ops_dir,
+        shifts_dirs,
+    )?
+    let outcome = deliver_to_recipients(
+        env,
+        recipients,
+        env.to,
+        ops_dir,
+    )?
+    let delivery_state = if outcome.pushed_count > 0u64 { "pushed_live" } else { "spooled_inbox" }
+    build_route_response(
+        env,
+        env.to,
+        delivery_state,
+        move outcome.deliveries,
+        outcome.woke_l0,
+        false,
+        outcome.spooled_count,
+        outcome.pushed_count,
+        .None,
+        .None,
+    )?
+}
+
+// ============================================================================
+// 4. Clean JSON-in / JSON-out Entrypoint
+// ============================================================================
+
+pub fn route_envelope_json(
+    raw_env: str,
+    ops_dir: str,
+    wave_complete: bool,
+    milestone_batch_size: u64,
+    shifts_dirs: Vec<str>,
+) -> str needs { CommsTransport, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let val = bus_comms.envelope.parse_json(raw_env)?
+    let env = bus_comms.envelope.envelope_from_json(val)?
+    let res = route_envelope(env, ops_dir, wave_complete, milestone_batch_size, shifts_dirs)?
+    bus_comms.envelope.to_canonical_json(res)
+}

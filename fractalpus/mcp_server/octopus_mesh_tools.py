@@ -1,0 +1,498 @@
+"""MCP tool adapters for the Fractalpus Octopus Mesh (6 Living MCP tools).
+
+Tools exposed:
+  1. ``octopus_route_task`` -> ``fractalpus.octopus_mesh.router.route_task``
+  2. ``octopus_wire_dispatch`` -> ``fractalpus.octopus_mesh.router.wire_dispatch``
+  3. ``octopus_quorum_decide`` -> ``fractalpus.octopus_mesh.router.quorum_decide``
+  4. ``octopus_arena_eval`` -> ``fractalpus.octopus_mesh.router.arena_eval``
+  5. ``octopus_polyglot_onboard`` -> ``fractalpus.octopus_mesh.router.polyglot_onboard``
+  6. ``octopus_live_probes`` -> ``fractalpus.octopus_mesh.router.live_probes``
+
+Pure Python 3.10+ stdlib only, zero import-time side effects.
+Does NOT mutate ``fractalpus.mcp_server.tools._TOOL_REGISTRY`` at import time;
+call ``register_octopus_mesh_tools()`` explicitly to opt in.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from fractalpus.mcp_server.tools import (
+    _TOOL_REGISTRY,
+    MCPToolError,
+    MCPToolSpec,
+    _json_safe,
+    validate_safe_repo_path,
+)
+
+_PATH_KEYS: tuple[str, ...] = (
+    "target_repo",
+    "ops_dir",
+    "state_dir",
+    "out_path",
+)
+
+
+def _validate_path_field(value: Any, field_name: str, repo_root: Path) -> Path:
+    """Validate a single path-like field with fail-closed traversal & Hard Privacy Rail guards."""
+    if not isinstance(value, (str, Path)):
+        raise MCPToolError(f"Field '{field_name}' must be a path string.")
+    if isinstance(value, str) and not value.strip():
+        raise MCPToolError(f"Field '{field_name}' cannot be empty.")
+    return validate_safe_repo_path(value, repo_root, allow_none=False)
+
+
+def _validate_mapping_paths(mapping: dict[str, Any], repo_root: Path, *, prefix: str = "") -> None:
+    """Validate all path-like fields inside ``mapping`` (including ``ci_event.out_path``)."""
+    for key in _PATH_KEYS:
+        if key in mapping and mapping[key] is not None:
+            field_label = f"{prefix}{key}"
+            _validate_path_field(mapping[key], field_label, repo_root)
+
+    if "ci_event" in mapping and mapping["ci_event"] is not None:
+        ci_event = mapping["ci_event"]
+        if not isinstance(ci_event, dict):
+            raise MCPToolError(f"Field '{prefix}ci_event' must be a JSON object when provided.")
+        if "out_path" in ci_event and ci_event["out_path"] is not None:
+            _validate_path_field(ci_event["out_path"], f"{prefix}ci_event.out_path", repo_root)
+        for key in ("ops_dir", "state_dir", "target_repo"):
+            if key in ci_event and ci_event[key] is not None:
+                _validate_path_field(ci_event[key], f"{prefix}ci_event.{key}", repo_root)
+
+
+def _validate_files_list(value: Any, field_name: str, repo_root: Path) -> list[str]:
+    """Validate that ``files`` is a list of safe repo-relative/contained file paths."""
+    if not isinstance(value, list):
+        raise MCPToolError(f"Field '{field_name}' must be an array of file path strings.")
+    validated: list[str] = []
+    for idx, entry in enumerate(value):
+        if not isinstance(entry, str) or not entry.strip():
+            raise MCPToolError(
+                f"Field '{field_name}[{idx}]' must be a non-empty file path string."
+            )
+        validate_safe_repo_path(entry, repo_root, allow_none=False)
+        validated.append(entry)
+    return validated
+
+
+def _require_dict_if_present(args: dict[str, Any], field_name: str) -> dict[str, Any] | None:
+    if field_name not in args or args[field_name] is None:
+        return None
+    value = args[field_name]
+    if not isinstance(value, dict):
+        raise MCPToolError(f"Field '{field_name}' must be a JSON object when provided.")
+    return dict(value)
+
+
+def _extract_spec(args: dict[str, Any], spec_key: str, repo_root: Path) -> dict[str, Any]:
+    """Extract a spec dict either from ``args[spec_key]`` or from top-level ``args``."""
+    _validate_mapping_paths(args, repo_root)
+    wrapped = _require_dict_if_present(args, spec_key)
+    if wrapped is not None:
+        _validate_mapping_paths(wrapped, repo_root, prefix=f"{spec_key}.")
+        return wrapped
+    return {k: v for k, v in args.items() if k != spec_key}
+
+
+def _finalize_result(result: Any) -> dict[str, Any]:
+    """Ensure handler return value is a JSON-safe dict verified via ``json.dumps``."""
+    safe = _json_safe(result)
+    if not isinstance(safe, dict):
+        safe = {"result": safe}
+    json.dumps(safe)
+    return safe
+
+
+def _import_router() -> Any:
+    """Lazy-import ``fractalpus.octopus_mesh.router`` to preserve zero import-time side effects."""
+    try:
+        from fractalpus.octopus_mesh import router
+    except ImportError as exc:
+        raise MCPToolError(f"fractalpus.octopus_mesh.router is not available: {exc}") from exc
+    return router
+
+
+def _handle_octopus_route_task(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise MCPToolError("Tool arguments must be a JSON object.")
+
+    task_spec = _extract_spec(args, "task_spec", repo_root)
+
+    if "files" in args and args["files"] is not None:
+        _validate_files_list(args["files"], "files", repo_root)
+    if "files" in task_spec and task_spec["files"] is not None:
+        _validate_files_list(task_spec["files"], "task_spec.files", repo_root)
+
+    if "propagate_wire" in task_spec and task_spec["propagate_wire"] is not None:
+        if not isinstance(task_spec["propagate_wire"], bool):
+            raise MCPToolError("Field 'propagate_wire' must be a boolean when provided.")
+
+    router = _import_router()
+    return _finalize_result(router.route_task(task_spec, repo_root=repo_root))
+
+
+def _handle_octopus_wire_dispatch(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise MCPToolError("Tool arguments must be a JSON object.")
+
+    event_spec = _extract_spec(args, "event_spec", repo_root)
+
+    router = _import_router()
+    return _finalize_result(router.wire_dispatch(event_spec, repo_root=repo_root))
+
+
+def _handle_octopus_quorum_decide(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise MCPToolError("Tool arguments must be a JSON object.")
+
+    _validate_mapping_paths(args, repo_root)
+
+    proposal = args.get("proposal")
+    if not isinstance(proposal, dict):
+        raise MCPToolError("Field 'proposal' is required and must be a JSON object.")
+    _validate_mapping_paths(proposal, repo_root, prefix="proposal.")
+
+    votes = args.get("votes")
+    if not isinstance(votes, list):
+        raise MCPToolError("Field 'votes' is required and must be an array of vote objects.")
+    for idx, vote in enumerate(votes):
+        if not isinstance(vote, dict):
+            raise MCPToolError(f"Field 'votes[{idx}]' must be a JSON object.")
+
+    router = _import_router()
+    return _finalize_result(router.quorum_decide(proposal, votes, repo_root=repo_root))
+
+
+def _handle_octopus_arena_eval(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise MCPToolError("Tool arguments must be a JSON object.")
+
+    eval_spec = _extract_spec(args, "eval_spec", repo_root)
+
+    router = _import_router()
+    return _finalize_result(router.arena_eval(eval_spec, repo_root=repo_root))
+
+
+def _handle_octopus_polyglot_onboard(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise MCPToolError("Tool arguments must be a JSON object.")
+
+    _validate_mapping_paths(args, repo_root)
+
+    if "target_repo" not in args or args["target_repo"] is None:
+        raise MCPToolError("Field 'target_repo' is required and must be a non-empty path string.")
+    validated_target = _validate_path_field(args["target_repo"], "target_repo", repo_root)
+
+    options = _require_dict_if_present(args, "options")
+    if options is not None:
+        _validate_mapping_paths(options, repo_root, prefix="options.")
+
+    router = _import_router()
+    return _finalize_result(
+        router.polyglot_onboard(validated_target, repo_root=repo_root, options=options)
+    )
+
+
+def _handle_octopus_live_probes(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise MCPToolError("Tool arguments must be a JSON object.")
+
+    _validate_mapping_paths(args, repo_root)
+
+    probe_spec: dict[str, Any] | None
+    if "probe_spec" in args:
+        probe_spec = _require_dict_if_present(args, "probe_spec")
+        if probe_spec is not None:
+            _validate_mapping_paths(probe_spec, repo_root, prefix="probe_spec.")
+    else:
+        probe_spec = dict(args) if args else None
+
+    router = _import_router()
+    return _finalize_result(router.live_probes(probe_spec, repo_root=repo_root))
+
+
+_OCTOPUS_ROUTE_TASK_SPEC = MCPToolSpec(
+    name="octopus_route_task",
+    description=(
+        "Route a task through the Fractalpus Octopus Mesh neural pipeline "
+        "(feature extraction, triage, modality routing, Rev-48 topology & gearing, "
+        "optional !FWP3 wire propagation, and capability ledger receipts)."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "task_spec": {
+                "type": "object",
+                "description": "Optional wrapped task specification object.",
+            },
+            "task": {
+                "type": "string",
+                "description": "Task description when passing top-level fields.",
+            },
+            "files": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional list of repo-contained file paths touched by the task.",
+            },
+            "propagate_wire": {
+                "type": "boolean",
+                "description": "Whether to also propagate a !FWP3 frame via wire_dispatch.",
+            },
+            "ops_dir": {
+                "type": "string",
+                "description": "Optional relative path to .ops directory (validated against repo_root).",
+            },
+            "state_dir": {
+                "type": "string",
+                "description": "Optional relative path to state directory (validated against repo_root).",
+            },
+            "out_path": {
+                "type": "string",
+                "description": "Optional output path (validated against repo_root).",
+            },
+        },
+        "additionalProperties": True,
+    },
+    handler=_handle_octopus_route_task,
+    read_only=False,
+    tags=("octopus_mesh", "routing"),
+)
+
+_OCTOPUS_WIRE_DISPATCH_SPEC = MCPToolSpec(
+    name="octopus_wire_dispatch",
+    description=(
+        "Dispatch a wire event through the Octopus Mesh !FWP3 wire protocol, "
+        "fleet bridge, and optional GitHub Actions CI bridge."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "event_spec": {
+                "type": "object",
+                "description": "Optional wrapped wire event specification object.",
+            },
+            "msg_type": {
+                "type": "string",
+                "description": "Wire frame message type.",
+            },
+            "entity_id": {
+                "type": "string",
+                "description": "Target entity identifier.",
+            },
+            "state_delta": {
+                "type": "object",
+                "description": "Structured state delta payload.",
+            },
+            "ci_event": {
+                "type": "object",
+                "description": "Optional CI bridge event payload (ci_event.out_path is path-validated).",
+            },
+            "out_path": {
+                "type": "string",
+                "description": "Optional output path (validated against repo_root).",
+            },
+            "ops_dir": {
+                "type": "string",
+                "description": "Optional relative path to .ops directory (validated against repo_root).",
+            },
+            "state_dir": {
+                "type": "string",
+                "description": "Optional relative path to state directory (validated against repo_root).",
+            },
+        },
+        "additionalProperties": True,
+    },
+    handler=_handle_octopus_wire_dispatch,
+    read_only=False,
+    tags=("octopus_mesh", "wire"),
+)
+
+_OCTOPUS_QUORUM_DECIDE_SPEC = MCPToolSpec(
+    name="octopus_quorum_decide",
+    description=(
+        "Evaluate a blind diverse-model Byzantine quorum ballot over a proposal and votes "
+        "via the Fractalpus Octopus Mesh."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "proposal": {
+                "type": "object",
+                "description": "Proposal object being voted on.",
+            },
+            "votes": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": "List of vote objects cast on the proposal.",
+            },
+            "ops_dir": {
+                "type": "string",
+                "description": "Optional relative path to .ops directory (validated against repo_root).",
+            },
+            "state_dir": {
+                "type": "string",
+                "description": "Optional relative path to state directory (validated against repo_root).",
+            },
+        },
+        "required": ["proposal", "votes"],
+        "additionalProperties": False,
+    },
+    handler=_handle_octopus_quorum_decide,
+    read_only=False,
+    tags=("octopus_mesh", "quorum"),
+)
+
+_OCTOPUS_ARENA_EVAL_SPEC = MCPToolSpec(
+    name="octopus_arena_eval",
+    description="Run the unified Octopus Mesh arena evaluation pipeline with fail-closed outcome labeling.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "eval_spec": {
+                "type": "object",
+                "description": "Optional wrapped arena evaluation specification object.",
+            },
+            "ops_dir": {
+                "type": "string",
+                "description": "Optional relative path to .ops directory (validated against repo_root).",
+            },
+            "state_dir": {
+                "type": "string",
+                "description": "Optional relative path to state directory (validated against repo_root).",
+            },
+            "out_path": {
+                "type": "string",
+                "description": "Optional output path (validated against repo_root).",
+            },
+            "target_repo": {
+                "type": "string",
+                "description": "Optional target repo path (validated against repo_root).",
+            },
+        },
+        "additionalProperties": True,
+    },
+    handler=_handle_octopus_arena_eval,
+    read_only=False,
+    tags=("octopus_mesh", "eval", "arena"),
+)
+
+_OCTOPUS_POLYGLOT_ONBOARD_SPEC = MCPToolSpec(
+    name="octopus_polyglot_onboard",
+    description="Run non-destructive polyglot onboarding analysis on a validated target repository path.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "target_repo": {
+                "type": "string",
+                "description": "Target repository path (validated against repo_root).",
+            },
+            "options": {
+                "type": "object",
+                "description": "Optional onboarding options object.",
+            },
+            "ops_dir": {
+                "type": "string",
+                "description": "Optional relative path to .ops directory (validated against repo_root).",
+            },
+            "state_dir": {
+                "type": "string",
+                "description": "Optional relative path to state directory (validated against repo_root).",
+            },
+            "out_path": {
+                "type": "string",
+                "description": "Optional output path (validated against repo_root).",
+            },
+        },
+        "required": ["target_repo"],
+        "additionalProperties": False,
+    },
+    handler=_handle_octopus_polyglot_onboard,
+    read_only=False,
+    tags=("octopus_mesh", "onboard"),
+)
+
+_OCTOPUS_LIVE_PROBES_SPEC = MCPToolSpec(
+    name="octopus_live_probes",
+    description="Run the Octopus Mesh live probes and self-host dogfood pipeline.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "probe_spec": {
+                "type": "object",
+                "description": "Optional live probe specification object.",
+            },
+            "ops_dir": {
+                "type": "string",
+                "description": "Optional relative path to .ops directory (validated against repo_root).",
+            },
+            "state_dir": {
+                "type": "string",
+                "description": "Optional relative path to state directory (validated against repo_root).",
+            },
+            "out_path": {
+                "type": "string",
+                "description": "Optional output path (validated against repo_root).",
+            },
+            "target_repo": {
+                "type": "string",
+                "description": "Optional target repo path (validated against repo_root).",
+            },
+        },
+        "additionalProperties": True,
+    },
+    handler=_handle_octopus_live_probes,
+    read_only=False,
+    tags=("octopus_mesh", "probes"),
+)
+
+OCTOPUS_MESH_TOOL_SPECS: tuple[MCPToolSpec, ...] = (
+    _OCTOPUS_ROUTE_TASK_SPEC,
+    _OCTOPUS_WIRE_DISPATCH_SPEC,
+    _OCTOPUS_QUORUM_DECIDE_SPEC,
+    _OCTOPUS_ARENA_EVAL_SPEC,
+    _OCTOPUS_POLYGLOT_ONBOARD_SPEC,
+    _OCTOPUS_LIVE_PROBES_SPEC,
+)
+
+_OCTOPUS_MESH_TOOL_MAP: dict[str, MCPToolSpec] = {
+    spec.name: spec for spec in OCTOPUS_MESH_TOOL_SPECS
+}
+
+
+def list_octopus_mesh_tools() -> list[dict[str, Any]]:
+    """Return all Octopus Mesh MCP tool definitions sorted deterministically by name."""
+    return [spec.to_mcp_dict() for spec in sorted(OCTOPUS_MESH_TOOL_SPECS, key=lambda s: s.name)]
+
+
+def get_octopus_mesh_tool(name: str) -> MCPToolSpec | None:
+    """Return an Octopus Mesh MCP tool spec by name, or ``None``."""
+    return _OCTOPUS_MESH_TOOL_MAP.get(name)
+
+
+def register_octopus_mesh_tools() -> list[str]:
+    """Explicit opt-in helper that registers all Octopus Mesh tools into ``_TOOL_REGISTRY``."""
+    for spec in OCTOPUS_MESH_TOOL_SPECS:
+        _TOOL_REGISTRY[spec.name] = spec
+    return sorted(spec.name for spec in OCTOPUS_MESH_TOOL_SPECS)
+
+
+def call_octopus_mesh_tool(
+    name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Invoke an Octopus Mesh MCP tool by name with fail-closed validation and JSON-safe output."""
+    if not isinstance(name, str) or name not in _OCTOPUS_MESH_TOOL_MAP:
+        raise MCPToolError(f"Unknown Octopus Mesh MCP tool: '{name}'.")
+
+    if arguments is not None and not isinstance(arguments, dict):
+        raise MCPToolError("Tool arguments must be a JSON object.")
+
+    args: dict[str, Any] = dict(arguments or {})
+    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+
+    spec = _OCTOPUS_MESH_TOOL_MAP[name]
+    return spec.handler(args, root)

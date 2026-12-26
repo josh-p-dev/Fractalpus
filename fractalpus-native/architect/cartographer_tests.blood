@@ -189,7 +189,7 @@ test "cartograph handles python ts go blood cpp godot scoped cmds and exclusions
         assert cart_test_has_cmd(pt.test_commands, ".", ["pytest"])
         assert pt.test_commands[0u64].confidence == "high"
 
-        // C++ real source (.cpp) + CMakeLists.txt
+        // C++ real source (.cpp) + CMakeLists.txt (fresh checkout without tests/build dir)
         let cpp_root = "/cpp_real"
         write_file_in(cpp_root, "CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\nproject(demo)\n")?
         write_file_in("/cpp_real/src", "main.cpp", "#include \"engine.hpp\"\nclass App {\n};\nint main() { return 0; }\n")?
@@ -203,7 +203,44 @@ test "cartograph handles python ts go blood cpp godot scoped cmds and exclusions
         assert ct.build_commands.len() >= 2u64
         assert ct.build_commands[0u64].argv[1u64] == "-S"
         assert ct.build_commands[1u64].argv[1u64] == "--build"
-        assert cart_test_has_cmd(ct.test_commands, ".", ["ctest", "--test-dir", "build"])
+        assert ct.test_commands.is_empty()
+        match ct.recommended_verify_cmd {
+            .Some(rec) => {
+                assert rec.argv.len() >= 2u64
+                assert rec.argv[0u64] == "cmake"
+                assert rec.argv[1u64] == "-S"
+            },
+            .None => assert false,
+        }
+
+        // CMake with enable_testing() but no build/ dir -> low-confidence ctest, recommends configure build cmd
+        let cpp_unconf = "/cpp_unconfigured_tests"
+        write_file_in(cpp_unconf, "CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\nproject(demo)\nenable_testing()\nadd_test(NAME smoke COMMAND demo)\n")?
+        write_file_in("/cpp_unconfigured_tests/src", "main.cpp", "int main() { return 0; }\n")?
+        let cu = cartograph_directory(cpp_unconf, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert cart_test_has_cmd(cu.test_commands, ".", ["ctest", "--test-dir", "build"])
+        assert cu.test_commands[0u64].confidence == "low"
+        match cu.recommended_verify_cmd {
+            .Some(rec) => {
+                assert rec.argv.len() >= 2u64
+                assert rec.argv[0u64] == "cmake"
+                assert rec.argv[1u64] == "-S"
+            },
+            .None => assert false,
+        }
+
+        // CMake with enable_testing() AND existing build/ dir -> high-confidence ctest recommended
+        std.sys.Fs.make_dir_all("/cpp_unconfigured_tests/build")?
+        let cc = cartograph_directory(cpp_unconf, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert cart_test_has_cmd(cc.test_commands, ".", ["ctest", "--test-dir", "build"])
+        assert cc.test_commands[0u64].confidence == "high"
+        match cc.recommended_verify_cmd {
+            .Some(rec) => {
+                assert rec.argv.len() >= 1u64
+                assert rec.argv[0u64] == "ctest"
+            },
+            .None => assert false,
+        }
 
         // Restored Go assertions
         let go_root = "/go_real"
@@ -476,12 +513,15 @@ test "exceeding 32 subdirs preserves incomplete_scan in compact json and md fall
         }
         assert saw_low_pytest
         assert saw_high_cargo
+        let saw_low_ruff = false
         for bi in 0u64..lrt.build_commands.len() {
             let bc: view CommandSpec = lrt.build_commands[bi]
             if bc.cwd == "." && bc.argv.len() >= 1u64 && bc.argv[0u64] == "ruff" {
                 assert bc.confidence == "low"
+                saw_low_ruff = true
             }
         }
+        assert saw_low_ruff
         match lrt.recommended_verify_cmd {
             .Some(rec) => {
                 assert rec.cwd == "rs_sub"
@@ -490,6 +530,14 @@ test "exceeding 32 subdirs preserves incomplete_scan in compact json and md fall
             },
             .None => assert false,
         }
+
+        // P2 #3 regression: valid whitespace TOML header `[tool.pytest .ini_options]` gets high confidence!
+        let ws_toml_root = "/ws_toml_repo"
+        write_file_in(ws_toml_root, "pyproject.toml", "[tool.pytest .ini_options]\ntestpaths = [\"tests\"]\n")?
+        let wst = cartograph_directory(ws_toml_root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert wst.test_commands.len() == 1u64
+        assert wst.test_commands[0u64].argv[0u64] == "pytest"
+        assert wst.test_commands[0u64].confidence == "high"
 
         // Exact 4096-byte rendered JSON fixture + 4095 truncation boundary!
         let exact_root = "/exact_4096_repo"
@@ -791,17 +839,173 @@ test "true atomic replacement failure preserves sentinel and inaccessible ops fl
         assert !cart_test_contains_str(ops_tab.safety_landmarks, ".ops/MISSION.json")
         assert !cart_test_contains_str(ops_tab.safety_landmarks, ".ops/fractalpus.json")
 
-        // (c) Symlinked or invalid Cargo.toml must NOT emit Cargo commands!
+        // (c) Listed-as-file Cargo.toml read failure exercises cart_inspect_cargo_toml directly!
+        write_file_in("/cargo_fail_repo", "Cargo.toml", "[package]\nname = \"blocked\"\n")?
+        let cf_tab = provide { FailCargoOpen("/cargo_fail_repo/Cargo.toml") } {
+            cartograph_directory("/cargo_fail_repo", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        }
+        assert cf_tab.incomplete_scan
+        assert cf_tab.build_commands.is_empty()
+        assert cf_tab.test_commands.is_empty()
+        assert !cart_test_contains_str(cf_tab.stacks, "rust")
+
+        // (d) Ancestor directory swapped to symlink before listing fails lstat containment!
         write_file_in("/outside_target", "Cargo.toml", "[package]\nname = \"escaped\"\n")?
-        std.sys.Fs.make_dir_all("/symlink_cargo_repo")?
-        std.sys.Fs.symlink("/outside_target/Cargo.toml", "/symlink_cargo_repo/Cargo.toml")?
-        let sym_tab = cartograph_directory("/symlink_cargo_repo", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
-        assert sym_tab.build_commands.is_empty()
-        assert sym_tab.test_commands.is_empty()
+        write_file_in("/outside_target", "main.rs", "pub fn leaked_outside() {}\n")?
+        write_file_in("/ancestor_swap_repo/sub", "Cargo.toml", "[package]\nname = \"ok\"\n")?
+        let as_tab = provide { SwapDirToSymlink("/ancestor_swap_repo/sub") } {
+            cartograph_directory("/ancestor_swap_repo", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        }
+        assert as_tab.incomplete_scan
+        assert as_tab.build_commands.is_empty()
+        assert as_tab.test_commands.is_empty()
     }
 }
 
-test "exact 64x512KiB aggregate budget fits cleanly and 65th file flags incomplete" {
+priv layer FailCargoOpen(blocked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == blocked {
+            fail std.sys.io_of(std.os.EACCES, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if path.to_str_lossy() == blocked {
+            fail std.sys.io_of(std.os.EACCES, blocked)
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+priv layer SwapDirToSymlink(swapped: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path == swapped {
+            st.kind = .Symlink
+        }
+        st
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_os(path)?
+        if path.to_str_lossy() == swapped {
+            st.kind = .Symlink
+        }
+        st
+    }
+    ..
+}
+
+priv layer SyntheticReversedList(target: str, count: u64, include_late_smallest: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir != target {
+            return std.sys.Fs.list(dir)?
+        }
+        let extra: u64 = if include_late_smallest { 1u64 } else { 0u64 }
+        let out: Vec<std.sys.DirEntry> = Vec.with_capacity(count + extra)
+        let i = count
+        while i > 0u64 {
+            i = i - 1u64
+            let pad = if i < 10u64 {
+                "000$i"
+            } else if i < 100u64 {
+                "00$i"
+            } else if i < 1000u64 {
+                "0$i"
+            } else {
+                "$i"
+            }
+            out.push(std.sys.DirEntry { name: "e_${pad}.txt", kind: .File })
+        }
+        if include_late_smallest {
+            out.push(std.sys.DirEntry { name: "a_late_smallest.txt", kind: .File })
+        }
+        out
+    }
+    ..
+}
+
+test "sanitized bidi env dir and env example dirs contribute zero symbols and root label redacts" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/bidi_env_dir_repo"
+        // Directory named `.e<U+202E>nv.example` sanitizes to `.env.example`!
+        let bidi_b = std.bytes.Bytes.new()
+        bidi_b.push_str(".e")
+        bidi_b.push_byte(226u8)
+        bidi_b.push_byte(128u8)
+        bidi_b.push_byte(174u8)
+        bidi_b.push_str("nv.example")
+        let bidi_dir = bidi_b.to_str() ?? "bad"
+        write_file_in("/bidi_env_dir_repo/$bidi_dir", "main.py", "def bidi_env_secret():\n    return 1\n")?
+        write_file_in("/bidi_env_dir_repo/.env.example", "main.py", "def dir_example_secret():\n    return 2\n")?
+        write_file_in("/bidi_env_dir_repo/.env.sample", "main.py", "def dir_sample_secret():\n    return 3\n")?
+        write_file_in("/bidi_env_dir_repo/.env.template", "main.py", "def dir_template_secret():\n    return 4\n")?
+        write_file_in(root, "app.py", "def clean_app():\n    return 5\n")?
+
+        let tab = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert tab.files_scanned == 1u64
+        let j = render_tablet_json(tab, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        let m = render_tablet_markdown(tab, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert !j.contains("bidi_env_secret")
+        assert !j.contains("dir_example_secret")
+        assert !j.contains("dir_sample_secret")
+        assert !j.contains("dir_template_secret")
+        assert !m.contains("bidi_env_secret")
+        assert !m.contains("dir_example_secret")
+        assert !m.contains("dir_sample_secret")
+        assert !m.contains("dir_template_secret")
+        assert j.contains("clean_app")
+        assert m.contains("clean_app")
+
+        // Root label uses directory semantics (`.env.example` as repo root -> `"."`)!
+        write_file_in("/parent/.env.example", "app.py", "def ok():\n    return 1\n")?
+        let rtab = cartograph_directory("/parent/.env.example", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert rtab.repo_label == "."
+        let rtab2 = rtab.clone()
+        rtab2.repo_label = ".env.example"
+        let rj = render_tablet_json(rtab2, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert rj.contains("\"repo_label\":\"[redacted]\"")
+    }
+}
+
+test "bounded list max heap handles 4096 fit and 4097 reversed overflow deterministically" {
+    provide { std.sys.MemFs } {
+        let dir = "/heap_dir"
+        std.sys.Fs.make_dir_all(dir)?
+
+        let inc_fit = false
+        let fit_res = provide { SyntheticReversedList(dir, 4096u64, false) } {
+            cart_list_bounded(dir, mut inc_fit)
+        }
+        match fit_res {
+            .Some(v) => {
+                assert !inc_fit
+                assert v.len() == 4096u64
+                assert v[0u64].name == "e_0000.txt"
+                assert v[4095u64].name == "e_4095.txt"
+            },
+            .None => assert false,
+        }
+
+        // 4097th entry `a_late_smallest.txt` arrives at index 4096 after reversed e_4095..e_0000!
+        let inc_over = false
+        let over_res = provide { SyntheticReversedList(dir, 4096u64, true) } {
+            cart_list_bounded(dir, mut inc_over)
+        }
+        match over_res {
+            .Some(v) => {
+                assert inc_over
+                assert v.len() == 4096u64
+                assert v[0u64].name == "a_late_smallest.txt"
+                assert v[1u64].name == "e_0000.txt"
+                assert v[4095u64].name == "e_4094.txt"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "exact 64x512KiB aggregate budget fits cleanly and 65th file flags incomplete without starving root manifest" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let root = "/exact_32mib_repo"
         let chunk = std.bytes.Bytes.with_capacity(524288u64)
@@ -824,5 +1028,66 @@ test "exact 64x512KiB aggregate budget fits cleanly and 65th file flags incomple
         let over_tab = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
         assert over_tab.files_scanned == 64u64
         assert over_tab.incomplete_scan
+
+        // Adding root package.json MUST still be discovered (manifests prioritized before source scan)!
+        write_file_in(root, "package.json", "{\"scripts\":{\"test\":\"vitest run\"}}")?
+        let man_tab = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert man_tab.incomplete_scan
+        assert cart_test_has_cmd(man_tab.test_commands, ".", ["npm", "test"])
+        match man_tab.recommended_verify_cmd {
+            .Some(rec) => {
+                assert rec.cwd == "."
+                assert rec.argv.len() == 2u64
+                assert rec.argv[0u64] == "npm"
+                assert rec.argv[1u64] == "test"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "relative imports resolve against importing directory before global basenames" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/rel_import_repo"
+        write_file_in(root, "util.ts", "export function rootUtil() { return 1; }\n")?
+        write_file_in("/rel_import_repo/src", "util.ts", "export function srcUtil() { return 2; }\n")?
+        write_file_in("/rel_import_repo/src", "main.ts", "import { srcUtil } from './util.ts';\nexport function run() { return srcUtil(); }\n")?
+        write_file_in("/rel_import_repo/src/sub", "child.ts", "import { srcUtil } from '../util.ts';\nimport { nope } from '../../../util.ts';\nexport function child() { return srcUtil(); }\n")?
+
+        let tab = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert tab.files_scanned == 4u64
+        let src_hub = cart_test_find_hub(tab.hot_hubs, "src/util.ts")
+        match src_hub {
+            .Some(h) => {
+                assert h.path == "src/util.ts"
+                assert h.import_fan_in == 2u64
+            },
+            .None => assert false,
+        }
+        for i in 0u64..tab.hot_hubs.len() {
+            if tab.hot_hubs[i].path == "util.ts" {
+                assert tab.hot_hubs[i].import_fan_in == 0u64
+            }
+        }
+    }
+}
+
+test "malformed empty and non-object package json flags incomplete scan" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write_file_in("/bad_pkg_json", "package.json", "{not valid json")?
+        write_file_in("/bad_pkg_json", "index.js", "export function ok() { return 1; }\n")?
+        let t1 = cartograph_directory("/bad_pkg_json", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert t1.incomplete_scan
+        assert t1.test_commands.is_empty()
+
+        write_file_in("/empty_pkg_json", "package.json", "   \n")?
+        write_file_in("/empty_pkg_json", "index.js", "export function ok() { return 1; }\n")?
+        let t2 = cartograph_directory("/empty_pkg_json", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert t2.incomplete_scan
+
+        write_file_in("/array_pkg_json", "package.json", "[1, 2, 3]")?
+        write_file_in("/array_pkg_json", "index.js", "export function ok() { return 1; }\n")?
+        let t3 = cartograph_directory("/array_pkg_json", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert t3.incomplete_scan
     }
 }

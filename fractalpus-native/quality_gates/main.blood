@@ -44,31 +44,40 @@ priv fn cli_read_stdin_text() -> Option<str> needs { std.sys.Stdio } {
     }
 }
 
-priv fn cli_encode_json_value(mut out: std.bytes.Bytes, v: std.json.Value) {
-    out.push_str(v.encode())
-}
-
 priv fn cli_gate_payload(
     root: std.SecureMap<str, std.json.Value>,
     gate_key: str,
     fallback_json: str,
 ) -> str {
     if root.get_view_str(gate_key) is .Some(v) {
-        if v.is_object() {
-            let out = std.bytes.Bytes.with_capacity(256)
-            cli_encode_json_value(mut out, v)
-            return out.to_str() ?? fallback_json.clone()
-        }
+        // A present but invalid nested gate must not inherit flat evidence.
+        return v.encode()
     }
     fallback_json.clone()
 }
 
-priv fn cli_gate_output_ok(gate_json: str) -> bool {
-    !(gate_json.contains("\"passed\":false")
-        || gate_json.contains("\"ok\":false")
-        || gate_json.contains("\"valid\":false")
-        || gate_json.contains("\"clean\":false")
-        || gate_json.contains("\"identical\":false"))
+priv fn cli_true_field(report: std.json.Value, key: str) -> bool {
+    let .Some(v) = report.get_view(key) else { return false }
+    v.as_bool() ?? false
+}
+
+// Require affirmative verdicts from the generated reports. A missing or
+// malformed result must never count as a passing gate or a benchmark sample.
+priv fn cli_gate_output_ok(gate: str, gate_json: str) -> bool {
+    let report = std.json.Value.parse(gate_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    if gate == "conformal-holdout" {
+        let .Some(interval) = report.get_view("conformal") else { return false }
+        let .Some(contamination) = report.get_view("contamination") else { return false }
+        return cli_true_field(report, "ok")
+            && cli_true_field(interval, "covered")
+            && cli_true_field(contamination, "clean")
+    }
+    if gate == "proof-causal" || gate == "all" {
+        return cli_true_field(report, "ok")
+    }
+    cli_true_field(report, "passed")
 }
 
 priv fn cli_push_raw_json_field(mut out: std.bytes.Bytes, first: bool, key: str, raw_val: str) {
@@ -96,17 +105,18 @@ priv fn cli_sort_u64(mut values: Vec<u64>) {
     }
 }
 
-priv fn cli_median_ns(mut samples: Vec<u64>) -> u64 {
+priv fn cli_median_ns(mut samples: Vec<u64>) -> Option<u64> {
     let n = samples.len()
     if n == 0 {
-        return 0
+        return .None
     }
     cli_sort_u64(mut samples)
     let mid = n / 2
     if (n % 2) == 1 {
-        samples[mid]
+        .Some(samples[mid])
     } else {
-        (samples[mid - 1] + samples[mid]) / 2
+        let lo = samples[mid - 1]
+        .Some(lo + (samples[mid] - lo) / 2)
     }
 }
 
@@ -148,96 +158,16 @@ priv fn cli_push_bench_gate_entry(mut out: std.bytes.Bytes, first: bool, name: s
     out.push_byte(125)
 }
 
-priv fn cli_elapsed_ns(start_ns: u64, end_ns: u64) -> u64 {
-    if end_ns > start_ns { end_ns - start_ns } else { 0 }
-}
-
-priv fn cli_bench_anti_sandbag(iters: u64, payload: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
+priv fn cli_bench_gate(gate: str, iters: u64, payload: str) -> Option<u64> needs { std.sys.Clock, std.sys.Random } {
     let samples: Vec<u64> = Vec.with_capacity(iters)
-    loop (i: u64 = 0) {
-        if i >= iters { break }
-        let t0 = std.sys.Clock.now()
-        let out = scan_sandbag_json_payload(payload)
-        let t1 = std.sys.Clock.now()
-        if out.len() > 0 {
-            samples.push(cli_elapsed_ns(t0, t1))
+    for _i in 0..iters {
+        let start = std.sys.Clock.now()
+        let result = dispatch_cli_subcommand(gate, payload)
+        let end = std.sys.Clock.now()
+        if end <= start || !cli_gate_output_ok(gate, result) {
+            return .None
         }
-        continue(i + 1)
-    }
-    cli_median_ns(mut samples)
-}
-
-priv fn cli_bench_elegance(iters: u64, payload: str) -> u64 needs { std.sys.Clock } {
-    let samples: Vec<u64> = Vec.with_capacity(iters)
-    loop (i: u64 = 0) {
-        if i >= iters { break }
-        let t0 = std.sys.Clock.now()
-        let out = score_elegance_json_payload(payload)
-        let t1 = std.sys.Clock.now()
-        if out.len() > 0 {
-            samples.push(cli_elapsed_ns(t0, t1))
-        }
-        continue(i + 1)
-    }
-    cli_median_ns(mut samples)
-}
-
-priv fn cli_bench_oss_shield(iters: u64, payload: str) -> u64 needs { std.sys.Clock } {
-    let samples: Vec<u64> = Vec.with_capacity(iters)
-    loop (i: u64 = 0) {
-        if i >= iters { break }
-        let t0 = std.sys.Clock.now()
-        let out = scan_oss_shield_json_payload(payload)
-        let t1 = std.sys.Clock.now()
-        if out.len() > 0 {
-            samples.push(cli_elapsed_ns(t0, t1))
-        }
-        continue(i + 1)
-    }
-    cli_median_ns(mut samples)
-}
-
-priv fn cli_bench_conformal(iters: u64, payload: str) -> u64 needs { std.sys.Clock } {
-    let samples: Vec<u64> = Vec.with_capacity(iters)
-    loop (i: u64 = 0) {
-        if i >= iters { break }
-        let t0 = std.sys.Clock.now()
-        let out = check_conformal_holdout_json_payload(payload)
-        let t1 = std.sys.Clock.now()
-        if out.len() > 0 {
-            samples.push(cli_elapsed_ns(t0, t1))
-        }
-        continue(i + 1)
-    }
-    cli_median_ns(mut samples)
-}
-
-priv fn cli_bench_proof_causal(iters: u64, payload: str) -> u64 needs { std.sys.Clock } {
-    let samples: Vec<u64> = Vec.with_capacity(iters)
-    loop (i: u64 = 0) {
-        if i >= iters { break }
-        let t0 = std.sys.Clock.now()
-        let out = verify_proof_causal_json_payload(payload)
-        let t1 = std.sys.Clock.now()
-        if out.len() > 0 {
-            samples.push(cli_elapsed_ns(t0, t1))
-        }
-        continue(i + 1)
-    }
-    cli_median_ns(mut samples)
-}
-
-priv fn cli_bench_all(iters: u64, payload: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
-    let samples: Vec<u64> = Vec.with_capacity(iters)
-    loop (i: u64 = 0) {
-        if i >= iters { break }
-        let t0 = std.sys.Clock.now()
-        let out = run_all_gates_json_payload(payload)
-        let t1 = std.sys.Clock.now()
-        if out.len() > 0 {
-            samples.push(cli_elapsed_ns(t0, t1))
-        }
-        continue(i + 1)
+        samples.push(end - start)
     }
     cli_median_ns(mut samples)
 }
@@ -253,7 +183,7 @@ pub fn run_all_gates_json_payload(raw_json: str) -> str needs { std.sys.Random }
 
     let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
         std.json.Bad { .. } => return "{\"ok\":false,\"error\":\"invalid_json\"}",
-        std.sys.IoError { .. } => return "{\"ok\":false,\"error\":\"invalid_json\"}",
+        std.sys.IoError { .. } => return "{\"ok\":false,\"error\":\"randomness_error\"}",
     }
 
     let sb_in = cli_gate_payload(root, "anti_sandbag", cleaned)
@@ -268,11 +198,11 @@ pub fn run_all_gates_json_payload(raw_json: str) -> str needs { std.sys.Random }
     let ch_out = check_conformal_holdout_json_payload(ch_in)
     let pc_out = verify_proof_causal_json_payload(pc_in)
 
-    let all_ok = cli_gate_output_ok(sb_out)
-        && cli_gate_output_ok(el_out)
-        && cli_gate_output_ok(os_out)
-        && cli_gate_output_ok(ch_out)
-        && cli_gate_output_ok(pc_out)
+    let all_ok = cli_gate_output_ok("anti-sandbag", sb_out)
+        && cli_gate_output_ok("elegance", el_out)
+        && cli_gate_output_ok("oss-shield", os_out)
+        && cli_gate_output_ok("conformal-holdout", ch_out)
+        && cli_gate_output_ok("proof-causal", pc_out)
 
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"ok\":")
@@ -314,21 +244,37 @@ pub fn dispatch_cli_subcommand(subcmd: str, raw_json: str) -> str needs { std.sy
 
 /// Runs an in-process median latency benchmark across all 5 gates and `all` (N = 50).
 pub fn run_bench_json() -> str needs { std.sys.Clock, std.sys.Random } {
-    let iters: u64 = 50
+    cli_bench_report(50)
+}
+
+priv fn cli_bench_report(iters: u64) -> str needs { std.sys.Clock, std.sys.Random } {
     let sb_payload = "{\"file_path\":\"src/wave.py\",\"content\":\"def execute_wave(tasks):\\n    # #unlimited parallelism\\n    return [t.run() for t in tasks]\\n\"}"
     let el_payload = "{\"file_path\":\"src/wave.py\",\"content\":\"def add(a, b):\\n    return a + b\\n\"}"
     let os_payload = "{\"file_path\":\"src/wave.py\",\"content\":\"def greet(name):\\n    return 'hello ' + name\\n\"}"
     let ch_payload = "{\"residuals\":[0.1,0.2,0.3,0.4,0.5],\"alpha\":0.2,\"point_pred\":1.0,\"observed_y\":1.1,\"holdout_ids\":[\"hold_a\"],\"train_ids\":[\"train_b\"]}"
     let pc_digest = sha256_hex("bench-capsule")
-    let pc_payload = "{\"capsule_id\":\"c1\",\"payload\":\"bench-capsule\",\"expected_sha256\":\"$pc_digest\",\"leaves\":[\"a\",\"b\"],\"left_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}]}"
+    let pc_root = merkle_root_hex(["a", "b"])
+    let pc_payload = "{\"capsule_id\":\"c1\",\"payload\":\"bench-capsule\",\"expected_sha256\":\"$pc_digest\",\"expected_merkle_root\":\"$pc_root\",\"leaves\":[\"a\",\"b\"],\"left_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}]}"
     let all_payload = "{\"anti_sandbag\":$sb_payload,\"elegance\":$el_payload,\"oss_shield\":$os_payload,\"conformal_holdout\":$ch_payload,\"proof_causal\":$pc_payload}"
 
-    let sb_ns = cli_bench_anti_sandbag(iters, sb_payload)
-    let el_ns = cli_bench_elegance(iters, el_payload)
-    let os_ns = cli_bench_oss_shield(iters, os_payload)
-    let ch_ns = cli_bench_conformal(iters, ch_payload)
-    let pc_ns = cli_bench_proof_causal(iters, pc_payload)
-    let all_ns = cli_bench_all(iters, all_payload)
+    let .Some(sb_ns) = cli_bench_gate("anti-sandbag", iters, sb_payload) else {
+        return "{\"ok\":false,\"error\":\"invalid_benchmark_sample\",\"gate\":\"anti-sandbag\"}"
+    }
+    let .Some(el_ns) = cli_bench_gate("elegance", iters, el_payload) else {
+        return "{\"ok\":false,\"error\":\"invalid_benchmark_sample\",\"gate\":\"elegance\"}"
+    }
+    let .Some(os_ns) = cli_bench_gate("oss-shield", iters, os_payload) else {
+        return "{\"ok\":false,\"error\":\"invalid_benchmark_sample\",\"gate\":\"oss-shield\"}"
+    }
+    let .Some(ch_ns) = cli_bench_gate("conformal-holdout", iters, ch_payload) else {
+        return "{\"ok\":false,\"error\":\"invalid_benchmark_sample\",\"gate\":\"conformal-holdout\"}"
+    }
+    let .Some(pc_ns) = cli_bench_gate("proof-causal", iters, pc_payload) else {
+        return "{\"ok\":false,\"error\":\"invalid_benchmark_sample\",\"gate\":\"proof-causal\"}"
+    }
+    let .Some(all_ns) = cli_bench_gate("all", iters, all_payload) else {
+        return "{\"ok\":false,\"error\":\"invalid_benchmark_sample\",\"gate\":\"all\"}"
+    }
 
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"ok\":true,\"iterations\":")
@@ -362,7 +308,8 @@ priv fn cli_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.
         return 0
     }
     if subcmd == "bench" {
-        let _ok = cli_write_line(run_bench_json())
+        let report = run_bench_json()
+        if !cli_write_line(report) || !cli_gate_output_ok("all", report) { return 1 }
         return 0
     }
     let is_gate = subcmd == "anti-sandbag"

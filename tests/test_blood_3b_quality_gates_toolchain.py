@@ -1,0 +1,175 @@
+"""Shared release CLI and compiler checks with private pytest-owned stores."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CRATE_DIR = REPO_ROOT / "fractalpus-native" / "quality_gates"
+NEG_EXFIL_DIR = CRATE_DIR / "neg_compile_test" / "neg_exfil"
+
+
+def _blood(db: Path, *args: str, cwd: Path = CRATE_DIR) -> subprocess.CompletedProcess[str]:
+    binary = shutil.which(os.environ.get("BLOOD_BIN") or "blood")
+    if not binary:
+        pytest.skip("Blood compiler unavailable (set BLOOD_BIN or add blood to PATH)")
+    return subprocess.run(
+        [str(Path(binary).resolve()), "--db", str(db), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        check=False,
+    )
+
+
+def _checked(db: Path, *args: str) -> str:
+    proc = _blood(db, *args)
+    output = f"{proc.stdout}\n{proc.stderr}"
+    assert proc.returncode == 0, f"blood {args} failed ({proc.returncode}):\n{output}"
+    return output
+
+
+@contextmanager
+def _store(tmp_path: Path) -> Iterator[Path]:
+    db = tmp_path / "blood_db"
+    try:
+        yield db
+    finally:
+        if db.exists():
+            _checked(db, "cache", "prune")
+
+
+_RELEASE_BINARY = pytest.StashKey[Path]()
+
+
+@pytest.fixture(scope="session")
+def release_binary(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    # Each importing test module registers this fixture separately.
+    if _RELEASE_BINARY in request.session.stash:
+        return request.session.stash[_RELEASE_BINARY]
+    build_dir = tmp_path_factory.mktemp("quality_gates_bin")
+    exe = build_dir / "fractalpus-quality-gates.exe"
+    with _store(build_dir) as db:
+        _checked(db, "build", "--release", "-o", str(exe))
+    assert exe.is_file() and exe.stat().st_size > 0
+    request.session.stash[_RELEASE_BINARY] = exe
+    return exe
+
+
+def test_blood_unified_check_lint_and_test(tmp_path: Path) -> None:
+    with _store(tmp_path) as db:
+        assert "0.0.23" in _checked(db, "--version")
+        _checked(db, "check")
+        lint = _checked(db, "lint")
+        assert "0 lint findings" in lint and "warning[" not in lint.lower(), lint
+        output = _checked(db, "test")
+        assert "failed=0" in output and "refused=0" in output, output
+        passed = re.search(r"passed=(\d+)", output)
+        assert passed and int(passed.group(1)) >= 35, output
+
+
+def test_neg_exfil_still_rejected_at_compile_time(tmp_path: Path) -> None:
+    with _store(tmp_path) as db:
+        proc = _blood(db, "check", cwd=NEG_EXFIL_DIR)
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        assert proc.returncode != 0, combined
+        assert any(m in combined for m in ("service_wiring", "std.sys.Net", "needs")), combined
+
+
+def _run_cli(
+    exe_path: Path,
+    args: list[str],
+    payload: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(exe_path), *args],
+        input=payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+
+def _parse_json_stdout(proc: subprocess.CompletedProcess[str]) -> dict:
+    raw = proc.stdout.strip()
+    assert raw, f"expected JSON stdout, got empty (stderr={proc.stderr!r})"
+    data = json.loads(raw)
+    assert isinstance(data, dict), f"expected JSON object, got {type(data).__name__}"
+    return data
+
+
+def run_gate(exe: Path, gate: str, payload: dict | str) -> dict:
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    proc = _run_cli(exe, [gate], raw)
+    assert proc.returncode == 0, proc.stderr
+    return _parse_json_stdout(proc)
+
+
+def test_cli_randomness_failure_and_empty_benchmark(tmp_path: Path) -> None:
+    """Inject an unavailable entropy source at the CLI boundary in a disposable build."""
+    crate = tmp_path / "faults"
+    crate.mkdir()
+    for source in CRATE_DIR.glob("*.blood"):
+        if source.name == "main.blood":
+            dispatcher, entry, _ = source.read_text(encoding="utf-8").partition("pub fn main()")
+            assert entry
+            (crate / source.name).write_text(dispatcher, encoding="utf-8")
+        elif not source.name.endswith("_tests.blood"):
+            shutil.copyfile(source, crate / source.name)
+    # Exercise the same dispatcher and benchmark without adding fault switches
+    # or deterministic randomness to the production executable.
+    (crate / "faults.blood").write_text(
+        """namespace fractalpus_quality_gates
+
+priv layer UnavailableRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, UnavailableRandom, std.sys.Clock.Live } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "empty-bench" {
+            let _ok = cli_write_line(cli_bench_report(0))
+            return 0
+        }
+        cli_run()
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "faults.exe"
+    with _store(tmp_path) as db:
+        proc = _blood(db, "build", "--release", "-o", str(exe), cwd=crate)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    for gate in ("anti-sandbag", "elegance", "oss-shield"):
+        result = run_gate(exe, gate, {"content": "x = 1"})
+        assert result["passed"] is False
+        assert "random" in json.dumps(result).lower()
+    for gate in ("conformal-holdout", "proof-causal", "all"):
+        result = run_gate(exe, gate, {"residuals": [0.1]})
+        assert result["ok"] is False
+        assert "random" in result["error"]
+
+    empty = run_gate(exe, "empty-bench", "")
+    assert empty["ok"] is False and "median_ms" not in json.dumps(empty)
+    bench = _run_cli(exe, ["bench"])
+    assert bench.returncode != 0
+    assert _parse_json_stdout(bench)["ok"] is False

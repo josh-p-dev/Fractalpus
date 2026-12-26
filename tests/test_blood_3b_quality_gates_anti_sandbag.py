@@ -2,17 +2,16 @@
 
 Covers:
 1. Static safety and contract audit of `fractalpus-native/quality_gates/`.
-2. Real Blood v0.0.23 toolchain execution (`check`, `lint`, `test`) with the
-   dedicated LMDB cache `--db C:/Fractalpus-ops-fast/blood_db/l2_1_anti_sandbag`.
-3. Direct Python parity verification against `fractalpus.anti_sandbag_auditor`.
+2. Direct Python parity verification against `fractalpus.anti_sandbag_auditor`.
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
 import re
-import subprocess
 import sys
+
+from test_blood_3b_quality_gates_toolchain import release_binary as release_binary, run_gate
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -25,9 +24,6 @@ _PACKAGE_BLOOD = _QUALITY_GATES_DIR / "package.blood"
 _BLOOD_LINT_JSON = _QUALITY_GATES_DIR / "blood-lint.json"
 _ANTI_SANDBAG_BLOOD = _QUALITY_GATES_DIR / "anti_sandbag.blood"
 _ANTI_SANDBAG_TESTS_BLOOD = _QUALITY_GATES_DIR / "anti_sandbag_tests.blood"
-
-_BLOOD_EXE = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
-_BLOOD_DB = "C:/Fractalpus-ops-fast/blood_db/l2_1_anti_sandbag"
 
 _EXPECTED_PACKAGE_BLOOD = (
     "Package {\n"
@@ -52,23 +48,6 @@ _REQUIRED_PUBLIC_FUNCTIONS = (
     "scan_sandbag_json_payload",
     "encode_sandbag_report_json",
 )
-
-
-def _run_blood(subcommand: str) -> subprocess.CompletedProcess[str]:
-    assert _BLOOD_EXE.is_file(), f"Blood executable not found: {_BLOOD_EXE}"
-    return subprocess.run(
-        [
-            str(_BLOOD_EXE),
-            "--db",
-            _BLOOD_DB,
-            subcommand,
-        ],
-        cwd=str(_QUALITY_GATES_DIR),
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
-    )
 
 
 def test_package_manifest_and_lint_config_contract() -> None:
@@ -110,34 +89,6 @@ def test_required_public_types_and_functions_exported() -> None:
         )
 
 
-def test_blood_check_lint_and_test_pass() -> None:
-    check_proc = _run_blood("check")
-    assert check_proc.returncode == 0, (
-        f"blood check failed (rc={check_proc.returncode}):\n"
-        f"STDOUT:\n{check_proc.stdout}\nSTDERR:\n{check_proc.stderr}"
-    )
-
-    lint_proc = _run_blood("lint")
-    assert lint_proc.returncode == 0, (
-        f"blood lint failed (rc={lint_proc.returncode}):\n"
-        f"STDOUT:\n{lint_proc.stdout}\nSTDERR:\n{lint_proc.stderr}"
-    )
-
-    test_proc = _run_blood("test")
-    assert test_proc.returncode == 0, (
-        f"blood test failed (rc={test_proc.returncode}):\n"
-        f"STDOUT:\n{test_proc.stdout}\nSTDERR:\n{test_proc.stderr}"
-    )
-    combined = f"{test_proc.stdout}\n{test_proc.stderr}"
-    assert re.search(r"\bfailed=0\b", combined), (
-        f"Expected failed=0 in blood test output:\n{combined}"
-    )
-    passed_match = re.search(r"\bpassed=(\d+)\b", combined)
-    assert passed_match is not None and int(passed_match.group(1)) > 0, (
-        f"Expected passed>0 in blood test output:\n{combined}"
-    )
-
-
 def test_blood_tests_include_latency_benchmark_guard() -> None:
     tests_source = _ANTI_SANDBAG_TESTS_BLOOD.read_text(encoding="utf-8")
     assert "std.sys.Clock" in tests_source or "Clock" in tests_source, (
@@ -170,7 +121,7 @@ def test_python_parity_constants_and_metadata() -> None:
         assert token in source, f"Missing parity token in anti_sandbag.blood: {token}"
 
 
-def test_python_parity_positive_and_negative_detections(tmp_path: Path) -> None:
+def test_python_parity_positive_and_negative_detections(tmp_path: Path, release_binary: Path) -> None:
     capped_file = tmp_path / "capped_worker.py"
     capped_file.write_text(
         "HARD_CAP_TABS = 16\n"
@@ -232,3 +183,33 @@ def test_python_parity_positive_and_negative_detections(tmp_path: Path) -> None:
         tmp_path,
         target_paths=[clean_py, clean_json],
     ) == []
+
+    for path, expected in [(capped_file, False), (quota_file, False), (clean_py, True), (clean_json, True)]:
+        report = run_gate(release_binary, "anti-sandbag", {
+            "file_path": path.name, "content": path.read_text(encoding="utf-8"),
+        })
+        assert report["passed"] is expected, path
+
+
+def test_cli_rejects_malformed_sandbag_input(release_binary: Path) -> None:
+    for raw in ("{bad", "", "null", "[]", '{"content": "ok"} garbage'):
+        report = run_gate(release_binary, "anti-sandbag", raw)
+        assert report["passed"] is False, raw
+        assert report["error"] == "invalid_json"
+
+
+def test_cli_hardcoded_plugin_count(release_binary: Path) -> None:
+    source = "def test_plugins():\n    assert len(plugins) == 7\n"
+    report = run_gate(release_binary, "anti-sandbag", {
+        "file_path": "tests/test_plugins.py", "content": source,
+    })
+    assert report["passed"] is False
+    assert any(f["detector"] == "TDD_THEATER" and f["line"] == 2 for f in report["findings"])
+
+
+def test_cli_ordinary_mock_import(release_binary: Path) -> None:
+    report = run_gate(release_binary, "anti-sandbag", {
+        "file_path": "tests/test_plugins.py", "content": "from unittest.mock import MagicMock\n",
+    })
+    assert report["passed"] is True
+    assert report["findings"] == []

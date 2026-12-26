@@ -152,21 +152,60 @@ test "diff_causal_logs missing right and extra right" {
     assert(rep_extra.diffs[1u64].kind == "EXTRA_RIGHT")
 }
 
+test "diff_causal_logs rejects actor and sequence changes independently" {
+    let left: Vec<CausalLogEvent> = [mk_ev(1u64, "worker", "read", "h", "ok")]
+    let actor = diff_causal_logs(left, [mk_ev(1u64, "other", "read", "h", "ok")])
+    assert(!actor.identical && actor.left_root != actor.right_root)
+    assert(actor.first_divergence_seq is .Some(seq) && seq == 1u64)
+    assert(actor.diffs[0u64].kind == "DIVERGED_ACTOR")
+    let renumbered = diff_causal_logs(left, [mk_ev(2u64, "worker", "read", "h", "ok")])
+    assert(!renumbered.identical && renumbered.left_root != renumbered.right_root)
+    assert(renumbered.diffs[0u64].kind == "DIVERGED_SEQ")
+}
+
+test "proof rejects missing partial and malformed evidence" {
+    provide { std.sys.Random.Fixed } {
+        let digest = sha256_hex("abc")
+        let empty = sha256_hex("")
+        let invalid: Vec<str> = [
+            "{}",
+            "{\"capsule_id\":\"c1\"}",
+            "{\"payload\":\"abc\"}",
+            "{\"expected_sha256\":\"$digest\"}",
+            "{\"payload\":null,\"expected_sha256\":\"$empty\"}",
+            "{\"leaves\":[\"abc\"]}",
+            "{\"expected_merkle_root\":\"$digest\"}",
+            "{\"leaves\":[],\"expected_merkle_root\":\"$empty\"}",
+            "{\"leaves\":[\"abc\",false],\"expected_merkle_root\":\"$digest\"}",
+            "{\"payload\":\"abc\",\"expected_sha256\":\"$digest\",\"left_events\":[]}",
+            "{\"left_events\":[],\"right_events\":[]}",
+            "{\"left_events\":[{}],\"right_events\":[{}]}",
+            "{\"left_events\":[null],\"right_events\":[null]}",
+        ]
+        for input in invalid {
+            assert(verify_proof_causal_json_payload(input).contains("\"ok\":false"))
+        }
+    }
+}
+
 test "verify_proof_causal_json_payload secure map verification" {
-    let ok_json = "{\"capsule_id\":\"cap-42\",\"payload\":\"abc\",\"expected_sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"leaves\":[\"a\",\"b\"],\"left_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h0\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h0\",\"outcome\":\"ok\"}]}"
-    let res_ok = verify_proof_causal_json_payload(ok_json)
-    assert(res_ok.contains("\"ok\":true"))
-    assert(res_ok.contains("\"valid\":true"))
-    assert(res_ok.contains("\"identical\":true"))
+    provide { std.sys.Random.Fixed } {
+        let root = merkle_root_hex(["a", "b"])
+        let ok_json = "{\"capsule_id\":\"cap-42\",\"payload\":\"abc\",\"expected_sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"leaves\":[\"a\",\"b\"],\"expected_merkle_root\":\"$root\",\"left_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h0\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h0\",\"outcome\":\"ok\"}]}"
+        let res_ok = verify_proof_causal_json_payload(ok_json)
+        assert(res_ok.contains("\"ok\":true"))
+        assert(res_ok.contains("\"valid\":true"))
+        assert(res_ok.contains("\"identical\":true"))
 
-    let tamper_json = "{\"capsule_id\":\"cap-42\",\"payload\":\"abd\",\"expected_sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"left_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h0\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h9\",\"outcome\":\"ok\"}]}"
-    let res_bad = verify_proof_causal_json_payload(tamper_json)
-    assert(res_bad.contains("\"ok\":false"))
-    assert(res_bad.contains("\"valid\":false"))
-    assert(res_bad.contains("DIVERGED_HASH"))
+        let tamper_json = "{\"capsule_id\":\"cap-42\",\"payload\":\"abd\",\"expected_sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"left_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h0\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":0,\"actor\":\"w1\",\"op\":\"run\",\"payload_hash\":\"h9\",\"outcome\":\"ok\"}]}"
+        let res_bad = verify_proof_causal_json_payload(tamper_json)
+        assert(res_bad.contains("\"ok\":false"))
+        assert(res_bad.contains("\"valid\":false"))
+        assert(res_bad.contains("DIVERGED_HASH"))
 
-    let invalid_json = "{not valid json"
-    let res_err = verify_proof_causal_json_payload(invalid_json)
-    assert(res_err.contains("\"ok\":false"))
-    assert(res_err.contains("invalid_json"))
+        let invalid_json = "{not valid json"
+        let res_err = verify_proof_causal_json_payload(invalid_json)
+        assert(res_err.contains("\"ok\":false"))
+        assert(res_err.contains("invalid_json"))
+    }
 }

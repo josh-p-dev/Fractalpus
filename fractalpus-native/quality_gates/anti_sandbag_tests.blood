@@ -77,6 +77,18 @@ def test_real_addition():
     assert clean_rep.finding_count == 0
 }
 
+test "sandbag: TDD_THEATER catches count pins without flagging MagicMock imports" {
+    let rep = scan_sandbag_text("test_plugins.py", "from unittest.mock import MagicMock\nassert len(plugins) == 7")
+    assert !rep.passed
+    assert rep.finding_count == 1
+    assert rep.findings[0].detector == "TDD_THEATER"
+    assert rep.findings[0].pattern == "hardcoded_count_assertion"
+    assert rep.findings[0].line == 2
+    assert !scan_sandbag_text("test.py", "    assert 2 == len(active_plugins)").passed
+    assert !scan_sandbag_text("test.py", "assert len(items)==5 # pinned").passed
+    assert scan_sandbag_text("test.py", "from unittest.mock import MagicMock\nmock = MagicMock()\nassert len(items) == 2\nassert len(plugins) == expected\nassert len(plugins) == 7 + extra").passed
+}
+
 test "sandbag: CEMENT_TEST positive detections and clean test pass" {
     let bad = """
 def test_w1_bootstrap():
@@ -223,9 +235,24 @@ test "sandbag: scan_sandbag_json_payload handles SecureMap payloads and malforme
 
         let bad_json = "{not valid json"
         let err_out = scan_sandbag_json_payload(bad_json)
-        assert err_out.contains("\"passed\":true")
+        assert err_out.contains("\"passed\":false")
+        assert err_out.contains("\"error\":\"invalid_json\"")
         assert err_out.contains("\"finding_count\":0")
         assert err_out.contains("\"findings\":[]")
+    }
+}
+
+priv layer SandbagRandomFailure: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+test "sandbag: reject payloads when SecureMap randomness is unavailable" {
+    provide { SandbagRandomFailure } {
+        let out = scan_sandbag_json_payload("{\"content\":\"clean\"}")
+        assert out.contains("\"passed\":false")
+        assert out.contains("\"error\":\"randomness_error\"")
     }
 }
 

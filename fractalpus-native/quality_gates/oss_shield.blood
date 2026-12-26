@@ -487,6 +487,27 @@ priv fn oss_check_line(
 ) {
     let low = oss_ascii_lower(line)
 
+    // Match the Python scanner's first occurrence per rule and line.
+    let reported: Vec<str> = []
+    for cp in line.chars() {
+        let (rule, description) = if (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069) {
+            ("UC-001", "Hidden bidi override/isolate character")
+        } else if cp >= 0x200B && cp <= 0x200F {
+            ("UC-002", "Zero-width or directional mark")
+        } else if cp == 0xFEFF {
+            ("UC-003", "Unexpected BOM character")
+        } else if cp >= 0xE0000 && cp <= 0xE007F {
+            ("UC-004", "Unicode tag-block character")
+        } else {
+            continue
+        }
+        if !reported.contains(rule) {
+            let hex = std.text.fmt_hex_u64_upper(cp.to_u64(), 4)
+            oss_push_finding(mut findings, rule, "BLOCK", file_path, line_no, "$description U+$hex detected.")
+            reported.push(move rule)
+        }
+    }
+
     // --- Secret detectors (markers constructed at runtime) ---
     let aws_pref = oss_concat2("AK", "IA")
     if oss_has_prefixed_token(line, aws_pref, 16, false, true) {
@@ -772,59 +793,38 @@ pub fn encode_oss_shield_report_json(report: OssShieldReport) -> str {
     out.to_str() ?? "{\"passed\":false,\"verdict\":\"BLOCK\",\"file_path\":\"\",\"findings\":[]}"
 }
 
-/// Parses an untrusted JSON payload into a HashDoS-resistant `std.SecureMap`
-/// (`needs {}`, using `provide { std.sys.Random.Fixed }`, zero `Host`) and returns the JSON report.
-pub fn scan_oss_shield_json_payload(raw_json: str) -> str {
-    let no_bom = oss_strip_utf8_bom(raw_json)
-    let cleaned = no_bom.trim()
-    provide { std.sys.Random.Fixed } {
-        let m: std.SecureMap<str, std.json.Value> = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
-            std.json.Bad { .. } => {
-                let findings: Vec<OssShieldFinding> = []
-                oss_push_finding(
-                    mut findings,
-                    "OSS_INVALID_JSON",
-                    "BLOCK",
-                    "",
-                    0,
-                    "Invalid JSON payload provided to OSS Shield.",
-                )
-                let err_report = OssShieldReport {
-                    passed: false,
-                    verdict: "BLOCK",
-                    file_path: "",
-                    findings: findings,
-                }
-                return encode_oss_shield_report_json(err_report)
-            },
-            std.sys.IoError { .. } => {
-                let findings: Vec<OssShieldFinding> = []
-                oss_push_finding(
-                    mut findings,
-                    "OSS_INVALID_JSON",
-                    "BLOCK",
-                    "",
-                    0,
-                    "Invalid JSON payload provided to OSS Shield.",
-                )
-                let err_report = OssShieldReport {
-                    passed: false,
-                    verdict: "BLOCK",
-                    file_path: "",
-                    findings: findings,
-                }
-                return encode_oss_shield_report_json(err_report)
-            },
-        }
-        let fp1 = oss_map_get_str(m, "file_path")
-        let file_path = if !fp1.is_empty() { fp1 } else { oss_map_get_str(m, "path") }
-        let content = oss_map_get_str(m, "content")
-        let report = provide { ShieldRead.Inline(content) } {
-            try { scan_oss_shield_via_effect(file_path)? } catch {
-                ShieldError.ReadFailed { .. } => scan_oss_shield_pure(file_path, content),
-                ShieldError.NotFound { .. } => scan_oss_shield_pure(file_path, content),
-            }
-        }
-        encode_oss_shield_report_json(report)
+priv fn oss_input_error(code: str, detail: str, file_path: str) -> str {
+    let findings: Vec<OssShieldFinding> = []
+    oss_push_finding(mut findings, code, "BLOCK", file_path, 0, detail)
+    encode_oss_shield_report_json(OssShieldReport {
+        passed: false,
+        verdict: "BLOCK",
+        file_path: file_path.clone(),
+        findings: findings,
+    })
+}
+
+/// Decode untrusted input using the caller's random source for SecureMap.
+pub fn scan_oss_shield_json_payload(raw_json: str) -> str needs { std.sys.Random } {
+    let cleaned = oss_strip_utf8_bom(raw_json).trim()
+    let m = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+        std.json.Bad { .. } => return oss_input_error("OSS_INVALID_JSON", "Invalid JSON payload.", ""),
+        std.sys.IoError { .. } => return oss_input_error("OSS_RANDOMNESS_ERROR", "Could not seed payload decoding.", ""),
     }
+    let fp1 = oss_map_get_str(m, "file_path")
+    let file_path = if !fp1.is_empty() { fp1 } else { oss_map_get_str(m, "path") }
+    let .Some(value) = m.get_view_str("content") else {
+        return oss_input_error("OSS_INVALID_CONTENT", "Missing content.", file_path)
+    }
+    let .Some(text) = value.as_str_view() else {
+        return oss_input_error("OSS_INVALID_CONTENT", "Expected string content.", file_path)
+    }
+    let content = text.to_owned()
+    let report = provide { ShieldRead.Inline(content) } {
+        try { scan_oss_shield_via_effect(file_path)? } catch {
+            ShieldError.ReadFailed { .. } => scan_oss_shield_pure(file_path, content),
+            ShieldError.NotFound { .. } => scan_oss_shield_pure(file_path, content),
+        }
+    }
+    encode_oss_shield_report_json(report)
 }

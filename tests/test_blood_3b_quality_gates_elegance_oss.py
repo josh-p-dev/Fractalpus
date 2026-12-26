@@ -4,22 +4,17 @@
 
 from __future__ import annotations
 
-import os
 import re
-import shutil
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+from test_blood_3b_quality_gates_toolchain import release_binary as release_binary, run_gate
 
 from fractalpus.elegance_gate import analyze_source_elegance
 from fractalpus.oss_shield import scan_text
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 CRATE_DIR = REPO_ROOT / "fractalpus-native" / "quality_gates"
 NEG_EXFIL_DIR = CRATE_DIR / "neg_compile_test" / "neg_exfil"
 PACKAGE_BLOOD = CRATE_DIR / "package.blood"
@@ -30,12 +25,6 @@ OSS_SHIELD_TESTS_BLOOD = CRATE_DIR / "oss_shield_tests.blood"
 NEG_EXFIL_PACKAGE = NEG_EXFIL_DIR / "package.blood"
 NEG_EXFIL_MAIN = NEG_EXFIL_DIR / "main.blood"
 
-DEFAULT_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
-BLOOD_BIN = Path(os.environ.get("BLOOD_BIN", str(DEFAULT_BLOOD_BIN)))
-SHARED_DB_DIR = Path("C:/Fractalpus-ops-fast/blood_db/l2_2_pytest")
-NEG_EXFIL_DB_DIR = Path("C:/Fractalpus-ops-fast/blood_db/l2_2_pytest_neg_exfil")
-
-
 def _strip_line_comments(source: str) -> str:
     """Strip `//` single-line comments so safety scans check real code tokens."""
     cleaned_lines: list[str] = []
@@ -44,58 +33,6 @@ def _strip_line_comments(source: str) -> str:
             continue
         cleaned_lines.append(line.split("//", 1)[0])
     return "\n".join(cleaned_lines)
-
-
-def _run_blood(args: list[str], cwd: Path, db_dir: Path) -> subprocess.CompletedProcess[str]:
-    if not BLOOD_BIN.is_file():
-        pytest.skip(f"Blood compiler binary not found at {BLOOD_BIN}")
-    cmd = [str(BLOOD_BIN), "--db", str(db_dir), *args]
-    return subprocess.run(
-        cmd,
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-        check=False,
-    )
-
-
-@pytest.fixture(scope="module")
-def blood_db_dir() -> Path:
-    db_dir = SHARED_DB_DIR
-    db_dir.mkdir(parents=True, exist_ok=True)
-    yield db_dir
-    if BLOOD_BIN.is_file():
-        subprocess.run(
-            [str(BLOOD_BIN), "cache", "prune", "--db", str(db_dir)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
-    shutil.rmtree(db_dir, ignore_errors=True)
-
-
-@pytest.fixture(scope="module")
-def neg_exfil_db_dir() -> Path:
-    db_dir = NEG_EXFIL_DB_DIR
-    db_dir.mkdir(parents=True, exist_ok=True)
-    yield db_dir
-    if BLOOD_BIN.is_file():
-        subprocess.run(
-            [str(BLOOD_BIN), "cache", "prune", "--db", str(db_dir)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
-    shutil.rmtree(db_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -177,55 +114,11 @@ def test_neg_exfil_fixture_contract() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Real Blood Compiler Verification (`check`, `lint`, `test`, `neg_exfil`)
-# ---------------------------------------------------------------------------
-
-
-def test_blood_check_lint_and_test_quality_gates(blood_db_dir: Path) -> None:
-    check_proc = _run_blood(["check"], cwd=CRATE_DIR, db_dir=blood_db_dir)
-    assert check_proc.returncode == 0, (
-        f"blood check failed ({check_proc.returncode}):\n"
-        f"STDOUT:\n{check_proc.stdout}\nSTDERR:\n{check_proc.stderr}"
-    )
-
-    lint_proc = _run_blood(["lint"], cwd=CRATE_DIR, db_dir=blood_db_dir)
-    assert lint_proc.returncode == 0, (
-        f"blood lint failed ({lint_proc.returncode}):\n"
-        f"STDOUT:\n{lint_proc.stdout}\nSTDERR:\n{lint_proc.stderr}"
-    )
-    assert "0 lint findings" in (lint_proc.stdout + lint_proc.stderr)
-
-    test_proc = _run_blood(["test"], cwd=CRATE_DIR, db_dir=blood_db_dir)
-    assert test_proc.returncode == 0, (
-        f"blood test failed ({test_proc.returncode}):\n"
-        f"STDOUT:\n{test_proc.stdout}\nSTDERR:\n{test_proc.stderr}"
-    )
-    combined = test_proc.stdout + test_proc.stderr
-    assert "failed=0" in combined
-    assert "refused=0" in combined
-    match = re.search(r"passed=(\d+)", combined)
-    assert match is not None and int(match.group(1)) >= 25, (
-        f"Expected at least 25 passed Blood tests, got:\n{combined}"
-    )
-
-
-def test_blood_neg_exfil_compile_time_rejection(neg_exfil_db_dir: Path) -> None:
-    proc = _run_blood(["check"], cwd=NEG_EXFIL_DIR, db_dir=neg_exfil_db_dir)
-    combined = proc.stdout + "\n" + proc.stderr
-    assert proc.returncode != 0, (
-        f"neg_exfil MUST fail at compile time, but exited 0:\n{combined}"
-    )
-    assert any(
-        marker in combined for marker in ("service_wiring", "std.sys.Net", "needs")
-    ), f"Expected capability/effect rejection marker in neg_exfil output:\n{combined}"
-
-
-# ---------------------------------------------------------------------------
 # Python Parity Checks (`fractalpus/elegance_gate.py` & `fractalpus/oss_shield.py`)
 # ---------------------------------------------------------------------------
 
 
-def test_elegance_gate_python_parity() -> None:
+def test_elegance_gate_python_parity(release_binary: Path) -> None:
     clean_py = 'def add(a, b):\n    """Return sum."""\n    return a + b\n'
     clean_report = analyze_source_elegance(clean_py, path="clean.py")
     assert clean_report["elegance_score"] == 100
@@ -252,6 +145,10 @@ def test_elegance_gate_python_parity() -> None:
     )
     assert huge_report["elegance_score"] == 85
 
+    for src, analysis in [(clean_py, clean_report), (med_py, med_report), (huge_py, huge_report)]:
+        native = run_gate(release_binary, "elegance", {"file_path": "sample.py", "content": src})
+        assert native["score"] == analysis["elegance_score"]
+
     block = "step_a = 1\nstep_b = 2\nstep_c = 3\nstep_d = 4\nstep_e = 5\n"
     dup_py = f"{block}unique_middle = 99\n{block}"
     dup_report = analyze_source_elegance(dup_py, path="dup.py")
@@ -261,7 +158,7 @@ def test_elegance_gate_python_parity() -> None:
     )
 
 
-def test_oss_shield_python_parity_with_runtime_fixtures() -> None:
+def test_oss_shield_python_parity_with_runtime_fixtures(release_binary: Path) -> None:
     clean_findings = scan_text("def add(a, b):\n    return a + b\n", source="src/app.py")
     assert clean_findings == []
 
@@ -276,6 +173,10 @@ def test_oss_shield_python_parity_with_runtime_fixtures() -> None:
     hook_bypass_snippet = "git " + "push " + "--no-" + "verify origin main"
     bypass_findings = scan_text(hook_bypass_snippet, source="ci.sh")
     assert any(f.severity in ("HIGH", "BLOCK") for f in bypass_findings)
+
+    for src in (obfuscated_snippet, hook_bypass_snippet):
+        report = run_gate(release_binary, "oss-shield", {"file_path": "run.py", "content": src})
+        assert report["passed"] is False
 
     # Confirm Blood source itself checks all key secret & path markers
     oss_src = OSS_SHIELD_BLOOD.read_text(encoding="utf-8")
@@ -300,3 +201,20 @@ def test_oss_shield_python_parity_with_runtime_fixtures() -> None:
         "OSS_SUPPLY_NO_VERIFY",
     ):
         assert code in oss_src, f"Missing detector finding code {code} in oss_shield.blood"
+
+
+@pytest.mark.parametrize("control", ["\u202e", "\u2066", "\u2069"])
+def test_cli_bidi_controls(release_binary: Path, control: str) -> None:
+    content = f"def ok():\n    return 1  # {control}hidden\n"
+    assert any(f.severity == "BLOCK" for f in scan_text(content, source="src/app.py"))
+    report = run_gate(release_binary, "oss-shield", {"file_path": "src/app.py", "content": content})
+    assert report["passed"] is False
+    assert report["verdict"] == "BLOCK"
+    assert any(f["code"] == "UC-001" for f in report["findings"])
+
+
+@pytest.mark.parametrize("content", [None, 42, True, ["code"], {"text": "code"}])
+def test_cli_non_string_oss_content(release_binary: Path, content: object) -> None:
+    report = run_gate(release_binary, "oss-shield", {"file_path": "src/app.py", "content": content})
+    assert report["passed"] is False
+    assert report["verdict"] == "BLOCK"

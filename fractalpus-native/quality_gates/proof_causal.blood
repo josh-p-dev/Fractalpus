@@ -307,13 +307,11 @@ pub fn diff_causal_logs(left: Vec<CausalLogEvent>, right: Vec<CausalLogEvent>) -
     let right_root = causal_events_merkle_root(right)
     let max_len = if left_count >= right_count { left_count } else { right_count }
     let diffs: Vec<CausalDiffEntry> = Vec.with_capacity<CausalDiffEntry>(max_len)
-    let identical = true
     let first_div: Option<u64> = .None
 
     for i in 0u64..max_len {
         if i >= right_count {
             let l = left[i]
-            identical = false
             if first_div.is_none() {
                 first_div = .Some(l.seq)
             }
@@ -324,7 +322,6 @@ pub fn diff_causal_logs(left: Vec<CausalLogEvent>, right: Vec<CausalLogEvent>) -
             })
         } else if i >= left_count {
             let r = right[i]
-            identical = false
             if first_div.is_none() {
                 first_div = .Some(r.seq)
             }
@@ -336,31 +333,34 @@ pub fn diff_causal_logs(left: Vec<CausalLogEvent>, right: Vec<CausalLogEvent>) -
         } else {
             let l = left[i]
             let r = right[i]
-            if l.op != r.op {
-                identical = false
-                if first_div.is_none() {
-                    first_div = .Some(l.seq)
-                }
+            if l != r && first_div.is_none() {
+                first_div = .Some(l.seq)
+            }
+            if l.seq != r.seq {
+                diffs.push(CausalDiffEntry {
+                    seq: l.seq,
+                    kind: "DIVERGED_SEQ",
+                    detail: "seq left=${l.seq} right=${r.seq}",
+                })
+            } else if l.actor != r.actor {
+                diffs.push(CausalDiffEntry {
+                    seq: l.seq,
+                    kind: "DIVERGED_ACTOR",
+                    detail: "actor left=${l.actor} right=${r.actor}",
+                })
+            } else if l.op != r.op {
                 diffs.push(CausalDiffEntry {
                     seq: l.seq,
                     kind: "DIVERGED_OP",
                     detail: "op left=${l.op} right=${r.op}",
                 })
             } else if l.payload_hash != r.payload_hash {
-                identical = false
-                if first_div.is_none() {
-                    first_div = .Some(l.seq)
-                }
                 diffs.push(CausalDiffEntry {
                     seq: l.seq,
                     kind: "DIVERGED_HASH",
                     detail: "payload_hash left=${l.payload_hash} right=${r.payload_hash}",
                 })
             } else if l.outcome != r.outcome {
-                identical = false
-                if first_div.is_none() {
-                    first_div = .Some(l.seq)
-                }
                 diffs.push(CausalDiffEntry {
                     seq: l.seq,
                     kind: "DIVERGED_OUTCOME",
@@ -377,7 +377,7 @@ pub fn diff_causal_logs(left: Vec<CausalLogEvent>, right: Vec<CausalLogEvent>) -
     }
 
     CausalDiffReport {
-        identical,
+        identical: first_div.is_none() && left_root == right_root,
         left_count,
         right_count,
         first_divergence_seq: first_div,
@@ -391,73 +391,53 @@ pub fn diff_causal_logs(left: Vec<CausalLogEvent>, right: Vec<CausalLogEvent>) -
 // Secure JSON Payload Verifier (std.SecureMap for HashDoS safety)
 // ============================================================================
 
-priv fn map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
-    let .Some(v) = m.get_view_str(key) else { return "" }
-    match v.as_str_view() {
-        .Some(sv) => sv.to_owned(),
-        .None => "",
+priv fn map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    let .Some(s) = v.as_str_view() else { return .None }
+    .Some(s.to_owned())
+}
+
+priv fn event_field(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = obj.get_view(key) else { return .None }
+    let .Some(s) = f.as_str_view() else { return .None }
+    if s.is_empty() {
+        return .None
     }
+    .Some(s.to_owned())
 }
 
-priv fn val_get_str(obj: std.json.Value, key: str) -> str {
-    let .Some(f) = obj.get_view(key) else { return "" }
-    match f.as_str_view() {
-        .Some(sv) => sv.to_owned(),
-        .None => "",
+// A partial parse would verify a different proof from the input.
+priv fn parse_str_array(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<Vec<str>> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    if !v.is_array() || v.len() == 0u64 {
+        return .None
     }
-}
-
-priv fn val_get_u64(obj: std.json.Value, key: str) -> u64 {
-    let .Some(f) = obj.get_view(key) else { return 0u64 }
-    f.as_u64() ?? 0u64
-}
-
-priv fn parse_str_array(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<str> {
     let out: Vec<str> = []
-    let .Some(v) = m.get_view_str(key) else { return out }
-    if !v.is_array() {
-        return out
+    for i in 0u64..v.len() {
+        let .Some(item) = v.at_view(i) else { return .None }
+        let .Some(s) = item.as_str_view() else { return .None }
+        out.push(s.to_owned())
     }
-    let n = v.len()
-    loop (i: u64 = 0u64) {
-        if i >= n {
-            break
-        }
-        if v.at_view(i) is .Some(item) {
-            if item.as_str_view() is .Some(sv) {
-                out.push(sv.to_owned())
-            }
-        }
-        continue(i + 1u64)
-    }
-    out
+    .Some(out)
 }
 
-priv fn parse_events_array(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<CausalLogEvent> {
+priv fn parse_events_array(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<Vec<CausalLogEvent>> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    if !v.is_array() || v.len() == 0u64 {
+        return .None
+    }
     let out: Vec<CausalLogEvent> = []
-    let .Some(v) = m.get_view_str(key) else { return out }
-    if !v.is_array() {
-        return out
+    for i in 0u64..v.len() {
+        let .Some(item) = v.at_view(i) else { return .None }
+        let .Some(num) = item.get_view("seq") else { return .None }
+        let .Some(seq) = num.as_u64() else { return .None }
+        let .Some(actor) = event_field(item, "actor") else { return .None }
+        let .Some(op) = event_field(item, "op") else { return .None }
+        let .Some(payload_hash) = event_field(item, "payload_hash") else { return .None }
+        let .Some(outcome) = event_field(item, "outcome") else { return .None }
+        out.push(CausalLogEvent { seq, actor, op, payload_hash, outcome })
     }
-    let n = v.len()
-    loop (i: u64 = 0u64) {
-        if i >= n {
-            break
-        }
-        if v.at_view(i) is .Some(item) {
-            if item.is_object() {
-                out.push(CausalLogEvent {
-                    seq: val_get_u64(item, "seq"),
-                    actor: val_get_str(item, "actor"),
-                    op: val_get_str(item, "op"),
-                    payload_hash: val_get_str(item, "payload_hash"),
-                    outcome: val_get_str(item, "outcome"),
-                })
-            }
-        }
-        continue(i + 1u64)
-    }
-    out
+    .Some(out)
 }
 
 priv fn pc_push_json_str_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
@@ -502,115 +482,113 @@ priv fn format_json_error(msg: str) -> str {
 
 /// Parses an untrusted JSON payload using `std.SecureMap` and verifies capsule digest,
 /// Merkle root, and/or causal event-log diff fields. Returns a JSON result string.
-pub fn verify_proof_causal_json_payload(raw_json: str) -> str {
-    provide { std.sys.Random.Fixed } {
-        let cleaned = raw_json.trim()
-        let root_res = try {
-            std.json.decode_secure_map<std.json.Value>(cleaned)?
-        } catch {
-            std.json.Bad { .. } => return format_json_error("invalid_json"),
-            std.sys.IoError { .. } => return format_json_error("random_error"),
+pub fn verify_proof_causal_json_payload(raw_json: str) -> str needs { std.sys.Random } {
+    let cleaned = raw_json.trim()
+    let root_res = try {
+        std.json.decode_secure_map<std.json.Value>(cleaned)?
+    } catch {
+        std.json.Bad { .. } => return format_json_error("invalid_json"),
+        std.sys.IoError { .. } => return format_json_error("random_error"),
+    }
+
+    let overall_ok = true
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    let first = true
+
+    let has_capsule = root_res.contains_str("capsule_id") || root_res.contains_str("payload") || root_res.contains_str("expected_sha256")
+    let has_merkle = root_res.contains_str("leaves") || root_res.contains_str("expected_merkle_root")
+    let has_causal = root_res.contains_str("left_events") || root_res.contains_str("right_events")
+    if !has_capsule && !has_merkle && !has_causal {
+        return format_json_error("missing_evidence")
+    }
+    if has_capsule {
+        let cid = map_get_str(root_res, "capsule_id") ?? ""
+        if root_res.contains_str("capsule_id") && cid.is_empty() {
+            return format_json_error("invalid_capsule_id")
         }
-
-        let overall_ok = true
-        let out = std.bytes.Bytes.with_capacity(256u64)
-        out.push_byte(123u8)
-        let first = true
-
-        let has_capsule = root_res.contains_str("payload") && root_res.contains_str("expected_sha256")
-        if has_capsule {
-            let cid = map_get_str(root_res, "capsule_id")
-            let payload = map_get_str(root_res, "payload")
-            let expected = map_get_str(root_res, "expected_sha256")
-            let res = verify_capsule_digest(cid, payload, expected)
-            if !res.valid {
-                overall_ok = false
-            }
-            if !first {
-                out.push_byte(44u8)
-            }
-            first = false
-            out.push_str("\"capsule\":{")
-            pc_push_json_bool_kv(mut out, true, "valid", res.valid)
-            pc_push_json_str_kv(mut out, false, "capsule_id", res.capsule_id)
-            pc_push_json_str_kv(mut out, false, "computed_sha256", res.computed_sha256)
-            pc_push_json_str_kv(mut out, false, "expected_sha256", res.expected_sha256)
-            pc_push_json_str_kv(mut out, false, "reason", res.reason)
-            out.push_byte(125u8)
+        let .Some(payload) = map_get_str(root_res, "payload") else { return format_json_error("invalid_payload") }
+        let .Some(expected) = map_get_str(root_res, "expected_sha256") else { return format_json_error("invalid_expected_sha256") }
+        let res = verify_capsule_digest(cid, payload, expected)
+        if !res.valid {
+            overall_ok = false
         }
-
-        let has_merkle = root_res.contains_str("leaves")
-        if has_merkle {
-            let leaves = parse_str_array(root_res, "leaves")
-            let computed_root = merkle_root_hex(leaves)
-            let expected_root = map_get_str(root_res, "expected_merkle_root")
-            let merkle_valid = if expected_root.is_empty() {
-                true
-            } else {
-                computed_root == expected_root
-            }
-            if !merkle_valid {
-                overall_ok = false
-            }
-            if !first {
-                out.push_byte(44u8)
-            }
-            first = false
-            out.push_str("\"merkle\":{")
-            pc_push_json_bool_kv(mut out, true, "valid", merkle_valid)
-            pc_push_json_str_kv(mut out, false, "computed_root", computed_root)
-            if !expected_root.is_empty() {
-                pc_push_json_str_kv(mut out, false, "expected_root", expected_root)
-            }
-            out.push_byte(125u8)
-        }
-
-        let has_causal = root_res.contains_str("left_events") && root_res.contains_str("right_events")
-        if has_causal {
-            let left_ev = parse_events_array(root_res, "left_events")
-            let right_ev = parse_events_array(root_res, "right_events")
-            let report = diff_causal_logs(left_ev, right_ev)
-            if !report.identical {
-                overall_ok = false
-            }
-            if !first {
-                out.push_byte(44u8)
-            }
-            first = false
-            out.push_str("\"causal_diff\":{")
-            pc_push_json_bool_kv(mut out, true, "identical", report.identical)
-            pc_push_json_u64_kv(mut out, false, "left_count", report.left_count)
-            pc_push_json_u64_kv(mut out, false, "right_count", report.right_count)
-            if report.first_divergence_seq is .Some(seq) {
-                pc_push_json_u64_kv(mut out, false, "first_divergence_seq", seq)
-            }
-            pc_push_json_str_kv(mut out, false, "left_root", report.left_root)
-            pc_push_json_str_kv(mut out, false, "right_root", report.right_root)
-            out.push_str(",\"diffs\":[")
-            let dn = report.diffs.len()
-            loop (di: u64 = 0u64) {
-                if di >= dn {
-                    break
-                }
-                if di > 0u64 {
-                    out.push_byte(44u8)
-                }
-                let entry = report.diffs[di]
-                out.push_byte(123u8)
-                pc_push_json_u64_kv(mut out, true, "seq", entry.seq)
-                pc_push_json_str_kv(mut out, false, "kind", entry.kind)
-                pc_push_json_str_kv(mut out, false, "detail", entry.detail)
-                out.push_byte(125u8)
-                continue(di + 1u64)
-            }
-            out.push_str("]}")
-        }
-
         if !first {
             out.push_byte(44u8)
         }
-        pc_push_json_bool_kv(mut out, true, "ok", overall_ok)
+        first = false
+        out.push_str("\"capsule\":{")
+        pc_push_json_bool_kv(mut out, true, "valid", res.valid)
+        pc_push_json_str_kv(mut out, false, "capsule_id", res.capsule_id)
+        pc_push_json_str_kv(mut out, false, "computed_sha256", res.computed_sha256)
+        pc_push_json_str_kv(mut out, false, "expected_sha256", res.expected_sha256)
+        pc_push_json_str_kv(mut out, false, "reason", res.reason)
         out.push_byte(125u8)
-        out.to_str() ?? "{\"ok\":false,\"error\":\"json_encode_error\"}"
     }
+
+    if has_merkle {
+        let .Some(leaves) = parse_str_array(root_res, "leaves") else { return format_json_error("invalid_leaves") }
+        let .Some(expected_root) = map_get_str(root_res, "expected_merkle_root") else { return format_json_error("invalid_expected_merkle_root") }
+        let computed_root = merkle_root_hex(leaves)
+        let merkle_valid = computed_root == expected_root
+        if !merkle_valid {
+            overall_ok = false
+        }
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        out.push_str("\"merkle\":{")
+        pc_push_json_bool_kv(mut out, true, "valid", merkle_valid)
+        pc_push_json_str_kv(mut out, false, "computed_root", computed_root)
+        pc_push_json_str_kv(mut out, false, "expected_root", expected_root)
+        out.push_byte(125u8)
+    }
+
+    if has_causal {
+        let .Some(left_ev) = parse_events_array(root_res, "left_events") else { return format_json_error("invalid_left_events") }
+        let .Some(right_ev) = parse_events_array(root_res, "right_events") else { return format_json_error("invalid_right_events") }
+        let report = diff_causal_logs(left_ev, right_ev)
+        if !report.identical {
+            overall_ok = false
+        }
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        out.push_str("\"causal_diff\":{")
+        pc_push_json_bool_kv(mut out, true, "identical", report.identical)
+        pc_push_json_u64_kv(mut out, false, "left_count", report.left_count)
+        pc_push_json_u64_kv(mut out, false, "right_count", report.right_count)
+        if report.first_divergence_seq is .Some(seq) {
+            pc_push_json_u64_kv(mut out, false, "first_divergence_seq", seq)
+        }
+        pc_push_json_str_kv(mut out, false, "left_root", report.left_root)
+        pc_push_json_str_kv(mut out, false, "right_root", report.right_root)
+        out.push_str(",\"diffs\":[")
+        let dn = report.diffs.len()
+        loop (di: u64 = 0u64) {
+            if di >= dn {
+                break
+            }
+            if di > 0u64 {
+                out.push_byte(44u8)
+            }
+            let entry = report.diffs[di]
+            out.push_byte(123u8)
+            pc_push_json_u64_kv(mut out, true, "seq", entry.seq)
+            pc_push_json_str_kv(mut out, false, "kind", entry.kind)
+            pc_push_json_str_kv(mut out, false, "detail", entry.detail)
+            out.push_byte(125u8)
+            continue(di + 1u64)
+        }
+        out.push_str("]}")
+    }
+
+    if !first {
+        out.push_byte(44u8)
+    }
+    pc_push_json_bool_kv(mut out, true, "ok", overall_ok)
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":false,\"error\":\"json_encode_error\"}"
 }

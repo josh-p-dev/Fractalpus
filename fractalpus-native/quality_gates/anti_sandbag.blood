@@ -32,11 +32,6 @@ priv fn make_report(move findings: Vec<SandbagFinding>) -> SandbagReport {
     }
 }
 
-priv fn empty_report() -> SandbagReport {
-    let empty: Vec<SandbagFinding> = []
-    make_report(move empty)
-}
-
 // ============================================================================
 // 1. ASCII Helpers (pure, zero effects)
 // ============================================================================
@@ -574,6 +569,43 @@ priv fn check_invented_parallel_cap(
 // 4. Detector 2: TDD_THEATER
 // ============================================================================
 
+// Mirror the Python auditor's count thresholds for single-line assertions.
+priv fn sb_count_pin(expr: str, literal: str) -> bool {
+    if !expr.starts_with("len(") || !expr.ends_with(")") || expr.len() <= 5 {
+        return false
+    }
+    if literal.is_empty() || sb_skip_digits(literal, 0) != literal.len() {
+        return false
+    }
+    let count = std.num.parse_u64(literal) catch {
+        std.Malformed { .. } => { return false }
+        std.Overflow { .. } => { return true }
+    }
+    if count >= 5 { return true }
+    if count < 2 { return false }
+    let names = sb_lower(expr).replace("_", " ")
+    let inventory = [
+        "skills", "roles", "docs", "plugins", "tools", "files", "commands",
+        "modules", "entries", "glob", "rglob", "iterdir", "listdir", "checks",
+        "rules", "hooks", "detectors", "tests", "workflows", "gears", "templates",
+        "schemas", "subcommands",
+    ]
+    for name in inventory {
+        if sb_contains_word_ci(names, name) { return true }
+    }
+    false
+}
+
+priv fn sb_hardcoded_count(line: str) -> bool {
+    if !line.starts_with("assert ") && !line.starts_with("assert\t") { return false }
+    let test_expr = sb_slice_owned(line, 6, line.len()).split("#")[0].split(",")[0]
+    let operands = test_expr.split("==")
+    if operands.len() != 2 { return false }
+    let left = operands[0].trim()
+    let right = operands[1].trim()
+    sb_count_pin(left, right) || sb_count_pin(right, left)
+}
+
 priv fn check_tdd_theater(
     raw_line: str,
     low: str,
@@ -602,13 +634,8 @@ priv fn check_tdd_theater(
         return
     }
 
-    // MagicMock tautology (MagicMock + return_value or plain MagicMock usage in assertion)
-    if raw_line.contains("MagicMock") {
-        if low.contains("return_value") || low.contains("assert ") {
-            sb_push_finding(mut findings, "TDD_THEATER", "P1", file_path, line_no, "MagicMock return_value tautology", raw_line)
-            return
-        }
-        sb_push_finding(mut findings, "TDD_THEATER", "P1", file_path, line_no, "MagicMock", raw_line)
+    if sb_hardcoded_count(trimmed) {
+        sb_push_finding(mut findings, "TDD_THEATER", "P1", file_path, line_no, "hardcoded_count_assertion", raw_line)
         return
     }
 
@@ -974,7 +1001,11 @@ pub fn encode_sandbag_report_json(report: SandbagReport) -> str {
         continue(i + 1)
     }
     out.push_str("]}")
-    out.to_str() ?? "{\"passed\":true,\"finding_count\":0,\"evaluation_source\":\"deterministic_offline_fallback\",\"check_kind\":\"deterministic_structural_fact_check\",\"findings\":[]}"
+    out.to_str() ?? sb_error_json("encoding_error")
+}
+
+priv fn sb_error_json(reason: str) -> str {
+    "{\"passed\":false,\"error\":\"$reason\",\"finding_count\":0,\"evaluation_source\":\"deterministic_offline_fallback\",\"check_kind\":\"deterministic_structural_fact_check\",\"findings\":[]}"
 }
 
 priv fn secure_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
@@ -992,8 +1023,8 @@ pub fn scan_sandbag_json_payload(raw_json: str) -> str needs { std.sys.Random } 
     let no_bom = sb_strip_utf8_bom(raw_json)
     let cleaned = no_bom.trim()
     let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
-        std.json.Bad { .. } => { return encode_sandbag_report_json(empty_report()) }
-        std.sys.IoError { .. } => { return encode_sandbag_report_json(empty_report()) }
+        std.json.Bad { .. } => { return sb_error_json("invalid_json") }
+        std.sys.IoError { .. } => { return sb_error_json("randomness_error") }
     }
 
     let diff_val = secure_map_get_str(root, "diff")

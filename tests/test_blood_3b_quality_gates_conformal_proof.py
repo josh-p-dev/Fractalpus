@@ -5,9 +5,7 @@ Verifies `fractalpus-native/quality_gates` (`conformal_holdout.blood` and
   1. Static Safety & Manifest Audits (exact 7-line `package.blood`, zero
      `std.Unsafe`, zero `std.crypto`/`pkg/merkle`/`pkg/jwt`/`pkg/tls`,
      zero unseeded maps, `std.SecureMap` in both implementation modules).
-  2. Live Blood v0.0.23 Compiler, Lint (0 findings) & Test Suite Gate
-     (isolated `--db` + guaranteed `cache prune --db` in `finally:`).
-  3. Behavioral & Mathematical Parity with Python:
+  2. Behavioral & Mathematical Parity with Python:
      - FIPS 180-4 SHA-256 NIST vectors & boundary lengths vs `hashlib.sha256`
      - Binary Merkle root & 1-byte capsule tamper rejection
      - Split-conformal finite-sample quantile `k = ceil((n+1)*(1-alpha))` vs
@@ -21,23 +19,19 @@ from __future__ import annotations
 
 import hashlib
 import math
-import os
 import re
-import shutil
-import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
 import pytest
+
+from test_blood_3b_quality_gates_toolchain import release_binary as release_binary, run_gate
 
 from fractalpus.conformal_gate import ConformalGate
 from fractalpus.holdout_gate import check_holdout_contamination as py_check_holdout_contamination
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 QUALITY_GATES_DIR = REPO_ROOT / "fractalpus-native" / "quality_gates"
-DEFAULT_BLOOD_BIN = Path("D:/Fractalpus-ops/research/blood/l2_b/bin/bin/blood.exe")
-
 EXPECTED_MANIFEST_LINES: list[str] = [
     "Package {",
     '    name: "fractalpus_quality_gates"',
@@ -58,6 +52,8 @@ OWNED_BLOOD_FILES: tuple[str, ...] = (
 
 CAUSAL_DIFF_KINDS: tuple[str, ...] = (
     "MATCH",
+    "DIVERGED_ACTOR",
+    "DIVERGED_SEQ",
     "DIVERGED_OP",
     "DIVERGED_HASH",
     "DIVERGED_OUTCOME",
@@ -94,67 +90,6 @@ SHA256_BOUNDARY_LENGTHS: tuple[int, ...] = (55, 56, 63, 64, 128)
 # ---------------------------------------------------------------------------
 # Helpers & Discovery
 # ---------------------------------------------------------------------------
-
-
-def _find_blood_bin() -> Path | None:
-    """Locate the Blood v0.0.23 compiler binary without assuming a fixed install path."""
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin:
-        candidate = Path(env_bin)
-        if candidate.is_file():
-            return candidate
-    which_bin = shutil.which("blood")
-    if which_bin:
-        candidate = Path(which_bin)
-        if candidate.is_file():
-            return candidate
-    if DEFAULT_BLOOD_BIN.is_file():
-        return DEFAULT_BLOOD_BIN
-    return None
-
-
-def _require_blood_bin() -> Path:
-    """Return the Blood binary path or skip at runtime when unavailable."""
-    blood_bin = _find_blood_bin()
-    if blood_bin is None:
-        pytest.skip("blood binary not installed in this environment")
-    return blood_bin
-
-
-def _prune_blood_cache(blood_bin: Path, db_dir: Path) -> None:
-    """Prune Blood's compiler cache for an isolated DB directory (never runs `blood doctor`)."""
-    try:
-        subprocess.run(
-            [str(blood_bin), "cache", "prune", "--db", str(db_dir)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except Exception:
-        pass
-
-
-def _run_blood(
-    blood_bin: Path,
-    args: list[str],
-    cwd: Path,
-    db_dir: Path,
-    timeout: int = 120,
-) -> subprocess.CompletedProcess[str]:
-    """Execute a Blood CLI command with guaranteed cache pruning in `finally:`."""
-    db_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        return subprocess.run(
-            [str(blood_bin), *args],
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    finally:
-        _prune_blood_cache(blood_bin, db_dir)
 
 
 def _strip_line_comments(text: str) -> str:
@@ -228,71 +163,6 @@ def _py_split_conformal_quantile(residuals: Sequence[float], alpha: float) -> fl
     k = math.ceil((n + 1) * (1.0 - alpha))
     idx = max(1, min(n, k)) - 1
     return sorted_abs[idx]
-
-
-@dataclass(frozen=True)
-class _CausalLogEvent:
-    seq: int
-    actor: str
-    op: str
-    payload_hash: str
-    outcome: str
-
-
-@dataclass(frozen=True)
-class _CausalDiffEntry:
-    seq: int
-    kind: str
-    detail: str
-
-
-def _py_diff_causal_logs(
-    left: Sequence[_CausalLogEvent],
-    right: Sequence[_CausalLogEvent],
-) -> tuple[bool, int | None, str, str, list[_CausalDiffEntry]]:
-    left_root = _py_merkle_root_hex(
-        [f"{e.seq}|{e.actor}|{e.op}|{e.payload_hash}|{e.outcome}" for e in left]
-    )
-    right_root = _py_merkle_root_hex(
-        [f"{e.seq}|{e.actor}|{e.op}|{e.payload_hash}|{e.outcome}" for e in right]
-    )
-    diffs: list[_CausalDiffEntry] = []
-    first_div: int | None = None
-    max_len = max(len(left), len(right))
-    for i in range(max_len):
-        if i >= len(right):
-            ev = left[i]
-            diffs.append(_CausalDiffEntry(ev.seq, "MISSING_RIGHT", f"missing seq {ev.seq}"))
-            if first_div is None:
-                first_div = ev.seq
-        elif i >= len(left):
-            ev = right[i]
-            diffs.append(_CausalDiffEntry(ev.seq, "EXTRA_RIGHT", f"extra seq {ev.seq}"))
-            if first_div is None:
-                first_div = ev.seq
-        else:
-            le, re_ev = left[i], right[i]
-            if le.op != re_ev.op:
-                diffs.append(_CausalDiffEntry(le.seq, "DIVERGED_OP", f"{le.op} != {re_ev.op}"))
-                if first_div is None:
-                    first_div = le.seq
-            elif le.payload_hash != re_ev.payload_hash:
-                diffs.append(
-                    _CausalDiffEntry(
-                        le.seq, "DIVERGED_HASH", f"{le.payload_hash} != {re_ev.payload_hash}"
-                    )
-                )
-                if first_div is None:
-                    first_div = le.seq
-            elif le.outcome != re_ev.outcome:
-                diffs.append(
-                    _CausalDiffEntry(le.seq, "DIVERGED_OUTCOME", f"{le.outcome} != {re_ev.outcome}")
-                )
-                if first_div is None:
-                    first_div = le.seq
-            else:
-                diffs.append(_CausalDiffEntry(le.seq, "MATCH", "ok"))
-    return (first_div is None, first_div, left_root, right_root, diffs)
 
 
 # ---------------------------------------------------------------------------
@@ -383,109 +253,41 @@ def test_quality_gates_public_api_surface() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Pillar 2: Live Blood v0.0.23 Compiler, Lint & Test Suite Gate
+# Pillar 2: Behavioral & Mathematical Parity with Python
 # ---------------------------------------------------------------------------
 
 
-def test_blood_version_is_0_0_23() -> None:
-    """Verify live Blood binary exits 0 on `--version` and reports `0.0.23`."""
-    blood_bin = _require_blood_bin()
-    proc = subprocess.run(
-        [str(blood_bin), "--version"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    assert proc.returncode == 0, f"blood --version failed (rc={proc.returncode}): {output}"
-    assert "0.0.23" in output, f"Expected Blood 0.0.23, got: {output.strip()}"
-
-
-def test_blood_quality_gates_check_lint_and_test(tmp_path: Path) -> None:
-    """Run real `blood check`, `blood lint` (0 findings), and `blood test` on quality_gates."""
-    blood_bin = _require_blood_bin()
-    assert QUALITY_GATES_DIR.is_dir(), f"Missing directory: {QUALITY_GATES_DIR}"
-
-    db_dir = tmp_path / "blood_db_quality_gates"
-
-    check_proc = _run_blood(
-        blood_bin, ["check", "--db", str(db_dir), "."], cwd=QUALITY_GATES_DIR, db_dir=db_dir
-    )
-    assert check_proc.returncode == 0, (
-        f"blood check failed (rc={check_proc.returncode}):\n"
-        f"STDOUT:\n{check_proc.stdout}\nSTDERR:\n{check_proc.stderr}"
-    )
-
-    lint_proc = _run_blood(
-        blood_bin, ["lint", "--db", str(db_dir), "."], cwd=QUALITY_GATES_DIR, db_dir=db_dir
-    )
-    lint_out = (lint_proc.stdout or "") + "\n" + (lint_proc.stderr or "")
-    assert lint_proc.returncode == 0, f"blood lint failed (rc={lint_proc.returncode}):\n{lint_out}"
-    assert "warning[" not in lint_out.lower() and "error[" not in lint_out.lower(), (
-        f"blood lint reported findings:\n{lint_out}"
-    )
-
-    test_proc = _run_blood(
-        blood_bin, ["test", "--db", str(db_dir), "."], cwd=QUALITY_GATES_DIR, db_dir=db_dir
-    )
-    assert test_proc.returncode == 0, (
-        f"blood test failed (rc={test_proc.returncode}):\n"
-        f"STDOUT:\n{test_proc.stdout}\nSTDERR:\n{test_proc.stderr}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Pillar 3: Behavioral & Mathematical Parity with Python
-# ---------------------------------------------------------------------------
-
-
-def test_sha256_nist_and_boundary_vectors_parity() -> None:
-    """Verify NIST SHA-256 vectors and boundary lengths match `hashlib.sha256` and Blood tests."""
-    pc_tests = _read_owned_code_stripped()["proof_causal_tests.blood"]
-
-    for msg, expected_hex in NIST_SHA256_VECTORS:
-        actual_hex = _py_sha256_hex(msg)
-        assert actual_hex == expected_hex, (
-            f"NIST vector mismatch for {msg!r}: {actual_hex} != {expected_hex}"
-        )
-        assert expected_hex in pc_tests, (
-            f"proof_causal_tests.blood missing NIST SHA-256 expected digest {expected_hex}"
-        )
-
+def test_sha256_nist_and_boundary_vectors_parity(release_binary: Path) -> None:
+    vectors = list(NIST_SHA256_VECTORS)
     for length in SHA256_BOUNDARY_LENGTHS:
         payload = "a" * length
-        digest = _py_sha256_hex(payload)
-        assert re.fullmatch(r"[0-9a-f]{64}", digest) is not None
-        assert digest == hashlib.sha256(payload.encode("ascii")).hexdigest()
+        vectors.append((payload, _py_sha256_hex(payload)))
+    for payload, expected in vectors:
+        report = run_gate(release_binary, "proof-causal", {
+            "payload": payload, "expected_sha256": expected,
+        })
+        assert report["ok"] is True
+        assert report["capsule"]["computed_sha256"] == expected
 
 
-def test_merkle_root_and_capsule_tamper_parity() -> None:
-    """Verify Merkle root determinism and 1-byte tamper rejection parity."""
-    empty_root = _py_merkle_root_hex([])
-    assert empty_root == _py_sha256_hex("")
-
-    r1 = _py_merkle_root_hex(["leaf-a"])
-    assert r1 == _py_sha256_hex("leaf-a")
-
-    r2 = _py_merkle_root_hex(["leaf-a", "leaf-b"])
-    assert r2 == _py_sha256_hex(f"{_py_sha256_hex('leaf-a')}{_py_sha256_hex('leaf-b')}")
-
-    r3 = _py_merkle_root_hex(["leaf-a", "leaf-b", "leaf-c"])
-    h_ab = _py_sha256_hex(f"{_py_sha256_hex('leaf-a')}{_py_sha256_hex('leaf-b')}")
-    h_cc = _py_sha256_hex(f"{_py_sha256_hex('leaf-c')}{_py_sha256_hex('leaf-c')}")
-    assert r3 == _py_sha256_hex(f"{h_ab}{h_cc}")
-
-    # 1-byte tamper must strictly change both SHA-256 and Merkle root
+def test_merkle_root_and_capsule_tamper_parity(release_binary: Path) -> None:
     original = '{"capsule":"v1","score":100}'
     tampered = '{"capsule":"v1","score":101}'
-    assert _py_sha256_hex(original) != _py_sha256_hex(tampered)
-    assert _py_merkle_root_hex([original, "b"]) != _py_merkle_root_hex([tampered, "b"])
-
-    # Verify Blood test suite exercises Merkle root & tamper checks
-    pc_tests = _read_owned_code_stripped()["proof_causal_tests.blood"]
-    assert "merkle_root_hex" in pc_tests
-    assert "verify_capsule_digest" in pc_tests
+    for leaves in [[original], [original, "b"], [original, "b", "c"]]:
+        expected = _py_merkle_root_hex(leaves)
+        evidence = {
+            "payload": original, "expected_sha256": _py_sha256_hex(original),
+            "leaves": leaves, "expected_merkle_root": expected,
+        }
+        result = run_gate(release_binary, "proof-causal", evidence)
+        assert result["ok"] is True
+        assert result["merkle"]["computed_root"] == expected
+        evidence["payload"] = tampered
+        leaves[0] = tampered
+        result = run_gate(release_binary, "proof-causal", evidence)
+        assert result["ok"] is False
+        assert result["merkle"]["valid"] is False
+        assert result["capsule"]["valid"] is False
 
 
 @pytest.mark.parametrize(
@@ -498,6 +300,7 @@ def test_merkle_root_and_capsule_tamper_parity() -> None:
     ],
 )
 def test_split_conformal_quantile_parity_with_conformal_gate(
+    release_binary: Path,
     residuals: list[float],
     alpha: float,
 ) -> None:
@@ -520,17 +323,12 @@ def test_split_conformal_quantile_parity_with_conformal_gate(
     actual_threshold = gate.threshold_for("unit_fix")
     assert actual_threshold == pytest.approx(expected_q, rel=1e-12, abs=1e-12)
 
-    # Negative residuals must yield identical quantile via abs()
-    neg_q = _py_split_conformal_quantile([-r for r in residuals], alpha)
-    assert neg_q == expected_q
-
-    # Verify Blood test suite exercises compute_conformal_interval
-    ch_tests = _read_owned_code_stripped()["conformal_holdout_tests.blood"]
-    assert "compute_conformal_interval" in ch_tests
+    for scores in (residuals, [-r for r in residuals]):
+        report = run_gate(release_binary, "conformal-holdout", {"residuals": scores, "alpha": alpha})
+        assert report["conformal"]["quantile"] == pytest.approx(actual_threshold)
 
 
-def test_holdout_contamination_parity_with_holdout_gate() -> None:
-    """Verify holdout contamination detection (clean, exact overlap, canary/path markers)."""
+def test_holdout_contamination_parity_with_holdout_gate(release_binary: Path) -> None:
     holdout_tasks = [
         {
             "id": "task-holdout-001",
@@ -543,56 +341,88 @@ def test_holdout_contamination_parity_with_holdout_gate() -> None:
         },
     ]
 
-    assert py_check_holdout_contamination(["clean-train-1", "clean-train-2"], holdout_tasks) == []
-    assert "task-holdout-001" in py_check_holdout_contamination(
-        ["train-ok", "task-holdout-001"], holdout_tasks
-    )
-    assert "HOLDOUT_SECRET_CANARY_42" in py_check_holdout_contamination(
-        ["leaked HOLDOUT_SECRET_CANARY_42 here"], holdout_tasks
-    )
-    assert "witness_solution" in EVAL_FIREWALL_MARKERS
-
-    ch_tests = _read_owned_code_stripped()["conformal_holdout_tests.blood"]
-    assert "check_holdout_contamination" in ch_tests
-    assert ".ops/eval_holdout/" in ch_tests or "HOLDOUT_SECRET_CANARY" in ch_tests
+    for rows in (["clean-train-1", "clean-train-2"], ["train-ok", "task-holdout-001"],
+                 ["leaked HOLDOUT_SECRET_CANARY_42 here"]):
+        leaks = py_check_holdout_contamination(rows, holdout_tasks)
+        report = run_gate(release_binary, "conformal-holdout", {
+            "residuals": [0.1], "holdout_ids": [t["id"] for t in holdout_tasks], "train_ids": rows,
+        })
+        assert report["contamination"]["clean"] is (not leaks)
 
 
-def test_causal_log_diff_parity_taxonomy() -> None:
-    """Verify causal replay event-log diff taxonomy across all 6 divergence kinds."""
-    base = [
-        _CausalLogEvent(1, "agent", "read", "h1", "ok"),
-        _CausalLogEvent(2, "agent", "write", "h2", "ok"),
-    ]
+@pytest.mark.parametrize(
+    ("change", "kind"),
+    [
+        ({}, "MATCH"),
+        ({"actor": "other"}, "DIVERGED_ACTOR"),
+        ({"seq": 3}, "DIVERGED_SEQ"),
+        ({"op": "delete"}, "DIVERGED_OP"),
+        ({"payload_hash": "h9"}, "DIVERGED_HASH"),
+        ({"outcome": "err"}, "DIVERGED_OUTCOME"),
+        (None, "MISSING_RIGHT"),
+        ("extra", "EXTRA_RIGHT"),
+    ],
+)
+def test_cli_causal_diff(release_binary: Path, change: dict | str | None, kind: str) -> None:
+    first = dict(seq=1, actor="agent", op="read", payload_hash="h1", outcome="ok")
+    second = dict(seq=2, actor="agent", op="write", payload_hash="h2", outcome="ok")
+    right = [first]
+    if change == "extra":
+        right.extend([second, dict(second, seq=3)])
+    elif change is not None:
+        right.append({**second, **change})
+    report = run_gate(release_binary, "proof-causal", {
+        "left_events": [first, second], "right_events": right,
+    })
+    diff = report["causal_diff"]
+    assert diff["diffs"][0]["kind"] == "MATCH"
+    assert diff["diffs"][-1]["kind"] == kind
+    assert report["ok"] is diff["identical"] is (kind == "MATCH")
+    assert (diff["left_root"] == diff["right_root"]) is (kind == "MATCH")
+    if kind != "MATCH":
+        assert diff["first_divergence_seq"] == (3 if kind == "EXTRA_RIGHT" else 2)
 
-    ok, first_div, l_root, r_root, diffs = _py_diff_causal_logs(base, base)
-    assert ok is True
-    assert first_div is None
-    assert l_root == r_root
-    assert [d.kind for d in diffs] == ["MATCH", "MATCH"]
 
-    ok, first_div, _, _, diffs = _py_diff_causal_logs(
-        base, [base[0], _CausalLogEvent(2, "agent", "delete", "h2", "ok")]
-    )
-    assert (ok, first_div, diffs[1].kind) == (False, 2, "DIVERGED_OP")
+@pytest.mark.parametrize("evidence", [
+    {}, {"capsule_id": "only"}, {"payload": "no digest"}, {"expected_sha256": _py_sha256_hex("")},
+    {"leaves": ["a"]}, {"expected_merkle_root": _py_sha256_hex("a")},
+    {"leaves": [], "expected_merkle_root": _py_sha256_hex("")},
+    {"left_events": []}, {"right_events": []}, {"left_events": [], "right_events": []},
+    {"left_events": [{}], "right_events": [{}]},
+    {"payload": "ok", "expected_sha256": _py_sha256_hex("ok"), "leaves": ["partial"]},
+])
+def test_cli_missing_or_incomplete_proof(release_binary: Path, evidence: dict) -> None:
+    assert run_gate(release_binary, "proof-causal", evidence)["ok"] is False
 
-    ok, first_div, _, _, diffs = _py_diff_causal_logs(
-        base, [base[0], _CausalLogEvent(2, "agent", "write", "h9", "ok")]
-    )
-    assert (ok, first_div, diffs[1].kind) == (False, 2, "DIVERGED_HASH")
 
-    ok, first_div, _, _, diffs = _py_diff_causal_logs(
-        base, [base[0], _CausalLogEvent(2, "agent", "write", "h2", "err")]
-    )
-    assert (ok, first_div, diffs[1].kind) == (False, 2, "DIVERGED_OUTCOME")
+@pytest.mark.parametrize("row", [
+    r".ops\eval_holdout\case.json", r"benchmarks\frontier_holdout_pack.json",
+    "c2VjcmV0", "prefix c2VjcmV0 suffix", "se%63ret",
+])
+def test_cli_encoded_holdout(release_binary: Path, row: str) -> None:
+    report = run_gate(release_binary, "conformal-holdout", {
+        "residuals": [0.1], "holdout_ids": ["secret"], "train_ids": [row],
+    })
+    assert report["contamination"]["clean"] is False
+    assert report["contamination"]["contamination_rate"] == 1.0
 
-    ok, first_div, _, _, diffs = _py_diff_causal_logs(base, [base[0]])
-    assert (ok, first_div, diffs[1].kind) == (False, 2, "MISSING_RIGHT")
 
-    ok, first_div, _, _, diffs = _py_diff_causal_logs(
-        base, [*base, _CausalLogEvent(3, "agent", "emit", "h3", "ok")]
-    )
-    assert (ok, first_div, diffs[2].kind) == (False, 3, "EXTRA_RIGHT")
+@pytest.mark.parametrize(("rows", "count"), [
+    (["h1 h2 h1 witness_solution"], 1),
+    (["h1 h2 h1 witness_solution", "safe"], 1),
+    (["h1 h2", "h1 h2"], 2),
+])
+def test_cli_contamination_per_row(release_binary: Path, rows: list[str], count: int) -> None:
+    report = run_gate(release_binary, "conformal-holdout", {
+        "residuals": [0.1], "holdout_ids": ["h1", "h2", "h2"], "train_ids": rows,
+    })
+    result = report["contamination"]
+    assert result["leaked_count"] == count
+    assert result["contamination_rate"] == pytest.approx(count / len(rows))
+    assert 0.0 <= result["contamination_rate"] <= 1.0
+    assert {"h1", "h2"} <= set(result["leaked_ids"])
 
-    pc_tests = _read_owned_code_stripped()["proof_causal_tests.blood"]
-    for kind in CAUSAL_DIFF_KINDS:
-        assert kind in pc_tests, f"proof_causal_tests.blood must test diff kind `{kind}`"
+
+@pytest.mark.parametrize("calibration", [{}, {"residuals": []}])
+def test_cli_empty_calibration(release_binary: Path, calibration: dict) -> None:
+    assert run_gate(release_binary, "conformal-holdout", calibration)["ok"] is False

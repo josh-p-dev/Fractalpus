@@ -146,11 +146,11 @@ test "cli: all with nested per-gate objects (pass and one-fail)" {
     }
 }
 
-test "cli: all with flat payload fields" {
+test "cli: all rejects flat payload without proof" {
     provide { std.sys.Random.Fixed } {
         let flat = "{\"file_path\":\"src/flat.py\",\"content\":\"def add(a, b):\\n    return a + b\\n\",\"residuals\":[0.1,0.2,0.3],\"alpha\":0.2,\"point_pred\":1.0,\"observed_y\":1.0,\"holdout_ids\":[\"h1\"],\"train_ids\":[\"t1\"]}"
         let out = dispatch_cli_subcommand("all", flat)
-        assert out.starts_with("{\"ok\":true,")
+        assert out.starts_with("{\"ok\":false,")
         assert out.contains("\"anti_sandbag\":")
         assert out.contains("\"proof_causal\":")
     }
@@ -184,7 +184,8 @@ test "cli: in-process latency benchmark under 3ms/5ms over N=50 iterations" {
         let os_payload = "{\"file_path\":\"src/wave.py\",\"content\":\"def greet(name):\\n    return 'hello ' + name\\n\"}"
         let ch_payload = "{\"residuals\":[0.1,0.2,0.3,0.4,0.5],\"alpha\":0.2,\"point_pred\":1.0,\"observed_y\":1.1,\"holdout_ids\":[\"hold_a\"],\"train_ids\":[\"train_b\"]}"
         let pc_digest = sha256_hex("bench-capsule")
-        let pc_payload = "{\"capsule_id\":\"c1\",\"payload\":\"bench-capsule\",\"expected_sha256\":\"$pc_digest\",\"leaves\":[\"a\",\"b\"],\"left_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}]}"
+        let pc_root = merkle_root_hex(["a", "b"])
+        let pc_payload = "{\"capsule_id\":\"c1\",\"payload\":\"bench-capsule\",\"expected_sha256\":\"$pc_digest\",\"expected_merkle_root\":\"$pc_root\",\"leaves\":[\"a\",\"b\"],\"left_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}],\"right_events\":[{\"seq\":1,\"actor\":\"l2\",\"op\":\"run\",\"payload_hash\":\"h1\",\"outcome\":\"ok\"}]}"
 
         let t0 = std.sys.Clock.now()
         loop (i: u64 = 0) {
@@ -240,5 +241,17 @@ test "cli: in-process latency benchmark under 3ms/5ms over N=50 iterations" {
         assert bench.contains("\"ok\":true")
         assert bench.contains("\"iterations\":50")
         assert bench.contains("\"gates\":{")
+    }
+}
+
+test "cli: failed, uncovered or empty samples cannot yield benchmark success" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let empty: Vec<u64> = []
+        assert cli_median_ns(mut empty).is_none()
+        assert cli_bench_gate("proof-causal", 1, "{}").is_none()
+        let report = cli_bench_report(0)
+        assert report.contains("\"ok\":false")
+        assert !report.contains("median_ms")
+        assert !cli_gate_output_ok("conformal-holdout", "{\"ok\":true,\"conformal\":{\"covered\":false},\"contamination\":{\"clean\":true}}")
     }
 }

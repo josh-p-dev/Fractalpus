@@ -2,22 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
+from test_blood_3b_quality_gates_toolchain import release_binary as release_binary, run_gate
+from test_blood_3b_quality_gates_toolchain import _parse_json_stdout, _run_cli
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CRATE_DIR = REPO_ROOT / "fractalpus-native" / "quality_gates"
-NEG_EXFIL_DIR = CRATE_DIR / "neg_compile_test" / "neg_exfil"
-DEFAULT_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
-
-UNIFIED_DB_DIR = Path("C:/Fractalpus-ops-fast/blood_db/l2_4_e2e_bench_pytest")
-NEG_EXFIL_DB_DIR = Path("C:/Fractalpus-ops-fast/blood_db/l2_4_e2e_bench_pytest_neg_exfil")
-
 FORBIDDEN_TOKENS = (
     "std.Unsafe",
     "std.crypto",
@@ -36,33 +30,6 @@ SECURE_MAP_REQUIRED_FILES = (
     "proof_causal.blood",
     "main.blood",
 )
-
-
-def _resolve_blood_bin() -> Path:
-    env_override = os.environ.get("BLOOD_BIN")
-    if env_override:
-        candidate = Path(env_override)
-        if candidate.is_file():
-            return candidate
-    if DEFAULT_BLOOD_BIN.is_file():
-        return DEFAULT_BLOOD_BIN
-    which_hit = shutil.which("blood")
-    if which_hit:
-        return Path(which_hit)
-    pytest.skip("blood compiler binary not available (set BLOOD_BIN or install blood)")
-
-
-def _cleanup_blood_db(blood_bin: Path, db_dir: Path) -> None:
-    if db_dir.exists():
-        subprocess.run(
-            [str(blood_bin), "cache", "prune", "--db", str(db_dir)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        shutil.rmtree(db_dir, ignore_errors=True)
 
 
 def _strip_line_comments_preserving_strings(source: str) -> str:
@@ -121,31 +88,6 @@ def _merkle_root_hex(leaves: list[str]) -> str:
     return level[0]
 
 
-def _run_cli(
-    exe_path: Path,
-    args: list[str],
-    payload: str | None = None,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [str(exe_path), *args],
-        input=payload,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-        check=False,
-    )
-
-
-def _parse_json_stdout(proc: subprocess.CompletedProcess[str]) -> dict:
-    raw = proc.stdout.strip()
-    assert raw, f"expected JSON stdout, got empty (stderr={proc.stderr!r})"
-    data = json.loads(raw)
-    assert isinstance(data, dict), f"expected JSON object, got {type(data).__name__}"
-    return data
-
-
 def _build_valid_proof_causal_payload() -> dict:
     payload_text = "capsule-payload-alpha"
     expected_sha = _sha256_hex(payload_text)
@@ -174,7 +116,7 @@ def _build_valid_proof_causal_payload() -> dict:
         "leaves": leaves,
         "expected_merkle_root": expected_root,
         "left_events": events,
-        "right_events": events,
+        "right_events": [event.copy() for event in events],
     }
 
 
@@ -187,62 +129,6 @@ def _build_valid_conformal_payload() -> dict:
         "holdout_ids": ["holdout-item-1", "holdout-item-2"],
         "train_ids": ["train-item-1", "train-item-2"],
     }
-
-
-@pytest.fixture(scope="module")
-def blood_bin() -> Path:
-    return _resolve_blood_bin()
-
-
-@pytest.fixture(scope="module")
-def unified_db(blood_bin: Path) -> Path:
-    _cleanup_blood_db(blood_bin, UNIFIED_DB_DIR)
-    UNIFIED_DB_DIR.parent.mkdir(parents=True, exist_ok=True)
-    yield UNIFIED_DB_DIR
-    _cleanup_blood_db(blood_bin, UNIFIED_DB_DIR)
-
-
-@pytest.fixture(scope="module")
-def neg_exfil_db(blood_bin: Path) -> Path:
-    _cleanup_blood_db(blood_bin, NEG_EXFIL_DB_DIR)
-    NEG_EXFIL_DB_DIR.parent.mkdir(parents=True, exist_ok=True)
-    yield NEG_EXFIL_DB_DIR
-    _cleanup_blood_db(blood_bin, NEG_EXFIL_DB_DIR)
-
-
-@pytest.fixture(scope="module")
-def release_binary(
-    blood_bin: Path,
-    unified_db: Path,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Path:
-    out_dir = tmp_path_factory.mktemp("qg_bin")
-    exe_path = out_dir / "fractalpus-quality-gates.exe"
-    proc = subprocess.run(
-        [
-            str(blood_bin),
-            "--db",
-            str(unified_db),
-            "build",
-            "--release",
-            "-o",
-            str(exe_path),
-        ],
-        cwd=str(CRATE_DIR),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"release build failed (exit {proc.returncode}):\n"
-        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    assert exe_path.is_file(), f"expected compiled binary at {exe_path}"
-    assert exe_path.stat().st_size > 0, "compiled release binary is empty"
-    return exe_path
 
 
 def test_package_manifest_entry_and_minimal_cli_caps() -> None:
@@ -271,6 +157,8 @@ def test_static_safety_all_crate_blood_files() -> None:
     for path in blood_files:
         raw = path.read_text(encoding="utf-8")
         stripped = _strip_line_comments_preserving_strings(raw)
+        if not path.name.endswith("_tests.blood"):
+            assert "Random.Fixed" not in stripped, path.name
         for token in FORBIDDEN_TOKENS:
             count = stripped.count(token)
             if count > 0:
@@ -290,97 +178,6 @@ def test_static_safety_all_crate_blood_files() -> None:
         assert "std.SecureMap" in stripped, (
             f"expected std.SecureMap in {rel_name}"
         )
-
-
-def test_blood_unified_check_lint_and_test(
-    blood_bin: Path,
-    unified_db: Path,
-) -> None:
-    check_proc = subprocess.run(
-        [str(blood_bin), "--db", str(unified_db), "check"],
-        cwd=str(CRATE_DIR),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        check=False,
-    )
-    assert check_proc.returncode == 0, (
-        f"blood check failed (exit {check_proc.returncode}):\n"
-        f"{check_proc.stdout}\n{check_proc.stderr}"
-    )
-
-    lint_proc = subprocess.run(
-        [str(blood_bin), "--db", str(unified_db), "lint"],
-        cwd=str(CRATE_DIR),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        check=False,
-    )
-    lint_combined = f"{lint_proc.stdout}\n{lint_proc.stderr}"
-    assert lint_proc.returncode == 0, (
-        f"blood lint failed (exit {lint_proc.returncode}):\n{lint_combined}"
-    )
-    assert "0 lint findings" in lint_combined, (
-        f"expected '0 lint findings' in lint output:\n{lint_combined}"
-    )
-
-    test_proc = subprocess.run(
-        [str(blood_bin), "--db", str(unified_db), "test"],
-        cwd=str(CRATE_DIR),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-        check=False,
-    )
-    test_combined = f"{test_proc.stdout}\n{test_proc.stderr}"
-    assert test_proc.returncode == 0, (
-        f"blood test failed (exit {test_proc.returncode}):\n{test_combined}"
-    )
-    assert "failed=0" in test_combined, (
-        f"expected failed=0 in test output:\n{test_combined}"
-    )
-    assert "refused=0" in test_combined, (
-        f"expected refused=0 in test output:\n{test_combined}"
-    )
-    passed_match = re.search(r"passed=(\d+)", test_combined)
-    assert passed_match is not None, (
-        f"could not find passed=<N> in test output:\n{test_combined}"
-    )
-    assert int(passed_match.group(1)) >= 35, (
-        f"expected passed >= 35, got {passed_match.group(1)}"
-    )
-
-
-def test_neg_exfil_still_rejected_at_compile_time(
-    blood_bin: Path,
-    neg_exfil_db: Path,
-) -> None:
-    assert NEG_EXFIL_DIR.is_dir(), f"missing {NEG_EXFIL_DIR}"
-    proc = subprocess.run(
-        [str(blood_bin), "--db", str(neg_exfil_db), "check"],
-        cwd=str(NEG_EXFIL_DIR),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        check=False,
-    )
-    combined = f"{proc.stdout}\n{proc.stderr}"
-    assert proc.returncode != 0, (
-        f"expected neg_exfil check to fail at compile time, got exit 0:\n{combined}"
-    )
-    markers = ("service_wiring", "std.sys.Net", "needs")
-    assert any(m in combined for m in markers), (
-        f"expected one of {markers} in neg_exfil diagnostic:\n{combined}"
-    )
 
 
 def test_release_cli_version_and_unknown_subcommand(release_binary: Path) -> None:
@@ -431,7 +228,7 @@ def test_release_cli_all_five_gates_positive_and_clean(release_binary: Path) -> 
 
     sb_bad = _run_cli(release_binary, ["anti-sandbag"], "{not valid json")
     sb_bad_data = _parse_json_stdout(sb_bad)
-    assert "passed" in sb_bad_data and "findings" in sb_bad_data
+    assert sb_bad_data["passed"] is False and "findings" in sb_bad_data
 
     # 2. elegance
     el_clean = _run_cli(
@@ -618,6 +415,9 @@ def test_release_cli_all_combined_and_fail_closed(release_binary: Path) -> None:
     data_flat = _parse_json_stdout(proc_flat)
     assert data_flat["ok"] is True
 
+    flat_payload["proof_causal"] = None
+    assert run_gate(release_binary, "all", flat_payload)["ok"] is False
+
     for bad_stdin in ("{not valid json", ""):
         proc_bad = _run_cli(release_binary, ["all"], bad_stdin)
         data_bad = _parse_json_stdout(proc_bad)
@@ -630,6 +430,8 @@ def test_release_binary_latency_benchmark_under_5ms(release_binary: Path) -> Non
     assert proc.returncode == 0, f"bench failed: {proc.stderr}"
     data = _parse_json_stdout(proc)
 
+    assert data["ok"] is True
+    assert all(gate["median_ns"] > 0 for gate in data["gates"].values())
     iterations = data["iterations"]
     assert iterations >= 50, f"expected iterations >= 50, got {iterations}"
 
@@ -656,3 +458,24 @@ def test_release_binary_latency_benchmark_under_5ms(release_binary: Path) -> Non
     assert conf_ms < 5.0, f"conformal_holdout median {conf_ms:.4f}ms >= 5.0ms"
     assert proof_ms < 5.0, f"proof_causal median {proof_ms:.4f}ms >= 5.0ms"
     assert all_ms < 25.0, f"all median {all_ms:.4f}ms >= 25.0ms"
+
+
+@pytest.mark.parametrize("failure", ["missing_proof", "uncovered", "empty_calibration"])
+def test_cli_aggregate_rejects_one_failure(release_binary: Path, failure: str) -> None:
+    payload = {
+        "file_path": "clean.py", "content": "x = 1",
+        "conformal_holdout": _build_valid_conformal_payload(),
+        "proof_causal": _build_valid_proof_causal_payload(),
+    }
+    assert run_gate(release_binary, "all", payload)["ok"] is True
+    if failure == "missing_proof":
+        del payload["proof_causal"]
+    elif failure == "uncovered":
+        payload["conformal_holdout"]["observed_y"] = 99.0
+    else:
+        payload["conformal_holdout"]["residuals"] = []
+    report = run_gate(release_binary, "all", payload)
+    assert report["ok"] is False
+    if failure == "uncovered":
+        assert report["conformal_holdout"]["conformal"]["covered"] is False
+        assert report["conformal_holdout"]["contamination"]["clean"] is True

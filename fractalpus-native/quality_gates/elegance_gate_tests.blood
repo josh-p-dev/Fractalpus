@@ -1,5 +1,11 @@
 namespace fractalpus_quality_gates
 
+priv fn test_score_elegance(path: str, content: str) -> EleganceReport {
+    provide { std.sys.Random.Fixed } {
+        score_elegance(path, content)
+    }
+}
+
 priv fn repeat_lines(line: str, count: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(count * (line.len() + 1))
     loop (i: u64 = 0) {
@@ -62,7 +68,7 @@ priv fn has_issue_code(report: EleganceReport, code: str, severity: str) -> bool
 
 test "elegance clean file passes with score 100" {
     let src = "# header comment\n\n// line comment\npub fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n"
-    let r = score_elegance("clean.blood", src)
+    let r = test_score_elegance("clean.blood", src)
     assert(r.passed)
     assert(r.score == 100)
     assert(r.loc == 3)
@@ -74,7 +80,7 @@ test "elegance clean file passes with score 100" {
 
 test "elegance single-line blood fn tracked" {
     let src = "pub fn id(x: u64) -> u64 { x }\n"
-    let r = score_elegance("tiny.blood", src)
+    let r = test_score_elegance("tiny.blood", src)
     assert(r.passed)
     assert(r.score == 100)
     assert(r.loc == 1)
@@ -95,7 +101,7 @@ test "elegance large file warning over 800 loc" {
         continue(i + 1)
     }
     let src = out.to_str() ?? ""
-    let r = score_elegance("large.blood", src)
+    let r = test_score_elegance("large.blood", src)
     assert(r.passed)
     assert(!r.god_file)
     assert(r.loc == 805)
@@ -117,7 +123,7 @@ test "elegance god file fails over 1500 loc" {
         continue(i + 1)
     }
     let src = out.to_str() ?? ""
-    let r = score_elegance("god.blood", src)
+    let r = test_score_elegance("god.blood", src)
     assert(!r.passed)
     assert(r.god_file)
     assert(r.loc == 1505)
@@ -127,7 +133,7 @@ test "elegance god file fails over 1500 loc" {
 
 test "elegance long python function p2 over 60 lines" {
     let src = make_python_fn("medium_fn", 65)
-    let r = score_elegance("med.py", src)
+    let r = test_score_elegance("med.py", src)
     assert(r.passed)
     assert(r.max_fn_loc == 66)
     assert(has_issue_code(r, "function_too_long", "p2"))
@@ -136,7 +142,7 @@ test "elegance long python function p2 over 60 lines" {
 
 test "elegance long python function p1 over 90 lines" {
     let src = make_python_fn("huge_fn", 95)
-    let r = score_elegance("huge.py", src)
+    let r = test_score_elegance("huge.py", src)
     assert(!r.passed)
     assert(r.max_fn_loc == 96)
     assert(has_issue_code(r, "function_too_long", "p1"))
@@ -145,7 +151,7 @@ test "elegance long python function p1 over 90 lines" {
 
 test "elegance long blood function p1 over 90 lines" {
     let src = make_blood_fn("priv fn big_blood()", 92)
-    let r = score_elegance("big.blood", src)
+    let r = test_score_elegance("big.blood", src)
     assert(!r.passed)
     assert(r.max_fn_loc == 94)
     assert(has_issue_code(r, "function_too_long", "p1"))
@@ -154,7 +160,7 @@ test "elegance long blood function p1 over 90 lines" {
 test "elegance duplicate 4-line block detected via SecureMap" {
     let block = "step_a = 1\nstep_b = 2\nstep_c = 3\nstep_d = 4\n"
     let src = "${block}unique_middle = 99\n${block}"
-    let r = score_elegance("dup.py", src)
+    let r = test_score_elegance("dup.py", src)
     assert(r.passed)
     assert(r.duplicate_blocks == 1)
     assert(has_issue_code(r, "duplicate_block", "p2"))
@@ -163,7 +169,7 @@ test "elegance duplicate 4-line block detected via SecureMap" {
 
 test "elegance central registry smell detected" {
     let src = "COMMAND_REGISTRY = {}\nSKILL_REGISTRY = {}\n_HANDLERS = {}\nCOMMANDS = {}\n"
-    let r = score_elegance("registry.py", src)
+    let r = test_score_elegance("registry.py", src)
     assert(r.passed)
     assert(r.issues.len() == 4)
     assert(has_issue_code(r, "central_registry_smell", "p2"))
@@ -171,25 +177,27 @@ test "elegance central registry smell detected" {
 }
 
 test "elegance json payload valid and invalid" {
-    let payload = "{\"file_path\":\"mod.py\",\"content\":\"COMMANDS = {}\\n\"}"
-    let encoded = score_elegance_json_payload(payload)
-    assert(encoded.contains("\"passed\":true"))
-    assert(encoded.contains("\"score\":95"))
-    assert(encoded.contains("\"code\":\"central_registry_smell\""))
-    assert(encoded.contains("\"file_path\":\"mod.py\""))
+    provide { std.sys.Random.Fixed } {
+        let payload = "{\"file_path\":\"mod.py\",\"content\":\"COMMANDS = {}\\n\"}"
+        let encoded = score_elegance_json_payload(payload)
+        assert(encoded.contains("\"passed\":true"))
+        assert(encoded.contains("\"score\":95"))
+        assert(encoded.contains("\"code\":\"central_registry_smell\""))
+        assert(encoded.contains("\"file_path\":\"mod.py\""))
 
-    let bad = score_elegance_json_payload("not-json")
-    assert(bad.contains("\"passed\":false"))
-    assert(bad.contains("\"score\":0"))
-    assert(bad.contains("\"code\":\"invalid_json\""))
+        let bad = score_elegance_json_payload("not-json")
+        assert(bad.contains("\"passed\":false"))
+        assert(bad.contains("\"score\":0"))
+        assert(bad.contains("\"code\":\"invalid_json\""))
 
-    let arr = score_elegance_json_payload("[1,2,3]")
-    assert(arr.contains("\"passed\":false"))
-    assert(arr.contains("\"code\":\"invalid_json\""))
+        let arr = score_elegance_json_payload("[1,2,3]")
+        assert(arr.contains("\"passed\":false"))
+        assert(arr.contains("\"code\":\"invalid_json\""))
+    }
 }
 
 test "elegance score clamps at zero" {
     let bad_lines = repeat_lines("COMMAND_REGISTRY = {}", 22)
-    let r = score_elegance("clamped.py", bad_lines)
+    let r = test_score_elegance("clamped.py", bad_lines)
     assert(r.score == 0)
 }

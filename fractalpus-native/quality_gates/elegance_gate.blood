@@ -211,48 +211,42 @@ priv fn detect_duplicate_blocks(
     norm_lines: Vec<u64>,
     norm_texts: Vec<str>,
     mut issues: Vec<EleganceIssue>,
-) -> u64 {
+) -> u64 needs { std.sys.Random } fails { std.sys.IoError } {
     let win_size: u64 = 4
     let count = norm_texts.len()
     if count < win_size * 2 {
         return 0
     }
-    provide { std.sys.Random.Fixed } {
-        let seen: std.SecureMap<str, u64> = std.SecureMap.new() catch {
-            std.sys.IoError { .. } => return 0,
+    let seen: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let reported: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let dup_count: u64 = 0
+    let limit = count - win_size + 1
+    loop (i: u64 = 0) {
+        if i >= limit {
+            break
         }
-        let reported: std.SecureMap<str, bool> = std.SecureMap.new() catch {
-            std.sys.IoError { .. } => return 0,
-        }
-        let dup_count: u64 = 0
-        let limit = count - win_size + 1
-        loop (i: u64 = 0) {
-            if i >= limit {
-                break
+        let key = build_window_key(norm_texts, i, win_size)
+        let prev = seen.get_cloned_str(key)
+        if prev is .Some(first_i) {
+            if i >= first_i + win_size && !reported.contains_str(key) {
+                dup_count += 1
+                let first_line = norm_lines[first_i]
+                let dup_line = norm_lines[i]
+                issues.push(make_issue(
+                    "duplicate_block",
+                    "p2",
+                    file_path,
+                    dup_line,
+                    "Duplicate block of 4+ lines (matches lines starting at $first_line).",
+                ))
+                reported.insert(move key, true)
             }
-            let key = build_window_key(norm_texts, i, win_size)
-            let prev = seen.get_cloned_str(key)
-            if prev is .Some(first_i) {
-                if i >= first_i + win_size && !reported.contains_str(key) {
-                    dup_count += 1
-                    let first_line = norm_lines[first_i]
-                    let dup_line = norm_lines[i]
-                    issues.push(make_issue(
-                        "duplicate_block",
-                        "p2",
-                        file_path,
-                        dup_line,
-                        "Duplicate block of 4+ lines (matches lines starting at $first_line).",
-                    ))
-                    reported.insert(move key, true)
-                }
-            } else {
-                seen.insert(move key, i)
-            }
-            continue(i + 1)
+        } else {
+            seen.insert(move key, i)
         }
-        dup_count
+        continue(i + 1)
     }
+    dup_count
 }
 
 priv fn compute_score(issues: Vec<EleganceIssue>) -> (u64, u64) {
@@ -270,7 +264,7 @@ priv fn compute_score(issues: Vec<EleganceIssue>) -> (u64, u64) {
     (p1, score)
 }
 
-pub fn score_elegance(file_path: str, content: str) -> EleganceReport {
+pub fn score_elegance(file_path: str, content: str) -> EleganceReport needs { std.sys.Random } {
     let lines = content.lines()
     let total_lines = lines.len()
     let loc: u64 = 0
@@ -398,7 +392,9 @@ pub fn score_elegance(file_path: str, content: str) -> EleganceReport {
         ))
     }
 
-    let duplicate_blocks = detect_duplicate_blocks(file_path, norm_lines, norm_texts, mut issues)
+    let duplicate_blocks = detect_duplicate_blocks(file_path, norm_lines, norm_texts, mut issues) catch {
+        std.sys.IoError { .. } => return elegance_failure("randomness_error", "Could not seed duplicate detection."),
+    }
     let (p1_count, score) = compute_score(issues)
     let passed = p1_count == 0 && !god_file
 
@@ -481,7 +477,7 @@ priv fn eg_secure_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -
     }
 }
 
-priv fn invalid_json_report(detail: str) -> EleganceReport {
+priv fn elegance_failure(code: str, detail: str) -> EleganceReport {
     EleganceReport {
         passed: false,
         score: 0,
@@ -489,7 +485,7 @@ priv fn invalid_json_report(detail: str) -> EleganceReport {
         max_fn_loc: 0,
         duplicate_blocks: 0,
         god_file: false,
-        issues: [make_issue("invalid_json", "p1", "<payload>", 1, detail)],
+        issues: [make_issue(code, "p1", "<payload>", 1, detail)],
     }
 }
 
@@ -501,34 +497,32 @@ priv fn eg_strip_utf8_bom(s: str) -> str {
     s.clone()
 }
 
-pub fn score_elegance_json_payload(raw_json: str) -> str {
+pub fn score_elegance_json_payload(raw_json: str) -> str needs { std.sys.Random } {
     let no_bom = eg_strip_utf8_bom(raw_json)
     let cleaned = no_bom.trim()
-    provide { std.sys.Random.Fixed } {
-        let root: std.SecureMap<str, std.json.Value> = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
-            std.json.Bad { .. } => {
-                return encode_elegance_report_json(invalid_json_report("Invalid JSON payload."))
-            },
-            std.sys.IoError { .. } => {
-                return encode_elegance_report_json(invalid_json_report("Invalid JSON payload."))
-            },
-        }
-
-        let fp1 = eg_secure_map_get_str(root, "file_path")
-        let fp2 = eg_secure_map_get_str(root, "path")
-        let file_path = if !fp1.is_empty() {
-            fp1
-        } else if !fp2.is_empty() {
-            fp2
-        } else {
-            "<memory>"
-        }
-
-        let c1 = eg_secure_map_get_str(root, "content")
-        let c2 = eg_secure_map_get_str(root, "source")
-        let content = if !c1.is_empty() { c1 } else { c2 }
-
-        let report = score_elegance(file_path, content)
-        encode_elegance_report_json(report)
+    let root: std.SecureMap<str, std.json.Value> = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+        std.json.Bad { .. } => {
+            return encode_elegance_report_json(elegance_failure("invalid_json", "Invalid JSON payload."))
+        },
+        std.sys.IoError { .. } => {
+            return encode_elegance_report_json(elegance_failure("randomness_error", "Could not seed payload decoding."))
+        },
     }
+
+    let fp1 = eg_secure_map_get_str(root, "file_path")
+    let fp2 = eg_secure_map_get_str(root, "path")
+    let file_path = if !fp1.is_empty() {
+        fp1
+    } else if !fp2.is_empty() {
+        fp2
+    } else {
+        "<memory>"
+    }
+
+    let c1 = eg_secure_map_get_str(root, "content")
+    let c2 = eg_secure_map_get_str(root, "source")
+    let content = if !c1.is_empty() { c1 } else { c2 }
+
+    let report = score_elegance(file_path, content)
+    encode_elegance_report_json(report)
 }

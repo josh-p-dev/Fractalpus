@@ -25,6 +25,8 @@ import socket
 import sys
 from typing import Any, BinaryIO, Dict, Optional, TextIO
 
+from fractalpus.cul.errors import CulError
+
 CULD_RPC_VERSION = 1
 JSONL_PROTOCOL_VERSION = "1.0"
 
@@ -74,7 +76,7 @@ def _is_loopback_host(host: str) -> bool:
     return addr.is_loopback
 
 
-class CuldError(RuntimeError):
+class CuldError(CulError):
     """Raised on ``culd`` protocol errors, unexpected replies, or EOF."""
 
 

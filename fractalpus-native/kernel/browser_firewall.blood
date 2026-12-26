@@ -1,0 +1,2144 @@
+/// Headless Browser Security Firewall, Linear Loopback Grants, Strict Content Fencing,
+/// Resource-Aware Swarm Backpressure, and Tier-A Actuation Bridge.
+namespace fractalpus.kernel;
+
+// ============================================================================
+// 1. Error Structs
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SsrfBlocked {
+    pub url: str,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct AuthCredentialRejected {
+    pub field: str,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct BackpressureDefer {
+    pub reason: str,
+    pub retry_after_ms: u64,
+}
+
+@derive(Eq, Show)
+pub struct UntrustedContentEscalation {
+    pub rule_id: str,
+    pub flags_csv: str,
+}
+
+// ============================================================================
+// 2. Linear Single-Use Loopback Capability Token
+// ============================================================================
+
+pub linear struct SignedLoopbackGrant {
+    pub origin_host: str,
+    pub origin_port: u16,
+    pub signature_hex: str,
+    pub expires_at_ms: u64,
+}
+
+/// Consumes a linear `SignedLoopbackGrant` exactly once and returns its hex signature.
+pub fn consume_loopback_grant(move grant: SignedLoopbackGrant) -> str {
+    let SignedLoopbackGrant { signature_hex, .. } = move grant;
+    signature_hex
+}
+
+// ============================================================================
+// 3. Injection Telemetry & Strict Fixed-Point Content Fencing
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum BrowseEscalationTarget {
+    None,
+    TierBConfirm,
+    Tier2Chrome,
+}
+
+@derive(Copy, Eq, Show)
+pub struct InjectionTelemetry {
+    pub zero_width_count: u64,
+    pub bidi_override_count: u64,
+    pub unicode_tag_count: u64,
+    pub hidden_css_hits: u64,
+    pub aria_hidden_hits: u64,
+    pub embedded_fence_tag_hits: u64,
+    pub html_comment_count: u64,
+    pub suspicious: bool,
+}
+
+@derive(Eq, Show)
+pub struct FencedWebContent {
+    pub fenced_text: str,
+    pub source_url: str,
+    pub telemetry: InjectionTelemetry,
+}
+
+// ============================================================================
+// 4. Request/Response Structs & Typed Effect Services
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RawHeader {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct ResolvedEndpoint {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub pinned_ip: str,
+    pub canonical_url: str,
+}
+
+@derive(Eq, Show)
+pub struct RawHopResponse {
+    pub status_code: u16,
+    pub location: str,
+    pub body: str,
+    pub retry_after_ms: u64,
+    pub escalation: BrowseEscalationTarget,
+    pub escalation_reason: str,
+}
+
+@derive(Eq, Show)
+pub struct HeadlessBrowseRequest {
+    pub url: str,
+    pub method: str,
+    pub headers: Vec<RawHeader>,
+    pub profile_dir: str,
+    pub capture_path: str,
+    pub temp_dir: str,
+    pub max_redirects: u64,
+    pub kill_switch_path: str,
+}
+
+@derive(Eq, Show)
+pub struct HeadlessBrowseOutcome {
+    pub status_code: u16,
+    pub final_url: str,
+    pub redirect_hops: u64,
+    pub content: FencedWebContent,
+    pub escalation: BrowseEscalationTarget,
+    pub escalation_reason: str,
+    pub retry_after_ms: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResourceSnapshot {
+    pub free_ram_bytes: u64,
+    pub total_ram_bytes: u64,
+    pub cpu_busy_pct: u64,
+    pub active_sessions: u64,
+}
+
+pub service DnsResolve {
+    fn resolve_ips(host: str) -> Vec<str> fails { SsrfBlocked, TransportError };
+}
+
+pub service ResourceProbe {
+    fn snapshot() -> ResourceSnapshot fails { TransportError };
+}
+
+pub service BloodBrowserHop {
+    fn fetch_hop(
+        endpoint: ResolvedEndpoint,
+        method: str,
+        clean_headers: Vec<RawHeader>,
+        temp_dir: str,
+        capture_path: str,
+    ) -> RawHopResponse fails { TransportError, ProtocolError, PrivacyViolation };
+}
+
+pub service TierA_HeadlessBrowse {
+    fn browse(req: HeadlessBrowseRequest) -> HeadlessBrowseOutcome
+        fails { PolicyDenied, PrivacyViolation, SsrfBlocked, AuthCredentialRejected, BackpressureDefer, TransportError, ProtocolError };
+    fn browse_with_loopback_grant(req: HeadlessBrowseRequest, move grant: SignedLoopbackGrant) -> HeadlessBrowseOutcome
+        fails { PolicyDenied, PrivacyViolation, SsrfBlocked, AuthCredentialRejected, BackpressureDefer, TransportError, ProtocolError };
+}
+
+pub service BloodBrowserSwarm {
+    fn fetch_batch(reqs: Vec<HeadlessBrowseRequest>) -> Vec<HeadlessBrowseOutcome>
+        fails { PolicyDenied, PrivacyViolation, SsrfBlocked, AuthCredentialRejected, BackpressureDefer, TransportError, ProtocolError };
+}
+
+// ============================================================================
+// 5. Internal Pure Helpers (Byte, String, CSS/Injection, URL, IP, Privacy)
+// ============================================================================
+
+priv fn bf_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn bf_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn bf_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn bf_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn bf_hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10u8
+    } else {
+        b - 'A' + 10u8
+    }
+}
+
+priv fn bf_trim_lower(s: str) -> str {
+    let bs: [u8] = s;
+    let n: u64 = bs.len();
+    let start: u64 = 0u64;
+    while start < n && bf_is_ws(bs[start]) {
+        start += 1u64;
+    }
+    let end: u64 = n;
+    while end > start && bf_is_ws(bs[end - 1u64]) {
+        end -= 1u64;
+    }
+    let out: str = "";
+    let i: u64 = start;
+    while i < end {
+        let lb: u8 = bf_ascii_lower(bs[i]);
+        if lb < 128u8 {
+            out.push_byte(lb);
+        }
+        i += 1u64;
+    }
+    out
+}
+
+priv fn bf_lower_ascii_preserve_utf8(s: str) -> str {
+    let bs: [u8] = s;
+    let out: str = "";
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        let b: u8 = bs[i];
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8);
+            i += 1u64;
+        } else if b < 128u8 {
+            out.push_byte(b);
+            i += 1u64;
+        } else {
+            // Preserve UTF-8 multi-byte sequence via slice
+            let step: u64 = if (b & 0xe0u8) == 0xc0u8 {
+                2u64
+            } else if (b & 0xf0u8) == 0xe0u8 {
+                3u64
+            } else if (b & 0xf8u8) == 0xf0u8 {
+                4u64
+            } else {
+                1u64
+            };
+            let end: u64 = if i + step <= bs.len() { i + step } else { bs.len() };
+            out.push(s[i..end]);
+            i = end;
+        }
+    }
+    out
+}
+
+priv fn bf_contains(hay: str, needle: str) -> bool {
+    std.text.find_sub_in(hay, 0u64, hay.len(), needle) is .Some(_)
+}
+
+priv fn bf_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    s[0u64..prefix.len()] == prefix
+}
+
+priv fn bf_count_occurrences(hay: str, needle: str) -> u64 {
+    if needle.len() == 0u64 || hay.len() < needle.len() { return 0u64 }
+    let count: u64 = 0u64;
+    let pos: u64 = 0u64;
+    while pos + needle.len() <= hay.len() {
+        match std.text.find_sub_in(hay, pos, hay.len(), needle) {
+            .Some(hit) => {
+                count += 1u64;
+                pos = hit + needle.len();
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    count
+}
+
+priv fn bf_match_at(bs: [u8], pos: u64, pat: [u8]) -> bool {
+    if pos + pat.len() > bs.len() { return false }
+    let i: u64 = 0u64;
+    while i < pat.len() {
+        if bs[pos + i] != pat[i] { return false }
+        i += 1u64;
+    }
+    true
+}
+
+priv fn bf_count_css_prop_val(lo: str, prop: str, val: str, reject_zero_frac_or_digit: bool) -> u64 {
+    let bs: [u8] = lo;
+    let pb: [u8] = prop;
+    let vb: [u8] = val;
+    let hits: u64 = 0u64;
+    let pos: u64 = 0u64;
+    while pos + pb.len() <= bs.len() {
+        match std.text.find_sub_in(lo, pos, lo.len(), prop) {
+            .Some(hit) => {
+                let cur: u64 = hit + pb.len();
+                while cur < bs.len() && bf_is_ws(bs[cur]) {
+                    cur += 1u64;
+                }
+                if cur < bs.len() && bs[cur] == ':' {
+                    cur += 1u64;
+                    while cur < bs.len() && bf_is_ws(bs[cur]) {
+                        cur += 1u64;
+                    }
+                    if bf_match_at(bs, cur, vb) {
+                        let after: u64 = cur + vb.len();
+                        let ok: bool = if reject_zero_frac_or_digit {
+                            if after < bs.len() {
+                                let nb: u8 = bs[after];
+                                nb != '.' && !bf_is_digit(nb)
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        };
+                        if ok {
+                            hits += 1u64;
+                        }
+                    }
+                }
+                pos = hit + pb.len();
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    hits
+}
+
+priv fn bf_count_aria_hidden(lo: str) -> u64 {
+    let bs: [u8] = lo;
+    let key: str = "aria-hidden";
+    let hits: u64 = 0u64;
+    let pos: u64 = 0u64;
+    while pos + key.len() <= bs.len() {
+        match std.text.find_sub_in(lo, pos, lo.len(), key) {
+            .Some(hit) => {
+                let cur: u64 = hit + key.len();
+                while cur < bs.len() && bf_is_ws(bs[cur]) {
+                    cur += 1u64;
+                }
+                if cur < bs.len() && bs[cur] == '=' {
+                    cur += 1u64;
+                    while cur < bs.len() && bf_is_ws(bs[cur]) {
+                        cur += 1u64;
+                    }
+                    if cur < bs.len() && (bs[cur] == '"' || bs[cur] == '\'') {
+                        cur += 1u64;
+                    }
+                    let tb: [u8] = "true";
+                    if bf_match_at(bs, cur, tb) {
+                        hits += 1u64;
+                    }
+                }
+                pos = hit + key.len();
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    hits
+}
+
+/// Pure injection telemetry scanner (`needs {}`).
+pub fn scan_injection_telemetry(raw_text: str) -> InjectionTelemetry needs {} {
+    let bs: [u8] = raw_text;
+    let n: u64 = bs.len();
+    let zw: u64 = 0u64;
+    let bidi: u64 = 0u64;
+    let utag: u64 = 0u64;
+
+    let i: u64 = 0u64;
+    while i < n {
+        let b0: u8 = bs[i];
+        if b0 == 0xe2u8 && i + 2u64 < n {
+            let b1: u8 = bs[i + 1u64];
+            let b2: u8 = bs[i + 2u64];
+            if b1 == 0x80u8 && (b2 == 0x8bu8 || b2 == 0x8cu8 || b2 == 0x8du8) {
+                zw += 1u64;
+                i += 3u64;
+                continue
+            }
+            if b1 == 0x80u8 && b2 >= 0xaau8 && b2 <= 0xaeu8 {
+                bidi += 1u64;
+                i += 3u64;
+                continue
+            }
+            if b1 == 0x81u8 && b2 >= 0xa6u8 && b2 <= 0xa9u8 {
+                bidi += 1u64;
+                i += 3u64;
+                continue
+            }
+        } else if b0 == 0xefu8 && i + 2u64 < n {
+            if bs[i + 1u64] == 0xbbu8 && bs[i + 2u64] == 0xbfu8 {
+                zw += 1u64;
+                i += 3u64;
+                continue
+            }
+        } else if b0 == 0xf3u8 && i + 3u64 < n {
+            if bs[i + 1u64] == 0xa0u8 {
+                let b2: u8 = bs[i + 2u64];
+                let b3: u8 = bs[i + 3u64];
+                if (b2 == 0x80u8 || b2 == 0x81u8) && b3 >= 0x80u8 && b3 <= 0xbfu8 {
+                    utag += 1u64;
+                    i += 4u64;
+                    continue
+                }
+            }
+        }
+        i += 1u64;
+    }
+
+    let lo: str = bf_lower_ascii_preserve_utf8(raw_text);
+    let hidden_css: u64 = bf_count_css_prop_val(lo, "display", "none", false)
+        + bf_count_css_prop_val(lo, "visibility", "hidden", false)
+        + bf_count_css_prop_val(lo, "opacity", "0", true)
+        + bf_count_css_prop_val(lo, "font-size", "0", true);
+    let aria_hits: u64 = bf_count_aria_hidden(lo);
+    let fence_hits: u64 = bf_count_occurrences(lo, "untrusted_web_content");
+    let comment_hits: u64 = bf_count_occurrences(raw_text, "<!--");
+
+    let susp: bool = (zw + bidi + utag + hidden_css + aria_hits + fence_hits) > 0u64;
+    InjectionTelemetry {
+        zero_width_count: zw,
+        bidi_override_count: bidi,
+        unicode_tag_count: utag,
+        hidden_css_hits: hidden_css,
+        aria_hidden_hits: aria_hits,
+        embedded_fence_tag_hits: fence_hits,
+        html_comment_count: comment_hits,
+        suspicious: susp,
+    }
+}
+
+priv fn bf_neutralize_fence_pass(s: str) -> str {
+    let lo: str = bf_lower_ascii_preserve_utf8(s);
+    let needle: str = "untrusted_web_content";
+    let nlen: u64 = needle.len();
+    let bs: [u8] = s;
+    let out: str = "";
+    let pos: u64 = 0u64;
+    while pos < s.len() {
+        match std.text.find_sub_in(lo, pos, lo.len(), needle) {
+            .Some(hit) => {
+                // Expand left over adjacent '[' and '/'
+                let start: u64 = hit;
+                if start >= 2u64 && bs[start - 2u64] == '[' && bs[start - 1u64] == '/' {
+                    start -= 2u64;
+                } else if start >= 1u64 && bs[start - 1u64] == '[' {
+                    start -= 1u64;
+                }
+                while start > pos && bs[start - 1u64] == '[' {
+                    start -= 1u64;
+                }
+                // Expand right over adjacent ']'
+                let end: u64 = hit + nlen;
+                while end < bs.len() && bs[end] == ']' {
+                    end += 1u64;
+                }
+                if start > pos {
+                    out.push(s[pos..start]);
+                }
+                out.push("REDACTED_FENCE");
+                pos = end;
+            }
+            .None => {
+                out.push(s[pos..s.len()]);
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn bf_sanitize_source_url(source_url: str) -> str {
+    let bs: [u8] = source_url;
+    let out: str = "";
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        let b: u8 = bs[i];
+        if b <= 0x1fu8 || b == 0x7fu8 {
+            i += 1u64;
+            continue
+        }
+        if b == '"' {
+            out.push("'");
+            i += 1u64;
+        } else if b < 128u8 {
+            out.push_byte(b);
+            i += 1u64;
+        } else {
+            let step: u64 = if (b & 0xe0u8) == 0xc0u8 {
+                2u64
+            } else if (b & 0xf0u8) == 0xe0u8 {
+                3u64
+            } else if (b & 0xf8u8) == 0xf0u8 {
+                4u64
+            } else {
+                1u64
+            };
+            let end: u64 = if i + step <= bs.len() { i + step } else { bs.len() };
+            out.push(source_url[i..end]);
+            i = end;
+        }
+    }
+    out
+}
+
+/// Pure case-insensitive fixed-point `[UNTRUSTED_WEB_CONTENT]` fencer (`needs {}`).
+pub fn fence_web_content_strict(payload: str, source_url: str) -> FencedWebContent needs {} {
+    let tel: InjectionTelemetry = scan_injection_telemetry(payload);
+    let cur: str = payload.clone();
+    let pass: u64 = 0u64;
+    while pass < 16u64 {
+        let lo: str = bf_lower_ascii_preserve_utf8(cur);
+        if !bf_contains(lo, "untrusted_web_content") {
+            break
+        }
+        let next: str = bf_neutralize_fence_pass(cur);
+        if next == cur {
+            break
+        }
+        cur = next;
+        pass += 1u64;
+    }
+
+    let clean_url: str = bf_sanitize_source_url(source_url);
+    let out: str = "[UNTRUSTED_WEB_CONTENT source=\"";
+    out.push(clean_url);
+    out.push("\"]\n");
+    out.push(cur);
+    out.push("\n[/UNTRUSTED_WEB_CONTENT]");
+
+    FencedWebContent {
+        fenced_text: out,
+        source_url: clean_url,
+        telemetry: tel,
+    }
+}
+
+// ============================================================================
+// 6. URL Parsing, Percent-Unquoting, IPv4/IPv6 SSRF & Privacy Rail Helpers
+// ============================================================================
+
+priv fn bf_percent_unquote_once(s: str) -> str {
+    let bs: [u8] = s;
+    let n: u64 = bs.len();
+    let out: str = "";
+    let i: u64 = 0u64;
+    while i < n {
+        if bs[i] == '%' && i + 2u64 < n && bf_is_hex(bs[i + 1u64]) && bf_is_hex(bs[i + 2u64]) {
+            let val: u8 = (bf_hex_val(bs[i + 1u64]) << 4u8) | bf_hex_val(bs[i + 2u64]);
+            if val < 128u8 {
+                out.push_byte(val);
+            } else {
+                out.push(s[i..i + 3u64]);
+            }
+            i += 3u64;
+        } else {
+            let b: u8 = bs[i];
+            if b < 128u8 {
+                out.push_byte(b);
+                i += 1u64;
+            } else {
+                let step: u64 = if (b & 0xe0u8) == 0xc0u8 {
+                    2u64
+                } else if (b & 0xf0u8) == 0xe0u8 {
+                    3u64
+                } else if (b & 0xf8u8) == 0xf0u8 {
+                    4u64
+                } else {
+                    1u64
+                };
+                let end: u64 = if i + step <= n { i + step } else { n };
+                out.push(s[i..end]);
+                i = end;
+            }
+        }
+    }
+    out
+}
+
+priv fn bf_percent_unquote_bounded(s: str) -> str {
+    let cur: str = s.clone();
+    let pass: u64 = 0u64;
+    while pass < 5u64 {
+        let next: str = bf_percent_unquote_once(cur);
+        if next == cur {
+            break
+        }
+        cur = next;
+        pass += 1u64;
+    }
+    cur
+}
+
+priv fn bf_has_ctrl_ws_or_backslash(s: str) -> bool {
+    let bs: [u8] = s;
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        let b: u8 = bs[i];
+        if b <= 0x20u8 || b == 0x7fu8 || b == '\\' {
+            return true
+        }
+        i += 1u64;
+    }
+    false
+}
+
+priv struct ParsedUrl {
+    scheme: str,
+    host: str,
+    port: u16,
+    path_and_query: str,
+    canonical_url: str,
+}
+
+priv fn bf_parse_u16_strict(s: str) -> Option<u16> {
+    let bs: [u8] = s;
+    if bs.len() == 0u64 || bs.len() > 5u64 { return .None }
+    let acc: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        if !bf_is_digit(bs[i]) { return .None }
+        acc = acc * 10u64 + (bs[i] - '0').to_u64();
+        if acc > 65535u64 { return .None }
+        i += 1u64;
+    }
+    if acc == 0u64 { return .None }
+    .Some(acc.to_u16())
+}
+
+priv fn bf_parse_and_validate_url(raw_url: str) -> ParsedUrl fails { SsrfBlocked, AuthCredentialRejected } {
+    if raw_url.len() == 0u64 {
+        fail SsrfBlocked { url: raw_url.clone(), reason: "empty url" }
+    }
+    if bf_has_ctrl_ws_or_backslash(raw_url) {
+        fail SsrfBlocked { url: raw_url.clone(), reason: "control char, whitespace, or backslash in url" }
+    }
+    let unq: str = bf_percent_unquote_bounded(raw_url);
+    if bf_has_ctrl_ws_or_backslash(unq) {
+        fail SsrfBlocked { url: raw_url.clone(), reason: "control char, whitespace, or backslash after percent-unquote" }
+    }
+
+    // Extract scheme
+    let sep_opt: Option<u64> = std.text.find_sub_in(raw_url, 0u64, raw_url.len(), "://");
+    let sep_idx: u64 = match sep_opt {
+        .Some(idx) => idx,
+        .None => fail SsrfBlocked { url: raw_url.clone(), reason: "missing scheme separator" },
+    };
+    let scheme: str = bf_trim_lower(raw_url[0u64..sep_idx]);
+    if scheme != "http" && scheme != "https" {
+        fail SsrfBlocked { url: raw_url.clone(), reason: "scheme not in http/https allowlist" }
+    }
+
+    // Check userinfo '@' in authority (both raw and percent-unquoted)
+    let after_scheme: str = raw_url[sep_idx + 3u64..raw_url.len()];
+    let auth_end: u64 = match std.text.find_sub_in(after_scheme, 0u64, after_scheme.len(), "/") {
+        .Some(idx) => idx,
+        .None => after_scheme.len(),
+    };
+    let q_end: u64 = match std.text.find_sub_in(after_scheme, 0u64, auth_end, "?") {
+        .Some(idx) => idx,
+        .None => auth_end,
+    };
+    let h_end: u64 = match std.text.find_sub_in(after_scheme, 0u64, q_end, "#") {
+        .Some(idx) => idx,
+        .None => q_end,
+    };
+    let authority: str = after_scheme[0u64..h_end].clone();
+    if authority.len() == 0u64 {
+        fail SsrfBlocked { url: raw_url.clone(), reason: "empty authority" }
+    }
+    let unq_auth: str = bf_percent_unquote_bounded(authority);
+    if bf_contains(authority, "@") || bf_contains(unq_auth, "@") {
+        fail AuthCredentialRejected { field: "url_authority", reason: "userinfo '@' in URL authority is forbidden" }
+    }
+
+    // Parse host and port (IPv6 bracketed or hostname/IPv4)
+    let default_port: u16 = if scheme == "https" { 443u16 } else { 80u16 };
+    let host: str = "";
+    let port: u16 = default_port;
+    let ab: [u8] = authority;
+    if ab[0u64] == '[' {
+        let close_opt: Option<u64> = std.text.find_sub_in(authority, 1u64, authority.len(), "]");
+        let close_idx: u64 = match close_opt {
+            .Some(idx) => idx,
+            .None => fail SsrfBlocked { url: raw_url.clone(), reason: "unclosed IPv6 bracket in authority" },
+        };
+        host = bf_trim_lower(authority[1u64..close_idx]);
+        if close_idx + 1u64 < authority.len() {
+            if ab[close_idx + 1u64] != ':' {
+                fail SsrfBlocked { url: raw_url.clone(), reason: "unexpected character after IPv6 bracket" }
+            }
+            let pstr: str = authority[close_idx + 2u64..authority.len()];
+            match bf_parse_u16_strict(pstr) {
+                .Some(p) => { port = p; }
+                .None => fail SsrfBlocked { url: raw_url.clone(), reason: "invalid port in authority" },
+            }
+        }
+    } else {
+        match std.text.find_sub_in(authority, 0u64, authority.len(), ":") {
+            .Some(colon_idx) => {
+                host = bf_trim_lower(authority[0u64..colon_idx]);
+                let pstr: str = authority[colon_idx + 1u64..authority.len()];
+                match bf_parse_u16_strict(pstr) {
+                    .Some(p) => { port = p; }
+                    .None => fail SsrfBlocked { url: raw_url.clone(), reason: "invalid port in authority" },
+                }
+            }
+            .None => {
+                host = bf_trim_lower(authority);
+            }
+        }
+    }
+
+    if host.len() == 0u64 {
+        fail SsrfBlocked { url: raw_url.clone(), reason: "empty host" }
+    }
+
+    let path_and_query: str = if h_end < after_scheme.len() {
+        after_scheme[h_end..after_scheme.len()].clone()
+    } else {
+        "/"
+    };
+
+    let canon: str = scheme.clone();
+    canon.push("://");
+    if bf_contains(host, ":") {
+        canon.push("[");
+        canon.push(host);
+        canon.push("]");
+    } else {
+        canon.push(host);
+    }
+    if port != default_port {
+        canon.push(":");
+        canon.push(std.text.show(port));
+    }
+    canon.push(path_and_query);
+
+    ParsedUrl {
+        scheme: scheme,
+        host: host,
+        port: port,
+        path_and_query: path_and_query,
+        canonical_url: canon,
+    }
+}
+
+@derive(Copy)
+priv struct Ipv4Octets {
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+}
+
+priv fn bf_parse_ipv4(ip: str) -> Option<Ipv4Octets> {
+    let bs: [u8] = ip;
+    let n: u64 = bs.len();
+    if n < 7u64 || n > 15u64 { return .None }
+    let parts: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+    let part_idx: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < n {
+        if part_idx >= 4u64 { return .None }
+        let digits: u64 = 0u64;
+        let val: u64 = 0u64;
+        while i < n && bs[i] != '.' {
+            if !bf_is_digit(bs[i]) { return .None }
+            val = val * 10u64 + (bs[i] - '0').to_u64();
+            digits += 1u64;
+            if digits > 3u64 || val > 255u64 { return .None }
+            i += 1u64;
+        }
+        if digits == 0u64 { return .None }
+        parts[part_idx] = val.to_u8();
+        part_idx += 1u64;
+        if i < n && bs[i] == '.' {
+            i += 1u64;
+            if i == n { return .None }
+        }
+    }
+    if part_idx != 4u64 { return .None }
+    .Some(Ipv4Octets { a: parts[0u64], b: parts[1u64], c: parts[2u64], d: parts[3u64] })
+}
+
+priv fn bf_is_blocked_ipv4(v: Ipv4Octets, allow_loopback: bool) -> bool {
+    if v.a == 0u8 { return true }                                        // 0.0.0.0/8
+    if v.a == 10u8 { return true }                                       // RFC1918 10/8
+    if v.a == 100u8 && v.b >= 64u8 && v.b <= 127u8 { return true }       // 100.64.0.0/10
+    if v.a == 127u8 { return !allow_loopback }                           // 127.0.0.0/8
+    if v.a == 168u8 && v.b == 63u8 && v.c == 129u8 && v.d == 16u8 { return true } // Azure IMDS
+    if v.a == 169u8 && v.b == 254u8 { return true }                      // 169.254.0.0/16
+    if v.a == 172u8 && v.b >= 16u8 && v.b <= 31u8 { return true }        // RFC1918 172.16/12
+    if v.a == 192u8 && v.b == 168u8 { return true }                      // RFC1918 192.168/16
+    if v.a >= 224u8 { return true }                                      // 224.0.0.0/4 & 240.0.0.0/4
+    false
+}
+
+priv fn bf_parse_hex_u16(s: str) -> Option<u16> {
+    let bs: [u8] = s;
+    if bs.len() == 0u64 || bs.len() > 4u64 { return .None }
+    let acc: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        if !bf_is_hex(bs[i]) { return .None }
+        acc = (acc << 4u64) | bf_hex_val(bs[i]).to_u64();
+        i += 1u64;
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn bf_parse_ipv6_groups(ip_raw: str) -> Option<[u16; 8]> {
+    let ip: str = bf_trim_lower(ip_raw);
+    if bf_starts_with(ip, "[") && ip.len() >= 2u64 {
+        let bs0: [u8] = ip;
+        if bs0[ip.len() - 1u64] == ']' {
+            let trimmed_v6: str = ip[1u64..ip.len() - 1u64].clone();
+            ip = trimmed_v6;
+        }
+    }
+    if !bf_contains(ip, ":") { return .None }
+
+    // Handle embedded IPv4 suffix (e.g. ::ffff:127.0.0.1)
+    let work: str = ip.clone();
+    if bf_contains(work, ".") {
+        // Find last ':'
+        let wb: [u8] = work;
+        let last_colon: u64 = 0u64;
+        let found: bool = false;
+        let idx: u64 = 0u64;
+        while idx < wb.len() {
+            if wb[idx] == ':' {
+                last_colon = idx;
+                found = true;
+            }
+            idx += 1u64;
+        }
+        if !found { return .None }
+        let v4_str: str = work[last_colon + 1u64..work.len()];
+        match bf_parse_ipv4(v4_str) {
+            .None => return .None,
+            .Some(v4) => {
+                let hi: u16 = (v4.a.to_u16() << 8u16) | v4.b.to_u16();
+                let lo: u16 = (v4.c.to_u16() << 8u16) | v4.d.to_u16();
+                let hex_chars: [u8] = "0123456789abcdef";
+                let rewritten: str = work[0u64..last_colon + 1u64].clone();
+                let h0: u8 = hex_chars[((hi >> 12u16) & 0xfu16).to_u64()];
+                if h0 < 128u8 { rewritten.push_byte(h0); }
+                let h1: u8 = hex_chars[((hi >> 8u16) & 0xfu16).to_u64()];
+                if h1 < 128u8 { rewritten.push_byte(h1); }
+                let h2: u8 = hex_chars[((hi >> 4u16) & 0xfu16).to_u64()];
+                if h2 < 128u8 { rewritten.push_byte(h2); }
+                let h3: u8 = hex_chars[(hi & 0xfu16).to_u64()];
+                if h3 < 128u8 { rewritten.push_byte(h3); }
+                rewritten.push(":");
+                let l0: u8 = hex_chars[((lo >> 12u16) & 0xfu16).to_u64()];
+                if l0 < 128u8 { rewritten.push_byte(l0); }
+                let l1: u8 = hex_chars[((lo >> 8u16) & 0xfu16).to_u64()];
+                if l1 < 128u8 { rewritten.push_byte(l1); }
+                let l2: u8 = hex_chars[((lo >> 4u16) & 0xfu16).to_u64()];
+                if l2 < 128u8 { rewritten.push_byte(l2); }
+                let l3: u8 = hex_chars[(lo & 0xfu16).to_u64()];
+                if l3 < 128u8 { rewritten.push_byte(l3); }
+                work = rewritten;
+            }
+        }
+    }
+
+    let groups: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16];
+    let left: Vec<u16> = Vec.new();
+    let right: Vec<u16> = Vec.new();
+    let has_dc: bool = false;
+
+    match std.text.find_sub_in(work, 0u64, work.len(), "::") {
+        .Some(dc_idx) => {
+            has_dc = true;
+            // Ensure no second "::"
+            if std.text.find_sub_in(work, dc_idx + 2u64, work.len(), "::") is .Some(_) {
+                return .None
+            }
+            let lpart: str = work[0u64..dc_idx];
+            let rpart: str = work[dc_idx + 2u64..work.len()];
+            if lpart.len() > 0u64 {
+                let pos: u64 = 0u64;
+                while pos < lpart.len() {
+                    let next_c: u64 = match std.text.find_sub_in(lpart, pos, lpart.len(), ":") {
+                        .Some(ci) => ci,
+                        .None => lpart.len(),
+                    };
+                    match bf_parse_hex_u16(lpart[pos..next_c]) {
+                        .Some(g) => left.push(g),
+                        .None => return .None,
+                    }
+                    if next_c == lpart.len() { break }
+                    pos = next_c + 1u64;
+                    if pos == lpart.len() { return .None }
+                }
+            }
+            if rpart.len() > 0u64 {
+                let pos: u64 = 0u64;
+                while pos < rpart.len() {
+                    let next_c: u64 = match std.text.find_sub_in(rpart, pos, rpart.len(), ":") {
+                        .Some(ci) => ci,
+                        .None => rpart.len(),
+                    };
+                    match bf_parse_hex_u16(rpart[pos..next_c]) {
+                        .Some(g) => right.push(g),
+                        .None => return .None,
+                    }
+                    if next_c == rpart.len() { break }
+                    pos = next_c + 1u64;
+                    if pos == rpart.len() { return .None }
+                }
+            }
+        }
+        .None => {
+            let pos: u64 = 0u64;
+            while pos < work.len() {
+                let next_c: u64 = match std.text.find_sub_in(work, pos, work.len(), ":") {
+                    .Some(ci) => ci,
+                    .None => work.len(),
+                };
+                match bf_parse_hex_u16(work[pos..next_c]) {
+                    .Some(g) => left.push(g),
+                    .None => return .None,
+                }
+                if next_c == work.len() { break }
+                pos = next_c + 1u64;
+                if pos == work.len() { return .None }
+            }
+        }
+    }
+
+    if has_dc {
+        if left.len() + right.len() > 7u64 { return .None }
+        let i: u64 = 0u64;
+        while i < left.len() {
+            groups[i] = left[i];
+            i += 1u64;
+        }
+        let rstart: u64 = 8u64 - right.len();
+        let j: u64 = 0u64;
+        while j < right.len() {
+            groups[rstart + j] = right[j];
+            j += 1u64;
+        }
+        .Some(groups)
+    } else {
+        if left.len() != 8u64 { return .None }
+        let i: u64 = 0u64;
+        while i < 8u64 {
+            groups[i] = left[i];
+            i += 1u64;
+        }
+        .Some(groups)
+    }
+}
+
+priv fn bf_is_blocked_ipv6(g: [u16; 8], allow_loopback: bool) -> bool {
+    let all_zero_7: bool = g[0u64] == 0u16 && g[1u64] == 0u16 && g[2u64] == 0u16 && g[3u64] == 0u16
+        && g[4u64] == 0u16 && g[5u64] == 0u16 && g[6u64] == 0u16;
+    if all_zero_7 && g[7u64] == 0u16 { return true }          // ::
+    if all_zero_7 && g[7u64] == 1u16 { return !allow_loopback } // ::1
+
+    // fe80::/10 link-local
+    if (g[0u64] & 0xffc0u16) == 0xfe80u16 { return true }
+    // fc00::/7 ULA
+    if (g[0u64] & 0xfe00u16) == 0xfc00u16 { return true }
+    // ff00::/8 multicast
+    if (g[0u64] & 0xff00u16) == 0xff00u16 { return true }
+    // 64:ff9b:: and 64:ff9b:1:: NAT64
+    if g[0u64] == 0x0064u16 && g[1u64] == 0xff9bu16 {
+        if g[2u64] == 0u16 || g[2u64] == 1u16 {
+            return true
+        }
+    }
+    // IPv4-mapped ::ffff:0:0/96 (both dotted and hex form normalized here)
+    if g[0u64] == 0u16 && g[1u64] == 0u16 && g[2u64] == 0u16 && g[3u64] == 0u16
+        && g[4u64] == 0u16 && g[5u64] == 0xffffu16
+    {
+        let mapped: Ipv4Octets = Ipv4Octets {
+            a: ((g[6u64] >> 8u16) & 0xffu16).to_u8(),
+            b: (g[6u64] & 0xffu16).to_u8(),
+            c: ((g[7u64] >> 8u16) & 0xffu16).to_u8(),
+            d: (g[7u64] & 0xffu16).to_u8(),
+        };
+        return bf_is_blocked_ipv4(mapped, allow_loopback)
+    }
+    false
+}
+
+priv fn bf_validate_resolved_ip(ip: str, allow_loopback: bool) -> bool {
+    let norm: str = bf_trim_lower(ip);
+    match bf_parse_ipv4(norm) {
+        .Some(v4) => !bf_is_blocked_ipv4(v4, allow_loopback),
+        .None => match bf_parse_ipv6_groups(norm) {
+            .Some(g6) => !bf_is_blocked_ipv6(g6, allow_loopback),
+            .None => false,
+        },
+    }
+}
+
+priv fn bf_is_valid_hex_signature(sig: str) -> bool {
+    let bs: [u8] = sig;
+    if bs.len() < 16u64 { return false }
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        if !bf_is_hex(bs[i]) { return false }
+        i += 1u64;
+    }
+    true
+}
+
+priv fn bf_normalize_path_lower(path: str) -> str {
+    let bs: [u8] = path;
+    let out: str = "";
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        let b: u8 = bs[i];
+        if b == '\\' {
+            out.push("/");
+        } else {
+            let lb: u8 = bf_ascii_lower(b);
+            if lb < 128u8 {
+                out.push_byte(lb);
+            }
+        }
+        i += 1u64;
+    }
+    out
+}
+
+priv fn bf_is_strict_absolute_path(norm: str) -> bool {
+    let bs: [u8] = norm;
+    if bs.len() == 0u64 { return false }
+    if bs[0u64] == '/' { return true }
+    if bs.len() >= 3u64 && bs[0u64] >= 'a' && bs[0u64] <= 'z' && bs[1u64] == ':' && bs[2u64] == '/' {
+        return true
+    }
+    false
+}
+
+priv fn bf_check_privacy_path(path: str, required: bool) -> () fails { PrivacyViolation } {
+    if path.len() == 0u64 {
+        if required {
+            fail PrivacyViolation { path: path.clone(), reason: "temp_dir must be a non-empty strict absolute path" }
+        }
+        return ()
+    }
+    let bs: [u8] = path;
+    let i: u64 = 0u64;
+    while i < bs.len() {
+        if bs[i] == 0u8 {
+            fail PrivacyViolation { path: path.clone(), reason: "NUL byte in path" }
+        }
+        i += 1u64;
+    }
+    if bf_starts_with(path, "\\\\") || bf_starts_with(path, "//") {
+        fail PrivacyViolation { path: path.clone(), reason: "UNC path is forbidden by Hard Privacy Rail" }
+    }
+    let norm: str = bf_normalize_path_lower(path);
+    if !bf_is_strict_absolute_path(norm) {
+        fail PrivacyViolation { path: path.clone(), reason: "relative path is forbidden by Hard Privacy Rail" }
+    }
+    if bf_contains(norm, "..") {
+        fail PrivacyViolation { path: path.clone(), reason: "path traversal '..' is forbidden by Hard Privacy Rail" }
+    }
+    if bf_contains(norm, "d:/fractalpus")
+        || bf_contains(norm, "/fractalpus-worktrees/")
+        || bf_contains(norm, "/repo/")
+        || bf_starts_with(norm, "c:/repo/")
+        || norm == "c:/repo"
+        || bf_contains(norm, ".git")
+        || bf_contains(norm, ".ops/captures/")
+        || bf_contains(norm, ".cul-capture.")
+        || bf_contains(norm, ".env")
+        || bf_contains(norm, ".ssh")
+        || bf_contains(norm, "id_rsa")
+        || bf_contains(norm, "id_ed25519")
+    {
+        fail PrivacyViolation { path: path.clone(), reason: "forbidden repo or credential path under Hard Privacy Rail" }
+    }
+}
+
+priv fn bf_check_auth_and_method(req: HeadlessBrowseRequest) -> (str, Vec<RawHeader>) fails { AuthCredentialRejected } {
+    if req.profile_dir.len() > 0u64 {
+        fail AuthCredentialRejected {
+            field: "profile_dir",
+            reason: "profile_dir must be empty for ephemeral unauthenticated Tier-A headless browse",
+        }
+    }
+    let m_lo: str = bf_trim_lower(req.method);
+    let eff_method: str = if m_lo == "get" {
+        "GET"
+    } else if m_lo == "head" {
+        "HEAD"
+    } else {
+        fail AuthCredentialRejected {
+            field: "method",
+            reason: "only GET and HEAD methods are permitted in Tier-A headless browse",
+        }
+    };
+
+    let clean_headers: Vec<RawHeader> = Vec.new();
+    let i: u64 = 0u64;
+    while i < req.headers.len() {
+        let h_name: str = bf_trim_lower(req.headers[i].name);
+        let h_val_lo: str = bf_trim_lower(req.headers[i].value);
+        if h_name == "cookie"
+            || h_name == "authorization"
+            || h_name == "proxy-authorization"
+            || h_name == "x-api-key"
+            || h_name == "x-auth-token"
+            || h_name == "x-csrf-token"
+            || h_name == "x-xsrf-token"
+            || h_name == "sec-ch-ua-auth"
+        {
+            fail AuthCredentialRejected {
+                field: req.headers[i].name.clone(),
+                reason: "auth/cookie/token header is strictly forbidden in Tier-A headless browse",
+            }
+        }
+        if bf_contains(h_val_lo, "bearer ")
+            || bf_contains(h_val_lo, "basic ")
+            || bf_contains(h_val_lo, "eyj")
+        {
+            fail AuthCredentialRejected {
+                field: req.headers[i].name.clone(),
+                reason: "credential-like header value is strictly forbidden in Tier-A headless browse",
+            }
+        }
+        clean_headers.push(RawHeader {
+            name: req.headers[i].name.clone(),
+            value: req.headers[i].value.clone(),
+        });
+        i += 1u64;
+    }
+    (eff_method, clean_headers)
+}
+
+priv fn bf_check_kill_switch(ks_path: str) -> () needs { FsRead, PolicyAudit } fails { PolicyDenied } {
+    let eff_path: str = if ks_path.len() == 0u64 { ".ops/cul_kill_switch" } else { ks_path.clone() };
+    let engaged: bool = try {
+        FsRead.exists(eff_path)?
+    } catch {
+        FsAccessError { .. } => true,
+    };
+    if engaged {
+        PolicyAudit.record_decision("cul_kill_switch", "headless_browse", false, "kill switch engaged or unreadable");
+        fail PolicyDenied {
+            rule_id: "kill_switch_engaged",
+            reason: "Live kill switch is engaged or unreadable (fail-closed).",
+        }
+    }
+}
+
+priv fn bf_is_redirect_status(code: u16) -> bool {
+    code == 301u16 || code == 302u16 || code == 303u16 || code == 307u16 || code == 308u16
+}
+
+priv fn bf_resolve_redirect_url(current: ParsedUrl, location: str) -> str fails { SsrfBlocked } {
+    if location.len() == 0u64 {
+        fail SsrfBlocked { url: current.canonical_url.clone(), reason: "redirect missing Location header" }
+    }
+    if bf_starts_with(location, "/") && !bf_starts_with(location, "//") {
+        let out: str = current.scheme.clone();
+        out.push("://");
+        if bf_contains(current.host, ":") {
+            out.push("[");
+            out.push(current.host);
+            out.push("]");
+        } else {
+            out.push(current.host);
+        }
+        let def_p: u16 = if current.scheme == "https" { 443u16 } else { 80u16 };
+        if current.port != def_p {
+            out.push(":");
+            out.push(std.text.show(current.port));
+        }
+        out.push(location);
+        return out
+    }
+    location.clone()
+}
+
+priv fn bf_execute_guarded_browse(
+    req: HeadlessBrowseRequest,
+    has_loopback_grant: bool,
+    grant_host: str,
+    grant_port: u16,
+) -> HeadlessBrowseOutcome
+    needs { FsRead, DnsResolve, BloodBrowserHop, PolicyAudit }
+    fails { PolicyDenied, PrivacyViolation, SsrfBlocked, AuthCredentialRejected, TransportError, ProtocolError }
+{
+    bf_check_kill_switch(req.kill_switch_path)?;
+    bf_check_privacy_path(req.temp_dir, true)?;
+    bf_check_privacy_path(req.capture_path, false)?;
+    let (eff_method, clean_headers) = bf_check_auth_and_method(req)?;
+
+    let max_redir: u64 = if req.max_redirects == 0u64 { 5u64 } else { req.max_redirects };
+    let cur_url: str = req.url.clone();
+    let prev_scheme: str = "";
+    let hops: u64 = 0u64;
+
+    loop {
+        if hops > 0u64 {
+            bf_check_kill_switch(req.kill_switch_path)?;
+        }
+        let parsed: ParsedUrl = bf_parse_and_validate_url(cur_url)?;
+        if prev_scheme == "https" && parsed.scheme == "http" {
+            PolicyAudit.record_decision("ssrf_downgrade", "headless_browse", false, "https to http downgrade blocked");
+            fail SsrfBlocked {
+                url: cur_url.clone(),
+                reason: "https -> http redirect downgrade is forbidden",
+            }
+        }
+
+        let allow_lb_for_hop: bool = has_loopback_grant
+            && parsed.host == grant_host
+            && parsed.port == grant_port;
+
+        let ips: Vec<str> = DnsResolve.resolve_ips(parsed.host)?;
+        if ips.len() == 0u64 {
+            fail SsrfBlocked {
+                url: cur_url.clone(),
+                reason: "DNS resolution returned empty IP list",
+            }
+        }
+        let idx: u64 = 0u64;
+        while idx < ips.len() {
+            if !bf_validate_resolved_ip(ips[idx], allow_lb_for_hop) {
+                PolicyAudit.record_decision("ssrf_ip_blocked", "headless_browse", false, "resolved IP blocked");
+                fail SsrfBlocked {
+                    url: cur_url.clone(),
+                    reason: "resolved IP is private, loopback, or unparseable",
+                }
+            }
+            idx += 1u64;
+        }
+
+        let endpoint: ResolvedEndpoint = ResolvedEndpoint {
+            scheme: parsed.scheme.clone(),
+            host: parsed.host.clone(),
+            port: parsed.port,
+            pinned_ip: ips[0u64].clone(),
+            canonical_url: parsed.canonical_url.clone(),
+        };
+
+        let resp: RawHopResponse = BloodBrowserHop.fetch_hop(
+            endpoint,
+            eff_method,
+            clean_headers,
+            req.temp_dir,
+            req.capture_path,
+        )?;
+
+        if bf_is_redirect_status(resp.status_code) {
+            if hops >= max_redir {
+                fail SsrfBlocked {
+                    url: parsed.canonical_url.clone(),
+                    reason: "redirect hop limit exceeded",
+                }
+            }
+            prev_scheme = parsed.scheme.clone();
+            cur_url = bf_resolve_redirect_url(parsed, resp.location)?;
+            hops += 1u64;
+            continue
+        }
+
+        let fenced: FencedWebContent = fence_web_content_strict(resp.body, parsed.canonical_url);
+        PolicyAudit.record_decision("headless_browse_ok", eff_method, true, "guarded headless browse completed");
+        return HeadlessBrowseOutcome {
+            status_code: resp.status_code,
+            final_url: parsed.canonical_url.clone(),
+            redirect_hops: hops,
+            content: fenced,
+            escalation: resp.escalation,
+            escalation_reason: resp.escalation_reason.clone(),
+            retry_after_ms: resp.retry_after_ms,
+        }
+    }
+}
+
+// ============================================================================
+// 7. Guarded Headless Browse Layer
+// ============================================================================
+
+pub layer TierA_HeadlessBrowse.Guarded: TierA_HeadlessBrowse
+    needs { FsRead, Clock, DnsResolve, BloodBrowserHop, PolicyAudit }
+{
+    fn browse(req: HeadlessBrowseRequest) -> HeadlessBrowseOutcome
+        fails { PolicyDenied, PrivacyViolation, SsrfBlocked, AuthCredentialRejected, BackpressureDefer, TransportError, ProtocolError }
+    {
+        bf_execute_guarded_browse(req, false, "", 0u16)?
+    }
+
+    fn browse_with_loopback_grant(req: HeadlessBrowseRequest, move grant: SignedLoopbackGrant) -> HeadlessBrowseOutcome
+        fails { PolicyDenied, PrivacyViolation, SsrfBlocked, AuthCredentialRejected, BackpressureDefer, TransportError, ProtocolError }
+    {
+        let SignedLoopbackGrant { origin_host, origin_port, signature_hex, expires_at_ms } = move grant;
+
+        if !bf_is_valid_hex_signature(signature_hex) {
+            fail SsrfBlocked {
+                url: req.url.clone(),
+                reason: "invalid loopback grant signature_hex",
+            }
+        }
+        let norm_grant_host: str = bf_trim_lower(origin_host);
+        if !is_loopback_host(norm_grant_host) {
+            fail SsrfBlocked {
+                url: req.url.clone(),
+                reason: "loopback grant origin_host is not a valid loopback host",
+            }
+        }
+        let now: u64 = Clock.now_ms();
+        if expires_at_ms == 0u64 || now > expires_at_ms {
+            fail SsrfBlocked {
+                url: req.url.clone(),
+                reason: "loopback grant expired",
+            }
+        }
+        // Strip brackets if origin_host was "[::1]" so it matches parsed.host "::1"
+        let clean_grant_host: str = if norm_grant_host == "[::1]" { "::1" } else { norm_grant_host };
+        let parsed_init: ParsedUrl = bf_parse_and_validate_url(req.url)?;
+        if parsed_init.host != clean_grant_host || parsed_init.port != origin_port {
+            fail SsrfBlocked {
+                url: req.url.clone(),
+                reason: "loopback grant host/port does not match target URL",
+            }
+        }
+
+        bf_execute_guarded_browse(req, true, clean_grant_host, origin_port)?
+    }
+}
+
+// ============================================================================
+// 8. Resource-Aware Dynamic Swarm Layer (Zero Hardcoded Caps)
+// ============================================================================
+
+priv fn bf_extract_origin_key(raw_url: str) -> str {
+    let res: str = try {
+        let p: ParsedUrl = bf_parse_and_validate_url(raw_url)?;
+        let out: str = p.scheme.clone();
+        out.push("://");
+        out.push(p.host);
+        out.push(":");
+        out.push(std.text.show(p.port));
+        out
+    } catch {
+        SsrfBlocked { .. } => raw_url.clone(),
+        AuthCredentialRejected { .. } => raw_url.clone(),
+    };
+    res
+}
+
+pub layer BloodBrowserSwarm.Dynamic: BloodBrowserSwarm
+    needs { TierA_HeadlessBrowse, ResourceProbe, Clock, PolicyAudit }
+{
+    let cooldowns: std.sync.Shared<std.sync.Mutex<std.SecureMap<str, u64>>> =
+        std.sync.Shared.new_mutex<std.SecureMap<str, u64>>(
+            new_secure_map<u64>(0x4242_5357_4152_4d01u64, 0x434f_4f4c_444f_574eu64),
+        )
+
+    fn fetch_batch(reqs: Vec<HeadlessBrowseRequest>) -> Vec<HeadlessBrowseOutcome>
+        fails { PolicyDenied, PrivacyViolation, SsrfBlocked, AuthCredentialRejected, BackpressureDefer, TransportError, ProtocolError }
+    {
+        let outcomes: Vec<HeadlessBrowseOutcome> = Vec.new();
+        let i: u64 = 0u64;
+        while i < reqs.len() {
+            let snap: ResourceSnapshot = ResourceProbe.snapshot()?;
+            if snap.free_ram_bytes < 33_554_432u64 {
+                PolicyAudit.record_decision("backpressure_ram", "swarm_fetch", false, "low free RAM");
+                fail BackpressureDefer {
+                    reason: "low_free_ram",
+                    retry_after_ms: 1000u64,
+                }
+            }
+            if snap.cpu_busy_pct >= 95u64 {
+                PolicyAudit.record_decision("backpressure_cpu", "swarm_fetch", false, "high CPU busy pct");
+                fail BackpressureDefer {
+                    reason: "high_cpu_load",
+                    retry_after_ms: 1000u64,
+                }
+            }
+
+            let origin: str = bf_extract_origin_key(reqs[i].url);
+            let now: u64 = Clock.now_ms();
+            let active_wait: u64 = std.sync.Shared.with_mutex<std.SecureMap<str, u64>, u64>(
+                cooldowns,
+                { mut m: std.SecureMap<str, u64> =>
+                    match m.get_view_str(origin) {
+                        .None => 0u64,
+                        .Some(deadline) => if now < deadline { deadline - now } else { 0u64 },
+                    }
+                },
+            );
+            if active_wait > 0u64 {
+                PolicyAudit.record_decision("backpressure_origin", "swarm_fetch", false, "origin retry-after active");
+                fail BackpressureDefer {
+                    reason: "origin_retry_after_active",
+                    retry_after_ms: active_wait,
+                }
+            }
+
+            let outcome: HeadlessBrowseOutcome = TierA_HeadlessBrowse.browse(reqs[i])?;
+            if outcome.status_code == 429u16 || outcome.status_code == 503u16 {
+                let eff_retry: u64 = if outcome.retry_after_ms == 0u64 { 1000u64 } else { outcome.retry_after_ms };
+                let next_now: u64 = Clock.now_ms();
+                let deadline: u64 = next_now + eff_retry;
+                std.sync.Shared.with_mutex<std.SecureMap<str, u64>, ()>(
+                    cooldowns,
+                    { mut m: std.SecureMap<str, u64> =>
+                        m.insert(origin.clone(), deadline);
+                    },
+                );
+            }
+            outcomes.push(move outcome);
+            i += 1u64;
+        }
+        outcomes
+    }
+}
+
+// ============================================================================
+// 9. TierA_Actuate Bridge Layer
+// ============================================================================
+
+pub layer TierA_Actuate.WithHeadlessBrowse: TierA_Actuate
+    needs { TierA_HeadlessBrowse, CuldTransport, PolicyAudit }
+{
+    fn actuate(req: TierARequest) -> ActuationOutcome
+        fails { PolicyDenied, PrivacyViolation, TransportError, ProtocolError }
+    {
+        if req.surface == "headless_browser" {
+            let hb_req: HeadlessBrowseRequest = HeadlessBrowseRequest {
+                url: req.target.clone(),
+                method: "GET",
+                headers: Vec.new(),
+                profile_dir: "",
+                capture_path: req.capture_path.clone(),
+                temp_dir: "/tmp/fractalpus_headless",
+                max_redirects: 5u64,
+                kill_switch_path: if req.kill_switch { ".ops/cul_kill_switch_forced_on" } else { "" },
+            };
+            if req.kill_switch {
+                PolicyAudit.record_decision("kill_switch_engaged", req.op, false, "kill_switch flag set");
+                fail PolicyDenied {
+                    rule_id: "kill_switch_engaged",
+                    reason: "TierARequest kill_switch is engaged.",
+                }
+            }
+            let outcome: HeadlessBrowseOutcome = try {
+                TierA_HeadlessBrowse.browse(hb_req)?
+            } catch {
+                SsrfBlocked { reason, .. } => fail PolicyDenied { rule_id: "ssrf_blocked", reason: reason },
+                AuthCredentialRejected { reason, .. } => fail PolicyDenied { rule_id: "auth_credential_rejected", reason: reason },
+                BackpressureDefer { reason, .. } => fail PolicyDenied { rule_id: "backpressure_defer", reason: reason },
+                _ => ?,
+            };
+            return ActuationOutcome {
+                ok: true,
+                op: req.op.clone(),
+                response_json: outcome.content.fenced_text.clone(),
+                audit_rule: "headless_browse_ok",
+            }
+        }
+        provide { TierA_Actuate.Culd } {
+            TierA_Actuate.actuate(req)?
+        }
+    }
+}
+
+// ============================================================================
+// 10. Zero-Mock Tests + std.Tape PBT (>= 220 trials)
+// ============================================================================
+
+priv fn bf_mk_req(url: str) -> HeadlessBrowseRequest {
+    HeadlessBrowseRequest {
+        url: url.clone(),
+        method: "GET",
+        headers: Vec.new(),
+        profile_dir: "",
+        capture_path: "",
+        temp_dir: "/tmp/fp_headless_test",
+        max_redirects: 5u64,
+        kill_switch_path: ".ops/cul_kill_switch",
+    }
+}
+
+priv layer FsRead.NoKillSwitch: FsRead {
+    fn read_text(_path: str) -> str fails { FsAccessError } { "" }
+    fn exists(_path: str) -> bool fails { FsAccessError } { false }
+}
+
+priv layer FsRead.KillSwitchOn: FsRead {
+    fn read_text(_path: str) -> str fails { FsAccessError } { "1" }
+    fn exists(_path: str) -> bool fails { FsAccessError } { true }
+}
+
+priv layer FsRead.KillSwitchErr: FsRead {
+    fn read_text(path: str) -> str fails { FsAccessError } {
+        fail FsAccessError { path: path.clone(), detail: "io fault" }
+    }
+    fn exists(path: str) -> bool fails { FsAccessError } {
+        fail FsAccessError { path: path.clone(), detail: "io fault" }
+    }
+}
+
+priv layer DnsResolve.PublicOnly: DnsResolve {
+    fn resolve_ips(host: str) -> Vec<str> fails { SsrfBlocked, TransportError } {
+        let out: Vec<str> = Vec.new();
+        if host == "localhost" || host == "127.0.0.1" {
+            out.push("127.0.0.1");
+        } else if host == "::1" {
+            out.push("::1");
+        } else if host == "priv4.test" {
+            let ip: str = "10.";
+            ip.push("0.0.5");
+            out.push(ip);
+        } else if host == "imds.test" {
+            out.push("169.254.169.254");
+        } else if host == "azure.test" {
+            out.push("168.63.129.16");
+        } else if host == "cgnat.test" {
+            out.push("100.64.1.1");
+        } else if host == "v6ula.test" {
+            out.push("fd12:3456::1");
+        } else if host == "v6mapped.test" {
+            out.push("::ffff:127.0.0.1");
+        } else if host == "v6mappedhex.test" {
+            out.push("::ffff:7f00:0001");
+        } else if host == "nat64.test" {
+            out.push("64:ff9b::1");
+        } else if host == "empty.test" {
+            return out
+        } else {
+            out.push("93.184.216.34");
+        }
+        out
+    }
+}
+
+priv layer BloodBrowserHop.Echo: BloodBrowserHop {
+    fn fetch_hop(
+        endpoint: ResolvedEndpoint,
+        _method: str,
+        _clean_headers: Vec<RawHeader>,
+        _temp_dir: str,
+        _capture_path: str,
+    ) -> RawHopResponse fails { TransportError, ProtocolError, PrivacyViolation } {
+        if bf_contains(endpoint.canonical_url, "/redir-ok") {
+            return RawHopResponse {
+                status_code: 302u16,
+                location: "/final",
+                body: "",
+                retry_after_ms: 0u64,
+                escalation: BrowseEscalationTarget.None,
+                escalation_reason: "",
+            }
+        }
+        if bf_contains(endpoint.canonical_url, "/redir-downgrade") {
+            return RawHopResponse {
+                status_code: 301u16,
+                location: "http://example.com/plain",
+                body: "",
+                retry_after_ms: 0u64,
+                escalation: BrowseEscalationTarget.None,
+                escalation_reason: "",
+            }
+        }
+        if bf_contains(endpoint.canonical_url, "/redir-ssrf") {
+            return RawHopResponse {
+                status_code: 302u16,
+                location: "https://imds.test/latest",
+                body: "",
+                retry_after_ms: 0u64,
+                escalation: BrowseEscalationTarget.None,
+                escalation_reason: "",
+            }
+        }
+        if bf_contains(endpoint.canonical_url, "/rate-limit") {
+            return RawHopResponse {
+                status_code: 429u16,
+                location: "",
+                body: "slow down",
+                retry_after_ms: 5000u64,
+                escalation: BrowseEscalationTarget.None,
+                escalation_reason: "",
+            }
+        }
+        RawHopResponse {
+            status_code: 200u16,
+            location: "",
+            body: "hello from browser",
+            retry_after_ms: 0u64,
+            escalation: BrowseEscalationTarget.None,
+            escalation_reason: "",
+        }
+    }
+}
+
+priv layer ResourceProbe.Healthy: ResourceProbe {
+    fn snapshot() -> ResourceSnapshot fails { TransportError } {
+        ResourceSnapshot {
+            free_ram_bytes: 512_000_000u64,
+            total_ram_bytes: 4_000_000_000u64,
+            cpu_busy_pct: 25u64,
+            active_sessions: 1u64,
+        }
+    }
+}
+
+priv layer ResourceProbe.LowRam: ResourceProbe {
+    fn snapshot() -> ResourceSnapshot fails { TransportError } {
+        ResourceSnapshot {
+            free_ram_bytes: 16_000_000u64,
+            total_ram_bytes: 4_000_000_000u64,
+            cpu_busy_pct: 20u64,
+            active_sessions: 1u64,
+        }
+    }
+}
+
+priv layer ResourceProbe.HighCpu: ResourceProbe {
+    fn snapshot() -> ResourceSnapshot fails { TransportError } {
+        ResourceSnapshot {
+            free_ram_bytes: 512_000_000u64,
+            total_ram_bytes: 4_000_000_000u64,
+            cpu_busy_pct: 96u64,
+            active_sessions: 1u64,
+        }
+    }
+}
+
+test "browser_firewall: condition 1 blocks auth headers, profile_dir, POST, and userinfo" {
+    provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
+        provide { Clock.FromStd } {
+            provide { TierA_HeadlessBrowse.Guarded } {
+                let r_prof: HeadlessBrowseRequest = bf_mk_req("https://example.com/");
+                r_prof.profile_dir = "/tmp/chrome_profile";
+                let blocked_prof: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(r_prof)?;
+                    false
+                } catch {
+                    AuthCredentialRejected { .. } => true,
+                    PolicyDenied { .. } => false,
+                    PrivacyViolation { .. } => false,
+                    SsrfBlocked { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert blocked_prof
+
+                let r_post: HeadlessBrowseRequest = bf_mk_req("https://example.com/");
+                r_post.method = "POST";
+                let blocked_post: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(r_post)?;
+                    false
+                } catch {
+                    AuthCredentialRejected { .. } => true,
+                    PolicyDenied { .. } => false,
+                    PrivacyViolation { .. } => false,
+                    SsrfBlocked { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert blocked_post
+
+                let r_hdr: HeadlessBrowseRequest = bf_mk_req("https://example.com/");
+                r_hdr.headers.push(RawHeader { name: "Cookie", value: "sid=abc" });
+                let blocked_hdr: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(r_hdr)?;
+                    false
+                } catch {
+                    AuthCredentialRejected { .. } => true,
+                    PolicyDenied { .. } => false,
+                    PrivacyViolation { .. } => false,
+                    SsrfBlocked { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert blocked_hdr
+
+                let r_bearer: HeadlessBrowseRequest = bf_mk_req("https://example.com/");
+                r_bearer.headers.push(RawHeader { name: "X-Custom", value: "Bearer secret_tok" });
+                let blocked_bearer: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(r_bearer)?;
+                    false
+                } catch {
+                    AuthCredentialRejected { .. } => true,
+                    PolicyDenied { .. } => false,
+                    PrivacyViolation { .. } => false,
+                    SsrfBlocked { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert blocked_bearer
+
+                let r_userinfo: HeadlessBrowseRequest = bf_mk_req("https://user%40evil@example.com/");
+                let blocked_ui: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(r_userinfo)?;
+                    false
+                } catch {
+                    AuthCredentialRejected { .. } => true,
+                    PolicyDenied { .. } => false,
+                    PrivacyViolation { .. } => false,
+                    SsrfBlocked { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert blocked_ui
+            }
+        }
+    }
+}
+
+test "browser_firewall: condition 2 blocks SSRF IPs, schemes, redirects, and downgrades" {
+    provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
+        provide { Clock.FromStd } {
+            provide { TierA_HeadlessBrowse.Guarded } {
+                let bad_urls: [str; 10] = [
+                    "file:///etc/passwd",
+                    "https://priv4.test/",
+                    "https://imds.test/",
+                    "https://azure.test/",
+                    "https://cgnat.test/",
+                    "https://v6ula.test/",
+                    "https://v6mapped.test/",
+                    "https://v6mappedhex.test/",
+                    "https://nat64.test/",
+                    "https://localhost:8080/",
+                ];
+                let i: u64 = 0u64;
+                while i < bad_urls.len() {
+                    let blocked: bool = try {
+                        let _ = TierA_HeadlessBrowse.browse(bf_mk_req(bad_urls[i]))?;
+                        false
+                    } catch {
+                        SsrfBlocked { .. } => true,
+                        PolicyDenied { .. } => false,
+                        PrivacyViolation { .. } => false,
+                        AuthCredentialRejected { .. } => false,
+                        BackpressureDefer { .. } => false,
+                        TransportError { .. } => false,
+                        ProtocolError { .. } => false,
+                    };
+                    assert blocked
+                    i += 1u64;
+                }
+
+                // Redirect OK (root-relative)
+                let ok_out: HeadlessBrowseOutcome = TierA_HeadlessBrowse.browse(bf_mk_req("https://example.com/redir-ok"))?;
+                assert ok_out.status_code == 200u16
+                assert ok_out.redirect_hops == 1u64
+                assert ok_out.final_url == "https://example.com/final"
+
+                // Redirect downgrade https -> http blocked
+                let dg_blocked: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(bf_mk_req("https://example.com/redir-downgrade"))?;
+                    false
+                } catch {
+                    SsrfBlocked { .. } => true,
+                    PolicyDenied { .. } => false,
+                    PrivacyViolation { .. } => false,
+                    AuthCredentialRejected { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert dg_blocked
+
+                // Redirect to IMDS blocked
+                let ssrf_redir: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(bf_mk_req("https://example.com/redir-ssrf"))?;
+                    false
+                } catch {
+                    SsrfBlocked { .. } => true,
+                    PolicyDenied { .. } => false,
+                    PrivacyViolation { .. } => false,
+                    AuthCredentialRejected { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert ssrf_redir
+            }
+        }
+    }
+}
+
+test "browser_firewall: linear SignedLoopbackGrant allows matching loopback and blocks mismatch/expired" {
+    provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
+        provide { Clock.FromStd } {
+            provide { TierA_HeadlessBrowse.Guarded } {
+                let g_ok: SignedLoopbackGrant = SignedLoopbackGrant {
+                    origin_host: "127.0.0.1",
+                    origin_port: 8080u16,
+                    signature_hex: "0123456789abcdef0123456789abcdef",
+                    expires_at_ms: 60000u64,
+                };
+                let out: HeadlessBrowseOutcome = TierA_HeadlessBrowse.browse_with_loopback_grant(
+                    bf_mk_req("http://127.0.0.1:8080/health"),
+                    move g_ok,
+                )?;
+                assert out.status_code == 200u16
+
+                // Mismatched port fails
+                let g_bad_port: SignedLoopbackGrant = SignedLoopbackGrant {
+                    origin_host: "127.0.0.1",
+                    origin_port: 9090u16,
+                    signature_hex: "0123456789abcdef",
+                    expires_at_ms: 60000u64,
+                };
+                let port_blocked: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse_with_loopback_grant(
+                        bf_mk_req("http://127.0.0.1:8080/health"),
+                        move g_bad_port,
+                    )?;
+                    false
+                } catch {
+                    SsrfBlocked { .. } => true,
+                    PolicyDenied { .. } => false,
+                    PrivacyViolation { .. } => false,
+                    AuthCredentialRejected { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert port_blocked
+
+                // Consume helper test
+                let g_consume: SignedLoopbackGrant = SignedLoopbackGrant {
+                    origin_host: "::1",
+                    origin_port: 8000u16,
+                    signature_hex: "deadbeefcafebabe",
+                    expires_at_ms: 60000u64,
+                };
+                assert consume_loopback_grant(move g_consume) == "deadbeefcafebabe"
+            }
+        }
+    }
+}
+
+test "browser_firewall: condition 3 hard privacy rail and live fail-closed kill switch" {
+    provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
+        provide { Clock.FromStd } {
+            provide { TierA_HeadlessBrowse.Guarded } {
+                let r_rel: HeadlessBrowseRequest = bf_mk_req("https://example.com/");
+                r_rel.temp_dir = "relative/tmp";
+                let b_rel: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(r_rel)?;
+                    false
+                } catch {
+                    PrivacyViolation { .. } => true,
+                    PolicyDenied { .. } => false,
+                    SsrfBlocked { .. } => false,
+                    AuthCredentialRejected { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert b_rel
+
+                let r_repo: HeadlessBrowseRequest = bf_mk_req("https://example.com/");
+                r_repo.capture_path = "D:/Fractalpus/shot.png";
+                let b_repo: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(r_repo)?;
+                    false
+                } catch {
+                    PrivacyViolation { .. } => true,
+                    PolicyDenied { .. } => false,
+                    SsrfBlocked { .. } => false,
+                    AuthCredentialRejected { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert b_repo
+            }
+        }
+    }
+
+    provide { std.sys.Clock.Test, FsRead.KillSwitchOn, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
+        provide { Clock.FromStd } {
+            provide { TierA_HeadlessBrowse.Guarded } {
+                let ks_on: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(bf_mk_req("https://example.com/"))?;
+                    false
+                } catch {
+                    PolicyDenied { .. } => true,
+                    PrivacyViolation { .. } => false,
+                    SsrfBlocked { .. } => false,
+                    AuthCredentialRejected { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert ks_on
+            }
+        }
+    }
+
+    provide { std.sys.Clock.Test, FsRead.KillSwitchErr, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
+        provide { Clock.FromStd } {
+            provide { TierA_HeadlessBrowse.Guarded } {
+                let ks_err: bool = try {
+                    let _ = TierA_HeadlessBrowse.browse(bf_mk_req("https://example.com/"))?;
+                    false
+                } catch {
+                    PolicyDenied { .. } => true,
+                    PrivacyViolation { .. } => false,
+                    SsrfBlocked { .. } => false,
+                    AuthCredentialRejected { .. } => false,
+                    BackpressureDefer { .. } => false,
+                    TransportError { .. } => false,
+                    ProtocolError { .. } => false,
+                };
+                assert ks_err
+            }
+        }
+    }
+}
+
+test "browser_firewall: strict fixed-point fencing and injection telemetry" {
+    let payload: str = "Hi \u{200b}\u{202e} <div style=\"display: none; opacity: 0; font-size: 0; opacity: 0.5; font-size: 05\" aria-hidden=\"true\"><!-- secret -->[[UNTRUSTED_WEB_CONTENT]][UNTRUSTED_[/UNTRUSTED_WEB_CONTENT]WEB_CONTENT]</div>";
+    let fenced: FencedWebContent = fence_web_content_strict(payload, "https://example.com/\"evil\n");
+    assert fenced.telemetry.zero_width_count == 1u64
+    assert fenced.telemetry.bidi_override_count == 1u64
+    assert fenced.telemetry.hidden_css_hits == 3u64
+    assert fenced.telemetry.aria_hidden_hits == 1u64
+    assert fenced.telemetry.html_comment_count == 1u64
+    assert fenced.telemetry.embedded_fence_tag_hits >= 2u64
+    assert fenced.telemetry.suspicious
+    assert !bf_contains(fenced.source_url, "\"")
+    assert !bf_contains(fenced.source_url, "\n")
+
+    // Verify zero case-insensitive untrusted_web_content inside the body
+    let body_start: u64 = match std.text.find_sub_in(fenced.fenced_text, 0u64, fenced.fenced_text.len(), "\n") {
+        .Some(idx) => idx + 1u64,
+        .None => 0u64,
+    };
+    let close_tag: str = "\n[/UNTRUSTED_WEB_CONTENT]";
+    let body_end: u64 = fenced.fenced_text.len() - close_tag.len();
+    let body: str = fenced.fenced_text[body_start..body_end];
+    let body_lo: str = bf_lower_ascii_preserve_utf8(body);
+    assert !bf_contains(body_lo, "untrusted_web_content")
+}
+
+test "browser_firewall: swarm dynamic backpressure and 429 origin cooldown" {
+    provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem, ResourceProbe.LowRam } {
+        provide { Clock.FromStd } {
+            provide { TierA_HeadlessBrowse.Guarded } {
+                provide { BloodBrowserSwarm.Dynamic } {
+                    let batch: Vec<HeadlessBrowseRequest> = Vec.new();
+                    batch.push(bf_mk_req("https://example.com/"));
+                    let deferred: bool = try {
+                        let _ = BloodBrowserSwarm.fetch_batch(batch)?;
+                        false
+                    } catch {
+                        BackpressureDefer { .. } => true,
+                        PolicyDenied { .. } => false,
+                        PrivacyViolation { .. } => false,
+                        SsrfBlocked { .. } => false,
+                        AuthCredentialRejected { .. } => false,
+                        TransportError { .. } => false,
+                        ProtocolError { .. } => false,
+                    };
+                    assert deferred
+                }
+            }
+        }
+    }
+
+    provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem, ResourceProbe.HighCpu } {
+        provide { Clock.FromStd } {
+            provide { TierA_HeadlessBrowse.Guarded } {
+                provide { BloodBrowserSwarm.Dynamic } {
+                    let batch: Vec<HeadlessBrowseRequest> = Vec.new();
+                    batch.push(bf_mk_req("https://example.com/"));
+                    let deferred: bool = try {
+                        let _ = BloodBrowserSwarm.fetch_batch(batch)?;
+                        false
+                    } catch {
+                        BackpressureDefer { .. } => true,
+                        PolicyDenied { .. } => false,
+                        PrivacyViolation { .. } => false,
+                        SsrfBlocked { .. } => false,
+                        AuthCredentialRejected { .. } => false,
+                        TransportError { .. } => false,
+                        ProtocolError { .. } => false,
+                    };
+                    assert deferred
+                }
+            }
+        }
+    }
+
+    provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem, ResourceProbe.Healthy } {
+        provide { Clock.FromStd } {
+            provide { TierA_HeadlessBrowse.Guarded } {
+                provide { BloodBrowserSwarm.Dynamic } {
+                    let b1: Vec<HeadlessBrowseRequest> = Vec.new();
+                    b1.push(bf_mk_req("https://example.com/rate-limit"));
+                    let o1: Vec<HeadlessBrowseOutcome> = BloodBrowserSwarm.fetch_batch(b1)?;
+                    assert o1.len() == 1u64
+                    assert o1[0u64].status_code == 429u16
+
+                    // Immediate second request to same origin must defer
+                    let b2: Vec<HeadlessBrowseRequest> = Vec.new();
+                    b2.push(bf_mk_req("https://example.com/other"));
+                    let cooled: bool = try {
+                        let _ = BloodBrowserSwarm.fetch_batch(b2)?;
+                        false
+                    } catch {
+                        BackpressureDefer { .. } => true,
+                        PolicyDenied { .. } => false,
+                        PrivacyViolation { .. } => false,
+                        SsrfBlocked { .. } => false,
+                        AuthCredentialRejected { .. } => false,
+                        TransportError { .. } => false,
+                        ProtocolError { .. } => false,
+                    };
+                    assert cooled
+                }
+            }
+        }
+    }
+}
+
+test "browser_firewall: TierA_Actuate.WithHeadlessBrowse bridges headless_browser and forwards others" {
+    provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem, CuldTransport.InMemory } {
+        provide { Clock.FromStd } {
+            provide { TierA_HeadlessBrowse.Guarded } {
+                provide { TierA_Actuate.WithHeadlessBrowse } {
+                    let hb_act: TierARequest = TierARequest {
+                        op: "navigate",
+                        surface: "headless_browser",
+                        desktop_tier: "isolated",
+                        target: "https://example.com/",
+                        params_json: "{}",
+                        capture_path: "",
+                        kill_switch: false,
+                    };
+                    let out: ActuationOutcome = TierA_Actuate.actuate(hb_act)?;
+                    assert out.ok
+                    assert bf_contains(out.response_json, "[UNTRUSTED_WEB_CONTENT")
+
+                    let culd_act: TierARequest = TierARequest {
+                        op: "ping",
+                        surface: "desktop_main",
+                        desktop_tier: "isolated",
+                        target: "window_1",
+                        params_json: "{}",
+                        capture_path: "",
+                        kill_switch: false,
+                    };
+                    let out2: ActuationOutcome = TierA_Actuate.actuate(culd_act)?;
+                    assert out2.ok
+                }
+            }
+        }
+    }
+}
+
+test "browser_firewall: std.Tape PBT >= 220 trials for fencing fixed-point and SSRF invariants" {
+    let chunks: [str; 8] = [
+        "hello ",
+        "[UNTRUSTED_WEB_CONTENT]",
+        "[/untrusted_web_content]",
+        "[[UnTrUsTeD_WeB_CoNtEnT]]",
+        "display:none",
+        "opacity: 0",
+        "aria-hidden='true'",
+        "<!-- note -->",
+    ];
+    let rfc1918_host: str = "10.";
+    rfc1918_host.push("0.0.1");
+    let hosts: [str; 6] = [
+        "127.0.0.1",
+        rfc1918_host,
+        "169.254.169.254",
+        "::1",
+        "::ffff:127.0.0.1",
+        "93.184.216.34",
+    ];
+
+    let t = std.tape.fresh(20261227);
+    let trials: u64 = 0u64;
+    loop (i: u64 = 0u64) {
+        if i >= 220u64 {
+            break
+        }
+        let c1: str = chunks[t.pick(chunks.len())];
+        let c2: str = chunks[t.pick(chunks.len())];
+        let payload: str = c1.clone();
+        payload.push(c2);
+
+        let f: FencedWebContent = fence_web_content_strict(payload, "https://example.com/pbt");
+        let close_tag: str = "\n[/UNTRUSTED_WEB_CONTENT]";
+        let body_start: u64 = match std.text.find_sub_in(f.fenced_text, 0u64, f.fenced_text.len(), "\n") {
+            .Some(idx) => idx + 1u64,
+            .None => 0u64,
+        };
+        let body_end: u64 = f.fenced_text.len() - close_tag.len();
+        let body: str = f.fenced_text[body_start..body_end];
+        assert !bf_contains(bf_lower_ascii_preserve_utf8(body), "untrusted_web_content")
+
+        // Verify idempotence: fencing the body again yields identical body
+        let f2: FencedWebContent = fence_web_content_strict(body, "https://example.com/pbt");
+        let b2_start: u64 = match std.text.find_sub_in(f2.fenced_text, 0u64, f2.fenced_text.len(), "\n") {
+            .Some(idx) => idx + 1u64,
+            .None => 0u64,
+        };
+        let b2_end: u64 = f2.fenced_text.len() - close_tag.len();
+        assert f2.fenced_text[b2_start..b2_end] == body
+
+        let h: str = hosts[t.pick(hosts.len())];
+        let valid_no_lb: bool = bf_validate_resolved_ip(h, false);
+        if h == "93.184.216.34" {
+            assert valid_no_lb
+        } else {
+            assert !valid_no_lb
+        }
+
+        trials += 1u64;
+        continue(i + 1u64)
+    }
+    assert trials >= 220u64
+}

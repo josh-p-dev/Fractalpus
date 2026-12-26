@@ -29,7 +29,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, urljoin, urlparse
 
 from fractalpus.cul.cdp_channel import (
     CDPChannelManager,
@@ -52,6 +52,12 @@ from fractalpus.cul.hybrid_dispatch import (
     get_foreground_window,
 )
 from fractalpus.cul.pool_scheduler import probe_live_host_headroom
+from fractalpus.cul.tier_policy import (
+    SignedLoopbackGrant,
+    SsrfBlockedError,
+    fence_untrusted_web_content as _tier_policy_fence_untrusted_web_content,
+    validate_headless_browse_url,
+)
 
 try:
     from fractalpus.cul.real_browser_bridge import (
@@ -345,27 +351,17 @@ def _load_jev_classify_capsule() -> Callable[..., dict[str, Any]] | None:
 # ---------------------------------------------------------------------------
 
 
-def _neutralize_fence_markers(raw: str) -> str:
-    """Neutralize embedded untrusted-content fence markers case-insensitively."""
-    text = _START_TAG_RE.sub("[UNTRUSTED_WEB_CONTENT_ESCAPED]", str(raw or ""))
-    text = _END_TAG_RE.sub("[/UNTRUSTED_WEB_CONTENT_ESCAPED]", text)
-    return text
-
-
 def fence_untrusted_web_content(text: str, *, url: str = "", title: str = "") -> str:
     """Wrap untrusted web text in neutralizable prompt-injection fence markers."""
-    safe_url = _neutralize_fence_markers(url).replace("\r", " ").replace("\n", " ").strip()
-    safe_title = _neutralize_fence_markers(title).replace("\r", " ").replace("\n", " ").strip()
-    safe_body = _neutralize_fence_markers(text)
-
-    lines = [UNTRUSTED_WEB_CONTENT_START]
+    body_lines: list[str] = []
+    safe_url = str(url or "").replace("\r", " ").replace("\n", " ").strip()
+    safe_title = str(title or "").replace("\r", " ").replace("\n", " ").strip()
     if safe_url:
-        lines.append(f"URL: {safe_url}")
+        body_lines.append(f"URL: {safe_url}")
     if safe_title:
-        lines.append(f"Title: {safe_title}")
-    lines.append(safe_body)
-    lines.append(UNTRUSTED_WEB_CONTENT_END)
-    return "\n".join(lines)
+        body_lines.append(f"Title: {safe_title}")
+    body_lines.append(str(text or ""))
+    return _tier_policy_fence_untrusted_web_content("\n".join(body_lines), source_url="")
 
 
 # ---------------------------------------------------------------------------
@@ -650,6 +646,90 @@ def _validate_url_ssrf(
     if scheme == "https" and not allow_public_https:
         raise BlockedOriginError(f"Public HTTPS origin not permitted: {url!r}")
     return norm_origin
+
+
+def _validate_redirect_hop_ssrf(
+    hop_url: str,
+    *,
+    previous_url: str = "",
+    allow_public_https: bool = False,
+    allow_public_http: bool = False,
+    allow_loopback: bool = False,
+    explicit_allowed_origins: frozenset[str] = frozenset(),
+    block_https_downgrade: bool = True,
+    dns_resolver: Callable[[str], Sequence[str]] | None = None,
+    loopback_grant: SignedLoopbackGrant | None = None,
+) -> tuple[str, str]:
+    """Validate a single redirect hop against SSRF, HTTPS downgrade, and DNS-pinning."""
+    raw = (hop_url or "").strip()
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise SsrfBlockedError(f"Unsupported redirect URL scheme blocked: {scheme!r}")
+
+    host = _normalized_hostname(raw)
+    if not host:
+        raise SsrfBlockedError(f"Redirect URL missing valid hostname: {hop_url!r}")
+
+    if host in _CLOUD_METADATA_HOSTS or host in _CLOUD_METADATA_IPS:
+        raise SsrfBlockedError(f"Cloud metadata host blocked on redirect: {hop_url!r}")
+
+    prev_raw = (previous_url or "").strip()
+    prev_scheme = (urlparse(prev_raw).scheme or "").lower() if prev_raw else ""
+    if block_https_downgrade and prev_scheme == "https" and scheme == "http":
+        raise SsrfBlockedError(
+            f"HTTPS to HTTP downgrade blocked on redirect: {previous_url!r} -> {hop_url!r}"
+        )
+
+    norm_origin = _normalize_origin(raw)
+    is_explicit = norm_origin in explicit_allowed_origins
+    is_loopback = _is_loopback_host(host)
+
+    try:
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+
+    if not is_explicit:
+        if is_loopback:
+            if not allow_loopback and loopback_grant is None:
+                raise SsrfBlockedError(f"Loopback redirect origin blocked: {hop_url!r}")
+        else:
+            if ip_obj is not None:
+                try:
+                    _check_ip_literal(ip_obj, allow_loopback=allow_loopback, url=hop_url)
+                except BlockedOriginError as exc:
+                    raise SsrfBlockedError(str(exc)) from exc
+            if scheme == "http" and not allow_public_http:
+                raise BlockedOriginError(
+                    f"Public HTTP redirect origin blocked (HTTPS required): {hop_url!r}"
+                )
+            if scheme == "https" and not allow_public_https:
+                raise BlockedOriginError(
+                    f"Public HTTPS redirect origin not permitted: {hop_url!r}"
+                )
+
+    if is_loopback and loopback_grant is None:
+        pinned_ip = str(ip_obj) if ip_obj is not None else "127.0.0.1"
+        return norm_origin, pinned_ip
+
+    if dns_resolver is not None or loopback_grant is not None or (not is_explicit and not is_loopback):
+        res = validate_headless_browse_url(
+            raw,
+            loopback_grant=loopback_grant,
+            dns_resolver=dns_resolver,
+        )
+        if isinstance(res, tuple) and len(res) >= 4:
+            pinned_ip = str(res[3])
+        elif isinstance(res, str):
+            pinned_ip = res
+        elif hasattr(res, "pinned_ip"):
+            pinned_ip = str(res.pinned_ip)
+        else:
+            pinned_ip = str(ip_obj) if ip_obj is not None else ""
+        return norm_origin, pinned_ip
+
+    return norm_origin, (str(ip_obj) if ip_obj is not None else "")
 
 
 # ---------------------------------------------------------------------------
@@ -1124,11 +1204,31 @@ class WebSwarmOrchestrator:
     def _handle_cdp_event(self, event: Mapping[str, Any]) -> None:
         if not isinstance(event, Mapping):
             return
-        if event.get("method") != "Network.responseReceived":
-            return
+        method = event.get("method")
         session_id = str(event.get("sessionId") or "")
         params = event.get("params") or {}
         if not session_id or not isinstance(params, Mapping):
+            return
+        if method == "Network.requestWillBeSent":
+            redirect_resp = params.get("redirectResponse")
+            if isinstance(redirect_resp, Mapping):
+                redirect_from = str(redirect_resp.get("url") or "")
+                req = params.get("request")
+                redirect_to = str(req.get("url") or "") if isinstance(req, Mapping) else ""
+                if redirect_to:
+                    try:
+                        _validate_redirect_hop_ssrf(
+                            redirect_to,
+                            previous_url=redirect_from,
+                            allow_public_https=self.allow_public_https,
+                            allow_public_http=self.allow_public_http,
+                            allow_loopback=self.allow_loopback,
+                            explicit_allowed_origins=self._explicit_allowed_origins,
+                        )
+                    except BlockedOriginError as exc:
+                        self._net_responses.setdefault(session_id, {})["ssrf_error"] = str(exc)
+            return
+        if method != "Network.responseReceived":
             return
         if params.get("type") not in (None, "Document"):
             return
@@ -1140,11 +1240,32 @@ class WebSwarmOrchestrator:
         if isinstance(raw_status, (int, float)) and not isinstance(raw_status, bool):
             status_int = int(raw_status)
         retry_after_raw = _extract_header_ci(resp.get("headers"), "retry-after")
-        self._net_responses[session_id] = {
+        resp_url = str(resp.get("url") or "")
+        existing = self._net_responses.get(session_id)
+        ssrf_error = existing.get("ssrf_error") if isinstance(existing, Mapping) else None
+        if status_int in (301, 302, 303, 307, 308):
+            loc = _extract_header_ci(resp.get("headers"), "location")
+            if loc:
+                target_url = urljoin(resp_url, loc) if resp_url else loc
+                try:
+                    _validate_redirect_hop_ssrf(
+                        target_url,
+                        previous_url=resp_url,
+                        allow_public_https=self.allow_public_https,
+                        allow_public_http=self.allow_public_http,
+                        allow_loopback=self.allow_loopback,
+                        explicit_allowed_origins=self._explicit_allowed_origins,
+                    )
+                except BlockedOriginError as exc:
+                    ssrf_error = str(exc)
+        entry: dict[str, Any] = {
             "status_code": status_int,
             "retry_after_raw": retry_after_raw,
-            "url": str(resp.get("url") or ""),
+            "url": resp_url,
         }
+        if ssrf_error:
+            entry["ssrf_error"] = ssrf_error
+        self._net_responses[session_id] = entry
 
     def _extract_nav_http_meta(
         self,
@@ -1219,6 +1340,33 @@ class WebSwarmOrchestrator:
         if self._allowlist.allowed_target_ids is None:
             self._allowlist.check_target("pending_tab", origin)
         return origin
+
+    def validate_redirect_chain(
+        self,
+        urls: Sequence[str],
+        *,
+        dns_resolver: Callable[[str], Sequence[str]] | None = None,
+        loopback_grant: SignedLoopbackGrant | None = None,
+        block_https_downgrade: bool = True,
+    ) -> list[tuple[str, str]]:
+        """Validate a sequence of redirect hop URLs against SSRF, downgrade, and DNS-pinning."""
+        results: list[tuple[str, str]] = []
+        for idx, hop_url in enumerate(urls):
+            prev_url = urls[idx - 1] if idx > 0 else ""
+            results.append(
+                _validate_redirect_hop_ssrf(
+                    hop_url,
+                    previous_url=prev_url,
+                    allow_public_https=self.allow_public_https,
+                    allow_public_http=self.allow_public_http,
+                    allow_loopback=self.allow_loopback,
+                    explicit_allowed_origins=self._explicit_allowed_origins,
+                    block_https_downgrade=block_https_downgrade,
+                    dns_resolver=dns_resolver,
+                    loopback_grant=loopback_grant,
+                )
+            )
+        return results
 
     def _distill_with_jev(
         self,
@@ -1533,6 +1681,9 @@ class WebSwarmOrchestrator:
                 {"url": nav_url},
                 timeout=min(timeout, remaining),
             )
+            net_info = self._net_responses.get(session_id)
+            if isinstance(net_info, Mapping) and net_info.get("ssrf_error"):
+                raise SsrfBlockedError(str(net_info["ssrf_error"]))
             status_code, retry_after_raw = self._extract_nav_http_meta(session_id, nav_resp)
             if status_code is None:
                 status_code = await self._probe_navigation_status_fallback(
@@ -1643,6 +1794,15 @@ class WebSwarmOrchestrator:
             await self._wait_for_ready_state(manager, session_id, timeout=step_timeout)
             snap = await self._take_snapshot(manager, session_id, timeout=step_timeout)
             final_url = snap["url"] or task.url
+            if final_url and final_url != task.url and final_url != "about:blank":
+                _validate_redirect_hop_ssrf(
+                    final_url,
+                    previous_url=task.url,
+                    allow_public_https=self.allow_public_https,
+                    allow_public_http=self.allow_public_http,
+                    allow_loopback=self.allow_loopback,
+                    explicit_allowed_origins=self._explicit_allowed_origins,
+                )
             title = snap["title"]
             extracted_text = snap["text"]
 
@@ -1723,6 +1883,15 @@ class WebSwarmOrchestrator:
                     await self._wait_for_ready_state(manager, session_id, timeout=s_timeout)
                     snap = await self._take_snapshot(manager, session_id, timeout=s_timeout)
                     final_url = snap["url"] or nav_url
+                    if final_url and final_url != nav_url and final_url != "about:blank":
+                        _validate_redirect_hop_ssrf(
+                            final_url,
+                            previous_url=nav_url,
+                            allow_public_https=self.allow_public_https,
+                            allow_public_http=self.allow_public_http,
+                            allow_loopback=self.allow_loopback,
+                            explicit_allowed_origins=self._explicit_allowed_origins,
+                        )
                     title = snap["title"] or title
                     extracted_text = snap["text"]
                     steps_completed += 1

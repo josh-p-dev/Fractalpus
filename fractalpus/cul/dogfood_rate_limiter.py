@@ -10,10 +10,15 @@ import random
 import threading
 import time
 import urllib.parse
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+
+from fractalpus.cul.pool_scheduler import (
+    compute_headroom_slots,
+    probe_live_host_headroom,
+)
 
 
 @dataclass(frozen=True)
@@ -21,13 +26,13 @@ class DomainRateRule:
     """Rate limit parameters for a single domain."""
 
     min_interval_s: float
-    max_concurrent: int
+    max_concurrent: int | None = None
 
 
 DEFAULT_DOMAIN_RULES: dict[str, DomainRateRule] = {
     "arxiv.org": DomainRateRule(min_interval_s=3.0, max_concurrent=1),
-    "github.com": DomainRateRule(min_interval_s=1.0, max_concurrent=3),
-    "default": DomainRateRule(min_interval_s=0.25, max_concurrent=3),
+    "github.com": DomainRateRule(min_interval_s=1.0, max_concurrent=None),
+    "default": DomainRateRule(min_interval_s=0.25, max_concurrent=None),
 }
 
 
@@ -91,6 +96,7 @@ class _DomainState:
     total_wait_ms: float = 0.0
     min_observed_spacing_s: float | None = None
     max_observed_spacing_s: float | None = None
+    aimd_window: float | None = None
 
 
 class DomainRateLimiter:
@@ -99,16 +105,57 @@ class DomainRateLimiter:
     def __init__(
         self,
         rules: dict[str, DomainRateRule] | None = None,
-        max_per_domain: int = 3,
+        max_per_domain: int | None = None,
         clock: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], Any] | None = None,
+        headroom_probe: Callable[[], Mapping[str, Any]] | None = None,
+        per_slot_ram_mb: float = 32.0,
+        aimd_additive_step: float = 1.0,
+        aimd_multiplicative_decrease: float = 0.5,
     ) -> None:
+        if max_per_domain is not None and (
+            isinstance(max_per_domain, bool)
+            or not isinstance(max_per_domain, int)
+            or max_per_domain < 1
+        ):
+            raise ValueError(
+                f"max_per_domain must be None or an int >= 1, got {max_per_domain!r}"
+            )
+        if (
+            isinstance(per_slot_ram_mb, bool)
+            or not isinstance(per_slot_ram_mb, (int, float))
+            or per_slot_ram_mb <= 0
+        ):
+            raise ValueError(f"per_slot_ram_mb must be > 0, got {per_slot_ram_mb!r}")
+        if (
+            isinstance(aimd_additive_step, bool)
+            or not isinstance(aimd_additive_step, (int, float))
+            or aimd_additive_step <= 0
+        ):
+            raise ValueError(
+                f"aimd_additive_step must be > 0, got {aimd_additive_step!r}"
+            )
+        if (
+            isinstance(aimd_multiplicative_decrease, bool)
+            or not isinstance(aimd_multiplicative_decrease, (int, float))
+            or not (0.0 < float(aimd_multiplicative_decrease) < 1.0)
+        ):
+            raise ValueError(
+                "aimd_multiplicative_decrease must be in (0, 1), "
+                f"got {aimd_multiplicative_decrease!r}"
+            )
         self._rules: dict[str, DomainRateRule] = (
             dict(DEFAULT_DOMAIN_RULES) if rules is None else dict(rules)
         )
-        self._max_per_domain = max(1, int(max_per_domain))
+        self._max_per_domain: int | None = max_per_domain
         self._clock: Callable[[], float] = time.monotonic if clock is None else clock
         self._sleep_fn = sleep_fn
+        self._headroom_probe: Callable[[], Mapping[str, Any]] = (
+            probe_live_host_headroom if headroom_probe is None else headroom_probe
+        )
+        self._per_slot_ram_mb = float(per_slot_ram_mb)
+        self._aimd_additive_step = float(aimd_additive_step)
+        self._aimd_multiplicative_decrease = float(aimd_multiplicative_decrease)
         self._lock = threading.Lock()
         self._states: dict[str, _DomainState] = {}
 
@@ -118,6 +165,22 @@ class DomainRateLimiter:
         if "default" in self._rules:
             return self._rules["default"]
         return DomainRateRule(min_interval_s=0.25, max_concurrent=self._max_per_domain)
+
+    def _base_limit_for(self, rule: DomainRateRule) -> int:
+        if rule.max_concurrent is not None:
+            return max(1, int(rule.max_concurrent))
+        if self._max_per_domain is not None:
+            return self._max_per_domain
+        headroom = self._headroom_probe()
+        return compute_headroom_slots(headroom, per_slot_ram_mb=self._per_slot_ram_mb)
+
+    def _effective_max_concurrent_locked(
+        self, rule: DomainRateRule, state: _DomainState
+    ) -> int:
+        base_limit = self._base_limit_for(rule)
+        if state.aimd_window is not None:
+            return max(1, min(base_limit, int(state.aimd_window)))
+        return base_limit
 
     def _state_for(self, domain: str) -> _DomainState:
         state = self._states.get(domain)
@@ -152,7 +215,8 @@ class DomainRateLimiter:
             with self._lock:
                 now = self._clock()
                 state = self._state_for(domain)
-                if state.active >= rule.max_concurrent:
+                effective_max = self._effective_max_concurrent_locked(rule, state)
+                if state.active >= effective_max:
                     wait_s = poll_interval
                 else:
                     interval_wait = 0.0
@@ -211,13 +275,25 @@ class DomainRateLimiter:
         Returns the cooldown backoff in seconds (0.0 for non-429 responses).
         """
         domain = extract_domain(url_or_domain)
+        rule = self._rule_for(domain)
         with self._lock:
             state = self._state_for(domain)
+            base_limit = self._base_limit_for(rule)
             if status_code != 429:
                 state.consecutive_429 = 0
+                if state.aimd_window is not None:
+                    state.aimd_window = min(
+                        float(base_limit), state.aimd_window + self._aimd_additive_step
+                    )
                 return 0.0
             state.status_429 += 1
             state.consecutive_429 += 1
+            current = (
+                state.aimd_window
+                if state.aimd_window is not None
+                else float(base_limit)
+            )
+            state.aimd_window = max(1.0, current * self._aimd_multiplicative_decrease)
             base_backoff = min(60.0, float(2 ** min(state.consecutive_429 - 1, 6)))
             jitter = random.uniform(0.0, min(1.0, base_backoff * 0.25))
             backoff = base_backoff + jitter
@@ -240,6 +316,10 @@ class DomainRateLimiter:
                     "total_wait_ms": state.total_wait_ms,
                     "min_observed_spacing_s": state.min_observed_spacing_s,
                     "max_observed_spacing_s": state.max_observed_spacing_s,
+                    "aimd_window": state.aimd_window,
+                    "effective_max_concurrent": self._effective_max_concurrent_locked(
+                        self._rule_for(domain), state
+                    ),
                 }
                 for domain, state in self._states.items()
             }

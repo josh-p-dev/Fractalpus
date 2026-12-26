@@ -4,18 +4,37 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from enum import Enum
+import hashlib
+import hmac
+import ipaddress
 import os
 from pathlib import Path
 import re
+import secrets
+import socket
 import threading
-from typing import Any, Iterable, Mapping, Sequence
+import time
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 
 from fractalpus.cul.errors import (
     AuthGateError,
+    BlockedOriginError,
     KillSwitchError,
     PermissionDeniedError,
 )
+
+
+class AuthCredentialRejectedError(PermissionDeniedError):
+    """Raised when an unauthenticated request carries credentials or forbidden headers."""
+
+    code: str = "auth_credential_rejected"
+
+
+class SsrfBlockedError(BlockedOriginError):
+    """Raised when a headless browse URL or resolved IP is blocked by SSRF policy."""
+
+    code: str = "ssrf_blocked"
 
 
 class ActionTier(str, Enum):
@@ -114,6 +133,528 @@ def is_fenced_web_content(text: str) -> bool:
     if _EMBEDDED_TAG_RE.search(inner) is not None:
         return False
     return True
+
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\u2060\ufeff]")
+_BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f]")
+_UNICODE_TAG_RE = re.compile(r"[\U000e0000-\U000e007f]")
+_HIDDEN_CSS_RE = re.compile(
+    r"(?:display\s*:\s*none"
+    r"|visibility\s*:\s*hidden"
+    r"|opacity\s*:\s*0(?:\.0+)?(?:\s*[;}\"'\) ]|$)"
+    r"|font-size\s*:\s*0(?:px|em|rem|pt|%)?"
+    r"|color\s*:\s*transparent)",
+    re.IGNORECASE,
+)
+_ARIA_HIDDEN_RE = re.compile(r"aria-hidden\s*=\s*[\"']?true[\"']?", re.IGNORECASE)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class InjectionTelemetry:
+    """Telemetry counts for prompt-injection and hidden-content indicators."""
+
+    zero_width_count: int = 0
+    bidi_override_count: int = 0
+    unicode_tag_count: int = 0
+    hidden_css_hits: int = 0
+    aria_hidden_hits: int = 0
+    embedded_fence_tag_hits: int = 0
+    html_comment_count: int = 0
+    suspicious: bool = False
+
+
+@dataclass(frozen=True)
+class FencedWebContent:
+    """Canonical fenced web content paired with injection telemetry."""
+
+    fenced_text: str
+    source_url: str
+    telemetry: InjectionTelemetry
+
+
+def scan_injection_telemetry(raw_text: str) -> InjectionTelemetry:
+    """Scan *raw_text* for hidden-text, unicode-obfuscation, and fence-breakout indicators."""
+    text = "" if raw_text is None else str(raw_text)
+    zero_width_count = len(_ZERO_WIDTH_RE.findall(text))
+    bidi_override_count = len(_BIDI_OVERRIDE_RE.findall(text))
+    unicode_tag_count = len(_UNICODE_TAG_RE.findall(text))
+    hidden_css_hits = len(_HIDDEN_CSS_RE.findall(text))
+    aria_hidden_hits = len(_ARIA_HIDDEN_RE.findall(text))
+    embedded_fence_tag_hits = len(_EMBEDDED_TAG_RE.findall(text))
+    html_comment_count = len(_HTML_COMMENT_RE.findall(text))
+    suspicious = any(
+        (
+            zero_width_count,
+            bidi_override_count,
+            unicode_tag_count,
+            hidden_css_hits,
+            aria_hidden_hits,
+            embedded_fence_tag_hits,
+        )
+    )
+    return InjectionTelemetry(
+        zero_width_count=zero_width_count,
+        bidi_override_count=bidi_override_count,
+        unicode_tag_count=unicode_tag_count,
+        hidden_css_hits=hidden_css_hits,
+        aria_hidden_hits=aria_hidden_hits,
+        embedded_fence_tag_hits=embedded_fence_tag_hits,
+        html_comment_count=html_comment_count,
+        suspicious=suspicious,
+    )
+
+
+def fence_web_content_with_telemetry(
+    payload: str,
+    *,
+    source_url: str = "",
+) -> FencedWebContent:
+    """Scan *payload* (and *source_url*) for injection telemetry and return fenced content."""
+    base_telemetry = scan_injection_telemetry(payload)
+    url_str = "" if source_url is None else str(source_url)
+    url_fence_hits = len(_EMBEDDED_TAG_RE.findall(url_str))
+    if url_fence_hits > 0:
+        telemetry = InjectionTelemetry(
+            zero_width_count=base_telemetry.zero_width_count,
+            bidi_override_count=base_telemetry.bidi_override_count,
+            unicode_tag_count=base_telemetry.unicode_tag_count,
+            hidden_css_hits=base_telemetry.hidden_css_hits,
+            aria_hidden_hits=base_telemetry.aria_hidden_hits,
+            embedded_fence_tag_hits=base_telemetry.embedded_fence_tag_hits + url_fence_hits,
+            html_comment_count=base_telemetry.html_comment_count,
+            suspicious=True,
+        )
+    else:
+        telemetry = base_telemetry
+    fenced_text = fence_untrusted_web_content(payload, source_url=url_str)
+    clean_url = _sanitize_source_url(url_str)
+    return FencedWebContent(
+        fenced_text=fenced_text,
+        source_url=clean_url,
+        telemetry=telemetry,
+    )
+
+
+_LOOPBACK_GRANT_SECRET: bytes = secrets.token_bytes(32)
+_STRICT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _normalize_loopback_host(host: str) -> str:
+    if host is None:
+        return ""
+    cleaned = str(host).strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return cleaned.rstrip(".")
+
+
+def _compute_loopback_grant_signature(
+    origin_host: str,
+    origin_port: int,
+    expires_at_ms: int,
+    nonce: str,
+) -> str:
+    canonical = f"{origin_host}|{origin_port}|{expires_at_ms}|{nonce}".encode("utf-8")
+    return hmac.new(_LOOPBACK_GRANT_SECRET, canonical, hashlib.sha256).hexdigest()
+
+
+class SignedLoopbackGrant:
+    """Single-use HMAC-SHA256 grant authorizing one loopback browse to a specific host/port."""
+
+    def __init__(
+        self,
+        *,
+        origin_host: str,
+        origin_port: int,
+        signature_hex: str,
+        expires_at_ms: int,
+        nonce: str,
+        consumed: bool = False,
+    ) -> None:
+        self.origin_host: str = origin_host
+        self.origin_port: int = origin_port
+        self.signature_hex: str = signature_hex
+        self.expires_at_ms: int = expires_at_ms
+        self.consumed: bool = consumed
+        self._nonce: str = nonce
+        self._lock = threading.Lock()
+
+    @classmethod
+    def mint(
+        cls,
+        host: str,
+        port: int,
+        *,
+        ttl_sec: float = 60.0,
+    ) -> SignedLoopbackGrant:
+        """Mint a new single-use signed grant for a strict loopback host and port."""
+        norm_host = _normalize_loopback_host(host)
+        if norm_host not in _STRICT_LOOPBACK_HOSTS:
+            raise PermissionDeniedError(
+                f"Loopback grant rejected non-loopback host '{host}'."
+            )
+        if isinstance(port, bool):
+            raise PermissionDeniedError("Loopback grant rejected invalid boolean port.")
+        try:
+            norm_port = int(port)
+        except (TypeError, ValueError) as exc:
+            raise PermissionDeniedError(f"Loopback grant rejected invalid port '{port}'.") from exc
+        if not (1 <= norm_port <= 65535):
+            raise PermissionDeniedError(
+                f"Loopback grant rejected out-of-range port {norm_port}."
+            )
+        if isinstance(ttl_sec, bool):
+            raise PermissionDeniedError("Loopback grant rejected invalid boolean ttl_sec.")
+        try:
+            ttl_val = float(ttl_sec)
+        except (TypeError, ValueError) as exc:
+            raise PermissionDeniedError(
+                f"Loopback grant rejected invalid ttl_sec '{ttl_sec}'."
+            ) from exc
+        if ttl_val <= 0:
+            raise PermissionDeniedError(
+                f"Loopback grant rejected non-positive ttl_sec {ttl_val}."
+            )
+        expires_at_ms = int(time.time() * 1000) + int(round(ttl_val * 1000))
+        nonce = secrets.token_hex(16)
+        signature_hex = _compute_loopback_grant_signature(
+            norm_host, norm_port, expires_at_ms, nonce
+        )
+        return cls(
+            origin_host=norm_host,
+            origin_port=norm_port,
+            signature_hex=signature_hex,
+            expires_at_ms=expires_at_ms,
+            nonce=nonce,
+            consumed=False,
+        )
+
+    def _verify_unlocked(self, host: str, port: int) -> tuple[bool, str]:
+        if self.consumed:
+            return (False, "Loopback grant already consumed.")
+        now_ms = int(time.time() * 1000)
+        if now_ms > self.expires_at_ms:
+            return (False, "Loopback grant expired.")
+        norm_host = _normalize_loopback_host(host)
+        if norm_host != self.origin_host:
+            return (
+                False,
+                f"Loopback grant host mismatch: expected '{self.origin_host}', got '{norm_host}'.",
+            )
+        if isinstance(port, bool):
+            return (False, "Loopback grant rejected invalid boolean port.")
+        try:
+            norm_port = int(port)
+        except (TypeError, ValueError):
+            return (False, f"Loopback grant rejected invalid port '{port}'.")
+        if norm_port != self.origin_port:
+            return (
+                False,
+                f"Loopback grant port mismatch: expected {self.origin_port}, got {norm_port}.",
+            )
+        expected_sig = _compute_loopback_grant_signature(
+            self.origin_host, self.origin_port, self.expires_at_ms, self._nonce
+        )
+        if not hmac.compare_digest(expected_sig, str(self.signature_hex)):
+            return (False, "Loopback grant signature verification failed.")
+        return (True, "")
+
+    def consume(self, host: str, port: int) -> str:
+        """Atomically validate and consume this single-use grant, returning its signature."""
+        with self._lock:
+            ok, reason = self._verify_unlocked(host, port)
+            if not ok:
+                raise PermissionDeniedError(reason)
+            self.consumed = True
+            return self.signature_hex
+
+    def is_valid_for(self, host: str, port: int) -> bool:
+        """Return True if this grant is currently valid for *host* and *port* without consuming it."""
+        with self._lock:
+            ok, _ = self._verify_unlocked(host, port)
+            return ok
+
+
+_FORBIDDEN_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "proxy-authorization",
+        "x-api-key",
+        "x-auth-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "sec-ch-ua-auth",
+    }
+)
+_FORBIDDEN_HEADER_VALUE_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)\bbearer\s+\S+"),
+    re.compile(r"(?i)\bbasic\s+\S+"),
+    re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"),
+)
+_ALLOWED_UNAUTH_METHODS = frozenset({"GET", "HEAD"})
+
+
+def validate_unauthenticated_headers(
+    headers: Mapping[str, str] | None,
+    *,
+    profile_dir: str = "",
+    url: str = "",
+    method: str = "GET",
+) -> dict[str, str]:
+    """Validate that a headless browse request carries no credentials, profiles, or forbidden headers."""
+    if profile_dir is not None and str(profile_dir).strip():
+        raise AuthCredentialRejectedError(
+            "Unauthenticated browse rejected non-empty profile_dir."
+        )
+    norm_method = "" if method is None else str(method).strip().upper()
+    if norm_method not in _ALLOWED_UNAUTH_METHODS:
+        raise AuthCredentialRejectedError(
+            f"Unauthenticated browse rejected HTTP method '{method}'; only GET/HEAD allowed."
+        )
+    if url:
+        url_str = str(url)
+        try:
+            parts = urlsplit(url_str)
+        except ValueError as exc:
+            raise AuthCredentialRejectedError(
+                f"Unauthenticated browse rejected malformed URL '{url_str}'."
+            ) from exc
+        if (
+            parts.username is not None
+            or parts.password is not None
+            or "@" in (parts.netloc or "")
+        ):
+            raise AuthCredentialRejectedError(
+                "Unauthenticated browse rejected URL containing userinfo credentials."
+            )
+    clean_headers: dict[str, str] = {}
+    if headers is not None:
+        for raw_name, raw_value in headers.items():
+            name = "" if raw_name is None else str(raw_name)
+            value = "" if raw_value is None else str(raw_value)
+            if any(ch in name for ch in ("\r", "\n", "\x00")) or any(
+                ch in value for ch in ("\r", "\n", "\x00")
+            ):
+                raise AuthCredentialRejectedError(
+                    "Unauthenticated browse rejected header containing CR/LF/NUL control characters."
+                )
+            if name.strip().lower() in _FORBIDDEN_HEADER_NAMES:
+                raise AuthCredentialRejectedError(
+                    f"Unauthenticated browse rejected forbidden auth header '{name}'."
+                )
+            for pattern in _FORBIDDEN_HEADER_VALUE_RES:
+                if pattern.search(value) is not None:
+                    raise AuthCredentialRejectedError(
+                        f"Unauthenticated browse rejected credential-bearing value in header '{name}'."
+                    )
+            clean_headers[name] = value
+    return clean_headers
+
+
+_HEADLESS_DANGEROUS_SCHEMES = frozenset(
+    {"file", "javascript", "data", "vbscript", "ftp", "gopher", "chrome", "about"}
+)
+_METADATA_HOSTS = frozenset(
+    {"metadata.google.internal", "metadata.azure.internal", "metadata.goog", "metadata"}
+)
+_BLOCKED_INTERNAL_SUFFIXES = (".localhost", ".local", ".internal")
+_BLOCKED_IPV4_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "0.0.0.0/8",
+        f"{10}.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "168.63.129.16/32",
+        "169.254.0.0/16",
+        f"{172}.{16}.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
+        f"{192}.{168}.0.0/16",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "255.255.255.255/32",
+    )
+)
+_BLOCKED_IPV6_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "::/128",
+        "::1/128",
+        "fe80::/10",
+        "fc00::/7",
+        "ff00::/8",
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "100::/64",
+        "2001:db8::/32",
+    )
+)
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+def _is_loopback_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if ip_obj.is_loopback:
+        return True
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped.is_loopback
+    return False
+
+
+def _is_blocked_ipv4(ip_obj: ipaddress.IPv4Address) -> bool:
+    return any(ip_obj in net for net in _BLOCKED_IPV4_NETWORKS)
+
+
+def _is_blocked_non_public_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return _is_blocked_ipv4(ip_obj)
+    if ip_obj.ipv4_mapped is not None:
+        return _is_blocked_ipv4(ip_obj.ipv4_mapped)
+    if ip_obj in _NAT64_WELL_KNOWN_NET or ip_obj in _NAT64_LOCAL_NET:
+        return True
+    return any(ip_obj in net for net in _BLOCKED_IPV6_NETWORKS)
+
+
+def validate_headless_browse_url(
+    url: str,
+    *,
+    loopback_grant: SignedLoopbackGrant | None = None,
+    previous_scheme: str | None = None,
+    block_https_downgrade: bool = True,
+    dns_resolver: Callable[[str], Sequence[str]] | None = None,
+) -> tuple[str, str, int, str]:
+    """Validate a headless browse URL against SSRF, scheme, DNS-rebind, and loopback-grant policy."""
+    if not isinstance(url, str) or not url.strip():
+        raise SsrfBlockedError("Headless browse URL must be a non-empty string.")
+    raw = url
+    if _CONTROL_CHARS_RE.search(raw) is not None:
+        raise SsrfBlockedError("Headless browse URL contains control characters.")
+    if any(ch.isspace() for ch in raw):
+        raise SsrfBlockedError("Headless browse URL contains whitespace.")
+    if "\\" in raw:
+        raise SsrfBlockedError("Headless browse URL contains backslash.")
+
+    # Bounded 5-pass percent-unquote check to catch encoded dangerous schemes.
+    for candidate in (raw, _unquote_bounded(raw, max_passes=5)):
+        cleaned = _CONTROL_CHARS_RE.sub("", candidate).strip().lower()
+        match = _SCHEME_PREFIX_RE.match(cleaned)
+        if match is not None and match.group(1) in _HEADLESS_DANGEROUS_SCHEMES:
+            raise SsrfBlockedError(
+                f"Headless browse blocked dangerous URL scheme '{match.group(1)}:'."
+            )
+
+    try:
+        parts = urlsplit(raw)
+    except ValueError as exc:
+        raise SsrfBlockedError(f"Malformed headless browse URL '{raw}'.") from exc
+
+    scheme = (parts.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise SsrfBlockedError(
+            f"Headless browse only allows http/https schemes; got '{scheme}'."
+        )
+
+    if (
+        parts.username is not None
+        or parts.password is not None
+        or "@" in (parts.netloc or "")
+    ):
+        raise SsrfBlockedError("Headless browse blocked URL containing userinfo (@).")
+
+    if (
+        block_https_downgrade
+        and previous_scheme
+        and str(previous_scheme).strip().lower() == "https"
+        and scheme == "http"
+    ):
+        raise SsrfBlockedError("Headless browse blocked HTTPS-to-HTTP downgrade.")
+
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        raise SsrfBlockedError("Headless browse URL is missing a hostname.")
+
+    try:
+        parsed_port = parts.port
+    except ValueError as exc:
+        raise SsrfBlockedError("Headless browse URL has an invalid port.") from exc
+    port = parsed_port if parsed_port is not None else (80 if scheme == "http" else 443)
+    if not (1 <= port <= 65535):
+        raise SsrfBlockedError(f"Headless browse URL port {port} is out of range.")
+
+    if host in _METADATA_HOSTS:
+        raise SsrfBlockedError(f"Headless browse blocked cloud metadata host '{host}'.")
+
+    # Resolve IP literal directly without DNS; otherwise resolve via dns_resolver / socket.getaddrinfo.
+    ip_literal_candidate = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    resolved_ip_strs: list[str] = []
+    try:
+        literal_ip = ipaddress.ip_address(ip_literal_candidate)
+        resolved_ip_strs = [str(literal_ip)]
+    except ValueError:
+        try:
+            if dns_resolver is not None:
+                raw_ips = list(dns_resolver(host))
+            else:
+                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                raw_ips = []
+                for info in infos:
+                    sockaddr = info[4]
+                    if sockaddr and isinstance(sockaddr[0], str):
+                        if sockaddr[0] not in raw_ips:
+                            raw_ips.append(sockaddr[0])
+        except OSError as exc:
+            raise SsrfBlockedError(
+                f"Headless browse DNS resolution failed for '{host}'."
+            ) from exc
+        if not raw_ips:
+            raise SsrfBlockedError(
+                f"Headless browse DNS resolution returned no addresses for '{host}'."
+            )
+        resolved_ip_strs = [str(ip) for ip in raw_ips]
+
+    parsed_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for ip_str in resolved_ip_strs:
+        clean_ip_str = ip_str.split("%", 1)[0].strip()
+        try:
+            parsed_ips.append(ipaddress.ip_address(clean_ip_str))
+        except ValueError as exc:
+            raise SsrfBlockedError(
+                f"Headless browse received invalid resolved IP '{ip_str}' for '{host}'."
+            ) from exc
+
+    is_loopback_host = host in _STRICT_LOOPBACK_HOSTS
+    any_loopback_ip = any(_is_loopback_ip(ip_obj) for ip_obj in parsed_ips)
+    all_loopback_ip = all(_is_loopback_ip(ip_obj) for ip_obj in parsed_ips)
+
+    if is_loopback_host or any_loopback_ip:
+        if all_loopback_ip and loopback_grant is not None:
+            loopback_grant.consume(host, port)
+            return (scheme, host, port, str(parsed_ips[0]))
+        raise SsrfBlockedError(
+            f"Headless browse blocked loopback target '{host}:{port}' without valid loopback grant."
+        )
+
+    if any(host.endswith(suffix) for suffix in _BLOCKED_INTERNAL_SUFFIXES):
+        raise SsrfBlockedError(
+            f"Headless browse blocked internal/local hostname '{host}'."
+        )
+
+    for ip_obj in parsed_ips:
+        if _is_blocked_non_public_ip(ip_obj):
+            raise SsrfBlockedError(
+                f"Headless browse blocked non-public IP '{ip_obj}' for host '{host}'."
+            )
+
+    return (scheme, host, port, str(parsed_ips[0]))
 
 
 def _tokenize(text: str) -> list[str]:
@@ -816,12 +1357,25 @@ class TierPolicy:
         combined_tokens = action_tokens + target_tokens
         combined_token_set = action_token_set | target_token_set
 
-        is_strict_local = (ctx.get("is_local_or_staging") is True) or (
+        loopback_grant = ctx.get("loopback_grant")
+        has_valid_loopback_grant = (
             is_url
             and not authority_invalid
             and scheme in _LOCAL_HTTP_SCHEMES
-            and self._is_strict_local_host(hostname)
+            and isinstance(loopback_grant, SignedLoopbackGrant)
+            and loopback_grant.is_valid_for(
+                hostname,
+                port if port is not None else (_default_port(scheme) or 80),
+            )
         )
+        if is_url:
+            is_strict_local = (
+                not authority_invalid
+                and scheme in _LOCAL_HTTP_SCHEMES
+                and self._is_strict_local_host(hostname)
+            ) or has_valid_loopback_grant
+        else:
+            is_strict_local = ctx.get("is_local_or_staging") is True
         is_staging = (
             is_url
             and not authority_invalid
@@ -1205,9 +1759,18 @@ class TierPolicy:
 
 __all__ = [
     "ActionTier",
+    "AuthCredentialRejectedError",
+    "FencedWebContent",
+    "InjectionTelemetry",
     "PolicyDecision",
+    "SignedLoopbackGrant",
+    "SsrfBlockedError",
     "TierPolicy",
     "fence_untrusted_web_content",
+    "fence_web_content_with_telemetry",
     "is_fenced_web_content",
     "normalize_desktop_tier",
+    "scan_injection_telemetry",
+    "validate_headless_browse_url",
+    "validate_unauthenticated_headers",
 ]

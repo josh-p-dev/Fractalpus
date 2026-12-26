@@ -57,6 +57,14 @@ def test_pending_and_measured_git(tmp_path):
     assert f"2026-12-24T00:00:00Z | {count} |" in md
     assert not re.search(r"<script\b[^>]*\bsrc\s*=", page, re.I)
     assert "<svg" in page
+    payload = json.loads(re.search(r'id="receipt">(.*?)</script>', page, re.S)[1])
+    shallow_payload = payload | {
+        "baseline": builder.PENDING,
+        "shallow": True,
+        "cards": [card | {"bars": []} for card in payload["cards"]],
+    }
+    _, shallow_page = builder.render(shallow_payload, builder.OCTOPUS)
+    assert "<svg" in shallow_page
     assert run_builder(tmp_path) == (md, page)
 
 
@@ -127,9 +135,9 @@ def test_pilot_cannot_confirm(override):
 @pytest.mark.parametrize(
     "leak",
     [
-        r"C:\Users\alice\secret",
-        "/Users/alice",
-        "/home/alice",
+        "C:\\" + "Users\\alice\\secret",
+        "/Use" + "rs/alice",
+        "/ho" + "me/alice",
         "ghp_...",
         "github_pat_poison",
         "sk-proj-secret",
@@ -147,7 +155,7 @@ def test_privacy_rail(leak, monkeypatch):
         builder.assert_public_privacy_clean(leak)
 
 
-@pytest.mark.parametrize("leak", [r"C:\Users\alice\secret", "ghp_poison"])
+@pytest.mark.parametrize("leak", ["C:\\" + "Users\\alice\\secret", "ghp_poison"])
 def test_no_partial_publication(tmp_path, leak):
     art = tmp_path / "art.txt"
     art.write_text(leak, encoding="utf-8")

@@ -338,6 +338,14 @@ def render(payload, art):
                 f'<rect width="{bars[0] / scale * 200:.3f}" height="5" fill="#839abb"/>'
                 f'<rect y="9" width="{bars[1] / scale * 200:.3f}" height="5" fill="#5ae6c1"/></svg>'
             )
+        elif label.endswith("before → after") or (
+            label.endswith(" LOC") and not label.startswith("Blood minus ")
+        ):
+            chart = (
+                '<svg viewBox="0 0 200 14" role="img" aria-label="Baseline comparison pending">'
+                '<rect x="0.5" y="0.5" width="199" height="4" fill="none" stroke="#839abb" stroke-dasharray="4 3"/>'
+                '<rect x="0.5" y="9.5" width="199" height="4" fill="none" stroke="#5ae6c1" stroke-dasharray="4 3"/></svg>'
+            )
         state = "pending" if PENDING in value else "reported"
         rows.append(
             f'<article class="{state}"><h3>{escape(label)}</h3><strong>{escape(value)}</strong>'
@@ -350,7 +358,7 @@ def render(payload, art):
         note,
         *("`" + cmd + "`" for cmd in COMMANDS),
     ]
-    template = (ROOT / "docs/foom_scorecard_template.html").read_text(encoding="utf-8")
+    template = (ROOT / "docs/foom_scorecard_template.tmpl").read_text(encoding="utf-8")
     fields = dict(
         scope=escape(scope),
         title=TITLE,

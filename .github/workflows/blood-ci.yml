@@ -1,0 +1,232 @@
+name: Blood Native CI
+
+on:
+  pull_request:
+    paths:
+      - "fractalpus-native/**"
+      - "skills/blood/**"
+      - "pcp/roles/blood_worker.md"
+      - "scripts/dual_mode_dispatch.py"
+      - ".github/workflows/blood-ci.yml"
+      - "tests/test_blood_*.py"
+  push:
+    branches:
+      - main
+    paths:
+      - "fractalpus-native/**"
+      - "skills/blood/**"
+      - "pcp/roles/blood_worker.md"
+      - "scripts/dual_mode_dispatch.py"
+      - ".github/workflows/blood-ci.yml"
+      - "tests/test_blood_*.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood-native:
+    name: Blood Native (${{ matrix.blood_platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            blood_platform: linux-x86_64
+            blood_bin_rel: blood
+          - os: macos-latest
+            blood_platform: macos-arm64
+            blood_bin_rel: blood
+          - os: windows-latest
+            blood_platform: windows-x86_64
+            blood_bin_rel: bin/blood.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pytest
+
+      - name: Verify Clang 16+ (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+          MAJOR=$(clang --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | cut -d. -f1)
+          if [ "${MAJOR:-0}" -lt 16 ]; then
+            sudo apt-get update
+            sudo apt-get install -y clang-16 || sudo apt-get install -y clang
+          fi
+
+      - name: Verify Clang (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang --version
+
+      - name: Verify Clang and VCRUNTIME140.dll (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          clang --version
+          $vcrt = Join-Path $env:SystemRoot "System32\VCRUNTIME140.dll"
+          if (-not (Test-Path $vcrt)) {
+            Write-Error "Missing required runtime: $vcrt"
+            exit 1
+          }
+          Write-Host "Verified runtime: $vcrt"
+
+      - name: Install pinned Blood v0.0.23 toolchain (SHA-256 verified)
+        shell: bash
+        env:
+          BLOOD_PLATFORM: ${{ matrix.blood_platform }}
+          BLOOD_BIN_REL: ${{ matrix.blood_bin_rel }}
+          BLOOD_DEST: ${{ runner.temp }}/blood-toolchain
+        run: |
+          python -B - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          dest = pathlib.Path(os.environ["BLOOD_DEST"])
+          platform_name = os.environ["BLOOD_PLATFORM"]
+          bin_rel = os.environ["BLOOD_BIN_REL"]
+
+          cmd = [
+              sys.executable,
+              "-B",
+              "fractalpus-native/toolchain/bootstrap_blood.py",
+              "install",
+              "--platform",
+              platform_name,
+              "--dest",
+              str(dest),
+              "--json",
+          ]
+          proc = subprocess.run(cmd, capture_output=True, text=True)
+          if proc.stdout:
+              print(proc.stdout, end="")
+          if proc.stderr:
+              print(proc.stderr, end="", file=sys.stderr)
+          if proc.returncode != 0:
+              sys.exit(proc.returncode)
+
+          blood_bin = None
+          try:
+              payload = json.loads(proc.stdout)
+              if isinstance(payload, dict) and payload.get("blood_bin"):
+                  blood_bin = pathlib.Path(payload["blood_bin"])
+          except Exception:
+              blood_bin = None
+
+          if blood_bin is None:
+              blood_bin = dest / bin_rel
+
+          blood_bin = blood_bin.resolve()
+          if not blood_bin.exists():
+              print(f"ERROR: Blood binary not found at {blood_bin}", file=sys.stderr)
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"BLOOD_BIN={blood_bin}\n")
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as fh:
+              fh.write(f"{blood_bin.parent}\n")
+
+          print(f"Exported BLOOD_BIN={blood_bin}")
+          PY
+
+      - name: Run Blood preflight
+        run: >
+          python -B fractalpus-native/toolchain/bootstrap_blood.py preflight
+          --blood-bin "${{ env.BLOOD_BIN }}"
+          --workspace fractalpus-native
+          --db-dir "${{ runner.temp }}/blood-db"
+          --json
+
+      - name: Run Blood hazard scan
+        run: >
+          python -B fractalpus-native/toolchain/bootstrap_blood.py hazard-scan
+          --root fractalpus-native
+          --workflow .github/workflows/blood-ci.yml
+          --json
+
+      - name: Check, lint, test, and build Blood workspace members
+        shell: bash
+        env:
+          BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+        run: |
+          python -B - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          blood_bin = os.environ["BLOOD_BIN"]
+          db_root = pathlib.Path(os.environ["BLOOD_DB_ROOT"])
+          workspace = pathlib.Path("fractalpus-native").resolve()
+
+          root_manifest = workspace / "package.blood"
+          members = [("root", workspace, root_manifest if root_manifest.is_file() else None)]
+
+          for manifest in sorted(workspace.glob("*/package.blood")):
+              member_dir = manifest.parent
+              members.append((member_dir.name, member_dir, manifest))
+
+          entry_re = re.compile(r"^\s*entry\s*:", re.MULTILINE)
+
+          for name, member_dir, manifest in members:
+              member_db = db_root / name
+              member_db.mkdir(parents=True, exist_ok=True)
+              has_entry = False
+              if manifest is not None and manifest.is_file():
+                  text = manifest.read_text(encoding="utf-8", errors="replace")
+                  has_entry = bool(entry_re.search(text))
+
+              commands = [
+                  [blood_bin, "check", "--db", str(member_db)],
+                  [blood_bin, "lint", "--db", str(member_db)],
+                  [blood_bin, "test", "--db", str(member_db)],
+              ]
+              if has_entry:
+                  commands.append([blood_bin, "build", "--release", "--db", str(member_db)])
+
+              print(f"=== Member: {name} ({member_dir}) ===")
+              for cmd in commands:
+                  print(f"+ {' '.join(cmd)}")
+                  res = subprocess.run(cmd, cwd=str(member_dir))
+                  if res.returncode != 0:
+                      print(f"Command failed for member '{name}' with exit code {res.returncode}", file=sys.stderr)
+                      sys.exit(res.returncode)
+          PY
+
+      - name: Run Blood Python test suite
+        env:
+          PYTHONPATH: ""
+        run: pytest -q tests/test_blood_*.py
+
+      - name: Prune Blood cache
+        if: always()
+        run: >
+          python -B fractalpus-native/toolchain/bootstrap_blood.py cache-prune
+          --blood-bin "${{ env.BLOOD_BIN }}"
+          --json

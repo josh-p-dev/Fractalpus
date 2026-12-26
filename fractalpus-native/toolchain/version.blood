@@ -1,0 +1,7 @@
+namespace fractalpus_native
+
+pub const TOOLCHAIN_VERSION: str = "0.0.23"
+
+test "toolchain_version_pinned" {
+    assert TOOLCHAIN_VERSION == "0.0.23"
+}

@@ -1,0 +1,278 @@
+namespace wire_mesh.topology_modality_router
+
+// ============================================================================
+// 1. Rev-48 Tier & Model Range Enforcement (L0..L4)
+// ============================================================================
+
+@derive(std.Eq, Copy)
+pub enum TierLevel {
+    L0,
+    L1,
+    L2,
+    L3,
+    L4,
+}
+
+@derive(std.Eq, Copy)
+pub enum GearMode {
+    Eco,
+    Cruise,
+    High,
+    Overdrive,
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_child_tier(level: TierLevel) -> bool {
+    match level {
+        TierLevel.L0 => false,
+        TierLevel.L1 | TierLevel.L2 | TierLevel.L3 | TierLevel.L4 => true,
+    }
+}
+
+priv fn has_universal_banned_substr(lower: str) -> bool {
+    lower.contains("flash_lite")
+        || lower.contains("flash-lite")
+        || lower.contains("claude")
+        || lower.contains("anthropic")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("haiku")
+        || lower.contains("hydrogen")
+}
+
+priv fn has_child_banned_substr(lower: str) -> bool {
+    lower.contains("carbon") || lower.contains("neon-xhigh")
+}
+
+pub fn is_model_banned(model: str, level: TierLevel) -> bool {
+    let lower = to_ascii_lower(model.trim())
+    if has_universal_banned_substr(lower) {
+        return true
+    }
+    if is_child_tier(level) && has_child_banned_substr(lower) {
+        return true
+    }
+    false
+}
+
+pub fn is_model_allowed_for_tier(model: str, level: TierLevel) -> bool {
+    let lower = to_ascii_lower(model.trim())
+    if lower.is_empty() {
+        return false
+    }
+    if is_model_banned(lower, level) {
+        return false
+    }
+    match level {
+        TierLevel.L0 => lower == "gemini-4-neon-xhigh",
+        TierLevel.L1 => {
+            lower == "gemini-helium-medium"
+                || lower == "gemini-helium-high"
+                || lower == "gemini-4-neon-low"
+                || lower == "gemini-4-neon-medium"
+                || lower == "gemini-4-neon-high"
+        },
+        TierLevel.L2 => {
+            lower == "gemini-helium-low"
+                || lower == "gemini-helium-medium"
+                || lower == "gemini-helium-high"
+                || lower == "gemini-4-neon-low"
+                || lower == "gemini-4-neon-medium"
+        },
+        TierLevel.L3 => {
+            lower == "gemini-helium-low"
+                || lower == "gemini-helium-medium"
+                || lower == "gemini-helium-high"
+                || lower == "gemini-4-neon-low"
+        },
+        TierLevel.L4 => {
+            lower == "gemini-helium-low"
+                || lower == "gemini-helium-medium"
+        },
+    }
+}
+
+pub fn select_model_for_tier(level: TierLevel, gear: GearMode) -> str {
+    match level {
+        TierLevel.L0 => "gemini-4-neon-xhigh",
+        TierLevel.L1 => match gear {
+            GearMode.Eco => "gemini-helium-medium",
+            GearMode.Cruise => "gemini-4-neon-low",
+            GearMode.High => "gemini-4-neon-medium",
+            GearMode.Overdrive => "gemini-4-neon-high",
+        },
+        TierLevel.L2 => match gear {
+            GearMode.Eco => "gemini-helium-low",
+            GearMode.Cruise => "gemini-helium-medium",
+            GearMode.High => "gemini-4-neon-low",
+            GearMode.Overdrive => "gemini-4-neon-medium",
+        },
+        TierLevel.L3 => match gear {
+            GearMode.Eco => "gemini-helium-low",
+            GearMode.Cruise => "gemini-helium-medium",
+            GearMode.High => "gemini-helium-high",
+            GearMode.Overdrive => "gemini-4-neon-low",
+        },
+        TierLevel.L4 => match gear {
+            GearMode.Eco => "gemini-helium-low",
+            GearMode.Cruise => "gemini-helium-low",
+            GearMode.High => "gemini-helium-medium",
+            GearMode.Overdrive => "gemini-helium-medium",
+        },
+    }
+}
+
+// ============================================================================
+// 2. Topology & Modality Routing
+// ============================================================================
+
+@derive(std.Eq, Copy)
+pub enum ModalityTier {
+    CliApi,
+    BrowserDomUia,
+    CulDirtyTileVision,
+    System2Llm,
+}
+
+@derive(std.Eq, Copy)
+pub enum TopologyArm {
+    SingleAgent,
+    FlatPeerGuild,
+    TwoTierLean,
+    Heterogeneous4Tier,
+}
+
+pub enum RouterError {
+    BannedModel { model: str },
+    OutOfTierRange { model: str },
+    InvalidRequest { reason: str },
+}
+
+pub struct RouteRequest {
+    pub files: u64,
+    pub subsystems: u64,
+    pub shared_contracts: bool,
+    pub risk_high: bool,
+    pub sniper_max_files: u64,
+    pub allow_system2_fallback: bool,
+    pub requested_model: Option<str>,
+    pub level: TierLevel,
+    pub gear: GearMode,
+}
+
+pub struct RouteDecision {
+    pub topology: TopologyArm,
+    pub modality: ModalityTier,
+    pub selected_model: str,
+    pub use_sniper_fast_lane: bool,
+    pub reason: str,
+}
+
+pub fn modality_budget_ms(tier: ModalityTier) -> f64 {
+    match tier {
+        ModalityTier.CliApi => 5.0,
+        ModalityTier.BrowserDomUia => 50.0,
+        ModalityTier.CulDirtyTileVision => 250.0,
+        ModalityTier.System2Llm => 15000.0,
+    }
+}
+
+pub fn modality_budget_cost(tier: ModalityTier) -> f64 {
+    match tier {
+        ModalityTier.CliApi => 1.0,
+        ModalityTier.BrowserDomUia => 10.0,
+        ModalityTier.CulDirtyTileVision => 50.0,
+        ModalityTier.System2Llm => 500.0,
+    }
+}
+
+pub fn next_modality_tier(tier: ModalityTier, allow_system2_fallback: bool) -> Option<ModalityTier> {
+    match tier {
+        ModalityTier.CliApi => .Some(.BrowserDomUia),
+        ModalityTier.BrowserDomUia => .Some(.CulDirtyTileVision),
+        ModalityTier.CulDirtyTileVision => {
+            if allow_system2_fallback {
+                .Some(.System2Llm)
+            } else {
+                .None
+            }
+        },
+        ModalityTier.System2Llm => .None,
+    }
+}
+
+pub fn route_task(req: RouteRequest) -> RouteDecision fails { RouterError } {
+    let selected_model = match req.requested_model {
+        .Some(m) => {
+            if is_model_banned(m, req.level) {
+                fail .BannedModel { model: m.clone() }
+            }
+            if !is_model_allowed_for_tier(m, req.level) {
+                fail .OutOfTierRange { model: m.clone() }
+            }
+            m.clone()
+        },
+        .None => select_model_for_tier(req.level, req.gear),
+    }
+
+    let effective_sniper_max = if req.sniper_max_files == 0u64 {
+        20u64
+    } else {
+        req.sniper_max_files
+    }
+
+    let is_isolated_single = req.subsystems <= 1u64
+        && !req.shared_contracts
+        && !req.risk_high
+        && req.files <= effective_sniper_max
+
+    if is_isolated_single {
+        if req.files <= 2u64 {
+            return RouteDecision {
+                topology: TopologyArm.SingleAgent,
+                modality: ModalityTier.CliApi,
+                selected_model: move selected_model,
+                use_sniper_fast_lane: true,
+                reason: "isolated_single_subsystem_sniper_small",
+            }
+        }
+        return RouteDecision {
+            topology: TopologyArm.TwoTierLean,
+            modality: ModalityTier.CliApi,
+            selected_model: move selected_model,
+            use_sniper_fast_lane: true,
+            reason: "isolated_single_subsystem_sniper_lean",
+        }
+    }
+
+    let full_reason = if req.subsystems > 1u64 {
+        "multi_subsystem_requires_4tier"
+    } else if req.shared_contracts {
+        "shared_contracts_requires_4tier"
+    } else if req.risk_high {
+        "high_risk_requires_4tier"
+    } else {
+        "file_count_exceeds_sniper_threshold"
+    }
+
+    RouteDecision {
+        topology: TopologyArm.Heterogeneous4Tier,
+        modality: ModalityTier.CliApi,
+        selected_model: move selected_model,
+        use_sniper_fast_lane: false,
+        reason: full_reason,
+    }
+}

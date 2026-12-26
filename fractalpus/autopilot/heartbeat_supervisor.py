@@ -16,6 +16,7 @@ import os
 import subprocess
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -64,6 +65,131 @@ def _is_standing_by_or_cos(card: dict[str, Any]) -> bool:
     }:
         return True
     return False
+
+
+_DONE_TS_FIELDS: tuple[str, ...] = (
+    "completed_epoch",
+    "done_epoch",
+    "retired_epoch",
+    "completed_at",
+    "done_at",
+    "retired_at",
+    "completed_utc",
+    "done_utc",
+    "retired_utc",
+)
+
+
+def _parse_ts_epoch(val: Any) -> float | None:
+    """Parse a Unix epoch (int/float/numeric str) or RFC3339/ISO-8601 string into epoch seconds."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return fval if fval > 0.0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            fval = float(s)
+            return fval if fval > 0.0 else None
+        except ValueError:
+            pass
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ep = dt.timestamp()
+            return ep if ep > 0.0 else None
+        except (ValueError, OverflowError, OSError):
+            return None
+    return None
+
+
+def _extract_explicit_child_done_ts(card: dict[str, Any], now: float) -> float:
+    """Extract explicit child completion timestamp hints from a shift card."""
+    best = 0.0
+    ep = _parse_ts_epoch(card.get("latest_child_done_ts"))
+    if ep is not None and ep > best:
+        best = ep
+    raw_age = card.get("child_done_age_sec")
+    if (
+        raw_age is not None
+        and not isinstance(raw_age, bool)
+        and isinstance(raw_age, (int, float))
+    ):
+        ts = now - max(0.0, float(raw_age))
+        if ts > best:
+            best = ts
+    return best
+
+
+def _latest_done_sentinel_ts(card: dict[str, Any]) -> float:
+    paths = []
+    if card.get("done_sentinel"):
+        paths.append(Path(str(card["done_sentinel"])))
+    for directory in (card.get("output_dir"), card.get("worktree"), card.get("worktree_path")):
+        if directory:
+            paths.append(Path(str(directory)) / "DONE.json")
+    best = 0.0
+    for path in paths:
+        try:
+            if path.is_file():
+                best = max(best, path.stat().st_mtime)
+        except OSError:
+            continue
+    return best
+
+
+def _extract_card_done_ts(card: dict[str, Any], now: float) -> float:
+    """Extract the completion timestamp of an inactive/done shift card or manifest entry."""
+    best = max(_extract_explicit_child_done_ts(card, now), _latest_done_sentinel_ts(card))
+    for field_name in _DONE_TS_FIELDS:
+        ep = _parse_ts_epoch(card.get(field_name))
+        if ep is not None and ep > best:
+            best = ep
+
+    if best <= 0.0:
+        ep = _parse_ts_epoch(card.get("last_activity_epoch"))
+        if ep is not None and ep > 0.0:
+            best = ep
+
+    if best <= 0.0:
+        raw_silence = card.get("silence_age_sec")
+        if (
+            raw_silence is not None
+            and not isinstance(raw_silence, bool)
+            and isinstance(raw_silence, (int, float))
+        ):
+            ts = now - max(0.0, float(raw_silence))
+            if ts > 0.0:
+                best = ts
+
+    if best <= 0.0:
+        raw_cp = card.get("_card_path")
+        if raw_cp:
+            cp = Path(str(raw_cp))
+            try:
+                if cp.is_file():
+                    mt = cp.stat().st_mtime
+                    if mt > 0.0:
+                        best = mt
+            except OSError:
+                pass
+
+    return best
+
+
+def _format_done_ts(ts: float) -> int | float:
+    """Format a completion epoch cleanly for JSON receipts."""
+    if ts <= 0.0:
+        return 0
+    if ts == int(ts):
+        return int(ts)
+    return round(ts, 3)
 
 
 def resolve_default_shifts_dir(repo_dir: Path | str) -> Path:
@@ -553,18 +679,9 @@ class HeartbeatSupervisorDaemon:
         for path, data, cid in loaded:
             if not cid:
                 continue
-            if _is_card_inactive(data):
+            if self._is_entry_completed_or_inactive(data):
                 continue
             if str(data.get("level") or "").strip().upper() == "L0":
-                continue
-            ds = data.get("done_sentinel")
-            if ds and Path(str(ds)).is_file():
-                continue
-            od = data.get("output_dir")
-            if od and (Path(str(od)) / "DONE.json").is_file():
-                continue
-            worktree = data.get("worktree") or data.get("worktree_path")
-            if worktree and (Path(str(worktree)) / "DONE.json").is_file():
                 continue
             parent_cid = str(
                 data.get("parent_cid") or data.get("parent_conversation_id") or ""
@@ -596,6 +713,24 @@ class HeartbeatSupervisorDaemon:
                 return cand
         return None
 
+    def _load_all_shift_cards_by_cid(self) -> dict[str, dict[str, Any]]:
+        """Load all valid JSON dict shift cards (active + inactive) keyed by cid."""
+        if not self.shifts_dir.is_dir():
+            return {}
+        all_cards: dict[str, dict[str, Any]] = {}
+        for path in sorted(self.shifts_dir.glob("*.json")):
+            data = _read_json(path, None)
+            if not isinstance(data, dict):
+                continue
+            cid = str(data.get("cid") or data.get("conversation_id") or "").strip()
+            if not cid:
+                continue
+            card = dict(data)
+            card["_card_path"] = str(path)
+            card["cid"] = cid
+            all_cards[cid] = card
+        return all_cards
+
     def _transcript_silence_age(
         self,
         cid: str,
@@ -606,6 +741,17 @@ class HeartbeatSupervisorDaemon:
         transcript_path = self._resolve_transcript_path(cid, card)
         if transcript_path is not None:
             return max(0.0, now - transcript_path.stat().st_mtime), str(transcript_path)
+        if card is not None:
+            raw_silence = card.get("silence_age_sec")
+            if (
+                raw_silence is not None
+                and not isinstance(raw_silence, bool)
+                and isinstance(raw_silence, (int, float))
+            ):
+                return max(0.0, float(raw_silence)), str(card_path)
+            ep = _parse_ts_epoch(card.get("last_activity_epoch"))
+            if ep is not None:
+                return max(0.0, now - ep), str(card_path)
         if card_path.is_file():
             return max(0.0, now - card_path.stat().st_mtime), str(card_path)
         return 0.0, ""
@@ -685,18 +831,7 @@ class HeartbeatSupervisorDaemon:
         return entries
 
     def _is_entry_completed_or_inactive(self, entry: dict[str, Any]) -> bool:
-        if _is_card_inactive(entry):
-            return True
-        ds = entry.get("done_sentinel")
-        if ds and Path(str(ds)).is_file():
-            return True
-        od = entry.get("output_dir")
-        if od and (Path(str(od)) / "DONE.json").is_file():
-            return True
-        wt = entry.get("worktree") or entry.get("worktree_path")
-        if wt and (Path(str(wt)) / "DONE.json").is_file():
-            return True
-        return False
+        return _is_card_inactive(entry) or _latest_done_sentinel_ts(entry) > 0
 
     def _record_merkle(self, payload: dict[str, Any]) -> None:
         """Lazy, fail-open Merkle provenance recording for supervisor actions."""
@@ -719,13 +854,19 @@ class HeartbeatSupervisorDaemon:
         state: dict[str, Any] = _read_json(self.state_path, {"lanes": {}})
         lanes: dict[str, Any] = state.setdefault("lanes", {})
         gov = self.governor.evaluate()
+        all_cards_by_cid = self._load_all_shift_cards_by_cid()
         cards = self._iter_active_shift_cards()
         actions: list[dict[str, Any]] = []
         skipped_stale_history: int = 0
+        waiting_parents_protected: int = 0
+        post_child_done_grace_protected: int = 0
+        standing_by_protected: int = 0
 
-        # Precompute parent->children adjacency and per-card telemetry for descendant liveness.
+        # Precompute parent->children adjacency across ALL cards (active + inactive)
+        # and per-card telemetry for active descendant liveness & post-child-done grace.
         children_by_parent: dict[str, list[str]] = {}
         card_meta: dict[str, dict[str, Any]] = {}
+        inactive_entries_by_cid: dict[str, dict[str, Any]] = {}
         proc_check_cache: dict[str, bool] = {}
 
         def _has_active_proc(target_cid: str) -> bool:
@@ -733,6 +874,15 @@ class HeartbeatSupervisorDaemon:
                 wt = card_meta[target_cid]["worktree"]
                 proc_check_cache[target_cid] = bool(self.active_process_checker(wt))  # type: ignore[misc]
             return proc_check_cache[target_cid]
+
+        for cid, all_card in all_cards_by_cid.items():
+            parent_cid = str(
+                all_card.get("parent_cid") or all_card.get("parent_conversation_id") or ""
+            ).strip()
+            if parent_cid and parent_cid != cid:
+                children_by_parent.setdefault(parent_cid, [])
+                if cid not in children_by_parent[parent_cid]:
+                    children_by_parent[parent_cid].append(cid)
 
         for card in cards:
             cid = card["cid"]
@@ -755,8 +905,13 @@ class HeartbeatSupervisorDaemon:
                 "signal": signal,
             }
 
-        # Wire child_manifest and inline children edges, synthesizing active child_meta as needed.
-        manifest_queue: list[dict[str, Any]] = list(cards)
+        # Wire child_manifest and inline children edges from ALL cards (active + inactive),
+        # synthesizing active child_meta ONLY for active children and storing inactive/done
+        # entries for post-child-done grace calculation.
+        manifest_queue: list[dict[str, Any]] = list(all_cards_by_cid.values())
+        for c in cards:
+            if c["cid"] not in all_cards_by_cid:
+                manifest_queue.append(c)
         processed_manifest_cids: set[str] = set()
         while manifest_queue:
             parent_card = manifest_queue.pop(0)
@@ -773,8 +928,6 @@ class HeartbeatSupervisorDaemon:
                     children_by_parent[p_cid].append(c_cid)
                 if c_cid in card_meta:
                     continue
-                if self._is_entry_completed_or_inactive(child_entry):
-                    continue
                 # Try to load referenced shift card if present.
                 loaded_child: dict[str, Any] = {}
                 child_card_path: Path | None = None
@@ -786,6 +939,11 @@ class HeartbeatSupervisorDaemon:
                         data = _read_json(resolved_cp, None)
                         if isinstance(data, dict):
                             loaded_child = data
+                elif c_cid in all_cards_by_cid:
+                    loaded_child = all_cards_by_cid[c_cid]
+                    raw_existing_cp = loaded_child.get("_card_path")
+                    if raw_existing_cp:
+                        child_card_path = Path(str(raw_existing_cp))
                 elif (self.shifts_dir / f"{c_cid}.json").is_file():
                     child_card_path = self.shifts_dir / f"{c_cid}.json"
                     data = _read_json(child_card_path, None)
@@ -795,7 +953,13 @@ class HeartbeatSupervisorDaemon:
                 merged_child = {**loaded_child, **child_entry, "cid": c_cid}
                 if child_card_path is not None:
                     merged_child["_card_path"] = str(child_card_path)
-                if self._is_entry_completed_or_inactive(merged_child):
+                if self._is_entry_completed_or_inactive(child_entry) or self._is_entry_completed_or_inactive(
+                    merged_child
+                ):
+                    existing_inact = inactive_entries_by_cid.get(c_cid, {})
+                    inactive_entries_by_cid[c_cid] = {**existing_inact, **merged_child}
+                    if c_cid not in processed_manifest_cids:
+                        manifest_queue.append(merged_child)
                     continue
 
                 c_worktree = merged_child.get("worktree") or merged_child.get("worktree_path")
@@ -829,8 +993,17 @@ class HeartbeatSupervisorDaemon:
                 return True
             return _has_active_proc(target_cid)
 
-        def _find_live_descendants(root_cid: str) -> list[str]:
+        def _refresh_card(entry: dict[str, Any]) -> dict[str, Any]:
+            path = entry.get("_card_path")
+            current = _read_json(Path(path), None) if path else None
+            return {**entry, **current} if isinstance(current, dict) else entry
+
+        def _inspect_descendants(
+            root_cid: str, root_card: dict[str, Any], *, refresh: bool = False
+        ) -> tuple[list[str], float]:
             live: list[str] = []
+            observed_at = self.clock() if refresh else now
+            latest_ts = _extract_explicit_child_done_ts(root_card, observed_at)
             visited: set[str] = {root_cid}
             queue: list[str] = list(children_by_parent.get(root_cid, ()))
             while queue:
@@ -838,12 +1011,27 @@ class HeartbeatSupervisorDaemon:
                 if desc_cid in visited:
                     continue
                 visited.add(desc_cid)
-                if _is_descendant_live(desc_cid):
-                    live.append(desc_cid)
+                meta_desc = card_meta.get(desc_cid)
+                if meta_desc is not None:
+                    desc = meta_desc["card"]
+                else:
+                    desc = {
+                        **all_cards_by_cid.get(desc_cid, {}),
+                        **inactive_entries_by_cid.get(desc_cid, {}),
+                    }
+                if refresh:
+                    desc = _refresh_card(desc)
+                if meta_desc is None or self._is_entry_completed_or_inactive(desc):
+                    done_ts = _extract_card_done_ts(desc, observed_at)
+                else:
+                    if not refresh and _is_descendant_live(desc_cid):
+                        live.append(desc_cid)
+                    done_ts = _extract_explicit_child_done_ts(desc, observed_at)
+                latest_ts = max(latest_ts, done_ts)
                 for nxt in children_by_parent.get(desc_cid, ()):
                     if nxt not in visited:
                         queue.append(nxt)
-            return sorted(live)
+            return sorted(live), latest_ts
 
         for card in cards:
             cid = card["cid"]
@@ -852,7 +1040,17 @@ class HeartbeatSupervisorDaemon:
             issue = card.get("issue") or card.get("github_issue")
             age = meta["age"]
             source_path = meta["source_path"]
-            if self.max_watch_age_sec > 0 and age > self.max_watch_age_sec:
+            active_descendants, latest_child_done_ts = _inspect_descendants(cid, card)
+            latest_child_done_ts_val = _format_done_ts(latest_child_done_ts)
+            parent_last_activity = now - age
+            effective_last_activity = (
+                max(parent_last_activity, latest_child_done_ts)
+                if latest_child_done_ts > 0.0
+                else parent_last_activity
+            )
+            effective_silence = max(0.0, now - effective_last_activity)
+            watch_age = effective_silence if latest_child_done_ts > 0.0 else age
+            if self.max_watch_age_sec > 0 and watch_age > self.max_watch_age_sec:
                 skipped_stale_history += 1
                 continue
             signal = meta["signal"]
@@ -867,27 +1065,49 @@ class HeartbeatSupervisorDaemon:
             if _is_standing_by_or_cos(card):
                 if lane_state.get("nudged_at"):
                     lane_state.pop("nudged_at", None)
+                standing_by_protected += 1
                 event = {
                     "action": "skip_standing_by",
                     "status": "standing_by",
                     "cid": cid,
                     "role": card.get("role"),
                     "silence_age_sec": round(age, 1),
+                    "effective_silence_sec": round(effective_silence, 1),
+                    "latest_child_done_ts": latest_child_done_ts_val,
                 }
                 self._emit(event)
                 actions.append(event)
                 continue
 
-            active_descendants = _find_live_descendants(cid)
             if active_descendants:
                 if lane_state.get("nudged_at"):
                     lane_state.pop("nudged_at", None)
+                waiting_parents_protected += 1
                 event = {
                     "action": "skip_waiting_on_active_child",
                     "status": "waiting_on_active_child",
                     "cid": cid,
                     "silence_age_sec": round(age, 1),
+                    "effective_silence_sec": round(effective_silence, 1),
+                    "latest_child_done_ts": latest_child_done_ts_val,
                     "active_child_cids": active_descendants,
+                }
+                self._emit(event)
+                actions.append(event)
+                continue
+
+            if latest_child_done_ts > 0.0 and effective_silence < self.nudge_sec:
+                if lane_state.get("nudged_at"):
+                    lane_state.pop("nudged_at", None)
+                post_child_done_grace_protected += 1
+                waiting_parents_protected += 1
+                event = {
+                    "action": "skip_post_child_done_grace",
+                    "status": "post_child_done_grace",
+                    "cid": cid,
+                    "silence_age_sec": round(age, 1),
+                    "effective_silence_sec": round(effective_silence, 1),
+                    "latest_child_done_ts": latest_child_done_ts_val,
                 }
                 self._emit(event)
                 actions.append(event)
@@ -898,6 +1118,8 @@ class HeartbeatSupervisorDaemon:
                     "action": "skip_active_subprocess",
                     "cid": cid,
                     "silence_age_sec": round(age, 1),
+                    "effective_silence_sec": round(effective_silence, 1),
+                    "latest_child_done_ts": latest_child_done_ts_val,
                     "worktree": worktree,
                 }
                 self._emit(event)
@@ -906,7 +1128,7 @@ class HeartbeatSupervisorDaemon:
 
             if not lane_state.get("nudged_at"):
                 jev_info = (
-                    _jev_check_ambiguity(card, age)
+                    _jev_check_ambiguity(card, effective_silence)
                     if self.use_jev
                     else {"used_jev": False, "likely_stalled": True, "reason": "jev_disabled"}
                 )
@@ -915,6 +1137,8 @@ class HeartbeatSupervisorDaemon:
                         "action": "skip_jev_not_stalled",
                         "cid": cid,
                         "silence_age_sec": round(age, 1),
+                        "effective_silence_sec": round(effective_silence, 1),
+                        "latest_child_done_ts": latest_child_done_ts_val,
                         "jev": jev_info,
                     }
                     self._emit(event)
@@ -922,7 +1146,7 @@ class HeartbeatSupervisorDaemon:
                     continue
 
                 nudge_msg = (
-                    f"[HEARTBEAT-NUDGE] No transcript activity for {int(age)}s. "
+                    f"[HEARTBEAT-NUDGE] No transcript activity for {int(effective_silence)}s. "
                     "Please report progress or close out."
                 )
                 cmd = ["fractalpus", "bus", "send", "--cid", cid, "--message", nudge_msg]
@@ -937,6 +1161,8 @@ class HeartbeatSupervisorDaemon:
                             "action": "nudge",
                             "cid": cid,
                             "silence_age_sec": round(age, 1),
+                            "effective_silence_sec": round(effective_silence, 1),
+                            "latest_child_done_ts": latest_child_done_ts_val,
                             "returncode": rc,
                             "nudge_count": lane_state["nudge_count"],
                             "reason": signal["reason"],
@@ -949,6 +1175,8 @@ class HeartbeatSupervisorDaemon:
                     "action": "nudge",
                     "cid": cid,
                     "silence_age_sec": round(age, 1),
+                    "effective_silence_sec": round(effective_silence, 1),
+                    "latest_child_done_ts": latest_child_done_ts_val,
                     "dry_run": self.dry_run,
                     "returncode": rc,
                     "source": source_path,
@@ -962,12 +1190,14 @@ class HeartbeatSupervisorDaemon:
                 actions.append(event)
                 continue
 
-            if age >= self.rescue_sec and not lane_state.get("rescued_at"):
+            if effective_silence >= self.rescue_sec and not lane_state.get("rescued_at"):
                 if not gov["can_spawn"]:
                     event = {
                         "action": "defer_rescue_governor",
                         "cid": cid,
                         "silence_age_sec": round(age, 1),
+                        "effective_silence_sec": round(effective_silence, 1),
+                        "latest_child_done_ts": latest_child_done_ts_val,
                         "governor": gov,
                     }
                     self._emit(event)
@@ -1002,9 +1232,21 @@ class HeartbeatSupervisorDaemon:
                 ]
                 rescue_rc = 0
                 retire_rc = 0
+                false_reap = False
                 if not self.dry_run:
                     rescue_rc = self.subprocess_runner(rescue_cmd).returncode
                     retire_rc = self.subprocess_runner(retire_cmd).returncode
+                    if retire_rc == 0:
+                        # A DONE can race either command. Retirement itself stamps
+                        # retired/archived, so those flags are not proof of DONE.
+                        current = _refresh_card(card)
+                        _, done_ts = _inspect_descendants(cid, current, refresh=True)
+                        false_reap = (
+                            bool(current.get("done"))
+                            or str(current.get("status")).strip().lower() in {"done", "completed"}
+                            or _latest_done_sentinel_ts(current) > 0
+                            or (done_ts > 0 and self.clock() - done_ts < self.nudge_sec)
+                        )
                     lane_state["rescued_at"] = now
                     self._record_merkle(
                         {
@@ -1014,6 +1256,7 @@ class HeartbeatSupervisorDaemon:
                             "issue": issue,
                             "rescue_returncode": rescue_rc,
                             "retire_returncode": retire_rc,
+                            "false_reap": false_reap,
                         }
                     )
 
@@ -1147,11 +1390,14 @@ class HeartbeatSupervisorDaemon:
                     "action": "rescue_and_retire",
                     "cid": cid,
                     "silence_age_sec": round(age, 1),
+                    "effective_silence_sec": round(effective_silence, 1),
+                    "latest_child_done_ts": latest_child_done_ts_val,
                     "worktree": worktree,
                     "issue": issue,
                     "dry_run": self.dry_run,
                     "rescue_returncode": rescue_rc,
                     "retire_returncode": retire_rc,
+                    "false_reap": false_reap,
                     "reason": signal["reason"],
                     "marker": signal["marker"],
                     "canceled": signal["canceled"],
@@ -1170,6 +1416,10 @@ class HeartbeatSupervisorDaemon:
             "ok": True,
             "scanned_cards": len(cards),
             "skipped_stale_history": skipped_stale_history,
+            "waiting_parents_protected": waiting_parents_protected,
+            "post_child_done_grace_protected": post_child_done_grace_protected,
+            "standing_by_protected": standing_by_protected,
+            "false_reaps": sum(1 for event in actions if event.get("false_reap")),
             "actions": actions,
             "governor": gov,
             "dry_run": self.dry_run,

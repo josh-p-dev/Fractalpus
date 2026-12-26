@@ -1,0 +1,412 @@
+namespace oracle_rsi
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff <= tol
+}
+
+priv fn make_receipt(
+    lat_base: f64,
+    lat_cand: f64,
+    rss_base: f64,
+    rss_cand: f64,
+    corr_base: bool,
+    corr_cand: bool,
+    parity: bool,
+) -> PairedReceipt {
+    PairedReceipt {
+        latency_baseline_ms: lat_base,
+        latency_candidate_ms: lat_cand,
+        rss_baseline_mb: rss_base,
+        rss_candidate_mb: rss_cand,
+        correctness_baseline: corr_base,
+        correctness_candidate: corr_cand,
+        parity_match: parity,
+    }
+}
+
+priv fn make_repeated_receipts(
+    count: u64,
+    lat_base: f64,
+    lat_cand: f64,
+    rss_base: f64,
+    rss_cand: f64,
+    corr_base: bool,
+    corr_cand: bool,
+    parity: bool,
+) -> Vec<PairedReceipt> {
+    let out: Vec<PairedReceipt> = []
+    loop (i: u64 = 0u64) {
+        if i >= count {
+            break
+        }
+        out.push(make_receipt(lat_base, lat_cand, rss_base, rss_cand, corr_base, corr_cand, parity))
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn repeat_receipt_json(count: u64, item_json: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(item_json.len() * count + count + 2u64)
+    buf.push_str("[")
+    loop (i: u64 = 0u64) {
+        if i >= count {
+            break
+        }
+        if i > 0u64 {
+            buf.push_str(",")
+        }
+        buf.push_str(item_json)
+        continue(i + 1u64)
+    }
+    buf.push_str("]")
+    buf.to_str() ?? "[]"
+}
+
+priv fn wrap_receipts_json(receipts_json: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(receipts_json.len() + 16u64)
+    buf.push_str("{\"receipts\":")
+    buf.push_str(receipts_json)
+    buf.push_str("}")
+    buf.to_str() ?? "{}"
+}
+
+// ============================================================================
+// 1. ONS Martingale Analytical Math & Clamping
+// ============================================================================
+
+test "ONS martingale step-by-step math matches evalue_gate_v2 reference" {
+    let m = OneSidedONSMartingale.new(0.0)
+    // Step 1: lambda_0 = 0.0 -> wealth_factor = 1.0, e = 1.0
+    // g = 0.5, z = 0.5, a = 1 + 0.25 = 1.25
+    // next_lam = clamp(2.218801049600289 * 0.5 / 1.25, 0.0, 0.75) = 0.75
+    let e1 = m.update(0.5)
+    assert approx_eq(e1, 1.0, 1e-12)
+    assert approx_eq(m.log_e, 0.0, 1e-12)
+    assert approx_eq(m.a, 1.25, 1e-12)
+    assert approx_eq(m.lambda, 0.75, 1e-12)
+    assert approx_eq(m.max_e_value(), 1.0, 1e-12)
+    assert m.n == 1u64
+
+    // Step 2: wealth_factor = 1 + 0.75 * 0.5 = 1.375
+    let e2 = m.update(0.5)
+    assert approx_eq(e2, 1.375, 1e-9)
+    assert approx_eq(m.log_e, 0.3184537311185346, 1e-9)
+    assert approx_eq(m.a, 1.3822314049586777, 1e-9)
+    assert approx_eq(m.lambda, 0.75, 1e-12)
+    assert m.n == 2u64
+
+    // Step 3: 1.375^2 = 1.890625
+    let e3 = m.update(0.5)
+    assert approx_eq(e3, 1.890625, 1e-9)
+    assert approx_eq(m.log_e, 0.6369074622370692, 1e-9)
+    assert approx_eq(m.a, 1.5144628099173554, 1e-9)
+    assert m.n == 3u64
+
+    // Step 4: 1.375^3 = 2.599609375
+    let e4 = m.update(0.5)
+    assert approx_eq(e4, 2.599609375, 1e-9)
+    assert approx_eq(m.log_e, 0.9553611933556038, 1e-9)
+    assert approx_eq(m.a, 1.646694214876033, 1e-9)
+    assert m.n == 4u64
+}
+
+test "ONS martingale clamping and lambda bounds" {
+    let m = OneSidedONSMartingale.new(0.0)
+    // Input > 1.0 is clamped to 1.0, < -1.0 clamped to -1.0
+    let e1 = m.update(99.0)
+    assert approx_eq(e1, 1.0, 1e-12)
+    assert m.lambda >= 0.0 && m.lambda <= 0.75
+    assert approx_eq(m.a, 2.0, 1e-12)
+
+    let e2 = m.update(-42.0)
+    // wealth_factor = 1.0 + lambda * (-1.0) >= 0.25
+    assert e2 >= 0.24 && e2 <= 1.0
+    assert m.lambda >= 0.0 && m.lambda <= 0.75
+    assert m.max_e_value() >= e2
+}
+
+test "ONS martingale LOG_EXP_CAP overflow guard with 5000 steps of 1.0" {
+    let m = OneSidedONSMartingale.new(0.0)
+    loop (i: u64 = 0u64) {
+        if i >= 5000u64 {
+            break
+        }
+        let _ = m.update(1.0)
+        continue(i + 1u64)
+    }
+    let e = m.e_value()
+    let emax = m.max_e_value()
+    // Capped at exp(700.0) ~= 1.0142320547350045e304
+    assert m.n == 5000u64
+    assert m.log_e > 700.0
+    assert approx_eq(m.lambda, 0.75, 1e-12)
+    assert e > 1.0e300 && e < 1.0e305
+    assert approx_eq(e, emax, 1.0e298)
+}
+
+test "PairedBettingMartingale lower_is_better matches Python golden vectors" {
+    let p = PairedBettingMartingale.new()
+    // 100 -> 50 => delta = (100 - 50) / (100 + 50) = 1/3
+    loop (i: u64 = 0u64) {
+        if i >= 15u64 {
+            break
+        }
+        let d = p.update_pair(100.0, 50.0)
+        assert approx_eq(d, 0.3333333333333333, 1e-12)
+        continue(i + 1u64)
+    }
+    assert p.n == 15u64
+    assert approx_eq(p.mean_delta(), 0.3333333333333333, 1e-12)
+    assert approx_eq(p.e_promote(), 22.2258696332579, 1e-6)
+    assert approx_eq(p.e_regress(), 1.0, 1e-12)
+
+    // Symmetric regression: 50 -> 100 => delta = -1/3
+    let r = PairedBettingMartingale.new()
+    loop (j: u64 = 0u64) {
+        if j >= 15u64 {
+            break
+        }
+        let d = r.update_pair(50.0, 100.0)
+        assert approx_eq(d, -0.3333333333333333, 1e-12)
+        continue(j + 1u64)
+    }
+    assert r.n == 15u64
+    assert approx_eq(r.e_promote(), 1.0, 1e-12)
+    assert approx_eq(r.e_regress(), 22.2258696332579, 1e-6)
+}
+
+// ============================================================================
+// 2. Normalization
+// ============================================================================
+
+test "normalize_lower_is_better unit interval, general scale, zero denom, clamping" {
+    // Unit interval [0, 1] uses raw diff: baseline - candidate
+    assert approx_eq(normalize_lower_is_better(0.8, 0.2), 0.6, 1e-12)
+    assert approx_eq(normalize_lower_is_better(0.2, 0.8), -0.6, 1e-12)
+    assert approx_eq(normalize_lower_is_better(0.0, 1.0), -1.0, 1e-12)
+    assert approx_eq(normalize_lower_is_better(1.0, 0.0), 1.0, 1e-12)
+    assert approx_eq(normalize_lower_is_better(0.0, 0.0), 0.0, 1e-12)
+
+    // General scale uses (baseline - candidate) / (|baseline| + |candidate|)
+    assert approx_eq(normalize_lower_is_better(100.0, 50.0), 0.3333333333333333, 1e-12)
+    assert approx_eq(normalize_lower_is_better(50.0, 100.0), -0.3333333333333333, 1e-12)
+    assert approx_eq(normalize_lower_is_better(100.0, 10.0), 90.0 / 110.0, 1e-12)
+    assert approx_eq(normalize_lower_is_better(10.0, 10.0), 0.0, 1e-12)
+    assert approx_eq(normalize_lower_is_better(100.0, 0.0), 1.0, 1e-12)
+    assert approx_eq(normalize_lower_is_better(0.0, 100.0), -1.0, 1e-12)
+
+    // Clamping bounds
+    let d_hi = normalize_lower_is_better(1000.0, -500.0)
+    let d_lo = normalize_lower_is_better(-500.0, 1000.0)
+    assert d_hi <= 1.0 && d_hi >= -1.0
+    assert d_lo <= 1.0 && d_lo >= -1.0
+}
+
+// ============================================================================
+// 3. Oracle Decisions: PROMOTE, HOLD, REJECT
+// ============================================================================
+
+test "decision_to_str maps all variants" {
+    assert decision_to_str(OracleDecision.Promote) == "PROMOTE"
+    assert decision_to_str(OracleDecision.Hold) == "HOLD"
+    assert decision_to_str(OracleDecision.Reject) == "REJECT"
+}
+
+test "evaluate_oracle PROMOTE on clear latency and RSS improvement" {
+    let receipts = make_repeated_receipts(15u64, 100.0, 50.0, 200.0, 100.0, true, true, true)
+    let cfg = default_oracle_config()
+    let v = evaluate_oracle(receipts, cfg)
+    assert v.decision == OracleDecision.Promote
+    assert v.samples == 15u64
+    assert v.combined_e_value >= 20.0
+    assert approx_eq(v.e_value_latency, 22.2258696332579, 1e-6)
+    assert approx_eq(v.e_value_rss, 22.2258696332579, 1e-6)
+    assert approx_eq(v.combined_e_value, 22.2258696332579, 1e-6)
+    assert approx_eq(v.e_regress_latency, 1.0, 1e-12)
+    assert approx_eq(v.e_regress_rss, 1.0, 1e-12)
+    assert v.pareto_dominates
+    assert v.zero_regression_ok
+    assert v.parity_failures == 0u64
+    assert v.correctness_regressions == 0u64
+    assert v.verdict_json.contains("\"decision\":\"PROMOTE\"")
+}
+
+test "evaluate_oracle HOLD on empty receipts" {
+    let receipts: Vec<PairedReceipt> = []
+    let cfg = default_oracle_config()
+    let v = evaluate_oracle(receipts, cfg)
+    assert v.decision == OracleDecision.Hold
+    assert v.samples == 0u64
+    assert v.parity_failures == 0u64
+    assert v.correctness_regressions == 0u64
+    assert v.verdict_json.contains("\"decision\":\"HOLD\"")
+}
+
+test "evaluate_oracle HOLD when samples below min_samples with zero regressions" {
+    let receipts = make_repeated_receipts(3u64, 100.0, 10.0, 200.0, 20.0, true, true, true)
+    let cfg = OracleConfig {
+        evalue_promote_threshold: 20.0,
+        alpha: 0.05,
+        min_samples: 10u64,
+        require_strict_pareto: true,
+        require_zero_regression: true,
+    }
+    let v = evaluate_oracle(receipts, cfg)
+    assert v.decision == OracleDecision.Hold
+    assert v.samples == 3u64
+    assert v.parity_failures == 0u64
+    assert v.correctness_regressions == 0u64
+}
+
+test "evaluate_oracle HOLD on small positive improvement below threshold" {
+    let receipts = make_repeated_receipts(5u64, 100.0, 90.0, 200.0, 180.0, true, true, true)
+    let cfg = default_oracle_config()
+    let v = evaluate_oracle(receipts, cfg)
+    assert v.decision == OracleDecision.Hold
+    assert v.samples == 5u64
+    assert v.combined_e_value >= 1.0
+    assert v.combined_e_value < 20.0
+    assert v.parity_failures == 0u64
+    assert v.correctness_regressions == 0u64
+}
+
+test "evaluate_oracle unconditional REJECT on single parity failure despite huge speedup" {
+    let receipts = make_repeated_receipts(15u64, 100.0, 10.0, 200.0, 20.0, true, true, true)
+    receipts.push(make_receipt(100.0, 10.0, 200.0, 20.0, true, true, false))
+    let cfg = default_oracle_config()
+    let v = evaluate_oracle(receipts, cfg)
+    assert v.decision == OracleDecision.Reject
+    assert v.parity_failures == 1u64
+    assert v.combined_e_value > 1000.0
+    assert !v.zero_regression_ok
+    assert v.verdict_json.contains("\"decision\":\"REJECT\"")
+}
+
+test "evaluate_oracle unconditional REJECT on single correctness regression" {
+    let receipts = make_repeated_receipts(15u64, 100.0, 10.0, 200.0, 20.0, true, true, true)
+    receipts.push(make_receipt(100.0, 10.0, 200.0, 20.0, true, false, true))
+    let cfg = default_oracle_config()
+    let v = evaluate_oracle(receipts, cfg)
+    assert v.decision == OracleDecision.Reject
+    assert v.correctness_regressions == 1u64
+    assert !v.zero_regression_ok
+}
+
+test "evaluate_oracle unconditional REJECT on proven latency regression" {
+    let receipts = make_repeated_receipts(15u64, 50.0, 100.0, 200.0, 100.0, true, true, true)
+    let cfg = default_oracle_config()
+    let v = evaluate_oracle(receipts, cfg)
+    assert v.decision == OracleDecision.Reject
+    assert v.e_regress_latency >= 20.0
+    assert !v.zero_regression_ok
+}
+
+test "evaluate_oracle unconditional REJECT on proven RSS regression" {
+    let receipts = make_repeated_receipts(15u64, 100.0, 50.0, 100.0, 200.0, true, true, true)
+    let cfg = default_oracle_config()
+    let v = evaluate_oracle(receipts, cfg)
+    assert v.decision == OracleDecision.Reject
+    assert v.e_regress_rss >= 20.0
+    assert !v.zero_regression_ok
+}
+
+test "evaluate_oracle REJECT on Pareto-dominated candidate" {
+    let receipts = make_repeated_receipts(5u64, 50.0, 100.0, 100.0, 200.0, true, true, true)
+    let cfg = default_oracle_config()
+    let v = evaluate_oracle(receipts, cfg)
+    assert v.decision == OracleDecision.Reject
+    assert !v.pareto_dominates
+}
+
+// ============================================================================
+// 4. evaluate_oracle_json Round-Trip & Fail-Closed Tests
+// ============================================================================
+
+test "evaluate_oracle_json valid PROMOTE with JSON booleans" {
+    provide { std.sys.Random.Fixed } {
+        let item = "{\"latency_baseline_ms\":100.0,\"latency_candidate_ms\":50.0,\"rss_baseline_mb\":200.0,\"rss_candidate_mb\":100.0,\"correctness_baseline\":true,\"correctness_candidate\":true,\"parity_match\":true}"
+        let payload = wrap_receipts_json(repeat_receipt_json(15u64, item))
+        let out = evaluate_oracle_json(payload)
+        assert out.contains("\"decision\":\"PROMOTE\"")
+        assert out.contains("\"samples\":15")
+        assert out.contains("\"parity_failures\":0")
+        assert out.contains("\"correctness_regressions\":0")
+        assert out.contains("\"pareto_dominates\":true")
+        assert out.contains("\"zero_regression_ok\":true")
+        assert out.contains("\"e_value\":")
+        assert out.contains("\"e_value_latency\":")
+        assert out.contains("\"e_value_rss\":")
+        assert out.contains("\"e_regress_latency\":")
+        assert out.contains("\"e_regress_rss\":")
+        assert out.contains("\"reason\":")
+    }
+}
+
+test "evaluate_oracle_json valid HOLD payload" {
+    provide { std.sys.Random.Fixed } {
+        let item = "{\"latency_baseline_ms\":100.0,\"latency_candidate_ms\":90.0,\"rss_baseline_mb\":200.0,\"rss_candidate_mb\":180.0,\"correctness_baseline\":true,\"correctness_candidate\":true,\"parity_match\":true}"
+        let payload = wrap_receipts_json(repeat_receipt_json(3u64, item))
+        let out = evaluate_oracle_json(payload)
+        assert out.contains("\"decision\":\"HOLD\"")
+        assert out.contains("\"samples\":3")
+        assert out.contains("\"parity_failures\":0")
+        assert out.contains("\"correctness_regressions\":0")
+    }
+}
+
+test "evaluate_oracle_json REJECT with 0 and 1 integer booleans" {
+    provide { std.sys.Random.Fixed } {
+        let item = "{\"latency_baseline_ms\":100.0,\"latency_candidate_ms\":10.0,\"rss_baseline_mb\":200.0,\"rss_candidate_mb\":20.0,\"correctness_baseline\":1,\"correctness_candidate\":0,\"parity_match\":0}"
+        let payload = wrap_receipts_json(repeat_receipt_json(1u64, item))
+        let out = evaluate_oracle_json(payload)
+        assert out.contains("\"decision\":\"REJECT\"")
+        assert out.contains("\"parity_failures\":1")
+        assert out.contains("\"correctness_regressions\":1")
+        assert out.contains("\"zero_regression_ok\":false")
+    }
+}
+
+test "evaluate_oracle_json malformed inputs fail closed to REJECT" {
+    provide { std.sys.Random.Fixed } {
+        let bad_inputs: Vec<str> = [
+            "",
+            "{not valid json",
+            "{}",
+            "{\"receipts\":\"oops\"}",
+            "{\"receipts\":[{\"latency_baseline_ms\":100.0,\"latency_candidate_ms\":50.0,\"rss_baseline_mb\":200.0,\"rss_candidate_mb\":100.0,\"correctness_baseline\":true,\"correctness_candidate\":true,\"parity_match\":2}]}",
+            "{\"receipts\":[]} trailing",
+        ]
+        loop (i: u64 = 0u64) {
+            if i >= bad_inputs.len() {
+                break
+            }
+            let out = evaluate_oracle_json(bad_inputs[i])
+            assert out.contains("\"decision\":\"REJECT\"")
+            continue(i + 1u64)
+        }
+    }
+}
+
+test "evaluate_oracle_json invalid config fails closed to REJECT" {
+    provide { std.sys.Random.Fixed } {
+        let bad_cfgs: Vec<str> = [
+            "{\"receipts\":[],\"config\":{\"evalue_promote_threshold\":-5.0}}",
+            "{\"receipts\":[],\"config\":{\"alpha\":1.5}}",
+            "{\"receipts\":[],\"config\":{\"alpha\":0.0}}",
+            "{\"receipts\":[],\"config\":{\"evalue_promote_threshold\":0.0}}",
+        ]
+        loop (i: u64 = 0u64) {
+            if i >= bad_cfgs.len() {
+                break
+            }
+            let out = evaluate_oracle_json(bad_cfgs[i])
+            assert out.contains("\"decision\":\"REJECT\"")
+            continue(i + 1u64)
+        }
+    }
+}

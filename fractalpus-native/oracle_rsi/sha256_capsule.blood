@@ -1,0 +1,836 @@
+namespace oracle_rsi
+
+// Pure-Blood FIPS-180-4 SHA-256, deterministic canonical JSON serializer,
+// and ProofCarryingCapsule digest + Merkle inclusion verifier.
+// Uses std.SecureMap (with std.sys.Random.Fixed) for all untrusted JSON object lookups.
+
+priv fn sha256_k(i: u64) -> u32 {
+    match i {
+        0 => 0x428a2f98u32,
+        1 => 0x71374491u32,
+        2 => 0xb5c0fbcfu32,
+        3 => 0xe9b5dba5u32,
+        4 => 0x3956c25bu32,
+        5 => 0x59f111f1u32,
+        6 => 0x923f82a4u32,
+        7 => 0xab1c5ed5u32,
+        8 => 0xd807aa98u32,
+        9 => 0x12835b01u32,
+        10 => 0x243185beu32,
+        11 => 0x550c7dc3u32,
+        12 => 0x72be5d74u32,
+        13 => 0x80deb1feu32,
+        14 => 0x9bdc06a7u32,
+        15 => 0xc19bf174u32,
+        16 => 0xe49b69c1u32,
+        17 => 0xefbe4786u32,
+        18 => 0x0fc19dc6u32,
+        19 => 0x240ca1ccu32,
+        20 => 0x2de92c6fu32,
+        21 => 0x4a7484aau32,
+        22 => 0x5cb0a9dcu32,
+        23 => 0x76f988dau32,
+        24 => 0x983e5152u32,
+        25 => 0xa831c66du32,
+        26 => 0xb00327c8u32,
+        27 => 0xbf597fc7u32,
+        28 => 0xc6e00bf3u32,
+        29 => 0xd5a79147u32,
+        30 => 0x06ca6351u32,
+        31 => 0x14292967u32,
+        32 => 0x27b70a85u32,
+        33 => 0x2e1b2138u32,
+        34 => 0x4d2c6dfcu32,
+        35 => 0x53380d13u32,
+        36 => 0x650a7354u32,
+        37 => 0x766a0abbu32,
+        38 => 0x81c2c92eu32,
+        39 => 0x92722c85u32,
+        40 => 0xa2bfe8a1u32,
+        41 => 0xa81a664bu32,
+        42 => 0xc24b8b70u32,
+        43 => 0xc76c51a3u32,
+        44 => 0xd192e819u32,
+        45 => 0xd6990624u32,
+        46 => 0xf40e3585u32,
+        47 => 0x106aa070u32,
+        48 => 0x19a4c116u32,
+        49 => 0x1e376c08u32,
+        50 => 0x2748774cu32,
+        51 => 0x34b0bcb5u32,
+        52 => 0x391c0cb3u32,
+        53 => 0x4ed8aa4au32,
+        54 => 0x5b9cca4fu32,
+        55 => 0x682e6ff3u32,
+        56 => 0x748f82eeu32,
+        57 => 0x78a5636fu32,
+        58 => 0x84c87814u32,
+        59 => 0x8cc70208u32,
+        60 => 0x90befffau32,
+        61 => 0xa4506cebu32,
+        62 => 0xbef9a3f7u32,
+        _ => 0xc67178f2u32,
+    }
+}
+
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+priv fn sha256_big_s0(x: u32) -> u32 {
+    rotr32(x, 2u32) ^ rotr32(x, 13u32) ^ rotr32(x, 22u32)
+}
+
+priv fn sha256_big_s1(x: u32) -> u32 {
+    rotr32(x, 6u32) ^ rotr32(x, 11u32) ^ rotr32(x, 25u32)
+}
+
+@overflow(wrap)
+priv fn sha256_small_s0(x: u32) -> u32 {
+    rotr32(x, 7u32) ^ rotr32(x, 18u32) ^ (x >> 3u32)
+}
+
+@overflow(wrap)
+priv fn sha256_small_s1(x: u32) -> u32 {
+    rotr32(x, 17u32) ^ rotr32(x, 19u32) ^ (x >> 10u32)
+}
+
+@overflow(wrap)
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+@overflow(wrap)
+priv fn sha256_compress_block(block: [u8], off: u64, mut h: Vec<u32>) {
+    let w: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
+    loop (i: u64 = 0u64) {
+        if i >= 16u64 {
+            break
+        }
+        w[i] = read_u32_be(block, off + i * 4u64)
+        continue(i + 1u64)
+    }
+    loop (i: u64 = 16u64) {
+        if i >= 64u64 {
+            break
+        }
+        let s0 = sha256_small_s0(w[i - 15u64])
+        let s1 = sha256_small_s1(w[i - 2u64])
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        continue(i + 1u64)
+    }
+
+    let a: u32 = h[0]
+    let b: u32 = h[1]
+    let c: u32 = h[2]
+    let d: u32 = h[3]
+    let e: u32 = h[4]
+    let f: u32 = h[5]
+    let g: u32 = h[6]
+    let hh: u32 = h[7]
+
+    loop (i: u64 = 0u64) {
+        if i >= 64u64 {
+            break
+        }
+        let s1 = sha256_big_s1(e)
+        let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+        let temp1 = hh + s1 + ch + sha256_k(i) + w[i]
+        let s0 = sha256_big_s0(a)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0 + maj
+
+        hh = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+        continue(i + 1u64)
+    }
+
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+/// Compute the raw 32-byte FIPS-180-4 SHA-256 digest of `data`.
+pub fn sha256_bytes(data: [u8]) -> Vec<u8> {
+    let h: Vec<u32> = [
+        0x6a09e667u32,
+        0xbb67ae85u32,
+        0x3c6ef372u32,
+        0xa54ff53au32,
+        0x510e527fu32,
+        0x9b05688cu32,
+        0x1f83d9abu32,
+        0x5be0cd19u32,
+    ]
+    let msg_len = data.len()
+    let bit_len = msg_len * 8u64
+
+    let padded = std.bytes.Bytes.with_capacity(msg_len + 72u64)
+    padded.push_bytes(data)
+    padded.push_byte(0x80u8)
+    loop () {
+        if (padded.len() % 64u64) == 56u64 {
+            break
+        }
+        padded.push_byte(0u8)
+    }
+    padded.push_u64_be(bit_len)
+
+    let pv = padded.view_of()
+    let total = pv.len()
+    loop (off: u64 = 0u64) {
+        if off >= total {
+            break
+        }
+        sha256_compress_block(pv, off, mut h)
+        continue(off + 64u64)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    loop (i: u64 = 0u64) {
+        if i >= 8u64 {
+            break
+        }
+        out.push_u32_be(h[i])
+        continue(i + 1u64)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn hex_encode_lower(data: [u8]) -> str {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n * 2u64)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = data[i]
+        out.push_byte(hex_nibble_lower((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble_lower(b & 0x0fu8))
+        continue(i + 1u64)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else {
+        .None
+    }
+}
+
+priv fn hex_decode_hash64(s: str) -> Option<Vec<u8>> {
+    if s.len() != 64u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    loop (i: u64 = 0u64) {
+        if i >= 64u64 {
+            break
+        }
+        let .Some(hi) = hex_digit_val(s.byte(i)) else { return .None }
+        let .Some(lo) = hex_digit_val(s.byte(i + 1u64)) else { return .None }
+        out.push_byte((hi << 4u8) | lo)
+        continue(i + 2u64)
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn normalize_hash64_lower(s: str) -> Option<str> {
+    if s.len() != 64u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    loop (i: u64 = 0u64) {
+        if i >= 64u64 {
+            break
+        }
+        let .Some(v) = hex_digit_val(s.byte(i)) else { return .None }
+        out.push_byte(hex_nibble_lower(v))
+        continue(i + 1u64)
+    }
+    (try out.to_str()).ok()
+}
+
+/// Compute the 64-character lowercase hexadecimal SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = sha256_bytes(data)
+    hex_encode_lower(digest.view_of())
+}
+
+/// Compute the 64-character lowercase hexadecimal SHA-256 digest of UTF-8 string `s`.
+pub fn sha256_str_hex(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    sha256_hex(raw.view_of())
+}
+
+// =========================================================================
+// Deterministic Canonical JSON (matches Python json.dumps(..., sort_keys=True,
+// separators=(",", ":"), ensure_ascii=True))
+// =========================================================================
+
+priv fn try_new_secure_json_map() -> Option<std.SecureMap<str, std.json.Value>> {
+    provide { std.sys.Random.Fixed } {
+        let r = try std.SecureMap.new<str, std.json.Value>()
+        r.ok()
+    }
+}
+
+priv fn decode_secure_map_or_none(text: str) -> Option<std.SecureMap<str, std.json.Value>> {
+    provide { std.sys.Random.Fixed } {
+        let m = std.json.decode_secure_map<std.json.Value>(text) catch {
+            std.json.Bad { .. } => return .None,
+            std.sys.IoError { .. } => return .None,
+        }
+        .Some(move m)
+    }
+}
+
+priv fn push_u16_hex_escape(mut out: std.bytes.Bytes, cp: u32) {
+    out.push_byte(92u8)
+    out.push_byte(117u8)
+    out.push_byte(hex_nibble_lower(((cp >> 12u32) & 0x0fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((cp >> 8u32) & 0x0fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((cp >> 4u32) & 0x0fu32).to_u8()))
+    out.push_byte(hex_nibble_lower((cp & 0x0fu32).to_u8()))
+}
+
+priv fn push_canonical_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let n = s.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b0 = s.byte(i)
+        if b0 < 0x80u8 {
+            if b0 == 34u8 {
+                out.push_byte(92u8)
+                out.push_byte(34u8)
+            } else if b0 == 92u8 {
+                out.push_byte(92u8)
+                out.push_byte(92u8)
+            } else if b0 == 8u8 {
+                out.push_byte(92u8)
+                out.push_byte(98u8)
+            } else if b0 == 12u8 {
+                out.push_byte(92u8)
+                out.push_byte(102u8)
+            } else if b0 == 10u8 {
+                out.push_byte(92u8)
+                out.push_byte(110u8)
+            } else if b0 == 13u8 {
+                out.push_byte(92u8)
+                out.push_byte(114u8)
+            } else if b0 == 9u8 {
+                out.push_byte(92u8)
+                out.push_byte(116u8)
+            } else if b0 < 0x20u8 {
+                push_u16_hex_escape(mut out, b0.to_u32())
+            } else {
+                out.push_byte(b0)
+            }
+            continue(i + 1u64)
+        } else if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+            push_u16_hex_escape(mut out, cp)
+            continue(i + 2u64)
+        } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            let cp = ((b0 & 0x0fu8).to_u32() << 12u32)
+                | ((b1 & 0x3fu8).to_u32() << 6u32)
+                | (b2 & 0x3fu8).to_u32()
+            push_u16_hex_escape(mut out, cp)
+            continue(i + 3u64)
+        } else if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            let b3 = s.byte(i + 3u64)
+            let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3fu8).to_u32() << 12u32)
+                | ((b2 & 0x3fu8).to_u32() << 6u32)
+                | (b3 & 0x3fu8).to_u32()
+            let u = cp - 0x10000u32
+            let high = 0xd800u32 + (u >> 10u32)
+            let low = 0xdc00u32 + (u & 0x3ffu32)
+            push_u16_hex_escape(mut out, high)
+            push_u16_hex_escape(mut out, low)
+            continue(i + 4u64)
+        } else {
+            push_u16_hex_escape(mut out, 0xfffdu32)
+            continue(i + 1u64)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn utf8_bytes_lt(a: str, b: str) -> bool {
+    let alen = a.len()
+    let blen = b.len()
+    let limit = if alen < blen { alen } else { blen }
+    loop (i: u64 = 0u64) {
+        if i >= limit {
+            break
+        }
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+        continue(i + 1u64)
+    }
+    alen < blen
+}
+
+priv fn sort_str_vec_utf8(mut xs: Vec<str>) {
+    let n = xs.len()
+    loop (i: u64 = 1u64) {
+        if i >= n {
+            break
+        }
+        loop (j: u64 = i) {
+            if j == 0u64 {
+                break
+            }
+            if utf8_bytes_lt(xs[j], xs[j - 1u64]) {
+                let tmp = xs[j].clone()
+                xs[j] = xs[j - 1u64].clone()
+                xs[j - 1u64] = tmp
+                continue(j - 1u64)
+            }
+            break
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn write_canonical_object_map(
+    mut out: std.bytes.Bytes,
+    m: std.SecureMap<str, std.json.Value>,
+    skip_capsule_meta: bool,
+) {
+    let ks_view = m.keys_view()
+    let sorted: Vec<str> = []
+    for k in ks_view {
+        if skip_capsule_meta && (k == "capsule_id" || k == "signature") {
+            continue
+        }
+        sorted.push(k.clone())
+    }
+    sort_str_vec_utf8(mut sorted)
+    out.push_byte(123u8)
+    let first = true
+    for k in sorted {
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        push_canonical_str(mut out, k)
+        out.push_byte(58u8)
+        if m.get_view_str(k) is .Some(v) {
+            write_canonical_value(mut out, v)
+        } else {
+            out.push_str("null")
+        }
+    }
+    out.push_byte(125u8)
+}
+
+priv fn write_canonical_value(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => {
+            if value { out.push_str("true") } else { out.push_str("false") }
+        }
+        .Number { value } => out.push_str(value.text),
+        .Str { value } => push_canonical_str(mut out, value),
+        .List { items } => {
+            out.push_byte(91u8)
+            let n = items.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break
+                }
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                write_canonical_value(mut out, items.get(i))
+                continue(i + 1u64)
+            }
+            out.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            if try_new_secure_json_map() is .Some(m) {
+                let n = keys.len()
+                loop (i: u64 = 0u64) {
+                    if i >= n {
+                        break
+                    }
+                    m.insert(keys.get(i).clone(), values.get(i).clone())
+                    continue(i + 1u64)
+                }
+                write_canonical_object_map(mut out, m, false)
+            } else {
+                out.push_str("{}")
+            }
+        }
+    }
+}
+
+/// Serialize a `std.json.Value` into deterministic canonical JSON matching
+/// Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`.
+pub fn canonical_json_value(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    write_canonical_value(mut out, v)
+    out.to_str() ?? ""
+}
+
+/// Parse `input_json` and return its deterministic canonical JSON representation.
+pub fn canonical_json(input_json: str) -> str fails { std.json.Bad } {
+    let v = std.json.decode<std.json.Value>(input_json)?
+    canonical_json_value(v)
+}
+
+// =========================================================================
+// ProofCarryingCapsule Digest & Merkle Inclusion/Tamper Verifier
+// =========================================================================
+
+priv fn strip_utf8_bom_capsule(s: str) -> str {
+    if s.len() >= 3u64 && s.byte(0u64) == 239u8 && s.byte(1u64) == 187u8 && s.byte(2u64) == 191u8 {
+        let tail: view str = s[3u64..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn secure_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    match v.as_str_view() {
+        .Some(sv) => .Some(sv.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn object_value_to_secure_map(v: std.json.Value) -> Option<std.SecureMap<str, std.json.Value>> {
+    match v {
+        .Object { keys, values } => {
+            let .Some(m) = try_new_secure_json_map() else { return .None }
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break
+                }
+                m.insert(keys.get(i).clone(), values.get(i).clone())
+                continue(i + 1u64)
+            }
+            .Some(move m)
+        }
+        _ => .None,
+    }
+}
+
+priv fn push_prefixed_hash(prefix: u8, payload: [u8]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(1u64 + payload.len())
+    buf.push_byte(prefix)
+    buf.push_bytes(payload)
+    sha256_hex(buf.view_of())
+}
+
+priv fn merkle_hash_leaf(leaf_bytes: [u8], mode: str) -> Option<str> {
+    if mode == "rfc6962" {
+        .Some(push_prefixed_hash(0x00u8, leaf_bytes))
+    } else if mode == "colon" || mode == "raw" {
+        .Some(sha256_hex(leaf_bytes))
+    } else {
+        .None
+    }
+}
+
+priv fn merkle_hash_node(left_hex: str, right_hex: str, mode: str) -> Option<str> {
+    if mode == "rfc6962" {
+        let .Some(lb) = hex_decode_hash64(left_hex) else { return .None }
+        let .Some(rb) = hex_decode_hash64(right_hex) else { return .None }
+        let buf = std.bytes.Bytes.with_capacity(65u64)
+        buf.push_byte(0x01u8)
+        buf.push_bytes(lb.view_of())
+        buf.push_bytes(rb.view_of())
+        .Some(sha256_hex(buf.view_of()))
+    } else if mode == "colon" {
+        let buf = std.bytes.Bytes.with_capacity(129u64)
+        buf.push_str(left_hex)
+        buf.push_byte(58u8)
+        buf.push_str(right_hex)
+        .Some(sha256_hex(buf.view_of()))
+    } else if mode == "raw" {
+        let buf = std.bytes.Bytes.with_capacity(128u64)
+        buf.push_str(left_hex)
+        buf.push_str(right_hex)
+        .Some(sha256_hex(buf.view_of()))
+    } else {
+        .None
+    }
+}
+
+priv fn is_valid_merkle_mode(mode: str) -> bool {
+    mode == "rfc6962" || mode == "colon" || mode == "raw"
+}
+
+priv fn verify_merkle_proof_map(mp: std.SecureMap<str, std.json.Value>) -> Option<str> {
+    // Returns .None on success, or .Some(reason) on failure.
+    let mode = match secure_map_get_str(mp, "merkle_mode") {
+        .Some(s) => s,
+        .None => {
+            if mp.contains_str("merkle_mode") {
+                return .Some("invalid_merkle_mode")
+            }
+            "rfc6962"
+        }
+    }
+    if !is_valid_merkle_mode(mode) {
+        return .Some("unknown_merkle_mode")
+    }
+
+    let .Some(raw_root) = secure_map_get_str(mp, "merkle_root") else {
+        return .Some("missing_merkle_root")
+    }
+    let .Some(expected_root) = normalize_hash64_lower(raw_root) else {
+        return .Some("invalid_merkle_root_hex")
+    }
+
+    let cur_hex: str = if mp.contains_str("leaf_hash") {
+        let .Some(raw_leaf) = secure_map_get_str(mp, "leaf_hash") else {
+            return .Some("invalid_leaf_hash")
+        }
+        let .Some(norm_leaf) = normalize_hash64_lower(raw_leaf) else {
+            return .Some("invalid_leaf_hash_hex")
+        }
+        norm_leaf
+    } else if mp.get_view_str("leaf_payload") is .Some(lp_val) {
+        let lp_canon = canonical_json_value(lp_val)
+        let lp_bytes = std.bytes.of_str(lp_canon)
+        let .Some(lh) = merkle_hash_leaf(lp_bytes.view_of(), mode) else {
+            return .Some("unknown_merkle_mode")
+        }
+        lh
+    } else {
+        return .Some("missing_merkle_leaf")
+    }
+
+    let .Some(sibs_val) = mp.get_view_str("siblings") else {
+        return .Some("missing_merkle_siblings")
+    }
+    if !sibs_val.is_array() {
+        return .Some("invalid_merkle_siblings")
+    }
+
+    let n = sibs_val.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let .Some(pair) = sibs_val.at_view(i) else {
+            return .Some("invalid_merkle_sibling_entry")
+        }
+        if !pair.is_array() || pair.len() != 2u64 {
+            return .Some("invalid_merkle_sibling_entry")
+        }
+        let .Some(side_v) = pair.at_view(0u64) else {
+            return .Some("invalid_merkle_sibling_side")
+        }
+        let .Some(hash_v) = pair.at_view(1u64) else {
+            return .Some("invalid_merkle_sibling_hex")
+        }
+        let .Some(side_sv) = side_v.as_str_view() else {
+            return .Some("invalid_merkle_sibling_side")
+        }
+        let side = side_sv.to_owned()
+        let .Some(hash_sv) = hash_v.as_str_view() else {
+            return .Some("invalid_merkle_sibling_hex")
+        }
+        let .Some(sib_hex) = normalize_hash64_lower(hash_sv.to_owned()) else {
+            return .Some("invalid_merkle_sibling_hex")
+        }
+        let next_opt = if side == "left" {
+            merkle_hash_node(sib_hex, cur_hex, mode)
+        } else if side == "right" {
+            merkle_hash_node(cur_hex, sib_hex, mode)
+        } else {
+            return .Some("invalid_merkle_sibling_side")
+        }
+        let .Some(next_hex) = next_opt else {
+            return .Some("merkle_hash_failed")
+        }
+        cur_hex = next_hex
+        continue(i + 1u64)
+    }
+
+    if cur_hex != expected_root {
+        return .Some("merkle_root_mismatch")
+    }
+    .None
+}
+
+priv fn push_kv_bool(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    push_canonical_str(mut out, key)
+    out.push_byte(58u8)
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    push_canonical_str(mut out, key)
+    out.push_byte(58u8)
+    push_canonical_str(mut out, val)
+}
+
+priv fn format_verify_result(
+    ok: bool,
+    computed_id: str,
+    expected_id: str,
+    digest_valid: bool,
+    merkle_valid: bool,
+    reject_reason: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    push_kv_bool(mut out, true, "ok", ok)
+    push_kv_str(mut out, false, "status", if ok { "ACCEPTED" } else { "REJECTED" })
+    push_kv_str(mut out, false, "computed_capsule_id", computed_id)
+    push_kv_str(mut out, false, "expected_capsule_id", expected_id)
+    push_kv_bool(mut out, false, "capsule_digest_valid", digest_valid)
+    push_kv_bool(mut out, false, "merkle_valid", merkle_valid)
+    push_kv_str(mut out, false, "reject_reason", reject_reason)
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":false,\"status\":\"REJECTED\",\"computed_capsule_id\":\"\",\"expected_capsule_id\":\"\",\"capsule_digest_valid\":false,\"merkle_valid\":false,\"reject_reason\":\"format_error\"}"
+}
+
+priv fn compute_capsule_id_from_map(cap_map: std.SecureMap<str, std.json.Value>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    write_canonical_object_map(mut out, cap_map, true)
+    let digest = sha256_hex(out.view_of())
+    let res = std.bytes.Bytes.with_capacity(71u64)
+    res.push_str("sha256:")
+    res.push_str(digest)
+    res.to_str() ?? ""
+}
+
+priv fn verify_capsule_with_maps(
+    cap_map: std.SecureMap<str, std.json.Value>,
+    wrapper_expected_id: str,
+    wrapper_mp_opt: Option<view std.json.Value>,
+) -> str {
+    let cap_expected_id = secure_map_get_str(cap_map, "capsule_id") ?? ""
+    let expected_id = if !wrapper_expected_id.is_empty() {
+        wrapper_expected_id.clone()
+    } else {
+        cap_expected_id.clone()
+    }
+
+    let computed_id = compute_capsule_id_from_map(cap_map)
+    if expected_id.is_empty() {
+        return format_verify_result(false, computed_id, "", false, false, "missing_expected_capsule_id")
+    }
+
+    let ids_consistent = cap_expected_id.is_empty() || cap_expected_id == computed_id
+    let digest_valid = (computed_id == expected_id) && ids_consistent
+
+    // Locate optional merkle_proof (wrapper overrides capsule).
+    let has_mp = false
+    let mp_map_opt: Option<std.SecureMap<str, std.json.Value>> = .None
+    if wrapper_mp_opt is .Some(wv) {
+        if !wv.is_null() {
+            has_mp = true
+            mp_map_opt = object_value_to_secure_map(wv)
+        }
+    } else if cap_map.get_view_str("merkle_proof") is .Some(cv) {
+        if !cv.is_null() {
+            has_mp = true
+            mp_map_opt = object_value_to_secure_map(cv)
+        }
+    }
+
+    let merkle_valid = false
+    let merkle_reason = ""
+    if !has_mp {
+        merkle_valid = digest_valid
+    } else {
+        match move mp_map_opt {
+            .Some(mp_map) => {
+                match verify_merkle_proof_map(mp_map) {
+                    .None => { merkle_valid = true }
+                    .Some(r) => {
+                        merkle_valid = false
+                        merkle_reason = r
+                    }
+                }
+            }
+            .None => {
+                merkle_valid = false
+                merkle_reason = "invalid_merkle_proof_object"
+            }
+        }
+    }
+
+    if !digest_valid {
+        return format_verify_result(false, computed_id, expected_id, false, merkle_valid, "capsule_digest_mismatch")
+    }
+    if !merkle_valid {
+        return format_verify_result(false, computed_id, expected_id, true, false, merkle_reason)
+    }
+    format_verify_result(true, computed_id, expected_id, true, true, "")
+}
+
+/// Verify a ProofCarryingCapsule JSON object (raw or wrapped with
+/// `expected_capsule_id` / `merkle_proof`) and return a compact JSON receipt.
+pub fn verify_capsule_json(input_json: str) -> str {
+    let no_bom = strip_utf8_bom_capsule(input_json)
+    let cleaned = no_bom.trim()
+    let .Some(root) = decode_secure_map_or_none(cleaned) else {
+        return format_verify_result(false, "", "", false, false, "invalid_json_or_not_object")
+    }
+
+    if root.contains_str("capsule") {
+        let .Some(cv) = root.get_view_str("capsule") else {
+            return format_verify_result(false, "", "", false, false, "invalid_capsule_object")
+        }
+        let .Some(cap_map) = object_value_to_secure_map(cv) else {
+            return format_verify_result(false, "", "", false, false, "invalid_capsule_object")
+        }
+        let wrapper_expected_id = secure_map_get_str(root, "expected_capsule_id") ?? ""
+        verify_capsule_with_maps(cap_map, wrapper_expected_id, root.get_view_str("merkle_proof"))
+    } else {
+        verify_capsule_with_maps(root, "", .None)
+    }
+}

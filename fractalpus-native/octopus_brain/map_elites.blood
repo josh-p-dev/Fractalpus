@@ -1,0 +1,852 @@
+/// Quality-Diversity MAP-Elites 4D stepping-stone archive (pure `needs {}`).
+///
+/// Mirrors `fractalpus/map_elites/archive.py`:
+/// - 4D normalized behavioral descriptor `(speed, cost, simplicity, generality)` in `[0.0, 1.0]`
+/// - HashDoS-safe `std.SecureMap` storage keyed by canonical cell coordinate string
+/// - Deterministic SplitMix64 PRNG for parent selection and bounded descriptor mutation
+/// - Zero `std.Unsafe`, zero unaudited crypto (only `std.crypto.SipKey` for `std.SecureMap`)
+/// - Canonical JSON export and batch JSONL runner for CLI/FFI parity
+namespace fractalpus_octopus_brain;
+
+const ME_SCHEMA_VERSION: str = "fractalpus.map_elites.archive.v1"
+const ME_FITNESS_TIE_EPS: f64 = 1e-12
+const ME_SIP_SEED_LO: u64 = 0x4d41_5045_4c49_5401u64
+const ME_SIP_SEED_HI: u64 = 0x5345_4355_5245_4d01u64
+const ME_SEL_SEED_LO: u64 = 0x4d41_5045_4c49_5402u64
+const ME_SEL_SEED_HI: u64 = 0x5345_4c43_4f55_4e02u64
+
+// ---------------------------------------------------------------------------
+// Public Types
+// ---------------------------------------------------------------------------
+
+/// 4D behavioral descriptor normalized to `[0.0, 1.0]` per axis.
+@derive(Copy)
+pub struct BehavioralDescriptor {
+    pub speed: f64,
+    pub cost: f64,
+    pub simplicity: f64,
+    pub generality: f64,
+}
+
+/// Discrete 4D bin coordinates inside the MAP-Elites grid.
+@derive(Copy, Eq, Show)
+pub struct CellCoord {
+    pub d0: u64,
+    pub d1: u64,
+    pub d2: u64,
+    pub d3: u64,
+}
+
+/// Stepping-stone candidate stored in a MAP-Elites niche cell.
+pub struct EliteEntry {
+    pub candidate_id: str,
+    pub payload_ref: str,
+    pub fitness: f64,
+    pub descriptor: BehavioralDescriptor,
+    pub parent_id: str,
+    pub generation: u64,
+    pub mutation_operator: str,
+    pub visit_count: u64,
+}
+
+/// Outcome returned by `archive_insert`.
+pub struct InsertOutcome {
+    pub accepted: bool,
+    pub cell_key: str,
+    pub displaced_id: str,
+    pub reason: str,
+}
+
+/// Result of deterministic bounded descriptor mutation.
+pub struct MutatedDescriptor {
+    pub descriptor: BehavioralDescriptor,
+    pub operator_tag: str,
+}
+
+/// 4D Quality-Diversity MAP-Elites stepping-stone archive.
+pub struct MapElitesArchive {
+    pub b0: u64,
+    pub b1: u64,
+    pub b2: u64,
+    pub b3: u64,
+    pub total_insertions: u64,
+    pub total_displacements: u64,
+    pub rng_state: u64,
+    priv cells: std.SecureMap<str, EliteEntry>,
+    priv selection_counts: std.SecureMap<str, u64>,
+    priv cell_keys: Vec<str>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers (all prefixed `me_`)
+// ---------------------------------------------------------------------------
+
+/// Constructs a HashDoS-resistant `std.SecureMap<str, V>` seeded from two `u64` words.
+priv fn me_new_secure_map<V>(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, V> {
+    let key_bytes: [u8; 16] = [
+        (seed_lo & 0xffu64).to_u8(),
+        ((seed_lo >> 8) & 0xffu64).to_u8(),
+        ((seed_lo >> 16) & 0xffu64).to_u8(),
+        ((seed_lo >> 24) & 0xffu64).to_u8(),
+        ((seed_lo >> 32) & 0xffu64).to_u8(),
+        ((seed_lo >> 40) & 0xffu64).to_u8(),
+        ((seed_lo >> 48) & 0xffu64).to_u8(),
+        ((seed_lo >> 56) & 0xffu64).to_u8(),
+        (seed_hi & 0xffu64).to_u8(),
+        ((seed_hi >> 8) & 0xffu64).to_u8(),
+        ((seed_hi >> 16) & 0xffu64).to_u8(),
+        ((seed_hi >> 24) & 0xffu64).to_u8(),
+        ((seed_hi >> 32) & 0xffu64).to_u8(),
+        ((seed_hi >> 40) & 0xffu64).to_u8(),
+        ((seed_hi >> 48) & 0xffu64).to_u8(),
+        ((seed_hi >> 56) & 0xffu64).to_u8(),
+    ]
+    std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+priv fn me_clamp01(v: f64) -> f64 {
+    if v <= 0.0 {
+        0.0
+    } else if v >= 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+priv fn me_clamp_bins(n: u64) -> u64 {
+    if n == 0 { 1 } else { n }
+}
+
+priv fn me_is_valid_desc(desc: BehavioralDescriptor) -> bool {
+    std.f64.is_finite(desc.speed)
+        && std.f64.is_finite(desc.cost)
+        && std.f64.is_finite(desc.simplicity)
+        && std.f64.is_finite(desc.generality)
+}
+
+priv fn me_bin_index(val: f64, n_bins: u64) -> u64 {
+    let clamped: f64 = me_clamp01(val)
+    let scaled: f64 = std.f64.floor(clamped * n_bins.to_f64())
+    let idx: u64 = if scaled <= 0.0 { 0u64 } else { scaled.to_u64() }
+    if idx >= n_bins { n_bins - 1 } else { idx }
+}
+
+/// Deterministic lexicographical byte comparison: returns true if `a > b`.
+priv fn me_str_gt(a: str, b: str) -> bool {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let min_len: u64 = if alen < blen { alen } else { blen }
+    for i in 0..min_len {
+        let ab: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ab != bb {
+            return ab > bb
+        }
+    }
+    alen > blen
+}
+
+/// Deterministic SplitMix64 next-state step (wrapping arithmetic).
+@overflow(wrap)
+priv fn me_splitmix64_step(state: u64) -> (u64, u64) {
+    let next_state: u64 = state + 0x9e37_79b9_7f4a_7c15u64
+    let z0: u64 = next_state
+    let z1: u64 = (z0 ^ (z0 >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    let z2: u64 = (z1 ^ (z1 >> 27)) * 0x94d0_49bb_1331_11ebu64
+    let out: u64 = z2 ^ (z2 >> 31)
+    (next_state, out)
+}
+
+/// Maps a `u64` pseudo-random word uniformly into `[0.0, 1.0)`.
+priv fn me_u64_to_unit_f64(word: u64) -> f64 {
+    let mant: u64 = word >> 11
+    mant.to_f64() / 9007199254740992.0
+}
+
+priv fn me_sort_strings(mut xs: Vec<str>) {
+    let n: u64 = xs.len()
+    if n <= 1 {
+        return
+    }
+    // Simple deterministic insertion sort (archive key sets are small-to-moderate).
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0 {
+            let prev: str = xs[j - 1].clone()
+            let cur: str = xs[j].clone()
+            if me_str_gt(prev, cur) {
+                std.mem.replace(mut xs[j - 1], move cur)
+                std.mem.replace(mut xs[j], move prev)
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+}
+
+priv fn me_entry_clone(e: EliteEntry) -> EliteEntry {
+    EliteEntry {
+        candidate_id: e.candidate_id.clone(),
+        payload_ref: e.payload_ref.clone(),
+        fitness: e.fitness,
+        descriptor: e.descriptor,
+        parent_id: e.parent_id.clone(),
+        generation: e.generation,
+        mutation_operator: e.mutation_operator.clone(),
+        visit_count: e.visit_count,
+    }
+}
+
+priv fn me_local_density(archive: MapElitesArchive, coord: CellCoord) -> u64 {
+    let neighbors: u64 = 0
+    // Axis 0
+    if coord.d0 > 0 {
+        let k: str = cell_coord_to_key(CellCoord { d0: coord.d0 - 1, d1: coord.d1, d2: coord.d2, d3: coord.d3 })
+        if archive.cells.contains_str(k) { neighbors += 1 }
+    }
+    if coord.d0 + 1 < archive.b0 {
+        let k: str = cell_coord_to_key(CellCoord { d0: coord.d0 + 1, d1: coord.d1, d2: coord.d2, d3: coord.d3 })
+        if archive.cells.contains_str(k) { neighbors += 1 }
+    }
+    // Axis 1
+    if coord.d1 > 0 {
+        let k: str = cell_coord_to_key(CellCoord { d0: coord.d0, d1: coord.d1 - 1, d2: coord.d2, d3: coord.d3 })
+        if archive.cells.contains_str(k) { neighbors += 1 }
+    }
+    if coord.d1 + 1 < archive.b1 {
+        let k: str = cell_coord_to_key(CellCoord { d0: coord.d0, d1: coord.d1 + 1, d2: coord.d2, d3: coord.d3 })
+        if archive.cells.contains_str(k) { neighbors += 1 }
+    }
+    // Axis 2
+    if coord.d2 > 0 {
+        let k: str = cell_coord_to_key(CellCoord { d0: coord.d0, d1: coord.d1, d2: coord.d2 - 1, d3: coord.d3 })
+        if archive.cells.contains_str(k) { neighbors += 1 }
+    }
+    if coord.d2 + 1 < archive.b2 {
+        let k: str = cell_coord_to_key(CellCoord { d0: coord.d0, d1: coord.d1, d2: coord.d2 + 1, d3: coord.d3 })
+        if archive.cells.contains_str(k) { neighbors += 1 }
+    }
+    // Axis 3
+    if coord.d3 > 0 {
+        let k: str = cell_coord_to_key(CellCoord { d0: coord.d0, d1: coord.d1, d2: coord.d2, d3: coord.d3 - 1 })
+        if archive.cells.contains_str(k) { neighbors += 1 }
+    }
+    if coord.d3 + 1 < archive.b3 {
+        let k: str = cell_coord_to_key(CellCoord { d0: coord.d0, d1: coord.d1, d2: coord.d2, d3: coord.d3 + 1 })
+        if archive.cells.contains_str(k) { neighbors += 1 }
+    }
+    neighbors
+}
+
+priv fn me_push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    for c in s.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c < 0x20u32 {
+            out.push("\\u00")
+            std.text.push_hex_u64(mut out, c.to_u64(), 2)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("\"")
+}
+
+priv fn me_push_json_f64(mut out: str, v: f64) {
+    if !std.f64.is_finite(v) {
+        out.push("null")
+    } else {
+        std.text.push_f64_shortest(mut out, v)
+    }
+}
+
+priv fn me_push_entry_json(mut out: str, e: EliteEntry, cell_key: str) {
+    out.push("{\"candidate_id\":")
+    me_push_json_str(mut out, e.candidate_id)
+    out.push(",\"cell_key\":")
+    me_push_json_str(mut out, cell_key)
+    out.push(",\"payload_ref\":")
+    me_push_json_str(mut out, e.payload_ref)
+    out.push(",\"fitness\":")
+    me_push_json_f64(mut out, e.fitness)
+    out.push(",\"descriptor\":{\"speed\":")
+    me_push_json_f64(mut out, e.descriptor.speed)
+    out.push(",\"cost\":")
+    me_push_json_f64(mut out, e.descriptor.cost)
+    out.push(",\"simplicity\":")
+    me_push_json_f64(mut out, e.descriptor.simplicity)
+    out.push(",\"generality\":")
+    me_push_json_f64(mut out, e.descriptor.generality)
+    out.push("},\"parent_id\":")
+    if e.parent_id.is_empty() {
+        out.push("null")
+    } else {
+        me_push_json_str(mut out, e.parent_id)
+    }
+    out.push(",\"generation\":")
+    std.text.push_u64(mut out, e.generation)
+    out.push(",\"mutation_operator\":")
+    me_push_json_str(mut out, e.mutation_operator)
+    out.push(",\"visit_count\":")
+    std.text.push_u64(mut out, e.visit_count)
+    out.push("}")
+}
+
+priv fn me_parse_entry_json(line: str) -> Option<EliteEntry> {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let cursor: std.json.Cursor = std.json.Cursor.new(trimmed)
+    let cid: str = try { cursor.str_or("candidate_id", "")? } catch { std.json.Bad { .. } => return .None }
+    if cid.is_empty() {
+        return .None
+    }
+    let payload_ref: str = try { cursor.str_or("payload_ref", cid)? } catch { std.json.Bad { .. } => return .None }
+    let fitness: f64 = try { cursor.f64_or("fitness", std.f64.NAN)? } catch { std.json.Bad { .. } => return .None }
+    if !std.f64.is_finite(fitness) {
+        return .None
+    }
+    let speed: f64 = try { cursor.f64_or("speed", std.f64.NAN)? } catch { std.json.Bad { .. } => return .None }
+    let cost: f64 = try { cursor.f64_or("cost", std.f64.NAN)? } catch { std.json.Bad { .. } => return .None }
+    let simplicity: f64 = try { cursor.f64_or("simplicity", std.f64.NAN)? } catch { std.json.Bad { .. } => return .None }
+    let generality: f64 = try { cursor.f64_or("generality", std.f64.NAN)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(desc) = descriptor_new(speed, cost, simplicity, generality) else {
+        return .None
+    }
+    let parent_id: str = try { cursor.opt_str("parent_id")? ?? "" } catch { std.json.Bad { .. } => return .None }
+    let generation: u64 = try { cursor.u64_or("generation", 0)? } catch { std.json.Bad { .. } => 0 }
+    let mutation_op: str = try { cursor.str_or("mutation_operator", "seed")? } catch { std.json.Bad { .. } => "seed" }
+    .Some(EliteEntry {
+        candidate_id: cid,
+        payload_ref: payload_ref,
+        fitness: fitness,
+        descriptor: desc,
+        parent_id: parent_id,
+        generation: generation,
+        mutation_operator: mutation_op,
+        visit_count: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Validates finiteness and clamps all 4 descriptor axes into `[0.0, 1.0]`.
+pub fn descriptor_new(speed: f64, cost: f64, simplicity: f64, generality: f64) -> Option<BehavioralDescriptor> {
+    if !std.f64.is_finite(speed)
+        || !std.f64.is_finite(cost)
+        || !std.f64.is_finite(simplicity)
+        || !std.f64.is_finite(generality)
+    {
+        return .None
+    }
+    .Some(BehavioralDescriptor {
+        speed: me_clamp01(speed),
+        cost: me_clamp01(cost),
+        simplicity: me_clamp01(simplicity),
+        generality: me_clamp01(generality),
+    })
+}
+
+/// 3D convenience helper `(cost, latency, success_rate)` mapping into 4D with `generality = 0.5`.
+///
+/// Maps `speed = 1.0 - clamp01(latency)`, `cost = 1.0 - clamp01(cost)`,
+/// `simplicity = clamp01(success_rate)`, and `generality = 0.5`.
+pub fn descriptor_from_3d(cost: f64, latency: f64, success_rate: f64) -> Option<BehavioralDescriptor> {
+    if !std.f64.is_finite(cost) || !std.f64.is_finite(latency) || !std.f64.is_finite(success_rate) {
+        return .None
+    }
+    descriptor_new(1.0 - me_clamp01(latency), 1.0 - me_clamp01(cost), me_clamp01(success_rate), 0.5)
+}
+
+/// Maps a continuous 4D descriptor into discrete bin indices `(d0, d1, d2, d3)`.
+pub fn descriptor_to_cell(desc: BehavioralDescriptor, b0: u64, b1: u64, b2: u64, b3: u64) -> CellCoord {
+    CellCoord {
+        d0: me_bin_index(desc.speed, me_clamp_bins(b0)),
+        d1: me_bin_index(desc.cost, me_clamp_bins(b1)),
+        d2: me_bin_index(desc.simplicity, me_clamp_bins(b2)),
+        d3: me_bin_index(desc.generality, me_clamp_bins(b3)),
+    }
+}
+
+/// 3D convenience helper returning discrete 4D bin coordinates with `generality = 0.5`.
+pub fn cell_coord_from_3d(cost: f64, latency: f64, success_rate: f64, b0: u64, b1: u64, b2: u64, b3: u64) -> Option<CellCoord> {
+    let .Some(desc) = descriptor_from_3d(cost, latency, success_rate) else {
+        return .None
+    }
+    .Some(descriptor_to_cell(desc, b0, b1, b2, b3))
+}
+
+/// Formats a `CellCoord` as canonical `"d0,d1,d2,d3"`.
+pub fn cell_coord_to_key(coord: CellCoord) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, coord.d0)
+    s.push(",")
+    std.text.push_u64(mut s, coord.d1)
+    s.push(",")
+    std.text.push_u64(mut s, coord.d2)
+    s.push(",")
+    std.text.push_u64(mut s, coord.d3)
+    s
+}
+
+/// Creates a new empty 4D MAP-Elites archive (zero bins are clamped to `1`).
+pub fn archive_new(b0: u64, b1: u64, b2: u64, b3: u64, seed: u64) -> MapElitesArchive {
+    let cb0: u64 = me_clamp_bins(b0)
+    let cb1: u64 = me_clamp_bins(b1)
+    let cb2: u64 = me_clamp_bins(b2)
+    let cb3: u64 = me_clamp_bins(b3)
+    MapElitesArchive {
+        b0: cb0,
+        b1: cb1,
+        b2: cb2,
+        b3: cb3,
+        total_insertions: 0,
+        total_displacements: 0,
+        rng_state: seed,
+        cells: me_new_secure_map<EliteEntry>(ME_SIP_SEED_LO ^ seed, ME_SIP_SEED_HI),
+        selection_counts: me_new_secure_map<u64>(ME_SEL_SEED_LO ^ seed, ME_SEL_SEED_HI),
+        cell_keys: [],
+    }
+}
+
+/// Returns total number of cells in the 4D grid (`b0 * b1 * b2 * b3`).
+pub fn archive_total_cells(archive: MapElitesArchive) -> u64 {
+    archive.b0 * archive.b1 * archive.b2 * archive.b3
+}
+
+/// Returns number of occupied cells in the archive.
+pub fn archive_filled_cells(archive: MapElitesArchive) -> u64 {
+    archive.cells.len()
+}
+
+/// Inserts a candidate into its 4D behavioral niche cell.
+///
+/// Rejects non-finite fitness or descriptors gracefully (`"rejected_invalid"`).
+/// Uses exact `_FITNESS_TIE_EPS = 1e-12` displacement and deterministic
+/// `(generation, candidate_id)` tie-break semantics.
+pub fn archive_insert(mut archive: MapElitesArchive, entry: EliteEntry) -> InsertOutcome {
+    if !std.f64.is_finite(entry.fitness) || !me_is_valid_desc(entry.descriptor) {
+        return InsertOutcome {
+            accepted: false,
+            cell_key: "",
+            displaced_id: "",
+            reason: "rejected_invalid",
+        }
+    }
+    let clamped_desc: BehavioralDescriptor = BehavioralDescriptor {
+        speed: me_clamp01(entry.descriptor.speed),
+        cost: me_clamp01(entry.descriptor.cost),
+        simplicity: me_clamp01(entry.descriptor.simplicity),
+        generality: me_clamp01(entry.descriptor.generality),
+    }
+    let clean_entry: EliteEntry = EliteEntry {
+        candidate_id: entry.candidate_id.clone(),
+        payload_ref: entry.payload_ref.clone(),
+        fitness: entry.fitness,
+        descriptor: clamped_desc,
+        parent_id: entry.parent_id.clone(),
+        generation: entry.generation,
+        mutation_operator: entry.mutation_operator.clone(),
+        visit_count: entry.visit_count,
+    }
+
+    let coord: CellCoord = descriptor_to_cell(clamped_desc, archive.b0, archive.b1, archive.b2, archive.b3)
+    let key: str = cell_coord_to_key(coord)
+    archive.total_insertions += 1
+
+    let incumbent_opt: Option<view EliteEntry> = archive.cells.get_view_str(key)
+    let .Some(incumbent) = incumbent_opt else {
+        archive.cells.insert(key.clone(), move clean_entry)
+        archive.selection_counts.insert(key.clone(), 0)
+        archive.cell_keys.push(key.clone())
+        archive.total_displacements += 1
+        return InsertOutcome {
+            accepted: true,
+            cell_key: key,
+            displaced_id: "",
+            reason: "new_niche",
+        }
+    }
+
+    let diff: f64 = clean_entry.fitness - incumbent.fitness
+    let inc_id: str = incumbent.candidate_id.clone()
+    let inc_gen: u64 = incumbent.generation
+
+    let wins: bool = false
+    let reason: str = "rejected_lower_fitness"
+    if diff > ME_FITNESS_TIE_EPS {
+        wins = true
+        reason = "higher_fitness"
+    } else if std.f64.abs(diff) <= ME_FITNESS_TIE_EPS {
+        if clean_entry.generation > inc_gen
+            || (clean_entry.generation == inc_gen && me_str_gt(clean_entry.candidate_id, inc_id))
+        {
+            wins = true
+            reason = "tie_break_id"
+        }
+    }
+
+    if !wins {
+        return InsertOutcome {
+            accepted: false,
+            cell_key: key,
+            displaced_id: "",
+            reason: "rejected_lower_fitness",
+        }
+    }
+
+    archive.cells.insert(key.clone(), move clean_entry)
+    archive.selection_counts.insert(key.clone(), 0)
+    archive.total_displacements += 1
+    InsertOutcome {
+        accepted: true,
+        cell_key: key,
+        displaced_id: inc_id,
+        reason: reason,
+    }
+}
+
+/// Looks up the elite stored at a canonical cell key (`"d0,d1,d2,d3"`).
+pub fn archive_get_cell(archive: MapElitesArchive, cell_key: str) -> Option<EliteEntry> {
+    let .Some(v) = archive.cells.get_view_str(cell_key) else {
+        return .None
+    }
+    .Some(me_entry_clone(v))
+}
+
+/// Looks up the elite stored at a `CellCoord`.
+pub fn archive_get_coord(archive: MapElitesArchive, coord: CellCoord) -> Option<EliteEntry> {
+    archive_get_cell(archive, cell_coord_to_key(coord))
+}
+
+/// Returns archive coverage ratio (`filled_cells / total_cells`).
+pub fn archive_coverage(archive: MapElitesArchive) -> f64 {
+    let total: u64 = archive_total_cells(archive)
+    if total == 0 {
+        0.0
+    } else {
+        archive_filled_cells(archive).to_f64() / total.to_f64()
+    }
+}
+
+/// Returns QD-score (`sum(fitness)` across all occupied cells).
+pub fn archive_qd_score(archive: MapElitesArchive) -> f64 {
+    let sum: f64 = 0.0
+    let vals: [EliteEntry] = archive.cells.values_view()
+    for i in 0..vals.len() {
+        sum += vals[i].fitness
+    }
+    sum
+}
+
+/// Returns the best elite by highest fitness, tie-broken deterministically by `(generation, candidate_id)`.
+pub fn archive_best_elite(archive: MapElitesArchive) -> Option<EliteEntry> {
+    let n: u64 = archive.cell_keys.len()
+    if n == 0 {
+        return .None
+    }
+    let keys: Vec<str> = archive.cell_keys.clone()
+    me_sort_strings(mut keys)
+    let best: Option<EliteEntry> = .None
+    for i in 0..keys.len() {
+        let .Some(cur) = archive.cells.get_view_str(keys[i]) else {
+            continue
+        }
+        match best {
+            .None => {
+                best = .Some(me_entry_clone(cur))
+            },
+            .Some(prev) => {
+                let diff: f64 = cur.fitness - prev.fitness
+                if diff > ME_FITNESS_TIE_EPS
+                    || (std.f64.abs(diff) <= ME_FITNESS_TIE_EPS
+                        && (cur.generation > prev.generation
+                            || (cur.generation == prev.generation && me_str_gt(cur.candidate_id, prev.candidate_id))))
+                {
+                    best = .Some(me_entry_clone(cur))
+                }
+            },
+        }
+    }
+    best
+}
+
+/// Deterministically selects one parent elite using `strategy` and `seed`.
+///
+/// Supported strategies: `"uniform"`, `"curiosity"`, `"novelty"`, `"elite"`, `"fitness"`.
+/// Updates `visit_count` and selection count on the selected cell.
+pub fn archive_select_parent(mut archive: MapElitesArchive, strategy: str, seed: u64) -> Option<EliteEntry> {
+    let n: u64 = archive.cell_keys.len()
+    if n == 0 {
+        return .None
+    }
+
+    let keys: Vec<str> = archive.cell_keys.clone()
+    me_sort_strings(mut keys)
+
+    let weights: Vec<f64> = []
+    let min_fit: f64 = 0.0
+    let have_min: bool = false
+    if strategy == "elite" || strategy == "fitness" {
+        for i in 0..keys.len() {
+            let .Some(e) = archive.cells.get_view_str(keys[i]) else {
+                continue
+            }
+            if !have_min || e.fitness < min_fit {
+                min_fit = e.fitness
+                have_min = true
+            }
+        }
+    }
+    let shift: f64 = if min_fit <= 0.0 { -min_fit + 1e-3 } else { 0.0 }
+
+    let total_w: f64 = 0.0
+    for i in 0..keys.len() {
+        let key: str = keys[i].clone()
+        let .Some(e) = archive.cells.get_view_str(key) else {
+            weights.push(0.0)
+            continue
+        }
+        let w: f64 = 1.0
+        if strategy == "curiosity" || strategy == "novelty" {
+            let sel_cnt: u64 = archive.selection_counts.get_cloned_str(key) ?? 0u64
+            let coord: CellCoord = descriptor_to_cell(e.descriptor, archive.b0, archive.b1, archive.b2, archive.b3)
+            let density: u64 = me_local_density(archive, coord)
+            w = 1.0 / (1.0 + sel_cnt.to_f64() + 0.5 * density.to_f64())
+        } else if strategy == "elite" || strategy == "fitness" {
+            let shifted: f64 = e.fitness + shift
+            w = if shifted > 1e-6 { shifted } else { 1e-6 }
+        } else {
+            w = 1.0
+        }
+        weights.push(w)
+        total_w += w
+    }
+
+    let (next_state, rand_word) = me_splitmix64_step(seed)
+    archive.rng_state = next_state
+    let u: f64 = me_u64_to_unit_f64(rand_word)
+
+    let chosen_idx: u64 = keys.len() - 1
+    if total_w <= 0.0 {
+        chosen_idx = rand_word % keys.len()
+    } else {
+        let pick: f64 = u * total_w
+        let acc: f64 = 0.0
+        for i in 0..weights.len() {
+            acc += weights[i]
+            if pick <= acc {
+                chosen_idx = i
+                break
+            }
+        }
+    }
+
+    let chosen_key: str = keys[chosen_idx].clone()
+    let prev_cnt: u64 = archive.selection_counts.get_cloned_str(chosen_key) ?? 0u64
+    archive.selection_counts.insert(chosen_key.clone(), prev_cnt + 1)
+
+    let updated: Option<EliteEntry> = match archive.cells.index_of_str_opt(chosen_key) {
+        .None => .None,
+        .Some(idx) => {
+            let vals: [EliteEntry] = archive.cells.values_view_mut()
+            vals[idx].visit_count += 1
+            .Some(me_entry_clone(vals[idx]))
+        },
+    }
+    updated
+}
+
+/// Deterministic bounded mutation hook for a 4D behavioral descriptor.
+///
+/// Perturbs one or more axes within `[-step_size, +step_size]`, clamps to `[0.0, 1.0]`,
+/// and returns a deterministic `operator_tag`.
+pub fn archive_mutate_descriptor(desc: BehavioralDescriptor, seed: u64, step_size: f64) -> MutatedDescriptor {
+    let step: f64 = if !std.f64.is_finite(step_size) || step_size <= 0.0 {
+        0.05
+    } else if step_size > 1.0 {
+        1.0
+    } else {
+        step_size
+    }
+    let (s1, w1) = me_splitmix64_step(seed)
+    let (s2, w2) = me_splitmix64_step(s1)
+    let (s3, w3) = me_splitmix64_step(s2)
+    let (s4, w4) = me_splitmix64_step(s3)
+    let (_, w_op) = me_splitmix64_step(s4)
+
+    let base_speed: f64 = if std.f64.is_finite(desc.speed) { me_clamp01(desc.speed) } else { 0.5 }
+    let base_cost: f64 = if std.f64.is_finite(desc.cost) { me_clamp01(desc.cost) } else { 0.5 }
+    let base_simp: f64 = if std.f64.is_finite(desc.simplicity) { me_clamp01(desc.simplicity) } else { 0.5 }
+    let base_gen: f64 = if std.f64.is_finite(desc.generality) { me_clamp01(desc.generality) } else { 0.5 }
+
+    let d_speed: f64 = (me_u64_to_unit_f64(w1) * 2.0 - 1.0) * step
+    let d_cost: f64 = (me_u64_to_unit_f64(w2) * 2.0 - 1.0) * step
+    let d_simp: f64 = (me_u64_to_unit_f64(w3) * 2.0 - 1.0) * step
+    let d_gen: f64 = (me_u64_to_unit_f64(w4) * 2.0 - 1.0) * step
+
+    let mode: u64 = w_op % 5
+    let op_tag: str = "perturb_all"
+    let ns: f64 = base_speed
+    let nc: f64 = base_cost
+    let np: f64 = base_simp
+    let ng: f64 = base_gen
+
+    if mode == 0 {
+        op_tag = "perturb_speed"
+        ns = me_clamp01(base_speed + d_speed)
+    } else if mode == 1 {
+        op_tag = "perturb_cost"
+        nc = me_clamp01(base_cost + d_cost)
+    } else if mode == 2 {
+        op_tag = "perturb_simplicity"
+        np = me_clamp01(base_simp + d_simp)
+    } else if mode == 3 {
+        op_tag = "perturb_generality"
+        ng = me_clamp01(base_gen + d_gen)
+    } else {
+        op_tag = "perturb_all"
+        ns = me_clamp01(base_speed + d_speed)
+        nc = me_clamp01(base_cost + d_cost)
+        np = me_clamp01(base_simp + d_simp)
+        ng = me_clamp01(base_gen + d_gen)
+    }
+
+    MutatedDescriptor {
+        descriptor: BehavioralDescriptor {
+            speed: ns,
+            cost: nc,
+            simplicity: np,
+            generality: ng,
+        },
+        operator_tag: op_tag,
+    }
+}
+
+/// Exports a canonical deterministic JSON summary of the archive.
+pub fn archive_export_json(archive: MapElitesArchive) -> str {
+    let filled: u64 = archive_filled_cells(archive)
+    let total: u64 = archive_total_cells(archive)
+    let cov: f64 = archive_coverage(archive)
+    let qd: f64 = archive_qd_score(archive)
+    let best: Option<EliteEntry> = archive_best_elite(archive)
+
+    let keys: Vec<str> = archive.cell_keys.clone()
+    me_sort_strings(mut keys)
+
+    let out: str = "{\"schema_version\":"
+    me_push_json_str(mut out, ME_SCHEMA_VERSION)
+    out.push(",\"bins\":[")
+    std.text.push_u64(mut out, archive.b0)
+    out.push(",")
+    std.text.push_u64(mut out, archive.b1)
+    out.push(",")
+    std.text.push_u64(mut out, archive.b2)
+    out.push(",")
+    std.text.push_u64(mut out, archive.b3)
+    out.push("],\"filled_cells\":")
+    std.text.push_u64(mut out, filled)
+    out.push(",\"total_cells\":")
+    std.text.push_u64(mut out, total)
+    out.push(",\"coverage_ratio\":")
+    me_push_json_f64(mut out, cov)
+    out.push(",\"qd_score\":")
+    me_push_json_f64(mut out, qd)
+    out.push(",\"max_fitness\":")
+    match best {
+        .None => out.push("null"),
+        .Some(b) => me_push_json_f64(mut out, b.fitness),
+    }
+    out.push(",\"best_candidate_id\":")
+    match best {
+        .None => out.push("null"),
+        .Some(b) => me_push_json_str(mut out, b.candidate_id),
+    }
+    out.push(",\"total_insertions\":")
+    std.text.push_u64(mut out, archive.total_insertions)
+    out.push(",\"total_displacements\":")
+    std.text.push_u64(mut out, archive.total_displacements)
+    out.push(",\"cells\":[")
+    let emitted: u64 = 0
+    for i in 0..keys.len() {
+        let .Some(entry) = archive.cells.get_view_str(keys[i]) else {
+            continue
+        }
+        if emitted > 0 {
+            out.push(",")
+        }
+        me_push_entry_json(mut out, entry, keys[i])
+        emitted += 1
+    }
+    out.push("]}")
+    out
+}
+
+/// CLI/FFI batch entry point: parses JSONL candidate lines, inserts them into a
+/// fresh 4D archive with `bins` per axis, selects one parent with `strategy`/`seed`,
+/// and returns canonical deterministic JSON summary.
+pub fn me_cli_run_batch(jsonl_lines: [str], bins: u64, strategy: str, seed: u64) -> str {
+    let n_bins: u64 = me_clamp_bins(bins)
+    let archive: MapElitesArchive = archive_new(n_bins, n_bins, n_bins, n_bins, seed)
+    let accepted_count: u64 = 0
+    let rejected_count: u64 = 0
+    let parse_errors: u64 = 0
+
+    for i in 0..jsonl_lines.len() {
+        let line: str = jsonl_lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let .Some(entry) = me_parse_entry_json(line) else {
+            parse_errors += 1
+            continue
+        }
+        let outcome: InsertOutcome = archive_insert(mut archive, entry)
+        if outcome.accepted {
+            accepted_count += 1
+        } else {
+            rejected_count += 1
+        }
+    }
+
+    let selected: Option<EliteEntry> = if strategy.is_empty() {
+        .None
+    } else {
+        archive_select_parent(mut archive, strategy, seed)
+    }
+
+    let archive_json: str = archive_export_json(archive)
+    let out: str = "{\"schema_version\":\"fractalpus.map_elites.batch.v1\",\"strategy\":"
+    me_push_json_str(mut out, strategy)
+    out.push(",\"seed\":")
+    std.text.push_u64(mut out, seed)
+    out.push(",\"accepted_count\":")
+    std.text.push_u64(mut out, accepted_count)
+    out.push(",\"rejected_count\":")
+    std.text.push_u64(mut out, rejected_count)
+    out.push(",\"parse_errors\":")
+    std.text.push_u64(mut out, parse_errors)
+    out.push(",\"selected_parent_id\":")
+    match selected {
+        .None => out.push("null"),
+        .Some(p) => me_push_json_str(mut out, p.candidate_id),
+    }
+    out.push(",\"archive\":")
+    out.push(archive_json)
+    out.push("}")
+    out
+}

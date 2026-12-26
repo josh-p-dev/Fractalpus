@@ -1,0 +1,756 @@
+/// Pure trajectory motif extraction and bounded AST anti-unification
+/// (Plotkin LGG) library compressor for the Octopus Brain subsystem.
+namespace fractalpus_octopus_brain;
+
+// ---------------------------------------------------------------------------
+// Public Data Types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct TrajectoryMotif {
+    pub pattern: str,
+    pub count: u64,
+    pub token_len: u64,
+    pub savings_score: u64,
+}
+
+@derive(Eq, Show)
+pub struct AntiUnifyResult {
+    pub pattern: ExprNode,
+    pub hole_count: u64,
+    pub hole_names: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct CompressedPrimitive {
+    pub primitive_id: str,
+    pub name: str,
+    pub arity: u64,
+    pub body: ExprNode,
+    pub depth_saved: u64,
+    pub compression_utility_x100: u64,
+    pub source_capsule_ids: Vec<str>,
+    pub certificate_digest_placeholder: str,
+}
+
+@derive(Eq, Show)
+pub struct CompressionReport {
+    pub corpus_size: u64,
+    pub extracted_primitives: u64,
+    pub total_depth_saved: u64,
+    pub compression_ratio_x100: u64,
+    pub original_max_depth: u64,
+    pub effective_max_depth: u64,
+    pub primitive_ids: Vec<str>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal Types & Pure Helpers
+// ---------------------------------------------------------------------------
+
+priv struct MotifEntry {
+    pattern: str,
+    token_len: u64,
+}
+
+priv struct CandidateEntry {
+    utility_x100: u64,
+    depth_saved: u64,
+    canonical_json: str,
+    pattern: ExprNode,
+}
+
+priv fn is_ascii_ws(b: u8) -> bool needs {} {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 needs {} {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn trim_str(s: str) -> str needs {} {
+    let n: u64 = s.len
+    if n == 0u64 {
+        return ""
+    }
+    let start: u64 = 0u64
+    while start < n && is_ascii_ws(s.byte(start)) {
+        start = start + 1u64
+    }
+    let end: u64 = n
+    while end > start && is_ascii_ws(s.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    let out: str = ""
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b < 128u8 {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn is_hole_var_name(name: str) -> bool needs {} {
+    let prefix: str = "_hole_"
+    if name.len <= prefix.len {
+        return false
+    }
+    for i: u64 in 0u64..prefix.len {
+        if name.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn json_escape(s: str) -> str needs {} {
+    let out: str = ""
+    for i: u64 in 0u64..s.len {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b < 128u8 {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+priv fn str_less_than(a: str, b: str) -> bool needs {} {
+    let min_len: u64 = if a.len < b.len { a.len } else { b.len }
+    for i: u64 in 0u64..min_len {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba < bb {
+            return true
+        }
+        if ba > bb {
+            return false
+        }
+    }
+    a.len < b.len
+}
+
+priv fn motif_comes_before(a: view TrajectoryMotif, b: view TrajectoryMotif) -> bool needs {} {
+    if a.savings_score != b.savings_score {
+        return a.savings_score > b.savings_score
+    }
+    if a.count != b.count {
+        return a.count > b.count
+    }
+    str_less_than(a.pattern, b.pattern)
+}
+
+priv fn sort_motifs(motifs: Vec<TrajectoryMotif>) -> Vec<TrajectoryMotif> needs {} {
+    let sorted: Vec<TrajectoryMotif> = Vec.new()
+    let used: Vec<bool> = Vec.new()
+    let n: u64 = motifs.len()
+    for _i: u64 in 0u64..n {
+        used.push(false)
+    }
+    for _step: u64 in 0u64..n {
+        let best_idx: u64 = n
+        for j: u64 in 0u64..n {
+            if !used[j] {
+                if best_idx == n {
+                    best_idx = j
+                } else if motif_comes_before(motifs[j], motifs[best_idx]) {
+                    best_idx = j
+                }
+            }
+        }
+        if best_idx < n {
+            used[best_idx] = true
+            let m: view TrajectoryMotif = motifs[best_idx]
+            sorted.push(TrajectoryMotif {
+                pattern: m.pattern.clone(),
+                count: m.count,
+                token_len: m.token_len,
+                savings_score: m.savings_score,
+            })
+        }
+    }
+    sorted
+}
+
+priv fn candidate_comes_before(a: view CandidateEntry, b: view CandidateEntry) -> bool needs {} {
+    if a.utility_x100 != b.utility_x100 {
+        return a.utility_x100 > b.utility_x100
+    }
+    if a.depth_saved != b.depth_saved {
+        return a.depth_saved > b.depth_saved
+    }
+    str_less_than(a.canonical_json, b.canonical_json)
+}
+
+priv fn clone_expr(node: view ExprNode) -> ExprNode needs {} {
+    let children: Vec<ExprNode> = Vec.new()
+    for i: u64 in 0u64..node.children.len() {
+        children.push(clone_expr(node.children[i]))
+    }
+    ExprNode {
+        op: node.op.clone(),
+        const_val: node.const_val,
+        bool_val: node.bool_val,
+        is_bool_const: node.is_bool_const,
+        var_name: node.var_name.clone(),
+        children: move children,
+    }
+}
+
+priv fn sort_candidates(cands: Vec<CandidateEntry>) -> Vec<CandidateEntry> needs {} {
+    let sorted: Vec<CandidateEntry> = Vec.new()
+    let used: Vec<bool> = Vec.new()
+    let n: u64 = cands.len()
+    for _i: u64 in 0u64..n {
+        used.push(false)
+    }
+    for _step: u64 in 0u64..n {
+        let best_idx: u64 = n
+        for j: u64 in 0u64..n {
+            if !used[j] {
+                if best_idx == n {
+                    best_idx = j
+                } else if candidate_comes_before(cands[j], cands[best_idx]) {
+                    best_idx = j
+                }
+            }
+        }
+        if best_idx < n {
+            used[best_idx] = true
+            let c: view CandidateEntry = cands[best_idx]
+            sorted.push(CandidateEntry {
+                utility_x100: c.utility_x100,
+                depth_saved: c.depth_saved,
+                canonical_json: c.canonical_json.clone(),
+                pattern: clone_expr(c.pattern),
+            })
+        }
+    }
+    sorted
+}
+
+priv fn join_tokens(tokens: Vec<str>, start: u64, len: u64) -> str needs {} {
+    let pat: str = ""
+    for k: u64 in 0u64..len {
+        if k > 0u64 {
+            pat.push(" -> ")
+        }
+        pat.push(tokens[start + k])
+    }
+    pat
+}
+
+priv fn record_motif(
+    pat: str,
+    token_len: u64,
+    mut counts: std.SecureMap<str, u64>,
+    mut entries: Vec<MotifEntry>,
+) -> () needs {} {
+    match counts.index_of_str_opt(pat) {
+        .None => {
+            counts.insert(pat.clone(), 1u64)
+            entries.push(MotifEntry {
+                pattern: pat.clone(),
+                token_len: token_len,
+            })
+        },
+        .Some(idx) => {
+            let vals: [u64] = counts.values_view_mut()
+            vals[idx] = vals[idx] + 1u64
+        },
+    }
+}
+
+priv fn collect_hole_vars_walk(
+    node: view ExprNode,
+    mut seen: std.SecureMap<str, u64>,
+    mut out: Vec<str>,
+) -> () needs {} {
+    let op: str = normalize_ast_op(node.op)
+    if op == "var" {
+        if is_hole_var_name(node.var_name) {
+            match seen.index_of_str_opt(node.var_name) {
+                .None => {
+                    seen.insert(node.var_name.clone(), 1u64)
+                    out.push(node.var_name.clone())
+                },
+                .Some(_idx) => {},
+            }
+        }
+        return
+    }
+    if op == "const" {
+        return
+    }
+    for i: u64 in 0u64..node.children.len() {
+        collect_hole_vars_walk(node.children[i], mut seen, mut out)
+    }
+}
+
+priv fn collect_hole_vars(node: view ExprNode) -> Vec<str> needs {} {
+    let seen: std.SecureMap<str, u64> =
+        new_secure_map<u64>(0x4c43_4f4d_5052_4501u64, 0x484f_4c45_5345_4501u64)
+    let out: Vec<str> = Vec.new()
+    collect_hole_vars_walk(node, mut seen, mut out)
+    out
+}
+
+priv fn iter_subtrees_walk(
+    node: view ExprNode,
+    min_depth: u64,
+    mut out: Vec<ExprNode>,
+) -> u64 needs {} {
+    let op: str = normalize_ast_op(node.op)
+    if op == "const" || op == "var" || node.children.len() == 0u64 {
+        if min_depth <= 1u64 {
+            out.push(clone_expr(node))
+        }
+        return 1u64
+    }
+    let max_child_d: u64 = 0u64
+    for i: u64 in 0u64..node.children.len() {
+        let cd: u64 = iter_subtrees_walk(node.children[i], min_depth, mut out)
+        if cd > max_child_d {
+            max_child_d = cd
+        }
+    }
+    let d: u64 = 1u64 + max_child_d
+    if d >= min_depth {
+        out.push(clone_expr(node))
+    }
+    d
+}
+
+priv fn iter_subtrees(node: view ExprNode, min_depth: u64) -> Vec<ExprNode> needs {} {
+    let out: Vec<ExprNode> = Vec.new()
+    let _d: u64 = iter_subtrees_walk(node, min_depth, mut out)
+    out
+}
+
+priv fn match_pattern_walk(
+    pat: view ExprNode,
+    target: view ExprNode,
+    mut bindings: std.SecureMap<str, str>,
+) -> bool needs {} {
+    let p_op: str = normalize_ast_op(pat.op)
+    let t_op: str = normalize_ast_op(target.op)
+    if p_op == "var" && is_hole_var_name(pat.var_name) {
+        let t_json: str = ast_to_canonical_json(clone_expr(target))
+        match bindings.get_view_str(pat.var_name) {
+            .None => {
+                bindings.insert(pat.var_name.clone(), t_json)
+                return true
+            },
+            .Some(bound_json) => {
+                return bound_json == t_json
+            },
+        }
+    }
+    if p_op != t_op || pat.children.len() != target.children.len() {
+        return false
+    }
+    if p_op == "const" {
+        if pat.is_bool_const != target.is_bool_const {
+            return false
+        }
+        if pat.is_bool_const {
+            return pat.bool_val == target.bool_val
+        }
+        return pat.const_val == target.const_val
+    }
+    if p_op == "var" {
+        return pat.var_name == target.var_name
+    }
+    for i: u64 in 0u64..pat.children.len() {
+        if !match_pattern_walk(pat.children[i], target.children[i], mut bindings) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_pattern(pat: view ExprNode, target: view ExprNode) -> bool needs {} {
+    let bindings: std.SecureMap<str, str> =
+        new_secure_map<str>(0x4c43_4f4d_5052_4502u64, 0x4d41_5443_4842_4902u64)
+    match_pattern_walk(pat, target, mut bindings)
+}
+
+priv fn effective_depth_with_patterns(
+    node: view ExprNode,
+    patterns: Vec<ExprNode>,
+) -> u64 needs {} {
+    for p: u64 in 0u64..patterns.len() {
+        if match_pattern(patterns[p], node) {
+            let pat_d: u64 = ast_depth(clone_expr(patterns[p]))
+            let node_d: u64 = ast_depth(clone_expr(node))
+            if node_d >= pat_d && pat_d > 1u64 {
+                return 1u64 + (node_d - pat_d)
+            }
+            return 1u64
+        }
+    }
+    let op: str = normalize_ast_op(node.op)
+    if op == "const" || op == "var" || node.children.len() == 0u64 {
+        return 1u64
+    }
+    let max_d: u64 = 0u64
+    for i: u64 in 0u64..node.children.len() {
+        let cd: u64 = effective_depth_with_patterns(node.children[i], patterns)
+        if cd > max_d {
+            max_d = cd
+        }
+    }
+    1u64 + max_d
+}
+
+priv fn anti_unify_walk(
+    a: view ExprNode,
+    b: view ExprNode,
+    mut memo: std.SecureMap<str, str>,
+    mut hole_names: Vec<str>,
+) -> ExprNode needs {} {
+    let a_json: str = ast_to_canonical_json(clone_expr(a))
+    let b_json: str = ast_to_canonical_json(clone_expr(b))
+    if a_json == b_json {
+        return clone_expr(a)
+    }
+    let a_op: str = normalize_ast_op(a.op)
+    let b_op: str = normalize_ast_op(b.op)
+    if a_op == b_op && a.children.len() == b.children.len() && a_op != "const" && a_op != "var" {
+        let new_children: Vec<ExprNode> = Vec.new()
+        for i: u64 in 0u64..a.children.len() {
+            new_children.push(anti_unify_walk(a.children[i], b.children[i], mut memo, mut hole_names))
+        }
+        return ExprNode {
+            op: a.op.clone(),
+            const_val: a.const_val,
+            bool_val: a.bool_val,
+            is_bool_const: a.is_bool_const,
+            var_name: a.var_name.clone(),
+            children: move new_children,
+        }
+    }
+    let key: str = a_json
+    key.push("|")
+    key.push(b_json)
+    match memo.get_view_str(key) {
+        .Some(existing_hole) => {
+            let owned_hole: str = ""
+            owned_hole.push(existing_hole)
+            return expr_var(owned_hole)
+        },
+        .None => {
+            let hole_name: str = "_hole_"
+            hole_name.push(std.text.show(hole_names.len()))
+            memo.insert(move key, hole_name.clone())
+            hole_names.push(hole_name.clone())
+            return expr_var(hole_name)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API (All Pure: `needs {}`)
+// ---------------------------------------------------------------------------
+
+/// Trims ASCII whitespace and lowercases ASCII `A-Z` to `a-z`.
+pub fn normalize_ast_op(op: str) -> str needs {} {
+    let trimmed: str = trim_str(op)
+    let out: str = ""
+    for i: u64 in 0u64..trimmed.len {
+        let b: u8 = ascii_lower_byte(trimmed.byte(i))
+        if b < 128u8 {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Extracts repeated 2-gram and 3-gram tool-call motifs across trimmed non-empty log lines.
+pub fn extract_trajectory_motifs(
+    lines: Vec<str>,
+    min_count: u64,
+    max_motifs: u64,
+) -> Vec<TrajectoryMotif> needs {} {
+    if max_motifs == 0u64 {
+        return Vec.new()
+    }
+    let tokens: Vec<str> = Vec.new()
+    for i: u64 in 0u64..lines.len() {
+        let trimmed: str = trim_str(lines[i])
+        if trimmed.len > 0u64 {
+            tokens.push(move trimmed)
+        }
+    }
+    if tokens.len() < 2u64 {
+        return Vec.new()
+    }
+
+    let eff_min: u64 = if min_count < 2u64 { 2u64 } else { min_count }
+    let counts: std.SecureMap<str, u64> =
+        new_secure_map<u64>(0x4d4f_5449_4643_4f03u64, 0x5452_414a_4543_5403u64)
+    let entries: Vec<MotifEntry> = Vec.new()
+
+    // 2-gram motifs
+    for i: u64 in 0u64..(tokens.len() - 1u64) {
+        let pat2: str = join_tokens(tokens, i, 2u64)
+        record_motif(pat2, 2u64, mut counts, mut entries)
+    }
+
+    // 3-gram motifs
+    if tokens.len() >= 3u64 {
+        for i: u64 in 0u64..(tokens.len() - 2u64) {
+            let pat3: str = join_tokens(tokens, i, 3u64)
+            record_motif(pat3, 3u64, mut counts, mut entries)
+        }
+    }
+
+    let filtered: Vec<TrajectoryMotif> = Vec.new()
+    for i: u64 in 0u64..entries.len() {
+        let e: view MotifEntry = entries[i]
+        match counts.get_view_str(e.pattern) {
+            .None => {},
+            .Some(cnt_ref) => {
+                let cnt: u64 = cnt_ref.to_owned()
+                if cnt >= eff_min {
+                    filtered.push(TrajectoryMotif {
+                        pattern: e.pattern.clone(),
+                        count: cnt,
+                        token_len: e.token_len,
+                        savings_score: cnt * e.token_len,
+                    })
+                }
+            },
+        }
+    }
+
+    let sorted: Vec<TrajectoryMotif> = sort_motifs(filtered)
+    let out: Vec<TrajectoryMotif> = Vec.new()
+    let cap: u64 = if sorted.len() < max_motifs { sorted.len() } else { max_motifs }
+    for i: u64 in 0u64..cap {
+        let m: view TrajectoryMotif = sorted[i]
+        out.push(TrajectoryMotif {
+            pattern: m.pattern.clone(),
+            count: m.count,
+            token_len: m.token_len,
+            savings_score: m.savings_score,
+        })
+    }
+    out
+}
+
+/// Computes the Plotkin least general generalization (anti-unifier) of two AST nodes.
+pub fn anti_unify(a: ExprNode, b: ExprNode) -> AntiUnifyResult needs {} {
+    let memo: std.SecureMap<str, str> =
+        new_secure_map<str>(0x414e_5449_554e_4904u64, 0x504c_4f54_4b49_4e04u64)
+    let hole_names: Vec<str> = Vec.new()
+    let pattern: ExprNode = anti_unify_walk(a, b, mut memo, mut hole_names)
+    let hole_count: u64 = hole_names.len()
+    AntiUnifyResult {
+        pattern: move pattern,
+        hole_count: hole_count,
+        hole_names: move hole_names,
+    }
+}
+
+/// Compresses a corpus of AST programs via pairwise subtree anti-unification.
+pub fn compress_corpus(
+    programs: Vec<ExprNode>,
+    source_ids: Vec<str>,
+    max_primitives: u64,
+    max_arity: u64,
+) -> CompressionReport needs {} {
+    let _src_len: u64 = source_ids.len()
+    if programs.len() == 0u64 {
+        return CompressionReport {
+            corpus_size: 0u64,
+            extracted_primitives: 0u64,
+            total_depth_saved: 0u64,
+            compression_ratio_x100: 100u64,
+            original_max_depth: 0u64,
+            effective_max_depth: 0u64,
+            primitive_ids: Vec.new(),
+        }
+    }
+
+    let original_max_depth: u64 = 0u64
+    let original_total_depth: u64 = 0u64
+    let prog_subtrees: Vec<Vec<ExprNode>> = Vec.new()
+    for i: u64 in 0u64..programs.len() {
+        let d: u64 = ast_depth(clone_expr(programs[i]))
+        if d > original_max_depth {
+            original_max_depth = d
+        }
+        original_total_depth = original_total_depth + d
+        prog_subtrees.push(iter_subtrees(programs[i], 2u64))
+    }
+
+    let seen_candidates: std.SecureMap<str, u64> =
+        new_secure_map<u64>(0x434f_4d50_5245_5305u64, 0x4341_4e44_4445_4405u64)
+    let unique_patterns: Vec<ExprNode> = Vec.new()
+    let unique_jsons: Vec<str> = Vec.new()
+
+    if programs.len() >= 2u64 {
+        for i: u64 in 0u64..programs.len() {
+            let subs_i: view Vec<ExprNode> = prog_subtrees[i]
+            for j: u64 in (i + 1u64)..programs.len() {
+                let subs_j: view Vec<ExprNode> = prog_subtrees[j]
+                for ai: u64 in 0u64..subs_i.len() {
+                    let sub_a: view ExprNode = subs_i[ai]
+                    let op_a: str = normalize_ast_op(sub_a.op)
+                    for bj: u64 in 0u64..subs_j.len() {
+                        let sub_b: view ExprNode = subs_j[bj]
+                        if op_a == normalize_ast_op(sub_b.op) {
+                            let res: AntiUnifyResult = anti_unify(clone_expr(sub_a), clone_expr(sub_b))
+                            let pat_d: u64 = ast_depth(clone_expr(res.pattern))
+                            let holes: Vec<str> = collect_hole_vars(res.pattern)
+                            if pat_d >= 2u64 && holes.len() <= max_arity {
+                                let pjson: str = ast_to_canonical_json(clone_expr(res.pattern))
+                                match seen_candidates.index_of_str_opt(pjson) {
+                                    .None => {
+                                        seen_candidates.insert(pjson.clone(), 1u64)
+                                        unique_jsons.push(move pjson)
+                                        unique_patterns.push(move res.pattern)
+                                    },
+                                    .Some(_idx) => {},
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let scored: Vec<CandidateEntry> = Vec.new()
+    for p: u64 in 0u64..unique_patterns.len() {
+        let pat: view ExprNode = unique_patterns[p]
+        let pat_d: u64 = ast_depth(clone_expr(pat))
+        let pat_s: u64 = ast_size(clone_expr(pat))
+        let holes: Vec<str> = collect_hole_vars(pat)
+        let arity: u64 = holes.len()
+        if pat_d >= 2u64 && arity <= max_arity {
+            let match_count: u64 = 0u64
+            for i: u64 in 0u64..prog_subtrees.len() {
+                let subs: view Vec<ExprNode> = prog_subtrees[i]
+                for s: u64 in 0u64..subs.len() {
+                    if match_pattern(pat, subs[s]) {
+                        match_count = match_count + 1u64
+                    }
+                }
+            }
+            if match_count >= 2u64 {
+                let depth_saved: u64 = if pat_d > 1u64 { pat_d - 1u64 } else { 1u64 }
+                let denom: u64 = if pat_s + arity > 0u64 { pat_s + arity } else { 1u64 }
+                let size_gain: u64 = if pat_s > 1u64 { pat_s - 1u64 } else { 1u64 }
+                let utility_x100: u64 = (match_count * size_gain * 100u64) / denom
+                scored.push(CandidateEntry {
+                    utility_x100: utility_x100,
+                    depth_saved: depth_saved,
+                    canonical_json: unique_jsons[p].clone(),
+                    pattern: clone_expr(pat),
+                })
+            }
+        }
+    }
+
+    let sorted: Vec<CandidateEntry> = sort_candidates(scored)
+    let selected_patterns: Vec<ExprNode> = Vec.new()
+    let primitive_ids: Vec<str> = Vec.new()
+    let total_depth_saved: u64 = 0u64
+    let cap: u64 = if sorted.len() < max_primitives { sorted.len() } else { max_primitives }
+    for i: u64 in 0u64..cap {
+        let c: view CandidateEntry = sorted[i]
+        let pid: str = "prim_"
+        pid.push(std.text.show(i))
+        primitive_ids.push(move pid)
+        total_depth_saved = total_depth_saved + c.depth_saved
+        selected_patterns.push(clone_expr(c.pattern))
+    }
+
+    let effective_max_depth: u64 = original_max_depth
+    let effective_total_depth: u64 = original_total_depth
+    if selected_patterns.len() > 0u64 {
+        effective_max_depth = 0u64
+        effective_total_depth = 0u64
+        for i: u64 in 0u64..programs.len() {
+            let ed: u64 = effective_depth_with_patterns(programs[i], selected_patterns)
+            if ed > effective_max_depth {
+                effective_max_depth = ed
+            }
+            effective_total_depth = effective_total_depth + ed
+        }
+        if effective_max_depth > original_max_depth {
+            effective_max_depth = original_max_depth
+        }
+    }
+
+    let ratio_x100: u64 = 100u64
+    if selected_patterns.len() > 0u64 {
+        if effective_total_depth > 0u64 && effective_total_depth < original_total_depth {
+            ratio_x100 = (original_total_depth * 100u64) / effective_total_depth
+        } else if total_depth_saved > 0u64 {
+            let base: u64 = if original_total_depth > 0u64 { original_total_depth } else { 1u64 }
+            ratio_x100 = ((base + total_depth_saved) * 100u64) / base
+        }
+    }
+
+    CompressionReport {
+        corpus_size: programs.len(),
+        extracted_primitives: primitive_ids.len(),
+        total_depth_saved: total_depth_saved,
+        compression_ratio_x100: ratio_x100,
+        original_max_depth: original_max_depth,
+        effective_max_depth: effective_max_depth,
+        primitive_ids: move primitive_ids,
+    }
+}
+
+/// Deterministic JSON serialization for a `CompressedPrimitive`.
+pub fn primitive_to_json(prim: CompressedPrimitive) -> str needs {} {
+    let out: str = "{\"primitive_id\":\""
+    out.push(json_escape(prim.primitive_id))
+    out.push("\",\"name\":\"")
+    out.push(json_escape(prim.name))
+    out.push("\",\"arity\":")
+    out.push(std.text.show(prim.arity))
+    out.push(",\"body\":")
+    out.push(ast_to_canonical_json(prim.body))
+    out.push(",\"depth_saved\":")
+    out.push(std.text.show(prim.depth_saved))
+    out.push(",\"compression_utility_x100\":")
+    out.push(std.text.show(prim.compression_utility_x100))
+    out.push(",\"source_capsule_ids\":[")
+    for i: u64 in 0u64..prim.source_capsule_ids.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"")
+        out.push(json_escape(prim.source_capsule_ids[i]))
+        out.push("\"")
+    }
+    out.push("],\"certificate_digest_placeholder\":\"")
+    if prim.certificate_digest_placeholder.len == 0u64 {
+        out.push("external-sha256-required")
+    } else {
+        out.push(json_escape(prim.certificate_digest_placeholder))
+    }
+    out.push("\"}")
+    out
+}

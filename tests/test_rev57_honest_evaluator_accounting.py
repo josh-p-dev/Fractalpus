@@ -1,0 +1,744 @@
+"""Behavioral acceptance tests for Rev 57 P0 Honest Reward Evaluator,
+Capability Ledger & 2-Wave Autophagy SSOT (#2580).
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import types
+from typing import Any
+
+from fractalpus.autophagy.runtime import score_organ_roi_from_ledger
+from fractalpus.bus import launch as bus_launch
+from fractalpus.bus import retire as bus_retire
+from fractalpus.bus_cells import manifest_launch_cell, role_routing_cell, routing_telemetry_cell
+from fractalpus.consolidation.autophagy import (
+    detect_borax_shelfware_organs,
+    extract_wave_id,
+    is_prevention_guard,
+)
+from fractalpus.octopus_reflexes.fast_reflex import run_fast_edit_reflex
+from fractalpus.octopus_reflexes.ledger import summarize_organ_ledger
+from fractalpus.routing.thompson_bandit import ContextualThompsonBandit
+
+
+def _write_json(path: Path, data: Any) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    return path
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        raw = line.strip()
+        if raw:
+            out.append(json.loads(raw))
+    return out
+
+
+def _fake_github_token() -> str:
+    return "ghp_" + "A1b2C3d4E5f6G7h8I9j0" + "K1l2M3n4O5p6Q7r8"
+
+
+# ---------------------------------------------------------------------------
+# 1. Unverified / Failed Train Task Retirement (NO --rollback-budget)
+# ---------------------------------------------------------------------------
+
+
+def test_unverified_retire_without_rollback_never_fabricates_pass_or_inflates_bandit(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    _write_json(
+        ops_dir / "MISSION.json",
+        {
+            "status": "active",
+            "superseded_by": None,
+            "revision": 57,
+            "active_wave": {"wave": "rev57-wave-1"},
+        },
+    )
+
+    cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    shifts_dir = ops_dir / "shifts"
+    created = (datetime.now(timezone.utc) - timedelta(seconds=42)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write_json(
+        shifts_dir / f"{cid}.json",
+        {
+            "conversation_id": cid,
+            "level": "L2",
+            "role": "builder",
+            "model": "gemini-helium-high",
+            "active_gear": "high",
+            "created_utc": created,
+        },
+    )
+
+    # Deliberately retire a failed, unmerged Train task WITHOUT rollback_budget=True
+    res = bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        retired_cids=[cid],
+        slot="train_failed_unmerged",
+        context={
+            "shifts_dir": str(shifts_dir),
+            "rollback_budget": False,
+        },
+    )
+
+    assert res["tier_outcomes_emitted"] == 1
+    assert res["role_outcomes_emitted"] == 1
+    assert res["thompson_updates"] == 0
+    assert res["pareto_bandit_updates"] == 0
+
+    tier_rows = _read_jsonl(ops_dir / "tier_outcomes.jsonl")
+    assert len(tier_rows) == 1
+    row = tier_rows[0]
+    assert row["merged"] is False
+    assert row["first_pass_ci"] is False
+    assert row["independent_verifier_passed"] is False
+    assert row["reward_scalar"] == 0.0
+    assert row["outcome_verified"] is False
+    assert row["retirement_only"] is True
+    assert row["wave_id"] == "rev57-wave-1"
+    assert row["active_gear"] == "high"
+    assert row["wall_seconds"] > 0.0
+
+    role_rows = _read_jsonl(ops_dir / "specialization" / "role_outcomes.jsonl")
+    assert len(role_rows) == 1
+    rrow = role_rows[0]
+    assert rrow["verified_pass"] is False
+    assert rrow["first_pass_merge"] is False
+    assert rrow["ci_passed"] is False
+    assert rrow["independent_verifier_passed"] is False
+    assert rrow["latency_sec"] > 0.0
+
+    # Thompson bandit posterior MUST NOT increase from unverified retirement
+    bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
+    assert bandit._total_observations == 0
+    assert bandit.quarantined_unverified_rows >= 1
+
+
+# ---------------------------------------------------------------------------
+# 2. Verified Success Attribution & No Flag Cross-Copying
+# ---------------------------------------------------------------------------
+
+
+def test_verified_success_attribution_and_bandit_update(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    cid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    shifts_dir = ops_dir / "shifts"
+    created = (datetime.now(timezone.utc) - timedelta(seconds=95)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write_json(
+        shifts_dir / f"{cid}.json",
+        {
+            "conversation_id": cid,
+            "level": "L2",
+            "role": "builder",
+            "model": "gemini-4-neon-medium",
+            "active_gear": "overdrive",
+            "created_utc": created,
+            "owned_globs": ["fractalpus/bus/retire.py"],
+        },
+    )
+
+    res = bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        wave_id="rev57-wave-2",
+        retired_cids=[cid],
+        slot="verified_pr_lane",
+        context={
+            "shifts_dir": str(shifts_dir),
+            "actual_usd": 0.12,
+            "outcome_evidence": {
+                "pr_number": 2580,
+                "candidate_sha": "deadbeef12345678",
+                "ci_passed": True,
+                "merged": True,
+                "verifier_verdict": "PASS",
+            },
+        },
+    )
+
+    assert res["thompson_updates"] == 1
+    assert res["pareto_bandit_updates"] == 1
+
+    tier_rows = _read_jsonl(ops_dir / "tier_outcomes.jsonl")
+    assert len(tier_rows) == 1
+    row = tier_rows[0]
+    assert row["outcome_verified"] is True
+    assert row["retirement_only"] is False
+    assert row["pr_number"] == 2580
+    assert row["commit_sha"] == "deadbeef12345678"
+    assert row["candidate_sha"] == "deadbeef12345678"
+    assert row["first_pass_ci"] is True
+    assert row["merged"] is True
+    assert row["independent_verifier_passed"] is True
+    assert row["verifier_verdict"] == "PASS"
+    assert row["reward_scalar"] == 1.0
+    assert row["active_gear"] == "overdrive"
+    assert row["wave_id"] == "rev57-wave-2"
+
+    bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
+    assert bandit._total_observations >= 1
+    sel = bandit.select(
+        level="L2",
+        role="builder",
+        complexity_bucket="critical",
+        repo_stack="python",
+        seed=1,
+    )
+    assert sel.has_empirical_evidence is True
+    assert sel.gear_posteriors["overdrive"]["observations"] >= 1
+
+
+def test_verified_partial_failure_does_not_cross_copy_booleans(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    cid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+    bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        wave_id="rev57-wave-2",
+        retired_cids=[cid],
+        context={
+            "active_gear": "high",
+            "pr_number": 2581,
+            "candidate_sha": "abcdef0123456789",
+            "ci_passed": True,
+            "merged": False,
+            "verifier_verdict": "FAIL",
+        },
+    )
+    row = _read_jsonl(ops_dir / "tier_outcomes.jsonl")[0]
+    assert row["outcome_verified"] is True
+    assert row["first_pass_ci"] is True
+    assert row["merged"] is False
+    assert row["independent_verifier_passed"] is False
+    assert row["reward_scalar"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 3. Zero Gear Miscredit (high / overdrive -> NEVER "cruise")
+# ---------------------------------------------------------------------------
+
+
+def test_gear_recovery_from_routing_ledger_and_unknown_never_falsifies_cruise(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    shifts_dir = ops_dir / "shifts"
+
+    for gear_name, cid in (
+        ("high", "11111111-2222-4333-8444-555555555551"),
+        ("overdrive", "11111111-2222-4333-8444-555555555552"),
+    ):
+        rdr = routing_telemetry_cell._emit_launch_routing_receipt(
+            ops_dir=ops_dir,
+            conversation_id=cid,
+            slot=f"slot_{gear_name}",
+            level="L2",
+            role="builder",
+            model="gemini-4-neon-medium",
+            dispatch_policy={"thompson_bandit": {"selected_gear": gear_name}},
+        )
+        assert isinstance(rdr, dict)
+        assert rdr["active_gear"] == gear_name
+
+        # Card intentionally lacks active_gear; retire MUST recover it from routing_ledger.jsonl
+        _write_json(
+            shifts_dir / f"{cid}.json",
+            {
+                "conversation_id": cid,
+                "routing_receipt_id": rdr["receipt_id"],
+                "level": "L2",
+                "role": "builder",
+                "model": "gemini-4-neon-medium",
+            },
+        )
+        bus_retire._run_post_retire_hooks(
+            repo_root=tmp_path,
+            ops_dir=ops_dir,
+            wave_id="rev57-gear-check",
+            retired_cids=[cid],
+            context={"shifts_dir": str(shifts_dir)},
+        )
+
+    # Truly unknown gear must emit "unknown", NEVER "cruise"
+    unknown_cid = "11111111-2222-4333-8444-555555555553"
+    bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        wave_id="rev57-gear-check",
+        retired_cids=[unknown_cid],
+        context={"shifts_dir": str(shifts_dir)},
+    )
+
+    rows = _read_jsonl(ops_dir / "tier_outcomes.jsonl")
+    by_cid = {r["conversation_id"]: r["active_gear"] for r in rows}
+    assert by_cid["11111111-2222-4333-8444-555555555551"] == "high"
+    assert by_cid["11111111-2222-4333-8444-555555555552"] == "overdrive"
+    assert by_cid[unknown_cid] == "unknown"
+
+
+def test_launch_one_persists_active_gear_onto_shift_card(tmp_path: Path) -> None:
+    brief_path = tmp_path / "brief.md"
+    brief_path.write_text("# Task\nCheck active_gear persistence.\n", encoding="utf-8")
+    patched_extras: list[dict[str, Any]] = []
+
+    def _mint_shift_card(**kwargs: Any) -> tuple[dict[str, Any], list[Path]]:
+        out_card = Path(kwargs["output_card"])
+        card = {"conversation_id": kwargs["conversation_id"], "level": kwargs["level"], "role": kwargs["role"]}
+        _write_json(out_card, card)
+        return card, [out_card]
+
+    stub = types.SimpleNamespace(
+        _disk_guard=None,
+        _disk_root_dedup_key=manifest_launch_cell._disk_root_dedup_key,
+        resolve_sniper_max_files=lambda cwd=None: 20,
+        resolve_project_id=lambda pid, manifest=None, cwd=None: pid or "test-proj",
+        _validate_explicit_parent_cid=lambda *a, **k: (True, ""),
+        _validate_and_resolve_output_dir=manifest_launch_cell._validate_and_resolve_output_dir,
+        _infer_level_and_role=lambda slot="", tags=None, title="": ("L2", "builder"),
+        normalize_bus_level=lambda lvl: str(lvl or "L2").strip().lower(),
+        _format_level_display=lambda lvl: str(lvl or "L2").strip().upper(),
+        normalize_composable_role=role_routing_cell.normalize_composable_role,
+        _map_role_for_pcp_engine=role_routing_cell._map_role_for_pcp_engine,
+        normalize_owned_glob=lambda g: str(g).replace("\\", "/").strip(),
+        validate_sniper_scope=lambda files, max_files=20: list(files),
+        _enforce_gh_issue_binding=lambda **k: None,
+        _enforce_peer_swarm_fairness=lambda **k: None,
+        build_dry_role_prompt=lambda text, level="L2", role="builder": text,
+        _format_capability_hints_header=lambda *a, **k: "",
+        format_scars_for_launch=lambda *a, **k: "",
+        _load_verified_capsule_injection=lambda **k: "",
+        _enrich_brief_with_rsi=lambda **k: k["brief_text"],
+        route_model_for_role=lambda *a, **k: "gemini-helium-high",
+        get_last_dispatch_policy=lambda: {"thompson_bandit": {"selected_gear": "high"}},
+        _make_stigmergic_bridge=lambda *a, **k: None,
+        _is_budget_or_leakage_error=lambda exc: False,
+        get_budget_ledger=lambda *a, **k: None,
+        budget_reserve_launch=lambda *a, **k: (None, None),
+        budget_finalize_launch=lambda *a, **k: None,
+        create_full_conversation=lambda **k: (
+            {"id": "99999999-9999-4999-8999-999999999999", "state": {"runState": "RUN_STATE_RUNNING"}},
+            "gemini-helium-high",
+        ),
+        _resolve_env_parent_cid=lambda: "",
+        pcp_engine=types.SimpleNamespace(
+            VALID_ROLES=("coordinator", "researcher", "builder", "skeptic"),
+            resolve_shifts_dir=lambda ws_root=None, explicit_shifts_dir=None: Path(explicit_shifts_dir),
+            mint_shift_card=_mint_shift_card,
+            normalize_level=lambda lvl: str(lvl or "L2").strip().lower(),
+        ),
+        _index_shift_card_to_central_dir=lambda card, written, **k: written,
+        normalize_task_family=lambda val, default="general": str(val or default),
+        _resolve_auto_specialist_overlay=lambda **k: (None, ""),
+        _render_launch_pcp_hashes=lambda **k: {},
+        _record_launch_specialization=lambda **k: {},
+        _emit_launch_routing_receipt=lambda **k: {"receipt_id": "rdr-high-1", "active_gear": "high"},
+        _patch_written_shift_cards=lambda written, extra: patched_extras.append(dict(extra)),
+        BusUserError=ValueError,
+    )
+
+    args = argparse.Namespace(
+        slot="lane_high_gear",
+        title="High Gear Card Persistence",
+        model="",
+        tags="l2,builder",
+        brief_file=str(brief_path),
+        output_dir=str(tmp_path / "out_high"),
+        registry_json="",
+        project_id="proj-test",
+        level="L2",
+        role="builder",
+        parent_cid="0e76a2b6-6f27-4df9-a7d3-54aeae7bb1f8",
+        allow_unverified_parent=True,
+        child_manifest="",
+        handoff_file="",
+        epic="",
+        issue="",
+        standalone_issue="",
+        parent_issue="",
+        pcp_pin=[],
+        custom_layer=[],
+        repo_root=str(tmp_path),
+        shifts_dir=str(tmp_path / "shifts"),
+        no_central_index=True,
+        owned_glob=["fractalpus/bus/launch.py"],
+        allow_glob_overlap=False,
+        auto_role_layer=False,
+        sniper=True,
+        sniper_file=["fractalpus/bus/launch.py"],
+        allow_l0_model=False,
+        retire_old_cid="",
+        no_gh_issue=True,
+        allow_peer_takeover=False,
+        no_jev=True,
+        no_auto_overlay=True,
+        no_worktree_pool=True,
+        disk_warn_gb=None,
+        disk_block_gb=None,
+        ignore_disk_guard=True,
+    )
+    rc = bus_launch.cmd_launch_one(args, org_bus_mod=stub)
+    assert rc == 0
+    assert patched_extras
+    assert patched_extras[-1]["routing_receipt_id"] == "rdr-high-1"
+    assert patched_extras[-1]["active_gear"] == "high"
+
+
+# ---------------------------------------------------------------------------
+# 4. Live Routing Config Telemetry (routing_telemetry_cell.py)
+# ---------------------------------------------------------------------------
+
+
+def test_launch_routing_receipt_reads_live_policy_mode_and_peer_sniper_config(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    _write_json(
+        ops_dir / "fractalpus.json",
+        {
+            "adaptive_routing": {"enabled": True, "policy_mode": "active"},
+            "models": {"peer_sniper_enabled": True},
+        },
+    )
+
+    rdr = routing_telemetry_cell._emit_launch_routing_receipt(
+        ops_dir=ops_dir,
+        conversation_id="44444444-4444-4444-8444-444444444444",
+        slot="live_cfg_slot",
+        level="L2",
+        role="builder",
+        model="gemini-helium-high",
+        dispatch_policy={"thompson_bandit": {"selected_gear": "high"}},
+    )
+    assert isinstance(rdr, dict)
+    assert rdr["policy_mode"] == "active"
+    assert rdr["peer_sniper_enabled"] is True
+    assert rdr["selected"]["external_peer_sniper"] is True
+    assert rdr["active_gear"] == "high"
+
+    # Without any gear specified, never default to "cruise"
+    rdr_unknown = routing_telemetry_cell._emit_launch_routing_receipt(
+        ops_dir=ops_dir,
+        conversation_id="44444444-4444-4444-8444-444444444445",
+        slot="no_gear_slot",
+        level="L2",
+        role="builder",
+        model="gemini-helium-high",
+    )
+    assert isinstance(rdr_unknown, dict)
+    assert rdr_unknown["active_gear"] == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# 5. Quarantine Legacy Synthetic Poison Rows (thompson_bandit.py)
+# ---------------------------------------------------------------------------
+
+
+def test_thompson_bandit_quarantines_legacy_synthetic_rows_and_ingests_verified(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+
+    # 20 legacy synthetic poison rows: reward=1.0, merged=True, NO PR/SHA, NO outcome_verified
+    poison_rows = [
+        {
+            "active_gear": "cruise",
+            "level": "L2",
+            "role": "builder",
+            "first_pass_ci": True,
+            "merged": True,
+            "reward_scalar": 1.0,
+            "pr_number": None,
+            "commit_sha": "",
+            "wall_seconds": 0.0,
+            "actual_usd": 0.0,
+        }
+        for _ in range(20)
+    ]
+    _write_jsonl(ops_dir / "tier_outcomes.jsonl", poison_rows)
+
+    bandit_poison_only = ContextualThompsonBandit.from_ops_dir(ops_dir)
+    assert bandit_poison_only.quarantined_unverified_rows == 20
+    assert bandit_poison_only._total_observations == 0
+
+    # Append 2 verified rows alongside the 20 poison rows
+    verified_rows = [
+        {
+            "active_gear": "high",
+            "level": "L2",
+            "role": "builder",
+            "first_pass_ci": True,
+            "merged": True,
+            "reward_scalar": 1.0,
+            "outcome_verified": True,
+            "pr_number": 2580,
+            "commit_sha": "1234abcd",
+            "wall_seconds": 45.0,
+            "actual_usd": 0.10,
+            "repo_stack": "python",
+        },
+        {
+            "active_gear": "unknown",
+            "level": "L2",
+            "role": "builder",
+            "first_pass_ci": True,
+            "merged": True,
+            "reward_scalar": 1.0,
+            "outcome_verified": True,
+            "pr_number": 2581,
+            "commit_sha": "5678efgh",
+        },
+    ]
+    _write_jsonl(ops_dir / "tier_outcomes.jsonl", poison_rows + verified_rows)
+
+    bandit_mixed = ContextualThompsonBandit.from_ops_dir(ops_dir)
+    assert bandit_mixed.quarantined_unverified_rows == 20
+    # Only the verified row with a valid gear ("high") is ingested; "unknown" gear is rejected
+    assert bandit_mixed._total_observations == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Honest Capability Ledger (fast_reflex.py & bus/launch.py)
+# ---------------------------------------------------------------------------
+
+
+def test_fast_reflex_zero_finding_is_invoked_only_and_real_catch_is_effective(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".ops").mkdir(parents=True)
+    _write_json(
+        repo / ".ops" / "MISSION.json",
+        {"status": "active", "superseded_by": None, "active_wave": {"wave": "rev57-wave-reflex"}},
+    )
+    ledger = repo / ".ops" / "capability_ledger.jsonl"
+
+    # Clean code: zero findings -> invoked=1, effective=0, wave_id stamped
+    clean_src = '"""Clean math helpers."""\n\ndef add(x: int, y: int) -> int:\n    """Return the sum of two integers."""\n    return x + y\n'
+    clean_res = run_fast_edit_reflex(
+        repo_root=repo,
+        changed_files=["src/clean_mod.py"],
+        file_contents={"src/clean_mod.py": clean_src},
+        ledger_path=ledger,
+        execution_id="exec-clean",
+    )
+    assert clean_res.passed is True
+    summary_clean = summarize_organ_ledger(ledger)
+    for organ in ("oss_shield", "anti_sandbag_auditor", "elegance_gate"):
+        assert summary_clean[organ]["invoked"] == 1
+        assert summary_clean[organ]["effective"] == 0
+
+    rows_clean = _read_jsonl(ledger)
+    assert all(r["detail"].get("wave_id") == "rev57-wave-reflex" for r in rows_clean)
+
+    # Real secret catch in oss_shield + real hard-cap catch in anti_sandbag_auditor
+    dirty_code = f'TOKEN = "{_fake_github_token()}"\nHARD_CAP_WORKERS = 4\n'
+    dirty_res = run_fast_edit_reflex(
+        repo_root=repo,
+        changed_files=["src/dirty_mod.py"],
+        file_contents={"src/dirty_mod.py": dirty_code},
+        ledger_path=ledger,
+        execution_id="exec-dirty",
+    )
+    assert dirty_res.blocked is True
+    summary_after = summarize_organ_ledger(ledger)
+    assert summary_after["oss_shield"]["effective"] == 1
+    assert summary_after["anti_sandbag_auditor"]["effective"] == 1
+
+    eff_rows = [r for r in _read_jsonl(ledger) if r["state"] == "effective"]
+    assert len(eff_rows) >= 2
+    for er in eff_rows:
+        assert er["detail"].get("wave_id") == "rev57-wave-reflex"
+        mb = er["detail"].get("measured_benefit")
+        assert isinstance(mb, dict)
+        assert mb.get("blocked") is True or mb.get("findings_count", 0) > 0 or mb.get("violations_caught", 0) > 0
+
+
+def test_launch_capability_events_honest_effective_for_worktree_pool_and_architect_cones(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".ops").mkdir(parents=True)
+    _write_json(
+        repo / ".ops" / "MISSION.json",
+        {"status": "active", "superseded_by": None, "active_wave": {"wave": "rev57-wave-launch"}},
+    )
+
+    # worktree_pool without reuse/saved_ms -> invoked only
+    assert bus_launch._record_launch_capability_events(
+        repo,
+        capability_id="worktree_pool",
+        execution_id="launch:cold-pool",
+        provenance={"reused_pool": False, "saved_ms": 0.0},
+        effective=False,
+    )
+    # worktree_pool with reuse + positive saved_ms -> invoked + effective with measured_benefit
+    assert bus_launch._record_launch_capability_events(
+        repo,
+        capability_id="worktree_pool",
+        execution_id="launch:warm-pool",
+        provenance={"reused_pool": True, "saved_ms": 120.0},
+        effective=True,
+        measured_benefit={"saved_ms": 120.0},
+    )
+    # architect_cones with 0 overlaps -> invoked only
+    assert bus_launch._record_launch_capability_events(
+        repo,
+        capability_id="architect_cones",
+        execution_id="launch:clean-cones",
+        provenance={"lanes_analyzed": 2, "direct_glob_overlaps": [], "safe_for_parallel_dispatch": True},
+        effective=False,
+    )
+    # architect_cones preventing glob overlap -> invoked + effective
+    assert bus_launch._record_launch_capability_events(
+        repo,
+        capability_id="architect_cones",
+        execution_id="launch:overlap-cones",
+        provenance={
+            "lanes_analyzed": 2,
+            "direct_glob_overlaps": ["fractalpus/bus/retire.py"],
+            "safe_for_parallel_dispatch": False,
+        },
+        effective=True,
+        measured_benefit={"collisions_prevented": 1},
+    )
+
+    rows = _read_jsonl(repo / ".ops" / "capability_ledger.jsonl")
+    wp_inv = [r for r in rows if r["capability_id"] == "worktree_pool" and r["state"] == "invoked"]
+    wp_eff = [r for r in rows if r["capability_id"] == "worktree_pool" and r["state"] == "effective"]
+    ac_inv = [r for r in rows if r["capability_id"] == "architect_cones" and r["state"] == "invoked"]
+    ac_eff = [r for r in rows if r["capability_id"] == "architect_cones" and r["state"] == "effective"]
+
+    assert len(wp_inv) == 2
+    assert len(wp_eff) == 1
+    assert wp_eff[0]["provenance"]["wave_id"] == "rev57-wave-launch"
+    assert wp_eff[0]["provenance"]["measured_benefit"]["saved_ms"] == 120.0
+
+    assert len(ac_inv) == 2
+    assert len(ac_eff) == 1
+    assert ac_eff[0]["provenance"]["wave_id"] == "rev57-wave-launch"
+    assert ac_eff[0]["provenance"]["measured_benefit"]["collisions_prevented"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. Unified 2-Wave Autophagy SSOT & Bucket-A Guard Exemption
+# ---------------------------------------------------------------------------
+
+
+def test_autophagy_ten_executions_in_one_wave_counts_as_one_wave_in_both_engines(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    rows = [
+        {
+            "schema_version": "1.0",
+            "execution_id": f"exec-{i}",
+            "capability_id": "dummy_productivity_organ",
+            "kind": "octopus_reflex",
+            "state": "invoked",
+            "provenance": "live_execution",
+            "detail": {"wave_id": "wave-single-1", "organ_role": "productivity_organ"},
+        }
+        for i in range(10)
+    ]
+    _write_jsonl(ops_dir / "capability_ledger.jsonl", rows)
+
+    # Shared SSOT extractor
+    assert extract_wave_id(rows[0]) == "wave-single-1"
+
+    rt = score_organ_roi_from_ledger(tmp_path, min_observation_waves=2, emit_ledger=False)
+    assert rt["observation_waves_seen"] == 1
+    assert rt["eligible_for_pruning"] is False
+    assert rt["organ_scores"]["dummy_productivity_organ"]["observation_waves"] == 1
+    assert rt["compost_recommendations"] == []
+
+    cons = detect_borax_shelfware_organs(
+        ops_dir,
+        min_zero_effective_waves=2,
+        organ_ids=["dummy_productivity_organ"],
+    )
+    assert cons["waves_observed"] == ["wave-single-1"]
+    assert cons["compost_ids"] == []
+
+
+def test_autophagy_exempts_bucket_a_prevention_guard_while_composting_productivity_organ(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    assert is_prevention_guard("oss_shield") is True
+    assert is_prevention_guard("elegance_gate") is False
+
+    rows: list[dict[str, Any]] = []
+    for wave in ("rev57-w1", "rev57-w2"):
+        rows.append(
+            {
+                "schema_version": "1.0",
+                "execution_id": f"exec-oss-{wave}",
+                "capability_id": "oss_shield",
+                "kind": "octopus_reflex",
+                "state": "invoked",
+                "provenance": "live_execution",
+                "detail": {"wave_id": wave, "organ_role": "prevention_guard", "bucket": "A"},
+            }
+        )
+        rows.append(
+            {
+                "schema_version": "1.0",
+                "execution_id": f"exec-elegance-{wave}",
+                "capability_id": "elegance_gate",
+                "kind": "octopus_reflex",
+                "state": "invoked",
+                "provenance": "live_execution",
+                "detail": {"wave_id": wave, "organ_role": "productivity_organ"},
+            }
+        )
+    _write_jsonl(ops_dir / "capability_ledger.jsonl", rows)
+
+    # Runtime autophagy
+    rt = score_organ_roi_from_ledger(tmp_path, min_observation_waves=2, emit_ledger=False)
+    assert rt["observation_waves_seen"] == 2
+    assert rt["eligible_for_pruning"] is True
+    compost_ids_rt = {c["capability_id"] for c in rt["compost_recommendations"]}
+    assert "oss_shield" not in compost_ids_rt
+    assert "elegance_gate" in compost_ids_rt
+    assert rt["organ_scores"]["oss_shield"]["organ_class"] == "prevention_guard"
+    assert rt["organ_scores"]["oss_shield"]["status"] == "protected_prevention_guard"
+    assert rt["organ_scores"]["oss_shield"]["compost_candidate"] is False
+    assert rt["organ_scores"]["oss_shield"]["eligible_exposure_count"] == 2
+    assert "oss_shield" in rt["protected_prevention_guards"]
+
+    # Consolidation autophagy
+    cons = detect_borax_shelfware_organs(
+        ops_dir,
+        min_zero_effective_waves=2,
+        organ_ids=["oss_shield", "elegance_gate"],
+    )
+    assert "oss_shield" not in cons["compost_ids"]
+    assert "elegance_gate" in cons["compost_ids"]
+    protected = {p["organ_id"]: p for p in cons["protected_prevention_guards"]}
+    assert "oss_shield" in protected
+    assert protected["oss_shield"]["status"] == "protected_prevention_guard"
+    assert protected["oss_shield"]["compost_candidate"] is False

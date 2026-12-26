@@ -80,6 +80,79 @@ def _enrich_brief_with_rsi(
         return brief_text
 
 
+def _load_live_routing_config(ops_dir: pathlib.Path | None) -> dict[str, Any]:
+    """Load merged live routing config from repo root and ops_dir/fractalpus.json (fail-open)."""
+    merged: dict[str, Any] = {}
+    if ops_dir is None:
+        return merged
+    repo_root = ops_dir.parent
+    candidates = [
+        repo_root / "fractalpus.config.json",
+        ops_dir / "fractalpus.json",
+    ]
+    for cfg_path in candidates:
+        if not cfg_path.is_file():
+            continue
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict):
+            for key, val in raw.items():
+                if isinstance(val, dict) and isinstance(merged.get(key), dict):
+                    sub = dict(merged[key])
+                    sub.update(val)
+                    merged[key] = sub
+                else:
+                    merged[key] = val
+    return merged
+
+
+def _resolve_live_policy_mode(
+    explicit_policy_mode: str | None,
+    dispatch_policy: Mapping[str, Any] | None,
+    cfg: Mapping[str, Any],
+) -> str:
+    if explicit_policy_mode is not None and str(explicit_policy_mode).strip():
+        return str(explicit_policy_mode).strip().lower()
+    if isinstance(dispatch_policy, Mapping):
+        dp_mode = str(dispatch_policy.get("policy_mode") or "").strip().lower()
+        if dp_mode:
+            return dp_mode
+    for section_key in ("routing", "adaptive_routing", "auto_transmission"):
+        sec = cfg.get(section_key)
+        if isinstance(sec, Mapping):
+            mode_val = str(sec.get("policy_mode") or "").strip().lower()
+            if mode_val:
+                return mode_val
+    for section_key in ("adaptive_routing", "auto_transmission", "routing"):
+        sec = cfg.get(section_key)
+        if isinstance(sec, Mapping) and "enabled" in sec:
+            return "active" if bool(sec.get("enabled")) else "shadow"
+    return "shadow"
+
+
+def _resolve_live_peer_sniper_enabled(
+    explicit_enabled: bool | None,
+    dispatch_policy: Mapping[str, Any] | None,
+    cfg: Mapping[str, Any],
+) -> bool:
+    if explicit_enabled is not None:
+        return bool(explicit_enabled)
+    if isinstance(dispatch_policy, Mapping) and "peer_sniper_enabled" in dispatch_policy:
+        return bool(dispatch_policy.get("peer_sniper_enabled"))
+    models_sec = cfg.get("models")
+    if isinstance(models_sec, Mapping) and "peer_sniper_enabled" in models_sec:
+        return bool(models_sec.get("peer_sniper_enabled"))
+    ps_sec = cfg.get("peer_sniper")
+    if isinstance(ps_sec, Mapping) and "enabled" in ps_sec:
+        return bool(ps_sec.get("enabled"))
+    routing_sec = cfg.get("routing")
+    if isinstance(routing_sec, Mapping) and "peer_sniper_enabled" in routing_sec:
+        return bool(routing_sec.get("peer_sniper_enabled"))
+    return False
+
+
 def _emit_launch_routing_receipt(
     *,
     ops_dir: pathlib.Path | None,
@@ -89,14 +162,15 @@ def _emit_launch_routing_receipt(
     level: str = "",
     role: str = "",
     model: str = "",
-    active_gear: str = "cruise",
+    active_gear: str | None = None,
     tags: list[str] | tuple[str, ...] = (),
-    policy_mode: str = "shadow",
+    policy_mode: str | None = None,
     policy_version: str = "v3.0.0",
     reason_codes: list[str] | None = None,
     jev_signals: dict[str, Any] | None = None,
     candidates: list[dict[str, Any]] | None = None,
     dispatch_policy: Mapping[str, Any] | None = None,
+    peer_sniper_enabled: bool | None = None,
 ) -> dict[str, Any] | None:
     """Fail-open emit RoutingDecisionReceiptV1 to <ops_dir>/routing_ledger.jsonl."""
     receipt_cls = _ob_attr("RoutingDecisionReceiptV1", _FALLBACK_ROUTING_DECISION_RECEIPT_V1)
@@ -106,22 +180,36 @@ def _emit_launch_routing_receipt(
     if ops_dir is None or not ops_dir.exists():
         return None
     try:
+        live_cfg = _load_live_routing_config(ops_dir)
+        eff_policy_mode = _resolve_live_policy_mode(policy_mode, dispatch_policy, live_cfg)
+        eff_peer_sniper = _resolve_live_peer_sniper_enabled(
+            peer_sniper_enabled, dispatch_policy, live_cfg
+        )
         eff_jev_signals = dict(jev_signals or {})
-        eff_gear = str(active_gear or "cruise")
+        eff_gear = ""
         if isinstance(dispatch_policy, Mapping):
             tb = dispatch_policy.get("thompson_bandit")
             if isinstance(tb, Mapping):
                 eff_jev_signals["thompson_bandit"] = dict(tb)
                 if tb.get("selected_gear"):
-                    eff_gear = str(tb["selected_gear"])
+                    eff_gear = str(tb["selected_gear"]).strip().lower()
+            if not eff_gear:
+                for gkey in ("active_gear", "selected_gear", "gear"):
+                    if dispatch_policy.get(gkey):
+                        eff_gear = str(dispatch_policy[gkey]).strip().lower()
+                        break
             pb = dispatch_policy.get("pareto_bandit")
             if isinstance(pb, Mapping):
                 eff_jev_signals["pareto_bandit"] = dict(pb)
+        if not eff_gear and active_gear is not None and str(active_gear).strip():
+            eff_gear = str(active_gear).strip().lower()
+        if not eff_gear:
+            eff_gear = "unknown"
         receipt = receipt_cls(
             schema_version="1.0",
             receipt_id=f"rdr-{uuid.uuid4().hex[:16]}",
             policy_version=policy_version,
-            policy_mode=policy_mode,
+            policy_mode=eff_policy_mode,
             conversation_id=str(conversation_id or ""),
             budget_reservation_id=str(budget_reservation_id or ""),
             input_features={
@@ -137,10 +225,10 @@ def _emit_launch_routing_receipt(
                 "model": str(model or ""),
                 "level": str(level or ""),
                 "role": str(role or ""),
-                "external_peer_sniper": False,
+                "external_peer_sniper": bool(eff_peer_sniper),
             },
             reason_codes=list(reason_codes or ["route_model_for_role"]),
-            peer_sniper_enabled=False,
+            peer_sniper_enabled=bool(eff_peer_sniper),
         )
         ledger_path = ops_dir / "routing_ledger.jsonl"
         return emit_fn(ledger_path, receipt)
@@ -266,6 +354,27 @@ def record_cage_cal_quorum_telemetry(
         return None
 
 
+class _ExtendedTierOutcomeEntry:
+    """Schema-preserving proxy extending TierOutcomeLedgerEntryV1.to_dict() with Rev-57 audit fields."""
+
+    __slots__ = ("_base", "_extra")
+
+    def __init__(self, base: Any, extra: dict[str, Any]) -> None:
+        self._base = base
+        self._extra = dict(extra)
+
+    def to_dict(self) -> dict[str, Any]:
+        base_dict = self._base.to_dict() if hasattr(self._base, "to_dict") else {}
+        out = dict(base_dict)
+        out.update(self._extra)
+        return out
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._extra:
+            return self._extra[name]
+        return getattr(self._base, name)
+
+
 def _emit_retire_tier_outcome(
     *,
     ops_dir: pathlib.Path | None,
@@ -275,11 +384,24 @@ def _emit_retire_tier_outcome(
     model: str = "",
     level: str = "",
     role: str = "",
-    active_gear: str = "cruise",
-    passed: bool = True,
+    active_gear: str = "unknown",
+    passed: bool | None = None,
     actual_usd: float = 0.0,
     wall_seconds: float = 0.0,
     context_vector: tuple[float, ...] = (),
+    first_pass_ci: bool | None = None,
+    merged: bool | None = None,
+    rolled_back: bool | None = None,
+    pr_number: int | None = None,
+    commit_sha: str = "",
+    candidate_sha: str = "",
+    verifier_verdict: str = "",
+    independent_verifier_passed: bool | None = None,
+    outcome_verified: bool = False,
+    retirement_only: bool | None = None,
+    wave_id: str = "",
+    reward_scalar: float | None = None,
+    verified_non_pr_outcome: bool = False,
 ) -> dict[str, Any] | None:
     """Fail-open emit TierOutcomeLedgerEntryV1 to <ops_dir>/tier_outcomes.jsonl."""
     entry_cls = _ob_attr("TierOutcomeLedgerEntryV1", _FALLBACK_TIER_OUTCOME_LEDGER_ENTRY_V1)
@@ -290,27 +412,73 @@ def _emit_retire_tier_outcome(
         return None
     try:
         usd_val = float(actual_usd) if actual_usd is not None else 0.0
+        eff_gear = str(active_gear or "").strip().lower() or "unknown"
+        eff_sha = str(candidate_sha or commit_sha or "").strip()
+        eff_pr = pr_number if (isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0) else None
+        eff_rolled_back = bool(rolled_back) if rolled_back is not None else (not bool(passed) if passed is not None else False)
+        eff_verdict = str(verifier_verdict or "").strip().upper()
+
+        if not outcome_verified:
+            eff_first_pass_ci = False
+            eff_merged = False
+            eff_independent_verifier = False
+            eff_reward = 0.0
+            eff_cost_per_merged = 0.0
+            eff_retirement_only = True if retirement_only is None else bool(retirement_only)
+        else:
+            eff_first_pass_ci = bool(first_pass_ci is True)
+            eff_merged = bool(merged is True)
+            eff_independent_verifier = bool(independent_verifier_passed is True)
+            if reward_scalar is not None:
+                eff_reward = float(reward_scalar)
+            else:
+                non_pr_ok = (
+                    bool(verified_non_pr_outcome)
+                    and first_pass_ci is not False
+                    and eff_verdict != "FAIL"
+                    and independent_verifier_passed is not False
+                )
+                eff_reward = 1.0 if ((not eff_rolled_back) and (eff_merged or non_pr_ok)) else 0.0
+            eff_cost_per_merged = usd_val if eff_merged else 0.0
+            eff_retirement_only = False if retirement_only is None else bool(retirement_only)
+
         entry = entry_cls(
             schema_version="1.0",
             entry_id=f"toe-{uuid.uuid4().hex[:16]}",
             receipt_id=str(receipt_id or ""),
             conversation_id=str(conversation_id or ""),
             budget_reservation_id=str(budget_reservation_id or ""),
-            active_gear=str(active_gear or "cruise"),
+            pr_number=eff_pr,
+            commit_sha=eff_sha,
+            active_gear=eff_gear,
             model=str(model or ""),
             level=str(level or ""),
             role=str(role or ""),
-            first_pass_ci=bool(passed),
-            merged=bool(passed),
-            rolled_back=not bool(passed),
+            first_pass_ci=eff_first_pass_ci,
+            merged=eff_merged,
+            rolled_back=eff_rolled_back,
             wall_seconds=float(wall_seconds or 0.0),
             actual_usd=usd_val,
-            cost_per_merged_pr_usd=usd_val if passed else 0.0,
+            cost_per_merged_pr_usd=eff_cost_per_merged,
             context_vector=tuple(float(v) for v in context_vector),
-            reward_scalar=1.0 if passed else 0.0,
+            reward_scalar=eff_reward,
+        )
+        extra_fields = {
+            "outcome_verified": bool(outcome_verified),
+            "wave_id": str(wave_id or ""),
+            "candidate_sha": eff_sha,
+            "verifier_verdict": eff_verdict,
+            "independent_verifier_passed": eff_independent_verifier,
+            "retirement_only": eff_retirement_only,
+            "verified_non_pr_outcome": bool(verified_non_pr_outcome),
+        }
+        wrapped_entry: Any = (
+            _ExtendedTierOutcomeEntry(entry, extra_fields)
+            if hasattr(entry, "to_dict")
+            else entry
         )
         outcomes_path = ops_dir / "tier_outcomes.jsonl"
-        return emit_fn(outcomes_path, entry)
+        return emit_fn(outcomes_path, wrapped_entry)
     except Exception as exc:
         record_degraded_organ("tier_outcomes", exc, context=f"_emit_retire_tier_outcome:{conversation_id}", ops_dir=ops_dir)
         return None
@@ -401,8 +569,11 @@ def _record_role_outcome_event(
     independent_verifier_passed: bool = False,
     token_cost_usd: float = 0.0,
     latency_sec: float = 0.0,
+    outcome_verified: bool = False,
+    wave_id: str = "",
 ) -> bool:
     """Fail-open RoleOutcomeEventV1 ingestion into SpecializationStore."""
+    _ = (outcome_verified, wave_id)
     event_cls = _ob_attr("RoleOutcomeEventV1", _FALLBACK_ROLE_OUTCOME_EVENT_V1)
     store_cls = _ob_attr("SpecializationStore", _FALLBACK_SPECIALIZATION_STORE)
     if event_cls is None or store_cls is None:

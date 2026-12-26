@@ -77,6 +77,21 @@ def _read_json_dict_safe(path: pathlib.Path) -> dict[str, Any]:
         return {}
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def _extract_latency_s(card: dict[str, Any], ctx: dict[str, Any]) -> float | None:
     for src in (card, ctx):
         for key in ("wall_seconds", "latency_s", "duration_s"):
@@ -89,23 +104,264 @@ def _extract_latency_s(card: dict[str, Any], ctx: dict[str, Any]) -> float | Non
                     return val
             except (TypeError, ValueError):
                 continue
-    for key in ("launch_utc", "created_utc"):
-        raw = card.get(key)
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        text = raw.strip()
-        if text.endswith(("Z", "z")):
-            text = text[:-1] + "+00:00"
-        try:
-            dt = datetime.fromisoformat(text)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            elapsed = (datetime.now(timezone.utc) - dt).total_seconds()
+    end_dt: datetime | None = None
+    for src in (card, ctx):
+        for end_key in ("retired_utc", "completed_utc", "ended_utc"):
+            end_dt = _parse_iso_utc(src.get(end_key))
+            if end_dt is not None:
+                break
+        if end_dt is not None:
+            break
+    if end_dt is None:
+        end_dt = datetime.now(timezone.utc)
+    for src in (card, ctx):
+        for key in ("launch_utc", "created_utc"):
+            start_dt = _parse_iso_utc(src.get(key))
+            if start_dt is None:
+                continue
+            elapsed = (end_dt - start_dt).total_seconds()
             if math.isfinite(elapsed) and elapsed >= 0.0:
                 return round(elapsed, 3)
-        except ValueError:
-            continue
     return None
+
+
+def _resolve_retire_wave_id(
+    wave_id: str | None,
+    ctx: dict[str, Any],
+    card: dict[str, Any],
+    repo_root: pathlib.Path,
+) -> str:
+    """Resolve wave_id from explicit arg, ctx, card, env, active MISSION.json, or release fallback."""
+    for candidate in (
+        wave_id,
+        ctx.get("wave_id"),
+        card.get("wave_id"),
+        os.environ.get("FRACTALPUS_WAVE_ID"),
+    ):
+        text = str(candidate or "").strip()
+        if text:
+            return text
+    mission = _read_json_dict_safe(repo_root / ".ops" / "MISSION.json")
+    if (
+        str(mission.get("status") or "").strip().lower() == "active"
+        and mission.get("superseded_by") is None
+    ):
+        active_wave = mission.get("active_wave")
+        if isinstance(active_wave, dict):
+            for key in ("wave", "wave_id", "id"):
+                val = str(active_wave.get(key) or "").strip()
+                if val:
+                    return val
+        for key in ("wave_id", "active_wave_id"):
+            val = str(mission.get(key) or "").strip()
+            if val:
+                return val
+        rev = mission.get("revision")
+        if isinstance(rev, int) and not isinstance(rev, bool) and rev > 0:
+            return f"rev{rev}"
+    try:
+        import fractalpus
+
+        ver = str(getattr(fractalpus, "__version__", "") or "").strip()
+        if ver:
+            return f"release-v{ver.lstrip('v')}"
+    except Exception:
+        pass
+    return "release-untagged"
+
+
+def _resolve_active_gear(
+    cid: str,
+    card: dict[str, Any],
+    ctx: dict[str, Any],
+    target_ops: pathlib.Path,
+) -> str:
+    """Resolve actual launched gear from card, routing_ledger.jsonl, or ctx (never default to 'cruise')."""
+    for key in ("active_gear", "gear"):
+        val = str(card.get(key) or "").strip().lower()
+        if val and val != "unknown":
+            return val
+
+    receipt_id = str(card.get("routing_receipt_id") or ctx.get("routing_receipt_id") or "").strip()
+    ledger_path = target_ops / "routing_ledger.jsonl"
+    if ledger_path.is_file() and (receipt_id or cid):
+        try:
+            lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        for raw_line in reversed(lines):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            row_rid = str(row.get("receipt_id") or "").strip()
+            row_cid = str(row.get("conversation_id") or "").strip()
+            matched = (receipt_id and row_rid == receipt_id) or (cid and row_cid == cid)
+            if not matched:
+                continue
+            row_gear = str(row.get("active_gear") or row.get("selected_gear") or row.get("gear") or "").strip().lower()
+            if not row_gear or row_gear == "unknown":
+                jev = row.get("jev_signals")
+                if isinstance(jev, dict):
+                    tb = jev.get("thompson_bandit")
+                    if isinstance(tb, dict):
+                        row_gear = str(tb.get("selected_gear") or "").strip().lower()
+            if row_gear and row_gear != "unknown":
+                return row_gear
+
+    for key in ("active_gear", "gear"):
+        val = str(ctx.get(key) or "").strip().lower()
+        if val and val != "unknown":
+            return val
+
+    return "unknown"
+
+
+def _extract_verified_outcome_evidence(
+    card: dict[str, Any],
+    ctx: dict[str, Any],
+    rollback_flag: bool,
+) -> dict[str, Any]:
+    """Strictly separate verified engineering outcomes from bare administrative retirement."""
+    sources: list[dict[str, Any]] = []
+    for container in (ctx, card):
+        for nested_key in ("outcome_evidence", "verified_outcome"):
+            nested = container.get(nested_key)
+            if isinstance(nested, dict):
+                sources.append(nested)
+        sources.append(container)
+
+    pr_number: int | None = None
+    for src in sources:
+        raw_pr = src.get("pr_number")
+        if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr > 0:
+            pr_number = raw_pr
+            break
+
+    candidate_sha = ""
+    for src in sources:
+        for sha_key in ("candidate_sha", "commit_sha"):
+            raw_sha = src.get(sha_key)
+            if isinstance(raw_sha, str) and raw_sha.strip():
+                candidate_sha = raw_sha.strip()
+                break
+        if candidate_sha:
+            break
+
+    ci_passed: bool | None = None
+    for src in sources:
+        for key in ("ci_passed", "first_pass_ci"):
+            if key in src and isinstance(src[key], bool):
+                ci_passed = src[key]
+                break
+        if ci_passed is not None:
+            break
+
+    merged: bool | None = None
+    for src in sources:
+        for key in ("merged", "first_pass_merge"):
+            if key in src and isinstance(src[key], bool):
+                merged = src[key]
+                break
+        if merged is not None:
+            break
+
+    verifier_verdict = ""
+    for src in sources:
+        raw_v = src.get("verifier_verdict")
+        if isinstance(raw_v, str) and raw_v.strip().upper() in {"PASS", "FAIL"}:
+            verifier_verdict = raw_v.strip().upper()
+            break
+
+    independent_verifier_passed: bool | None = None
+    for src in sources:
+        if "independent_verifier_passed" in src and isinstance(src["independent_verifier_passed"], bool):
+            independent_verifier_passed = src["independent_verifier_passed"]
+            break
+    if independent_verifier_passed is None and verifier_verdict in {"PASS", "FAIL"}:
+        independent_verifier_passed = verifier_verdict == "PASS"
+
+    verified_non_pr_outcome = False
+    for src in sources:
+        raw_non_pr = src.get("verified_non_pr_outcome")
+        if raw_non_pr is True:
+            if verifier_verdict in {"PASS", "FAIL"} or str(src.get("receipt_id") or src.get("receipt_sha256") or "").strip():
+                verified_non_pr_outcome = True
+                break
+        elif isinstance(raw_non_pr, dict):
+            has_receipt = bool(
+                str(raw_non_pr.get("verdict") or raw_non_pr.get("verifier_verdict") or raw_non_pr.get("receipt_id") or raw_non_pr.get("receipt_sha256") or "").strip()
+            )
+            if has_receipt:
+                verified_non_pr_outcome = True
+                if not verifier_verdict:
+                    nv = str(raw_non_pr.get("verdict") or raw_non_pr.get("verifier_verdict") or "").strip().upper()
+                    if nv in {"PASS", "FAIL"}:
+                        verifier_verdict = nv
+                        if independent_verifier_passed is None:
+                            independent_verifier_passed = nv == "PASS"
+                break
+
+    has_explicit_verification = (
+        ci_passed is not None
+        or merged is not None
+        or independent_verifier_passed is not None
+        or verifier_verdict in {"PASS", "FAIL"}
+    )
+    has_artifact_binding = (
+        pr_number is not None
+        or bool(candidate_sha)
+        or verified_non_pr_outcome
+    )
+    outcome_verified = bool(has_explicit_verification and has_artifact_binding)
+
+    if not outcome_verified:
+        return {
+            "outcome_verified": False,
+            "retirement_only": True,
+            "pr_number": pr_number,
+            "candidate_sha": candidate_sha,
+            "ci_passed": False,
+            "first_pass_ci": False,
+            "merged": False,
+            "first_pass_merge": False,
+            "verifier_verdict": verifier_verdict,
+            "independent_verifier_passed": False,
+            "verified_pass": False,
+            "reward_scalar": 0.0,
+            "verified_non_pr_outcome": False,
+        }
+
+    merged_out = bool(merged is True)
+    ci_out = bool(ci_passed is True)
+    iv_out = bool(independent_verifier_passed is True)
+    non_pr_success = (
+        verified_non_pr_outcome
+        and ci_passed is not False
+        and verifier_verdict != "FAIL"
+        and independent_verifier_passed is not False
+    )
+    verified_success = (not rollback_flag) and (merged_out or non_pr_success)
+    return {
+        "outcome_verified": True,
+        "retirement_only": False,
+        "pr_number": pr_number,
+        "candidate_sha": candidate_sha,
+        "ci_passed": ci_out,
+        "first_pass_ci": ci_out,
+        "merged": merged_out,
+        "first_pass_merge": merged_out,
+        "verifier_verdict": verifier_verdict,
+        "independent_verifier_passed": iv_out,
+        "verified_pass": verified_success,
+        "reward_scalar": 1.0 if verified_success else 0.0,
+        "verified_non_pr_outcome": verified_non_pr_outcome,
+    }
 
 
 def _should_skip_auto_reap(args: argparse.Namespace) -> bool:
@@ -139,8 +395,12 @@ def _update_thompson_bandit_on_retire(
     bandit = ContextualThompsonBandit.from_ops_dir(target_ops)
     updates = 0
     for rec in shift_records:
-        raw_gear = str(rec.get("active_gear") or "cruise").strip().lower()
-        gear = raw_gear if raw_gear in BANDIT_GEARS else "cruise"
+        if not bool(rec.get("outcome_verified", False)):
+            continue
+        raw_gear = str(rec.get("active_gear") or "").strip().lower()
+        if raw_gear not in BANDIT_GEARS:
+            continue
+        gear = raw_gear
         owned_globs = rec.get("owned_globs")
         repo_stack = infer_repo_stack(owned_globs=owned_globs, cwd=repo_root)
         complexity_bucket = normalize_complexity_bucket(
@@ -154,7 +414,7 @@ def _update_thompson_bandit_on_retire(
             role=str(rec.get("role") or "coordinator"),
             complexity_bucket=complexity_bucket,
             repo_stack=repo_stack,
-            pass_at_1=bool(rec.get("passed", True)),
+            pass_at_1=bool(rec.get("passed", False)),
             cost_usd=cost_usd,
             latency_s=rec.get("latency_s"),
             source="retire_hook",
@@ -163,6 +423,9 @@ def _update_thompson_bandit_on_retire(
         )
         bandit.observe(obs)
         updates += 1
+
+    if updates == 0:
+        return 0
 
     serialized_posteriors: dict[str, dict[str, Any]] = {}
     for ctx_key, bucket in bandit._posteriors.items():
@@ -222,13 +485,15 @@ def _update_pareto_bandit_on_retire(
 
     updates = 0
     for rec in shift_records:
+        if not bool(rec.get("outcome_verified", False)):
+            continue
         model_val = str(rec.get("model") or "").strip()
         level_val = str(rec.get("level") or "L2").strip()
-        gear_val = str(rec.get("active_gear") or "cruise").strip()
+        gear_val = str(rec.get("active_gear") or "unknown").strip()
         arm_id = model_val or f"{level_val}:{gear_val}"
         if arm_id not in pb.arm_ids:
             pb.register_arm(ArmSpec(arm_id=arm_id))
-        direct_reward = 1.0 if bool(rec.get("passed", True)) else 0.0
+        direct_reward = float(rec.get("reward_scalar", 1.0 if bool(rec.get("passed", False)) else 0.0))
         raw_usd = rec.get("actual_usd")
         cost_usd = float(raw_usd) if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool) and raw_usd >= 0 else 0.0
         raw_lat = rec.get("latency_s")
@@ -240,6 +505,9 @@ def _update_pareto_bandit_on_retire(
             latency_ms=latency_ms,
         )
         updates += 1
+
+    if updates == 0:
+        return 0
 
     arms_out: dict[str, dict[str, Any]] = {}
     for arm_id in pb.arm_ids:
@@ -648,9 +916,12 @@ def _run_post_retire_hooks(
             role_val = str(card.get("composable_role") or card.get("role") or ctx.get("role") or "coordinator").strip()
             level_val = str(card.get("level") or ctx.get("level") or "L2").strip()
             model_val = str(card.get("model") or card.get("effective_model_arg") or ctx.get("model") or "").strip()
-            gear_val = str(card.get("active_gear") or ctx.get("active_gear") or "cruise").strip()
+            gear_val = _resolve_active_gear(cid, card, ctx, target_ops)
+            resolved_wave_id = _resolve_retire_wave_id(wave_id, ctx, card, repo_root)
+            evidence = _extract_verified_outcome_evidence(card, ctx, rollback_flag)
             usd_val = float(actual_usd_arg) if (actual_usd_arg is not None and len(cids) == 1) else 0.0
             latency_s = _extract_latency_s(card, ctx)
+            wall_s = float(latency_s) if latency_s is not None else 0.0
             toe = ob._emit_retire_tier_outcome(
                 ops_dir=target_ops,
                 conversation_id=cid,
@@ -660,8 +931,22 @@ def _run_post_retire_hooks(
                 level=level_val,
                 role=role_val,
                 active_gear=gear_val,
-                passed=passed_flag,
+                passed=evidence["verified_pass"],
                 actual_usd=usd_val,
+                wall_seconds=wall_s,
+                first_pass_ci=evidence["first_pass_ci"],
+                merged=evidence["merged"],
+                rolled_back=rollback_flag,
+                pr_number=evidence["pr_number"],
+                commit_sha=evidence["candidate_sha"],
+                candidate_sha=evidence["candidate_sha"],
+                verifier_verdict=evidence["verifier_verdict"],
+                independent_verifier_passed=evidence["independent_verifier_passed"],
+                outcome_verified=evidence["outcome_verified"],
+                retirement_only=evidence["retirement_only"],
+                wave_id=resolved_wave_id,
+                reward_scalar=evidence["reward_scalar"],
+                verified_non_pr_outcome=evidence["verified_non_pr_outcome"],
             )
             if toe is not None:
                 result["tier_outcomes_emitted"] += 1
@@ -669,15 +954,18 @@ def _run_post_retire_hooks(
                 ops_dir=target_ops,
                 conversation_id=cid,
                 role_id=role_val,
-                task_family=str(card.get("task_family") or wave_id or "general"),
+                task_family=str(card.get("task_family") or resolved_wave_id or "general"),
                 outcome_link_id=str(card.get("outcome_link_id") or ""),
                 receipt_id=str(card.get("selection_receipt_id") or ""),
                 prompt_sha256=str(card.get("prompt_sha256") or ""),
-                verified_pass=passed_flag,
-                first_pass_merge=passed_flag,
-                ci_passed=passed_flag,
-                independent_verifier_passed=passed_flag,
+                verified_pass=evidence["verified_pass"],
+                first_pass_merge=evidence["first_pass_merge"],
+                ci_passed=evidence["ci_passed"],
+                independent_verifier_passed=evidence["independent_verifier_passed"],
                 token_cost_usd=usd_val,
+                latency_sec=wall_s,
+                outcome_verified=evidence["outcome_verified"],
+                wave_id=resolved_wave_id,
             ):
                 result["role_outcomes_emitted"] += 1
             shift_records.append(
@@ -688,7 +976,10 @@ def _run_post_retire_hooks(
                     "role": role_val,
                     "model": model_val,
                     "active_gear": gear_val,
-                    "passed": passed_flag,
+                    "passed": evidence["verified_pass"],
+                    "outcome_verified": evidence["outcome_verified"],
+                    "reward_scalar": evidence["reward_scalar"],
+                    "wave_id": resolved_wave_id,
                     "actual_usd": usd_val,
                     "latency_s": latency_s,
                     "owned_globs": card.get("owned_globs") or ctx.get("owned_globs"),
@@ -703,7 +994,7 @@ def _run_post_retire_hooks(
                         cid=cid,
                         card=card,
                         ctx=ctx,
-                        passed_flag=passed_flag,
+                        passed_flag=evidence["verified_pass"] if evidence["outcome_verified"] else passed_flag,
                     ):
                         result["cage_cal_entries"] += 1
                 except Exception as exc:

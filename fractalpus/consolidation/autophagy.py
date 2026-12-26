@@ -40,12 +40,16 @@ __all__ = [
     "DEFAULT_AUTOPHAGY_TTL_DAYS",
     "DEFAULT_AUTOPHAGY_TTL_WAVES",
     "DEFAULT_REPORT_RELPATH",
+    "PREVENTION_GUARD_ORGAN_IDS",
     "SCHEMA_VERSION",
     "build_entropy_reaper_pr_plan",
     "detect_borax_shelfware_organs",
     "detect_cement_tests",
     "detect_stagnant_overlays_and_organs",
     "emit_graveyard_antibodies",
+    "extract_wave_id",
+    "has_observed_benefit",
+    "is_prevention_guard",
     "main",
     "run_autophagy_sweep",
     "scan_ssot_literal_drift",
@@ -56,6 +60,38 @@ BORAX_SHELFWARE_TAG = "BORAX_SHELFWARE_CANDIDATE"
 DEFAULT_AUTOPHAGY_TTL_DAYS = 14
 DEFAULT_AUTOPHAGY_TTL_WAVES = 3
 DEFAULT_REPORT_RELPATH = Path(".ops/consolidation/autophagy_report.json")
+
+PREVENTION_GUARD_ORGAN_IDS: frozenset[str] = frozenset(
+    {
+        "oss_shield",
+        "guard_universal_safety",
+        "secret_scanner",
+        "forbidden_path_guard",
+        "bucket_a_safety",
+        "privacy_rail",
+        "immutable_rails",
+        "anti_captcha_guard",
+        "hook_isolation_canary",
+    }
+)
+
+_OBSERVED_BENEFIT_NUMERIC_KEYS: tuple[str, ...] = (
+    "violations_caught",
+    "findings_count",
+    "collisions_prevented",
+    "lanes_reordered",
+    "lanes_shattered",
+    "saved_ms",
+    "ms_saved",
+    "tokens_saved",
+    "tokens_saved_est",
+    "usd_saved",
+    "cost_saved_usd",
+    "skills_activated",
+    "samples_ingested",
+    "worktrees_pruned",
+    "candidates_evaluated",
+)
 
 _SLEEP_OUTCOMES = (
     "skills_activated",
@@ -546,7 +582,9 @@ def detect_cement_tests(
         if flagged:
             cement_tests.append(record)
 
-    sort_key = lambda item: (-item["churn_ratio"], -item["commits_touched"], item["path"])
+    def sort_key(item: dict[str, Any]) -> tuple[float, int, str]:
+        return (-item["churn_ratio"], -item["commits_touched"], item["path"])
+
     all_metrics.sort(key=sort_key)
     cement_tests.sort(key=sort_key)
 
@@ -1613,17 +1651,69 @@ def _coerce_nonneg_int(value: Any) -> int | None:
     return None
 
 
-def _has_observed_benefit(rec: Mapping[str, Any]) -> bool:
-    if observed_savings(rec):
+def is_prevention_guard(
+    organ_id: str,
+    record: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if an organ is a Bucket-A / security prevention guard exempt from 0-attack compost."""
+    norm_id = str(organ_id or "").strip().lower().removeprefix("organ:").strip()
+    if norm_id in PREVENTION_GUARD_ORGAN_IDS:
         return True
-    for container in (rec, rec.get("detail")):
-        if isinstance(container, Mapping):
-            measured = container.get("measured_benefit")
-            if isinstance(measured, Mapping) and any(
-                _is_positive_finite_number(measured.get(k)) for k in _SLEEP_OUTCOMES
-            ):
+    if isinstance(record, Mapping):
+        for container in (record, record.get("detail"), record.get("provenance")):
+            if not isinstance(container, Mapping):
+                continue
+            if str(container.get("organ_role") or "").strip().lower() == "prevention_guard":
+                return True
+            if str(container.get("bucket") or "").strip().upper() == "A":
+                return True
+            if container.get("safety_guard") is True:
                 return True
     return False
+
+
+def has_observed_benefit(rec: Mapping[str, Any]) -> bool:
+    """Return True when a ledger/history row demonstrates concrete positive benefit (never elapsed-only)."""
+    sources = [
+        container
+        for container in (rec, rec.get("detail"), rec.get("provenance"))
+        if isinstance(container, Mapping)
+    ]
+    if any(
+        src.get("effective") == 0 or src.get("effective_count") == 0
+        for src in sources
+    ):
+        return False
+    if observed_savings(rec):
+        return True
+    measured_dicts = [
+        src["measured_benefit"]
+        for src in sources
+        if "measured_benefit" in src and isinstance(src.get("measured_benefit"), Mapping)
+    ]
+    if measured_dicts:
+        for measured in measured_dicts:
+            if measured.get("blocked") is True:
+                return True
+            if any(
+                _is_positive_finite_number(measured.get(k))
+                for k in _OBSERVED_BENEFIT_NUMERIC_KEYS
+            ):
+                return True
+        return False
+    for src in sources:
+        if src.get("blocked") is True:
+            return True
+        if any(
+            _is_positive_finite_number(src.get(k))
+            for k in _OBSERVED_BENEFIT_NUMERIC_KEYS
+        ):
+            return True
+    return False
+
+
+def _has_observed_benefit(rec: Mapping[str, Any]) -> bool:
+    return has_observed_benefit(rec)
 
 
 def _discover_core_organ_probes() -> dict[str, dict[str, Any]]:
@@ -1664,7 +1754,8 @@ def _resolve_organ_probe_path(
     return f"fractalpus/organ_probes/{organ_id}.py"
 
 
-def _extract_wave_id_from_record(rec: Mapping[str, Any]) -> str:
+def extract_wave_id(rec: Mapping[str, Any]) -> str:
+    """Canonical SSOT extractor for real wave_id (never falls back to execution_id)."""
     for container in (rec, rec.get("detail"), rec.get("provenance")):
         if not isinstance(container, Mapping):
             continue
@@ -1675,6 +1766,10 @@ def _extract_wave_id_from_record(rec: Mapping[str, Any]) -> str:
                 if text:
                     return text
     return ""
+
+
+def _extract_wave_id_from_record(rec: Mapping[str, Any]) -> str:
+    return extract_wave_id(rec)
 
 
 def _record_wave(
@@ -1732,15 +1827,14 @@ def _scan_effectiveness_rows(
     require_effectiveness_fields: bool,
     wave_times: dict[str, datetime | None],
     per_organ_waves: dict[str, dict[str, list[int]]],
+    prevention_guards: set[str] | None = None,
 ) -> bool:
     if not path.is_file():
         return False
     for rec in _read_jsonl_records(path):
         if require_effectiveness_fields and not any(k in rec for k in _EFFECTIVENESS_ROW_KEYS):
             continue
-        wave_id = str(
-            rec.get("wave_id") or rec.get("release_tag") or rec.get("release") or ""
-        ).strip()
+        wave_id = extract_wave_id(rec)
         organ_id = str(
             rec.get("organ_id")
             or rec.get("id")
@@ -1750,6 +1844,8 @@ def _scan_effectiveness_rows(
         ).strip()
         if not wave_id or not organ_id:
             continue
+        if prevention_guards is not None and is_prevention_guard(organ_id, rec):
+            prevention_guards.add(organ_id)
         invoked_val = _coerce_nonneg_int(
             rec.get("invoked") if "invoked" in rec else rec.get("invoked_count")
         )
@@ -1772,6 +1868,7 @@ def _scan_capability_ledger_rows(
     *,
     wave_times: dict[str, datetime | None],
     per_organ_waves: dict[str, dict[str, list[int]]],
+    prevention_guards: set[str] | None = None,
 ) -> bool:
     if not path.is_file():
         return False
@@ -1782,12 +1879,14 @@ def _scan_capability_ledger_rows(
             provenance = provenance.get("source")
         if provenance and not live:
             continue
-        wave_id = _extract_wave_id_from_record(rec)
+        wave_id = extract_wave_id(rec)
         organ_id = str(
             rec.get("organ_id") or rec.get("capability_id") or rec.get("id") or ""
         ).strip().removeprefix("organ:").strip()
         if not wave_id or not organ_id:
             continue
+        if prevention_guards is not None and is_prevention_guard(organ_id, rec):
+            prevention_guards.add(organ_id)
 
         state = str(rec.get("state") or rec.get("stage") or "").strip().lower()
         explicit_invoked = _coerce_nonneg_int(
@@ -1828,6 +1927,7 @@ def detect_borax_shelfware_organs(
     threshold = max(1, int(min_zero_effective_waves))
     wave_times: dict[str, datetime | None] = {}
     per_organ_waves: dict[str, dict[str, list[int]]] = {}
+    prevention_guards_seen: set[str] = set()
     sources_scanned: list[str] = []
     warnings: list[str] = []
 
@@ -1837,6 +1937,7 @@ def detect_borax_shelfware_organs(
         require_effectiveness_fields=False,
         wave_times=wave_times,
         per_organ_waves=per_organ_waves,
+        prevention_guards=prevention_guards_seen,
     ):
         sources_scanned.append(str(eff_history))
 
@@ -1846,6 +1947,7 @@ def detect_borax_shelfware_organs(
         require_effectiveness_fields=True,
         wave_times=wave_times,
         per_organ_waves=per_organ_waves,
+        prevention_guards=prevention_guards_seen,
     ):
         sources_scanned.append(str(rel_history))
 
@@ -1854,6 +1956,7 @@ def detect_borax_shelfware_organs(
         cap_ledger,
         wave_times=wave_times,
         per_organ_waves=per_organ_waves,
+        prevention_guards=prevention_guards_seen,
     ):
         sources_scanned.append(str(cap_ledger))
 
@@ -1875,46 +1978,72 @@ def detect_borax_shelfware_organs(
         evaluated_organs = sorted(eval_set)
 
     flagged: list[dict[str, Any]] = []
-    if len(global_waves) >= threshold:
-        for organ_id in evaluated_organs:
-            organ_bucket = per_organ_waves.get(organ_id, {})
-            if organ_ids is not None or organ_id in discovered_core:
-                organ_waves = list(global_waves)
-            else:
-                organ_waves = [w for w in global_waves if w in organ_bucket]
+    protected_prevention_guards: list[dict[str, Any]] = []
+    for organ_id in evaluated_organs:
+        organ_bucket = per_organ_waves.get(organ_id, {})
+        if organ_ids is not None or organ_id in discovered_core:
+            organ_waves = list(global_waves)
+        else:
+            organ_waves = [w for w in global_waves if w in organ_bucket]
 
-            timeline = [
-                (w, organ_bucket.get(w, [0, 0])[0], organ_bucket.get(w, [0, 0])[1])
-                for w in organ_waves
-            ]
-            count = 0
-            for _w, _inv, eff in reversed(timeline):
-                if eff > 0:
-                    break
-                count += 1
+        timeline = [
+            (w, organ_bucket.get(w, [0, 0])[0], organ_bucket.get(w, [0, 0])[1])
+            for w in organ_waves
+        ]
+        total_invoked = sum(inv for _w, inv, _eff in timeline)
+        total_effective = sum(eff for _w, _inv, eff in timeline)
 
-            if count >= threshold:
-                total_invoked = sum(inv for _w, inv, _eff in timeline)
-                total_effective = sum(eff for _w, _inv, eff in timeline)
-                flagged.append(
-                    {
-                        "classification": BORAX_SHELFWARE_TAG,
-                        "organ_id": organ_id,
-                        "id": organ_id,
-                        "kind": "organ",
-                        "consecutive_zero_effective_waves": count,
-                        "min_zero_effective_waves": threshold,
-                        "total_invoked": total_invoked,
-                        "total_effective": total_effective,
-                        "waves_observed": organ_waves,
-                        "compost_candidate": True,
-                        "recommended_state": "RETIRED",
-                        "recommended_action": "borax_compost",
-                        "reason": f"effective_zero_for_{count}_consecutive_waves",
-                    }
-                )
+        if organ_id in prevention_guards_seen or is_prevention_guard(organ_id):
+            protected_prevention_guards.append(
+                {
+                    "organ_id": organ_id,
+                    "id": organ_id,
+                    "organ_class": "prevention_guard",
+                    "status": "protected_prevention_guard",
+                    "compost_candidate": False,
+                    "eligible_exposure_count": total_invoked,
+                    "total_effective": total_effective,
+                    "canary_verified": total_effective > 0,
+                    "waves_observed": organ_waves,
+                    "note": (
+                        "Prevention guard is exempt from 0-effective Borax compost; "
+                        "evaluate via eligible exposure and synthetic canary catch."
+                    ),
+                }
+            )
+            continue
+
+        if len(global_waves) < threshold:
+            continue
+
+        count = 0
+        for _w, _inv, eff in reversed(timeline):
+            if eff > 0:
+                break
+            count += 1
+
+        if count >= threshold:
+            flagged.append(
+                {
+                    "classification": BORAX_SHELFWARE_TAG,
+                    "organ_id": organ_id,
+                    "id": organ_id,
+                    "kind": "organ",
+                    "organ_class": "productivity_organ",
+                    "consecutive_zero_effective_waves": count,
+                    "min_zero_effective_waves": threshold,
+                    "total_invoked": total_invoked,
+                    "total_effective": total_effective,
+                    "waves_observed": organ_waves,
+                    "compost_candidate": True,
+                    "recommended_state": "RETIRED",
+                    "recommended_action": "borax_compost",
+                    "reason": f"effective_zero_for_{count}_consecutive_waves",
+                }
+            )
 
     flagged.sort(key=lambda item: item["organ_id"])
+    protected_prevention_guards.sort(key=lambda item: item["organ_id"])
     return {
         "classification": BORAX_SHELFWARE_TAG,
         "min_zero_effective_waves": threshold,
@@ -1924,6 +2053,7 @@ def detect_borax_shelfware_organs(
         "shelfware_count": len(flagged),
         "borax_shelfware_organs": flagged,
         "shelfware_organs": flagged,
+        "protected_prevention_guards": protected_prevention_guards,
         "compost_ids": [item["organ_id"] for item in flagged],
         "sources_scanned": sources_scanned,
         "warnings": warnings,

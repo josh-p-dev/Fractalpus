@@ -11,7 +11,7 @@ Pure Python 3.10+ stdlib implementation with:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -339,6 +339,40 @@ def _parse_strict_outcome_bool(value: Any) -> bool | None:
     return None
 
 
+def _has_valid_pr_number(row: Mapping[str, Any]) -> bool:
+    raw = row.get("pr_number")
+    return isinstance(raw, int) and not isinstance(raw, bool) and raw > 0
+
+
+def _has_nonempty_sha(row: Mapping[str, Any]) -> bool:
+    for key in ("candidate_sha", "commit_sha"):
+        raw = row.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return True
+    return False
+
+
+def _has_verified_non_pr_receipt(row: Mapping[str, Any]) -> bool:
+    if row.get("verified_non_pr_outcome") is not True:
+        return False
+    for key in ("receipt_id", "verifier_verdict", "receipt_sha256"):
+        raw = row.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return True
+    return False
+
+
+def _is_verified_outcome_row(row: Mapping[str, Any]) -> bool:
+    """Strict Rev-57 verified-outcome contract: reject unverified / legacy synthetic rows."""
+    if row.get("outcome_verified") is not True:
+        return False
+    return (
+        _has_valid_pr_number(row)
+        or _has_nonempty_sha(row)
+        or _has_verified_non_pr_receipt(row)
+    )
+
+
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
@@ -425,6 +459,7 @@ class ContextualThompsonBandit:
         self._posteriors: dict[BanditContextKey, dict[str, GearPosterior]] = {}
         self._total_observations: int = 0
         self.routing_ledger_samples: int = 0
+        self.quarantined_unverified_rows: int = 0
 
     def _gear_prior(self, gear: str) -> tuple[float, float]:
         if gear in _DEFAULT_GEAR_PRIORS:
@@ -463,12 +498,15 @@ class ContextualThompsonBandit:
         ledger_path: str | Path,
         *,
         budget_actuals: Mapping[str, float] | None = None,
+        require_verified: bool = True,
     ) -> int:
         """Ingest outcome-bearing receipts from a ``routing_ledger.jsonl`` file.
 
         Supports ``transmission_decision_v1``, ``routing_outcome_v1``, and
         ``RoutingDecisionReceiptV1``-style rows while gracefully skipping
         decision-only rows, unknown gears, and malformed/blank lines.
+        When ``require_verified=True`` (default), outcome-bearing rows must
+        satisfy ``_is_verified_outcome_row`` or are quarantined.
         """
         ingested = 0
         for row in _read_jsonl(Path(ledger_path)):
@@ -499,6 +537,10 @@ class ContextualThompsonBandit:
             if pass_at_1 is None:
                 continue
 
+            if require_verified and not _is_verified_outcome_row(row):
+                self.quarantined_unverified_rows += 1
+                continue
+
             gear = (
                 str(
                     row.get("gear")
@@ -509,7 +551,7 @@ class ContextualThompsonBandit:
                 .strip()
                 .lower()
             )
-            if gear not in self.default_gears:
+            if gear == "unknown" or gear not in self.default_gears:
                 continue
 
             level = str(
@@ -575,23 +617,36 @@ class ContextualThompsonBandit:
             ingested += 1
         return ingested
 
-    def ingest_ops_dir(self, ops_dir: str | Path) -> int:
-        """Ingest outcomes from an ``.ops`` directory, gracefully skipping missing/corrupt data."""
+    def ingest_ops_dir(
+        self,
+        ops_dir: str | Path,
+        *,
+        require_verified: bool = True,
+    ) -> int:
+        """Ingest outcomes from an ``.ops`` directory, gracefully skipping missing/corrupt data.
+
+        When ``require_verified=True`` (default), unverified or legacy synthetic rows
+        without ``outcome_verified=True`` and concrete PR/SHA/receipt binding are
+        quarantined in ``self.quarantined_unverified_rows`` and never contaminate posteriors.
+        """
         root = Path(ops_dir)
         if not root.is_dir():
             return 0
 
         budget_actuals = _load_budget_actuals(root / "budget_ledger.db")
         ingested = 0
-        tier_by_conv: dict[str, dict[str, Any]] = {}
+        verified_tier_by_conv: dict[str, dict[str, Any]] = {}
 
         # 1. .ops/tier_outcomes.jsonl
         for row in _read_jsonl(root / "tier_outcomes.jsonl"):
+            if require_verified and not _is_verified_outcome_row(row):
+                self.quarantined_unverified_rows += 1
+                continue
             conv_id = row.get("conversation_id")
             if conv_id:
-                tier_by_conv[str(conv_id)] = row
+                verified_tier_by_conv[str(conv_id)] = row
             gear = str(row.get("active_gear") or row.get("gear") or "").strip().lower()
-            if gear not in self.default_gears:
+            if gear == "unknown" or gear not in self.default_gears:
                 continue
             first_pass = row.get("first_pass_ci")
             if first_pass is None:
@@ -607,14 +662,16 @@ class ContextualThompsonBandit:
             if cost_usd is None:
                 cost_usd = _safe_float(row.get("cost_per_merged_pr_usd"))
             latency_s = _safe_float(row.get("wall_seconds") or row.get("latency_s"))
+            raw_bucket = row.get("complexity_bucket")
+            if not raw_bucket:
+                raw_risk = str(row.get("risk_tier") or "").strip().lower()
+                raw_bucket = raw_risk if raw_risk in _COMPLEXITY_MAP else gear
             self.observe(
                 BanditObservation(
                     gear=gear,
                     level=str(row.get("level") or "worker"),
                     role=str(row.get("role") or "worker"),
-                    complexity_bucket=normalize_complexity_bucket(
-                        row.get("complexity_bucket") or row.get("risk_tier") or gear
-                    ),
+                    complexity_bucket=normalize_complexity_bucket(raw_bucket),
                     repo_stack=str(row.get("repo_stack") or "unknown"),
                     pass_at_1=bool(first_pass),
                     cost_usd=cost_usd,
@@ -629,14 +686,17 @@ class ContextualThompsonBandit:
         # 2. .ops/specialization/role_outcomes.jsonl
         for row in _read_jsonl(root / "specialization" / "role_outcomes.jsonl"):
             conv_id = str(row.get("conversation_id") or "")
-            linked = tier_by_conv.get(conv_id) if conv_id else None
+            linked = verified_tier_by_conv.get(conv_id) if conv_id else None
+            if require_verified and not _is_verified_outcome_row(row) and linked is None:
+                self.quarantined_unverified_rows += 1
+                continue
             gear = str(
                 row.get("active_gear")
                 or row.get("gear")
                 or (linked.get("active_gear") if linked else "")
                 or ""
             ).strip().lower()
-            if gear not in self.default_gears:
+            if gear == "unknown" or gear not in self.default_gears:
                 continue
             pass_val = row.get("first_pass_merge")
             if pass_val is None:
@@ -671,8 +731,11 @@ class ContextualThompsonBandit:
 
         # 3. .ops/role_outcomes.jsonl
         for row in _read_jsonl(root / "role_outcomes.jsonl"):
+            if require_verified and not _is_verified_outcome_row(row):
+                self.quarantined_unverified_rows += 1
+                continue
             gear = str(row.get("gear") or row.get("active_gear") or "").strip().lower()
-            if gear not in self.default_gears:
+            if gear == "unknown" or gear not in self.default_gears:
                 continue
             pass_val = row.get("pass_at_1")
             if pass_val is None:
@@ -707,14 +770,21 @@ class ContextualThompsonBandit:
         ingested += self.ingest_routing_ledger(
             root / "routing_ledger.jsonl",
             budget_actuals=budget_actuals,
+            require_verified=require_verified,
         )
 
         return ingested
 
     @classmethod
-    def from_ops_dir(cls, ops_dir: str | Path, **kwargs: Any) -> ContextualThompsonBandit:
+    def from_ops_dir(
+        cls,
+        ops_dir: str | Path,
+        *,
+        require_verified: bool = True,
+        **kwargs: Any,
+    ) -> ContextualThompsonBandit:
         bandit = cls(**kwargs)
-        bandit.ingest_ops_dir(ops_dir)
+        bandit.ingest_ops_dir(ops_dir, require_verified=require_verified)
         return bandit
 
     def _candidate_gears(

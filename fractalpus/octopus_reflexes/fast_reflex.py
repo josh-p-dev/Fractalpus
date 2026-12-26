@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import time
 import uuid
@@ -404,6 +406,48 @@ def _run_anti_sandbag_organ(
     return summary, advisories
 
 
+def _resolve_wave_id(repo_root: Path, explicit_wave_id: str | None = None) -> str:
+    """Resolve active wave_id from explicit arg, env, active MISSION.json, or release fallback."""
+    if explicit_wave_id and str(explicit_wave_id).strip():
+        return str(explicit_wave_id).strip()
+    env_wave = os.environ.get("FRACTALPUS_WAVE_ID", "").strip()
+    if env_wave:
+        return env_wave
+    mission_path = repo_root / ".ops" / "MISSION.json"
+    if mission_path.is_file():
+        try:
+            data = json.loads(mission_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            data = None
+        if (
+            isinstance(data, dict)
+            and str(data.get("status") or "").strip().lower() == "active"
+            and data.get("superseded_by") is None
+        ):
+            active_wave = data.get("active_wave")
+            if isinstance(active_wave, dict):
+                for key in ("wave", "wave_id", "id"):
+                    val = str(active_wave.get(key) or "").strip()
+                    if val:
+                        return val
+            for key in ("wave_id", "active_wave_id"):
+                val = str(data.get(key) or "").strip()
+                if val:
+                    return val
+            rev = data.get("revision")
+            if isinstance(rev, int) and not isinstance(rev, bool) and rev > 0:
+                return f"rev{rev}"
+    try:
+        import fractalpus
+
+        ver = str(getattr(fractalpus, "__version__", "") or "").strip()
+        if ver:
+            return f"release-v{ver.lstrip('v')}"
+    except Exception:
+        pass
+    return "release-untagged"
+
+
 def run_fast_edit_reflex(
     *,
     repo_root: Path | str,
@@ -414,6 +458,7 @@ def run_fast_edit_reflex(
     execution_id: str | None = None,
     command: str | None = None,
     pre_tool_use: bool = False,
+    wave_id: str | None = None,
 ) -> FastReflexResult:
     """Run mandatory checks. Explicit scans and PostToolUse also run full advisories."""
     t_total = time.perf_counter()
@@ -480,20 +525,35 @@ def run_fast_edit_reflex(
 
     ledger_events: list[dict[str, Any]] = []
     ledger_warnings: list[str] = []
-    # Path-only, command-only, and README-only inputs do not earn code coverage.
-    has_source = any(Path(rel).stem.casefold() != "readme" for rel in contents)
+    resolved_wave_id = _resolve_wave_id(root, wave_id)
     for organ, report in reports.items():
-        detail = {
+        findings_count = int(report.get("findings_count", 0) or 0)
+        violations_caught = int(report.get("violations_caught", 0) or 0)
+        organ_blocked = bool(report.get("blocked", False))
+        caught = organ_blocked or findings_count > 0 or violations_caught > 0
+        detail: dict[str, Any] = {
             key: report[key]
             for key in ("findings_count", "files_checked", "violations_caught", "blocked", "p1_count", "p2_count")
             if key in report
         }
+        detail["wave_id"] = resolved_wave_id
+        if organ == "oss_shield":
+            detail["organ_role"] = "prevention_guard"
+            detail["bucket"] = "A"
+        else:
+            detail["organ_role"] = "productivity_organ"
+        if caught:
+            detail["measured_benefit"] = {
+                "violations_caught": violations_caught,
+                "findings_count": findings_count,
+                "blocked": organ_blocked,
+            }
         receipt = emit_organ_receipt(
             target_ledger,
             organ=organ,
             execution_id=exec_id,
             elapsed_ms=report["elapsed_ms"],
-            effective=has_source and report["files_checked"] > 0,
+            effective=caught,
             detail=detail,
         )
         if receipt["ok"]:

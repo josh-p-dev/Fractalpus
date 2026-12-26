@@ -1,0 +1,277 @@
+/// Behavioral tests for Stage-3 zero-Python native fleet SmartScript packs.
+/// Verifies zero Python invocations in `fleet_packs.blood`, schema integrity,
+/// parameter interpolation, precondition/postcondition checks, and negative/invalid inputs.
+namespace smartscripts_packs
+
+priv fn is_valid_param_type(t: str) -> bool {
+    t == "str" || t == "int" || t == "float" || t == "bool" || t == "list"
+}
+
+priv fn is_safe_input_value(value: str) -> bool {
+    if value.contains("&&") || value.contains("||") || value.contains("$(") || value.contains(";") || value.contains("|") || value.contains("`") || value.contains("\n") || value.contains("\r") {
+        return false
+    }
+    if value.contains(".env") || value.contains("id_rsa") || value.contains(".ssh/") || value.contains("secrets.json") {
+        return false
+    }
+    true
+}
+
+priv fn interpolate_pack_template(tmpl: str, values: std.SecureMap<str, str>) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len())
+    let tlen = tmpl.len()
+    loop (pos: u64 = 0) {
+        if pos >= tlen {
+            break
+        }
+        let open_opt: Option<u64> = (try { tmpl.find_from("{{", pos)? }).ok()
+        let .Some(open_idx) = open_opt else {
+            let rest: view str = tmpl[pos..]
+            out.push_str(rest)
+            break
+        }
+        if open_idx > pos {
+            let prefix: view str = tmpl[pos..open_idx]
+            out.push_str(prefix)
+        }
+        let close_opt: Option<u64> = (try { tmpl.find_from("}}", open_idx + 2)? }).ok()
+        let .Some(close_idx) = close_opt else {
+            let rest: view str = tmpl[open_idx..]
+            out.push_str(rest)
+            break
+        }
+        let key_view: view str = tmpl[open_idx + 2..close_idx]
+        let key = key_view.trim()
+        if values.get_cloned_str(key) is .Some(v) {
+            if !is_safe_input_value(v) {
+                return .None
+            }
+            out.push_str(v)
+        } else {
+            let raw_ph: view str = tmpl[open_idx..close_idx + 2]
+            out.push_str(raw_ph)
+        }
+        continue(close_idx + 2)
+    }
+    .Some(out.to_str() ?? tmpl.clone())
+}
+
+priv fn eval_pack_condition(cond: ConditionSpec, values: std.SecureMap<str, str>) -> bool {
+    let .Some(actual) = values.get_cloned_str(cond.field_path) else {
+        return false
+    }
+    if cond.operator == "non_empty" {
+        return !actual.trim().is_empty()
+    }
+    if cond.operator == "equals" {
+        return actual == cond.expected
+    }
+    if cond.operator == "contains" {
+        return actual.contains(cond.expected)
+    }
+    false
+}
+
+priv fn new_test_str_map() -> std.SecureMap<str, str> {
+    let key_bytes: [u8; 16] = [
+        0x53u8, 0x54u8, 0x41u8, 0x47u8, 0x45u8, 0x33u8, 0x5fu8, 0x46u8,
+        0x4cu8, 0x45u8, 0x45u8, 0x54u8, 0x5fu8, 0x54u8, 0x30u8, 0x31u8,
+    ]
+    std.SecureMap.with_key<str, str>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+priv fn validate_required_inputs(pack: PackManifest, inputs: std.SecureMap<str, str>) -> bool {
+    for i in 0..pack.input_schema.len() {
+        let p = pack.input_schema[i].clone()
+        if p.required {
+            let .Some(v) = inputs.get_cloned_str(p.name) else {
+                return false
+            }
+            if v.trim().is_empty() || !is_safe_input_value(v) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "zero-python invariant: all 6 fleet packs use native_command and zero python invocations" {
+    let ids: Vec<str> = list_fleet_pack_ids()
+    assert ids.len() == 6
+    for i in 0..ids.len() {
+        let id: str = ids[i].clone()
+        let maybe_pack: Option<PackManifest> = get_fleet_pack(id)
+        assert maybe_pack is .Some(_)
+        if maybe_pack is .Some(p) {
+            assert p.steps.len() > 0
+            for s_idx in 0..p.steps.len() {
+                let st: StepSpec = p.steps[s_idx].clone()
+                assert st.step_index == s_idx
+                assert st.step_kind == "native_command"
+                assert st.step_kind != "python_callable"
+                assert st.timeout_s > 0
+                assert !st.command_template.contains("python ")
+                assert !st.command_template.contains("python3")
+                assert !st.command_template.contains("python -c")
+                assert !st.command_template.contains(".py")
+                assert !st.command_template.contains("python_callable")
+            }
+
+            let raw: str = render_pack_json(p)
+            assert !raw.contains("python ")
+            assert !raw.contains("python3")
+            assert !raw.contains("python -c")
+            assert !raw.contains(".py")
+            assert !raw.contains("python_callable")
+        }
+    }
+}
+
+test "fleet packs emit pure native fractalpus-native subcommands" {
+    if get_fleet_pack("pre-pr-verify") is .Some(p) {
+        assert p.steps.len() == 1
+        assert p.steps[0].command_template.contains("fractalpus-native verify --pre-pr")
+        assert p.steps[0].command_template.contains("fractalpus-native quality hygiene --strict")
+    } else {
+        assert false
+    }
+
+    if get_fleet_pack("retire-and-prune") is .Some(p) {
+        assert p.steps.len() == 2
+        assert p.steps[0].command_template.contains("fractalpus-native bus validate --kind done --strict --path {{done_json_path}}")
+        assert p.steps[1].command_template.contains("fractalpus bus retire --conversation-id {{lane_id}}")
+    } else {
+        assert false
+    }
+
+    if get_fleet_pack("seed-epic-tree") is .Some(p) {
+        assert p.steps.len() == 2
+        assert p.steps[1].command_template.contains("fractalpus-native board audit --json {{audit_json_path}}")
+    } else {
+        assert false
+    }
+
+    if get_fleet_pack("shift-rotate") is .Some(p) {
+        assert p.steps.len() == 2
+        assert p.steps[0].command_template.contains("fractalpus-native bus validate --kind handoff --strict")
+        assert p.steps[1].command_template.contains("fractalpus-native bus retire --conversation-id {{old_shift_id}}")
+    } else {
+        assert false
+    }
+
+    if get_fleet_pack("merge-closeout") is .Some(p) {
+        assert p.steps.len() == 3
+        assert p.steps[2].command_template.contains("fractalpus-native bus retire --conversation-id {{lane_id}}")
+    } else {
+        assert false
+    }
+}
+
+test "all 6 fleet packs pass schema validation, interpolation, and precondition/postcondition checks" {
+    let vals = new_test_str_map()
+    vals.insert("repo_root", "D:/Fractalpus")
+    vals.insert("inputs.repo_root", "D:/Fractalpus")
+    vals.insert("run_id", "51884702668")
+    vals.insert("pr_number", "2560")
+    vals.insert("base_branch", "main")
+    vals.insert("lane_id", "lane-stage3")
+    vals.insert("done_json_path", "D:/Fractalpus/.ops/runs/DONE.json")
+    vals.insert("epic_title", "Stage 3 Zero Python")
+    vals.insert("labels", "stage3,blood")
+    vals.insert("audit_json_path", "D:/Fractalpus/.ops/audit.json")
+    vals.insert("old_shift_id", "shift-34")
+    vals.insert("handoff_md_path", "SHIFT_HANDOFF.md")
+    vals.insert("handoff_json_path", "SHIFT_HANDOFF.json")
+    vals.insert("outputs.exit_code", "0")
+    vals.insert("outputs.checks_passed", "true")
+    vals.insert("outputs.p0_count", "0")
+
+    let ids: Vec<str> = list_fleet_pack_ids()
+    for i in 0..ids.len() {
+        let .Some(p) = get_fleet_pack(ids[i].clone()) else {
+            assert false
+            return
+        }
+        assert p.schema_version == "2.0"
+        assert p.manifest_schema_version == "2.1"
+        assert p.compiler_abi == "smartscripts.v2"
+        assert p.enabled
+        assert p.deopt_policy.degrade_after >= 1
+        assert p.deopt_policy.max_consecutive_failures >= p.deopt_policy.degrade_after
+        assert p.input_schema.len() > 0
+        assert p.preconditions.len() > 0
+        assert p.postconditions.len() > 0
+
+        for j in 0..p.input_schema.len() {
+            assert !p.input_schema[j].name.is_empty()
+            assert is_valid_param_type(p.input_schema[j].param_type)
+        }
+        assert validate_required_inputs(p, vals)
+
+        for j in 0..p.preconditions.len() {
+            assert eval_pack_condition(p.preconditions[j].clone(), vals)
+        }
+        for j in 0..p.postconditions.len() {
+            assert eval_pack_condition(p.postconditions[j].clone(), vals)
+        }
+        for j in 0..p.steps.len() {
+            let rendered_opt = interpolate_pack_template(p.steps[j].command_template.clone(), vals)
+            assert rendered_opt is .Some(rendered) && !rendered.is_empty() && !rendered.contains("{{") && !rendered.contains("python ")
+        }
+    }
+}
+
+test "negative inputs: missing required params, shell injection, forbidden paths, and failed conditions fail closed" {
+    let empty_vals = new_test_str_map()
+    let blank_root = new_test_str_map()
+    blank_root.insert("repo_root", "   ")
+    blank_root.insert("inputs.repo_root", "   ")
+
+    let evil_vals = new_test_str_map()
+    evil_vals.insert("repo_root", "D:/Fractalpus;whoami")
+    evil_vals.insert("done_json_path", "DONE.json && rm -rf /")
+
+    let secret_vals = new_test_str_map()
+    secret_vals.insert("repo_root", "/workspace/.env")
+    secret_vals.insert("done_json_path", "/home/user/.ssh/id_rsa")
+
+    let fail_outputs = new_test_str_map()
+    fail_outputs.insert("outputs.exit_code", "1")
+    fail_outputs.insert("outputs.checks_passed", "false")
+    fail_outputs.insert("outputs.p0_count", "2")
+
+    let ids: Vec<str> = list_fleet_pack_ids()
+    for i in 0..ids.len() {
+        let .Some(p) = get_fleet_pack(ids[i].clone()) else {
+            assert false
+            return
+        }
+        assert !validate_required_inputs(p, empty_vals)
+        assert !validate_required_inputs(p, blank_root)
+        assert !validate_required_inputs(p, evil_vals)
+        assert !validate_required_inputs(p, secret_vals)
+
+        for j in 0..p.preconditions.len() {
+            assert !eval_pack_condition(p.preconditions[j].clone(), empty_vals)
+            assert !eval_pack_condition(p.preconditions[j].clone(), blank_root)
+        }
+        for j in 0..p.postconditions.len() {
+            assert !eval_pack_condition(p.postconditions[j].clone(), fail_outputs)
+        }
+    }
+
+    if get_fleet_pack("retire-and-prune") is .Some(rp) {
+        assert interpolate_pack_template(rp.steps[0].command_template.clone(), evil_vals) is .None
+        assert interpolate_pack_template(rp.steps[0].command_template.clone(), secret_vals) is .None
+    } else {
+        assert false
+    }
+}
+
+test "stack-python-verify remains intact behind detected python stack" {
+    let py_packs: Vec<PackManifest> = get_stack_packs("python")
+    assert py_packs.len() == 1
+    assert py_packs[0].skill_id == "stack-python-verify"
+    assert py_packs[0].stack == "python"
+    assert py_packs[0].steps.len() >= 3
+}

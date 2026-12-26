@@ -36,6 +36,9 @@ EXT_TO_LANG: dict[str, str] = {
     ".cjs": "javascript",
     ".rs": "rust",
     ".go": "go",
+    ".gd": "gdscript",
+    ".tscn": "gdscript",
+    ".blood": "blood",
 }
 
 SKIP_DIRS: frozenset[str] = frozenset(
@@ -54,6 +57,9 @@ SKIP_DIRS: frozenset[str] = frozenset(
         ".next",
         ".tox",
         ".ops",
+        ".godot",
+        ".import",
+        ".blood",
     }
 )
 
@@ -91,6 +97,43 @@ _GO_TYPE_RE = re.compile(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)
 _GO_SINGLE_IMPORT_RE = re.compile(r'^import\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)?"([^"]+)"')
 _GO_QUOTED_RE = re.compile(r'"([^"]+)"')
 
+# GDScript & Godot scene (.tscn) linear regexes.
+_GD_CLASS_NAME_RE = re.compile(r"^class_name\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_GD_FUNC_RE = re.compile(r"^(?:static\s+)?func\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_GD_SIGNAL_RE = re.compile(r"^signal\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_GD_ENUM_RE = re.compile(r"^enum\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_GD_CLASS_RE = re.compile(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_GD_CONST_RE = re.compile(r"^const\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_GD_PRELOAD_LOAD_RE = re.compile(r"""\b(?:preload|load)\(\s*['"]([^'"]+)['"]\s*\)""")
+_GD_EXTENDS_PATH_RE = re.compile(r"""^extends\s+['"]([^'"]+)['"]""")
+_GD_EXTENDS_NAME_RE = re.compile(r"^extends\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_GD_TYPE_REF_RE = re.compile(r"(?::|->|\bis\b|\bas\b)\s*([A-Z][A-Za-z0-9_]*)\b")
+_GD_STATIC_REF_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.[A-Za-z_][A-Za-z0-9_]*\b")
+_GD_MATCH_HEAD_RE = re.compile(r"^match\b.*:$")
+
+_TSCN_NODE_RE = re.compile(r"""^\[node\b[^\]]*\bname\s*=\s*["']([^"']+)["']""")
+_TSCN_SUB_RES_RE = re.compile(r"""^\[sub_resource\b[^\]]*\bid\s*=\s*["']([^"']+)["']""")
+_TSCN_EXT_RES_PATH_RE = re.compile(r"""^\[ext_resource\b[^\]]*\bpath\s*=\s*["']([^"']+)["']""")
+
+# Blood (including v0.0.23) linear regexes.
+_BL_NAMESPACE_RE = re.compile(r"^(?:pub\s+)?namespace\s+([A-Za-z_][A-Za-z0-9_.]*)\b")
+_BL_DECL_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+|priv\s+)?(?:shareable\s+)?"
+    r"(service|effect|handler|layer|fn|struct|enum|trait|impl|mod|package)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_BL_USE_RE = re.compile(r"^(?:pub\s+)?use\s+([A-Za-z0-9_:.]+)(?:::\{([^}]*)\})?")
+_BL_IMPORT_RE = re.compile(r"^(?:pub\s+)?import\s+([A-Za-z0-9_.:/\-]+)")
+_BL_MOD_RE = re.compile(r"^(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_BL_NEEDS_BRACE_RE = re.compile(r"\bneeds\s*\{([^}]*)\}")
+_BL_NEEDS_SINGLE_RE = re.compile(r"\bneeds\s+([A-Za-z_][A-Za-z0-9_.]*)")
+_BL_PKG_ENTRY_RE = re.compile(r"""^\s*entry\s*:\s*["']([^"']+)["']""")
+_BL_PKG_MODULES_RE = re.compile(r"""^\s*modules\s*:\s*\[([^\]]*)\]""")
+_BL_PKG_DEPS_START_RE = re.compile(r"^\s*(?:deps|dependencies)\s*(?::\s*\[|[:=]\s*\{|\{)")
+_BL_DOTTED_REF_RE = re.compile(
+    r"\b([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+)\.[A-Za-z_][A-Za-z0-9_]*\b"
+)
+
 _DISPATCH_NAME_RE = re.compile(
     r"\b(?:dispatch|router|routes|handlers|commands|registry|subcommands)\b",
     re.IGNORECASE,
@@ -103,7 +146,11 @@ def _is_test_file(filename: str) -> bool:
     return any(fnmatch.fnmatch(lower, pat) for pat in TEST_FILE_PATTERNS)
 
 
-def _walk_source_files(root: Path, exclude_tests: bool) -> list[tuple[str, Path, str]]:
+def _walk_source_files(
+    root: Path,
+    exclude_tests: bool,
+    godot_roots: list[str] | None = None,
+) -> list[tuple[str, Path, str]]:
     """Return list of (posix_rel_path, abs_path, language)."""
     results: list[tuple[str, Path, str]] = []
     root_str = str(root)
@@ -113,6 +160,9 @@ def _walk_source_files(root: Path, exclude_tests: bool) -> list[tuple[str, Path,
             for d in dirnames
             if d not in SKIP_DIRS and (not exclude_tests or d not in TEST_DIRS)
         ]
+        if godot_roots is not None and "project.godot" in filenames:
+            rel_dir = Path(dirpath).relative_to(root).as_posix()
+            godot_roots.append("" if rel_dir == "." else rel_dir)
         for fname in filenames:
             if exclude_tests and _is_test_file(fname):
                 continue
@@ -123,6 +173,8 @@ def _walk_source_files(root: Path, exclude_tests: bool) -> list[tuple[str, Path,
             abs_path = Path(dirpath) / fname
             rel_posix = abs_path.relative_to(root).as_posix()
             results.append((rel_posix, abs_path, lang))
+    if godot_roots is not None:
+        godot_roots.sort(key=len, reverse=True)
     return results
 
 
@@ -137,13 +189,40 @@ def _read_text_capped(path: Path) -> str:
 
 def _count_code_lines(lines: list[str], lang: str) -> int:
     count = 0
-    comment_prefix = "#" if lang == "python" else "//"
+    comment_prefix = "#" if lang in ("python", "gdscript") else "//"
     for line in lines:
         stripped = line.strip()
         if not stripped or stripped.startswith(comment_prefix):
             continue
         count += 1
     return count
+
+
+def _strip_line_comment(line: str, marker: str) -> str:
+    """Strip a line comment marker outside single/double-quoted strings (O(n))."""
+    if marker not in line:
+        return line
+    quote: str | None = None
+    escaped = False
+    mlen = len(marker)
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif line[i : i + mlen] == marker:
+                return line[:i]
+        i += 1
+    return line
 
 
 def _estimate_end_lines(symbols: list[dict[str, Any]], total_lines: int) -> list[dict[str, Any]]:
@@ -384,17 +463,320 @@ def _analyze_go(lines: list[str]) -> tuple[list[dict[str, Any]], int, set[str], 
     return symbols, len(symbols), imports, is_hub
 
 
-def _build_module_index(rel_paths: list[str]) -> dict[str, set[str]]:
-    """Map lightweight import tokens (stems / dotted names) to candidate rel paths."""
+def _analyze_gdscript(
+    lines: list[str],
+    *,
+    is_scene: bool = False,
+) -> tuple[list[dict[str, Any]], int, set[str], bool]:
+    """Analyze a GDScript (.gd) file or Godot scene (.tscn) file."""
+    symbols: list[dict[str, Any]] = []
+    imports: set[str] = set()
+
+    if is_scene:
+        for idx, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if not stripped.startswith("["):
+                continue
+            em = _TSCN_EXT_RES_PATH_RE.match(stripped)
+            if em:
+                imports.add(em.group(1))
+                continue
+            nm = _TSCN_NODE_RE.match(stripped)
+            if nm:
+                symbols.append(
+                    {"name": nm.group(1), "kind": "node", "start_line": idx, "end_line": 0}
+                )
+                continue
+            sm = _TSCN_SUB_RES_RE.match(stripped)
+            if sm:
+                symbols.append(
+                    {"name": sm.group(1), "kind": "sub_resource", "start_line": idx, "end_line": 0}
+                )
+        _estimate_end_lines(symbols, len(lines))
+        return symbols, len(symbols), imports, False
+
+    elif_count = 0
+    match_arms = 0
+    # Stack of [match_indent, arm_indent] for tracking indented match arms.
+    match_stack: list[list[int | None]] = []
+
+    for idx, line in enumerate(lines, start=1):
+        code = _strip_line_comment(line, "#")
+        stripped = code.strip()
+        if not stripped:
+            continue
+
+        indent = len(code) - len(code.lstrip(" \t"))
+        while match_stack and indent <= (match_stack[-1][0] or 0):
+            match_stack.pop()
+
+        if match_stack:
+            top = match_stack[-1]
+            match_indent = top[0] or 0
+            if indent > match_indent:
+                if top[1] is None:
+                    top[1] = indent
+                if indent == top[1] and ":" in stripped:
+                    match_arms += 1
+
+        if _GD_MATCH_HEAD_RE.match(stripped):
+            match_stack.append([indent, None])
+        elif stripped.startswith("elif "):
+            elif_count += 1
+
+        # Dependencies: preload/load paths.
+        if "preload(" in code or "load(" in code:
+            for pm in _GD_PRELOAD_LOAD_RE.finditer(code):
+                path = pm.group(1).strip()
+                if path:
+                    imports.add(path)
+
+        # extends path or class name.
+        if stripped.startswith("extends "):
+            ep = _GD_EXTENDS_PATH_RE.match(stripped)
+            if ep:
+                imports.add(ep.group(1).strip())
+            else:
+                en = _GD_EXTENDS_NAME_RE.match(stripped)
+                if en:
+                    imports.add(en.group(1))
+
+        # Type and static references to repo-declared class_name identifiers.
+        for tm in _GD_TYPE_REF_RE.finditer(code):
+            imports.add(tm.group(1))
+        for sr in _GD_STATIC_REF_RE.finditer(code):
+            imports.add(sr.group(1))
+
+        # Symbol declarations.
+        for regex, kind in (
+            (_GD_CLASS_NAME_RE, "class_name"),
+            (_GD_FUNC_RE, "func"),
+            (_GD_SIGNAL_RE, "signal"),
+            (_GD_ENUM_RE, "enum"),
+            (_GD_CLASS_RE, "class"),
+            (_GD_CONST_RE, "const"),
+        ):
+            m = regex.match(stripped)
+            if m:
+                symbols.append(
+                    {"name": m.group(1), "kind": kind, "start_line": idx, "end_line": 0}
+                )
+                break
+
+    _estimate_end_lines(symbols, len(lines))
+    is_hub = elif_count >= 8 or match_arms >= 8
+    return symbols, len(symbols), imports, is_hub
+
+
+def _add_blood_effect(imports: set[str], raw_effect: str) -> None:
+    eff = raw_effect.strip()
+    if not eff:
+        return
+    imports.add(eff)
+    if "." in eff:
+        imports.add(eff.replace(".", "/"))
+        imports.add(eff.split(".")[-1])
+
+
+def _analyze_blood(lines: list[str]) -> tuple[list[dict[str, Any]], int, set[str], bool]:
+    """Analyze a Blood source file (including v0.0.23 and package.blood manifests)."""
+    symbols: list[dict[str, Any]] = []
+    imports: set[str] = set()
+    match_arms = 0
+    in_deps_block = False
+    deps_close_char = ""
+
+    for idx, line in enumerate(lines, start=1):
+        code = _strip_line_comment(line, "//")
+        stripped = code.strip()
+        if not stripped:
+            continue
+
+        if "=>" in stripped:
+            match_arms += 1
+
+        # Track package.blood deps/dependencies block.
+        if in_deps_block:
+            if deps_close_char and deps_close_char in stripped:
+                in_deps_block = False
+                before_close = stripped.split(deps_close_char, 1)[0]
+                for qm in _GO_QUOTED_RE.finditer(before_close):
+                    val = qm.group(1).strip()
+                    if val:
+                        imports.add(val)
+                        if "." in val:
+                            imports.add(val.replace(".", "/"))
+                continue
+            for qm in _GO_QUOTED_RE.finditer(stripped):
+                val = qm.group(1).strip()
+                if val:
+                    imports.add(val)
+                    if "." in val:
+                        imports.add(val.replace(".", "/"))
+            if ":" in stripped and not stripped.startswith(('"', "'")):
+                key = stripped.split(":", 1)[0].strip()
+                if key and key.isidentifier():
+                    imports.add(key)
+            continue
+
+        # package.blood entry / modules / deps declarations.
+        em = _BL_PKG_ENTRY_RE.match(code)
+        if em:
+            entry = em.group(1).strip()
+            if entry:
+                imports.add(entry)
+                if "." in entry:
+                    imports.add(entry.replace(".", "/"))
+        mm = _BL_PKG_MODULES_RE.match(code)
+        if mm:
+            for qm in _GO_QUOTED_RE.finditer(mm.group(1)):
+                mod = qm.group(1).strip()
+                if mod:
+                    imports.add(mod)
+                    if "." in mod:
+                        imports.add(mod.replace(".", "/"))
+        elif _BL_PKG_DEPS_START_RE.match(code):
+            if "[" in stripped:
+                after = stripped.split("[", 1)[1]
+                if "]" in after:
+                    for qm in _GO_QUOTED_RE.finditer(after.split("]", 1)[0]):
+                        val = qm.group(1).strip()
+                        if val:
+                            imports.add(val)
+                else:
+                    in_deps_block = True
+                    deps_close_char = "]"
+            elif "{" in stripped:
+                after = stripped.split("{", 1)[1]
+                if "}" in after:
+                    for qm in _GO_QUOTED_RE.finditer(after.split("}", 1)[0]):
+                        val = qm.group(1).strip()
+                        if val:
+                            imports.add(val)
+                else:
+                    in_deps_block = True
+                    deps_close_char = "}"
+
+        # namespace declaration (record as symbol, not as import).
+        nsm = _BL_NAMESPACE_RE.match(stripped)
+        if nsm:
+            symbols.append(
+                {"name": nsm.group(1), "kind": "namespace", "start_line": idx, "end_line": 0}
+            )
+            continue
+
+        # use / import / mod statements.
+        um = _BL_USE_RE.match(stripped)
+        if um:
+            base = um.group(1).strip().rstrip(":")
+            if base:
+                imports.add(base)
+                if "::" in base:
+                    imports.add(base.replace("::", "/"))
+                if "." in base:
+                    imports.add(base.replace(".", "/"))
+            braced = um.group(2)
+            if braced:
+                for raw_item in braced.split(","):
+                    item = raw_item.strip().split(" ")[0].strip()
+                    if not item or item == "*":
+                        continue
+                    imports.add(item)
+                    if base:
+                        full = f"{base}::{item}"
+                        imports.add(full)
+                        imports.add(full.replace("::", "/"))
+            continue
+
+        im = _BL_IMPORT_RE.match(stripped)
+        if im:
+            target = im.group(1).strip()
+            if target:
+                imports.add(target)
+                if "." in target:
+                    imports.add(target.replace(".", "/"))
+                if "::" in target:
+                    imports.add(target.replace("::", "/"))
+            continue
+
+        mdm = _BL_MOD_RE.match(stripped)
+        if mdm:
+            mod_name = mdm.group(1)
+            symbols.append({"name": mod_name, "kind": "mod", "start_line": idx, "end_line": 0})
+            imports.add(mod_name)
+            continue
+
+        # Effect annotations: `needs { A, B }` and `needs A`.
+        if "needs" in code:
+            found_brace = False
+            for nbm in _BL_NEEDS_BRACE_RE.finditer(code):
+                found_brace = True
+                for raw_eff in nbm.group(1).split(","):
+                    _add_blood_effect(imports, raw_eff)
+            if not found_brace:
+                for nsm_eff in _BL_NEEDS_SINGLE_RE.finditer(code):
+                    _add_blood_effect(imports, nsm_eff.group(1))
+
+        # Dotted namespace references in code (e.g. bus_comms.envelope.CommsEnvelopeV1).
+        if "." in code:
+            for dm in _BL_DOTTED_REF_RE.finditer(code):
+                prefix = dm.group(1)
+                parts = prefix.split(".")
+                for end in range(2, len(parts) + 1):
+                    sub = ".".join(parts[:end])
+                    imports.add(sub)
+                    imports.add(sub.replace(".", "/"))
+
+        # Symbol declarations.
+        decl = _BL_DECL_RE.match(stripped)
+        if decl:
+            symbols.append(
+                {"name": decl.group(2), "kind": decl.group(1), "start_line": idx, "end_line": 0}
+            )
+
+    _estimate_end_lines(symbols, len(lines))
+    is_hub = match_arms >= 10
+    return symbols, len(symbols), imports, is_hub
+
+
+def _discover_godot_roots(root: Path) -> list[str]:
+    """Discover directories containing project.godot, returning POSIX relative dirs."""
+    godot_roots: list[str] = []
+    root_str = str(root)
+    for dirpath, dirnames, filenames in os.walk(root_str, topdown=True):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        if "project.godot" in filenames:
+            rel_dir = Path(dirpath).relative_to(root).as_posix()
+            godot_roots.append("" if rel_dir == "." else rel_dir)
+    godot_roots.sort(key=len, reverse=True)
+    return godot_roots
+
+
+def _build_module_index(
+    rel_paths: list[str],
+    *,
+    gd_class_to_file: dict[str, set[str]] | None = None,
+    blood_symbol_to_files: dict[str, set[str]] | None = None,
+    godot_roots: list[str] | None = None,
+) -> dict[str, set[str]]:
+    """Map lightweight import tokens (stems / dotted names / symbols) to candidate rel paths."""
     index: dict[str, set[str]] = defaultdict(set)
     for rel in rel_paths:
         base = posixpath.basename(rel)
-        stem, _ = posixpath.splitext(base)
+        stem, ext = posixpath.splitext(base)
         no_ext = posixpath.splitext(rel)[0]
         dotted = no_ext.replace("/", ".")
         index[dotted].add(rel)
         index[no_ext].add(rel)
+        if ext.lower() in (".gd", ".tscn"):
+            index[rel].add(rel)
         if stem == "__init__":
+            pkg = posixpath.dirname(rel)
+            if pkg:
+                index[pkg.replace("/", ".")].add(rel)
+                index[pkg].add(rel)
+                index[posixpath.basename(pkg)].add(rel)
+        elif ext.lower() == ".blood" and stem == "mod":
             pkg = posixpath.dirname(rel)
             if pkg:
                 index[pkg.replace("/", ".")].add(rel)
@@ -402,27 +784,146 @@ def _build_module_index(rel_paths: list[str]) -> dict[str, set[str]]:
                 index[posixpath.basename(pkg)].add(rel)
         elif len(stem) >= 4:
             index[stem].add(rel)
+
+        if ext.lower() == ".blood":
+            parts = no_ext.split("/")
+            if "src" in parts:
+                src_idx = parts.index("src")
+                if src_idx + 1 < len(parts):
+                    after_src = "/".join(parts[src_idx + 1 :])
+                    index[after_src].add(rel)
+                    index[after_src.replace("/", ".")].add(rel)
+
+    if gd_class_to_file:
+        for cls_name, paths in gd_class_to_file.items():
+            index[cls_name].update(paths)
+
+    if blood_symbol_to_files:
+        for sym_name, paths in blood_symbol_to_files.items():
+            index[sym_name].update(paths)
+
     return index
+
+
+def _ordered_godot_roots(src: str, godot_roots: list[str] | None) -> list[str]:
+    roots = godot_roots or []
+    ancestors: list[str] = []
+    others: list[str] = []
+    for groot in roots:
+        if not groot:
+            ancestors.append(groot)
+        elif src == groot or src.startswith(groot + "/"):
+            ancestors.append(groot)
+        else:
+            others.append(groot)
+    ancestors.sort(key=len, reverse=True)
+    result = ancestors + others
+    if "" not in result:
+        result.append("")
+    return result
 
 
 def _resolve_fan_in(
     files_imports: dict[str, set[str]],
     module_index: dict[str, set[str]],
+    *,
+    godot_roots: list[str] | None = None,
+    rel_paths_set: set[str] | None = None,
 ) -> dict[str, int]:
     fan_in: dict[str, int] = defaultdict(int)
     for src, raw_imports in files_imports.items():
         targets: set[str] = set()
+        src_dir = posixpath.dirname(src)
         for imp in raw_imports:
-            cleaned = imp.strip().lstrip("./").replace("\\", "/")
-            if cleaned.startswith("crate::"):
-                cleaned = cleaned[len("crate::") :]
+            raw = imp.strip().replace("\\", "/")
+            if not raw:
+                continue
+
             candidates: set[str] = set()
-            if cleaned in module_index:
-                candidates.update(module_index[cleaned])
+
+            # Godot res:// resolution (preferring nearest ancestor project.godot).
+            if raw.startswith("res://"):
+                res_rel = posixpath.normpath(raw[len("res://") :].lstrip("/"))
+                for groot in _ordered_godot_roots(src, godot_roots):
+                    cand = posixpath.join(groot, res_rel) if groot else res_rel
+                    if (rel_paths_set is not None and cand in rel_paths_set) or (
+                        cand in module_index
+                    ):
+                        if rel_paths_set is not None and cand in rel_paths_set:
+                            candidates.add(cand)
+                        else:
+                            candidates.update(module_index[cand])
+                        break
             else:
-                tail = cleaned.split("/")[-1].split("::")[-1].split(".")[-1]
-                if tail in module_index and len(tail) >= 4:
-                    candidates.update(module_index[tail])
+                # Relative GDScript / scene path.
+                lower_raw = raw.lower()
+                if lower_raw.endswith((".gd", ".tscn")):
+                    rel_cand = posixpath.normpath(
+                        posixpath.join(src_dir, raw) if src_dir else raw
+                    )
+                    if rel_paths_set is not None and rel_cand in rel_paths_set:
+                        candidates.add(rel_cand)
+                    elif rel_cand in module_index:
+                        candidates.update(module_index[rel_cand])
+
+                cleaned = raw.lstrip("./")
+                if cleaned.startswith("crate::"):
+                    cleaned = cleaned[len("crate::") :]
+                elif cleaned.startswith("pkg::"):
+                    cleaned = cleaned[len("pkg::") :]
+
+                probe_keys = [cleaned]
+                if "::" in cleaned:
+                    probe_keys.append(cleaned.replace("::", "/"))
+                    probe_keys.append(cleaned.replace("::", "."))
+                if "." in cleaned and not lower_raw.endswith((".gd", ".tscn")):
+                    probe_keys.append(cleaned.replace(".", "/"))
+
+                # Exact lookup across normalized keys and sibling directory.
+                for key in probe_keys:
+                    if key in module_index:
+                        candidates.update(module_index[key])
+                    if src_dir:
+                        sib = posixpath.normpath(posixpath.join(src_dir, key))
+                        if sib in module_index:
+                            candidates.update(module_index[sib])
+                        sib_src = posixpath.normpath(posixpath.join(src_dir, "src", key))
+                        if sib_src in module_index:
+                            candidates.update(module_index[sib_src])
+                    src_prefixed = f"src/{key}"
+                    if src_prefixed in module_index:
+                        candidates.update(module_index[src_prefixed])
+
+                if not candidates:
+                    # Peel trailing symbol segments (e.g. `use services::auth::login` -> `services/auth`).
+                    for key in probe_keys:
+                        if "/" not in key:
+                            continue
+                        parts = key.split("/")
+                        for length in range(len(parts) - 1, 0, -1):
+                            sub = "/".join(parts[:length])
+                            if sub in module_index:
+                                candidates.update(module_index[sub])
+                            if src_dir:
+                                sib = posixpath.normpath(posixpath.join(src_dir, sub))
+                                if sib in module_index:
+                                    candidates.update(module_index[sib])
+                                sib_src = posixpath.normpath(posixpath.join(src_dir, "src", sub))
+                                if sib_src in module_index:
+                                    candidates.update(module_index[sib_src])
+                            src_prefixed = f"src/{sub}"
+                            if src_prefixed in module_index:
+                                candidates.update(module_index[src_prefixed])
+                            if candidates:
+                                break
+                        if candidates:
+                            break
+
+                if not candidates:
+                    tail = cleaned.split("/")[-1].split("::")[-1].split(".")[-1]
+                    if tail in module_index and len(tail) >= 4:
+                        candidates.update(module_index[tail])
+
             for tgt in candidates:
                 if tgt != src:
                     targets.add(tgt)
@@ -611,7 +1112,8 @@ def scan_contention(
     started = time.perf_counter()
     root = Path(repo_path).resolve()
 
-    source_files = _walk_source_files(root, exclude_tests=exclude_tests)
+    godot_roots: list[str] = []
+    source_files = _walk_source_files(root, exclude_tests=exclude_tests, godot_roots=godot_roots)
     if not source_files:
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return {
@@ -634,6 +1136,8 @@ def scan_contention(
     files_imports: dict[str, set[str]] = {}
     full_symbols_by_path: dict[str, list[dict[str, Any]]] = {}
     rel_paths: list[str] = []
+    gd_class_to_file: dict[str, set[str]] = defaultdict(set)
+    blood_symbol_to_files: dict[str, set[str]] = defaultdict(set)
 
     for rel_posix, abs_path, lang in source_files:
         lang_counts[lang] += 1
@@ -649,6 +1153,21 @@ def scan_contention(
             symbols, def_count, imports, is_hub = _analyze_js_ts(lines)
         elif lang == "rust":
             symbols, def_count, imports, is_hub = _analyze_rust(lines)
+        elif lang == "gdscript":
+            symbols, def_count, imports, is_hub = _analyze_gdscript(
+                lines, is_scene=rel_posix.lower().endswith(".tscn")
+            )
+            for sym in symbols:
+                if sym["kind"] == "class_name":
+                    gd_class_to_file[sym["name"]].add(rel_posix)
+        elif lang == "blood":
+            symbols, def_count, imports, is_hub = _analyze_blood(lines)
+            for sym in symbols:
+                if sym["kind"] in ("service", "effect", "handler", "layer", "namespace"):
+                    name = sym["name"]
+                    blood_symbol_to_files[name].add(rel_posix)
+                    if sym["kind"] == "namespace" and "." in name:
+                        blood_symbol_to_files[name.replace(".", "/")].add(rel_posix)
         else:
             symbols, def_count, imports, is_hub = _analyze_go(lines)
 
@@ -673,10 +1192,21 @@ def scan_contention(
             }
         )
 
-    module_index = _build_module_index(rel_paths)
-    fan_in_map = _resolve_fan_in(files_imports, module_index)
+    rel_paths_set = set(rel_paths)
+    module_index = _build_module_index(
+        rel_paths,
+        gd_class_to_file=gd_class_to_file,
+        blood_symbol_to_files=blood_symbol_to_files,
+        godot_roots=godot_roots,
+    )
+    fan_in_map = _resolve_fan_in(
+        files_imports,
+        module_index,
+        godot_roots=godot_roots,
+        rel_paths_set=rel_paths_set,
+    )
     git_available, commits_analyzed, touches_map, partners_map = _collect_git_churn(
-        root, max_commits, git_timeout_s, set(rel_paths)
+        root, max_commits, git_timeout_s, rel_paths_set
     )
 
     for rec in records:

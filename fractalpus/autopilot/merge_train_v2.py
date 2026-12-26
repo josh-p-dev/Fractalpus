@@ -760,14 +760,23 @@ class MergeVerifyPipeline:
                         try:
                             c_res = git_resolver(
                                 self.repo_dir,
-                                list(pr_ev.files),
                                 driver=self.conflict_driver,
+                                run_lint_type=self.phase4_run_lint_type,
+                                run_cone_tests=self.phase4_run_cone_tests,
+                                include_always_on_invariants=self.phase4_include_always_on_invariants,
                             )
                         except TypeError:
                             try:
-                                c_res = git_resolver(self.repo_dir, pr_ev)
+                                c_res = git_resolver(
+                                    self.repo_dir,
+                                    list(pr_ev.files),
+                                    driver=self.conflict_driver,
+                                )
                             except TypeError:
-                                c_res = git_resolver(self.repo_dir)
+                                try:
+                                    c_res = git_resolver(self.repo_dir, pr_ev)
+                                except TypeError:
+                                    c_res = git_resolver(self.repo_dir)
 
                 c_ok, c_reason, c_payload = _interpret_conflict_verdict(c_res)
                 conflict_resolution = c_payload

@@ -8,7 +8,7 @@ import re
 _COS_FRACTALPUS_SUBCMDS = (
     r"(?:board|bus|borax|status|version|models|config|metrics|vitals|train|doctor|"
     r"gear|ship|release|upgrade|install|init|capabilities|fleet|crosscheck|watch|top|"
-    r"peer-review|rsi)"
+    r"peer-review|rsi|evolve|smartscripts|ss|script|architect|memory|hands)"
 )
 
 

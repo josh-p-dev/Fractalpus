@@ -6,11 +6,6 @@ import re
 import sys
 from typing import Any
 
-try:
-    from fractalpus.cul.grounding_cascade import EXECUTION_KIND_LOCAL
-except Exception:  # pragma: no cover - defensive fallback
-    EXECUTION_KIND_LOCAL = "local_zero_cost"
-
 from fractalpus.budget.ledger import (
     HOSTED_JEV_ENDPOINT,
     HOSTED_JEV_MODEL_ID,
@@ -77,6 +72,8 @@ CEREBELLUM_DAG_SCHEMA_VERSION: str = PLAN_SCHEMA_VERSION
 CEREBELLUM_BUNDLE_FORMAT: str = "cerebellum.dag_bundle.v1"
 DEFAULT_CEREBELLUM_STORE_DIR: str = ".ops/smartscripts/cerebellum"
 
+# Keep the receipt wire value independent of CUL's optional browser stack.
+EXECUTION_KIND_LOCAL: str = "local_zero_cost"
 TIER_LOCAL_CODE: str = "local_code"
 TIER_SYSTEM1_JEV: str = "system1_jev"
 TIER_SYSTEM2_ESCALATE: str = "system2_escalate"

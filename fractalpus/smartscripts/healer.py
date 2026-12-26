@@ -101,6 +101,7 @@ class StepFailureContext:
     stderr: str = ""
     error_message: str = ""
     postcondition_violations: list[str] = field(default_factory=list)
+    jit_root: Path | None = None
 
 
 @dataclass
@@ -1234,6 +1235,8 @@ class SelfHealingEngine:
                     outputs=aggregate_outputs,
                     error_message=msg,
                 )
+            if failure_ctx.jit_root is not None:
+                context["jit_root"] = failure_ctx.jit_root
             step_res = runtime.execute_step(
                 step, resolved_params, context, health_target=(skill_dir, manifest.version),
             )

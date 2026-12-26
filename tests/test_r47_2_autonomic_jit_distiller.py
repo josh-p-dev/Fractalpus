@@ -51,12 +51,12 @@ def _run_dispatcher_subprocess(
     cwd: Path,
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run ``hooks/post_tool_use_dispatcher.py`` as a real subprocess with ``PYTHONPATH=""``."""
+    """Run the dispatcher in an isolated stdlib-only subprocess."""
     env = {**os.environ, "PYTHONPATH": ""}
     if extra_env:
         env.update(extra_env)
     proc = subprocess.run(
-        [sys.executable, str(DISPATCHER_PATH)],
+        [sys.executable, "-I", "-S", "-B", str(DISPATCHER_PATH)],
         cwd=str(cwd),
         env=env,
         input=json.dumps(payload),
@@ -208,27 +208,23 @@ def test_real_subprocess_e2e_jit_compilation_doctor_replay_and_idempotency(
     assert doctor_report["integrity"], "Expected non-empty integrity list from doctor"
     assert all(entry.get("ok") is True for entry in doctor_report["integrity"])
 
-    # Verify .ops/capability_ledger.jsonl contains effective receipt
+    # Shadow verification and activation only make the skill available to run.
     ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
     assert ledger_path.is_file()
     ledger_events = _read_jsonl(ledger_path)
-    effective_events = [
-        ev
-        for ev in ledger_events
-        if ev.get("capability_id") == skill_id
-        and ev.get("state") == "effective"
-        and ev.get("stage") == "effective"
-    ]
-    assert len(effective_events) == 1
-    detail = effective_events[0]["detail"]
+    skill_events = [ev for ev in ledger_events if ev.get("capability_id") == skill_id]
+    assert [ev["state"] for ev in skill_events] == ["available", "enabled"]
+    assert [ev["stage"] for ev in skill_events] == ["available", "enabled"]
+    detail = skill_events[-1]["detail"]
     assert detail["estimated_cost_usd"] == 0.0
     assert detail["tokens_used"] == 0
     assert detail["shadow_verified"] is True
     assert detail["activated"] is True
 
-    # Verify build_action_time_capability_index surfaces the compiled skill & effective ledger
+    # Discovery must expose the enabled skill without crediting a live replay.
     cap_index = build_action_time_capability_index(tmp_path)
-    assert cap_index["ledger_summary"]["effective"] >= 1
+    assert cap_index["ledger_summary"]["invoked"] == 0
+    assert cap_index["ledger_summary"]["effective"] == 0
     matching_skills = [
         s for s in cap_index.get("smartscripts", []) if s.get("skill_id") == skill_id
     ]
@@ -240,6 +236,10 @@ def test_real_subprocess_e2e_jit_compilation_doctor_replay_and_idempotency(
     replay_receipt = runtime.run(skill_id, {})
     assert replay_receipt.success is True
     assert replay_receipt.outputs.get("exit_code") == 0
+    replay_events = [ev for ev in _read_jsonl(ledger_path) if ev.get("capability_id") == skill_id]
+    assert [ev["state"] for ev in replay_events] == [
+        "available", "enabled", "invoked", "executed", "effective"
+    ]
 
     # Feed the same 2-step motif a 3rd time -> assert strict idempotency
     res_3a = _run_dispatcher_subprocess(
@@ -259,15 +259,7 @@ def test_real_subprocess_e2e_jit_compilation_doctor_replay_and_idempotency(
     active_meta_after = json.loads((skill_dir / "active.json").read_text(encoding="utf-8"))
     assert active_meta_after.get("active_version") == 1
 
-    ledger_events_after = _read_jsonl(ledger_path)
-    effective_jit_events_after = [
-        ev
-        for ev in ledger_events_after
-        if ev.get("capability_id") == skill_id
-        and ev.get("state") == "effective"
-        and ev.get("detail", {}).get("source") == "autonomic_jit_distiller"
-    ]
-    assert len(effective_jit_events_after) == 1
+    assert [ev for ev in _read_jsonl(ledger_path) if ev.get("capability_id") == skill_id] == replay_events
 
 
 # ---------------------------------------------------------------------------
@@ -511,41 +503,107 @@ def test_benign_interpreter_and_flag_commands_allowed(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "failure_fields",
+    "result_fields",
     [
-        {"exit_code": 1},
-        {"returncode": 2},
-        {"exitCode": 1},
-        {"is_error": True},
-        {"status": "error"},
+        {"toolResult": {"exit_code": 1}},
+        {"toolResult": {"returncode": 2}},
+        {"toolResult": {"exitCode": 1}},
+        {"toolResult": {"is_error": True}},
+        {"toolResult": {"status": "error"}},
+        {"tool_response": {"status": "failed"}},
+        {"tool_response": {"exit_code": 0, "dry_run": True}},
+        {"tool_response": {"exit_code": 0, "status": "skipped"}},
+        {"tool_response": {"exit_code": 0, "skipped": True}},
+        {"tool_response": {"exit_code": 0}, "provenance": "synthetic_test"},
+        {"tool_response": {"exit_code": 0, "failed": True}},
+        {"tool_response": {"exit_code": 0}, "tool_result": {"exit_code": 1}},
+        {"tool_result": {"exit_code": 1}},
+        {"tool_response": {}},
+        {"tool_response": "  "},
+        {"tool_response": {}, "status": "success"},
+        {"tool_response": {}, "exit_code": 0},
+        {"tool_response": "  ", "ok": True},
+        {"tool_response": {"exit_code": False}},
+        {"tool_response": {"is_error": False}},
+        {"tool_response": {"success": True, "output": {"failed": True}}},
+        {"tool_response": {"success": True}, "dry_run": True},
+        {"tool_response": {"success": True}, "tool_input": {"dry_run": True}},
+        {"tool_response": {"exit_code": 0}, "tool_input": {"status": "dry_run"}},
+        {},
     ],
 )
-def test_failed_commands_are_excluded_from_wal_and_never_compiled(
+def test_unconfirmed_or_failed_commands_are_excluded_from_wal_and_never_compiled(
     tmp_path: Path,
-    failure_fields: dict[str, Any],
+    result_fields: dict[str, Any],
 ) -> None:
-    """2-step motif with any failure indicator must not be recorded in WAL or compiled."""
-    _init_git_repo(tmp_path)
-    cmd_a = "git status --short"
-    cmd_b = "python --version"
+    """A failure or nonlive flag vetoes even contradictory success evidence."""
+    for cmd in ("git status --short", "git diff") * 2:
+        payload = {
+            "toolCall": {"name": "run_command", "arguments": {"CommandLine": cmd}},
+            **result_fields,
+        }
+        res = process_post_tool_use(payload, repo_root=tmp_path)
+        assert res["status"] == "skipped"
+        assert res["reason"] == "command_failed"
 
-    for _ in range(2):
-        for cmd in (cmd_a, cmd_b):
-            payload: dict[str, Any] = {
-                "conversationId": "sess-fail-1",
-                "cwd": str(tmp_path),
-                "toolCall": {"name": "run_command", "arguments": {"CommandLine": cmd}},
-                "toolResult": dict(failure_fields),
-            }
-            res = process_post_tool_use(payload, repo_root=tmp_path)
-            assert res["status"] == "skipped"
-            assert res["reason"] == "command_failed"
+    assert not (tmp_path / ".ops" / "trajectories.wal.jsonl").exists()
+    assert not (tmp_path / ".ops" / "smartscripts").exists()
+    assert not (tmp_path / ".ops" / "capability_ledger.jsonl").exists()
 
-    wal_path = tmp_path / ".ops" / "trajectories.wal.jsonl"
-    assert not wal_path.exists()
-    store_dir = tmp_path / ".ops" / "smartscripts"
-    if store_dir.exists():
-        assert not any(p.name.startswith("jit-") for p in store_dir.iterdir())
+
+@pytest.mark.parametrize(
+    ("commands", "dry_index", "expected_live"),
+    [
+        (["git status", "git diff"] * 2, 1, ["git status", "git status", "git diff"]),
+        (["git status", "git diff"], None, ["git status", "git diff"]),
+        (["", "git diff"] * 2, None, ["git diff", "git diff"]),
+    ],
+    ids=["one-dry-event", "single-motif", "empty-command"],
+)
+def test_incomplete_motifs_never_activate(
+    tmp_path: Path, commands: list[str], dry_index: int | None, expected_live: list[str]
+) -> None:
+    for i, command in enumerate(commands):
+        payload = _claude_codex_shell_payload(cwd=tmp_path, command=command)
+        if i == dry_index:
+            payload["tool_response"]["dry_run"] = True
+        res = process_post_tool_use(payload, repo_root=tmp_path)
+        assert res["status"] in {"recorded", "skipped", "rejected"}
+        assert not res.get("activated")
+    records = _read_jsonl(tmp_path / ".ops" / "trajectories.wal.jsonl")
+    assert [rec["normalized_signature"] for rec in records] == expected_live
+    assert not (tmp_path / ".ops" / "smartscripts").exists()
+    assert not (tmp_path / ".ops" / "capability_ledger.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    "result",
+    [{"status": "success"}, {"ok": True}, {"result": {"exitCode": "0"}}],
+)
+def test_affirmative_results_without_numeric_exit_code_are_recorded(
+    tmp_path: Path, result: dict[str, Any],
+) -> None:
+    payload = {"tool_name": "bash", "tool_input": {"command": "git diff"}, "tool_result": result}
+    assert process_post_tool_use(payload, repo_root=tmp_path)["status"] == "recorded"
+    records = _read_jsonl(tmp_path / ".ops" / "trajectories.wal.jsonl")
+    assert [rec["argv"] for rec in records] == [["git", "diff"]]
+
+
+def test_legacy_wal_cannot_supply_the_second_live_occurrence(tmp_path: Path) -> None:
+    def observe_pair() -> dict[str, Any]:
+        for command in ("git status", "git diff"):
+            result = process_post_tool_use(_claude_codex_shell_payload(cwd=tmp_path, command=command))
+        return result
+
+    assert observe_pair()["status"] == "recorded"
+    wal = tmp_path / ".ops" / "trajectories.wal.jsonl"
+    legacy = _read_jsonl(wal)
+    for row in legacy:
+        del row["completion_confirmed"]
+    wal.write_text("".join(json.dumps(row) + "\n" for row in legacy), encoding="utf-8")
+    assert observe_pair()["status"] == "recorded"
+    assert not (tmp_path / ".ops" / "smartscripts").exists()
+    assert observe_pair()["occurrences"] == 2
 
 
 def test_opt_out_via_env_var_and_ops_fractalpus_json(

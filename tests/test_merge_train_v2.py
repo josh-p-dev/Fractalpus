@@ -202,7 +202,14 @@ def test_merge_train_daemon_executes_merge_cleanup_issue_close_and_receipts(tmp_
 
 
 def test_merge_train_daemon_dry_run_does_not_mutate(tmp_path: Path) -> None:
-    prs = [_make_pr(201, files=["gamma.py"])]
+    (tmp_path / ".ops").mkdir()
+    (tmp_path / ".ops" / "fractalpus.json").write_text(
+        json.dumps({"merge_train": {"high_risk_globs": ["src/**"]}}), encoding="utf-8"
+    )
+    prs = [
+        _make_pr(201, files=["src/gamma.py", "README.md"]),
+        _make_pr(202, files=["src/gamma.py", "src/deferred.py"]),
+    ]
     commands_seen: list[list[str]] = []
 
     def fake_runner(cmd: Sequence[str], *, cwd: Path | str | None = None, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
@@ -217,6 +224,7 @@ def test_merge_train_daemon_dry_run_does_not_mutate(tmp_path: Path) -> None:
 
     assert res.dry_run is True
     assert res.planned_prs == [201]
+    assert res.high_risk_files == ["src/gamma.py"]
     assert res.merged_prs == []
     assert all(c[:3] != ["gh", "pr", "merge"] for c in commands_seen)
 

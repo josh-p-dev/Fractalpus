@@ -11,11 +11,6 @@ from typing import Any
 
 import pytest
 
-# Prime fractalpus.cul before importing cerebellum_compiler to prevent the
-# circular import in compiler/constants.py -> grounding_cascade from rolling
-# back fractalpus.cul while leaving fractalpus.cul.browser_farm_v2 orphaned
-# in sys.modules for downstream tests (e.g. test_crucible_c1_axis_b_fixes.py).
-import fractalpus.cul  # noqa: F401
 import fractalpus.smartscripts as smartscripts_pkg
 import fractalpus.smartscripts.cerebellum_compiler as cc
 from fractalpus.smartscripts.cerebellum_cells import compiler as compiler_pkg
@@ -95,11 +90,18 @@ def test_cerebellum_cells_uses_lazy_pep562_discovery() -> None:
     proc = subprocess.run(
         [
             sys.executable,
+            "-I",
+            "-S",
+            "-B",
             "-c",
             (
                 "import sys; "
+                "sys.path.insert(0, '.'); "
                 "import fractalpus.smartscripts.trajectory_cerebellum; "
-                "assert 'fractalpus.smartscripts.cerebellum_cells.compiler' not in sys.modules"
+                "assert 'fractalpus.smartscripts.cerebellum_cells.compiler' not in sys.modules; "
+                "import fractalpus.smartscripts.cerebellum_compiler as compiler; "
+                "assert compiler.EXECUTION_KIND_LOCAL == 'local_zero_cost'; "
+                "assert 'fractalpus.cul.grounding_cascade' not in sys.modules"
             ),
         ],
         cwd=str(REPO_ROOT),
@@ -293,9 +295,16 @@ def test_motif_factoring_extracts_repeated_subplaybooks() -> None:
 
 
 def test_gui_demotion_and_equivalence_verification(tmp_path: Path) -> None:
+    (tmp_path / "lease.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "Path('out.txt').write_text('ok')\n"
+        "print('Lease expires in', sys.argv[1])\n",
+        encoding="utf-8",
+    )
     gui_traj = ActionTrajectory(
         trajectory_id="gui-demote-1",
-        workflow_name="run_pytest_in_terminal",
+        workflow_name="check_lease_in_terminal",
         steps=[
             TrajectoryStep(
                 step_index=0,
@@ -313,7 +322,7 @@ def test_gui_demotion_and_equivalence_verification(tmp_path: Path) -> None:
                 desktop_anchor=DesktopAnchor(
                     window_title_pattern="Integrated Terminal",
                 ),
-                params={"text": "pytest --version"},
+                params={"text": "python lease.py 0.1s"},
             ),
             TrajectoryStep(
                 step_index=2,
@@ -330,21 +339,31 @@ def test_gui_demotion_and_equivalence_verification(tmp_path: Path) -> None:
     assert len(demoted_traj.steps) == 1
     assert demoted_traj.steps[0].modality == "cli"
 
-    # Verify equivalence on deterministic file-creating CLI steps
-    step_a = TrajectoryStep(
-        step_index=0,
-        modality="cli",
-        action="exec",
-        params={"argv": ["python", "-c", "open('out.txt','w').write('ok')"], "cwd": "."},
-        cli_anchor=CliAnchor(argv=["python", "-c", "open('out.txt','w').write('ok')"], cwd_pattern="."),
-    )
     receipt = verify_demotion_equivalence(
-        gui_steps=[step_a],
-        demoted_steps=[step_a],
+        gui_steps=gui_traj.steps,
+        demoted_steps=demoted_traj.steps,
         workspace_dir=tmp_path,
     )
     assert receipt.equivalent is True
+    assert receipt.gui_exit_codes == receipt.demoted_exit_codes == [0]
+    assert receipt.demoted_outputs[0]["stdout"] == "Lease expires in 0.1s\n"
+    assert "out.txt" in receipt.gui_file_hashes
     assert receipt.gui_file_hashes == receipt.demoted_file_hashes
+
+    # Change just the lease. Even when exit codes and files agree, this is observable.
+    changed = demoted_traj.steps[0]
+    assert changed.cli_anchor is not None
+    changed.cli_anchor.argv[-1] = "900.0s"
+    changed.params["argv"][-1] = "900.0s"
+    drift = verify_demotion_equivalence(
+        gui_steps=gui_traj.steps,
+        demoted_steps=demoted_traj.steps,
+        workspace_dir=tmp_path,
+    )
+    assert drift.equivalent is False
+    assert drift.mismatches == ["outputs_mismatch"]
+    assert drift.gui_outputs[0]["stdout"] == "Lease expires in 0.1s\n"
+    assert drift.demoted_outputs[0]["stdout"] == "Lease expires in 900.0s\n"
 
 
 def test_compiler_runner_and_replay_3_tier_execution_and_monkeypatch_seams(
@@ -425,73 +444,36 @@ def test_compiler_runner_and_replay_3_tier_execution_and_monkeypatch_seams(
     assert replay_receipt.status == "ok"
     assert replay_receipt.tokens_used == 0
 
-    # Verify real CLI execution through DemotionEquivalenceVerifier (no private monkeypatching).
-    cli_step = TrajectoryStep(
-        step_index=0,
-        modality="cli",
-        action="exec",
-        params={"argv": ["python", "-c", "print('seam_check')"], "cwd": "."},
-        cli_anchor=CliAnchor(argv=["python", "-c", "print('seam_check')"], cwd_pattern="."),
-    )
-    eq_receipt = verify_demotion_equivalence(
-        gui_steps=[cli_step],
-        demoted_steps=[cli_step],
-        workspace_dir=tmp_path / "seam_ws",
-    )
-    assert eq_receipt.equivalent is True
-    assert eq_receipt.gui_exit_codes == [0]
-    assert eq_receipt.demoted_exit_codes == [0]
-    assert "seam_check" in eq_receipt.demoted_outputs[0]["stdout"]
 
-
+@pytest.mark.parametrize(
+    ("original", "demoted", "exit_code", "equivalent"),
+    [
+        ("no tests ran in 0.02s", "no tests ran in 0.01s", 4, True),
+        ("== 3 passed, 1 skipped in 0.02s ==", "== 3 passed, 1 skipped in 1.30s ==", 0, True),
+        ("3 passed in 0.02s", "2 passed in 0.02s", 0, False),
+        ("Batch took 0.02s", "Batch took 1.30s", 0, False),
+    ],
+)
 def test_equivalence_verifier_normalizes_ephemeral_cli_durations_only(
-    tmp_path: Path,
+    tmp_path: Path, original: str, demoted: str, exit_code: int, equivalent: bool,
 ) -> None:
-    """Wall-clock durations in pytest/CLI stdout must not flake equivalence, while real diffs must fail closed."""
-    cli_step = TrajectoryStep(
-        step_index=0,
-        modality="cli",
-        action="exec",
-        params={"argv": ["pytest", "tests/unit", "-q"], "cwd": "."},
-        cli_anchor=CliAnchor(argv=["pytest", "tests/unit", "-q"], cwd_pattern="."),
+    (tmp_path / "summary.py").write_text(
+        "import sys\nprint(sys.argv[1])\nsys.exit(int(sys.argv[2]))\n", encoding="utf-8"
     )
-    eq_same = verify_demotion_equivalence(
-        gui_steps=[cli_step],
-        demoted_steps=[cli_step],
-        workspace_dir=tmp_path / "eq_dur_same",
-        gui_executor=lambda _step, _ws: {
-            "exit_code": 4,
-            "ok": False,
-            "stdout": "\nno tests ran in 0.02s\n",
-            "stderr": "ERROR: not found\n",
-        },
-        demoted_executor=lambda _step, _ws: {
-            "exit_code": 4,
-            "ok": False,
-            "stdout": "\nno tests ran in 0.01s\n",
-            "stderr": "ERROR: not found\n",
-        },
-    )
-    assert eq_same.equivalent is True
-    assert eq_same.mismatches == []
 
-    # Meaningful stdout differences (e.g. test count) MUST still fail closed.
-    eq_diff = verify_demotion_equivalence(
-        gui_steps=[cli_step],
-        demoted_steps=[cli_step],
-        workspace_dir=tmp_path / "eq_dur_diff",
-        gui_executor=lambda _step, _ws: {
-            "exit_code": 0,
-            "ok": True,
-            "stdout": "\n3 passed in 0.02s\n",
-            "stderr": "",
-        },
-        demoted_executor=lambda _step, _ws: {
-            "exit_code": 0,
-            "ok": True,
-            "stdout": "\n2 passed in 0.02s\n",
-            "stderr": "",
-        },
+    def cli_step(message: str) -> TrajectoryStep:
+        return TrajectoryStep(
+            step_index=0,
+            modality="cli",
+            action="exec",
+            cli_anchor=CliAnchor(argv=["python", "summary.py", message, str(exit_code)], cwd_pattern="."),
+        )
+
+    receipt = verify_demotion_equivalence(
+        gui_steps=[cli_step(original)],
+        demoted_steps=[cli_step(demoted)],
+        workspace_dir=tmp_path,
     )
-    assert eq_diff.equivalent is False
-    assert "outputs_mismatch" in eq_diff.mismatches
+    assert receipt.gui_exit_codes == receipt.demoted_exit_codes == [exit_code]
+    assert receipt.equivalent is equivalent
+    assert receipt.mismatches == ([] if equivalent else ["outputs_mismatch"])

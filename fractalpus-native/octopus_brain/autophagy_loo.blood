@@ -364,7 +364,17 @@ priv struct ApLooParsedRow {
     has_loss_when_removed: bool,
     loss_when_removed: f64,
     safety_critical: bool,
+    is_non_live: bool,
     error_msg: str,
+}
+
+@derive(Copy)
+priv struct ApLooExecSeen {
+    counted_invoked: bool,
+    has_saved_ms: bool,
+    saved_ms: f64,
+    has_tokens_saved: bool,
+    tokens_saved: i64,
 }
 
 priv struct ApLooOrgan {
@@ -926,10 +936,12 @@ priv fn ap_loo_parse_fields(
                 let .Some(v) = ap_loo_parse_u64_strict(mut sc) else {
                     return false
                 }
-                if !row.has_wave_count || v > row.wave_count {
-                    row.wave_count = v
-                    row.has_wave_count = true
+                if row.has_wave_count && row.wave_count != v {
+                    row.error_msg = "malformed ledger line: conflicting wave_count"
+                    return false
                 }
+                row.wave_count = v
+                row.has_wave_count = true
             }
         } else if key == "invoked" {
             if ap_loo_scan_match_lit(mut sc, "null") {
@@ -1144,6 +1156,73 @@ priv fn ap_loo_parse_fields(
                     row.safety_critical = true
                 }
             }
+        } else if key == "dry_run"
+            || key == "fixture"
+            || key == "synthetic_test"
+            || key == "is_estimate"
+            || key == "estimated"
+            || key == "synthetic"
+            || key == "simulated"
+        {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_bool_strict(mut sc) else {
+                    return false
+                }
+                if v {
+                    row.is_non_live = true
+                }
+            }
+        } else if key == "live" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_bool_strict(mut sc) else {
+                    return false
+                }
+                if !v {
+                    row.is_non_live = true
+                }
+            }
+        } else if key == "provenance_source" || key == "source" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_scan_str(mut sc) else {
+                    return false
+                }
+                let tr: str = ap_loo_ascii_lower(v.trim())
+                if !tr.is_empty() && tr != "live_execution" {
+                    row.is_non_live = true
+                }
+            }
+        } else if key == "provenance" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else if ap_loo_scan_peek(sc) is .Some(34u8) {
+                let .Some(v) = ap_loo_scan_str(mut sc) else {
+                    return false
+                }
+                let tr: str = ap_loo_ascii_lower(v.trim())
+                if !tr.is_empty() && tr != "live_execution" {
+                    row.is_non_live = true
+                }
+            } else if !ap_loo_parse_fields(mut sc, mut row, depth + 1u64) {
+                return false
+            }
+        } else if key == "execution_mode" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_scan_str(mut sc) else {
+                    return false
+                }
+                let tr: str = ap_loo_ascii_lower(v.trim())
+                if !tr.is_empty() && tr != "live" && tr != "live_execution" {
+                    row.is_non_live = true
+                }
+            }
         } else {
             if !ap_loo_scan_skip_value(mut sc, depth + 1u64) {
                 return false
@@ -1199,6 +1278,7 @@ priv fn ap_loo_parse_line(trimmed: str) -> ApLooParsedRow needs {} {
         has_loss_when_removed: false,
         loss_when_removed: 0.0,
         safety_critical: false,
+        is_non_live: false,
         error_msg: "",
     }
     if !trimmed.starts_with("{") {
@@ -1321,6 +1401,7 @@ pub fn ap_loo_score_ledger_jsonl(
     let kinds_seen: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
     let kind_keys: Vec<str> = Vec.new()
     let waves_seen: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    let execs_seen: std.SecureMap<str, ApLooExecSeen> = std.SecureMap.new<str, ApLooExecSeen>()?
 
     let total_events: u64 = 0u64
     let valid_events: u64 = 0u64
@@ -1386,11 +1467,83 @@ pub fn ap_loo_score_ledger_jsonl(
         let genuine_eff_inc: u64 = 0u64
         let fake_eff_inc: u64 = 0u64
         if claimed_eff > 0u64 {
-            if is_fake_eff {
+            if is_fake_eff || rec.is_non_live {
                 fake_eff_inc = claimed_eff
                 total_fake_effective_rejected = ap_loo_sat_add_u64(total_fake_effective_rejected, fake_eff_inc)
             } else {
                 genuine_eff_inc = claimed_eff
+            }
+        }
+
+        // Exclude synthetic / non-live rows from wave horizons, invocations, savings, and deletion eligibility.
+        if rec.is_non_live {
+            if fake_eff_inc > 0u64 {
+                match organs.index_of_str_opt(rec.organ_id) {
+                    .Some(oidx) => {
+                        let vals: [ApLooOrgan] = organs.values_view_mut()
+                        vals[oidx].fake_effective_rejected = ap_loo_sat_add_u64(vals[oidx].fake_effective_rejected, fake_eff_inc)
+                    },
+                    .None => {},
+                }
+            }
+            continue
+        }
+
+        // Deduplicate lifecycle events (invoked/executed/effective) sharing (organ_id, execution_id).
+        let saved_ms_inc: f64 = if rec.has_saved_ms { rec.saved_ms } else { 0.0 }
+        let tokens_saved_inc: i64 = if rec.has_tokens_saved { rec.tokens_saved } else { 0i64 }
+        if !rec.execution_id.is_empty() {
+            let ek: str = ap_loo_wave_key(rec.organ_id, rec.execution_id)
+            match execs_seen.index_of_str_opt(ek) {
+                .None => {
+                    let counted_inv: bool = !rec.has_invoked && invoked_inc > 0u64
+                    let es: ApLooExecSeen = ApLooExecSeen {
+                        counted_invoked: counted_inv,
+                        has_saved_ms: rec.has_saved_ms,
+                        saved_ms: saved_ms_inc,
+                        has_tokens_saved: rec.has_tokens_saved,
+                        tokens_saved: tokens_saved_inc,
+                    }
+                    execs_seen.insert(move ek, move es)
+                },
+                .Some(eidx) => {
+                    let evals: [ApLooExecSeen] = execs_seen.values_view_mut()
+                    if !rec.has_invoked && invoked_inc > 0u64 {
+                        if evals[eidx].counted_invoked {
+                            invoked_inc = 0u64
+                        } else {
+                            evals[eidx].counted_invoked = true
+                        }
+                    }
+                    if rec.has_saved_ms {
+                        if !evals[eidx].has_saved_ms {
+                            evals[eidx].has_saved_ms = true
+                            evals[eidx].saved_ms = saved_ms_inc
+                        } else if evals[eidx].saved_ms == saved_ms_inc {
+                            saved_ms_inc = 0.0
+                        } else if evals[eidx].saved_ms == 0.0 {
+                            evals[eidx].saved_ms = saved_ms_inc
+                        } else if saved_ms_inc == 0.0 {
+                            saved_ms_inc = 0.0
+                        } else {
+                            return ap_loo_error_json("conflicting saved_ms for same execution_id")
+                        }
+                    }
+                    if rec.has_tokens_saved {
+                        if !evals[eidx].has_tokens_saved {
+                            evals[eidx].has_tokens_saved = true
+                            evals[eidx].tokens_saved = tokens_saved_inc
+                        } else if evals[eidx].tokens_saved == tokens_saved_inc {
+                            tokens_saved_inc = 0i64
+                        } else if evals[eidx].tokens_saved == 0i64 {
+                            evals[eidx].tokens_saved = tokens_saved_inc
+                        } else if tokens_saved_inc == 0i64 {
+                            tokens_saved_inc = 0i64
+                        } else {
+                            return ap_loo_error_json("conflicting tokens_saved for same execution_id")
+                        }
+                    }
+                },
             }
         }
 
@@ -1411,9 +1564,6 @@ pub fn ap_loo_score_ledger_jsonl(
                 .Some(_) => {},
             }
         }
-
-        let saved_ms_inc: f64 = if rec.has_saved_ms { rec.saved_ms } else { 0.0 }
-        let tokens_saved_inc: i64 = if rec.has_tokens_saved { rec.tokens_saved } else { 0i64 }
 
         let explicit_empty_path: bool = rec.has_path && rec.path.trim().is_empty()
         let row_path_prot: bool = rec.has_path && ap_loo_is_safety_critical_path(rec.path)
@@ -1496,11 +1646,19 @@ pub fn ap_loo_score_ledger_jsonl(
                 }
                 vals[oidx].net_tokens_saved = next_tok_saved
                 if rec.has_loo_loss_delta {
-                    vals[oidx].loo_loss_delta = ap_loo_norm_f64(rec.loo_loss_delta)
+                    let norm_loo: f64 = ap_loo_norm_f64(rec.loo_loss_delta)
+                    if vals[oidx].has_loo_loss_delta && vals[oidx].loo_loss_delta != norm_loo {
+                        return ap_loo_error_json("conflicting loo_loss_delta across measurements for organ")
+                    }
+                    vals[oidx].loo_loss_delta = norm_loo
                     vals[oidx].has_loo_loss_delta = true
                 }
                 if rec.has_loss_when_present {
-                    vals[oidx].loss_when_present = ap_loo_norm_f64(rec.loss_when_present)
+                    let norm_lwp: f64 = ap_loo_norm_f64(rec.loss_when_present)
+                    if vals[oidx].has_loss_when_present && vals[oidx].loss_when_present != norm_lwp {
+                        return ap_loo_error_json("conflicting loss_when_present across measurements for organ")
+                    }
+                    vals[oidx].loss_when_present = norm_lwp
                     vals[oidx].has_loss_when_present = true
                 }
             },

@@ -774,5 +774,58 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
             assert r_crlf.stdout.contains("\"ok\":true")
             assert r_crlf.stdout.contains("\"deletion_count\":1")
         }
+
+        // Shift-Left P1 #1: Contradictory loo_loss_delta across rows fails closed in BOTH row orders ([2, 0] and [0, 2]).
+        let loo_perm_a: [str] = [
+            "{\"organ_id\":\"loo_order\",\"path\":\"fractalpus/experimental/lo.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":2.0}",
+            "{\"organ_id\":\"loo_order\",\"path\":\"fractalpus/experimental/lo.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":0.0}"
+        ]
+        let r_la = ap_loo_score_ledger_jsonl(loo_perm_a, 0.001, 3u64)?
+        assert r_la.contains("\"ok\":false")
+        assert r_la.contains("conflicting loo_loss_delta")
+        assert !r_la.contains("\"action\":\"DELETE\"")
+
+        let loo_perm_b: [str] = [
+            "{\"organ_id\":\"loo_order\",\"path\":\"fractalpus/experimental/lo.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"loo_order\",\"path\":\"fractalpus/experimental/lo.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":2.0}"
+        ]
+        let r_lb = ap_loo_score_ledger_jsonl(loo_perm_b, 0.001, 3u64)?
+        assert r_lb.contains("\"ok\":false")
+        assert r_lb.contains("conflicting loo_loss_delta")
+        assert !r_lb.contains("\"action\":\"DELETE\"")
+
+        // Shift-Left P1 #2: Synthetic executions do NOT satisfy deletion wave horizon.
+        let synth_waves: [str] = [
+            "{\"organ_id\":\"syn_org\",\"path\":\"fractalpus/experimental/syn.py\",\"effective\":0,\"tokens\":2000,\"wave_id\":\"w1\",\"provenance\":\"live_execution\",\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"syn_org\",\"path\":\"fractalpus/experimental/syn.py\",\"effective\":0,\"tokens\":2000,\"execution_id\":\"s1\",\"provenance\":\"synthetic\",\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"syn_org\",\"path\":\"fractalpus/experimental/syn.py\",\"effective\":0,\"tokens\":2000,\"execution_id\":\"s2\",\"provenance\":\"synthetic\",\"loo_loss_delta\":0.0}"
+        ]
+        let r_sw = ap_loo_score_ledger_jsonl(synth_waves, 0.001, 3u64)?
+        assert r_sw.contains("\"ok\":true")
+        assert r_sw.contains("\"waves_observed\":1")
+        assert r_sw.contains("\"action\":\"OBSERVE_MORE\"")
+        assert r_sw.contains("\"deletion_count\":0")
+
+        // Shift-Left P1 #3: Lifecycle rows (invoked/executed/effective) for same execution_id deduplicate savings & invocations.
+        let lifecycle_rows: [str] = [
+            "{\"capability_id\":\"lib_comp\",\"path\":\"fractalpus/experimental/lc.py\",\"state\":\"invoked\",\"execution_id\":\"once\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"tokens_saved_est\":19,\"ms_saved\":6.5}}",
+            "{\"capability_id\":\"lib_comp\",\"path\":\"fractalpus/experimental/lc.py\",\"state\":\"executed\",\"execution_id\":\"once\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"tokens_saved_est\":19,\"ms_saved\":6.5}}",
+            "{\"capability_id\":\"lib_comp\",\"path\":\"fractalpus/experimental/lc.py\",\"state\":\"effective\",\"execution_id\":\"once\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"tokens_saved_est\":19,\"ms_saved\":6.5}}"
+        ]
+        let r_lc = ap_loo_score_ledger_jsonl(lifecycle_rows, 0.001, 3u64)?
+        assert r_lc.contains("\"ok\":true")
+        assert r_lc.contains("\"invoked\":1")
+        assert r_lc.contains("\"genuine_effective\":1")
+        assert r_lc.contains("\"net_tokens_saved\":19")
+        assert r_lc.contains("\"net_saved_ms\":6.5")
+
+        // Shift-Left P1 #4: Contradictory wave_count between root and detail fails closed.
+        let wc_conflict: [str] = [
+            "{\"organ_id\":\"wc_org\",\"path\":\"fractalpus/experimental/wc.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":1,\"detail\":{\"wave_count\":3},\"loo_loss_delta\":0.0}"
+        ]
+        let r_wcc = ap_loo_score_ledger_jsonl(wc_conflict, 0.001, 3u64)?
+        assert r_wcc.contains("\"ok\":false")
+        assert r_wcc.contains("conflicting wave_count")
+        assert !r_wcc.contains("\"action\":\"DELETE\"")
     }
 }

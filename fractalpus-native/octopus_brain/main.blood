@@ -9,7 +9,7 @@
 namespace fractalpus_octopus_brain;
 
 priv const CLI_VERSION_STR: str = "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)"
-priv const CLI_HEALTH_JSON: str = "{\"crate\":\"fractalpus_octopus_brain\",\"blood_version\":\"0.0.23\",\"caps\":[\".Env\",\".Fs\",\".Random\",\".Stdio\"],\"zero_unsafe\":true,\"secure_map\":true,\"modules\":[\"library_compressor\",\"invention_synthesizer\",\"map_elites\",\"cognitive_profiler\",\"autophagy\",\"autophagy_loo\"]}"
+priv const CLI_HEALTH_JSON: str = "{\"crate\":\"fractalpus_octopus_brain\",\"blood_version\":\"0.0.23\",\"caps\":[\".Env\",\".Fs\",\".Random\",\".Stdio\"],\"zero_unsafe\":true,\"secure_map\":true,\"modules\":[\"library_compressor\",\"invention_synthesizer\",\"map_elites\",\"cognitive_profiler\",\"autophagy\"],\"extensions\":[\"autophagy_loo\"]}"
 
 priv const CLI_DEFAULT_MAX_PRIMITIVES: u64 = 8u64
 priv const CLI_DEFAULT_MAX_ARITY: u64 = 4u64

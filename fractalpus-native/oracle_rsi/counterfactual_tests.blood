@@ -462,7 +462,7 @@ test "falsification tournament rejects all 100 poisoned cases and accepts all po
 
 test "cli tournament, self-test, --version, and --help succeed in-memory" {
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
-        let code = run_cli_args(["tournament"])
+        let code = counterfactual_run_cli_args(["tournament"])
         assert code == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "\"ok\":true")
@@ -470,7 +470,7 @@ test "cli tournament, self-test, --version, and --help succeed in-memory" {
     }
 
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
-        let code = run_cli_args(["self-test"])
+        let code = counterfactual_run_cli_args(["self-test"])
         assert code == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "\"ok\":true")
@@ -483,14 +483,14 @@ test "cli tournament, self-test, --version, and --help succeed in-memory" {
     }
 
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
-        let code = run_cli_args(["--version"])
+        let code = counterfactual_run_cli_args(["--version"])
         assert code == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "\"crate\":\"oracle_rsi\"")
     }
 
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
-        let code = run_cli_args(["--help"])
+        let code = counterfactual_run_cli_args(["--help"])
         assert code == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "tournament")
@@ -505,7 +505,7 @@ test "cli counterfactual handles stdin, MemFs file, rejection exit 1, and usage 
     // Stdin valid -> exit 0.
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
         std.sys.Stdio.Capture.feed_text(valid_payload)
-        let code = run_cli_args(["counterfactual"])
+        let code = counterfactual_run_cli_args(["counterfactual"])
         assert code == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "\"ok\":true")
@@ -514,7 +514,7 @@ test "cli counterfactual handles stdin, MemFs file, rejection exit 1, and usage 
     // MemFs file valid -> exit 0.
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
         std.sys.Fs.write("/cf_valid.json", std.bytes.of_str(valid_payload))?
-        let code = run_cli_args(["counterfactual", "/cf_valid.json"])
+        let code = counterfactual_run_cli_args(["counterfactual", "/cf_valid.json"])
         assert code == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "\"ok\":true")
@@ -523,7 +523,7 @@ test "cli counterfactual handles stdin, MemFs file, rejection exit 1, and usage 
     // Rejected payload -> exit 1.
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
         std.sys.Stdio.Capture.feed_text(rejected_payload)
-        let code = run_cli_args(["counterfactual"])
+        let code = counterfactual_run_cli_args(["counterfactual"])
         assert code == 1u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "\"ok\":false")
@@ -532,13 +532,13 @@ test "cli counterfactual handles stdin, MemFs file, rejection exit 1, and usage 
     // Empty stdin -> exit 2.
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
         std.sys.Stdio.Capture.feed_text("   ")
-        let code = run_cli_args(["counterfactual"])
+        let code = counterfactual_run_cli_args(["counterfactual"])
         assert code == 2u8
     }
 
     // Too many arguments -> exit 2.
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
-        let code = run_cli_args(["counterfactual", "/a.json", "/b.json"])
+        let code = counterfactual_run_cli_args(["counterfactual", "/a.json", "/b.json"])
         assert code == 2u8
     }
 }
@@ -548,7 +548,7 @@ test "cli counterfactual evaluates negative savings, verifier_events, and ledger
     let neg_savings = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c-neg\",\"baseline_digest\":\"b-neg\",\"hypothesis_id\":\"h-neg\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"savings\":[{\"saved_ms\":-9999.0,\"tokens_saved\":0,\"usd_saved\":0.0},{\"saved_ms\":1.0,\"tokens_saved\":0,\"usd_saved\":0.0}]}"
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
         std.sys.Stdio.Capture.feed_text(neg_savings)
-        let code = run_cli_args(["counterfactual"])
+        let code = counterfactual_run_cli_args(["counterfactual"])
         assert code == 1u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "\"ok\":false")
@@ -561,7 +561,7 @@ test "cli counterfactual evaluates negative savings, verifier_events, and ledger
     let domain_fails = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c-ver\",\"baseline_digest\":\"b-ver\",\"hypothesis_id\":\"h-ver\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"verifier_events\":[{\"name\":\"pre-pr-verify\",\"exit_code\":1,\"infra_error\":false},{\"name\":\"pre-pr-verify\",\"exit_code\":2,\"infra_error\":false},{\"name\":\"pre-pr-verify\",\"exit_code\":124,\"infra_error\":false}]}"
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
         std.sys.Stdio.Capture.feed_text(domain_fails)
-        let code = run_cli_args(["counterfactual"])
+        let code = counterfactual_run_cli_args(["counterfactual"])
         assert code == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "\"ok\":true")
@@ -575,7 +575,7 @@ test "cli counterfactual evaluates negative savings, verifier_events, and ledger
     let infra_crash = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c-crash\",\"baseline_digest\":\"b-crash\",\"hypothesis_id\":\"h-crash\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"verifier_events\":[{\"name\":\"pre-pr-verify\",\"exit_code\":127,\"infra_error\":true}]}"
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
         std.sys.Stdio.Capture.feed_text(infra_crash)
-        let code = run_cli_args(["counterfactual"])
+        let code = counterfactual_run_cli_args(["counterfactual"])
         assert code == 1u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "\"ok\":false")
@@ -588,7 +588,7 @@ test "cli counterfactual evaluates negative savings, verifier_events, and ledger
     let ledger_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c-led\",\"baseline_digest\":\"b-led\",\"hypothesis_id\":\"h-led\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_jsonl\":\"{\\\"kind\\\":\\\"organ\\\"}\\n{\\\"kind\\\":\\\"smartscript\\\"}\\n{\\\"kind\\\":\\\"hook\\\"}\\n{\\\"kind\\\":\\\"mcp_tool\\\"}\\n{\\\"kind\\\":\\\"skill\\\"}\\n{\\\"kind\\\":\\\"blood_crate\\\"}\\n{\\\"kind\\\":\\\"probe\\\"}\\n{\\\"kind\\\":\\\"reflex\\\"}\\n{\\\"kind\\\":\\\"\\\"}\\n{\\\"kind\\\":\\\"custom_telemetry\\\"}\"}"
     provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
         std.sys.Stdio.Capture.feed_text(ledger_payload)
-        let code = run_cli_args(["counterfactual"])
+        let code = counterfactual_run_cli_args(["counterfactual"])
         assert code == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert cf_contains(out, "\"ok\":true")
@@ -983,5 +983,189 @@ test "Pass-4 P1 #10: verifier_events rejects conflicting explicit is_verifier or
         let r_fl = evaluate_counterfactual_json(flip_late)
         assert cf_contains(r_fl, "\"ok\":false")
         assert cf_contains(r_fl, "\"reject_reason\":\"conflicting_verifier_role\"")
+    }
+}
+
+// ============================================================================
+// 12. Shift-Left Astra Cure Regressions (P1 #5-#8 & P2 #9)
+// ============================================================================
+
+test "Shift-Left P1 #5: nested cross-candidate scope contamination rejected across savings, betting, ledger, and verifier" {
+    provide { std.sys.Random.Live } {
+        // Candidate A savings array with detail.candidate_digest: B -> rejected.
+        let nested_sav = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"savings\":[{\"saved_ms\":50,\"detail\":{\"candidate_digest\":\"B\"}}]}"
+        let r_ns = evaluate_counterfactual_json(nested_sav)
+        assert cf_contains(r_ns, "\"ok\":false")
+        assert cf_contains(r_ns, "\"reject_reason\":\"cross_candidate_contamination\"")
+
+        // Singleton root savings with detail.candidate_digest: B -> rejected.
+        let root_detail_sav = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"saved_ms\":50,\"detail\":{\"candidate_digest\":\"B\"}}"
+        let r_rds = evaluate_counterfactual_json(root_detail_sav)
+        assert cf_contains(r_rds, "\"ok\":false")
+        assert cf_contains(r_rds, "\"reject_reason\":\"cross_candidate_contamination\"")
+
+        // Standalone evaluate_savings_json rejects nested detail contamination.
+        let s_nested = evaluate_savings_json("{\"candidate_digest\":\"A\",\"saved_ms\":50,\"detail\":{\"candidate_digest\":\"B\"}}")
+        assert !s_nested.net_positive
+        assert s_nested.reject_reason == "cross_candidate_contamination"
+
+        // BettingLedger rejects nested detail.candidate_digest: B and leaves BOTH keys untouched.
+        let .Some(ledger) = BettingLedger.new() else { assert false; return }
+        let k_a = BettingKey { candidate_digest: "A", baseline_digest: "base-1", hypothesis_id: "hyp-1" }
+        let k_b = BettingKey { candidate_digest: "B", baseline_digest: "base-1", hypothesis_id: "hyp-1" }
+        let _ = ledger.observe_delta(k_a, 0.4)
+        let a_cnt_before = ledger.count(k_a)
+        let a_ep_before = ledger.e_promote(k_a)
+        let b_cnt_before = ledger.count(k_b)
+        let b_ep_before = ledger.e_promote(k_b)
+
+        let bad_bet = "{\"candidate_digest\":\"A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"observations\":[{\"delta\":0.5,\"detail\":{\"candidate_digest\":\"B\"}}]}"
+        let r_bb = ledger.observe_batch_json(bad_bet)
+        assert cf_contains(r_bb, "\"ok\":false")
+        assert cf_contains(r_bb, "\"reject_reason\":\"mixed_key_batch\"")
+        assert ledger.count(k_a) == a_cnt_before
+        assert cf_approx_eq(ledger.e_promote(k_a), a_ep_before, 1e-12)
+        assert ledger.count(k_b) == b_cnt_before
+        assert cf_approx_eq(ledger.e_promote(k_b), b_ep_before, 1e-12)
+
+        // Deeply nested scope contamination in ledger_jsonl and verifier_events -> rejected.
+        let deep_jsonl = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_jsonl\":\"{\\\"status\\\":\\\"effective\\\",\\\"findings\\\":1,\\\"meta\\\":[{\\\"candidate_id\\\":\\\"B\\\"}]}\"}"
+        let r_dj = evaluate_counterfactual_json(deep_jsonl)
+        assert cf_contains(r_dj, "\"ok\":false")
+        assert cf_contains(r_dj, "\"reject_reason\":\"cross_candidate_contamination\"")
+
+        let deep_ver = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"A\",\"baseline_digest\":\"base-1\",\"hypothesis_id\":\"hyp-1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"verifier_events\":[{\"name\":\"pre-pr-verify\",\"exit_code\":0,\"meta\":{\"nested\":{\"candidate_digest\":\"B\"}}}]}"
+        let r_dv = evaluate_counterfactual_json(deep_ver)
+        assert cf_contains(r_dv, "\"ok\":false")
+        assert cf_contains(r_dv, "\"reject_reason\":\"cross_candidate_contamination\"")
+    }
+}
+
+test "Shift-Left P1 #6: native savings aliases preserve negative deltas and reject contradictions" {
+    provide { std.sys.Random.Live } {
+        // Exact Astra counterexample: [{"ms_saved":-50},{"saved_ms":1}] -> -49 ms, rejected.
+        let s_alias = evaluate_savings_json("[{\"ms_saved\":-50},{\"saved_ms\":1}]")
+        assert !s_alias.net_positive
+        assert cf_approx_eq(s_alias.net_saved_ms, -49.0, 1e-9)
+        assert s_alias.reject_reason == "negative_net_savings_ms"
+
+        // Native tokens_saved_est negative + tokens_saved positive -> net negative, rejected.
+        let s_tok = evaluate_savings_json("[{\"tokens_saved_est\":-50},{\"tokens_saved\":10}]")
+        assert !s_tok.net_positive
+        assert s_tok.net_tokens_saved == -40i64
+        assert s_tok.reject_reason == "negative_net_savings_tokens"
+
+        // Native cost_usd_saved negative -> rejected.
+        let s_usd = evaluate_savings_json("[{\"cost_usd_saved\":-0.5},{\"usd_saved\":0.1}]")
+        assert !s_usd.net_positive
+        assert cf_approx_eq(s_usd.net_usd_saved, -0.4, 1e-9)
+        assert s_usd.reject_reason == "negative_net_savings_usd"
+
+        // Conflicting aliases in the same object fail closed with conflicting_savings_alias.
+        let s_conf_ms = evaluate_savings_json("[{\"ms_saved\":-50,\"saved_ms\":1}]")
+        assert !s_conf_ms.net_positive
+        assert s_conf_ms.reject_reason == "conflicting_savings_alias"
+
+        let s_conf_tok = evaluate_savings_json("[{\"tokens_saved\":10,\"tokens_saved_est\":20}]")
+        assert !s_conf_tok.net_positive
+        assert s_conf_tok.reject_reason == "conflicting_savings_alias"
+
+        let s_conf_usd = evaluate_savings_json("[{\"usd_saved\":0.5,\"cost_usd_saved\":0.1}]")
+        assert !s_conf_usd.net_positive
+        assert s_conf_usd.reject_reason == "conflicting_savings_alias"
+
+        // Root singleton native aliases in evaluate_counterfactual_json.
+        let root_ms = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ms_saved\":-50}"
+        let r_rms = evaluate_counterfactual_json(root_ms)
+        assert cf_contains(r_rms, "\"ok\":false")
+        assert cf_contains(r_rms, "\"reject_reason\":\"negative_net_savings_ms\"")
+
+        let root_tok = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"tokens_saved_est\":-25}"
+        let r_rtok = evaluate_counterfactual_json(root_tok)
+        assert cf_contains(r_rtok, "\"ok\":false")
+        assert cf_contains(r_rtok, "\"reject_reason\":\"negative_net_savings_tokens\"")
+
+        // Clean native wire_mesh producer receipt succeeds.
+        let clean_native = evaluate_savings_json("[{\"organ\":\"fast_reflex\",\"status\":\"effective\",\"ms_saved\":12.5,\"tokens_saved_est\":40,\"cost_usd_saved\":0.05}]")
+        assert clean_native.net_positive
+        assert cf_approx_eq(clean_native.net_saved_ms, 12.5, 1e-9)
+        assert clean_native.net_tokens_saved == 40i64
+        assert cf_approx_eq(clean_native.net_usd_saved, 0.05, 1e-9)
+    }
+}
+
+test "Shift-Left P1 #7: native status=effective and malformed effectiveness metrics fail closed" {
+    provide { std.sys.Random.Live } {
+        // Native wire_mesh status:"effective" with zero findings and files_checked>0 -> rejected.
+        let native_fake = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"organ\":\"fast_reflex\",\"status\":\"effective\",\"files_checked\":5,\"findings\":0}]}"
+        let r_nf = evaluate_counterfactual_json(native_fake)
+        assert cf_contains(r_nf, "\"ok\":false")
+        assert cf_contains(r_nf, "\"reject_reason\":\"fake_effective_inflation\"")
+
+        // Conflicting state vs status -> rejected.
+        let conf_st = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"state\":\"effective\",\"status\":\"invoked\",\"findings\":1}]}"
+        let r_cs = evaluate_counterfactual_json(conf_st)
+        assert cf_contains(r_cs, "\"ok\":false")
+        assert cf_contains(r_cs, "\"reject_reason\":\"conflicting_effective_claim\"")
+
+        // Exact Astra counterexample: malformed files_checked:"5" MUST NOT default to 0.
+        let bad_fc = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"organ_id\":\"x\",\"effective\":1,\"files_checked\":\"5\",\"findings\":0}]}"
+        let r_bfc = evaluate_counterfactual_json(bad_fc)
+        assert cf_contains(r_bfc, "\"ok\":false")
+        assert cf_contains(r_bfc, "\"reject_reason\":\"malformed_effective_metrics\"")
+
+        // Malformed findings / blocked / nested detail.files_checked -> rejected.
+        let bad_find = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"status\":\"effective\",\"findings\":\"2\"}]}"
+        let r_bf = evaluate_counterfactual_json(bad_find)
+        assert cf_contains(r_bf, "\"ok\":false")
+        assert cf_contains(r_bf, "\"reject_reason\":\"malformed_effective_metrics\"")
+
+        let bad_blk = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"status\":\"effective\",\"blocked\":\"true\"}]}"
+        let r_bb = evaluate_counterfactual_json(bad_blk)
+        assert cf_contains(r_bb, "\"ok\":false")
+        assert cf_contains(r_bb, "\"reject_reason\":\"malformed_effective_metrics\"")
+
+        let bad_nested_fc = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"status\":\"effective\",\"detail\":{\"files_checked\":\"5\",\"findings\":0}}]}"
+        let r_bnf = evaluate_counterfactual_json(bad_nested_fc)
+        assert cf_contains(r_bnf, "\"ok\":false")
+        assert cf_contains(r_bnf, "\"reject_reason\":\"malformed_effective_metrics\"")
+
+        // Positive native status:"effective" with real findings and string detail succeeds.
+        let ok_native = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"organ\":\"fast_reflex\",\"status\":\"effective\",\"findings\":2,\"detail\":\"blocked 2 loops\"}]}"
+        let r_ok = evaluate_counterfactual_json(ok_native)
+        assert cf_contains(r_ok, "\"ok\":true")
+        assert cf_contains(r_ok, "\"effective_accepted\":1")
+    }
+}
+
+test "Shift-Left P1 #8 and P2 #9: multiline Python docstring edits rejected while Python floor division accepted" {
+    // P1 #8: Editing only the body of an existing multiline Python docstring with unchanged """ context lines.
+    let dq_body_edit = "--- a/mod.py\n+++ b/mod.py\n@@ -1,5 +1,5 @@\n def f():\n     \"\"\"\n-    old doc text\n+    new doc text optimize cost\n     \"\"\"\n     return 1\n"
+    assert is_null_or_comment_diff(dq_body_edit)
+
+    let sq_body_edit = "--- a/mod.py\n+++ b/mod.py\n@@ -1,5 +1,5 @@\n def f():\n     '''\n-    old single doc\n+    new single doc speedup\n     '''\n     return 1\n"
+    assert is_null_or_comment_diff(sq_body_edit)
+
+    // P2 #9: Python floor division `return x // 2` -> `return x // 3` is a real code change!
+    let py_floor_div = "--- a/calc.py\n+++ b/calc.py\n@@ -1,3 +1,3 @@\n def half(x):\n-    return x // 2\n+    return x // 3\n"
+    assert !is_null_or_comment_diff(py_floor_div)
+
+    // Python floor division with only inline # comment change is still rejected.
+    let py_floor_comment = "--- a/calc.py\n+++ b/calc.py\n@@ -1,3 +1,3 @@\n def half(x):\n-    return x // 2 # old\n+    return x // 2 # new\n"
+    assert is_null_or_comment_diff(py_floor_comment)
+
+    // Rust attribute `#` change in SlashOnly file is a real code change.
+    let rs_attr = "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,2 +1,2 @@\n-#[inline]\n+#[cold]\n fn f() {}\n"
+    assert !is_null_or_comment_diff(rs_attr)
+
+    provide { std.sys.Random.Live } {
+        let doc_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"--- a/mod.py\\n+++ b/mod.py\\n@@ -1,5 +1,5 @@\\n def f():\\n     \\\"\\\"\\\"\\n-    old doc\\n+    new doc\\n     \\\"\\\"\\\"\\n     return 1\\n\",\"provenance_source\":\"live_execution\"}"
+        let r_doc = evaluate_counterfactual_json(doc_payload)
+        assert cf_contains(r_doc, "\"ok\":false")
+        assert cf_contains(r_doc, "\"reject_reason\":\"null_or_comment_diff\"")
+
+        let div_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"--- a/calc.py\\n+++ b/calc.py\\n@@ -1,3 +1,3 @@\\n def half(x):\\n-    return x // 2\\n+    return x // 3\\n\",\"provenance_source\":\"live_execution\"}"
+        let r_div = evaluate_counterfactual_json(div_payload)
+        assert cf_contains(r_div, "\"ok\":true")
     }
 }

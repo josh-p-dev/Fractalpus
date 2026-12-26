@@ -1,0 +1,265 @@
+namespace board_ship_lease
+
+// Formal multi-holder PR lease claiming, renewal, release, logical clock, and stale-TTL reclaim model.
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LmState {
+    pub now: u8,
+    pub holder: u8,
+    pub expires_at: u8,
+    pub active_count: u8,
+    pub double_claim_violated: bool,
+    pub non_holder_renew_violated: bool,
+    pub premature_reclaim_violated: bool,
+    pub non_holder_release_violated: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LmAct {
+    Claim { holder: u8 },
+    Renew { holder: u8 },
+    Release { holder: u8 },
+    StaleReclaim { holder: u8 },
+    Tick,
+}
+
+@derive(Copy)
+pub struct LmModel {
+    pub inject_double_claim_bug: bool,
+    pub inject_non_holder_renew_bug: bool,
+    pub inject_premature_reclaim_bug: bool,
+}
+
+priv fn lm_init_state() -> LmState {
+    LmState {
+        now: 0u8,
+        holder: 0u8,
+        expires_at: 0u8,
+        active_count: 0u8,
+        double_claim_violated: false,
+        non_holder_renew_violated: false,
+        premature_reclaim_violated: false,
+        non_holder_release_violated: false,
+    }
+}
+
+priv fn lm_is_valid_holder(holder: u8) -> bool {
+    holder == 1u8 || holder == 2u8
+}
+
+priv fn lm_ttl() -> u8 {
+    2u8
+}
+
+priv fn lm_max_clock() -> u8 {
+    4u8
+}
+
+priv fn lm_push_holder_actions(m: LmModel, s: LmState, holder: u8, mut out: Vec<LmAct>) {
+    if s.holder == 0u8 {
+        out.push(LmAct.Claim { holder })
+        return
+    }
+    if s.holder == holder {
+        if s.expires_at > s.now {
+            out.push(LmAct.Renew { holder })
+        }
+        out.push(LmAct.Release { holder })
+        if s.expires_at <= s.now {
+            out.push(LmAct.StaleReclaim { holder })
+        }
+        return
+    }
+    if s.expires_at <= s.now {
+        out.push(LmAct.StaleReclaim { holder })
+    } else {
+        if m.inject_double_claim_bug {
+            out.push(LmAct.Claim { holder })
+        }
+        if m.inject_non_holder_renew_bug {
+            out.push(LmAct.Renew { holder })
+        }
+        if m.inject_premature_reclaim_bug {
+            out.push(LmAct.StaleReclaim { holder })
+        }
+    }
+}
+
+priv fn lm_step(m: LmModel, s: LmState, a: LmAct) -> Option<LmState> {
+    let ttl: u8 = lm_ttl()
+    match a {
+        LmAct.Claim { holder } => {
+            if !lm_is_valid_holder(holder) {
+                return Option<LmState>.None
+            }
+            if s.holder == 0u8 {
+                Option.Some(LmState {
+                    now: s.now,
+                    holder,
+                    expires_at: s.now + ttl,
+                    active_count: 1u8,
+                    double_claim_violated: s.double_claim_violated,
+                    non_holder_renew_violated: s.non_holder_renew_violated,
+                    premature_reclaim_violated: s.premature_reclaim_violated,
+                    non_holder_release_violated: s.non_holder_release_violated,
+                })
+            } else if m.inject_double_claim_bug && s.holder != holder && s.expires_at > s.now {
+                Option.Some(LmState {
+                    now: s.now,
+                    holder,
+                    expires_at: s.now + ttl,
+                    active_count: 2u8,
+                    double_claim_violated: true,
+                    non_holder_renew_violated: s.non_holder_renew_violated,
+                    premature_reclaim_violated: s.premature_reclaim_violated,
+                    non_holder_release_violated: s.non_holder_release_violated,
+                })
+            } else {
+                Option<LmState>.None
+            }
+        },
+        LmAct.Renew { holder } => {
+            if !lm_is_valid_holder(holder) || s.holder == 0u8 {
+                return Option<LmState>.None
+            }
+            if s.holder == holder {
+                if s.expires_at <= s.now {
+                    return Option<LmState>.None
+                }
+                Option.Some(LmState {
+                    now: s.now,
+                    holder: s.holder,
+                    expires_at: s.now + ttl,
+                    active_count: s.active_count,
+                    double_claim_violated: s.double_claim_violated,
+                    non_holder_renew_violated: s.non_holder_renew_violated,
+                    premature_reclaim_violated: s.premature_reclaim_violated,
+                    non_holder_release_violated: s.non_holder_release_violated,
+                })
+            } else if m.inject_non_holder_renew_bug && s.expires_at > s.now {
+                Option.Some(LmState {
+                    now: s.now,
+                    holder: s.holder,
+                    expires_at: s.now + ttl,
+                    active_count: s.active_count,
+                    double_claim_violated: s.double_claim_violated,
+                    non_holder_renew_violated: true,
+                    premature_reclaim_violated: s.premature_reclaim_violated,
+                    non_holder_release_violated: s.non_holder_release_violated,
+                })
+            } else {
+                Option<LmState>.None
+            }
+        },
+        LmAct.Release { holder } => {
+            if !lm_is_valid_holder(holder) || s.holder == 0u8 {
+                return Option<LmState>.None
+            }
+            if s.holder == holder {
+                Option.Some(LmState {
+                    now: s.now,
+                    holder: 0u8,
+                    expires_at: 0u8,
+                    active_count: 0u8,
+                    double_claim_violated: s.double_claim_violated,
+                    non_holder_renew_violated: s.non_holder_renew_violated,
+                    premature_reclaim_violated: s.premature_reclaim_violated,
+                    non_holder_release_violated: s.non_holder_release_violated,
+                })
+            } else {
+                Option<LmState>.None
+            }
+        },
+        LmAct.StaleReclaim { holder } => {
+            if !lm_is_valid_holder(holder) || s.holder == 0u8 {
+                return Option<LmState>.None
+            }
+            if s.expires_at <= s.now {
+                Option.Some(LmState {
+                    now: s.now,
+                    holder,
+                    expires_at: s.now + ttl,
+                    active_count: 1u8,
+                    double_claim_violated: s.double_claim_violated,
+                    non_holder_renew_violated: s.non_holder_renew_violated,
+                    premature_reclaim_violated: s.premature_reclaim_violated,
+                    non_holder_release_violated: s.non_holder_release_violated,
+                })
+            } else if m.inject_premature_reclaim_bug && s.holder != holder {
+                Option.Some(LmState {
+                    now: s.now,
+                    holder,
+                    expires_at: s.now + ttl,
+                    active_count: 1u8,
+                    double_claim_violated: s.double_claim_violated,
+                    non_holder_renew_violated: s.non_holder_renew_violated,
+                    premature_reclaim_violated: true,
+                    non_holder_release_violated: s.non_holder_release_violated,
+                })
+            } else {
+                Option<LmState>.None
+            }
+        },
+        LmAct.Tick => {
+            if s.now < lm_max_clock() {
+                Option.Some(LmState {
+                    now: s.now + 1u8,
+                    holder: s.holder,
+                    expires_at: s.expires_at,
+                    active_count: s.active_count,
+                    double_claim_violated: s.double_claim_violated,
+                    non_holder_renew_violated: s.non_holder_renew_violated,
+                    premature_reclaim_violated: s.premature_reclaim_violated,
+                    non_holder_release_violated: s.non_holder_release_violated,
+                })
+            } else {
+                Option<LmState>.None
+            }
+        },
+    }
+}
+
+impl verify.Named<LmAct> for LmModel {
+    fn action_name(_m: Self, a: LmAct) -> str {
+        match a {
+            LmAct.Claim { holder } => "claim h${holder}",
+            LmAct.Renew { holder } => "renew h${holder}",
+            LmAct.Release { holder } => "release h${holder}",
+            LmAct.StaleReclaim { holder } => "stale_reclaim h${holder}",
+            LmAct.Tick => "tick",
+        }
+    }
+}
+
+impl verify.Model<LmState, LmAct> for LmModel {
+    fn init(_m: Self, mut out: Vec<LmState>) {
+        out.push(lm_init_state())
+    }
+
+    fn actions(m: Self, s: LmState, mut out: Vec<LmAct>) {
+        lm_push_holder_actions(m, s, 1u8, mut out)
+        lm_push_holder_actions(m, s, 2u8, mut out)
+        if s.now < lm_max_clock() {
+            out.push(LmAct.Tick)
+        }
+    }
+
+    fn step(m: Self, s: LmState, a: LmAct) -> Option<LmState> {
+        lm_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: LmState, mut broken: Vec<verify.FailureId>) {
+        if s.double_claim_violated || s.active_count > 1u8 {
+            broken.push(verify.FailureId.invariant("lease", .Custom("double_claim")))
+        }
+        if s.non_holder_renew_violated {
+            broken.push(verify.FailureId.invariant("lease", .Custom("non_holder_renew")))
+        }
+        if s.premature_reclaim_violated {
+            broken.push(verify.FailureId.invariant("lease", .Custom("premature_reclaim")))
+        }
+        if s.non_holder_release_violated {
+            broken.push(verify.FailureId.invariant("lease", .Custom("non_holder_release")))
+        }
+    }
+}

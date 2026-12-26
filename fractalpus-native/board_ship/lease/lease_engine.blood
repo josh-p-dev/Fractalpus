@@ -1,0 +1,652 @@
+namespace board_ship_lease
+
+@derive(Eq, Show, std.Json)
+priv struct ClaimRecord {
+    pub pr: i64,
+    pub holder: str,
+    pub acquired_at: i64,
+    pub expires_at: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClaimResult {
+    pub ok: bool,
+    pub claimed: bool,
+    pub pr: i64,
+    pub holder: str,
+    pub acquired_at: i64,
+    pub expires_at: i64,
+    pub reclaimed_stale: bool,
+    pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RenewResult {
+    pub ok: bool,
+    pub renewed: bool,
+    pub pr: i64,
+    pub holder: str,
+    pub acquired_at: i64,
+    pub expires_at: i64,
+    pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReleaseResult {
+    pub ok: bool,
+    pub released: bool,
+    pub pr: i64,
+    pub holder: str,
+    pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StatusResult {
+    pub ok: bool,
+    pub pr: i64,
+    pub held: bool,
+    pub holder: str,
+    pub acquired_at: i64,
+    pub expires_at: i64,
+    pub stale: bool,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AutoscaleResult {
+    pub ok: bool,
+    pub queue_depth: i64,
+    pub active_shards: i64,
+    pub prs_per_shard: i64,
+    pub desired_shards: i64,
+    pub delta: i64,
+}
+
+priv enum ReadClaimState {
+    Present { rec: ClaimRecord },
+    Missing,
+    Transient,
+}
+
+priv enum CreateOutcome {
+    Created,
+    AlreadyExists,
+    Failed { msg: str },
+}
+
+pub fn claim_file_path(lease_dir: str, pr: i64) -> str {
+    std.path.join(lease_dir, "pr_${pr}.claim")
+}
+
+pub fn reclaim_lock_path(lease_dir: str, pr: i64) -> str {
+    std.path.join(lease_dir, "pr_${pr}.reclaim.lock")
+}
+
+priv fn sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 })
+}
+
+priv fn is_transient_kind(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied => true,
+        .WouldBlock => true,
+        .Other { code } => code == 5 || code == 32 || code == 33,
+        _ => false,
+    }
+}
+
+priv fn map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn map_get_i64(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Number { value } => {
+                try {
+                    Option.Some(std.num.parse_i64(value.text)?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_claim_json(text: str) -> Option<ClaimRecord> needs { std.sys.Random } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+        std.sys.IoError { .. } => return .None,
+    }
+    let pr = match map_get_i64(parsed, "pr") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let holder = map_get_str(parsed, "holder")
+    if pr <= 0 || holder.is_empty() {
+        return .None
+    }
+    let acquired_at = match map_get_i64(parsed, "acquired_at") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let expires_at = match map_get_i64(parsed, "expires_at") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(ClaimRecord { pr, holder, acquired_at, expires_at })
+}
+
+priv fn read_claim_once(path: str) -> ReadClaimState needs { std.sys.Fs, std.sys.Random } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => return .Missing,
+            _ => {
+                if is_transient_kind(kind) {
+                    return .Transient
+                }
+                return .Transient
+            },
+        },
+        std.Malformed { .. } => return .Transient,
+    }
+    match parse_claim_json(text) {
+        .Some(rec) => .Present { rec },
+        .None => .Transient,
+    }
+}
+
+priv fn read_claim_stable(path: str, retries: u64) -> ReadClaimState needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let attempt: u64 = 0
+    while attempt <= retries {
+        match read_claim_once(path) {
+            .Present { rec } => return .Present { rec },
+            .Missing => return .Missing,
+            .Transient => {
+                if attempt < retries {
+                    sleep_ms(2)
+                }
+            },
+        }
+        attempt += 1
+    }
+    .Transient
+}
+
+priv fn write_atomic_retry(path: str, payload: str, retries: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let bytes = std.bytes.of_str(payload)
+    let attempt: u64 = 0
+    while attempt <= retries {
+        let ok = try {
+            std.sys.Fs.write_atomic(path, bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if is_transient_kind(kind) && attempt < retries {
+                    sleep_ms(2)
+                    false
+                } else {
+                    return false
+                }
+            },
+        }
+        if ok {
+            return true
+        }
+        attempt += 1
+    }
+    false
+}
+
+priv fn remove_retry(path: str, retries: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let attempt: u64 = 0
+    while attempt <= retries {
+        let ok = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .NotFound => return true,
+                _ => {
+                    if is_transient_kind(kind) && attempt < retries {
+                        sleep_ms(2)
+                        false
+                    } else {
+                        return false
+                    }
+                },
+            },
+        }
+        if ok {
+            return true
+        }
+        attempt += 1
+    }
+    false
+}
+
+priv fn release_lock(move fd: std.os.Fd, lock_path: str) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+    let _ = try {
+        std.sys.Fs.remove(lock_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn try_create_claim_exclusive(claim_path: str, payload: str) -> CreateOutcome needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(claim_path, .ReadWriteCreateNew)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Exists => return .AlreadyExists,
+            _ => return .Failed { msg: "claim_open_failed" },
+        },
+    }
+    let bytes = std.bytes.of_str(payload)
+    let wrote = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try {
+            std.sys.Fs.remove(claim_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return .Failed { msg: "claim_write_failed" }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+        .Created
+    } catch {
+        std.sys.IoError { .. } => .Failed { msg: "claim_close_failed" },
+    }
+}
+
+priv fn claim_fail(pr: i64, holder: str, acquired_at: i64, expires_at: i64, err: str) -> ClaimResult {
+    ClaimResult {
+        ok: false,
+        claimed: false,
+        pr,
+        holder: holder.clone(),
+        acquired_at,
+        expires_at,
+        reclaimed_stale: false,
+        error: err.clone(),
+    }
+}
+
+priv fn renew_fail(pr: i64, holder: str, acquired_at: i64, expires_at: i64, err: str) -> RenewResult {
+    RenewResult {
+        ok: false,
+        renewed: false,
+        pr,
+        holder: holder.clone(),
+        acquired_at,
+        expires_at,
+        error: err.clone(),
+    }
+}
+
+priv fn release_fail(pr: i64, holder: str, err: str) -> ReleaseResult {
+    ReleaseResult {
+        ok: false,
+        released: false,
+        pr,
+        holder: holder.clone(),
+        error: err.clone(),
+    }
+}
+
+priv fn try_reclaim_locked(
+    move lock_fd: std.os.Fd,
+    claim_path: str,
+    lock_path: str,
+    pr: i64,
+    holder: str,
+    ttl: i64,
+    now_sec: i64,
+    payload: str,
+) -> Option<ClaimResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match read_claim_stable(claim_path, 15) {
+        .Missing => {
+            release_lock(move lock_fd, lock_path)
+            .None
+        },
+        .Transient => {
+            release_lock(move lock_fd, lock_path)
+            .Some(claim_fail(pr, "", 0, 0, "lease_held_or_in_flight"))
+        },
+        .Present { rec } => {
+            if rec.expires_at > now_sec {
+                release_lock(move lock_fd, lock_path)
+                .Some(claim_fail(pr, rec.holder, rec.acquired_at, rec.expires_at, "lease_held"))
+            } else {
+                let replaced = write_atomic_retry(claim_path, payload, 25)
+                release_lock(move lock_fd, lock_path)
+                if replaced {
+                    .Some(ClaimResult {
+                        ok: true,
+                        claimed: true,
+                        pr,
+                        holder: holder.clone(),
+                        acquired_at: now_sec,
+                        expires_at: now_sec + ttl,
+                        reclaimed_stale: true,
+                        error: "",
+                    })
+                } else {
+                    .Some(claim_fail(pr, rec.holder, rec.acquired_at, rec.expires_at, "reclaim_write_failed"))
+                }
+            }
+        },
+    }
+}
+
+priv fn renew_with_lock(
+    move lock_fd: std.os.Fd,
+    claim_path: str,
+    lock_path: str,
+    pr: i64,
+    holder: str,
+    ttl: i64,
+    now_sec: i64,
+) -> RenewResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match read_claim_stable(claim_path, 15) {
+        .Missing => {
+            release_lock(move lock_fd, lock_path)
+            renew_fail(pr, holder, 0, 0, "lease_not_found")
+        },
+        .Transient => {
+            release_lock(move lock_fd, lock_path)
+            renew_fail(pr, holder, 0, 0, "lease_unreadable")
+        },
+        .Present { rec } => {
+            if rec.holder != holder {
+                release_lock(move lock_fd, lock_path)
+                renew_fail(pr, holder, rec.acquired_at, rec.expires_at, "holder_mismatch")
+            } else if rec.expires_at <= now_sec {
+                release_lock(move lock_fd, lock_path)
+                renew_fail(pr, holder, rec.acquired_at, rec.expires_at, "lease_expired")
+            } else {
+                let expires_at = now_sec + ttl
+                let updated = ClaimRecord {
+                    pr,
+                    holder: holder.clone(),
+                    acquired_at: now_sec,
+                    expires_at,
+                }
+                let payload = std.json.encode(updated)
+                let replaced = write_atomic_retry(claim_path, payload, 25)
+                release_lock(move lock_fd, lock_path)
+                if replaced {
+                    RenewResult {
+                        ok: true,
+                        renewed: true,
+                        pr,
+                        holder: holder.clone(),
+                        acquired_at: now_sec,
+                        expires_at,
+                        error: "",
+                    }
+                } else {
+                    renew_fail(pr, holder, rec.acquired_at, rec.expires_at, "renew_write_failed")
+                }
+            }
+        },
+    }
+}
+
+priv fn release_with_lock(
+    move lock_fd: std.os.Fd,
+    claim_path: str,
+    lock_path: str,
+    pr: i64,
+    holder: str,
+) -> ReleaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match read_claim_stable(claim_path, 15) {
+        .Missing => {
+            release_lock(move lock_fd, lock_path)
+            release_fail(pr, holder, "lease_not_found")
+        },
+        .Transient => {
+            release_lock(move lock_fd, lock_path)
+            release_fail(pr, holder, "lease_unreadable")
+        },
+        .Present { rec } => {
+            if rec.holder != holder {
+                release_lock(move lock_fd, lock_path)
+                release_fail(pr, holder, "holder_mismatch")
+            } else {
+                let removed = remove_retry(claim_path, 25)
+                release_lock(move lock_fd, lock_path)
+                if removed {
+                    ReleaseResult {
+                        ok: true,
+                        released: true,
+                        pr,
+                        holder: holder.clone(),
+                        error: "",
+                    }
+                } else {
+                    release_fail(pr, holder, "release_remove_failed")
+                }
+            }
+        },
+    }
+}
+
+pub fn claim_pr(lease_dir: str, pr: i64, holder: str, ttl: i64, now_sec: i64) -> ClaimResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if lease_dir.is_empty() || pr <= 0 || holder.is_empty() || ttl <= 0 {
+        return claim_fail(pr, holder, 0, 0, "invalid_args")
+    }
+    let dir_ok = try {
+        std.sys.Fs.make_dir_all(lease_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok {
+        return claim_fail(pr, holder, 0, 0, "mkdir_failed")
+    }
+
+    let claim_path = claim_file_path(lease_dir, pr)
+    let lock_path = reclaim_lock_path(lease_dir, pr)
+    let expires_at = now_sec + ttl
+    let rec = ClaimRecord {
+        pr,
+        holder: holder.clone(),
+        acquired_at: now_sec,
+        expires_at,
+    }
+    let payload = std.json.encode(rec)
+
+    let attempt: u64 = 0
+    while attempt < 5 {
+        match try_create_claim_exclusive(claim_path, payload) {
+            .Created => return ClaimResult {
+                ok: true,
+                claimed: true,
+                pr,
+                holder: holder.clone(),
+                acquired_at: now_sec,
+                expires_at,
+                reclaimed_stale: false,
+                error: "",
+            },
+            .Failed { msg } => return claim_fail(pr, holder, 0, 0, msg),
+            .AlreadyExists => (),
+        }
+
+        match read_claim_stable(claim_path, 25) {
+            .Missing => {
+                attempt += 1
+                continue
+            },
+            .Transient => return claim_fail(pr, "", 0, 0, "lease_held_or_in_flight"),
+            .Present { rec: existing } => {
+                if existing.expires_at > now_sec {
+                    return claim_fail(pr, existing.holder, existing.acquired_at, existing.expires_at, "lease_held")
+                }
+                let locked: Option<std.os.Fd> = try {
+                    Option.Some(std.sys.Fs.open(lock_path, .ReadWriteCreateNew)?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                match locked {
+                    .Some(lock_fd) => {
+                        match try_reclaim_locked(move lock_fd, claim_path, lock_path, pr, holder, ttl, now_sec, payload) {
+                            .Some(res) => return res,
+                            .None => {
+                                attempt += 1
+                                continue
+                            },
+                        }
+                    },
+                    .None => return claim_fail(pr, existing.holder, existing.acquired_at, existing.expires_at, "reclaim_in_progress"),
+                }
+            },
+        }
+    }
+
+    claim_fail(pr, "", 0, 0, "lease_contention")
+}
+
+pub fn renew_pr(lease_dir: str, pr: i64, holder: str, ttl: i64, now_sec: i64) -> RenewResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if lease_dir.is_empty() || pr <= 0 || holder.is_empty() || ttl <= 0 {
+        return renew_fail(pr, holder, 0, 0, "invalid_args")
+    }
+    let claim_path = claim_file_path(lease_dir, pr)
+    let lock_path = reclaim_lock_path(lease_dir, pr)
+    let attempt: u64 = 0
+    while attempt <= 50 {
+        let locked: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Fs.open(lock_path, .ReadWriteCreateNew)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if (kind is .Exists || is_transient_kind(kind)) && attempt < 50 {
+                    sleep_ms(2)
+                    Option.None
+                } else {
+                    return renew_fail(pr, holder, 0, 0, "lock_busy")
+                }
+            },
+        }
+        match locked {
+            .Some(lock_fd) => return renew_with_lock(move lock_fd, claim_path, lock_path, pr, holder, ttl, now_sec),
+            .None => attempt += 1,
+        }
+    }
+    renew_fail(pr, holder, 0, 0, "lock_busy")
+}
+
+pub fn release_pr(lease_dir: str, pr: i64, holder: str) -> ReleaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if lease_dir.is_empty() || pr <= 0 || holder.is_empty() {
+        return release_fail(pr, holder, "invalid_args")
+    }
+    let claim_path = claim_file_path(lease_dir, pr)
+    let lock_path = reclaim_lock_path(lease_dir, pr)
+    let attempt: u64 = 0
+    while attempt <= 50 {
+        let locked: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Fs.open(lock_path, .ReadWriteCreateNew)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if (kind is .Exists || is_transient_kind(kind)) && attempt < 50 {
+                    sleep_ms(2)
+                    Option.None
+                } else {
+                    return release_fail(pr, holder, "lock_busy")
+                }
+            },
+        }
+        match locked {
+            .Some(lock_fd) => return release_with_lock(move lock_fd, claim_path, lock_path, pr, holder),
+            .None => attempt += 1,
+        }
+    }
+    release_fail(pr, holder, "lock_busy")
+}
+
+pub fn status_pr(lease_dir: str, pr: i64, now_sec: i64) -> StatusResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if lease_dir.is_empty() || pr <= 0 {
+        return StatusResult {
+            ok: false,
+            pr,
+            held: false,
+            holder: "",
+            acquired_at: 0,
+            expires_at: 0,
+            stale: false,
+        }
+    }
+    let claim_path = claim_file_path(lease_dir, pr)
+    match read_claim_stable(claim_path, 15) {
+        .Present { rec } => StatusResult {
+            ok: true,
+            pr,
+            held: true,
+            holder: rec.holder,
+            acquired_at: rec.acquired_at,
+            expires_at: rec.expires_at,
+            stale: rec.expires_at <= now_sec,
+        },
+        _ => StatusResult {
+            ok: true,
+            pr,
+            held: false,
+            holder: "",
+            acquired_at: 0,
+            expires_at: 0,
+            stale: false,
+        },
+    }
+}
+
+pub fn compute_autoscale(queue_depth: i64, active_shards: i64, prs_per_shard: i64) -> AutoscaleResult {
+    if queue_depth < 0 || active_shards < 0 || prs_per_shard <= 0 {
+        return AutoscaleResult {
+            ok: false,
+            queue_depth,
+            active_shards,
+            prs_per_shard,
+            desired_shards: 0,
+            delta: 0,
+        }
+    }
+    let desired: i64 = if queue_depth > 0 {
+        (queue_depth + prs_per_shard - 1) / prs_per_shard
+    } else {
+        0
+    }
+    AutoscaleResult {
+        ok: true,
+        queue_depth,
+        active_shards,
+        prs_per_shard,
+        desired_shards: desired,
+        delta: desired - active_shards,
+    }
+}

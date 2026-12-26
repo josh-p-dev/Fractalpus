@@ -6,6 +6,7 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import inspect
 import json
 import logging
 import math
@@ -31,8 +32,10 @@ from fractalpus.budget.ledger import (
 )
 from fractalpus.cul.element_store import ElementSearchHit, ElementStore
 from fractalpus.cul.errors import (
+    AuthGateError,
     BudgetExhaustedError,
     CulError,
+    PermissionDeniedError,
     RetryableUIError,
     TerminalUIError,
     is_budget_error,
@@ -224,16 +227,36 @@ def _unpack_should_route_tier2(raw: Any) -> tuple[bool, str]:
     return bool(raw), ""
 
 
+def _engine_field(result: Any, name: str, default: Any = None) -> Any:
+    if isinstance(result, Mapping):
+        return result.get(name, default)
+    return getattr(result, name, default)
+
+
+def _completed_fetch(result: Any, target_url: str) -> bool:
+    """Require a successful response for this request and nonempty browser output."""
+    if _engine_field(result, "ok") is not True:
+        return False
+    flags = ("error", "dry_run", "skipped", "mocked", "abstained")
+    if any(_engine_field(result, flag) for flag in flags):
+        return False
+    if _engine_field(result, "url") != target_url:
+        return False
+    status = _engine_field(result, "status_code", _engine_field(result, "http_status"))
+    if not isinstance(status, int) or not 200 <= status < 300:
+        return False
+    for field in ("markdown", "html", "text", "body", "tree", "elements"):
+        content = _engine_field(result, field)
+        if isinstance(content, str) and content.strip():
+            return True
+    return False
+
+
 def _extract_engine_escalation(res: Any) -> tuple[bool, str]:
     """Return (escalate, reason_str) from a Tier-0/1 engine router result."""
-    if isinstance(res, Mapping):
-        req_t2 = bool(res.get("requires_tier2", False))
-        req_tb = bool(res.get("requires_tier_b_pause", False))
-        raw_reason = res.get("escalation_reason", "")
-    else:
-        req_t2 = bool(getattr(res, "requires_tier2", False))
-        req_tb = bool(getattr(res, "requires_tier_b_pause", False))
-        raw_reason = getattr(res, "escalation_reason", "")
+    req_t2 = bool(_engine_field(res, "requires_tier2"))
+    req_tb = bool(_engine_field(res, "requires_tier_b_pause"))
+    raw_reason = _engine_field(res, "escalation_reason", "")
 
     if raw_reason is None:
         reason_str = ""
@@ -243,9 +266,12 @@ def _extract_engine_escalation(res: Any) -> tuple[bool, str]:
         reason_str = str(raw_reason)
 
     has_reason = bool(reason_str) and reason_str.upper() != "NONE"
-    if req_t2 or req_tb or has_reason:
-        if not has_reason:
-            reason_str = "requires_tier_b_pause" if req_tb else "requires_tier2"
+    reason = _normalize_escalation_reason(reason_str)
+    if req_tb or getattr(reason, "requires_human", False):
+        raise AuthGateError("Browser escalation requires human authorization")
+    if req_t2 or has_reason:
+        if not getattr(reason, "permits_tier2", False):
+            raise PermissionDeniedError("Browser escalation lacks a permitted capability reason.")
         return True, reason_str
     return False, ""
 
@@ -551,7 +577,8 @@ class CulModalityRouter:
                 _attach_route_stats(exc, stats)
             raise
 
-        # Engine-tier routing (Blood Tier-0/1 vs Chrome Tier-2) with origin affinity cache
+        # An engine selection is only a plan. Credit follows a completed fetch.
+        pending_dom_url = None
         if effective_surface == "browser":
             target_url = str(req_params.get("url") or normalized_origin or "")
             if target_url and self.affinity_cache is not None:
@@ -559,71 +586,53 @@ class CulModalityRouter:
                     self.affinity_cache.should_route_tier2(target_url)
                 )
                 if should_route_tier2:
+                    cached_reason = _normalize_escalation_reason(aff_reason)
+                    if getattr(cached_reason, "requires_human", False):
+                        raise AuthGateError("Browser affinity requires human authorization")
+                    if not getattr(cached_reason, "permits_tier2", False):
+                        raise PermissionDeniedError("Browser affinity lacks a permitted capability reason.")
                     stats.tier_affinity_hit = True
-                    stats.engine_tier = "chrome_tier2"
                     stats.escalation_reason = aff_reason
-                    stats.tier2_engine_calls += 1
+                    pending_dom_url = target_url
                 elif self.engine_tier_router is not None:
-                    engine_exc: Exception | None = None
-                    engine_res: Any = None
+                    engine = self.engine_tier_router
                     try:
-                        if callable(getattr(self.engine_tier_router, "fetch", None)):
-                            engine_res = self.engine_tier_router.fetch(target_url)
+                        if callable(getattr(engine, "fetch", None)):
+                            engine_res = engine.fetch(target_url)
                         else:
+                            # Bind before invoking. Retrying after an internal TypeError
+                            # would perform a second, unaccounted browser operation.
                             try:
-                                engine_res = self.engine_tier_router(
-                                    target_url,
-                                    query=query,
-                                    params=req_params,
+                                inspect.signature(engine).bind(
+                                    target_url, query=query, params=req_params
                                 )
-                            except TypeError:
-                                engine_res = self.engine_tier_router(target_url)
-                    except Exception as exc:
-                        engine_exc = exc
-
-                    if engine_exc is not None:
-                        reason_str = str(engine_exc) or type(engine_exc).__name__
-                        self.affinity_cache.record(
-                            target_url,
-                            "/",
-                            tier="tier2",
-                            reason=_normalize_escalation_reason(reason_str),
-                        )
-                        stats.escalations += 1
-                        stats.engine_tier = "chrome_tier2"
-                        stats.escalation_reason = reason_str
-                        stats.tier2_engine_calls += 1
-                    else:
+                            except (TypeError, ValueError):
+                                engine_res = engine(target_url)
+                            else:
+                                engine_res = engine(target_url, query=query, params=req_params)
                         escalate, reason_str = _extract_engine_escalation(engine_res)
-                        if escalate:
-                            self.affinity_cache.record(
-                                target_url,
-                                "/",
-                                tier="tier2",
-                                reason=_normalize_escalation_reason(reason_str),
-                            )
-                            stats.escalations += 1
-                            stats.engine_tier = "chrome_tier2"
-                            stats.escalation_reason = reason_str
-                            stats.tier2_engine_calls += 1
-                        else:
-                            self.affinity_cache.record(
-                                target_url,
-                                "/",
-                                tier="blood_tier0",
-                                reason=_normalize_escalation_reason("NONE"),
-                            )
-                            stats.engine_tier = "blood_tier0"
-                            stats.tier01_engine_calls += 1
-                            stats.attempts += 1
-                            stats.selected_tier = CulTier.CACHED_LOCATOR
-                            return CulRouteResult(
-                                selected_tier=CulTier.CACHED_LOCATOR,
-                                value=engine_res,
-                                stats=stats,
-                                element_hit=None,
-                                error=None,
-                            )
+                    except TerminalUIError as exc:
+                        stats.terminal_error = type(exc).__name__
+                        _attach_route_stats(exc, stats)
+                        raise
+                    except RetryableUIError as exc:
+                        escalate, reason_str = True, type(exc).__name__
+
+                    if escalate:
+                        stats.escalations += 1
+                        stats.escalation_reason = reason_str
+                        pending_dom_url = target_url
+                    elif not _completed_fetch(engine_res, target_url):
+                        return CulRouteResult(
+                            None, None, stats, error=CulError("Unverified Blood browser response")
+                        )
+                    else:
+                        self.affinity_cache.record(target_url, "/", tier="blood_tier0")
+                        stats.engine_tier = "blood_tier0"
+                        stats.tier01_engine_calls += 1
+                        stats.attempts += 1
+                        stats.selected_tier = CulTier.CACHED_LOCATOR
+                        return CulRouteResult(CulTier.CACHED_LOCATOR, engine_res, stats)
 
         min_conf = (
             self.default_min_confidence
@@ -886,6 +895,21 @@ class CulModalityRouter:
                     else:
                         raise
                 else:
+                    if pending_dom_url is not None:
+                        escalate, _ = _extract_engine_escalation(value)
+                        if escalate or not _completed_fetch(value, pending_dom_url):
+                            return CulRouteResult(
+                                None, None, stats, error=CulError("Unverified Tier-2 browser response")
+                            )
+                        if not stats.tier_affinity_hit and getattr(
+                            _normalize_escalation_reason(stats.escalation_reason), "permits_tier2", False
+                        ):
+                            self.affinity_cache.record(
+                                pending_dom_url, "/", tier="tier2",
+                                reason=_normalize_escalation_reason(stats.escalation_reason),
+                            )
+                        stats.engine_tier = "chrome_tier2"
+                        stats.tier2_engine_calls += 1
                     stats.selected_tier = CulTier.STRUCTURED_DOM
                     return CulRouteResult(
                         selected_tier=CulTier.STRUCTURED_DOM,

@@ -137,6 +137,12 @@ pub struct ResourceSnapshot {
     pub active_sessions: u64,
 }
 
+/// The host must authenticate and atomically redeem an outstanding issuer record.
+/// A caller-supplied signature or syntactically valid grant is never authority.
+pub service LoopbackGrantIssuer {
+    fn redeem(host: str, port: u16, expires_at_ms: u64, signature_hex: str) -> bool;
+}
+
 pub service DnsResolve {
     fn resolve_ips(host: str) -> Vec<str> fails { SsrfBlocked, TransportError };
 }
@@ -637,6 +643,37 @@ priv fn bf_parse_u16_strict(s: str) -> Option<u16> {
     .Some(acc.to_u16())
 }
 
+// Inspect decoded names at every hop, including browser-side OAuth fragments.
+// Normalize punctuation and case without copying credential values into errors.
+priv fn bf_has_credential_parameter(decoded: str) -> bool {
+    let in_name = false;
+    let key: str = "";
+    let bs: [u8] = decoded;
+    for i in 0..bs.len() {
+        let b = bf_ascii_lower(bs[i]);
+        if b == '?' || b == '#' || b == '&' || b == ';' {
+            in_name = true;
+            key = "";
+        } else if in_name && b == '=' {
+            if key == "auth" || key == "authorization" || key == "bearer" || key == "code"
+                || key == "cookie" || key == "jwt" || key == "key" || key == "password"
+                || key == "passwd" || key == "pwd" || key == "session" || key == "sessionid"
+                || key == "sid" || key == "sig" || key.ends_with("token") || key.ends_with("apikey")
+                || key.ends_with("accesskey") || key.ends_with("accesskeyid") || key.ends_with("privatekey")
+                || key.ends_with("authkey") || key.ends_with("credential") || key.ends_with("credentials")
+                || key.ends_with("secret") || key.ends_with("signature") {
+                return true
+            }
+            in_name = false;
+        } else if in_name && b < 128u8 {
+            if (b >= 'a' && b <= 'z') || bf_is_digit(b) {
+                key.push_byte(b);
+            }
+        }
+    }
+    false
+}
+
 priv fn bf_parse_and_validate_url(raw_url: str) -> ParsedUrl fails { SsrfBlocked, AuthCredentialRejected } {
     if raw_url.len() == 0u64 {
         fail SsrfBlocked { url: raw_url.clone(), reason: "empty url" }
@@ -647,6 +684,10 @@ priv fn bf_parse_and_validate_url(raw_url: str) -> ParsedUrl fails { SsrfBlocked
     let unq: str = bf_percent_unquote_bounded(raw_url);
     if bf_has_ctrl_ws_or_backslash(unq) {
         fail SsrfBlocked { url: raw_url.clone(), reason: "control char, whitespace, or backslash after percent-unquote" }
+    }
+
+    if bf_has_credential_parameter(unq) {
+        fail AuthCredentialRejected { field: "url", reason: "credential-bearing URL parameter" }
     }
 
     // Extract scheme
@@ -1114,23 +1155,18 @@ priv fn bf_check_auth_and_method(req: HeadlessBrowseRequest) -> (str, Vec<RawHea
     let clean_headers: Vec<RawHeader> = Vec.new();
     let i: u64 = 0u64;
     while i < req.headers.len() {
-        let h_name: str = bf_trim_lower(req.headers[i].name);
-        let h_val_lo: str = bf_trim_lower(req.headers[i].value);
-        if h_name == "cookie"
-            || h_name == "authorization"
-            || h_name == "proxy-authorization"
-            || h_name == "x-api-key"
-            || h_name == "x-auth-token"
-            || h_name == "x-csrf-token"
-            || h_name == "x-xsrf-token"
-            || h_name == "sec-ch-ua-auth"
-        {
+        let h_name = bf_lower_ascii_preserve_utf8(req.headers[i].name);
+        let h_val_lo = bf_lower_ascii_preserve_utf8(req.headers[i].value);
+        if h_name != "accept" && h_name != "accept-encoding"
+            && h_name != "accept-language" && h_name != "user-agent" {
             fail AuthCredentialRejected {
                 field: req.headers[i].name.clone(),
-                reason: "auth/cookie/token header is strictly forbidden in Tier-A headless browse",
+                reason: "header outside Tier-A allowlist",
             }
         }
-        if bf_contains(h_val_lo, "bearer ")
+        if bf_contains(h_val_lo, "\r") || bf_contains(h_val_lo, "\n")
+            || bf_contains(h_val_lo, "\t") || bf_contains(h_val_lo, "\0")
+            || bf_contains(h_val_lo, "bearer ")
             || bf_contains(h_val_lo, "basic ")
             || bf_contains(h_val_lo, "eyj")
         {
@@ -1296,7 +1332,7 @@ priv fn bf_execute_guarded_browse(
 // ============================================================================
 
 pub layer TierA_HeadlessBrowse.Guarded: TierA_HeadlessBrowse
-    needs { FsRead, Clock, DnsResolve, BloodBrowserHop, PolicyAudit }
+    needs { FsRead, Clock, DnsResolve, BloodBrowserHop, PolicyAudit, LoopbackGrantIssuer }
 {
     fn browse(req: HeadlessBrowseRequest) -> HeadlessBrowseOutcome
         fails { PolicyDenied, PrivacyViolation, SsrfBlocked, AuthCredentialRejected, BackpressureDefer, TransportError, ProtocolError }
@@ -1323,7 +1359,7 @@ pub layer TierA_HeadlessBrowse.Guarded: TierA_HeadlessBrowse
             }
         }
         let now: u64 = Clock.now_ms();
-        if expires_at_ms == 0u64 || now > expires_at_ms {
+        if expires_at_ms == 0u64 || now >= expires_at_ms {
             fail SsrfBlocked {
                 url: req.url.clone(),
                 reason: "loopback grant expired",
@@ -1339,6 +1375,9 @@ pub layer TierA_HeadlessBrowse.Guarded: TierA_HeadlessBrowse
             }
         }
 
+        if !LoopbackGrantIssuer.redeem(clean_grant_host, origin_port, expires_at_ms, signature_hex) {
+            fail SsrfBlocked { url: req.url.clone(), reason: "loopback grant not issued or already redeemed" }
+        }
         bf_execute_guarded_browse(req, true, clean_grant_host, origin_port)?
     }
 }
@@ -1363,17 +1402,32 @@ priv fn bf_extract_origin_key(raw_url: str) -> str {
     res
 }
 
+// Layer initializers cannot perform fallible I/O. Initialize once under
+// the lock at first use and share the map across batches. Never substitute
+// a known key when the host's OS entropy source fails.
 pub layer BloodBrowserSwarm.Dynamic: BloodBrowserSwarm
-    needs { TierA_HeadlessBrowse, ResourceProbe, Clock, PolicyAudit }
+    needs { TierA_HeadlessBrowse, ResourceProbe, Clock, PolicyAudit, std.sys.Random }
 {
-    let cooldowns: std.sync.Shared<std.sync.Mutex<std.SecureMap<str, u64>>> =
-        std.sync.Shared.new_mutex<std.SecureMap<str, u64>>(
-            new_secure_map<u64>(0x4242_5357_4152_4d01u64, 0x434f_4f4c_444f_574eu64),
-        )
+    let cooldowns: std.sync.Shared<std.sync.Mutex<Vec<std.SecureMap<str, u64>>>> =
+        std.sync.Shared.new_mutex<Vec<std.SecureMap<str, u64>>>(Vec.new())
 
     fn fetch_batch(reqs: Vec<HeadlessBrowseRequest>) -> Vec<HeadlessBrowseOutcome>
         fails { PolicyDenied, PrivacyViolation, SsrfBlocked, AuthCredentialRejected, BackpressureDefer, TransportError, ProtocolError }
     {
+        let ready: bool = std.sync.Shared.with_mutex<Vec<std.SecureMap<str, u64>>, bool>(
+            cooldowns, { mut slot: Vec<std.SecureMap<str, u64>> =>
+                if slot.is_empty() {
+                    let map = std.SecureMap.new<str, u64>() catch {
+                        std.sys.IoError { .. } => return false,
+                    };
+                    slot.push(move map);
+                }
+                true
+            },
+        );
+        if !ready {
+            fail PolicyDenied { rule_id: "swarm_entropy", reason: "OS entropy unavailable for cooldown map" }
+        }
         let outcomes: Vec<HeadlessBrowseOutcome> = Vec.new();
         let i: u64 = 0u64;
         while i < reqs.len() {
@@ -1395,10 +1449,10 @@ pub layer BloodBrowserSwarm.Dynamic: BloodBrowserSwarm
 
             let origin: str = bf_extract_origin_key(reqs[i].url);
             let now: u64 = Clock.now_ms();
-            let active_wait: u64 = std.sync.Shared.with_mutex<std.SecureMap<str, u64>, u64>(
+            let active_wait: u64 = std.sync.Shared.with_mutex<Vec<std.SecureMap<str, u64>>, u64>(
                 cooldowns,
-                { mut m: std.SecureMap<str, u64> =>
-                    match m.get_view_str(origin) {
+                { mut slot: Vec<std.SecureMap<str, u64>> =>
+                    match slot[0].get_view_str(origin) {
                         .None => 0u64,
                         .Some(deadline) => if now < deadline { deadline - now } else { 0u64 },
                     }
@@ -1417,10 +1471,10 @@ pub layer BloodBrowserSwarm.Dynamic: BloodBrowserSwarm
                 let eff_retry: u64 = if outcome.retry_after_ms == 0u64 { 1000u64 } else { outcome.retry_after_ms };
                 let next_now: u64 = Clock.now_ms();
                 let deadline: u64 = next_now + eff_retry;
-                std.sync.Shared.with_mutex<std.SecureMap<str, u64>, ()>(
+                std.sync.Shared.with_mutex<Vec<std.SecureMap<str, u64>>, ()>(
                     cooldowns,
-                    { mut m: std.SecureMap<str, u64> =>
-                        m.insert(origin.clone(), deadline);
+                    { mut slot: Vec<std.SecureMap<str, u64>> =>
+                        slot[0].insert(origin.clone(), deadline);
                     },
                 );
             }
@@ -1494,6 +1548,24 @@ priv fn bf_mk_req(url: str) -> HeadlessBrowseRequest {
         temp_dir: "/tmp/fp_headless_test",
         max_redirects: 5u64,
         kill_switch_path: ".ops/cul_kill_switch",
+    }
+}
+
+// Only the test issuer has this one outstanding grant. Production must wire
+// its own trusted issuer at the host boundary, outside this capability-free kernel.
+priv layer LoopbackGrantIssuer.SingleRecord: LoopbackGrantIssuer {
+    let outstanding: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
+
+    fn redeem(host: str, port: u16, expires_at_ms: u64, signature_hex: str) -> bool {
+        if host != "127.0.0.1" || port != 8080u16 || expires_at_ms != 60000u64
+            || signature_hex != "0123456789abcdef0123456789abcdef" {
+            return false
+        }
+        std.sync.Shared.with_mutex<bool, bool>(outstanding, { mut available: bool =>
+            let issued: bool = available;
+            available = false;
+            issued
+        })
     }
 }
 
@@ -1642,10 +1714,43 @@ priv layer ResourceProbe.HighCpu: ResourceProbe {
     }
 }
 
+test "browser_firewall: reject unknown headers and credential parameters on every hop" {
+    let names: Vec<str> = ["X-Access-Token", "Private-Token", "Cookie", "Authorization", "X-Other", " Accept"];
+    for name in names {
+        let req = bf_mk_req("https://example.com/");
+        req.headers.push(RawHeader { name: name.clone(), value: "opaque" });
+        let denied = try {
+            let _ = bf_check_auth_and_method(req)?;
+            false
+        } catch {
+            AuthCredentialRejected { .. } => true,
+        };
+        assert denied
+    }
+    let req = bf_mk_req("https://example.com/?page=2");
+    req.headers.push(RawHeader { name: "Accept", value: "text/html" });
+    let _ = bf_check_auth_and_method(req)?;
+    let _ = bf_parse_and_validate_url(req.url)?;
+    let urls: Vec<str> = [
+        "https://example.com/?access_token=x", "https://example.com/?api_key=x",
+        "https://example.com/?page=2&T%6fken=x", "https://example.com/#access-token=x",
+    ];
+    for url in urls {
+        let denied = try {
+            let _ = bf_parse_and_validate_url(url)?;
+            false
+        } catch {
+            AuthCredentialRejected { .. } => true,
+            SsrfBlocked { .. } => false,
+        };
+        assert denied
+    }
+}
+
 test "browser_firewall: condition 1 blocks auth headers, profile_dir, POST, and userinfo" {
     provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
         provide { Clock.FromStd } {
-            provide { TierA_HeadlessBrowse.Guarded } {
+            provide { LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
                 let r_prof: HeadlessBrowseRequest = bf_mk_req("https://example.com/");
                 r_prof.profile_dir = "/tmp/chrome_profile";
                 let blocked_prof: bool = try {
@@ -1732,7 +1837,7 @@ test "browser_firewall: condition 1 blocks auth headers, profile_dir, POST, and 
 test "browser_firewall: condition 2 blocks SSRF IPs, schemes, redirects, and downgrades" {
     provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
         provide { Clock.FromStd } {
-            provide { TierA_HeadlessBrowse.Guarded } {
+            provide { LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
                 let bad_urls: [str; 10] = [
                     "file:///etc/passwd",
                     "https://priv4.test/",
@@ -1803,10 +1908,36 @@ test "browser_firewall: condition 2 blocks SSRF IPs, schemes, redirects, and dow
     }
 }
 
+priv fn bf_denied_grant(sig: str, expiry: u64) -> bool needs { TierA_HeadlessBrowse } {
+    let grant = SignedLoopbackGrant {
+        origin_host: "127.0.0.1", origin_port: 8080u16,
+        signature_hex: sig.clone(), expires_at_ms: expiry,
+    };
+    try {
+        let _ = TierA_HeadlessBrowse.browse_with_loopback_grant(
+            bf_mk_req("http://127.0.0.1:8080/health"), move grant,
+        )?;
+        false
+    } catch {
+        SsrfBlocked { .. } => true,
+        PolicyDenied { .. } => false,
+        PrivacyViolation { .. } => false,
+        AuthCredentialRejected { .. } => false,
+        BackpressureDefer { .. } => false,
+        TransportError { .. } => false,
+        ProtocolError { .. } => false,
+    }
+}
+
 test "browser_firewall: linear SignedLoopbackGrant allows matching loopback and blocks mismatch/expired" {
     provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
         provide { Clock.FromStd } {
-            provide { TierA_HeadlessBrowse.Guarded } {
+            provide { LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
+                // Well-formed forgeries and modified expiries cannot redeem the issued record.
+                let issued = "0123456789abcdef0123456789abcdef";
+                assert bf_denied_grant("0123456789abcdef0123456789abcdee", 60000u64)
+                assert bf_denied_grant(issued, 60001u64)
+                assert bf_denied_grant(issued, 0u64)
                 let g_ok: SignedLoopbackGrant = SignedLoopbackGrant {
                     origin_host: "127.0.0.1",
                     origin_port: 8080u16,
@@ -1818,6 +1949,9 @@ test "browser_firewall: linear SignedLoopbackGrant allows matching loopback and 
                     move g_ok,
                 )?;
                 assert out.status_code == 200u16
+
+                // A reconstructed copy is still a replay despite linearity.
+                assert bf_denied_grant(issued, 60000u64)
 
                 // Mismatched port fails
                 let g_bad_port: SignedLoopbackGrant = SignedLoopbackGrant {
@@ -1859,7 +1993,7 @@ test "browser_firewall: linear SignedLoopbackGrant allows matching loopback and 
 test "browser_firewall: condition 3 hard privacy rail and live fail-closed kill switch" {
     provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
         provide { Clock.FromStd } {
-            provide { TierA_HeadlessBrowse.Guarded } {
+            provide { LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
                 let r_rel: HeadlessBrowseRequest = bf_mk_req("https://example.com/");
                 r_rel.temp_dir = "relative/tmp";
                 let b_rel: bool = try {
@@ -1897,7 +2031,7 @@ test "browser_firewall: condition 3 hard privacy rail and live fail-closed kill 
 
     provide { std.sys.Clock.Test, FsRead.KillSwitchOn, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
         provide { Clock.FromStd } {
-            provide { TierA_HeadlessBrowse.Guarded } {
+            provide { LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
                 let ks_on: bool = try {
                     let _ = TierA_HeadlessBrowse.browse(bf_mk_req("https://example.com/"))?;
                     false
@@ -1917,7 +2051,7 @@ test "browser_firewall: condition 3 hard privacy rail and live fail-closed kill 
 
     provide { std.sys.Clock.Test, FsRead.KillSwitchErr, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem } {
         provide { Clock.FromStd } {
-            provide { TierA_HeadlessBrowse.Guarded } {
+            provide { LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
                 let ks_err: bool = try {
                     let _ = TierA_HeadlessBrowse.browse(bf_mk_req("https://example.com/"))?;
                     false
@@ -1961,11 +2095,34 @@ test "browser_firewall: strict fixed-point fencing and injection telemetry" {
     assert !bf_contains(body_lo, "untrusted_web_content")
 }
 
+priv layer Random.Unavailable: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+test "browser_firewall: missing entropy denies swarm execution" {
+    provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem, ResourceProbe.Healthy } {
+        provide { Clock.FromStd, LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
+            provide { Random.Unavailable, BloodBrowserSwarm.Dynamic } {
+                let denied = try {
+                    let _ = BloodBrowserSwarm.fetch_batch([bf_mk_req("https://example.com/")])?;
+                    false
+                } catch {
+                    PolicyDenied { rule_id, .. } => rule_id == "swarm_entropy",
+                    _ => ?,
+                };
+                assert denied
+            }
+        }
+    }
+}
+
 test "browser_firewall: swarm dynamic backpressure and 429 origin cooldown" {
     provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem, ResourceProbe.LowRam } {
         provide { Clock.FromStd } {
-            provide { TierA_HeadlessBrowse.Guarded } {
-                provide { BloodBrowserSwarm.Dynamic } {
+            provide { LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
+                provide { std.sys.Random.Live, BloodBrowserSwarm.Dynamic } {
                     let batch: Vec<HeadlessBrowseRequest> = Vec.new();
                     batch.push(bf_mk_req("https://example.com/"));
                     let deferred: bool = try {
@@ -1988,8 +2145,8 @@ test "browser_firewall: swarm dynamic backpressure and 429 origin cooldown" {
 
     provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem, ResourceProbe.HighCpu } {
         provide { Clock.FromStd } {
-            provide { TierA_HeadlessBrowse.Guarded } {
-                provide { BloodBrowserSwarm.Dynamic } {
+            provide { LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
+                provide { std.sys.Random.Live, BloodBrowserSwarm.Dynamic } {
                     let batch: Vec<HeadlessBrowseRequest> = Vec.new();
                     batch.push(bf_mk_req("https://example.com/"));
                     let deferred: bool = try {
@@ -2012,8 +2169,8 @@ test "browser_firewall: swarm dynamic backpressure and 429 origin cooldown" {
 
     provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem, ResourceProbe.Healthy } {
         provide { Clock.FromStd } {
-            provide { TierA_HeadlessBrowse.Guarded } {
-                provide { BloodBrowserSwarm.Dynamic } {
+            provide { LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
+                provide { std.sys.Random.Live, BloodBrowserSwarm.Dynamic } {
                     let b1: Vec<HeadlessBrowseRequest> = Vec.new();
                     b1.push(bf_mk_req("https://example.com/rate-limit"));
                     let o1: Vec<HeadlessBrowseOutcome> = BloodBrowserSwarm.fetch_batch(b1)?;
@@ -2045,7 +2202,7 @@ test "browser_firewall: swarm dynamic backpressure and 429 origin cooldown" {
 test "browser_firewall: TierA_Actuate.WithHeadlessBrowse bridges headless_browser and forwards others" {
     provide { std.sys.Clock.Test, FsRead.NoKillSwitch, DnsResolve.PublicOnly, BloodBrowserHop.Echo, PolicyAudit.Mem, CuldTransport.InMemory } {
         provide { Clock.FromStd } {
-            provide { TierA_HeadlessBrowse.Guarded } {
+            provide { LoopbackGrantIssuer.SingleRecord, TierA_HeadlessBrowse.Guarded } {
                 provide { TierA_Actuate.WithHeadlessBrowse } {
                     let hb_act: TierARequest = TierARequest {
                         op: "navigate",

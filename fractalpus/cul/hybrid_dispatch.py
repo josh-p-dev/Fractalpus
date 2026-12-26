@@ -24,9 +24,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
+import hashlib
 import html as html_lib
 import json
+import os
 import re
+import secrets
 import sys
 import time
 import urllib.request
@@ -37,6 +40,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from fractalpus.bus_io import atomic_write_json, file_lock
 from fractalpus.cul.cdp_channel import (
     CDPChannelManager,
     TargetAllowlist,
@@ -45,14 +49,15 @@ from fractalpus.cul.cdp_channel import (
 )
 from fractalpus.cul.element_store import ElementStore
 from fractalpus.cul.errors import (
-    BlockedOriginError,
     BridgeError,
     KillSwitchError,
     PermissionDeniedError,
+    TerminalUIError,
 )
 from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid
 from fractalpus.cul.modality_router import CulModalityRouter
 from fractalpus.cul.native_bridge import NativeBridge
+from fractalpus.cul.privacy_rail import validate_private_output_dir
 
 try:
     from fractalpus.cul.blood_browser_adapter import (
@@ -2309,6 +2314,9 @@ class _LocalTierAffinityCache:
                 return True, reason
         return False, "NONE"
 
+    def discard(self, origin: str, route_pattern: str = "/") -> None:
+        self._entries.pop(self._key(origin, route_pattern), None)
+
     def clear(self) -> None:
         self._entries.clear()
 
@@ -2324,6 +2332,49 @@ def _unpack_should_route_tier2(raw: Any) -> tuple[bool, str]:
     return bool(raw), ""
 
 
+def _human_reason(reason: str) -> bool:
+    """Accept both native enum values and serialized handoff categories."""
+    normalized = _normalize_escalation_reason(reason)
+    if EscalationReason is not None and isinstance(normalized, EscalationReason):
+        return normalized.requires_human
+    return reason.strip().lower() in {
+        "captcha_or_antibot_wall", "auth_login_or_mfa_wall", "tier_b_sensitive_action",
+        "auth_session_required", "turnstile", "captcha", "anti_bot", "mfa", "login_wall",
+        "mfa_wall", "login", "turnstile_wall", "captcha_wall", "antibot_wall",
+    }
+
+
+def _require_capability_escalation(reason: str) -> None:
+    if not getattr(_normalize_escalation_reason(reason), "permits_tier2", False):
+        raise PermissionDeniedError("Blood escalation lacks a permitted capability reason.")
+
+
+def _pause_origin(origin: str) -> str:
+    """Bind a pause to the site, including across tabs and equivalent URL spellings."""
+    parsed = urlparse((origin or "").strip())
+    if not parsed.hostname:
+        return _normalize_origin(origin)
+    host = parsed.hostname.rstrip(".").encode("idna").decode("ascii")
+    if ":" in host:
+        host = f"[{host}]"
+    port = parsed.port
+    if port == {"http": 80, "https": 443}.get(parsed.scheme):
+        port = None
+    return f"{parsed.scheme}://{host}" + (f":{port}" if port is not None else "")
+
+
+def _read_pause(path: Path) -> tuple[str, str] | None:
+    """Only absence permits dispatch. Corrupt or unreadable state fails closed."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    reason, pause_id = record["reason"], record["pause_id"]
+    if not _human_reason(reason) or not re.fullmatch(r"[0-9a-f]{32}", pause_id):
+        raise TerminalUIError("Invalid Tier-B pause record")
+    return reason, pause_id
+
+
 def _extract_blood_browser_fields(res: Any, default_origin: str) -> dict[str, Any]:
     """Extract normalized fields from a dict or BloodBrowserFetchResult-like object."""
     is_dict = isinstance(res, dict)
@@ -2333,11 +2384,11 @@ def _extract_blood_browser_fields(res: Any, default_origin: str) -> dict[str, An
             return res.get(name, default)
         return getattr(res, name, default)
 
-    url = str(_get("url") or default_origin or "")
+    url = str(_get("final_url") or _get("url") or default_origin or "")
     title = str(_get("title") or "")
     html = str(_get("html") or _get("raw_html") or "")
 
-    text_val = _get("text")
+    text_val = _get("text") or _get("markdown")
     if not text_val:
         text_val = _get("body")
     if not text_val:
@@ -2417,6 +2468,8 @@ class HybridDispatcher:
         vision_fallback: Callable[..., Any] | None = None,
         blood_browser_invoker: Callable[..., Any] | None = None,
         affinity_cache: Any | None = None,
+        tier_b_verifier: Callable[[str, str, str, object], bool] | None = None,
+        tier_b_state_dir: Path | None = None,
         vision_baseline_tokens: int = DEFAULT_VISION_BASELINE_TOKENS,
     ) -> None:
         self.element_store = element_store
@@ -2429,6 +2482,12 @@ class HybridDispatcher:
         self.uia_invoker = uia_invoker
         self.vision_fallback = vision_fallback
         self.blood_browser_invoker = blood_browser_invoker
+        self._tier_b_verifier = tier_b_verifier
+        if tier_b_state_dir is None:
+            root = os.getenv("LOCALAPPDATA" if os.name == "nt" else "XDG_STATE_HOME")
+            base = Path(root) if root else Path.home() / ".local" / "state"
+            tier_b_state_dir = base / "fractalpus" / "tier-b-pauses"
+        self._tier_b_state_dir = validate_private_output_dir(tier_b_state_dir)
         if affinity_cache is not None:
             self.affinity_cache = affinity_cache
         else:
@@ -2436,6 +2495,59 @@ class HybridDispatcher:
                 TierAffinityCache() if TierAffinityCache is not None else _LocalTierAffinityCache()
             )
         self.vision_baseline_tokens = max(1, int(vision_baseline_tokens))
+
+    def _pause_path(self, key: str) -> Path:
+        self._tier_b_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return self._tier_b_state_dir / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+
+    def clear_tier_b_pause(self, origin: str, proof: object) -> bool:
+        """Release only the current pause after trusted, challenge-bound verification.
+
+        The host installs its verifier at construction. It must authenticate the
+        proof against (canonical origin, pause ID, reason). No verifier, failed
+        verification, or a verifier exception leaves the pause in place.
+        """
+        key = _pause_origin(origin)
+        path = self._pause_path(key)
+        with file_lock(path.with_suffix(".gate"), stale_s=-1):
+            pause = _read_pause(path)
+            if pause is None or self._tier_b_verifier is None:
+                return False
+            reason, pause_id = pause
+            if self._tier_b_verifier(key, pause_id, reason, proof) is not True:
+                return False
+            path.unlink()
+            return True
+
+    def _handoff(
+        self, tab: str, target: str, origin: str, start_ns: int,
+        reason: str, signal: HumanHandoffSignal | None = None,
+        *, pause_id: str | None = None,
+    ) -> DispatchReceipt:
+        key = _pause_origin(origin)
+        if pause_id is None:
+            # Persist only a recognized category and fresh challenge, never page data.
+            reason = reason.strip() if _human_reason(reason) else "TIER_B_SENSITIVE_ACTION"
+            pause_id = secrets.token_hex(16)
+            atomic_write_json(self._pause_path(key), {"reason": reason, "pause_id": pause_id})
+        if signal is None or not signal.required:
+            signal = HumanHandoffSignal(
+                required=True, status=STATUS_HUMAN_HANDOFF_REQUIRED,
+                category=reason, reason="Tier-B human handoff required",
+                url=key, title="", markers=(reason,),
+                user_hint="Complete the requested action manually before resuming.",
+            )
+        role, name = parse_target(target)
+        return self._make_receipt(
+            tab=tab, target=target, route_taken="tier_b_human_handoff",
+            start_ns=start_ns, ok=False, error=signal.reason,
+            details={
+                "role": role, "name": name, "origin": origin,
+                "requires_tier_b_pause": True, "pause_id": pause_id,
+                "escalated_to": "chrome_tier2", "escalation_reason": reason,
+                "handoff_signal": signal.to_dict(),
+            },
+        )
 
     def _make_receipt(
         self,
@@ -2632,6 +2744,43 @@ class HybridDispatcher:
     ) -> DispatchReceipt:
         """Dispatch a UI action through A11y -> CDP -> UIA -> Jev dirty-tile fallback."""
         start_ns = time.perf_counter_ns()
+        # Never age out the lock on a slow browse. Serialize each origin through
+        # the decision and action so an overlapping retry cannot outrun a gate.
+        path = self._pause_path(_pause_origin(origin))
+        with file_lock(path.with_suffix(".gate"), stale_s=-1):
+            pause = _read_pause(path)
+            if pause is not None:
+                reason, pause_id = pause
+                return self._handoff(tab, target, origin, start_ns, reason, pause_id=pause_id)
+            raw_t2 = (
+                self.affinity_cache.should_route_tier2(origin)
+                if hasattr(self.affinity_cache, "should_route_tier2")
+                else (False, "NONE")
+            )
+            should_t2, cached_t2_reason = _unpack_should_route_tier2(raw_t2)
+            if _human_reason(cached_t2_reason):
+                # Migrate legacy/shared human-wall affinity into a mandatory pause.
+                receipt = self._handoff(tab, target, origin, start_ns, cached_t2_reason)
+                if hasattr(self.affinity_cache, "discard"):
+                    self.affinity_cache.discard(origin)
+                return receipt
+            if should_t2:
+                _require_capability_escalation(cached_t2_reason)
+            return self._dispatch_unpaused(
+                tab=tab, target=target, origin=origin, route_pattern=route_pattern,
+                viewport_hash=viewport_hash, min_tier0_confidence=min_tier0_confidence,
+                image=image, force_vision=force_vision, occluded=occluded, canvas=canvas,
+                unlabelled=unlabelled, start_ns=start_ns, should_t2=should_t2,
+                cached_t2_reason=cached_t2_reason,
+            )
+
+    def _dispatch_unpaused(
+        self, *, tab: str, target: str, origin: str, route_pattern: str,
+        viewport_hash: str | None, min_tier0_confidence: float,
+        image: bytes | str | Path | None, force_vision: bool, occluded: bool,
+        canvas: bool, unlabelled: bool, start_ns: int, should_t2: bool,
+        cached_t2_reason: str,
+    ) -> DispatchReceipt:
         role, name = parse_target(target)
         errors: list[str] = []
         focus_theft_events = 0
@@ -2660,162 +2809,111 @@ class HybridDispatcher:
                     viewport_hash=viewport_hash,
                     min_tier0_confidence=min_tier0_confidence,
                 )
+            except (TerminalUIError, PermissionError):
+                raise
             except Exception as exc:
                 errors.append(f"a11y_ref: {exc}")
 
             # 1b. Tier-0/1 blood_browser_invoker (skipped if origin is cached Tier-2)
             tier_affinity_hit = False
-            cached_t2_reason = ""
             escalated_from_tier0 = False
             tier0_escalation_reason: str | None = None
-            raw_t2 = (
-                self.affinity_cache.should_route_tier2(origin)
-                if self.affinity_cache is not None
-                and hasattr(self.affinity_cache, "should_route_tier2")
-                else (False, "NONE")
-            )
-            should_t2, cached_t2_reason = _unpack_should_route_tier2(raw_t2)
             if should_t2:
                 tier_affinity_hit = True
             elif self.blood_browser_invoker is not None:
-                bb_res: Any = None
-                try:
-                    if callable(self.blood_browser_invoker):
-                        bb_res = self.blood_browser_invoker(
-                            tab=tab,
-                            target=target,
-                            role=role,
-                            name=name,
-                            origin=origin,
-                            a11y_hit=a11y_hit,
+                # Do not translate an exception (including privacy denials) into
+                # permission to run a different engine.
+                if callable(self.blood_browser_invoker):
+                    bb_res = self.blood_browser_invoker(
+                        tab=tab, target=target, role=role, name=name,
+                        origin=origin, a11y_hit=a11y_hit,
+                    )
+                else:
+                    bb_res = self.blood_browser_invoker.fetch(origin)
+                if bb_res is None:
+                    raise TerminalUIError("No Blood routing decision")
+                bb_fields = _extract_blood_browser_fields(bb_res, origin)
+                handoff_signal = detect_human_handoff(
+                    url=bb_fields["url"],
+                    title=bb_fields["title"],
+                    html=bb_fields["html"],
+                    text=bb_fields["text"],
+                    status_code=bb_fields["status_code"],
+                )
+                if (
+                    handoff_signal.required
+                    or handoff_signal.status != "OK"
+                    or bb_fields["requires_tier_b_pause"]
+                    or _human_reason(bb_fields["escalation_reason"])
+                ):
+                    if handoff_signal.required or handoff_signal.status != "OK":
+                        handoff_reason = (
+                            "AUTH_LOGIN_OR_MFA_WALL"
+                            if handoff_signal.category in {"mfa", "login_wall"}
+                            else "CAPTCHA_OR_ANTIBOT_WALL"
                         )
-                    elif hasattr(self.blood_browser_invoker, "fetch"):
-                        bb_res = self.blood_browser_invoker.fetch(origin)
-                except Exception as exc:
-                    errors.append(f"blood_browser_tier0: {exc}")
+                    else:
+                        handoff_reason = (
+                            bb_fields["escalation_reason"]
+                            if bb_fields["escalation_reason"].upper() != "NONE"
+                            else "TIER_B_SENSITIVE_ACTION"
+                        )
+                    return self._handoff(
+                        tab, target, origin, start_ns, handoff_reason, handoff_signal
+                    )
+
+                esc_reason_raw = bb_fields["escalation_reason"]
+                has_escalation_reason = bool(
+                    esc_reason_raw and esc_reason_raw.upper() != "NONE"
+                )
+                if (
+                    bb_fields["requires_tier2"]
+                    or has_escalation_reason
+                    or not bb_fields["ok"]
+                    or not _is_route_success(bb_res)
+                ):
+                    _require_capability_escalation(esc_reason_raw)
                     _record_tier_affinity(
                         self.affinity_cache,
                         origin,
                         "chrome_tier2",
-                        reason="BLOOD_BROWSER_ERROR",
+                        reason=esc_reason_raw,
                     )
                     escalated_from_tier0 = True
-                    tier0_escalation_reason = "BLOOD_BROWSER_ERROR"
+                    tier0_escalation_reason = esc_reason_raw
+                    if bb_fields["error"]:
+                        errors.append(f"blood_browser_tier0: {bb_fields['error']}")
                 else:
-                    if bb_res is not None:
-                        bb_fields = _extract_blood_browser_fields(bb_res, origin)
-                        handoff_signal = detect_human_handoff(
-                            url=bb_fields["url"],
-                            title=bb_fields["title"],
-                            html=bb_fields["html"],
-                            text=bb_fields["text"],
-                            status_code=bb_fields["status_code"],
-                        )
-                        if (
-                            handoff_signal.required
-                            or handoff_signal.status != "OK"
-                            or bb_fields["requires_tier_b_pause"]
-                        ):
-                            if handoff_signal.required or handoff_signal.status != "OK":
-                                handoff_reason = (
-                                    "AUTH_LOGIN_OR_MFA_WALL"
-                                    if handoff_signal.category in {"mfa", "login_wall"}
-                                    else "CAPTCHA_OR_ANTIBOT_WALL"
-                                )
-                            else:
-                                handoff_reason = (
-                                    bb_fields["escalation_reason"]
-                                    if bb_fields["escalation_reason"].upper() != "NONE"
-                                    else "TIER_B_SENSITIVE_ACTION"
-                                )
-                            _record_tier_affinity(
-                                self.affinity_cache,
-                                origin,
-                                "chrome_tier2",
-                                reason=handoff_reason,
-                            )
-                            handoff_details: dict[str, Any] = {
-                                "role": role,
-                                "name": name,
-                                "origin": origin,
-                                "requires_tier_b_pause": True,
-                                "escalated_to": "chrome_tier2",
-                                "handoff_signal": handoff_signal.to_dict(),
-                                "engine_tier": "chrome_tier2",
-                            }
-                            if a11y_hit is not None:
-                                handoff_details["a11y_ref"] = a11y_hit
-                            return self._make_receipt(
-                                tab=tab,
-                                target=target,
-                                route_taken="tier_b_human_handoff",
-                                start_ns=start_ns,
-                                ok=False,
-                                fallback_used=True,
-                                vlm_tokens_used=0,
-                                focus_theft_events=focus_theft_events,
-                                error=(
-                                    handoff_signal.reason
-                                    if (handoff_signal.required or handoff_signal.status != "OK")
-                                    else str(bb_fields["error"] or "Tier-B human handoff required")
-                                ),
-                                details=handoff_details,
-                            )
-
-                        esc_reason_raw = bb_fields["escalation_reason"]
-                        has_escalation_reason = bool(
-                            esc_reason_raw and esc_reason_raw.upper() != "NONE"
-                        )
-                        if (
-                            bb_fields["requires_tier2"]
-                            or has_escalation_reason
-                            or not bb_fields["ok"]
-                            or not _is_route_success(bb_res)
-                        ):
-                            esc_reason = (
-                                esc_reason_raw if has_escalation_reason else "TIER2_ESCALATION"
-                            )
-                            _record_tier_affinity(
-                                self.affinity_cache,
-                                origin,
-                                "chrome_tier2",
-                                reason=esc_reason,
-                            )
-                            escalated_from_tier0 = True
-                            tier0_escalation_reason = esc_reason
-                            if bb_fields["error"]:
-                                errors.append(f"blood_browser_tier0: {bb_fields['error']}")
-                        else:
-                            _record_tier_affinity(
-                                self.affinity_cache,
-                                origin,
-                                "blood_tier0",
-                                reason="NONE",
-                            )
-                            bb_details: dict[str, Any] = {
-                                "role": role,
-                                "name": name,
-                                "origin": origin,
-                                "engine_tier": "blood_tier0",
-                            }
-                            if a11y_hit is not None:
-                                bb_details["a11y_ref"] = a11y_hit
-                            if isinstance(bb_res, dict):
-                                bb_details.update(bb_res)
-                                bb_details.setdefault("engine_tier", "blood_tier0")
-                            elif hasattr(bb_res, "to_dict"):
-                                bb_details["blood_browser_result"] = bb_res.to_dict()
-                            return self._make_receipt(
-                                tab=tab,
-                                target=target,
-                                route_taken="blood_browser_tier0",
-                                start_ns=start_ns,
-                                ok=True,
-                                fallback_used=False,
-                                vlm_tokens_used=0,
-                                focus_theft_events=focus_theft_events,
-                                details=bb_details,
-                            )
+                    _record_tier_affinity(
+                        self.affinity_cache,
+                        origin,
+                        "blood_tier0",
+                        reason="NONE",
+                    )
+                    bb_details: dict[str, Any] = {
+                        "role": role,
+                        "name": name,
+                        "origin": origin,
+                        "engine_tier": "blood_tier0",
+                    }
+                    if a11y_hit is not None:
+                        bb_details["a11y_ref"] = a11y_hit
+                    if isinstance(bb_res, dict):
+                        bb_details.update(bb_res)
+                        bb_details.setdefault("engine_tier", "blood_tier0")
+                    elif hasattr(bb_res, "to_dict"):
+                        bb_details["blood_browser_result"] = bb_res.to_dict()
+                    return self._make_receipt(
+                        tab=tab,
+                        target=target,
+                        route_taken="blood_browser_tier0",
+                        start_ns=start_ns,
+                        ok=True,
+                        fallback_used=False,
+                        vlm_tokens_used=0,
+                        focus_theft_events=focus_theft_events,
+                        details=bb_details,
+                    )
 
             # 2. cdp_invoke
             try:
@@ -2850,6 +2948,8 @@ class HybridDispatcher:
                     )
                 if isinstance(cdp_res, dict) and cdp_res.get("ok") is False:
                     errors.append(f"cdp_invoke: {cdp_res.get('error') or 'returned ok=false'}")
+            except (TerminalUIError, PermissionError):
+                raise
             except Exception as exc:
                 errors.append(f"cdp_invoke: {exc}")
 
@@ -2874,6 +2974,8 @@ class HybridDispatcher:
                     )
                 if isinstance(uia_res, dict) and uia_res.get("ok") is False:
                     errors.append(f"uia_invoke: {uia_res.get('error') or 'returned ok=false'}")
+            except (TerminalUIError, PermissionError):
+                raise
             except Exception as exc:
                 errors.append(f"uia_invoke: {exc}")
 

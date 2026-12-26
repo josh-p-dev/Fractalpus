@@ -21,10 +21,13 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import os
 import subprocess
 import threading
 import time
+import urllib.request
+import urllib.response
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,7 +38,7 @@ from urllib.parse import quote
 import pytest
 
 from fractalpus.cul import blood_browser_installer as bbi
-from fractalpus.cul import privacy_rail, tier_policy, web_swarm
+from fractalpus.cul import privacy_rail, web_swarm
 from fractalpus.cul.binary_installer import (
     ChecksumVerificationError,
     UnsafeArchiveError,
@@ -563,8 +566,24 @@ class TestSsrfRedirectDowngradeMatrix:
             start_url = f"http://127.0.0.1:{redir_port}/bounce"
             grant = SignedLoopbackGrant.mint("127.0.0.1", redir_port, ttl_sec=30.0)
 
+            class FinalPage(urllib.request.HTTPSHandler):
+                def https_open(self, req: urllib.request.Request) -> Any:
+                    assert req.full_url == final_url
+                    response = urllib.response.addinfourl(
+                        io.BytesIO(b"<html>Public target</html>"), {}, final_url, 200
+                    )
+                    response.msg = "OK"
+                    return response
+
+            class StopRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args: Any) -> None:
+                    return None
+
             adapter = BloodBrowserSwarmAdapter(
                 pool=pool,
+                preflight_opener_factory=lambda: urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}), StopRedirect(), FinalPage()
+                ),
                 dns_resolver=lambda _host: ["93.184.216.34"],
                 probe_fn=lambda *a, **kw: bbi.BloodBrowserRuntimeProbe(
                     available=True,
@@ -583,6 +602,7 @@ class TestSsrfRedirectDowngradeMatrix:
                 pool.close()
 
         assert docker_calls == []
+        assert redir_state["hits"] == 1
         assert result.final_url == final_url
         assert result.sidecar_id.startswith("bb-sidecar-") or not result.sidecar_id.startswith("fractalpus-grant-")
         assert pool_clients and final_url in pool_clients[0].nav_urls

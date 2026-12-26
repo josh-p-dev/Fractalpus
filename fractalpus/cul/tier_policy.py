@@ -376,18 +376,8 @@ class SignedLoopbackGrant:
             return ok
 
 
-_FORBIDDEN_HEADER_NAMES = frozenset(
-    {
-        "authorization",
-        "cookie",
-        "set-cookie",
-        "proxy-authorization",
-        "x-api-key",
-        "x-auth-token",
-        "x-csrf-token",
-        "x-xsrf-token",
-        "sec-ch-ua-auth",
-    }
+_ALLOWED_UNAUTH_HEADERS = frozenset(
+    {"accept", "accept-encoding", "accept-language", "user-agent"}
 )
 _FORBIDDEN_HEADER_VALUE_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bbearer\s+\S+"),
@@ -395,6 +385,31 @@ _FORBIDDEN_HEADER_VALUE_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"),
 )
 _ALLOWED_UNAUTH_METHODS = frozenset({"GET", "HEAD"})
+_CREDENTIAL_PARAM_NAMES = frozenset(
+    {
+        "auth", "authorization", "bearer", "code", "cookie", "jwt", "key",
+        "password", "passwd", "pwd", "session", "sessionid", "sid", "sig",
+    }
+)
+_CREDENTIAL_PARAM_SUFFIXES = (
+    "token", "apikey", "accesskey", "accesskeyid", "privatekey", "authkey",
+    "credential", "credentials", "secret", "signature",
+)
+
+
+def _reject_credential_parameters(query: str, fragment: str) -> None:
+    """Check every query field and browser-side fragment assignment, including OAuth."""
+    for component in (query, fragment):
+        for field in re.split(r"[&;?]", _unquote_bounded(component)):
+            name, separator, _ = field.partition("=")
+            if not separator:
+                continue
+            # Compare case and separator variants without ever logging the value.
+            key = re.sub(r"[^a-z0-9]", "", name.lower())
+            if key in _CREDENTIAL_PARAM_NAMES or key.endswith(_CREDENTIAL_PARAM_SUFFIXES):
+                raise AuthCredentialRejectedError(
+                    "Unauthenticated browse rejected credential-bearing URL parameter."
+                )
 
 
 def validate_unauthenticated_headers(
@@ -420,7 +435,7 @@ def validate_unauthenticated_headers(
             parts = urlsplit(url_str)
         except ValueError as exc:
             raise AuthCredentialRejectedError(
-                f"Unauthenticated browse rejected malformed URL '{url_str}'."
+                "Unauthenticated browse rejected malformed URL."
             ) from exc
         if (
             parts.username is not None
@@ -430,6 +445,7 @@ def validate_unauthenticated_headers(
             raise AuthCredentialRejectedError(
                 "Unauthenticated browse rejected URL containing userinfo credentials."
             )
+        _reject_credential_parameters(parts.query, parts.fragment)
     clean_headers: dict[str, str] = {}
     if headers is not None:
         for raw_name, raw_value in headers.items():
@@ -441,9 +457,9 @@ def validate_unauthenticated_headers(
                 raise AuthCredentialRejectedError(
                     "Unauthenticated browse rejected header containing CR/LF/NUL control characters."
                 )
-            if name.strip().lower() in _FORBIDDEN_HEADER_NAMES:
+            if name.lower() not in _ALLOWED_UNAUTH_HEADERS:
                 raise AuthCredentialRejectedError(
-                    f"Unauthenticated browse rejected forbidden auth header '{name}'."
+                    "Unauthenticated browse rejected a header outside the allowlist."
                 )
             for pattern in _FORBIDDEN_HEADER_VALUE_RES:
                 if pattern.search(value) is not None:
@@ -569,6 +585,8 @@ def validate_headless_browse_url(
         or "@" in (parts.netloc or "")
     ):
         raise SsrfBlockedError("Headless browse blocked URL containing userinfo (@).")
+    # Redirects enter here directly, before the next DNS lookup or HTTP request.
+    _reject_credential_parameters(parts.query, parts.fragment)
 
     if (
         block_https_downgrade

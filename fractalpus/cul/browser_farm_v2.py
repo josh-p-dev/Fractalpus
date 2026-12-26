@@ -36,7 +36,7 @@ from urllib.parse import urlparse
 import uuid
 from typing import Any, Protocol
 
-from fractalpus.cul.errors import BridgeError
+from fractalpus.cul.errors import BridgeError, KillSwitchError, PermissionDeniedError, TerminalUIError
 from fractalpus.cul.pool_scheduler import probe_live_host_headroom
 from fractalpus.cul.real_browser_bridge import (
     DEFAULT_SWARM_TAB_GROUP_COLOR,
@@ -47,9 +47,12 @@ from fractalpus.cul.real_browser_bridge import (
     acquire_real_browser,
 )
 from fractalpus.cul.tier_policy import (
+    AuthCredentialRejectedError,
     PolicyDecision,
     TierPolicy,
     fence_untrusted_web_content,
+    validate_headless_browse_url,
+    validate_unauthenticated_headers,
 )
 
 logger = logging.getLogger(__name__)
@@ -647,6 +650,8 @@ class CDPReconnectSupervisor:
 
     @staticmethod
     def is_reconnectable_error(exc: BaseException) -> bool:
+        if isinstance(exc, (TerminalUIError, PermissionError)):
+            return False
         if isinstance(exc, (BridgeError, ConnectionError, OSError)):
             return True
         msg = str(exc).lower()
@@ -1160,24 +1165,6 @@ class RealBrowserBridgeBackend:
         )
 
 
-_TIER_B_ESCALATION_REASONS: frozenset[str] = frozenset(
-    {
-        "CAPTCHA_OR_ANTIBOT_WALL",
-        "AUTH_LOGIN_OR_MFA_WALL",
-        "TIER_B_SENSITIVE_ACTION",
-    }
-)
-_AUTH_HEADER_KEYS: frozenset[str] = frozenset(
-    {
-        "authorization",
-        "cookie",
-        "proxy-authorization",
-        "x-api-key",
-        "x-auth-token",
-    }
-)
-
-
 def _normalize_escalation_reason(reason: Any) -> Any:
     """Normalize reason values for ``TierAffinityCache.record()``."""
     if EscalationReason is None:
@@ -1291,11 +1278,7 @@ class TieredBrowserFarmBackend:
         self._repo_root = Path(repo_root) if repo_root is not None else None
         self._config = config
         if self._config is None and callable(load_blood_browser_config):
-            try:
-                self._config = load_blood_browser_config(repo_root=self._repo_root)
-            except Exception as exc:
-                logger.debug("load_blood_browser_config failed safely: %s", exc)
-                self._config = None
+            self._config = load_blood_browser_config(repo_root=self._repo_root)
 
         if affinity_cache is not None:
             self._affinity_cache = affinity_cache
@@ -1313,20 +1296,11 @@ class TieredBrowserFarmBackend:
             and not self._is_blood_browser_disabled()
             and BloodBrowserSwarmAdapter is not None
         ):
-            try:
-                self._tier01_adapter = BloodBrowserSwarmAdapter(config=self._config)
-            except TypeError:
-                try:
-                    self._tier01_adapter = BloodBrowserSwarmAdapter()
-                except Exception as exc:
-                    logger.debug("BloodBrowserSwarmAdapter init failed safely: %s", exc)
-                    self._tier01_adapter = None
-            except Exception as exc:
-                logger.debug("BloodBrowserSwarmAdapter init failed safely: %s", exc)
-                self._tier01_adapter = None
+            self._tier01_adapter = BloodBrowserSwarmAdapter(config=self._config)
 
         self._tier2_backend: BrowserFarmBackend | None = tier2_backend
-        self._handoff_detector = TabHandoffState()
+        self._policy = TierPolicy()
+        self._handoff_detector = TabHandoffState(policy=self._policy)
 
         self._tier01_hits: int = 0
         self._tier2_preflight_routes: int = 0
@@ -1368,18 +1342,30 @@ class TieredBrowserFarmBackend:
             )
         return self._tier2_backend
 
+    def _validate_destination(self, job: TabJob) -> None:
+        """Apply the same firewall to all routes, including cached and forced ones."""
+        if self._policy.is_kill_switch_engaged() or os.getenv("FRACTALPUS_CUL_KILL_SWITCH", "").strip() == "1":
+            raise KillSwitchError("CUL kill switch is engaged; halting browser farm.")
+        headers = (job.context or {}).get("headers")
+        if headers is not None and not isinstance(headers, Mapping):
+            raise AuthCredentialRejectedError("Expected a mapping of browser request headers.")
+        validate_unauthenticated_headers(headers, url=job.url)
+        # Use the adapter's configured resolver when present. Disabled or absent
+        # adapters still have to pass the standard destination check.
+        validate = getattr(self._tier01_adapter, "validate_destination", None)
+        if callable(validate):
+            validate(job.url)
+        else:
+            validate_headless_browse_url(job.url)
+
     def _preflight_tier2_reason(self, job: TabJob) -> str | None:
         if self._is_blood_browser_disabled():
             return "blood_browser_disabled"
         if self._tier01_adapter is None:
             return "tier01_adapter_unavailable"
         is_avail_fn = getattr(self._tier01_adapter, "is_available", None)
-        if callable(is_avail_fn):
-            try:
-                if not is_avail_fn():
-                    return "tier01_adapter_not_available"
-            except Exception:
-                return "tier01_adapter_not_available"
+        if callable(is_avail_fn) and not is_avail_fn():
+            return "tier01_adapter_not_available"
 
         ctx = job.context or {}
         if bool(ctx.get("force_tier2")) or str(ctx.get("pixel_parity", "")).strip().lower() == "chromium_blink":
@@ -1391,18 +1377,11 @@ class TieredBrowserFarmBackend:
             return "cookies_present"
         if ctx.get("profile_dir"):
             return "profile_dir_present"
-        raw_headers = ctx.get("headers")
-        if isinstance(raw_headers, Mapping):
-            lower_keys = {str(k).strip().lower() for k in raw_headers.keys()}
-            if lower_keys & _AUTH_HEADER_KEYS:
-                return "auth_headers_present"
-        parsed = urlparse(job.url or "")
-        if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
-            return "url_userinfo_present"
-
         origin = _origin_of(job.url)
-        should_t2, _ = self._affinity_cache.should_route_tier2(origin)
+        should_t2, reason = self._affinity_cache.should_route_tier2(origin)
         if should_t2:
+            if not getattr(_normalize_escalation_reason(reason), "permits_tier2", False):
+                raise PermissionDeniedError("Cached escalation lacks a permitted capability reason.")
             self._affinity_hits += 1
             return "affinity_cache_tier2"
 
@@ -1435,6 +1414,7 @@ class TieredBrowserFarmBackend:
         return ""
 
     async def execute_tab(self, job: TabJob) -> TabFetchOutcome:
+        await asyncio.to_thread(self._validate_destination, job)
         preflight_reason = self._preflight_tier2_reason(job)
         if preflight_reason is not None:
             self._tier2_preflight_routes += 1
@@ -1442,33 +1422,21 @@ class TieredBrowserFarmBackend:
             return await self._get_tier2_backend().execute_tab(job)
 
         origin = _origin_of(job.url)
-        try:
-            afetch_fn = getattr(self._tier01_adapter, "afetch", None)
-            if callable(afetch_fn):
-                result = await afetch_fn(job.url)
-            else:
-                fetch_fn = getattr(self._tier01_adapter, "fetch")
-                result = await asyncio.to_thread(fetch_fn, job.url)
-        except Exception as exc:
-            self._affinity_cache.record(
-                origin,
-                "/",
-                tier="tier2",
-                reason=_normalize_escalation_reason(
-                    f"tier01_exception:{type(exc).__name__}"
-                ),
-            )
-            self._tier2_escalations += 1
-            self._last_route_by_job[job.job_id] = "tier2_escalation:exception"
-            return await self._get_tier2_backend().execute_tab(job)
+        # A denial can also occur after initial validation (e.g. redirect or
+        # DNS rebind). Propagate exceptions without touching either route cache.
+        afetch_fn = getattr(self._tier01_adapter, "afetch", None)
+        if callable(afetch_fn):
+            result = await afetch_fn(job.url)
+        else:
+            result = await asyncio.to_thread(self._tier01_adapter.fetch, job.url)
 
         raw_reason = getattr(result, "escalation_reason", None)
         reason_str = self._reason_to_str(raw_reason)
         reason_upper = reason_str.strip().upper()
         requires_tier_b = bool(getattr(result, "requires_tier_b_pause", False))
         requires_tier2 = bool(getattr(result, "requires_tier2", False))
-        raw_status = getattr(result, "http_status", 200)
-        http_status = int(raw_status) if isinstance(raw_status, (int, float)) and not isinstance(raw_status, bool) else 200
+        raw_status = getattr(result, "status_code", getattr(result, "http_status", None))
+        http_status = raw_status if isinstance(raw_status, int) and 100 <= raw_status <= 599 else 0
         body_text = self._extract_fenced_text(result)
         raw_hdrs = getattr(result, "headers", None)
         merged_headers: dict[str, str] = (
@@ -1485,32 +1453,25 @@ class TieredBrowserFarmBackend:
         )
         is_tier_b_wall = (
             requires_tier_b
-            or reason_upper in _TIER_B_ESCALATION_REASONS
+            or getattr(_normalize_escalation_reason(raw_reason), "requires_human", False)
             or challenge is not None
         )
 
         if is_tier_b_wall:
-            self._affinity_cache.record(
-                origin,
-                "/",
-                tier="tier2",
-                reason=_normalize_escalation_reason(
-                    raw_reason or (challenge[1] if challenge else "TIER_B_WALL")
-                ),
-            )
             self._tier_b_escalations += 1
-            self._tier2_escalations += 1
-            self._last_route_by_job[job.job_id] = "tier2_escalation:tier_b"
-            outcome = await self._get_tier2_backend().execute_tab(job)
-            outcome_headers = {str(k).lower(): str(v) for k, v in (outcome.headers or {}).items()}
-            if "x-tier-b-gate" not in outcome_headers:
-                gate_val = reason_str or (challenge[1] if challenge else "TIER_B_HUMAN_HANDOFF")
-                outcome_headers["x-tier-b-gate"] = gate_val
-            outcome_headers["x-cul-engine-tier"] = "tier2_escalated"
-            outcome.headers = outcome_headers
-            return outcome
+            self._last_route_by_job[job.job_id] = "tier_b_human_handoff"
+            merged_headers["x-tier-b-gate"] = challenge[1] if challenge else reason_str or "TIER_B_HUMAN_HANDOFF"
+            return TabFetchOutcome(
+                target_id=f"blood-{job.job_id}",
+                http_status=http_status,
+                title=str(getattr(result, "title", "") or ""),
+                body=body_text,
+                headers=merged_headers,
+            )
 
         if requires_tier2 or (reason_upper and reason_upper != "NONE"):
+            if not getattr(_normalize_escalation_reason(raw_reason), "permits_tier2", False):
+                raise PermissionDeniedError("Blood escalation lacks a permitted capability reason.")
             self._affinity_cache.record(
                 origin,
                 "/",
@@ -1521,6 +1482,8 @@ class TieredBrowserFarmBackend:
             self._last_route_by_job[job.job_id] = f"tier2_escalation:{reason_str or 'requires_tier2'}"
             return await self._get_tier2_backend().execute_tab(job)
 
+        if not http_status or getattr(result, "ok", True) is not True:
+            raise PermissionDeniedError("Blood did not complete the browser request.")
         self._affinity_cache.record(
             origin,
             "/",

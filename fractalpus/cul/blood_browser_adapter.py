@@ -36,10 +36,9 @@ from fractalpus.cul.blood_browser_installer import (
     load_blood_browser_config,
     probe_blood_browser_runtime,
 )
-from fractalpus.cul.errors import KillSwitchError, PermissionDeniedError
+from fractalpus.cul.errors import KillSwitchError, PermissionDeniedError, TerminalUIError
 from fractalpus.cul.pool_scheduler import probe_live_host_headroom
 from fractalpus.cul.privacy_rail import (
-    PrivatePathViolationError,
     validate_private_capture_path,
     validate_private_output_dir,
 )
@@ -50,9 +49,7 @@ from fractalpus.cul.tier_policy import (
     SignedLoopbackGrant,
     SsrfBlockedError,
     TierPolicy,
-    fence_untrusted_web_content,
     fence_web_content_with_telemetry,
-    is_fenced_web_content,
     validate_headless_browse_url,
     validate_unauthenticated_headers,
 )
@@ -139,6 +136,18 @@ class BloodBrowserProtocolError(RuntimeError):
     """Raised on MCP stdio framing, timeout, crash, or JSON-RPC errors."""
 
 
+class BrowserPreflightError(PermissionDeniedError):
+    """The destination could not be cleared for navigation."""
+
+    code = "browser_preflight_failed"
+
+
+class CookieIsolationError(PermissionDeniedError):
+    """Cookie cleanup could not be confirmed, so the lease was retired."""
+
+    code = "cookie_isolation_failed"
+
+
 class EscalationReason(str, Enum):
     """Deterministic reason code for escalating from Tier-0/1 to Tier-2."""
 
@@ -152,6 +161,26 @@ class EscalationReason(str, Enum):
     HIGH_FIDELITY_VISUAL_PARITY = "high_fidelity_visual_parity"
     NETWORK_OR_TLS_MISMATCH = "network_or_tls_mismatch"
     BLOOD_BINARY_UNAVAILABLE = "blood_binary_unavailable"
+
+    @property
+    def permits_tier2(self) -> bool:
+        """Only a known capability gap can authorize automatic browser fallback."""
+        return self in (
+            EscalationReason.SPA_EMPTY_ROOT_HYDRATION,
+            EscalationReason.UNSUPPORTED_WEB_API,
+            EscalationReason.HIGH_FIDELITY_VISUAL_PARITY,
+            EscalationReason.BLOOD_BINARY_UNAVAILABLE,
+        )
+
+    @property
+    def requires_human(self) -> bool:
+        """These reasons require a handoff and must never seed browser affinity."""
+        return self in (
+            EscalationReason.CAPTCHA_OR_ANTIBOT_WALL,
+            EscalationReason.AUTH_LOGIN_OR_MFA_WALL,
+            EscalationReason.TIER_B_SENSITIVE_ACTION,
+            EscalationReason.AUTH_SESSION_REQUIRED,
+        )
 
 
 @dataclass(frozen=True)
@@ -248,6 +277,12 @@ class TierAffinityCache:
         ):
             return True, entry.reason
         return False, EscalationReason.NONE
+
+    def discard(self, origin: str, route_pattern: str = "/") -> None:
+        """Forget only the route whose affinity has been invalidated."""
+        key = self._normalize_key(origin, route_pattern)
+        with self._lock:
+            self._entries.pop(key, None)
 
     def clear(self) -> None:
         """Clear all cached affinity entries."""
@@ -777,7 +812,9 @@ class BloodBrowserMcpClient:
                 timeout_s=timeout_s,
             )
             result = response.get("result")
-            result_dict = result if isinstance(result, dict) else {}
+            if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+                raise BloodBrowserProtocolError("Missing MCP tool result content.")
+            result_dict = result
             is_error = bool(result_dict.get("isError", False))
             clean_text, raw_text, images, content_list = _extract_mcp_content(
                 result_dict
@@ -1113,6 +1150,37 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _preflight_human_gate(
+    response: Any, status: int, headers: Mapping[str, str], url: str, deadline: float
+) -> EscalationReason:
+    """Check headers first, then scan the body without retaining a full page."""
+    reason = detect_escalation_reason(status_code=status, headers=headers, url=url)
+    if reason.requires_human:
+        return reason
+    if headers.get("content-encoding", "identity").strip().lower() != "identity":
+        raise BrowserPreflightError("Cannot inspect encoded preflight content.")
+
+    # Preserve markers split across adjacent reads. Never accept a truncated prefix.
+    overlap = max(map(len, (*_CAPTCHA_MARKERS, *_TIER_B_MARKERS, *_AUTH_MARKERS)))
+    tail = ""
+    size = 0
+    while True:
+        chunk = response.read(64 * 1024)
+        if time.monotonic() > deadline:
+            raise BrowserPreflightError("Preflight body inspection timed out.")
+        if chunk == b"":
+            break
+        size += len(chunk)
+        text = tail + chunk.decode("utf-8", errors="replace")
+        reason = detect_escalation_reason(html=text)
+        if reason.requires_human:
+            return reason
+        tail = text[-overlap:]
+    if "content-length" in headers and size != int(headers["content-length"]):
+        raise BrowserPreflightError("Incomplete preflight body.")
+    return EscalationReason.NONE
+
+
 class BloodBrowserSwarmAdapter:
     """Fail-closed Tier-0/1 Blood Browser adapter for Fractalpus."""
 
@@ -1161,6 +1229,18 @@ class BloodBrowserSwarmAdapter:
         probe = self._probe_fn(self._config, force=force)
         return bool(probe.available)
 
+    def validate_destination(
+        self, url: str, *, loopback_grant: SignedLoopbackGrant | None = None
+    ) -> tuple[str, str, int, str]:
+        """Check the kill switch and destination using this adapter's DNS policy."""
+        self._assert_kill_switch_clear()
+        return validate_headless_browse_url(
+            url,
+            loopback_grant=loopback_grant,
+            block_https_downgrade=self._config.block_https_downgrade,
+            dns_resolver=self._dns_resolver,
+        )
+
     def _build_preflight_opener(self) -> Any:
         if self._preflight_opener_factory is not None:
             return self._preflight_opener_factory()
@@ -1172,7 +1252,7 @@ class BloodBrowserSwarmAdapter:
         *,
         headers: Mapping[str, str],
         timeout_s: float,
-    ) -> tuple[str, int, dict[str, str], int]:
+    ) -> tuple[str, int, dict[str, str], int, EscalationReason]:
         current_url = initial_url
         current_scheme = urlsplit(current_url).scheme.lower()
         redirect_hops = 0
@@ -1180,33 +1260,30 @@ class BloodBrowserSwarmAdapter:
 
         while True:
             self._assert_kill_switch_clear()
+            reason = detect_escalation_reason(url=current_url)
+            if reason.requires_human:
+                return current_url, 0, {}, redirect_hops, reason
             origin = _origin_from_url(current_url)
             req = urllib.request.Request(
                 current_url,
                 headers=dict(headers),
                 method="GET",
             )
-            status_code = 200
-            resp_headers: dict[str, str] = {}
+            req.add_header("Accept-Encoding", "identity")
+            deadline = time.monotonic() + float(timeout_s)
             try:
-                with opener.open(req, timeout=min(15.0, float(timeout_s))) as resp:
-                    status_code = int(getattr(resp, "status", resp.getcode()))
-                    raw_headers = getattr(resp, "headers", None)
-                    if raw_headers is not None:
-                        resp_headers = {
-                            str(k): str(v) for k, v in raw_headers.items()
-                        }
+                response = opener.open(req, timeout=min(15.0, float(timeout_s)))
             except urllib.error.HTTPError as exc:
-                status_code = int(exc.code)
-                if exc.headers is not None:
-                    resp_headers = {str(k): str(v) for k, v in exc.headers.items()}
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-            except (urllib.error.URLError, OSError, TimeoutError):
-                # Allow Blood Browser MCP navigation to handle transient/TLS edge cases.
-                return current_url, status_code, resp_headers, redirect_hops
+                # The no-redirect handler exposes each 3xx as an HTTPError.
+                response = exc
+            with response as resp:
+                status_code = int(getattr(resp, "status", None) or resp.getcode())
+                resp_headers = {
+                    str(k).strip().lower(): str(v) for k, v in resp.headers.items()
+                }
+                reason = _preflight_human_gate(
+                    resp, status_code, resp_headers, current_url, deadline
+                )
 
             retry_after = _parse_retry_after_seconds(resp_headers)
             if status_code in (429, 503):
@@ -1218,14 +1295,12 @@ class BloodBrowserSwarmAdapter:
             elif 200 <= status_code < 400:
                 self._pool.record_http_status(origin, status_code)
 
+            if reason.requires_human:
+                return current_url, status_code, resp_headers, redirect_hops, reason
             if status_code in _REDIRECT_STATUSES:
-                location = ""
-                for key, val in resp_headers.items():
-                    if key.lower() == "location":
-                        location = val.strip()
-                        break
+                location = resp_headers.get("location", "").strip()
                 if not location:
-                    return current_url, status_code, resp_headers, redirect_hops
+                    raise BrowserPreflightError("Redirect missing Location header.")
                 next_url = urljoin(current_url, location)
                 validate_headless_browse_url(
                     next_url,
@@ -1242,7 +1317,9 @@ class BloodBrowserSwarmAdapter:
                 current_scheme = urlsplit(current_url).scheme.lower()
                 continue
 
-            return current_url, status_code, resp_headers, redirect_hops
+            if not 200 <= status_code < 300 or status_code == 206:
+                raise BrowserPreflightError(f"Preflight rejected HTTP {status_code}.")
+            return current_url, status_code, resp_headers, redirect_hops, reason
 
     def _empty_result(
         self,
@@ -1288,8 +1365,7 @@ class BloodBrowserSwarmAdapter:
         validated_capture_path: Path | None,
         timeout_s: float,
         clear_cookies: bool,
-    ) -> tuple[str, str, str, str, str | None, str | None]:
-        error_msg: str | None = None
+    ) -> tuple[str, str, str, str, str | None]:
         markdown = ""
         html = ""
         tree = ""
@@ -1301,8 +1377,10 @@ class BloodBrowserSwarmAdapter:
                 {"url": nav_url},
                 timeout_s=timeout_s,
             )
-            if goto_res.get("is_error"):
-                error_msg = goto_res.get("text") or "goto failed"
+            if goto_res.get("is_error") or goto_res.get("ok", True) is not True:
+                # Do not read the previous document or reclassify a navigation
+                # refusal as a rendering limitation eligible for another engine.
+                raise PermissionDeniedError("MCP navigation failed or was refused.")
 
             md_res = client.call_tool("markdown", {}, timeout_s=timeout_s)
             if not md_res.get("is_error"):
@@ -1331,16 +1409,25 @@ class BloodBrowserSwarmAdapter:
                     saved_capture = str(validated_capture_path)
         finally:
             if clear_cookies:
+                # Lease.__exit__ retires the client on any exception. Never release
+                # it as idle without an explicit successful MCP acknowledgement.
                 try:
-                    client.call_tool(
+                    cleared = client.call_tool(
                         "cookies",
                         {"action": "clear"},
                         timeout_s=min(5.0, float(timeout_s)),
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    raise CookieIsolationError("Cookie cleanup failed.") from exc
+                if (
+                    not isinstance(cleared, Mapping)
+                    or cleared.get("is_error", False) is not False
+                    or cleared.get("ok", True) is not True
+                    or ("ok" not in cleared and "is_error" not in cleared)
+                ):
+                    raise CookieIsolationError("Cookie cleanup was not acknowledged.")
 
-        return markdown, html, tree, elements, saved_capture, error_msg
+        return markdown, html, tree, elements, saved_capture
 
     def fetch(
         self,
@@ -1397,24 +1484,37 @@ class BloodBrowserSwarmAdapter:
             validated_capture_path = validate_private_capture_path(capture_path)
 
         # Condition 2: SSRF + DNS rebind + single-use loopback grant validation.
-        _scheme, host, _port, _resolved_ip = validate_headless_browse_url(
-            url,
-            loopback_grant=loopback_grant,
-            block_https_downgrade=self._config.block_https_downgrade,
-            dns_resolver=self._dns_resolver,
+        _scheme, host, _port, _resolved_ip = self.validate_destination(
+            url, loopback_grant=loopback_grant
         )
         used_loopback_grant = (
             loopback_grant is not None and host in _STRICT_LOOPBACK_HOSTS
         )
 
         # Per-hop non-redirect-following pre-flight check.
-        final_url, status_code, resp_headers, redirect_hops = self._preflight_redirects(
-            url,
-            headers=clean_headers,
-            timeout_s=timeout_s,
-        )
+        try:
+            final_url, status_code, resp_headers, redirect_hops, gate = (
+                self._preflight_redirects(url, headers=clean_headers, timeout_s=timeout_s)
+            )
+        except TerminalUIError:
+            raise
+        except Exception as exc:
+            raise BrowserPreflightError("Browser preflight could not be completed.") from exc
+        if gate.requires_human:
+            return self._empty_result(
+                url=url,
+                final_url=final_url,
+                status_code=status_code,
+                requires_tier2=True,
+                escalation_reason=gate,
+                backend_kind="preflight_gate",
+                start_mono=start_mono,
+                error="Human clearance required before navigation.",
+                redirect_hops=redirect_hops,
+            )
 
         # Runtime availability probe.
+        self._assert_kill_switch_clear()
         probe = self._probe_fn(self._config, force=False)
         if not probe.available:
             return self._empty_result(
@@ -1438,7 +1538,6 @@ class BloodBrowserSwarmAdapter:
             and bool(probe.binary_path)
         )
         sidecar_id = ""
-        error_msg: str | None = None
         markdown = ""
         html = ""
         tree = ""
@@ -1470,7 +1569,6 @@ class BloodBrowserSwarmAdapter:
                     tree,
                     elements,
                     saved_capture,
-                    error_msg,
                 ) = self._execute_mcp_fetch(
                     ephemeral,
                     nav_url,
@@ -1495,7 +1593,6 @@ class BloodBrowserSwarmAdapter:
                     tree,
                     elements,
                     saved_capture,
-                    error_msg,
                 ) = self._execute_mcp_fetch(
                     client,
                     final_url,
@@ -1519,7 +1616,10 @@ class BloodBrowserSwarmAdapter:
             url=final_url,
         )
         requires_tier2 = escalation_reason is not EscalationReason.NONE
-        if requires_tier2:
+        if escalation_reason in (
+            EscalationReason.SPA_EMPTY_ROOT_HYDRATION,
+            EscalationReason.UNSUPPORTED_WEB_API,
+        ):
             parsed_final = urlsplit(final_url)
             self._affinity_cache.record(
                 _origin_from_url(final_url),
@@ -1530,7 +1630,7 @@ class BloodBrowserSwarmAdapter:
             )
 
         return BloodBrowserFetchResult(
-            ok=error_msg is None,
+            ok=not escalation_reason.requires_human,
             url=url,
             final_url=final_url,
             status_code=status_code,
@@ -1545,7 +1645,6 @@ class BloodBrowserSwarmAdapter:
             elapsed_ms=(time.monotonic() - start_mono) * 1000.0,
             redirect_hops=redirect_hops,
             capture_path=saved_capture,
-            error=error_msg,
             tree=tree,
             elements=elements,
             sidecar_id=sidecar_id,
@@ -1573,6 +1672,8 @@ __all__ = [
     "BloodBrowserProtocolError",
     "BloodBrowserSidecarPool",
     "BloodBrowserSwarmAdapter",
+    "BrowserPreflightError",
+    "CookieIsolationError",
     "EscalationReason",
     "TierAffinityCache",
     "TierAffinityEntry",

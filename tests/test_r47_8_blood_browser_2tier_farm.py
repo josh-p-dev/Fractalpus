@@ -281,7 +281,7 @@ def test_tiered_farm_tier01_happy_path_skips_tier2() -> None:
     farm_backend = TieredBrowserFarmBackend(tier01_adapter=adapter, tier2_backend=tier2)
 
     outcome = asyncio.run(
-        farm_backend.execute_tab(TabJob(job_id="j1", url="https://example.org/docs"))
+        farm_backend.execute_tab(TabJob(job_id="j1", url="https://93.184.216.34/docs"))
     )
 
     assert outcome.target_id.startswith("blood-")
@@ -289,7 +289,7 @@ def test_tiered_farm_tier01_happy_path_skips_tier2() -> None:
     assert outcome.title == "Docs"
     assert outcome.body == "static html content"
     assert outcome.headers.get("x-cul-engine-tier") == "blood_tier0"
-    assert adapter.calls == ["https://example.org/docs"]
+    assert adapter.calls == ["https://93.184.216.34/docs"]
     assert tier2.calls == []
     assert farm_backend.stats["tier01_hits"] == 1
     assert farm_backend.stats["tier2_preflight_routes"] == 0
@@ -301,17 +301,12 @@ def test_tiered_farm_preflight_auth_cookies_profile_bypasses_to_tier2() -> None:
     farm_backend = TieredBrowserFarmBackend(tier01_adapter=adapter, tier2_backend=tier2)
 
     jobs = [
-        TabJob(job_id="auth", url="https://app.example.org/1", context={"requires_auth": True}),
-        TabJob(job_id="cookies", url="https://app.example.org/2", context={"cookies": "sid=abc"}),
-        TabJob(job_id="profile", url="https://app.example.org/3", context={"profile_dir": "/tmp/prof"}),
-        TabJob(
-            job_id="hdr",
-            url="https://app.example.org/4",
-            context={"headers": {"Authorization": "Bearer secret"}},
-        ),
+        TabJob(job_id="auth", url="https://93.184.216.34/1", context={"requires_auth": True}),
+        TabJob(job_id="cookies", url="https://93.184.216.34/2", context={"cookies": "sid=abc"}),
+        TabJob(job_id="profile", url="https://93.184.216.34/3", context={"profile_dir": "/tmp/prof"}),
         TabJob(
             job_id="parity",
-            url="https://app.example.org/5",
+            url="https://93.184.216.34/5",
             context={"pixel_parity": "chromium_blink"},
         ),
     ]
@@ -341,16 +336,16 @@ def test_tiered_farm_spa_empty_root_escalates_and_caches_affinity_ttl() -> None:
     farm_backend = TieredBrowserFarmBackend(tier01_adapter=adapter, tier2_backend=tier2)
 
     first = asyncio.run(
-        farm_backend.execute_tab(TabJob(job_id="spa-1", url="https://spa.example.org/app"))
+        farm_backend.execute_tab(TabJob(job_id="spa-1", url="https://93.184.216.34/app"))
     )
     second = asyncio.run(
-        farm_backend.execute_tab(TabJob(job_id="spa-2", url="https://spa.example.org/settings"))
+        farm_backend.execute_tab(TabJob(job_id="spa-2", url="https://93.184.216.34/settings"))
     )
 
     assert first.target_id == "chrome-spa-1"
     assert second.target_id == "chrome-spa-2"
     # First hit tried Tier-0/1 and escalated; second hit went straight to Tier-2 via affinity cache.
-    assert adapter.calls == ["https://spa.example.org/app"]
+    assert adapter.calls == ["https://93.184.216.34/app"]
     assert len(tier2.calls) == 2
     assert farm_backend.stats["tier2_escalations"] == 1
     assert farm_backend.stats["affinity_hits"] == 1
@@ -369,25 +364,15 @@ def test_tiered_farm_captcha_wall_escalates_preserving_tier_b_pause() -> None:
             requires_tier_b_pause=True,
         )
     )
-    tier2 = _FakeTier2Backend(
-        outcomes={
-            "https://gated.example.org/check": TabFetchOutcome(
-                target_id="chrome-gate-1",
-                http_status=200,
-                title="Security Check",
-                body="Please verify you are human",
-                headers={},
-            )
-        }
-    )
+    tier2 = _FakeTier2Backend()
     farm_backend = TieredBrowserFarmBackend(tier01_adapter=adapter, tier2_backend=tier2)
     farm = HyperParallelBrowserFarmV2(farm_backend)
 
     result = asyncio.run(
-        farm.run_batch([TabJob(job_id="gate-1", url="https://gated.example.org/check")])
+        farm.run_batch([TabJob(job_id="gate-1", url="https://93.184.216.34/check")])
     )
 
-    assert len(tier2.calls) == 1
+    assert tier2.calls == []
     assert farm_backend.stats["tier_b_escalations"] == 1
     tab_res = result.results[0]
     assert tab_res.status == TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF
@@ -400,15 +385,17 @@ def test_tiered_farm_fallback_to_tier2_when_tier01_unavailable_or_disabled(
     tier2 = _FakeTier2Backend()
 
     # Case A: adapter missing (None)
-    b_none = TieredBrowserFarmBackend(tier01_adapter=None, tier2_backend=tier2)
-    out_none = asyncio.run(b_none.execute_tab(TabJob(job_id="m1", url="https://a.example.org")))
+    with monkeypatch.context() as patch:
+        patch.setattr("fractalpus.cul.browser_farm_v2.BloodBrowserSwarmAdapter", None)
+        b_none = TieredBrowserFarmBackend(tier01_adapter=None, tier2_backend=tier2)
+    out_none = asyncio.run(b_none.execute_tab(TabJob(job_id="m1", url="https://93.184.216.34")))
     assert out_none.target_id == "chrome-m1"
 
     # Case B: adapter reports is_available() == False
     unavail = _FakeBloodAdapter(available=False)
     b_unavail = TieredBrowserFarmBackend(tier01_adapter=unavail, tier2_backend=tier2)
     out_unavail = asyncio.run(
-        b_unavail.execute_tab(TabJob(job_id="m2", url="https://b.example.org"))
+        b_unavail.execute_tab(TabJob(job_id="m2", url="https://93.184.216.34"))
     )
     assert out_unavail.target_id == "chrome-m2"
     assert unavail.calls == []
@@ -418,7 +405,7 @@ def test_tiered_farm_fallback_to_tier2_when_tier01_unavailable_or_disabled(
     avail = _FakeBloodAdapter(available=True)
     b_disabled = TieredBrowserFarmBackend(tier01_adapter=avail, tier2_backend=tier2)
     out_disabled = asyncio.run(
-        b_disabled.execute_tab(TabJob(job_id="m3", url="https://c.example.org"))
+        b_disabled.execute_tab(TabJob(job_id="m3", url="https://93.184.216.34"))
     )
     assert out_disabled.target_id == "chrome-m3"
     assert avail.calls == []
@@ -676,12 +663,14 @@ def test_modality_router_engine_tier_routing_and_affinity_cache_stats(
                 escalation_reason="SPA_EMPTY_ROOT_HYDRATION",
                 requires_tier2=True,
             )
-        return _FakeBloodFetchResult(url=url, title="Static")
+        return {"ok": True, "url": url, "http_status": 200, "html": "<h1>Static</h1>"}
 
     router = _make_router(
         tmp_path,
         engine_tier_router=_engine_router,
-        dom_handler=lambda *args: {"ok": True, "via": "dom"},
+        dom_handler=lambda query, origin, *args: {
+            "ok": True, "url": origin, "http_status": 200, "text": "Rendered content",
+        },
     )
 
     # Tier-0/1 happy path
@@ -719,7 +708,7 @@ def test_modality_router_engine_tier_routing_and_affinity_cache_stats(
     assert sum(1 for u in calls if "spa" in u) == spa_calls_before
 
 
-def test_hybrid_dispatcher_blood_browser_tier01_before_cdp() -> None:
+def test_hybrid_dispatcher_blood_browser_tier01_before_cdp(tmp_path: Path) -> None:
     cdp_calls = 0
 
     def _cdp(**kwargs: Any) -> dict[str, Any]:
@@ -728,6 +717,7 @@ def test_hybrid_dispatcher_blood_browser_tier01_before_cdp() -> None:
         return {"ok": True}
 
     dispatcher = HybridDispatcher(
+        tier_b_state_dir=tmp_path,
         blood_browser_invoker=lambda **kwargs: {
             "ok": True,
             "url": kwargs["origin"],
@@ -748,7 +738,7 @@ def test_hybrid_dispatcher_blood_browser_tier01_before_cdp() -> None:
     assert cdp_calls == 0
 
 
-def test_hybrid_dispatcher_blood_browser_human_wall_triggers_tier_b_pause() -> None:
+def test_hybrid_dispatcher_human_wall_pauses_without_tier2_affinity(tmp_path: Path) -> None:
     cdp_calls = 0
 
     def _cdp(**kwargs: Any) -> dict[str, Any]:
@@ -757,6 +747,7 @@ def test_hybrid_dispatcher_blood_browser_human_wall_triggers_tier_b_pause() -> N
         return {"ok": True}
 
     dispatcher = HybridDispatcher(
+        tier_b_state_dir=tmp_path,
         blood_browser_invoker=lambda **kwargs: {
             "ok": True,
             "url": kwargs["origin"],
@@ -778,7 +769,7 @@ def test_hybrid_dispatcher_blood_browser_human_wall_triggers_tier_b_pause() -> N
     assert receipt.details.get("escalated_to") == "chrome_tier2"
     assert cdp_calls == 0
     should_t2, _ = dispatcher.affinity_cache.should_route_tier2("https://wall.example.org")
-    assert should_t2 is True
+    assert should_t2 is False
 
 
 def test_cerebellum_replay_receipt_and_playbook_store_engine_tier_roundtrip(

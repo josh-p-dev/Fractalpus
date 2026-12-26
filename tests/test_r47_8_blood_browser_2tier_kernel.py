@@ -1,12 +1,12 @@
 """R47-8 L2-A Kernel Verification Suite: Blood v0.0.23 2-Tier Browser Firewall Kernel.
 
-Four verification pillars (zero mock tautologies, zero @pytest.mark.skip decorator stubs):
+Three verification pillars:
   1. Static Safety & Contract Audit of `fractalpus-native/kernel/browser_firewall.blood`
      and `fractalpus-native/kernel/package.blood` (`caps: []`, zero unsafe/unseeded maps/
-     invented caps, `std.SecureMap` + `new_secure_map`, required public API symbols).
+     invented caps, `std.SecureMap.new` with live entropy, required public API symbols).
   2. Live Blood v0.0.23 Compiler Check, Lint (0 findings), and Test Gate with isolated
      per-PID/per-test `--db` directory and guaranteed `cache prune` teardown.
-  3. 4 Real Automated Negative-Compile Proofs (Neg-1..Neg-4) via staged `workspace.blood`
+  3. 4 paired positive and negative compile proofs (Neg-1..Neg-4) via staged `workspace.blood`
      depending on `fractalpus_kernel`:
        - Neg-1: Double-use / reuse of consumed linear `SignedLoopbackGrant`.
        - Neg-2: Dropping linear `SignedLoopbackGrant` without consuming (`linear_not_consumed`).
@@ -20,6 +20,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -30,7 +32,10 @@ KERNEL_DIR = REPO_ROOT / "fractalpus-native" / "kernel"
 BROWSER_FIREWALL_PATH = KERNEL_DIR / "browser_firewall.blood"
 PACKAGE_MANIFEST_PATH = KERNEL_DIR / "package.blood"
 DEFAULT_BLOOD_BIN = Path("D:/Fractalpus-ops/research/blood/l2_b/bin/bin/blood.exe")
-ISOLATED_DB_ROOT = Path(f"C:/Fractalpus-ops-fast/blood_dbs/r47_8_kernel_test_{os.getpid()}")
+ISOLATED_DB_ROOT = (
+    Path(os.environ.get("BLOOD_DB") or tempfile.gettempdir()).resolve()
+    / f"r47_8_kernel_test_{os.getpid()}"
+)
 
 REQUIRED_PUBLIC_SYMBOLS: tuple[str, ...] = (
     "SsrfBlocked",
@@ -77,35 +82,24 @@ def _find_blood_bin() -> Path | None:
 
 
 def _require_blood_bin() -> Path:
-    """Return the Blood binary path or skip at runtime when unavailable."""
+    """The kernel gates require a live compiler, including during teardown."""
     blood_bin = _find_blood_bin()
     if blood_bin is None:
-        pytest.skip("blood binary not installed in this environment")
+        pytest.fail("blood binary not installed in this environment")
     return blood_bin
 
 
 def _prune_blood_cache(blood_bin: Path, db_dir: Path) -> None:
     """Prune Blood's compiler cache for an isolated DB directory and clean empty/stale dirs."""
-    try:
-        subprocess.run(
-            [str(blood_bin), "cache", "prune", "--db", str(db_dir)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except Exception:
-        pass
-    try:
-        if db_dir.exists():
-            shutil.rmtree(db_dir, ignore_errors=True)
-    except Exception:
-        pass
-    try:
-        if ISOLATED_DB_ROOT.exists() and not any(ISOLATED_DB_ROOT.iterdir()):
-            ISOLATED_DB_ROOT.rmdir()
-    except OSError:
-        pass
+    subprocess.run(
+        [str(blood_bin), "cache", "prune", "--db", str(db_dir)],
+        timeout=60,
+        check=True,
+    )
+    if db_dir.exists():
+        shutil.rmtree(db_dir)
+    if ISOLATED_DB_ROOT.exists() and not any(ISOLATED_DB_ROOT.iterdir()):
+        ISOLATED_DB_ROOT.rmdir()
 
 
 def _make_isolated_db_dir(label: str) -> Path:
@@ -178,12 +172,7 @@ def _stage_workspace_consumer(
     ws_kernel = ws_dir / "kernel"
     ws_consumer = ws_dir / name
 
-    if ws_kernel.exists():
-        shutil.rmtree(ws_kernel)
-    if ws_consumer.exists():
-        shutil.rmtree(ws_consumer)
-
-    ws_dir.mkdir(parents=True, exist_ok=True)
+    ws_dir.mkdir(parents=True)
     shutil.copytree(KERNEL_DIR, ws_kernel)
     ws_consumer.mkdir(parents=True, exist_ok=True)
 
@@ -209,16 +198,15 @@ def _stage_workspace_consumer(
     return ws_consumer
 
 
-def _run_negative_compile(
+def _check_consumer(
     tmp_path: Path,
     name: str,
     main_source: str,
-    caps: list[str],
 ) -> tuple[int, str]:
     blood_bin = _require_blood_bin()
     assert KERNEL_DIR.is_dir(), f"Missing kernel directory: {KERNEL_DIR}"
-    consumer_dir = _stage_workspace_consumer(tmp_path, name, main_source, caps)
-    db_dir = _make_isolated_db_dir(f"neg_{name}")
+    consumer_dir = _stage_workspace_consumer(tmp_path, name, main_source, caps=[])
+    db_dir = _make_isolated_db_dir(name)
     proc = _run_blood(
         blood_bin,
         ["check", "--db", str(db_dir), "."],
@@ -226,7 +214,32 @@ def _run_negative_compile(
         db_dir=db_dir,
     )
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    return proc.returncode, combined
+    return proc.returncode, combined.strip().replace("\\", "/")
+
+
+def _assert_forbidden_effect(
+    tmp_path: Path,
+    name: str,
+    source: str,
+    *,
+    control: str,
+    diagnostic: str,
+    line: int,
+    column: int,
+) -> None:
+    """Only accept the expected Blood 0.0.23 refusal at the offending expression."""
+    rc, output = _check_consumer(tmp_path / "positive", name, control)
+    assert rc == 0 and output == "ok: check", f"{name} control failed ({rc}):\n{output}"
+
+    rc, output = _check_consumer(tmp_path / "negative", name, source)
+    location = f"{name}/main.blood:{line}:{column}"
+    assert rc == 1, f"{name} unexpected compiler status {rc}:\n{output}"
+    assert output.count("] rejected ") == 1 and "error[" not in output, output
+    assert output.endswith("error: 1 definition(s) refused"), output
+    primary, arrow, _, excerpt, *_ = output.splitlines()
+    assert primary.startswith(diagnostic) and f" at {location} (expr " in primary, output
+    assert arrow.strip() == f"--> {location}", output
+    assert excerpt.strip() == f"{line} | {source.splitlines()[line - 1]}", output
 
 
 # ---------------------------------------------------------------------------
@@ -275,12 +288,9 @@ def test_browser_firewall_static_safety_and_zero_invented_caps() -> None:
         f"Forbidden hazard tokens in {BROWSER_FIREWALL_PATH.name}: {violations}"
     )
 
-    assert "std.SecureMap" in code, (
-        "browser_firewall.blood must use `std.SecureMap` for HashDoS-safe maps"
-    )
-    assert "new_secure_map" in code, (
-        "browser_firewall.blood must use `new_secure_map`"
-    )
+    assert "std.SecureMap.new<str, u64>()" in code
+    assert "std.sys.Random.Live" in code
+    assert not re.search(r"\b(?:new_secure_map|Random\.Fixed|SipKey)\b", code)
 
     invented_cap_patterns: list[tuple[str, str]] = [
         (r"HARD_CAP_", "HARD_CAP_"),
@@ -314,6 +324,23 @@ def test_browser_firewall_required_public_symbols() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_prune_failure_cannot_pass_teardown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise both process launch and nonzero exit failures without touching the real cache."""
+    monkeypatch.chdir(tmp_path)
+    db = _make_isolated_db_dir("prune_failure")
+    try:
+        with pytest.raises(FileNotFoundError):
+            _prune_blood_cache(tmp_path / "missing-blood.exe", db)
+        # Python treats the first argument ("cache") as the script to execute.
+        (tmp_path / "cache").write_text("raise SystemExit(19)\n", encoding="utf-8")
+        with pytest.raises(subprocess.CalledProcessError) as failed:
+            _prune_blood_cache(Path(sys.executable), db)
+        assert failed.value.returncode == 19
+        assert db.is_dir()
+    finally:
+        _prune_blood_cache(_require_blood_bin(), db)
+
+
 def test_blood_kernel_check_lint_and_test() -> None:
     """Run live `blood check`, `blood lint` (0 findings), and `blood test` on `fractalpus-native/kernel/`."""
     blood_bin = _require_blood_bin()
@@ -342,7 +369,7 @@ def test_blood_kernel_check_lint_and_test() -> None:
     assert lint_proc.returncode == 0, (
         f"blood lint failed (rc={lint_proc.returncode}):\n{lint_out}"
     )
-    assert "warning[" not in lint_out.lower() and "error[" not in lint_out.lower(), (
+    assert lint_out.strip() == "ok: 0 lint findings", (
         f"blood lint reported findings:\n{lint_out}"
     )
 
@@ -378,15 +405,17 @@ def test_neg1_reuse_consumed_signed_loopback_grant_fails_compile(
         "    0\n"
         "}\n"
     )
-    rc, output = _run_negative_compile(tmp_path, "neg1_reuse_grant", source, caps=[])
-    assert rc != 0, f"Expected Neg-1 to fail compilation, but exited 0:\n{output}"
-    assert "privacy_violation" not in output, (
-        f"Neg-1 failed with unexpected privacy_violation instead of move/linear error:\n{output}"
+    _assert_forbidden_effect(
+        tmp_path,
+        "neg1_reuse_grant",
+        source,
+        control=source.replace(
+            "    fractalpus.kernel.consume_loopback_grant(move grant)", "    _first"
+        ),
+        diagnostic="[access] rejected use_after_move: use of moved value `grant`",
+        line=5,
+        column=51,
     )
-    lower = output.lower()
-    assert any(
-        tok in lower for tok in ("moved", "linear", "use_after_move", "error[")
-    ), f"Expected move/linear/error diagnostic in Neg-1, got:\n{output}"
 
 
 def test_neg2_drop_signed_loopback_grant_without_consuming_fails_compile(
@@ -402,10 +431,16 @@ def test_neg2_drop_signed_loopback_grant_without_consuming_fails_compile(
         "    0\n"
         "}\n"
     )
-    rc, output = _run_negative_compile(tmp_path, "neg2_drop_grant", source, caps=[])
-    assert rc != 0, f"Expected Neg-2 to fail compilation, but exited 0:\n{output}"
-    assert "linear_not_consumed" in output, (
-        f"Expected `linear_not_consumed` diagnostic in Neg-2, got:\n{output}"
+    _assert_forbidden_effect(
+        tmp_path,
+        "neg2_drop_grant",
+        source,
+        control=source.replace(
+            "    ()", "    let _ = fractalpus.kernel.consume_loopback_grant(move grant)"
+        ),
+        diagnostic="[access] rejected linear_not_consumed: linear value `grant` must be consumed",
+        line=4,
+        column=5,
     )
 
 
@@ -437,12 +472,16 @@ def test_neg3_tier_b_confirm_inside_tier_a_headless_browse_fails_compile(
         "    0\n"
         "}\n"
     )
-    rc, output = _run_negative_compile(
-        tmp_path, "neg3_tier_b_in_browse", source, caps=[]
-    )
-    assert rc != 0, f"Expected Neg-3 to fail compilation, but exited 0:\n{output}"
-    assert "service_wiring" in output, (
-        f"Expected `service_wiring` diagnostic in Neg-3, got:\n{output}"
+    _assert_forbidden_effect(
+        tmp_path,
+        "neg3_tier_b_in_browse",
+        source,
+        control=source.replace(
+            "TierA_HeadlessBrowse }", "TierA_HeadlessBrowse, fractalpus.kernel.TierB_Confirm }"
+        ),
+        diagnostic="[check] rejected service_wiring: this call needs `fractalpus.kernel.TierB_Confirm`",
+        line=18,
+        column=45,
     )
 
 
@@ -456,9 +495,15 @@ def test_neg4_std_unsafe_in_caps_empty_package_fails_compile(
         "    0\n"
         "}\n\n"
         "pub fn main() -> i32 {\n"
-        "    try_unsafe()\n"
+        "    0\n"
         "}\n"
     )
-    rc, output = _run_negative_compile(tmp_path, "neg4_std_unsafe", source, caps=[])
-    assert rc != 0, f"Expected Neg-4 to fail compilation, but exited 0:\n{output}"
-    assert output.strip(), "Expected non-empty compiler error diagnostic in Neg-4"
+    _assert_forbidden_effect(
+        tmp_path,
+        "neg4_std_unsafe",
+        source,
+        control=source.replace(" needs { std.Unsafe }", ""),
+        diagnostic="[check] rejected service_wiring: `neg4_std_unsafe.try_unsafe` needs `std.Unsafe` (`.Unsafe`)",
+        line=4,
+        column=5,
+    )

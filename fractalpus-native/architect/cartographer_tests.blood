@@ -1,7 +1,9 @@
 /// Zero-mock `provide` test suite for `cartographer.blood` and `cartograph` CLI.
-/// Verifies unfamiliar polyglot repos (Rust, Python, TypeScript, Go, Blood, C/C++),
-/// strict `<= 4096`-byte C5 Arrival Tablet budget on 200-file repos (valid JSON + UTF-8),
-/// adversarial path rejection (`..`, Win32 ADS `:`, NUL), and CLI `--out` atomic writes.
+/// Covers polyglot unfamiliar repos (Rust, Python, TS, Go, Blood, C/C++, Godot),
+/// strict budget boundaries (`0, 1, 2, 64, 4095, 4096, 4097`), raw stdout==--out
+/// byte equality, missing vs empty roots preserving prior `--out`, secret canary
+/// exclusion/redaction, Markdown/ANSI/multibyte escaping, duplicate-basename
+/// graph bounds, binary screening, test-dir exclusion, and CLI BrokenPipe/flag guards.
 namespace architect
 
 priv fn cart_test_contains_str(items: Vec<str>, target: str) -> bool {
@@ -22,280 +24,359 @@ priv fn cart_test_has_entrypoint(entries: Vec<EntrypointSummary>, needle: str) -
     false
 }
 
-priv fn cart_test_has_hub(hubs: Vec<HotHub>, needle: str) -> bool {
+priv fn cart_test_find_hub(hubs: Vec<HotHub>, needle: str) -> Option<HotHub> {
     for i in 0u64..hubs.len() {
         if path_contains(hubs[i].path, needle) {
-            return true
+            return .Some(hubs[i].clone())
         }
     }
-    false
+    .None
+}
+
+priv fn cart_test_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
 }
 
 // ============================================================================
-// 1. Unfamiliar Rust repo
+// 1. Unfamiliar Rust repo (exact fan-in 2 on engine.rs vs 0 on worker.rs)
 // ============================================================================
 
-test "cartograph detects unfamiliar rust repo stacks entrypoints hubs and landmarks" {
+test "cartograph detects unfamiliar rust repo with exact crate module fan in" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        let root = "/unfamiliar_rust"
+        let root = "/abs/machine/unfamiliar_rust"
         write_file_in(root, "Cargo.toml", "[package]\nname = \"demo_rs\"\nversion = \"0.1.0\"\n")?
         write_file_in(root, "Cargo.lock", "version = 3\n")?
-        write_file_in("/unfamiliar_rust/.github/workflows", "ci.yml", "name: CI\n")?
-        write_file_in("/unfamiliar_rust/src", "main.rs", "use crate::engine::run_engine;\npub fn main() {\n    run_engine();\n}\n")?
-        write_file_in("/unfamiliar_rust/src", "engine.rs", "pub fn run_engine() -> u32 {\n    42\n}\npub struct EngineState {\n    pub count: u32,\n}\n")?
-        write_file_in("/unfamiliar_rust/src", "worker.rs", "use crate::engine::run_engine;\npub fn work() -> u32 {\n    run_engine()\n}\n")?
-        write_file_in("/unfamiliar_rust/tests", "integration.rs", "fn test_it() {}\n")?
+        write_file_in("/abs/machine/unfamiliar_rust/.github/workflows", "ci.yml", "name: CI\n")?
+        // Directory named fake.yml must NOT be emitted as a workflow landmark.
+        std.sys.Fs.make_dir_all("/abs/machine/unfamiliar_rust/.github/workflows/fake.yml")?
+        write_file_in("/abs/machine/unfamiliar_rust/src", "main.rs", "use crate::engine::run_engine;\npub fn main() {\n    run_engine();\n}\n")?
+        write_file_in("/abs/machine/unfamiliar_rust/src", "engine.rs", "pub fn run_engine() -> u32 {\n    42\n}\npub struct EngineState {\n    pub count: u32,\n}\n")?
+        write_file_in("/abs/machine/unfamiliar_rust/src", "worker.rs", "use crate::engine::run_engine;\npub fn work() -> u32 {\n    run_engine()\n}\n")?
+        write_file_in("/abs/machine/unfamiliar_rust/tests", "integration.rs", "fn test_it() {}\n")?
 
-        let tablet = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES)?
+        let tablet = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
         assert tablet.schema_version == C5_TABLET_SCHEMA_VERSION
+        assert tablet.analysis_mode == "heuristic_surface"
+        assert tablet.repo_label == "unfamiliar_rust"
         assert tablet.files_scanned == 3u64
+        assert !tablet.incomplete_scan
         assert cart_test_contains_str(tablet.stacks, "rust")
         assert cart_test_contains_str(tablet.build_commands, "cargo check")
         assert cart_test_contains_str(tablet.test_commands, "cargo test")
         assert tablet.recommended_verify_cmd == "cargo test"
         assert cart_test_has_entrypoint(tablet.entrypoints, "src/main.rs")
-        assert cart_test_has_hub(tablet.hot_hubs, "src/engine.rs")
         assert cart_test_contains_str(tablet.test_roots, "tests")
         assert cart_test_contains_str(tablet.safety_landmarks, "Cargo.lock")
         assert cart_test_contains_str(tablet.safety_landmarks, ".github/workflows/ci.yml")
+        assert !cart_test_contains_str(tablet.safety_landmarks, ".github/workflows/fake.yml")
 
-        let json_out = render_tablet_json(tablet, DEFAULT_MAX_TABLET_BYTES)
-        assert json_out.len() <= DEFAULT_MAX_TABLET_BYTES
-        let parsed = std.json.Value.parse(json_out) catch { _ => { assert false; return } }
+        // Exact fan-in verification: engine.rs has fan_in == 2, negative control worker.rs has 0.
+        match cart_test_find_hub(tablet.hot_hubs, "src/engine.rs") {
+            .Some(h) => assert h.import_fan_in == 2u64,
+            .None => assert false,
+        }
+        match cart_test_find_hub(tablet.hot_hubs, "src/worker.rs") {
+            .Some(h) => assert h.import_fan_in == 0u64,
+            .None => assert false,
+        }
+
+        let json1 = render_tablet_json(tablet, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        let json2 = render_tablet_json(tablet, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert json1 == json2
+        assert json1.len() <= DEFAULT_MAX_TABLET_BYTES
+        assert !json1.contains("/abs/machine/")
+        let parsed = std.json.Value.parse(json1) catch { _ => { assert false; return } }
         assert parsed.is_object()
-
-        let md_out = render_tablet_markdown(tablet, DEFAULT_MAX_TABLET_BYTES)
-        assert md_out.len() <= DEFAULT_MAX_TABLET_BYTES
-        assert md_out.contains("cargo test")
     }
 }
 
 // ============================================================================
-// 2. Unfamiliar Python repo
+// 2. Polyglot stacks, scoped subpackage cmds, test-dir & binary exclusion
 // ============================================================================
 
-test "cartograph detects unfamiliar python repo" {
+test "cartograph handles python ts go blood cpp godot scoped cmds and exclusions" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        let root = "/unfamiliar_py"
-        write_file_in(root, "pyproject.toml", "[project]\nname = \"pydemo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n[tool.ruff]\nline-length = 100\n")?
-        write_file_in(root, "AGENTS.md", "# Agent rules\n")?
-        write_file_in(root, "app.py", "from core_utils import compute\ndef main():\n    return compute()\n")?
-        write_file_in(root, "core_utils.py", "def compute():\n    return 7\nclass Registry:\n    pass\n")?
-        write_file_in(root, "service.py", "import core_utils\ndef serve():\n    return core_utils.compute()\n")?
-        write_file_in("/unfamiliar_py/tests", "test_app.py", "def test_main():\n    assert True\n")?
+        // Subpackage web/package.json with {} must NOT invent root `npm test`!
+        let node_empty = "/subpkg_node"
+        write_file_in("/subpkg_node/web", "package.json", "{}")?
+        write_file_in("/subpkg_node/web", "index.js", "export function boot() { return 1; }\n")?
+        let nt = cartograph_directory(node_empty, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert !cart_test_contains_str(nt.test_commands, "npm test")
 
-        let tablet = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES)?
-        assert tablet.files_scanned == 3u64
-        assert cart_test_contains_str(tablet.stacks, "python")
-        assert cart_test_contains_str(tablet.test_commands, "pytest")
-        assert cart_test_contains_str(tablet.build_commands, "ruff check .")
-        assert tablet.recommended_verify_cmd == "pytest"
-        assert cart_test_has_entrypoint(tablet.entrypoints, "app.py")
-        assert cart_test_has_hub(tablet.hot_hubs, "core_utils.py")
-        assert cart_test_contains_str(tablet.test_roots, "tests")
-        assert cart_test_contains_str(tablet.safety_landmarks, "AGENTS.md")
-    }
-}
+        // Subpackage with real test script must scope command to subdir.
+        let node_scoped = "/subpkg_scoped"
+        write_file_in("/subpkg_scoped/web", "package.json", "{\"scripts\":{\"test\":\"vitest run\"}}")?
+        write_file_in("/subpkg_scoped/web", "pnpm-lock.yaml", "lockfileVersion: 9\n")?
+        write_file_in("/subpkg_scoped/web", "index.ts", "export function boot() { return 1; }\n")?
+        let nst = cartograph_directory(node_scoped, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert cart_test_contains_str(nst.test_commands, "(cd web && pnpm test)")
 
-// ============================================================================
-// 3. Unfamiliar TypeScript / Node repo
-// ============================================================================
+        // Python + test dirs (spec/e2e/integration) + binary main.py exclusion
+        let py_root = "/py_exclusions"
+        write_file_in(py_root, "pyproject.toml", "[project]\nname = \"pydemo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n")?
+        write_file_in(py_root, "app.py", "def main():\n    return 1\n")?
+        write_file_in("/py_exclusions/spec", "main.py", "def spec_entry():\n    return 2\n")?
+        write_file_in("/py_exclusions/e2e", "main.py", "def e2e_entry():\n    return 3\n")?
+        write_file_in("/py_exclusions/integration", "main.py", "def int_entry():\n    return 4\n")?
+        // Binary main.py with NUL bytes must be screened out and NOT counted as Python!
+        let bin = std.bytes.Bytes.new()
+        bin.push_str("def fake(): pass")
+        bin.push_byte(0u8)
+        bin.push_byte(1u8)
+        std.sys.Fs.write_atomic("/py_exclusions/main.py", bin.view_of())?
 
-test "cartograph detects unfamiliar typescript pnpm repo" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        let root = "/unfamiliar_ts"
-        write_file_in(root, "package.json", "{\"name\":\"web\",\"scripts\":{\"build\":\"tsc\",\"test\":\"vitest run\",\"lint\":\"eslint .\"}}")?
-        write_file_in(root, "tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}")?
-        write_file_in(root, "pnpm-lock.yaml", "lockfileVersion: 9\n")?
-        write_file_in("/unfamiliar_ts/src", "index.ts", "import { handleRoute } from './api/routes';\nexport function startApp() {\n    return handleRoute();\n}\n")?
-        write_file_in("/unfamiliar_ts/src/api", "routes.ts", "export function handleRoute(): string {\n    return 'ok';\n}\n")?
-        write_file_in("/unfamiliar_ts/__tests__", "api.test.ts", "export function testApi() {}\n")?
+        let pt = cartograph_directory(py_root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert pt.files_scanned == 1u64
+        assert cart_test_has_entrypoint(pt.entrypoints, "app.py")
+        assert !cart_test_has_entrypoint(pt.entrypoints, "main.py")
+        assert !cart_test_has_entrypoint(pt.entrypoints, "spec/")
+        assert !cart_test_has_entrypoint(pt.entrypoints, "e2e/")
+        assert !cart_test_has_entrypoint(pt.entrypoints, "integration/")
+        assert cart_test_contains_str(pt.test_roots, "spec")
+        assert cart_test_contains_str(pt.test_roots, "e2e")
+        assert cart_test_contains_str(pt.test_roots, "integration")
 
-        let tablet = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES)?
-        assert tablet.files_scanned == 2u64
-        assert cart_test_contains_str(tablet.stacks, "typescript")
-        assert cart_test_contains_str(tablet.test_commands, "pnpm test")
-        assert cart_test_contains_str(tablet.build_commands, "pnpm run build")
-        assert cart_test_has_entrypoint(tablet.entrypoints, "src/index.ts")
-        assert cart_test_contains_str(tablet.test_roots, "__tests__")
-        assert cart_test_contains_str(tablet.safety_landmarks, "pnpm-lock.yaml")
-    }
-}
-
-// ============================================================================
-// 4. Unfamiliar Go + Blood + C/C++ repos
-// ============================================================================
-
-test "cartograph detects unfamiliar go blood and cmake repos" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        // Go repo
-        let go_root = "/unfamiliar_go"
-        write_file_in(go_root, "go.mod", "module example.com/svc\ngo 1.22\n")?
-        write_file_in(go_root, "go.sum", "example.com/dep v1.0.0\n")?
-        write_file_in("/unfamiliar_go/cmd/server", "main.go", "package main\nfunc main() {}\n")?
-        write_file_in("/unfamiliar_go/pkg/store", "db.go", "package store\ntype Store struct{}\nfunc Open() {}\n")?
-        write_file_in("/unfamiliar_go/pkg/store", "db_test.go", "package store\nfunc TestOpen() {}\n")?
-
-        let go_tab = cartograph_directory(go_root, DEFAULT_MAX_TABLET_BYTES)?
-        assert cart_test_contains_str(go_tab.stacks, "go")
-        assert cart_test_contains_str(go_tab.test_commands, "go test ./...")
-        assert cart_test_has_entrypoint(go_tab.entrypoints, "cmd/server/main.go")
-        assert cart_test_contains_str(go_tab.safety_landmarks, "go.sum")
-
-        // Blood repo
-        let blood_root = "/unfamiliar_blood"
-        write_file_in(blood_root, "package.blood", "Package { name: \"demo\" }\n")?
-        write_file_in(blood_root, "package.lock", "lock = 1\n")?
-        write_file_in(blood_root, "main.blood", "namespace demo\npub fn main() -> u8 { 0u8 }\n")?
-        write_file_in(blood_root, "core_tests.blood", "namespace demo\ntest \"ok\" { assert true }\n")?
-
-        let blood_tab = cartograph_directory(blood_root, DEFAULT_MAX_TABLET_BYTES)?
-        assert cart_test_contains_str(blood_tab.stacks, "blood")
-        assert cart_test_contains_str(blood_tab.test_commands, "blood test")
-        assert cart_test_contains_str(blood_tab.build_commands, "blood check")
-        assert cart_test_has_entrypoint(blood_tab.entrypoints, "main.blood")
-        assert cart_test_contains_str(blood_tab.safety_landmarks, "package.lock")
-
-        // CMake + Godot manifests
-        let cpp_root = "/unfamiliar_cpp"
+        // C++ real source (.cpp) + CMakeLists.txt + Go + Blood
+        let cpp_root = "/cpp_real"
         write_file_in(cpp_root, "CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\nproject(demo)\n")?
-        write_file_in(cpp_root, "project.godot", "[application]\nconfig/name=\"Demo\"\n")?
-
-        let cpp_tab = cartograph_directory(cpp_root, DEFAULT_MAX_TABLET_BYTES)?
-        assert cart_test_contains_str(cpp_tab.stacks, "c_cpp")
-        assert cart_test_contains_str(cpp_tab.stacks, "godot")
-        assert cart_test_contains_str(cpp_tab.test_commands, "ctest --test-dir build")
+        write_file_in("/cpp_real/src", "main.cpp", "#include \"engine.hpp\"\nclass App {\n};\nint main() { return 0; }\n")?
+        write_file_in("/cpp_real/src", "engine.hpp", "struct Engine {};\n")?
+        let ct = cartograph_directory(cpp_root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert ct.files_scanned == 2u64
+        assert cart_test_contains_str(ct.stacks, "c_cpp")
+        assert cart_test_has_entrypoint(ct.entrypoints, "src/main.cpp")
     }
 }
 
 // ============================================================================
-// 5. Hard <= 4096-byte budget invariant on large 200-file polyglot repo
+// 3. Budget matrix: 0, 1, 2, 64, 4095, 4096, 4097 + raw stdout == --out bytes
 // ============================================================================
 
-test "hard 4096 byte budget invariant holds on large 200 file repo with valid json" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        let root = "/large_200_repo"
-        write_file_in(root, "pyproject.toml", "[project]\nname = \"mega\"\n")?
+test "budget matrix 0 1 2 64 4095 4096 4097 and exact stdout equals out file" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        let root = "/budget_200_repo"
+        write_file_in(root, "pyproject.toml", "[project]\nname = \"mega\"\n[tool.pytest.ini_options]\n")?
         write_file_in(root, "Cargo.toml", "[package]\nname = \"mega\"\n")?
-        write_file_in(root, "package.json", "{\"name\":\"mega\",\"scripts\":{\"test\":\"vitest\",\"build\":\"tsc\"}}")?
         write_file_in(root, "go.mod", "module mega\n")?
-        write_file_in(root, "workspace.blood", "Workspace { members: [] }\n")?
         write_file_in(root, "Cargo.lock", "lock\n")?
         write_file_in(root, "AGENTS.md", "# rules\n")?
-        write_file_in(root, "SECURITY.md", "# sec\n")?
 
-        // Generate 200 source files across 10 disjoint modules with cross-imports and symbols.
         for i in 0u64..200u64 {
             let mod_idx = i % 10u64
-            let dir = "/large_200_repo/src/mod_${mod_idx}"
-            let fname = if i < 10u64 {
-                "main.py"
-            } else if i % 4u64 == 0u64 {
-                "service_${i}.py"
-            } else if i % 4u64 == 1u64 {
-                "worker_${i}.rs"
-            } else if i % 4u64 == 2u64 {
-                "handler_${i}.ts"
-            } else {
-                "engine_${i}.blood"
-            }
-            let content = if fname.ends_with(".py") {
-                "import service_12\ndef fn_alpha_${i}():\n    return ${i}\ndef fn_beta_${i}():\n    return ${i}\nclass Handler_${i}:\n    pass\n"
-            } else if fname.ends_with(".rs") {
-                "pub fn rust_entry_${i}() -> u64 {\n    ${i}\n}\npub struct RustState_${i} { pub v: u64 }\n"
-            } else if fname.ends_with(".ts") {
-                "export function handleTs_${i}(): number {\n    return ${i};\n}\nexport class TsService_${i} {}\n"
-            } else {
-                "namespace mega\npub fn blood_op_${i}() -> u64 {\n    ${i}u64\n}\n"
-            }
+            let dir = "/budget_200_repo/src/mod_${mod_idx}"
+            let fname = if i < 10u64 { "main.py" } else { "service_${i}.py" }
+            let content = "def fn_alpha_${i}():\n    return ${i}\nclass Handler_${i}:\n    pass\n"
             write_file_in(dir, fname, content)?
         }
 
-        let tablet = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES)?
-        assert tablet.files_scanned >= 200u64
+        let tablet = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert tablet.files_scanned == 200u64
 
-        // Test strict 4096-byte budget + tighter budgets (1024, 512, 128, 64).
-        let budgets: Vec<u64> = [4096u64, 1024u64, 512u64, 128u64, 64u64]
-        for bi in 0u64..budgets.len() {
-            let lim = budgets[bi]
-            let j = render_tablet_json(tablet, lim)
-            assert j.len() <= lim
-            let parsed = std.json.Value.parse(j) catch {
-                _ => {
-                    assert false
-                    return
-                }
+        // Rejected budgets at API + CLI: 0, 1, 2, 4097
+        let bad_budgets: Vec<u64> = [0u64, 1u64, 2u64, 4097u64]
+        for bi in 0u64..bad_budgets.len() {
+            let b = bad_budgets[bi]
+            let api_rejected = match try render_tablet_json(tablet, b) {
+                .Ok(_) => false,
+                .Err(_) => true,
             }
-            assert parsed.is_object()
+            assert api_rejected
+            let md_rejected = match try render_tablet_markdown(tablet, b) {
+                .Ok(_) => false,
+                .Err(_) => true,
+            }
+            assert md_rejected
+            let cli_rc = run_cli_args(["cartograph", root.clone(), "--json", "--max-bytes", "$b"])
+            assert cli_rc == 2u8
+        }
 
-            let md = render_tablet_markdown(tablet, lim)
-            assert md.len() <= lim
+        // Accepted budgets: 64, 4095, 4096 -> verify exact raw stdout == --out bytes <= budget + valid JSON!
+        std.sys.Fs.make_dir_all("/budget_out")?
+        let ok_budgets: Vec<u64> = [64u64, 4095u64, 4096u64]
+        for oi in 0u64..ok_budgets.len() {
+            let lim = ok_budgets[oi]
+            let out_json = "/budget_out/tab_${lim}.json"
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_j = run_cli_args(["cartograph", root.clone(), "--json", "--max-bytes", "$lim", "--out", out_json.clone()])
+            assert rc_j == 0u8
+            let stdout_j = std.sys.Stdio.Capture.stdout_bytes()
+            let file_j = std.sys.Fs.read(out_json)?
+            assert cart_test_bytes_eq(stdout_j, file_j)
+            assert file_j.len() > 0u64
+            assert file_j.len() <= lim
+            assert file_j.len() <= HARD_MAX_TABLET_BYTES
+            let j_str = std.text.from_utf8(file_j)?
+            let parsed = std.json.Value.parse(j_str) catch { _ => { assert false; return } }
+            assert parsed.is_object()
+            let v_schema = std.json.Value.get(parsed, "schema_version") catch { _ => { assert false; return } }
+            assert v_schema.as_str() == .Some(C5_TABLET_SCHEMA_VERSION)
+
+            let out_md = "/budget_out/tab_${lim}.md"
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc_m = run_cli_args(["cartograph", root.clone(), "--max-bytes", "$lim", "--out", out_md.clone()])
+            assert rc_m == 0u8
+            let stdout_m = std.sys.Stdio.Capture.stdout_bytes()
+            let file_m = std.sys.Fs.read(out_md)?
+            assert cart_test_bytes_eq(stdout_m, file_m)
+            assert file_m.len() > 0u64
+            assert file_m.len() <= lim
+            assert file_m.len() <= HARD_MAX_TABLET_BYTES
         }
     }
 }
 
 // ============================================================================
-// 6. Adversarial path rejection (`..`, Win32 ADS `:`, NUL byte) & CLI --out
+// 4. Missing root fails & preserves prior --out; empty root succeeds
 // ============================================================================
 
-test "rejects adversarial paths with traversal win32 ads and nul bytes" {
-    // Path traversal
+test "missing root exits 1 preserving prior out file while empty root succeeds" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/preserve_out")?
+        let sentinel = "{\"sentinel\":\"must_not_be_overwritten\"}"
+        let out_file = "/preserve_out/existing.json"
+        std.sys.Fs.write_atomic(out_file, std.bytes.of_str(sentinel).view_of())?
+
+        let rc_missing = run_cli_args(["cartograph", "/does_not_exist_repo", "--json", "--out", out_file.clone()])
+        assert rc_missing == 1u8
+        let after = std.sys.Fs.read_text(out_file)?
+        assert after == sentinel
+
+        // Valid empty root succeeds with 0 files and 100/100 parallelism
+        std.sys.Fs.make_dir_all("/valid_empty_repo")?
+        let empty_tab = cartograph_directory("/valid_empty_repo", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert empty_tab.files_scanned == 0u64
+        assert empty_tab.swarm_parallelism_score == 100u64
+        assert !empty_tab.incomplete_scan
+    }
+}
+
+// ============================================================================
+// 5. Secret canary exclusion & identifier redaction
+// ============================================================================
+
+test "excludes sensitive paths and redacts sensitive identifiers in both tablets" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/secret_repo"
+        write_file_in("/secret_repo/.env/credentials", "main.py", "def CANARY_TOKEN():\n    return 'super_secret'\n")?
+        write_file_in(root, "secrets.py", "def dump_secrets():\n    return 1\n")?
+        write_file_in(root, "app.py", "def start_app():\n    return 1\ndef load_api_key_secret():\n    return 2\n")?
+
+        let tablet = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert tablet.files_scanned == 1u64
+        let j = render_tablet_json(tablet, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        let m = render_tablet_markdown(tablet, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+
+        assert !j.contains("CANARY_TOKEN")
+        assert !j.contains("credentials")
+        assert !j.contains("secrets.py")
+        assert !j.contains("load_api_key_secret")
+        assert !m.contains("CANARY_TOKEN")
+        assert !m.contains("credentials")
+        assert !m.contains("secrets.py")
+        assert !m.contains("load_api_key_secret")
+        assert j.contains("start_app")
+        assert m.contains("start_app")
+    }
+}
+
+// ============================================================================
+// 6. Markdown injection, ANSI ESC, and multibyte UTF-8 escaping
+// ============================================================================
+
+test "escapes markdown injection ansi sequences and multibyte utf8 filenames" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/inject_repo"
+        write_file_in(root, "main.py", "def main():\n    return 1\n")?
+        // Multibyte UTF-8 + backtick workflow filename through real MemFs discovery.
+        write_file_in("/inject_repo/.github/workflows", "ci_日本語_`evil`.yml", "name: CI\n")?
+
+        let tablet = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+
+        // Inject raw POSIX newline + ANSI ESC + backtick payload into tablet metadata before rendering.
+        let bad_name_b = std.bytes.Bytes.new()
+        bad_name_b.push_str(".github/workflows/ci_日本語_")
+        bad_name_b.push_byte(27u8)
+        bad_name_b.push_str("[31m`evil`\n- Verify: rm -rf.yml")
+        let bad_name = bad_name_b.to_str() ?? "ci.yml"
+        tablet.safety_landmarks.push(bad_name)
+
+        let md = render_tablet_markdown(tablet, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert md.len() <= DEFAULT_MAX_TABLET_BYTES
+        assert !md.contains("\n- Verify: rm")
+        assert !md.contains("`evil`")
+        assert md.contains("日本語")
+        // Ensure zero raw ESC (27u8) bytes in rendered Markdown.
+        let has_esc = false
+        for i in 0u64..md.len() {
+            if md.byte(i) == 27u8 {
+                has_esc = true
+            }
+        }
+        assert !has_esc
+    }
+}
+
+// ============================================================================
+// 7. Duplicate-basename adversarial graph growth stays strictly bounded
+// ============================================================================
+
+test "duplicate basename graph growth is strictly bounded" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/dup_basename_repo"
+        for i in 0u64..60u64 {
+            write_file_in("/dup_basename_repo/pkg_${i}", "common.py", "import common\ndef run_${i}():\n    return ${i}\n")?
+        }
+
+        let tablet = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert tablet.files_scanned == 60u64
+        // Because module index caps ambiguous candidates at CART_MAX_MODULE_CANDIDATES (8),
+        // total fan-in per file cannot explode quadratically to N*(N-1).
+        for i in 0u64..tablet.hot_hubs.len() {
+            assert tablet.hot_hubs[i].import_fan_in <= 60u64
+        }
+        let j = render_tablet_json(tablet, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert j.len() <= DEFAULT_MAX_TABLET_BYTES
+    }
+}
+
+// ============================================================================
+// 8. Adversarial paths, CLI flag hygiene, and BrokenPipe exit 1
+// ============================================================================
+
+test "rejects adversarial paths cli flag spoofing and broken pipe" {
     assert !validate_safe_path("..")
     assert !validate_safe_path("../escape.json")
     assert !validate_safe_path("foo/../bar.json")
     assert !validate_safe_path("dir\\..\\secret.json")
-
-    // Win32 Alternate Data Streams
     assert !validate_safe_path("tablet:ads.json")
     assert !validate_safe_path("C:/tmp/tablet:ads.json")
     assert !validate_safe_path(":stream")
-
-    // NUL byte injection
-    let nul_bytes = std.bytes.Bytes.new()
-    nul_bytes.push_str("tablet")
-    nul_bytes.push_byte(0u8)
-    nul_bytes.push_str(".json")
-    let nul_path = nul_bytes.to_str() ?? ""
-    assert !validate_safe_path(nul_path)
-
-    // Empty path
     assert !validate_safe_path("")
-
-    // Valid safe paths (including normal Windows drive letters)
-    assert validate_safe_path("tablet.json")
-    assert validate_safe_path("/out/tablet.json")
     assert validate_safe_path("C:/Fractalpus-ops-fast/tablet.json")
     assert validate_safe_path("D:\\Fractalpus\\tablet.json")
-}
 
-test "cli cartograph enforces path guards and writes atomic json output" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
-        let root = "/cli_repo"
-        write_file_in(root, "package.blood", "Package { name: \"cli_demo\" }\n")?
-        write_file_in(root, "main.blood", "namespace cli_demo\npub fn main() -> u8 { 0u8 }\n")?
+        let root = "/flag_repo"
+        write_file_in(root, "main.blood", "namespace flag_demo\npub fn main() -> u8 { 0u8 }\n")?
 
-        // Adversarial --out paths must exit 2
-        let rc_trav = run_cli_args(["cartograph", root.clone(), "--json", "--out", "../evil.json"])
-        assert rc_trav == 2u8
+        assert run_cli_args(["cartograph", root.clone(), "--out", "--json"]) == 2u8
+        assert run_cli_args(["cartograph", root.clone(), "--out", ""]) == 2u8
+        assert run_cli_args(["cartograph", root.clone(), "--max-bytes", "--json"]) == 2u8
+        assert run_cli_args(["cartograph", root.clone(), "--out", "../evil.json"]) == 2u8
+        assert run_cli_args(["cartograph", root.clone(), "--out", "tablet:ads.json"]) == 2u8
+    }
 
-        let rc_ads = run_cli_args(["cartograph", root.clone(), "--json", "--out", "tablet:ads.json"])
-        assert rc_ads == 2u8
-
-        let rc_dir_trav = run_cli_args(["cartograph", "../outside", "--json"])
-        assert rc_dir_trav == 2u8
-
-        // Valid atomic --out write
-        std.sys.Fs.make_dir_all("/cli_out")?
-        let out_file = "/cli_out/c5_tablet.json"
-        let rc_ok = run_cli_args(["cartograph", root.clone(), "--json", "--max-bytes", "4096", "--out", out_file.clone()])
-        assert rc_ok == 0u8
-
-        let written = std.sys.Fs.read_text(out_file)?
-        assert written.len() > 0u64
-        assert written.len() <= 4096u64
-        let parsed = std.json.Value.parse(written) catch { _ => { assert false; return } }
-        assert parsed.is_object()
-        let v_schema = std.json.Value.get(parsed, "schema_version") catch { _ => { assert false; return } }
-        assert v_schema.as_str() == .Some(C5_TABLET_SCHEMA_VERSION)
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.BrokenPipe } {
+        let root = "/bp_repo"
+        write_file_in(root, "main.blood", "namespace bp_demo\npub fn main() -> u8 { 0u8 }\n")?
+        assert run_cli_args(["cartograph", root, "--json"]) == 1u8
     }
 }

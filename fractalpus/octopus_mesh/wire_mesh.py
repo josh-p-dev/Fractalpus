@@ -1,0 +1,603 @@
+"""Octopus Mesh wire protocol, fleet bridge, and GitHub Actions dispatch layer.
+
+Pure stdlib wrapper over existing Fractalpus organs:
+- ``fractalpus.wire_protocol`` (Gen-3 ``!FWP3`` encode/validate/decode roundtrip)
+- ``fractalpus.wire_fleet_bridge`` (Gen-3/4 shadow observation & standing rules)
+- ``fractalpus.bridges.gh_actions_bridge`` (workflow generation, validation, writing)
+- ``fractalpus.capability_discovery`` (1-to-1 organ lifecycle ledger receipts)
+
+All public functions are typed, JSON-safe, fail-closed, and free of global or cwd
+mutation. Passing ``repo_root=None`` guarantees zero ``.ops/`` filesystem writes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import asdict, is_dataclass
+from pathlib import Path
+from typing import Any
+import uuid
+
+from fractalpus.bridges.gh_actions_bridge import (
+    WorkflowGenConfig,
+    generate_gh_actions_workflow,
+    validate_workflow_yaml,
+    write_gh_actions_workflow,
+)
+from fractalpus.capability_discovery import record_capability_event
+from fractalpus.wire_fleet_bridge import (
+    ShadowTraceRecord,
+    default_federation_standing_rules,
+    default_fleet_bridge,
+)
+from fractalpus.wire_protocol import (
+    DecodedFrame,
+    EvidenceGraph,
+    ValidationResult,
+    WireProtocolError,
+    decode_delta_ref,
+    encode_delta_ref,
+    validate_wire_message,
+)
+
+_WORKFLOW_CONFIG_FIELDS = (
+    "python_version",
+    "stacks",
+    "enable_self_heal",
+    "fail_on_warn",
+    "install_spec",
+    "workflow_name",
+    "verify_proof_capsules",
+)
+
+
+def _to_json_safe(value: Any) -> Any:
+    """Recursively convert values into strictly JSON-serializable primitives."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(k): _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_to_json_safe(item) for item in value]
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        return _to_json_safe(value.to_dict())
+    if is_dataclass(value) and not isinstance(value, type):
+        return _to_json_safe(asdict(value))
+    return str(value)
+
+
+def _extract_state_delta(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract a state delta dict from common keys with an empty dict fallback."""
+    for key in ("state_delta", "delta", "state", "payload"):
+        candidate = mapping.get(key)
+        if isinstance(candidate, dict):
+            return dict(candidate)
+    return {}
+
+
+def _extract_msg_type(mapping: Mapping[str, Any], default: str = "WIRE_EVENT") -> str:
+    raw = mapping.get("msg_type", default)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().upper()
+    return default
+
+
+def _extract_entity_id(mapping: Mapping[str, Any], default: str = "mesh:event") -> str:
+    raw = mapping.get("entity_id") or mapping.get("target") or default
+    text = str(raw).strip()
+    return text if text else default
+
+
+def _validation_to_dict(result: ValidationResult) -> dict[str, Any]:
+    return {
+        "valid": bool(result.valid),
+        "register": result.register,
+        "errors": list(result.errors),
+        "warnings": list(result.warnings),
+        "unregistered_tokens": list(result.unregistered_tokens),
+    }
+
+
+def _has_critical_spooky_alerts(trace: ShadowTraceRecord) -> bool:
+    """Return True if any spooky alert on a ShadowTraceRecord has CRITICAL severity."""
+    for alert in trace.spooky_alerts:
+        if not isinstance(alert, Mapping):
+            continue
+        data = alert.get("data")
+        severity = data.get("severity") if isinstance(data, Mapping) else alert.get("severity")
+        if str(severity or "").upper() == "CRITICAL":
+            return True
+    return False
+
+
+def _emit_organ_lifecycle(
+    repo_root: str | Path | None,
+    *,
+    capability_id: str,
+    execution_id: str,
+    succeeded: bool,
+    provenance: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Emit chained ``invoked -> executed -> effective`` ledger events for an organ.
+
+    When ``repo_root is None``, returns ``[]`` immediately with zero disk writes.
+    When ``succeeded`` is False, emits only ``invoked`` and never emits
+    ``executed`` or ``effective``.
+    """
+    if repo_root is None:
+        return []
+
+    safe_prov = _to_json_safe(provenance) if isinstance(provenance, Mapping) else {}
+    if not isinstance(safe_prov, dict):
+        safe_prov = {}
+
+    emitted: list[dict[str, Any]] = []
+    invoked = record_capability_event(
+        repo_root,
+        stage="invoked",
+        capability_id=capability_id,
+        execution_id=execution_id,
+        provenance=safe_prov,
+    )
+    emitted.append(_to_json_safe(invoked))
+
+    if not succeeded:
+        return emitted
+
+    invoked_id = invoked.get("event_id")
+    executed = record_capability_event(
+        repo_root,
+        stage="executed",
+        capability_id=capability_id,
+        execution_id=execution_id,
+        parent_event_id=str(invoked_id) if invoked_id is not None else None,
+        provenance=safe_prov,
+    )
+    emitted.append(_to_json_safe(executed))
+
+    executed_id = executed.get("event_id")
+    effective = record_capability_event(
+        repo_root,
+        stage="effective",
+        capability_id=capability_id,
+        execution_id=execution_id,
+        parent_event_id=str(executed_id) if executed_id is not None else None,
+        provenance=safe_prov,
+    )
+    emitted.append(_to_json_safe(effective))
+    return emitted
+
+
+def roundtrip_wire_frame(
+    payload: dict[str, Any],
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Encode (or validate caller-supplied) ``!FWP3`` wire frame and verify roundtrip."""
+    execution_id = f"wmesh_rt_{uuid.uuid4().hex[:12]}"
+    errors: list[str] = []
+
+    if not isinstance(payload, dict):
+        err = f"payload must be a dict, got {type(payload).__name__}"
+        errors.append(err)
+        ledger_events = _emit_organ_lifecycle(
+            repo_root,
+            capability_id="wire_protocol",
+            execution_id=f"{execution_id}_wire_protocol",
+            succeeded=False,
+            provenance={
+                "source": "octopus_mesh.wire_mesh.roundtrip_wire_frame",
+                "dispatch_execution_id": execution_id,
+                "error": err,
+            },
+        )
+        return {
+            "ok": False,
+            "execution_id": execution_id,
+            "wire_frame": None,
+            "decoded": None,
+            "roundtrip_verified": False,
+            "validation": {
+                "valid": False,
+                "register": "UNKNOWN",
+                "errors": list(errors),
+                "warnings": [],
+                "unregistered_tokens": [],
+            },
+            "errors": errors,
+            "organs_invoked": ["wire_protocol"],
+            "ledger_events": ledger_events,
+        }
+
+    msg_type = _extract_msg_type(payload)
+    entity_id = _extract_entity_id(payload)
+    state_delta = _extract_state_delta(payload)
+    raw_extra = payload.get("extra_delta")
+    extra_delta: dict[str, Any] | None = dict(raw_extra) if isinstance(raw_extra, dict) else None
+    explicit_wire_frame = "wire_frame" in payload and payload["wire_frame"] is not None
+
+    wire_frame: str | None = None
+    decoded_frame: DecodedFrame | None = None
+    validation_dict: dict[str, Any] = {
+        "valid": False,
+        "register": "UNKNOWN",
+        "errors": [],
+        "warnings": [],
+        "unregistered_tokens": [],
+    }
+    roundtrip_verified = False
+
+    graph = EvidenceGraph()
+    try:
+        graph.upsert(entity_id, state_delta)
+    except (ValueError, TypeError) as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+
+    if not errors:
+        if explicit_wire_frame:
+            candidate_frame = payload["wire_frame"]
+            if not isinstance(candidate_frame, str):
+                errors.append(f"wire_frame must be a str, got {type(candidate_frame).__name__}")
+                validation_dict = {
+                    "valid": False,
+                    "register": "UNKNOWN",
+                    "errors": list(errors),
+                    "warnings": [],
+                    "unregistered_tokens": [],
+                }
+            else:
+                wire_frame = candidate_frame
+                try:
+                    val_res = validate_wire_message(wire_frame, evidence_graph=graph)
+                    validation_dict = _validation_to_dict(val_res)
+                    if not val_res.valid:
+                        errors.extend(val_res.errors)
+                    decoded_frame = decode_delta_ref(wire_frame, graph)
+                except (WireProtocolError, ValueError, TypeError) as exc:
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    if err_msg not in errors:
+                        errors.append(err_msg)
+        else:
+            try:
+                wire_frame = encode_delta_ref(msg_type, entity_id, graph, extra_delta=extra_delta)
+                val_res = validate_wire_message(wire_frame, evidence_graph=graph)
+                validation_dict = _validation_to_dict(val_res)
+                if not val_res.valid:
+                    errors.extend(val_res.errors)
+                decoded_frame = decode_delta_ref(wire_frame, graph)
+            except (WireProtocolError, ValueError, TypeError) as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+
+    if decoded_frame is not None and bool(validation_dict.get("valid", False)):
+        decoded_state = decoded_frame.payload.get("state")
+        if isinstance(decoded_state, dict):
+            expected_state = dict(state_delta)
+            if extra_delta:
+                expected_state.update(extra_delta)
+            state_ok = all(
+                k in decoded_state and decoded_state[k] == v for k, v in expected_state.items()
+            )
+            extra_ok = True
+            if extra_delta:
+                inline = decoded_frame.payload.get("inline_delta")
+                extra_ok = isinstance(inline, dict) and all(
+                    k in inline and inline[k] == v for k, v in extra_delta.items()
+                )
+            if not state_ok:
+                errors.append("Decoded !FWP3 state does not match input state_delta")
+            if not extra_ok:
+                errors.append("Decoded !FWP3 inline_delta does not match input extra_delta")
+            roundtrip_verified = state_ok and extra_ok and len(errors) == 0
+        else:
+            errors.append("Decoded !FWP3 payload missing state mapping")
+
+    ok = bool(roundtrip_verified and len(errors) == 0)
+    ledger_events = _emit_organ_lifecycle(
+        repo_root,
+        capability_id="wire_protocol",
+        execution_id=f"{execution_id}_wire_protocol",
+        succeeded=(ok and roundtrip_verified),
+        provenance={
+            "source": "octopus_mesh.wire_mesh.roundtrip_wire_frame",
+            "dispatch_execution_id": execution_id,
+            "msg_type": msg_type,
+            "entity_id": entity_id,
+            "explicit_wire_frame": explicit_wire_frame,
+            "roundtrip_verified": roundtrip_verified,
+        },
+    )
+
+    return _to_json_safe(
+        {
+            "ok": ok,
+            "execution_id": execution_id,
+            "wire_frame": wire_frame,
+            "decoded": decoded_frame.to_dict() if decoded_frame is not None else None,
+            "roundtrip_verified": roundtrip_verified,
+            "validation": validation_dict,
+            "errors": errors,
+            "organs_invoked": ["wire_protocol"],
+            "ledger_events": ledger_events,
+        }
+    )
+
+
+def _build_workflow_config(ci_event: Mapping[str, Any]) -> WorkflowGenConfig:
+    """Construct a WorkflowGenConfig using only known fields."""
+    merged: dict[str, Any] = {}
+    nested = ci_event.get("config")
+    if isinstance(nested, Mapping):
+        for key in _WORKFLOW_CONFIG_FIELDS:
+            if key in nested:
+                merged[key] = nested[key]
+    for key in _WORKFLOW_CONFIG_FIELDS:
+        if key in ci_event:
+            merged[key] = ci_event[key]
+
+    if "stacks" in merged:
+        raw_stacks = merged["stacks"]
+        if isinstance(raw_stacks, list):
+            merged["stacks"] = tuple(str(s) for s in raw_stacks)
+        elif isinstance(raw_stacks, tuple):
+            merged["stacks"] = tuple(str(s) for s in raw_stacks)
+        else:
+            raise TypeError(f"stacks must be a list or tuple, got {type(raw_stacks).__name__}")
+
+    return WorkflowGenConfig(**merged)
+
+
+def bridge_ci_event(
+    ci_event: dict[str, Any],
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Generate, validate, and optionally write a GitHub Actions guard workflow."""
+    execution_id = f"wmesh_ci_{uuid.uuid4().hex[:12]}"
+    errors: list[str] = []
+    action = "validate_workflow"
+    workflow_yaml: str | None = None
+    validation: dict[str, Any] = {"valid": False, "errors": []}
+    written_result: dict[str, Any] | None = None
+    ok = False
+
+    if not isinstance(ci_event, dict):
+        errors.append(f"ci_event must be a dict, got {type(ci_event).__name__}")
+        validation = {"valid": False, "errors": list(errors)}
+        ledger_events = _emit_organ_lifecycle(
+            repo_root,
+            capability_id="bridges.gh_actions_bridge",
+            execution_id=f"{execution_id}_gh_actions_bridge",
+            succeeded=False,
+            provenance={
+                "source": "octopus_mesh.wire_mesh.bridge_ci_event",
+                "dispatch_execution_id": execution_id,
+                "action": action,
+                "error": errors[0],
+            },
+        )
+        return {
+            "ok": False,
+            "execution_id": execution_id,
+            "action": action,
+            "workflow_yaml": None,
+            "validation": validation,
+            "written_result": None,
+            "errors": errors,
+            "organs_invoked": ["bridges.gh_actions_bridge"],
+            "ledger_events": ledger_events,
+        }
+
+    wants_write = bool(ci_event.get("write")) and repo_root is not None
+    has_raw_yaml = "workflow_yaml" in ci_event and ci_event["workflow_yaml"] is not None
+
+    if has_raw_yaml:
+        action = "validate_workflow"
+        raw_yaml = ci_event["workflow_yaml"]
+        if not isinstance(raw_yaml, str):
+            errors.append(f"workflow_yaml must be a str, got {type(raw_yaml).__name__}")
+            validation = {"valid": False, "errors": list(errors)}
+        else:
+            workflow_yaml = raw_yaml
+            validation = _to_json_safe(validate_workflow_yaml(workflow_yaml))
+            if not validation.get("valid", False):
+                errors.extend(str(e) for e in validation.get("errors", []))
+            if wants_write:
+                errors.append(
+                    "Refusing to write caller-supplied raw workflow_yaml; "
+                    "omit workflow_yaml and supply WorkflowGenConfig fields instead."
+                )
+            ok = bool(validation.get("valid", False)) and len(errors) == 0
+    else:
+        action = "write_workflow" if wants_write else "generate_workflow"
+        cfg: WorkflowGenConfig | None = None
+        try:
+            cfg = _build_workflow_config(ci_event)
+            workflow_yaml = generate_gh_actions_workflow(cfg)
+            validation = _to_json_safe(validate_workflow_yaml(workflow_yaml))
+            if not validation.get("valid", False):
+                errors.extend(str(e) for e in validation.get("errors", []))
+            ok = bool(validation.get("valid", False)) and len(errors) == 0
+        except (ValueError, TypeError) as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+            validation = {"valid": False, "errors": list(errors)}
+            ok = False
+
+        if ok and wants_write and cfg is not None and repo_root is not None:
+            try:
+                written_result = _to_json_safe(
+                    write_gh_actions_workflow(
+                        repo_root,
+                        out_path=ci_event.get("out_path"),
+                        config=cfg,
+                    )
+                )
+            except (ValueError, TypeError, OSError) as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+                written_result = None
+                ok = False
+
+    ledger_events = _emit_organ_lifecycle(
+        repo_root,
+        capability_id="bridges.gh_actions_bridge",
+        execution_id=f"{execution_id}_gh_actions_bridge",
+        succeeded=ok,
+        provenance={
+            "source": "octopus_mesh.wire_mesh.bridge_ci_event",
+            "dispatch_execution_id": execution_id,
+            "action": action,
+            "written": bool(written_result and written_result.get("written")),
+            "valid": bool(validation.get("valid", False)),
+        },
+    )
+
+    return _to_json_safe(
+        {
+            "ok": ok,
+            "execution_id": execution_id,
+            "action": action,
+            "workflow_yaml": workflow_yaml,
+            "validation": validation,
+            "written_result": written_result,
+            "errors": errors,
+            "organs_invoked": ["bridges.gh_actions_bridge"],
+            "ledger_events": ledger_events,
+        }
+    )
+
+
+def dispatch_wire_frame(
+    event_spec: dict[str, Any],
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Dispatch a wire event across ``wire_protocol``, ``wire_fleet_bridge``, and optional GH bridge."""
+    execution_id = f"wmesh_{uuid.uuid4().hex[:12]}"
+
+    if not isinstance(event_spec, dict):
+        return {
+            "ok": False,
+            "execution_id": execution_id,
+            "wire_frame": None,
+            "decoded": None,
+            "roundtrip_verified": False,
+            "fleet_bridge_result": None,
+            "gh_bridge_result": None,
+            "organs_invoked": [],
+            "ledger_events": [],
+            "errors": [f"event_spec must be a dict, got {type(event_spec).__name__}"],
+        }
+
+    msg_type = _extract_msg_type(event_spec)
+    entity_id = _extract_entity_id(event_spec)
+    state_delta = _extract_state_delta(event_spec)
+    raw_extra = event_spec.get("extra_delta")
+    extra_delta: dict[str, Any] | None = dict(raw_extra) if isinstance(raw_extra, dict) else None
+    prose_text = str(event_spec.get("prose_text", "") or "")
+    raw_expected_action = event_spec.get("expected_action")
+    expected_action = str(raw_expected_action) if raw_expected_action is not None else None
+    event_eliminable = bool(event_spec.get("event_eliminable", True))
+
+    organs_invoked: list[str] = []
+    ledger_events: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    # 1. wire_protocol roundtrip
+    rt_payload: dict[str, Any] = {
+        "msg_type": msg_type,
+        "entity_id": entity_id,
+        "state_delta": state_delta,
+    }
+    if extra_delta is not None:
+        rt_payload["extra_delta"] = extra_delta
+    if "wire_frame" in event_spec and event_spec["wire_frame"] is not None:
+        rt_payload["wire_frame"] = event_spec["wire_frame"]
+
+    rt_res = roundtrip_wire_frame(rt_payload, repo_root=repo_root)
+    rt_ok = bool(rt_res.get("ok", False))
+    organs_invoked.extend(rt_res.get("organs_invoked", []))
+    ledger_events.extend(rt_res.get("ledger_events", []))
+    errors.extend(rt_res.get("errors", []))
+
+    # 2. wire_fleet_bridge shadow observation
+    telemetry_path = (
+        Path(repo_root) / ".ops" / "wire_shadow_telemetry.jsonl"
+        if repo_root is not None
+        else None
+    )
+    bridge = default_fleet_bridge(telemetry_path=telemetry_path)
+    if entity_id.startswith("repo:"):
+        for rule in default_federation_standing_rules():
+            bridge.subscribe_rule(rule)
+
+    trace = bridge.shadow_observe(
+        msg_type,
+        entity_id,
+        state_delta,
+        prose_text=prose_text,
+        expected_action=expected_action,
+        event_eliminable=event_eliminable,
+        write_telemetry=(repo_root is not None),
+    )
+    critical_alert = _has_critical_spooky_alerts(trace)
+    fleet_ok = (trace.error is None) and bool(trace.roundtrip_ok) and not critical_alert
+    if not fleet_ok:
+        if trace.error is not None:
+            errors.append(f"wire_fleet_bridge error: {trace.error}")
+        elif critical_alert:
+            errors.append("wire_fleet_bridge emitted CRITICAL spooky alert")
+        elif not trace.roundtrip_ok:
+            errors.append("wire_fleet_bridge roundtrip_ok is False")
+
+    organs_invoked.append("wire_fleet_bridge")
+    fleet_events = _emit_organ_lifecycle(
+        repo_root,
+        capability_id="wire_fleet_bridge",
+        execution_id=f"{execution_id}_wire_fleet_bridge",
+        succeeded=fleet_ok,
+        provenance={
+            "source": "octopus_mesh.wire_mesh.dispatch_wire_frame",
+            "dispatch_execution_id": execution_id,
+            "trace_id": trace.trace_id,
+            "msg_type": msg_type,
+            "entity_id": entity_id,
+            "register_used": trace.register_used,
+            "roundtrip_ok": bool(trace.roundtrip_ok),
+            "critical_spooky_alert": critical_alert,
+        },
+    )
+    ledger_events.extend(fleet_events)
+
+    # 3. Optional bridges.gh_actions_bridge dispatch
+    ci_payload: dict[str, Any] | None = None
+    for key in ("ci_event", "gh_actions", "github_actions"):
+        candidate = event_spec.get(key)
+        if isinstance(candidate, dict):
+            ci_payload = candidate
+            break
+    if ci_payload is None and event_spec.get("bridge") == "gh_actions":
+        ci_payload = {}
+
+    gh_called = ci_payload is not None
+    gh_ok = True
+    gh_bridge_result: dict[str, Any] | None = None
+    if ci_payload is not None:
+        gh_bridge_result = bridge_ci_event(ci_payload, repo_root=repo_root)
+        gh_ok = bool(gh_bridge_result.get("ok", False))
+        organs_invoked.extend(gh_bridge_result.get("organs_invoked", []))
+        ledger_events.extend(gh_bridge_result.get("ledger_events", []))
+        errors.extend(gh_bridge_result.get("errors", []))
+
+    ok = bool(rt_ok and fleet_ok and (gh_ok if gh_called else True))
+    return _to_json_safe(
+        {
+            "ok": ok,
+            "execution_id": execution_id,
+            "wire_frame": rt_res.get("wire_frame"),
+            "decoded": rt_res.get("decoded"),
+            "roundtrip_verified": bool(rt_res.get("roundtrip_verified", False)),
+            "fleet_bridge_result": trace.to_dict(),
+            "gh_bridge_result": gh_bridge_result,
+            "organs_invoked": organs_invoked,
+            "ledger_events": ledger_events,
+            "errors": errors,
+        }
+    )

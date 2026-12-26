@@ -121,18 +121,22 @@ def test_session_start_turn0_epistemic_hint_silent_when_clean_and_fast(
 
 def test_session_start_does_not_wait_for_slow_radar(tmp_path: Path, monkeypatch) -> None:
     ss = _load_session_start_module()
+    ops = _init_minimal_ops_workspace(tmp_path)
+    (ops / "capability_radar.jsonl").touch()
+    lane = {"lane_id": "slow", "open_domains": ["docs"]}
+    assert ss.build_epistemic_turn0_hint(tmp_path, lane_context=lane) == ""
     started = threading.Event()
     release = threading.Event()
 
-    def slow_reader(*args):
+    def slow_match(self, lane, *, reopen_registry):
         started.set()
         release.wait(0.1)
-        return "late ping"
+        return [SimpleNamespace(one_line_ping="late ping")], 100.0
 
-    monkeypatch.setattr(ss, "_collect_epistemic_hint", slow_reader)
+    monkeypatch.setattr(CapabilityRadar, "match_lane", slow_match)
     try:
         before = time.perf_counter()
-        hint = ss.build_epistemic_turn0_hint(tmp_path)
+        hint = ss.build_epistemic_turn0_hint(tmp_path, lane_context=lane)
         elapsed = time.perf_counter() - before
         assert started.is_set()
         assert hint == ""

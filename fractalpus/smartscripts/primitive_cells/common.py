@@ -8,15 +8,14 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import Any, Sequence
 
-if TYPE_CHECKING:
-    from .skill_models import (
-        CompiledSkillManifest,
-        SkillCondition,
-        VerificationReceipt,
-        WorkflowTrajectory,
-    )
+from .skill_models import (
+    CompiledSkillManifest,
+    SkillCondition,
+    VerificationReceipt,
+    WorkflowTrajectory,
+)
 
 VALID_PARAM_TYPES: frozenset[str] = frozenset({"str", "int", "float", "bool", "list", "dict"})
 VALID_OPERATORS: frozenset[str] = frozenset(

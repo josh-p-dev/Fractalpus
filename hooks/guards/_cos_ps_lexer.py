@@ -8,7 +8,7 @@ import re
 _COS_FRACTALPUS_SUBCMDS = (
     r"(?:board|bus|borax|status|version|models|config|metrics|vitals|train|doctor|"
     r"gear|ship|release|upgrade|install|init|capabilities|fleet|crosscheck|watch|top|"
-    r"peer-review|rsi|evolve|smartscripts|ss|script|architect|memory|hands)"
+    r"peer-review|rsi|evolve|smartscripts|script|architect|memory|hands)"
 )
 
 
@@ -68,8 +68,8 @@ _COS_OPS_CMD_RE = re.compile(
     rf"get-content|get-childitem|get-item|test-path|measure-object)(?:\s|$)|"
     rf"gh\s+(?:pr\s+(?:merge|view|checks|list)|issue|run|release)(?:\s|$)|"
     rf"git\s+{_GIT_GLOBAL_OPTS}(?:pull(?:\s+[^;&|]+)?\s+--ff-only|pull\s+--ff-only|tag|worktree\s+(?:remove|prune|list)|branch\s+-D|status|log|diff|show|rev-parse|add|commit|push)(?:\s|$)|"
-    rf"{_COS_FP_BIN}\s+{_COS_FRACTALPUS_SUBCMDS}(?:\s|$)|"
-    rf"{_COS_PY_BIN}\s+{_COS_PY_OPTS}(?:"
+    rf"(?:&\s*)?{_COS_FP_BIN}\s+{_COS_FRACTALPUS_SUBCMDS}(?:\s|$)|"
+    rf"(?:&\s*)?{_COS_PY_BIN}\s+{_COS_PY_OPTS}(?:"
     rf"-m\s+(?:pytest|scripts\.org_bus|fractalpus\.rsi\.immutable_rails|fractalpus(?:\.cli)?\s+{_COS_FRACTALPUS_SUBCMDS})"
     rf"|{_COS_PY_SCRIPT_ARG}"
     rf")(?:\s|$))",
@@ -250,7 +250,7 @@ def _has_cos_unsafe_syntax(text: str) -> bool:
 
 
 def _split_cos_segments(text: str) -> list[str] | None:
-    """Split command text at depth-0 `;`, `|`, `||`, `&&`, and newlines.
+    """Split command text at depth-0 semicolons, pipes, ampersands, and newlines.
 
     Respects quotes, escapes, PowerShell comments, and keeps `(...)` / `{...}`
     balanced and intact. Returns `None` on unbalanced quotes, parens, or braces.
@@ -354,10 +354,17 @@ def _split_cos_segments(text: str) -> list[str] | None:
                 _flush()
                 i += 2 if i + 1 < n and text[i + 1] == "|" else 1
                 continue
-            if ch == "&" and i + 1 < n and text[i + 1] == "&":
-                _flush()
-                i += 2
-                continue
+            if ch == "&":
+                # Keep a leading PowerShell call operator and stream merges
+                # (2>&1) attached to their command for validation.
+                if text.startswith("&&", i):
+                    _flush()
+                    i += 2
+                    continue
+                if buf and buf[-1] != ">" and "".join(buf).strip():
+                    _flush()
+                    i += 1
+                    continue
         buf.append(ch)
         i += 1
 

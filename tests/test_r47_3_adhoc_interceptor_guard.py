@@ -6,15 +6,18 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from fractalpus.smartscripts import adhoc_interceptor
 from fractalpus.smartscripts.adhoc_interceptor import (
     clear_health_cache,
     evaluate_shell_command,
     get_smartscript_health,
 )
+from hooks import guards
 from hooks.fractal_topology_guard import handle_payload
 from hooks.guards.smartscript_adhoc_guard import evaluate_pre_tool_use
 from hooks.pre_tool_use_dispatcher import dispatch_pre_tool_use
@@ -418,6 +421,11 @@ def test_advisory_and_off_modes_via_env_and_config(tmp_path: Path) -> None:
         "rg -n \"def evaluate\" fractalpus/",
         "Get-ChildItem -Path fractalpus",
         "Get-Content README.md",
+        "cat orders.csv | wc -l",
+        "Get-Content notes.txt | Measure-Object -Line",
+        "get-content notes.txt | measure-object -line",
+        "GET-CONTENT notes.txt | MEASURE-OBJECT -LINE",
+        "Get-Content notes.txt | mEaSuRe-ObJeCt -LiNe",
         "fractalpus evolve smartscripts run merge-closeout --inputs '{\"repo_root\":\".\"}'",
         "fractalpus status --json",
         "fractalpus architect scan",
@@ -431,6 +439,32 @@ def test_zero_false_positives_on_benign_and_canonical_commands(
     decision = evaluate_shell_command(benign_cmd, ws_root=smartscript_ws)
     assert decision.action == "allow", f"False positive on {benign_cmd!r}: {decision}"
     assert decision.matched is False
+
+
+@pytest.mark.parametrize("separator", [";", "&&", "||", "|", "&", "\n"])
+@pytest.mark.parametrize("suffix", [
+    r"Get-Content .ops\shifts\DONE.json | ConvertFrom-Json",
+    r"Get-ChildItem .ops\shifts",
+])
+def test_canonical_prefix_does_not_exempt_chain(
+    smartscript_ws: Path, separator: str, suffix: str,
+) -> None:
+    command = f"fractalpus status {separator} {suffix}"
+    decision = evaluate_shell_command(command, ws_root=smartscript_ws)
+    assert (decision.action, decision.rule_id) == ("deny", "fractalpus-status")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "wc -l src/*.py",
+        "Get-ChildItem -Recurse -Filter *.py | measure-object -line",
+        "Get-ChildItem -Recurse -Filter *.py | MEASURE-OBJECT -LINE",
+    ],
+)
+def test_line_count_with_architecture_intent(smartscript_ws: Path, command: str) -> None:
+    decision = evaluate_shell_command(command, ws_root=smartscript_ws)
+    assert (decision.action, decision.rule_id) == ("deny", "fractalpus-architect-scan")
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +481,7 @@ def test_capability_ledger_schema_zero_writes_and_secret_redaction(smartscript_w
     assert benign.action == "allow"
     assert not ledger_path.exists()
 
-    # Interception -> state="effective" + secret redaction
+    # Denial and bypass both invoke only the interceptor.
     secret_ghp = "ghp_" + "1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     secret_sk = "sk-proj-" + "abcdefghijklmnopqrstuvwxyz1234567890"
     secret_bearer = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig"
@@ -458,7 +492,6 @@ def test_capability_ledger_schema_zero_writes_and_secret_redaction(smartscript_w
     d_deny = evaluate_shell_command(intercepted_cmd, ws_root=smartscript_ws)
     assert d_deny.action == "deny"
 
-    # Bypass -> state="invoked"
     d_bypass = evaluate_shell_command(
         "gh pr merge 99 --squash; git worktree remove ../wt-99 # allow-adhoc",
         ws_root=smartscript_ws,
@@ -488,8 +521,79 @@ def test_capability_ledger_schema_zero_writes_and_secret_redaction(smartscript_w
         assert required_keys.issubset(row.keys())
         assert row["schema_version"] == "1.0"
 
-    assert rows[0]["state"] == "effective"
-    assert rows[1]["state"] == "invoked"
+    assert rows[0]["detail"]["action"] == "intercepted_redirect"
+    assert rows[1]["detail"]["bypass_reason"] == "command_bypass_flag"
+
+
+@pytest.mark.parametrize("case", ["deny", "advisory", "bypass", "missing"])
+def test_ledger_credits_only_interceptor(tmp_path: Path, case: str) -> None:
+    target = "merge-closeout"
+    ws = _seed_smartscripts_workspace(tmp_path, omit_skills={target} if case == "missing" else set())
+    decision = evaluate_shell_command(
+        "gh pr merge 42 --squash; git worktree prune",
+        ws_root=ws,
+        mode="advisory" if case == "advisory" else "enforce",
+        env={"FRACTALPUS_ALLOW_ADHOC": "1"} if case == "bypass" else {},
+    )
+    assert decision.action == ("allow" if case in {"bypass", "missing"} else case)
+    row = json.loads((ws / ".ops" / "capability_ledger.jsonl").read_text(encoding="utf-8"))
+    assert row["capability_id"] == "smartscript_adhoc_interceptor"
+    assert row["state"] == "invoked"
+    assert row["provenance"] != "live_execution"
+    assert row["detail"]["target_id"] == target
+    assert row["detail"]["decision"] == decision.action
+    assert row["detail"]["mode"] == decision.mode
+    assert row["detail"].get("bypass_reason") == decision.bypass_reason
+    for key in ("estimated_tokens_saved", "estimated_usd_saved", "estimated_ms_saved"):
+        assert key not in row["detail"] and key not in row
+
+
+def test_contended_ledger_lock_never_waits(smartscript_ws: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = []
+    sleeps = []
+
+    def busy(fd: int, operation: int, *args: int) -> None:
+        attempts.append(operation)
+        raise BlockingIOError("ledger busy")
+
+    if os.name == "nt":
+        import msvcrt
+
+        expected = msvcrt.LK_NBLCK
+        monkeypatch.setattr(msvcrt, "locking", busy)
+    else:
+        import fcntl
+
+        expected = fcntl.LOCK_EX | fcntl.LOCK_NB
+        monkeypatch.setattr(fcntl, "flock", busy)
+    monkeypatch.setattr(adhoc_interceptor.time, "sleep", sleeps.append)
+    decision = evaluate_shell_command("gh pr merge 42; git worktree prune", ws_root=smartscript_ws)
+    assert attempts == [expected]
+    assert sleeps == []
+    assert decision.action == "deny"
+    assert (smartscript_ws / ".ops" / "capability_ledger.jsonl").read_bytes() == b""
+
+
+@pytest.mark.parametrize("mode,bypass", [("enforce", False), ("advisory", False), ("enforce", True)])
+def test_decision_latency_includes_append(
+    smartscript_ws: Path, monkeypatch: pytest.MonkeyPatch, mode: str, bypass: bool,
+) -> None:
+    clock = 0.0
+    append = adhoc_interceptor._atomic_append_jsonl
+
+    def timed_append(path: Path, row: dict[str, Any]) -> bool:
+        nonlocal clock
+        clock += 0.005
+        return append(path, row)
+
+    monkeypatch.setattr(adhoc_interceptor, "time", SimpleNamespace(perf_counter=lambda: clock))
+    monkeypatch.setattr(adhoc_interceptor, "_atomic_append_jsonl", timed_append)
+    decision = evaluate_shell_command(
+        "gh pr merge 42; git worktree prune",
+        ws_root=smartscript_ws, mode=mode, payload={"allow_adhoc": bypass},
+    )
+    assert decision.action == ("allow" if bypass else "deny" if mode == "enforce" else "advisory")
+    assert decision.latency_ms == pytest.approx(5.0)
 
 
 # ---------------------------------------------------------------------------
@@ -555,6 +659,32 @@ def test_multi_harness_evaluate_pre_tool_use(
 
     good_resp = evaluate_pre_tool_use(payload_builder(smartscript_ws, "git status"))
     assert not _response_is_deny(good_resp), f"{harness_name} should allow benign: {good_resp}"
+
+
+def test_registered_advisory_defers_to_later_deny(
+    smartscript_ws: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FRACTALPUS_ADHOC_INTERCEPTOR_MODE", "advisory")
+    spec = guards._REGISTRY["smartscript_adhoc_guard"]
+    assert spec.priority == 45
+    monkeypatch.setattr(guards, "_REGISTRY", {spec.name: spec})
+    monkeypatch.setattr(guards, "_DISCOVERED", True)
+    calls = []
+    denial = {"decision": "deny", "reason": "downstream policy"}
+
+    @guards.register_guard(priority=46, name="downstream_policy")
+    def deny_later(ctx: guards.GuardContext) -> dict[str, str]:
+        calls.append(ctx.cmd_text)
+        return denial
+
+    command = "gh pr merge 42; git worktree prune"
+    response = handle_payload({
+        "tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(smartscript_ws),
+    })
+    row = json.loads((smartscript_ws / ".ops" / "capability_ledger.jsonl").read_text(encoding="utf-8"))
+    assert row["detail"]["mode"] == "advisory"
+    assert calls == [command]
+    assert response == denial
 
 
 def test_real_integration_topology_guard_and_dispatcher(smartscript_ws: Path) -> None:

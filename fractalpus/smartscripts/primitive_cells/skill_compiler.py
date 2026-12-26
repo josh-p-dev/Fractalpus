@@ -832,7 +832,6 @@ def run_skill_compiler_r1_5(
         trajectories=[traj_1, traj_2],
         preconditions=preconditions,
         postconditions=postconditions,
-        version="1.0.0",
     )
     extracted_params = extract_parameter_names(manifest)
     if not extracted_params:

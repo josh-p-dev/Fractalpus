@@ -17,7 +17,6 @@ Design invariants:
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
@@ -44,9 +43,6 @@ __all__ = [
 
 VALID_MODES: frozenset[str] = frozenset({"enforce", "advisory", "off"})
 _TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
-
-_LOCK_MAX_RETRIES = 25
-_LOCK_RETRY_SLEEP_S = 0.005
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "REDACTED"),
@@ -99,86 +95,56 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
-def _is_permission_error(exc: BaseException) -> bool:
-    if isinstance(exc, PermissionError):
-        return True
-    if isinstance(exc, OSError):
-        if exc.errno in {errno.EPERM, errno.EACCES}:
-            return True
-        if getattr(exc, "winerror", None) == 5:
-            return True
-    return False
-
-
 def _atomic_append_jsonl(path: Path, payload: dict[str, Any]) -> bool:
-    """Fast, zero-heavy-import atomic single-line JSONL append."""
+    """Try the lock once. A busy ledger must never stall command evaluation."""
     line_bytes = (
         json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str) + "\n"
     ).encode("utf-8")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a+b") as fh:
+        # Read access and creation checks are expensive on Windows. Only
+        # request creation on first use, and append the row in one write.
+        flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, flags | os.O_CREAT, 0o600)
+        try:
             if os.name == "nt":
                 import msvcrt
 
-                locked = False
-                for _ in range(_LOCK_MAX_RETRIES):
-                    try:
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                        locked = True
-                        break
-                    except OSError:
-                        time.sleep(_LOCK_RETRY_SLEEP_S)
-                if not locked:
-                    return False
-                try:
-                    fh.seek(0, os.SEEK_END)
-                    fh.write(line_bytes)
-                    fh.flush()
-                finally:
-                    try:
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                    except OSError:
-                        pass
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
 
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                try:
-                    fh.seek(0, os.SEEK_END)
-                    fh.write(line_bytes)
-                    fh.flush()
-                finally:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        return True
-    except OSError as exc:
-        if _is_permission_error(exc):
-            return False
-        return False
-    except Exception:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                return os.write(fd, line_bytes) == len(line_bytes)
+            finally:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    except OSError:
         return False
 
 
-def _emit_ledger_event(
-    ops_dir: Path,
-    *,
-    capability_id: str,
-    kind: str,
-    state: str,
-    detail: dict[str, Any],
-) -> None:
+def _emit_ledger_event(ops_dir: Path, detail: dict[str, Any]) -> None:
+    """Only the guard ran. Its suggested target has no execution receipt."""
     record: dict[str, Any] = {
         "schema_version": "1.0",
         "timestamp_utc": _utc_now_iso(),
         "event_id": uuid.uuid4().hex,
         "execution_id": "",
         "parent_event_id": None,
-        "capability_id": str(capability_id),
-        "kind": str(kind),
-        "state": str(state),
-        "provenance": "live_execution",
+        "capability_id": "smartscript_adhoc_interceptor",
+        "kind": "guard",
+        "state": "invoked",
+        "provenance": "pre_tool_use",
         "detail": _redact_obj(detail),
     }
     _atomic_append_jsonl(ops_dir / "capability_ledger.jsonl", record)
@@ -513,7 +479,7 @@ _CANONICAL_FRACTALPUS_RE = re.compile(
 
 # Simple everyday single-command allowlist (no chaining, no inline -c, no loops).
 _CHAIN_OR_LOOP_RE = re.compile(
-    r"(?:&&|\|\||;|\||\n|\b(?:for|foreach|while|until|ForEach-Object)\b|-(?:c|Command)\b)",
+    r"(?:[&;|\r\n]|\b(?:for|foreach|while|until|ForEach-Object)\b|-(?:c|Command)\b)",
     re.IGNORECASE,
 )
 _SIMPLE_EVERYDAY_CMD_RE = re.compile(
@@ -544,7 +510,7 @@ _INLINE_INTERPRETER_RE = re.compile(
 )
 _LOOP_RE = re.compile(r"(?i)\b(?:for|foreach|ForEach-Object|while|until)\b")
 _SLEEP_RE = re.compile(r"(?i)\b(?:sleep|Start-Sleep|time\.sleep)\b")
-_CHAIN_SEP_RE = re.compile(r"(?:&&|;|\n|\|)")
+_CHAIN_SEP_RE = re.compile(r"[&;|\r\n]")
 
 # Rule 1: merge-closeout
 _GH_PR_MERGE_RE = re.compile(r"(?i)\bgh\s+pr\s+merge\b")
@@ -603,11 +569,10 @@ _PS_STATUS_INSPECT_RE = re.compile(
 _POLL_STATUS_TARGET_RE = re.compile(r"(?i)(?:DONE\.json|\.ops[/\\]shifts)")
 
 # Rule 8: fractalpus-architect-scan
-_ARCH_SCAN_TOOL_RE = re.compile(
-    r"(?i)(?:\bast\.parse\b|Measure-Object\s+-Line|\bwc\s+-l\b|\bos\.walk\b|\brglob\s*\()"
-)
+_LINE_COUNT_RE = re.compile(r"(?i)\b(?:Measure-Object\s+-Line|wc\s+-l)\b")
+_ARCH_SCAN_TOOL_RE = re.compile(r"(?i)\b(?:ast\.parse\b|os\.walk\b|rglob\s*\()")
 _ARCH_SCAN_INTENT_RE = re.compile(
-    r"(?i)(?:\bast\.parse\b|Measure-Object\s+-Line|\bwc\s+-l\b|\bmonolith|\bgod[-_ ]?file|\bloc\b|\blines\b|\bimport|\bsymbol|\bcoupling|\*\.py)"
+    r"(?i)(?:\bmonolith|\bgod[-_ ]?file|\bloc\b|\blines\b|\bimports\b|\bimport\s+ast\b|\bsymbol|\bcoupling|\*\.py\b)"
 )
 
 # Rule 9: fractalpus-memory-query
@@ -695,11 +660,11 @@ def _match_fractalpus_status(stripped: str, _raw: str) -> bool:
 def _match_fractalpus_architect_scan(stripped: str, _raw: str) -> bool:
     if _MEMORY_PATH_RE.search(stripped):
         return False
-    if not _ARCH_SCAN_TOOL_RE.search(stripped):
+    if not _ARCH_SCAN_INTENT_RE.search(stripped):
         return False
-    if _INLINE_INTERPRETER_RE.search(stripped) or "Measure-Object" in stripped or "wc -l" in stripped:
-        return bool(_ARCH_SCAN_INTENT_RE.search(stripped))
-    return False
+    if _LINE_COUNT_RE.search(stripped):
+        return True
+    return bool(_INLINE_INTERPRETER_RE.search(stripped) and _ARCH_SCAN_TOOL_RE.search(stripped))
 
 
 def _match_fractalpus_memory_query(stripped: str, _raw: str) -> bool:
@@ -909,7 +874,7 @@ def _check_explicit_bypass(
 
 def _is_fast_allowed(command: str) -> bool:
     if _CANONICAL_FRACTALPUS_RE.match(command):
-        return True
+        return not _CHAIN_SEP_RE.search(command)
     if not _CHAIN_OR_LOOP_RE.search(command):
         if _SIMPLE_EVERYDAY_CMD_RE.match(command):
             return True
@@ -1032,60 +997,27 @@ def evaluate_shell_command(
                 if not _has_fractalpus_workspace(root_path, ops_path):
                     bypass_reason = "workspace_not_fractalpus"
 
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        cmd_sha = _sha256_text(command)
-
         if bypass_reason is not None:
-            if write_ledger and ops_path is not None:
-                _emit_ledger_event(
-                    ops_path,
-                    capability_id=matched_rule.target_id,
-                    kind=matched_rule.kind,
-                    state="invoked",
-                    detail={
-                        "interceptor": "adhoc_interceptor",
-                        "action": "bypassed_fail_open",
-                        "bypass_reason": bypass_reason,
-                        "rule_id": matched_rule.rule_id,
-                        "target_id": matched_rule.target_id,
-                        "latency_ms": round(latency_ms, 4),
-                        "command_sha256": cmd_sha,
-                    },
-                )
-            return InterceptionDecision(
-                action="allow",
-                matched=True,
-                rule_id=matched_rule.rule_id,
-                target_id=matched_rule.target_id,
-                replacement_command=matched_rule.replacement_command,
-                mcp_tool=matched_rule.mcp_tool,
-                reason=f"fail-open bypass ({bypass_reason})",
-                mode=eff_mode,
-                bypass_reason=bypass_reason,
-                latency_ms=latency_ms,
-            )
-
-        action = "deny" if eff_mode == "enforce" else "advisory"
-        reason = _format_redirect_reason(matched_rule)
+            action = "allow"
+            reason = f"fail-open bypass ({bypass_reason})"
+        else:
+            action = "deny" if eff_mode == "enforce" else "advisory"
+            reason = _format_redirect_reason(matched_rule)
 
         if write_ledger and ops_path is not None:
             _emit_ledger_event(
                 ops_path,
-                capability_id=matched_rule.target_id,
-                kind=matched_rule.kind,
-                state="effective",
                 detail={
-                    "interceptor": "adhoc_interceptor",
-                    "action": "intercepted_redirect",
+                    "action": "bypassed_fail_open" if bypass_reason else "intercepted_redirect",
+                    "decision": action,
+                    "bypass_reason": bypass_reason,
                     "rule_id": matched_rule.rule_id,
                     "mode": eff_mode,
+                    "target_id": matched_rule.target_id,
+                    "target_kind": matched_rule.kind,
                     "replacement_command": matched_rule.replacement_command,
                     "mcp_tool": matched_rule.mcp_tool,
-                    "latency_ms": round(latency_ms, 4),
-                    "estimated_usd_saved": matched_rule.estimated_usd_saved,
-                    "estimated_tokens_saved": matched_rule.estimated_tokens_saved,
-                    "estimated_ms_saved": matched_rule.estimated_ms_saved,
-                    "command_sha256": cmd_sha,
+                    "command_sha256": _sha256_text(command),
                 },
             )
 
@@ -1098,8 +1030,8 @@ def evaluate_shell_command(
             mcp_tool=matched_rule.mcp_tool,
             reason=reason,
             mode=eff_mode,
-            bypass_reason=None,
-            latency_ms=latency_ms,
+            bypass_reason=bypass_reason,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
         )
     except Exception as exc:  # pragma: no cover - strict fail-open guard
         return InterceptionDecision(

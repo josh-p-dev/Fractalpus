@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence, get_type_hints
 
 import pytest
 
@@ -110,6 +110,17 @@ def test_exact_object_identity_across_facade_and_cells() -> None:
     ]
     for sym, mod in checks:
         assert getattr(prim, sym) is getattr(mod, sym), f"Identity mismatch for {sym}"
+
+
+def test_facade_helpers_resolve_model_annotations_at_runtime() -> None:
+    assert get_type_hints(prim.extract_parameter_names) == {
+        "manifest": prim.CompiledSkillManifest,
+        "return": list[str],
+    }
+    assert get_type_hints(prim._evaluate_condition)["cond"] is prim.SkillCondition
+    assert get_type_hints(prim._rejection_reason)["receipt"] is prim.VerificationReceipt
+    for helper in (prim._parameterize_string, prim._parameterize_value):
+        assert get_type_hints(helper)["trajectories"] == Sequence[prim.WorkflowTrajectory]
 
 
 def test_skill_compiler_and_executor_round_trip(tmp_path: Path) -> None:

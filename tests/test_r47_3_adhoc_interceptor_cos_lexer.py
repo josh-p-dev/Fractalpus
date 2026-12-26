@@ -1,7 +1,7 @@
 """Regression tests for R47-3c: Stack-Descent CoS subcommands in `_cos_ps_lexer`.
 
 Covers:
-1. All 7 newly added Stack-Descent subcommands (`evolve`, `smartscripts`, `ss`,
+1. All 6 newly added Stack-Descent subcommands (`evolve`, `smartscripts`,
    `script`, `architect`, `memory`, `hands`) allowed via direct `fractalpus`,
    `python -m fractalpus`, and `python -m fractalpus.cli` invocations, plus
    preserved existing CoS subcommands.
@@ -56,10 +56,9 @@ EXISTING_24_SUBCMDS = (
     "rsi",
 )
 
-NEW_7_SUBCMDS = (
+NEW_SUBCMDS = (
     "evolve",
     "smartscripts",
-    "ss",
     "script",
     "architect",
     "memory",
@@ -69,7 +68,6 @@ NEW_7_SUBCMDS = (
 NEW_DIRECT_COMMANDS = (
     "fractalpus evolve smartscripts run merge-closeout --pr 2355",
     "fractalpus smartscripts list",
-    "fractalpus ss list",
     "fractalpus script list",
     "fractalpus architect scan",
     'fractalpus memory query "smartscripts"',
@@ -79,7 +77,6 @@ NEW_DIRECT_COMMANDS = (
 NEW_SUBCMD_ARGS = (
     "evolve smartscripts run merge-closeout --pr 2355",
     "smartscripts list",
-    "ss list",
     "script list",
     "architect scan",
     'memory query "smartscripts"',
@@ -93,6 +90,14 @@ EXISTING_COS_COMMANDS = (
 )
 
 UNSAFE_OR_DISALLOWED_COMMANDS = (
+    "fractalpus ss list",
+    "python -m fractalpus ss list",
+    "python -m fractalpus.cli ss list",
+    "fractalpus smartscripts list & python --version",
+    "fractalpus smartscripts list&python --version",
+    '& "fractalpus.exe" smartscripts list & python --version',
+    '& "fractalpus.exe" ss list',
+    '& "python.exe" --version',
     'fractalpus evolve smartscripts list; Invoke-Expression "Write-Host pwn"',
     "fractalpus evolve smartscripts list | Set-Content evil.txt",
     "fractalpus smartscripts list > out.txt",
@@ -117,7 +122,7 @@ def _make_l1_cos_payload(repo_dir: Path, art_dir: Path, cmd: str) -> dict[str, A
 
 
 def test_subcmds_regex_preserves_existing_and_adds_new_non_capturing() -> None:
-    """_COS_FRACTALPUS_SUBCMDS remains non-capturing and contains all 31 subcommands."""
+    """_COS_FRACTALPUS_SUBCMDS remains non-capturing and contains the supported subcommands."""
     assert _COS_FRACTALPUS_SUBCMDS.startswith("(?:")
     assert _COS_FRACTALPUS_SUBCMDS.endswith(")")
     compiled = re.compile(_COS_FRACTALPUS_SUBCMDS)
@@ -126,12 +131,23 @@ def test_subcmds_regex_preserves_existing_and_adds_new_non_capturing() -> None:
     tokens = set(_COS_FRACTALPUS_SUBCMDS[3:-1].split("|"))
     for subcmd in EXISTING_24_SUBCMDS:
         assert subcmd in tokens, f"Missing existing CoS subcommand: {subcmd}"
-    for subcmd in NEW_7_SUBCMDS:
+    for subcmd in NEW_SUBCMDS:
         assert subcmd in tokens, f"Missing new Stack-Descent subcommand: {subcmd}"
 
 
 @pytest.mark.parametrize("cmd", NEW_DIRECT_COMMANDS)
 def test_new_stack_descent_direct_commands_allowed(cmd: str) -> None:
+    assert _is_exempt_cos_ops_cmd(cmd) is True
+
+
+@pytest.mark.parametrize("cmd", (
+    r'& "C:\Program Files\fractalpus.exe" smartscripts list',
+    r"& 'C:\Program Files\python.exe' -m fractalpus smartscripts list",
+    'fractalpus memory query "A & B"',
+    "fractalpus smartscripts list 2>&1",
+    "fractalpus smartscripts list & git status",
+))
+def test_powershell_ampersand_in_allowed_commands(cmd: str) -> None:
     assert _is_exempt_cos_ops_cmd(cmd) is True
 
 
@@ -161,7 +177,7 @@ def test_handle_payload_l1_cos_allows_10_plus_new_subcmd_calls(tmp_path: Path) -
     commands = [
         "fractalpus evolve smartscripts run merge-closeout --pr 2355",
         "fractalpus smartscripts list",
-        "fractalpus ss list",
+        '& "fractalpus.exe" smartscripts list',
         "fractalpus script list",
         "fractalpus architect scan",
         'fractalpus memory query "smartscripts"',

@@ -8,8 +8,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .common import _canonical_json, _sha256_hex
-
 
 @dataclass
 class TrajectoryStep:
@@ -236,6 +234,9 @@ class CompiledSkillManifest:
         self.rollback_reason = ""
 
     def compute_sha256(self) -> str:
+        # common imports these models for runtime annotation resolution.
+        from .common import _canonical_json, _sha256_hex
+
         content = {
             "skill_id": self.skill_id,
             "workflow_name": self.workflow_name,

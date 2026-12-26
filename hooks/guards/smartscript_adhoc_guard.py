@@ -330,18 +330,14 @@ def _handle_pre_tool_use(ctx: Any) -> dict[str, Any] | None:
             payload=getattr(ctx, "payload", None),
         )
         action = str(getattr(decision, "action", "allow") or "allow").strip().lower()
-        if action == "allow":
+        # run_phase stops on any response, including an advisory allow envelope.
+        if action != "deny":
             return None
 
         reason = str(getattr(decision, "reason", "") or "").strip()
         raw_harness = getattr(ctx, "harness", "antigravity")
         harness_str = raw_harness.value if hasattr(raw_harness, "value") else str(raw_harness)
-
-        if action == "deny":
-            return _format_deny(reason, harness_str)
-        if action == "advisory":
-            return _format_advisory(reason, harness_str)
-        return None
+        return _format_deny(reason, harness_str)
     except Exception:
         return None
 

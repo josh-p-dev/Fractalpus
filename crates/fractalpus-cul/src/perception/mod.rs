@@ -16,6 +16,7 @@
 
 pub mod batcher;
 pub mod dirty_tiles;
+pub mod fast_path;
 pub mod feature_bank;
 pub mod semantic_registry;
 pub mod snapshot;
@@ -31,6 +32,11 @@ pub use dirty_tiles::{
     coalesce_dirty_tiles, compute_dhash_rgba8, hamming_distance, is_perceptually_unchanged,
     CoalescedDirtyRegion, DirtyTileIndex, TileCoord, TileDiffDecision, TileDiffGate,
     TileUpdateSummary,
+};
+pub use fast_path::{
+    compute_strided_tile_dhash_rgba8, decode_base64, decode_hex, parse_ax_nodes, AxNode,
+    AxNodeModification, AxTreeDeltaEngine, AxTreeDeltaResult, BatchTileDhashEngine,
+    BatchTileDiffResult, CoalescedRegionDto, DirtyTileEntry,
 };
 pub use feature_bank::{
     benchmark_shared_vs_private, AuthorizedVisit, FeatureBank, FeatureBankBenchmark,

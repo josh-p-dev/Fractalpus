@@ -8,6 +8,7 @@ pub mod seat;
 pub mod platform;
 pub mod perception;
 pub mod router;
+pub mod tier_contract;
 pub mod trace;
 pub mod world_state;
 

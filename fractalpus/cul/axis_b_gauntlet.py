@@ -70,11 +70,13 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
 __all__ = [
     "RECEIPT_FILENAME",
     "RECEIPT_SCHEMA_VERSION",
+    "SIMULATED_JEV_VISION_EXECUTION_KIND",
     "run_axis_b_gauntlet",
 ]
 
 RECEIPT_FILENAME = "axis_b_m5_receipt.json"
 RECEIPT_SCHEMA_VERSION = "1.0"
+SIMULATED_JEV_VISION_EXECUTION_KIND = "simulated_jev_vision"
 
 
 def _utc_now_iso() -> str:
@@ -883,7 +885,12 @@ def _make_rgb_bytes(width: int, height: int, *, drift_box: bool = False) -> byte
     return bytes(buf)
 
 
-def _run_visual_pr_gate_check(validated_out: Path) -> dict[str, Any]:
+def _run_visual_pr_gate_check(
+    validated_out: Path,
+    *,
+    live_jev: bool = False,
+    live_ask_pack_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
     vis_dir = validated_out / "visual_pr_check"
     vis_dir.mkdir(parents=True, exist_ok=True)
     w, h = 64, 64
@@ -933,6 +940,17 @@ def _run_visual_pr_gate_check(validated_out: Path) -> dict[str, Any]:
             "cost_usd": 0.001,
         }
 
+    is_simulated = not live_jev
+    active_ask_pack_fn: Callable[..., Any]
+    if is_simulated:
+        active_ask_pack_fn = _fake_ask_pack_fn
+    elif live_ask_pack_fn is not None:
+        active_ask_pack_fn = live_ask_pack_fn
+    else:
+        from fractalpus.jev_adapter import ask_pack as _live_ask_pack
+
+        active_ask_pack_fn = _live_ask_pack
+
     gate_drift = VisualPrGate(
         VisualPrGateConfig(
             tile_grid=(2, 2),
@@ -940,8 +958,16 @@ def _run_visual_pr_gate_check(validated_out: Path) -> dict[str, Any]:
             paid_budget_usd=0.05,
         )
     )
-    rec_drift = gate_drift.verify_pair(baseline_png, drifted_png, ask_pack_fn=_fake_ask_pack_fn)
-    drift_exec_kind = str(getattr(rec_drift, "execution_kind", EXECUTION_KIND_LOCAL))
+    rec_drift = gate_drift.verify_pair(baseline_png, drifted_png, ask_pack_fn=active_ask_pack_fn)
+    raw_drift_exec_kind = str(getattr(rec_drift, "execution_kind", EXECUTION_KIND_LOCAL))
+    # Honesty rail: never stamp "hosted_jev_vision" when using simulated _fake_ask_pack_fn.
+    if is_simulated and rec_drift.tier3_escalated:
+        drift_exec_kind = SIMULATED_JEV_VISION_EXECUTION_KIND
+    else:
+        drift_exec_kind = raw_drift_exec_kind
+    expected_drift_exec_kind = (
+        SIMULATED_JEV_VISION_EXECUTION_KIND if is_simulated else HOSTED_JEV_VISION_EXECUTION_KIND
+    )
     any_dhash_delta = any(
         int(getattr(t, "dhash_hamming", 0)) > 0 for t in rec_drift.mutated_tiles
     )
@@ -949,11 +975,13 @@ def _run_visual_pr_gate_check(validated_out: Path) -> dict[str, Any]:
         len(rec_drift.mutated_tiles) > 0
         and any_dhash_delta
         and bool(rec_drift.tier3_escalated)
-        and drift_exec_kind == HOSTED_JEV_VISION_EXECUTION_KIND
+        and drift_exec_kind == expected_drift_exec_kind
     )
 
     return {
         "passed": identical_ok and drifted_ok,
+        "simulated": is_simulated,
+        "execution_kind": drift_exec_kind,
         "identical": {
             "ok": identical_ok,
             "verdict": rec_ident.verdict,
@@ -968,6 +996,7 @@ def _run_visual_pr_gate_check(validated_out: Path) -> dict[str, Any]:
             "mutated_tiles_count": len(rec_drift.mutated_tiles),
             "any_dhash_hamming_gt_0": any_dhash_delta,
             "tier3_escalated": bool(rec_drift.tier3_escalated),
+            "simulated": is_simulated,
             "execution_kind": drift_exec_kind,
         },
     }
@@ -980,6 +1009,7 @@ def run_axis_b_gauntlet(
     chrome_tabs: int = 6,
     culd_bin: Path | str | None = None,
     run_live_chrome: bool = True,
+    live_jev: bool = False,
 ) -> dict[str, Any]:
     """Run all 5 M5 Axis B verification gates strictly outside git and emit a signed receipt."""
     # Hard Privacy Rail FIRST: fail closed before creating any directory or writing any file.
@@ -1014,7 +1044,7 @@ def run_axis_b_gauntlet(
         validated_out,
         effective_repo_root,
     )
-    visual_pr_gate = _run_visual_pr_gate_check(validated_out)
+    visual_pr_gate = _run_visual_pr_gate_check(validated_out, live_jev=live_jev)
 
     gates = {
         "privacy_rail_gate": privacy_rail_gate,
@@ -1066,6 +1096,11 @@ def _main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional explicit path to culd/culd.exe binary for Multi-HDESK probe.",
     )
+    parser.add_argument(
+        "--live-jev",
+        action="store_true",
+        help="Opt in to real live hosted jev-1.16.0 Vision API calls instead of simulated mode.",
+    )
     args = parser.parse_args(argv)
 
     receipt = run_axis_b_gauntlet(
@@ -1073,6 +1108,7 @@ def _main(argv: list[str] | None = None) -> int:
         chrome_tabs=args.chrome_tabs,
         culd_bin=args.culd_bin,
         run_live_chrome=not args.no_live_chrome,
+        live_jev=bool(args.live_jev),
     )
     print(json.dumps(receipt, indent=2, sort_keys=True))
     return 0 if receipt.get("ok") else 1

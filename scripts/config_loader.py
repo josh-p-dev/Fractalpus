@@ -539,6 +539,21 @@ def _union_str_list(base: Any, extra: Any, field_name: str) -> list[str]:
     return merged
 
 
+def _union_pattern_list(base: Any, extra: Any) -> list[str]:
+    """Set-preserving union of regex pattern lists, preserving order and exact case."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for src in (base, extra):
+        if isinstance(src, (list, tuple)):
+            for item in src:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if cleaned and cleaned not in seen:
+                        seen.add(cleaned)
+                        merged.append(cleaned)
+    return merged
+
+
 def _normalize_live_hooks_dict(d: dict[str, Any]) -> dict[str, Any]:
     return {str(hk).strip(): copy.deepcopy(hv) for hk, hv in d.items() if str(hk).strip()}
 
@@ -551,6 +566,21 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
                 # Never allow null higher-precedence layer to wipe inherited bans.
                 continue
             out["banned_models"] = _apply_banned_models_layer(out.get("banned_models"), v)
+        elif k == "safety_rails":
+            if v is None:
+                # Never allow null higher-precedence layer to wipe inherited safety rails.
+                continue
+            if isinstance(v, dict) and isinstance(out.get(k), dict):
+                base_patterns = out[k].get("forbidden_path_patterns")
+                merged_sr = _deep_merge(out[k], v)
+                if "forbidden_path_patterns" in v or base_patterns is not None:
+                    merged_sr["forbidden_path_patterns"] = _union_pattern_list(
+                        base_patterns,
+                        v.get("forbidden_path_patterns"),
+                    )
+                out["safety_rails"] = merged_sr
+            else:
+                out[k] = copy.deepcopy(v)
         elif k == "gear_state" and isinstance(v, dict) and isinstance(out.get(k), dict):
             merged_gs = _deep_merge(out[k], v)
             ov_has_active = isinstance(v.get("active_gear"), str) and bool(v["active_gear"].strip())

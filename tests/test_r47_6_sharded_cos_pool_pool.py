@@ -461,7 +461,6 @@ def test_paired_merge_verify_and_smartscripts_pending_review_and_approved_merge(
 ) -> None:
     from fractalpus.autopilot.cos_shard_pool import CosShardPool
     from fractalpus.autopilot.pr_lease_registry import PRLeaseRegistry
-    from fractalpus.smartscripts import fleet_ops
 
     leases_dir = tmp_path / "leases"
     ops_dir = tmp_path / "ops"
@@ -503,15 +502,17 @@ def test_paired_merge_verify_and_smartscripts_pending_review_and_approved_merge(
     done = tmp_path / "DONE.json"
     done.write_text('{"status": "done"}', encoding="utf-8")
 
-    def run_external(cmd, **kwargs):
+    def run_external(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         fleet_calls.append(cmd)
         if cmd[:3] == ["gh", "pr", "view"]:
-            return 0, json.dumps({"headRefOid": "abc123", "statusCheckRollup": []}), ""
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"headRefOid": "abc123", "statusCheckRollup": []}), ""
+            )
         if cmd[-4:] == ["bus", "retire", "lane-1", "--archive"]:
-            return 0, "", ""
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         pytest.fail(f"unexpected unguarded Fleet command: {cmd}")
 
-    monkeypatch.setattr(fleet_ops, "_run_cmd", run_external)
+    monkeypatch.setattr(subprocess, "run", run_external)
 
     def _stub_merge_runner(*args: Any, **kwargs: Any) -> Any:
         merge_calls.append({"args": args, "kwargs": kwargs})

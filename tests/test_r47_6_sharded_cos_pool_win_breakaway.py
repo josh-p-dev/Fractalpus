@@ -127,11 +127,28 @@ def test_win32_breakaway_requires_verified_job_independence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, independent: bool
 ) -> None:
     proc = _FakeProc()
+    proc._handle = 1234
+    queried_handles: list[int] = []
+
+    def fake_is_process_in_job(handle: int, job: Any, in_job_ptr: Any) -> int:
+        queried_handles.append(handle)
+        in_job_ptr._obj.value = 0 if independent else 1
+        return 1
+
+    class _FakeKernel32:
+        IsProcessInJob = staticmethod(fake_is_process_in_job)
+
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kw: proc)
-    monkeypatch.setattr(daemon_supervisor, "_win32_job_independent", lambda child: independent)
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda name: _FakeKernel32() if name == "kernel32" else pytest.fail(f"unexpected DLL: {name}"),
+        raising=False,
+    )
     _, receipt = daemon_supervisor._spawn_background_daemon(
         ["daemon"], cwd=tmp_path, stderr_fh=None, platform="win32"
     )
+    assert queried_handles == [1234]
     assert receipt["breakaway_requested"] is True
     assert receipt["job_independent"] is independent
     assert receipt["breakaway_applied"] is independent

@@ -243,10 +243,19 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     execute = bool(getattr(args, "execute", False))
     dry_run = False if execute else bool(getattr(args, "dry_run", True))
     smartscripts = _parse_smartscripts(getattr(args, "smartscripts", None))
+    token = getattr(args, "token", None)
+    route_id = getattr(args, "route_id", None)
+    if route_id is not None:
+        # Never fall back to a new claim on a stale or missing dispatch.
+        lease = pool.lease_registry.inspect_lease(int(args.pr))
+        token = lease.lease_token if lease and route_id and lease.metadata.get("route_id") == route_id else ""
 
     receipt = pool.run_shard_precheck_and_ops(
         int(args.pr),
         str(args.shard),
+        lease_token=token,
+        lane_id=getattr(args, "lane_id", ""),
+        done_json_path=getattr(args, "done_json_path", ""),
         conversation_id=str(getattr(args, "cid", "") or ""),
         smartscripts=smartscripts,
         dry_run=dry_run,
@@ -313,7 +322,7 @@ def register_ship_sharded_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_renew = sub.add_parser("renew", help="Renew an active PR lease.")
     p_renew.add_argument("--pr", type=int, required=True, help="Pull request number.")
     p_renew.add_argument("--shard", type=str, required=True, help="Shard identifier.")
-    p_renew.add_argument("--token", type=str, default="", help="Lease token returned by claim.")
+    p_renew.add_argument("--token", required=True, help="Lease token returned by claim or route.")
     p_renew.add_argument("--ttl", type=float, default=None, help="New lease TTL in seconds.")
     p_renew.add_argument("--leases-dir", default=None, help="Override PR leases directory.")
     _add_common_json_flag(p_renew)
@@ -323,8 +332,9 @@ def register_ship_sharded_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_release = sub.add_parser("release", help="Release an active PR lease.")
     p_release.add_argument("--pr", type=int, required=True, help="Pull request number.")
     p_release.add_argument("--shard", type=str, required=True, help="Shard identifier.")
-    p_release.add_argument("--token", type=str, default="", help="Lease token returned by claim.")
-    p_release.add_argument("--force", action="store_true", default=False, help="Force release regardless of token.")
+    ownership = p_release.add_mutually_exclusive_group(required=True)
+    ownership.add_argument("--token", help="Lease token returned by claim or route.")
+    ownership.add_argument("--force", action="store_true", help="Force release regardless of token.")
     p_release.add_argument("--leases-dir", default=None, help="Override PR leases directory.")
     _add_common_json_flag(p_release)
     p_release.set_defaults(func=_cmd_release)
@@ -349,6 +359,11 @@ def register_ship_sharded_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify", help="Run shard pre-checks and Fleet SmartScripts for a PR.")
     p_verify.add_argument("--pr", type=int, required=True, help="Pull request number.")
     p_verify.add_argument("--shard", type=str, required=True, help="Shard identifier.")
+    handoff = p_verify.add_mutually_exclusive_group()
+    handoff.add_argument("--token", help="Use the existing lease_token from route --json or claim --json.")
+    handoff.add_argument("--route-id", help="Resolve the route_id in a PR_READY message against the local lease.")
+    p_verify.add_argument("--lane-id", default="", help="Lane for retire-and-prune.")
+    p_verify.add_argument("--done-json-path", default="", help="Completion evidence for retire-and-prune.")
     p_verify.add_argument("--cid", type=str, default="", help="Conversation ID owning the shard.")
     p_verify.add_argument(
         "--smartscripts",

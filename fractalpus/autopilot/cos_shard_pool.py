@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import subprocess
 from typing import Any, Callable, Mapping, Sequence
+import uuid
 
 from fractalpus.autopilot.heartbeat_supervisor import DynamicResourceGovernor
 from fractalpus.autopilot.merge_train_v2 import (
@@ -37,7 +38,7 @@ from fractalpus.comms.directory import (
     unregister_entry,
 )
 from fractalpus.comms.router import send_comms_message
-from fractalpus.smartscripts.fleet_ops import get_fleet_spec, run_fleet_script
+from fractalpus.smartscripts.fleet_ops import get_fleet_callable_registry, get_fleet_spec, run_fleet_script
 
 __all__ = [
     "ShardDescriptor",
@@ -642,16 +643,16 @@ class CosShardPool:
         decisions: list[RoutingDecision] = []
         woke_l0_any = False
 
+        active_by_pr = {lease.pr_number: lease for lease in active_leases}
         for pr_num in unique_prs:
-            existing = self.lease_registry.inspect_lease(pr_num)
-            if existing is not None and not existing.is_expired():
+            existing = active_by_pr.get(pr_num)
+            if existing is not None:
                 decisions.append(
                     RoutingDecision(
                         pr_number=pr_num,
                         status="already_leased",
                         shard_id=existing.shard_id,
                         holder=existing.shard_id,
-                        lease_token=existing.lease_token,
                         woke_l0=False,
                         reason="active_lease_exists",
                     )
@@ -688,17 +689,20 @@ class CosShardPool:
                 )
                 continue
 
+            # Comms redacts tokens. Bind each dispatch to one lease generation
+            # so an old message can never resolve to a recycled shard's lease.
+            route_id = uuid.uuid4().hex
             claim = self.lease_registry.claim_pr(
                 pr_num,
                 chosen_shard,
                 conversation_id=shard_cid,
                 ttl_sec=ttl_sec if ttl_sec is not None else self.default_ttl_sec,
                 action="pr_ready_review",
-                metadata={"routed_by": sender_slot},
+                metadata={"routed_by": sender_slot, "route_id": route_id},
                 allow_same_owner_reenter=False,
             )
             if not claim.acquired:
-                holder_id = claim.holder or ""
+                holder_id = claim.holder.shard_id if claim.holder else ""
                 decisions.append(
                     RoutingDecision(
                         pr_number=pr_num,
@@ -720,7 +724,7 @@ class CosShardPool:
                 payload={
                     "pr_number": pr_num,
                     "shard_id": chosen_shard,
-                    "lease_token": claim.lease_token,
+                    "route_id": route_id,
                 },
                 sender_cid=sender_cid,
                 sender_role=sender_role,
@@ -841,6 +845,9 @@ class CosShardPool:
         shard_id: str,
         *,
         conversation_id: str = "",
+        lease_token: str | None = None,
+        lane_id: str = "",
+        done_json_path: Path | str = "",
         run_merge_verify: bool = True,
         smartscripts: Sequence[str] = ("merge-closeout", "retire-and-prune", "ci-unblock"),
         dry_run: bool = True,
@@ -852,7 +859,7 @@ class CosShardPool:
         repo_root: Path | str | None = None,
         smartscripts_store_dir: Path | str | None = None,
     ) -> ShardOpsReceipt:
-        """Run atomic lease claim, MergeVerifyPipeline, $0 SmartScripts, and guarded merge."""
+        """Consume a routed lease or claim an unrouted PR, then verify and guard mutation."""
         pr_ev = _coerce_pr_eligibility(pr_spec)
         norm_shard = _normalize_shard_id(shard_id)
         target_repo = Path(repo_root).resolve() if repo_root is not None else self.repo_root
@@ -862,154 +869,135 @@ class CosShardPool:
             else self.smartscripts_store_dir
         )
 
-        claim = self.lease_registry.claim_pr(
-            pr_ev.pr_number,
-            norm_shard,
-            conversation_id=conversation_id,
-            ttl_sec=ttl_sec if ttl_sec is not None else self.default_ttl_sec,
-            action="review_and_merge",
-            allow_same_owner_reenter=False,
-        )
+        if lease_token is not None:
+            claim = self.lease_registry.validate_lease(
+                pr_ev.pr_number, norm_shard, lease_token=lease_token
+            )
+        else:
+            claim = self.lease_registry.claim_pr(
+                pr_ev.pr_number,
+                norm_shard,
+                conversation_id=conversation_id,
+                ttl_sec=ttl_sec if ttl_sec is not None else self.default_ttl_sec,
+                action="review_and_merge",
+            )
         if not claim.acquired:
             return ShardOpsReceipt(
                 ok=False,
                 pr_number=pr_ev.pr_number,
                 shard_id=norm_shard,
-                reason="lease_held",
+                reason=claim.reason,
                 lease_acquired=False,
                 lease_token="",
                 lease_released=False,
-                lease_held_by=claim.holder or "",
+                lease_held_by=claim.holder.shard_id if claim.holder else "",
                 dry_run=bool(dry_run),
                 requires_llm_judgment=True,
                 llm_judgment_status="blocked_by_lease",
             )
 
-        lease_token = claim.lease_token
-        lease_released = False
-        merge_verify_approved: bool | None = None
-        merge_verify_dict: dict[str, Any] | None = None
-        smartscripts_results: dict[str, dict[str, Any]] = {}
-        merged = False
-        merge_lock_dict: dict[str, Any] | None = None
-        merge_receipt_dict: dict[str, Any] | None = None
-        ff_pull_dict: dict[str, Any] | None = None
-        llm_approved, llm_status, _ = _interpret_llm_approval(llm_approval)
-        overall_ok = True
-        final_reason = "precheck_complete"
-
-        try:
-            if run_merge_verify:
-                pipeline = (
-                    verify_pipeline
-                    if verify_pipeline is not None
-                    else MergeVerifyPipeline(target_repo)
-                )
-                verify_res = pipeline.verify(pr_ev)
-                merge_verify_dict = _to_plain_dict(verify_res)
-                merge_verify_approved = bool(
-                    getattr(verify_res, "approved", merge_verify_dict.get("approved", False))
-                )
-                if not merge_verify_approved:
-                    overall_ok = False
-                    final_reason = str(
-                        merge_verify_dict.get("reason") or "merge_verify_blocked"
-                    )
-
-            for skill_id in smartscripts:
-                clean_skill = str(skill_id or "").strip()
-                if not clean_skill:
-                    continue
-                try:
-                    script_inputs = self._build_smartscript_inputs(
-                        clean_skill,
-                        pr_ev=pr_ev,
-                        repo_path=target_repo,
-                        dry_run=bool(dry_run),
-                    )
-                    script_receipt = run_fleet_script(
-                        clean_skill,
-                        script_inputs,
-                        store_dir=store_dir,
-                        sandbox=target_repo,
-                        dry_run=bool(dry_run),
-                    )
-                    smartscripts_results[clean_skill] = _to_plain_dict(script_receipt)
-                except Exception as exc:
-                    smartscripts_results[clean_skill] = {
-                        "ok": False,
-                        "skill_id": clean_skill,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
-
-            if llm_approval is None:
-                llm_status = "pending_review"
-                if overall_ok:
-                    final_reason = "awaiting_llm_judgment"
-            elif not llm_approved:
-                overall_ok = False
-                final_reason = "llm_judgment_rejected"
-            elif dry_run:
-                if overall_ok:
-                    final_reason = "dry_run_approved"
-            else:
-                verify_ok = True if not run_merge_verify else bool(merge_verify_approved)
-                if verify_ok:
-                    runner = merge_runner or _default_merge_runner
-                    with self.lease_registry.main_merge_lock(
-                        norm_shard,
-                        pr_number=pr_ev.pr_number,
-                    ) as lock_receipt:
-                        merge_lock_dict = lock_receipt.to_dict()
-                        merge_cmd = [
-                            "gh",
-                            "pr",
-                            "merge",
-                            str(pr_ev.pr_number),
-                            "--squash",
-                            "--delete-branch",
-                        ]
-                        merge_raw = runner(merge_cmd, cwd=target_repo)
-                        merge_receipt_dict = _normalize_cmd_result(merge_raw, merge_cmd)
-                        if not merge_receipt_dict["ok"]:
-                            overall_ok = False
-                            final_reason = "gh_pr_merge_failed"
-                        else:
-                            merged = True
-                            ff_cmd = ["git", "pull", "--ff-only", "origin", "main"]
-                            ff_raw = runner(ff_cmd, cwd=target_repo)
-                            ff_pull_dict = _normalize_cmd_result(ff_raw, ff_cmd)
-                            if not ff_pull_dict["ok"]:
-                                overall_ok = False
-                                final_reason = "git_ff_pull_failed"
-                            else:
-                                final_reason = "merged_and_synced"
-        finally:
-            if not keep_lease_for_review:
-                release_res = self.lease_registry.release_lease(
-                    pr_ev.pr_number,
-                    norm_shard,
-                    lease_token=lease_token,
-                )
-                lease_released = bool(release_res.get("released", False))
-
-        return ShardOpsReceipt(
-            ok=overall_ok,
+        receipt = ShardOpsReceipt(
+            ok=False,
             pr_number=pr_ev.pr_number,
             shard_id=norm_shard,
-            reason=final_reason,
+            reason="precheck_incomplete",
             lease_acquired=True,
-            lease_token=lease_token,
-            lease_released=lease_released,
+            lease_token=claim.lease_token,
             lease_held_by=norm_shard,
-            dry_run=bool(dry_run),
-            merge_verify_approved=merge_verify_approved,
-            merge_verify=merge_verify_dict,
-            smartscripts=smartscripts_results,
-            requires_llm_judgment=True,
-            llm_judgment_status=llm_status,
-            merged=merged,
-            merge_lock=merge_lock_dict,
-            merge_receipt=merge_receipt_dict,
-            ff_pull_receipt=ff_pull_dict,
+            dry_run=dry_run,
         )
+        try:
+            approved, receipt.llm_judgment_status, _ = _interpret_llm_approval(llm_approval)
+            if run_merge_verify:
+                pipeline = verify_pipeline if verify_pipeline is not None else MergeVerifyPipeline(target_repo)
+                result = pipeline.verify(pr_ev)
+                receipt.merge_verify = _to_plain_dict(result)
+                verdict = getattr(result, "approved", receipt.merge_verify.get("approved"))
+                receipt.merge_verify_approved = verdict is True
+                if not receipt.merge_verify_approved:
+                    receipt.reason = str(receipt.merge_verify.get("reason") or "merge_verify_blocked")
+                    return receipt
+            elif approved and not dry_run:
+                receipt.reason = "merge_verify_required"
+                return receipt
+
+            for skill_id in smartscripts:
+                skill = str(skill_id or "").strip()
+                if not skill:
+                    continue
+                # The closeout workflow itself calls gh pr merge. Plan it here,
+                # then run its live CI gate and a single guarded merge below.
+                plan_only = dry_run or skill == "merge-closeout"
+                if not plan_only:
+                    ownership = self.lease_registry.validate_lease(
+                        pr_ev.pr_number, norm_shard, lease_token=claim.lease_token
+                    )
+                    if not ownership.acquired:
+                        receipt.reason = ownership.reason
+                        return receipt
+                try:
+                    inputs = self._build_smartscript_inputs(
+                        skill, pr_ev=pr_ev, repo_path=target_repo, dry_run=plan_only,
+                    )
+                    if skill == "retire-and-prune":
+                        inputs.update(lane_id=lane_id, done_json_path=str(done_json_path))
+                    script = run_fleet_script(
+                        skill, inputs, store_dir=store_dir, sandbox=target_repo, dry_run=plan_only,
+                    )
+                    outcome = _to_plain_dict(script)
+                except Exception as exc:
+                    outcome = {"success": False, "skill_id": skill, "error": f"{type(exc).__name__}: {exc}"}
+                receipt.smartscripts[skill] = {**outcome, "dry_run": plan_only}
+                if outcome.get("success", outcome.get("ok")) is not True:
+                    receipt.reason = f"smartscript_failed:{skill}"
+                    return receipt
+
+            if llm_approval is None:
+                receipt.ok = True
+                receipt.reason = "awaiting_llm_judgment"
+                return receipt
+            if not approved:
+                receipt.reason = "llm_judgment_rejected"
+                return receipt
+            if dry_run:
+                receipt.ok = True
+                receipt.reason = "dry_run_approved"
+                return receipt
+
+            runner = merge_runner or _default_merge_runner
+            merge_cmd = ["gh", "pr", "merge", str(pr_ev.pr_number), "--squash", "--delete-branch"]
+            if "merge-closeout" in receipt.smartscripts:
+                validate_ci = get_fleet_callable_registry()["fleet.merge.validate_ci"]
+                ci = validate_ci(repo_root=str(target_repo), pr_number=pr_ev.pr_number)
+                receipt.smartscripts["merge-closeout"]["live_ci"] = ci
+                if ci.get("exit_code") != 0 or ci.get("ci_green") is not True or not ci.get("head_ref_oid"):
+                    receipt.reason = "merge_closeout_ci_failed"
+                    return receipt
+                merge_cmd.extend(["--match-head-commit", ci["head_ref_oid"]])
+
+            with self.lease_registry.main_merge_lock(norm_shard, pr_number=pr_ev.pr_number) as lock:
+                receipt.merge_lock = lock.to_dict()
+                # Waiting for other mergers counts against the original lease.
+                active = self.lease_registry.renew_lease(
+                    pr_ev.pr_number, norm_shard, lease_token=claim.lease_token,
+                    ttl_sec=ttl_sec if ttl_sec is not None else self.default_ttl_sec,
+                )
+                if not active.acquired:
+                    receipt.reason = active.reason
+                    return receipt
+                receipt.merge_receipt = _normalize_cmd_result(runner(merge_cmd, cwd=target_repo), merge_cmd)
+                if not receipt.merge_receipt["ok"]:
+                    receipt.reason = "gh_pr_merge_failed"
+                    return receipt
+                receipt.merged = True
+                ff_cmd = ["git", "pull", "--ff-only", "origin", "main"]
+                receipt.ff_pull_receipt = _normalize_cmd_result(runner(ff_cmd, cwd=target_repo), ff_cmd)
+                receipt.ok = receipt.ff_pull_receipt["ok"]
+                receipt.reason = "merged_and_synced" if receipt.ok else "git_ff_pull_failed"
+                return receipt
+        finally:
+            if not keep_lease_for_review:
+                released = self.lease_registry.release_lease(
+                    pr_ev.pr_number, norm_shard, lease_token=claim.lease_token,
+                )
+                receipt.lease_released = bool(released.get("released", False))

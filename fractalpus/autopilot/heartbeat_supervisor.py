@@ -127,33 +127,30 @@ def _extract_explicit_child_done_ts(card: dict[str, Any], now: float) -> float:
     return best
 
 
+def _latest_done_sentinel_ts(card: dict[str, Any]) -> float:
+    paths = []
+    if card.get("done_sentinel"):
+        paths.append(Path(str(card["done_sentinel"])))
+    for directory in (card.get("output_dir"), card.get("worktree"), card.get("worktree_path")):
+        if directory:
+            paths.append(Path(str(directory)) / "DONE.json")
+    best = 0.0
+    for path in paths:
+        try:
+            if path.is_file():
+                best = max(best, path.stat().st_mtime)
+        except OSError:
+            continue
+    return best
+
+
 def _extract_card_done_ts(card: dict[str, Any], now: float) -> float:
     """Extract the completion timestamp of an inactive/done shift card or manifest entry."""
-    best = _extract_explicit_child_done_ts(card, now)
+    best = max(_extract_explicit_child_done_ts(card, now), _latest_done_sentinel_ts(card))
     for field_name in _DONE_TS_FIELDS:
         ep = _parse_ts_epoch(card.get(field_name))
         if ep is not None and ep > best:
             best = ep
-
-    if best <= 0.0:
-        sentinel_candidates: list[Path] = []
-        ds = card.get("done_sentinel")
-        if ds:
-            sentinel_candidates.append(Path(str(ds)))
-        od = card.get("output_dir")
-        if od:
-            sentinel_candidates.append(Path(str(od)) / "DONE.json")
-        wt = card.get("worktree") or card.get("worktree_path")
-        if wt:
-            sentinel_candidates.append(Path(str(wt)) / "DONE.json")
-        for cand in sentinel_candidates:
-            try:
-                if cand.is_file():
-                    mt = cand.stat().st_mtime
-                    if mt > best:
-                        best = mt
-            except OSError:
-                continue
 
     if best <= 0.0:
         ep = _parse_ts_epoch(card.get("last_activity_epoch"))
@@ -682,18 +679,9 @@ class HeartbeatSupervisorDaemon:
         for path, data, cid in loaded:
             if not cid:
                 continue
-            if _is_card_inactive(data):
+            if self._is_entry_completed_or_inactive(data):
                 continue
             if str(data.get("level") or "").strip().upper() == "L0":
-                continue
-            ds = data.get("done_sentinel")
-            if ds and Path(str(ds)).is_file():
-                continue
-            od = data.get("output_dir")
-            if od and (Path(str(od)) / "DONE.json").is_file():
-                continue
-            worktree = data.get("worktree") or data.get("worktree_path")
-            if worktree and (Path(str(worktree)) / "DONE.json").is_file():
                 continue
             parent_cid = str(
                 data.get("parent_cid") or data.get("parent_conversation_id") or ""
@@ -843,18 +831,7 @@ class HeartbeatSupervisorDaemon:
         return entries
 
     def _is_entry_completed_or_inactive(self, entry: dict[str, Any]) -> bool:
-        if _is_card_inactive(entry):
-            return True
-        ds = entry.get("done_sentinel")
-        if ds and Path(str(ds)).is_file():
-            return True
-        od = entry.get("output_dir")
-        if od and (Path(str(od)) / "DONE.json").is_file():
-            return True
-        wt = entry.get("worktree") or entry.get("worktree_path")
-        if wt and (Path(str(wt)) / "DONE.json").is_file():
-            return True
-        return False
+        return _is_card_inactive(entry) or _latest_done_sentinel_ts(entry) > 0
 
     def _record_merkle(self, payload: dict[str, Any]) -> None:
         """Lazy, fail-open Merkle provenance recording for supervisor actions."""
@@ -1016,11 +993,17 @@ class HeartbeatSupervisorDaemon:
                 return True
             return _has_active_proc(target_cid)
 
+        def _refresh_card(entry: dict[str, Any]) -> dict[str, Any]:
+            path = entry.get("_card_path")
+            current = _read_json(Path(path), None) if path else None
+            return {**entry, **current} if isinstance(current, dict) else entry
+
         def _inspect_descendants(
-            root_cid: str, root_card: dict[str, Any]
+            root_cid: str, root_card: dict[str, Any], *, refresh: bool = False
         ) -> tuple[list[str], float]:
             live: list[str] = []
-            latest_ts = _extract_explicit_child_done_ts(root_card, now)
+            observed_at = self.clock() if refresh else now
+            latest_ts = _extract_explicit_child_done_ts(root_card, observed_at)
             visited: set[str] = {root_cid}
             queue: list[str] = list(children_by_parent.get(root_cid, ()))
             while queue:
@@ -1030,23 +1013,21 @@ class HeartbeatSupervisorDaemon:
                 visited.add(desc_cid)
                 meta_desc = card_meta.get(desc_cid)
                 if meta_desc is not None:
-                    if _is_descendant_live(desc_cid):
-                        live.append(desc_cid)
-                    desc_explicit = _extract_explicit_child_done_ts(meta_desc["card"], now)
-                    if desc_explicit > latest_ts:
-                        latest_ts = desc_explicit
+                    desc = meta_desc["card"]
                 else:
-                    base_card = all_cards_by_cid.get(desc_cid)
-                    inact_entry = inactive_entries_by_cid.get(desc_cid)
-                    if base_card is not None or inact_entry is not None:
-                        merged_desc: dict[str, Any] = {}
-                        if base_card is not None:
-                            merged_desc.update(base_card)
-                        if inact_entry is not None:
-                            merged_desc.update(inact_entry)
-                        desc_done_ts = _extract_card_done_ts(merged_desc, now)
-                        if desc_done_ts > latest_ts:
-                            latest_ts = desc_done_ts
+                    desc = {
+                        **all_cards_by_cid.get(desc_cid, {}),
+                        **inactive_entries_by_cid.get(desc_cid, {}),
+                    }
+                if refresh:
+                    desc = _refresh_card(desc)
+                if meta_desc is None or self._is_entry_completed_or_inactive(desc):
+                    done_ts = _extract_card_done_ts(desc, observed_at)
+                else:
+                    if not refresh and _is_descendant_live(desc_cid):
+                        live.append(desc_cid)
+                    done_ts = _extract_explicit_child_done_ts(desc, observed_at)
+                latest_ts = max(latest_ts, done_ts)
                 for nxt in children_by_parent.get(desc_cid, ()):
                     if nxt not in visited:
                         queue.append(nxt)
@@ -1251,9 +1232,21 @@ class HeartbeatSupervisorDaemon:
                 ]
                 rescue_rc = 0
                 retire_rc = 0
+                false_reap = False
                 if not self.dry_run:
                     rescue_rc = self.subprocess_runner(rescue_cmd).returncode
                     retire_rc = self.subprocess_runner(retire_cmd).returncode
+                    if retire_rc == 0:
+                        # A DONE can race either command. Retirement itself stamps
+                        # retired/archived, so those flags are not proof of DONE.
+                        current = _refresh_card(card)
+                        _, done_ts = _inspect_descendants(cid, current, refresh=True)
+                        false_reap = (
+                            bool(current.get("done"))
+                            or str(current.get("status")).strip().lower() in {"done", "completed"}
+                            or _latest_done_sentinel_ts(current) > 0
+                            or (done_ts > 0 and self.clock() - done_ts < self.nudge_sec)
+                        )
                     lane_state["rescued_at"] = now
                     self._record_merkle(
                         {
@@ -1263,6 +1256,7 @@ class HeartbeatSupervisorDaemon:
                             "issue": issue,
                             "rescue_returncode": rescue_rc,
                             "retire_returncode": retire_rc,
+                            "false_reap": false_reap,
                         }
                     )
 
@@ -1403,6 +1397,7 @@ class HeartbeatSupervisorDaemon:
                     "dry_run": self.dry_run,
                     "rescue_returncode": rescue_rc,
                     "retire_returncode": retire_rc,
+                    "false_reap": false_reap,
                     "reason": signal["reason"],
                     "marker": signal["marker"],
                     "canceled": signal["canceled"],
@@ -1424,7 +1419,7 @@ class HeartbeatSupervisorDaemon:
             "waiting_parents_protected": waiting_parents_protected,
             "post_child_done_grace_protected": post_child_done_grace_protected,
             "standing_by_protected": standing_by_protected,
-            "false_reaps": 0,
+            "false_reaps": sum(1 for event in actions if event.get("false_reap")),
             "actions": actions,
             "governor": gov,
             "dry_run": self.dry_run,

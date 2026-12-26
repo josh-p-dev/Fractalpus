@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+from contextlib import contextmanager
 import json
 import os
 import subprocess
@@ -342,11 +344,124 @@ def test_sharded_pr_ready_routing_balanced_no_double_assign_and_ttl_reroute(
 # ---------------------------------------------------------------------------
 
 
+def test_route_verify_merge_uses_dispatched_lease(tmp_path: Path) -> None:
+    from fractalpus.autopilot.cos_shard_pool import CosShardPool
+    from fractalpus.autopilot.merge_train_v2 import MergeVerifyPipeline
+
+    pool = CosShardPool(repo_root=tmp_path)
+    pool.register_shard("@cos-1", "cid-cos-1")
+    routed = pool.route_pr_ready([101], transport=lambda *_: {"ok": True})
+    decision, = routed["decisions"]
+    token = decision["lease_token"]
+    assert decision["status"] == "routed" and token
+    (tmp_path / "foo.py").write_text("x = 2\n", encoding="utf-8")
+    diff = "diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+    pipeline = MergeVerifyPipeline(tmp_path, diff_provider=lambda _: diff)
+    calls = []
+
+    def run(cmd, **kwargs):
+        assert pool.lease_registry.inspect_lease(101).lease_token == token
+        calls.append(cmd)
+        return {"returncode": 0}
+
+    receipt = pool.run_shard_precheck_and_ops(
+        {"pr_number": 101, "files": ["foo.py"]}, decision["shard_id"],
+        lease_token=token, verify_pipeline=pipeline, smartscripts=("ci-unblock",),
+        dry_run=False, llm_approval=True, merge_runner=run,
+    )
+    assert receipt.ok and receipt.merged and receipt.lease_token == token
+    assert receipt.merge_verify_approved and receipt.smartscripts["ci-unblock"]["success"]
+    assert receipt.merge_lock["acquired"]
+    assert [cmd[:2] for cmd in calls] == [["gh", "pr"], ["git", "pull"]]
+    assert calls[0][2:4] == ["merge", "101"]
+    assert receipt.lease_released and pool.lease_registry.inspect_lease(101) is None
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_expiry_during_verification_blocks_merge(tmp_path: Path, replace: bool) -> None:
+    from fractalpus.autopilot.cos_shard_pool import CosShardPool
+    from fractalpus.autopilot.pr_lease_registry import PRLeaseRegistry
+
+    clock = _FakeClock()
+    registry = PRLeaseRegistry(leases_dir=tmp_path / "leases", clock=clock)
+    pool = CosShardPool(repo_root=tmp_path, lease_registry=registry)
+    successors = []
+
+    def verify(pr):
+        clock.advance(31)
+        if replace:
+            successors.append(registry.claim_pr(pr.pr_number, "@cos-1").lease_token)
+        return {"approved": True}
+
+    receipt = pool.run_shard_precheck_and_ops(
+        101, "@cos-1", ttl_sec=30, smartscripts=(), dry_run=False, llm_approval=True,
+        verify_pipeline=SimpleNamespace(verify=verify),
+        merge_runner=lambda *a, **kw: pytest.fail("stale worker ran a merge command"),
+    )
+    assert not receipt.ok and not receipt.merged
+    assert receipt.merge_lock["acquired"]
+    if replace:
+        assert registry.inspect_lease(101).lease_token == successors[0] != receipt.lease_token
+
+
+@pytest.mark.parametrize("failure", ["verify", "unsuccessful", "exception", "missing_status"])
+def test_failed_prechecks_stop_scripts_and_merge(tmp_path: Path, monkeypatch, failure: str) -> None:
+    from fractalpus.autopilot import cos_shard_pool as shards
+
+    calls = []
+
+    def script(skill, *args, **kwargs):
+        calls.append(skill)
+        if failure == "exception":
+            raise RuntimeError("script failed")
+        return {} if failure == "missing_status" else {"success": False}
+
+    monkeypatch.setattr(shards, "run_fleet_script", script)
+    pool = shards.CosShardPool(repo_root=tmp_path)
+    receipt = pool.run_shard_precheck_and_ops(
+        101, "@cos-1", dry_run=False, llm_approval=True,
+        verify_pipeline=_StubVerifyPipeline(approved=failure != "verify", reason="blocked"),
+        smartscripts=("ci-unblock", "merge-closeout"),
+        merge_runner=lambda *a, **kw: pytest.fail("failed gate reached merge"),
+    )
+    assert calls == ([] if failure == "verify" else ["ci-unblock"])
+    assert not receipt.ok and not receipt.merged and receipt.lease_released
+    assert receipt.merge_lock is None
+
+
+def test_waiting_for_merge_guard_consumes_routed_ttl(tmp_path: Path, monkeypatch) -> None:
+    from fractalpus.autopilot.cos_shard_pool import CosShardPool
+    from fractalpus.autopilot.pr_lease_registry import PRLeaseRegistry
+
+    clock = _FakeClock()
+    registry = PRLeaseRegistry(tmp_path / "leases", clock=clock)
+    pool = CosShardPool(repo_root=tmp_path, lease_registry=registry)
+    pool.register_shard("@cos-1", "cid-cos-1")
+    routed = pool.route_pr_ready([101], ttl_sec=30, transport=lambda *_: {"ok": True})
+    guard = registry.main_merge_lock
+
+    @contextmanager
+    def delayed_guard(*args, **kwargs):
+        clock.advance(31)
+        with guard(*args, **kwargs) as lock:
+            yield lock
+
+    monkeypatch.setattr(registry, "main_merge_lock", delayed_guard)
+    receipt = pool.run_shard_precheck_and_ops(
+        101, "@cos-1", lease_token=routed["decisions"][0]["lease_token"],
+        dry_run=False, llm_approval=True, smartscripts=(), verify_pipeline=_StubVerifyPipeline(),
+        merge_runner=lambda *a, **kw: pytest.fail("lease expired in merge queue"),
+    )
+    assert receipt.merge_lock["acquired"] and receipt.reason == "lease_expired"
+    assert not receipt.ok and not receipt.merged
+
+
 def test_paired_merge_verify_and_smartscripts_pending_review_and_approved_merge(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fractalpus.autopilot.cos_shard_pool import CosShardPool
     from fractalpus.autopilot.pr_lease_registry import PRLeaseRegistry
+    from fractalpus.smartscripts import fleet_ops
 
     leases_dir = tmp_path / "leases"
     ops_dir = tmp_path / "ops"
@@ -377,12 +492,26 @@ def test_paired_merge_verify_and_smartscripts_pending_review_and_approved_merge(
 
     assert receipt_dict["requires_llm_judgment"] is True
     assert receipt_dict["llm_judgment_status"] == "pending_review"
+    assert receipt.ok and all(s["success"] for s in receipt.smartscripts.values())
     assert len(stub_verify.calls) >= 1
     # Lease must be released in finally when keep_lease_for_review=False
     assert registry.inspect_lease(8001) is None
 
     # Approved non-dry-run path must acquire main_merge_lock and invoke merge_runner
     merge_calls: list[Any] = []
+    fleet_calls = []
+    done = tmp_path / "DONE.json"
+    done.write_text('{"status": "done"}', encoding="utf-8")
+
+    def run_external(cmd, **kwargs):
+        fleet_calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"headRefOid": "abc123", "statusCheckRollup": []}), ""
+        if cmd[-4:] == ["bus", "retire", "lane-1", "--archive"]:
+            return 0, "", ""
+        pytest.fail(f"unexpected unguarded Fleet command: {cmd}")
+
+    monkeypatch.setattr(fleet_ops, "_run_cmd", run_external)
 
     def _stub_merge_runner(*args: Any, **kwargs: Any) -> Any:
         merge_calls.append({"args": args, "kwargs": kwargs})
@@ -391,6 +520,8 @@ def test_paired_merge_verify_and_smartscripts_pending_review_and_approved_merge(
     approved_receipt = pool.run_shard_precheck_and_ops(
         8002,
         "@cos-2",
+        lane_id="lane-1",
+        done_json_path=done,
         run_merge_verify=True,
         smartscripts=("merge-closeout", "retire-and-prune", "ci-unblock"),
         dry_run=False,
@@ -405,13 +536,65 @@ def test_paired_merge_verify_and_smartscripts_pending_review_and_approved_merge(
     lock_receipt = approved_dict.get("main_merge_lock_receipt") or approved_dict.get("merge_lock")
     assert isinstance(lock_receipt, dict)
     assert lock_receipt["acquired"] is True
-    assert len(merge_calls) >= 1
+    assert approved_receipt.ok and approved_receipt.merged
+    assert len(merge_calls) == 2 and len(fleet_calls) == 2
+    assert merge_calls[0]["args"][0][-2:] == ["--match-head-commit", "abc123"]
     assert registry.inspect_lease(8002) is None
+
+
+def test_required_retirement_rejects_missing_done_evidence(tmp_path: Path) -> None:
+    from fractalpus.autopilot.cos_shard_pool import CosShardPool
+
+    receipt = CosShardPool(repo_root=tmp_path).run_shard_precheck_and_ops(
+        101, "@cos-1", dry_run=False, llm_approval=True,
+        verify_pipeline=_StubVerifyPipeline(), smartscripts=("retire-and-prune",),
+        merge_runner=lambda *a, **kw: pytest.fail("missing DONE evidence reached merge"),
+    )
+    assert not receipt.ok and receipt.reason == "smartscript_failed:retire-and-prune"
+    assert receipt.smartscripts["retire-and-prune"]["success"] is False
+    assert receipt.lease_released
 
 
 # ---------------------------------------------------------------------------
 # 5. Real CLI subprocess E2E
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("handoff", ["--token", "--route-id"])
+def test_cli_routed_verify_rejects_replay(tmp_path: Path, monkeypatch, capsys, handoff: str) -> None:
+    from fractalpus.autopilot import cos_shard_pool as shards
+    from fractalpus.commands.ship_sharded_cell import register_ship_sharded_parser
+
+    pool = shards.CosShardPool(repo_root=tmp_path)
+    pool.register_shard("@cos-1", "cid-cos-1")
+    messages = []
+
+    def deliver(cid, text, envelope):
+        messages.append(envelope.payload)
+        return {"ok": True}
+
+    routed = pool.route_pr_ready([101], transport=deliver)
+    token = routed["decisions"][0]["lease_token"]
+    message, = messages
+    assert token and token not in json.dumps(message)
+    value = token if handoff == "--token" else message["route_id"]
+    pipeline = _StubVerifyPipeline()
+    monkeypatch.setattr(shards, "MergeVerifyPipeline", lambda repo: pipeline)
+    parser = argparse.ArgumentParser()
+    register_ship_sharded_parser(parser.add_subparsers())
+    args = parser.parse_args([
+        "ship-sharded", "verify", "--repo", str(tmp_path), "--pr", "101", "--shard", "@cos-1",
+        handoff, value, "--smartscripts", "ci-unblock", "--json",
+    ])
+    assert args.func(args) == 0
+    verified = json.loads(capsys.readouterr().out)
+    assert verified["lease_token"] == token and verified["lease_released"]
+    successor = pool.lease_registry.claim_pr(101, "@cos-1")
+    assert successor.acquired
+    assert args.func(args) == 1
+    assert not json.loads(capsys.readouterr().out)["lease_acquired"]
+    assert len(pipeline.calls) == 1
+    assert pool.lease_registry.inspect_lease(101) == successor.lease
 
 
 def test_cli_ship_sharded_e2e_subprocess(tmp_path: Path) -> None:

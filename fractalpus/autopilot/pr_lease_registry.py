@@ -533,6 +533,7 @@ class PRLeaseRegistry:
         action: str = "review_and_merge",
         metadata: dict[str, Any] | None = None,
         allow_same_owner_reenter: bool = False,
+        lease_token: str = "",
     ) -> LeaseClaimResult:
         num = _validate_pr_number(pr_number)
         if not shard_id or not shard_id.strip():
@@ -550,7 +551,12 @@ class PRLeaseRegistry:
             existing = self._read_claim_file(target, num) if target.exists() else None
 
             if existing is not None and not existing.is_expired(now):
-                if existing.shard_id == shard_id and allow_same_owner_reenter:
+                if (
+                    allow_same_owner_reenter
+                    and existing.shard_id == shard_id
+                    and lease_token
+                    and existing.lease_token == lease_token
+                ):
                     updated = PRLease(
                         schema_version=PR_LEASE_SCHEMA_VERSION,
                         pr_number=num,
@@ -647,6 +653,12 @@ class PRLeaseRegistry:
                 claim_path=str(target),
             )
 
+    def validate_lease(
+        self, pr_number: int, shard_id: str, *, lease_token: str
+    ) -> LeaseClaimResult:
+        """Validate a routed lease under its sidecar lock without extending its TTL."""
+        return self._check_active_lease(pr_number, shard_id, lease_token, ttl=None)
+
     def renew_lease(
         self,
         pr_number: int,
@@ -655,11 +667,15 @@ class PRLeaseRegistry:
         lease_token: str = "",
         ttl_sec: float | None = None,
     ) -> LeaseClaimResult:
-        num = _validate_pr_number(pr_number)
         ttl = self.default_ttl_sec if ttl_sec is None else float(ttl_sec)
         if ttl <= 0:
             raise ValueError(f"ttl_sec must be positive, got {ttl!r}")
+        return self._check_active_lease(pr_number, shard_id, lease_token, ttl=ttl)
 
+    def _check_active_lease(
+        self, pr_number: int, shard_id: str, lease_token: str, *, ttl: float | None
+    ) -> LeaseClaimResult:
+        num = _validate_pr_number(pr_number)
         target = self.claim_path(num)
         lock_path = self._sidecar_lock_path(num)
 
@@ -702,7 +718,7 @@ class PRLeaseRegistry:
                     lease_token="",
                     claim_path=str(target),
                 )
-            if lease_token and existing.lease_token != lease_token:
+            if not lease_token or existing.lease_token != lease_token:
                 return LeaseClaimResult(
                     acquired=False,
                     pr_number=num,
@@ -715,6 +731,18 @@ class PRLeaseRegistry:
                     claim_path=str(target),
                 )
 
+            if ttl is None:
+                return LeaseClaimResult(
+                    acquired=True,
+                    pr_number=num,
+                    shard_id=shard_id,
+                    reason="validated",
+                    lease=existing,
+                    holder=existing,
+                    reclaimed_stale=False,
+                    lease_token=existing.lease_token,
+                    claim_path=str(target),
+                )
             renewed = PRLease(
                 schema_version=PR_LEASE_SCHEMA_VERSION,
                 pr_number=num,
@@ -786,7 +814,7 @@ class PRLeaseRegistry:
                         "reason": "owner_mismatch",
                         "holder": existing.to_dict(),
                     }
-                if lease_token and existing.lease_token != lease_token:
+                if not lease_token or existing.lease_token != lease_token:
                     return {
                         "released": False,
                         "pr_number": num,
@@ -883,12 +911,9 @@ class PRLeaseRegistry:
         start_mono = time.monotonic()
         deadline = start_mono + max(0.0, float(timeout_sec))
         lock_token = uuid.uuid4().hex
-        receipt: MainMergeLockReceipt | None = None
-
         while True:
-            remaining = deadline - time.monotonic()
-            guard_timeout = max(0.05, min(self.lock_timeout_sec, max(0.05, remaining)))
-            with _exclusive_sidecar_lock(guard_path, guard_timeout):
+            # The OS guard serializes live owners. TTL only recovers abandoned metadata.
+            with _exclusive_sidecar_lock(guard_path, max(0.0, deadline - time.monotonic())):
                 now = float(self._clock())
                 existing_meta: dict[str, Any] | None = None
                 if meta_path.exists():
@@ -942,28 +967,17 @@ class PRLeaseRegistry:
                         lock_path=str(meta_path),
                         pid=os.getpid(),
                     )
-                    break
+                    try:
+                        yield receipt
+                    finally:
+                        _safe_unlink(meta_path)
+                    return
 
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"Timed out after {timeout_sec}s waiting for main_merge_lock ({meta_path})"
                 )
             time.sleep(0.01 + random.uniform(0.0, 0.02))
-
-        try:
-            yield receipt
-        finally:
-            try:
-                with _exclusive_sidecar_lock(guard_path, self.lock_timeout_sec):
-                    if meta_path.exists():
-                        try:
-                            current = json.loads(meta_path.read_text(encoding="utf-8"))
-                        except Exception:
-                            current = None
-                        if isinstance(current, dict) and current.get("lock_token") == lock_token:
-                            _safe_unlink(meta_path)
-            except Exception:
-                pass
 
 
 def claim_pr(
@@ -977,6 +991,7 @@ def claim_pr(
     action: str = "review_and_merge",
     metadata: dict[str, Any] | None = None,
     allow_same_owner_reenter: bool = False,
+    lease_token: str = "",
 ) -> LeaseClaimResult:
     registry = PRLeaseRegistry(leases_dir=leases_dir, repo_root=repo_root)
     return registry.claim_pr(
@@ -987,6 +1002,7 @@ def claim_pr(
         action=action,
         metadata=metadata,
         allow_same_owner_reenter=allow_same_owner_reenter,
+        lease_token=lease_token,
     )
 
 

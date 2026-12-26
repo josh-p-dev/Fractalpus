@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from fractalpus.autopilot import daemon_supervisor
 from fractalpus.autopilot.daemon_supervisor import (
     AutopilotDaemonSupervisor,
     WIN32_CREATE_BREAKAWAY_FROM_JOB,
@@ -104,7 +105,9 @@ def test_win32_primary_breakaway_flags_and_telemetry(
     assert receipt["ok"] is True
     assert receipt["pid"] == 51515
     assert receipt["breakaway_requested"] is True
-    assert receipt["breakaway_applied"] is True
+    # A successful spawn without a process handle proves nothing about outer jobs.
+    assert receipt["job_independent"] is None
+    assert receipt["breakaway_applied"] is False
     assert receipt["breakaway_fallback_used"] is False
     assert receipt["breakaway_fallback_reason"] is None
     assert receipt["creationflags"] == 0x01000208
@@ -117,6 +120,51 @@ def test_win32_primary_breakaway_flags_and_telemetry(
 # ---------------------------------------------------------------------------
 # 2. Win32 Graceful Fallback Contract Tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_win32_breakaway_requires_verified_job_independence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, independent: bool
+) -> None:
+    proc = _FakeProc()
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kw: proc)
+    monkeypatch.setattr(daemon_supervisor, "_win32_job_independent", lambda child: independent)
+    _, receipt = daemon_supervisor._spawn_background_daemon(
+        ["daemon"], cwd=tmp_path, stderr_fh=None, platform="win32"
+    )
+    assert receipt["breakaway_requested"] is True
+    assert receipt["job_independent"] is independent
+    assert receipt["breakaway_applied"] is independent
+    assert receipt["breakaway_fallback_used"] is False
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FileNotFoundError(2, "missing executable"),
+        OSError(22, "invalid parameter"),
+        PermissionError(13, "sharing violation"),
+    ],
+)
+def test_win32_unrelated_os_error_never_retries_without_breakaway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: OSError
+) -> None:
+    if isinstance(failure, PermissionError):
+        # Windows maps sharing violations and access denial to the same errno.
+        failure.winerror = 32
+    flags = []
+
+    def fail(*args: Any, creationflags: int, **kwargs: Any) -> None:
+        flags.append(creationflags)
+        raise failure
+
+    monkeypatch.setattr(subprocess, "Popen", fail)
+    with pytest.raises(OSError) as caught:
+        daemon_supervisor._spawn_background_daemon(
+            ["daemon"], cwd=tmp_path, stderr_fh=None, platform="win32"
+        )
+    assert caught.value is failure
+    assert flags == [EXPECTED_PRIMARY_FLAGS]
 
 
 @pytest.mark.parametrize(
@@ -165,6 +213,7 @@ def test_win32_breakaway_graceful_fallback(
     assert receipt["ok"] is True
     assert receipt["pid"] == 61616
     assert receipt["breakaway_requested"] is True
+    assert receipt["job_independent"] is None
     assert receipt["breakaway_applied"] is False
     assert receipt["breakaway_fallback_used"] is True
     assert isinstance(receipt["breakaway_fallback_reason"], str)
@@ -468,6 +517,10 @@ def test_live_win32_job_object_termination_daemon_survives(tmp_path: Path) -> No
     kernel32.ResumeThread.restype = ctypes.c_uint32
     kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, ctypes.c_uint32]
     kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    kernel32.IsProcessInJob.restype = wintypes.BOOL
     kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, ctypes.c_uint32]
     kernel32.WaitForSingleObject.restype = ctypes.c_uint32
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -538,6 +591,20 @@ def test_live_win32_job_object_termination_daemon_survives(tmp_path: Path) -> No
 
         receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
         daemon_pid = int(receipt["pid"])
+        assert receipt["breakaway_fallback_used"] is False, receipt
+        # Breaking out of this fixture may still leave the daemon in an outer job.
+        process_query_information = 0x0400
+        child = kernel32.OpenProcess(process_query_information, False, daemon_pid)
+        assert child, f"OpenProcess failed: {ctypes.get_last_error()}"
+        try:
+            member = wintypes.BOOL()
+            assert kernel32.IsProcessInJob(child, job_handle, ctypes.byref(member))
+            assert not member.value
+            assert kernel32.IsProcessInJob(child, None, ctypes.byref(member))
+            assert receipt["job_independent"] is (not member.value)
+            assert receipt["breakaway_applied"] is (not member.value)
+        finally:
+            kernel32.CloseHandle(child)
 
         # Terminate the Job Object and close its handle to prove helper dies.
         terminated = kernel32.TerminateJobObject(job_handle, 1)
@@ -550,23 +617,16 @@ def test_live_win32_job_object_termination_daemon_survives(tmp_path: Path) -> No
 
         time.sleep(0.6)
 
-        if receipt.get("breakaway_applied") is True:
-            assert is_pid_alive(daemon_pid) is True
-            deadline = time.monotonic() + 10.0
-            last_status: dict[str, Any] = {}
-            while time.monotonic() < deadline:
-                last_status = supervisor.status()
-                if last_status.get("alive") is True:
-                    break
-                time.sleep(0.1)
-            log_file = tmp_repo / ".ops" / "autopilot_daemon.log"
-            log_tail = log_file.read_text(encoding="utf-8", errors="replace")[-1000:] if log_file.is_file() else "<no log>"
-            assert last_status.get("alive") is True, f"unexpected status: {last_status}; log={log_tail!r}"
-        else:
-            assert receipt.get("breakaway_applied") is False
-            assert receipt.get("breakaway_fallback_used") is True
-            assert isinstance(receipt.get("breakaway_fallback_reason"), str)
-            assert receipt["breakaway_fallback_reason"].strip() != ""
+        assert is_pid_alive(daemon_pid) is True
+        deadline = time.monotonic() + 10.0
+        last_status: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            last_status = supervisor.status()
+            if last_status.get("alive") is True and last_status.get("tick_count", 0) >= 1:
+                break
+            time.sleep(0.1)
+        assert last_status.get("alive") is True, last_status
+        assert last_status.get("tick_count", 0) >= 1, last_status
     finally:
         if daemon_pid is not None:
             supervisor.stop(timeout=5.0)

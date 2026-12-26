@@ -13,6 +13,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from fractalpus.autopilot.heartbeat_supervisor import (
     DynamicResourceGovernor,
     HeartbeatSupervisorDaemon,
@@ -192,7 +194,8 @@ def test_exact_2026_12_26_post_child_done_grace_race_replay(tmp_path: Path) -> N
     assert a2["effective_silence_sec"] == 250.0
 
 
-def test_real_disk_done_json_mtime_grace(tmp_path: Path) -> None:
+@pytest.mark.parametrize("completion", [{}, {"completed_epoch": 1_798_247_996 - 600}])
+def test_real_disk_done_json_mtime_grace(tmp_path: Path, completion: dict[str, int]) -> None:
     """Child completing via DONE.json sentinel mtime grants full 120s grace window."""
     t0 = 1_798_247_996.0
     done_mtime = t0 - 10.0
@@ -217,7 +220,7 @@ def test_real_disk_done_json_mtime_grace(tmp_path: Path) -> None:
         },
         mtime=t0 - 600.0,
     )
-    # No completed_utc / completed_epoch field — only the real DONE.json file on disk.
+    # The sentinel must win even if a stale completion timestamp is already present.
     _write_card(
         shifts_dir,
         "l2-child-sentinel.json",
@@ -228,6 +231,7 @@ def test_real_disk_done_json_mtime_grace(tmp_path: Path) -> None:
             "role": "builder",
             "status": "active",
             "worktree": str(child_wt),
+            **completion,
         },
         mtime=t0 - 500.0,
     )
@@ -262,6 +266,55 @@ def test_real_disk_done_json_mtime_grace(tmp_path: Path) -> None:
     a2 = _action_by_cid(r2, "l1-parent-sentinel")
     assert a2["action"] == "rescue_and_retire"
     assert a2["effective_silence_sec"] == 250.0
+    assert r2["false_reaps"] == 0
+
+
+@pytest.mark.parametrize(
+    ("target", "retire_rc", "expected"),
+    [("parent", 0, 1), ("child", 0, 1), ("child", 1, 0)],
+)
+def test_false_reap_during_retire(
+    tmp_path: Path, target: str, retire_rc: int, expected: int
+) -> None:
+    """A DONE file arrives while bus retire is in flight, after the grace decision."""
+    now = 1_798_247_996.0
+    shifts = tmp_path / "shifts"
+    _write_card(
+        shifts,
+        "parent.json",
+        {"cid": "parent", "status": "running", "done_sentinel": str(tmp_path / "parent")},
+        mtime=now - 700,
+    )
+    _write_card(
+        shifts,
+        "child.json",
+        {
+            "cid": "child",
+            "parent_cid": "parent",
+            "status": "done",
+            "completed_epoch": now - 600,
+            "done_sentinel": str(tmp_path / "child"),
+        },
+        mtime=now - 600,
+    )
+    invoked: list[list[str]] = []
+    daemon = _make_daemon(tmp_path, shifts, tmp_path / "brain", clock_now=[now], invoked=invoked)
+
+    def complete_during_retire(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        invoked.append(cmd)
+        if cmd[2] == "retire":
+            sentinel = tmp_path / target
+            sentinel.write_text("{}", encoding="utf-8")
+            os.utime(sentinel, (now, now))
+            return _completed(returncode=retire_rc)
+        return _completed()
+
+    daemon.subprocess_runner = complete_during_retire
+    assert _action_by_cid(daemon.run_once(), "parent")["action"] == "nudge"
+    receipt = daemon.run_once()
+    assert invoked[-1][2:5] == ["retire", "--cid", "parent"]
+    assert receipt["false_reaps"] == expected
+    assert receipt["actions"][-1]["false_reap"] is bool(expected)
 
 
 def test_transitive_grandchild_grace_active_and_inactive_mid_tier(tmp_path: Path) -> None:

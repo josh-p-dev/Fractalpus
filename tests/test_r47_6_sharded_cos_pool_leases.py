@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime
 import json
+import multiprocessing
 from pathlib import Path
 import threading
 import time
@@ -238,6 +239,40 @@ def test_crash_ttl_expiry_reclaim_and_stale_token_rejection(tmp_path: Path) -> N
     assert registry.inspect_lease(42) is None
 
 
+@pytest.mark.parametrize("operation", ["renew", "release", "reenter"])
+def test_recycled_shard_cannot_mutate_successor_without_token(tmp_path: Path, operation: str) -> None:
+    now = 1_700_000_000.0
+    registry = PRLeaseRegistry(tmp_path, clock=lambda: now)
+    first = registry.claim_pr(42, "cos-1", ttl_sec=10)
+    now += 11
+    successor = registry.claim_pr(42, "cos-1", ttl_sec=60)
+    assert successor.reclaimed_stale and first.lease_token != successor.lease_token
+
+    for kwargs in ({}, {"lease_token": first.lease_token}):
+        if operation == "renew":
+            assert not registry.renew_lease(42, "cos-1", **kwargs).acquired
+        elif operation == "release":
+            assert not registry.release_lease(42, "cos-1", **kwargs)["released"]
+        else:
+            assert not registry.claim_pr(42, "cos-1", allow_same_owner_reenter=True, **kwargs).acquired
+        assert registry.inspect_lease(42) == successor.lease
+    assert registry.release_lease(42, "admin", force=True)["released"]
+
+
+def test_validate_lease_checks_active_token_without_extending_ttl(tmp_path: Path) -> None:
+    now = 1_700_000_000.0
+    registry = PRLeaseRegistry(tmp_path, clock=lambda: now)
+    claim = registry.claim_pr(42, "cos-1", ttl_sec=10)
+    now += 9
+    assert registry.validate_lease(42, "cos-1", lease_token=claim.lease_token).acquired
+    assert not registry.validate_lease(42, "cos-1", lease_token="").acquired
+    assert not registry.validate_lease(42, "cos-2", lease_token=claim.lease_token).acquired
+    assert registry.inspect_lease(42) == claim.lease
+    now += 1
+    expired = registry.validate_lease(42, "cos-1", lease_token=claim.lease_token)
+    assert not expired.acquired and expired.reason == "lease_expired"
+
+
 def test_legacy_claim_format_blocks_before_expiry_and_reclaims_after(tmp_path: Path) -> None:
     """Exact live legacy pipe-delimited .claim blocks rivals before TTL and reclaims after."""
     parsed = parse_legacy_claim_text(LEGACY_LIVE_CLAIM_TEXT, 77, default_ttl_sec=300.0)
@@ -347,6 +382,28 @@ def test_main_merge_lock_multiprocess_non_overlap(tmp_path: Path) -> None:
         assert prev[2] <= curr[1] + 1e-3, f"Timestamp overlap between {prev} and {curr}"
 
 
+def _try_merge_after_ttl(leases_dir: Path, now: float) -> bool:
+    registry = PRLeaseRegistry(leases_dir, clock=lambda: now)
+    try:
+        with registry.main_merge_lock("cos-waiter", timeout_sec=0.15):
+            return True
+    except TimeoutError:
+        return False
+
+
+def test_live_merge_owner_survives_ttl_across_processes(tmp_path: Path) -> None:
+    registry = PRLeaseRegistry(tmp_path, clock=lambda: 1_700_000_000.0)
+    # Spawn a fresh interpreter so the contender cannot inherit the thread lock or fd.
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        with registry.main_merge_lock("cos-holder", lease_ttl_sec=30) as receipt:
+            after_ttl = receipt.expires_at + 1
+            assert not pool.submit(_try_merge_after_ttl, tmp_path, after_ttl).result(timeout=15)
+            meta = json.loads(Path(receipt.lock_path).read_text(encoding="utf-8"))
+            assert meta["lock_token"] == receipt.lock_token
+        assert not Path(receipt.lock_path).exists()
+        assert pool.submit(_try_merge_after_ttl, tmp_path, after_ttl).result(timeout=15)
+
+
 def test_main_merge_lock_stale_recovery_and_timeout(tmp_path: Path) -> None:
     """main_merge_lock recovers stale crashed-holder leases and raises TimeoutError when held."""
     # 1. Stale crashed-holder recovery past lease_ttl_sec.
@@ -405,12 +462,14 @@ def test_list_reap_reenter_and_default_path_resolution(
     assert r1.acquired is True
     assert r2.acquired is True
 
-    # allow_same_owner_reenter=False refuses; True reenters cleanly.
+    # Reentry requires both explicit opt-in and the current token.
     denied = registry.claim_pr(2, "cos-b", ttl_sec=300.0, allow_same_owner_reenter=False)
     assert denied.acquired is False
     assert denied.reason == "lease_held"
 
-    reentered = registry.claim_pr(2, "cos-b", ttl_sec=400.0, allow_same_owner_reenter=True)
+    reentered = registry.claim_pr(
+        2, "cos-b", ttl_sec=400.0, allow_same_owner_reenter=True, lease_token=r2.lease_token
+    )
     assert reentered.acquired is True
     assert reentered.reason == "reentered"
 

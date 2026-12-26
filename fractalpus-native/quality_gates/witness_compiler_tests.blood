@@ -1,0 +1,325 @@
+namespace fractalpus_quality_gates
+
+// Unit and integration tests for witness_compiler.blood.
+
+priv fn wct_is_lower_hex16(s: str) -> bool {
+    if s.len() != 16 { return false }
+    loop (i: u64 = 0) {
+        if i >= 16 { return true }
+        let b = s.byte(i)
+        let is_digit = b >= 48 && b <= 57
+        let is_lower_af = b >= 97 && b <= 102
+        if !is_digit && !is_lower_af {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn wct_make_witness(
+    witness_id: str,
+    severity: str,
+    kind: str,
+    pattern: str,
+    target_glob: str,
+    title: str,
+    prevented_count: u64,
+    replay_count: u64,
+    active: bool,
+) -> GraveyardWitness {
+    GraveyardWitness {
+        witness_id: witness_id.clone(),
+        schema_version: "1.0",
+        source: "astra_audit",
+        severity: severity.clone(),
+        kind: kind.clone(),
+        pattern: pattern.clone(),
+        target_glob: target_glob.clone(),
+        title: title.clone(),
+        prevented_count: prevented_count,
+        replay_count: replay_count,
+        active: active,
+    }
+}
+
+priv fn wct_get_u64_field(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<u64> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    if v is .Number { .. } {
+        let raw = v.encode()
+        return .Some(std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => { return .None },
+            std.Overflow { .. } => { return .None },
+        })
+    }
+    .None
+}
+
+test "witness: compiles P0 and P1 astra_audit receipts deterministically with hex16 FNV-1a ids" {
+    provide { std.sys.Random.Fixed } {
+        let receipts = "{\"id\":\"a1\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"title\":\"Lock leak\",\"pattern\":\"mutex_unlock_missing\",\"kind\":\"substring\",\"target_glob\":\"src/**\"}\n{\"id\":\"a2\",\"source\":\"astra_audit\",\"severity\":\"P1\",\"title\":\"Bad diff\",\"counterexample\":\"+unsafe_cast\",\"kind\":\"diff_pattern\",\"owned_globs\":[\"kernel/*.blood\"]}\n"
+        let first = compile_astra_receipts_jsonl(receipts, "")
+        let second = compile_astra_receipts_jsonl(receipts, "")
+
+        assert first.len() == 2
+        assert second.len() == 2
+        assert first[0].source == "astra_audit"
+        assert first[0].severity == "P0"
+        assert first[0].kind == "substring"
+        assert first[0].pattern == "mutex_unlock_missing"
+        assert first[0].target_glob == "src/**"
+        assert first[0].title == "Lock leak"
+        assert first[0].prevented_count == 0
+        assert first[0].replay_count == 0
+        assert first[0].active
+        assert wct_is_lower_hex16(first[0].witness_id)
+
+        assert first[1].severity == "P1"
+        assert first[1].kind == "diff_pattern"
+        assert first[1].pattern == "+unsafe_cast"
+        assert first[1].target_glob == "kernel/*.blood"
+        assert wct_is_lower_hex16(first[1].witness_id)
+
+        assert first[0].witness_id != first[1].witness_id
+        assert first[0].witness_id == second[0].witness_id
+        assert first[1].witness_id == second[1].witness_id
+        assert format_witnesses_jsonl(first.view_of()) == format_witnesses_jsonl(second.view_of())
+    }
+}
+
+test "witness: filters invalid, low-severity, inactive, superseded, and malformed lines with BOM" {
+    provide { std.sys.Random.Fixed } {
+        let bom_bytes = std.bytes.Bytes.new()
+        bom_bytes.push_byte(239u8)
+        bom_bytes.push_byte(187u8)
+        bom_bytes.push_byte(191u8)
+        bom_bytes.push_str("\r\n")
+        bom_bytes.push_str("   \n")
+        bom_bytes.push_str("{\"source\":\"sleep_autophagy\",\"severity\":\"P0\",\"pattern\":\"spam_pat\"}\r\n")
+        bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P2\",\"pattern\":\"low_p2\"}\n")
+        bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P3\",\"pattern\":\"low_p3\"}\n")
+        bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P0\",\"pattern\":\"disabled_pat\",\"active\":false}\n")
+        bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P1\",\"pattern\":\"old_pat\",\"superseded_by\":\"abc\"}\n")
+        bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P0\",\"title\":\"no pattern\"}\n")
+        bom_bytes.push_str("{broken json line\n")
+        bom_bytes.push_str("{\"source\":\"astra_audit\",\"severity\":\"P0\",\"title\":\"Survivor\",\"pattern\":\"real_p0_bug\",\"superseded_by\":null}\r\n")
+        let payload = bom_bytes.to_str() ?? ""
+
+        let compiled = compile_astra_receipts_jsonl(payload, "")
+        assert compiled.len() == 1
+        assert compiled[0].pattern == "real_p0_bug"
+        assert compiled[0].title == "Survivor"
+        assert compiled[0].severity == "P0"
+        assert compiled[0].active
+        assert wct_is_lower_hex16(compiled[0].witness_id)
+    }
+}
+
+test "witness: merge deduplicates within batch and preserves existing counts" {
+    provide { std.sys.Random.Fixed } {
+        let seed_receipt = "{\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"dup_pat\",\"title\":\"Initial\"}\n"
+        let initial = compile_astra_receipts_jsonl(seed_receipt, "")
+        assert initial.len() == 1
+        let existing: Vec<GraveyardWitness> = [
+            GraveyardWitness {
+                witness_id: initial[0].witness_id.clone(),
+                schema_version: initial[0].schema_version.clone(),
+                source: initial[0].source.clone(),
+                severity: initial[0].severity.clone(),
+                kind: initial[0].kind.clone(),
+                pattern: initial[0].pattern.clone(),
+                target_glob: initial[0].target_glob.clone(),
+                title: initial[0].title.clone(),
+                prevented_count: 3,
+                replay_count: 7,
+                active: true,
+            },
+        ]
+        let existing_jsonl = format_witnesses_jsonl(existing.view_of())
+
+        let incoming = "{\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"dup_pat\",\"title\":\"Duplicate\"}\n{\"source\":\"astra_audit\",\"severity\":\"P0\",\"kind\":\"substring\",\"pattern\":\"dup_pat\",\"title\":\"Duplicate Again\"}\n{\"source\":\"astra_audit\",\"severity\":\"P1\",\"kind\":\"substring\",\"pattern\":\"new_pat\",\"title\":\"New\"}\n{\"source\":\"astra_audit\",\"severity\":\"P1\",\"kind\":\"substring\",\"pattern\":\"new_pat\",\"title\":\"New Dup\"}\n"
+        let merged = compile_astra_receipts_jsonl(incoming, existing_jsonl)
+        assert merged.len() == 2
+        assert merged[0].witness_id == initial[0].witness_id
+        assert merged[0].prevented_count == 3
+        assert merged[0].replay_count == 7
+        assert merged[1].pattern == "new_pat"
+        assert merged[1].prevented_count == 0
+        assert merged[1].replay_count == 0
+    }
+}
+
+test "witness: purge_zero_catch_spam_jsonl removes zero-catch spam and keeps real or catching witnesses" {
+    provide { std.sys.Random.Fixed } {
+        let raw = "{\"witness_id\":\"1111111111111111\",\"source\":\"sleep_autophagy\",\"severity\":\"P1\",\"pattern\":\"s1\",\"prevented_count\":0}\n{\"witness_id\":\"2222222222222222\",\"source\":\"astra_audit\",\"severity\":\"P1\",\"trigger_matcher\":\"ssot_drift:readme\",\"pattern\":\"s2\",\"prevented_count\":0}\n{\"witness_id\":\"3333333333333333\",\"source\":\"astra_audit\",\"severity\":\"P1\",\"tags\":[\"ssot_drift\"],\"pattern\":\"s3\",\"prevented_count\":0}\n{\"witness_id\":\"4444444444444444\",\"source\":\"astra_audit\",\"severity\":\"P0\",\"pattern\":\"real_zero\",\"prevented_count\":0}\n{\"witness_id\":\"5555555555555555\",\"source\":\"sleep_autophagy\",\"severity\":\"P1\",\"pattern\":\"sleep_keeper\",\"prevented_count\":2}\n{\"witness_id\":\"6666666666666666\",\"source\":\"astra_audit\",\"severity\":\"P1\",\"trigger_matcher\":\"ssot_drift:spec\",\"tags\":[\"ssot_drift\"],\"pattern\":\"drift_keeper\",\"prevented_count\":1}\n{not json\n"
+        let res = purge_zero_catch_spam_jsonl(raw)
+        assert res.purged_count == 3
+        assert res.kept_count == 3
+        assert !res.cleaned_jsonl.contains("1111111111111111")
+        assert !res.cleaned_jsonl.contains("2222222222222222")
+        assert !res.cleaned_jsonl.contains("3333333333333333")
+        assert res.cleaned_jsonl.contains("4444444444444444")
+        assert res.cleaned_jsonl.contains("5555555555555555")
+        assert res.cleaned_jsonl.contains("6666666666666666")
+    }
+}
+
+test "witness: replay_witnesses clean target increments replay_count without false catches" {
+    let w = wct_make_witness("aaaa000000000001", "P0", "substring", "FORBIDDEN_TOKEN", "src/**", "No forbidden token", 0, 0, true)
+    let ws: Vec<GraveyardWitness> = [w]
+    let res = replay_witnesses(ws.view_of(), "src/app.blood", "fn run() -> u64 { 42 }")
+    assert res.ok
+    assert res.total_replayed == 1
+    assert res.total_caught == 0
+    assert res.catches.is_empty()
+    assert res.updated_witnesses.len() == 1
+    assert res.updated_witnesses[0].replay_count == 1
+    assert res.updated_witnesses[0].prevented_count == 0
+    assert res.updated_jsonl.contains("\"replay_count\":1")
+}
+
+test "witness: replay_witnesses catches counterexample and increments prevented_count across replays" {
+    let w = wct_make_witness("bbbb000000000002", "P0", "substring", "panic_here", "src/**", "Catch panic", 0, 0, true)
+    let ws: Vec<GraveyardWitness> = [w]
+    let r1 = replay_witnesses(ws.view_of(), "src/core.blood", "call panic_here()")
+    assert !r1.ok
+    assert r1.total_replayed == 1
+    assert r1.total_caught == 1
+    assert r1.catches.len() == 1
+    assert r1.catches[0].witness_id == "bbbb000000000002"
+    assert r1.catches[0].severity == "P0"
+    assert r1.catches[0].target_path == "src/core.blood"
+    assert r1.catches[0].matched_pattern == "panic_here"
+    assert r1.catches[0].new_prevented_count == 1
+    assert r1.updated_witnesses[0].prevented_count == 1
+    assert r1.updated_witnesses[0].replay_count == 1
+
+    let r2 = replay_witnesses(r1.updated_witnesses.view_of(), "src/other.blood", "second panic_here()")
+    assert !r2.ok
+    assert r2.total_replayed == 1
+    assert r2.total_caught == 1
+    assert r2.catches.len() == 1
+    assert r2.catches[0].new_prevented_count == 2
+    assert r2.updated_witnesses[0].prevented_count == 2
+    assert r2.updated_witnesses[0].replay_count == 2
+}
+
+test "witness: replay_witnesses skips inactive witnesses and respects target_glob" {
+    let inactive = wct_make_witness("cccc000000000003", "P0", "substring", "boom", "*", "Inactive", 1, 4, false)
+    let scoped = wct_make_witness("dddd000000000004", "P1", "substring", "boom", "kernel/**", "Scoped", 0, 0, true)
+    let ws: Vec<GraveyardWitness> = [inactive, scoped]
+    let res = replay_witnesses(ws.view_of(), "docs/readme.md", "boom")
+    assert res.ok
+    assert res.total_replayed == 1
+    assert res.total_caught == 0
+    assert res.catches.is_empty()
+    assert res.updated_witnesses.len() == 2
+    assert res.updated_witnesses[0].replay_count == 4
+    assert res.updated_witnesses[0].prevented_count == 1
+    assert res.updated_witnesses[1].replay_count == 1
+    assert res.updated_witnesses[1].prevented_count == 0
+}
+
+test "witness: path_regex, diff_pattern, and numeric_invariant kinds behave deterministically" {
+    let w_path = wct_make_witness("eeee000000000005", "P0", "path_regex", "^secrets/.*\\.pem$", "*", "No pem", 0, 0, true)
+    let w_path_list: Vec<GraveyardWitness> = [w_path]
+    let pr_hit = replay_witnesses(w_path_list.view_of(), "secrets/prod.pem", "")
+    assert !pr_hit.ok
+    assert pr_hit.total_caught == 1
+    let pr_miss = replay_witnesses(w_path_list.view_of(), "public/readme.md", "")
+    assert pr_miss.ok
+    assert pr_miss.total_caught == 0
+
+    let w_diff = wct_make_witness("eeee000000000006", "P1", "diff_pattern", "+DROP TABLE", "*", "No drop table", 0, 0, true)
+    let w_diff_list: Vec<GraveyardWitness> = [w_diff]
+    let df_hit = replay_witnesses(w_diff_list.view_of(), "migrations/001.sql", "--- a/001.sql\n+DROP TABLE users;\n")
+    assert !df_hit.ok
+    assert df_hit.total_caught == 1
+    let df_miss = replay_witnesses(w_diff_list.view_of(), "migrations/001.sql", "--- a/001.sql\n+SELECT 1;\n")
+    assert df_miss.ok
+    assert df_miss.total_caught == 0
+
+    let w_num = wct_make_witness("eeee000000000007", "P0", "numeric_invariant", "> 10", "*", "Latency bound", 0, 0, true)
+    let w_num_list: Vec<GraveyardWitness> = [w_num]
+    let num_hit = replay_witnesses(w_num_list.view_of(), "metrics.txt", "latency_ms = 25")
+    assert !num_hit.ok
+    assert num_hit.total_caught == 1
+    let num_miss = replay_witnesses(w_num_list.view_of(), "metrics.txt", "latency_ms = 8")
+    assert num_miss.ok
+    assert num_miss.total_caught == 0
+}
+
+test "witness: parse_witnesses_jsonl round-trips format_witnesses_jsonl with escaped quotes and newlines" {
+    provide { std.sys.Random.Fixed } {
+        let original: Vec<GraveyardWitness> = [
+            wct_make_witness(
+                "ffff000000000008",
+                "P0",
+                "substring",
+                "bad \"quoted\"\nline",
+                "src/**/*.blood",
+                "Title with \"quotes\"\nand newline",
+                2,
+                5,
+                true,
+            ),
+            wct_make_witness(
+                "ffff000000000009",
+                "P1",
+                "numeric_invariant",
+                ">= 100",
+                "*",
+                "Inactive rule",
+                0,
+                1,
+                false,
+            ),
+        ]
+        let jsonl = format_witnesses_jsonl(original.view_of())
+        let parsed = parse_witnesses_jsonl(jsonl)
+        assert parsed.len() == 2
+
+        assert parsed[0].witness_id == original[0].witness_id
+        assert parsed[0].schema_version == original[0].schema_version
+        assert parsed[0].source == original[0].source
+        assert parsed[0].severity == original[0].severity
+        assert parsed[0].kind == original[0].kind
+        assert parsed[0].pattern == original[0].pattern
+        assert parsed[0].target_glob == original[0].target_glob
+        assert parsed[0].title == original[0].title
+        assert parsed[0].prevented_count == 2
+        assert parsed[0].replay_count == 5
+        assert parsed[0].active
+
+        assert parsed[1].witness_id == original[1].witness_id
+        assert parsed[1].pattern == ">= 100"
+        assert !parsed[1].active
+        assert parsed[1].replay_count == 1
+    }
+}
+
+test "witness: encode_witness_replay_json emits valid SecureMap-parseable JSON with expected fields" {
+    provide { std.sys.Random.Fixed } {
+        let w = wct_make_witness("1234567890abcdef", "P0", "substring", "evil\"pat", "src/**", "Evil \"title\"", 0, 0, true)
+        let ws: Vec<GraveyardWitness> = [w]
+        let replay = replay_witnesses(ws.view_of(), "src/main.blood", "evil\"pat")
+        let encoded = encode_witness_replay_json(replay, 4)
+
+        let root = std.json.decode_secure_map<std.json.Value>(encoded) catch {
+            std.json.Bad { .. } => { assert false; return },
+            std.sys.IoError { .. } => { assert false; return },
+        }
+
+        let .Some(ok_val) = root.get_view_str("ok") else { assert false; return }
+        assert (ok_val.as_bool() ?? true) == false
+
+        assert wct_get_u64_field(root, "total_replayed") == .Some(1)
+        assert wct_get_u64_field(root, "total_caught") == .Some(1)
+        assert wct_get_u64_field(root, "purged_spam_count") == .Some(4)
+        assert wct_get_u64_field(root, "updated_witness_count") == .Some(1)
+
+        let .Some(catches_val) = root.get_view_str("catches") else { assert false; return }
+        assert catches_val.is_array()
+        assert encoded.contains("\"witness_id\":\"1234567890abcdef\"")
+        assert encoded.contains("\"new_prevented_count\":1")
+    }
+}

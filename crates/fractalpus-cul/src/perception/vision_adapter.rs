@@ -27,6 +27,7 @@ pub const HOSTED_JEV_DEFAULT_BASE_URL: &str = "https://api.typesafe.ai";
 /// Canonical default hosted Jev model slug.
 pub const HOSTED_JEV_DEFAULT_MODEL: &str = "jev-1.16.0";
 
+const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 4096;
 const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
@@ -668,6 +669,26 @@ impl JevBridgeVisionClient {
             }
         };
 
+        // Fail closed before allocating encoded PNG/base64 buffers if the crop alone
+        // would exceed the 32 MiB hosted Jev request body limit.
+        if query.crop.width > 0
+            && query.crop.height > 0
+            && estimate_uncompressed_png_base64_len(query.crop.width, query.crop.height)
+                .map_or(true, |b64_len| b64_len >= MAX_REQUEST_BODY_BYTES)
+        {
+            return (
+                Self::unavailable(query.query_id, "hosted_jev_request_too_large"),
+                make_receipt(
+                    Some(endpoint_url),
+                    Some(self.model.clone()),
+                    None,
+                    0,
+                    None,
+                    None,
+                ),
+            );
+        }
+
         let png_bytes = match encode_rgba_png(
             query.crop.width,
             query.crop.height,
@@ -709,6 +730,19 @@ impl JevBridgeVisionClient {
                 );
             }
         };
+        if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
+            return (
+                Self::unavailable(query.query_id, "hosted_jev_request_too_large"),
+                make_receipt(
+                    Some(endpoint_url),
+                    Some(self.model.clone()),
+                    None,
+                    0,
+                    None,
+                    None,
+                ),
+            );
+        }
 
         let timeout = Duration::from_millis(self.timeout_ms.max(1));
         let agent = ureq::AgentBuilder::new()
@@ -1450,11 +1484,9 @@ fn skip_unicode_whitespace(input: &str, mut i: usize) -> usize {
 }
 
 fn is_token_value_stop_char(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            '"' | '\'' | '&' | ';' | ',' | ']' | ')' | '}' | '<' | '>'
-        )
+    // Matches Python `fractalpus/jev_cells/cache_keys.py` (`[^\s"'&;,\])]+`) so
+    // `password=>secret` and similar operators are fully redacted.
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | '&' | ';' | ',' | ']' | ')')
 }
 
 fn is_sensitive_key_name(key: &str) -> bool {
@@ -1466,6 +1498,7 @@ fn is_sensitive_key_name(key: &str) -> bool {
             | "set-cookie"
             | "set_cookie"
             | "authorization"
+            | "auth"
             | "api_key"
             | "apikey"
             | "api-key"
@@ -1473,6 +1506,7 @@ fn is_sensitive_key_name(key: &str) -> bool {
             | "secret"
             | "password"
             | "passwd"
+            | "pass"
             | "token"
             | "access_token"
             | "refresh_token"
@@ -1490,12 +1524,13 @@ fn is_sensitive_key_name(key: &str) -> bool {
         || lower.contains("apikey")
         || lower.contains("api_key")
         || lower.contains("api-key")
+        || lower.contains("auth")
         || lower.ends_with("_key")
         || lower.ends_with("-key")
-        || lower.ends_with("_auth")
-        || lower.ends_with("-auth")
         || lower.ends_with("_pass")
         || lower.ends_with("-pass")
+        || lower.starts_with("pass_")
+        || lower.starts_with("pass-")
 }
 
 /// Scrubs JSON/dict-style quoted sensitive key-value pairs such as
@@ -1572,44 +1607,46 @@ fn scrub_json_sensitive_kv(input: &str) -> String {
     out
 }
 
-/// Scrubs `Authorization:` / `Authorization%3A` and `Cookie:` / `Set-Cookie:`
-/// headers anywhere on a line up to `\r`/`\n`.
+/// Scrubs `Authorization:` / `Authorization%3A` (without word-start restriction,
+/// matching `HTTP_AUTHORIZATION:` and `cache_keys.py:24`) and `Cookie:` /
+/// `Set-Cookie:` headers anywhere on a line up to `\r`/`\n`.
 fn scrub_inline_headers(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
         let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
-        if at_word_start {
-            let candidates: &[(&[u8], &str)] = &[
-                (b"authorization", "[REDACTED AUTH HEADER]"),
-                (b"set-cookie", "[REDACTED_COOKIE]"),
-                (b"cookie", "[REDACTED_COOKIE]"),
-            ];
-            let mut matched = false;
-            for &(prefix, replacement) in candidates {
-                if bytes.len() >= i + prefix.len()
-                    && bytes[i..i + prefix.len()].eq_ignore_ascii_case(prefix)
-                {
-                    let j = skip_unicode_whitespace(input, i + prefix.len());
-                    let has_colon = j < bytes.len() && bytes[j] == b':';
-                    let has_pct_colon = j + 3 <= bytes.len()
-                        && bytes[j..j + 3].eq_ignore_ascii_case(b"%3a");
-                    if has_colon || has_pct_colon {
-                        let mut k = if has_colon { j + 1 } else { j + 3 };
-                        while k < bytes.len() && bytes[k] != b'\n' && bytes[k] != b'\r' {
-                            k += 1;
-                        }
-                        out.push_str(replacement);
-                        i = k;
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if matched {
+        let candidates: &[(&[u8], &str, bool)] = &[
+            (b"authorization", "[REDACTED AUTH HEADER]", false),
+            (b"set-cookie", "[REDACTED_COOKIE]", true),
+            (b"cookie", "[REDACTED_COOKIE]", true),
+        ];
+        let mut matched = false;
+        for &(prefix, replacement, require_word_start) in candidates {
+            if require_word_start && !at_word_start {
                 continue;
             }
+            if bytes.len() >= i + prefix.len()
+                && bytes[i..i + prefix.len()].eq_ignore_ascii_case(prefix)
+            {
+                let j = skip_unicode_whitespace(input, i + prefix.len());
+                let has_colon = j < bytes.len() && bytes[j] == b':';
+                let has_pct_colon = j + 3 <= bytes.len()
+                    && bytes[j..j + 3].eq_ignore_ascii_case(b"%3a");
+                if has_colon || has_pct_colon {
+                    let mut k = if has_colon { j + 1 } else { j + 3 };
+                    while k < bytes.len() && bytes[k] != b'\n' && bytes[k] != b'\r' {
+                        k += 1;
+                    }
+                    out.push_str(replacement);
+                    i = k;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            continue;
         }
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
@@ -1785,7 +1822,12 @@ fn scrub_kv_secrets(input: &str) -> String {
             if is_sensitive_key_name(key) {
                 let j = skip_unicode_whitespace(input, key_end);
                 if j < bytes.len() && bytes[j] == b'=' {
-                    let mut j = skip_unicode_whitespace(input, j + 1);
+                    let after_eq = if j + 1 < bytes.len() && bytes[j + 1] == b'>' {
+                        j + 2
+                    } else {
+                        j + 1
+                    };
+                    let mut j = skip_unicode_whitespace(input, after_eq);
                     if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                         let q = bytes[j];
                         let mut v_end = j + 1;
@@ -2085,6 +2127,26 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+fn estimate_uncompressed_png_base64_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let raw_len = row_bytes.checked_add(1)?.checked_mul(height as usize)?;
+    let blocks = raw_len.div_ceil(65_535).max(1);
+    let zlib_len = 2usize
+        .checked_add(blocks.checked_mul(5)?)?
+        .checked_add(raw_len)?
+        .checked_add(4)?;
+    // 8-byte PNG signature + 25-byte IHDR chunk + 12-byte IDAT overhead + zlib + 12-byte IEND chunk
+    let png_len = 8usize
+        .checked_add(25)?
+        .checked_add(12)?
+        .checked_add(zlib_len)?
+        .checked_add(12)?;
+    png_len.div_ceil(3).checked_mul(4)
+}
+
 fn encode_rgba_png(width: u32, height: u32, pixels_rgba: &[u8]) -> Result<Vec<u8>, &'static str> {
     if width == 0 || height == 0 {
         return Err("invalid_crop_dimensions");
@@ -2199,12 +2261,21 @@ fn extract_noul_value(val: &Value) -> Option<f64> {
         return (f.is_finite() && (0.0..=1.0).contains(&f)).then_some(f);
     }
     if let Some(obj) = val.as_object() {
+        // Validate every supplied recognized probability field before selecting preferred value
+        // so shadowed invalid fields (e.g. `{"noul":1,"probability":1.7}`) fail closed.
+        let mut preferred: Option<f64> = None;
         for key in ["noul", "score", "probability"] {
             if let Some(v) = obj.get(key) {
                 let f = v.as_f64()?;
-                return (f.is_finite() && (0.0..=1.0).contains(&f)).then_some(f);
+                if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                    return None;
+                }
+                if preferred.is_none() {
+                    preferred = Some(f);
+                }
             }
         }
+        return preferred;
     }
     None
 }
@@ -3229,9 +3300,9 @@ mod tests {
         );
         query.prompt = format!(
             "click for alice@example.com. with Bearer secretTok123 Bearer%20Q9vd02LpXa Bearer+Q9vd02LpXb \
-             Bearer\u{00a0}Q9vd02LpXi token = Q9vd02LpXc token =\nQ9vd02LpXj \
+             Bearer\u{00a0}Q9vd02LpXi token = Q9vd02LpXc token =\nQ9vd02LpXj password=>Q9vd02LpXl auth=Q9vd02LpXm \
              {{\"api_key\":\"Q9vd02LpXd\",\"authorization\":\"Q9vd02LpXe\",\"token\":\"Q9vd02LpXf\"}} \
-             jev_test%2Fsecret%2Bval%3D999 {synthetic_win_path}\nAuthorization: Bearer Q9vd02LpXg\nfoo Authorization%3ABearer%20Q9vd02LpXh\nAuthorization\n:Q9vd02LpXk"
+             jev_test%2Fsecret%2Bval%3D999 {synthetic_win_path}\nAuthorization: Bearer Q9vd02LpXg\nfoo Authorization%3ABearer%20Q9vd02LpXh\nAuthorization\n:Q9vd02LpXk\nHTTP_AUTHORIZATION: Basic Q9vd02LpXn"
         );
         let (res, receipt) = client.evaluate_with_receipt(&query);
         server.join().unwrap();
@@ -3287,6 +3358,9 @@ mod tests {
             "Q9vd02LpXi",
             "Q9vd02LpXj",
             "Q9vd02LpXk",
+            "Q9vd02LpXl",
+            "Q9vd02LpXm",
+            "Q9vd02LpXn",
             "jev_test%2Fsecret%2Bval%3D999",
             api_key_with_specials,
             "\\alice\\",
@@ -3479,20 +3553,27 @@ mod tests {
             Some("hosted_jev_missing_answers")
         );
 
-        // P1 #2: Missing target_present fails closed even when target_box is valid.
-        let (no_pres_res, _) = parse_hosted_jev_json_result(
-            &query,
+        // P1 #2 & Pass-3 P2 #4: Missing target_present or shadowed invalid probability
+        // (e.g. `{"noul":1,"probability":1.7}`) fails closed even when target_box is valid.
+        for bad_presence in [
             r#"{"model":"jev-1.16.0","answers":{"target_box":{"top":0.1,"bottom":0.5,"left":0.1,"right":0.5,"confidence":0.95}}}"#,
-            "https://api.typesafe.ai/v1/systemone",
-            200,
-            5,
-            1,
-        );
-        assert_eq!(no_pres_res.status, VisionQueryStatus::Unavailable);
-        assert_eq!(
-            no_pres_res.abstention_reason.as_deref(),
-            Some("hosted_jev_invalid_or_missing_presence")
-        );
+            r#"{"model":"jev-1.16.0","answers":{"target_present":{"noul":1,"probability":1.7},"target_box":{"top":0.1,"bottom":0.5,"left":0.1,"right":0.5,"confidence":0.95}}}"#,
+            r#"{"model":"jev-1.16.0","answers":{"target_present":{"noul":1,"score":"bad"},"target_box":{"top":0.1,"bottom":0.5,"left":0.1,"right":0.5,"confidence":0.95}}}"#,
+        ] {
+            let (no_pres_res, _) = parse_hosted_jev_json_result(
+                &query,
+                bad_presence,
+                "https://api.typesafe.ai/v1/systemone",
+                200,
+                5,
+                1,
+            );
+            assert_eq!(no_pres_res.status, VisionQueryStatus::Unavailable);
+            assert_eq!(
+                no_pres_res.abstention_reason.as_deref(),
+                Some("hosted_jev_invalid_or_missing_presence")
+            );
+        }
 
         // P1 #2: Out-of-range box confidence fails closed (never falls back to target_present).
         let (bad_conf_res, _) = parse_hosted_jev_json_result(
@@ -3797,8 +3878,10 @@ mod tests {
                 max_retries: 2,
                 ..JevBridgeVisionClient::default()
             };
-            let (res, rcpt) =
-                client.evaluate_with_receipt(&make_sample_query(33, VisionTaskKind::Search));
+            let (res, rcpt) = client.evaluate_hosted_http_with_sleeper(
+                &make_sample_query(33, VisionTaskKind::Search),
+                |delay| panic!("must not sleep on oversized Retry-After 90s: {delay:?}"),
+            );
             srv.join().unwrap();
             assert_eq!(res.status, VisionQueryStatus::Unavailable);
             assert!(res
@@ -3810,7 +3893,7 @@ mod tests {
         }
 
         // P2 #6: Huge numeric Retry-After (> 86_400s) compared BEFORE capping fails closed even
-        // when client timeout exceeds 86_400s.
+        // when client timeout exceeds 86_400s; panic-on-sleep prevents a 24h stall on regression.
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -3840,8 +3923,10 @@ mod tests {
                 max_retries: 2,
                 ..JevBridgeVisionClient::default()
             };
-            let (res, rcpt) =
-                client.evaluate_with_receipt(&make_sample_query(34, VisionTaskKind::Search));
+            let (res, rcpt) = client.evaluate_hosted_http_with_sleeper(
+                &make_sample_query(34, VisionTaskKind::Search),
+                |delay| panic!("must not sleep on huge Retry-After 999999s: {delay:?}"),
+            );
             srv.join().unwrap();
             assert_eq!(res.status, VisionQueryStatus::Unavailable);
             assert!(res
@@ -3884,8 +3969,10 @@ mod tests {
                 max_retries: 2,
                 ..JevBridgeVisionClient::default()
             };
-            let (res, rcpt) =
-                client.evaluate_with_receipt(&make_sample_query(35, VisionTaskKind::Search));
+            let (res, rcpt) = client.evaluate_hosted_http_with_sleeper(
+                &make_sample_query(35, VisionTaskKind::Search),
+                |delay| panic!("must not sleep on HTTP-date Retry-After: {delay:?}"),
+            );
             srv.join().unwrap();
             assert_eq!(res.status, VisionQueryStatus::Unavailable);
             assert!(res
@@ -3997,6 +4084,34 @@ mod tests {
                 .len(),
             10
         );
+
+        // Pass-3 P2 #5: Oversized outbound request (> 32 MiB, e.g. 3840x2160 crop) fails closed
+        // before PNG/base64 allocation with zero network attempts.
+        assert_eq!(
+            estimate_uncompressed_png_base64_len(3840, 2160),
+            Some(44_243_144)
+        );
+        {
+            let _env = KillSwitchEnvGuard::clear();
+            let oversized_client = JevBridgeVisionClient {
+                base_url: Some("http://127.0.0.1:9".into()),
+                api_key: Some("jev_oversized_test_123".into()),
+                timeout_ms: 1_000,
+                max_retries: 0,
+                ..JevBridgeVisionClient::default()
+            };
+            let mut big_query = make_sample_query(98, VisionTaskKind::Localize);
+            big_query.crop.width = 3840;
+            big_query.crop.height = 2160;
+            big_query.crop.pixels_rgba = Vec::new();
+            let (res, rcpt) = oversized_client.evaluate_with_receipt(&big_query);
+            assert_eq!(res.status, VisionQueryStatus::Unavailable);
+            assert_eq!(
+                res.abstention_reason.as_deref(),
+                Some("hosted_jev_request_too_large")
+            );
+            assert_eq!(rcpt.attempts, 0);
+        }
     }
 
     #[test]
@@ -4195,7 +4310,7 @@ mod tests {
 
         let abstained = parse_bridge_json_result(
             &query,
-            "{\"found\":false,\"abstention_reason\":\"contact alice@example.com. token = Q9vd02LpXa token =\\nQ9vd02LpXe Bearer%20Q9vd02LpXb Bearer\\u00a0Q9vd02LpXf {\\\"api_key\\\":\\\"Q9vd02LpXc\\\"} Authorization%3ABearer%20Q9vd02LpXd\\nAuthorization\\n:Q9vd02LpXg\"}",
+            "{\"found\":false,\"abstention_reason\":\"contact alice@example.com. token = Q9vd02LpXa token =\\nQ9vd02LpXe password=>Q9vd02LpXh auth=Q9vd02LpXi Bearer%20Q9vd02LpXb Bearer\\u00a0Q9vd02LpXf {\\\"api_key\\\":\\\"Q9vd02LpXc\\\"} Authorization%3ABearer%20Q9vd02LpXd\\nAuthorization\\n:Q9vd02LpXg\\nHTTP_AUTHORIZATION: Basic Q9vd02LpXj\"}",
         );
         assert_eq!(abstained.status, VisionQueryStatus::Abstained);
         let reason = abstained.abstention_reason.unwrap();
@@ -4208,6 +4323,9 @@ mod tests {
             "Q9vd02LpXe",
             "Q9vd02LpXf",
             "Q9vd02LpXg",
+            "Q9vd02LpXh",
+            "Q9vd02LpXi",
+            "Q9vd02LpXj",
         ] {
             assert!(
                 !reason.contains(forbidden),
@@ -4216,6 +4334,8 @@ mod tests {
         }
         assert!(reason.contains("[REDACTED_EMAIL]."));
         assert!(reason.contains("token=[REDACTED]"));
+        assert!(reason.contains("password=[REDACTED]"));
+        assert!(reason.contains("auth=[REDACTED]"));
         assert!(reason.contains("Bearer [REDACTED]"));
         assert!(reason.contains("[REDACTED AUTH HEADER]"));
 

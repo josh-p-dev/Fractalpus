@@ -27,6 +27,7 @@ priv fn memory_error_code(err: MemoryError) -> str {
         MemoryError.InvalidInterval { .. } => "InvalidInterval",
         MemoryError.InvalidBudget { .. } => "InvalidBudget",
         MemoryError.InvalidHops { .. } => "InvalidHops",
+        MemoryError.PprNotConverged { .. } => "PprNotConverged",
         MemoryError.InvalidAddress { .. } => "InvalidAddress",
         MemoryError.InvalidOp { .. } => "InvalidOp",
         MemoryError.InvalidParams { .. } => "InvalidParams",
@@ -43,6 +44,7 @@ priv fn memory_error_detail(err: MemoryError) -> str {
         MemoryError.InvalidInterval { detail } => detail.clone(),
         MemoryError.InvalidBudget { detail } => detail.clone(),
         MemoryError.InvalidHops { detail } => detail.clone(),
+        MemoryError.PprNotConverged { detail } => detail.clone(),
         MemoryError.InvalidAddress { detail } => detail.clone(),
         MemoryError.InvalidOp { op } => "invalid op: $op",
         MemoryError.InvalidParams { detail } => detail.clone(),
@@ -364,9 +366,6 @@ priv fn cmd_query(args: Vec<str>) -> u8 needs { MemoryRead, std.sys.Random, std.
         hops: hops,
         top_k: top_k,
         owned_globs: move globs,
-        damping: 0.85,
-        max_iter: 30u64,
-        tol: 0.000001,
     }
 
     let recall_res: Result<Vec<PprResult>, MemoryError> = try ppr_recall(records, query_text, opts)
@@ -539,9 +538,6 @@ priv fn cmd_benchmark(args: Vec<str>) -> u8 needs { MemoryRead, std.sys.Clock, s
             hops: hops,
             top_k: top_k,
             owned_globs: globs.clone(),
-            damping: 0.85,
-            max_iter: 30u64,
-            tol: 0.000001,
         }
         let t0 = std.sys.Clock.now()
         let recall_res: Result<Vec<PprResult>, MemoryError> = try ppr_recall(records, query_text, opts)

@@ -18,10 +18,23 @@ priv fn has_line_break(s: str) -> bool {
     false
 }
 
+/// Keep tolerating broken JSON rows, but never skip a broken interval. Skipping
+/// a bad update could expose the stale version during last-write-wins dedup.
+priv fn decode_source_record(
+    raw: str,
+) -> Option<BiTemporalRecord> needs { std.sys.Random } fails { MemoryError } {
+    try {
+        .Some(normalize_json_record(raw)?)
+    } catch {
+        MemoryError.MalformedJson { .. } | MemoryError.NegativeStrength { .. } => .None,
+        _ => ?,
+    }
+}
+
 /// Loads bi-temporal records from a JSONL file.
 ///
 /// Read-only (`MemoryRead`, never `MemoryWrite`). Returns an empty `Vec` if the
-/// file does not exist; skips blank lines and malformed/invalid lines gracefully.
+/// file does not exist. Skips blank lines, broken JSON and negative strengths.
 pub fn load_jsonl_records(
     path: str,
 ) -> Vec<BiTemporalRecord> needs { MemoryRead, std.sys.Random } fails { MemoryError } {
@@ -35,7 +48,7 @@ pub fn load_jsonl_records(
         if line.is_empty() {
             continue
         }
-        let rec_opt: Option<BiTemporalRecord> = try normalize_json_record(line)
+        let rec_opt = decode_source_record(line)?
         if rec_opt is .Some(rec) {
             out.push(move rec)
         }
@@ -74,7 +87,7 @@ pub fn load_causal_graveyard_json(
             .List { items } => {
                 for idx in 0u64..items.len() {
                     let encoded: str = std.json.Value.encode(items[idx])
-                    let rec_opt: Option<BiTemporalRecord> = try normalize_json_record(encoded)
+                    let rec_opt = decode_source_record(encoded)?
                     if rec_opt is .Some(rec) {
                         out.push(move rec)
                     }
@@ -154,31 +167,13 @@ pub fn load_all_sources(
 
 /// Validates and atomically appends a single JSONL record to `path`.
 ///
-/// Normalizes `record_json` via `normalize_json_record`, enforces `t_valid < t_invalid`
-/// whenever both timestamps are present and parseable, and writes via `MemoryWrite.write_atomic`.
+/// Normalization validates all supplied timestamps and interval ordering before
+/// any journal access. Writes use `MemoryWrite.write_atomic`.
 pub fn append_journal(
     path: str,
     record_json: str,
 ) -> BiTemporalRecord needs { MemoryRead, MemoryWrite, std.sys.Random } fails { MemoryError } {
     let rec: BiTemporalRecord = normalize_json_record(record_json)?
-    match rec.t_invalid {
-        .Some(inv_raw) => {
-            match parse_timestamp(rec.t_valid) {
-                .Some(valid_ts) => match parse_timestamp(inv_raw) {
-                    .Some(invalid_ts) => {
-                        if !(valid_ts < invalid_ts) {
-                            fail MemoryError.InvalidInterval {
-                                detail: "valid_from ($valid_ts) must be strictly less than valid_to ($invalid_ts)",
-                            }
-                        }
-                    },
-                    .None => {},
-                },
-                .None => {},
-            }
-        },
-        .None => {},
-    }
     let trimmed: str = record_json.trim()
     let line: str = if has_line_break(trimmed) {
         let parsed: std.json.Value = try {

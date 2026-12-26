@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any
 
-import pytest
+from blood_2c_support import memory_binary as memory_binary
 
 from fractalpus.research.bitemporal_pyramid import (
     BiTemporalHypergraph,
@@ -20,77 +17,8 @@ from fractalpus.research.bitemporal_pyramid import (
 )
 from fractalpus.stigmergic_board.pheromone import Pheromone
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-MEMORY_DIR = REPO_ROOT / "fractalpus-native" / "memory"
-DEFAULT_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
-
 BENCHMARK_QUERY = "fractalpus-native/memory bitemporal ppr hypergraph"
 BENCHMARK_GLOBS = "fractalpus-native/memory/**"
-
-
-def _discover_blood_bin() -> Path | None:
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file():
-            return p
-    which_bin = shutil.which("blood")
-    if which_bin:
-        p = Path(which_bin)
-        if p.is_file():
-            return p
-    if DEFAULT_BLOOD_BIN.is_file():
-        return DEFAULT_BLOOD_BIN
-    return None
-
-
-@pytest.fixture(scope="module")
-def memory_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    blood_bin = _discover_blood_bin()
-    if blood_bin is None:
-        pytest.skip("Blood compiler binary not found (set BLOOD_BIN or install blood)")
-    if not MEMORY_DIR.is_dir():
-        pytest.skip(f"Native memory package directory not present yet: {MEMORY_DIR}")
-
-    build_dir = tmp_path_factory.mktemp("blood_2c_memory_build")
-    cache_db = build_dir / "blood_cache.db"
-    out_bin = build_dir / (
-        "fractalpus-memory.exe" if sys.platform == "win32" else "fractalpus-memory"
-    )
-
-    build_cmd = [
-        str(blood_bin),
-        "build",
-        "--release",
-        "--db",
-        str(cache_db),
-        "-o",
-        str(out_bin),
-    ]
-    try:
-        res = subprocess.run(
-            build_cmd,
-            cwd=str(MEMORY_DIR),
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        if res.returncode != 0:
-            pytest.fail(
-                f"blood build --release failed (rc={res.returncode}):\n"
-                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-            )
-        assert out_bin.is_file(), f"Expected built binary at {out_bin}"
-        yield out_bin
-    finally:
-        subprocess.run(
-            [str(blood_bin), "cache", "prune", "--db", str(cache_db)],
-            cwd=str(MEMORY_DIR),
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
 
 
 def _write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
@@ -164,7 +92,7 @@ def _generate_200_record_graph(base_dir: Path) -> dict[str, Any]:
         hop1_claim_ids.append(rec["claim_id"])
 
     # Active hop-2 claims (25 records, indices 25..49) with NO direct query tokens;
-    # reachable only via parent_record_ids or bridge entities from hop-1 claims.
+    # reachable via parent_record_ids or shared entities from hop-1 claims.
     for i in range(25, 50):
         parent_id = hop1_claim_ids[i % len(hop1_claim_ids)]
         bridge_ent = f"bridge_topic_{i % 5}"
@@ -240,8 +168,6 @@ def _generate_200_record_graph(base_dir: Path) -> dict[str, Any]:
         )
         pyramid_records.append(rec)
 
-    assert len(pyramid_records) == 100
-
     # ------------------------------------------------------------------
     # 2. graveyard.jsonl (60 records)
     #    48 active, 12 superseded/expired
@@ -284,8 +210,6 @@ def _generate_200_record_graph(base_dir: Path) -> dict[str, Any]:
             "parent_record_ids": parents,
         }
         graveyard_records.append(rec)
-
-    assert len(graveyard_records) == 60
 
     # ------------------------------------------------------------------
     # 3. pheromones.jsonl (40 records)
@@ -342,19 +266,23 @@ def _generate_200_record_graph(base_dir: Path) -> dict[str, Any]:
         )
         pheromones_records.append(ph.to_dict())
 
-    assert len(pheromones_records) == 40
-
     _write_jsonl(pyramid_path, pyramid_records)
     _write_jsonl(graveyard_path, graveyard_records)
     _write_jsonl(pheromones_path, pheromones_records)
 
-    counts = {
-        "pyramid": len(pyramid_records),
-        "graveyard": len(graveyard_records),
-        "pheromones": len(pheromones_records),
-    }
-    total_records = sum(counts.values())
-    assert total_records == 200
+    # Count unique source IDs so duplicate rows cannot pad the benchmark.
+    ids = (
+        {r["claim_id"] for r in pyramid_records}
+        | {r["scar_id"] for r in graveyard_records}
+        | {r["pheromone_id"] for r in pheromones_records}
+    )
+    total_records = len(pyramid_records) + len(graveyard_records) + len(pheromones_records)
+    assert total_records == 200, "Latency gate requires a 200-record workload"
+    assert len(ids) == total_records, "Duplicate source record ID"
+    for row in pyramid_records + graveyard_records + pheromones_records:
+        assert set(row.get("parent_record_ids", [])) <= ids
+        if row.get("superseded_by"):
+            assert row["superseded_by"] in ids
 
     return {
         "pyramid_path": pyramid_path,
@@ -362,7 +290,9 @@ def _generate_200_record_graph(base_dir: Path) -> dict[str, Any]:
         "pheromones_path": pheromones_path,
         "query": BENCHMARK_QUERY,
         "globs": BENCHMARK_GLOBS,
-        "counts": counts,
+        "direct": set(hop1_claim_ids),
+        "secondary": {r["claim_id"] for r in pyramid_records if "secondary" in r["tags"]},
+        "retired": {r["scar_id"] for r in graveyard_records if r["superseded_by"]},
         "total_records": total_records,
     }
 
@@ -409,13 +339,29 @@ def _benchmark_python_ppr(
     }
 
 
+def _assert_multihop_ranking(graph_info: dict[str, Any], hits: list[dict[str, Any]]) -> None:
+    by_id = {hit["record_id"]: hit for hit in hits}
+    assert len(by_id) == len(hits)
+    assert graph_info["retired"].isdisjoint(by_id)
+    scores = [hit["score"] for hit in hits]
+    assert scores == sorted(scores, reverse=True)
+    assert graph_info["direct"] and graph_info["secondary"]
+    for parent_id in graph_info["direct"]:
+        parent = by_id[parent_id]
+        assert parent["hop_distance"] == 1 and "ppr" in parent["matched_entities"]
+    for child_id in graph_info["secondary"]:
+        child = by_id[child_id]
+        assert child["hop_distance"] == 2 and not child["matched_entities"]
+        (parent_id,) = child["parent_record_ids"]
+        assert parent_id in graph_info["direct"]
+        assert by_id[parent_id]["score"] > child["score"] > 0
+    # Cross-source links should surface the relevant scar above unrelated scars.
+    assert graph_info["direct"].intersection(by_id["scar-0000"]["parent_record_ids"])
+    assert by_id["scar-0000"]["score"] > by_id["scar-0001"]["score"]
+
+
 def test_200_record_graph_sanity_and_multihop_ppr(tmp_path: Path) -> None:
     graph_info = _generate_200_record_graph(tmp_path)
-    counts = graph_info["counts"]
-    assert counts["pyramid"] == 100
-    assert counts["graveyard"] == 60
-    assert counts["pheromones"] == 40
-    assert graph_info["total_records"] == 200
 
     # Validate every pheromone line round-trips cleanly via Pheromone.from_dict.
     ph_lines = [
@@ -423,7 +369,7 @@ def test_200_record_graph_sanity_and_multihop_ppr(tmp_path: Path) -> None:
         for line in graph_info["pheromones_path"].read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(ph_lines) == counts["pheromones"]
+    assert ph_lines
     for line in ph_lines:
         raw = json.loads(line)
         restored = Pheromone.from_dict(raw)
@@ -435,13 +381,12 @@ def test_200_record_graph_sanity_and_multihop_ppr(tmp_path: Path) -> None:
     graph.load_jsonl(graph_info["pheromones_path"])
     assert len(graph.records) == graph_info["total_records"]
 
-    hits = graph.ppr_recall(graph_info["query"], hops=2, top_k=200)
-    assert hits, "Expected non-empty PPR recall results on 200-record graph"
-    hop_distances = {h.hop_distance for h in hits}
-    assert 1 in hop_distances, f"Expected hop_distance == 1 hit, got {hop_distances}"
-    assert any(d >= 2 for d in hop_distances), (
-        f"Expected hop_distance >= 2 hit, got {hop_distances}"
-    )
+    hits = graph.ppr_recall(graph_info["query"], hops=2, top_k=graph_info["total_records"])
+    _assert_multihop_ranking(graph_info, [hit.to_dict() for hit in hits])
+    direct = graph.ppr_recall(graph_info["query"], hops=1, top_k=graph_info["total_records"])
+    assert {h.record.record_id for h in direct} == {
+        h.record.record_id for h in hits if h.hop_distance == 1
+    }
 
     # Transaction-time filter must exclude future-ingested (2030-01-01T00:00:00Z) records.
     active_2027 = graph.active_records(tx_as_of="2027-01-01T00:00:00Z")
@@ -460,26 +405,39 @@ def test_blood_bin_200_record_ppr_under_3ms(memory_binary: Path, tmp_path: Path)
     query: str = graph_info["query"]
     globs: str = graph_info["globs"]
 
-    cmd = [
-        str(memory_binary),
-        "benchmark",
+    sources = [
         "--pyramid",
         str(pyramid_path),
         "--graveyard",
         str(graveyard_path),
         "--pheromones",
         str(pheromones_path),
-        "--query",
-        query,
         "--globs",
         globs,
-        "--iters",
-        "100",
         "--hops",
         "2",
+        "--json",
+    ]
+    # Check the ranked output on the same input as the timed run.
+    query_cmd = [
+        str(memory_binary), "query", query, *sources,
+        "--top-k", str(graph_info["total_records"]),
+    ]
+    payload = subprocess.run(query_cmd, capture_output=True, text=True, timeout=60, check=True)
+    hits = json.loads(payload.stdout)["results"]
+    _assert_multihop_ranking(graph_info, hits)
+    assert any(h["capsule_kind"] == "pheromone" and "ppr" in h["matched_entities"] for h in hits)
+
+    cmd = [
+        str(memory_binary),
+        "benchmark",
+        *sources,
+        "--query",
+        query,
+        "--iters",
+        "100",
         "--top-k",
         "10",
-        "--json",
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     assert res.returncode == 0, (
@@ -502,9 +460,9 @@ def test_blood_bin_200_record_ppr_under_3ms(memory_binary: Path, tmp_path: Path)
     assert not missing, f"Missing frozen L2-A benchmark JSON keys {missing}: {data}"
 
     assert data["iters"] == 100
-    assert data["result_count"] > 0
-    assert float(data["mean_ms"]) < 3.0, f"Expected mean_ms < 3.0, got {data}"
-    assert float(data["p95_us"]) < 3000.0, f"Expected p95_us < 3000, got {data}"
+    assert data["result_count"] == len(hits[:10])
+    assert 0 < float(data["mean_ms"]) < 3.0, f"Expected mean_ms < 3.0, got {data}"
+    assert 0 < float(data["p50_us"]) <= float(data["p95_us"]) < 3000.0, data
 
     graph = BiTemporalHypergraph()
     graph.load_jsonl(pyramid_path)
@@ -519,7 +477,7 @@ def test_blood_bin_200_record_ppr_under_3ms(memory_binary: Path, tmp_path: Path)
     speedup_ratio = python_mean_ms / max(blood_mean_ms, 1e-9)
 
     print(
-        f"blood_mean_ms={blood_mean_ms:.4f} blood_p95_us={blood_p95_us:.2f} "
+        f"blood_mean_ms={blood_mean_ms:.4f} blood_p95_ms={blood_p95_us / 1000:.6f} "
         f"python_mean_ms={python_mean_ms:.4f} python_p95_us={python_p95_us:.2f} "
         f"speedup_ratio={speedup_ratio:.2f}x"
     )

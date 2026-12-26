@@ -2,21 +2,19 @@
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-MEMORY_DIR = REPO_ROOT / "fractalpus-native" / "memory"
-DEFAULT_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
+from blood_2c_support import MEMORY_DIR, blood_workspace
 
 _FORBIDDEN_CODE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bstd\.Unsafe\b"), "std.Unsafe"),
+    (re.compile(r"\bstd\s*\.\s*Map\b"), "std.Map"),
 )
+_FIXED_RNG_RE = re.compile(r"\bRandom\s*\.\s*Fixed\b")
 
 _FORBIDDEN_IMPORT_OR_CODE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bstd\.crypto\b"), "std.crypto"),
@@ -38,58 +36,6 @@ _EFFECT_COMBINED_LINE_RE = re.compile(
     r"\b(?:service|effect)\s+[^\n]*\bMemoryRead\b[^\n]*\bMemoryWrite\b"
     r"|\b(?:service|effect)\s+[^\n]*\bMemoryWrite\b[^\n]*\bMemoryRead\b"
 )
-
-
-def _discover_blood_bin() -> Path | None:
-    """Locate the Blood compiler binary without assuming a fixed install path."""
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file():
-            return p
-    which_bin = shutil.which("blood")
-    if which_bin:
-        p = Path(which_bin)
-        if p.is_file():
-            return p
-    if DEFAULT_BLOOD_BIN.is_file():
-        return DEFAULT_BLOOD_BIN
-    return None
-
-
-def _run_blood(
-    blood_bin: Path,
-    args: list[str],
-    cwd: Path,
-    db_path: Path,
-    timeout: int = 180,
-) -> subprocess.CompletedProcess[str]:
-    """Run a Blood CLI command with an isolated `--db` and guaranteed cache prune."""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [str(blood_bin), *args]
-    if "--db" not in args:
-        cmd.extend(["--db", str(db_path)])
-    try:
-        return subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    finally:
-        try:
-            subprocess.run(
-                [str(blood_bin), "cache", "prune", "--db", str(db_path)],
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-        except Exception:
-            pass
 
 
 def _strip_line_comments(text: str) -> str:
@@ -175,6 +121,9 @@ def audit_memory_blood_sources(memory_dir: Path) -> list[str]:
             if pattern.search(code_no_strings):
                 violations.append(f"{rel}: forbidden token `{label}`")
 
+        if not path.name.endswith("_tests.blood") and _FIXED_RNG_RE.search(code_no_strings):
+            violations.append(f"{rel}: forbidden token `Random.Fixed`")
+
         for pattern, label in _FORBIDDEN_IMPORT_OR_CODE_PATTERNS:
             if pattern.search(code_no_comments):
                 violations.append(f"{rel}: forbidden crypto/TLS reference `{label}`")
@@ -235,6 +184,19 @@ def _write_clean_memory_tree(root: Path) -> None:
         "}\n",
         encoding="utf-8",
     )
+
+
+def test_map_and_fixed_rng_guards(tmp_path: Path) -> None:
+    _write_clean_memory_tree(tmp_path)
+    fixed = "provide { std.sys.Random.Fixed } {}"
+    (tmp_path / "core_tests.blood").write_text(fixed, encoding="utf-8")
+    assert audit_memory_blood_sources(tmp_path) == []
+    (tmp_path / "loader.blood").write_text(
+        f"{fixed}\nlet unsafe_map = std.Map.new()", encoding="utf-8"
+    )
+    violations = audit_memory_blood_sources(tmp_path)
+    for token in ("std.Map", "Random.Fixed"):
+        assert any("loader.blood" in v and token in v for v in violations), violations
 
 
 def test_hazard_guard_auditor_catches_violations(tmp_path: Path) -> None:
@@ -361,63 +323,64 @@ def test_hazard_guard_auditor_catches_violations(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _check_package(package: Path, tmp_path: Path, minimum_passed: int) -> None:
+    with blood_workspace(package, tmp_path) as run:
+        run("check")
+        lint = run("lint")
+        assert re.search(r"\b0 lint findings\b", lint.stdout + lint.stderr), lint
+        tests = run("test", "--show-output")
+        output = tests.stdout + "\n" + tests.stderr
+        summary = re.search(
+            r"\bexecuted=(\d+) passed=(\d+) failed=0 skipped=0 refused=0\b", output
+        )
+        assert summary, output
+        executed, passed = map(int, summary.groups())
+        assert executed == passed and passed >= minimum_passed, output
+
+
+def test_blood_bin_memory_package(tmp_path: Path) -> None:
+    _check_package(MEMORY_DIR, tmp_path, minimum_passed=1)
+
+
 def test_blood_bin_verify_formal_proofs_and_mutants(tmp_path: Path) -> None:
-    blood_bin = _discover_blood_bin()
-    if blood_bin is None:
-        pytest.skip("Blood compiler binary not found (set BLOOD_BIN or install blood)")
+    _check_package(MEMORY_DIR / "verify", tmp_path, minimum_passed=4)
 
-    verify_dir = MEMORY_DIR / "verify"
-    if not verify_dir.is_dir():
-        pytest.skip("fractalpus-native/memory/verify/ not yet merged")
 
-    db_path = tmp_path / "blood_db"
+@pytest.mark.parametrize(
+    ("case", "effect", "caller", "location", "forbidden", "legal"),
+    [
+        (
+            "neg_read_calls_write", "neg_read_calls_write.MemoryWrite",
+            "read_only_calls_write", "18:5",
+            'MemoryWrite.write_atomic("k", "v")', 'MemoryRead.read("k") == "v"',
+        ),
+        ("neg_unsafe", "std.Unsafe", "main", "8:12", " needs { std.Unsafe }", ""),
+    ],
+)
+def test_blood_bin_negative_compile_guards(
+    case: str, effect: str, caller: str, location: str, forbidden: str, legal: str,
+    tmp_path: Path,
+) -> None:
+    fixture = MEMORY_DIR / "neg_compile_test" / case
+    control = tmp_path / case
+    control.mkdir()
+    shutil.copyfile(fixture / "package.blood", control / "package.blood")
+    source = (fixture / "main.blood").read_text(encoding="utf-8")
+    assert forbidden in source
+    (control / "main.blood").write_text(source.replace(forbidden, legal), encoding="utf-8")
+    with blood_workspace(control, tmp_path) as run:
+        run("check")
 
-    check_res = _run_blood(blood_bin, ["check"], cwd=verify_dir, db_path=db_path)
-    assert check_res.returncode == 0, (
-        f"blood check failed (rc={check_res.returncode}):\n"
-        f"STDOUT:\n{check_res.stdout}\nSTDERR:\n{check_res.stderr}"
+    with blood_workspace(fixture, tmp_path) as run:
+        result = run("check", expected_rc=1)
+    output = result.stdout + "\n" + result.stderr
+    # Match the effect and location on the same diagnostic. Unsafe also triggers
+    # a package-level FFI restriction, which alone does not prove the call fence.
+    diagnostic = (
+        f"[check] rejected service_wiring: this call needs `{effect}`, "
+        "which the enclosing definition does not hold"
     )
-
-    lint_res = _run_blood(blood_bin, ["lint"], cwd=verify_dir, db_path=db_path)
-    lint_combined = (lint_res.stdout or "") + "\n" + (lint_res.stderr or "")
-    assert lint_res.returncode == 0, (
-        f"blood lint failed (rc={lint_res.returncode}):\n{lint_combined}"
-    )
-    assert (
-        "0 lint findings" in lint_combined
-        or ("warning[" not in lint_combined.lower() and "error[" not in lint_combined.lower())
-    ), f"blood lint reported findings:\n{lint_combined}"
-
-    test_res = _run_blood(
-        blood_bin, ["test", "--show-output"], cwd=verify_dir, db_path=db_path
-    )
-    test_combined = (test_res.stdout or "") + "\n" + (test_res.stderr or "")
-    assert test_res.returncode == 0, (
-        f"blood test failed (rc={test_res.returncode}):\n{test_combined}"
-    )
-    assert "failed=0" in test_combined, (
-        f"Expected 'failed=0' in blood test output:\n{test_combined}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# 3. Negative Compile-Time Tests
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("case", ("neg_read_calls_write", "neg_unsafe"))
-def test_blood_bin_negative_compile_guards(case: str, tmp_path: Path) -> None:
-    blood_bin = _discover_blood_bin()
-    if blood_bin is None:
-        pytest.skip("Blood compiler binary not found (set BLOOD_BIN or install blood)")
-
-    case_dir = MEMORY_DIR / "neg_compile_test" / case
-    if not case_dir.is_dir():
-        pytest.skip(f"fractalpus-native/memory/neg_compile_test/{case} not yet merged")
-
-    db_path = tmp_path / "blood_db"
-    res = _run_blood(blood_bin, ["check"], cwd=case_dir, db_path=db_path)
-    assert res.returncode != 0, (
-        f"Expected negative compile test {case!r} to fail blood check, but it exited 0:\n"
-        f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-    )
+    site = f"({case}.{caller}) at main.blood:{location} "
+    assert any(
+        line.startswith(diagnostic) and site in line for line in output.splitlines()
+    ), output

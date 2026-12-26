@@ -13,6 +13,7 @@ pub enum MemoryError {
     InvalidInterval { detail: str },
     InvalidBudget { detail: str },
     InvalidHops { detail: str },
+    PprNotConverged { detail: str },
     InvalidAddress { detail: str },
     InvalidOp { op: str },
     InvalidParams { detail: str },

@@ -12,21 +12,21 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
-import shutil
 import socketserver
 import subprocess
-import sys
 import threading
 from typing import Any
 
 import pytest
 
+from blood_2c_support import memory_binary as memory_binary
+
 from fractalpus.commands.memory_query_cmd import cmd_memory_query
 from fractalpus.research.bitemporal_pyramid import (
     DEFAULT_INJECTION_BUDGET_CHARS,
     BiTemporalHypergraph,
+    is_record_active,
     render_budgeted_injection,
 )
 from fractalpus.stigmergic_board.pheromone import (
@@ -35,44 +35,13 @@ from fractalpus.stigmergic_board.pheromone import (
     Pheromone,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-MEMORY_DIR = REPO_ROOT / "fractalpus-native" / "memory"
-DEFAULT_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
-
 NOW_ISO = "2026-06-15T12:00:00Z"
 NOW_EPOCH = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp()
 AS_OF_PAST_ISO = "2026-05-10T12:00:00Z"
 TX_AS_OF_ISO = "2026-06-15T12:00:00Z"
 FUTURE_TX_ISO = "2026-07-01T12:00:00Z"
 EXPIRED_INVALID_ISO = "2026-05-20T00:00:00Z"
-
-
-def _discover_blood_bin() -> Path | None:
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file():
-            return p
-    which_bin = shutil.which("blood")
-    if which_bin:
-        p = Path(which_bin)
-        if p.is_file():
-            return p
-    if DEFAULT_BLOOD_BIN.is_file():
-        return DEFAULT_BLOOD_BIN
-    return None
-
-
-def _prune_blood_cache(blood_bin: Path, db_path: Path) -> None:
-    """Prune an isolated Blood cache DB without ever invoking ``blood doctor``."""
-    subprocess.run(
-        [str(blood_bin), "cache", "prune", "--db", str(db_path)],
-        cwd=str(MEMORY_DIR) if MEMORY_DIR.is_dir() else str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+PPR_REGRESSION_SUMMARIES = ("alpha gamma echo", "gamma foxtrot delta", "foxtrot gamma delta alpha")
 
 
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -409,6 +378,25 @@ def _make_memory_query_args(
 # ---------------------------------------------------------------------------
 
 
+def _ranking_regression_rows() -> list[dict[str, Any]]:
+    return [
+        {"record_id": str(i), "summary": text}
+        for i, text in enumerate(PPR_REGRESSION_SUMMARIES)
+    ]
+
+
+def test_python_ppr_convergence() -> None:
+    graph = BiTemporalHypergraph()
+    graph.add_records(_ranking_regression_rows())
+    # At iteration 30 record 0 still leads. Never return that unstable ranking.
+    for limit in (1, 30):
+        with pytest.raises(RuntimeError, match="PPR did not reach L1 tolerance"):
+            graph.ppr_recall("alpha", max_iter=limit)
+    hits = graph.ppr_recall("alpha")
+    assert hits[0].record.record_id == "2"
+    assert hits == graph.ppr_recall("alpha", max_iter=200)
+
+
 def test_python_fixture_loads_and_filters_bitemporal(tmp_path: Path) -> None:
     fix = _build_synthetic_ops_fixture(tmp_path)
     graph = _load_python_hypergraph(fix)
@@ -514,81 +502,91 @@ def test_python_fademem_effective_strength_all_five_cases(tmp_path: Path) -> Non
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="module")
-def memory_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    blood_bin = _discover_blood_bin()
-    if blood_bin is None:
-        pytest.skip("Blood compiler binary not found (set BLOOD_BIN or install blood)")
-    if not MEMORY_DIR.is_dir():
-        pytest.skip(f"Blood native memory package not found at {MEMORY_DIR}")
-
-    build_dir = tmp_path_factory.mktemp("blood_2c_memory_build")
-    db_path = build_dir / "blood_db"
-    out_bin = build_dir / (
-        "fractalpus-memory.exe" if sys.platform == "win32" else "fractalpus-memory"
+def _memory_json(binary: Path, *args: str, expected_rc: int = 0) -> dict[str, Any]:
+    result = subprocess.run(
+        [str(binary), *args, "--json"], capture_output=True, text=True, timeout=30
     )
+    assert result.returncode == expected_rc, (args, result.stdout, result.stderr)
+    return json.loads(result.stdout)
 
-    try:
-        check_res = subprocess.run(
-            [str(blood_bin), "check", "--db", str(db_path)],
-            cwd=str(MEMORY_DIR),
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        assert check_res.returncode == 0, (
-            f"blood check failed (rc={check_res.returncode}):\n"
-            f"STDOUT:\n{check_res.stdout}\nSTDERR:\n{check_res.stderr}"
-        )
 
-        lint_res = subprocess.run(
-            [str(blood_bin), "lint", "--db", str(db_path)],
-            cwd=str(MEMORY_DIR),
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        lint_combined = f"{lint_res.stdout}\n{lint_res.stderr}"
-        assert lint_res.returncode == 0 and "0 lint findings" in lint_combined, (
-            f"blood lint failed (rc={lint_res.returncode}):\n{lint_combined}"
-        )
+def test_blood_temporal_boundaries_match_python(memory_binary: Path, tmp_path: Path) -> None:
+    pyramid = tmp_path / "boundaries.jsonl"
+    common = {"summary": "boundary", "t_valid": 10, "t_tx_ingested": 10}
+    rows = [
+        {**common, "record_id": "expired", "invalid_at": 20, "superseded_by": "next"},
+        {**common, "record_id": "metadata", "valid_to": 20},
+        {**common, "record_id": "replaced", "superseded_by": "next"},
+        {**common, "record_id": "late", "t_tx_ingested": 20},
+    ]
+    _write_jsonl(pyramid, rows)
+    # Vary each clock independently so filtering on the wrong clock cannot pass.
+    for as_of, tx_as_of in ((9, 20), (10, 9), (10, 10), (19, 20), (20, 19), (None, None)):
+        expected = {
+            row["record_id"]
+            for row in rows
+            if is_record_active(row, as_of=as_of, tx_as_of=tx_as_of)
+        }
+        args = ["query", "boundary", "--pyramid", str(pyramid)]
+        if as_of is not None:
+            args.extend(["--as-of", str(as_of), "--tx-as-of", str(tx_as_of)])
+        payload = _memory_json(memory_binary, *args)
+        actual = {r["record_id"] for r in payload["results"]}
+        assert actual == expected, (as_of, tx_as_of, payload)
 
-        test_res = subprocess.run(
-            [str(blood_bin), "test", "--show-output", "--db", str(db_path)],
-            cwd=str(MEMORY_DIR),
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        test_combined = f"{test_res.stdout}\n{test_res.stderr}"
-        assert test_res.returncode == 0 and "failed=0" in test_combined, (
-            f"blood test failed (rc={test_res.returncode}):\n{test_combined}"
-        )
 
-        build_res = subprocess.run(
-            [
-                str(blood_bin),
-                "build",
-                "--release",
-                "--db",
-                str(db_path),
-                "-o",
-                str(out_bin),
-            ],
-            cwd=str(MEMORY_DIR),
-            capture_output=True,
-            text=True,
-            timeout=180,
+def test_blood_rejects_malformed_timestamps(memory_binary: Path, tmp_path: Path) -> None:
+    pyramid = tmp_path / "malformed.jsonl"
+    journal = tmp_path / "journal.jsonl"
+    _write_jsonl(journal, [{"record_id": "existing", "t_valid": 10}])
+    before = journal.read_bytes()
+    for field, value in (
+        ("t_valid", "broken"),
+        ("valid_from", "2025-02-29T00:00:00Z"),
+        ("t_tx_ingested", "broken"),
+        ("invalid_at", "broken"),
+        ("t_invalid", "2025-01-01T25:00:00Z"),
+        ("valid_to", "broken"),
+    ):
+        record: dict[str, Any] = {"record_id": "bad", "summary": "boundary", "valid_from": 10}
+        record[field] = value
+        # Python treats valid_to as metadata. Native input validation additionally
+        # rejects malformed journal bounds, even when they don't control expiry.
+        if field == "valid_to":
+            assert is_record_active(record, as_of=15, tx_as_of=15)
+        else:
+            with pytest.raises(ValueError):
+                is_record_active(record, as_of=15, tx_as_of=15)
+        # Silently dropping the bad update would expose a stale version.
+        previous = {"record_id": "bad", "summary": "boundary", "t_valid": 10}
+        _write_jsonl(pyramid, [previous, record])
+        expected = {"ok": False, "error": "InvalidInterval", "detail": f"invalid timestamp for {field}"}
+        error = _memory_json(
+            memory_binary, "query", "boundary", "--pyramid", str(pyramid),
+            "--as-of", "15", "--tx-as-of", "15", expected_rc=1,
         )
-        assert build_res.returncode == 0, (
-            f"blood build --release failed (rc={build_res.returncode}):\n"
-            f"STDOUT:\n{build_res.stdout}\nSTDERR:\n{build_res.stderr}"
+        assert error == expected
+        error = _memory_json(
+            memory_binary, "append-journal", "--path", str(journal),
+            "--record-json", json.dumps(record), expected_rc=1,
         )
-        assert out_bin.is_file(), f"Expected built binary at {out_bin}"
+        assert error == expected
+        assert journal.read_bytes() == before, field
 
-        yield out_bin
-    finally:
-        _prune_blood_cache(blood_bin, db_path)
+
+def test_blood_ppr_ranking_at_convergence(memory_binary: Path, tmp_path: Path) -> None:
+    rows = _ranking_regression_rows()
+    pyramid = tmp_path / "ranking.jsonl"
+    _write_jsonl(pyramid, rows)
+    graph = BiTemporalHypergraph()
+    graph.add_records(rows)
+    reference = graph.ppr_recall("alpha")
+    hits = _memory_json(memory_binary, "query", "alpha", "--pyramid", str(pyramid))["results"]
+    assert hits[0]["record_id"] == "2"
+    assert [hit["record_id"] for hit in hits] == [hit.record.record_id for hit in reference]
+    assert [hit["score"] for hit in hits] == pytest.approx(
+        [hit.score for hit in reference], abs=1e-6
+    )
 
 
 def test_blood_vs_python_ppr_recall_parity(

@@ -130,7 +130,23 @@ test "is_record_active enforces valid-time, tx-time, superseded, and future tx" 
         "2024-01-02T00:00:00Z", .Some("r-new"),
         [], ["router"], [], "core", 1.0, 3600.0, 0u64, 1704067200.0,
     )
-    assert !is_record_active(superseded, t_inside, tx_after)
+    assert is_record_active(superseded, t_inside, tx_after)
+    assert !is_record_active(superseded, .None, tx_after)
+
+    // Constructed records bypass the JSON loader. Invalid timestamps must
+    // never become open bounds, even when there is no transaction cutoff.
+    let malformed = superseded.clone()
+    malformed.superseded_by = .None
+    malformed.t_valid = "2025-02-29T00:00:00Z"
+    assert !is_record_active(malformed, t_inside, tx_after)
+    assert !is_record_active(malformed, .None, .None)
+    malformed.t_valid = superseded.t_valid.clone()
+    malformed.t_tx_ingested = "garbage"
+    assert !is_record_active(malformed, t_inside, tx_after)
+    assert !is_record_active(malformed, .None, .None)
+    malformed.t_tx_ingested = superseded.t_tx_ingested.clone()
+    malformed.t_invalid = .Some("garbage")
+    assert !is_record_active(malformed, t_inside, tx_after)
 }
 
 // ============================================================================
@@ -268,9 +284,6 @@ test "ppr_recall handles 1-hop vs 2-hop provenance chains, IDF, bi-temporal, phe
                 hops: 1u64,
                 top_k: 10u64,
                 owned_globs: ["fractalpus-native/memory/**"],
-                damping: 0.85,
-                max_iter: 30u64,
-                tol: 0.000001,
             }
             let res1 = ppr_recall(records, "alpha_token common_term", opts1)?
             assert find_result_index(res1, "r-root") is .Some(0u64)
@@ -286,9 +299,6 @@ test "ppr_recall handles 1-hop vs 2-hop provenance chains, IDF, bi-temporal, phe
                 hops: 2u64,
                 top_k: 10u64,
                 owned_globs: ["fractalpus-native/memory/**"],
-                damping: 0.85,
-                max_iter: 30u64,
-                tol: 0.000001,
             }
             let res2 = ppr_recall(records, "alpha_token common_term", opts2)?
             assert find_result_index(res2, "r-root") is .Some(0u64)
@@ -307,13 +317,42 @@ test "ppr_recall handles 1-hop vs 2-hop provenance chains, IDF, bi-temporal, phe
                 hops: 0u64,
                 top_k: 5u64,
                 owned_globs: [],
-                damping: 0.85,
-                max_iter: 10u64,
-                tol: 0.000001,
             }
             let bad_res: Result<Vec<PprResult>, MemoryError> = try ppr_recall([], "alpha_token", bad_hops)
             assert match bad_res {
                 .Err(MemoryError.InvalidHops { .. }) => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+test "ppr_recall rejects a capped iterate that reverses the converged winner" {
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed } {
+            let records: Vec<BiTemporalRecord> = [
+                normalize_json_record("{\"record_id\":\"0\",\"summary\":\"alpha gamma echo\"}")?,
+                normalize_json_record("{\"record_id\":\"1\",\"summary\":\"gamma foxtrot delta\"}")?,
+                normalize_json_record("{\"record_id\":\"2\",\"summary\":\"foxtrot gamma delta alpha\"}")?,
+            ]
+            let opts = PprOptions {
+                as_of: .None,
+                tx_as_of: .None,
+                now_ts: .None,
+                hops: 2u64,
+                top_k: 3u64,
+                owned_globs: [],
+            }
+            let ranked = ppr_recall(records, "alpha", opts)?
+            assert ranked[0u64].record.record_id == "2"
+            assert ranked[1u64].record.record_id == "0"
+            assert ranked[0u64].score > ranked[1u64].score
+            assert approx_eq(ranked[0u64].score, 0.187750, 0.000001)
+
+            opts.max_iter = 30u64
+            let capped = try ppr_recall(records, "alpha", opts)
+            assert match capped {
+                .Err(MemoryError.PprNotConverged { .. }) => true,
                 _ => false,
             }
         }

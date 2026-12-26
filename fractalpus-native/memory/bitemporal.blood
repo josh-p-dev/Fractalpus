@@ -155,7 +155,7 @@ pub fn parse_timestamp(raw: str) -> Option<f64> {
     let min: i64 = min_u.to_i64()
     let sec: i64 = sec_u.to_i64()
 
-    if month < 1 || month > 12 {
+    if year == 0 || month < 1 || month > 12 {
         return .None
     }
     let max_day: i64 = days_in_month(year, month)
@@ -197,56 +197,30 @@ pub fn parse_timestamp(raw: str) -> Option<f64> {
 
 /// Returns `true` when `rec` is active at optional valid-time `as_of` and transaction-time `tx_as_of`.
 pub fn is_record_active(rec: BiTemporalRecord, as_of: Option<f64>, tx_as_of: Option<f64>) -> bool {
-    if tx_as_of is .Some(tx_cutoff) {
-        if !rec.t_tx_ingested.trim().is_empty() {
-            if parse_timestamp(rec.t_tx_ingested) is .Some(t_tx) {
-                if t_tx > tx_cutoff {
-                    return false
-                }
-            }
+    // Direct callers may construct records without going through JSON validation.
+    if !rec.t_tx_ingested.is_empty() {
+        let .Some(tx) = parse_timestamp(rec.t_tx_ingested) else { return false }
+        if tx_as_of is .Some(cutoff) {
+            if tx > cutoff { return false }
+        }
+    }
+    if !rec.t_valid.is_empty() {
+        let .Some(start) = parse_timestamp(rec.t_valid) else { return false }
+        if as_of is .Some(cutoff) {
+            if start > cutoff { return false }
         }
     }
 
-    let has_invalid: bool = match rec.t_invalid {
-        .Some(inv) => !inv.trim().is_empty(),
-        .None => false,
+    // Supersession alone is a current-state marker. Historical queries use
+    // the half-open valid-time interval, as in Python's is_record_active.
+    let .Some(cutoff) = as_of else {
+        return rec.t_invalid.is_none() && rec.superseded_by.is_none()
     }
-    let has_superseded: bool = match rec.superseded_by {
-        .Some(sup) => !sup.trim().is_empty(),
-        .None => false,
+    if rec.t_invalid is .Some(raw) {
+        let .Some(expiry) = parse_timestamp(raw) else { return false }
+        return cutoff < expiry
     }
-
-    match as_of {
-        .Some(cutoff) => {
-            if !rec.t_valid.trim().is_empty() {
-                if parse_timestamp(rec.t_valid) is .Some(t_val) {
-                    if t_val > cutoff {
-                        return false
-                    }
-                }
-            }
-            if has_invalid {
-                if rec.t_invalid is .Some(inv) {
-                    if parse_timestamp(inv) is .Some(t_inv) {
-                        if t_inv <= cutoff {
-                            return false
-                        }
-                    } else {
-                        return false
-                    }
-                }
-            } else if has_superseded {
-                return false
-            }
-            true
-        },
-        .None => {
-            if has_invalid || has_superseded {
-                return false
-            }
-            true
-        },
-    }
+    true
 }
 
 priv fn is_token_body_byte(b: u8) -> bool {
@@ -468,21 +442,35 @@ priv fn has_field(map: std.SecureMap<str, std.json.Value>, key: str) -> bool {
     map.get_view_str(key) is .Some(_)
 }
 
-priv fn read_timestamp_str_field(map: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
-    match map.get_view_str(key) {
-        .Some(v) => match v {
-            .Str { value } => {
-                let t = value.trim()
-                if t.is_empty() { .None } else { .Some(t) }
+/// Validate every supplied alias before choosing the first non-null timestamp.
+/// An expiry must follow the start when the record supplies both bounds.
+priv fn read_timestamp_fields(
+    map: std.SecureMap<str, std.json.Value>,
+    keys: Vec<str>,
+    start: Option<f64>,
+) -> Option<str> fails { MemoryError } {
+    let first: Option<str> = .None
+    for key in keys {
+        let .Some(v) = map.get_view_str(key) else { continue }
+        let raw: str = match v {
+            .Null => continue,
+            .Str { value } => value.trim(),
+            .Number { value } => value.text.trim(),
+            .Bool { .. } | .List { .. } | .Object { .. } => {
+                fail MemoryError.InvalidInterval { detail: "invalid timestamp for $key" }
             },
-            .Number { value } => {
-                let t = value.text.trim()
-                if t.is_empty() { .None } else { .Some(t) }
-            },
-            .Null | .Bool { .. } | .List { .. } | .Object { .. } => .None,
-        },
-        .None => .None,
+        }
+        let .Some(ts) = parse_timestamp(raw) else {
+            fail MemoryError.InvalidInterval { detail: "invalid timestamp for $key" }
+        }
+        if start is .Some(lower) {
+            if ts <= lower {
+                fail MemoryError.InvalidInterval { detail: "$key must be strictly after valid_from" }
+            }
+        }
+        if first.is_none() { first = .Some(raw) }
     }
+    first
 }
 
 priv fn push_unique_nonempty(mut out: Vec<str>, items: Vec<str>) {
@@ -583,24 +571,17 @@ pub fn normalize_json_record(raw_json: str) -> BiTemporalRecord needs { std.sys.
             ?? record_id.clone()
     }
 
-    let t_valid: str = read_timestamp_str_field(map, "t_valid")
-        ?? read_timestamp_str_field(map, "valid_from")
-        ?? read_timestamp_str_field(map, "valid_at")
-        ?? read_timestamp_str_field(map, "created_utc")
-        ?? read_timestamp_str_field(map, "created_at")
-        ?? ""
-    let t_invalid: Option<str> = match read_timestamp_str_field(map, "t_invalid") {
-        .Some(v) => .Some(v),
-        .None => match read_timestamp_str_field(map, "invalid_at") {
-            .Some(v) => .Some(v),
-            .None => read_timestamp_str_field(map, "valid_to"),
-        },
-    }
-    let t_tx_ingested: str = read_timestamp_str_field(map, "t_tx_ingested")
-        ?? read_timestamp_str_field(map, "recorded_at")
-        ?? read_timestamp_str_field(map, "ingested_at")
-        ?? read_timestamp_str_field(map, "created_utc")
-        ?? t_valid.clone()
+    let t_valid = read_timestamp_fields(
+        map, ["t_valid", "valid_from", "valid_at", "created_utc", "created_at"], .None,
+    )? ?? ""
+    let start = parse_timestamp(t_valid)
+    let t_invalid = read_timestamp_fields(map, ["t_invalid", "invalid_at"], start)?
+    // Validate the journal's valid_to bound, but only t_invalid and invalid_at
+    // denote expiry in Python's normalize_bitemporal_record.
+    let _ = read_timestamp_fields(map, ["valid_to"], start)?
+    let t_tx_ingested = read_timestamp_fields(
+        map, ["t_tx_ingested", "recorded_at", "ingested_at", "created_utc"], .None,
+    )? ?? t_valid.clone()
     let superseded_by: Option<str> = read_nonempty_str_field(map, "superseded_by")
 
     let parent_record_ids: Vec<str> = []

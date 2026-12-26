@@ -21,9 +21,9 @@ pub struct PprOptions {
     pub hops: u64,
     pub top_k: u64,
     pub owned_globs: Vec<str>,
-    pub damping: f64,
-    pub max_iter: u64,
-    pub tol: f64,
+    pub damping: f64 = 0.85,
+    pub max_iter: u64 = 100u64,
+    pub tol: f64 = 0.000001,
 }
 
 /// Ranked PPR recall result for a single active bi-temporal record.
@@ -48,16 +48,13 @@ priv fn new_str_u64_map() -> std.SecureMap<str, u64> needs { std.sys.Random } fa
 /// Lowercases ASCII letters in `s` without allocating when unnecessary.
 priv fn ppr_lower_ascii(s: str) -> str {
     let n: u64 = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
     for i in 0u64..n {
         let b: u8 = s.byte(i)
         if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
+            return to_ascii_lower(s)
         }
     }
-    std.text.from_utf8_slice(out.view_of()) ?? s.clone()
+    s.clone()
 }
 
 /// Returns `true` if the byte is ASCII whitespace.
@@ -89,21 +86,12 @@ priv fn collapse_whitespace(s: str) -> str {
     std.text.from_utf8_slice(out.view_of()) ?? s.trim()
 }
 
-/// Appends an undirected edge `(u, v)` with weight `w` to flat linked adjacency arrays.
-priv fn add_directed_edge(
-    mut head: Vec<i64>,
-    mut to: Vec<u64>,
-    mut weight: Vec<f64>,
-    mut next: Vec<i64>,
+/// Undirected edge used to build contiguous adjacency rows.
+@derive(Copy)
+priv struct PprEdge {
     u: u64,
     v: u64,
-    w: f64,
-) {
-    let e_idx: i64 = to.len().to_i64()
-    to.push(v)
-    weight.push(w)
-    next.push(head[u])
-    head[u] = e_idx
+    weight: f64,
 }
 
 /// Returns `true` if a record is active under bi-temporal bounds and FadeMem pheromone expiry.
@@ -157,7 +145,7 @@ priv fn record_matches_globs(rec: BiTemporalRecord, owned_globs: Vec<str>) -> bo
 /// Runs HippoRAG-2 Personalized PageRank recall over bi-temporal records.
 ///
 /// Uses integer node IDs mapped via `std.SecureMap<str, u64>` (HashDoS-safe) and flat
-/// linked adjacency arrays for fast native power iteration.
+/// adjacency arrays for power iteration and hop traversal.
 pub fn ppr_recall(
     records: Vec<BiTemporalRecord>,
     query: str,
@@ -172,18 +160,18 @@ pub fn ppr_recall(
 
     // 1. Filter active records and deduplicate by record_id (HashDoS-safe SecureMap).
     let rec_map: std.SecureMap<str, u64> = new_str_u64_map()?
-    let active: Vec<BiTemporalRecord> = []
-    for rec in records {
-        if is_eligible_record(rec, opts) {
-            let rid: str = rec.record_id.clone()
-            match std.SecureMap.get_cloned_str(rec_map, rid) {
+    // Retain indices so discarded candidates never need to own a copy of the record.
+    let active: Vec<u64> = []
+    for i in 0u64..records.len() {
+        if is_eligible_record(records[i], opts) {
+            match std.SecureMap.get_cloned_str(rec_map, records[i].record_id) {
                 .Some(existing_idx) => {
-                    active[existing_idx] = rec.clone()
+                    active[existing_idx] = i
                 },
                 .None => {
                     let idx: u64 = active.len()
-                    std.SecureMap.insert(mut rec_map, move rid, idx)
-                    active.push(rec.clone())
+                    std.SecureMap.insert(mut rec_map, records[i].record_id.clone(), idx)
+                    active.push(i)
                 },
             }
         }
@@ -226,28 +214,24 @@ pub fn ppr_recall(
     let ent_map: std.SecureMap<str, u64> = new_str_u64_map()?
     let ent_df: Vec<u64> = []
     let rec_ent_ids: Vec<Vec<u64>> = []
-    let rec_ent_names: Vec<Vec<str>> = []
+    let ent_names: Vec<str> = []
+    // An entity's last document index deduplicates mentions without a map per record.
+    let last_record: Vec<u64> = []
 
     for r_idx in 0u64..n_rec {
-        let rec: BiTemporalRecord = active[r_idx].clone()
-        let seen_ent: std.SecureMap<str, u64> = new_str_u64_map()?
+        let src = active[r_idx]
         let local_ids: Vec<u64> = []
-        let local_names: Vec<str> = []
-
-        let source_ents: Vec<str> = if rec.entities.is_empty() {
-            extract_entities(rec.summary, rec.tags)
+        let source_ents: Vec<str> = if records[src].entities.is_empty() {
+            extract_entities(records[src].summary, records[src].tags)
         } else {
-            rec.entities.clone()
+            records[src].entities.clone()
         }
 
         for raw_ent in source_ents {
             let low: str = ppr_lower_ascii(raw_ent.trim())
-            if low.is_empty() || std.SecureMap.contains_str(seen_ent, low) {
+            if low.is_empty() {
                 continue
             }
-            let seen_k: str = low.clone()
-            std.SecureMap.insert(mut seen_ent, move seen_k, 1u64)
-
             let e_local: u64 = match std.SecureMap.get_cloned_str(ent_map, low) {
                 .Some(id) => id,
                 .None => {
@@ -255,15 +239,19 @@ pub fn ppr_recall(
                     let key: str = low.clone()
                     std.SecureMap.insert(mut ent_map, move key, id)
                     ent_df.push(0u64)
+                    ent_names.push(move low)
+                    last_record.push(n_rec)
                     id
                 },
             }
+            if last_record[e_local] == r_idx {
+                continue
+            }
+            last_record[e_local] = r_idx
             ent_df[e_local] = ent_df[e_local] + 1u64
             local_ids.push(e_local)
-            local_names.push(move low)
         }
         rec_ent_ids.push(move local_ids)
-        rec_ent_names.push(move local_names)
     }
 
     let n_ent: u64 = ent_df.len()
@@ -278,71 +266,54 @@ pub fn ppr_recall(
         ent_idf.push(w)
     }
 
-    // 5. Build flat undirected adjacency lists.
-    let head: Vec<i64> = []
-    let out_weight: Vec<f64> = []
-    for _i in 0u64..n_nodes {
-        head.push(-1i64)
-        out_weight.push(0.0)
-    }
-    let edge_to: Vec<u64> = []
-    let edge_w: Vec<f64> = []
-    let edge_next: Vec<i64> = []
-
-    // Bipartite edges: r:<id> <-> e:<ent> with weight idf(ent).
+    // 5. Gather entity and provenance edges, preserving parallel edges and weights.
+    let edges: Vec<PprEdge> = []
     for r_idx in 0u64..n_rec {
-        let ents: Vec<u64> = rec_ent_ids[r_idx].clone()
-        for e_local in ents {
-            let e_node: u64 = n_rec + e_local
-            let w: f64 = ent_idf[e_local]
-            add_directed_edge(mut head, mut edge_to, mut edge_w, mut edge_next, r_idx, e_node, w)
-            add_directed_edge(mut head, mut edge_to, mut edge_w, mut edge_next, e_node, r_idx, w)
-            out_weight[r_idx] = out_weight[r_idx] + w
-            out_weight[e_node] = out_weight[e_node] + w
+        for e_local in rec_ent_ids[r_idx] {
+            edges.push(PprEdge { u: r_idx, v: n_rec + e_local, weight: ent_idf[e_local] })
         }
     }
-
-    // Provenance edges: r:<id> <-> r:<parent_id> with weight 1.5.
     for r_idx in 0u64..n_rec {
-        let parents: Vec<str> = active[r_idx].parent_record_ids.clone()
-        for pid in parents {
+        for pid in records[active[r_idx]].parent_record_ids {
             if std.SecureMap.get_cloned_str(rec_map, pid) is .Some(p_idx) {
                 if p_idx != r_idx {
-                    add_directed_edge(
-                        mut head,
-                        mut edge_to,
-                        mut edge_w,
-                        mut edge_next,
-                        r_idx,
-                        p_idx,
-                        PROVENANCE_EDGE_WEIGHT,
-                    )
-                    add_directed_edge(
-                        mut head,
-                        mut edge_to,
-                        mut edge_w,
-                        mut edge_next,
-                        p_idx,
-                        r_idx,
-                        PROVENANCE_EDGE_WEIGHT,
-                    )
-                    out_weight[r_idx] = out_weight[r_idx] + PROVENANCE_EDGE_WEIGHT
-                    out_weight[p_idx] = out_weight[p_idx] + PROVENANCE_EDGE_WEIGHT
+                    edges.push(PprEdge { u: r_idx, v: p_idx, weight: PROVENANCE_EDGE_WEIGHT })
                 }
             }
         }
     }
 
+    // Prefix sums give each node a contiguous slice of the directed adjacency array.
+    let offsets = Vec.filled<u64>(n_nodes + 1u64, 0u64)
+    let out_weight = Vec.filled<f64>(n_nodes, 0.0)
+    for edge in edges {
+        offsets[edge.u + 1u64] = offsets[edge.u + 1u64] + 1u64
+        offsets[edge.v + 1u64] = offsets[edge.v + 1u64] + 1u64
+        out_weight[edge.u] = out_weight[edge.u] + edge.weight
+        out_weight[edge.v] = out_weight[edge.v] + edge.weight
+    }
+    for u in 0u64..n_nodes {
+        offsets[u + 1u64] = offsets[u + 1u64] + offsets[u]
+    }
+    // Fill backwards to retain newest-edge-first traversal within each row.
+    let cursor = offsets.clone()
+    let neighbors = Vec.filled<u64>(offsets[n_nodes], 0u64)
+    let weights = Vec.filled<f64>(offsets[n_nodes], 0.0)
+    for edge in edges {
+        let left = cursor[edge.u + 1u64] - 1u64
+        let right = cursor[edge.v + 1u64] - 1u64
+        cursor[edge.u + 1u64] = left
+        cursor[edge.v + 1u64] = right
+        neighbors[left] = edge.v
+        weights[left] = edge.weight
+        neighbors[right] = edge.u
+        weights[right] = edge.weight
+    }
+
     // 6. Initialize personalization vector from matched seed entities.
-    let pers: Vec<f64> = []
-    for _i in 0u64..n_nodes {
-        pers.push(0.0)
-    }
+    let pers = Vec.filled<f64>(n_nodes, 0.0)
     let seed_ent_nodes: Vec<u64> = []
-    let ent_visited: Vec<bool> = []
-    for _e in 0u64..n_ent {
-        ent_visited.push(false)
-    }
+    let ent_visited = Vec.filled<bool>(n_ent, false)
     let pers_sum: f64 = 0.0
     for s_ent in seed_list {
         if std.SecureMap.get_cloned_str(ent_map, s_ent) is .Some(e_local) {
@@ -363,64 +334,56 @@ pub fn ppr_recall(
         pers[i] = pers[i] / pers_sum
     }
 
-    // 7. Power iteration with dangling-mass redistribution.
+    // 7. Power iteration. Every seed has an incident edge and edges are undirected,
+    // so isolated nodes can never receive mass.
     let damping: f64 = opts.damping
     let p: Vec<f64> = pers.clone()
     let max_iter: u64 = opts.max_iter
     let tol: f64 = opts.tol
+    let converged: bool = false
+    let next_p: Vec<f64> = pers.clone()
 
+    let teleport = 1.0 - damping
     for _iter in 0u64..max_iter {
-        let dangling_mass: f64 = 0.0
-        for u in 0u64..n_nodes {
-            if out_weight[u] <= 0.0 {
-                dangling_mass += p[u]
-            }
-        }
-        let teleport: f64 = (1.0 - damping) + damping * dangling_mass
-        let next_p: Vec<f64> = []
         for i in 0u64..n_nodes {
-            next_p.push(teleport * pers[i])
+            next_p[i] = teleport * pers[i]
         }
         for u in 0u64..n_nodes {
-            let ow: f64 = out_weight[u]
-            if ow > 0.0 {
-                let share: f64 = damping * p[u] / ow
-                let ei: i64 = head[u]
-                while ei >= 0i64 {
-                    let idx: u64 = ei.to_u64()
-                    let v: u64 = edge_to[idx]
-                    next_p[v] = next_p[v] + share * edge_w[idx]
-                    ei = edge_next[idx]
+            if out_weight[u] > 0.0 {
+                let share = damping * p[u] / out_weight[u]
+                for idx in offsets[u]..offsets[u + 1u64] {
+                    let v = neighbors[idx]
+                    next_p[v] = next_p[v] + share * weights[idx]
                 }
             }
         }
         let l1_diff: f64 = 0.0
         for i in 0u64..n_nodes {
             l1_diff += std.f64.abs(next_p[i] - p[i])
+            p[i] = next_p[i]
         }
-        p = move next_p
         if l1_diff < tol {
+            converged = true
             break
+        }
+    }
+    if !converged {
+        fail MemoryError.PprNotConverged {
+            detail: "PPR did not reach L1 tolerance $tol in $max_iter iterations",
         }
     }
 
     // 8. Compute logical BFS hop distance up to opts.hops.
     //    Seed entity -> record = hop 1; record -> parent/entity-sibling record = hop 2, etc.
-    let rec_hop: Vec<u64> = []
-    for _r in 0u64..n_rec {
-        rec_hop.push(UNREACHED_HOP)
-    }
+    let rec_hop = Vec.filled<u64>(n_rec, UNREACHED_HOP)
     let frontier_rec: Vec<u64> = []
     for e_node in seed_ent_nodes {
-        let ei: i64 = head[e_node]
-        while ei >= 0i64 {
-            let idx: u64 = ei.to_u64()
-            let v: u64 = edge_to[idx]
+        for idx in offsets[e_node]..offsets[e_node + 1u64] {
+            let v = neighbors[idx]
             if v < n_rec && rec_hop[v] == UNREACHED_HOP {
                 rec_hop[v] = 1u64
                 frontier_rec.push(v)
             }
-            ei = edge_next[idx]
         }
     }
 
@@ -429,10 +392,8 @@ pub fn ppr_recall(
         let next_rec: Vec<u64> = []
         let next_ents: Vec<u64> = []
         for r_idx in frontier_rec {
-            let ei: i64 = head[r_idx]
-            while ei >= 0i64 {
-                let idx: u64 = ei.to_u64()
-                let v: u64 = edge_to[idx]
+            for idx in offsets[r_idx]..offsets[r_idx + 1u64] {
+                let v = neighbors[idx]
                 if v < n_rec {
                     if rec_hop[v] == UNREACHED_HOP {
                         rec_hop[v] = hop
@@ -445,69 +406,63 @@ pub fn ppr_recall(
                         next_ents.push(v)
                     }
                 }
-                ei = edge_next[idx]
             }
         }
         for e_node in next_ents {
-            let ei: i64 = head[e_node]
-            while ei >= 0i64 {
-                let idx: u64 = ei.to_u64()
-                let v: u64 = edge_to[idx]
+            for idx in offsets[e_node]..offsets[e_node + 1u64] {
+                let v = neighbors[idx]
                 if v < n_rec && rec_hop[v] == UNREACHED_HOP {
                     rec_hop[v] = hop
                     next_rec.push(v)
                 }
-                ei = edge_next[idx]
             }
         }
         frontier_rec = move next_rec
         hop += 1u64
     }
 
-    // 9. Collect reachable scored records, apply cone boost, sort, and truncate.
-    let results: Vec<PprResult> = []
+    // 9. Rank indices first, materializing full records and matched names only for top-k.
+    let ranked: Vec<u64> = []
     for r_idx in 0u64..n_rec {
-        let d: u64 = rec_hop[r_idx]
-        if d <= opts.hops && p[r_idx] > 0.0 {
-            let rec: BiTemporalRecord = active[r_idx].clone()
-            let boost: f64 = if record_matches_globs(rec, opts.owned_globs) {
-                CONE_BOOST_FACTOR
-            } else {
-                1.0
+        if rec_hop[r_idx] <= opts.hops && p[r_idx] > 0.0 {
+            if record_matches_globs(records[active[r_idx]], opts.owned_globs) {
+                p[r_idx] = p[r_idx] * CONE_BOOST_FACTOR
             }
-            let score: f64 = p[r_idx] * boost
-            let matched: Vec<str> = []
-            let names: Vec<str> = rec_ent_names[r_idx].clone()
-            for ent_name in names {
-                if std.SecureMap.contains_str(seed_map, ent_name) {
-                    matched.push(ent_name.clone())
-                }
-            }
-            results.push(PprResult {
-                record: move rec,
-                score,
-                hop_distance: d,
-                matched_entities: move matched,
-            })
+            ranked.push(r_idx)
         }
     }
 
-    results.sort_by(|a: PprResult, b: PprResult| -> std.Ordering {
-        if a.score > b.score {
+    ranked.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if p[a] > p[b] {
             std.Ordering.Less
-        } else if a.score < b.score {
+        } else if p[a] < p[b] {
             std.Ordering.Greater
-        } else if a.hop_distance < b.hop_distance {
+        } else if rec_hop[a] < rec_hop[b] {
             std.Ordering.Less
-        } else if a.hop_distance > b.hop_distance {
+        } else if rec_hop[a] > rec_hop[b] {
             std.Ordering.Greater
         } else {
-            a.record.record_id.cmp(b.record.record_id)
+            records[active[a]].record_id.cmp(records[active[b]].record_id)
         }
     })
 
-    if results.len() > opts.top_k {
-        results.truncate(opts.top_k)
+    if ranked.len() > opts.top_k {
+        ranked.truncate(opts.top_k)
+    }
+    let results: Vec<PprResult> = []
+    for r_idx in ranked {
+        let matched: Vec<str> = []
+        for e_local in rec_ent_ids[r_idx] {
+            if pers[n_rec + e_local] > 0.0 {
+                matched.push(ent_names[e_local].clone())
+            }
+        }
+        results.push(PprResult {
+            record: records[active[r_idx]].clone(),
+            score: p[r_idx],
+            hop_distance: rec_hop[r_idx],
+            matched_entities: move matched,
+        })
     }
     results
 }

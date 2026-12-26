@@ -1,30 +1,36 @@
 """Modular cell packages for the Procedural Cerebellum subsystem.
 
 Auto-discovers present subpackages (e.g. ``trajectory``, ``compiler``) using
-:mod:`pkgutil` and :mod:`importlib` so partial checkouts or staged migrations
-initialize cleanly when optional subpackages are absent.
+:mod:`pkgutil` without eagerly importing them, and loads each subpackage on
+demand via PEP 562 :func:`__getattr__`. This avoids circular imports when
+sibling subpackages reference each other through their public facades, and
+tolerates partial checkouts where optional subpackages are absent.
 """
 
 from __future__ import annotations
 
 import importlib
 import pkgutil
-from typing import Any
+from types import ModuleType
 
-__all__: list[str] = []
+_SUBPACKAGES: tuple[str, ...] = tuple(
+    sorted(
+        info.name
+        for info in pkgutil.iter_modules(__path__)
+        if info.ispkg and not info.name.startswith("_")
+    )
+)
+
+__all__: list[str] = list(_SUBPACKAGES)
 
 
-def _discover_subpackages() -> list[str]:
-    """Import and expose available child subpackages dynamically."""
-    discovered: list[str] = []
-    for module_info in sorted(pkgutil.iter_modules(__path__), key=lambda info: info.name):
-        name = module_info.name
-        if not module_info.ispkg or name.startswith("_"):
-            continue
-        module: Any = importlib.import_module(f"{__name__}.{name}")
+def __getattr__(name: str) -> ModuleType:
+    if name in _SUBPACKAGES:
+        module = importlib.import_module(f"{__name__}.{name}")
         globals()[name] = module
-        discovered.append(name)
-    return discovered
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__all__ = _discover_subpackages()
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

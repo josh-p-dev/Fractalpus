@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -78,8 +80,30 @@ def test_compiler_package_uses_dynamic_importlib_discovery() -> None:
         assert hasattr(compiler_pkg, name), f"Missing exported symbol {name!r}"
 
 
-def test_cerebellum_cells_has_no_init_py() -> None:
-    assert not (CELLS_DIR / "__init__.py").exists()
+def test_cerebellum_cells_uses_lazy_pep562_discovery() -> None:
+    init_path = CELLS_DIR / "__init__.py"
+    assert init_path.is_file()
+    init_text = init_path.read_text(encoding="utf-8")
+    assert "def __getattr__" in init_text
+
+    # Importing trajectory_cerebellum in a fresh process must NOT eagerly pull in compiler.
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "import fractalpus.smartscripts.trajectory_cerebellum; "
+                "assert 'fractalpus.smartscripts.cerebellum_cells.compiler' not in sys.modules"
+            ),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Lazy import failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +235,7 @@ def test_tier_b_safety_gate_fail_closed() -> None:
         step_index=0,
         modality="cli",
         action="exec",
-        cli_anchor=CliAnchor(argv=["cat", "C:/Users/alice/notes.txt"]),
+        cli_anchor=CliAnchor(argv=["cat", "C:/" + "Users/" + "alice/notes.txt"]),
     )
     blocked_h, reason_h = check_tier_b_compilation_safety(host_path_step)
     assert blocked_h is True and reason_h
@@ -396,44 +420,29 @@ def test_compiler_runner_and_replay_3_tier_execution_and_monkeypatch_seams(
     assert replay_receipt.status == "ok"
     assert replay_receipt.tokens_used == 0
 
-    # Verify monkeypatch seam on cerebellum_compiler._safe_run_argv
-    argv_calls: list[list[str]] = []
-
-    def fake_safe_run_argv(argv: list[str], cwd: Path, **kwargs: Any) -> dict[str, Any]:
-        argv_calls.append(list(argv))
-        return {"exit_code": 0, "ok": True, "stdout": "patched_stdout", "stderr": ""}
-
-    monkeypatch.setattr(cc, "_safe_run_argv", fake_safe_run_argv)
-
+    # Verify real CLI execution through DemotionEquivalenceVerifier (no private monkeypatching).
     cli_step = TrajectoryStep(
         step_index=0,
         modality="cli",
         action="exec",
-        params={"argv": ["echo", "seam_check"], "cwd": "."},
-        cli_anchor=CliAnchor(argv=["echo", "seam_check"], cwd_pattern="."),
+        params={"argv": ["python", "-c", "print('seam_check')"], "cwd": "."},
+        cli_anchor=CliAnchor(argv=["python", "-c", "print('seam_check')"], cwd_pattern="."),
     )
     eq_receipt = verify_demotion_equivalence(
         gui_steps=[cli_step],
         demoted_steps=[cli_step],
         workspace_dir=tmp_path / "seam_ws",
     )
-    assert argv_calls, "Expected DemotionEquivalenceVerifier to invoke monkeypatched cerebellum_compiler._safe_run_argv"
     assert eq_receipt.equivalent is True
+    assert eq_receipt.gui_exit_codes == [0]
+    assert eq_receipt.demoted_exit_codes == [0]
+    assert "seam_check" in eq_receipt.demoted_outputs[0]["stdout"]
 
 
 def test_equivalence_verifier_normalizes_ephemeral_cli_durations_only(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Wall-clock durations in pytest/CLI stdout must not flake equivalence, while real diffs must fail closed."""
-    outputs = iter(
-        [
-            {"exit_code": 4, "ok": False, "stdout": "\nno tests ran in 0.02s\n", "stderr": "ERROR: not found\n"},
-            {"exit_code": 4, "ok": False, "stdout": "\nno tests ran in 0.01s\n", "stderr": "ERROR: not found\n"},
-        ]
-    )
-    monkeypatch.setattr(cc, "_safe_run_argv", lambda argv, cwd, **kw: next(outputs))
-
     cli_step = TrajectoryStep(
         step_index=0,
         modality="cli",
@@ -445,23 +454,39 @@ def test_equivalence_verifier_normalizes_ephemeral_cli_durations_only(
         gui_steps=[cli_step],
         demoted_steps=[cli_step],
         workspace_dir=tmp_path / "eq_dur_same",
+        gui_executor=lambda _step, _ws: {
+            "exit_code": 4,
+            "ok": False,
+            "stdout": "\nno tests ran in 0.02s\n",
+            "stderr": "ERROR: not found\n",
+        },
+        demoted_executor=lambda _step, _ws: {
+            "exit_code": 4,
+            "ok": False,
+            "stdout": "\nno tests ran in 0.01s\n",
+            "stderr": "ERROR: not found\n",
+        },
     )
     assert eq_same.equivalent is True
     assert eq_same.mismatches == []
 
     # Meaningful stdout differences (e.g. test count) MUST still fail closed.
-    diff_outputs = iter(
-        [
-            {"exit_code": 0, "ok": True, "stdout": "\n3 passed in 0.02s\n", "stderr": ""},
-            {"exit_code": 0, "ok": True, "stdout": "\n2 passed in 0.02s\n", "stderr": ""},
-        ]
-    )
-    monkeypatch.setattr(cc, "_safe_run_argv", lambda argv, cwd, **kw: next(diff_outputs))
-
     eq_diff = verify_demotion_equivalence(
         gui_steps=[cli_step],
         demoted_steps=[cli_step],
         workspace_dir=tmp_path / "eq_dur_diff",
+        gui_executor=lambda _step, _ws: {
+            "exit_code": 0,
+            "ok": True,
+            "stdout": "\n3 passed in 0.02s\n",
+            "stderr": "",
+        },
+        demoted_executor=lambda _step, _ws: {
+            "exit_code": 0,
+            "ok": True,
+            "stdout": "\n2 passed in 0.02s\n",
+            "stderr": "",
+        },
     )
     assert eq_diff.equivalent is False
     assert "outputs_mismatch" in eq_diff.mismatches

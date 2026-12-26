@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import copy
 import importlib
+import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -169,6 +171,24 @@ def _make_cli_trajectory(
                 succeeded=True,
             ),
         ],
+    )
+
+
+def _encode_rgb_png(width: int, height: int, rgb: bytes) -> bytes:
+    """Encode an 8-bit RGB buffer into a valid PNG byte stream using stdlib only."""
+
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    stride = width * 3
+    raw_rows = b"".join(b"\x00" + rgb[y * stride : (y + 1) * stride] for y in range(height))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw_rows))
+        + _chunk(b"IEND", b"")
     )
 
 
@@ -461,43 +481,70 @@ def test_compile_seal_tamper_detection_and_zero_cost_replay() -> None:
 
 
 def test_facade_monkeypatch_seams_take_effect_in_cells(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 5a. _load_png_rgb seam on facade takes effect in dhash._decode_frame_to_rgb.
-    fake_png = b"\x89PNG\r\n\x1a\n" + b"synthetic"
-    fake_rgb = (2, 2, bytes([10, 20, 30] * 4))
-    seen_png: list[bytes] = []
+    # 5a. Real PNG decoding flows cleanly through dhash._decode_frame_to_rgb and anchor-ring population.
+    frame_rgb, target_bbox, sibs = _synth_toolbar_scene(
+        64,
+        48,
+        target_xy=(20, 12),
+        target_size=18,
+        target_pattern=1,
+        siblings=[(4, 12, 12, 2)],
+    )
+    png_path = tmp_path / "anchor_scene.png"
+    png_path.write_bytes(_encode_rgb_png(*frame_rgb))
+    png_bytes = png_path.read_bytes()
 
-    def _fake_load_png(raw: bytes, **_kwargs: Any) -> tuple[int, int, bytes]:
-        seen_png.append(raw)
-        return fake_rgb
+    decoded = _decode_frame_to_rgb(image_bytes=png_bytes)
+    assert decoded == frame_rgb
 
-    monkeypatch.setattr(tc, "_load_png_rgb", _fake_load_png)
-    decoded = _decode_frame_to_rgb(image_bytes=fake_png)
-    assert decoded == fake_rgb
-    assert seen_png == [fake_png]
+    anchor = DesktopAnchor(window_title_pattern="Editor", uia_name="Export")
+    assert populate_desktop_anchor_ring(
+        anchor,
+        bbox=target_bbox,
+        image_bytes=png_bytes,
+        siblings=sibs,
+    )
+    assert anchor.has_anchor_ring()
 
-    # 5b. _lazy_import_grounding_cascade seam on facade takes effect in drift_resolvers.
-    sentinel_exc = RuntimeError("sentinel cascade import seam")
-    cascade_calls = {"n": 0}
+    # 5b. Public cascade= and ax_nodes_provider= injection on GroundingCascadeDriftResolver.
+    seen_calls: list[dict[str, Any]] = []
+    sample_ax_nodes = [{"role": "button", "name": "Save As", "bbox": [10, 20, 40, 24]}]
 
-    def _fake_lazy_import() -> tuple[dict[str, str], Any | None, Any | None, Exception | None]:
-        cascade_calls["n"] += 1
-        return (
-            {
-                "TIER_0_AXTREE": "tier_0_axtree",
-                "TIER_1_VISUAL_LOCAL": "tier_1_visual_local",
-                "TIER_2_HOSTED_JEV": "tier_2_hosted_jev",
-                "EXECUTION_KIND_LOCAL": "local_zero_cost",
-                "EXECUTION_KIND_HOSTED_JEV": "hosted_api",
-            },
-            None,
-            None,
-            sentinel_exc,
-        )
+    class _StubCascade:
+        def ground(
+            self,
+            target: Any,
+            *,
+            ax_nodes: Any = None,
+            image_bytes: Any = None,
+            visual_drift_detected: bool = False,
+        ) -> dict[str, Any]:
+            seen_calls.append(
+                {
+                    "target": target,
+                    "ax_nodes": ax_nodes,
+                    "image_bytes": image_bytes,
+                    "visual_drift_detected": visual_drift_detected,
+                }
+            )
+            return {
+                "hit": True,
+                "tier_used": "tier0_axtree",
+                "execution_kind": "local_zero_cost",
+                "bbox": [10, 20, 40, 24],
+                "center": [30, 32],
+                "anchor": {"uia_name": "Save As"},
+                "reason": "matched_ax_node",
+            }
 
-    monkeypatch.setattr(tc, "_lazy_import_grounding_cascade", _fake_lazy_import)
-    resolver = GroundingCascadeDriftResolver(enable_local_anchor_ring=False)
+    resolver = GroundingCascadeDriftResolver(
+        cascade=_StubCascade(),
+        ax_nodes_provider=lambda _sig, _step: sample_ax_nodes,
+        enable_local_anchor_ring=False,
+    )
     step = TrajectoryStep(
         step_index=0,
         modality="desktop",
@@ -521,9 +568,15 @@ def test_facade_monkeypatch_seams_take_effect_in_cells(
         observed_state={},
     )
     res = resolver(signal, step, playbook)
-    assert cascade_calls["n"] == 1
-    assert res.resolved is False
-    assert "sentinel cascade import seam" in res.reason
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["ax_nodes"] == sample_ax_nodes
+    assert seen_calls[0]["visual_drift_detected"] is False
+    assert res.resolved is True
+    assert res.tokens_used == 0
+    assert res.estimated_cost_usd == 0.0
+    assert res.patched_step is not None
+    assert res.patched_step.desktop_anchor is not None
+    assert res.patched_step.desktop_anchor.uia_name == "Save As"
 
     # 5c. estimate_hosted_jev_cost_usd seam on facade takes effect in drift_models.
     cost_calls: list[tuple[int, int]] = []

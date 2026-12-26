@@ -7,6 +7,7 @@ with deterministic output, YAML sanity validation, and zero embedded secrets.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +27,11 @@ _RAW_SECRET_PATTERNS = (
 _SAFE_PYTHON_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.]+)?$")
 _SAFE_INSTALL_SPEC_RE = re.compile(r"^[A-Za-z0-9._\-\[\],=<>!~+@:/]+$")
 _WIN_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+_WIN_DRIVE_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _is_posix_host() -> bool:
+    return os.name != "nt"
 _YAML_MAPPING_RE = re.compile(r"^(?:[A-Za-z0-9_.\-]+|\"[^\"]+\"|'[^']+'):(?:\s+(.*)|\s*)$")
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?$")
 
@@ -374,12 +380,30 @@ def write_gh_actions_workflow(
         target = (root / DEFAULT_WORKFLOW_REL_PATH).resolve()
     else:
         raw_out = str(out_path)
+        if not raw_out.strip():
+            raise ValueError("Invalid out_path: empty path rejected.")
         if "\x00" in raw_out:
             raise ValueError("Invalid out_path: null byte rejected.")
         if _WIN_DRIVE_RELATIVE_RE.match(raw_out):
             raise ValueError(f"Invalid out_path: drive-relative path rejected '{raw_out}'.")
+        if raw_out.startswith("\\\\") or raw_out.startswith("//"):
+            raise ValueError(f"Invalid out_path: UNC/network path rejected '{raw_out}'.")
+        is_posix = _is_posix_host()
+        if is_posix and _WIN_DRIVE_ABSOLUTE_RE.match(raw_out):
+            raise ValueError(
+                f"Invalid out_path: Windows drive path rejected on POSIX '{raw_out}'."
+            )
+        posix_raw = raw_out.replace("\\", "/")
+        if any(part == ".." for part in posix_raw.split("/")):
+            raise ValueError(
+                f"Path traversal rejected: '{raw_out}' contains '..' segment."
+            )
         cand = Path(raw_out)
-        target = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+        if cand.is_absolute():
+            target = cand.resolve()
+        else:
+            rel_cand = Path(posix_raw) if is_posix else cand
+            target = (root / rel_cand).resolve()
 
     try:
         target.relative_to(root)

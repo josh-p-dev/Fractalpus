@@ -384,10 +384,13 @@ int32_t fp_sys_spawn_breakaway(
     int max_fd = compute_max_fd_before_fork();
     int pid_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
+    int go_pipe[2] = {-1, -1};
 #if !(defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
     pthread_mutex_lock(&g_spawn_pipe_lock);
 #endif
-    if (make_cloexec_pipe(pid_pipe) != 0 || make_cloexec_pipe(err_pipe) != 0) {
+    if (make_cloexec_pipe(pid_pipe) != 0 ||
+        make_cloexec_pipe(err_pipe) != 0 ||
+        make_cloexec_pipe(go_pipe) != 0) {
         int saved = errno;
 #if !(defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
         pthread_mutex_unlock(&g_spawn_pipe_lock);
@@ -400,6 +403,7 @@ int32_t fp_sys_spawn_breakaway(
         for (int i = 0; i < 2; ++i) {
             if (pid_pipe[i] >= 0) close(pid_pipe[i]);
             if (err_pipe[i] >= 0) close(err_pipe[i]);
+            if (go_pipe[i] >= 0) close(go_pipe[i]);
         }
         return -1;
     }
@@ -417,56 +421,44 @@ int32_t fp_sys_spawn_breakaway(
         free(path_copy);
         free(exec_buf);
         free(cwd);
-        close(pid_pipe[0]); close(pid_pipe[1]); close(err_pipe[0]); close(err_pipe[1]);
+        close(pid_pipe[0]); close(pid_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        close(go_pipe[0]); close(go_pipe[1]);
         return -1;
     }
     if (mid == 0) {
         close(pid_pipe[0]);
         close(err_pipe[0]);
+        close(go_pipe[1]);
         if (setsid() < 0) {
+            close(go_pipe[0]);
             report_err_and_exit(err_pipe[1], errno);
         }
         if (cwd && chdir(cwd) != 0) {
-            report_err_and_exit(err_pipe[1], errno);
-        }
-        int go_pipe[2] = {-1, -1};
-        if (make_cloexec_pipe(go_pipe) != 0) {
+            close(go_pipe[0]);
             report_err_and_exit(err_pipe[1], errno);
         }
         pid_t grand = fork();
         if (grand < 0) {
             int e = errno;
             close(go_pipe[0]);
-            close(go_pipe[1]);
             report_err_and_exit(err_pipe[1], e);
         }
         if (grand > 0) {
             close(go_pipe[0]);
             if ((uint64_t)grand > UINT32_MAX) {
-                int code = EOVERFLOW;
-                (void)write_exact(err_pipe[1], &code, sizeof(code));
-                close(go_pipe[1]);
-                _exit(127);
+                report_err_and_exit(err_pipe[1], EOVERFLOW);
             }
             uint32_t gpid = (uint32_t)grand;
             if (write_exact(pid_pipe[1], &gpid, sizeof(gpid)) != 0) {
-                int code = errno ? errno : EIO;
-                (void)write_exact(err_pipe[1], &code, sizeof(code));
-                close(go_pipe[1]);
-                _exit(127);
+                report_err_and_exit(err_pipe[1], errno ? errno : EIO);
             }
-            uint8_t go = 'G';
-            if (write_exact(go_pipe[1], &go, sizeof(go)) != 0) {
-                int code = errno ? errno : EIO;
-                (void)write_exact(err_pipe[1], &code, sizeof(code));
-                close(go_pipe[1]);
-                _exit(127);
-            }
-            close(go_pipe[1]);
             _exit(0);
         }
         close(pid_pipe[1]);
-        close(go_pipe[1]);
+        /* Wait for parent to accept mid's status + PID and release 'G' on go_pipe.
+           If parent rejects mid (e.g. mid dies before _exit(0)), parent closes
+           go_pipe[1] without writing 'G', so grand exits here without execve. */
         uint8_t go = 0;
         ssize_t rn_go = read_exact(go_pipe[0], &go, sizeof(go));
         int go_err = (rn_go < 0) ? errno : 0;
@@ -554,6 +546,7 @@ int32_t fp_sys_spawn_breakaway(
     }
     close(pid_pipe[1]);
     close(err_pipe[1]);
+    close(go_pipe[0]);
     int st = 0;
     pid_t wrc = -1;
     do {
@@ -561,39 +554,56 @@ int32_t fp_sys_spawn_breakaway(
     } while (wrc < 0 && errno == EINTR);
     int wait_errno = (wrc < 0) ? errno : 0;
     uint32_t gpid = 0;
-    int child_err = 0;
     ssize_t rn_pid = read_exact(pid_pipe[0], &gpid, sizeof(gpid));
     int pid_read_errno = (rn_pid < 0) ? errno : 0;
+    close(pid_pipe[0]);
+
+    int mid_ok = 1;
+    int pre_err = 0;
+    if (wrc < 0) {
+        /* ECHILD means the intermediate child was already reaped (SIGCHLD=SIG_IGN,
+           SA_NOCLDWAIT, or a competing thread/handler). Valid gpid + clean err_pipe
+           EOF after parent-authorized release prove the grandchild launched cleanly. */
+        if (wait_errno != ECHILD) {
+            mid_ok = 0;
+            pre_err = wait_errno ? wait_errno : ECHILD;
+        }
+    } else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        mid_ok = 0;
+        pre_err = ECHILD;
+    }
+    if (mid_ok && (rn_pid != (ssize_t)sizeof(gpid) || gpid == 0)) {
+        mid_ok = 0;
+        pre_err = (rn_pid < 0 && pid_read_errno) ? pid_read_errno : ECHILD;
+    }
+
+    if (mid_ok) {
+        uint8_t go = 'G';
+        if (write_exact(go_pipe[1], &go, sizeof(go)) != 0) {
+            mid_ok = 0;
+            pre_err = errno ? errno : EIO;
+        }
+    }
+    close(go_pipe[1]);
+
+    int child_err = 0;
     ssize_t rn_err = read_exact(err_pipe[0], &child_err, sizeof(child_err));
     int err_read_errno = (rn_err < 0) ? errno : 0;
-    close(pid_pipe[0]);
     close(err_pipe[0]);
     free_str_list(argv, argv_count);
     free(path_copy);
     free(exec_buf);
     free(cwd);
     if (rn_err == (ssize_t)sizeof(child_err)) {
-        *out_err = child_err ? child_err : EIO;
+        *out_err = child_err ? child_err : (pre_err ? pre_err : EIO);
         return -1;
     }
     if (rn_err != 0) {
-        *out_err = (rn_err < 0 && err_read_errno) ? err_read_errno : EIO;
+        *out_err = (rn_err < 0 && err_read_errno) ? err_read_errno : (pre_err ? pre_err : EIO);
         return -1;
     }
-    if (wrc < 0) {
-        /* ECHILD means the intermediate child was already reaped (SIGCHLD=SIG_IGN,
-           SA_NOCLDWAIT, or a competing thread/handler). Clean err_pipe EOF above
-           and exact nonzero gpid below prove the grandchild launched cleanly. */
-        if (wait_errno != ECHILD) {
-            *out_err = wait_errno ? wait_errno : ECHILD;
-            return -1;
-        }
-    } else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-        *out_err = ECHILD;
-        return -1;
-    }
-    if (rn_pid != (ssize_t)sizeof(gpid) || gpid == 0) {
-        *out_err = (rn_pid < 0 && pid_read_errno) ? pid_read_errno : ECHILD;
+    if (!mid_ok) {
+        *out_err = pre_err ? pre_err : ECHILD;
         return -1;
     }
     *out_pid = gpid;

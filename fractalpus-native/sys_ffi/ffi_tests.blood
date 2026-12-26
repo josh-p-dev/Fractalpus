@@ -158,10 +158,15 @@ test "live_sha256_nist_vectors" {
 
 test "live_disk_free_bytes" {
     provide { RawSys, DiskSpace.Live, std.sys.Host } {
-        // Legitimately full volumes can report 0 free bytes; assert query succeeds.
-        let _free = free_bytes(".")?
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(_) {
+            return
+        }
         let td = std.r#test.TempDir.with_prefix("sys_ffi_disk")?
         defer std.r#test.TempDir.close(move td)?
+        // Confirm the test volume accepts writes, then require positive free bytes.
+        std.sys.Fs.write(td.join("space_probe.bin")?, std.bytes.of_str("ok"))?
+        let free = free_bytes(td.join(".")?)?
+        assert free > 0
         let missing = try free_bytes(td.join("nonexistent_volume_probe")?)
         assert missing is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
     }
@@ -676,6 +681,25 @@ if ($$RunAllow -ne 0) {
         assert (std.sys.Fs.read_text(deny_out)?).trim() == "DENIED:5"
         assert (std.sys.Fs.read_text(nested_out)?).trim() == "DENIED:5"
 
+        // Embedded quote in program name rejected before CreateProcessW (ERROR_INVALID_PARAMETER = 87)
+        let bad_quote = try spawn_breakaway("ping\"exe", [], sub_dir)
+        assert bad_quote is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 87 })
+
+        // Adjacent whitespace-split executable regression: CreateProcessW(NULL, cmd, ...) MUST NOT
+        // search across spaces into argv[1] when argv[0] is missing (must fail ERROR_FILE_NOT_FOUND = 2).
+        let decoy_exe = td.join("work_cwd\\fp_split_probe arg.exe")?
+        let comspec = std.sys.Env.var("COMSPEC") ?? "C:\\Windows\\System32\\cmd.exe"
+        let cmd_bytes = std.sys.Fs.read(comspec)?
+        std.sys.Fs.write(decoy_exe, cmd_bytes)?
+        let split_marker = td.join("work_cwd\\split_should_not_run.txt")?
+        let split_res = try spawn_breakaway(
+            td.join("work_cwd\\fp_split_probe")?,
+            ["arg.exe", "/c", "echo BAD > \"$split_marker\""],
+            sub_dir,
+        )
+        assert split_res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 2 })
+        assert !(std.sys.Fs.exists(split_marker) ?? true)
+
         // Oversized command line (> 32,766 UTF-16 units) rejected cleanly before CreateProcessW
         let huge_bytes = Vec.filled<u8>(33000, 97)
         let huge_arg = std.text.from_utf8(huge_bytes)?
@@ -730,9 +754,20 @@ test "live_spawn_breakaway_linux" {
                 std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("SHORT_SEND_EIO"))?
                 return
             }
+            if mode == "af_alg_neg_send" {
+                // Forced AF_ALG fallback + negative send() (EPIPE = 32): MUST abort immediately
+                // and propagate errno without producing a digest.
+                let r_bytes = try sha256_bytes(std.bytes.of_str("abc"))
+                assert r_bytes is .Err(SysFfiError.OsError { op: "sha256_bytes", code: 32 })
+                let r_file = try sha256_file(report_path)
+                assert r_file is .Err(SysFfiError.OsError { op: "sha256_file", code: 32 })
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("NEG_SEND_EPIPE"))?
+                return
+            }
             if mode == "kill_mid" {
-                // Interrupted PID handoff: mid dies before writing PID or 'G' to go_pipe.
-                // spawn_breakaway MUST fail AND grand MUST exit without execing.
+                // Interrupted PID handoff: mid publishes PID then dies before _exit(0).
+                // Parent rejects mid's non-zero exit and closes go_pipe[1] without 'G',
+                // so grand MUST exit without execve (zero unreported orphan).
                 let res = try spawn_breakaway(
                     "/bin/sh",
                     ["-c", "printf 'ORPHAN' > \"$$1\"", "_", report_path.clone()],
@@ -917,6 +952,7 @@ static ssize_t (*real_write)(int, const void *, size_t) = NULL;
 
 static int g_block_libcrypto = 0;
 static int g_short_send = 0;
+static int g_neg_send = 0;
 static int g_kill_mid = 0;
 static int g_in_mid = 0;
 static int g_after_grand_fork = 0;
@@ -944,7 +980,8 @@ static void fp_preload_init(void) {
     if (m) {
         g_kill_mid = (strcmp(m, "kill_mid") == 0);
         g_short_send = (strcmp(m, "af_alg_short_send") == 0);
-        g_block_libcrypto = (g_short_send || strcmp(m, "af_alg_ok") == 0);
+        g_neg_send = (strcmp(m, "af_alg_neg_send") == 0);
+        g_block_libcrypto = (g_short_send || g_neg_send || strcmp(m, "af_alg_ok") == 0);
     }
 }
 
@@ -959,7 +996,7 @@ void *dlopen(const char *filename, int flags) {
 int socket(int domain, int type, int protocol) {
     if (!real_socket) load_sym("socket", &real_socket);
     int fd = real_socket(domain, type, protocol);
-    if (fd < 0 && domain == AF_ALG && g_short_send) {
+    if (fd < 0 && domain == AF_ALG && (g_short_send || g_neg_send)) {
         int sp[2];
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0) {
             real_close(sp[1]);
@@ -972,9 +1009,9 @@ int socket(int domain, int type, int protocol) {
 
 int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     if (!real_bind) load_sym("bind", &real_bind);
-    if (g_short_send && sockfd >= 0 && sockfd == g_fake_tfm) return 0;
+    if ((g_short_send || g_neg_send) && sockfd >= 0 && sockfd == g_fake_tfm) return 0;
     int rc = real_bind(sockfd, addr, addrlen);
-    if (rc < 0 && g_short_send && addr && addr->sa_family == AF_ALG) {
+    if (rc < 0 && (g_short_send || g_neg_send) && addr && addr->sa_family == AF_ALG) {
         g_fake_tfm = sockfd;
         return 0;
     }
@@ -983,7 +1020,7 @@ int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 
 int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags) {
     if (!real_accept4) load_sym("accept4", &real_accept4);
-    if (g_short_send && sockfd >= 0 && sockfd == g_fake_tfm) {
+    if ((g_short_send || g_neg_send) && sockfd >= 0 && sockfd == g_fake_tfm) {
         int sp[2];
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0) {
             g_fake_op = sp[0];
@@ -999,6 +1036,10 @@ ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
     if (!real_send) load_sym("send", &real_send);
     if (g_short_send && (flags & MSG_MORE) != 0 && len > 1) {
         return 1;
+    }
+    if (g_neg_send && (flags & MSG_MORE) != 0) {
+        errno = EPIPE;
+        return -1;
     }
     return real_send(sockfd, buf, len, flags);
 }
@@ -1037,10 +1078,12 @@ pid_t fork(void) {
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {
+    if (!real_write) load_sym("write", &real_write);
     if (g_kill_mid && g_in_mid && g_after_grand_fork && count == 4) {
+        /* Publish gpid to pid_pipe[1], then die before _exit(0). */
+        (void)real_write(fd, buf, count);
         _exit(99);
     }
-    if (!real_write) load_sym("write", &real_write);
     return real_write(fd, buf, count);
 }
 """
@@ -1049,6 +1092,7 @@ ssize_t write(int fd, const void *buf, size_t count) {
         std.sys.Fs.write(af_file, Vec.filled<u8>(100000, 97))?
         let af_ok_out = td.join("af_alg_ok.txt")?
         let af_short_out = td.join("af_alg_short.txt")?
+        let af_neg_out = td.join("af_alg_neg.txt")?
         let kill_mid_marker = td.join("kill_mid_orphan.marker")?
         let kill_mid_out = td.join("kill_mid_ok.txt")?
         let fault_driver = td.join("linux_fault_driver.sh")?
@@ -1062,9 +1106,11 @@ workdir="$$4"
 af_file="$$5"
 af_ok_out="$$6"
 af_short_out="$$7"
-km_marker="$$8"
-km_out="$$9"
+af_neg_out="$$8"
+km_marker="$$9"
 shift 9
+km_out="$$1"
+shift 1
 cc_bin=""
 for cand in "$${CC:-}" cc gcc clang; do
   if [ -n "$$cand" ] && command -v "$$cand" >/dev/null 2>&1; then
@@ -1076,6 +1122,7 @@ done
 "$$cc_bin" -shared -fPIC -O2 -o "$$so" "$$src" -ldl
 LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_ok FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_ok_out" "$$exe" $${1+"$$@"}
 LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_short_send FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_short_out" "$$exe" $${1+"$$@"}
+LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_neg_send FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_neg_out" "$$exe" $${1+"$$@"}
 LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=kill_mid FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$km_marker" FP_SYS_FFI_PROBE_OUT="$$km_out" "$$exe" $${1+"$$@"}
 sleep 0.2
 [ ! -e "$$km_marker" ]
@@ -1090,6 +1137,7 @@ sleep 0.2
         fault_cmd.args.push(af_file)
         fault_cmd.args.push(af_ok_out.clone())
         fault_cmd.args.push(af_short_out.clone())
+        fault_cmd.args.push(af_neg_out.clone())
         fault_cmd.args.push(kill_mid_marker)
         fault_cmd.args.push(kill_mid_out.clone())
         for i in 0..orig_args.len() {
@@ -1099,6 +1147,7 @@ sleep 0.2
         let af_ok_txt = (std.sys.Fs.read_text(af_ok_out)?).trim()
         assert af_ok_txt == "AF_ALG_OK" || af_ok_txt == "AF_ALG_UNAVAILABLE"
         assert (std.sys.Fs.read_text(af_short_out)?).trim() == "SHORT_SEND_EIO"
+        assert (std.sys.Fs.read_text(af_neg_out)?).trim() == "NEG_SEND_EPIPE"
         assert (std.sys.Fs.read_text(kill_mid_out)?).trim() == "KILL_MID_OK"
 
         // Direct execve without implicit /bin/sh fallback: executable text lacking #! fails ENOEXEC (8).

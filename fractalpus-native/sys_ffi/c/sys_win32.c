@@ -68,6 +68,27 @@ static int wbuf_push(WBuf *b, wchar_t c, int64_t *out_err) {
     return 0;
 }
 
+static int wbuf_append_prog(WBuf *b, const wchar_t *prog, int64_t *out_err) {
+    /* Windows filenames cannot contain '"'. Always quoting argv[0] ensures
+       CreateProcessW(NULL, lpCommandLine, ...) terminates executable parsing at
+       the closing quote instead of extending into subsequent argv tokens. */
+    if (!prog || *prog == L'\0') {
+        if (out_err && *out_err == 0) *out_err = ERROR_INVALID_PARAMETER;
+        return -1;
+    }
+    for (const wchar_t *p = prog; *p; ++p) {
+        if (*p == L'"') {
+            if (out_err && *out_err == 0) *out_err = ERROR_INVALID_PARAMETER;
+            return -1;
+        }
+    }
+    if (wbuf_push(b, L'"', out_err) != 0) return -1;
+    for (const wchar_t *p = prog; *p; ++p) {
+        if (wbuf_push(b, *p, out_err) != 0) return -1;
+    }
+    return wbuf_push(b, L'"', out_err);
+}
+
 static int wbuf_append_arg(WBuf *b, const wchar_t *arg, int64_t *out_err) {
     int quote = (*arg == L'\0');
     for (const wchar_t *p = arg; !quote && *p; ++p) {
@@ -127,7 +148,7 @@ int32_t fp_sys_spawn_breakaway(
     wchar_t *wprog = utf8_to_wide(prog_ptr, prog_len, out_err);
     wchar_t *wcwd = (cwd_len > 0) ? utf8_to_wide(cwd_ptr, cwd_len, out_err) : NULL;
     if (!wprog || (cwd_len > 0 && !wcwd)) { free(wprog); free(wcwd); return -1; }
-    int ok = (wbuf_append_arg(&cmd, wprog, out_err) == 0);
+    int ok = (wbuf_append_prog(&cmd, wprog, out_err) == 0);
     size_t off = 0;
     size_t argc_sz = (size_t)argc;
     for (size_t i = 0; ok && i < argc_sz; ++i) {

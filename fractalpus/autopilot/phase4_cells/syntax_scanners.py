@@ -264,3 +264,12 @@ def _split_top_level_commas(text: str) -> list[str]:
     if tail:
         parts.append(tail)
     return parts
+
+
+__all__ = [
+    "_check_conflict_markers",
+    "_find_matching_delim",
+    "_scan_balanced_delimiters",
+    "_split_top_level_commas",
+    "_strip_comments_and_strings",
+]

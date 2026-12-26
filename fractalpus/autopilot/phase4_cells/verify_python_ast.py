@@ -269,3 +269,14 @@ def _check_py_unresolved_calls(
     for stmt in tree.body:
         _visit_node(stmt, [module_scope], in_class=False)
     return violations
+
+
+__all__ = [
+    "_check_py_unresolved_calls",
+    "_collect_py_block_locals",
+    "_collect_py_target_names",
+    "_decorator_name",
+    "_extract_py_exported_names",
+    "_extract_py_func_sig",
+    "_is_overload_or_accessor",
+]

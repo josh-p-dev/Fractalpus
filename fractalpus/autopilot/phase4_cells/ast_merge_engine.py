@@ -422,3 +422,10 @@ def run_semistructured_ast_merge(
             },
             error=err,
         )
+
+
+__all__ = [
+    "_builtin_ast_3way_merge",
+    "_run_external_driver_merge",
+    "run_semistructured_ast_merge",
+]

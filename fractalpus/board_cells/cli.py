@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from ._common import VALID_STATUSES, _facade_attr
+from ._common import _facade_attr
 from .audit_and_pr import VALID_CLOSING_KEYWORDS, cmd_audit, cmd_pr_closes
 from .drift_helpers import cmd_board
 from .lifecycle import (

@@ -10,13 +10,11 @@ from typing import Any, Sequence
 
 from ._common import (
     _facade_attr,
-    _load_fractalpus_submodule,
     _load_sibling_module,
     _resolve_scripts_dir,
-    _tail,
     _utc_now_iso,
 )
-from .git_exec import _run_cmd_with_pg_kill, _run_git
+from .git_exec import _run_git
 from .policy_config import resolve_jev_live_config
 
 __all__ = [

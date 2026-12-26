@@ -207,7 +207,6 @@ def _segment_brace_lang(source: str, *, lang: str) -> list[_SemanticSegment]:
             continue
 
         # Collect contiguous leading attributes / decorators / doc-comments
-        lead_start = i
         lead_lines: list[str] = []
         cursor = i
         while cursor < n:
@@ -334,3 +333,13 @@ def _segment_source(rel_path: str, source: str) -> list[_SemanticSegment] | None
 
 def _norm_body(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.strip().splitlines())
+
+
+__all__ = [
+    "_extract_go_receiver_type",
+    "_norm_body",
+    "_norm_rs_impl_key",
+    "_segment_brace_lang",
+    "_segment_python",
+    "_segment_source",
+]

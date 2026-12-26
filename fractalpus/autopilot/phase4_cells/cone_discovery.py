@@ -348,3 +348,18 @@ def discover_cone_1(repo_root: Path, changed_files: Sequence[str]) -> tuple[list
                     cone.add(other)
 
     return sorted(cone), forward
+
+
+__all__ = [
+    "_build_py_module_index",
+    "_extract_file_imports",
+    "_extract_go_imports_from_source",
+    "_extract_rs_use_targets",
+    "_read_go_module_prefix",
+    "_resolve_go_import_dir",
+    "_resolve_py_import",
+    "_resolve_rs_mod_path",
+    "_resolve_ts_specifier",
+    "_walk_repo_source_files",
+    "discover_cone_1",
+]

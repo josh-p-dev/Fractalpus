@@ -7,11 +7,8 @@ from typing import Any, Sequence
 
 from ._common import (
     _AUTO_ON_GEARS,
-    _DEFAULT_ASTRA_EFFORT,
-    _DEFAULT_ASTRA_MODEL,
     _DEFAULT_GEAR_RANKS,
     _facade_attr,
-    _load_fractalpus_submodule,
     _load_sibling_module,
     _resolve_scripts_dir,
 )

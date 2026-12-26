@@ -262,3 +262,9 @@ def _verify_go_cone(
                         _check_go_call(sym, decl_file, min_a, max_a, decl_line, m.end(), lineno)
 
     return stage1, stage2
+
+
+__all__ = [
+    "_parse_go_param_arity",
+    "_verify_go_cone",
+]

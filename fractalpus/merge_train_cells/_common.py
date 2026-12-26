@@ -296,31 +296,7 @@ def _check_pr_immutable_rails(
 
 
 # High-risk security and orchestration paths requiring adversarial review under --risk-gate.
-HIGH_RISK_EXACT_FILES: frozenset[str] = frozenset({
-    "scripts/fractalpus_cli.py",
-    "scripts/org_bus.py",
-    "scripts/config_loader.py",
-    "scripts/pcp_engine.py",
-    "scripts/invoke_astra_portable.py",
-    "scripts/merge_train.py",
-    "scripts/rsi_propose.py",
-    "fractalpus/rsi/immutable_rails.py",
-    "fractalpus/rsi/autopr.py",
-    "fractalpus/rsi/cli.py",
-    "fractalpus/rsi/loop.py",
-    "fractalpus/rsi/daemon.py",
-    "fractalpus/rsi/reflective_mutator.py",
-    "fractalpus/rsi/ephemeral_promoter.py",
-    "fractalpus/eval_firewall.py",
-    "fractalpus/holdout_gate.py",
-    "benchmarks/frontier_holdout_pack.json",
-    "AGENTS.md",
-    "fractalpus.config.json",
-    ".ops/fractalpus.json",
-    ".github/workflows/ci.yml",
-    "contract.sha256",
-    "pyproject.toml",
-})
+HIGH_RISK_EXACT_FILES: frozenset[str] = _facade_attr("HIGH_RISK_EXACT_FILES", frozenset())
 HIGH_RISK_PREFIXES: tuple[str, ...] = (
     "hooks/",
 )

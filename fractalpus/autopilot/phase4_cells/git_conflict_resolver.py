@@ -218,3 +218,8 @@ def resolve_git_conflicts_semantically(
         repair_packet=phase4.repair_packet,
         error=None if phase4.passed else "Phase-4 semantic verification gate rejected merge",
     )
+
+
+__all__ = [
+    "resolve_git_conflicts_semantically",
+]

@@ -342,3 +342,13 @@ def _extract_container_member_map(rel_path: str, key: str, text: str) -> dict[st
             return None
         return {s.key: _norm_body(s.text) for s in sp[3] if s.kind == "decl"}
     return None
+
+
+__all__ = [
+    "_detect_brace_container_mode",
+    "_detect_member_indent",
+    "_extract_container_member_map",
+    "_extract_decl_map",
+    "_split_brace_container",
+    "_split_py_class",
+]

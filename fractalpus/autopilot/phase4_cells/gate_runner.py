@@ -447,3 +447,12 @@ def verify_ast_merge(
     return _facade_attr("run_phase4_semantic_gate", run_phase4_semantic_gate)(
         repo_root, changed_files, **kwargs
     )
+
+
+__all__ = [
+    "_run_scoped_lint_type",
+    "_select_cone_tests",
+    "normalize_ast_merge_driver",
+    "run_phase4_semantic_gate",
+    "verify_ast_merge",
+]

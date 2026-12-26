@@ -231,3 +231,8 @@ def _verify_rust_cone(
                 _check_rs_call(decl_file, orig_name, expected_arity, decl_line, m.end(), lineno)
 
     return stage1, stage2
+
+
+__all__ = [
+    "_verify_rust_cone",
+]

@@ -408,3 +408,11 @@ def _merge_imports_3way(
         [s.text for s in o_imp],
         [s.text for s in t_imp],
     )
+
+
+__all__ = [
+    "_merge_imports_3way",
+    "_merge_member_segments_3way",
+    "_set_merge_ordered",
+    "_try_recursive_container_merge",
+]

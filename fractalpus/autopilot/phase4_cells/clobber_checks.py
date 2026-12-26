@@ -153,7 +153,7 @@ def _check_removed_symbols(
                     if is_self and sym in file_syms:
                         continue
                     origins = ", ".join(sorted(removed[sym]))
-                    if is_self or cfile in removed[sym] or not (sym in file_syms):
+                    if is_self or cfile in removed[sym] or sym not in file_syms:
                         if is_self or (isinstance(node.func.value, ast.Name) and sym not in file_syms):
                             violations.append(
                                 SemanticViolation(
@@ -308,3 +308,12 @@ def _check_semantic_clobber(
                     )
 
     return violations
+
+
+__all__ = [
+    "_COMMON_METHOD_SKIP",
+    "_build_repair_packet",
+    "_check_removed_symbols",
+    "_check_semantic_clobber",
+    "_extract_symbol_names_for_removal",
+]

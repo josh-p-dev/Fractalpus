@@ -379,3 +379,11 @@ def _verify_ts_cone(
                 _check_ts_call_args(sig, m.end(), lineno)
 
     return stage1, stage2
+
+
+__all__ = [
+    "_extract_obj_literal_keys",
+    "_extract_ts_file_info",
+    "_parse_ts_func_sig",
+    "_verify_ts_cone",
+]

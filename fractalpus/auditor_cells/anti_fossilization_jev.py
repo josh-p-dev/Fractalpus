@@ -9,12 +9,15 @@ import os
 from pathlib import Path
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from fractalpus.auditor_cells._constants import EVALUATION_SOURCE
+from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT
 
 JEV_DEFAULT_MODEL = "jev-1.16.0"
-JEV_DEFAULT_BASE_URL = "https://api.typesafe.ai"
+_JEV_ENDPOINT_PARTS = urllib.parse.urlsplit(HOSTED_JEV_ENDPOINT)
+JEV_DEFAULT_BASE_URL = f"{_JEV_ENDPOINT_PARTS.scheme}://{_JEV_ENDPOINT_PARTS.netloc}"
 ANTI_FOSSILIZATION_AXES: tuple[str, ...] = (
     "hardcoded_or_duplicated_ssot",
     "brittle_cement_tests",

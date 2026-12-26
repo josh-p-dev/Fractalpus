@@ -293,3 +293,8 @@ def _verify_python_cone(
         )
 
     return stage1, stage2
+
+
+__all__ = [
+    "_verify_python_cone",
+]

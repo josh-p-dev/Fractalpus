@@ -1,0 +1,65 @@
+{
+  "schema_version": "1.0",
+  "version": "0.0.23",
+  "tag": "v0.0.23",
+  "repo": "anomalyco/blood",
+  "license": "MIT",
+  "cache_format": 36,
+  "oldest_checkout_pin": "0.0.23",
+  "platforms": {
+    "linux-x86_64": {
+      "archive": "blood-0.0.23-linux-x86_64.tar.gz",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz",
+      "size_bytes": 134322005,
+      "sha256": "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a",
+      "binary_relpath": "blood",
+      "std_store_relpath": "std-store"
+    },
+    "linux-arm64": {
+      "archive": "blood-0.0.23-linux-arm64.tar.gz",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-arm64.tar.gz",
+      "size_bytes": 131722612,
+      "sha256": "d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e",
+      "binary_relpath": "blood",
+      "std_store_relpath": "std-store"
+    },
+    "macos-arm64": {
+      "archive": "blood-0.0.23-macos-arm64.tar.gz",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz",
+      "size_bytes": 130238671,
+      "sha256": "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355",
+      "binary_relpath": "blood",
+      "std_store_relpath": "std-store"
+    },
+    "windows-x86_64": {
+      "archive": "blood-0.0.23-windows-x86_64.zip",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip",
+      "size_bytes": 119491657,
+      "sha256": "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc",
+      "binary_relpath": "bin/blood.exe",
+      "std_store_relpath": "share/blood/std-store"
+    }
+  },
+  "release_metadata": {
+    "SHA256SUMS.txt": {
+      "size_bytes": 631,
+      "sha256": "94ebc7de3960f5c4b0279d58216e9520788a4a682a566a12838d08e8ea55ffbb",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/SHA256SUMS.txt"
+    },
+    "UPGRADE.md": {
+      "size_bytes": 3940,
+      "sha256": "391772344db1450bf999a4735881836f8ed751e51a93d6ce2dd546cbf76d62e7",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/UPGRADE.md"
+    },
+    "api-diff.txt": {
+      "size_bytes": 140563,
+      "sha256": "98c74df46e5aa0b12d295c183f41989e539dd532b215a5150709593c21e9a1c6",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/api-diff.txt"
+    },
+    "api-sigs.tar.gz": {
+      "size_bytes": 444357,
+      "sha256": "fff9702935f0de94a743c1864e821ab6473bfc526eb386a5b5731de8cc0bcc46",
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/api-sigs.tar.gz"
+    }
+  }
+}

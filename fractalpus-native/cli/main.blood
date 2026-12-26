@@ -1,0 +1,26 @@
+namespace fractalpus_cli
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let res = route_args(args)
+    if !res.stdout.is_empty() {
+        std.sys.Stdio.write_out(res.stdout)?
+    }
+    if !res.stderr.is_empty() {
+        std.sys.Stdio.eprintln(res.stderr.trim())
+    }
+    res.exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            run_cli(args.view_of())?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("fractalpus-native: stdio error")
+                1
+            }
+        }
+    }
+}

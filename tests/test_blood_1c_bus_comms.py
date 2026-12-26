@@ -28,6 +28,7 @@ import socketserver
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Iterator
@@ -1799,6 +1800,64 @@ def _get_windows_peak_rss_bytes(proc_handle: int) -> int:
     return 0
 
 
+def _find_gnu_time() -> str | None:
+    """Locate GNU `time` on Linux to isolate child RSS from parent `exec_mmap` inheritance."""
+    for candidate in ("/usr/bin/time", shutil.which("time")):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _measure_linux_with_gnu_time(
+    time_bin: str,
+    cmd: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> tuple[float, int, str, int] | None:
+    """Measure `cmd` via GNU `time -f %M -o <file> -- <cmd>` on Linux.
+
+    On Linux, `exec_mmap()` folds `old_mm->hiwater_rss` into `signal->maxrss`
+    for direct children of pytest (~68 MB) under both `fork()` and `vfork()`/
+    `posix_spawn()`. Spawning via the tiny `/usr/bin/time` binary (~1.5 MB RSS)
+    gives the target grandchild a clean `mm_struct` baseline so `ru_maxrss`
+    reflects the target executable's true peak RSS.
+    """
+    fd, rss_path = tempfile.mkstemp(prefix="blood_rss_", suffix=".txt")
+    os.close(fd)
+    try:
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            [time_bin, "-f", "%M", "-o", rss_path, "--", *cmd],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=str(cwd) if cwd is not None else None,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        raw_lines = [
+            line.strip()
+            for line in Path(rss_path)
+            .read_text(encoding="utf-8", errors="replace")
+            .splitlines()
+            if line.strip()
+        ]
+        if raw_lines and raw_lines[-1].isdigit():
+            rss_kib = int(raw_lines[-1])
+            if rss_kib > 0:
+                return elapsed_ms, rss_kib * 1024, proc.stdout, int(proc.returncode)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(rss_path)
+    return None
+
+
 def _measure_process_spawn(
     cmd: list[str],
     *,
@@ -1806,8 +1865,8 @@ def _measure_process_spawn(
     cwd: Path | None = None,
 ) -> tuple[float, int, str, int]:
     """Run `cmd` and return `(elapsed_ms, peak_rss_bytes, stdout, returncode)`."""
-    t0 = time.perf_counter()
     if os.name == "nt":
+        t0 = time.perf_counter()
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -1823,23 +1882,94 @@ def _measure_process_spawn(
         peak_rss = _get_windows_peak_rss_bytes(int(proc._handle))  # type: ignore[attr-defined]
         return elapsed_ms, peak_rss, stdout, int(proc.returncode or 0)
 
+    if sys.platform.startswith("linux"):
+        time_bin = _find_gnu_time()
+        if time_bin is not None:
+            measured = _measure_linux_with_gnu_time(time_bin, cmd, env=env, cwd=cwd)
+            if measured is not None:
+                return measured
+
+    if hasattr(os, "posix_spawnp"):
+        cwd_matches = cwd is None or Path(cwd).resolve() == Path.cwd().resolve()
+        spawn_cmd: list[str] | None = None
+        if cwd_matches:
+            spawn_cmd = cmd
+        elif sys.platform.startswith("linux"):
+            env_bin = shutil.which("env")
+            if env_bin:
+                spawn_cmd = [env_bin, "-C", str(cwd), "--", *cmd]
+
+        if spawn_cmd is not None:
+            t0 = time.perf_counter()
+            r_fd: int | None = None
+            w_fd: int | None = None
+            err_fd: int | None = None
+            pid: int | None = None
+            waited = False
+            try:
+                r_fd, w_fd = os.pipe()
+                err_fd = os.open(os.devnull, os.O_WRONLY)
+                file_actions = [
+                    (os.POSIX_SPAWN_DUP2, w_fd, 1),
+                    (os.POSIX_SPAWN_CLOSE, r_fd),
+                    (os.POSIX_SPAWN_CLOSE, w_fd),
+                    (os.POSIX_SPAWN_DUP2, err_fd, 2),
+                    (os.POSIX_SPAWN_CLOSE, err_fd),
+                ]
+                spawn_env = dict(os.environ) if env is None else dict(env)
+                pid = os.posix_spawnp(
+                    spawn_cmd[0],
+                    spawn_cmd,
+                    spawn_env,
+                    file_actions=file_actions,
+                )
+                os.close(w_fd)
+                w_fd = None
+                os.close(err_fd)
+                err_fd = None
+
+                chunks: list[bytes] = []
+                while True:
+                    chunk = os.read(r_fd, 65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                os.close(r_fd)
+                r_fd = None
+
+                _pid, status, rusage = os.wait4(pid, 0)
+                waited = True
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                stdout = b"".join(chunks).decode("utf-8", errors="replace")
+                rc = os.waitstatus_to_exitcode(status)
+                max_rss = int(rusage.ru_maxrss)
+                peak_rss = max_rss if sys.platform == "darwin" else max_rss * 1024
+                return elapsed_ms, peak_rss, stdout, rc
+            finally:
+                for fd_num in (w_fd, err_fd, r_fd):
+                    if fd_num is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(fd_num)
+                if pid is not None and not waited:
+                    with contextlib.suppress(OSError):
+                        os.wait4(pid, 0)
+
+    t0 = time.perf_counter()
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         env=env,
         cwd=str(cwd) if cwd is not None else None,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
-    _pid, status, rusage = os.wait4(proc.pid, 0)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     stdout = proc.stdout.read() if proc.stdout is not None else ""
     if proc.stdout is not None:
         proc.stdout.close()
-    if proc.stderr is not None:
-        proc.stderr.close()
+    _pid, status, rusage = os.wait4(proc.pid, 0)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     rc = os.waitstatus_to_exitcode(status)
     # Linux reports ru_maxrss in KiB; macOS reports bytes.
     max_rss = int(rusage.ru_maxrss)

@@ -68,6 +68,7 @@ VALID_ROLES: tuple[str, ...] = (
     "researcher",
     "mutation_verifier",
     "architect",
+    "blood_worker",
     "builder",
     "verifier",
     "integrator",
@@ -371,6 +372,7 @@ _LEVEL_TOKEN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 _ROLE_TOKEN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("chief_of_staff", ("chief_of_staff", "chief-of-staff", "chief of staff", "cos")),
     ("mutation_verifier", ("mutation_verifier", "mutation-verifier", "mutation")),
+    ("blood_worker", ("blood_worker", "blood-worker", "blood worker")),
     ("verifier", ("verifier", "verify", "verification", "validator", "validate")),
     ("integrator", ("integrator", "integrate", "integration", "consolidator", "consolidate", "merge_lead", "merge-lead")),
     ("skeptic", ("skeptic", "audit", "auditor", "redteam", "red-team", "red_team", "qa")),

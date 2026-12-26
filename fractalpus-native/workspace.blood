@@ -1,0 +1,7 @@
+// Blood v0.0.23 treats workspace `members` entries as literal directory paths
+// (globs like "*" fail with `error: *: is not a directory inside the checkout`).
+// Add sibling package directories (e.g., "cli") explicitly upon integration.
+Workspace {
+  members: [".", "cli"],
+  toolchain: "0.0.23",
+}

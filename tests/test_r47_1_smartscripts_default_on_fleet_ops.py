@@ -360,7 +360,7 @@ def test_shift_rejects_invalid_ids_before_rebind(
 ) -> None:
     _write_shift_card(tmp_path, "old", active=True)
     _write_shift_card(tmp_path, "new", active=True)
-    monkeypatch.setattr(fleet_ops, "_run_cmd", lambda *a, **kw: pytest.fail("unexpected bus mutation"))
+    monkeypatch.setattr(fleet_ops.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected bus mutation"))
     result = fleet_ops._fleet_shift_rebind_and_retire(
         repo_root=str(tmp_path), old_shift_id=old, new_shift_id=new, dry_run=dry_run,
     )
@@ -382,7 +382,7 @@ def test_shift_requires_active_successor_before_rebind(
     if card is not None:
         path = _write_shift_card(tmp_path, "new")
         path.write_text(card if isinstance(card, str) else json.dumps(card), encoding="utf-8")
-    monkeypatch.setattr(fleet_ops, "_run_cmd", lambda *a, **kw: pytest.fail("unexpected bus mutation"))
+    monkeypatch.setattr(fleet_ops.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected bus mutation"))
     result = fleet_ops._fleet_shift_rebind_and_retire(
         repo_root=str(tmp_path), old_shift_id="old", new_shift_id="new",
     )
@@ -396,12 +396,12 @@ def test_shift_rechecks_successor_after_rebind_before_retiring(
     _write_shift_card(tmp_path, "new", status="active")
     commands = []
 
-    def rebind(argv: list[str], *, cwd: Path) -> tuple[int, str, str]:
+    def rebind(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         commands.append(argv[4])
-        _write_shift_card(cwd, "new", active=False)
-        return 0, "", ""
+        _write_shift_card(Path(kwargs["cwd"]), "new", active=False)
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(fleet_ops, "_run_cmd", rebind)
+    monkeypatch.setattr(fleet_ops.subprocess, "run", rebind)
     result = fleet_ops._fleet_shift_rebind_and_retire(
         repo_root=str(tmp_path), old_shift_id="old", new_shift_id="new",
     )

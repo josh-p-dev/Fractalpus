@@ -29,6 +29,7 @@ pub const HOSTED_JEV_DEFAULT_MODEL: &str = "jev-1.16.0";
 
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 4096;
+const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_DIAGNOSTIC_LEN: usize = 240;
 
 /// Bounded RGBA sub-rectangle extracted from a [`SurfaceSnapshot`].
@@ -600,6 +601,14 @@ impl JevBridgeVisionClient {
     }
 
     fn evaluate_hosted_http(&self, query: &VisionQuery) -> (VisionResult, VisionReceipt) {
+        self.evaluate_hosted_http_with_sleeper(query, thread::sleep)
+    }
+
+    fn evaluate_hosted_http_with_sleeper(
+        &self,
+        query: &VisionQuery,
+        sleep_fn: impl Fn(Duration),
+    ) -> (VisionResult, VisionReceipt) {
         let started = Instant::now();
         let make_receipt = |endpoint: Option<String>,
                             model_id: Option<String>,
@@ -846,9 +855,9 @@ impl JevBridgeVisionClient {
 
                     if matches!(code, 429 | 529) && attempts < max_attempts {
                         let backoff = if let Some(ref raw_ra) = retry_after_raw {
-                            match parse_retry_after_header(Some(raw_ra)) {
-                                Some(delay) if delay <= timeout => delay,
-                                Some(_) => {
+                            match parse_retry_after_header(raw_ra, timeout) {
+                                RetryAfterOutcome::Delay(delay) => delay,
+                                RetryAfterOutcome::ExceedsTimeout => {
                                     return (
                                         Self::unavailable(
                                             query.query_id,
@@ -866,9 +875,24 @@ impl JevBridgeVisionClient {
                                         ),
                                     );
                                 }
-                                None => Duration::from_millis(
-                                    (250u64 << (attempts - 1).min(4)).min(4_000),
-                                ),
+                                RetryAfterOutcome::Unsupported => {
+                                    return (
+                                        Self::unavailable(
+                                            query.query_id,
+                                            format!(
+                                                "hosted_jev_unsupported_retry_after: http_{code}"
+                                            ),
+                                        ),
+                                        make_receipt(
+                                            Some(endpoint_url),
+                                            Some(self.model.clone()),
+                                            Some(code),
+                                            attempts,
+                                            None,
+                                            None,
+                                        ),
+                                    );
+                                }
                             }
                         } else {
                             Duration::from_millis((250u64 << (attempts - 1).min(4)).min(4_000))
@@ -890,7 +914,7 @@ impl JevBridgeVisionClient {
                             );
                         }
                         if !backoff.is_zero() {
-                            thread::sleep(backoff);
+                            sleep_fn(backoff);
                         }
                         continue;
                     }
@@ -925,7 +949,7 @@ impl JevBridgeVisionClient {
                         let backoff =
                             Duration::from_millis((250u64 << (attempts - 1).min(4)).min(4_000));
                         if backoff <= timeout {
-                            thread::sleep(backoff);
+                            sleep_fn(backoff);
                             continue;
                         }
                     }
@@ -985,59 +1009,108 @@ impl JevBridgeVisionClient {
     }
 
     fn evaluate_ipc_loopback(&self, query: &VisionQuery, addr: &str) -> VisionResult {
+        let api_key = self.resolve_api_key();
+        let extra_secrets: Vec<&str> = api_key.as_deref().into_iter().collect();
         let timeout = Duration::from_millis(self.timeout_ms.max(1));
         let sock_addr = match addr.to_socket_addrs().ok().and_then(|mut it| it.next()) {
             Some(a) => a,
-            None => return Self::unavailable(query.query_id, format!("ipc_invalid_addr: {addr}")),
+            None => {
+                return Self::unavailable(
+                    query.query_id,
+                    redact_diagnostic(&format!("ipc_invalid_addr: {addr}"), &extra_secrets),
+                );
+            }
         };
         let mut stream = match TcpStream::connect_timeout(&sock_addr, timeout) {
             Ok(s) => s,
-            Err(e) => return Self::unavailable(query.query_id, format!("ipc_connect_failed: {e}")),
+            Err(e) => {
+                return Self::unavailable(
+                    query.query_id,
+                    redact_diagnostic(&format!("ipc_connect_failed: {e}"), &extra_secrets),
+                );
+            }
         };
         if let Err(e) = stream.set_read_timeout(Some(timeout)) {
-            return Self::unavailable(query.query_id, format!("ipc_timeout_config_failed: {e}"));
+            return Self::unavailable(
+                query.query_id,
+                redact_diagnostic(&format!("ipc_timeout_config_failed: {e}"), &extra_secrets),
+            );
         }
         if let Err(e) = stream.set_write_timeout(Some(timeout)) {
-            return Self::unavailable(query.query_id, format!("ipc_timeout_config_failed: {e}"));
+            return Self::unavailable(
+                query.query_id,
+                redact_diagnostic(&format!("ipc_timeout_config_failed: {e}"), &extra_secrets),
+            );
         }
         let req_line = self.build_ipc_request_line(query);
         if let Err(e) = stream.write_all(req_line.as_bytes()).and_then(|_| stream.flush()) {
-            return Self::unavailable(query.query_id, format!("ipc_write_failed: {e}"));
+            return Self::unavailable(
+                query.query_id,
+                redact_diagnostic(&format!("ipc_write_failed: {e}"), &extra_secrets),
+            );
         }
-        let mut reader = BufReader::new(stream);
-        let mut resp_line = String::new();
-        match reader.read_line(&mut resp_line) {
-            Ok(0) => Self::unavailable(query.query_id, "ipc_empty_response"),
-            Ok(_) => parse_bridge_json_result(query, resp_line.trim()),
+        let reader = BufReader::new(stream);
+        match read_bounded_line(reader, MAX_IPC_RESPONSE_BYTES) {
+            Ok(resp_line) if resp_line.is_empty() => {
+                Self::unavailable(query.query_id, "ipc_empty_response")
+            }
+            Ok(resp_line) => {
+                parse_bridge_json_result_with_secrets(query, resp_line.trim(), &extra_secrets)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                Self::unavailable(query.query_id, "ipc_response_too_large")
+            }
             Err(e)
                 if e.kind() == std::io::ErrorKind::TimedOut
                     || e.kind() == std::io::ErrorKind::WouldBlock =>
             {
                 Self::unavailable(query.query_id, "ipc_timeout")
             }
-            Err(e) => Self::unavailable(query.query_id, format!("ipc_read_failed: {e}")),
+            Err(e) => Self::unavailable(
+                query.query_id,
+                redact_diagnostic(&format!("ipc_read_failed: {e}"), &extra_secrets),
+            ),
         }
     }
 
     fn evaluate_ipc_named_pipe(&self, query: &VisionQuery, pipe_path: &str) -> VisionResult {
+        let api_key = self.resolve_api_key();
+        let extra_secrets: Vec<&str> = api_key.as_deref().into_iter().collect();
         let mut pipe = match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(pipe_path)
         {
             Ok(f) => f,
-            Err(e) => return Self::unavailable(query.query_id, format!("ipc_pipe_failed: {e}")),
+            Err(e) => {
+                return Self::unavailable(
+                    query.query_id,
+                    redact_diagnostic(&format!("ipc_pipe_failed: {e}"), &extra_secrets),
+                );
+            }
         };
         let req_line = self.build_ipc_request_line(query);
         if let Err(e) = pipe.write_all(req_line.as_bytes()).and_then(|_| pipe.flush()) {
-            return Self::unavailable(query.query_id, format!("ipc_pipe_write_failed: {e}"));
+            return Self::unavailable(
+                query.query_id,
+                redact_diagnostic(&format!("ipc_pipe_write_failed: {e}"), &extra_secrets),
+            );
         }
-        let mut reader = BufReader::new(pipe);
-        let mut resp_line = String::new();
-        match reader.read_line(&mut resp_line) {
-            Ok(0) => Self::unavailable(query.query_id, "ipc_pipe_empty_response"),
-            Ok(_) => parse_bridge_json_result(query, resp_line.trim()),
-            Err(e) => Self::unavailable(query.query_id, format!("ipc_pipe_read_failed: {e}")),
+        let reader = BufReader::new(pipe);
+        match read_bounded_line(reader, MAX_IPC_RESPONSE_BYTES) {
+            Ok(resp_line) if resp_line.is_empty() => {
+                Self::unavailable(query.query_id, "ipc_pipe_empty_response")
+            }
+            Ok(resp_line) => {
+                parse_bridge_json_result_with_secrets(query, resp_line.trim(), &extra_secrets)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                Self::unavailable(query.query_id, "ipc_pipe_response_too_large")
+            }
+            Err(e) => Self::unavailable(
+                query.query_id,
+                redact_diagnostic(&format!("ipc_pipe_read_failed: {e}"), &extra_secrets),
+            ),
         }
     }
 }
@@ -1082,32 +1155,123 @@ fn is_loopback_host(host: &str) -> bool {
     false
 }
 
-fn extract_host_from_host_port(host_port: &str) -> Option<&str> {
-    if host_port.starts_with('[') {
-        let end = host_port.find(']')?;
-        Some(&host_port[..=end])
-    } else {
-        match host_port.rsplit_once(':') {
-            Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-                Some(h)
-            }
-            _ => Some(host_port),
-        }
+fn parse_and_validate_host_port(host_port: &str) -> Result<(String, Option<u16>), String> {
+    if host_port.is_empty() {
+        return Err("missing_host".into());
     }
+
+    // Bracketed IPv6 literal: `[addr]` or `[addr]:port`.
+    if host_port.starts_with('[') {
+        let end = host_port
+            .find(']')
+            .ok_or_else(|| "invalid_host".to_string())?;
+        let ipv6_raw = &host_port[1..end];
+        let ipv6: std::net::Ipv6Addr = ipv6_raw
+            .parse()
+            .map_err(|_| "invalid_host".to_string())?;
+        let remainder = &host_port[end + 1..];
+        let port = if remainder.is_empty() {
+            None
+        } else if let Some(port_str) = remainder.strip_prefix(':') {
+            Some(parse_strict_port(port_str)?)
+        } else {
+            return Err("invalid_host".into());
+        };
+        return Ok((format!("[{ipv6}]"), port));
+    }
+
+    // IPv4 or DNS host with optional `:port` (at most one `:`).
+    let (host_raw, port) = if let Some((h, p)) = host_port.split_once(':') {
+        if p.contains(':') {
+            return Err("invalid_host".into());
+        }
+        (h, Some(parse_strict_port(p)?))
+    } else {
+        (host_port, None)
+    };
+
+    if host_raw.is_empty() || host_raw.len() > 253 {
+        return Err("missing_host".into());
+    }
+
+    if let Ok(ipv4) = host_raw.parse::<std::net::Ipv4Addr>() {
+        return Ok((ipv4.to_string(), port));
+    }
+
+    // Strict RFC-1123 DNS hostname validation (no `%`, `\`, `@`, control chars, or WHATWG numeric/hex IP tricks).
+    if host_raw.starts_with('.') || host_raw.ends_with('.') {
+        return Err("invalid_host".into());
+    }
+    let mut last_label = "";
+    for label in host_raw.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("invalid_host".into());
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("invalid_host".into());
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("invalid_host".into());
+        }
+        last_label = label;
+    }
+    if is_whatwg_numeric_label(last_label) {
+        return Err("invalid_host".into());
+    }
+
+    Ok((host_raw.to_ascii_lowercase(), port))
 }
 
-/// Normalizes a base URL to `scheme://host[:port]/v1/systemone`, stripping any
-/// userinfo, query string, fragment, and arbitrary path segments. Plaintext
-/// `http://` is permitted ONLY for loopback hosts.
+fn is_whatwg_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn parse_strict_port(port_str: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid_port".into());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "invalid_port".to_string())?;
+    if port == 0 {
+        return Err("invalid_port".into());
+    }
+    Ok(port)
+}
+
+/// Normalizes a base URL to a single canonical `scheme://host[:port]/v1/systemone`
+/// origin, rejecting backslashes, control/whitespace characters, and invalid
+/// hosts/ports, stripping ordinary userinfo/query/fragment/path segments, and
+/// permitting plaintext `http://` ONLY for loopback hosts.
 fn normalize_hosted_endpoint(base_url: &str) -> Result<String, String> {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
         return Err("empty_base_url".into());
     }
+    if trimmed
+        .chars()
+        .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid_endpoint_char".into());
+    }
+
     let (scheme, rest) = if let Some((s, r)) = trimmed.split_once("://") {
         let lower = s.to_ascii_lowercase();
         if lower != "http" && lower != "https" {
-            return Err(format!("unsupported_scheme:{lower}"));
+            // Never echo raw unsupported scheme text into diagnostics.
+            return Err("unsupported_scheme".into());
         }
         (lower, r)
     } else {
@@ -1123,19 +1287,16 @@ fn normalize_hosted_endpoint(base_url: &str) -> Result<String, String> {
         Some((_, hp)) => hp,
         None => authority_raw,
     };
-    if host_port.is_empty() {
-        return Err("missing_host".into());
-    }
 
-    let host = extract_host_from_host_port(host_port).ok_or_else(|| "invalid_host".to_string())?;
-    if host.is_empty() {
-        return Err("missing_host".into());
-    }
-    if scheme == "http" && !is_loopback_host(host) {
+    let (canonical_host, port) = parse_and_validate_host_port(host_port)?;
+    if scheme == "http" && !is_loopback_host(&canonical_host) {
         return Err("plaintext_http_non_loopback_forbidden".into());
     }
 
-    Ok(format!("{scheme}://{host_port}/v1/systemone"))
+    match port {
+        Some(p) => Ok(format!("{scheme}://{canonical_host}:{p}/v1/systemone")),
+        None => Ok(format!("{scheme}://{canonical_host}/v1/systemone")),
+    }
 }
 
 fn read_bounded_body_exact(mut reader: impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>> {
@@ -1159,13 +1320,42 @@ fn read_truncated_body(mut reader: impl Read, max_bytes: usize) -> std::io::Resu
     Ok(out)
 }
 
-fn parse_retry_after_header(raw: Option<&str>) -> Option<Duration> {
-    let s = raw?.trim();
-    let secs: f64 = s.parse().ok()?;
-    if secs.is_finite() && secs >= 0.0 {
-        Some(Duration::from_secs_f64(secs.min(86_400.0)))
-    } else {
-        None
+fn read_bounded_line(reader: impl BufRead, max_bytes: usize) -> std::io::Result<String> {
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    let mut line = String::new();
+    limited.read_line(&mut line)?;
+    if line.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ipc_response_too_large",
+        ));
+    }
+    Ok(line)
+}
+
+enum RetryAfterOutcome {
+    Delay(Duration),
+    ExceedsTimeout,
+    Unsupported,
+}
+
+fn parse_retry_after_header(raw: &str, timeout: Duration) -> RetryAfterOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return RetryAfterOutcome::Unsupported;
+    }
+    let Ok(secs) = s.parse::<f64>() else {
+        return RetryAfterOutcome::Unsupported;
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        return RetryAfterOutcome::Unsupported;
+    }
+    if secs > timeout.as_secs_f64() {
+        return RetryAfterOutcome::ExceedsTimeout;
+    }
+    match Duration::try_from_secs_f64(secs) {
+        Ok(d) if d <= timeout => RetryAfterOutcome::Delay(d),
+        _ => RetryAfterOutcome::ExceedsTimeout,
     }
 }
 
@@ -1184,31 +1374,25 @@ fn is_transport_timeout(transport: &ureq::Transport) -> bool {
     msg.contains("timed out") || msg.contains("timeout")
 }
 
-fn is_safe_error_code_ident(s: &str) -> bool {
-    if s.is_empty() || s.len() > 48 {
-        return false;
-    }
-    let lower = s.to_ascii_lowercase();
-    if lower.starts_with("sk-")
-        || lower.starts_with("jev_")
-        || lower.starts_with("ts_")
-        || lower.starts_with("ghp_")
-        || lower.starts_with("gho_")
-        || lower.starts_with("eyj")
-        || lower.contains("bearer")
-        || lower.contains("secret")
-        || lower.contains("token")
-    {
-        return false;
-    }
-    s.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-}
+const ALLOWLISTED_ERROR_CODES: &[&str] = &[
+    "rate_limited",
+    "overloaded",
+    "invalid_request",
+    "unauthorized",
+    "forbidden",
+    "bad_request",
+    "payload_too_large",
+    "unsupported_media_type",
+    "unprocessable_entity",
+    "timeout",
+    "internal_error",
+    "service_unavailable",
+];
 
-/// Extracts ONLY an allowlisted short error code identifier from a JSON error
-/// response body; suppresses arbitrary/free-form error text so structured
-/// secrets (e.g. `{"authorization":"Bearer ...","api_key":"..."}`) can never escape.
-fn extract_allowlisted_error_code(err_body: &[u8]) -> Option<String> {
+/// Extracts ONLY an exact match from [`ALLOWLISTED_ERROR_CODES`] from a JSON
+/// error body; returns a static constant so arbitrary/free-form error values
+/// (including opaque secrets) can never escape into diagnostics.
+fn extract_allowlisted_error_code(err_body: &[u8]) -> Option<&'static str> {
     let val = serde_json::from_slice::<Value>(err_body).ok()?;
     let obj = val.as_object()?;
     let candidate = obj
@@ -1224,25 +1408,624 @@ fn extract_allowlisted_error_code(err_body: &[u8]) -> Option<String> {
                 })
             })
         })?;
-    let trimmed = candidate.trim();
-    is_safe_error_code_ident(trimmed).then(|| trimmed.to_string())
+    let normalized = candidate.trim().to_ascii_lowercase();
+    ALLOWLISTED_ERROR_CODES
+        .iter()
+        .copied()
+        .find(|&allowed| allowed == normalized)
 }
 
-/// Scrubs PII, secrets, cookies, JWTs, API keys, emails, and local user paths
-/// from outbound text before sending to hosted Jev (matching
+fn percent_encode_secret(input: &str, space_as_plus: bool, lowercase_hex: bool) -> String {
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if lowercase_hex { LOWER } else { UPPER };
+    let mut out = String::with_capacity(input.len() * 3);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if space_as_plus && b == b' ' {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_unicode_whitespace(input: &str, mut i: usize) -> usize {
+    while let Some(ch) = input[i..].chars().next() {
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn is_token_value_stop_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | '&' | ';' | ',' | ']' | ')' | '}' | '<' | '>'
+        )
+}
+
+fn is_sensitive_key_name(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "cookie"
+            | "cookies"
+            | "set-cookie"
+            | "set_cookie"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "x-api-key"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "auth_token"
+            | "jwt"
+            | "bearer"
+    ) {
+        return true;
+    }
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("apikey")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.ends_with("_key")
+        || lower.ends_with("-key")
+        || lower.ends_with("_auth")
+        || lower.ends_with("-auth")
+        || lower.ends_with("_pass")
+        || lower.ends_with("-pass")
+}
+
+/// Scrubs JSON/dict-style quoted sensitive key-value pairs such as
+/// `"api_key":"..."`, `"authorization": "..."`, `"token":"..."`.
+fn scrub_json_sensitive_kv(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' {
+            let key_start = i + 1;
+            let mut j = key_start;
+            while j < bytes.len() && bytes[j] != q && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if j < bytes.len() && bytes[j] == q {
+                let key = &input[key_start..j];
+                if is_sensitive_key_name(key) {
+                    let mut k = skip_unicode_whitespace(input, j + 1);
+                    if k < bytes.len() && bytes[k] == b':' {
+                        k = skip_unicode_whitespace(input, k + 1);
+                        if k < bytes.len() && (bytes[k] == b'"' || bytes[k] == b'\'') {
+                            let vq = bytes[k];
+                            let mut v_end = k + 1;
+                            while v_end < bytes.len()
+                                && bytes[v_end] != vq
+                                && bytes[v_end] != b'\n'
+                                && bytes[v_end] != b'\r'
+                            {
+                                if bytes[v_end] == b'\\' && v_end + 1 < bytes.len() {
+                                    v_end += 2;
+                                } else {
+                                    v_end += 1;
+                                }
+                            }
+                            if v_end < bytes.len() && bytes[v_end] == vq {
+                                out.push_str(&input[i..=k]);
+                                out.push_str("[REDACTED]");
+                                out.push(vq as char);
+                                i = v_end + 1;
+                                continue;
+                            }
+                        } else if k < bytes.len() && !matches!(bytes[k], b'{' | b'[' | b'\n' | b'\r')
+                        {
+                            let mut v_end = k;
+                            while let Some(ch) = input[v_end..].chars().next() {
+                                if ch.is_whitespace()
+                                    || matches!(ch, ',' | '}' | ']' | ';')
+                                {
+                                    break;
+                                }
+                                v_end += ch.len_utf8();
+                            }
+                            if v_end > k {
+                                out.push_str(&input[i..k]);
+                                out.push_str("\"[REDACTED]\"");
+                                i = v_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Scrubs `Authorization:` / `Authorization%3A` and `Cookie:` / `Set-Cookie:`
+/// headers anywhere on a line up to `\r`/`\n`.
+fn scrub_inline_headers(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
+        if at_word_start {
+            let candidates: &[(&[u8], &str)] = &[
+                (b"authorization", "[REDACTED AUTH HEADER]"),
+                (b"set-cookie", "[REDACTED_COOKIE]"),
+                (b"cookie", "[REDACTED_COOKIE]"),
+            ];
+            let mut matched = false;
+            for &(prefix, replacement) in candidates {
+                if bytes.len() >= i + prefix.len()
+                    && bytes[i..i + prefix.len()].eq_ignore_ascii_case(prefix)
+                {
+                    let j = skip_unicode_whitespace(input, i + prefix.len());
+                    let has_colon = j < bytes.len() && bytes[j] == b':';
+                    let has_pct_colon = j + 3 <= bytes.len()
+                        && bytes[j..j + 3].eq_ignore_ascii_case(b"%3a");
+                    if has_colon || has_pct_colon {
+                        let mut k = if has_colon { j + 1 } else { j + 3 };
+                        while k < bytes.len() && bytes[k] != b'\n' && bytes[k] != b'\r' {
+                            k += 1;
+                        }
+                        out.push_str(replacement);
+                        i = k;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Scrubs `Bearer <tok>`, `Bearer%20<tok>`, and `Bearer+<tok>` (case-insensitive,
+/// word-bounded).
+fn scrub_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
+        if at_word_start
+            && bytes.len() >= i + 6
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+        {
+            let mut j = i + 6;
+            let ws_end = skip_unicode_whitespace(input, j);
+            let has_sep = if ws_end > j {
+                j = ws_end;
+                true
+            } else if j + 3 <= bytes.len() && bytes[j..j + 3].eq_ignore_ascii_case(b"%20") {
+                j += 3;
+                true
+            } else if j < bytes.len() && bytes[j] == b'+' {
+                j += 1;
+                true
+            } else {
+                false
+            };
+
+            if has_sep && j < bytes.len() {
+                let tok_start = j;
+                if input[tok_start..].starts_with("[REDACTED") {
+                    if let Some(close_rel) = input[tok_start..].find(']') {
+                        out.push_str("Bearer [REDACTED]");
+                        i = tok_start + close_rel + 1;
+                        continue;
+                    }
+                }
+                while let Some(ch) = input[j..].chars().next() {
+                    if is_token_value_stop_char(ch) {
+                        break;
+                    }
+                    j += ch.len_utf8();
+                }
+                if j > tok_start {
+                    out.push_str("Bearer [REDACTED]");
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Scrubs JWTs (`eyJ...eyJ...sig`) and known API key prefixes (`sk-`, `jev_`,
+/// `ts_`, `ghp_`, `gho_`, `github_pat_`, `AIza`, `AKIA`, `xox[baprs]-`).
+fn scrub_jwts_and_api_keys(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
+        if at_word_start {
+            // JWT check: eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}
+            if input[i..].starts_with("eyJ") {
+                let is_b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+                let mut p1_end = i;
+                while p1_end < bytes.len() && is_b64(bytes[p1_end]) {
+                    p1_end += 1;
+                }
+                if p1_end - i >= 11
+                    && p1_end < bytes.len()
+                    && bytes[p1_end] == b'.'
+                    && input[p1_end + 1..].starts_with("eyJ")
+                {
+                    let mut p2_end = p1_end + 1;
+                    while p2_end < bytes.len() && is_b64(bytes[p2_end]) {
+                        p2_end += 1;
+                    }
+                    if p2_end - (p1_end + 1) >= 11
+                        && p2_end < bytes.len()
+                        && bytes[p2_end] == b'.'
+                    {
+                        let mut p3_end = p2_end + 1;
+                        while p3_end < bytes.len() && is_b64(bytes[p3_end]) {
+                            p3_end += 1;
+                        }
+                        if p3_end - (p2_end + 1) >= 8
+                            && (p3_end == bytes.len() || !is_word_byte(bytes[p3_end]))
+                        {
+                            out.push_str("[REDACTED_JWT]");
+                            i = p3_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // API key prefix checks.
+            let prefixes: &[(&str, usize)] = &[
+                ("github_pat_", 8),
+                ("sk-", 6),
+                ("jev_", 4),
+                ("ts_", 4),
+                ("ghp_", 8),
+                ("gho_", 8),
+                ("AIza", 16),
+                ("AKIA", 12),
+                ("xoxb-", 8),
+                ("xoxp-", 8),
+                ("xoxa-", 8),
+                ("xoxr-", 8),
+                ("xoxs-", 8),
+            ];
+            let mut matched = false;
+            for &(prefix, min_tail) in prefixes {
+                if input[i..].starts_with(prefix) {
+                    let mut end = i + prefix.len();
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || bytes[end] == b'_'
+                            || bytes[end] == b'-')
+                    {
+                        end += 1;
+                    }
+                    if end - (i + prefix.len()) >= min_tail {
+                        out.push_str("[REDACTED]");
+                        i = end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Scrubs `key=val` and `key = val` assignments for sensitive key names
+/// (with optional whitespace around `=`).
+fn scrub_kv_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
+        if at_word_start && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let mut key_end = i;
+            while key_end < bytes.len()
+                && (bytes[key_end].is_ascii_alphanumeric()
+                    || bytes[key_end] == b'_'
+                    || bytes[key_end] == b'-')
+            {
+                key_end += 1;
+            }
+            let key = &input[i..key_end];
+            if is_sensitive_key_name(key) {
+                let j = skip_unicode_whitespace(input, key_end);
+                if j < bytes.len() && bytes[j] == b'=' {
+                    let mut j = skip_unicode_whitespace(input, j + 1);
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let q = bytes[j];
+                        let mut v_end = j + 1;
+                        while v_end < bytes.len()
+                            && bytes[v_end] != q
+                            && bytes[v_end] != b'\n'
+                            && bytes[v_end] != b'\r'
+                        {
+                            if bytes[v_end] == b'\\' && v_end + 1 < bytes.len() {
+                                v_end += 2;
+                            } else {
+                                v_end += 1;
+                            }
+                        }
+                        if v_end < bytes.len() && bytes[v_end] == q {
+                            out.push_str(key);
+                            out.push('=');
+                            out.push(q as char);
+                            out.push_str("[REDACTED]");
+                            out.push(q as char);
+                            i = v_end + 1;
+                            continue;
+                        }
+                    } else if j < bytes.len() {
+                        let val_start = j;
+                        if input[val_start..].starts_with("[REDACTED") {
+                            if let Some(close_rel) = input[val_start..].find(']') {
+                                out.push_str(key);
+                                out.push_str("=[REDACTED]");
+                                i = val_start + close_rel + 1;
+                                continue;
+                            }
+                        }
+                        while let Some(ch) = input[j..].chars().next() {
+                            if is_token_value_stop_char(ch) {
+                                break;
+                            }
+                            j += ch.len_utf8();
+                        }
+                        if j > val_start {
+                            out.push_str(key);
+                            out.push_str("=[REDACTED]");
+                            i = j;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Scrubs email addresses in linear O(n) time with boundary awareness so
+/// trailing punctuation (e.g. `alice@example.com.`) is preserved (`[REDACTED_EMAIL].`).
+fn scrub_emails(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let is_local = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+    };
+    let is_domain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-');
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let mut at = i;
+            while at < bytes.len() && is_local(bytes[at]) {
+                at += 1;
+            }
+            if at > i && at < bytes.len() && bytes[at] == b'@' {
+                let mut dom_end = at + 1;
+                while dom_end < bytes.len() && is_domain(bytes[dom_end]) {
+                    dom_end += 1;
+                }
+                // Trim trailing punctuation (`.`, `-`) so `alice@example.com.` -> `[REDACTED_EMAIL].`.
+                let mut trimmed_end = dom_end;
+                while trimmed_end > at + 1
+                    && matches!(bytes[trimmed_end - 1], b'.' | b'-')
+                {
+                    trimmed_end -= 1;
+                }
+                let domain = &input[at + 1..trimmed_end];
+                let valid_domain = !domain.is_empty()
+                    && !domain.starts_with('.')
+                    && !domain.contains("..")
+                    && domain
+                        .rsplit_once('.')
+                        .is_some_and(|(_, tld)| {
+                            tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                        });
+                let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
+                let at_word_end = trimmed_end == bytes.len() || !is_word_byte(bytes[trimmed_end]);
+                if at_word_start && at_word_end && valid_domain {
+                    out.push_str("[REDACTED_EMAIL]");
+                    i = trimmed_end;
+                    continue;
+                }
+                // Non-email `@` sequence: advance past the entire scanned prefix + `@` once.
+                out.push_str(&input[i..=at]);
+                i = at + 1;
+                continue;
+            }
+            // No `@` immediately after contiguous local run: emit whole run in O(1) amortized.
+            out.push_str(&input[i..at]);
+            i = at;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Scrubs Windows (`<drive>:\Users\<name>`) and POSIX (`/Users/<name>`, `/home/<name>`)
+/// user directory names anywhere in text.
+fn scrub_user_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let is_delim = |ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\\' | '/' | '"' | '\'' | '&' | ';' | ',' | ']' | ')' | '}'
+            )
+    };
+
+    while i < bytes.len() {
+        // Windows: `[A-Za-z]:[\\/]+Users[\\/]+<name>`
+        if (i == 0 || !is_word_byte(bytes[i - 1]))
+            && i + 2 < bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+        {
+            let mut j = i + 2;
+            while j < bytes.len() && matches!(bytes[j], b'\\' | b'/') {
+                j += 1;
+            }
+            if j + 5 < bytes.len() && bytes[j..j + 5].eq_ignore_ascii_case(b"users") {
+                let mut k = j + 5;
+                let slash_start = k;
+                while k < bytes.len() && matches!(bytes[k], b'\\' | b'/') {
+                    k += 1;
+                }
+                if k > slash_start {
+                    let mut name_end = k;
+                    while let Some(ch) = input[name_end..].chars().next() {
+                        if is_delim(ch) {
+                            break;
+                        }
+                        name_end += ch.len_utf8();
+                    }
+                    if name_end > k {
+                        out.push_str(&input[i..k]);
+                        out.push_str("<user>");
+                        i = name_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // POSIX: `/Users/<name>` or `/home/<name>`
+        if bytes[i] == b'/' && (i == 0 || !is_word_byte(bytes[i - 1])) {
+            let posix_prefixes: &[&[u8]] = &[b"/Users/", b"/home/"];
+            let mut matched = false;
+            for &prefix in posix_prefixes {
+                if bytes.len() > i + prefix.len() && &bytes[i..i + prefix.len()] == prefix {
+                    let k = i + prefix.len();
+                    let mut name_end = k;
+                    while let Some(ch) = input[name_end..].chars().next() {
+                        if is_delim(ch) {
+                            break;
+                        }
+                        name_end += ch.len_utf8();
+                    }
+                    if name_end > k {
+                        out.push_str(&input[i..k]);
+                        out.push_str("<user>");
+                        i = name_end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Scrubs PII, secrets (raw and percent-encoded), cookies, JWTs, API keys,
+/// JSON/KV secrets, Bearer tokens (raw and URL-encoded), emails, and local user
+/// paths from outbound text and IPC diagnostics (matching
 /// `fractalpus/jev_cells/cache_keys.py:scrub_egress_text`).
 fn scrub_egress_text(raw: &str, extra_secrets: &[&str]) -> String {
     if raw.is_empty() {
         return String::new();
     }
     let mut text = raw.to_string();
+
+    // 1. Redact explicit secrets and their URL-encoded (`%XX` and `+`) variants, longest first.
+    let mut variants: Vec<String> = Vec::new();
     for secret in extra_secrets {
-        let s = secret.trim();
-        if !s.is_empty() {
-            text = text.replace(s, "[REDACTED]");
+        let candidates = [*secret, secret.trim()];
+        for s in candidates {
+            if s.is_empty() {
+                continue;
+            }
+            for v in [
+                s.to_string(),
+                percent_encode_secret(s, false, false),
+                percent_encode_secret(s, false, true),
+                percent_encode_secret(s, true, false),
+                percent_encode_secret(s, true, true),
+            ] {
+                if !v.is_empty() && !variants.contains(&v) {
+                    variants.push(v);
+                }
+            }
         }
     }
+    variants.sort_by(|a, b| b.len().cmp(&a.len()));
+    for variant in variants {
+        text = text.replace(&variant, "[REDACTED]");
+    }
 
+    // 2. Replace current environment USERPROFILE / HOME paths.
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
         let up = userprofile.trim();
         if !up.is_empty() {
@@ -1258,145 +2041,16 @@ fn scrub_egress_text(raw: &str, extra_secrets: &[&str]) -> String {
         }
     }
 
-    // Line-level Authorization / Cookie header scrubbing.
-    let mut line_scrubbed = Vec::new();
-    for line in text.split('\n') {
-        let lower = line.to_ascii_lowercase();
-        if lower.trim_start().starts_with("authorization:") {
-            line_scrubbed.push("[REDACTED AUTH HEADER]".to_string());
-        } else if lower.trim_start().starts_with("cookie:")
-            || lower.trim_start().starts_with("set-cookie:")
-        {
-            line_scrubbed.push("[REDACTED_COOKIE]".to_string());
-        } else {
-            line_scrubbed.push(scrub_egress_line_tokens(line));
-        }
-    }
-    line_scrubbed.join("\n")
-}
-
-fn scrub_egress_line_tokens(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut skip_next_bearer = false;
-    let mut i = 0usize;
-    let bytes = line.as_bytes();
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            out.push_str(&line[start..i]);
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let token = &line[start..i];
-        if skip_next_bearer {
-            out.push_str("[REDACTED]");
-            skip_next_bearer = false;
-            continue;
-        }
-        let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
-        if trimmed.eq_ignore_ascii_case("bearer") {
-            out.push_str("Bearer");
-            skip_next_bearer = true;
-            continue;
-        }
-        if is_jwt_token(trimmed) {
-            out.push_str("[REDACTED_JWT]");
-            continue;
-        }
-        if is_api_key_token(trimmed) {
-            out.push_str("[REDACTED]");
-            continue;
-        }
-        if looks_like_email(trimmed) {
-            out.push_str("[REDACTED_EMAIL]");
-            continue;
-        }
-        if let Some(eq_pos) = token.find('=') {
-            let key = &token[..eq_pos];
-            let upper = key.to_ascii_uppercase();
-            if upper.contains("KEY")
-                || upper.contains("TOKEN")
-                || upper.contains("SECRET")
-                || upper.contains("PASS")
-                || upper.contains("AUTH")
-            {
-                out.push_str(key);
-                out.push_str("=[REDACTED]");
-                continue;
-            }
-        }
-        if let Some(scrubbed_path) = scrub_user_path_token(token) {
-            out.push_str(&scrubbed_path);
-            continue;
-        }
-        out.push_str(token);
-    }
-    out
-}
-
-fn is_jwt_token(tok: &str) -> bool {
-    let mut parts = tok.split('.');
-    let (Some(p1), Some(p2), Some(p3), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    p1.starts_with("eyJ") && p2.starts_with("eyJ") && p1.len() >= 8 && p2.len() >= 8 && p3.len() >= 8
-}
-
-fn is_api_key_token(tok: &str) -> bool {
-    tok.starts_with("sk-")
-        || tok.starts_with("jev_")
-        || tok.starts_with("ts_")
-        || tok.starts_with("ghp_")
-        || tok.starts_with("gho_")
-        || tok.starts_with("github_pat_")
-        || tok.starts_with("AIza")
-        || tok.starts_with("AKIA")
-        || tok.starts_with("xoxb-")
-        || tok.starts_with("xoxp-")
-        || tok.starts_with("xoxa-")
-        || tok.starts_with("xoxr-")
-        || tok.starts_with("xoxs-")
-}
-
-fn looks_like_email(tok: &str) -> bool {
-    let Some((local, domain)) = tok.split_once('@') else {
-        return false;
-    };
-    !local.is_empty()
-        && !domain.is_empty()
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && !tok.contains("://")
-}
-
-fn scrub_user_path_token(tok: &str) -> Option<String> {
-    let lower = tok.to_ascii_lowercase();
-    for marker in ["\\users\\", "/users/", "/home/"] {
-        if let Some(pos) = lower.find(marker) {
-            let after_marker = pos + marker.len();
-            let rest = &tok[after_marker..];
-            let end_rel = rest
-                .find(['\\', '/'])
-                .unwrap_or(rest.len());
-            if end_rel > 0 {
-                let mut rebuilt = String::with_capacity(tok.len());
-                rebuilt.push_str(&tok[..after_marker]);
-                rebuilt.push_str("<user>");
-                rebuilt.push_str(&rest[end_rel..]);
-                return Some(rebuilt);
-            }
-        }
-    }
-    None
+    // 3. Structured JSON/dict sensitive fields, inline headers, Bearer tokens, JWTs/API keys,
+    //    KV secrets with optional whitespace around `=`, emails, and user paths.
+    text = scrub_json_sensitive_kv(&text);
+    text = scrub_inline_headers(&text);
+    text = scrub_bearer_tokens(&text);
+    text = scrub_jwts_and_api_keys(&text);
+    text = scrub_kv_secrets(&text);
+    text = scrub_emails(&text);
+    text = scrub_user_paths(&text);
+    text
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -1555,14 +2209,10 @@ fn extract_noul_value(val: &Value) -> Option<f64> {
     None
 }
 
-fn parse_optional_strict_confidence(
-    box_obj: &serde_json::Map<String, Value>,
-    parent_node: Option<&Value>,
+fn parse_optional_strict_confidence_field(
+    obj: &serde_json::Map<String, Value>,
 ) -> Result<Option<f64>, &'static str> {
-    let raw = box_obj
-        .get("confidence")
-        .or_else(|| parent_node.and_then(|n| n.get("confidence")));
-    match raw {
+    match obj.get("confidence") {
         None => Ok(None),
         Some(v) => match v.as_f64() {
             Some(c) if c.is_finite() && (0.0..=1.0).contains(&c) => Ok(Some(c)),
@@ -1575,6 +2225,9 @@ fn project_normalized_box_to_rect(
     box_obj: &serde_json::Map<String, Value>,
     crop_rect: Rect,
 ) -> Option<Rect> {
+    if crop_rect.width == 0 || crop_rect.height == 0 {
+        return None;
+    }
     let top = box_obj.get("top")?.as_f64()?;
     let bottom = box_obj.get("bottom")?.as_f64()?;
     let left = box_obj.get("left")?.as_f64()?;
@@ -1585,30 +2238,36 @@ fn project_normalized_box_to_rect(
     {
         return None;
     }
-    if top > bottom || left > right {
+    // Reject zero-area or inverted normalized bounds before projection.
+    if top >= bottom || left >= right {
         return None;
     }
 
+    let tile_x0 = crop_rect.x;
+    let tile_y0 = crop_rect.y;
+    let tile_x1 = crop_rect.x.checked_add(crop_rect.width)?;
+    let tile_y1 = crop_rect.y.checked_add(crop_rect.height)?;
     let cw = crop_rect.width as f64;
     let ch = crop_rect.height as f64;
-    let x0 = (left * cw).round() as u32;
-    let y0 = (top * ch).round() as u32;
-    let x1 = ((right * cw).round() as u32)
-        .max(x0.saturating_add(1))
-        .min(crop_rect.width);
-    let y1 = ((bottom * ch).round() as u32)
-        .max(y0.saturating_add(1))
-        .min(crop_rect.height);
+    // Round absolute coordinates ties-to-even for parity with Python `jev_vision_pyramid.py:1751-1765`.
+    let rx0 = ((tile_x0 as f64) + left * cw).round_ties_even() as u32;
+    let ry0 = ((tile_y0 as f64) + top * ch).round_ties_even() as u32;
+    let rx1 = ((tile_x0 as f64) + right * cw).round_ties_even() as u32;
+    let ry1 = ((tile_y0 as f64) + bottom * ch).round_ties_even() as u32;
+    let cx0 = rx0.clamp(tile_x0, tile_x1);
+    let cy0 = ry0.clamp(tile_y0, tile_y1);
+    let cx1 = rx1.clamp(tile_x0, tile_x1);
+    let cy1 = ry1.clamp(tile_y0, tile_y1);
+    // Reject collapsed zero-area projected rectangles without minimum-size fabrication.
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
 
     Some(Rect {
-        x: crop_rect
-            .x
-            .saturating_add(x0.min(crop_rect.width.saturating_sub(1))),
-        y: crop_rect
-            .y
-            .saturating_add(y0.min(crop_rect.height.saturating_sub(1))),
-        width: x1.saturating_sub(x0).max(1),
-        height: y1.saturating_sub(y0).max(1),
+        x: cx0,
+        y: cy0,
+        width: cx1 - cx0,
+        height: cy1 - cy0,
     })
 }
 
@@ -1631,7 +2290,7 @@ fn extract_best_box_candidate<'a>(
     {
         let rect = project_normalized_box_to_rect(node_obj, crop_rect)
             .ok_or("hosted_jev_invalid_box_coords")?;
-        let conf = parse_optional_strict_confidence(node_obj, None)?;
+        let conf = parse_optional_strict_confidence_field(node_obj)?;
         let label = node_obj
             .get("label")
             .and_then(Value::as_str)
@@ -1641,13 +2300,15 @@ fn extract_best_box_candidate<'a>(
 
     // Case 2: nested `{ "box": { ... }, "confidence"?: ..., "label"?: ... }`
     if let Some(inner) = node_obj.get("box") {
+        let wrapper_conf = parse_optional_strict_confidence_field(node_obj)?;
         if inner.is_null() {
             return Ok(None);
         }
         let inner_map = inner.as_object().ok_or("hosted_jev_invalid_box_answer")?;
         let rect = project_normalized_box_to_rect(inner_map, crop_rect)
             .ok_or("hosted_jev_invalid_box_coords")?;
-        let conf = parse_optional_strict_confidence(inner_map, Some(raw_box_node))?;
+        let inner_conf = parse_optional_strict_confidence_field(inner_map)?;
+        let conf = inner_conf.or(wrapper_conf);
         let label = inner_map
             .get("label")
             .and_then(Value::as_str)
@@ -1656,8 +2317,10 @@ fn extract_best_box_candidate<'a>(
         return Ok(Some((rect, conf, label)));
     }
 
-    // Case 3: array `{ "boxes": [ { ... }, ... ] }` — validate all candidates and pick highest confidence.
+    // Case 3: array `{ "boxes": [ { ... }, ... ], "confidence"?: ... }`
+    // Strictly validate wrapper confidence first and inherit when a candidate lacks its own.
     if let Some(boxes_val) = node_obj.get("boxes") {
+        let wrapper_conf = parse_optional_strict_confidence_field(node_obj)?;
         let boxes = boxes_val
             .as_array()
             .ok_or("hosted_jev_invalid_box_answer")?;
@@ -1667,15 +2330,16 @@ fn extract_best_box_candidate<'a>(
         let mut best: Option<(Rect, Option<f64>, Option<String>)> = None;
         for item in boxes {
             let item_map = item.as_object().ok_or("hosted_jev_invalid_box_answer")?;
-            let box_map = if let Some(nested) = item_map.get("box") {
-                nested.as_object().ok_or("hosted_jev_invalid_box_answer")?
+            let (box_map, item_conf) = if let Some(nested) = item_map.get("box") {
+                let item_wrapper_conf = parse_optional_strict_confidence_field(item_map)?;
+                let inner_map = nested.as_object().ok_or("hosted_jev_invalid_box_answer")?;
+                let inner_conf = parse_optional_strict_confidence_field(inner_map)?;
+                (inner_map, inner_conf.or(item_wrapper_conf))
             } else {
-                item_map
+                (item_map, parse_optional_strict_confidence_field(item_map)?)
             };
             let rect = project_normalized_box_to_rect(box_map, crop_rect)
                 .ok_or("hosted_jev_invalid_box_coords")?;
-            let conf = parse_optional_strict_confidence(box_map, Some(item))
-                .or_else(|e| Err(e))?;
             let label = box_map
                 .get("label")
                 .and_then(Value::as_str)
@@ -1685,13 +2349,13 @@ fn extract_best_box_candidate<'a>(
 
             let replace = match &best {
                 None => true,
-                Some((_, best_conf, _)) => conf.unwrap_or(-1.0) > best_conf.unwrap_or(-1.0),
+                Some((_, best_conf, _)) => item_conf.unwrap_or(-1.0) > best_conf.unwrap_or(-1.0),
             };
             if replace {
-                best = Some((rect, conf, label));
+                best = Some((rect, item_conf, label));
             }
         }
-        return Ok(best);
+        return Ok(best.map(|(rect, item_conf, label)| (rect, item_conf.or(wrapper_conf), label)));
     }
 
     Ok(None)
@@ -1866,7 +2530,16 @@ fn parse_hosted_jev_json_result(
 }
 
 /// IPC-only flat bridge JSON parser (`IpcLoopback` / `IpcNamedPipe`).
+#[cfg(test)]
 fn parse_bridge_json_result(query: &VisionQuery, json: &str) -> VisionResult {
+    parse_bridge_json_result_with_secrets(query, json, &[])
+}
+
+fn parse_bridge_json_result_with_secrets(
+    query: &VisionQuery,
+    json: &str,
+    extra_secrets: &[&str],
+) -> VisionResult {
     let value: Value = match serde_json::from_str::<Value>(json.trim()) {
         Ok(v) if v.is_object() => v,
         _ => {
@@ -1889,7 +2562,7 @@ fn parse_bridge_json_result(query: &VisionQuery, json: &str) -> VisionResult {
         .get("abstention_reason")
         .and_then(Value::as_str)
         .or_else(|| value.get("reason").and_then(Value::as_str))
-        .map(|s| redact_diagnostic(s, &[]))
+        .map(|s| redact_diagnostic(s, extra_secrets))
         .filter(|s| !s.is_empty());
 
     if status_str.as_deref() == Some("unavailable") {
@@ -2146,6 +2819,34 @@ mod tests {
     use std::sync::atomic::AtomicU32;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serializes env-sensitive tests and clears `FRACTALPUS_CUL_KILL_SWITCH`
+    /// for the duration of the guard, restoring the previous value on drop.
+    struct KillSwitchEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev_kill_switch: Option<String>,
+    }
+
+    impl KillSwitchEnvGuard {
+        fn clear() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_kill_switch = std::env::var("FRACTALPUS_CUL_KILL_SWITCH").ok();
+            std::env::remove_var("FRACTALPUS_CUL_KILL_SWITCH");
+            Self {
+                _lock: lock,
+                prev_kill_switch,
+            }
+        }
+    }
+
+    impl Drop for KillSwitchEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_kill_switch {
+                Some(v) => std::env::set_var("FRACTALPUS_CUL_KILL_SWITCH", v),
+                None => std::env::remove_var("FRACTALPUS_CUL_KILL_SWITCH"),
+            }
+        }
+    }
 
     struct TestTempFileGuard(std::path::PathBuf);
 
@@ -2438,15 +3139,19 @@ mod tests {
 
     #[test]
     fn jev_bridge_kill_switch_file_fails_closed() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = KillSwitchEnvGuard::clear();
         let kill_path = unique_test_file("kill_flag");
-        std::fs::write(&kill_path, b"1").unwrap();
         let _guard = TestTempFileGuard(kill_path.clone());
 
         let client = JevBridgeVisionClient {
-            kill_switch_file: Some(kill_path),
+            kill_switch_file: Some(kill_path.clone()),
             ..JevBridgeVisionClient::default()
         };
+        // Verify env kill switch is not masking file-switch behavior.
+        assert!(!client.is_kill_switch_active());
+
+        std::fs::write(&kill_path, b"1").unwrap();
+        assert!(client.is_kill_switch_active());
         let query = make_sample_query(99, VisionTaskKind::Search);
         let res = client.evaluate(&query);
         assert_eq!(res.status, VisionQueryStatus::Unavailable);
@@ -2455,9 +3160,10 @@ mod tests {
 
     #[test]
     fn hosted_http_request_framing_auth_scrubbing_response_parsing_and_receipt() {
+        let _env = KillSwitchEnvGuard::clear();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let captured = Arc::new(Mutex::new(None::<(String, Vec<(String, String)>, Value)>));
+        let captured = Arc::new(Mutex::new(None::<(String, Vec<(String, String)>, String, Value)>));
         let captured_srv = Arc::clone(&captured);
 
         let server = thread::spawn(move || {
@@ -2465,8 +3171,9 @@ mod tests {
                 return;
             };
             let (req_line, headers, body) = read_http_request(&mut stream);
+            let raw_body_text = String::from_utf8(body.clone()).unwrap();
             let parsed_body: Value = serde_json::from_slice(&body).unwrap();
-            *captured_srv.lock().unwrap() = Some((req_line, headers, parsed_body));
+            *captured_srv.lock().unwrap() = Some((req_line, headers, raw_body_text, parsed_body));
 
             let resp_body = json!({
                 "model": "jev-1.16.0",
@@ -2499,10 +3206,11 @@ mod tests {
             let _ = stream.flush();
         });
 
+        let api_key_with_specials = "jev_test/secret+val=999";
         let client = JevBridgeVisionClient {
             base_url: Some(format!("http://{addr}")),
             model: "jev-1.16.0".into(),
-            api_key: Some("jev_test_secret_token_999".into()),
+            api_key: Some(api_key_with_specials.into()),
             timeout_ms: 5_000,
             max_retries: 0,
             transport: VisionBridgeTransport::HostedHttp,
@@ -2510,9 +3218,21 @@ mod tests {
         };
 
         let mut query = make_sample_query(7, VisionTaskKind::Localize);
-        // P1 #5: Verify PII/secrets in prompt are scrubbed before outbound egress.
-        let synthetic_win_path = format!("{drive}:\\{dir}\\{name}\\docs", drive = "C", dir = "Users", name = "alice");
-        query.prompt = format!("click button for alice@example.com with Bearer secretTok123 and {synthetic_win_path}");
+        // P1 #3: Verify all secret & PII patterns (including percent-encoded, whitespace around `=`,
+        // JSON fields, Authorization headers, and emails with trailing punctuation) are scrubbed
+        // across the ENTIRE serialized request payload.
+        let synthetic_win_path = format!(
+            "{drive}:\\{dir}\\{name}\\docs",
+            drive = "C",
+            dir = "Users",
+            name = "alice"
+        );
+        query.prompt = format!(
+            "click for alice@example.com. with Bearer secretTok123 Bearer%20Q9vd02LpXa Bearer+Q9vd02LpXb \
+             Bearer\u{00a0}Q9vd02LpXi token = Q9vd02LpXc token =\nQ9vd02LpXj \
+             {{\"api_key\":\"Q9vd02LpXd\",\"authorization\":\"Q9vd02LpXe\",\"token\":\"Q9vd02LpXf\"}} \
+             jev_test%2Fsecret%2Bval%3D999 {synthetic_win_path}\nAuthorization: Bearer Q9vd02LpXg\nfoo Authorization%3ABearer%20Q9vd02LpXh\nAuthorization\n:Q9vd02LpXk"
+        );
         let (res, receipt) = client.evaluate_with_receipt(&query);
         server.join().unwrap();
 
@@ -2542,21 +3262,45 @@ mod tests {
         assert_eq!(receipt.output_tokens, Some(28));
         assert_eq!(client.last_receipt().as_ref(), Some(&receipt));
 
-        let (req_line, headers, body_json) = captured.lock().unwrap().take().unwrap();
+        let (req_line, headers, raw_body_text, body_json) = captured.lock().unwrap().take().unwrap();
         assert_eq!(req_line, "POST /v1/systemone HTTP/1.1");
         assert!(headers
             .iter()
-            .any(|(k, v)| k == "authorization" && v == "Bearer jev_test_secret_token_999"));
+            .any(|(k, v)| k == "authorization" && *v == format!("Bearer {api_key_with_specials}")));
         assert!(headers
             .iter()
             .any(|(k, v)| k == "content-type" && v == "application/json"));
         assert_eq!(body_json["model"], "jev-1.16.0");
+
+        // Assert redaction across the ENTIRE serialized request payload (state + questions + all fields).
+        for forbidden in [
+            "alice@example.com",
+            "secretTok123",
+            "Q9vd02LpXa",
+            "Q9vd02LpXb",
+            "Q9vd02LpXc",
+            "Q9vd02LpXd",
+            "Q9vd02LpXe",
+            "Q9vd02LpXf",
+            "Q9vd02LpXg",
+            "Q9vd02LpXh",
+            "Q9vd02LpXi",
+            "Q9vd02LpXj",
+            "Q9vd02LpXk",
+            "jev_test%2Fsecret%2Bval%3D999",
+            api_key_with_specials,
+            "\\alice\\",
+        ] {
+            assert!(
+                !raw_body_text.contains(forbidden),
+                "serialized request leaked forbidden token: {forbidden}"
+            );
+        }
         let sent_prompt = body_json["state"]["prompt"].as_str().unwrap();
-        assert!(!sent_prompt.contains("alice@example.com"));
-        assert!(!sent_prompt.contains("secretTok123"));
-        assert!(!sent_prompt.contains("\\alice\\"));
-        assert!(sent_prompt.contains("[REDACTED_EMAIL]"));
+        assert!(sent_prompt.contains("[REDACTED_EMAIL]."));
         assert!(sent_prompt.contains("Bearer [REDACTED]"));
+        assert!(sent_prompt.contains("token=[REDACTED]"));
+        assert!(sent_prompt.contains("[REDACTED AUTH HEADER]"));
         assert!(sent_prompt.contains("<user>"));
         assert_eq!(body_json["questions"]["target_box"]["type"], "box");
         assert_eq!(body_json["questions"]["target_present"]["type"], "noul");
@@ -2569,6 +3313,7 @@ mod tests {
 
     #[test]
     fn hosted_http_retries_429_and_succeeds() {
+        let _env = KillSwitchEnvGuard::clear();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -2625,8 +3370,83 @@ mod tests {
     }
 
     #[test]
+    fn hosted_http_retries_529_honors_positive_retry_after_delay() {
+        let _env = KillSwitchEnvGuard::clear();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gap_ms = Arc::new(Mutex::new(None::<u128>));
+        let gap_srv = Arc::clone(&gap_ms);
+
+        let server = thread::spawn(move || {
+            let mut sent_at = None;
+            if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
+                let _ = read_http_request(&mut stream);
+                let body = r#"{"error":"overloaded"}"#;
+                let resp = format!(
+                    "HTTP/1.1 529 Overloaded\r\nRetry-After: 0.5\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                sent_at = Some(Instant::now());
+            }
+            if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
+                if let Some(t0) = sent_at {
+                    *gap_srv.lock().unwrap() = Some(t0.elapsed().as_millis());
+                }
+                let _ = read_http_request(&mut stream);
+                let body = json!({
+                    "model": "jev-1.16.0",
+                    "answers": {
+                        "target_present": { "noul": 0.92, "label": "recovered_529" }
+                    },
+                    "usage": { "input_tokens": 310, "output_tokens": 12 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = JevBridgeVisionClient {
+            base_url: Some(format!("http://{addr}")),
+            api_key: Some("jev_retry_529_secret".into()),
+            timeout_ms: 5_000,
+            max_retries: 1,
+            ..JevBridgeVisionClient::default()
+        };
+
+        let started = Instant::now();
+        let (res, receipt) =
+            client.evaluate_with_receipt(&make_sample_query(12, VisionTaskKind::Classify));
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+
+        assert_eq!(res.status, VisionQueryStatus::Resolved);
+        assert_eq!(res.label.as_deref(), Some("recovered_529"));
+        assert_eq!(res.confidence_milli, 920);
+        assert_eq!(receipt.attempts, 2);
+        assert_eq!(receipt.http_status, Some(200));
+        assert!(
+            elapsed >= Duration::from_millis(450),
+            "expected >= 450ms backoff delay for Retry-After: 0.5 (distinct from 250ms default), got {elapsed:?}"
+        );
+        assert!(
+            gap_ms.lock().unwrap().is_some_and(|ms| ms >= 450),
+            "expected server-observed retry gap >= 450ms, got {:?}",
+            *gap_ms.lock().unwrap()
+        );
+    }
+
+    #[test]
     fn hosted_http_rejects_response_bypass_invalid_confidence_and_supports_box_list() {
-        let query = make_sample_query(21, VisionTaskKind::Localize);
+        let mut query = make_sample_query(21, VisionTaskKind::Localize);
+        query.confidence_threshold_milli = 800;
 
         // P1 #1: Flat bridge payload `{"confidence":1}` without model/answers must fail closed.
         let (bypass_res, bypass_rcpt) = parse_hosted_jev_json_result(
@@ -2701,10 +3521,71 @@ mod tests {
         assert_eq!(boxes_res.status, VisionQueryStatus::Resolved);
         assert_eq!(boxes_res.label.as_deref(), Some("best"));
         assert_eq!(boxes_res.confidence_milli, 910);
+
+        // P1 #4: `boxes` array inherits wrapper confidence when candidate lacks its own
+        // (presence=1.0, wrapper confidence=0.1, threshold=800 -> must abstain at 100, NOT resolve at 1000).
+        let (wrapper_abstain, _) = parse_hosted_jev_json_result(
+            &query,
+            r#"{"model":"jev-1.16.0","answers":{"target_present":1,"target_box":{"confidence":0.1,"boxes":[{"top":0.2,"bottom":0.6,"left":0.1,"right":0.5}]}}}"#,
+            "https://api.typesafe.ai/v1/systemone",
+            200,
+            5,
+            1,
+        );
+        assert_eq!(wrapper_abstain.status, VisionQueryStatus::Abstained);
+        assert_eq!(wrapper_abstain.confidence_milli, 100);
+        assert!(wrapper_abstain.localized_rect.is_none());
+
+        // P1 #4: Invalid wrapper confidence in `boxes` array or nested `box` must fail closed.
+        for bad_wrapper in [
+            r#"{"model":"jev-1.16.0","answers":{"target_present":1,"target_box":{"confidence":1.7,"boxes":[{"top":0.2,"bottom":0.6,"left":0.1,"right":0.5}]}}}"#,
+            r#"{"model":"jev-1.16.0","answers":{"target_present":1,"target_box":{"confidence":"bad","boxes":[{"top":0.2,"bottom":0.6,"left":0.1,"right":0.5,"confidence":0.95}]}}}"#,
+            r#"{"model":"jev-1.16.0","answers":{"target_present":1,"target_box":{"confidence":-0.1,"box":{"top":0.2,"bottom":0.6,"left":0.1,"right":0.5,"confidence":0.95}}}}"#,
+        ] {
+            let (res, _) = parse_hosted_jev_json_result(
+                &query,
+                bad_wrapper,
+                "https://api.typesafe.ai/v1/systemone",
+                200,
+                5,
+                1,
+            );
+            assert_eq!(res.status, VisionQueryStatus::Unavailable);
+            assert_eq!(
+                res.abstention_reason.as_deref(),
+                Some("hosted_jev_invalid_box_confidence")
+            );
+        }
+
+        // P1 #5: Zero-area normalized box (all 1s), collapsed projected box, and ties-to-even
+        // collapsed edge (`origin_x=10, width=100, left=0.0, right=0.005` -> 10.5 rounds to 10)
+        // must all be rejected rather than fabricating a 1x1 hit.
+        for collapsed in [
+            r#"{"model":"jev-1.16.0","answers":{"target_present":1,"target_box":{"top":1,"bottom":1,"left":1,"right":1,"confidence":0.99}}}"#,
+            r#"{"model":"jev-1.16.0","answers":{"target_present":1,"target_box":{"boxes":[{"top":1,"bottom":1,"left":1,"right":1,"confidence":0.99}]}}}"#,
+            r#"{"model":"jev-1.16.0","answers":{"target_present":1,"target_box":{"top":0.999,"bottom":1.0,"left":0.999,"right":1.0,"confidence":0.99}}}"#,
+            r#"{"model":"jev-1.16.0","answers":{"target_present":1,"target_box":{"top":0.2,"bottom":0.6,"left":0.0,"right":0.005,"confidence":0.99}}}"#,
+        ] {
+            let (res, _) = parse_hosted_jev_json_result(
+                &query,
+                collapsed,
+                "https://api.typesafe.ai/v1/systemone",
+                200,
+                5,
+                1,
+            );
+            assert_eq!(res.status, VisionQueryStatus::Unavailable);
+            assert_eq!(
+                res.abstention_reason.as_deref(),
+                Some("hosted_jev_invalid_box_coords")
+            );
+            assert!(res.localized_rect.is_none());
+        }
     }
 
     #[test]
     fn debug_and_endpoint_normalization_strip_creds_paths_and_block_remote_http() {
+        let _env = KillSwitchEnvGuard::clear();
         let secret = "jev_super_secret_do_not_leak_987654";
 
         // P1 #3: Debug never leaks api_key, userinfo, query params, or sensitive path segments.
@@ -2720,6 +3601,40 @@ mod tests {
         assert!(!debug_str.contains("secret-tenant"));
         assert!(debug_str.contains("https://api.typesafe.ai/v1/systemone"));
 
+        // P1 #1: Reject backslashes, control/whitespace, invalid hosts/ports, and never leak
+        // sensitive paths or unsupported schemes in Debug, receipts, or error reasons.
+        let backslash_client = JevBridgeVisionClient {
+            base_url: Some("https://api.example\\tenantSecret".into()),
+            api_key: Some(secret.into()),
+            ..JevBridgeVisionClient::default()
+        };
+        let bs_debug = format!("{backslash_client:?}");
+        assert!(!bs_debug.contains("tenantSecret"));
+        assert!(bs_debug.contains("[INVALID_ENDPOINT]"));
+        let (bs_res, bs_rcpt) =
+            backslash_client.evaluate_with_receipt(&make_sample_query(71, VisionTaskKind::Search));
+        assert_eq!(bs_res.status, VisionQueryStatus::Unavailable);
+        assert!(bs_rcpt.endpoint_url.is_none());
+        assert!(!bs_res
+            .abstention_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("tenantSecret"));
+
+        assert!(normalize_hosted_endpoint("https://api.example\\tenant@other.example").is_err());
+        assert!(normalize_hosted_endpoint("https://0x7f000001").is_err());
+        assert!(normalize_hosted_endpoint("http://0x7f000001").is_err());
+        assert!(normalize_hosted_endpoint("https://0177.0.0.1").is_err());
+        assert!(normalize_hosted_endpoint("https://api.typesafe.ai\r\nX-Inject: 1").is_err());
+        assert!(normalize_hosted_endpoint("https://api.typesafe.ai bad").is_err());
+        assert!(normalize_hosted_endpoint("https://api.typesafe.ai:0").is_err());
+        assert!(normalize_hosted_endpoint("https://api.typesafe.ai:99999").is_err());
+        assert!(normalize_hosted_endpoint("https://api.typesafe.ai:abc").is_err());
+
+        let scheme_err = normalize_hosted_endpoint("secretScheme://api.typesafe.ai").unwrap_err();
+        assert_eq!(scheme_err, "unsupported_scheme");
+        assert!(!scheme_err.to_ascii_lowercase().contains("secretscheme"));
+
         // P1 #6: Remote plaintext HTTP forbidden; loopback HTTP allowed.
         assert_eq!(
             normalize_hosted_endpoint("http://api.typesafe.ai"),
@@ -2733,10 +3648,15 @@ mod tests {
             normalize_hosted_endpoint("http://localhost:9000"),
             Ok("http://localhost:9000/v1/systemone".into())
         );
+        assert_eq!(
+            normalize_hosted_endpoint("http://[::1]:9000/foo"),
+            Ok("http://[::1]:9000/v1/systemone".into())
+        );
     }
 
     #[test]
     fn hosted_http_blocks_redirects_suppresses_structured_error_secrets_and_enforces_retry_after() {
+        let _env = KillSwitchEnvGuard::clear();
         let secret = "jev_super_secret_do_not_leak_987654";
 
         // P1 #6: 302 redirect is NOT followed and fails closed.
@@ -2768,16 +3688,59 @@ mod tests {
             assert_eq!(rcpt.http_status, Some(302));
         }
 
-        // P1 #4: Structured JSON error with arbitrary secrets suppresses body completely.
+        // P1 #2: Structured JSON error with arbitrary secrets or identifier-shaped tokens
+        // (including `{"error":"Q9vd02LpXa"}`, even when equal to api_key) suppresses body completely.
+        for (test_key, err_body) in [
+            (
+                secret,
+                r#"{"authorization":"Bearer opaqueOtherToken","api_key":"otherSecretVal","message":"leaked"}"#,
+            ),
+            ("Q9vd02LpXa", r#"{"error":"Q9vd02LpXa"}"#),
+            (secret, r#"{"error":"Q9vd02LpXa"}"#),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_owned = err_body.to_string();
+            let srv = thread::spawn(move || {
+                if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
+                    let _ = read_http_request(&mut stream);
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_owned.len(),
+                        body_owned
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let client = JevBridgeVisionClient {
+                base_url: Some(format!("http://{addr}")),
+                api_key: Some(test_key.into()),
+                timeout_ms: 2_000,
+                max_retries: 0,
+                ..JevBridgeVisionClient::default()
+            };
+            let (res, rcpt) =
+                client.evaluate_with_receipt(&make_sample_query(32, VisionTaskKind::Search));
+            srv.join().unwrap();
+            assert_eq!(res.status, VisionQueryStatus::Unavailable);
+            let reason = res.abstention_reason.unwrap();
+            assert_eq!(reason, "hosted_jev_auth_failed: http_401");
+            assert!(!reason.contains("opaqueOtherToken"));
+            assert!(!reason.contains("otherSecretVal"));
+            assert!(!reason.contains("Q9vd02LpXa"));
+            assert_eq!(rcpt.http_status, Some(401));
+        }
+
+        // P1 #2: Allowlisted error code is emitted cleanly.
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let srv = thread::spawn(move || {
                 if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
                     let _ = read_http_request(&mut stream);
-                    let body = r#"{"authorization":"Bearer opaqueOtherToken","api_key":"otherSecretVal","message":"leaked"}"#;
+                    let body = r#"{"error":{"code":"invalid_request"}}"#;
                     let resp = format!(
-                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -2792,17 +3755,18 @@ mod tests {
                 ..JevBridgeVisionClient::default()
             };
             let (res, rcpt) =
-                client.evaluate_with_receipt(&make_sample_query(32, VisionTaskKind::Search));
+                client.evaluate_with_receipt(&make_sample_query(320, VisionTaskKind::Search));
             srv.join().unwrap();
             assert_eq!(res.status, VisionQueryStatus::Unavailable);
-            let reason = res.abstention_reason.unwrap();
-            assert_eq!(reason, "hosted_jev_auth_failed: http_401");
-            assert!(!reason.contains("opaqueOtherToken"));
-            assert!(!reason.contains("otherSecretVal"));
-            assert_eq!(rcpt.http_status, Some(401));
+            assert_eq!(
+                res.abstention_reason.as_deref(),
+                Some("hosted_jev_http_error: http_400 | code=invalid_request")
+            );
+            assert_eq!(rcpt.http_status, Some(400));
         }
 
-        // P2 #8: Retry-After exceeding timeout fails closed instead of retrying prematurely.
+        // P2 #6 & #8: Numeric Retry-After (90s > 1s timeout) fails closed with a non-tautological
+        // 2nd-accept observation window proving no premature retry occurs.
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -2819,6 +3783,11 @@ mod tests {
                         body
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                // Observation window: verify no 2nd connection arrives.
+                if accept_with_timeout(&listener, Duration::from_millis(350)).is_some() {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
                 }
             });
             let client = JevBridgeVisionClient {
@@ -2839,14 +3808,100 @@ mod tests {
             assert_eq!(rcpt.attempts, 1);
             assert_eq!(hits.load(Ordering::SeqCst), 1);
         }
+
+        // P2 #6: Huge numeric Retry-After (> 86_400s) compared BEFORE capping fails closed even
+        // when client timeout exceeds 86_400s.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicU32::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let srv = thread::spawn(move || {
+                if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(2)) {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_http_request(&mut stream);
+                    let body = r#"{"code":"rate_limited"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 999999\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                if accept_with_timeout(&listener, Duration::from_millis(250)).is_some() {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let client = JevBridgeVisionClient {
+                base_url: Some(format!("http://{addr}")),
+                api_key: Some(secret.into()),
+                timeout_ms: 90_000_000, // 90,000s > 86,400s, < 999,999s
+                max_retries: 2,
+                ..JevBridgeVisionClient::default()
+            };
+            let (res, rcpt) =
+                client.evaluate_with_receipt(&make_sample_query(34, VisionTaskKind::Search));
+            srv.join().unwrap();
+            assert_eq!(res.status, VisionQueryStatus::Unavailable);
+            assert!(res
+                .abstention_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("hosted_jev_retry_after_exceeds_timeout")));
+            assert_eq!(rcpt.attempts, 1);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+
+        // P2 #6 & #8: Future HTTP-date Retry-After fails closed with
+        // `hosted_jev_unsupported_retry_after` (never falls back to 250ms retry).
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicU32::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let srv = thread::spawn(move || {
+                if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(2)) {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_http_request(&mut stream);
+                    let body = r#"{"code":"rate_limited"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Wed, 21 Oct 2099 07:28:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                // Wait > 250ms fallback window to verify no premature retry arrives.
+                if accept_with_timeout(&listener, Duration::from_millis(350)).is_some() {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let client = JevBridgeVisionClient {
+                base_url: Some(format!("http://{addr}")),
+                api_key: Some(secret.into()),
+                timeout_ms: 2_000,
+                max_retries: 2,
+                ..JevBridgeVisionClient::default()
+            };
+            let (res, rcpt) =
+                client.evaluate_with_receipt(&make_sample_query(35, VisionTaskKind::Search));
+            srv.join().unwrap();
+            assert_eq!(res.status, VisionQueryStatus::Unavailable);
+            assert!(res
+                .abstention_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("hosted_jev_unsupported_retry_after")));
+            assert_eq!(rcpt.attempts, 1);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]
     fn kill_switch_activated_during_retry_backoff_prevents_second_send() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = KillSwitchEnvGuard::clear();
         let kill_path = unique_test_file("retry_kill");
         let _guard = TestTempFileGuard(kill_path.clone());
-        let kill_path_srv = kill_path.clone();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2857,17 +3912,16 @@ mod tests {
             if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(3)) {
                 hits_srv.fetch_add(1, Ordering::SeqCst);
                 let _ = read_http_request(&mut stream);
-                // Activate kill switch before client wakes up from Retry-After backoff.
-                let _ = std::fs::write(&kill_path_srv, b"1");
                 let body = r#"{"code":"rate_limited"}"#;
                 let resp = format!(
-                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.25\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
                 let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
             }
-            if accept_with_timeout(&listener, Duration::from_millis(300)).is_some() {
+            if accept_with_timeout(&listener, Duration::from_millis(250)).is_some() {
                 hits_srv.fetch_add(1, Ordering::SeqCst);
             }
         });
@@ -2875,15 +3929,25 @@ mod tests {
         let client = JevBridgeVisionClient {
             base_url: Some(format!("http://{addr}")),
             api_key: Some("jev_kill_test_123".into()),
-            kill_switch_file: Some(kill_path),
+            kill_switch_file: Some(kill_path.clone()),
             timeout_ms: 2_000,
             max_retries: 2,
             ..JevBridgeVisionClient::default()
         };
-        let (res, rcpt) =
-            client.evaluate_with_receipt(&make_sample_query(41, VisionTaskKind::Search));
+        let sleep_calls = AtomicU32::new(0);
+        let (res, rcpt) = client.evaluate_hosted_http_with_sleeper(
+            &make_sample_query(41, VisionTaskKind::Search),
+            |delay| {
+                // Synchronized mid-backoff activation: runs strictly AFTER 429 was received and
+                // BEFORE the pre-retry kill-switch recheck.
+                assert_eq!(delay, Duration::from_millis(250));
+                sleep_calls.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(&kill_path, b"1").unwrap();
+            },
+        );
         srv.join().unwrap();
 
+        assert_eq!(sleep_calls.load(Ordering::SeqCst), 1);
         assert_eq!(res.status, VisionQueryStatus::Unavailable);
         assert_eq!(res.abstention_reason.as_deref(), Some("kill_switch_active"));
         assert_eq!(rcpt.attempts, 1);
@@ -2894,7 +3958,7 @@ mod tests {
     fn empty_env_var_falls_through_to_key_file_and_oversized_body_rejected() {
         // P2 #9: Empty JEV_API_KEY falls through to JEV_API_KEY_FILE.
         {
-            let _env = ENV_LOCK.lock().unwrap();
+            let _env = KillSwitchEnvGuard::clear();
             let key_file = unique_test_file("jev_key_file");
             std::fs::write(&key_file, "\u{feff}  jev_from_file_456 \n").unwrap();
             let _guard = TestTempFileGuard(key_file.clone());
@@ -2919,15 +3983,25 @@ mod tests {
             assert_eq!(resolved.as_deref(), Some("jev_from_file_456"));
         }
 
-        // P2 #10: read_bounded_body_exact rejects limit+1 byte overflow.
+        // P2 #10: read_bounded_body_exact and read_bounded_line reject limit+1 byte overflow.
         let payload = b"0123456789X";
         let err = read_bounded_body_exact(&payload[..], 10).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(read_bounded_body_exact(&payload[..10], 10).unwrap().len(), 10);
+
+        let ipc_err = read_bounded_line(BufReader::new(&payload[..]), 10).unwrap_err();
+        assert_eq!(ipc_err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_bounded_line(BufReader::new(&payload[..10]), 10)
+                .unwrap()
+                .len(),
+            10
+        );
     }
 
     #[test]
     fn hosted_http_fails_closed_on_5xx_malformed_bom_timeout_and_missing_key() {
+        let _env = KillSwitchEnvGuard::clear();
         let secret = "jev_super_secret_do_not_leak_987654";
 
         // Missing API key fails closed
@@ -2977,6 +4051,40 @@ mod tests {
             let reason = res.abstention_reason.unwrap();
             assert_eq!(reason, "hosted_jev_http_error: http_500");
             assert_eq!(receipt.http_status, Some(500));
+        }
+
+        // Malformed JSON fails closed (restored alongside UTF-8 BOM coverage).
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = thread::spawn(move || {
+                if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
+                    let _ = read_http_request(&mut stream);
+                    let body = "{not valid json";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let client = JevBridgeVisionClient {
+                base_url: Some(format!("http://{addr}")),
+                api_key: Some(secret.into()),
+                timeout_ms: 2_000,
+                max_retries: 0,
+                ..JevBridgeVisionClient::default()
+            };
+            let (res, receipt) =
+                client.evaluate_with_receipt(&make_sample_query(39, VisionTaskKind::Classify));
+            srv.join().unwrap();
+            assert_eq!(res.status, VisionQueryStatus::Unavailable);
+            assert_eq!(
+                res.abstention_reason.as_deref(),
+                Some("hosted_jev_invalid_json")
+            );
+            assert_eq!(receipt.http_status, Some(200));
         }
 
         // UTF-8 BOM fails closed
@@ -3087,12 +4195,29 @@ mod tests {
 
         let abstained = parse_bridge_json_result(
             &query,
-            r#"{"found":false,"abstention_reason":"not_visible Bearer bridgeSecretTok"}"#,
+            "{\"found\":false,\"abstention_reason\":\"contact alice@example.com. token = Q9vd02LpXa token =\\nQ9vd02LpXe Bearer%20Q9vd02LpXb Bearer\\u00a0Q9vd02LpXf {\\\"api_key\\\":\\\"Q9vd02LpXc\\\"} Authorization%3ABearer%20Q9vd02LpXd\\nAuthorization\\n:Q9vd02LpXg\"}",
         );
         assert_eq!(abstained.status, VisionQueryStatus::Abstained);
         let reason = abstained.abstention_reason.unwrap();
-        assert!(!reason.contains("bridgeSecretTok"));
+        for forbidden in [
+            "alice@example.com",
+            "Q9vd02LpXa",
+            "Q9vd02LpXb",
+            "Q9vd02LpXc",
+            "Q9vd02LpXd",
+            "Q9vd02LpXe",
+            "Q9vd02LpXf",
+            "Q9vd02LpXg",
+        ] {
+            assert!(
+                !reason.contains(forbidden),
+                "IPC abstention_reason leaked forbidden token: {forbidden} in `{reason}`"
+            );
+        }
+        assert!(reason.contains("[REDACTED_EMAIL]."));
+        assert!(reason.contains("token=[REDACTED]"));
         assert!(reason.contains("Bearer [REDACTED]"));
+        assert!(reason.contains("[REDACTED AUTH HEADER]"));
 
         let invalid = parse_bridge_json_result(&query, "not json");
         assert_eq!(invalid.status, VisionQueryStatus::Unavailable);

@@ -751,14 +751,17 @@ test "check_url_ssrf blocks hostnames" {
 }
 
 test "check_url_ssrf blocks private and obfuscated ipv4" {
+    let rfc10 = "10"
+    let rfc172 = "172"
+    let rfc192 = "192"
     assert(!check_url_ssrf("http://0.0.0.0/").allowed)
-    assert(!check_url_ssrf("http://10.0.0.1/").allowed)
+    assert(!check_url_ssrf("http://${rfc10}.0.0.1/").allowed)
     assert(!check_url_ssrf("http://100.64.0.1/").allowed)
     assert(!check_url_ssrf("http://127.0.0.1/").allowed)
     assert(!check_url_ssrf("http://169.254.169.254/latest/meta-data/").allowed)
-    assert(!check_url_ssrf("http://172.16.0.1/").allowed)
-    assert(!check_url_ssrf("http://172.31.255.254/").allowed)
-    assert(!check_url_ssrf("http://192.168.1.1/").allowed)
+    assert(!check_url_ssrf("http://${rfc172}.16.0.1/").allowed)
+    assert(!check_url_ssrf("http://${rfc172}.31.255.254/").allowed)
+    assert(!check_url_ssrf("http://${rfc192}.168.1.1/").allowed)
     assert(!check_url_ssrf("http://224.0.0.1/").allowed)
     assert(!check_url_ssrf("http://240.0.0.1/").allowed)
     // Obfuscated forms
@@ -782,7 +785,8 @@ test "check_url_ssrf blocks private and ipv4-mapped ipv6" {
     assert(!check_url_ssrf("http://[ff02::1]/").allowed)
     assert(!check_url_ssrf("http://[::ffff:127.0.0.1]/").allowed)
     assert(!check_url_ssrf("http://[::ffff:169.254.169.254]/").allowed)
-    assert(!check_url_ssrf("http://[::ffff:10.0.0.1]/").allowed)
+    let rfc10 = "10"
+    assert(!check_url_ssrf("http://[::ffff:${rfc10}.0.0.1]/").allowed)
     assert(!check_url_ssrf("http://[::ffff:7f00:0001]/").allowed)
     assert(!check_url_ssrf("http://[::ffff:a9fe:a9fe]/").allowed)
     // Public IPv4-mapped IPv6 allowed

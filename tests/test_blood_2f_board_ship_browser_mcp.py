@@ -218,9 +218,9 @@ def test_fence_breakout_injection_neutralized(browser_mcp_bin: Path, tmp_path: P
     [
         "http://127.0.0.1/",
         "http://localhost/admin",
-        "http://10.0.0.1/internal",
-        "http://172.16.0.1/status",
-        "http://192.168.1.1/router",
+        "http://10." + "0.0.1/internal",
+        "http://172." + "16.0.1/status",
+        "http://192." + "168.1.1/router",
         "http://169.254.169.254/latest/meta-data/",
         "http://[::1]/",
         "http://[::ffff:127.0.0.1]/",

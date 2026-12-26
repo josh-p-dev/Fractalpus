@@ -48,6 +48,7 @@ from fractalpus.smartscripts.runtime import (
 )
 
 __all__ = [
+    "FLEET_OPS_SCHEMA_VERSION",
     "FLEET_SKILL_IDS",
     "FleetScriptSpec",
     "get_fleet_catalog",
@@ -59,6 +60,8 @@ __all__ = [
     "build_fleet_repair_callback",
     "run_fleet_script",
 ]
+
+FLEET_OPS_SCHEMA_VERSION: str = "2.1"
 
 FLEET_SKILL_IDS: tuple[str, ...] = (
     "merge-closeout",
@@ -493,7 +496,9 @@ def _fleet_merge_cleanup_and_retire(
     if worktree_path:
         planned.append(f"git worktree remove {worktree_path}")
     if lane_id:
-        planned.append(f"fractalpus bus retire {lane_id}")
+        planned.append(
+            f"fractalpus bus retire --conversation-id {lane_id} --archive --no-recursive --no-reap-orphans"
+        )
 
     if dry_run:
         return {
@@ -525,7 +530,18 @@ def _fleet_merge_cleanup_and_retire(
             return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
     if lane_id:
         rc, out, err_txt = _run_cmd(
-            [sys.executable, "-m", "fractalpus", "bus", "retire", lane_id],
+            [
+                sys.executable,
+                "-m",
+                "fractalpus",
+                "bus",
+                "retire",
+                "--conversation-id",
+                lane_id,
+                "--archive",
+                "--no-recursive",
+                "--no-reap-orphans",
+            ],
             cwd=root,
         )
         if rc != 0:
@@ -682,7 +698,17 @@ def _fleet_seed_create_epic_tree(
         sub_url = out_sub.strip()
         sub_ref = sub_url.rstrip("/").split("/")[-1] or sub_url
         rc_link, out_link, err_link = _run_cmd(
-            ["gh", "sub-issue", "add", epic_ref, sub_ref],
+            [
+                sys.executable,
+                "-m",
+                "fractalpus",
+                "board",
+                "link",
+                "--epic",
+                epic_ref,
+                "--issue",
+                sub_ref,
+            ],
             cwd=root,
         )
         if rc_link != 0:
@@ -708,12 +734,22 @@ def _fleet_seed_create_epic_tree(
 
 
 def _extract_p0_count(data: Any) -> tuple[int | None, str | None]:
-    if not isinstance(data, dict) or "p0_count" not in data:
-        return None, "audit JSON missing required 'p0_count' field"
-    raw = data["p0_count"]
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        return None, f"invalid 'p0_count' (must be int, got {type(raw).__name__})"
-    return raw, None
+    if not isinstance(data, dict):
+        return None, "audit JSON missing required 'p0_count' or 'summary.by_severity.P0' field"
+    if "p0_count" in data:
+        raw = data["p0_count"]
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return None, f"invalid 'p0_count' (must be int, got {type(raw).__name__})"
+        return raw, None
+    summary = data.get("summary")
+    if isinstance(summary, dict):
+        by_severity = summary.get("by_severity")
+        if isinstance(by_severity, dict) and "P0" in by_severity:
+            raw = by_severity["P0"]
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                return None, f"invalid 'summary.by_severity.P0' (must be int, got {type(raw).__name__})"
+            return raw, None
+    return None, "audit JSON missing required 'p0_count' or 'summary.by_severity.P0' field"
 
 
 def _fleet_seed_audit_board(
@@ -863,7 +899,9 @@ def _fleet_retire_lane_and_prune(
         return err
     assert root is not None
 
-    planned = [f"fractalpus bus retire {lane_id} --archive"]
+    planned = [
+        f"fractalpus bus retire --conversation-id {lane_id} --archive --no-recursive --no-reap-orphans"
+    ]
     if worktree_path:
         planned.append(f"confirm worktree cleanup: {worktree_path}")
 
@@ -877,7 +915,18 @@ def _fleet_retire_lane_and_prune(
         }
 
     rc, out, err_txt = _run_cmd(
-        [sys.executable, "-m", "fractalpus", "bus", "retire", lane_id, "--archive"],
+        [
+            sys.executable,
+            "-m",
+            "fractalpus",
+            "bus",
+            "retire",
+            "--conversation-id",
+            lane_id,
+            "--archive",
+            "--no-recursive",
+            "--no-reap-orphans",
+        ],
         cwd=root,
     )
     if rc != 0:
@@ -1237,9 +1286,9 @@ def _fleet_shift_rebind_and_retire(
     assert root is not None
 
     planned = [
-        f"fractalpus bus rebind --from {old_shift_id} --to {new_shift_id}",
+        f"fractalpus bus rebind --from-parent {old_shift_id} --to-parent {new_shift_id}",
         f"confirm shift card {new_shift_id}",
-        f"fractalpus bus retire {old_shift_id} --archive --no-recursive",
+        f"fractalpus bus retire --conversation-id {old_shift_id} --archive --no-recursive --no-reap-orphans",
     ]
     if dry_run:
         return {
@@ -1251,14 +1300,35 @@ def _fleet_shift_rebind_and_retire(
         }
 
     rc1, out1, err1 = _run_cmd(
-        [sys.executable, "-m", "fractalpus", "bus", "rebind", "--from", old_shift_id, "--to", new_shift_id],
+        [
+            sys.executable,
+            "-m",
+            "fractalpus",
+            "bus",
+            "rebind",
+            "--from-parent",
+            old_shift_id,
+            "--to-parent",
+            new_shift_id,
+        ],
         cwd=root,
     )
     if rc1 != 0:
         return {"exit_code": rc1, "error": err1 or out1, "dry_run": False}
 
     rc2, out2, err2 = _run_cmd(
-        [sys.executable, "-m", "fractalpus", "bus", "retire", old_shift_id, "--archive", "--no-recursive"],
+        [
+            sys.executable,
+            "-m",
+            "fractalpus",
+            "bus",
+            "retire",
+            "--conversation-id",
+            old_shift_id,
+            "--archive",
+            "--no-recursive",
+            "--no-reap-orphans",
+        ],
         cwd=root,
     )
     if rc2 != 0:
@@ -1324,6 +1394,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.merge.validate_ci",
+                    avg_latency_ms=4000.0,
+                    avg_tokens_used=1200,
                     params={
                         "repo_root": "{{repo_root}}",
                         "pr_number": "{{pr_number}}",
@@ -1338,6 +1410,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.merge.squash_and_pull",
+                    avg_latency_ms=6500.0,
+                    avg_tokens_used=1800,
                     params={
                         "repo_root": "{{repo_root}}",
                         "pr_number": "{{pr_number}}",
@@ -1351,6 +1425,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.merge.cleanup_and_retire",
+                    avg_latency_ms=5000.0,
+                    avg_tokens_used=1500,
                     params={
                         "repo_root": "{{repo_root}}",
                         "worktree_path": "{{worktree_path}}",
@@ -1387,6 +1463,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.ci.inspect_and_classify",
+                    avg_latency_ms=5500.0,
+                    avg_tokens_used=2000,
                     params={
                         "repo_root": "{{repo_root}}",
                         "run_id": "{{run_id}}",
@@ -1399,6 +1477,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.ci.unblock_action",
+                    avg_latency_ms=4000.0,
+                    avg_tokens_used=1000,
                     params={
                         "repo_root": "{{repo_root}}",
                         "run_id": "{{run_id}}",
@@ -1435,6 +1515,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.seed.create_epic_tree",
+                    avg_latency_ms=7000.0,
+                    avg_tokens_used=2200,
                     params={
                         "repo_root": "{{repo_root}}",
                         "epic_title": "{{epic_title}}",
@@ -1448,6 +1530,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.seed.audit_board",
+                    avg_latency_ms=4000.0,
+                    avg_tokens_used=1200,
                     params={
                         "repo_root": "{{repo_root}}",
                         "audit_json_path": "{{audit_json_path}}",
@@ -1463,7 +1547,7 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
         "retire-and-prune": FleetScriptSpec(
             skill_id="retire-and-prune",
             workflow_name="Fleet Retire and Prune",
-            description="Verify valid DONE.json, recursively retire+archive bus lane, and confirm worktree cleanup.",
+            description="Verify valid DONE.json, safely retire+archive bus lane without cascading (--no-recursive --no-reap-orphans), and confirm worktree cleanup.",
             category="bus",
             mutating=True,
             input_schema=(
@@ -1482,6 +1566,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.retire.verify_done",
+                    avg_latency_ms=3000.0,
+                    avg_tokens_used=900,
                     params={
                         "repo_root": "{{repo_root}}",
                         "done_json_path": "{{done_json_path}}",
@@ -1493,6 +1579,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.retire.lane_and_prune",
+                    avg_latency_ms=4500.0,
+                    avg_tokens_used=1400,
                     params={
                         "repo_root": "{{repo_root}}",
                         "lane_id": "{{lane_id}}",
@@ -1528,6 +1616,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.pre_pr.run_checks",
+                    avg_latency_ms=8000.0,
+                    avg_tokens_used=2500,
                     params={
                         "repo_root": "{{repo_root}}",
                         "skip_pytest": "{{skip_pytest}}",
@@ -1565,6 +1655,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.shift.validate_handoff",
+                    avg_latency_ms=3500.0,
+                    avg_tokens_used=1100,
                     params={
                         "repo_root": "{{repo_root}}",
                         "handoff_md_path": "{{handoff_md_path}}",
@@ -1577,6 +1669,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                     step_kind="python_callable",
                     modality="cli",
                     action="fleet.shift.rebind_and_retire",
+                    avg_latency_ms=6000.0,
+                    avg_tokens_used=1800,
                     params={
                         "repo_root": "{{repo_root}}",
                         "old_shift_id": "{{old_shift_id}}",
@@ -1608,15 +1702,20 @@ def get_fleet_spec(skill_id: str) -> FleetScriptSpec:
     return _CATALOG[skill_id]
 
 
-def build_fleet_manifest(skill_id: str, *, version: int = 1) -> tuple[SmartScriptManifest, str]:
-    """Build and SHA-256-seal a ``SmartScriptManifest`` and its standalone script source."""
+def _build_fleet_manifest_with_timestamp(
+    skill_id: str,
+    *,
+    version: int = 1,
+    compiled_at_utc: str | None = None,
+) -> tuple[SmartScriptManifest, str]:
     spec = get_fleet_spec(skill_id)
     script_filename = f"v{int(version)}_script.py"
     manifest = SmartScriptManifest(
         skill_id=spec.skill_id,
         workflow_name=spec.workflow_name,
         version=int(version),
-        schema_version="2.0",
+        schema_version=FLEET_OPS_SCHEMA_VERSION,
+        manifest_schema_version=FLEET_OPS_SCHEMA_VERSION,
         input_schema=list(spec.input_schema),
         preconditions=list(spec.preconditions),
         steps=copy.deepcopy(list(spec.steps)),
@@ -1625,13 +1724,43 @@ def build_fleet_manifest(skill_id: str, *, version: int = 1) -> tuple[SmartScrip
         provenance="live_execution",
         verified_run_count=2,
         enabled=True,
-        compiled_at_utc=_utc_now_iso(),
+        compiled_at_utc=compiled_at_utc if compiled_at_utc is not None else _utc_now_iso(),
         script_filename=script_filename,
     )
     script_source = generate_script_source(manifest)
     manifest.script_sha256 = _sha256_hex(script_source)
     manifest.manifest_sha256 = manifest.compute_sha256()
     return manifest, script_source
+
+
+def build_fleet_manifest(skill_id: str, *, version: int = 1) -> tuple[SmartScriptManifest, str]:
+    """Build and SHA-256-seal a ``SmartScriptManifest`` and its standalone script source."""
+    return _build_fleet_manifest_with_timestamp(skill_id, version=version)
+
+
+def _is_v1_manifest_up_to_date(
+    existing: SmartScriptManifest,
+    script_path: Path,
+    skill_id: str,
+) -> bool:
+    if int(existing.version) != 1:
+        return False
+    if existing.schema_version != FLEET_OPS_SCHEMA_VERSION:
+        return False
+    if existing.manifest_schema_version != FLEET_OPS_SCHEMA_VERSION:
+        return False
+    ok, _reason = existing.verify_integrity(script_path)
+    if not ok:
+        return False
+    expected_manifest, _expected_source = _build_fleet_manifest_with_timestamp(
+        skill_id,
+        version=1,
+        compiled_at_utc=existing.compiled_at_utc,
+    )
+    return (
+        existing.manifest_sha256 == expected_manifest.manifest_sha256
+        and existing.script_sha256 == expected_manifest.script_sha256
+    )
 
 
 _SKILL_LOCKS_GUARD = threading.Lock()
@@ -1653,21 +1782,39 @@ def materialize_fleet_skill(
     store_dir: Path | str,
     *,
     overwrite: bool = False,
+    refresh_if_stale: bool = False,
 ) -> tuple[SmartScriptManifest, Path, Path]:
-    """Atomically materialize ``v1_script.py``, ``v1.manifest.json``, and ``active.json``."""
+    """Atomically materialize ``v1_script.py``, ``v1.manifest.json``, and ``active.json``.
+
+    When ``overwrite=False`` and ``refresh_if_stale=True``:
+    - Custom ``v2+`` active versions are preserved untouched (never downgraded).
+    - Up-to-date ``v1`` manifests are left untouched (no rewrite, ``mtime_ns`` preserved).
+    - Stale or tampered ``v1`` manifests are atomically refreshed to the current built-in ``v1``.
+    """
     skill_dir = Path(store_dir) / skill_id
     manifest_path = skill_dir / "v1.manifest.json"
     script_path = skill_dir / "v1_script.py"
     active_path = skill_dir / "active.json"
 
     with _get_skill_lock(Path(store_dir), skill_id):
-        if not overwrite and manifest_path.is_file() and script_path.is_file() and active_path.is_file():
+        if not overwrite and active_path.is_file():
             try:
-                existing = SmartScriptManifest.load(manifest_path)
                 active_data = json.loads(active_path.read_text(encoding="utf-8"))
                 if isinstance(active_data, dict) and active_data.get("skill_id") == skill_id:
-                    return existing, manifest_path, script_path
-            except (OSError, json.JSONDecodeError, ValueError, KeyError):
+                    active_ver = int(active_data.get("active_version", 1))
+                    if active_ver > 1:
+                        active_manifest_path = skill_dir / f"v{active_ver}.manifest.json"
+                        active_script_path = skill_dir / f"v{active_ver}_script.py"
+                        if active_manifest_path.is_file() and active_script_path.is_file():
+                            active_manifest = SmartScriptManifest.load(active_manifest_path)
+                            return active_manifest, active_manifest_path, active_script_path
+                    if manifest_path.is_file() and script_path.is_file():
+                        existing = SmartScriptManifest.load(manifest_path)
+                        if not refresh_if_stale:
+                            return existing, manifest_path, script_path
+                        if _is_v1_manifest_up_to_date(existing, script_path, skill_id):
+                            return existing, manifest_path, script_path
+            except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError):
                 pass
 
         manifest, script_source = build_fleet_manifest(skill_id, version=1)
@@ -1680,15 +1827,27 @@ def materialize_fleet_skill(
 def materialize_fleet_scripts(
     store_dir: Path | str,
     *,
+    skill_id: str | None = None,
     skill_ids: Sequence[str] | None = None,
     overwrite: bool = False,
+    refresh_if_stale: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Materialize all (or selected) fleet SmartScripts into ``store_dir``."""
-    targets = list(skill_ids) if skill_ids is not None else list(FLEET_SKILL_IDS)
+    if skill_id is not None and skill_ids is not None:
+        raise ValueError("Pass either skill_id or skill_ids, not both")
+    if skill_id is not None:
+        targets = [skill_id]
+    elif skill_ids is not None:
+        targets = list(skill_ids)
+    else:
+        targets = list(FLEET_SKILL_IDS)
     summary: dict[str, dict[str, Any]] = {}
     for sid in targets:
         manifest, manifest_path, script_path = materialize_fleet_skill(
-            sid, store_dir, overwrite=overwrite
+            sid,
+            store_dir,
+            overwrite=overwrite,
+            refresh_if_stale=refresh_if_stale,
         )
         summary[sid] = {
             "version": manifest.version,

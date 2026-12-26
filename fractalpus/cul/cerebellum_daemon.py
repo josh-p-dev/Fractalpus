@@ -44,12 +44,19 @@ from fractalpus.cul.grounding_cascade import (
     TieredGroundingCascade,
 )
 from fractalpus.cul.tier_policy import ActionTier, PolicyDecision, TierPolicy
+from fractalpus.smartscripts.cerebellum_compiler import (
+    ActionSpaceDemotionCompiler,
+    DemotionEquivalenceVerifier,
+    DemotionReport,
+    verify_demotion_equivalence,
+)
 from fractalpus.smartscripts.trajectory_cerebellum import (
     ActionTrajectory,
     BrowserAnchor,
     CerebellumError,
     CliAnchor,
     CompiledPlaybook,
+    DEFAULT_LOCAL_REPLAY_SLA_MS,
     DEFAULT_SLA_MS,
     DesktopAnchor,
     DriftResolution,
@@ -57,6 +64,7 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
     DriftSignal,
     HOSTED_JEV_VISION_EXECUTION_KIND,
     HealProvenanceReceipt,
+    LOCAL_ANCHOR_RING_RESOLVER_KIND,
     PlaybookIntegrityError,
     PlaybookVerificationReceipt,
     ProceduralCerebellumCompiler,
@@ -72,6 +80,9 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
 
 __all__ = [
     "DEFAULT_CEREBELLUM_DIR",
+    "DEFAULT_LOCAL_REPLAY_SLA_MS",
+    "EXECUTION_KIND_LOCAL",
+    "HOSTED_JEV_VISION_EXECUTION_KIND",
     "TRAJECTORIES_FILENAME",
     "DAEMON_STATE_FILENAME",
     "PLAYBOOKS_DIRNAME",
@@ -326,6 +337,10 @@ class ReplayReceipt:
     heal_provenance: dict[str, Any] | None = None
     error_message: str = ""
     timestamp_utc: str = ""
+    under_40ms_sla: bool = False
+    execution_kind: str = EXECUTION_KIND_LOCAL
+    demoted_steps_count: int = 0
+    demotion_receipt: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -339,9 +354,11 @@ class ReplayReceipt:
             "drift_kind": self.drift_kind,
             "elapsed_ms": float(self.elapsed_ms),
             "under_50ms_sla": bool(self.under_50ms_sla),
+            "under_40ms_sla": bool(self.under_40ms_sla),
             "tokens_used": int(self.tokens_used),
             "estimated_cost_usd": float(self.estimated_cost_usd),
             "execution_tier": self.execution_tier,
+            "execution_kind": self.execution_kind,
             "resolver_kind": self.resolver_kind,
             "model_id": self.model_id,
             "jev_call_id": self.jev_call_id,
@@ -349,6 +366,8 @@ class ReplayReceipt:
             "fallback_reason": self.fallback_reason,
             "updated_anchor_hash": self.updated_anchor_hash,
             "steps_executed": int(self.steps_executed),
+            "demoted_steps_count": int(self.demoted_steps_count),
+            "demotion_receipt": copy.deepcopy(self.demotion_receipt) if self.demotion_receipt is not None else None,
             "outputs": copy.deepcopy(self.outputs),
             "heal_provenance": copy.deepcopy(self.heal_provenance) if self.heal_provenance is not None else None,
             "error_message": self.error_message,
@@ -369,6 +388,9 @@ class DistillationCycleReport:
     compile_errors: list[dict[str, str]]
     elapsed_ms: float
     timestamp_utc: str
+    demoted_playbooks: list[str] = field(default_factory=list)
+    demotion_reports: dict[str, dict[str, Any]] = field(default_factory=dict)
+    equivalence_verified_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -381,6 +403,9 @@ class DistillationCycleReport:
             "compile_errors": copy.deepcopy(self.compile_errors),
             "elapsed_ms": float(self.elapsed_ms),
             "timestamp_utc": self.timestamp_utc,
+            "demoted_playbooks": list(self.demoted_playbooks),
+            "demotion_reports": copy.deepcopy(self.demotion_reports),
+            "equivalence_verified_count": int(self.equivalence_verified_count),
         }
 
 
@@ -1078,7 +1103,9 @@ class CerebellumDistillerDaemon:
         repo_root: Path | str | None = None,
         min_support: int = 2,
         poll_interval_sec: float = 1.0,
-        sla_ms: float = DEFAULT_SLA_MS,
+        sla_ms: float = DEFAULT_LOCAL_REPLAY_SLA_MS,
+        auto_demote_gui: bool = True,
+        verify_demotion_equivalence: bool = True,
     ) -> None:
         self.state_dir = _resolve_state_dir(state_dir, repo_root)
         self.state_path = self.state_dir / DAEMON_STATE_FILENAME
@@ -1089,6 +1116,10 @@ class CerebellumDistillerDaemon:
         self.store = store if store is not None else PlaybookStore(self.state_dir / PLAYBOOKS_DIRNAME)
         self.min_support = int(min_support)
         self.poll_interval_sec = max(0.05, float(poll_interval_sec))
+        self.auto_demote_gui = bool(auto_demote_gui)
+        self.verify_demotion_equivalence = bool(verify_demotion_equivalence)
+        self.demotion_compiler = ActionSpaceDemotionCompiler()
+        self.equivalence_verifier = DemotionEquivalenceVerifier()
         self.compiler = ProceduralCerebellumCompiler(
             min_support=self.min_support,
             require_live_provenance=True,
@@ -1155,6 +1186,9 @@ class CerebellumDistillerDaemon:
         compiled_ids: list[str] = []
         skipped_ids: list[str] = []
         errors: list[dict[str, str]] = []
+        demoted_playbooks: list[str] = []
+        demotion_reports: dict[str, dict[str, Any]] = {}
+        equivalence_verified_count = 0
 
         with self._lock:
             compiled_fps: dict[str, str] = dict(self._state.get("compiled_fingerprints") or {})
@@ -1165,7 +1199,60 @@ class CerebellumDistillerDaemon:
                     skipped_ids.append(existing_pb_id)
                     continue
                 try:
-                    playbook, receipt = self.compiler.compile_cluster(cluster)
+                    target_cluster = cluster
+                    applied_demotion_report: DemotionReport | None = None
+                    applied_eq_receipt: dict[str, Any] | None = None
+                    rejected_demotion_report: dict[str, Any] | None = None
+                    eq_verified = False
+
+                    if self.auto_demote_gui and cluster.trajectories:
+                        orig_sample = cluster.trajectories[0]
+                        demoted_trajs: list[ActionTrajectory] = []
+                        dem_reports: list[DemotionReport] = []
+                        for tr in cluster.trajectories:
+                            d_tr, d_rep = self.demotion_compiler.demote_trajectory(tr)
+                            demoted_trajs.append(d_tr)
+                            dem_reports.append(d_rep)
+                        sample_rep = dem_reports[0]
+                        if sample_rep.demoted_steps_count > 0:
+                            can_apply = True
+                            if self.verify_demotion_equivalence:
+                                eq_rec = self.equivalence_verifier.verify(
+                                    orig_sample.steps,
+                                    demoted_trajs[0].steps,
+                                )
+                                applied_eq_receipt = eq_rec.to_dict()
+                                if eq_rec.blocked_reasons or not eq_rec.equivalent:
+                                    # Keep non-demoted safe GUI playbook when verification blocks/fails.
+                                    can_apply = False
+                                    rejected_demotion_report = {
+                                        **sample_rep.to_dict(),
+                                        "equivalence_verified": False,
+                                        "equivalence_receipt": applied_eq_receipt,
+                                    }
+                                else:
+                                    eq_verified = True
+                            if can_apply:
+                                target_cluster = TrajectoryCluster(
+                                    cluster_id=cluster.cluster_id,
+                                    fingerprint=cluster.fingerprint,
+                                    workflow_name=cluster.workflow_name,
+                                    trajectory_ids=list(cluster.trajectory_ids),
+                                    trajectories=demoted_trajs,
+                                    support_count=cluster.support_count,
+                                    verified_count=cluster.verified_count,
+                                    inferred_params=list(cluster.inferred_params),
+                                    variable_fields=copy.deepcopy(cluster.variable_fields),
+                                    invariant_step_count=cluster.invariant_step_count,
+                                )
+                                applied_demotion_report = sample_rep
+                        elif sample_rep.blocked_unsafe_demotions:
+                            rejected_demotion_report = {
+                                **sample_rep.to_dict(),
+                                "equivalence_verified": False,
+                            }
+
+                    playbook, receipt = self.compiler.compile_cluster(target_cluster)
                     if not receipt.verified:
                         errors.append(
                             {
@@ -1174,6 +1261,30 @@ class CerebellumDistillerDaemon:
                             }
                         )
                         continue
+
+                    if applied_demotion_report is not None:
+                        playbook.metadata["demoted_steps_count"] = int(
+                            applied_demotion_report.demoted_steps_count
+                        )
+                        playbook.metadata["demotion_report"] = applied_demotion_report.to_dict()
+                        playbook.metadata["demotion_receipt"] = copy.deepcopy(applied_eq_receipt)
+                        playbook.metadata["execution_kind"] = EXECUTION_KIND_LOCAL
+                        playbook.seal()
+                        demoted_playbooks.append(playbook.playbook_id)
+                        demotion_reports[playbook.playbook_id] = {
+                            **applied_demotion_report.to_dict(),
+                            "equivalence_verified": bool(eq_verified),
+                            "equivalence_receipt": copy.deepcopy(applied_eq_receipt),
+                        }
+                        if eq_verified:
+                            equivalence_verified_count += 1
+                    elif rejected_demotion_report is not None:
+                        playbook.metadata["demoted_steps_count"] = 0
+                        playbook.metadata["demotion_report"] = copy.deepcopy(rejected_demotion_report)
+                        playbook.metadata["execution_kind"] = EXECUTION_KIND_LOCAL
+                        playbook.seal()
+                        demotion_reports[playbook.playbook_id] = copy.deepcopy(rejected_demotion_report)
+
                     self.store.register(playbook)
                     compiled_fps[cluster.fingerprint] = playbook.playbook_id
                     compiled_ids.append(playbook.playbook_id)
@@ -1195,6 +1306,9 @@ class CerebellumDistillerDaemon:
                 compile_errors=errors,
                 elapsed_ms=elapsed_ms,
                 timestamp_utc=_utc_now_iso(),
+                demoted_playbooks=demoted_playbooks,
+                demotion_reports=demotion_reports,
+                equivalence_verified_count=equivalence_verified_count,
             )
             self._state["cycle_count"] = cycle_index
             self._state["compiled_fingerprints"] = compiled_fps
@@ -1342,6 +1456,31 @@ class SelfHealingReplayRunner:
         fallback_used = bool(self._adapter.last_fallback_used) if self._adapter is not None else False
         fallback_reason = str(self._adapter.last_fallback_reason) if self._adapter is not None else ""
 
+        # Hosted-Jev Honesty: report hosted_api ONLY when hosted Jev Vision actually ran.
+        if (
+            heal_prov is not None
+            and heal_prov.resolver_kind == HOSTED_JEV_VISION_EXECUTION_KIND
+            and (float(receipt.estimated_cost_usd) > 0.0 or bool(heal_prov.jev_call_id))
+        ):
+            execution_kind = HOSTED_JEV_VISION_EXECUTION_KIND
+            resolved_cost_usd = float(receipt.estimated_cost_usd)
+        else:
+            execution_kind = EXECUTION_KIND_LOCAL
+            resolved_cost_usd = (
+                0.0
+                if (
+                    heal_prov is not None
+                    and heal_prov.resolver_kind in {LOCAL_ANCHOR_RING_RESOLVER_KIND, EXECUTION_KIND_LOCAL}
+                )
+                else float(receipt.estimated_cost_usd)
+            )
+
+        raw_pb_meta = getattr(resulting_playbook, "metadata", None)
+        pb_meta = raw_pb_meta if isinstance(raw_pb_meta, Mapping) else {}
+        demoted_steps_count = int(pb_meta.get("demoted_steps_count", 0) or 0)
+        raw_dem_receipt = pb_meta.get("demotion_receipt")
+        demotion_receipt = copy.deepcopy(dict(raw_dem_receipt)) if isinstance(raw_dem_receipt, Mapping) else None
+
         return ReplayReceipt(
             playbook_id=resulting_playbook.playbook_id,
             version=resulting_playbook.version,
@@ -1353,16 +1492,20 @@ class SelfHealingReplayRunner:
             drift_kind=drift_kind,
             elapsed_ms=receipt.elapsed_ms,
             under_50ms_sla=receipt.under_50ms_sla,
+            under_40ms_sla=receipt.elapsed_ms < DEFAULT_LOCAL_REPLAY_SLA_MS,
             tokens_used=receipt.tokens_used,
-            estimated_cost_usd=receipt.estimated_cost_usd,
+            estimated_cost_usd=resolved_cost_usd,
             execution_tier=receipt.execution_tier,
-            resolver_kind=heal_prov.resolver_kind if heal_prov is not None else "local_zero_cost",
+            execution_kind=execution_kind,
+            resolver_kind=heal_prov.resolver_kind if heal_prov is not None else EXECUTION_KIND_LOCAL,
             model_id=heal_prov.model_id if heal_prov is not None else "",
             jev_call_id=heal_prov.jev_call_id if heal_prov is not None else "",
             fallback_used=fallback_used,
             fallback_reason=fallback_reason,
             updated_anchor_hash=_extract_primary_anchor_hash(resulting_playbook),
             steps_executed=receipt.steps_executed,
+            demoted_steps_count=demoted_steps_count,
+            demotion_receipt=demotion_receipt,
             outputs=copy.deepcopy(receipt.outputs),
             heal_provenance=heal_prov.to_dict() if heal_prov is not None else None,
             error_message=receipt.error_message,

@@ -148,7 +148,10 @@ _ENV_FILE_REF_RE = re.compile(
 )
 _FALLBACK_FORBIDDEN_PATTERNS: list[re.Pattern[str]] = [
     _ENV_FILE_REF_RE,
-    re.compile(r"(?:^|[\\/\s'\"=])(?:id_rsa|id_ed25519)(?=$|[\s'\";|&(){}])", re.IGNORECASE),
+    re.compile(r"(?:^|[\\/\s'\"=])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?=$|[\s'\";|&(){}])", re.IGNORECASE),
+    re.compile(r"(?:^|[\\/\s'\"=])[^\\/\s'\"=]+\.(?:pem|key|p12|pfx)(?=$|[\s'\";|&(){}])", re.IGNORECASE),
+    re.compile(r"(?:^|[\\/\s'\"=])\.aws[\\/]credentials(?=$|[\s'\";|&(){}])", re.IGNORECASE),
+    re.compile(r"(?:^|[\\/\s'\"=])(?:application_default_credentials|credentials)\.json(?=$|[\s'\";|&(){}])", re.IGNORECASE),
 ]
 _PS_ENCODED_FLAGS = frozenset({
     "-e",
@@ -197,6 +200,7 @@ _SAFE_CMD_BASENAMES = frozenset({
 _READONLY_GIT_SUBCOMMANDS = frozenset({"diff", "grep", "log", "show", "status", "ls-files", "rev-parse"})
 _FILE_TOOL_NAMES = frozenset({
     "read_file",
+    "view_file",
     "edit_file",
     "write_file",
     "write_to_file",
@@ -221,6 +225,7 @@ _FILE_PATH_KEYS = frozenset({
     "Path",
     "TargetFile",
     "AbsolutePath",
+    "absolute_path",
     "file_path",
     "path",
     "filePath",
@@ -262,11 +267,23 @@ def _log_degraded(context: str, exc: BaseException) -> None:
 
 
 def _load_project_forbidden_patterns(cwd: str | None) -> list[re.Pattern[str]]:
+    merged: list[re.Pattern[str]] = []
+    seen: set[tuple[str, int]] = set()
+
+    def _add(pat: re.Pattern[str]) -> None:
+        key = (pat.pattern, pat.flags)
+        if key not in seen:
+            seen.add(key)
+            merged.append(pat)
+
+    for pat in _FALLBACK_FORBIDDEN_PATTERNS:
+        _add(pat)
     try:
-        return config_loader.resolve_forbidden_patterns(cwd)
+        for pat in config_loader.resolve_forbidden_patterns(cwd):
+            _add(pat)
     except Exception as exc:
         _log_degraded("forbidden_patterns", exc)
-        return list(_FALLBACK_FORBIDDEN_PATTERNS)
+    return merged
 
 
 def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_BYTES) -> str | None:
@@ -1296,16 +1313,24 @@ def _run_self_test() -> int:
     assert _evaluate_hook_event(null_args_event).get("decision") == "allow", "FAIL: args: null crashed"
     total += 2
 
-    # File-tool forbidden_path_patterns check (.env).
+    # File-tool forbidden_path_patterns check (.env + immutable Bucket-A floor under sparse/empty configs).
     with tempfile.TemporaryDirectory() as tmp_env:
-        cfg_file = Path(tmp_env) / "fractalpus.config.json"
-        cfg_file.write_text('{"safety_rails": {"forbidden_path_patterns": ["\\\\.env$"]}}\n', encoding="utf-8")
-        env_event = _hook_envelope.parse_hook_event(
-            {"cwd": tmp_env, "toolCall": {"name": "read_file", "args": {"Path": str(Path(tmp_env) / ".env")}}},
-            default_event=_hook_envelope.EventType.PRE_TOOL_USE,
-        )
-        assert _evaluate_hook_event(env_event).get("decision") == "deny", "FAIL: .env file tool not denied"
-        total += 1
+        ops_cfg = Path(tmp_env) / ".ops" / "fractalpus.json"
+        ops_cfg.parent.mkdir(parents=True, exist_ok=True)
+        for cfg_payload in (
+            {"safety_rails": {"forbidden_path_patterns": []}},
+            {"safety_rails": {"forbidden_path_patterns": [r"\.env$"]}},
+        ):
+            ops_cfg.write_text(json.dumps(cfg_payload) + "\n", encoding="utf-8")
+            for rel_target in (".env", ".ssh/id_rsa", ".ssh/id_ed25519", "server.pem"):
+                ev = _hook_envelope.parse_hook_event(
+                    {"cwd": tmp_env, "toolCall": {"name": "read_file", "args": {"Path": str(Path(tmp_env) / rel_target)}}},
+                    default_event=_hook_envelope.EventType.PRE_TOOL_USE,
+                )
+                assert _evaluate_hook_event(ev).get("decision") == "deny", (
+                    f"FAIL: {rel_target} file tool not denied under sparse config {cfg_payload}"
+                )
+                total += 1
 
     # Pre-PR receipt guard (Contract A / Contract C)
     prev_skip_env = os.environ.pop(_PRE_PR_BYPASS_ENV, None)

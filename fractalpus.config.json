@@ -124,7 +124,11 @@
   },
   "safety_rails": {
     "forbidden_path_patterns": [
-      "(?:^|[\\\\/])\\.env(?:\\.|$)"
+      "(?:^|[\\\\/])\\.env(?:\\.|$)",
+      "(?:^|[\\\\/\\s'\"=])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?=$|[\\s'\";|&(){}])",
+      "(?:^|[\\\\/\\s'\"=])[^\\\\/\\s'\"=]+\\.(?:pem|key|p12|pfx)(?=$|[\\s'\";|&(){}])",
+      "(?:^|[\\\\/\\s'\"=])\\.aws[\\\\/]credentials(?=$|[\\s'\";|&(){}])",
+      "(?:^|[\\\\/\\s'\"=])(?:application_default_credentials|credentials)\\.json(?=$|[\\s'\";|&(){}])"
     ],
     "max_staged_blob_mb": 50,
     "block_force_push": true,
@@ -150,7 +154,8 @@
     "max_subagents_per_l3": null,
     "l2_direct_edit_soft_limit": 0,
     "l2_enforce_mode": "strict",
-    "sniper_max_files": 20
+    "sniper_max_files": 20,
+    "auto_pin_levels": ["l0"]
   },
   "adaptive_topology": {
     "direct_l1_cos_ops": true

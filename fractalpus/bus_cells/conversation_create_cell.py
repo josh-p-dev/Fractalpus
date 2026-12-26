@@ -120,11 +120,17 @@ def _should_auto_pin_level(
     *,
     is_sniper: bool = False,
     ephemeral: bool = False,
+    cwd: str | pathlib.Path | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> bool:
-    """Auto-pin only active L0/L1 non-sniper, non-ephemeral conversations."""
-    if is_sniper or ephemeral:
-        return False
-    return normalize_bus_level(level) in ("l0", "l1")
+    """Auto-pin only active non-sniper, non-ephemeral levels configured in topology.auto_pin_levels."""
+    return org_bus_supervisor._should_auto_pin_level(
+        level,
+        is_sniper=is_sniper,
+        ephemeral=ephemeral,
+        cwd=cwd,
+        cfg=cfg,
+    )
 
 
 def _apply_conversation_pin(
@@ -190,7 +196,7 @@ def create_full_conversation(
     ob._verify_returned_model(conv, model, allow_l0=allow_l0, level=level, cwd=cwd)
     if auto_pin is not None or bool(str(level or "").strip()) or bool(ephemeral):
         pin = bool(auto_pin) if auto_pin is not None else _should_auto_pin_level(
-            level, is_sniper=is_sniper, ephemeral=ephemeral
+            level, is_sniper=is_sniper, ephemeral=ephemeral, cwd=cwd
         )
         cid = str(conv.get("id") or "").strip()
         if cid:

@@ -1,0 +1,63 @@
+/// Canonical error types for the Fractalpus native kernel.
+namespace fractalpus.kernel;
+
+@derive(Eq, Show)
+pub struct PolicyDenied {
+    pub rule_id: str,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct HumanDenied {
+    pub action: str,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct PrivacyViolation {
+    pub path: str,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct CapabilityViolation {
+    pub capability: str,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct TransportError {
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct ProtocolError {
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct ReplayDrift {
+    pub at_seq: u64,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct LedgerError {
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct InboxError {
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct ShiftError {
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct FsAccessError {
+    pub path: str,
+    pub detail: str,
+}

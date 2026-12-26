@@ -1673,45 +1673,104 @@ fn scrub_json_sensitive_kv(input: &str) -> String {
     out
 }
 
-/// Scans a single inline header value starting at `start`, handling:
-/// - bare quoted values (`"..."` / `'...'`),
+/// Returns `true` if byte offset `pos` sits inside an open unescaped quote `q`
+/// opened earlier on the same line (ignoring ASCII apostrophes inside words such
+/// as `don't` when `q == b'\''`).
+fn is_in_open_quote_on_line(input: &str, pos: usize, q: u8) -> bool {
+    let bytes = input.as_bytes();
+    let mut line_start = pos;
+    while line_start > 0 && bytes[line_start - 1] != b'\n' && bytes[line_start - 1] != b'\r' {
+        line_start -= 1;
+    }
+    let mut open = false;
+    let mut k = line_start;
+    while k < pos {
+        if bytes[k] == b'\\' && k + 1 < pos {
+            k += 2;
+            continue;
+        }
+        if bytes[k] == q {
+            if q == b'\''
+                && k > line_start
+                && k + 1 < bytes.len()
+                && bytes[k - 1].is_ascii_alphanumeric()
+                && bytes[k + 1].is_ascii_alphanumeric()
+            {
+                k += 1;
+                continue;
+            }
+            open = !open;
+        }
+        k += 1;
+    }
+    open
+}
+
+/// Returns `true` only when `prefix` is a genuine inline credential assignment
+/// delimiter (e.g. `token=`, `key=`, `password=>`, `api_key:`) and NOT Base64
+/// padding (`dXNlcjpwYXNz=`, `sk-123==`).
+fn is_attached_assignment_prefix(prefix: &str) -> bool {
+    if prefix.ends_with("==") {
+        return false;
+    }
+    let lhs = if let Some(stripped) = prefix.strip_suffix("=>") {
+        stripped
+    } else if let Some(stripped) = prefix.strip_suffix('=') {
+        stripped
+    } else if let Some(stripped) = prefix.strip_suffix(':') {
+        stripped
+    } else {
+        return false;
+    };
+    !lhs.is_empty()
+        && lhs
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && (is_sensitive_key_name(lhs) || lhs.eq_ignore_ascii_case("key"))
+}
+
+/// Scans a single inline header value starting at `start` (for a header starting
+/// at `header_start`), handling:
+/// - bare quoted values (`"..."` / `'...'`) when not closing an outer quote on the line,
 /// - unquoted composed values (stepping cleanly over exact redaction markers via
 ///   [`scan_secret_value_end`]),
-/// - attached quoted assignments/segments such as `token="sk-...tail"` without
-///   consuming an outer closing quote that wraps the whole header (`"X-API-Key: sk-..."`),
+/// - attached quoted assignments such as `token="sk-...tail"` without misclassifying
+///   Base64 `=`/`==` padding before an outer closing quote (`"X-API-Key: abc=", "author": "Alice"`),
 /// - unclosed quotes (redacting at least the immediate token without crossing whitespace).
-fn scan_header_value_end(input: &str, start: usize) -> usize {
+fn scan_header_value_end(input: &str, header_start: usize, start: usize) -> usize {
     let bytes = input.as_bytes();
     let mut j = start;
     while j < bytes.len() {
         if bytes[j] == b'"' || bytes[j] == b'\'' {
-            let attached_prefix =
-                j > start && matches!(bytes[j - 1], b'=' | b':' | b'>');
-            if j == start || attached_prefix {
-                let q = bytes[j];
-                let mut v_end = j + 1;
-                while v_end < bytes.len()
-                    && bytes[v_end] != q
-                    && bytes[v_end] != b'\n'
-                    && bytes[v_end] != b'\r'
-                {
-                    if bytes[v_end] == b'\\' && v_end + 1 < bytes.len() {
-                        v_end += 2;
-                    } else {
-                        v_end += 1;
+            let q = bytes[j];
+            if !is_in_open_quote_on_line(input, header_start, q) {
+                let attached_prefix =
+                    j > start && is_attached_assignment_prefix(&input[start..j]);
+                if j == start || attached_prefix {
+                    let mut v_end = j + 1;
+                    while v_end < bytes.len()
+                        && bytes[v_end] != q
+                        && bytes[v_end] != b'\n'
+                        && bytes[v_end] != b'\r'
+                    {
+                        if bytes[v_end] == b'\\' && v_end + 1 < bytes.len() {
+                            v_end += 2;
+                        } else {
+                            v_end += 1;
+                        }
                     }
+                    if v_end < bytes.len() && bytes[v_end] == q {
+                        j = v_end + 1;
+                        continue;
+                    }
+                    // Unclosed quote: consume at least the token immediately following the quote
+                    // without crossing whitespace into adjacent benign fields.
+                    let fallback_end = scan_secret_value_end(input, j + 1);
+                    if fallback_end > j + 1 {
+                        j = fallback_end;
+                    }
+                    break;
                 }
-                if v_end < bytes.len() && bytes[v_end] == q {
-                    j = v_end + 1;
-                    continue;
-                }
-                // Unclosed quote: consume at least the token immediately following the quote
-                // without crossing whitespace into adjacent benign fields.
-                let fallback_end = scan_secret_value_end(input, j + 1);
-                if fallback_end > j + 1 {
-                    j = fallback_end;
-                }
-                break;
             }
             break;
         }
@@ -1722,6 +1781,27 @@ fn scan_header_value_end(input: &str, start: usize) -> usize {
         j = next;
     }
     j
+}
+
+/// Scans to the end of the current line (`\r`/`\n`), stopping early at a closing
+/// outer double-quote when `header_start` sits inside an open `"` on the line.
+fn scan_fail_closed_header_end(input: &str, header_start: usize, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let in_outer_dquote = is_in_open_quote_on_line(input, header_start, b'"');
+    let mut k = start;
+    while k < bytes.len() && bytes[k] != b'\n' && bytes[k] != b'\r' {
+        if in_outer_dquote {
+            if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                k += 2;
+                continue;
+            }
+            if bytes[k] == b'"' {
+                break;
+            }
+        }
+        k += 1;
+    }
+    k
 }
 
 /// Scrubs inline credential headers:
@@ -1813,7 +1893,9 @@ fn scrub_inline_headers(input: &str) -> String {
                             }
                         }
                         if k < bytes.len() {
-                            let mut val_end = scan_header_value_end(input, k);
+                            let is_proxy_auth = prefix.eq_ignore_ascii_case(b"proxy-authorization")
+                                || prefix.eq_ignore_ascii_case(b"proxy_authorization");
+                            let mut val_end = scan_header_value_end(input, i, k);
                             if val_end > k {
                                 let first_tok = &input[k..val_end];
                                 if first_tok.eq_ignore_ascii_case("bearer")
@@ -1828,17 +1910,43 @@ fn scrub_inline_headers(input: &str) -> String {
                                         }
                                     }
                                     if ws_end > val_end && ws_end < bytes.len() {
-                                        let second_end = scan_header_value_end(input, ws_end);
+                                        let second_end = scan_header_value_end(input, i, ws_end);
                                         if second_end > ws_end {
                                             val_end = second_end;
+                                        } else if is_proxy_auth
+                                            && bytes[ws_end] != b'\n'
+                                            && bytes[ws_end] != b'\r'
+                                            && !(bytes[ws_end] == b'"'
+                                                && is_in_open_quote_on_line(input, i, b'"'))
+                                        {
+                                            val_end =
+                                                scan_fail_closed_header_end(input, i, ws_end);
                                         }
                                     }
+                                } else if is_proxy_auth {
+                                    // Fail closed for unsupported Proxy-Authorization schemes
+                                    // (e.g. `Digest`, `Negotiate`, `NTLM`, custom schemes).
+                                    val_end = scan_fail_closed_header_end(input, i, k);
                                 }
                                 out.push_str(&input[i..i + prefix.len()]);
                                 out.push_str(": [REDACTED]");
                                 i = val_end;
                                 matched = true;
                                 break;
+                            } else if is_proxy_auth
+                                && bytes[k] != b'\n'
+                                && bytes[k] != b'\r'
+                                && !(bytes[k] == b'"'
+                                    && is_in_open_quote_on_line(input, i, b'"'))
+                            {
+                                let fail_end = scan_fail_closed_header_end(input, i, k);
+                                if fail_end > k {
+                                    out.push_str(&input[i..i + prefix.len()]);
+                                    out.push_str(": [REDACTED]");
+                                    i = fail_end;
+                                    matched = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -3481,11 +3589,13 @@ mod tests {
              token=sk-1234567890ab.Q9vd02LpXo password=pre:{api_key_with_specials}:Q9vd02LpXp Bearer {api_key_with_specials}.Q9vd02LpXq \
              X-API-Key: sk-1234567890ab.Q9vd02LpXy X-API-Key: pre:{api_key_with_specials}.Q9vd02LpXz API-Key: sk-1234567890ab.Q9vd02LpX1 X-Auth-Token: sk-1234567890ab.Q9vd02LpX2 \
              X-API-Key: token=\"sk-1234567890ab.Q9vd02LpX8\" X-API-Key: Bearer \"sk-1234567890ab.Q9vd02LpX9\" X-API-Key: Basic \"pre:{api_key_with_specials}.Q9vd02LpX0\" \
+             \"X-API-Key: dXNlcjpwYXNz.Q9vd02LpXb3=\", \"author\": \"Frank\" author=Grace \"note\" \
+             \"Proxy-Authorization: Basic dXNlcjpwYXNz.Q9vd02LpXb4==\", \"author\": \"Heidi\" \
              Proxy-Authorization: Basic sk-1234567890ab.Q9vd02LpX3 author=Dave Proxy-Authorization: Basic pre:{api_key_with_specials}.Q9vd02LpXa1 author=Erin \
              token=pre[REDACTED author=Bob password=\"{api_key_with_specials} Q9vd02LpXr\" \
              {{\"token\": pre:{api_key_with_specials}:Q9vd02LpXs, \"secret\": {api_key_with_specials}.Q9vd02LpXt}} \
              {{\"api_key\":\"Q9vd02LpXd\",\"authorization\":\"Q9vd02LpXe\",\"token\":\"Q9vd02LpXf\"}} \
-             jev_test%2Fsecret%2Bval%3D999 {synthetic_win_path}\nAuthorization: Bearer Q9vd02LpXg\nfoo Authorization%3ABearer%20Q9vd02LpXh\nAuthorization\n:Q9vd02LpXk\nHTTP_AUTHORIZATION: Basic Q9vd02LpXn"
+             jev_test%2Fsecret%2Bval%3D999 {synthetic_win_path}\nAuthorization: Bearer Q9vd02LpXg\nfoo Authorization%3ABearer%20Q9vd02LpXh\nAuthorization\n:Q9vd02LpXk\nHTTP_AUTHORIZATION: Basic Q9vd02LpXn\nProxy-Authorization: Digest username=\"alice\", response=\"Q9vd02LpXb1\"\nauthor=Ivan\nProxy-Authorization: Negotiate Q9vd02LpXb2"
         );
         let (res, receipt) = client.evaluate_with_receipt(&query);
         server.join().unwrap();
@@ -3565,6 +3675,10 @@ mod tests {
             "Q9vd02LpX9",
             "Q9vd02LpX0",
             "Q9vd02LpXa1",
+            "Q9vd02LpXb1",
+            "Q9vd02LpXb2",
+            "Q9vd02LpXb3",
+            "Q9vd02LpXb4",
             "sk-1234567890ab",
             "jev_test%2Fsecret%2Bval%3D999",
             api_key_with_specials,
@@ -3580,6 +3694,9 @@ mod tests {
         assert!(sent_prompt.contains("author=Bob"));
         assert!(sent_prompt.contains("author=Dave"));
         assert!(sent_prompt.contains("author=Erin"));
+        assert!(sent_prompt.contains(r#""X-API-Key: [REDACTED]", "author": "Frank" author=Grace "note""#));
+        assert!(sent_prompt.contains(r#""Proxy-Authorization: [REDACTED]", "author": "Heidi""#));
+        assert!(sent_prompt.contains("author=Ivan"));
         assert!(sent_prompt.contains(r#"{"author":"Alice"}"#));
         assert!(sent_prompt.contains("authKey=[REDACTED]"));
         assert!(sent_prompt.contains(r#"{"authKey":"[REDACTED]"}"#));
@@ -4712,6 +4829,31 @@ mod tests {
         assert!(
             qp_reason.ends_with("END"),
             "IPC quoted/proxy abstention_reason unexpectedly truncated: `{qp_reason}`"
+        );
+
+        // Pass-6 final P1 #1 + P2 #1: Unsupported `Proxy-Authorization` schemes (`Digest`,
+        // `Negotiate`) fail closed to EOL while outer-quoted Base64-padded credentials preserve
+        // subsequent quoted and unquoted benign fields.
+        let padded_and_proxy_schemes_json = "{\"found\":false,\"abstention_reason\":\"\\\"X-API-Key: dXNlcjpwYXNz.Q9vd02LpXb3=\\\", \\\"author\\\": \\\"Frank\\\" author=Grace \\\"Proxy-Authorization: Basic dXNlcjpwYXNz.Q9vd02LpXb4==\\\", \\\"author\\\": \\\"Heidi\\\"\\nProxy-Authorization: Digest username=\\\"alice\\\", response=\\\"Q9vd02LpXb1\\\"\\nauthor=Ivan\\nProxy-Authorization: Negotiate Q9vd02LpXb2\\nEND\"}";
+        let padded_and_proxy = parse_bridge_json_result_with_secrets(
+            &query,
+            padded_and_proxy_schemes_json,
+            &[ipc_api_key],
+        );
+        assert_eq!(padded_and_proxy.status, VisionQueryStatus::Abstained);
+        let pps_reason = padded_and_proxy.abstention_reason.unwrap();
+        for forbidden in ["Q9vd02LpXb1", "Q9vd02LpXb2", "Q9vd02LpXb3", "Q9vd02LpXb4"] {
+            assert!(
+                !pps_reason.contains(forbidden),
+                "IPC padded/proxy-scheme abstention_reason leaked forbidden token: {forbidden} in `{pps_reason}`"
+            );
+        }
+        assert!(pps_reason.contains(r#""X-API-Key: [REDACTED]", "author": "Frank" author=Grace"#));
+        assert!(pps_reason.contains(r#""Proxy-Authorization: [REDACTED]", "author": "Heidi""#));
+        assert!(pps_reason.contains("author=Ivan"));
+        assert!(
+            pps_reason.ends_with("END"),
+            "IPC padded/proxy-scheme abstention_reason unexpectedly truncated: `{pps_reason}`"
         );
 
         // Cross-field unclosed `[REDACTED` boundary preservation + unquoted JSON composed canary.

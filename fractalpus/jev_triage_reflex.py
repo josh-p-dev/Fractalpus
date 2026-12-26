@@ -1442,19 +1442,31 @@ def run_jev_triage_reflex(
             input_sha256 = decision.input_sha256
             response_sha256 = decision.response_sha256
 
-            if effective_receipts.is_file():
-                chain = _jev_receipts.verify_receipt_chain(effective_receipts)
-                receipt_verified = bool(chain.get("ok"))
-                if call_id:
-                    matched_rec = _jev_receipts.find_receipt_by_call_id(
-                        effective_receipts, call_id
-                    )
-                    if isinstance(matched_rec, Mapping) and matched_rec.get("receipt_sha256"):
-                        ledger_sha256 = str(matched_rec["receipt_sha256"])
-                if ledger_sha256 is None and chain.get("head_sha256"):
-                    ledger_sha256 = str(chain["head_sha256"])
+            # A valid chain head may belong to another call. Only the matching,
+            # verified row can attest to this input and response.
+            if (
+                effective_receipts.is_file()
+                and call_id
+                and decision.receipt_emitted is True
+                and re.fullmatch(r"[0-9a-f]{64}", input_sha256 or "")
+                and re.fullmatch(r"[0-9a-f]{64}", response_sha256 or "")
+            ):
+                matched_rec = _jev_receipts.find_receipt_by_call_id(effective_receipts, call_id)
+                if (
+                    isinstance(matched_rec, Mapping)
+                    and matched_rec.get("caller_scope") == "fractalpus.jev.triage_reflex"
+                    and matched_rec.get("input_sha256") == input_sha256
+                    and matched_rec.get("response_sha256") == response_sha256
+                    and matched_rec.get("model") == jev_model
+                    and matched_rec.get("status") == decision.status
+                    and matched_rec.get("cache_hit") is False
+                    and re.fullmatch(r"[0-9a-f]{64}", matched_rec.get("receipt_sha256") or "")
+                    and _jev_receipts.verify_receipt_chain(effective_receipts).get("ok") is True
+                ):
+                    ledger_sha256 = matched_rec["receipt_sha256"]
+                    receipt_verified = True
 
-            if decision.status == "ok" and decision.answer is not None:
+            if receipt_verified and decision.status == "ok" and decision.answer is not None:
                 live_verified = True
                 parsed_tier, parsed_probs, parsed_merge = _extract_risk_and_merge(
                     decision.answer

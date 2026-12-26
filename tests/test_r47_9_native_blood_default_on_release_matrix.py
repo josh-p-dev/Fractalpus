@@ -99,14 +99,24 @@ def _load_workflow_yaml(path: Path) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# PEP 420 namespace package invariant
+# Wave 2 package public exports invariant
 # ---------------------------------------------------------------------------
 
 
-def test_namespace_package_has_no_init_py() -> None:
-    """Wave 1 lanes must not introduce fractalpus/native_cutover/__init__.py."""
-    init_path = REPO_ROOT / "fractalpus" / "native_cutover" / "__init__.py"
-    assert not init_path.exists(), f"Unexpected __init__.py at {init_path}"
+def test_wave2_package_public_exports() -> None:
+    """Wave 2 ([Rev47-9D]) exports the unified native_cutover public API."""
+    import fractalpus.native_cutover as native_cutover
+
+    for name in (
+        "NativeCutoverManager",
+        "OracleCutoverGate",
+        "NativeBinaryInstaller",
+        "NativeCircuitBreaker",
+        "build_release_manifest",
+        "verify_manifest_directory",
+        "check_host_abi_preflight",
+    ):
+        assert hasattr(native_cutover, name), f"Missing public export: {name}"
 
 
 # ---------------------------------------------------------------------------

@@ -1630,6 +1630,8 @@ def build_action_time_capability_index(
     )
     if not skip_untracked_ops_smartscripts and smartscripts_dir.is_dir():
         for entry in sorted(smartscripts_dir.iterdir(), key=lambda p: p.name):
+            if entry.name == "capability_index.json":
+                continue  # Compiler metadata, never an executable SmartScript.
             if entry.is_file() and entry.suffix == ".json" and not entry.name.startswith("."):
                 # Flat SmartScript JSON promoted by session_end_octopus_hook.
                 doc = _read_json_safe(entry)
@@ -1932,8 +1934,9 @@ def build_action_time_capability_index(
                 candidates.append(
                     _score_capability(cmd_id, "cli", "available", f"{entry.stem} {head}", ctx_tokens, ctx_blob)
                 )
+        # Availability adjusts the ordering of matches but cannot create one.
         ranked_capabilities = sorted(
-            candidates,
+            (item for item in candidates if item["match_reasons"]),
             key=lambda item: (-item["relevance_score"], item["capability_id"]),
         )
 
@@ -1952,8 +1955,8 @@ def build_action_time_capability_index(
                 "status": "enabled",
             }
         )
-    if ranked_capabilities:
-        for item in ranked_capabilities[: max(0, max_hints)]:
+    if ctx_blob.strip():
+        for item in ranked_capabilities[: max(0, max_hints - len(hints))]:
             kind = item["kind"]
             cid = item["capability_id"]
             invoke_hint = (

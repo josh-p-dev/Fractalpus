@@ -68,6 +68,8 @@ def test_mcp_workspace_resolution_from_fake_plugin_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import io
+
     from fractalpus.mcp_server.server import MCPServer
     from fractalpus.mcp_server.tools import MCPToolError, call_tool, list_tools
 
@@ -116,29 +118,43 @@ def test_mcp_workspace_resolution_from_fake_plugin_dir(
     assert init_resp is not None and init_resp["result"]["serverInfo"]["name"] == "fractalpus"
     assert srv.repo_root.resolve() == other.resolve()
 
-    # 5. Outbound roots/list response updates workspace dynamically.
-    req = srv.build_roots_list_request()
-    assert req["method"] == "roots/list"
-    srv.handle_message(
-        {
-            "jsonrpc": "2.0",
-            "id": req["id"],
-            "result": {"roots": [{"uri": consumer.as_uri(), "name": consumer.name}]},
-        }
-    )
-    assert srv.repo_root.resolve() == consumer.resolve()
+    # 5. A roots-capable client connects without a rootUri or change event.
+    monkeypatch.delenv("FRACTALPUS_WORKSPACE_ROOT")
+    srv = MCPServer()
 
-    call_resp = srv.handle_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "fractalpus_memory_query", "arguments": {"query": "UNIQUE_CONSUMER_REPO"}},
-        }
-    )
-    assert call_resp is not None and call_resp["result"]["isError"] is False
+    def exchange(*messages: dict[str, Any]) -> dict[str, Any]:
+        wire = "".join(json.dumps({"jsonrpc": "2.0", **message}) + "\n" for message in messages)
+        incoming = io.BytesIO(wire.encode())
+        outgoing = io.BytesIO()
+        assert srv.serve_stdio(incoming, outgoing) == 0
+        return json.loads(outgoing.getvalue())
+
+    init = exchange({"id": 10, "method": "initialize", "params": {"capabilities": {"roots": {}}}})
+    assert init["id"] == 10 and "result" in init
+    req = exchange({"method": "notifications/initialized"})
+    assert req["method"] == "roots/list"
+    waiting = exchange({"id": 11, "method": "tools/call", "params": {"name": "fractalpus_status"}})
+    assert waiting["result"]["isError"] is True
+    assert "pending" in waiting["result"]["content"][0]["text"]
+    assert not (plugin_dir / ".ops" / "capability_ledger.jsonl").exists()
+    reply = {"id": req["id"], "result": {"roots": [{"uri": consumer.as_uri()}]}}
+    query = {
+        "id": 12,
+        "method": "tools/call",
+        "params": {"name": "fractalpus_memory_query", "arguments": {"query": "UNIQUE_CONSUMER_REPO"}},
+    }
+    call_resp = exchange(reply, query)
+    assert srv.repo_root == consumer.resolve()
+    assert call_resp["id"] == 12 and call_resp["result"]["isError"] is False
     payload = json.loads(call_resp["result"]["content"][0]["text"])
     assert Path(payload["ops_dir"]).resolve() == (consumer / ".ops").resolve()
+
+    refresh = exchange({"method": "notifications/roots/list_changed"})
+    assert refresh["method"] == "roots/list"
+    failure = {"id": refresh["id"], "error": {"code": -32603, "message": "roots unavailable"}}
+    rejected = exchange(failure, {**query, "id": 13})
+    assert rejected["result"]["isError"] is True
+    assert srv.repo_root is None
 
     # 6. notifications/roots/list_changed marks roots dirty and supports inline update.
     notif_resp = srv.handle_message(
@@ -159,6 +175,28 @@ def test_mcp_workspace_resolution_from_fake_plugin_dir(
     )
     assert fed_res["action"] == "register"
     assert fed_res["node"]["repo_id"] == "ext_demo"
+
+
+def test_workspace_overrides_stay_within_advertised_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fractalpus.mcp_server.tools import MCPToolError, call_tool, resolve_workspace_root
+
+    first = _make_consumer_repo(tmp_path, "first")
+    second = _make_consumer_repo(tmp_path, "second")
+    child = _make_consumer_repo(first, "child")
+    for escape in ("..", str(second), str(child / ".." / "..")):
+        with pytest.raises(MCPToolError, match="escapes"):
+            call_tool("fractalpus_status", {"repo_root": escape}, client_roots=[first])
+    assert resolve_workspace_root(arg_repo_root="child", client_roots=[first]) == child
+    assert resolve_workspace_root(arg_repo_root=second, client_roots=[first, second]) == second
+    # Keep discovery inside the fixture even when pytest's basetemp is inside a Git checkout.
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    for plugin in (_make_fake_plugin_dir(tmp_path), tmp_path / "wheel" / "_plugin_root"):
+        plugin.mkdir(parents=True, exist_ok=True)
+        env = {"FRACTALPUS_WORKSPACE_ROOT": str(first)}
+        assert resolve_workspace_root(client_roots=[plugin], env=env, cwd=plugin) == first
+        assert resolve_workspace_root(client_roots=[plugin], explicit_server_root=second, env=env) == second
+        with pytest.raises(MCPToolError, match="No workspace"):
+            resolve_workspace_root(client_roots=[plugin], cwd=plugin, env={})
 
 
 def test_mcp_null_work_falsification_probe_ledger(tmp_path: Path) -> None:
@@ -202,6 +240,71 @@ def test_mcp_null_work_falsification_probe_ledger(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 2. Curated Unified Octopus MCP Surface
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tasks", [
+    [], [{}], [None], [{"files": None}], [{"files": []}], [{"files": [" "]}],
+    [{"files": ["src/*.py"]}, {}], [{"files": ["src/*.py"]}, {"files": ["src/x.py"]}],
+])
+def test_wave_compile_rejects_invalid_ownership(tmp_path: Path, tasks: list[Any]) -> None:
+    from fractalpus.mcp_server.tools import call_tool
+
+    repo = _make_consumer_repo(tmp_path)
+    ledger = repo / ".ops" / "capability_ledger.jsonl"
+    result = call_tool("wave_compile", {"mode": "plan", "tasks": tasks}, repo_root=repo)
+    assert result["ok"] is False and result["disjoint"] is False
+    assert result["effective"] == 0
+    assert [(row["stage"], row["detail"]["effective"]) for row in _read_jsonl(ledger)] == [
+        ("invoked", False)
+    ]
+
+    valid = call_tool("wave_compile", {"tasks": [{"files": ["src/*.py"]}]}, repo_root=repo)
+    assert valid["disjoint"] is True and valid["effective"] == 1
+    assert [row["stage"] for row in _read_jsonl(ledger)] == ["invoked", "invoked", "effective"]
+
+
+def test_unavailable_organ_is_mcp_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fractalpus.mcp_server.server import MCPServer
+
+    for module in ("fractalpus.epistemic_tablets", "fractalpus.epistemic.tablets"):
+        monkeypatch.setitem(sys.modules, module, None)
+    server = MCPServer(repo_root=_make_consumer_repo(tmp_path))
+    response = server.handle_message({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "epistemic_tablets", "arguments": {}},
+    })
+    assert response is not None
+    result = response["result"]
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["ok"] is False and payload["available"] is False
+    assert result["isError"] is True
+
+
+def test_optional_organ_internal_type_error_runs_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from fractalpus.mcp_server.tools import call_tool
+
+    repo = _make_consumer_repo(tmp_path)
+    calls = []
+
+    def run_report(repo_root: Path, limit: int = 0) -> None:
+        calls.append((repo_root, limit))
+        raise TypeError("internal report failure")
+
+    organ = SimpleNamespace(run_report=run_report)
+    monkeypatch.setitem(sys.modules, "fractalpus.epistemic_tablets", organ)
+    args = {"params": {"limit": 3}}
+    result = call_tool("epistemic_tablets", args, repo_root=repo)
+    assert result["error"] == "TypeError: internal report failure"
+    assert result["effective"] == 0 and calls == [(repo, 3)]
+
+    def positional_report(root: Path, /, limit: int) -> dict[str, Any]:
+        return {"ok": True, "workspace": str(root), "limit": limit}
+
+    organ.run_report = positional_report
+    result = call_tool("epistemic_tablets", args, repo_root=repo)
+    assert result["workspace"] == str(repo) and result["limit"] == 3
 
 
 def test_unified_octopus_mcp_surface_curated_and_fail_closed(tmp_path: Path) -> None:
@@ -263,9 +366,13 @@ def test_unified_octopus_mcp_surface_curated_and_fail_closed(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
-def test_capability_discovery_stopword_free_and_five_classes(tmp_path: Path) -> None:
+def test_capability_discovery_stopword_free_and_five_classes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from fractalpus.capability_discovery import _tokenize_context, build_action_time_capability_index
 
+    monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
+    monkeypatch.delenv("FRACTALPUS_USER_CONFIG", raising=False)
     assert "of" not in _tokenize_context("chief_of_staff of the org")
     assert "and" not in _tokenize_context("builder and skeptic vs verifier")
     assert "chief" in _tokenize_context("chief_of_staff")
@@ -298,9 +405,54 @@ def test_capability_discovery_stopword_free_and_five_classes(tmp_path: Path) -> 
     idx = build_action_time_capability_index(
         repo, task_context="demo_script kernel_fast fractalpus_status demo_scan builder"
     )
-    kinds_present = {item["kind"] for item in idx["ranked_capabilities"]}
-    for required_kind in ("smartscript", "blood", "mcp_tool", "cli", "role"):
-        assert required_kind in kinds_present, f"Missing capability class {required_kind}; got {kinds_present}"
+    ranked = idx["ranked_capabilities"]
+    assert {
+        ("smartscript", "demo_script"),
+        ("blood", "blood:kernel_fast"),
+        ("mcp_tool", "fractalpus_status"),
+        ("cli", "demo_scan"),
+        ("role", "builder"),
+    } <= {(row["kind"], row["capability_id"]) for row in ranked}
+    assert all(row["match_reasons"] for row in ranked)
+
+    # Exact ID outranks a shared ID token, which outranks description alone.
+    (role_dir / "demo_helper.md").write_text("Handles maintenance.", encoding="utf-8")
+    (role_dir / "assistant.md").write_text("Handles demo requests.", encoding="utf-8")
+    scan = build_action_time_capability_index(repo, task_context="demo_scan")
+    assert scan["ranked_capabilities"][0]["capability_id"] == "demo_scan"
+    roles = [row["capability_id"] for row in scan["ranked_capabilities"] if row["kind"] == "role"]
+    assert roles == ["demo_helper", "assistant"]
+    assert scan["hints"][0]["id"] == "demo_scan"
+
+    assert build_action_time_capability_index(repo)["hints"][0]["id"] == "demo_script"
+    miss = build_action_time_capability_index(repo, task_context="zxzzqvvq")
+    assert miss["ranked_capabilities"] == []
+    assert miss["hints"] == []
+    assert miss["prompt_block"] == ""
+
+
+@pytest.mark.parametrize("limit", [0, 1, 6])
+def test_ranker_hints_share_budget_with_peer_reviewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    from fractalpus import capability_discovery
+
+    repo = _make_consumer_repo(tmp_path)
+    config = {
+        "peer_reviewers": {"auto_leverage_when_enabled": True, "codex": {"enabled": True}},
+        "capabilities": {f"zebra_{i}": True for i in range(8)},
+    }
+    (repo / "fractalpus.config.json").write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
+    monkeypatch.delenv("FRACTALPUS_USER_CONFIG", raising=False)
+    monkeypatch.setattr(
+        capability_discovery, "detect_peer_reviewers", lambda cwd: {"codex": {"available": True}}
+    )
+    idx = capability_discovery.build_action_time_capability_index(repo, task_context="zebra", max_hints=limit)
+    matches = sorted(config["capabilities"])
+    assert [row["capability_id"] for row in idx["ranked_capabilities"]] == matches
+    expected = ["peer_reviewer:codex", *matches]
+    assert [hint["id"] for hint in idx["hints"]] == expected[:limit]
 
 
 # ---------------------------------------------------------------------------
@@ -343,9 +495,42 @@ def test_vitals_compounding_hooks_dispatcher_aware(tmp_path: Path) -> None:
     assert "symbol_guard_hook.py" in real_res["wired_hooks"]
     assert "dogfood_telemetry_hook.py" in real_res["wired_hooks"]
     assert "pcp_recovery_hook.py" in real_res["wired_hooks"]
+    assert "wire_lexicon_guard.py" not in real_res["discovered_hooks"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_vitals_astra_requires_fresh_evidence_and_enabled_provider(tmp_path: Path, enabled: bool) -> None:
+    from datetime import datetime, timezone
+
+    from fractalpus.vitals.checks_astra import inspect_astra_coverage
+
+    repo = _make_consumer_repo(tmp_path)
+    ops = repo / ".ops"
+    (ops / "fractalpus.json").write_text(
+        json.dumps({"models": {"peer_sniper_enabled": False}, "peer_reviewers": {"codex": {"enabled": enabled}}}),
+        encoding="utf-8",
+    )
+    ledger = ops / "capability_ledger.jsonl"
+    with ledger.open("w", encoding="utf-8") as fh:
+        for timestamp in ("2000-01-01T00:00:00Z", None, "invalid", "2999-01-01T00:00:00Z"):
+            for stage in ("invoked", "effective"):
+                fh.write(json.dumps({"capability_id": "peer_reviewer:codex", "stage": stage, "ts_utc": timestamp}) + "\n")
+    stale, _ = inspect_astra_coverage(repo, ops)
+    assert stale["status"] == ("no_opportunity" if enabled else "disabled")
+    assert stale["invoked_count"] == stale["effective_count"] == stale["receipt_count"] == 0
+
+    with ledger.open("a", encoding="utf-8") as fh:
+        for stage in ("invoked", "effective"):
+            event = {"capability_id": "peer_reviewer:codex", "stage": stage, "ts_utc": datetime.now(timezone.utc).isoformat()}
+            fh.write(json.dumps(event) + "\n")
+    fresh, _ = inspect_astra_coverage(repo, ops)
+    assert fresh["invoked_count"] == fresh["effective_count"] == 1
+    assert fresh["status"] == ("ok" if enabled else "disabled")
 
 
 def test_vitals_astra_coverage_honest_live_inspection(tmp_path: Path) -> None:
+    import time
+
     from fractalpus.vitals.checks_astra import inspect_astra_coverage
     from fractalpus.vitals.runner import run_vitals
 
@@ -370,7 +555,7 @@ def test_vitals_astra_coverage_honest_live_inspection(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (ops / "capability_ledger.jsonl").write_text(
-        json.dumps({"capability_id": "peer_reviewer:codex", "stage": "invoked", "state": "invoked"}) + "\n",
+        json.dumps({"capability_id": "peer_reviewer:codex", "stage": "invoked", "ts": time.time()}) + "\n",
         encoding="utf-8",
     )
     chk_inv, _ = inspect_astra_coverage(repo, ops, active_gear="cruise")
@@ -380,7 +565,7 @@ def test_vitals_astra_coverage_honest_live_inspection(tmp_path: Path) -> None:
 
     # 3. With effective ledger row -> ok
     with (ops / "capability_ledger.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"capability_id": "peer_reviewer:codex", "stage": "effective", "state": "effective"}) + "\n")
+        fh.write(json.dumps({"capability_id": "peer_reviewer:codex", "stage": "effective", "ts": time.time()}) + "\n")
     chk_ok, _ = inspect_astra_coverage(repo, ops, active_gear="cruise")
     assert chk_ok["status"] == "ok"
     assert chk_ok["effective_count"] == 1
@@ -389,6 +574,47 @@ def test_vitals_astra_coverage_honest_live_inspection(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 5. Honest Ledger Accounting (Stop Hook & Astra Portable Dispatcher)
 # ---------------------------------------------------------------------------
+
+
+def test_session_end_hook_scopes_shared_history_under_isolated_python(tmp_path: Path) -> None:
+    repo = _make_consumer_repo(tmp_path, "shared_history")
+    ops = repo / ".ops"
+    hook = REPO_ROOT / "hooks" / "session_end_octopus_hook.py"
+
+    def stop(payload: dict[str, Any]) -> dict[str, Any]:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", str(hook)],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            cwd=repo,
+            env={**os.environ, "FRACTALPUS_OPS_DIR": str(ops)},
+            timeout=5,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    for name in ("trajectory.jsonl", "tool_trajectory.jsonl"):
+        rows = [
+            {"session_id": "old", "conversation_id": "shared", "command": "pytest -q", "stderr": "old error"},
+            {"command": "git status", "error": "unattributed"},
+            {"conversationId": "other", "command": "git diff", "error": "other error"},
+        ]
+        (ops / name).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    assert stop({}) == {}
+    assert not (ops / "capability_ledger.jsonl").exists()
+    for identity in ({"sessionId": "new", "conversationId": "shared"}, {}):
+        result = stop({"hook_event_name": "Stop", "cwd": str(repo), **identity})
+        assert result["effective"] == result["scars_harvested"] == 0
+    assert [row["stage"] for row in _read_jsonl(ops / "capability_ledger.jsonl")] == ["invoked", "invoked"]
+    assert not _read_jsonl(ops / "graveyard.jsonl")
+    assert not _read_jsonl(ops / "octopus_promotions.jsonl")
+
+    for identity, expected in [({"sessionId": "old"}, "old error"), ({"conversation_id": "other"}, "other error")]:
+        result = stop({"hook_event_name": "Stop", "cwd": str(repo), **identity})
+        assert result["scars_harvested"] == result["tier_a_promoted"] == 1
+        assert _read_jsonl(ops / "graveyard.jsonl")[-1]["summary"] == expected
 
 
 def test_session_end_hook_noop_vs_productive_under_isolated_python(tmp_path: Path) -> None:
@@ -403,7 +629,7 @@ def test_session_end_hook_noop_vs_productive_under_isolated_python(tmp_path: Pat
     # Null-Work Falsification Probe: empty/no-op session MUST record effective == 0.
     noop_payload = json.dumps({"hook_event_name": "Stop", "cwd": str(repo)})
     proc_noop = subprocess.run(
-        [sys.executable, "-I", str(hook_path)],
+        [sys.executable, "-I", "-S", "-B", str(hook_path)],
         input=noop_payload.encode("utf-8"),
         capture_output=True,
         cwd=str(repo),
@@ -430,7 +656,7 @@ def test_session_end_hook_noop_vs_productive_under_isolated_python(tmp_path: Pat
         }
     )
     proc_prod = subprocess.run(
-        [sys.executable, "-I", str(hook_path)],
+        [sys.executable, "-I", "-S", "-B", str(hook_path)],
         input=prod_payload.encode("utf-8"),
         capture_output=True,
         cwd=str(repo),
@@ -448,50 +674,59 @@ def test_session_end_hook_noop_vs_productive_under_isolated_python(tmp_path: Pat
     assert rows_all[-1]["effective"] >= 1
 
 
-def test_invoke_astra_portable_honest_ledger_emission(tmp_path: Path) -> None:
-    repo = _make_consumer_repo(tmp_path, "astra_ledger_repo")
-    ops = repo / ".ops"
-    ledger = ops / "capability_ledger.jsonl"
+@pytest.mark.parametrize("outcome", ["skip", "missing", "empty", "failed", "success"])
+def test_invoke_astra_portable_honest_ledger_emission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    from types import SimpleNamespace
 
+    from fractalpus.octopus_ledger.emitter import summarize_ledger
+
+    repo = _make_consumer_repo(tmp_path, "astra_ledger_repo")
+    ledger = repo / ".ops" / "capability_ledger.jsonl"
+    report = repo / "report.md"
     mod = _load_script(REPO_ROOT / "scripts" / "invoke_astra_portable.py", "_test_invoke_astra_portable")
 
-    # 1. Skipped / dry-run -> execution_mode=dry_run, effective == 0
-    skipped = mod.PortableAstraReceipt(
-        mode="audit", model="gpt-6.3-astra", effort="skip", codex_exe="", cwd=str(repo),
-        exit_code=0, elapsed_s=0.05, session_id="s-skip", output_path=None,
-        output_bytes=0, output_sha256=None, log_path=None, argv=[], skipped=True,
-    )
-    mod._record_astra_capability_ledger(skipped)
+    # Substitute a local child for the external reviewer. Keep argument parsing,
+    # staged output, receipt creation, ledger writing and rollup in production.
+    child = """
+import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+if sys.argv[1] != 'empty':
+    out.write_bytes(b'review complete')
+print('session id: abc-123')
+sys.exit(3 if sys.argv[1] == 'failed' else 0)
+"""
+    popen = subprocess.Popen
 
-    # 2. Failed / missing binary -> invoked with effective == 0
-    failed = mod.PortableAstraReceipt(
-        mode="audit", model="gpt-6.3-astra", effort="high", codex_exe="", cwd=str(repo),
-        exit_code=1, elapsed_s=0.1, session_id="s-fail", output_path=None,
-        output_bytes=0, output_sha256=None, log_path=None, argv=[], error="codex_not_found",
-    )
-    mod._record_astra_capability_ledger(failed)
+    def launch_reviewer(cmd, **kwargs):
+        return popen([sys.executable, "-I", "-S", "-B", "-c", child, outcome, *cmd[1:]], **kwargs)
 
-    # 3. Exit 0 but empty output -> invoked with effective == 0
-    empty_ok = mod.PortableAstraReceipt(
-        mode="audit", model="gpt-6.3-astra", effort="high", codex_exe="codex", cwd=str(repo),
-        exit_code=0, elapsed_s=1.0, session_id="s-empty", output_path=None,
-        output_bytes=0, output_sha256=None, log_path=None, argv=[],
-    )
-    mod._record_astra_capability_ledger(empty_ok)
+    monkeypatch.setattr(mod.subprocess, "Popen", launch_reviewer)
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=iter([10.0, 11.0]).__next__))
+    exe = str(repo / "missing") if outcome == "missing" else sys.executable
+    args = [
+        "--cwd", str(repo), "--policy-root", str(repo), "--codex-exe", exe,
+        "--prompt", "Review this change", "--effort", "high", "--pass-index", "2",
+        "--output", str(report),
+    ]
+    if outcome == "skip":
+        args.append("--deterministic-green")
+    status = mod.main(args)
+    assert status == {"skip": 0, "missing": 1, "failed": 3, "empty": 1, "success": 0}[outcome]
+    rows = _read_jsonl(ledger)
+    summary = summarize_ledger(ledger_path=ledger)
+    if outcome != "success":
+        assert [row["stage"] for row in rows] == ["invoked"]
+        assert rows[0]["effective"] == 0
+        assert rows[0]["invoked"] == int(outcome != "skip")
+        assert rows[0]["detail"]["execution_mode"] == ("dry_run" if outcome == "skip" else "live")
+        assert summary["totals"]["effective"] == 0
+        return
 
-    rows_pre = _read_jsonl(ledger)
-    assert all(r["stage"] != "effective" for r in rows_pre)
-    assert all(r["effective"] == 0 for r in rows_pre)
-
-    # 4. Real verified run -> emits invoked + effective
-    real_ok = mod.PortableAstraReceipt(
-        mode="audit", model="gpt-6.3-astra", effort="high", codex_exe="codex", cwd=str(repo),
-        exit_code=0, elapsed_s=2.5, session_id="s-real", output_path=str(repo / "out.md"),
-        output_bytes=512, output_sha256="a" * 64, log_path=None, argv=[],
-    )
-    mod._record_astra_capability_ledger(real_ok)
-
-    rows_post = _read_jsonl(ledger)
-    eff_rows = [r for r in rows_post if r["capability_id"] == "peer_reviewer:codex" and r["stage"] == "effective"]
-    assert len(eff_rows) == 1
-    assert eff_rows[0]["execution_id"] == "astra_s-real"
+    assert report.read_bytes() == b"review complete"
+    assert [row["stage"] for row in rows] == ["invoked", "effective"]
+    assert rows[1]["execution_id"] == "astra_abc-123"
+    assert summary["totals"]["effective"] == 1
+    assert summary["totals"]["latency_ms"] == 1000
+    assert summary["by_organ"]["peer_reviewer:codex"]["latency_ms"] == 1000

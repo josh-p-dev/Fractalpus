@@ -409,7 +409,8 @@ def test_quorum_rpc_denies_self_approval_and_does_not_echo_credentials(
     envelope, result = _rpc_call_tool(
         registered_mcp_server, "octopus_quorum_decide", {"proposal": proposal, "votes": votes},
     )
-    assert envelope["isError"] is False
+    assert envelope["isError"] is True
+    assert result["ok"] is False
     assert result["approved"] is False
     assert result["quorum_result"]["outcome"] == "ESCALATE"
     assert mesh_status(tmp_path)["total_effective"] == 0
@@ -464,7 +465,7 @@ def test_byzantine_quorum_consensus_and_fail_closed_rejections(
         {"proposal": {**proposal, "proposal_id": "mesh-e2e-q-dup"}, "votes": dup_votes},
         req_id=31,
     )
-    assert env_dup["isError"] is False
+    assert env_dup["isError"] is True
     assert dup_payload["ok"] is False
     assert dup_payload["approved"] is False
     assert dup_payload["outcome_label"] == "UNSOUND"
@@ -579,7 +580,7 @@ def test_octopus_arena_eval_via_mcp(
         {"eval_spec": eval_spec},
         req_id=50,
     )
-    assert env["isError"] is False
+    assert env["isError"] is True
     assert payload["ok"] is False
     assert payload["outcome_label"] == "UNSOUND"
     assert payload["arena_v2_result"]["evalue_gate_v2"]["decision"] == "CONTINUE"
@@ -794,7 +795,7 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
         {"eval_spec": _build_arena_eval_spec(tmp_path / "arena_all22")},
         req_id=83,
     )
-    assert env_a["isError"] is False and res_a["ok"] is False
+    assert env_a["isError"] is True and res_a["ok"] is False
     assert res_a["arena_v2_result"]["eval_firewall"]["verdict"] == "REJECT"
     assert res_a["research_swarm_result"]["mode"] == "headroom_only"
 
@@ -849,11 +850,21 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
 
     # Verify raw .ops/capability_ledger.jsonl directly for ALL 22 wired organs
     ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    effective_tools = set()
     for line in ledger_path.read_text(encoding="utf-8").splitlines():
         row = json.loads(line)
-        if row["stage"] == "effective":
+        if row["stage"] != "effective":
+            continue
+        if row.get("kind") == "mcp_tool":
+            assert row["provenance"] == "live_execution"
+            assert row["detail"]["effective"] is True
+            assert row["organ_id"] == "mcp:" + row["detail"]["tool"]
+            effective_tools.add(row["detail"]["tool"])
+        else:
             assert row["provenance"]["outcome_label"] == "SOUND"
             assert row["provenance"]["evidence"]
+    assert "octopus_quorum_decide" in effective_tools
+    assert "octopus_arena_eval" not in effective_tools
     counts = _parse_ledger_stage_counts(tmp_path)
     for organ in EXPECTED_22_WIRED_ORGANS:
         assert organ in counts, f"Organ {organ!r} missing from capability_ledger.jsonl"

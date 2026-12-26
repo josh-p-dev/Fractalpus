@@ -24,9 +24,13 @@ from fractalpus.vitals.common import (
     _VALID_ASTRA_VERDICTS,
     _VALID_DONE_AUDIT_STATUSES,
     _VALID_PORTABLE_ASTRA_MODES,
+    _parse_any_ts,
     _read_json_object,
     _read_jsonl_objects,
 )
+
+_ASTRA_MAX_AGE_S = 86400.0
+
 
 def _is_portable_astra_receipt_obj(data: Mapping[str, Any]) -> bool:
     """Return True when ``data`` matches a successful ``invoke_astra_portable.py`` receipt."""
@@ -178,7 +182,7 @@ def _count_astra_receipts(
     ops_dir: Path,
     *,
     now_ts: float | None = None,
-    max_age_s: float = 86400.0,
+    max_age_s: float = _ASTRA_MAX_AGE_S,
     extra_dirs: Sequence[Path | str] | None = None,
 ) -> int:
     """Count validated, recent local Astra audit receipts across ``.ops``, nested ``.ops/runs``, ``extra_dirs``, and sibling ``*-ops/runs``."""
@@ -442,15 +446,20 @@ def _check_astra_coverage(
 
 
 def _read_astra_ledger_counts(ops_dir: Path) -> tuple[int, int]:
-    """Count honest ``invoked`` and ``effective`` rows for ``peer_reviewer:codex``."""
+    """Count Astra events in the same 24-hour window as standalone receipts."""
     ledger_path = ops_dir / "capability_ledger.jsonl"
     if not ledger_path.is_file():
         return 0, 0
     invoked = 0
     effective = 0
+    now = time.time()
     for rec in _read_jsonl_objects(ledger_path):
         cap = str(rec.get("capability_id") or rec.get("organ_id") or "").strip().lower()
         if cap not in {"peer_reviewer:codex", "astra_sniper", "invoke_astra_portable"}:
+            continue
+        # A shared ledger's mtime says nothing about the age of individual rows.
+        timestamp = _parse_any_ts(next((rec[k] for k in _RECEIPT_TS_FIELDS if rec.get(k) is not None), None))
+        if timestamp is None or not 0 <= now - timestamp <= _ASTRA_MAX_AGE_S:
             continue
         detail = rec.get("detail") if isinstance(rec.get("detail"), Mapping) else {}
         if (
@@ -540,7 +549,7 @@ def inspect_astra_coverage(
     )
     ephemeral_worktree = _is_ephemeral_worktree(repo_root, ops_dir)
 
-    if not any_enabled and receipt_count == 0 and invoked_count == 0:
+    if not any_enabled:
         return (
             {
                 "status": "disabled",

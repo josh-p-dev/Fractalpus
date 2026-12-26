@@ -15,6 +15,7 @@ from typing import Any, BinaryIO, TextIO
 
 from .tools import (
     MCPToolError,
+    _is_plugin_install_dir,
     call_tool,
     list_tools,
     parse_root_uri_or_path,
@@ -70,12 +71,23 @@ class MCPServer:
         self._client_roots: list[Path] = []
         self._client_supports_roots: bool = False
         self._roots_dirty: bool = False
+        self._roots_failed = False
         self._next_request_id: int = 1
         self._pending_roots_req_id: int | None = None
-        self.repo_root = resolve_workspace_root(explicit_server_root=self._explicit_repo_root)
+        self.repo_root = self._current_workspace()
         self.server_name = server_name
         self.protocol_version = protocol_version
         self.initialized = False
+
+    def _current_workspace(self) -> Path | None:
+        # A plugin-launched server can start before a client supplies a workspace.
+        try:
+            return resolve_workspace_root(
+                client_roots=self._client_roots,
+                explicit_server_root=self._explicit_repo_root,
+            )
+        except MCPToolError:
+            return None
 
     def _update_client_roots(self, raw_roots: Any) -> list[Path]:
         """Parse and store valid MCP client roots from ``roots/list`` or ``initialize``."""
@@ -88,14 +100,13 @@ class MCPServer:
                 elif isinstance(entry, (str, Path)):
                     raw_val = entry
                 resolved = parse_root_uri_or_path(raw_val)
-                if resolved is not None and resolved not in parsed:
+                if resolved is not None and not _is_plugin_install_dir(resolved) and resolved not in parsed:
                     parsed.append(resolved)
         self._client_roots = parsed
+        self._roots_failed = False
         self._roots_dirty = False
-        self.repo_root = resolve_workspace_root(
-            client_roots=self._client_roots,
-            explicit_server_root=self._explicit_repo_root,
-        )
+        self._pending_roots_req_id = None
+        self.repo_root = self._current_workspace()
         return list(self._client_roots)
 
     def _extract_initialize_roots(self, params: Any) -> list[str]:
@@ -144,10 +155,17 @@ class MCPServer:
         # Handle client response to an outbound `roots/list` request.
         if "method" not in payload and "id" in payload:
             res = payload.get("result")
-            if isinstance(res, dict) and isinstance(res.get("roots"), list):
-                if self._pending_roots_req_id is None or payload.get("id") == self._pending_roots_req_id:
+            if self._pending_roots_req_id is not None and payload["id"] == self._pending_roots_req_id:
+                # A failed refresh must not keep a previously advertised workspace.
+                roots = res.get("roots") if isinstance(res, dict) else None
+                if isinstance(roots, list):
+                    self._update_client_roots(roots)
+                else:
+                    self._client_roots.clear()
+                    self.repo_root = None
                     self._pending_roots_req_id = None
-                    self._update_client_roots(res["roots"])
+                    self._roots_dirty = False
+                    self._roots_failed = True
             return None
 
         req_id = payload.get("id")
@@ -160,10 +178,14 @@ class MCPServer:
         # Notifications have no 'id' key -> silent ack (no response).
         is_notification = "id" not in payload
         if method == "notifications/initialized":
+            if not self.initialized and self._client_supports_roots:
+                self._roots_dirty = True
             self.initialized = True
             return None if is_notification else _result_response(req_id, {})
 
         if method == "notifications/roots/list_changed":
+            # Supersede any outstanding request, whose response may now be stale.
+            self._pending_roots_req_id = None
             self._roots_dirty = True
             if isinstance(params, dict) and isinstance(params.get("roots"), list):
                 self._update_client_roots(params["roots"])
@@ -192,16 +214,7 @@ class MCPServer:
             # Support both inspecting current resolved roots and clients pushing roots.
             if isinstance(params, dict) and isinstance(params.get("roots"), list):
                 self._update_client_roots(params["roots"])
-            roots_out = (
-                self._client_roots
-                if self._client_roots
-                else [
-                    resolve_workspace_root(
-                        client_roots=self._client_roots,
-                        explicit_server_root=self._explicit_repo_root,
-                    )
-                ]
-            )
+            roots_out = self._client_roots or ([self.repo_root] if self.repo_root else [])
             return _result_response(
                 req_id,
                 {"roots": [{"uri": p.as_uri(), "name": p.name} for p in roots_out]},
@@ -223,11 +236,13 @@ class MCPServer:
             if tool_args is not None and not isinstance(tool_args, dict):
                 return _error_response(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'arguments' must be an object.")
             try:
-                effective_root = resolve_workspace_root(
-                    client_roots=self._client_roots,
-                    explicit_server_root=self._explicit_repo_root,
-                )
-                self.repo_root = effective_root
+                if self._roots_failed:
+                    raise MCPToolError("Workspace roots unavailable. Refresh client roots before retrying.")
+                if self._client_supports_roots and (
+                    not self.initialized or self._roots_dirty or self._pending_roots_req_id is not None
+                ):
+                    raise MCPToolError("Workspace roots pending. Retry after roots/list completes.")
+                self.repo_root = self._current_workspace()
                 output = call_tool(
                     tool_name,
                     tool_args or {},
@@ -238,7 +253,7 @@ class MCPServer:
                     req_id,
                     {
                         "content": [{"type": "text", "text": json.dumps(output, sort_keys=True)}],
-                        "isError": False,
+                        "isError": isinstance(output, dict) and output.get("ok") is False,
                     },
                 )
             except MCPToolError as exc:

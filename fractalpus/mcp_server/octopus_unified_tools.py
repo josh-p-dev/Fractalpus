@@ -18,6 +18,7 @@ Call ``register_octopus_unified_tools()`` to register idempotently.
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 from pathlib import Path
 from typing import Any
@@ -161,7 +162,7 @@ def _handle_octopus_census(args: dict[str, Any], repo_root: Path) -> dict[str, A
 
 
 def _handle_wave_compile(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    mode = str(args.get("mode", "guards")).strip().lower()
+    mode = str(args.get("mode", "plan" if "tasks" in args else "guards")).strip().lower()
     if mode not in {"guards", "plan"}:
         raise MCPToolError("Field 'mode' must be 'guards' or 'plan'.")
     dry_run = bool(args.get("dry_run", False))
@@ -169,7 +170,22 @@ def _handle_wave_compile(args: dict[str, Any], repo_root: Path) -> dict[str, Any
     if isinstance(ttl_days, bool) or not isinstance(ttl_days, int) or ttl_days < 1:
         raise MCPToolError("Field 'ttl_days' must be a positive integer.")
 
+    def invalid_plan(reason: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "mode": mode,
+            "dry_run": dry_run,
+            "effective": 0,
+            "disjoint": False,
+            "repo_root": str(repo_root),
+            "tasks": [],
+            "overlaps": [],
+            "reason": reason,
+        }
+
     if mode == "guards":
+        if "tasks" in args:
+            return invalid_plan("tasks require plan mode")
         try:
             from fractalpus.rsi_propose_cells.guard_compiler import compile_wave_guards
         except ImportError as exc:
@@ -193,19 +209,8 @@ def _handle_wave_compile(args: dict[str, Any], repo_root: Path) -> dict[str, Any
         )
 
     tasks = args.get("tasks")
-    if tasks is not None and not isinstance(tasks, list):
-        raise MCPToolError("Field 'tasks' must be a list of task objects.")
-    if not tasks:
-        return {
-            "ok": True,
-            "mode": "plan",
-            "dry_run": dry_run,
-            "effective": 0,
-            "repo_root": str(repo_root),
-            "tasks": [],
-            "overlaps": [],
-            "reason": "no_tasks_supplied",
-        }
+    if not isinstance(tasks, list) or not tasks:
+        return invalid_plan("no_tasks_supplied")
     try:
         from fractalpus.frontier.wave_planner import globs_intersect, normalize_repo_glob
     except ImportError as exc:
@@ -219,11 +224,14 @@ def _handle_wave_compile(args: dict[str, Any], repo_root: Path) -> dict[str, Any
     normalized_tasks: list[dict[str, Any]] = []
     for idx, item in enumerate(tasks):
         if not isinstance(item, dict):
-            raise MCPToolError(f"tasks[{idx}] must be an object.")
-        files = item.get("files") or []
-        if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
-            raise MCPToolError(f"tasks[{idx}].files must be a list of strings.")
-        safe_files = [normalize_repo_glob(f) for f in files]
+            return invalid_plan(f"tasks[{idx}] must be an object.")
+        files = item.get("files")
+        if not isinstance(files, list) or not files:
+            return invalid_plan(f"tasks[{idx}].files must own at least one glob.")
+        try:
+            safe_files = [normalize_repo_glob(f) for f in files]
+        except ValueError as exc:
+            return invalid_plan(f"tasks[{idx}].files: {exc}")
         for f in files:
             validate_safe_repo_path(f, repo_root, allow_none=False)
         normalized_tasks.append(
@@ -253,7 +261,7 @@ def _handle_wave_compile(args: dict[str, Any], repo_root: Path) -> dict[str, Any
             "ok": len(overlaps) == 0,
             "mode": "plan",
             "dry_run": dry_run,
-            "effective": 0 if dry_run else 1,
+            "effective": 0 if dry_run or overlaps else 1,
             "repo_root": str(repo_root),
             "tasks": normalized_tasks,
             "overlaps": overlaps,
@@ -500,26 +508,21 @@ def _try_optional_organ(
         fn = getattr(mod, fn_name, None)
         if callable(fn):
             try:
-                res = fn(repo_root=repo_root, **dict(args.get("params") or {}))
+                params = args.get("params", {})
+                if not isinstance(params, dict) or "repo_root" in params:
+                    raise ValueError("params must be an object without a repo_root override")
+                signature = inspect.signature(fn)
+                try:
+                    bound = signature.bind(repo_root=repo_root, **params)
+                except TypeError:
+                    # Older organs take the workspace positionally. Bind before
+                    # dispatch so an exception in the organ cannot replay work.
+                    bound = signature.bind(repo_root, **params)
+                res = fn(*bound.args, **bound.kwargs)
                 out = _safe_dict(res)
                 out.setdefault("available", True)
                 out.setdefault("organ", organ_name)
                 return out
-            except TypeError:
-                try:
-                    res = fn(repo_root)
-                    out = _safe_dict(res)
-                    out.setdefault("available", True)
-                    out.setdefault("organ", organ_name)
-                    return out
-                except Exception as exc:
-                    return {
-                        "ok": False,
-                        "available": True,
-                        "effective": 0,
-                        "organ": organ_name,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
             except Exception as exc:
                 return {
                     "ok": False,
@@ -581,8 +584,26 @@ OCTOPUS_UNIFIED_TOOL_SPECS: tuple[MCPToolSpec, ...] = (
         input_schema={
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["guards", "plan"], "default": "guards"},
-                "tasks": {"type": "array", "items": {"type": "object"}},
+                "mode": {
+                    "type": "string",
+                    "enum": ["guards", "plan"],
+                    "description": "Defaults to plan with tasks, otherwise guards.",
+                },
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": ["files"],
+                        "properties": {
+                            "files": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {"type": "string", "minLength": 1},
+                            },
+                        },
+                    },
+                },
                 "ttl_days": {"type": "integer", "default": 30},
                 "dry_run": {"type": "boolean", "default": False},
             },

@@ -143,7 +143,7 @@ def _ensure_default_tools_registered() -> None:
 def _is_plugin_install_dir(path: Path) -> bool:
     """Return True when ``path`` looks like a Fractalpus plugin install dir rather than a user repo."""
     norm = path.as_posix().lower().rstrip("/")
-    if norm.endswith("/.gemini/config/plugins/fractalpus"):
+    if "/.gemini/config/plugins/fractalpus/" in norm + "/" or "/_plugin_root/" in norm + "/":
         return True
     if (path / "_plugin_root").is_dir():
         return True
@@ -186,7 +186,7 @@ def parse_root_uri_or_path(raw: str | Path | None) -> Path | None:
     return candidate
 
 
-def _validate_explicit_repo_root(raw: str | Path) -> Path:
+def _validate_explicit_repo_root(raw: str | Path, allowed: list[Path]) -> Path:
     """Fail-closed validation for an explicit ``repo_root`` tool argument."""
     text = str(raw).strip()
     if not text:
@@ -199,6 +199,10 @@ def _validate_explicit_repo_root(raw: str | Path) -> Path:
     if ":" in tail:
         raise MCPToolError(f"Invalid 'repo_root': alternate data stream rejected '{text}'.")
     cand = Path(text).expanduser()
+    if not cand.is_absolute():
+        if not allowed:
+            raise MCPToolError("Relative 'repo_root' requires a workspace.")
+        cand = allowed[0] / cand
     if _is_forbidden_secret_path(cand):
         raise MCPToolError(
             f"Access denied by Hard Privacy Rail: forbidden 'repo_root' path '{text}'."
@@ -211,6 +215,10 @@ def _validate_explicit_repo_root(raw: str | Path) -> Path:
         raise MCPToolError(
             f"Access denied by Hard Privacy Rail: forbidden 'repo_root' path '{text}'."
         )
+    if allowed and not any(resolved.is_relative_to(root) for root in allowed):
+        raise MCPToolError("Argument 'repo_root' escapes the allowed workspace roots.")
+    if _is_plugin_install_dir(resolved):
+        raise MCPToolError("Argument 'repo_root' targets a plugin installation.")
     if not resolved.exists() or not resolved.is_dir():
         raise MCPToolError(
             f"Invalid 'repo_root': directory does not exist '{text}'."
@@ -218,7 +226,7 @@ def _validate_explicit_repo_root(raw: str | Path) -> Path:
     return resolved
 
 
-def discover_workspace_from_cwd(start: Path | None = None) -> Path:
+def discover_workspace_from_cwd(start: Path | None = None) -> Path | None:
     """Walk upward from ``start`` (or cwd) to find the nearest ``.git`` or ``.ops`` workspace."""
     base = (start if start is not None else Path.cwd()).resolve()
     if base.is_file():
@@ -234,7 +242,7 @@ def discover_workspace_from_cwd(start: Path | None = None) -> Path:
             return candidate
         if home_resolved is not None and candidate == home_resolved:
             break
-    return base
+    return None if _is_plugin_install_dir(base) else base
 
 
 def resolve_workspace_root(
@@ -248,39 +256,36 @@ def resolve_workspace_root(
     """Resolve effective workspace root with strict deterministic precedence.
 
     Precedence:
-      1. Explicit ``repo_root`` tool argument (validated fail-closed).
+      1. Explicit ``repo_root`` within the highest-priority available roots.
       2. MCP client roots (``roots/list`` / ``initialize`` ``rootUri`` / ``workspaceFolders``).
       3. Server constructor explicit ``repo_root``.
       4. ``FRACTALPUS_WORKSPACE_ROOT`` environment variable.
       5. CWD git-root / ``.ops``-root discovery (never preferring plugin install dir).
     """
-    if arg_repo_root is not None:
-        return _validate_explicit_repo_root(arg_repo_root)
-
-    if client_roots:
-        for raw_root in client_roots:
-            parsed = parse_root_uri_or_path(raw_root)
-            if parsed is not None and not _is_plugin_install_dir(parsed):
-                return parsed
-        for raw_root in client_roots:
-            parsed = parse_root_uri_or_path(raw_root)
-            if parsed is not None:
-                return parsed
-
-    if explicit_server_root is not None:
-        parsed_srv = parse_root_uri_or_path(explicit_server_root)
-        if parsed_srv is not None:
-            return parsed_srv
-        return Path(explicit_server_root).expanduser().resolve()
-
+    allowed = []
+    for raw_root in client_roots or ():
+        parsed = parse_root_uri_or_path(raw_root)
+        if parsed is not None and not _is_plugin_install_dir(parsed):
+            allowed.append(parsed)
     env_map = env if env is not None else os.environ
-    env_ws = str(env_map.get(_WORKSPACE_ROOT_ENV) or "").strip()
-    if env_ws:
-        parsed_env = parse_root_uri_or_path(env_ws)
-        if parsed_env is not None:
-            return parsed_env
-
-    return discover_workspace_from_cwd(cwd)
+    for configured in (explicit_server_root, env_map.get(_WORKSPACE_ROOT_ENV)):
+        if allowed:
+            break
+        if configured:
+            root = parse_root_uri_or_path(configured)
+            if root is None:
+                raise MCPToolError("Configured workspace root is invalid or inaccessible.")
+            if not _is_plugin_install_dir(root):
+                allowed.append(root)
+    if not allowed:
+        discovered = discover_workspace_from_cwd(cwd)
+        if discovered is not None:
+            allowed.append(discovered)
+    if arg_repo_root is not None:
+        return _validate_explicit_repo_root(arg_repo_root, allowed)
+    if not allowed:
+        raise MCPToolError("No workspace available. Supply a workspace outside the plugin installation.")
+    return allowed[0]
 
 
 def _schema_with_repo_root(spec: MCPToolSpec) -> dict[str, Any]:
@@ -290,7 +295,7 @@ def _schema_with_repo_root(spec: MCPToolSpec) -> dict[str, Any]:
     if "repo_root" not in props:
         props["repo_root"] = {
             "type": "string",
-            "description": "Optional explicit target repository root path (overrides client roots and cwd).",
+            "description": "Optional target directory within the allowed workspace roots.",
         }
         schema["properties"] = props
     return {

@@ -556,7 +556,7 @@ def _record_astra_capability_ledger(receipt: PortableAstraReceipt) -> None:
                     "ts_utc": now_iso,
                     "timestamp_utc": now_iso,
                     "provenance": "live_execution",
-                    "latency_ms": latency_ms,
+                    "latency_ms": 0.0,  # The invoked event owns the full duration.
                     "tokens_saved_est": 0,
                     "cost_usd_saved": 0.0,
                     "detail": detail,

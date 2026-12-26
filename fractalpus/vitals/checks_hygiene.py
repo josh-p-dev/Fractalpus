@@ -329,6 +329,15 @@ def _discover_dispatcher_wired_hooks(
     return wired
 
 
+def _is_deprecated_hook_shim(path: Path) -> bool:
+    """Exclude explicitly retired compatibility shims, even in older plugin copies."""
+    try:
+        with path.open("rb") as source:
+            return source.readline(128).startswith(b'"""Deprecated no-op shim')
+    except OSError:
+        return False
+
+
 def check_compounding_hooks_unwired(
     repo_root: Path,
     *,
@@ -384,6 +393,7 @@ def check_compounding_hooks_unwired(
         if entry.is_file()
         and not entry.name.startswith("_")
         and (entry.name.endswith("_hook.py") or entry.name.endswith("_guard.py"))
+        and not _is_deprecated_hook_shim(entry)
     )
 
     hooks_data = _read_json_object(target_hooks_json)

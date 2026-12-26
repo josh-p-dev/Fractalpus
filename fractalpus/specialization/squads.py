@@ -22,6 +22,7 @@ from ._helpers import (
     _normalize_glob_for_overlap,
     _report_get,
     _verify_disjoint_globs,
+    validate_squad_blueprint_disjointness,
 )
 from ._storage import _locked_append_jsonl
 from .constants import DEFAULT_STORE_DIR, _MIN_OVERLAY_CHARS
@@ -157,22 +158,36 @@ def evolve_and_select_squad(
         for g in dom.get("globs") or ():
             gs = str(g).strip()
             norm = _normalize_glob_for_overlap(gs)
-            if not gs or norm in assigned_globs_set:
+            if not gs or not norm or norm in assigned_globs_set:
                 continue
-            if any(_globs_overlap(norm, prev) for prev in assigned_globs_set):
+            if any(
+                _globs_overlap(norm, prev) or _globs_overlap(prev, norm)
+                for prev in assigned_globs_set
+            ):
                 continue
             bucket.append(gs)
             assigned_globs_set.add(norm)
         domain_glob_buckets[dom["domain_id"]] = bucket
 
     unassigned = [
-        g for g in all_globs if not any(_globs_overlap(g, prev) for prev in assigned_globs_set)
+        g
+        for g in all_globs
+        if _normalize_glob_for_overlap(g)
+        and not any(
+            _globs_overlap(g, prev) or _globs_overlap(prev, g)
+            for prev in assigned_globs_set
+        )
     ]
     if unassigned:
         first_id = builder_domains[0]["domain_id"]
         for g in unassigned:
             norm = _normalize_glob_for_overlap(g)
-            if not any(_globs_overlap(norm, prev) for prev in assigned_globs_set):
+            if not norm or norm in assigned_globs_set:
+                continue
+            if not any(
+                _globs_overlap(norm, prev) or _globs_overlap(prev, norm)
+                for prev in assigned_globs_set
+            ):
                 domain_glob_buckets.setdefault(first_id, []).append(g)
                 assigned_globs_set.add(norm)
 
@@ -392,14 +407,21 @@ def evolve_and_select_squad(
 
         cur_focuses = {m.domain_focus for m in cur.members if normalize_core_role(m.base_role) == "builder"}
         cur_globs_norm = {
-            _normalize_glob_for_overlap(g) for m in cur.members for g in m.owned_globs
+            norm
+            for m in cur.members
+            for g in m.owned_globs
+            if (norm := _normalize_glob_for_overlap(g))
         }
         uncovered_domains = [
             d
             for d in domains
             if d["domain_id"] not in cur_focuses
             and any(
-                not any(_globs_overlap(g, cg) for cg in cur_globs_norm)
+                _normalize_glob_for_overlap(g)
+                and not any(
+                    _globs_overlap(g, cg) or _globs_overlap(cg, g)
+                    for cg in cur_globs_norm
+                )
                 for g in (d.get("globs") or ())
             )
         ]
@@ -460,9 +482,15 @@ def evolve_and_select_squad(
                 d_id = dom["domain_id"]
                 new_globs: list[str] = []
                 for g in dom.get("globs") or ():
-                    norm = _normalize_glob_for_overlap(g)
-                    if norm and not any(_globs_overlap(norm, prev) for prev in used_norms):
-                        new_globs.append(str(g).strip())
+                    gs = str(g).strip()
+                    norm = _normalize_glob_for_overlap(gs)
+                    if not gs or not norm or norm in used_norms:
+                        continue
+                    if not any(
+                        _globs_overlap(norm, prev) or _globs_overlap(prev, norm)
+                        for prev in used_norms
+                    ):
+                        new_globs.append(gs)
                         used_norms.add(norm)
                 slot = (
                     _sanitize_domain_token(f"build_{d_id}", banned_tokens=banned_tokens)
@@ -616,6 +644,13 @@ def evolve_and_select_squad(
             existing_squads[matching_idx] = blueprint
             action = "selected"
 
+    bp_valid, bp_warnings = validate_squad_blueprint_disjointness(blueprint)
+    if not bp_valid:
+        raise ValueError(
+            f"Squad blueprint {blueprint.squad_id!r} failed disjointness validation: "
+            + "; ".join(bp_warnings)
+        )
+
     if persist:
         store.save_squads_jsonl(existing_squads)
 
@@ -648,6 +683,12 @@ def inject_squad_into_manifest(
         if isinstance(squad_blueprint, SquadBlueprintV1)
         else SquadBlueprintV1.from_dict(squad_blueprint)
     )
+    bp_valid, bp_warnings = validate_squad_blueprint_disjointness(bp)
+    if not bp_valid:
+        raise ValueError(
+            f"Squad blueprint {bp.squad_id!r} failed disjointness validation: "
+            + "; ".join(bp_warnings)
+        )
     policy = load_banned_models_from_config(config=config, is_child=True)
     tier_models: dict[str, str] = {
         k.lower(): str(v) for k, v in policy["tier_models"].items()

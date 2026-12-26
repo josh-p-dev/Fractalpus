@@ -24,6 +24,8 @@ from ._helpers import (
     _sha256_text,
     _utc_now_iso,
     _verify_disjoint_globs,
+    partition_files_into_disjoint_globs,
+    validate_squad_blueprint_disjointness,
 )
 from ._storage import _locked_read_jsonl
 from .calibration import wilson_ci_95
@@ -348,16 +350,16 @@ def _synthesize_disjoint_squads(
         # read-only roles (verifier/skeptic/researcher/architect) get empty owned_globs.
         domain_globs: tuple[str, ...] = ()
         if sig and sig.evidence_files:
-            # Prefer a single tight parent prefix or top file glob.
-            dirs = sorted({
-                ev.rsplit("/", 1)[0]
-                for ev in sig.evidence_files
-                if "/" in ev
-            })
-            if dirs:
-                domain_globs = (f"{dirs[0]}/**",)
-            else:
-                domain_globs = (sig.evidence_files[0],)
+            slices = partition_files_into_disjoint_globs(
+                sig.evidence_files,
+                prefix_label=f"{domain}_builder",
+            )
+            collected_globs: list[str] = []
+            for _slot, slice_globs in slices:
+                for g in slice_globs:
+                    if g and g not in collected_globs:
+                        collected_globs.append(g)
+            domain_globs = tuple(collected_globs)
 
         for role in used_roles:
             ov = best_by_role.get(role)
@@ -403,7 +405,7 @@ def _synthesize_disjoint_squads(
         )
         prev = squads_by_id.get(squad_id)
         created = prev.created_utc if (prev and prev.created_utc) else now_iso
-        squads_by_id[squad_id] = SquadBlueprintV1(
+        bp = SquadBlueprintV1(
             squad_id=squad_id,
             version="1.0",
             domain_signature=domain,
@@ -422,6 +424,10 @@ def _synthesize_disjoint_squads(
             created_utc=created,
             updated_utc=now_iso,
         )
+        bp_valid, _bp_warnings = validate_squad_blueprint_disjointness(bp)
+        if not bp_valid:
+            continue
+        squads_by_id[squad_id] = bp
 
     ranked = sorted(
         squads_by_id.values(),

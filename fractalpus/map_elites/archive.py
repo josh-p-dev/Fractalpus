@@ -16,9 +16,13 @@ free of invented capacity caps.
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import math
+import os
 import random
+import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -266,7 +270,9 @@ class EliteEntry:
     def from_dict(cls, data: Mapping[str, Any]) -> EliteEntry:
         if not isinstance(data, Mapping):
             raise ValueError(f"entry must be a mapping, got {type(data).__name__}")
-        return cls(
+        raw_sha = data.get("entry_sha256")
+        provided_sha = raw_sha.strip() if isinstance(raw_sha, str) else ""
+        entry = cls(
             candidate_id=str(data["candidate_id"]),
             payload_ref=str(data["payload_ref"]),
             fitness=data["fitness"],
@@ -276,8 +282,16 @@ class EliteEntry:
             mutation_operator=str(data.get("mutation_operator", "seed")),
             timestamp_utc=str(data.get("timestamp_utc", "")),
             metadata=dict(data.get("metadata") or {}),
-            entry_sha256=str(data.get("entry_sha256", "")),
+            entry_sha256=provided_sha,
         )
+        if provided_sha:
+            expected = entry.compute_sha256()
+            if not hmac.compare_digest(provided_sha, expected):
+                raise ValueError(
+                    f"EliteEntry entry_sha256 tamper detected for {entry.candidate_id!r}: "
+                    f"expected {expected}, got {provided_sha}"
+                )
+        return entry
 
 
 @dataclass(frozen=True)
@@ -364,6 +378,42 @@ class CoverageMetrics:
             "total_insertions": self.total_insertions,
             "total_displacements": self.total_displacements,
         }
+
+
+def _atomic_write_text_retry(target: Path, text: str, max_attempts: int = 5) -> Path:
+    """Windows-safe UTF-8 atomic write with transient ``os.replace`` retry."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        for attempt in range(max_attempts):
+            try:
+                os.replace(tmp_path, str(target))
+                tmp_path = None
+                return target
+            except (PermissionError, OSError):
+                if attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(0.01 * (2**attempt))
+        return target
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 class MapElitesArchive:
@@ -842,9 +892,10 @@ class MapElitesArchive:
                             separators=(",", ":"),
                         )
                     )
-                atomic_write_text(target, "\n".join(lines) + "\n")
+                _atomic_write_text_retry(target, "\n".join(lines) + "\n")
             else:
-                atomic_write_json(target, self.to_dict())
+                payload = json.dumps(self.to_dict(), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+                _atomic_write_text_retry(target, payload)
         return target
 
     @classmethod

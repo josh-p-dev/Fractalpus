@@ -188,6 +188,49 @@ def _unparse_annotation(node: ast.expr | None) -> str:
         return "Any"
 
 
+_DOCSTRING_EXC_NAMES: tuple[str, ...] = (
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "IndexError",
+    "ZeroDivisionError",
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[\n.;!]+")
+_NEGATED_RAISE_PREFIX_RE = re.compile(
+    r"\b(?:"
+    r"never\s+raises?|"
+    r"does\s+not\s+raises?|"
+    r"doesn['’]?t\s+raises?|"
+    r"will\s+not\s+raises?|"
+    r"won['’]?t\s+raises?|"
+    r"not\s+raises?"
+    r")\b",
+    re.IGNORECASE,
+)
+_NO_EXC_PREFIX_RE = re.compile(r"\bno\s+$", re.IGNORECASE)
+_EXC_NAME_RE = re.compile(r"\b(" + "|".join(_DOCSTRING_EXC_NAMES) + r")\b")
+_POSITIVE_TURN_RE = re.compile(r"\b(?:raises?|but|however)\b", re.IGNORECASE)
+
+
+def _is_negated_docstring_exc(prefix: str) -> bool:
+    if _NO_EXC_PREFIX_RE.search(prefix):
+        return True
+    neg_matches = list(_NEGATED_RAISE_PREFIX_RE.finditer(prefix))
+    if not neg_matches:
+        return False
+    after_neg = prefix[neg_matches[-1].end():]
+    return _POSITIVE_TURN_RE.search(after_neg) is None
+
+
+def _extract_docstring_raises(doc: str) -> set[str]:
+    found: set[str] = set()
+    for clause in _CLAUSE_SPLIT_RE.split(doc):
+        for match in _EXC_NAME_RE.finditer(clause):
+            if not _is_negated_docstring_exc(clause[:match.start()]):
+                found.add(match.group(1))
+    return found
+
+
 def _extract_raises(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, doc: str) -> tuple[str, ...]:
     found: set[str] = set()
     for child in ast.walk(fn_node):
@@ -199,9 +242,7 @@ def _extract_raises(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, doc: str) -
                 found.add(exc.id)
             elif isinstance(exc, ast.Attribute):
                 found.add(exc.attr)
-    for exc_name in ("ValueError", "TypeError", "KeyError", "IndexError", "ZeroDivisionError"):
-        if exc_name in doc:
-            found.add(exc_name)
+    found.update(_extract_docstring_raises(doc))
     return tuple(sorted(found))
 
 

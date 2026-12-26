@@ -15,7 +15,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 from fractalpus.routing_economy import DiscountedLinUCB
 
@@ -671,6 +671,316 @@ def update_bandit(
     if state_path is not None:
         bandit.save(state_path)
     return bandit
+
+
+def _clamp_unit_float(value: Any) -> float | None:
+    """Return finite float clamped to [0.0, 1.0], or None if invalid."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fval):
+        return None
+    return max(0.0, min(1.0, fval))
+
+
+def _extract_assessed_uncertainty(result: Any) -> float | None:
+    """Extract and clamp epistemic uncertainty from any Contract B result shape."""
+    if result is None or isinstance(result, bool):
+        return None
+    if isinstance(result, (int, float)):
+        return _clamp_unit_float(result)
+    if isinstance(result, Mapping):
+        raw = result.get("epistemic_uncertainty")
+        if raw is None:
+            raw = result.get("uncertainty")
+        return _clamp_unit_float(raw)
+    raw = getattr(result, "epistemic_uncertainty", None)
+    if raw is None:
+        raw = getattr(result, "uncertainty", None)
+    clamped = _clamp_unit_float(raw)
+    if clamped is not None:
+        return clamped
+    to_dict_fn = getattr(result, "to_dict", None)
+    if callable(to_dict_fn):
+        as_dict = to_dict_fn()
+        if isinstance(as_dict, Mapping):
+            raw_d = as_dict.get("epistemic_uncertainty")
+            if raw_d is None:
+                raw_d = as_dict.get("uncertainty")
+            return _clamp_unit_float(raw_d)
+    return None
+
+
+def _derive_epistemic_uncertainty(
+    task: dict[str, Any],
+    eff_ops_dir: Path | None,
+) -> float | None:
+    """Extract epistemic uncertainty from task_spec or fail-open calibration tracker."""
+    direct = _clamp_unit_float(task.get("epistemic_uncertainty"))
+    if direct is not None:
+        return direct
+    if eff_ops_dir is None:
+        return None
+    outcomes_path = eff_ops_dir / "calibration_outcomes.jsonl"
+    if not outcomes_path.is_file():
+        return None
+    try:
+        from fractalpus.calibration import brier_tracker as _bt
+
+        load_fn = getattr(_bt, "load_outcomes", None)
+        if not callable(load_fn):
+            return None
+        outcomes_raw = load_fn(outcomes_path)
+        if (
+            isinstance(outcomes_raw, tuple)
+            and len(outcomes_raw) == 2
+            and isinstance(outcomes_raw[0], (list, tuple))
+        ):
+            outcomes = outcomes_raw[0]
+        else:
+            outcomes = outcomes_raw
+        if not outcomes:
+            return None
+
+        assess_fn = getattr(_bt, "assess_epistemic_uncertainty", None)
+        if callable(assess_fn):
+            assessed = assess_fn(outcomes=outcomes)
+            clamped = _extract_assessed_uncertainty(assessed)
+            if clamped is not None:
+                return clamped
+
+        compute_fn = getattr(_bt, "compute_colmad_weights", None)
+        if callable(compute_fn):
+            weights_summary = compute_fn(outcomes)
+            reports = weights_summary.get("reports", {}) if isinstance(weights_summary, Mapping) else {}
+            briers = [
+                float(rep["brier_score"])
+                for rep in reports.values()
+                if isinstance(rep, Mapping)
+                and not isinstance(rep.get("brier_score"), bool)
+                and isinstance(rep.get("brier_score"), (int, float))
+                and math.isfinite(float(rep["brier_score"]))
+            ]
+            if briers:
+                return _clamp_unit_float(sum(briers) / len(briers))
+    except Exception:
+        return None
+    return None
+
+
+def _speculative_fork_k_from_uncertainty(epistemic_uncertainty: float | None) -> int:
+    """Map epistemic uncertainty to algorithmic search-tree branching factor (1..3)."""
+    if epistemic_uncertainty is None or epistemic_uncertainty < 0.35:
+        return 1
+    if epistemic_uncertainty < 0.65:
+        return 2
+    return 3
+
+
+def _build_voi_summary(repo_root: Path | None) -> dict[str, Any]:
+    """Fail-open optional Value-of-Information scout module summary."""
+    try:
+        from fractalpus import voi_planner as _voi
+
+        summary: dict[str, Any] = {
+            "available": True,
+            "module": "fractalpus.voi_planner",
+        }
+        exports = getattr(_voi, "__all__", None)
+        if isinstance(exports, (list, tuple)):
+            summary["exports_count"] = len(exports)
+        if repo_root is not None:
+            summary["repo_root_present"] = repo_root.is_dir()
+        return summary
+    except Exception as exc:
+        return {
+            "available": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _compute_file_count(task: dict[str, Any], owned_globs: list[str]) -> int:
+    """Compute task file count from explicit field, owned_globs, or files."""
+    raw_fc = task.get("file_count")
+    if raw_fc is not None and not isinstance(raw_fc, bool):
+        try:
+            return max(0, int(raw_fc))
+        except (TypeError, ValueError):
+            pass
+    if owned_globs:
+        return len(owned_globs)
+    raw_files = task.get("files")
+    if isinstance(raw_files, (list, tuple, set)):
+        return len(raw_files)
+    if raw_files is not None and not isinstance(raw_files, bool):
+        try:
+            return max(0, int(raw_files))
+        except (TypeError, ValueError):
+            pass
+    return 1
+
+
+def _transmission_to_dict(decision: Any) -> dict[str, Any]:
+    if decision is None:
+        return {}
+    if isinstance(decision, dict):
+        return dict(decision)
+    if hasattr(decision, "to_dict") and callable(decision.to_dict):
+        return dict(decision.to_dict())
+    if is_dataclass(decision):
+        return asdict(decision)
+    return {}
+
+
+def route_epistemic_compute(
+    task_spec: Any,
+    *,
+    repo_root: str | Path | None = None,
+    ops_dir: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+    use_jev: bool = False,
+) -> dict[str, Any]:
+    """Compose topology routing, epistemic uncertainty, auto-transmission, VoI, and partitioning."""
+    task = _task_to_dict(task_spec)
+    eff_repo_root = Path(repo_root) if repo_root is not None else None
+    eff_ops_dir = (
+        Path(ops_dir)
+        if ops_dir is not None
+        else (eff_repo_root / ".ops" if eff_repo_root is not None else None)
+    )
+
+    # 1) Topology classification
+    topo_decision = route_topology(task, use_jev=use_jev)
+    topology_dict = topo_decision.to_dict()
+
+    # 2) Optional epistemic uncertainty derivation
+    eff_uncertainty = _derive_epistemic_uncertainty(task, eff_ops_dir)
+
+    # 3) Calibrated Auto-Transmission gear & model selection (lazy fail-open)
+    owned_globs_raw = task.get("owned_globs") or []
+    owned_globs = [str(g) for g in owned_globs_raw] if isinstance(owned_globs_raw, (list, tuple)) else []
+    retry_count_raw = task.get("retry_count", 0)
+    try:
+        retry_count = int(retry_count_raw or 0)
+    except (TypeError, ValueError):
+        retry_count = 0
+
+    transmission_dict: dict[str, Any] | None = None
+    transmission_error: str | None = None
+    try:
+        from fractalpus.auto_transmission import select_transmission_gear_and_model
+
+        tx_decision = select_transmission_gear_and_model(
+            level=str(task.get("level") or "worker"),
+            role=str(task.get("role") or "worker"),
+            title=str(task.get("title") or ""),
+            brief_text=str(task.get("brief_text") or task.get("brief") or ""),
+            owned_globs=owned_globs,
+            retry_count=retry_count,
+            cfg=cfg,
+            cwd=eff_repo_root,
+            ops_dir=eff_ops_dir,
+            use_jev=use_jev,
+            emit_ledger=False,
+            epistemic_uncertainty=eff_uncertainty,
+        )
+        transmission_dict = _transmission_to_dict(tx_decision)
+    except Exception as exc:
+        transmission_error = f"{type(exc).__name__}: {exc}"
+
+    if eff_uncertainty is None and transmission_dict:
+        eff_uncertainty = _clamp_unit_float(transmission_dict.get("epistemic_uncertainty"))
+
+    # 4) Speculative fork trigger (algorithmic search-tree branching factor 1..3)
+    raw_fork_k = transmission_dict.get("speculative_fork_k") if transmission_dict else None
+    if isinstance(raw_fork_k, int) and not isinstance(raw_fork_k, bool) and 1 <= raw_fork_k <= 3:
+        speculative_fork_k = raw_fork_k
+    else:
+        speculative_fork_k = _speculative_fork_k_from_uncertainty(eff_uncertainty)
+    should_fork = speculative_fork_k > 1
+
+    # 5) Optional VoI scout summary
+    voi_summary = _build_voi_summary(eff_repo_root)
+
+    # 6) Amdahl partition flag
+    file_count = _compute_file_count(task, owned_globs)
+    needs_partition = int(file_count) > 15
+    recommended_partitioner = (
+        "fractalpus.architect.wave_partitioner" if needs_partition else None
+    )
+    partitioner_available: bool | None = None
+    if needs_partition and eff_repo_root is not None:
+        try:
+            import importlib
+
+            importlib.import_module("fractalpus.architect.wave_partitioner")
+            partitioner_available = True
+        except Exception:
+            partitioner_available = False
+
+    # 7) Explicit receipt_kind
+    tx_source = str(transmission_dict.get("source") or "") if transmission_dict else ""
+    tx_jev_call_id = transmission_dict.get("jev_call_id") if transmission_dict else None
+    if tx_source in ("jev_hosted", "thompson+jev_hosted") and tx_jev_call_id:
+        receipt_kind = "measured_live"
+    else:
+        receipt_kind = "deterministic_offline_parity"
+
+    result: dict[str, Any] = {
+        "topology": topology_dict,
+        "transmission": transmission_dict,
+        "epistemic_uncertainty": eff_uncertainty,
+        "speculative_fork_k": speculative_fork_k,
+        "should_fork": should_fork,
+        "voi_summary": voi_summary,
+        "file_count": int(file_count),
+        "needs_partition": needs_partition,
+        "recommended_partitioner": recommended_partitioner,
+        "receipt_kind": receipt_kind,
+    }
+    if transmission_error is not None:
+        result["transmission_error"] = transmission_error
+    if partitioner_available is not None:
+        result["partitioner_available"] = partitioner_available
+    return result
+
+
+class EpistemicComputeRouter:
+    """Unified epistemic compute router composing topology, uncertainty, gear, VoI, and partitioning."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: str | Path | None = None,
+        ops_dir: str | Path | None = None,
+        cfg: dict[str, Any] | None = None,
+        use_jev: bool = False,
+    ) -> None:
+        self.repo_root = Path(repo_root) if repo_root is not None else None
+        self.ops_dir = Path(ops_dir) if ops_dir is not None else None
+        self.cfg = cfg
+        self.use_jev = bool(use_jev)
+
+    def route(
+        self,
+        task_spec: Any,
+        *,
+        use_jev: bool | None = None,
+        cfg: dict[str, Any] | None = None,
+        ops_dir: str | Path | None = None,
+        repo_root: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Route a task specification through the full epistemic compute pipeline."""
+        return route_epistemic_compute(
+            task_spec,
+            repo_root=self.repo_root if repo_root is None else repo_root,
+            ops_dir=self.ops_dir if ops_dir is None else ops_dir,
+            cfg=self.cfg if cfg is None else cfg,
+            use_jev=self.use_jev if use_jev is None else use_jev,
+        )
 
 
 def _run_self_test() -> int:

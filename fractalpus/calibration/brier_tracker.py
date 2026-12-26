@@ -37,9 +37,12 @@ __all__ = [
     "DEFAULT_THRESHOLD",
     "VALID_VERDICTS",
     "CalibrationOutcome",
+    "EpistemicUncertaintyAssessment",
     "PersonaCalibrationReport",
+    "TemperatureCalibrator",
     "aggregate_colmad_verdict",
     "append_outcome",
+    "assess_epistemic_uncertainty",
     "compute_colmad_weights",
     "evaluate_persona",
     "load_outcomes",
@@ -486,6 +489,389 @@ def aggregate_colmad_verdict(
         "votes": validated_votes,
         "breakdown": breakdown,
     }
+
+
+def _validate_finite_float(value: Any, *, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite numeric value, got {value!r}.")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be finite, got {value!r}.")
+    return fval
+
+
+_PROB_CLAMP_EPS: float = 1e-6
+_GOLDEN_RATIO_INV: float = (math.sqrt(5.0) - 1.0) / 2.0
+
+
+def _clamp_prob(prob: float) -> float:
+    return max(_PROB_CLAMP_EPS, min(1.0 - _PROB_CLAMP_EPS, prob))
+
+
+def _logit(prob: float) -> float:
+    pc = _clamp_prob(prob)
+    return math.log(pc / (1.0 - pc))
+
+
+def _sigmoid(z: float) -> float:
+    if z >= 0.0:
+        return 1.0 / (1.0 + math.exp(-z))
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
+
+
+def _golden_section_min(
+    fn: Any,
+    lo: float,
+    hi: float,
+    *,
+    tol: float = 1e-7,
+    max_iter: int = 60,
+) -> float:
+    """Deterministic 1D golden-section minimization on ``[lo, hi]``."""
+    a, b = float(lo), float(hi)
+    c = b - _GOLDEN_RATIO_INV * (b - a)
+    d = a + _GOLDEN_RATIO_INV * (b - a)
+    fc = fn(c)
+    fd = fn(d)
+    for _ in range(max_iter):
+        if abs(b - a) <= tol:
+            break
+        if fc < fd:
+            b, d, fd = d, c, fc
+            c = b - _GOLDEN_RATIO_INV * (b - a)
+            fc = fn(c)
+        else:
+            a, c, fc = c, d, fd
+            d = a + _GOLDEN_RATIO_INV * (b - a)
+            fd = fn(d)
+    return 0.5 * (a + b)
+
+
+class TemperatureCalibrator:
+    """Deterministic post-hoc temperature (+ optional intercept) calibrator.
+
+    Fits ``sigmoid(logit(p) / T + b)`` by minimizing L2-regularized binary
+    cross-entropy (NLL) in pure Python stdlib using log-spaced grid
+    initialization and alternating golden-section search.
+    """
+
+    def __init__(
+        self,
+        *,
+        fit_intercept: bool = True,
+        min_temperature: float = 0.05,
+        max_temperature: float = 20.0,
+        l2_reg: float = 1e-4,
+    ) -> None:
+        min_t = _validate_finite_float(min_temperature, field_name="min_temperature")
+        max_t = _validate_finite_float(max_temperature, field_name="max_temperature")
+        reg = _validate_finite_float(l2_reg, field_name="l2_reg")
+        if min_t <= 0.0:
+            raise ValueError(f"min_temperature must be > 0, got {min_temperature!r}.")
+        if max_t <= min_t:
+            raise ValueError(
+                f"max_temperature ({max_temperature!r}) must be > min_temperature ({min_temperature!r})."
+            )
+        if reg < 0.0:
+            raise ValueError(f"l2_reg must be >= 0.0, got {l2_reg!r}.")
+
+        self._fit_intercept: bool = bool(fit_intercept)
+        self._min_temperature: float = min_t
+        self._max_temperature: float = max_t
+        self._l2_reg: float = reg
+
+        self._temperature: float = 1.0
+        self._bias: float = 0.0
+        self._fitted: bool = False
+        self._sample_count: int = 0
+        self._ece_before: float = 0.0
+        self._ece_after: float = 0.0
+        self._brier_before: float = 0.0
+        self._brier_after: float = 0.0
+
+    @property
+    def temperature(self) -> float:
+        return self._temperature
+
+    @property
+    def bias(self) -> float:
+        return self._bias
+
+    @property
+    def fitted(self) -> bool:
+        return self._fitted
+
+    @property
+    def sample_count(self) -> int:
+        return self._sample_count
+
+    @property
+    def ece_before(self) -> float:
+        return self._ece_before
+
+    @property
+    def ece_after(self) -> float:
+        return self._ece_after
+
+    @property
+    def brier_before(self) -> float:
+        return self._brier_before
+
+    @property
+    def brier_after(self) -> float:
+        return self._brier_after
+
+    def fit(
+        self,
+        probs: Sequence[float],
+        outcomes: Sequence[bool | int],
+    ) -> TemperatureCalibrator:
+        """Fit temperature (and optional intercept) on observed probabilities."""
+        n = len(probs)
+        if n == 0 or n != len(outcomes):
+            raise ValueError(
+                f"probs and outcomes must be non-empty sequences of equal length, "
+                f"got {n} and {len(outcomes)}."
+            )
+
+        validated_probs = [
+            _validate_probability(p, field_name=f"probs[{i}]")
+            for i, p in enumerate(probs)
+        ]
+        numeric_outcomes = [int(_validate_actual_defect(y)) for y in outcomes]
+
+        self._brier_before = float(brier_score(validated_probs, numeric_outcomes))
+        self._ece_before = float(ece_10bin(validated_probs, numeric_outcomes, n_bins=10)["ece"])
+
+        logits = [_logit(p) for p in validated_probs]
+        reg = self._l2_reg
+
+        def _loss(log_t: float, bias: float) -> float:
+            inv_t = math.exp(-log_t)
+            total = 0.0
+            for lg, y in zip(logits, numeric_outcomes):
+                z = lg * inv_t + bias
+                total += max(z, 0.0) + math.log1p(math.exp(-abs(z))) - y * z
+            return (total / n) + reg * (log_t * log_t + bias * bias)
+
+        log_t_min = math.log(self._min_temperature)
+        log_t_max = math.log(self._max_temperature)
+        grid_points = 25
+        step = (log_t_max - log_t_min) / (grid_points - 1)
+
+        best_log_t = 0.0
+        best_bias = 0.0
+        best_loss = float("inf")
+        for i in range(grid_points):
+            cand_log_t = log_t_min + i * step
+            cand_loss = _loss(cand_log_t, 0.0)
+            if cand_loss < best_loss:
+                best_loss = cand_loss
+                best_log_t = cand_log_t
+
+        for _ in range(3):
+            best_log_t = _golden_section_min(
+                lambda lt: _loss(lt, best_bias),
+                log_t_min,
+                log_t_max,
+            )
+            if self._fit_intercept:
+                best_bias = _golden_section_min(
+                    lambda b: _loss(best_log_t, b),
+                    -8.0,
+                    8.0,
+                )
+            else:
+                best_bias = 0.0
+
+        self._temperature = math.exp(best_log_t)
+        self._bias = best_bias if self._fit_intercept else 0.0
+        self._fitted = True
+        self._sample_count = n
+
+        calibrated = [_sigmoid(lg / self._temperature + self._bias) for lg in logits]
+        self._brier_after = float(brier_score(calibrated, numeric_outcomes))
+        self._ece_after = float(ece_10bin(calibrated, numeric_outcomes, n_bins=10)["ece"])
+        return self
+
+    def calibrate_one(self, prob: float) -> float:
+        """Apply fitted temperature scaling to a single probability."""
+        validated = _validate_probability(prob, field_name="prob")
+        if not self._fitted:
+            return float(validated)
+        z = _logit(validated) / self._temperature + self._bias
+        return _sigmoid(z)
+
+    def calibrate(self, probs: Sequence[float]) -> list[float]:
+        """Apply fitted temperature scaling to a sequence of probabilities."""
+        return [self.calibrate_one(p) for p in probs]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "fit_intercept": self._fit_intercept,
+            "min_temperature": self._min_temperature,
+            "max_temperature": self._max_temperature,
+            "l2_reg": self._l2_reg,
+            "temperature": round(self._temperature, 6),
+            "bias": round(self._bias, 6),
+            "fitted": self._fitted,
+            "sample_count": self._sample_count,
+            "ece_before": round(self._ece_before, 6),
+            "ece_after": round(self._ece_after, 6),
+            "brier_before": round(self._brier_before, 6),
+            "brier_after": round(self._brier_after, 6),
+        }
+
+
+@dataclass(frozen=True)
+class EpistemicUncertaintyAssessment:
+    """Bounded epistemic uncertainty and recommended fork branching factor."""
+
+    uncertainty: float
+    brier_score: float
+    ece_10bin: float
+    sample_count: int
+    blade_one_risk: float
+    blade_two_risk: float
+    should_fork: bool
+    recommended_fork_k: int
+    high_uncertainty_threshold: float
+    max_branch_factor: int
+    rationale: str
+    persona: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "uncertainty": self.uncertainty,
+            "brier_score": self.brier_score,
+            "ece_10bin": self.ece_10bin,
+            "sample_count": self.sample_count,
+            "blade_one_risk": self.blade_one_risk,
+            "blade_two_risk": self.blade_two_risk,
+            "should_fork": self.should_fork,
+            "recommended_fork_k": self.recommended_fork_k,
+            "high_uncertainty_threshold": self.high_uncertainty_threshold,
+            "max_branch_factor": self.max_branch_factor,
+            "rationale": self.rationale,
+            "persona": self.persona,
+        }
+
+
+def assess_epistemic_uncertainty(
+    *,
+    outcomes: Sequence[CalibrationOutcome] = (),
+    plan_text: str = "",
+    review_text: str = "",
+    persona: str | None = None,
+    high_uncertainty_threshold: float = 0.35,
+    max_branch_factor: int = 3,
+) -> EpistemicUncertaintyAssessment:
+    """Assess epistemic uncertainty and recommend a branch factor ``k`` in ``[1, 3]``.
+
+    Combines empirical calibration quality (Brier score and 10-bin ECE) with
+    lazy-imported Dual-Blade structural risk signals (anti-sandbagging and
+    anti-rubber-stamp / anti-theater).
+    """
+    thresh = _validate_probability(
+        high_uncertainty_threshold,
+        field_name="high_uncertainty_threshold",
+    )
+    if isinstance(max_branch_factor, bool) or not isinstance(max_branch_factor, int):
+        raise ValueError(
+            f"max_branch_factor must be an integer in [1, 3], got {max_branch_factor!r}."
+        )
+    if not (1 <= max_branch_factor <= 3):
+        raise ValueError(
+            f"max_branch_factor must be within [1, 3], got {max_branch_factor!r}."
+        )
+
+    if persona is not None:
+        rep = evaluate_persona(persona, outcomes)
+        sample_count = rep.sample_count
+        brier_val = rep.brier_score
+        ece_val = rep.ece_10bin
+    elif outcomes:
+        sample_count = len(outcomes)
+        predictions = [float(o.predicted_prob) for o in outcomes]
+        numeric_outcomes = [int(bool(o.actual_defect)) for o in outcomes]
+        brier_val = float(brier_score(predictions, numeric_outcomes))
+        ece_val = float(ece_10bin(predictions, numeric_outcomes, n_bins=10)["ece"])
+    else:
+        sample_count = 0
+        brier_val = 0.25
+        ece_val = 0.0
+
+    # Lazy import to avoid circular dependency with dual_blade_scorer.py
+    from fractalpus.calibration.dual_blade_scorer import (
+        evaluate_blade_one_sandbagging,
+        evaluate_blade_two_review,
+    )
+
+    plan_clean = plan_text.strip()
+    review_clean = review_text.strip()
+    blade_one_risk = (
+        float(evaluate_blade_one_sandbagging(plan_text).sandbagging_score)
+        if plan_clean
+        else 0.0
+    )
+    if review_clean:
+        b2 = evaluate_blade_two_review(review_text)
+        blade_two_risk = float(max(b2.rubber_stamp_score, b2.nitpick_theater_score))
+    else:
+        blade_two_risk = 0.0
+
+    blade_risk = max(blade_one_risk, blade_two_risk)
+    if sample_count > 0:
+        raw_cal_risk = min(
+            1.0,
+            0.55 * min(1.0, brier_val / 0.5) + 0.45 * min(1.0, ece_val / 0.4),
+        )
+        w_emp = sample_count / (sample_count + 5.0)
+        cal_risk = w_emp * raw_cal_risk + (1.0 - w_emp) * 0.30
+    else:
+        if plan_clean and review_clean and blade_risk < 0.25:
+            cal_risk = 0.22
+        else:
+            cal_risk = 0.45
+
+    uncertainty = round(
+        max(0.0, min(1.0, 1.0 - (1.0 - cal_risk) * (1.0 - 0.85 * blade_risk))),
+        6,
+    )
+
+    should_fork = (uncertainty >= thresh) and (max_branch_factor >= 2)
+    if not should_fork:
+        recommended_fork_k = 1
+    else:
+        very_high_threshold = min(0.95, thresh + 0.30)
+        recommended_fork_k = (
+            min(3, max_branch_factor)
+            if uncertainty >= very_high_threshold
+            else min(2, max_branch_factor)
+        )
+
+    rationale = (
+        f"uncertainty={uncertainty:.4f} (threshold={thresh:.2f}) from "
+        f"brier={brier_val:.4f}, ece={ece_val:.4f}, sample_count={sample_count}, "
+        f"blade_one_risk={blade_one_risk:.4f}, blade_two_risk={blade_two_risk:.4f} -> "
+        f"fork_k={recommended_fork_k} (max_branch_factor={max_branch_factor})."
+    )
+
+    return EpistemicUncertaintyAssessment(
+        uncertainty=uncertainty,
+        brier_score=round(brier_val, 6),
+        ece_10bin=round(ece_val, 6),
+        sample_count=sample_count,
+        blade_one_risk=round(blade_one_risk, 6),
+        blade_two_risk=round(blade_two_risk, 6),
+        should_fork=should_fork,
+        recommended_fork_k=recommended_fork_k,
+        high_uncertainty_threshold=thresh,
+        max_branch_factor=max_branch_factor,
+        rationale=rationale,
+        persona=persona,
+    )
 
 
 def _run_demo_check() -> dict[str, Any]:

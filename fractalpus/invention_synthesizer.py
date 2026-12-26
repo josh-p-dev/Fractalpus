@@ -13,6 +13,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -376,6 +377,24 @@ def _safe_repo_slug(repo_id: str) -> str:
     return repo_id
 
 
+def _atomic_replace_with_retry(
+    src: str | Path,
+    dst: str | Path,
+    *,
+    attempts: int = 5,
+    delay_s: float = 0.02,
+) -> None:
+    """Replace dst with src, retrying transient Windows PermissionError."""
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(delay_s * (attempt + 1))
+
+
 class CapsuleArchive:
     """Repo-isolated disk archive for hash-pinned InventionCapsules."""
 
@@ -410,9 +429,10 @@ class CapsuleArchive:
             prefix=f".{capsule.capsule_id}_", suffix=".tmp", dir=str(self.repo_dir)
         )
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 json.dump(data, fh, indent=2, sort_keys=True)
-            os.replace(tmp_name, target_path)
+                fh.write("\n")
+            _atomic_replace_with_retry(tmp_name, target_path)
         except Exception:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
@@ -699,6 +719,101 @@ class CEGISSynthesizer:
             counterexamples_checked=counterexamples_checked,
             composed_from=(),
         )
+
+
+_TIER2_SMARTSCRIPT_PREFIX = "fractalpus/smartscripts/"
+
+
+def _validate_tier2_target_path(target_path: str) -> str:
+    """Validate target_path is a safe relative path under fractalpus/smartscripts/."""
+    if not isinstance(target_path, str) or not target_path.strip():
+        raise ValueError("target_path must be a non-empty string")
+    if "\\" in target_path or ":" in target_path or target_path.startswith("/"):
+        raise ValueError(f"Unsafe or absolute target_path: {target_path!r}")
+    if Path(target_path).is_absolute():
+        raise ValueError(f"Absolute target_path is forbidden: {target_path!r}")
+    parts = target_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Path traversal or empty segment in target_path: {target_path!r}")
+    if not target_path.startswith(_TIER2_SMARTSCRIPT_PREFIX) or len(parts) < 3:
+        raise ValueError(
+            f"target_path must reside under {_TIER2_SMARTSCRIPT_PREFIX!r}: {target_path!r}"
+        )
+    return target_path
+
+
+def capsule_to_tier2_candidate_payload(
+    capsule: InventionCapsule,
+    *,
+    target_path: str = "fractalpus/smartscripts/synthesized_gate.json",
+) -> dict[str, Any]:
+    """Convert a verified InventionCapsule into a Tier-2 smartscript candidate payload."""
+    verify_capsule_integrity(capsule)
+    safe_target = _validate_tier2_target_path(target_path)
+    canonical_doc = {
+        "ast_dict": capsule.ast_dict,
+        "capsule_id": capsule.capsule_id,
+        "domain_tags": list(capsule.domain_tags),
+        "input_vars": list(capsule.input_vars),
+        "sha256": capsule.sha256,
+    }
+    candidate_text = json.dumps(canonical_doc, sort_keys=True, separators=(",", ":"))
+    return {
+        "artifact_kind": "smartscript_param",
+        "target_path": safe_target,
+        "candidate_text": candidate_text,
+        "capsule_id": capsule.capsule_id,
+        "capsule_sha256": capsule.sha256,
+        "verified": True,
+        "ast_dict": capsule.ast_dict,
+    }
+
+
+def synthesize_tier2_smartscript_candidate(
+    examples: Sequence[TraceExample],
+    input_vars: Sequence[str],
+    *,
+    name: str,
+    repo_id: str,
+    target_path: str = "fractalpus/smartscripts/synthesized_gate.json",
+    domain_tags: Sequence[str] = ("sleep_consolidation",),
+    archive_dir: Path | str | None = None,
+    synthesizer: CEGISSynthesizer | None = None,
+) -> dict[str, Any]:
+    """Synthesize a verified capsule and package it as a Tier-2 smartscript candidate."""
+    engine = synthesizer if synthesizer is not None else CEGISSynthesizer()
+    result = engine.synthesize(examples, input_vars)
+    if not result.verified:
+        return {
+            "verified": False,
+            "iterations": result.iterations,
+            "candidate": None,
+            "capsule_id": None,
+        }
+    capsule = build_capsule(
+        name,
+        result.program,
+        input_vars,
+        repo_id=repo_id,
+        domain_tags=domain_tags,
+        parent_capsule_ids=result.composed_from,
+        verification_summary={
+            "verified": True,
+            "iterations": result.iterations,
+            "counterexamples_checked": result.counterexamples_checked,
+        },
+    )
+    if archive_dir is not None:
+        CapsuleArchive(archive_dir, repo_id).save_capsule(capsule)
+    return {
+        "verified": True,
+        "iterations": result.iterations,
+        "capsule_id": capsule.capsule_id,
+        "capsule_sha256": capsule.sha256,
+        "candidate": capsule_to_tier2_candidate_payload(
+            capsule, target_path=target_path
+        ),
+    }
 
 
 def get_library_compressor(*args: Any, **kwargs: Any) -> Any:

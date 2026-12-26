@@ -34,6 +34,8 @@ from fractalpus.specialization._helpers import (
     _globs_overlap,
     _verify_disjoint_globs,
     normalize_task_family,
+    partition_files_into_disjoint_globs,
+    validate_squad_blueprint_disjointness,
 )
 from fractalpus.specialization.calibration import wilson_ci_95
 from fractalpus.specialization.firewall import _check_overlay_boundary_firewall
@@ -803,6 +805,55 @@ def cluster_domains_with_jev(
     )
 
 
+def _is_glob_broader(glob_a: str, glob_b: str) -> bool:
+    """Return True if ``glob_a`` strictly covers ``glob_b`` as a broader directory/glob ancestor."""
+    a = _normalize_rel_path(glob_a).lower().rstrip("/")
+    b = _normalize_rel_path(glob_b).lower().rstrip("/")
+    if not a or not b or a == b:
+        return False
+    if a.endswith("/**"):
+        a_pref = a[:-3].rstrip("/")
+        if b == a_pref or b.startswith(a_pref + "/"):
+            if b.endswith("/**") and len(b[:-3].rstrip("/")) <= len(a_pref):
+                return False
+            return True
+    if glob_a.rstrip().endswith("/") and b.startswith(a + "/"):
+        return True
+    return False
+
+
+def _canonicalize_disjoint_globs(globs: Sequence[str]) -> tuple[str, ...]:
+    """Deduplicate and resolve ancestor/descendant overlaps into a clean disjoint tuple."""
+    cleaned: list[str] = []
+    seen_lower: set[str] = set()
+    for raw_g in globs:
+        norm = _normalize_rel_path(raw_g)
+        if not norm:
+            continue
+        key = norm.lower()
+        if key in seen_lower:
+            continue
+        seen_lower.add(key)
+        cleaned.append(norm)
+
+    kept: list[str] = []
+    for cand in cleaned:
+        overlapping = [
+            prev
+            for prev in kept
+            if _globs_overlap(cand, prev) or _globs_overlap(prev, cand)
+        ]
+        if not overlapping:
+            kept.append(cand)
+            continue
+        # If cand is strictly broader than every overlapping kept glob, replace them with cand.
+        if all(_is_glob_broader(cand, prev) for prev in overlapping):
+            kept = [prev for prev in kept if prev not in overlapping]
+            kept.append(cand)
+        # Otherwise an existing kept glob already covers (or conflicts with) cand; drop redundant cand.
+    return tuple(kept)
+
+
 def _derive_disjoint_builder_globs(
     squad_id: str,
     domain_files: Sequence[str],
@@ -819,34 +870,13 @@ def _derive_disjoint_builder_globs(
             slices.append((f"builder-{slug}-{idx + 1}", (glob_pat,)))
         return slices
 
-    if not domain_files:
-        base_slug = _slugify(squad_id.removesuffix("-squad"))
-        return [("builder-core", (f"src/{base_slug}/**",))]
-
-    by_prefix: dict[str, list[str]] = {}
-    for raw_f in domain_files:
-        rel = _normalize_rel_path(raw_f)
-        if not rel:
-            continue
-        parts = rel.split("/")
-        if len(parts) >= 2:
-            prefix = f"{parts[0]}/{parts[1]}" if parts[0] in _GENERIC_DIRS and len(parts) >= 3 else parts[0]
-            key = f"{prefix}/**"
-        else:
-            key = rel
-        by_prefix.setdefault(key, []).append(rel)
-
-    keys = sorted(by_prefix.keys())
-    result: list[tuple[str, tuple[str, ...]]] = []
-    for idx, key in enumerate(keys):
-        slug = _slugify(key.removesuffix("/**").split("/")[-1] or f"slice-{idx + 1}")
-        suffix = f"builder-{slug}" if len(keys) == 1 or idx == 0 else f"builder-{slug}-{idx + 1}"
-        # Ensure unique slot suffixes
-        existing_suffixes = {s for s, _ in result}
-        if suffix in existing_suffixes:
-            suffix = f"builder-{slug}-{idx + 1}"
-        result.append((suffix, (key,)))
-    return result
+    base_slug = _slugify(squad_id.removesuffix("-squad"))
+    return partition_files_into_disjoint_globs(
+        domain_files,
+        generic_dirs=_GENERIC_DIRS,
+        prefix_label="builder",
+        default_fallback=("builder-core", (f"src/{base_slug}/**",)),
+    )
 
 
 def _outcome_matches_squad(outcome: Mapping[str, Any], squad: SquadBlueprintV1) -> bool:
@@ -1008,7 +1038,7 @@ class SpeciationEngine:
         )
         now_iso = _utc_now_iso()
 
-        return SquadBlueprintV1(
+        blueprint = SquadBlueprintV1(
             squad_id=norm_id,
             version=version,
             domain_signature=domain_label,
@@ -1026,6 +1056,13 @@ class SpeciationEngine:
             created_utc=now_iso,
             updated_utc=now_iso,
         )
+        bp_valid, bp_warnings = validate_squad_blueprint_disjointness(blueprint)
+        if not bp_valid:
+            raise ValueError(
+                f"Squad blueprint {norm_id!r} failed disjointness validation: "
+                + "; ".join(bp_warnings)
+            )
+        return blueprint
 
     def evaluate_squad_fitness(
         self,
@@ -1134,11 +1171,13 @@ class SpeciationEngine:
         for fam in sorted(qualified):
             fam_slug = _slugify(fam)
             child_id = f"{base_slug}-{fam_slug}-squad"
-            child_globs = tuple(
-                g
-                for m in squad.members
-                if m.base_role == "builder"
-                for g in m.owned_globs
+            child_globs = _canonicalize_disjoint_globs(
+                [
+                    g
+                    for m in squad.members
+                    if m.base_role == "builder"
+                    for g in m.owned_globs
+                ]
             )
             child = self.birth_squad(
                 child_id,

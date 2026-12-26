@@ -54,7 +54,9 @@ __all__ = [
     "compute_ipw_brier",
     "debias_communication_graph",
     "evaluate_apsm_round",
+    "extract_debiased_round_probabilities",
     "replay_debate_ledger",
+    "score_speculative_candidates",
 ]
 
 
@@ -62,6 +64,20 @@ def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
     if not math.isfinite(value):
         return low
     return max(low, min(high, float(value)))
+
+
+def _apply_calibrator(calibrator: Any, prob: float) -> float:
+    """Apply an optional post-hoc calibrator to a probability in ``[0.0, 1.0]``."""
+    clamped = _clamp(prob, 0.0, 1.0)
+    if calibrator is None:
+        return clamped
+    if hasattr(calibrator, "calibrate_one"):
+        return _clamp(float(calibrator.calibrate_one(clamped)), 0.0, 1.0)
+    if callable(calibrator):
+        return _clamp(float(calibrator(clamped)), 0.0, 1.0)
+    raise TypeError(
+        "calibrator must be None, expose calibrate_one(prob), or be callable"
+    )
 
 
 def _validate_probability(name: str, value: float) -> float:
@@ -302,6 +318,7 @@ def debias_communication_graph(
     *,
     sycophancy_threshold: float = 0.2,
     use_jev: bool = False,
+    calibrator: Any = None,
 ) -> DebiasedConsensusResult:
     """Run CAGE-Cal counterfactual debiasing over a debate communication graph.
 
@@ -318,6 +335,10 @@ def debias_communication_graph(
         When ``True`` and ``jev_adapter.is_configured()``, invoke hosted
         ``jev-1.16.0`` to assess rationale independence on ambiguous flips.
         Always falls back deterministically when ``JEV_API_KEY`` is unset.
+    calibrator:
+        Optional post-hoc calibrator (e.g. ``TemperatureCalibrator`` or callable
+        ``(prob: float) -> float``) applied to each voter's final entry in
+        ``calibrated_probabilities``.
     """
     if not voters:
         return DebiasedConsensusResult(
@@ -504,6 +525,12 @@ def debias_communication_graph(
     kish_n = (sum_w * sum_w / sum_w2) if sum_w2 > 0.0 else 0.0
     mean_syc_inf = total_sycophantic_influence / len(voters)
     effective_independent_voters = kish_n / (1.0 + mean_syc_inf)
+
+    if calibrator is not None:
+        calibrated_probs = {
+            vid: _apply_calibrator(calibrator, prob)
+            for vid, prob in calibrated_probs.items()
+        }
 
     return DebiasedConsensusResult(
         raw_post_tally=raw_post_tally,
@@ -746,12 +773,69 @@ def evaluate_apsm_round(
     )
 
 
+def _round_debiased_winner_prob(
+    result: DebiasedConsensusResult,
+    voters: Sequence[VoterRecord],
+) -> float:
+    """Weighted mean of calibrated probabilities for backers of debiased_winner."""
+    debiased_winner = result.debiased_winner
+    deb_backers = [
+        v for v in voters if result.effective_votes.get(v.voter_id) == debiased_winner
+    ]
+    if not deb_backers:
+        return 0.5
+    w_sum = sum(result.voter_weights[v.voter_id] for v in deb_backers)
+    if w_sum <= 0.0:
+        return 0.5
+    return _clamp(
+        sum(
+            result.voter_weights[v.voter_id]
+            * result.calibrated_probabilities[v.voter_id]
+            for v in deb_backers
+        )
+        / w_sum,
+        0.0,
+        1.0,
+    )
+
+
+def extract_debiased_round_probabilities(
+    entries: Sequence[LedgerReplayEntry],
+    *,
+    use_jev: bool = False,
+) -> list[tuple[float, bool]]:
+    """Extract ``(raw_debiased_prob, outcome_correct)`` pairs across ledger entries."""
+    pairs: list[tuple[float, bool]] = []
+    for entry in entries:
+        result = debias_communication_graph(
+            entry.voters, entry.edges, use_jev=use_jev
+        )
+        cal_prob = _round_debiased_winner_prob(result, entry.voters)
+        pairs.append(
+            (
+                _clamp(cal_prob, 0.0, 1.0),
+                result.debiased_winner == entry.ground_truth_choice,
+            )
+        )
+    return pairs
+
+
 def replay_debate_ledger(
     entries: Sequence[LedgerReplayEntry],
     *,
     use_jev: bool = False,
+    calibrator: Any = None,
+    rolling_calibration: bool = False,
+    min_calibration_rounds: int = 20,
 ) -> ECEReplayReport:
-    """Replay a debate ledger and compare raw vs. CAGE-Cal 10-bin ECE & accuracy."""
+    """Replay a debate ledger and compare raw vs. CAGE-Cal 10-bin ECE & accuracy.
+
+    When ``calibrator`` is provided, it is applied directly to each round's raw
+    debiased winner probability. When ``calibrator is None`` and
+    ``rolling_calibration=True``, a strictly causal online
+    ``TemperatureCalibrator`` is fit only on prior rounds ``0 .. t-1`` once
+    ``len(past_probs) >= min_calibration_rounds``.
+    """
     if not entries:
         return ECEReplayReport(
             raw_ece_10bin=0.0,
@@ -767,6 +851,8 @@ def replay_debate_ledger(
 
     raw_pairs: list[tuple[float, bool]] = []
     cal_pairs: list[tuple[float, bool]] = []
+    past_probs: list[float] = []
+    past_outcomes: list[bool] = []
     raw_correct = 0
     debiased_correct = 0
     alerts = 0
@@ -797,26 +883,24 @@ def replay_debate_ledger(
         )
         raw_pairs.append((_clamp(raw_prob, 0.0, 1.0), raw_ok))
 
-        # Aggregate CAGE-Cal calibrated probability of voters backing debiased_winner.
-        deb_backers = [
-            v
-            for v in entry.voters
-            if result.effective_votes.get(v.voter_id) == debiased_winner
-        ]
-        if deb_backers:
-            w_sum = sum(result.voter_weights[v.voter_id] for v in deb_backers)
-            cal_prob = (
-                sum(
-                    result.voter_weights[v.voter_id]
-                    * result.calibrated_probabilities[v.voter_id]
-                    for v in deb_backers
+        # Aggregate raw CAGE-Cal debiased probability for backers of debiased_winner.
+        raw_debiased_prob = _round_debiased_winner_prob(result, entry.voters)
+        if calibrator is not None:
+            cal_prob = _apply_calibrator(calibrator, raw_debiased_prob)
+        elif rolling_calibration:
+            if past_probs and len(past_probs) >= min_calibration_rounds:
+                from fractalpus.calibration.brier_tracker import (
+                    TemperatureCalibrator,
                 )
-                / w_sum
-                if w_sum > 0.0
-                else 0.5
-            )
+
+                cal = TemperatureCalibrator().fit(past_probs, past_outcomes)
+                cal_prob = _apply_calibrator(cal, raw_debiased_prob)
+            else:
+                cal_prob = raw_debiased_prob
+            past_probs.append(_clamp(raw_debiased_prob, 0.0, 1.0))
+            past_outcomes.append(deb_ok)
         else:
-            cal_prob = 0.5
+            cal_prob = raw_debiased_prob
         cal_pairs.append((_clamp(cal_prob, 0.0, 1.0), deb_ok))
 
     raw_ece = compute_ece_10bin(raw_pairs)
@@ -835,3 +919,293 @@ def replay_debate_ledger(
         sycophancy_alerts=alerts,
         total_rounds=n,
     )
+
+
+_POSITIVE_BRANCH_VOTES: frozenset[str] = frozenset(
+    {
+        "approve",
+        "approved",
+        "pass",
+        "passed",
+        "accept",
+        "accepted",
+        "yes",
+        "true",
+        "keep",
+    }
+)
+
+
+def _is_positive_branch_vote(vote: str, branch_id: str) -> bool:
+    return vote == branch_id or vote.strip().lower() in _POSITIVE_BRANCH_VOTES
+
+
+def _summarize_apsm_report(report: APSMReport | None) -> dict[str, Any]:
+    if report is None:
+        return {"collective_utility": 0.0, "voters": {}}
+    return {
+        "collective_utility": report.collective_utility,
+        "voters": {
+            vid: {
+                "clarke_payment": score.clarke_payment,
+                "brier_loss": score.brier_loss,
+                "was_pivotal": score.was_pivotal,
+            }
+            for vid, score in report.pivot_scores.items()
+        },
+    }
+
+
+def score_speculative_candidates(
+    branch_votes: Sequence[VoterRecord] | Mapping[str, Sequence[VoterRecord]],
+    edges: Sequence[CommunicationEdge] = (),
+    *,
+    calibrator: Any = None,
+    use_jev: bool = False,
+) -> dict[str, Any]:
+    """Score speculative candidate branches with CAGE-Cal debiasing and APSM.
+
+    Accepts either:
+    - A ``Sequence[VoterRecord]`` where each voter's ``pre_vote``/``post_vote``
+      is a candidate ``branch_id``.
+    - A ``Mapping[str, Sequence[VoterRecord]]`` mapping ``branch_id -> voters``
+      evaluating that branch (e.g. ``approve``/``pass``/``branch_id`` vs.
+      ``reject``/``fail``).
+    """
+    calibrator_applied = calibrator is not None
+
+    if isinstance(branch_votes, Mapping):
+        if not branch_votes:
+            return {
+                "winner_branch_id": None,
+                "winner_probability": 0.0,
+                "raw_winner_branch_id": None,
+                "branch_posteriors": {},
+                "debiased_ranking": [],
+                "sycophancy_alert": False,
+                "sycophantic_voters": [],
+                "flip_cascade_ratio": 0.0,
+                "effective_independent_voters": 0.0,
+                "apsm_pivot_summary": _summarize_apsm_report(None),
+                "calibrator_applied": calibrator_applied,
+                "jev_rationale_used": False,
+                "jev_cost_usd": 0.0,
+            }
+
+        branch_results: dict[str, tuple[Sequence[VoterRecord], DebiasedConsensusResult]] = {}
+        ranking: list[dict[str, Any]] = []
+        raw_scores: dict[str, tuple[int, float]] = {}
+        sycophancy_alert = False
+        sycophantic_union: set[str] = set()
+        total_voters = 0
+        total_syc_voters = 0
+        eiv_values: list[float] = []
+        jev_used = False
+        jev_cost = 0.0
+
+        for branch_id, voters in branch_votes.items():
+            voter_list = tuple(voters)
+            res = debias_communication_graph(voter_list, edges, use_jev=use_jev)
+            branch_results[branch_id] = (voter_list, res)
+
+            if res.sycophancy_alert:
+                sycophancy_alert = True
+            sycophantic_union.update(res.sycophantic_voters)
+            total_voters += len(voter_list)
+            total_syc_voters += len(res.sycophantic_voters)
+            if voter_list:
+                eiv_values.append(res.effective_independent_voters)
+            if res.jev_rationale_used:
+                jev_used = True
+            jev_cost += res.jev_cost_usd
+
+            raw_votes = sum(
+                1 for v in voter_list if _is_positive_branch_vote(v.post_vote, branch_id)
+            )
+            w_total = 0.0
+            w_prob = 0.0
+            debiased_w = 0.0
+            for v in voter_list:
+                w = res.voter_weights.get(v.voter_id, 0.0)
+                p = res.calibrated_probabilities.get(v.voter_id, 0.5)
+                eff_vote = res.effective_votes.get(v.voter_id, v.pre_vote)
+                is_pos = _is_positive_branch_vote(eff_vote, branch_id)
+                w_total += w
+                if is_pos:
+                    w_prob += w * p
+                    debiased_w += w
+                else:
+                    w_prob += w * (1.0 - p)
+
+            raw_posterior = _clamp(w_prob / w_total, 0.0, 1.0) if w_total > 0.0 else 0.5
+            cal_posterior = (
+                _apply_calibrator(calibrator, raw_posterior)
+                if calibrator_applied
+                else raw_posterior
+            )
+            raw_scores[branch_id] = (raw_votes, raw_posterior)
+            ranking.append(
+                {
+                    "branch_id": branch_id,
+                    "calibrated_prob": round(cal_posterior, 6),
+                    "debiased_weight": round(debiased_w, 6),
+                    "raw_votes": raw_votes,
+                }
+            )
+
+        ranking.sort(
+            key=lambda item: (
+                -item["calibrated_prob"],
+                -item["debiased_weight"],
+                -item["raw_votes"],
+                item["branch_id"],
+            )
+        )
+        branch_posteriors = {
+            item["branch_id"]: item["calibrated_prob"] for item in ranking
+        }
+        winner_branch_id = ranking[0]["branch_id"] if ranking else None
+        winner_probability = ranking[0]["calibrated_prob"] if ranking else 0.0
+        raw_winner_branch_id = (
+            min(
+                raw_scores.keys(),
+                key=lambda bid: (-raw_scores[bid][0], -raw_scores[bid][1], bid),
+            )
+            if raw_scores
+            else None
+        )
+
+        apsm_report: APSMReport | None = None
+        if winner_branch_id is not None:
+            win_voters, win_res = branch_results[winner_branch_id]
+            outcome_choice = (
+                win_res.debiased_winner
+                if win_res.debiased_winner is not None
+                else winner_branch_id
+            )
+            if win_voters:
+                apsm_report = evaluate_apsm_round(
+                    win_voters,
+                    outcome_choice,
+                    weights=win_res.voter_weights,
+                )
+
+        flip_cascade_ratio = (
+            total_syc_voters / total_voters if total_voters > 0 else 0.0
+        )
+        effective_independent_voters = (
+            sum(eiv_values) / len(eiv_values) if eiv_values else 0.0
+        )
+
+        return {
+            "winner_branch_id": winner_branch_id,
+            "winner_probability": winner_probability,
+            "raw_winner_branch_id": raw_winner_branch_id,
+            "branch_posteriors": branch_posteriors,
+            "debiased_ranking": ranking,
+            "sycophancy_alert": sycophancy_alert,
+            "sycophantic_voters": sorted(sycophantic_union),
+            "flip_cascade_ratio": flip_cascade_ratio,
+            "effective_independent_voters": effective_independent_voters,
+            "apsm_pivot_summary": _summarize_apsm_report(apsm_report),
+            "calibrator_applied": calibrator_applied,
+            "jev_rationale_used": jev_used,
+            "jev_cost_usd": round(jev_cost, 10),
+        }
+
+    # Sequence[VoterRecord] mode: each voter's pre_vote/post_vote is a branch_id.
+    voters = tuple(branch_votes)
+    if not voters:
+        return {
+            "winner_branch_id": None,
+            "winner_probability": 0.0,
+            "raw_winner_branch_id": None,
+            "branch_posteriors": {},
+            "debiased_ranking": [],
+            "sycophancy_alert": False,
+            "sycophantic_voters": [],
+            "flip_cascade_ratio": 0.0,
+            "effective_independent_voters": 0.0,
+            "apsm_pivot_summary": _summarize_apsm_report(None),
+            "calibrator_applied": calibrator_applied,
+            "jev_rationale_used": False,
+            "jev_cost_usd": 0.0,
+        }
+
+    res = debias_communication_graph(voters, edges, use_jev=use_jev)
+    candidate_ids = sorted({v.pre_vote for v in voters} | {v.post_vote for v in voters})
+    ranking = []
+    for branch_id in candidate_ids:
+        backers = [
+            v for v in voters if res.effective_votes.get(v.voter_id) == branch_id
+        ]
+        raw_votes = sum(1 for v in voters if v.post_vote == branch_id)
+        debiased_w = sum(res.voter_weights.get(v.voter_id, 0.0) for v in backers)
+        if backers and debiased_w > 0.0:
+            raw_prob = _clamp(
+                sum(
+                    res.voter_weights[v.voter_id]
+                    * res.calibrated_probabilities[v.voter_id]
+                    for v in backers
+                )
+                / debiased_w,
+                0.0,
+                1.0,
+            )
+        else:
+            raw_prob = 0.0
+        cal_prob = (
+            _apply_calibrator(calibrator, raw_prob)
+            if calibrator_applied
+            else raw_prob
+        )
+        ranking.append(
+            {
+                "branch_id": branch_id,
+                "calibrated_prob": round(cal_prob, 6),
+                "debiased_weight": round(debiased_w, 6),
+                "raw_votes": raw_votes,
+            }
+        )
+
+    ranking.sort(
+        key=lambda item: (
+            -item["debiased_weight"],
+            -item["calibrated_prob"],
+            -item["raw_votes"],
+            item["branch_id"],
+        )
+    )
+    branch_posteriors = {
+        item["branch_id"]: item["calibrated_prob"] for item in ranking
+    }
+    winner_branch_id = res.debiased_winner
+    winner_probability = (
+        branch_posteriors.get(winner_branch_id, 0.0)
+        if winner_branch_id is not None
+        else 0.0
+    )
+
+    apsm_report = None
+    if winner_branch_id is not None:
+        apsm_report = evaluate_apsm_round(
+            voters,
+            winner_branch_id,
+            weights=res.voter_weights,
+        )
+
+    return {
+        "winner_branch_id": winner_branch_id,
+        "winner_probability": winner_probability,
+        "raw_winner_branch_id": res.raw_post_winner,
+        "branch_posteriors": branch_posteriors,
+        "debiased_ranking": ranking,
+        "sycophancy_alert": res.sycophancy_alert,
+        "sycophantic_voters": list(res.sycophantic_voters),
+        "flip_cascade_ratio": res.flip_cascade_ratio,
+        "effective_independent_voters": res.effective_independent_voters,
+        "apsm_pivot_summary": _summarize_apsm_report(apsm_report),
+        "calibrator_applied": calibrator_applied,
+        "jev_rationale_used": res.jev_rationale_used,
+        "jev_cost_usd": res.jev_cost_usd,
+    }

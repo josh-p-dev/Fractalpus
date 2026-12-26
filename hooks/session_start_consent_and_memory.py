@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
-import importlib
 import json
 import math
 from pathlib import Path
@@ -113,8 +112,7 @@ def _run_cone_memory(
     ledger_path: str | Path | None,
 ) -> tuple[str, dict[str, Any]]:
     try:
-        module = importlib.import_module("fractalpus.memory_cone_injector")
-        inject_fn = getattr(module, "inject_cone_memory")
+        from fractalpus.memory_cone_injector import inject_cone_memory as inject_fn
         extra: dict[str, Any] = {}
         if ledger_path is not None:
             extra["ledger_path"] = ledger_path
@@ -160,8 +158,7 @@ def _run_federation_onboarding(
     mark_prompted: bool,
 ) -> tuple[str, dict[str, Any]]:
     try:
-        module = importlib.import_module("fractalpus.federation_consent.onboarding")
-        evaluate_fn = getattr(module, "evaluate_onboarding_prompt")
+        from fractalpus.federation_consent.onboarding import evaluate_onboarding_prompt as evaluate_fn
         result = evaluate_fn(
             repo_root,
             trigger=trigger,

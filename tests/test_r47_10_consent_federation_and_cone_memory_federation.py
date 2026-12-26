@@ -588,7 +588,8 @@ def test_scenario_8_round_trip_latency_tamper_ledger_and_cli(tmp_path: Path) -> 
     assert exported.status == "EXPORTED"
     assert exported.bytes_written > 0
     capsule_file = _capsule_digest_or_stem(exported, federation_dir)
-    assert len(capsule_file.stem) == 64
+    assert exported.capsule_id is not None and exported.capsule_id.startswith("sha256:")
+    assert capsule_file.stem == exported.capsule_id.split(":", 1)[1]
 
     # Import -> 1 clean capsule, 0 rejected.
     imported = gate.import_capsules(

@@ -8,23 +8,31 @@ replaying a potentially mutating mission.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import subprocess
 import tempfile
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from glob import escape
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from fractalpus._paths import load_plugin_script
 from fractalpus.frontier.wave_planner import globs_intersect, normalize_repo_glob
 from fractalpus.smartscripts import recorder
 from fractalpus.smartscripts.dag import resolve_adaptive_concurrency
+
+_WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+
+
+def _default_model() -> str:
+    return load_plugin_script("invoke_astra_portable").DEFAULT_MODEL
 
 
 @dataclass(frozen=True)
@@ -33,11 +41,141 @@ class AstraMissionSpec:
     mode: str
     cwd: str | Path
     prompt: str
-    model: str = "gpt-6.3-astra"
+    model: str = field(default_factory=_default_model)
     effort: str = "auto"
     owned_globs: Sequence[str] = ()
     output_path: str | Path | None = None
     timeout_s: int = 480
+    source_pr: str = "#0"
+    compile_scars: bool = True
+
+
+def resolve_active_wave_id(repo_root: Path | None = None, explicit: str = "") -> str:
+    for candidate in (explicit, os.environ.get("FRACTALPUS_WAVE_ID", "")):
+        if candidate.strip():
+            return candidate.strip()
+    try:
+        path = (repo_root or Path.cwd()) / ".ops/MISSION.json"
+        wave = json.loads(path.read_text(encoding="utf-8-sig"))["active_wave"]["wave"]
+        if isinstance(wave, str) and wave.strip():
+            return wave.strip()
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return "rev57"
+
+
+_VERDICT = re.compile(
+    r"^(?:verdict\s*[:\-–—]\s*)?(pass|fail|block\s+merge|approve)\b"
+    r"(?=\s*(?:$|[.:,!\-–—(]))", re.I,
+)
+_SUMMARY = re.compile(r"\b(P[012])\s*[:=]\s*(\d+)\b|\b(\d+)\s+(P[012])\b", re.I)
+_SEVERITY = re.compile(r"^\[?(P[012])\b\]?\s*[:\-–—]?\s*(.*)", re.I)
+_PATH = re.compile(r"(?<![\w./])(?:[\w.-]+/)*[\w.-]+\.[a-zA-Z]\w*(?=[:#\s,;|)\]]|$)")
+
+
+def _finding(severity: str, lines: list[str]) -> dict[str, Any]:
+    text = "\n".join(lines).strip()
+    title, *examples = re.split(r"\bcounterexample\s*[:\-]", text, maxsplit=1, flags=re.I)
+    return {
+        "severity": severity,
+        "title": title.splitlines()[0].strip(" -|") if title else severity,
+        "counterexample": examples[0].strip() if examples else text,
+        "affected_paths": list(dict.fromkeys(_PATH.findall(text.replace("\\", "/")))),
+    }
+
+
+def parse_astra_audit_report(report_text: str, *, exit_code: int = 0) -> dict[str, Any]:
+    """Count each structured finding once, using explicit totals as lower bounds."""
+    totals = dict.fromkeys(("P0", "P1", "P2"), 0)
+    findings = []
+    verdicts = set()
+    severity = ""
+    body: list[str] = []
+    fence = ""
+
+    def finish() -> None:
+        if severity and body:
+            findings.append(_finding(severity, body))
+        body.clear()
+
+    for raw in report_text.splitlines():
+        line = raw.strip()
+        if line.startswith(("~~~", "```")):
+            if not fence or line.startswith(fence):
+                fence = "" if fence else line[:3]
+            continue
+        if fence or not line:
+            continue
+        heading = line.startswith("#")
+        line = re.sub(r"^(?:#+\s*|[-*+]\s+|\d+[.)]\s+)", "", line)
+        line = line.replace("**", "").replace("__", "").replace("`", "").strip()
+        verdict = _VERDICT.match(line)
+        if verdict:
+            verdicts.add(verdict[1].upper())
+        counts = list(_SUMMARY.finditer(line))
+        for match in counts:
+            key = (match[1] or match[4]).upper()
+            totals[key] = max(totals[key], int(match[2] or match[3]))
+        if counts or verdict or heading or line.startswith("|"):
+            finish()
+            severity = ""
+        if counts or verdict:
+            continue
+        if line.startswith("|"):
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            if len(cells) >= 3 and cells[0].upper() in totals:
+                findings.append(_finding(cells[0].upper(), [cells[2], cells[1], *cells[3:]]))
+            continue
+        marker = _SEVERITY.match(line)
+        if marker:
+            finish()
+            severity, line = marker[1].upper(), marker[2].strip()
+            if re.fullmatch(r"(?:none|no findings|n/a)\.?", line, re.I):
+                severity = ""
+        if severity and line:
+            body.append(line)
+    finish()
+
+    for key in totals:
+        totals[key] = max(totals[key], sum(f["severity"] == key for f in findings))
+    if exit_code or totals["P0"] or totals["P1"] or verdicts - {"PASS", "APPROVE"}:
+        verdict = "FAIL"
+    elif verdicts:
+        verdict = "PASS"
+    else:
+        verdict = "UNKNOWN"
+    return dict(verdict=verdict, findings=findings, p0_count=totals["P0"],
+                p1_count=totals["P1"], p2_count=totals["P2"])
+
+
+def write_astra_pre_pr_receipt(
+    repo_root: Path, *, head_sha: str, base_sha: str, base_ref: str,
+    parsed: Mapping[str, Any], report_path: Path | None = None, output_sha256: str = "",
+    model: str = "", effort: str = "", wave_id: str = "",
+) -> Path:
+    head_sha = head_sha.lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        raise ValueError("Expected a full HEAD SHA")
+    path = repo_root / ".ops/pre_pr_receipts" / f"{head_sha}.astra.json"
+    receipt = dict(
+        schema_version="1.0", verdict=parsed["verdict"], head_sha=head_sha,
+        base_sha=base_sha, base_ref=base_ref, p0_count=parsed.get("p0_count", 0),
+        p1_count=parsed.get("p1_count", 0), p2_count=parsed.get("p2_count", 0),
+        findings=parsed.get("findings", []), model=model, effort=effort,
+        report_path=str(report_path or ""), output_sha256=output_sha256,
+        wave_id=resolve_active_wave_id(repo_root, wave_id),
+        timestamp_utc=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(receipt, stream, indent=2)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return path
 
 
 def _normalize(pattern: str) -> str:
@@ -99,6 +237,8 @@ def _plan(
     claims = [("<ledger>", _physical(root / ".ops/capability_ledger.jsonl"))]
     planned = []
     for m in missions:
+        if not m.model or m.model == "default":
+            m = replace(m, model=portable.DEFAULT_MODEL)
         if m.mode not in portable.VALID_MODES or m.effort not in portable.VALID_EFFORTS:
             raise ValueError(f"{m.slot}: invalid mode or effort")
         if m.model not in portable.APPROVED_MODELS:
@@ -142,8 +282,66 @@ def _emit(
     return event["event_id"]
 
 
+def _git_sha(cwd: Path, *args: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=15,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    sha = proc.stdout.strip().lower()
+    return sha if not proc.returncode and re.fullmatch(r"[0-9a-f]{40}", sha) else ""
+
+
+def _audit_refs(cwd: Path, base: str) -> tuple[str, str]:
+    if not re.fullmatch(r"\w[\w./-]*", base) or ".." in base:
+        raise ValueError("Invalid base ref")
+    head = _git_sha(cwd, "rev-parse", "HEAD")
+    return head, _git_sha(cwd, "merge-base", base, "HEAD") if head else ""
+
+
+def _compile_scars(m: AstraMissionSpec, text: str, wave_id: str) -> dict[str, Any]:
+    try:
+        from fractalpus.rsi.scar_compiler import compile_scars_from_astra_report
+    except ImportError as exc:
+        return {"ok": False, "skipped": "compiler_unavailable", "error": str(exc)}
+    try:
+        return compile_scars_from_astra_report(
+            text, repo_root=Path(m.cwd), source_pr=m.source_pr, wave_id=wave_id,
+        )
+    except Exception as exc:
+        # A failed optional compilation must not discard a completed audit.
+        return {"ok": False, "error": str(exc)}
+
+
+def _record_audit(
+    m: AstraMissionSpec, result: dict[str, Any], text: str, base: str, refs: tuple[str, str],
+) -> None:
+    parsed = parse_astra_audit_report(text, exit_code=result["exit_code"])
+    result.update(parsed, findings_count=len(parsed["findings"]))
+    if result["exit_code"] == 0 and parsed["verdict"] == "UNKNOWN":
+        result["terminal_reason"] = "unparsed_verdict"
+    root = Path(m.cwd)
+    head_sha, base_sha = refs
+    if head_sha:
+        if _audit_refs(root, base) != refs:
+            result["error"] = "audit_refs_changed"
+            return
+        path = write_astra_pre_pr_receipt(
+            root, head_sha=head_sha, base_sha=base_sha, base_ref=base, parsed=parsed,
+            report_path=Path(m.output_path) if result.get("output_bytes") else None,
+            output_sha256=result.get("output_sha256", ""), model=m.model,
+            effort=result["effort"], wave_id=result["wave_id"],
+        )
+        result["astra_receipt_path"] = str(path)
+        result["astra_receipt"] = json.loads(path.read_text(encoding="utf-8"))
+    if m.compile_scars and parsed["verdict"] == "FAIL":
+        result["scar_compilation"] = _compile_scars(m, text, result["wave_id"])
+
+
 def _run_one(
-    m: AstraMissionSpec, portable: ModuleType, exe: Path, ledger: Path,
+    m: AstraMissionSpec, portable: ModuleType, exe: Path, ledger: Path, wave_id: str,
 ) -> dict[str, Any]:
     effort = m.effort
     if effort == "auto":
@@ -158,8 +356,14 @@ def _run_one(
     output = Path(m.output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     execution_id = uuid.uuid4().hex
-    result = dict(slot=m.slot, mode=m.mode, model=m.model, effort=effort,
+    result = dict(slot=m.slot, mode=m.mode, model=m.model, effort=effort, wave_id=wave_id,
                   cwd=str(m.cwd), output_path=str(output), execution_id=execution_id)
+    audit = m.slot == "audit-pr"
+    if audit:
+        match = re.search(r"\bgit\s+diff\s+(\S+?)\.\.\.HEAD\b", m.prompt)
+        base = match[1] if match else "origin/main"
+        refs = _audit_refs(m.cwd, base)
+    data = b""
     # A stale report can never satisfy this invocation, even on a zero exit.
     with tempfile.TemporaryDirectory(dir=output.parent) as staging:
         report = Path(staging) / "report.md"
@@ -173,10 +377,11 @@ def _run_one(
         with subprocess.Popen(
             argv, cwd=m.cwd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, start_new_session=os.name != "nt",
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+            creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | _WIN32_NO_WINDOW
+                           if os.name == "nt" else 0),
         ) as proc:
             try:
-                parent = _emit(ledger, "invoked", execution_id, result)
+                parent = _emit(ledger, "invoked", execution_id, result.copy())
                 _, stderr = proc.communicate(m.prompt.encode("utf-8"), timeout=m.timeout_s)
                 result["exit_code"] = proc.returncode
                 if proc.returncode:
@@ -190,24 +395,35 @@ def _run_one(
                     if proc.poll() is None:
                         proc.kill()
 
-        if result["exit_code"] == 0:
-            try:
-                data = report.read_bytes() if report.is_file() else b""
+        try:
+            data = report.read_bytes() if report.is_file() else b""
+            if result["exit_code"] == 0:
                 if data.strip():
                     report.replace(output)
                     result.update(output_bytes=len(data), output_sha256=hashlib.sha256(data).hexdigest())
                 else:
                     result.update(error="empty_output")
-            except OSError as exc:
-                result.update(error=str(exc))
+        except OSError as exc:
+            result.setdefault("error", str(exc))
+    text = data.decode("utf-8-sig", errors="replace")
+    if audit:
+        try:
+            _record_audit(m, result, text, base, refs)
+        except (OSError, ValueError) as exc:
+            result.setdefault("error", str(exc))
+    elif text:
+        verdict = parse_astra_audit_report(text)["verdict"]
+        if verdict != "UNKNOWN":
+            result["verdict"] = verdict
     result["ok"] = "error" not in result
-    _emit(ledger, "effective" if result["ok"] else "terminal_run", execution_id, result, parent)
+    effective = result["ok"] and (not audit or result.get("verdict") in ("PASS", "FAIL"))
+    _emit(ledger, "effective" if effective else "terminal_run", execution_id, result, parent)
     return result
 
 
 def run_astra_pool(
     missions: Sequence[AstraMissionSpec], *, repo_root: str | Path,
-    dry_run: bool = False, max_concurrency: int | None = None,
+    dry_run: bool = False, max_concurrency: int | None = None, wave_id: str = "",
 ) -> dict[str, Any]:
     """Validate the whole batch, then collect per-slot results in manifest order."""
     if not missions:
@@ -215,10 +431,11 @@ def run_astra_pool(
     if max_concurrency is not None and (type(max_concurrency) is not int or max_concurrency <= 0):
         raise ValueError("max_concurrency must be a positive integer")
     root = Path(repo_root).resolve()
+    wave_id = resolve_active_wave_id(root, wave_id)
     portable = load_plugin_script("invoke_astra_portable")
     jobs = _plan(missions, root, portable)
     if dry_run:
-        return {"ok": True, "dry_run": True, "missions": [
+        return {"ok": True, "dry_run": True, "wave_id": wave_id, "missions": [
             dict(slot=m.slot, mode=m.mode, cwd=str(m.cwd), output_path=str(m.output_path),
                  model=m.model, effort=m.effort, owned_globs=list(m.owned_globs), timeout_s=m.timeout_s)
             for m in jobs
@@ -239,7 +456,7 @@ def run_astra_pool(
                 job = next(pending, None)
                 if job is None:
                     break
-                active[pool.submit(_run_one, job, portable, exe, ledger)] = job.slot
+                active[pool.submit(_run_one, job, portable, exe, ledger, wave_id)] = job.slot
             if not active:
                 break
             done, _ = wait(active, return_when=FIRST_COMPLETED)
@@ -253,5 +470,44 @@ def run_astra_pool(
                 limited |= result.get("error") == "rate_limited"
     for job in pending:
         results[job.slot] = dict(slot=job.slot, ok=False, error="deferred_after_429")
-    return {"ok": all(r["ok"] for r in results.values()), "dry_run": False,
+    return {"ok": all(r["ok"] for r in results.values()), "dry_run": False, "wave_id": wave_id,
             "missions": [results[m.slot] for m in jobs]}
+
+
+def audit_pr_worktree(
+    cwd: str | Path, *, base: str = "origin/main", effort: str = "high",
+    model: str | None = None, timeout_s: int = 480, source_pr: str = "#0",
+    wave_id: str = "", compile_scars: bool = True,
+) -> dict[str, Any]:
+    """Run the read-only PR gate. Only a successful PASS can clear it."""
+    root = Path(cwd).resolve()
+    head_sha, base_sha = _audit_refs(root, base)
+    if not head_sha or not base_sha:
+        raise ValueError(f"No merge base for {base} and HEAD in {root}")
+    wave_id = resolve_active_wave_id(root, wave_id)
+    mission = AstraMissionSpec(
+        slot="audit-pr", mode="audit", cwd=".", effort=effort, timeout_s=timeout_s,
+        model=_default_model() if not model or model == "default" else model,
+        source_pr=source_pr, compile_scars=compile_scars,
+        prompt=(
+            f"Inspect git diff {base}...HEAD -- for correctness, regressions and missing tests. "
+            "Cite exact file:line evidence and give concrete counterexamples for each "
+            "[P0] or [P1] finding. List one finding per numbered item. "
+            "Start with Verdict: PASS or Verdict: FAIL. Fail if the diff cannot be read "
+            "or there are any P0 or P1 findings."
+        ),
+    )
+    pool = run_astra_pool([mission], repo_root=root, wave_id=wave_id)
+    result = pool["missions"][0]
+    verdict = result.get("verdict", "UNKNOWN")
+    receipt = result.get("astra_receipt", {})
+    if receipt and (receipt["head_sha"], receipt["base_sha"]) != (head_sha, base_sha):
+        raise ValueError("Audit refs changed during dispatch")
+    return dict(
+        ok=pool["ok"] and verdict == "PASS", verdict=verdict, head_sha=head_sha,
+        base_sha=base_sha, base_ref=base, p0_count=result.get("p0_count", 0),
+        p1_count=result.get("p1_count", 0), p2_count=result.get("p2_count", 0),
+        findings=result.get("findings", []), astra_receipt_path=result.get("astra_receipt_path"),
+        astra_receipt=receipt, scar_compilation=result.get("scar_compilation"),
+        wave_id=wave_id, missions=pool["missions"],
+    )

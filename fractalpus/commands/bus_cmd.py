@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -126,7 +127,140 @@ def _normalize_bus_forwarded_args(
     return (list(forwarded), None)
 
 
+def _extract_engine_flag(before_sep: list[str]) -> tuple[str | None, list[str]]:
+    """Extract and strip ``--engine`` / ``--engine=<val>`` from tokens before ``--``."""
+    engine: str | None = None
+    stripped: list[str] = []
+    i = 0
+    while i < len(before_sep):
+        tok = before_sep[i]
+        if tok == "--engine":
+            if i + 1 >= len(before_sep):
+                raise ValueError("error: --engine requires a value (gemini, default, or astra)")
+            val = before_sep[i + 1]
+            if not val.strip() or val.startswith("-"):
+                raise ValueError("error: --engine requires a value (gemini, default, or astra)")
+            engine = val
+            i += 2
+            continue
+        if tok.startswith("--engine="):
+            val = tok[len("--engine="):]
+            if not val.strip():
+                raise ValueError("error: --engine requires a value (gemini, default, or astra)")
+            engine = val
+            i += 1
+            continue
+        stripped.append(tok)
+        i += 1
+    return engine, stripped
+
+
+def _dispatch_launch_astra(astra_args: list[str]) -> int:
+    """Dispatch ``fractalpus bus launch --engine astra`` to ``fractalpus.astra_pool.cli``."""
+    parser = argparse.ArgumentParser(
+        prog="fractalpus bus launch --engine astra",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--manifest",
+        "--registry-json",
+        dest="manifest",
+        default=None,
+        help="Path to the bus launch manifest JSON.",
+    )
+    parser.add_argument("--repo-root", dest="repo_root", default=None)
+    parser.add_argument("--slot", dest="slot", default="")
+    parser.add_argument("--effort", dest="effort", default="high")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true")
+    parser.add_argument("--wave-id", dest="wave_id", default="")
+    parser.add_argument("--max-concurrency", dest="max_concurrency", type=int, default=None)
+    parser.add_argument("--json", dest="json_output", action="store_true")
+
+    try:
+        args = parser.parse_args(astra_args)
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            return exc.code
+        return 0 if not exc.code else 2
+
+    if not args.manifest or not str(args.manifest).strip():
+        print("error: --engine astra requires --manifest (or --registry-json)", file=sys.stderr)
+        return 2
+
+    manifest_path = Path(args.manifest)
+    if not manifest_path.is_file():
+        print(f"error: manifest file does not exist: {args.manifest}", file=sys.stderr)
+        return 2
+
+    from fractalpus.astra_pool.cli import dispatch_bus_manifest_to_astra
+
+    try:
+        report = dispatch_bus_manifest_to_astra(
+            manifest_path,
+            repo_root=args.repo_root if args.repo_root else None,
+            dry_run=bool(args.dry_run),
+            effort=args.effort,
+            slot=args.slot,
+            wave_id=args.wave_id,
+            max_concurrency=args.max_concurrency,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    print(json.dumps(report, indent=2, default=str))
+    return 0 if isinstance(report, dict) and report.get("ok") else 1
+
+
 def _dispatch_bus(forwarded: list[str]) -> int:
+    end_before_sep = forwarded.index("--") if "--" in forwarded else len(forwarded)
+    before_sep = forwarded[:end_before_sep]
+    after_sep = forwarded[end_before_sep:]
+    subcmd_pair = next(
+        ((idx, tok) for idx, tok in enumerate(before_sep) if not tok.startswith("-")),
+        None,
+    )
+
+    if subcmd_pair is not None:
+        subcmd_idx, subcmd = subcmd_pair
+        if subcmd == "shatter":
+            from fractalpus.bus.shatter import run_shatter_cli
+
+            rest_args = before_sep[:subcmd_idx] + before_sep[subcmd_idx + 1:] + after_sep
+            return run_shatter_cli(rest_args)
+
+        if subcmd == "launch":
+            try:
+                engine_val, stripped_before = _extract_engine_flag(before_sep)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            if engine_val is not None:
+                engine_norm = engine_val.strip().lower()
+                if engine_norm in ("gemini", "default"):
+                    forwarded = stripped_before + after_sep
+                elif engine_norm == "astra":
+                    stripped_subcmd_idx = next(
+                        (idx for idx, tok in enumerate(stripped_before) if not tok.startswith("-")),
+                        None,
+                    )
+                    if stripped_subcmd_idx is not None:
+                        astra_args = (
+                            stripped_before[:stripped_subcmd_idx]
+                            + stripped_before[stripped_subcmd_idx + 1:]
+                            + after_sep
+                        )
+                    else:
+                        astra_args = stripped_before + after_sep
+                    return _dispatch_launch_astra(astra_args)
+                else:
+                    print(
+                        f"error: unknown --engine value {engine_val!r}; "
+                        "expected one of: gemini, default, astra",
+                        file=sys.stderr,
+                    )
+                    return 2
+
     cli = get_cli_module()
     try:
         normalized, repo_root = _normalize_bus_forwarded_args(forwarded, cwd=Path.cwd())

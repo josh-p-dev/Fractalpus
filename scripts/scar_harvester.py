@@ -524,26 +524,87 @@ def merge_records(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]
     return [merged[rid] for rid in order]
 
 
-def harvest_dirs(input_dirs: list[Path], min_severity: str = "P2") -> list[dict[str, Any]]:
+def _harvest_for_compilation(path: Path) -> list[dict[str, Any]]:
+    """Keep fenced code intact and include bullets when compilation is requested."""
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    pr = _detect_source_pr(path, text)
+    findings = _scar_compiler().parse_astra_findings(text, source_pr=pr)
+    legacy = parse_receipt_file(path)
+    if not findings:
+        return legacy
+    records = [rec for rec in legacy if rec["severity"] == "P2"]
+    for finding in findings:
+        if finding["verdict"] == "UNKNOWN":
+            continue
+        title = finding["title"]
+        example = _sanitize_text(finding["counterexample"] or title)
+        rec = _make_record(
+            pr, finding["verdict"], finding["severity"], title, example,
+            _default_expected(title), finding["affected_paths"],
+        )
+        # _make_record collapses whitespace, which destroys Python indentation.
+        rec["counterexample"] = example
+        rec["id"] = _compute_id(pr, rec["severity"], rec["title"], example, rec["affected_paths"])
+        records.append(rec)
+    return records
+
+
+def harvest_dirs(
+    input_dirs: list[Path], min_severity: str = "P2", *, for_compilation: bool = False,
+) -> list[dict[str, Any]]:
     """Parse all markdown receipt files in ``input_dirs`` and filter by ``min_severity``."""
     threshold = SEVERITY_RANK.get(min_severity.upper(), 2)
+    parse = _harvest_for_compilation if for_compilation else parse_receipt_file
     collected: list[dict[str, Any]] = []
     for d in input_dirs:
         p = Path(d)
         if p.is_file() and p.suffix.lower() == ".md":
-            collected.extend(parse_receipt_file(p))
+            collected.extend(parse(p))
             continue
         if not p.is_dir():
             continue
         for md_file in sorted(p.glob("*.md")):
             if "astra" not in md_file.name.lower():
                 continue
-            collected.extend(parse_receipt_file(md_file))
+            collected.extend(parse(md_file))
     filtered = [r for r in collected if SEVERITY_RANK.get(r["severity"], 99) <= threshold]
     return dedupe_records(filtered)
 
 
-def build_draft_actions_plan(records: list[dict[str, Any]], *, dry_run: bool = True) -> dict[str, Any]:
+def _scar_compiler():
+    """Load only for opt-in compilation, including direct scripts/ invocations."""
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from fractalpus.rsi import scar_compiler
+
+    return scar_compiler
+
+
+def compile_rules_from_records(
+    records: Sequence[dict[str, Any]],
+    *,
+    repo_root: str | Path,
+    wave_id: str = "",
+    clean_corpus: Sequence[tuple[str, str]] | None = None,
+    rules_path: Path | None = None,
+    graveyard_path: Path | None = None,
+    emit_ledger: bool = False,
+) -> dict[str, Any]:
+    """Compile open P0/P1 failures without changing the harvested records."""
+    findings = [
+        rec for rec in records
+        if rec.get("status", "open") == "open" and rec.get("severity") in DRAFT_ACTION_SEVERITIES
+    ]
+    return _scar_compiler().compile_scars_from_findings(
+        findings, repo_root=repo_root, wave_id=wave_id, clean_corpus=clean_corpus,
+        rules_path=rules_path, graveyard_path=graveyard_path, emit_ledger=emit_ledger,
+    )
+
+
+def build_draft_actions_plan(
+    records: list[dict[str, Any]], *, dry_run: bool = True, include_rule_candidates: bool = False,
+) -> dict[str, Any]:
     """Build a deterministic draft-actions plan (pytest stubs + GH ticket drafts) for open P0/P1 scars."""
     seen: set[str] = set()
     candidates: list[dict[str, Any]] = []
@@ -680,6 +741,11 @@ def build_draft_actions_plan(records: list[dict[str, Any]], *, dry_run: bool = T
                 "board_cmd": board_cmd,
             },
         })
+        if include_rule_candidates:
+            compiler = _scar_compiler()
+            candidate = compiler.synthesize_candidate_rule(rec, wave_id=compiler.resolve_wave_id())
+            if candidate is not None:
+                actions[-1]["compiled_rule_candidate"] = candidate.to_dict()
 
     return {
         "schema_version": DRAFT_ACTIONS_SCHEMA_VERSION,
@@ -906,6 +972,9 @@ def harvester_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--merge-existing", action="store_true", help="Merge with existing output file.")
     parser.add_argument("--strict", action="store_true", help="Exit 2 on zero records or schema errors.")
     parser.add_argument("--draft-actions-out", help="Optional output path for draft actions plan JSON.")
+    parser.add_argument("--compile-rules", action="store_true", help="Compile open P0/P1 failures.")
+    parser.add_argument("--rules-out", type=Path, help="Override the compiled rules JSON path.")
+    parser.add_argument("--repo-root", type=Path, default=Path.cwd(), help="Repository for compiled scars.")
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -915,7 +984,9 @@ def harvester_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     input_dirs = [Path(d) for d in args.input_dir]
-    incoming = harvest_dirs(input_dirs, min_severity=args.min_severity)
+    incoming = harvest_dirs(
+        input_dirs, min_severity=args.min_severity, for_compilation=args.compile_rules,
+    )
     out_path = Path(args.out)
 
     if args.merge_existing and out_path.exists():
@@ -947,8 +1018,19 @@ def harvester_main(argv: list[str] | None = None) -> int:
         payload = json.dumps(records, indent=2, ensure_ascii=False) + "\n"
     out_path.write_text(payload, encoding="utf-8")
 
+    if args.compile_rules:
+        try:
+            compile_rules_from_records(
+                records, repo_root=args.repo_root, rules_path=args.rules_out, emit_ledger=True,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: rule compilation failed: {exc}", file=sys.stderr)
+            return 2
+
     if args.draft_actions_out:
-        plan = build_draft_actions_plan(records, dry_run=not args.apply)
+        plan = build_draft_actions_plan(
+            records, dry_run=not args.apply, include_rule_candidates=args.compile_rules,
+        )
         plan_errs = validate_draft_actions_plan(plan)
         if plan_errs and (args.strict or args.apply):
             print(f"ERROR: draft actions plan invalid: {'; '.join(plan_errs)}", file=sys.stderr)
@@ -1780,9 +1862,31 @@ def _draft_repro_cli(argv: list[str]) -> int:
 # ===========================================================================
 
 
+def _compile_rules_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="scar_harvester compile-rules", allow_abbrev=False)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--repo-root", type=Path, required=True)
+    parser.add_argument("--source-pr", default="#0")
+    parser.add_argument("--wave-id", default="")
+    parser.add_argument("--rules-out", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        result = _scar_compiler().compile_scars_from_astra_report(
+            args.report, repo_root=args.repo_root, source_pr=args.source_pr,
+            wave_id=args.wave_id, rules_path=args.rules_out,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: rule compilation failed: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Unified CLI entrypoint: dispatches ``draft-repro`` or legacy harvester flags."""
+    """Dispatch subcommands or legacy harvester flags."""
     effective_argv = list(sys.argv[1:] if argv is None else argv)
+    if effective_argv and effective_argv[0] == "compile-rules":
+        return _compile_rules_cli(effective_argv[1:])
     if effective_argv and effective_argv[0] == "draft-repro":
         return _draft_repro_cli(effective_argv[1:])
     return harvester_main(effective_argv)

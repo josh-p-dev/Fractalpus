@@ -77,6 +77,7 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
     HybridNodeAnchor,
     is_tier_b_blocked_step,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "DagExecutionError",
@@ -999,6 +1000,7 @@ class HybridDagExecutor:
                 capture_output=True,
                 text=True,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             return {
                 "returncode": proc.returncode,

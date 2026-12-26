@@ -33,6 +33,7 @@ from fractalpus.autopilot.heartbeat_supervisor import (
 from fractalpus.autopilot.merge_train_v2 import MergeTrainDaemonV2
 from fractalpus.hook_isolation_canary import run_hook_isolation_canary
 from fractalpus.plugin_recovery import backup_path, is_link, plugin_lock, quarantine_and_restore
+from fractalpus.subprocess_utils import WIN32_DETACHED_PROCESS, windows_silent_subprocess_kwargs
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -57,10 +58,7 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "cerebellum": 120.0,
 }
 
-_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-
 WIN32_CREATE_BREAKAWAY_FROM_JOB: int = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
-WIN32_DETACHED_PROCESS: int = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
 WIN32_CREATE_NEW_PROCESS_GROUP: int = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
 WIN32_ERROR_ACCESS_DENIED = 5
 
@@ -99,11 +97,18 @@ def _spawn_background_daemon(
         "stderr": stderr_fh,
     }
     if target_platform == "win32":
-        fallback_flags = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP | _NO_WINDOW_FLAGS
-        flags = fallback_flags | WIN32_CREATE_BREAKAWAY_FROM_JOB
+        fallback_kwargs = windows_silent_subprocess_kwargs(
+            creationflags=WIN32_CREATE_NEW_PROCESS_GROUP,
+            platform=target_platform,
+        )
+        primary_kwargs = windows_silent_subprocess_kwargs(
+            creationflags=WIN32_CREATE_NEW_PROCESS_GROUP | WIN32_CREATE_BREAKAWAY_FROM_JOB,
+            platform=target_platform,
+        )
+        spawn_kwargs = primary_kwargs
         fallback_reason = None
         try:
-            proc = subprocess.Popen(cmd, **base_kwargs, creationflags=flags)
+            proc = subprocess.Popen(cmd, **base_kwargs, **primary_kwargs)
         except OSError as exc:
             # Prefer WinError since unrelated failures can also map to EACCES.
             winerror = getattr(exc, "winerror", None)
@@ -111,10 +116,11 @@ def _spawn_background_daemon(
                 winerror is None and exc.errno == errno.EACCES
             ):
                 raise
-            flags = fallback_flags
+            spawn_kwargs = fallback_kwargs
             fallback_reason = f"{type(exc).__name__}: {exc}"
-            proc = subprocess.Popen(cmd, **base_kwargs, creationflags=flags)
+            proc = subprocess.Popen(cmd, **base_kwargs, **fallback_kwargs)
 
+        flags = int(spawn_kwargs.get("creationflags", 0))
         independent = _win32_job_independent(proc)
         return proc, {
             "breakaway_requested": True,
@@ -366,7 +372,7 @@ class AutopilotDaemonSupervisor:
                 try:
                     proc = subprocess.run(
                         ["git", "-C", str(self.repo_dir), "worktree", "list", "--porcelain"],
-                        creationflags=_NO_WINDOW_FLAGS,
+                        **windows_silent_subprocess_kwargs(),
                         capture_output=True,
                         text=True,
                         timeout=1.5,

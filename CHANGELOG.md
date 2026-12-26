@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.6] - 2026-12-26
+
+Patch release **Fractalpus v3.9.6** (append-only immutable SemVer release landing 12 merged PRs since `v3.9.5`: Rev-51 Collective Intelligence Awakening, auto-shift-rotation hard gate, `R53-1`/`R53-3`/`R53-4` Living MCP & Axis-C crucible hardening, `Rev47-2`/`Rev47-5`/`Rev47-7`/`Rev47-9` monolith shatters, disk-aware multi-drive worktree pool & 3-OS native Blood cutover, and clean-runner release gates).
+
+> **Release note:** Tag `v3.9.5` never published a GitHub release (its clean-runner L5 gate failed). **`v3.9.6` is the first published release delivering Rev-52's 3-Layer Anti-Brick Shield + `CREATE_NO_WINDOW` (`#2485`, already recorded under `[3.9.5]` below).**
+
+### Added, Changed & Fixed
+- **Unified Collective Intelligence Awakening (`#2486`, `f1289c1`):** Shipped Rev-51 C5 Arrival Tablets, Reopen-Triggers, 5-Arm `#368` Crucible, Policy Tournament, and live runtime wiring.
+- **Auto-Shift-Rotation Hard Gate (`#2497`/`#2504`, `af9a0e7`):** Enforced auto-shift-rotation hard gate across all 4 root causes.
+- **Living MCP, Axis-C Crucible & Security Hygiene (`#2494`, `#2499`, `#2500`/`#2506`):** Shipped `R53-1` living MCP workspace auto-resolution, unified Octopus surface, honest ledger & vitals cures (`03cffbe`), `R53-3` Axis-C clean-repo consumer crucible & `#368` 5-arm FOOM pilot harness (`6299daa`), and `R53-4` Axis-C crucible catches cure (SSH P0 security union, cross-drive `octopus_quality_reflex_guard` unblock, consumer `pre-pr-verify`) + L0-only sidebar hygiene (`daafa4b`).
+- **Multi-Drive Disk-Aware Worktree Pool & L3 Guard Fix (`#2357`/`#2505`, `8f85c86`):** Added `Rev47-5` multi-drive disk-aware ephemeral worktree/cache pool and `--no-central-index` L3 guard fix.
+- **Monolith Shatters & Cerebellum JIT Hardening (`#2359`/`#2491`, `#2354`/`#2492`, `#2501`):** Shattered top 4 monoliths (`phase4_semantic_gate`, `gh_board`, `merge_train`, `anti_sandbag`, `bb8d99a`), split `trajectory_cerebellum` & `cerebellum_compiler` locks with default-ON `PostToolUse` `>=2x` JIT distiller (`2f523e8`), and required live JIT evidence while constraining replay, bounding WAL locks, and preserving semantic durations (`46d5051`).
+- **3-OS Native Blood Release Matrix & Default-ON Cutover (`#2361`/`#2495`, `525c4f0`):** Shipped `Rev47-9` 3-OS SHA-256 native Blood release matrix and default-ON dual-mode cutover.
+- **Clean-Runner Release & Tag-Trigger Gates (`#2496`/`#2502`, `#2496`/`#2503`):** Removed `v*` tag push trigger from `blood-release-matrix.yml` (`559e131`) and added `--strict-wiring` and `--verify-dogfood-smoke` clean-runner gates to `release.yml` (`f606571`).
+
 ## [3.9.5] - 2026-12-26
 
 Patch release **Fractalpus v3.9.5** (append-only immutable SemVer release landing 9 merged PRs since `v3.9.4`: Rev-52 3-layer anti-brick shield & silent daemon, native Blood `2C`/`2F`/`3B` crates, default-ON `blood-browser` Ghost Hands swarm & SSRF firewall, Massive Parallel Wave Compiler, EffectiveWorkGate v3 & close-wave sleep pass, Universal Capability Ledger & 110-organ census, and CI decoupling).

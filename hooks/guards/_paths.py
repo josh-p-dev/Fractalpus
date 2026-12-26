@@ -22,6 +22,24 @@ _CRITICAL_GOVERNANCE_GLOBS: tuple[str, ...] = (
 )
 
 
+_SPILLOVER_OPS_COORDINATOR_GLOBS: tuple[str, ...] = (
+    # Windows external spillover ops paths (outside ws_root)
+    "?:/**/*-ops-fast/**",
+    "?:/*-ops-fast/**",
+    "?:/**/fractalpus-ops*/**",
+    "?:/*fractalpus-ops*/**",
+    "?:/**/cos_pr_leases/**",
+    # POSIX external spillover ops paths (outside ws_root)
+    "/**/*-ops-fast/**",
+    "/*-ops-fast/**",
+    "/**/fractalpus-ops*/**",
+    "/*fractalpus-ops*/**",
+    "/**/cos_pr_leases/**",
+    # Repo-ops local lease directory
+    ".ops/cos_pr_leases/**",
+)
+
+
 _DOC_BASENAMES: frozenset[str] = frozenset({"readme.md", "llms.txt", "changelog.md"})
 
 
@@ -110,9 +128,28 @@ def _path_is_within(child: Path, parent: Path) -> bool:
     return c == p or c.startswith(p_prefix)
 
 
+def _is_safe_coordinator_dir(
+    resolved: Path,
+    ws_root: Path | None,
+    *,
+    allow_ws_ops_only: bool = False,
+) -> bool:
+    """Return True if `resolved` is safe to exempt as a coordinator runtime dir."""
+    if ws_root is not None:
+        if _path_is_within(ws_root, resolved):
+            return False
+        if (
+            allow_ws_ops_only
+            and _path_is_within(resolved, ws_root)
+            and not _path_is_within(resolved, ws_root / ".ops")
+        ):
+            return False
+    return True
+
+
 def _resolve_allowed_coordinator_dirs(payload: dict[str, Any], ws_root: Path | None) -> list[Path]:
     """Dynamically resolve allowed coordinator runtime dirs (excluding `ws_root` and its ancestors)."""
-    raw_dirs: list[str] = []
+    raw_dirs: list[tuple[str, bool]] = []
     cwd_arg = str(ws_root) if ws_root is not None else None
     resolver = getattr(_get_config_loader(), "resolve_paths", None)
     if callable(resolver):
@@ -122,23 +159,82 @@ def _resolve_allowed_coordinator_dirs(payload: dict[str, Any], ws_root: Path | N
                 for key in ("ops_runtime_dir", "shifts_dir"):
                     val = paths_cfg.get(key)
                     if isinstance(val, str) and val.strip():
-                        raw_dirs.append(val.strip())
+                        raw_dirs.append((val.strip(), False))
         except Exception:
             pass
 
     art_dir = payload.get("artifactDirectoryPath")
     if isinstance(art_dir, str) and art_dir.strip():
-        raw_dirs.append(art_dir.strip())
+        raw_dirs.append((art_dir.strip(), False))
+
+    for env_key in ("FRACTALPUS_OPS_DIR", "FRACTALPUS_SPILLOVER_OPS_DIR"):
+        env_val = os.environ.get(env_key)
+        if isinstance(env_val, str) and env_val.strip():
+            raw_dirs.append((env_val.strip(), True))
 
     allowed: list[Path] = []
-    for raw in raw_dirs:
+    seen: set[str] = set()
+    for raw, allow_ws_ops_only in raw_dirs:
         resolved = _resolve_target_path(raw, ws_root)
         if resolved is None:
             continue
-        if ws_root is not None and _path_is_within(ws_root, resolved):
+        if not _is_safe_coordinator_dir(resolved, ws_root, allow_ws_ops_only=allow_ws_ops_only):
             continue
-        allowed.append(resolved)
+        key = _norm_path_key(resolved)
+        if key not in seen:
+            seen.add(key)
+            allowed.append(resolved)
     return allowed
+
+
+def _resolve_spillover_ops_globs(
+    ws_root: Path | None,
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return spillover ops coordinator globs plus resolved ops runtime and env spillover dirs."""
+    globs: list[str] = list(_SPILLOVER_OPS_COORDINATOR_GLOBS)
+    dynamic_raw: list[str] = []
+
+    if isinstance(cfg, dict):
+        paths_section = cfg.get("paths")
+        if isinstance(paths_section, dict):
+            val = paths_section.get("ops_runtime_dir")
+            if isinstance(val, str) and val.strip():
+                dynamic_raw.append(val.strip())
+    elif cfg is None:
+        cwd_arg = str(ws_root) if ws_root is not None else None
+        resolver = getattr(_get_config_loader(), "resolve_paths", None)
+        if callable(resolver):
+            try:
+                paths_cfg = resolver(cwd=cwd_arg)
+                if isinstance(paths_cfg, dict):
+                    val = paths_cfg.get("ops_runtime_dir")
+                    if isinstance(val, str) and val.strip():
+                        dynamic_raw.append(val.strip())
+            except Exception:
+                pass
+
+    for env_key in ("FRACTALPUS_OPS_DIR", "FRACTALPUS_SPILLOVER_OPS_DIR"):
+        env_val = os.environ.get(env_key)
+        if isinstance(env_val, str) and env_val.strip():
+            dynamic_raw.append(env_val.strip())
+
+    for raw in dynamic_raw:
+        resolved = _resolve_target_path(raw, ws_root)
+        if resolved is None:
+            continue
+        if not _is_safe_coordinator_dir(resolved, ws_root, allow_ws_ops_only=True):
+            continue
+        globs.append(f"{resolved.as_posix().rstrip('/')}/**")
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for g in globs:
+        if g not in seen:
+            seen.add(g)
+            deduped.append(g)
+    return deduped
 
 
 def _candidate_paths(path_str: str, ws_root: Path | None) -> list[str]:

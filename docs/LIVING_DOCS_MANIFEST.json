@@ -19,6 +19,11 @@
         "id": "no_in_process_jev",
         "pattern": "(?i)\\bjev\\b[^\\n]{0,40}\\bin-process\\b",
         "reason": "jev-1.16.0 runs over hosted HTTPS API, not in-process."
+      },
+      {
+        "id": "no_obsolete_v4_federation_placeholder",
+        "pattern": "(?i)\\bv4\\.0\\.0\\b[^\\n]{0,30}\\bAutonomous\\s+Multi-Repo\\s+Federation\\b",
+        "reason": "v4.0.0 is FOOM (Full Octopus Online Moment), not Autonomous Multi-Repo Federation; consent-gated federation lives under v4.x / Future."
       }
     ]
   },
@@ -36,6 +41,12 @@
           "id": "live_today_intro",
           "pattern": "Live Today in v\\d+\\.\\d+\\.\\d+",
           "replacement": "Live Today in v{version}",
+          "required": false
+        },
+        {
+          "id": "wheel_url",
+          "pattern": "releases/download/v\\d+\\.\\d+\\.\\d+/fractalpus-\\d+\\.\\d+\\.\\d+-py3-none-any\\.whl",
+          "replacement": "releases/download/v{version}/fractalpus-{version}-py3-none-any.whl",
           "required": false
         }
       ],
@@ -179,6 +190,12 @@
           "required": false
         },
         {
+          "id": "pcp_and_skills_heading",
+          "pattern": "(?m)^## 5\\. Strict 4-Tier Topology, \\d+×\\d+ PCP Matrix & \\d+ Bundled Skills$",
+          "replacement": "## 5. Strict 4-Tier Topology, {level_count}×{role_count} PCP Matrix & {skill_count} Bundled Skills",
+          "required": false
+        },
+        {
           "id": "control_plane_heading",
           "pattern": "(?m)^### Control Plane & Runtime Config Sections \\(Live in `v\\d+\\.\\d+\\.\\d+`\\)$",
           "replacement": "### Control Plane & Runtime Config Sections (Live in `v{version}`)",
@@ -278,6 +295,24 @@
       "required": true,
       "version_replacements": [
         {
+          "id": "version_badge_alt",
+          "pattern": "alt=\"Version:\\s*\\d+\\.\\d+\\.\\d+\"",
+          "replacement": "alt=\"Version: {version}\"",
+          "required": false
+        },
+        {
+          "id": "version_badge_url",
+          "pattern": "badge/version-\\d+\\.\\d+\\.\\d+-",
+          "replacement": "badge/version-{version}-",
+          "required": false
+        },
+        {
+          "id": "wheel_url",
+          "pattern": "releases/download/v\\d+\\.\\d+\\.\\d+/fractalpus-\\d+\\.\\d+\\.\\d+-py3-none-any\\.whl",
+          "replacement": "releases/download/v{version}/fractalpus-{version}-py3-none-any.whl",
+          "required": false
+        },
+        {
           "id": "latest_live_on_main_heading",
           "pattern": "(?m)^### `v\\d+\\.\\d+\\.\\d+` — Latest, Live on `main`$",
           "replacement": "### `v{version}` — Latest, Live on `main`",
@@ -285,6 +320,13 @@
         }
       ],
       "autogen_blocks": [
+        {
+          "id": "readme_highlights",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:README_HIGHLIGHTS:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:README_HIGHLIGHTS:END -->",
+          "generator": "readme_highlights",
+          "required": false
+        },
         {
           "id": "readme_live_metrics",
           "start_marker": "<!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->",
@@ -297,6 +339,29 @@
           "id": "stale_latest_live_on_main_heading",
           "pattern": "(?m)^###\\s+`?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`?\\s+—\\s+Latest,\\s+Live\\s+on\\s+`?main`?",
           "reason": "README latest live release heading must match the current release version."
+        },
+        {
+          "id": "stale_whats_new_heading",
+          "pattern": "(?m)^##\\s+What(?:'s|’s)\\s+(?:New|Live)\\s+in\\s+`?v(?!{version}\\b)\\d+\\.\\d+\\.\\d+`?",
+          "reason": "README live highlights heading must match the current release version (no stale v3.9.0 heading)."
+        },
+        {
+          "id": "stale_whats_new_anchor",
+          "pattern": "#whats-new-in-v390\\b",
+          "reason": "README navigation must not link to the retired #whats-new-in-v390 anchor."
+        }
+      ]
+    },
+    {
+      "path": "docs/README.md",
+      "required": false,
+      "version_replacements": [],
+      "autogen_blocks": [],
+      "forbidden_stale_live_headings": [
+        {
+          "id": "stale_v390_wins_blurb",
+          "pattern": "(?i)\\bv3\\.9\\.0\\s+wins\\b",
+          "reason": "docs/README.md must describe current living highlights instead of stale v3.9.0 wins."
         }
       ]
     },

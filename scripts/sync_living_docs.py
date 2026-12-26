@@ -78,6 +78,31 @@ _DEFAULT_TRUTH_FORBIDDEN_RE_SPECS: tuple[tuple[str, str, str], ...] = (
     ),
 )
 _CANONICAL_MARKER_RE = re.compile(r"^<!--\s*FRACTALPUS:AUTOGEN:(START|END)\s*-->$")
+_NEGATIVE_BLOOD_FIXTURE_DIRS: frozenset[str] = frozenset(
+    {"neg_compile_test", "negative_compile"}
+)
+_BLOOD_NON_CRATE_DIRS: frozenset[str] = frozenset({"toolchain"})
+_WHEEL_URL_VERSION_RE = re.compile(
+    r"releases/download/v(?P<tag_ver>\d+\.\d+\.\d+)/"
+    r"fractalpus-(?P<whl_ver>\d+\.\d+\.\d+)-py3-none-any\.whl"
+)
+_PCP_MATRIX_CLAIM_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?i)(?:PCP|Post-Compaction\s+Prompts?|DRY\s+PCP)[^\n]{0,40}?"
+        r"(?<!\d)(?P<levels>\d+)\s*[×x]\s*(?P<roles>\d+)(?!\d)"
+    ),
+    re.compile(
+        r"(?i)(?<!\d)(?P<levels>\d+)\s*[×x]\s*(?P<roles>\d+)(?!\d)"
+        r"[^\n]{0,40}?(?:DRY\s+)?(?:PCP|Post-Compaction\s+Prompts?)"
+    ),
+    re.compile(
+        r"(?i)(?<!\d)(?P<levels>\d+)`?\s+levels?\s*[×x]\s*`?(?P<roles>\d+)`?\s+(?:core\s+)?roles?\b"
+    ),
+)
+_PCP_HISTORICAL_PREFIX_RE = re.compile(
+    r"(?i)(?:evolved\s+from|formerly|previously|upgraded\s+from)\s+`?v?\d+\.\d+\.\d+(?:'s)?\s*$"
+    r"|`?v\d+\.\d+\.\d+'s\s*$"
+)
 
 
 def _normalize_newlines(text: str) -> str:
@@ -651,6 +676,48 @@ def _collect_fractalpus_py_modules_count(repo_root: Path) -> int:
     )
 
 
+def discover_blood_crates(repo_root: Path) -> list[str]:
+    """Discover sorted native Blood crate names from ``fractalpus-native/*/package.blood``.
+
+    Counts direct crates with ``package.blood`` as well as container crates
+    (such as ``board_ship/{browser_mcp,disjoint,lease}``) whose direct
+    non-fixture child directories contain ``package.blood``, while excluding
+    ``toolchain/`` and negative-compile fixture directories.
+    """
+    native_dir = Path(repo_root).resolve() / "fractalpus-native"
+    if not native_dir.is_dir():
+        return []
+    crates: list[str] = []
+    for entry in sorted(native_dir.iterdir()):
+        if not entry.is_dir():
+            continue
+        name = entry.name
+        if (
+            name.startswith(".")
+            or name in _BLOOD_NON_CRATE_DIRS
+            or name in _NEGATIVE_BLOOD_FIXTURE_DIRS
+        ):
+            continue
+        if (entry / "package.blood").is_file():
+            crates.append(name)
+            continue
+        has_child_pkg = any(
+            child.is_dir()
+            and not child.name.startswith(".")
+            and child.name not in _NEGATIVE_BLOOD_FIXTURE_DIRS
+            and (child / "package.blood").is_file()
+            for child in entry.iterdir()
+        )
+        if has_child_pkg:
+            crates.append(name)
+    return crates
+
+
+def _collect_blood_crates(repo_root: Path) -> tuple[list[str], int]:
+    crates = discover_blood_crates(repo_root)
+    return crates, len(crates)
+
+
 def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
     """Read live config defaults from fractalpus.config.json (offline, stdlib-only)."""
     defaults: dict[str, Any] = {
@@ -1082,6 +1149,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
     cli_count = int(facts.get("cli_count", DEFAULT_CLI_COUNT))
     role_count = int(facts.get("role_count", DEFAULT_ROLE_COUNT))
     skill_count = int(facts.get("skill_count", DEFAULT_SKILL_COUNT))
+    blood_crate_count = int(facts.get("blood_crate_count", 0))
     sniper_max_files = int(facts.get("sniper_max_files", 20))
 
     def _state_for(target: tuple[int, int, int], *, in_progress_when_future: bool = False) -> str:
@@ -1090,6 +1158,31 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         if target < ver_tuple:
             return "Shipped"
         return "In Progress" if in_progress_when_future else "Planned"
+
+    def _v39x_state() -> str:
+        if (3, 9, 5) <= ver_tuple <= (3, 9, 8):
+            return f"**Shipped (Current: v{ver})**"
+        if ver_tuple > (3, 9, 8):
+            return "Shipped"
+        return "Planned"
+
+    def _v400_state() -> str:
+        if ver_tuple == (4, 0, 0):
+            return "**Shipped (Current)**"
+        if ver_tuple > (4, 0, 0):
+            return "Shipped"
+        if ver_tuple >= (3, 9, 0):
+            return "**Active Release**"
+        return "Planned"
+
+    def _v500_state() -> str:
+        if ver_tuple == (5, 0, 0):
+            return "**Shipped (Current)**"
+        if ver_tuple > (5, 0, 0):
+            return "Shipped"
+        if ver_tuple >= (3, 9, 5):
+            return "In Flight"
+        return "Planned"
 
     rows = [
         (
@@ -1129,19 +1222,38 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
             "Full repository exorcism & truth-sync, E3 CLI domain consolidation, Living-Docs v2 config/slash-command SSOT generation, fail-closed doc drift guards, and Honesty Ladder `LIVE_VERIFIED` organ-wiring receipts.",
         ),
         (
+            "**`v3.9.5–v3.9.8`**",
+            "Anti-Brick Shield, Native Blood Crates & Living MCP",
+            _v39x_state(),
+            f"3-Layer Anti-Brick Shield (`python -I -S -B` hook isolation canary, atomic A/B plugin staging + watchdog), `{blood_crate_count}`-crate `fractalpus-native/` Blood core (`v0.0.23`), Living MCP Server (`roots/list`), Day-0 Awakening, C5 Arrival Tablets, thread-safe discovery, and global `sys.modules` wipe ban.",
+        ),
+        (
             "**`v4.0.0`**",
-            "Autonomous Multi-Repo Federation",
-            _state_for((4, 0, 0)),
-            "Autonomous multi-repo fleet federation, opt-in federated knowledge tablets, cross-repo merge-train orchestration, and self-verifying release pipelines.",
+            '"FOOM" (Full Octopus Online Moment)',
+            _v400_state(),
+            f"Unified `{blood_crate_count}`-crate 3-OS `fractalpus-native` static binary with SHA-256 verification and fail-closed Python fallback, Living MCP workspace targeting, Axis-C Clean Consumer Crucible, silent `CREATE_NO_WINDOW` Windows subprocesses, and Real-RSI closed-loop evaluator cure.",
+        ),
+        (
+            "**`v5.0.0`**",
+            '"Pure Blood"',
+            _v500_state(),
+            "100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.",
+        ),
+        (
+            "**`v4.x / Future`**",
+            "Downstream-Validated Unlocks & Consent-Gated Federation",
+            "Planned",
+            "Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation.",
         ),
     ]
-    if ver_tuple not in {(3, 4, 0), (3, 5, 0), (3, 6, 0), (3, 7, 0), (3, 8, 2), (3, 9, 0), (4, 0, 0)} and ver_tuple > (3, 4, 0):
+    known_versions = {(3, 4, 0), (3, 5, 0), (3, 6, 0), (3, 7, 0), (3, 8, 2), (3, 9, 0), (4, 0, 0), (5, 0, 0)}
+    if ver_tuple not in known_versions and not ((3, 9, 5) <= ver_tuple <= (3, 9, 8)) and ver_tuple > (4, 0, 0):
         rows.append(
             (
                 f"**`v{ver}`**",
                 "Current Release Baseline",
                 "**Shipped (Current)**",
-                f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills).",
+                f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills, `{blood_crate_count}` native Blood crates).",
             )
         )
 
@@ -1166,18 +1278,25 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         '    V370["v3.7.0: Box A+Z Frontier Singularity and Wave 11 Surgery"]',
         '    V382["v3.8.2: Rev 40 QualityMaxx and Adaptive Sniper Baseline"]',
         '    V390["v3.9.0: The Awakened and Exorcised Organism"]',
-        '    V400["v4.0.0: Autonomous Multi-Repo Federation"]',
+        f'    V398["v3.9.5-v3.9.8: Anti-Brick Shield, {blood_crate_count} Blood Crates and Living MCP"]',
+        '    V400["v4.0.0: FOOM - Full Octopus Online Moment"]',
+        '    V500["v5.0.0: Pure Blood - 100% Zero-Python Static Binary"]',
+        '    VFUT["v4.x / Future: Resource Leases, QA Gates and Consent-Gated Federation"]',
         "",
         "    V340 --> V350",
         "    V350 --> V360",
         "    V360 --> V370",
         "    V370 --> V382",
         "    V382 --> V390",
-        "    V390 --> V400",
+        "    V390 --> V398",
+        "    V398 --> V400",
+        "    V400 --> V500",
+        "    V500 --> VFUT",
         "```",
         "",
         "## Active Strategic Epics & Offline Provenance",
         "",
+        f"- **Dual-Mode Native Blood Core (`fractalpus-native/`, `{blood_crate_count}` Crates) -> `v5.0.0` Pure Blood:** Pinned Blood `v0.0.23` crates with typed `needs`/`fails` effects, SHA-256 3-OS release binaries, and fail-closed Python fallback (`scripts/dual_mode_dispatch.py`), advancing toward 100% zero-Python single-static-binary execution.",
         f"- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `topology.sniper_max_files: {sniper_max_files}`.",
         "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, auto-transmission default-ON with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
         "- **Hard Privacy Rail (Project Ghost Hands / `v3.4.0+`):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.",
@@ -1230,6 +1349,7 @@ def collect_canonical_facts(
     skills, skill_count = _collect_skills(root)
     script_count = _collect_script_count(root)
     fractalpus_py_modules_count = _collect_fractalpus_py_modules_count(root)
+    blood_crates, blood_crate_count = _collect_blood_crates(root)
     changelog_version, changelog_highlights = _parse_changelog_highlights(root, version)
     capability_index = _collect_capability_index(root)
     organ_wiring = _collect_organ_wiring_summary(root)
@@ -1250,6 +1370,8 @@ def collect_canonical_facts(
         "skill_count": skill_count,
         "script_count": script_count,
         "fractalpus_py_modules_count": fractalpus_py_modules_count,
+        "blood_crates": blood_crates,
+        "blood_crate_count": blood_crate_count,
         "registered_organs_count": organ_wiring["registered_organs_count"],
         "organ_wiring_summary": organ_wiring,
         "changelog_version": changelog_version,
@@ -1284,6 +1406,7 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
     level_count = facts["level_count"]
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
+    blood_crate_count = int(facts.get("blood_crate_count", 0))
     sniper_max_files = int(facts.get("sniper_max_files", 20))
     registered_organs_count = int(facts.get("registered_organs_count", 0))
     l0_y = facts.get("shift_l0_yellow_turns", 50)
@@ -1304,6 +1427,21 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         "| Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |",
         "| :--- | :--- | :--- | :--- |",
     ]
+    if ver_tuple >= (3, 9, 2):
+        lines.append(
+            f"| **Unified `{blood_crate_count}`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI (`NativeParetoOracle`), octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback (`LIVE_VERIFIED` dual-mode cutover). | *\"Check native Blood cutover status or run the Pareto oracle gate.\"* | `fractalpus native-cutover status` |"
+        )
+    if ver_tuple >= (3, 9, 5):
+        lines.append(
+            "| **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/daemon_supervisor.py`) (`UNIT_VERIFIED` / `LIVE_VERIFIED` canary). | *\"Run hook isolation diagnostics and verify plugin staging safety.\"* | `fractalpus doctor --json` |"
+        )
+    if ver_tuple >= (3, 9, 3):
+        lines.append(
+            "| **Living MCP Server, C5 Arrival Tablets & Day-0 Awakening (`v3.9.3+`)** | Zero-dep local MCP stdio server (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry (`LIVE_VERIFIED`). | *\"Start the Living MCP server, profile this repo, or inspect arrival tablets.\"* | `fractalpus mcp` / `fractalpus init --auto` |"
+        )
+        lines.append(
+            "| **Sharded CoS Pool & Dual-Engine Cross-Harness Verification** | Sharded multi-LLM Chief-of-Staff pool (`fractalpus ship-sharded`) with atomic PR leases plus strictly opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`; disabled by default) and Honesty-Ladder receipts (`LIVE_VERIFIED` opt-in). | *\"Inspect sharded CoS pool leases or run opt-in cross-harness verification.\"* | `fractalpus ship-sharded status` / `fractalpus peer-review` |"
+        )
     if ver_tuple >= (3, 6, 0):
         lines.append(
             f"| **Cellular Kernel, Procedural Cerebellum & Live Organ Audit (`v3.6.0+`)** | Self-registering cellular CLI/bus/organ-probe architecture (`{registered_organs_count}` registered organ probes), Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Contention Radar, and `fractalpus exorcise` brownfield repo cleanup. | *\"Run the cellular Amdahl scan, organ wiring audit, or exorcise stale drift.\"* | `fractalpus architect` / `fractalpus exorcise` |"
@@ -1375,14 +1513,18 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         ),
         (
             (4, 0, 0),
-            "- **`v4.0.0` — Autonomous Multi-Repo Federation**: Autonomous multi-repo fleet federation, opt-in federated knowledge tablets, cross-repo merge-train orchestration, and self-verifying release pipelines.",
+            f'- **`v4.0.0` — "FOOM" (Full Octopus Online Moment)**: Unified `{blood_crate_count}`-crate 3-OS `fractalpus-native` static binary with fail-closed Python fallback, Living MCP workspace targeting, Axis-C Clean Consumer Crucible, silent Windows subprocesses, and Real-RSI closed-loop evaluator cure.',
+        ),
+        (
+            (5, 0, 0),
+            '- **`v5.0.0` — "Pure Blood" (In Flight)**: 100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.',
         ),
     ]
     emitted_planned = [bullet for target_ver, bullet in planned_milestones if target_ver > ver_tuple]
-    if emitted_planned:
-        lines.extend(emitted_planned)
-    else:
-        lines.append("- Upcoming milestones are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones.")
+    emitted_planned.append(
+        "- **`v4.x / Future` — Downstream-Validated Unlocks & Consent-Gated Federation**: Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation."
+    )
+    lines.extend(emitted_planned)
     lines.extend([
         "",
         "For full milestone details, Mermaid roadmap graph, and architectural invariants, see [ROADMAP.md](./ROADMAP.md).",
@@ -1397,6 +1539,7 @@ def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
     py_mods = facts.get("fractalpus_py_modules_count", 0)
+    blood_crate_count = int(facts.get("blood_crate_count", 0))
     organs_count = int(facts.get("registered_organs_count", 0))
     sniper_max_files = int(facts.get("sniper_max_files", 20))
     l0_y = facts.get("shift_l0_yellow_turns", 50)
@@ -1412,13 +1555,14 @@ def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
     m_worker = models.get("worker", "gemini-helium-medium")
     return (
         f"> **Synced Snapshot (`v{ver}`):** Self-registering Cellular Kernel (`{organs_count}` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), "
+        f"Dual-Mode Native Blood Core (`{blood_crate_count}` crates in `fractalpus-native/`, pinned Blood `v0.0.23`, fail-closed Python fallback) + **3-Layer Anti-Brick Shield** (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), "
         f"Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and Rev 40 QualityMaxx model routing "
         f"(L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}`) + **Project Ghost Hands (`MAX CUL v4`)** "
         f"(zero-Rust Windows binaries, Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** "
         f"(`https://api.typesafe.ai`, {auto_tx}, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + "
         f"**Shift Budgets** (`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, "
         f"`sniper_max_files: {sniper_max_files}`, `{cli_count}` top-level CLI commands, `{role_count}` core PCP roles, `{skill_count}` bundled skills, "
-        f"`{script_count}` scripts, `{py_mods}` `fractalpus/` Python modules). Deterministically synced via `{REMEDIATION_COMMAND}`."
+        f"`{script_count}` scripts, `{py_mods}` `fractalpus/` Python modules, `{blood_crate_count}` native Blood crates). Deterministically synced via `{REMEDIATION_COMMAND}`."
     )
 
 
@@ -1446,6 +1590,22 @@ def _wrap_inventory_items(
     return wrapped
 
 
+def _render_readme_highlights(facts: dict[str, Any]) -> str:
+    ver = facts["version"]
+    blood_crate_count = int(facts.get("blood_crate_count", 0))
+    lines = [
+        f"## What's Live in v{ver}",
+        "",
+        "| Pillar | Verified Runtime Capability |",
+        "| :--- | :--- |",
+        f"| **Unified `{blood_crate_count}`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback, on track to single-static-binary `v5.0.0` Pure Blood. |",
+        "| **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/daemon_supervisor.py`). |",
+        "| **Living MCP Server & Day-0 Awakening (`v3.9.3–v3.9.8`)** | Zero-dep local MCP (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry. |",
+        "| **Dual-Engine Cross-Harness Verification & Compounding RSI** | Opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`), Rev-43 Push-First Comms v2 (`@role`/`#topic`, zero `bus watch` polling), Sharded Multi-LLM CoS Pool (`fractalpus ship-sharded`), and Honesty-Ladder receipts (including our Blind 3-Mind Self-Audit & active Rev-57/58 Real-RSI evaluator cure). |",
+    ]
+    return "\n".join(lines)
+
+
 def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
     ver = facts["version"]
     cli_count = facts["cli_count"]
@@ -1454,6 +1614,7 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
     role_count = facts["role_count"]
     script_count = facts["script_count"]
     py_mods = facts.get("fractalpus_py_modules_count", 0)
+    blood_crate_count = int(facts.get("blood_crate_count", 0))
     organs_count = int(facts.get("registered_organs_count", 0))
     sniper_max_files = int(facts.get("sniper_max_files", 20))
     l0_y = facts.get("shift_l0_yellow_turns", 50)
@@ -1477,6 +1638,7 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
         f"| **PCP Matrix** | `{level_count} × {role_count}` (`{level_count}` levels × `{role_count}` core roles) | `pcp/levels/` × `pcp/roles/` |",
         f"| **Live Scripts** | `{script_count}` | `scripts/*.py` |",
         f"| **Core Python Modules** | `{py_mods}` | `fractalpus/**/*.py` |",
+        f"| **Native Blood Crates** | `{blood_crate_count}` | `fractalpus-native/*/package.blood` |",
         f"| **Registered Organ Probes** | `{organs_count}` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |",
         f"| **Model Defaults (Rev 40)** | L0 `{m_l0}` · L1 `{m_l1}` · L2 `{m_l2}` · L3 `{m_l3}` · Worker `{m_worker}` | `fractalpus.config.json` (`models`) |",
         f"| **Shift Budgets (Turns)** | L0 `{l0_y}/{l0_r}` · L1–L3 `{sub_y}/{sub_r}` | `fractalpus.config.json` (`shift_budgets`) |",
@@ -1492,13 +1654,23 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
     cli_commands = sorted(
         {str(c).strip() for c in (facts.get("cli_commands") or []) if isinstance(c, str) and c.strip()}
     )
-    if core_roles or skills or cli_commands:
+    blood_crates = sorted(
+        {str(b).strip() for b in (facts.get("blood_crates") or []) if isinstance(b, str) and b.strip()}
+    )
+    if core_roles or skills or cli_commands or blood_crates:
         lines.extend([
             "",
             "<details>",
-            f"<summary>Live Inventory ({cli_count} CLI commands · {role_count} PCP roles · {skill_count} skills)</summary>",
+            f"<summary>Live Inventory ({cli_count} CLI commands · {role_count} PCP roles · {skill_count} skills · {blood_crate_count} Blood crates)</summary>",
             "",
         ])
+        if blood_crates:
+            lines.extend(
+                _wrap_inventory_items(
+                    f"- **Native Blood Crates ({len(blood_crates)}):** ",
+                    [f"`{crate}`" for crate in blood_crates],
+                )
+            )
         if core_roles:
             lines.extend(
                 _wrap_inventory_items(
@@ -1570,6 +1742,7 @@ def _render_llms_live_snapshot(facts: dict[str, Any]) -> str:
     role_count = facts["role_count"]
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
+    blood_crate_count = int(facts.get("blood_crate_count", 0))
     organs_count = int(facts.get("registered_organs_count", 0))
     sniper_max_files = int(facts.get("sniper_max_files", 20))
     models = facts.get("models") or {}
@@ -1587,7 +1760,7 @@ def _render_llms_live_snapshot(facts: dict[str, Any]) -> str:
     lines = [
         f"## Live `v{ver}` Capabilities & Parity Snapshot",
         "",
-        f"- **Parity & Sync:** `v{ver}` · `{cli_count}` top-level CLI commands · `{level_count}` PCP levels × `{role_count}` core PCP roles · `{skill_count}` bundled skills · `{script_count}` scripts · `{organs_count}` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).",
+        f"- **Parity & Sync:** `v{ver}` · `{cli_count}` top-level CLI commands · `{level_count}` PCP levels × `{role_count}` core PCP roles · `{skill_count}` bundled skills · `{script_count}` scripts · `{blood_crate_count}` native Blood crates (`fractalpus-native/`) · `{organs_count}` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).",
         f"- **Rev 40 QualityMaxx Model Defaults:** L0 `{m_l0}` · L1 `{m_l1}` · L2 `{m_l2}` · L3 `{m_l3}` · Worker `{m_worker}` (`gear_default={facts.get('gear_default', 'cruise')}`).",
         f"- **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: {sniper_max_files}`.",
         "- **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.",
@@ -1699,6 +1872,7 @@ _GENERATORS = {
     "roadmap_milestones": _render_roadmap_milestones,
     "agent_setup_live_summary": _render_agent_setup_live_summary,
     "llms_live_snapshot": _render_llms_live_snapshot,
+    "readme_highlights": _render_readme_highlights,
     "readme_live_metrics": _render_readme_live_metrics,
     "config_defaults": _render_config_defaults,
     "slash_commands": _render_slash_commands,
@@ -1789,6 +1963,11 @@ _LLMS_DYNAMIC_SYNC_SPECS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "## {skill_count} Bundled Skills (`skills/*/SKILL.md`)",
     ),
     (
+        "llms.pcp_matrix_heading",
+        re.compile(r"(?m)^## \d+x\d+ DRY PCP Matrix \(`scripts/pcp_engine\.py`\)$"),
+        "## {level_count}x{role_count} DRY PCP Matrix (`scripts/pcp_engine.py`)",
+    ),
+    (
         "llms.live_scripts_count",
         re.compile(r"- \*\*Live Scripts \(`\d+` `scripts/\*\.py` modules\):\*\*"),
         "- **Live Scripts (`{script_count}` `scripts/*.py` modules):**",
@@ -1806,6 +1985,73 @@ _LLMS_DYNAMIC_SYNC_SPECS: tuple[tuple[str, re.Pattern[str], str], ...] = (
 )
 
 
+def _check_anti_theater_invariants(
+    rel_path: str,
+    norm: str,
+    facts: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Fail-closed anti-theater checks for stale wheel URLs and live PCP matrix drift."""
+    mismatches: list[dict[str, Any]] = []
+    version = str(facts["version"])
+    expected_levels = int(facts["level_count"])
+    expected_roles = int(facts["role_count"])
+
+    in_fence = False
+    for line_no, raw_line in enumerate(norm.splitlines(), start=1):
+        stripped = raw_line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+
+        # 1. Stale or mismatched release wheel URLs (even inside quickstart fenced code blocks).
+        for wheel_m in _WHEEL_URL_VERSION_RE.finditer(raw_line):
+            tag_ver = wheel_m.group("tag_ver")
+            whl_ver = wheel_m.group("whl_ver")
+            if tag_ver != version or whl_ver != version:
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        "anti_theater.stale_wheel_url",
+                        line_no,
+                        wheel_m.group(0)[:160],
+                        f"releases/download/v{version}/fractalpus-{version}-py3-none-any.whl",
+                        f"Stale release wheel URL in {rel_path}; must match v{version}.",
+                    )
+                )
+
+        if in_fence:
+            continue
+
+        # 2. Dynamic PCP matrix drift (compare claimed LxR against live pcp/levels x pcp/roles).
+        seen_spans: set[tuple[int, int]] = set()
+        for pat in _PCP_MATRIX_CLAIM_RES:
+            for pcp_m in pat.finditer(raw_line):
+                lvl_span = (pcp_m.start("levels"), pcp_m.end("roles"))
+                if lvl_span in seen_spans:
+                    continue
+                seen_spans.add(lvl_span)
+                prefix = raw_line[: pcp_m.start("levels")]
+                if _PCP_HISTORICAL_PREFIX_RE.search(prefix):
+                    continue
+                claimed_l = int(pcp_m.group("levels"))
+                claimed_r = int(pcp_m.group("roles"))
+                if (claimed_l, claimed_r) != (expected_levels, expected_roles):
+                    mismatches.append(
+                        _make_mismatch(
+                            rel_path,
+                            "anti_theater.pcp_matrix_drift",
+                            line_no,
+                            pcp_m.group(0)[:160],
+                            f"{expected_levels} × {expected_roles} PCP matrix",
+                            (
+                                f"Stale PCP matrix claim ({claimed_l}x{claimed_r}) in {rel_path}; "
+                                f"live pcp/levels x pcp/roles is {expected_levels}x{expected_roles}."
+                            ),
+                        )
+                    )
+    return mismatches
+
+
 def _apply_doc_rewrites(
     text: str,
     doc_spec: dict[str, Any],
@@ -1821,6 +2067,7 @@ def _apply_doc_rewrites(
         "skill_count": facts["skill_count"],
         "script_count": facts["script_count"],
         "fractalpus_py_modules_count": facts.get("fractalpus_py_modules_count", 0),
+        "blood_crate_count": facts.get("blood_crate_count", 0),
         "level_count": facts["level_count"],
         "gear_default": facts.get("gear_default", "cruise"),
         "pcp_rotation_compactions": facts.get("pcp_rotation_compactions", 1),
@@ -1911,6 +2158,7 @@ def _check_doc_content(
         "skill_count": facts["skill_count"],
         "script_count": facts["script_count"],
         "fractalpus_py_modules_count": facts.get("fractalpus_py_modules_count", 0),
+        "blood_crate_count": facts.get("blood_crate_count", 0),
         "level_count": facts["level_count"],
         "gear_default": facts.get("gear_default", "cruise"),
         "pcp_rotation_compactions": facts.get("pcp_rotation_compactions", 1),
@@ -2206,6 +2454,9 @@ def _check_doc_content(
                     f"{reason} Fix {rel_path} and run: {REMEDIATION_COMMAND}",
                 )
             )
+
+    # 6. Dynamic anti-theater checks (stale release wheel URLs & PCP matrix drift)
+    mismatches.extend(_check_anti_theater_invariants(rel_path, norm, facts))
 
     return matches, mismatches
 

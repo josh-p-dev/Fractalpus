@@ -26,8 +26,27 @@ SCHEMA_VERSION: str = "1.0"
 BLOOD_TOOLCHAIN_VERSION: str = "0.0.23"
 BLOOD_TOOLCHAIN_TAG: str = "v0.0.23"
 NATIVE_TARGETS: tuple[str, ...] = ("hooks", "bus_comms", "autopilot")
+UNIFIED_BINARY_TARGET: str = "native"
+ALL_NATIVE_TARGETS: tuple[str, ...] = ("native", "hooks", "bus_comms", "autopilot")
+UNIFIED_CRATE_DOMAINS: tuple[str, ...] = (
+    "hooks",
+    "status",
+    "bus-comms",
+    "autopilot",
+    "smartscripts",
+    "architect",
+    "memory",
+    "mcp",
+    "oracle",
+    "board",
+    "octopus-brain",
+    "quality-gates",
+    "wire-mesh",
+    "kernel",
+)
 SUPPORTED_PLATFORMS: tuple[str, ...] = ("windows-x86_64", "macos-arm64", "linux-x86_64")
 SHA256SUMS_FILENAME: str = "fractalpus-native-SHA256SUMS.txt"
+MAIN_RELEASE_SHA256SUMS_FILENAME: str = "SHA256SUMS.txt"
 MANIFEST_FILENAME: str = "fractalpus-native-manifest.json"
 
 PINNED_BLOOD_TOOLCHAIN_SHA256: dict[str, dict[str, str]] = {
@@ -74,9 +93,9 @@ _CHUNK_SIZE = 65536
 
 
 def _validate_target(target: str) -> str:
-    if not isinstance(target, str) or target not in NATIVE_TARGETS:
+    if not isinstance(target, str) or target not in ALL_NATIVE_TARGETS:
         raise ValueError(
-            f"Unsupported native target {target!r}; expected one of {NATIVE_TARGETS}"
+            f"Unsupported native target {target!r}; expected one of {ALL_NATIVE_TARGETS}"
         )
     return target
 
@@ -551,6 +570,7 @@ def verify_binary_sha256(
     expected_sha256: str | None = None,
     *,
     sha256sums_path: Path | str | None = None,
+    fallback_sha256sums_path: Path | str | None = None,
     manifest_path: Path | str | None = None,
     asset_name: str | None = None,
     target: str | None = None,
@@ -595,21 +615,7 @@ def verify_binary_sha256(
     resolved_platform = platform_name
     resolved_asset = lookup_name
 
-    if sha256sums_path is not None:
-        try:
-            sums = parse_sha256sums(Path(sha256sums_path))
-        except Exception as exc:
-            return BinaryVerificationResult(
-                verified=False,
-                tampered=True,
-                target=resolved_target,
-                platform=resolved_platform,
-                asset_name=resolved_asset,
-                binary_path=str(path),
-                expected_sha256=None,
-                actual_sha256=None,
-                reason=f"invalid_sha256sums: {exc}",
-            )
+    if sha256sums_path is not None or fallback_sha256sums_path is not None:
         candidate_keys: list[str] = []
         if asset_name is not None:
             candidate_keys.append(lookup_name)
@@ -624,12 +630,72 @@ def verify_binary_sha256(
                         candidate_keys.append(k)
             except ValueError:
                 pass
-        for key in candidate_keys:
-            if key in sums:
-                sums_expected = sums[key]
-                resolved_asset = key
-                break
-        if sums_expected is None:
+
+        primary_path = Path(sha256sums_path) if sha256sums_path is not None else None
+        fb_path = Path(fallback_sha256sums_path) if fallback_sha256sums_path is not None else None
+        checked_any = False
+
+        if primary_path is not None and primary_path.is_file():
+            checked_any = True
+            try:
+                sums = parse_sha256sums(primary_path)
+            except Exception as exc:
+                return BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=None,
+                    actual_sha256=None,
+                    reason=f"invalid_sha256sums: {exc}",
+                )
+            for key in candidate_keys:
+                if key in sums:
+                    sums_expected = sums[key]
+                    resolved_asset = key
+                    break
+
+        if sums_expected is None and fb_path is not None and fb_path.is_file():
+            checked_any = True
+            try:
+                fb_sums = parse_sha256sums(fb_path)
+            except Exception as exc:
+                return BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=None,
+                    actual_sha256=None,
+                    reason=f"invalid_sha256sums: {exc}",
+                )
+            for key in candidate_keys:
+                if key in fb_sums:
+                    sums_expected = fb_sums[key]
+                    resolved_asset = key
+                    break
+
+        if not checked_any and primary_path is not None:
+            try:
+                parse_sha256sums(primary_path)
+            except Exception as exc:
+                return BinaryVerificationResult(
+                    verified=False,
+                    tampered=True,
+                    target=resolved_target,
+                    platform=resolved_platform,
+                    asset_name=resolved_asset,
+                    binary_path=str(path),
+                    expected_sha256=None,
+                    actual_sha256=None,
+                    reason=f"invalid_sha256sums: {exc}",
+                )
+
+        if checked_any and sums_expected is None:
             return BinaryVerificationResult(
                 verified=False,
                 tampered=True,

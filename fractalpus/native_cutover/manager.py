@@ -6,19 +6,31 @@ Zero hardcoded usernames or machine-local paths.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import hmac
+import math
 from pathlib import Path
 import time
 from typing import Any
 
-from fractalpus.native_cutover.circuit_breaker import NativeCircuitBreaker
+from fractalpus.native_cutover.circuit_breaker import (
+    CircuitState,
+    NativeCircuitBreaker,
+)
+from fractalpus.native_cutover.dispatcher import (
+    DispatchResult,
+    NativeHotPathDispatcher,
+)
 from fractalpus.native_cutover.hooks_rewriter import (
     VALID_HOOK_MODES,
     detect_hooks_mode,
     rewrite_hooks_json,
 )
-from fractalpus.native_cutover.installer import InstallResult, NativeBinaryInstaller
+from fractalpus.native_cutover.installer import (
+    DEFAULT_GITHUB_REPO,
+    InstallResult,
+    NativeBinaryInstaller,
+)
 from fractalpus.native_cutover.ledger import (
     record_native_invocation,
     summarize_native_ledger,
@@ -87,6 +99,14 @@ class NativeCutoverManager:
             self.repo_root,
             e_value_threshold=self.e_value_threshold,
         )
+        self.dispatcher = NativeHotPathDispatcher(
+            self.repo_root,
+            install_root=self.install_root,
+            breaker_path=self.breaker_path,
+            verdict_path=self.verdict_path,
+            ledger_path=self.ledger_path,
+            e_value_threshold=self.e_value_threshold,
+        )
 
     def _safe_host_platform(self) -> str:
         try:
@@ -100,6 +120,8 @@ class NativeCutoverManager:
         *,
         mode: str,
         native_hooks_exe: Path | str | None = None,
+        expected_sha256: str | None = None,
+        breaker_path: Path | str | None = None,
         python_exe: str = "python",
         backup_path: Path | str | None = None,
         template_path: Path | str | None = None,
@@ -108,6 +130,11 @@ class NativeCutoverManager:
         source = Path(template_path) if template_path is not None else target
         if not source.is_file():
             return None
+        extra_kwargs: dict[str, Any] = {}
+        if expected_sha256 is not None:
+            extra_kwargs["expected_sha256"] = expected_sha256
+        if breaker_path is not None:
+            extra_kwargs["breaker_path"] = breaker_path
         res = rewrite_hooks_json(
             target,
             mode=mode,
@@ -115,8 +142,110 @@ class NativeCutoverManager:
             template_path=template_path,
             python_exe=python_exe,
             backup_path=backup_path,
+            **extra_kwargs,
         )
         return res.to_dict()
+
+    def _validate_target_oracle_report(
+        self,
+        target: str,
+        targets_map: Mapping[str, Any] | None,
+        actual_sha256: str,
+    ) -> tuple[bool, str]:
+        """Strictly validate per-target oracle report (fail-closed)."""
+        if not isinstance(targets_map, Mapping) or not targets_map:
+            return False, "oracle_targets_empty"
+
+        raw_report = targets_map.get(target)
+        if raw_report is None:
+            return False, f"oracle_target_report_missing:{target}"
+        if hasattr(raw_report, "to_dict") and callable(raw_report.to_dict):
+            report: Mapping[str, Any] = raw_report.to_dict()
+        elif isinstance(raw_report, Mapping):
+            report = raw_report
+        else:
+            return False, f"oracle_target_report_invalid:{target}"
+
+        if report.get("promoted") is not True:
+            return False, f"oracle_target_not_promoted:{target}"
+
+        raw_e_value = report.get("e_value")
+        if isinstance(raw_e_value, bool) or not isinstance(raw_e_value, (int, float)):
+            return False, f"oracle_e_value_invalid:{target}"
+        if not math.isfinite(float(raw_e_value)) or float(raw_e_value) < self.e_value_threshold:
+            return False, f"oracle_e_value_below_threshold:{target}"
+
+        raw_parity = report.get("parity_rate")
+        if isinstance(raw_parity, bool) or not isinstance(raw_parity, (int, float)):
+            return False, f"oracle_parity_invalid:{target}"
+        if not math.isfinite(float(raw_parity)) or float(raw_parity) != 1.0:
+            return False, f"oracle_parity_not_exact:{target}"
+
+        raw_vectors = (
+            report.get("vectors_evaluated")
+            if report.get("vectors_evaluated") is not None
+            else report.get("parity_total")
+        )
+        if isinstance(raw_vectors, bool) or not isinstance(raw_vectors, int) or raw_vectors <= 0:
+            return False, f"oracle_zero_vectors:{target}"
+
+        report_sha = str(report.get("binary_sha256") or "").strip().lower()
+        if not report_sha:
+            return False, f"oracle_binary_hash_missing:{target}"
+        if not hmac.compare_digest(report_sha, actual_sha256.lower()):
+            return False, f"oracle_binary_hash_mismatch:{target}"
+
+        return True, "ok"
+
+    def install_unified_release(
+        self,
+        *,
+        version: str,
+        repo: str = DEFAULT_GITHUB_REPO,
+        platform_name: str | None = None,
+        opener: Any = None,
+        timeout: float = 30.0,
+        smoke_test: bool = True,
+        check_abi: bool = True,
+    ) -> InstallResult:
+        """Install and verify the unified Blood-native release binary from GitHub Releases."""
+        return self.installer.install_unified_from_github_release(
+            version,
+            repo=repo,
+            platform_name=platform_name,
+            opener=opener,
+            timeout=timeout,
+            smoke_test=smoke_test,
+            check_abi=check_abi,
+        )
+
+    def dispatch_hot_path(
+        self,
+        domain: str,
+        subcommand_argv: Sequence[str],
+        *,
+        fallback_fn: Callable[[], Any],
+        stdin_bytes: bytes | None = None,
+        timeout_s: float | None = None,
+        version: str | None = None,
+        require_hook_canary: bool | None = None,
+        canary_fn: Callable[[Path], Any] | None = None,
+        python_baseline_ms: float | None = None,
+        parse_json: bool = True,
+    ) -> DispatchResult:
+        """Dispatch a domain hot-path call through :attr:`dispatcher`."""
+        return self.dispatcher.dispatch(
+            domain,
+            subcommand_argv,
+            fallback_fn=fallback_fn,
+            stdin_bytes=stdin_bytes,
+            timeout_s=timeout_s,
+            version=version,
+            require_hook_canary=require_hook_canary,
+            canary_fn=canary_fn,
+            python_baseline_ms=python_baseline_ms,
+            parse_json=parse_json,
+        )
 
     def install_and_verify(
         self,
@@ -273,9 +402,12 @@ class NativeCutoverManager:
         backup_path: Path | str | None,
         template_path: Path | str | None,
         trip_breaker: bool = False,
+        probe_acquired: bool = False,
     ) -> dict[str, Any]:
         if trip_breaker:
             self.breaker.trip_open(target, reason)
+        elif probe_acquired:
+            self.breaker.record_failure(target, reason)
         rewrite_dict = self._rewrite_safe(
             hooks_json_path,
             mode=fallback_mode,
@@ -316,7 +448,7 @@ class NativeCutoverManager:
         receipt_path: Path | str | None = None,
         expected_binary_hashes: Mapping[str, str] | None = None,
         signing_key: bytes | str | None = None,
-        mode: str = "native_direct",
+        mode: str = "native_shim",
         fallback_mode: str = "python_fallback",
         target: str = "hooks",
         python_exe: str = "python",
@@ -382,11 +514,13 @@ class NativeCutoverManager:
 
         breaker_allowed = self.breaker.allow_native(target)
         breaker_state = self.breaker.get_state(target)
+        probe_acquired = bool(breaker_allowed and breaker_state.state == CircuitState.HALF_OPEN)
         checks["circuit_breaker"] = {
             "ok": breaker_allowed,
             "state": breaker_state.state.value,
             "failure_count": breaker_state.failure_count,
             "last_failure_reason": breaker_state.last_failure_reason,
+            "probe_acquired": probe_acquired,
         }
         if not breaker_allowed:
             return self._fail_closed_activate(
@@ -427,6 +561,7 @@ class NativeCutoverManager:
                     python_exe=python_exe,
                     backup_path=backup_path,
                     template_path=template_path,
+                    probe_acquired=probe_acquired,
                 )
 
             sibling_sums = candidate.parent / SHA256SUMS_FILENAME
@@ -459,6 +594,7 @@ class NativeCutoverManager:
                         backup_path=backup_path,
                         template_path=template_path,
                         trip_breaker=vr.tampered,
+                        probe_acquired=probe_acquired,
                     )
                 actual_sha256 = vr.actual_sha256 or ""
             else:
@@ -492,6 +628,7 @@ class NativeCutoverManager:
                     backup_path=backup_path,
                     template_path=template_path,
                     trip_breaker=vr.tampered,
+                    probe_acquired=probe_acquired,
                 )
             actual_sha256 = vr.actual_sha256 or ""
             if expected_binary_hashes and target in expected_binary_hashes:
@@ -515,6 +652,7 @@ class NativeCutoverManager:
                         backup_path=backup_path,
                         template_path=template_path,
                         trip_breaker=True,
+                        probe_acquired=probe_acquired,
                     )
             hooks_exe = resolved_path
 
@@ -534,6 +672,7 @@ class NativeCutoverManager:
                 python_exe=python_exe,
                 backup_path=backup_path,
                 template_path=template_path,
+                probe_acquired=probe_acquired,
             )
 
         # Oracle verdict check
@@ -548,14 +687,30 @@ class NativeCutoverManager:
                 if not hmac.compare_digest(verdict_hash, actual_sha256.lower()):
                     hash_ok = False
                     hash_reason = f"verdict_binary_hash_mismatch:{target}"
+            report_ok, report_reason = self._validate_target_oracle_report(
+                target,
+                verdict_summary.targets,
+                actual_sha256,
+            )
             checks["oracle_verdict"] = {
-                "ok": bool(verdict_summary.promoted and hash_ok),
+                "ok": bool(verdict_summary.promoted and hash_ok and report_ok),
                 "promoted": bool(verdict_summary.promoted),
                 "receipt_sha256": verdict_summary.receipt_sha256,
                 "reasons": list(verdict_summary.reasons),
                 "hash_match": hash_ok,
-                "reason": "ok" if (verdict_summary.promoted and hash_ok) else (
-                    hash_reason if not hash_ok else "oracle_verdict_rejected"
+                "report_ok": report_ok,
+                "reason": (
+                    "ok"
+                    if (verdict_summary.promoted and hash_ok and report_ok)
+                    else (
+                        hash_reason
+                        if not hash_ok
+                        else (
+                            report_reason
+                            if not report_ok
+                            else "oracle_verdict_rejected"
+                        )
+                    )
                 ),
             }
             if not hash_ok:
@@ -572,6 +727,7 @@ class NativeCutoverManager:
                     backup_path=backup_path,
                     template_path=template_path,
                     trip_breaker=True,
+                    probe_acquired=probe_acquired,
                 )
             if not verdict_summary.promoted:
                 return self._fail_closed_activate(
@@ -586,6 +742,24 @@ class NativeCutoverManager:
                     python_exe=python_exe,
                     backup_path=backup_path,
                     template_path=template_path,
+                    probe_acquired=probe_acquired,
+                )
+            if not report_ok:
+                trip = "hash_mismatch" in report_reason or "hash_missing" in report_reason
+                return self._fail_closed_activate(
+                    hooks_json_path=hooks_json_path,
+                    fallback_mode=fallback_mode,
+                    reason=report_reason,
+                    target=target,
+                    binary_path=str(hooks_exe),
+                    binary_sha256=actual_sha256,
+                    checks=checks,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    python_exe=python_exe,
+                    backup_path=backup_path,
+                    template_path=template_path,
+                    trip_breaker=trip,
+                    probe_acquired=probe_acquired,
                 )
         else:
             rpath = Path(receipt_path) if receipt_path is not None else self.verdict_path
@@ -597,12 +771,31 @@ class NativeCutoverManager:
                 expected_binary_hashes=exp_map or None,
                 signing_key=signing_key,
             )
+            summary_obj = receipt_check.get("summary")
+            targets_map = (
+                summary_obj.get("targets")
+                if isinstance(summary_obj, Mapping)
+                else None
+            )
+            report_ok = False
+            report_reason = str(receipt_check.get("reason", ""))
+            if receipt_check.get("ok") and receipt_check.get("promoted"):
+                report_ok, report_reason = self._validate_target_oracle_report(
+                    target,
+                    targets_map if isinstance(targets_map, Mapping) else None,
+                    actual_sha256,
+                )
             checks["oracle_verdict"] = {
-                "ok": bool(receipt_check.get("ok") and receipt_check.get("promoted")),
+                "ok": bool(
+                    receipt_check.get("ok")
+                    and receipt_check.get("promoted")
+                    and report_ok
+                ),
                 "receipt_ok": bool(receipt_check.get("ok")),
                 "promoted": bool(receipt_check.get("promoted")),
+                "report_ok": report_ok,
                 "receipt_sha256": receipt_check.get("receipt_sha256", ""),
-                "reason": receipt_check.get("reason", ""),
+                "reason": report_reason,
                 "receipt_path": str(rpath),
             }
             if not receipt_check.get("ok"):
@@ -620,6 +813,7 @@ class NativeCutoverManager:
                     backup_path=backup_path,
                     template_path=template_path,
                     trip_breaker=trip,
+                    probe_acquired=probe_acquired,
                 )
             if not receipt_check.get("promoted"):
                 return self._fail_closed_activate(
@@ -634,13 +828,33 @@ class NativeCutoverManager:
                     python_exe=python_exe,
                     backup_path=backup_path,
                     template_path=template_path,
+                    probe_acquired=probe_acquired,
+                )
+            if not report_ok:
+                trip = "hash_mismatch" in report_reason or "hash_missing" in report_reason
+                return self._fail_closed_activate(
+                    hooks_json_path=hooks_json_path,
+                    fallback_mode=fallback_mode,
+                    reason=report_reason,
+                    target=target,
+                    binary_path=str(hooks_exe),
+                    binary_sha256=actual_sha256,
+                    checks=checks,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    python_exe=python_exe,
+                    backup_path=backup_path,
+                    template_path=template_path,
+                    trip_breaker=trip,
+                    probe_acquired=probe_acquired,
                 )
 
-        # All fail-closed gates passed -> rewrite hooks.json and log native activation
+        # All fail-closed gates passed -> rewrite hooks.json and log config activation
         rewrite_dict = self._rewrite_safe(
             hooks_json_path,
             mode=mode,
-            native_hooks_exe=hooks_exe if mode == "native_direct" else None,
+            native_hooks_exe=hooks_exe,
+            expected_sha256=actual_sha256 if mode == "native_shim" else None,
+            breaker_path=self.breaker_path if mode == "native_shim" else None,
             python_exe=python_exe,
             backup_path=backup_path,
             template_path=template_path,
@@ -658,16 +872,42 @@ class NativeCutoverManager:
                 python_exe=python_exe,
                 backup_path=backup_path,
                 template_path=template_path,
+                probe_acquired=probe_acquired,
+            )
+        if (
+            rewrite_dict.get("ok") is False
+            or int(rewrite_dict.get("commands_rewritten", 0)) == 0
+        ):
+            fail_reason = (
+                "zero_hooks_rewritten"
+                if int(rewrite_dict.get("commands_rewritten", 0)) == 0
+                else str(rewrite_dict.get("reason") or "hooks_rewrite_failed")
+            )
+            return self._fail_closed_activate(
+                hooks_json_path=hooks_json_path,
+                fallback_mode=fallback_mode,
+                reason=fail_reason,
+                target=target,
+                binary_path=str(hooks_exe),
+                binary_sha256=actual_sha256,
+                checks=checks,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                python_exe=python_exe,
+                backup_path=backup_path,
+                template_path=template_path,
+                probe_acquired=probe_acquired,
             )
 
+        self.breaker.record_success(target)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         record_native_invocation(
             self.repo_root,
             target=target,
             phase="activate",
-            used_native=True,
+            used_native=False,
             elapsed_ms=elapsed_ms,
             binary_sha256=actual_sha256,
+            fallback_reason="config_rewrite_not_native_exec",
             ledger_path=self.ledger_path,
         )
         return {
@@ -718,6 +958,26 @@ class NativeCutoverManager:
             fallback_reason=reason,
             ledger_path=self.ledger_path,
         )
+        if rewrite_dict is None:
+            return {
+                "ok": False,
+                "rolled_back": False,
+                "mode": mode,
+                "target": target,
+                "reason": "hooks_json_missing",
+                "breaker_state": breaker_state.to_dict(),
+                "rewrite": None,
+            }
+        if rewrite_dict.get("ok") is False:
+            return {
+                "ok": False,
+                "rolled_back": False,
+                "mode": mode,
+                "target": target,
+                "reason": str(rewrite_dict.get("reason") or "rewrite_failed"),
+                "breaker_state": breaker_state.to_dict(),
+                "rewrite": rewrite_dict,
+            }
         return {
             "ok": True,
             "rolled_back": True,

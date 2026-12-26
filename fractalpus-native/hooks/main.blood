@@ -1,7 +1,27 @@
 namespace fractalpus_hooks
 
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    if args.is_empty() {
+        return run_pre_tool_use()
+    }
+    let subcmd = args[0]
+    if subcmd == "--version" || subcmd == "-V" || subcmd == "version" {
+        let _ok = write_json_line("fractalpus-hooks 0.1.0 (blood-native)")
+        return 0
+    }
+    if subcmd == "--help" || subcmd == "-h" || subcmd == "help" {
+        let _ok = write_json_line("usage: fractalpus-hooks [pre-tool-use|post-tool-use|pre-invocation|safety|--version|--help]")
+        return 0
+    }
+    if subcmd == "safety" { return run_safety() }
+    if subcmd == "post-tool-use" { return run_post_tool_use() }
+    if subcmd == "pre-invocation" { return run_pre_invocation() }
+    if subcmd == "pre-tool-use" { return run_pre_tool_use() }
+    run_pre_tool_use()
+}
+
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
-        run_cli()
+        run_cli_args(std.os.args().view_of())
     }
 }

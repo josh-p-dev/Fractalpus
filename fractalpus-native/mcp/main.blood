@@ -98,10 +98,39 @@ pub fn run_stdio_server(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Clock,
     0u8
 }
 
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !args.is_empty() {
+        let cmd = args[0u64]
+        if cmd == "--version" || cmd == "-V" || cmd == "version" {
+            let out = std.bytes.Bytes.new()
+            out.push_str("fractalpus-mcp 0.1.0 (blood 0.0.23)\n")
+            match try std.sys.Stdio.write_out(out.view_of()) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            return 0u8
+        }
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            let out = std.bytes.Bytes.new()
+            out.push_str("usage: fractalpus-mcp [--repo-root <path>|--version|--help]\n")
+            match try std.sys.Stdio.write_out(out.view_of()) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            return 0u8
+        }
+    }
+    let owned: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    let root = parse_repo_root(owned)
+    run_stdio_server(root)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let args = std.os.args()
-        let root = parse_repo_root(args)
-        run_stdio_server(root)
+        run_cli_args(args.view_of())
     }
 }

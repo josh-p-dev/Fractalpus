@@ -23,9 +23,12 @@ import urllib.parse
 import urllib.request
 
 from fractalpus.native_cutover.manifest import (
+    ALL_NATIVE_TARGETS,
+    MAIN_RELEASE_SHA256SUMS_FILENAME,
     MANIFEST_FILENAME,
     NATIVE_TARGETS,
     SHA256SUMS_FILENAME,
+    UNIFIED_BINARY_TARGET,
     BinaryVerificationResult,
     NativeReleaseManifest,
     asset_name_for,
@@ -248,7 +251,12 @@ def _run_smoke_command(cmd: list[str], *, expect_json_ok: bool, timeout: float) 
 
 def _run_smoke_test(target: str, binary_path: Path, *, timeout: float = _SMOKE_TIMEOUT_SECONDS) -> dict[str, Any]:
     exe = str(binary_path)
-    if target == "hooks":
+    if target == UNIFIED_BINARY_TARGET:
+        checks = [
+            _run_smoke_command([exe, "version", "--json"], expect_json_ok=True, timeout=timeout),
+            _run_smoke_command([exe, "self-test", "--json"], expect_json_ok=True, timeout=timeout),
+        ]
+    elif target == "hooks":
         checks = [_run_smoke_command([exe, "--version"], expect_json_ok=False, timeout=timeout)]
     elif target == "bus_comms":
         checks = [
@@ -361,7 +369,7 @@ class NativeBinaryInstaller:
         if not selected_targets:
             return _fail("no_targets_requested")
         for target in selected_targets:
-            if target not in NATIVE_TARGETS:
+            if target not in ALL_NATIVE_TARGETS:
                 return _fail(f"unsupported_target:{target}")
 
         if not dist_path.is_dir():
@@ -548,7 +556,7 @@ class NativeBinaryInstaller:
         if not selected_targets:
             return _fail("no_targets_requested")
         for target in selected_targets:
-            if target not in NATIVE_TARGETS:
+            if target not in ALL_NATIVE_TARGETS:
                 return _fail(f"unsupported_target:{target}")
 
         base_url = f"https://github.com/{clean_repo}/releases/download/{tag}"
@@ -605,6 +613,116 @@ class NativeBinaryInstaller:
                 check_abi=check_abi,
             )
 
+    def install_unified_from_github_release(
+        self,
+        version: str,
+        *,
+        repo: str = DEFAULT_GITHUB_REPO,
+        platform_name: str | None = None,
+        opener: Callable[..., Any] | None = None,
+        smoke_test: bool = True,
+        check_abi: bool = True,
+        timeout: float = 60.0,
+    ) -> InstallResult:
+        clean_version = _validate_version(version)
+        clean_repo = _validate_repo(repo)
+        resolved_platform = platform_name if platform_name is not None else resolve_host_platform()
+        target_dir = self.version_dir(clean_version)
+        tag = clean_version if clean_version.startswith("v") else f"v{clean_version}"
+
+        def _fail(reason: str) -> InstallResult:
+            return InstallResult(
+                ok=False,
+                version=clean_version,
+                platform=resolved_platform,
+                install_dir=str(target_dir),
+                installed_binaries={},
+                verified_hashes={},
+                sha256sums_path=None,
+                manifest_path=None,
+                smoke_results={},
+                abi_preflight=None,
+                reason=reason,
+                rolled_back=True,
+            )
+
+        def _is_not_found(exc: Exception) -> bool:
+            if isinstance(exc, FileNotFoundError):
+                return True
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                return True
+            return "404" in str(exc)
+
+        asset_name = asset_name_for(UNIFIED_BINARY_TARGET, resolved_platform)
+        base_url = f"https://github.com/{clean_repo}/releases/download/{tag}"
+        main_sums_url = validate_github_release_url(f"{base_url}/{MAIN_RELEASE_SHA256SUMS_FILENAME}")
+        fallback_sums_url = validate_github_release_url(f"{base_url}/{SHA256SUMS_FILENAME}")
+        manifest_url = validate_github_release_url(f"{base_url}/{MANIFEST_FILENAME}")
+        asset_url = validate_github_release_url(f"{base_url}/{asset_name}")
+
+        active_opener: Any = (
+            opener
+            if opener is not None
+            else urllib.request.build_opener(_AllowlistedRedirectHandler())
+        )
+
+        with tempfile.TemporaryDirectory(prefix="fractalpus-unified-release-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            selected_sums_bytes: bytes | None = None
+
+            try:
+                main_sums_bytes = _fetch_url_bytes(main_sums_url, active_opener, timeout)
+            except Exception as exc:
+                if not _is_not_found(exc):
+                    return _fail(f"download_sha256sums_failed:{exc}")
+                main_sums_bytes = None
+
+            if main_sums_bytes is not None:
+                try:
+                    main_parsed = parse_sha256sums(main_sums_bytes.decode("utf-8"))
+                except Exception as exc:
+                    return _fail(f"invalid_sha256sums:{exc}")
+                if asset_name in main_parsed:
+                    selected_sums_bytes = main_sums_bytes
+
+            if selected_sums_bytes is None:
+                try:
+                    fallback_bytes = _fetch_url_bytes(fallback_sums_url, active_opener, timeout)
+                except Exception as exc:
+                    return _fail(f"download_sha256sums_failed:{exc}")
+                try:
+                    parse_sha256sums(fallback_bytes.decode("utf-8"))
+                except Exception as exc:
+                    return _fail(f"invalid_sha256sums:{exc}")
+                selected_sums_bytes = fallback_bytes
+
+            (tmp_path / SHA256SUMS_FILENAME).write_bytes(selected_sums_bytes)
+
+            try:
+                manifest_bytes = _fetch_url_bytes(manifest_url, active_opener, timeout)
+            except Exception as exc:
+                if _is_not_found(exc):
+                    manifest_bytes = None
+                else:
+                    return _fail(f"download_manifest_failed:{exc}")
+            if manifest_bytes is not None:
+                (tmp_path / MANIFEST_FILENAME).write_bytes(manifest_bytes)
+
+            try:
+                asset_data = _fetch_url_bytes(asset_url, active_opener, timeout)
+            except Exception as exc:
+                return _fail(f"download_asset_failed:{UNIFIED_BINARY_TARGET}:{exc}")
+            (tmp_path / asset_name).write_bytes(asset_data)
+
+            return self.install_from_dist(
+                tmp_path,
+                clean_version,
+                platform_name=resolved_platform,
+                targets=(UNIFIED_BINARY_TARGET,),
+                smoke_test=smoke_test,
+                check_abi=check_abi,
+            )
+
     def verify_installed(
         self,
         version: str,
@@ -617,6 +735,7 @@ class NativeBinaryInstaller:
         selected_targets = tuple(targets) if targets is not None else tuple(NATIVE_TARGETS)
         vdir = self.version_dir(clean_version)
         sums_path = vdir / SHA256SUMS_FILENAME
+        fallback_sums_path = vdir / MAIN_RELEASE_SHA256SUMS_FILENAME
         manifest_path = vdir / MANIFEST_FILENAME
         active_manifest_path: Path | None = manifest_path if manifest_path.is_file() else None
 
@@ -627,6 +746,7 @@ class NativeBinaryInstaller:
             results[target] = verify_binary_sha256(
                 binary_path,
                 sha256sums_path=sums_path,
+                fallback_sha256sums_path=fallback_sums_path,
                 manifest_path=active_manifest_path,
                 asset_name=binary_name,
                 target=target,
@@ -659,7 +779,7 @@ class NativeBinaryInstaller:
         *,
         platform_name: str | None = None,
     ) -> tuple[Path | None, BinaryVerificationResult]:
-        if target not in NATIVE_TARGETS:
+        if target not in ALL_NATIVE_TARGETS:
             raise ValueError(f"Unsupported native target: {target!r}.")
         resolved_platform = platform_name if platform_name is not None else resolve_host_platform()
         binary_name = installed_binary_name(target, resolved_platform)
@@ -687,12 +807,14 @@ class NativeBinaryInstaller:
         vdir = self.version_dir(selected_version)
         binary_path = vdir / binary_name
         sums_path = vdir / SHA256SUMS_FILENAME
+        fallback_sums_path = vdir / MAIN_RELEASE_SHA256SUMS_FILENAME
         manifest_path = vdir / MANIFEST_FILENAME
         active_manifest_path: Path | None = manifest_path if manifest_path.is_file() else None
 
         result = verify_binary_sha256(
             binary_path,
             sha256sums_path=sums_path,
+            fallback_sha256sums_path=fallback_sums_path,
             manifest_path=active_manifest_path,
             asset_name=binary_name,
             target=target,

@@ -36,7 +36,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
 
     let cmd = args[0]
 
-    if cmd == "version" {
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
         write_stdout_line("{\"ok\":true,\"name\":\"fractalpus-autopilot\",\"version\":\"0.1.0\",\"blood\":\"0.0.23\"}")
         return 0
     }
@@ -184,6 +184,14 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
 
     std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"unknown_subcommand\"}")
     2
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+    let owned: Vec<str> = []
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    run_cli(owned)
 }
 
 pub fn main() -> u8 {

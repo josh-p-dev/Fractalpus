@@ -236,7 +236,7 @@ pub fn dispatch_cli_subcommand(subcmd: str, raw_json: str) -> str needs { std.sy
     if subcmd == "all" {
         return run_all_gates_json_payload(raw_json)
     }
-    if subcmd == "version" || subcmd == "--version" {
+    if subcmd == "version" || subcmd == "--version" || subcmd == "-V" {
         return cli_version_json()
     }
     cli_unknown_subcommand_json(subcmd)
@@ -296,14 +296,13 @@ priv fn cli_bench_report(iters: u64) -> str needs { std.sys.Clock, std.sys.Rando
     out.to_str() ?? "{\"ok\":false,\"error\":\"encode_failed\"}"
 }
 
-priv fn cli_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
-    let args = std.os.args()
+priv fn cli_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     if args.is_empty() {
         let _ok = cli_write_line(cli_unknown_subcommand_json(""))
         return 1
     }
     let subcmd = args[0].clone()
-    if subcmd == "version" || subcmd == "--version" {
+    if subcmd == "version" || subcmd == "--version" || subcmd == "-V" {
         let _ok = cli_write_line(cli_version_json())
         return 0
     }
@@ -330,8 +329,13 @@ priv fn cli_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.
     0
 }
 
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    cli_run(args)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
-        cli_run()
+        let args = std.os.args()
+        cli_run(args.view_of())
     }
 }

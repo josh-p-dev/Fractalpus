@@ -26,6 +26,11 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
 
     let cmd = args[0]
 
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        write_stdout_line("{\"ok\":true,\"name\":\"board-ship-lease\",\"version\":\"0.1.0\",\"blood\":\"0.0.23\"}")
+        return 0
+    }
+
     if cmd == "claim" || cmd == "renew" || cmd == "release" || cmd == "status" {
         let lease_dir: str = ""
         let pr: i64 = 0
@@ -147,6 +152,14 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
 
     write_stdout_line("{\"ok\":false,\"error\":\"unknown_subcommand\"}")
     1
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+    let owned: Vec<str> = []
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    run_cli(owned)
 }
 
 pub fn main() -> u8 {

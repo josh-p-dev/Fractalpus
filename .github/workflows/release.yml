@@ -205,9 +205,372 @@ jobs:
           path: dist-win/*
           if-no-files-found: error
 
+  build-native-blood:
+    name: Build Unified Native Blood CLI (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-latest
+            exe_ext: ".exe"
+            blood_bin_rel: "bin/blood.exe"
+          - platform: macos-arm64
+            os: macos-latest
+            exe_ext: ""
+            blood_bin_rel: "blood"
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            exe_ext: ""
+            blood_bin_rel: "blood"
+
+    steps:
+      - name: Checkout tag ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Reuse verified unified native Blood CLI if fractalpus-native is unchanged
+        id: native_reuse
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLATFORM: ${{ matrix.platform }}
+          EXE_EXT: ${{ matrix.exe_ext }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python -B - <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import tempfile
+
+          platform = os.environ["PLATFORM"].strip()
+          exe_ext = os.environ["EXE_EXT"]
+          repository = os.environ["REPOSITORY"].strip()
+          asset = f"fractalpus-native-{platform}{exe_ext}"
+
+          def reuse():
+              previous = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
+                  text=True,
+              ).strip()
+              if subprocess.check_output([
+                  "git", "diff", "--name-only", f"refs/tags/{previous}..HEAD", "--", "fractalpus-native/",
+              ]):
+                  print("fractalpus-native changed; building from source")
+                  return False
+
+              with tempfile.TemporaryDirectory(dir=".") as tmp:
+                  root = Path(tmp)
+                  download = [
+                      "gh", "release", "download", previous,
+                      "--repo", repository,
+                      "--dir", tmp,
+                      "--pattern", asset,
+                      "--pattern", "SHA256SUMS.txt",
+                  ]
+                  subprocess.run(download, check=True)
+
+                  hashes = {}
+                  for line in (root / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+                      if not line.strip():
+                          continue
+                      digest, name = line.split("  ")
+                      if name in hashes:
+                          raise ValueError(f"Duplicate checksum for {name}")
+                      hashes[name] = digest.lower()
+                  if asset not in hashes:
+                      raise ValueError(f"Missing checksum entry for {asset}")
+                  actual = hashlib.sha256((root / asset).read_bytes()).hexdigest().lower()
+                  if not hmac.compare_digest(actual, hashes[asset]):
+                      raise ValueError(f"SHA-256 mismatch for {asset}")
+
+                  clean_env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+                  bin_path = str((root / asset).resolve())
+                  for args in (("version", "--json"), ("self-test", "--json")):
+                      smoke = subprocess.run(
+                          [bin_path, *args],
+                          check=True,
+                          capture_output=True,
+                          text=True,
+                          env=clean_env,
+                      )
+                      if not isinstance(json.loads(smoke.stdout), dict):
+                          raise ValueError(f"Expected JSON object from {asset} {' '.join(args)}")
+
+                  stage = root / "verified"
+                  stage.mkdir()
+                  (root / asset).rename(stage / asset)
+                  stage.rename("dist-native")
+              print(f"Verified and reused {asset} from {previous}")
+              return True
+
+          try:
+              reused = reuse()
+          except Exception as exc:
+              print(f"Native Blood reuse unavailable; building from source ({exc})")
+              reused = False
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"reused={str(reused).lower()}\n")
+          PY
+
+      - name: Preflight ABI & Clang (Windows)
+        if: steps.native_reuse.outputs.reused != 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vcRuntime = Join-Path $env:SystemRoot "System32\VCRUNTIME140.dll"
+          if (-not (Test-Path -LiteralPath $vcRuntime -PathType Leaf)) {
+            Write-Error "Missing required Windows runtime ABI library: $vcRuntime"
+            exit 1
+          }
+          clang --version
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Preflight Clang (macOS)
+        if: steps.native_reuse.outputs.reused != 'true' && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang --version
+
+      - name: Preflight Clang (Linux)
+        if: steps.native_reuse.outputs.reused != 'true' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Install pinned Blood v0.0.23 toolchain
+        if: steps.native_reuse.outputs.reused != 'true'
+        shell: bash
+        env:
+          BLOOD_PLATFORM: ${{ matrix.platform }}
+          BLOOD_DEST: ${{ runner.temp }}/blood-v0.0.23-${{ matrix.platform }}
+          BLOOD_BIN_REL: ${{ matrix.blood_bin_rel }}
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import json
+          import os
+          import pathlib
+          import stat
+          import subprocess
+          import sys
+
+          blood_platform = os.environ["BLOOD_PLATFORM"].strip()
+          blood_dest = pathlib.Path(os.environ["BLOOD_DEST"]).resolve()
+          blood_bin_rel = os.environ["BLOOD_BIN_REL"].strip()
+          github_env = os.environ.get("GITHUB_ENV", "").strip()
+
+          if not github_env:
+              raise SystemExit("GITHUB_ENV is not set")
+
+          candidate = (blood_dest / pathlib.Path(*pathlib.PurePosixPath(blood_bin_rel).parts)).resolve()
+          if candidate.is_file():
+              blood_bin = candidate
+              print(f"Cache hit: using pre-installed Blood binary at {blood_bin}")
+          else:
+              bootstrap_script = pathlib.Path("fractalpus-native/toolchain/bootstrap_blood.py").resolve()
+              if not bootstrap_script.is_file():
+                  raise SystemExit(f"Missing bootstrap script: {bootstrap_script}")
+              cmd = [
+                  sys.executable,
+                  "-B",
+                  str(bootstrap_script),
+                  "install",
+                  "--platform",
+                  blood_platform,
+                  "--dest",
+                  str(blood_dest),
+                  "--json",
+              ]
+              proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+              if proc.returncode != 0:
+                  raise SystemExit(
+                      f"bootstrap_blood.py install failed (exit {proc.returncode})\n"
+                      f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+                  )
+              try:
+                  payload = json.loads(proc.stdout)
+              except json.JSONDecodeError as exc:
+                  raise SystemExit(
+                      f"Invalid JSON from bootstrap_blood.py install: {exc}\nraw: {proc.stdout!r}"
+                  ) from exc
+              if not isinstance(payload, dict) or payload.get("ok") is not True:
+                  raise SystemExit(f"bootstrap_blood.py install returned ok != true: {payload}")
+              raw_bin = payload.get("blood_bin")
+              if not isinstance(raw_bin, str) or not raw_bin.strip():
+                  raise SystemExit(f"bootstrap_blood.py install missing blood_bin: {payload}")
+              blood_bin = pathlib.Path(raw_bin).resolve()
+
+          if not blood_bin.is_file():
+              raise SystemExit(f"Blood binary does not exist: {blood_bin}")
+
+          if sys.platform != "win32":
+              blood_bin.chmod(blood_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+          ver = subprocess.run([str(blood_bin), "--version"], check=True, capture_output=True, text=True)
+          print(f"Blood version: {ver.stdout.strip() or ver.stderr.strip()}")
+
+          with open(github_env, "a", encoding="utf-8") as env_file:
+              env_file.write(f"BLOOD_BIN={blood_bin}\n")
+          PY
+
+      - name: Build and smoke-test unified fractalpus-native CLI
+        if: steps.native_reuse.outputs.reused != 'true'
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          EXE_EXT: ${{ matrix.exe_ext }}
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import json
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import tempfile
+
+          blood_bin = os.environ.get("BLOOD_BIN", "").strip()
+          if not blood_bin:
+              raise SystemExit("BLOOD_BIN environment variable is not set")
+          blood_path = pathlib.Path(blood_bin).resolve()
+          if not blood_path.is_file():
+              raise SystemExit(f"BLOOD_BIN does not exist: {blood_path}")
+
+          platform = os.environ["PLATFORM"].strip()
+          exe_ext = os.environ["EXE_EXT"]
+          repo_root = pathlib.Path.cwd().resolve()
+          target_dir = (repo_root / "fractalpus-native/cli").resolve()
+          if not target_dir.is_dir():
+              raise SystemExit(f"Target directory not found: {target_dir}")
+
+          dist_dir = (repo_root / "dist-native").resolve()
+          dist_dir.mkdir(parents=True, exist_ok=True)
+          out_name = f"fractalpus-native-{platform}{exe_ext}"
+          out_path = (dist_dir / out_name).resolve()
+
+          if (target_dir / "package.lock").is_file() or (repo_root / "fractalpus-native" / "package.lock").is_file():
+              subprocess.run([str(blood_path), "pkg", "fetch"], cwd=str(target_dir), check=True)
+
+          tmp_db = tempfile.mkdtemp(prefix="blood-db-")
+          try:
+              cmd = [
+                  str(blood_path),
+                  "build",
+                  "--release",
+                  "--opt",
+                  "2",
+                  "--db",
+                  tmp_db,
+                  "-o",
+                  str(out_path),
+              ]
+              print(f"Building {out_name} in {target_dir}")
+              subprocess.run(cmd, cwd=str(target_dir), check=True)
+          finally:
+              subprocess.run(
+                  [str(blood_path), "cache", "prune", "--db", tmp_db],
+                  cwd=str(target_dir),
+                  check=False,
+              )
+              shutil.rmtree(tmp_db, ignore_errors=True)
+
+          if not out_path.is_file() or out_path.stat().st_size == 0:
+              raise SystemExit(f"Expected built binary missing or empty: {out_path}")
+          print(f"Built {out_path.name} ({out_path.stat().st_size} bytes)")
+
+          def run_checked(cmd_args: list[str], stdin_data: str | None = None) -> dict:
+              proc = subprocess.run(
+                  cmd_args,
+                  input=stdin_data,
+                  capture_output=True,
+                  text=True,
+                  timeout=60,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(
+                      f"Command failed (exit {proc.returncode}): {cmd_args}\n"
+                      f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+                  )
+              data = json.loads(proc.stdout.strip())
+              if not isinstance(data, dict):
+                  raise SystemExit(f"Expected JSON object from {cmd_args}, got {type(data).__name__}")
+              return data
+
+          def extract_decision_tokens(payload: dict) -> list[str]:
+              tokens: list[str] = []
+              for key in ("decision", "permissionDecision"):
+                  val = payload.get(key)
+                  if isinstance(val, str):
+                      tokens.append(val.lower())
+              hso = payload.get("hookSpecificOutput")
+              if isinstance(hso, dict):
+                  for key in ("decision", "permissionDecision"):
+                      val = hso.get(key)
+                      if isinstance(val, str):
+                          tokens.append(val.lower())
+              return tokens
+
+          version_json = run_checked([str(out_path), "version", "--json"])
+          print(f"version --json OK: {version_json}")
+
+          self_test_json = run_checked([str(out_path), "self-test", "--json"])
+          print(f"self-test --json OK: {self_test_json}")
+
+          benign_input = json.dumps({"tool_name": "run_command", "tool_input": {"command": "git status"}})
+          benign_json = run_checked([str(out_path), "hooks", "safety"], stdin_data=benign_input)
+          benign_tokens = extract_decision_tokens(benign_json)
+          if any(t in ("deny", "block") for t in benign_tokens) or '"deny"' in json.dumps(benign_json).lower():
+              raise SystemExit(f"hooks safety unexpectedly denied benign command: {benign_json}")
+          print(f"hooks safety (benign) OK: {benign_json}")
+
+          unsafe_input = json.dumps(
+              {"tool_name": "run_command", "tool_input": {"command": "git push --force origin main"}}
+          )
+          unsafe_json = run_checked([str(out_path), "hooks", "safety"], stdin_data=unsafe_input)
+          unsafe_tokens = extract_decision_tokens(unsafe_json)
+          unsafe_serialized = json.dumps(unsafe_json).lower()
+          if not (
+              any(t in ("deny", "block") for t in unsafe_tokens)
+              or "deny" in unsafe_serialized
+              or "block" in unsafe_serialized
+          ):
+              raise SystemExit(f"hooks safety failed to deny unsafe command: {unsafe_json}")
+          print(f"hooks safety (unsafe) OK: {unsafe_json}")
+          PY
+
+      - name: Upload unified native Blood CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-blood-${{ matrix.platform }}
+          path: dist-native/fractalpus-native-*
+          if-no-files-found: error
+
   release:
     name: Build, Verify & Publish Release
-    needs: [build-cul-windows]
+    needs: [build-cul-windows, build-native-blood]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -602,6 +965,13 @@ jobs:
           name: cul-windows-x86_64
           path: dist
 
+      - name: Download prebuilt unified native Blood CLI binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-blood-*
+          merge-multiple: true
+          path: dist
+
       - name: Generate and verify SHA256SUMS and SLSA provenance manifest
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -632,12 +1002,24 @@ jobs:
               assert win_path.is_file(), f"Missing required Windows artifact in dist/: {win_path}"
               win_artifacts.append(win_path)
 
+          required_native_names = (
+              "fractalpus-native-windows-x86_64.exe",
+              "fractalpus-native-macos-arm64",
+              "fractalpus-native-linux-x86_64",
+          )
+          native_artifacts = []
+          for req_name in required_native_names:
+              native_path = dist / req_name
+              assert native_path.is_file(), f"Missing required native Blood artifact in dist/: {native_path}"
+              native_artifacts.append(native_path)
+
           artifact_by_name = {
               p.name: p
               for p in [
                   *dist.glob("*.whl"),
                   *dist.glob("*.tar.gz"),
                   *win_artifacts,
+                  *native_artifacts,
               ]
           }
           artifacts = sorted(artifact_by_name.values(), key=lambda p: p.name)
@@ -716,6 +1098,7 @@ jobs:
                       "verificationReceipts": {
                           "downstreamTransferGate": "PASS",
                           "isolatedVenvCanary": "PASS",
+                          "unifiedNativeBloodBinaries": "PASS",
                           "windowsGhostHandsBinaries": "PASS",
                           "zeroDependencyWheelAndSdist": "PASS",
                       },

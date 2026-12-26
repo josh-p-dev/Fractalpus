@@ -53,6 +53,7 @@ _CAPABILITY_ID = "native_blood.hooks"
 _TARGET_NAME = "hooks"
 _MANIFEST_FILENAME = "fractalpus-native-SHA256SUMS.txt"
 
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+[* ]?(.+?)\s*$")
 _VERSION_PART_RE = re.compile(r"\d+")
 _SHIM_CMD_RE = re.compile(
@@ -157,12 +158,16 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     _atomic_write_bytes(path, encoded)
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
             return None
         raw = path.read_text(encoding="utf-8-sig")
-        obj = json.loads(raw)
+        obj = json.loads(raw, parse_constant=_reject_json_constant)
         return obj if isinstance(obj, dict) else None
     except (OSError, ValueError, json.JSONDecodeError):
         return None
@@ -212,11 +217,11 @@ def _detect_codex_or_claude_bytes(raw_bytes: bytes) -> bool:
     if not raw_bytes:
         return False
     try:
-        text = raw_bytes.decode("utf-8", errors="ignore")
-    except Exception:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
         return False
     try:
-        obj = json.loads(text)
+        obj = json.loads(text, parse_constant=_reject_json_constant)
     except (json.JSONDecodeError, ValueError):
         low = text.lower()
         return any(
@@ -276,15 +281,26 @@ def _is_breaker_open(breaker_path: Path) -> bool:
     if not data:
         return False
     now = datetime.now(timezone.utc)
+    now_epoch = now.timestamp()
+    raw_default_cd = data.get("cooldown_seconds", _DEFAULT_COOLDOWN_SECONDS)
+    if isinstance(raw_default_cd, (int, float)) and not isinstance(raw_default_cd, bool):
+        default_cooldown = float(raw_default_cd)
+    else:
+        default_cooldown = float(_DEFAULT_COOLDOWN_SECONDS)
 
     def _entry_open(entry: dict[str, Any]) -> bool:
         state = str(entry.get("state") or "").strip().upper()
         if state != "OPEN":
             return False
         cooldown_until = _parse_iso_timestamp(entry.get("cooldown_until"))
-        if cooldown_until is None:
-            return True
-        return now < cooldown_until
+        if cooldown_until is not None:
+            return now < cooldown_until
+        opened_at_epoch = entry.get("opened_at_epoch")
+        if isinstance(opened_at_epoch, (int, float)) and not isinstance(opened_at_epoch, bool):
+            entry_cd = entry.get("cooldown_seconds", default_cooldown)
+            if isinstance(entry_cd, (int, float)) and not isinstance(entry_cd, bool):
+                return now_epoch < (float(opened_at_epoch) + float(entry_cd))
+        return True
 
     if _entry_open(data):
         return True
@@ -303,30 +319,64 @@ def _trip_breaker_open(
     reason: str,
     consecutive_failures: int = _MAX_CONSECUTIVE_FAILURES,
     cooldown_seconds: int = _DEFAULT_COOLDOWN_SECONDS,
+    immediate_open: bool = True,
 ) -> None:
     try:
         existing = _read_json_dict(breaker_path) or {}
         now = datetime.now(timezone.utc)
+        now_epoch = now.timestamp()
         opened_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         cooldown_until = (now + timedelta(seconds=cooldown_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        failures_int = max(0, int(consecutive_failures))
+        reason_str = str(reason)
 
-        hooks_state = {
+        prev_targets = existing.get("targets")
+        prev_hooks = (
+            prev_targets.get(_TARGET_NAME)
+            if isinstance(prev_targets, dict) and isinstance(prev_targets.get(_TARGET_NAME), dict)
+            else {}
+        )
+        raw_last_success = prev_hooks.get("last_success_epoch")
+        last_success_epoch = (
+            float(raw_last_success)
+            if isinstance(raw_last_success, (int, float)) and not isinstance(raw_last_success, bool)
+            else None
+        )
+
+        hooks_state: dict[str, Any] = {
+            "target": _TARGET_NAME,
             "state": "OPEN",
-            "reason": reason,
-            "consecutive_failures": consecutive_failures,
+            "failure_count": failures_int,
+            "last_failure_epoch": now_epoch,
+            "last_failure_reason": reason_str,
+            "opened_at_epoch": now_epoch,
+            "last_success_epoch": last_success_epoch,
+            "immediate_open": bool(immediate_open),
+            "probe_in_flight": False,
+            # Flat compatibility fields
+            "reason": reason_str,
+            "consecutive_failures": failures_int,
             "opened_at": opened_at,
-            "cooldown_seconds": cooldown_seconds,
+            "cooldown_seconds": float(cooldown_seconds),
             "cooldown_until": cooldown_until,
         }
 
         updated = dict(existing)
-        updated.update(hooks_state)
-        targets = updated.get("targets")
-        if isinstance(targets, dict):
-            new_targets = dict(targets)
-        else:
-            new_targets = {}
-        new_targets[_TARGET_NAME] = dict(hooks_state)
+        updated["schema_version"] = "1.0"
+        updated["failure_threshold"] = _MAX_CONSECUTIVE_FAILURES
+        updated["cooldown_seconds"] = float(cooldown_seconds)
+        updated["corrupt_state_file"] = False
+        updated.update(
+            {
+                "state": "OPEN",
+                "reason": reason_str,
+                "consecutive_failures": failures_int,
+                "opened_at": opened_at,
+                "cooldown_until": cooldown_until,
+            }
+        )
+        new_targets = dict(prev_targets) if isinstance(prev_targets, dict) else {}
+        new_targets[_TARGET_NAME] = hooks_state
         updated["targets"] = new_targets
         _atomic_write_json(breaker_path, updated)
     except Exception as exc:
@@ -339,8 +389,11 @@ def _record_breaker_failure(breaker_path: Path, *, reason: str) -> None:
         targets = existing.get("targets")
         hooks_existing = targets.get(_TARGET_NAME) if isinstance(targets, dict) else None
         base_entry = hooks_existing if isinstance(hooks_existing, dict) else existing
+        raw_prev = base_entry.get("failure_count")
+        if raw_prev is None:
+            raw_prev = base_entry.get("consecutive_failures")
         try:
-            prev_failures = int(base_entry.get("consecutive_failures") or 0)
+            prev_failures = int(raw_prev or 0)
         except (TypeError, ValueError):
             prev_failures = 0
         failures = prev_failures + 1
@@ -351,20 +404,51 @@ def _record_breaker_failure(breaker_path: Path, *, reason: str) -> None:
                 reason=reason,
                 consecutive_failures=failures,
                 cooldown_seconds=_DEFAULT_COOLDOWN_SECONDS,
+                immediate_open=False,
             )
             return
 
-        now_iso = _utc_now_iso()
+        now = datetime.now(timezone.utc)
+        now_epoch = now.timestamp()
+        now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        reason_str = str(reason)
+        raw_last_success = base_entry.get("last_success_epoch")
+        last_success_epoch = (
+            float(raw_last_success)
+            if isinstance(raw_last_success, (int, float)) and not isinstance(raw_last_success, bool)
+            else None
+        )
+
         hooks_state: dict[str, Any] = {
+            "target": _TARGET_NAME,
             "state": "CLOSED",
-            "reason": reason,
+            "failure_count": failures,
+            "last_failure_epoch": now_epoch,
+            "last_failure_reason": reason_str,
+            "opened_at_epoch": None,
+            "last_success_epoch": last_success_epoch,
+            "immediate_open": False,
+            "probe_in_flight": False,
+            # Flat compatibility fields
+            "reason": reason_str,
             "consecutive_failures": failures,
             "last_failure_at": now_iso,
         }
         updated = dict(existing)
-        updated.update(hooks_state)
+        updated["schema_version"] = "1.0"
+        updated["failure_threshold"] = _MAX_CONSECUTIVE_FAILURES
+        updated["cooldown_seconds"] = float(_DEFAULT_COOLDOWN_SECONDS)
+        updated["corrupt_state_file"] = False
+        updated.update(
+            {
+                "state": "CLOSED",
+                "reason": reason_str,
+                "consecutive_failures": failures,
+                "last_failure_at": now_iso,
+            }
+        )
         new_targets = dict(targets) if isinstance(targets, dict) else {}
-        new_targets[_TARGET_NAME] = dict(hooks_state)
+        new_targets[_TARGET_NAME] = hooks_state
         updated["targets"] = new_targets
         _atomic_write_json(breaker_path, updated)
     except Exception as exc:
@@ -385,7 +469,13 @@ def _append_ledger_events(
         invoked_id = f"evt_{uuid.uuid4().hex[:16]}"
         outcome_id = f"evt_{uuid.uuid4().hex[:16]}"
         now_iso = datetime.now(timezone.utc).isoformat()
+        used_native = outcome_stage == "effective"
 
+        invoked_detail = {
+            "target": _TARGET_NAME,
+            "phase": phase,
+            "used_native": used_native,
+        }
         invoked_rec = {
             "schema_version": "1.0",
             "event_id": invoked_id,
@@ -394,11 +484,17 @@ def _append_ledger_events(
             "capability_id": _CAPABILITY_ID,
             "stage": "invoked",
             "state": "invoked",
-            "provenance": {"target": _TARGET_NAME, "phase": phase},
+            "detail": dict(invoked_detail),
+            "provenance": dict(invoked_detail),
             "timestamp": now_iso,
         }
-        outcome_prov = {"target": _TARGET_NAME, "phase": phase}
+        outcome_prov = {
+            "target": _TARGET_NAME,
+            "phase": phase,
+            "used_native": used_native,
+        }
         outcome_prov.update(provenance)
+        outcome_prov["used_native"] = used_native
         outcome_rec = {
             "schema_version": "1.0",
             "event_id": outcome_id,
@@ -407,7 +503,8 @@ def _append_ledger_events(
             "capability_id": _CAPABILITY_ID,
             "stage": outcome_stage,
             "state": outcome_stage,
-            "provenance": outcome_prov,
+            "detail": dict(outcome_prov),
+            "provenance": dict(outcome_prov),
             "timestamp": now_iso,
         }
         blob = (
@@ -438,8 +535,11 @@ def _binary_candidates() -> tuple[str, ...]:
 
 
 def _resolve_native_binary(cli_native_bin: str | None) -> Path | None:
-    if cli_native_bin and cli_native_bin.strip():
-        candidate = Path(cli_native_bin.strip()).expanduser()
+    if cli_native_bin is not None:
+        cleaned = cli_native_bin.strip()
+        if not cleaned:
+            return None
+        candidate = Path(cleaned).expanduser()
         return candidate if candidate.is_file() else None
 
     env_bin = os.environ.get("FRACTALPUS_NATIVE_HOOKS_BIN", "").strip()
@@ -677,16 +777,36 @@ def _auto_revert_hooks_json(hooks_json_path: Path | None) -> bool:
     return False
 
 
+def _build_native_cmd(native_bin: Path, phase: str) -> list[str]:
+    if native_bin.name.lower().startswith("fractalpus-native"):
+        return [str(native_bin), "hooks", phase]
+    return [str(native_bin), phase]
+
+
 def _run_python_fallback(phase: str, raw_stdin_bytes: bytes) -> dict[str, Any]:
     """Execute the matching Python dispatcher in-process with zero sys.path mutation."""
     is_codex_or_claude = _detect_codex_or_claude_bytes(raw_stdin_bytes)
-    text = raw_stdin_bytes.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
+    env = _load_sibling_module("_hook_envelope")
+    try:
+        text = raw_stdin_bytes.decode("utf-8").lstrip("\ufeff").strip()
+    except UnicodeDecodeError as exc:
+        if phase in ("pre-tool-use", "safety"):
+            harness = env.Harness.CODEX if is_codex_or_claude else env.Harness.ANTIGRAVITY
+            return env.format_hook_response(
+                decision="deny",
+                reason=(
+                    f"[NATIVE-HOOK-SHIM] FAIL-CLOSED: invalid UTF-8 on stdin "
+                    f"({type(exc).__name__})."
+                ),
+                harness=harness,
+                event_type=env.EventType.PRE_TOOL_USE,
+            )
+        return {}
     if not text:
         return {}
 
-    env = _load_sibling_module("_hook_envelope")
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
     except (json.JSONDecodeError, ValueError) as exc:
         if phase in ("pre-tool-use", "safety"):
             harness = env.Harness.CODEX if is_codex_or_claude else env.Harness.ANTIGRAVITY
@@ -786,6 +906,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("phase", nargs="?", default="pre-tool-use", choices=_VALID_PHASES)
     parser.add_argument("--native-bin", dest="native_bin", default=None)
+    parser.add_argument("--expected-sha256", dest="expected_sha256", default=None)
     parser.add_argument("--sha256sums", dest="sha256sums", default=None)
     parser.add_argument("--repo-root", dest="repo_root", default=None)
     parser.add_argument("--breaker-path", dest="breaker_path", default=None)
@@ -802,7 +923,7 @@ def _read_stdin_bytes_once() -> bytes:
     if buf is not None:
         raw = buf.read()
     else:
-        raw = stream.read().encode("utf-8", errors="replace")
+        raw = stream.read().encode("utf-8")
     if raw.startswith(b"\xef\xbb\xbf"):
         raw = raw[3:]
     return raw
@@ -830,7 +951,7 @@ def main(argv: list[str] | None = None) -> int:
     breaker_path = (
         Path(args.breaker_path).expanduser()
         if args.breaker_path
-        else repo_root / ".ops" / "native_cutover_breaker.json"
+        else repo_root / ".ops" / "native_circuit_breaker.json"
     )
     ledger_path = (
         Path(args.ledger_path).expanduser()
@@ -845,6 +966,38 @@ def main(argv: list[str] | None = None) -> int:
     hooks_json_path = Path(hooks_json_raw).expanduser() if hooks_json_raw else None
 
     try:
+        # 3b. Strict UTF-8 and standard JSON validation before any native invocation.
+        try:
+            stdin_text = raw_stdin.decode("utf-8")
+        except UnicodeDecodeError:
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="invalid_stdin_utf8",
+                is_codex_or_claude=is_codex_or_claude,
+            )
+        try:
+            json.loads(stdin_text, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError):
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="invalid_stdin_json",
+                is_codex_or_claude=is_codex_or_claude,
+            )
+
+        # 3c. PostToolUse semantic parity: always delegate to Python JIT/WAL chain.
+        if phase == "post-tool-use":
+            return _fallback_and_emit(
+                phase,
+                raw_stdin,
+                ledger_path=ledger_path,
+                fallback_reason="post_tool_use_python_parity",
+                is_codex_or_claude=is_codex_or_claude,
+            )
+
         # 4. Opt-out env check.
         opt_out = os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower()
         if opt_out in _TRUTHY_ENV:
@@ -866,9 +1019,39 @@ def main(argv: list[str] | None = None) -> int:
                 is_codex_or_claude=is_codex_or_claude,
             )
 
+        # 5b. Validate explicit --expected-sha256 format before resolving/spawning binary.
+        expected_sha256: str | None = args.expected_sha256
+        if expected_sha256 is not None:
+            if not isinstance(expected_sha256, str) or not _HEX_SHA256_RE.match(expected_sha256):
+                _trip_breaker_open(
+                    breaker_path,
+                    reason="expected_sha256_invalid",
+                    immediate_open=True,
+                )
+                return _fallback_and_emit(
+                    phase,
+                    raw_stdin,
+                    ledger_path=ledger_path,
+                    fallback_reason="expected_sha256_invalid",
+                    is_codex_or_claude=is_codex_or_claude,
+                )
+
         # 6. Resolve native binary.
         native_bin = _resolve_native_binary(args.native_bin)
         if native_bin is None or not native_bin.is_file():
+            if expected_sha256 is not None:
+                _trip_breaker_open(
+                    breaker_path,
+                    reason="native_binary_missing",
+                    immediate_open=True,
+                )
+                return _fallback_and_emit(
+                    phase,
+                    raw_stdin,
+                    ledger_path=ledger_path,
+                    fallback_reason="native_binary_missing",
+                    is_codex_or_claude=is_codex_or_claude,
+                )
             return _fallback_and_emit(
                 phase,
                 raw_stdin,
@@ -878,36 +1061,98 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         # 7. Live SHA-256 verification (hmac.compare_digest).
-        verified, actual_sha256, verify_err = _verify_native_binary_sha256(
-            native_bin,
-            args.sha256sums,
-        )
-        if not verified or not actual_sha256:
-            _trip_breaker_open(
-                breaker_path,
-                reason="sha256_tamper",
-                consecutive_failures=_MAX_CONSECUTIVE_FAILURES,
-                cooldown_seconds=_DEFAULT_COOLDOWN_SECONDS,
+        actual_sha256: str | None = None
+        if expected_sha256 is not None:
+            try:
+                actual_sha256 = _compute_file_sha256(native_bin)
+            except OSError:
+                _trip_breaker_open(
+                    breaker_path,
+                    reason="native_binary_unreadable",
+                    immediate_open=True,
+                )
+                return _fallback_and_emit(
+                    phase,
+                    raw_stdin,
+                    ledger_path=ledger_path,
+                    fallback_reason="native_binary_unreadable",
+                    is_codex_or_claude=is_codex_or_claude,
+                )
+            if not hmac.compare_digest(actual_sha256, expected_sha256):
+                _trip_breaker_open(
+                    breaker_path,
+                    reason="sha256_mismatch",
+                    immediate_open=True,
+                )
+                reverted = _auto_revert_hooks_json(hooks_json_path)
+                return _fallback_and_emit(
+                    phase,
+                    raw_stdin,
+                    ledger_path=ledger_path,
+                    fallback_reason="sha256_mismatch",
+                    is_codex_or_claude=is_codex_or_claude,
+                    extra_provenance={
+                        "verify_detail": "sha256_mismatch",
+                        "hooks_json_reverted": reverted,
+                        "binary_sha256": actual_sha256,
+                    },
+                )
+            if args.sha256sums is not None and str(args.sha256sums).strip():
+                verified, manifest_sha256, verify_err = _verify_native_binary_sha256(
+                    native_bin,
+                    args.sha256sums,
+                )
+                if not verified or not manifest_sha256:
+                    _trip_breaker_open(
+                        breaker_path,
+                        reason="sha256_mismatch",
+                        immediate_open=True,
+                    )
+                    reverted = _auto_revert_hooks_json(hooks_json_path)
+                    return _fallback_and_emit(
+                        phase,
+                        raw_stdin,
+                        ledger_path=ledger_path,
+                        fallback_reason="sha256_mismatch",
+                        is_codex_or_claude=is_codex_or_claude,
+                        extra_provenance={
+                            "verify_detail": verify_err or "sha256_mismatch",
+                            "hooks_json_reverted": reverted,
+                            "binary_sha256": manifest_sha256 or actual_sha256,
+                        },
+                    )
+        else:
+            verified, actual_sha256, verify_err = _verify_native_binary_sha256(
+                native_bin,
+                args.sha256sums,
             )
-            reverted = _auto_revert_hooks_json(hooks_json_path)
-            return _fallback_and_emit(
-                phase,
-                raw_stdin,
-                ledger_path=ledger_path,
-                fallback_reason="sha256_tamper",
-                is_codex_or_claude=is_codex_or_claude,
-                extra_provenance={
-                    "verify_detail": verify_err or "sha256_tamper",
-                    "hooks_json_reverted": reverted,
-                    "binary_sha256": actual_sha256,
-                },
-            )
+            if not verified or not actual_sha256:
+                _trip_breaker_open(
+                    breaker_path,
+                    reason="sha256_tamper",
+                    consecutive_failures=_MAX_CONSECUTIVE_FAILURES,
+                    cooldown_seconds=_DEFAULT_COOLDOWN_SECONDS,
+                    immediate_open=True,
+                )
+                reverted = _auto_revert_hooks_json(hooks_json_path)
+                return _fallback_and_emit(
+                    phase,
+                    raw_stdin,
+                    ledger_path=ledger_path,
+                    fallback_reason="sha256_tamper",
+                    is_codex_or_claude=is_codex_or_claude,
+                    extra_provenance={
+                        "verify_detail": verify_err or "sha256_tamper",
+                        "hooks_json_reverted": reverted,
+                        "binary_sha256": actual_sha256,
+                    },
+                )
 
         # 8. Binary verified — spawn native binary.
         t0 = time.perf_counter()
         try:
             proc = subprocess.run(
-                [str(native_bin), phase],
+                _build_native_cmd(native_bin, phase),
                 input=raw_stdin,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -957,7 +1202,7 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             stdout_text = proc.stdout.decode("utf-8", errors="strict")
-            parsed_out = json.loads(stdout_text)
+            parsed_out = json.loads(stdout_text, parse_constant=_reject_json_constant)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             _record_breaker_failure(breaker_path, reason="native_invalid_json")
             return _fallback_and_emit(

@@ -1,7 +1,6 @@
 namespace fractalpus_cli
 
-priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let res = route_args(args)
+priv fn write_route_result(res: RouteResult) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !res.stdout.is_empty() {
         std.sys.Stdio.write_out(res.stdout)?
     }
@@ -9,6 +8,213 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoErr
         std.sys.Stdio.eprintln(res.stderr.trim())
     }
     res.exit_code
+}
+
+priv fn smoke_hooks() -> bool needs { std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = fractalpus_hooks.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_bus_comms() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bus_comms.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_autopilot() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = autopilot.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_smartscripts() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = smartscripts.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_architect() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = architect.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_memory() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = memory.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_mcp() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = fractalpus.mcp.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_oracle_rsi() -> bool needs { std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = oracle_rsi.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_board_ship() -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let c1 = board_ship_lease.run_cli_args(["--version"])
+        let c2 = board_ship_disjoint.run_cli_args(["--version"])
+        let c3 = board_ship_browser_mcp.run_cli_args(["--version"])
+        c1 == 0u8 && c2 == 0u8 && c3 == 0u8
+    }
+}
+
+priv fn smoke_octopus_brain() -> bool needs { std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = fractalpus_octopus_brain.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_quality_gates() -> bool needs { std.sys.Clock, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = fractalpus_quality_gates.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_wire_mesh() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = wire_mesh.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_cli() -> bool needs {} {
+    let res = route_args(["health", "--json"])
+    res.exit_code == 0u8 && std.text.contains(res.stdout, "\"native_unified\"")
+}
+
+priv fn run_self_test(json: bool) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let passed_crates: Vec<str> = []
+    let total: u64 = 14u64
+
+    if kernel_self_check() { passed_crates.push("kernel") }
+    if smoke_hooks() { passed_crates.push("hooks") }
+    if smoke_bus_comms() { passed_crates.push("bus_comms") }
+    if smoke_autopilot() { passed_crates.push("autopilot") }
+    if smoke_smartscripts() { passed_crates.push("smartscripts") }
+    if smoke_architect() { passed_crates.push("architect") }
+    if smoke_memory() { passed_crates.push("memory") }
+    if smoke_mcp() { passed_crates.push("mcp") }
+    if smoke_oracle_rsi() { passed_crates.push("oracle_rsi") }
+    if smoke_board_ship() { passed_crates.push("board_ship") }
+    if smoke_octopus_brain() { passed_crates.push("octopus_brain") }
+    if smoke_quality_gates() { passed_crates.push("quality_gates") }
+    if smoke_wire_mesh() { passed_crates.push("wire_mesh") }
+    if smoke_cli() { passed_crates.push("cli") }
+
+    let passed = passed_crates.len()
+    let ok = passed == total
+    if json {
+        let body = self_test_json(ok, passed, total, passed_crates)
+        std.sys.Stdio.write_out("$body\n")?
+    } else {
+        std.sys.Stdio.write_out("self-test: $passed/$total crates passed\n")?
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_status_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let json = has_flag(args, "--json")
+    let opts = bus_comms.status.StatusOptions {
+        repo_root: ".",
+        ops_dir: ".ops",
+        shifts_dir: ".ops/shifts",
+        ledger_addr: "",
+        include_telemetry: false,
+    }
+    let view = bus_comms.status.read_status_live(opts)
+    if json {
+        let body = bus_comms.status.format_json(view)
+        std.sys.Stdio.write_out("$body\n")?
+    } else {
+        let body = bus_comms.status.format_summary(view)
+        std.sys.Stdio.write_out("$body\n")?
+    }
+    0u8
+}
+
+priv fn run_board_cmd(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: fractalpus-native board <lease|disjoint|browser-mcp|version|health> [args...]\n")?
+        return 0u8
+    }
+    let sub = args[0]
+    let tail = slice_tail_vec(args, 1u64)
+    match sub {
+        "--version" | "-V" | "version" => {
+            std.sys.Stdio.write_out("fractalpus-native board 0.1.0 (lease, disjoint, browser-mcp)\n")?
+            0u8
+        }
+        "health" => {
+            std.sys.Stdio.write_out("{\"ok\":true,\"crate\":\"board_ship\",\"subcommands\":[\"lease\",\"disjoint\",\"browser-mcp\"]}\n")?
+            0u8
+        }
+        "lease" => board_ship_lease.run_cli_args(tail.view_of()),
+        "disjoint" => board_ship_disjoint.run_cli_args(tail.view_of()),
+        "browser-mcp" => board_ship_browser_mcp.run_cli_args(tail.view_of()),
+        _ => {
+            std.sys.Stdio.eprintln("fractalpus-native board: unknown subcommand '$sub' (expected lease|disjoint|browser-mcp|version|health)")
+            2u8
+        }
+    }
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        return write_route_result(route_args(args))?
+    }
+    let cmd = args[0]
+    let tail = slice_tail_vec(args, 1u64)
+    match cmd {
+        "self-test" => run_self_test(has_flag(args, "--json"))?,
+        "status" => run_status_cmd(tail.view_of())?,
+        "hooks" => fractalpus_hooks.run_cli_args(tail.view_of()),
+        "hook-pre" => {
+            let fwd: Vec<str> = ["pre-tool-use"]
+            for i in 1u64..args.len() { fwd.push(args[i].clone()) }
+            fractalpus_hooks.run_cli_args(fwd.view_of())
+        }
+        "hook-post" => {
+            let fwd: Vec<str> = ["post-tool-use"]
+            for i in 1u64..args.len() { fwd.push(args[i].clone()) }
+            fractalpus_hooks.run_cli_args(fwd.view_of())
+        }
+        "hook-pre-invocation" => {
+            let fwd: Vec<str> = ["pre-invocation"]
+            for i in 1u64..args.len() { fwd.push(args[i].clone()) }
+            fractalpus_hooks.run_cli_args(fwd.view_of())
+        }
+        "bus-comms" | "bus" | "comms" => bus_comms.run_cli_args(tail.view_of()),
+        "autopilot" | "heartbeat" => autopilot.run_cli_args(tail.view_of()),
+        "smartscripts" => smartscripts.run_cli_args(tail.view_of()),
+        "architect" => architect.run_cli_args(tail.view_of()),
+        "memory" => memory.run_cli_args(tail.view_of()),
+        "mcp" => fractalpus.mcp.run_cli_args(tail.view_of()),
+        "oracle" | "oracle-rsi" => oracle_rsi.run_cli_args(tail.view_of()),
+        "board" => run_board_cmd(tail.view_of())?,
+        "octopus-brain" => fractalpus_octopus_brain.run_cli_args(tail.view_of()),
+        "quality-gates" => fractalpus_quality_gates.run_cli_args(tail.view_of()),
+        "wire-mesh" => wire_mesh.run_cli_args(tail.view_of()),
+        _ => write_route_result(route_args(args))?,
+    }
 }
 
 pub fn main() -> u8 {

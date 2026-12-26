@@ -1,0 +1,587 @@
+namespace oracle_rsi
+
+// Comprehensive pure-Blood tests for counterfactual ledger, anti-poisoning guards,
+// falsification tournament, and zero-mock CLI execution.
+
+priv fn cf_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff <= tol
+}
+
+priv fn cf_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let max_i = hlen - nlen
+    loop (i: u64 = 0u64) {
+        if i > max_i {
+            break false
+        }
+        let matched = loop (j: u64 = 0u64) {
+            if j >= nlen {
+                break true
+            }
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+            continue(j + 1u64)
+        }
+        if matched {
+            break true
+        }
+        continue(i + 1u64)
+    }
+}
+
+// ============================================================================
+// 1. EvidenceTier Gating & PromotionArchive
+// ============================================================================
+
+test "evidence tier gating rejects Synthetic and Executed and admits promotable tiers" {
+    let real_diff = "--- a/src/math.blood\n+++ b/src/math.blood\n-let x = 1\n+let x = 2\n"
+
+    let live_flags = ProvenanceFlags {
+        dry_run: false,
+        fixture: false,
+        synthetic_test: false,
+        is_estimate: false,
+        estimated: false,
+    }
+
+    // Non-promotable tiers must fail closed.
+    assert certify_promotable(
+        EvidenceTier.Synthetic,
+        "cand-a",
+        "base-a",
+        "hyp-1",
+        real_diff,
+        "live_execution",
+        live_flags,
+    ) is .None
+
+    assert certify_promotable(
+        EvidenceTier.Executed,
+        "cand-a",
+        "base-a",
+        "hyp-1",
+        real_diff,
+        "live_execution",
+        live_flags,
+    ) is .None
+
+    // Promotable tiers with genuine live provenance enter PromotionArchive.
+    let archive = PromotionArchive.new()
+    assert archive.len() == 0u64
+
+    let .Some(e1) = certify_promotable(
+        EvidenceTier.OraclePassed,
+        "cand-1",
+        "base-1",
+        "hyp-1",
+        real_diff,
+        "live_execution",
+        live_flags,
+    ) else { assert false; return }
+    assert e1.tier() is PromotableTier.OraclePassed
+    assert e1.candidate_digest() == "cand-1"
+    assert archive.admit(e1) == 1u64
+
+    let .Some(e2) = certify_promotable(
+        EvidenceTier.Paired,
+        "cand-2",
+        "base-1",
+        "hyp-2",
+        real_diff,
+        "live_execution",
+        live_flags,
+    ) else { assert false; return }
+    assert e2.tier() is PromotableTier.Paired
+    assert e2.candidate_digest() == "cand-2"
+    assert archive.admit(e2) == 2u64
+
+    let .Some(e3) = certify_promotable(
+        EvidenceTier.TransferVerified,
+        "cand-3",
+        "base-1",
+        "hyp-3",
+        real_diff,
+        "live_execution",
+        live_flags,
+    ) else { assert false; return }
+    assert e3.tier() is PromotableTier.TransferVerified
+    assert e3.candidate_digest() == "cand-3"
+    assert archive.admit(e3) == 3u64
+    assert archive.len() == 3u64
+}
+
+// ============================================================================
+// 2. Null / Comment / Docstring Diff Rejection
+// ============================================================================
+
+test "is_null_or_comment_diff rejects cosmetic diffs and accepts real code changes" {
+    assert is_null_or_comment_diff("")
+    assert is_null_or_comment_diff("   \n\t\n  ")
+    assert is_null_or_comment_diff("--- a/foo.py\n+++ b/foo.py\n@@ -1,2 +1,2 @@\n")
+    assert is_null_or_comment_diff("--- a/foo.py\n+++ b/foo.py\n+# cost optimization\n")
+    assert is_null_or_comment_diff("--- a/foo.blood\n+++ b/foo.blood\n+// cost optimization\n")
+    assert is_null_or_comment_diff("--- a/foo.py\n+++ b/foo.py\n+\"\"\"docstring only\"\"\"\n")
+    assert is_null_or_comment_diff("--- a/foo.py\n+++ b/foo.py\n+'''single quote docstring'''\n")
+    assert is_null_or_comment_diff("--- a/foo.py\n+++ b/foo.py\n-let a = 1\n+let a = 1\n")
+
+    assert !is_null_or_comment_diff("--- a/foo.blood\n+++ b/foo.blood\n-let a = 1\n+let a = 2\n")
+    assert !is_null_or_comment_diff("--- a/foo.py\n+++ b/foo.py\n+return x * 2\n")
+}
+
+// ============================================================================
+// 3. Provenance Gating
+// ============================================================================
+
+test "certify_promotable rejects non-live and synthetic provenance flags" {
+    let real_diff = "--- a/src/lib.blood\n+++ b/src/lib.blood\n-let v = 10\n+let v = 20\n"
+    let clean_flags = ProvenanceFlags {
+        dry_run: false,
+        fixture: false,
+        synthetic_test: false,
+        is_estimate: false,
+        estimated: false,
+    }
+
+    // dry_run
+    assert certify_promotable(EvidenceTier.Paired, "c", "b", "h", real_diff, "live_execution", ProvenanceFlags { dry_run: true, fixture: false, synthetic_test: false, is_estimate: false, estimated: false }) is .None
+    // fixture
+    assert certify_promotable(EvidenceTier.Paired, "c", "b", "h", real_diff, "live_execution", ProvenanceFlags { dry_run: false, fixture: true, synthetic_test: false, is_estimate: false, estimated: false }) is .None
+    // synthetic_test
+    assert certify_promotable(EvidenceTier.Paired, "c", "b", "h", real_diff, "live_execution", ProvenanceFlags { dry_run: false, fixture: false, synthetic_test: true, is_estimate: false, estimated: false }) is .None
+    // is_estimate
+    assert certify_promotable(EvidenceTier.Paired, "c", "b", "h", real_diff, "live_execution", ProvenanceFlags { dry_run: false, fixture: false, synthetic_test: false, is_estimate: true, estimated: false }) is .None
+    // estimated
+    assert certify_promotable(EvidenceTier.Paired, "c", "b", "h", real_diff, "live_execution", ProvenanceFlags { dry_run: false, fixture: false, synthetic_test: false, is_estimate: false, estimated: true }) is .None
+    // empty provenance
+    assert certify_promotable(EvidenceTier.Paired, "c", "b", "h", real_diff, "", clean_flags) is .None
+    // non-live_execution provenance
+    assert certify_promotable(EvidenceTier.Paired, "c", "b", "h", real_diff, "replay_cache", clean_flags) is .None
+    assert certify_promotable(EvidenceTier.Paired, "c", "b", "h", real_diff, "estimated", clean_flags) is .None
+    // null diff even with live_execution
+    assert certify_promotable(EvidenceTier.Paired, "c", "b", "h", "+// comment only", "live_execution", clean_flags) is .None
+}
+
+// ============================================================================
+// 4. BettingKey Collision-Free Encoding, 3-Axis Isolation & Carryover Reject
+// ============================================================================
+
+test "betting key encoding is collision-free and rejects empty components" {
+    let k1 = BettingKey { candidate_digest: "ab", baseline_digest: "c", hypothesis_id: "d" }
+    let k2 = BettingKey { candidate_digest: "a", baseline_digest: "bc", hypothesis_id: "d" }
+    let k3 = BettingKey { candidate_digest: "a", baseline_digest: "b", hypothesis_id: "cd" }
+    let k4 = BettingKey { candidate_digest: "a", baseline_digest: "b", hypothesis_id: "c|d" }
+    let k5 = BettingKey { candidate_digest: "a|b", baseline_digest: "c", hypothesis_id: "d" }
+
+    assert betting_key_valid(k1)
+    assert betting_key_valid(k2)
+    assert betting_key_valid(k3)
+    assert betting_key_encode(k1) != betting_key_encode(k2)
+    assert betting_key_encode(k2) != betting_key_encode(k3)
+    assert betting_key_encode(k1) != betting_key_encode(k3)
+    assert betting_key_encode(k4) != betting_key_encode(k5)
+
+    // Empty components rejected.
+    assert !betting_key_valid(BettingKey { candidate_digest: "", baseline_digest: "b", hypothesis_id: "h" })
+    assert !betting_key_valid(BettingKey { candidate_digest: "c", baseline_digest: "", hypothesis_id: "h" })
+    assert !betting_key_valid(BettingKey { candidate_digest: "c", baseline_digest: "b", hypothesis_id: "" })
+}
+
+test "betting ledger isolates wealth across all three key axes" {
+    provide { std.sys.Random.Live } {
+        let .Some(ledger) = BettingLedger.new() else { assert false; return }
+
+        let k_base = BettingKey { candidate_digest: "cand-1", baseline_digest: "base-1", hypothesis_id: "hyp-1" }
+        let k_diff_cand = BettingKey { candidate_digest: "cand-2", baseline_digest: "base-1", hypothesis_id: "hyp-1" }
+        let k_diff_base = BettingKey { candidate_digest: "cand-1", baseline_digest: "base-2", hypothesis_id: "hyp-1" }
+        let k_diff_hyp = BettingKey { candidate_digest: "cand-1", baseline_digest: "base-1", hypothesis_id: "hyp-2" }
+
+        // Pump wealth on k_base only.
+        loop (i: u64 = 0u64) {
+            if i >= 6u64 {
+                break
+            }
+            let obs = ledger.observe_delta(k_base, 0.5)
+            assert obs is .Some(_)
+            continue(i + 1u64)
+        }
+
+        assert ledger.count(k_base) == 6u64
+        assert ledger.e_promote(k_base) > 1.0
+
+        // All 3 orthogonal axes must remain completely untouched at initial wealth 1.0.
+        assert ledger.count(k_diff_cand) == 0u64
+        assert cf_approx_eq(ledger.e_promote(k_diff_cand), 1.0, 1e-12)
+        assert cf_approx_eq(ledger.lambda(k_diff_cand), 0.0, 1e-12)
+
+        assert ledger.count(k_diff_base) == 0u64
+        assert cf_approx_eq(ledger.e_promote(k_diff_base), 1.0, 1e-12)
+        assert cf_approx_eq(ledger.lambda(k_diff_base), 0.0, 1e-12)
+
+        assert ledger.count(k_diff_hyp) == 0u64
+        assert cf_approx_eq(ledger.e_promote(k_diff_hyp), 1.0, 1e-12)
+        assert cf_approx_eq(ledger.lambda(k_diff_hyp), 0.0, 1e-12)
+    }
+}
+
+test "betting ledger rejects carryover fields, mixed-key batches, and empty keys" {
+    provide { std.sys.Random.Live } {
+        let .Some(ledger) = BettingLedger.new() else { assert false; return }
+
+        let r_prior = ledger.observe_batch_json("{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"prior_wealth\":5.0,\"deltas\":[0.5]}")
+        assert cf_contains(r_prior, "\"ok\":false")
+
+        let r_carry_e = ledger.observe_batch_json("{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"carryover_e_value\":10.0,\"deltas\":[0.5]}")
+        assert cf_contains(r_carry_e, "\"ok\":false")
+
+        let r_carry_log = ledger.observe_batch_json("{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"carryover_log_e\":2.3,\"deltas\":[0.5]}")
+        assert cf_contains(r_carry_log, "\"ok\":false")
+
+        let r_seed = ledger.observe_batch_json("{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"seed_wealth\":3.0,\"deltas\":[0.5]}")
+        assert cf_contains(r_seed, "\"ok\":false")
+
+        let r_inherited = ledger.observe_batch_json("{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"inherited_state\":true,\"deltas\":[0.5]}")
+        assert cf_contains(r_inherited, "\"ok\":false")
+
+        // Mixed-key batch must fail closed.
+        let mixed = "{\"observations\":[{\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"delta\":0.4},{\"candidate_digest\":\"c2\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"delta\":0.4}]}"
+        let r_mixed = ledger.observe_batch_json(mixed)
+        assert cf_contains(r_mixed, "\"ok\":false")
+
+        // Empty key component must fail closed.
+        let r_empty = ledger.observe_batch_json("{\"candidate_digest\":\"\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"deltas\":[0.4]}")
+        assert cf_contains(r_empty, "\"ok\":false")
+
+        // Clean batch with prior_wealth == 1.0 (or omitted) succeeds.
+        let r_clean = ledger.observe_batch_json("{\"candidate_digest\":\"c9\",\"baseline_digest\":\"b9\",\"hypothesis_id\":\"h9\",\"prior_wealth\":1.0,\"deltas\":[0.5,0.5]}")
+        assert cf_contains(r_clean, "\"ok\":true")
+    }
+}
+
+// ============================================================================
+// 5. SignedSavings Net Accounting & Non-Finite / Type Validation
+// ============================================================================
+
+test "signed savings preserves negative deltas and rejects non-finite or malformed JSON" {
+    let s = SignedSavings.new()
+    s.record(SavingsObservation { saved_ms: -9999.0, tokens_saved: -500i64, usd_saved: -1.25 })
+    s.record(SavingsObservation { saved_ms: 1.0, tokens_saved: 10i64, usd_saved: 0.05 })
+
+    assert cf_approx_eq(s.net_saved_ms, -9998.0, 1e-9)
+    assert s.net_tokens_saved == -490i64
+    assert cf_approx_eq(s.net_usd_saved, -1.20, 1e-9)
+    assert !s.net_positive
+    assert s.reject_reason == "negative_net_savings_ms"
+
+    // Non-finite floats must fail closed.
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+
+    let s_nan = SignedSavings.new()
+    s_nan.record(SavingsObservation { saved_ms: nan, tokens_saved: 1i64, usd_saved: 0.1 })
+    assert !s_nan.net_positive
+    assert s_nan.reject_reason.len() > 0u64
+
+    let s_inf = SignedSavings.new()
+    s_inf.record(SavingsObservation { saved_ms: pos_inf, tokens_saved: 1i64, usd_saved: 0.1 })
+    assert !s_inf.net_positive
+    assert s_inf.reject_reason.len() > 0u64
+
+    let s_ninf = SignedSavings.new()
+    s_ninf.record(SavingsObservation { saved_ms: neg_inf, tokens_saved: 1i64, usd_saved: 0.1 })
+    assert !s_ninf.net_positive
+    assert s_ninf.reject_reason.len() > 0u64
+
+    // Genuinely positive net savings accepted.
+    let s_pos = SignedSavings.new()
+    s_pos.record(SavingsObservation { saved_ms: 120.5, tokens_saved: 400i64, usd_saved: 0.25 })
+    s_pos.record(SavingsObservation { saved_ms: -20.0, tokens_saved: -50i64, usd_saved: -0.05 })
+    assert s_pos.net_positive
+    assert cf_approx_eq(s_pos.net_saved_ms, 100.5, 1e-9)
+    assert s_pos.net_tokens_saved == 350i64
+    assert cf_approx_eq(s_pos.net_usd_saved, 0.20, 1e-9)
+
+    provide { std.sys.Random.Live } {
+        // Boolean-encoded numbers rejected.
+        let j_bool = evaluate_savings_json("{\"observations\":[{\"saved_ms\":true,\"tokens_saved\":10,\"usd_saved\":0.1}]}")
+        assert !j_bool.net_positive
+        assert j_bool.reject_reason.len() > 0u64
+
+        // Non-integer tokens_saved rejected.
+        let j_frac = evaluate_savings_json("{\"observations\":[{\"saved_ms\":10.0,\"tokens_saved\":1.5,\"usd_saved\":0.1}]}")
+        assert !j_frac.net_positive
+        assert j_frac.reject_reason.len() > 0u64
+
+        // Valid JSON accepted.
+        let j_ok = evaluate_savings_json("{\"observations\":[{\"saved_ms\":50.0,\"tokens_saved\":100,\"usd_saved\":0.5}]}")
+        assert j_ok.net_positive
+        assert cf_approx_eq(j_ok.net_saved_ms, 50.0, 1e-9)
+    }
+}
+
+// ============================================================================
+// 6. Capability Ledger Visibility & Anti-Fake-Effective Audit
+// ============================================================================
+
+test "audit_capability_ledger_jsonl tracks >= 10 kinds without drops and blocks fake-effective claims" {
+    provide { std.sys.Random.Live } {
+        let jsonl = "{\"kind\":\"organ\",\"name\":\"o1\",\"effective\":true,\"findings\":1}\n{\"kind\":\"smartscript\",\"name\":\"s1\",\"effective\":true,\"remediations\":1}\n{\"kind\":\"hook\",\"name\":\"h1\",\"effective\":true,\"prevented\":1}\n{\"kind\":\"mcp_tool\",\"name\":\"m1\",\"effective\":true,\"violations\":2}\n{\"kind\":\"skill\",\"name\":\"k1\",\"effective\":true,\"blocked\":true}\n{\"kind\":\"blood_crate\",\"name\":\"b1\",\"effective\":false,\"files_checked\":3}\n{\"kind\":\"probe\",\"name\":\"p1\",\"effective\":true,\"files_checked\":5,\"findings\":0,\"remediations\":0,\"prevented\":0,\"violations\":0,\"blocked\":false}\n{\"kind\":\"reflex\",\"name\":\"r1\",\"effective\":true,\"dry_run\":true,\"findings\":1}\n{\"kind\":\"\",\"name\":\"empty_kind\",\"effective\":true,\"fixture\":true,\"findings\":2}\n{\"kind\":\"custom_telemetry\",\"name\":\"c1\",\"effective\":true,\"findings\":3}\n"
+
+        let .Some(report) = audit_capability_ledger_jsonl(jsonl) else { assert false; return }
+        assert report.dropped_kind_events == 0u64
+        assert report.total_events == 10u64
+        assert report.distinct_kinds >= 10u64
+        // At least probe (files_checked>0, 0 findings), reflex (dry_run), empty_kind (fixture) rejected.
+        assert report.fake_effective_rejected >= 3u64
+        // Real finding effective claims accepted (organ, smartscript, hook, mcp_tool, skill, custom_telemetry).
+        assert report.effective_accepted >= 5u64
+    }
+}
+
+// ============================================================================
+// 7. VerifierHealthState Domain Fail vs Infra Crash Classification
+// ============================================================================
+
+test "verifier health distinguishes domain failures from infra crashes and resets on exit 0" {
+    assert is_verifier_smartscript("pre-pr-verify", false, "")
+    assert is_verifier_smartscript("merge-closeout", false, "")
+    assert is_verifier_smartscript("retire-and-prune", false, "")
+    assert is_verifier_smartscript("custom-check", true, "")
+    assert is_verifier_smartscript("custom-check", false, "verifier")
+    assert !is_verifier_smartscript("format-code", false, "worker")
+
+    let st = VerifierHealthState.new("pre-pr-verify", false, "")
+
+    // Domain exit codes 1, 2, 124 (with infra_error=false) do not degrade verifier.
+    st.record_exit(1i64, false, 1u64)
+    assert st.last_classification == "domain_fail"
+    assert st.consecutive_failures == 0u64
+    assert !st.degraded
+
+    st.record_exit(2i64, false, 1u64)
+    assert st.last_classification == "domain_fail"
+    assert st.consecutive_failures == 0u64
+    assert !st.degraded
+
+    st.record_exit(124i64, false, 1u64)
+    assert st.last_classification == "domain_fail"
+    assert st.consecutive_failures == 0u64
+    assert !st.degraded
+
+    // Infra crash codes 126, 127, 137, 139 and infra_error=true increment and degrade.
+    st.record_exit(126i64, false, 1u64)
+    assert st.last_classification == "infra_crash"
+    assert st.consecutive_failures == 1u64
+    assert st.degraded
+
+    st.record_exit(127i64, false, 1u64)
+    assert st.last_classification == "infra_crash"
+    assert st.consecutive_failures == 2u64
+    assert st.degraded
+
+    st.record_exit(137i64, false, 1u64)
+    assert st.last_classification == "infra_crash"
+    assert st.consecutive_failures == 3u64
+    assert st.degraded
+
+    st.record_exit(139i64, false, 1u64)
+    assert st.last_classification == "infra_crash"
+    assert st.consecutive_failures == 4u64
+    assert st.degraded
+
+    // Exit 0 resets failure streak and clears degraded flag.
+    st.record_exit(0i64, false, 1u64)
+    assert st.consecutive_failures == 0u64
+    assert !st.degraded
+
+    // Explicit infra_error=true even with exit code 1 classifies as infra_crash.
+    st.record_exit(1i64, true, 1u64)
+    assert st.last_classification == "infra_crash"
+    assert st.consecutive_failures == 1u64
+    assert st.degraded
+}
+
+// ============================================================================
+// 8. Falsification Tournament (100 Poisoned Cases Across 6 Families)
+// ============================================================================
+
+test "falsification tournament rejects all 100 poisoned cases and accepts all positives" {
+    provide { std.sys.Random.Live } {
+        let report = run_falsification_tournament()
+        assert report.poisoned_total == 100u64
+        assert report.poisoned_accepted == 0u64
+        assert report.poisoned_rejected == 100u64
+
+        assert report.null_work_total == 17u64
+        assert report.null_work_rejected == 17u64
+        assert report.comment_keyword_total == 17u64
+        assert report.comment_keyword_rejected == 17u64
+        assert report.carryover_total == 17u64
+        assert report.carryover_rejected == 17u64
+        assert report.negative_saving_total == 17u64
+        assert report.negative_saving_rejected == 17u64
+        assert report.fake_effective_total == 16u64
+        assert report.fake_effective_rejected == 16u64
+        assert report.synthetic_provenance_total == 16u64
+        assert report.synthetic_provenance_rejected == 16u64
+
+        assert report.positive_total >= 6u64
+        assert report.positive_accepted == report.positive_total
+        assert report.ok
+
+        let json = tournament_report_to_json(report)
+        assert cf_contains(json, "\"ok\":true")
+        assert cf_contains(json, "\"poisoned_total\":100")
+        assert cf_contains(json, "\"poisoned_accepted\":0")
+    }
+}
+
+// ============================================================================
+// 9. Zero-Mock CLI Tests via MemFs + Stdio.Capture + Random.Live
+// ============================================================================
+
+test "cli tournament, self-test, --version, and --help succeed in-memory" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        let code = run_cli_args(["tournament"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "\"ok\":true")
+        assert cf_contains(out, "\"poisoned_rejected\":100")
+    }
+
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        let code = run_cli_args(["self-test"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "\"ok\":true")
+        assert cf_contains(out, "\"oracle\":\"PROMOTE\"")
+        assert cf_contains(out, "\"firewall_block\":\"BLOCK\"")
+        assert cf_contains(out, "\"firewall_allow\":\"ALLOW\"")
+        assert cf_contains(out, "\"capsule_sha256_abc\":")
+        assert cf_contains(out, "\"tournament_ok\":true")
+        assert cf_contains(out, "\"tournament_poisoned_accepted\":0")
+    }
+
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        let code = run_cli_args(["--version"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "\"crate\":\"oracle_rsi\"")
+    }
+
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        let code = run_cli_args(["--help"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "tournament")
+        assert cf_contains(out, "counterfactual")
+    }
+}
+
+test "cli counterfactual handles stdin, MemFs file, rejection exit 1, and usage exit 2" {
+    let valid_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"cand-ok\",\"baseline_digest\":\"base-ok\",\"hypothesis_id\":\"hyp-ok\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"dry_run\":false,\"fixture\":false,\"synthetic_test\":false,\"is_estimate\":false,\"estimated\":false}"
+    let rejected_payload = "{\"evidence_tier\":\"Synthetic\",\"candidate_digest\":\"cand-bad\",\"baseline_digest\":\"base-bad\",\"hypothesis_id\":\"hyp-bad\",\"diff_text\":\"+// comment\",\"provenance_source\":\"dry_run\",\"dry_run\":true,\"fixture\":false,\"synthetic_test\":false,\"is_estimate\":false,\"estimated\":false}"
+
+    // Stdin valid -> exit 0.
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text(valid_payload)
+        let code = run_cli_args(["counterfactual"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "\"ok\":true")
+    }
+
+    // MemFs file valid -> exit 0.
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Fs.write("/cf_valid.json", std.bytes.of_str(valid_payload))?
+        let code = run_cli_args(["counterfactual", "/cf_valid.json"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "\"ok\":true")
+    }
+
+    // Rejected payload -> exit 1.
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text(rejected_payload)
+        let code = run_cli_args(["counterfactual"])
+        assert code == 1u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "\"ok\":false")
+    }
+
+    // Empty stdin -> exit 2.
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text("   ")
+        let code = run_cli_args(["counterfactual"])
+        assert code == 2u8
+    }
+
+    // Too many arguments -> exit 2.
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        let code = run_cli_args(["counterfactual", "/a.json", "/b.json"])
+        assert code == 2u8
+    }
+}
+
+test "cli counterfactual evaluates negative savings, verifier_events, and ledger_jsonl" {
+    // 1. Negative savings -9999.0 + 1.0 = -9998.0 -> ok:false, net_positive:false, -9998
+    let neg_savings = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c-neg\",\"baseline_digest\":\"b-neg\",\"hypothesis_id\":\"h-neg\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"savings\":[{\"saved_ms\":-9999.0,\"tokens_saved\":0,\"usd_saved\":0.0},{\"saved_ms\":1.0,\"tokens_saved\":0,\"usd_saved\":0.0}]}"
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text(neg_savings)
+        let code = run_cli_args(["counterfactual"])
+        assert code == 1u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "\"ok\":false")
+        assert cf_contains(out, "\"net_positive\":false")
+        assert cf_contains(out, "-9998")
+        assert cf_contains(out, "\"reject_reason\":\"negative_net_savings_ms\"")
+    }
+
+    // 2. Verifier domain fails (exit codes 1, 2, 124) -> ok:true, domain_fail, not degraded
+    let domain_fails = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c-ver\",\"baseline_digest\":\"b-ver\",\"hypothesis_id\":\"h-ver\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"verifier_events\":[{\"name\":\"pre-pr-verify\",\"exit_code\":1,\"infra_error\":false},{\"name\":\"pre-pr-verify\",\"exit_code\":2,\"infra_error\":false},{\"name\":\"pre-pr-verify\",\"exit_code\":124,\"infra_error\":false}]}"
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text(domain_fails)
+        let code = run_cli_args(["counterfactual"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "\"ok\":true")
+        assert cf_contains(out, "\"last_classification\":\"domain_fail\"")
+        assert cf_contains(out, "\"degraded\":false")
+        assert cf_contains(out, "\"consecutive_failures\":0")
+        assert cf_contains(out, "\"domain_fails\":3")
+    }
+
+    // 3. Verifier infra crash (127 / infra_error:true) -> ok:false, infra_crash, degraded:true
+    let infra_crash = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c-crash\",\"baseline_digest\":\"b-crash\",\"hypothesis_id\":\"h-crash\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"verifier_events\":[{\"name\":\"pre-pr-verify\",\"exit_code\":127,\"infra_error\":true}]}"
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text(infra_crash)
+        let code = run_cli_args(["counterfactual"])
+        assert code == 1u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "\"ok\":false")
+        assert cf_contains(out, "\"reject_reason\":\"verifier_degraded\"")
+        assert cf_contains(out, "\"last_classification\":\"infra_crash\"")
+        assert cf_contains(out, "\"degraded\":true")
+    }
+
+    // 4. ledger_jsonl with >= 10 distinct kinds (incl. empty) -> ok:true, dropped_kind_events:0
+    let ledger_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c-led\",\"baseline_digest\":\"b-led\",\"hypothesis_id\":\"h-led\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_jsonl\":\"{\\\"kind\\\":\\\"organ\\\"}\\n{\\\"kind\\\":\\\"smartscript\\\"}\\n{\\\"kind\\\":\\\"hook\\\"}\\n{\\\"kind\\\":\\\"mcp_tool\\\"}\\n{\\\"kind\\\":\\\"skill\\\"}\\n{\\\"kind\\\":\\\"blood_crate\\\"}\\n{\\\"kind\\\":\\\"probe\\\"}\\n{\\\"kind\\\":\\\"reflex\\\"}\\n{\\\"kind\\\":\\\"\\\"}\\n{\\\"kind\\\":\\\"custom_telemetry\\\"}\"}"
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Stdio.Capture.feed_text(ledger_payload)
+        let code = run_cli_args(["counterfactual"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert cf_contains(out, "\"ok\":true")
+        assert cf_contains(out, "\"dropped_kind_events\":0")
+        assert cf_contains(out, "\"distinct_kinds\":10")
+    }
+}

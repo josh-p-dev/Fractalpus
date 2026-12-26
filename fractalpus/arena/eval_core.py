@@ -15,6 +15,7 @@ import json
 import math
 import re
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
@@ -239,62 +240,63 @@ def _is_module_within(mod: ModuleType, expected_dir: Path) -> bool:
     return False
 
 
+_ISOLATED_LOAD_LOCK = threading.RLock()
+
+
 def _load_package_from_dir(pkg_name: str, pkg_dir: Path) -> ModuleType:
     """Load a package (or synthetic namespace package) from ``pkg_dir`` if absent."""
     existing = sys.modules.get(pkg_name)
     if existing is not None:
         return existing
-    init_py = pkg_dir / "__init__.py"
-    if init_py.is_file():
-        spec = importlib.util.spec_from_file_location(
-            pkg_name,
-            init_py,
-            submodule_search_locations=[str(pkg_dir)],
-        )
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Could not load package {pkg_name} from {init_py}")
-        module = importlib.util.module_from_spec(spec)
-        if pkg_name not in sys.modules:
-            sys.modules[pkg_name] = module
-            try:
-                spec.loader.exec_module(module)
-            except BaseException:
-                if sys.modules.get(pkg_name) is module:
-                    sys.modules.pop(pkg_name, None)
-                raise
-        return sys.modules[pkg_name]
-    pkg = ModuleType(pkg_name)
-    pkg.__path__ = [str(pkg_dir)]
-    pkg.__package__ = pkg_name
-    return sys.modules.setdefault(pkg_name, pkg)
+    with _ISOLATED_LOAD_LOCK:
+        existing = sys.modules.get(pkg_name)
+        if existing is not None:
+            return existing
+        init_py = pkg_dir / "__init__.py"
+        if init_py.is_file():
+            spec = importlib.util.spec_from_file_location(
+                pkg_name,
+                init_py,
+                submodule_search_locations=[str(pkg_dir)],
+            )
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Could not load package {pkg_name} from {init_py}")
+            module = importlib.util.module_from_spec(spec)
+            if pkg_name not in sys.modules:
+                sys.modules[pkg_name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if sys.modules.get(pkg_name) is module:
+                        sys.modules.pop(pkg_name, None)
+                    raise
+            return sys.modules[pkg_name]
+        pkg = ModuleType(pkg_name)
+        pkg.__path__ = [str(pkg_dir)]
+        pkg.__package__ = pkg_name
+        return sys.modules.setdefault(pkg_name, pkg)
 
 
-def _load_isolated_arena_module(mod_name: str, arena_dir: Path, target: Path) -> ModuleType:
-    """Load ``target`` in an isolated synthetic namespace without touching ``fractalpus.*``."""
-    digest = hashlib.sha1(str(arena_dir.resolve()).encode("utf-8")).hexdigest()[:12]
-    synth_pkg = f"_fractalpus_local_arena_{digest}"
-    synth_full = f"{synth_pkg}.{mod_name}"
-    cached = sys.modules.get(synth_full)
-    if cached is not None:
-        return cached
-    if synth_pkg not in sys.modules:
-        pkg = ModuleType(synth_pkg)
-        pkg.__path__ = [str(arena_dir)]
-        pkg.__package__ = synth_pkg
-        sys.modules.setdefault(synth_pkg, pkg)
-    spec = importlib.util.spec_from_file_location(synth_full, target)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load module {synth_full} from {target}")
-    module = importlib.util.module_from_spec(spec)
-    if synth_full not in sys.modules:
-        sys.modules[synth_full] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            if sys.modules.get(synth_full) is module:
-                sys.modules.pop(synth_full, None)
-            raise
-    return sys.modules[synth_full]
+def _load_isolated_arena_module(
+    mod_name: str, pkg_dir: Path, arena_dir: Path
+) -> ModuleType:
+    """Load ``mod_name`` in an isolated synthetic namespace without touching ``fractalpus.*``."""
+    digest = hashlib.sha1(str(pkg_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+    synth_root = f"_fractalpus_local_{digest}"
+    synth_arena = f"{synth_root}.arena"
+    with _ISOLATED_LOAD_LOCK:
+        if synth_root not in sys.modules:
+            root_pkg = ModuleType(synth_root)
+            root_pkg.__path__ = [str(pkg_dir)]
+            root_pkg.__package__ = synth_root
+            sys.modules.setdefault(synth_root, root_pkg)
+        if synth_arena not in sys.modules:
+            arena_pkg = ModuleType(synth_arena)
+            arena_pkg.__path__ = [str(arena_dir)]
+            arena_pkg.__package__ = synth_arena
+            sys.modules.setdefault(synth_arena, arena_pkg)
+            setattr(sys.modules[synth_root], "arena", sys.modules[synth_arena])
+    return importlib.import_module(f"{synth_arena}.{mod_name}")
 
 
 def load_local_arena_module(
@@ -323,7 +325,7 @@ def load_local_arena_module(
     if existing_root is not None:
         if _is_module_within(existing_root, pkg_dir) or repo_root is None:
             return importlib.import_module(full_name)
-        return _load_isolated_arena_module(mod_name, arena_dir, target)
+        return _load_isolated_arena_module(mod_name, pkg_dir, arena_dir)
 
     root_pkg = _load_package_from_dir("fractalpus", pkg_dir)
     arena_pkg = _load_package_from_dir("fractalpus.arena", arena_dir)

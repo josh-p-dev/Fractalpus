@@ -19,7 +19,7 @@ from types import ModuleType
 
 import pytest
 
-from fractalpus import organ_probes
+from fractalpus import organ_activation_audit, organ_probes
 from fractalpus.arena import eval_core
 from fractalpus.vitals import checks_hygiene
 
@@ -138,6 +138,25 @@ def test_concurrent_checks_hygiene_and_organ_probes_never_wipes_sys_modules(
 
     monkeypatch.setattr(checks_hygiene, "FRACTALPUS_PKG_DIR", fake_pkg_dir)
 
+    def _deterministic_audit(
+        *, repo_root: Path, include_downstream_init: bool = False
+    ) -> dict[str, object]:
+        return {
+            "ok": True,
+            "summary": {
+                "live_verified": 1,
+                "repo_name": Path(repo_root).name,
+                "include_downstream_init": include_downstream_init,
+            },
+            "organs": [{"id": "sentinel_organ", "verdict": "LIVE_VERIFIED"}],
+        }
+
+    monkeypatch.setattr(
+        organ_activation_audit,
+        "run_organ_activation_audit",
+        _deterministic_audit,
+    )
+
     original_pkg = sys.modules["fractalpus"]
     num_threads = 12
     barrier = threading.Barrier(num_threads)
@@ -147,7 +166,9 @@ def test_concurrent_checks_hygiene_and_organ_probes_never_wipes_sys_modules(
         if idx % 2 == 0:
             section, _alarms = checks_hygiene._check_organ_activation(target_repo)
             assert isinstance(section, dict)
-            assert section.get("status") != "unavailable"
+            assert section["status"] == "ok"
+            assert section["ok"] is True
+            assert section["summary"]["repo_name"] == target_repo.name
             return "hygiene_ok"
         probes = organ_probes.discover_organ_probes()
         probe_ids = {rec["id"] for rec in probes}
@@ -211,10 +232,13 @@ def test_eval_core_load_local_arena_module_foreign_root_isolated(tmp_path: Path)
         assert sys.modules.get("fractalpus") is original_pkg
     finally:
         if loaded is not None:
-            pkg_name = loaded.__name__.rpartition(".")[0]
+            arena_pkg_name = loaded.__name__.rpartition(".")[0]
+            root_pkg_name = arena_pkg_name.rpartition(".")[0]
             sys.modules.pop(loaded.__name__, None)
-            if pkg_name:
-                sys.modules.pop(pkg_name, None)
+            if arena_pkg_name:
+                sys.modules.pop(arena_pkg_name, None)
+            if root_pkg_name:
+                sys.modules.pop(root_pkg_name, None)
 
 
 def test_friction_to_pr_load_arena_module_preserves_loaded_fractalpus(tmp_path: Path) -> None:
@@ -241,10 +265,13 @@ def test_friction_to_pr_load_arena_module_preserves_loaded_fractalpus(tmp_path: 
         assert sys.modules.get("fractalpus") is original_pkg
     finally:
         if loaded is not None:
-            pkg_name = loaded.__name__.rpartition(".")[0]
+            arena_pkg_name = loaded.__name__.rpartition(".")[0]
+            root_pkg_name = arena_pkg_name.rpartition(".")[0]
             sys.modules.pop(loaded.__name__, None)
-            if pkg_name:
-                sys.modules.pop(pkg_name, None)
+            if arena_pkg_name:
+                sys.modules.pop(arena_pkg_name, None)
+            if root_pkg_name:
+                sys.modules.pop(root_pkg_name, None)
 
 
 def test_sleep_consolidation_load_checkout_modules_preserves_loaded_fractalpus() -> None:

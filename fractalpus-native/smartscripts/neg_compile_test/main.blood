@@ -1,0 +1,23 @@
+namespace smartscripts_neg_compile_test
+
+/// Must fail compile-time capability check: attempts unauthorized `std.Unsafe`.
+pub fn attempt_unsafe() -> () {
+    provide { std.Unsafe } {
+        ()
+    }
+}
+
+/// Must fail compile-time capability check: attempts unauthorized `std.sys.Net`.
+pub fn attempt_net() -> bool {
+    try {
+        let addrs = std.sys.Net.local_addrs()?
+        addrs.len() > 0
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn main() -> u8 {
+    attempt_unsafe()
+    if attempt_net() { 0 } else { 1 }
+}

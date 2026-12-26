@@ -1,0 +1,10 @@
+namespace neg_missing_effect
+
+pub fn call_without_effect() -> fractalpus_mcp_federation.ConsentDecision {
+    fractalpus_mcp_federation.request_consent_token("peer-b", .Read)
+}
+
+pub fn main() -> i32 {
+    let _decision = call_without_effect()
+    0
+}

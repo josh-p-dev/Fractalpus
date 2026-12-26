@@ -1,0 +1,6 @@
+Package {
+    name: "fractalpus_mcp"
+    version: "0.1.0"
+    entry: "fractalpus.mcp.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

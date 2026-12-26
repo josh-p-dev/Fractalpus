@@ -7,6 +7,7 @@ pub struct McpSession {
     pub client_roots: Vec<str>,
     pub client_supports_roots: bool,
     pub pending_roots_req_id: i64,
+    pub superseded_roots_req_ids: Vec<i64>,
     pub next_req_id: i64,
     pub initialize_received: bool,
     pub initialized: bool,
@@ -27,6 +28,7 @@ pub fn McpSession.new(explicit_server_root: str) -> McpSession {
         client_roots: Vec.new(),
         client_supports_roots: false,
         pending_roots_req_id: 0,
+        superseded_roots_req_ids: Vec.new(),
         next_req_id: 1,
         initialize_received: false,
         initialized: false,
@@ -47,6 +49,7 @@ pub fn McpSession.with_env(
         client_roots: Vec.new(),
         client_supports_roots: false,
         pending_roots_req_id: 0,
+        superseded_roots_req_ids: Vec.new(),
         next_req_id: 1,
         initialize_received: false,
         initialized: false,
@@ -482,6 +485,41 @@ pub fn abort_pending_roots_request(mut session: McpSession) {
     session.roots_discovery_failed = true
 }
 
+pub fn queue_roots_refresh(mut session: McpSession) {
+    if session.pending_roots_req_id != 0 {
+        let old_id = session.pending_roots_req_id
+        let already = for i in 0u64..session.superseded_roots_req_ids.len() {
+            if session.superseded_roots_req_ids[i] == old_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            session.superseded_roots_req_ids.push(old_id)
+        }
+        session.pending_roots_req_id = 0
+    }
+    session.needs_roots_refresh = true
+}
+
+pub fn consume_superseded_roots_response(mut session: McpSession, rid: i64) -> bool {
+    let found = false
+    let kept: Vec<i64> = Vec.new()
+    for i in 0u64..session.superseded_roots_req_ids.len() {
+        let cur = session.superseded_roots_req_ids[i]
+        if cur == rid && !found {
+            found = true
+        } else {
+            kept.push(cur)
+        }
+    }
+    if found {
+        session.superseded_roots_req_ids = kept
+    }
+    found
+}
+
 pub fn take_pending_roots_request(mut session: McpSession) -> Option<str> {
     if !session.initialize_received || !session.initialized || !session.client_supports_roots {
         session.needs_roots_refresh = false
@@ -594,6 +632,11 @@ pub fn apply_roots_list_response(
             }
         }
         continue(i + 1u64)
+    }
+    if n > 0u64 && new_roots.is_empty() {
+        session.client_roots = Vec.new()
+        session.roots_discovery_failed = true
+        return false
     }
     session.client_roots = new_roots
     session.roots_discovery_failed = false

@@ -257,7 +257,7 @@ priv fn extract_numeric_id(root: std.SecureMap<str, std.json.Value>) -> Option<i
     }
 }
 
-priv fn log_rejected_root_ledger(session: McpSession, tool_name: str) -> LedgerAppendResult needs { std.sys.Fs, std.sys.Clock } {
+priv fn log_rejected_root_ledger(session: McpSession, tool_name: str) -> LedgerAppendResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let exp = session.explicit_server_root.trim()
     if !exp.is_empty() && exp != "." {
         match validate_effective_repo_root(exp) {
@@ -318,14 +318,13 @@ pub fn handle_jsonrpc_line_session(
             .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'")),
         },
         .None => {
-            if session.pending_roots_req_id != 0 {
-                if extract_numeric_id(root) is .Some(rid) {
-                    if rid == session.pending_roots_req_id {
-                        if apply_roots_list_response(mut session, root) {
-                            return .None
-                        }
-                        return .None
-                    }
+            if extract_numeric_id(root) is .Some(rid) {
+                if session.pending_roots_req_id != 0 && rid == session.pending_roots_req_id {
+                    let _ok = apply_roots_list_response(mut session, root)
+                    return .None
+                }
+                if consume_superseded_roots_response(mut session, rid) {
+                    return .None
                 }
             }
             return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'"))
@@ -356,8 +355,7 @@ pub fn handle_jsonrpc_line_session(
 
     if method == "notifications/roots/list_changed" {
         if session.initialize_received && session.initialized && session.client_supports_roots {
-            session.pending_roots_req_id = 0
-            session.needs_roots_refresh = true
+            queue_roots_refresh(mut session)
         }
         if !has_id {
             return .None
@@ -375,6 +373,7 @@ pub fn handle_jsonrpc_line_session(
         session.client_supports_roots = false
         session.client_roots = Vec.new()
         session.pending_roots_req_id = 0
+        session.superseded_roots_req_ids = Vec.new()
         session.needs_roots_refresh = false
         session.roots_discovery_failed = false
         if root.get_view_str("params") is .Some(pv) {

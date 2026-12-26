@@ -111,12 +111,18 @@ priv fn parse_ledger_record_map(m: std.SecureMap<str, std.json.Value>) -> Option
             .Some(sv) => sv.to_owned().trim(),
             .None => return .None,
         },
-        .None => match m.get_view_str("capability_id") {
+        .None => match m.get_view_str("organ_id") {
             .Some(v) => match v.as_str_view() {
                 .Some(sv) => sv.to_owned().trim(),
                 .None => return .None,
             },
-            .None => return .None,
+            .None => match m.get_view_str("capability_id") {
+                .Some(v) => match v.as_str_view() {
+                    .Some(sv) => sv.to_owned().trim(),
+                    .None => return .None,
+                },
+                .None => return .None,
+            },
         },
     }
     if raw_organ.is_empty() {
@@ -133,7 +139,13 @@ priv fn parse_ledger_record_map(m: std.SecureMap<str, std.json.Value>) -> Option
                 .Some(sv) => .Some(ascii_lower_str(sv.to_owned().trim())),
                 .None => return .None,
             },
-            .None => .None,
+            .None => match m.get_view_str("event_type") {
+                .Some(v) => match v.as_str_view() {
+                    .Some(sv) => .Some(ascii_lower_str(sv.to_owned().trim())),
+                    .None => return .None,
+                },
+                .None => .None,
+            },
         },
     }
 
@@ -149,11 +161,7 @@ priv fn parse_ledger_record_map(m: std.SecureMap<str, std.json.Value>) -> Option
                 return .Some(ParsedLedgerRec { organ: raw_organ, available: 0u64, enabled: 0u64, invoked: 1u64, effective: 0u64 })
             }
             if st == "effective" {
-                let inv = match m.get_view_str("invoked") {
-                    .Some(iv) => if iv.as_bool() ?? false { 1u64 } else { 0u64 },
-                    .None => 0u64,
-                }
-                return .Some(ParsedLedgerRec { organ: raw_organ, available: 0u64, enabled: 0u64, invoked: inv, effective: 1u64 })
+                return .Some(ParsedLedgerRec { organ: raw_organ, available: 0u64, enabled: 0u64, invoked: 0u64, effective: 1u64 })
             }
             .None
         },
@@ -398,7 +406,7 @@ pub fn tool_doctor(repo_root: str, _args: std.SecureMap<str, std.json.Value>) ->
     }
     checks.push(CheckEntry { name: "fractalpus_config", ok: cfg_ok, detail: cfg_detail })
 
-    // 3. MISSION.json authority
+    // 3. MISSION.json authority (status == "active", matching scope_repo if present, superseded_by == null)
     let (mission_present, mission_valid, mission_map_opt) = read_config_map(mission_path)
     let mission_ok = false
     let mission_detail = "missing"
@@ -409,10 +417,30 @@ pub fn tool_doctor(repo_root: str, _args: std.SecureMap<str, std.json.Value>) ->
             match mission_map_opt {
                 .Some(mm) => {
                     let superseded = secure_get_str(mm, "superseded_by", "").trim()
-                    let st = secure_get_str(mm, "status", secure_get_str(mm, "state", "ACTIVE"))
+                    let st = secure_get_str(mm, "status", secure_get_str(mm, "state", "")).trim()
+                    let st_lower = ascii_lower_str(st)
+                    let scope_repo = secure_get_str(mm, "scope_repo", "").trim()
+                    let scope_ok = true
+                    if !scope_repo.is_empty() {
+                        let norm_root = ascii_lower_str(canonicalize_path_lex(repo_root))
+                        let norm_scope = ascii_lower_str(canonicalize_path_lex(scope_repo))
+                        let root_parts = norm_root.split("/")
+                        let root_base = if !root_parts.is_empty() { root_parts[root_parts.len() - 1u64].clone() } else { "" }
+                        let scope_parts = norm_scope.split("/")
+                        let scope_base = if !scope_parts.is_empty() { scope_parts[scope_parts.len() - 1u64].clone() } else { "" }
+                        if norm_scope != norm_root && (root_base.is_empty() || scope_base != root_base) {
+                            scope_ok = false
+                        }
+                    }
                     if !superseded.is_empty() {
                         mission_ok = false
                         mission_detail = "superseded_by:$superseded"
+                    } else if st_lower != "active" {
+                        mission_ok = false
+                        mission_detail = if st.is_empty() { "missing_status" } else { "inactive_status:$st" }
+                    } else if !scope_ok {
+                        mission_ok = false
+                        mission_detail = "scope_repo_mismatch:$scope_repo"
                     } else {
                         mission_ok = true
                         mission_detail = st
@@ -780,9 +808,21 @@ pub fn tool_bus_directory(repo_root: str, _args: std.SecureMap<str, std.json.Val
             let (redacted_raw, _cnt) = redact_sensitive_text(slice_utf8_prefix(raw, 4000u64))
             let out = std.bytes.Bytes.with_capacity(512u64)
             out.push_str("{\"ok\":true,\"directory_present\":true,\"valid_json\":true,\"roles\":")
+            let has_roles = false
             match m.get_view_str("roles") {
-                .Some(rv) => encode_json_val_redacted(mut out, rv),
-                .None => out.push_str("[]"),
+                .Some(rv) => {
+                    has_roles = true
+                    encode_json_val_redacted(mut out, rv)
+                },
+                .None => match m.get_view_str("entries") {
+                    .Some(ev) => encode_json_val_redacted(mut out, ev),
+                    .None => out.push_str("[]"),
+                },
+            }
+            out.push_str(",\"entries\":")
+            match m.get_view_str("entries") {
+                .Some(ev) => encode_json_val_redacted(mut out, ev),
+                .None => out.push_str("{}"),
             }
             out.push_str(",\"topics\":")
             match m.get_view_str("topics") {
@@ -790,10 +830,20 @@ pub fn tool_bus_directory(repo_root: str, _args: std.SecureMap<str, std.json.Val
                 .None => out.push_str("[]"),
             }
             let count: u64 = 0u64
-            match m.get_view_str("roles") {
-                .Some(rv) => {
-                    if rv.is_array() || rv.is_object() {
-                        count = count + rv.len()
+            if has_roles {
+                match m.get_view_str("roles") {
+                    .Some(rv) => {
+                        if rv.is_array() || rv.is_object() {
+                            count = count + rv.len()
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            match m.get_view_str("entries") {
+                .Some(ev) => {
+                    if ev.is_array() || ev.is_object() {
+                        count = count + ev.len()
                     }
                 },
                 .None => (),
@@ -852,12 +902,15 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
 
     let total_files: u64 = 0u64
     let matched: u64 = 0u64
+    let seen_ids: Vec<str> = Vec.new()
     let msgs = std.bytes.Bytes.with_capacity(512u64)
     msgs.push_byte(91u8)
 
     for i in 0u64..entries.len() {
         let name = entries[i].name.clone()
-        if name == "." || name == ".." || !ends_with_ci(name, ".json") {
+        let is_json = ends_with_ci(name, ".json")
+        let is_jsonl = ends_with_ci(name, ".jsonl")
+        if name == "." || name == ".." || (!is_json && !is_jsonl) {
             continue
         }
         let child_abs = canonicalize_path_lex(std.path.join(inbox_dir, name))
@@ -870,54 +923,128 @@ pub fn tool_bus_inbox(repo_root: str, args: std.SecureMap<str, std.json.Value>) 
         }
         match read_file_text_opt(child_abs) {
             .None => (),
-            .Some(raw) => match decode_json_map_opt(raw) {
-                .None => (),
-                .Some(m) => {
-                    let topic = secure_get_str(m, "topic", "")
-                    let recip = secure_get_str(m, "recipient", secure_get_str(m, "to", secure_get_str(m, "target", "")))
-                    let topic_ok = if topic_filter.is_empty() {
-                        true
-                    } else {
-                        match find_substr_ci(topic, topic_filter) {
-                            .Some(_) => true,
-                            .None => false,
-                        }
+            .Some(raw) => {
+                let rec_texts: Vec<str> = if is_jsonl {
+                    split_lines_nonempty(raw)
+                } else {
+                    [raw]
+                }
+                for ri in 0u64..rec_texts.len() {
+                    if matched >= limit {
+                        break
                     }
-                    let recip_ok = if recip_filter.is_empty() {
-                        true
-                    } else {
-                        match find_substr_ci(recip, recip_filter) {
-                            .Some(_) => true,
-                            .None => false,
-                        }
+                    match decode_json_map_opt(rec_texts[ri]) {
+                        .None => (),
+                        .Some(m) => {
+                            let msg_id = ""
+                            let topic = ""
+                            let priority = "NORMAL"
+                            let sender = ""
+                            let recip = ""
+                            let created_epoch: i64 = 0i64
+                            let has_env = false
+                            match m.get_view_str("envelope") {
+                                .Some(ev) => {
+                                    if ev.is_object() {
+                                        has_env = true
+                                        msg_id = val_get_str(ev, "id", val_get_str(ev, "idempotency_key", secure_get_str(m, "idempotency_key", "")))
+                                        topic = val_get_str(ev, "topic", val_get_str(ev, "subject", val_get_str(ev, "kind", "")))
+                                        priority = val_get_str(ev, "priority", "NORMAL")
+                                        sender = val_get_str(ev, "sender", val_get_str(ev, "from", val_get_str(ev, "sender_cid", "")))
+                                        recip = val_get_str(
+                                            ev,
+                                            "recipient",
+                                            val_get_str(
+                                                ev,
+                                                "to",
+                                                val_get_str(
+                                                    ev,
+                                                    "target",
+                                                    secure_get_str(m, "recipient_key", ""),
+                                                ),
+                                            ),
+                                        )
+                                        created_epoch = val_get_i64(ev, "created_epoch_sec", 0i64)
+                                    }
+                                },
+                                .None => (),
+                            }
+                            if !has_env {
+                                msg_id = secure_get_str(m, "id", secure_get_str(m, "idempotency_key", ""))
+                                topic = secure_get_str(m, "topic", secure_get_str(m, "subject", secure_get_str(m, "kind", "")))
+                                priority = secure_get_str(m, "priority", "NORMAL")
+                                sender = secure_get_str(m, "sender", secure_get_str(m, "from", ""))
+                                recip = secure_get_str(
+                                    m,
+                                    "recipient",
+                                    secure_get_str(m, "to", secure_get_str(m, "target", secure_get_str(m, "recipient_key", ""))),
+                                )
+                                created_epoch = secure_get_i64(m, "created_epoch_sec", 0i64)
+                            }
+                            if !msg_id.is_empty() && vec_contains_str(seen_ids, msg_id) {
+                                continue
+                            }
+                            let topic_ok = if topic_filter.is_empty() {
+                                true
+                            } else {
+                                match find_substr_ci(topic, topic_filter) {
+                                    .Some(_) => true,
+                                    .None => false,
+                                }
+                            }
+                            let recip_ok = if recip_filter.is_empty() {
+                                true
+                            } else {
+                                match find_substr_ci(recip, recip_filter) {
+                                    .Some(_) => true,
+                                    .None => false,
+                                }
+                            }
+                            if topic_ok && recip_ok {
+                                if !msg_id.is_empty() {
+                                    seen_ids.push(msg_id.clone())
+                                }
+                                if matched > 0u64 {
+                                    msgs.push_byte(44u8)
+                                }
+                                msgs.push_str("{\"file\":")
+                                push_json_str(mut msgs, name)
+                                msgs.push_str(",\"id\":")
+                                push_json_str(mut msgs, msg_id)
+                                msgs.push_str(",\"topic\":")
+                                push_json_str(mut msgs, topic)
+                                msgs.push_str(",\"priority\":")
+                                push_json_str(mut msgs, priority)
+                                msgs.push_str(",\"sender\":")
+                                push_json_str(mut msgs, sender)
+                                msgs.push_str(",\"recipient\":")
+                                push_json_str(mut msgs, recip)
+                                msgs.push_str(",\"created_epoch_sec\":")
+                                push_i64(mut msgs, created_epoch)
+                                msgs.push_str(",\"payload\":")
+                                if has_env {
+                                    match m.get_view_str("envelope") {
+                                        .Some(ev) => match ev.get_view("payload") {
+                                            .Some(pv) => encode_json_val_redacted(mut msgs, pv),
+                                            .None => match ev.get_view("body") {
+                                                .Some(bv) => encode_json_val_redacted(mut msgs, bv),
+                                                .None => msgs.push_str("\"\""),
+                                            },
+                                        },
+                                        .None => msgs.push_str("\"\""),
+                                    }
+                                } else {
+                                    match m.get_view_str("payload") {
+                                        .Some(pv) => encode_json_val_redacted(mut msgs, pv),
+                                        .None => msgs.push_str("\"\""),
+                                    }
+                                }
+                                msgs.push_byte(125u8)
+                                matched = matched + 1u64
+                            }
+                        },
                     }
-                    if topic_ok && recip_ok {
-                        if matched > 0u64 {
-                            msgs.push_byte(44u8)
-                        }
-                        msgs.push_str("{\"file\":")
-                        push_json_str(mut msgs, name)
-                        msgs.push_str(",\"id\":")
-                        push_json_str(mut msgs, secure_get_str(m, "id", ""))
-                        msgs.push_str(",\"topic\":")
-                        push_json_str(mut msgs, topic)
-                        msgs.push_str(",\"priority\":")
-                        push_json_str(mut msgs, secure_get_str(m, "priority", "NORMAL"))
-                        msgs.push_str(",\"sender\":")
-                        push_json_str(mut msgs, secure_get_str(m, "sender", ""))
-                        msgs.push_str(",\"recipient\":")
-                        push_json_str(mut msgs, recip)
-                        msgs.push_str(",\"created_epoch_sec\":")
-                        push_i64(mut msgs, secure_get_i64(m, "created_epoch_sec", 0))
-                        msgs.push_str(",\"payload\":")
-                        match m.get_view_str("payload") {
-                            .Some(pv) => encode_json_val_redacted(mut msgs, pv),
-                            .None => msgs.push_str("\"\""),
-                        }
-                        msgs.push_byte(125u8)
-                        matched = matched + 1u64
-                    }
-                },
+                }
             },
         }
     }
@@ -1940,6 +2067,11 @@ priv fn collect_lane_targets_strict(
                 let lidx = lane_count[0u64]
                 lane_count[0u64] = lidx + 1u64
 
+                if lv.get_view("lane_id") is .Some(lidv) {
+                    if lidv.as_str_view() is .None {
+                        return .Some("invalid_lane_id_type")
+                    }
+                }
                 if lv.get_view("id") is .Some(idv) {
                     if idv.as_str_view() is .None {
                         return .Some("invalid_lane_id_type")
@@ -1955,7 +2087,11 @@ priv fn collect_lane_targets_strict(
                         return .Some("invalid_lane_name_type")
                     }
                 }
-                let lane_name = val_get_str(lv, "id", val_get_str(lv, "slot", val_get_str(lv, "name", "lane-$lidx"))).trim()
+                let lane_name = val_get_str(
+                    lv,
+                    "lane_id",
+                    val_get_str(lv, "id", val_get_str(lv, "slot", val_get_str(lv, "name", "lane-$lidx"))),
+                ).trim()
                 if lane_name.is_empty() {
                     return .Some("empty_lane_id")
                 }
@@ -2013,6 +2149,11 @@ priv fn collect_wave_from_map_strict(
     }
     if m.get_view_str("lanes") is .Some(lv) {
         if collect_lane_targets_strict(lv, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes) is .Some(err) {
+            return .Some(err)
+        }
+    }
+    if m.get_view_str("conversations") is .Some(cv) {
+        if collect_lane_targets_strict(cv, mut targets, mut lane_count, mut seen_lanes, mut duplicate_lanes) is .Some(err) {
             return .Some(err)
         }
     }
@@ -2209,7 +2350,10 @@ priv fn count_blood_files_and_lines(abs_dir: str, depth: u64, max_depth: u64, mu
             continue
         }
         if is_dir_safe(child_abs) {
-            count_blood_files_and_lines(child_abs, depth + 1u64, max_depth, mut stats)
+            let nested_manifest = canonicalize_path_lex(std.path.join(child_abs, "package.blood"))
+            if !path_exists_safe(nested_manifest) {
+                count_blood_files_and_lines(child_abs, depth + 1u64, max_depth, mut stats)
+            }
         } else if ends_with_ci(name, ".blood") {
             match read_file_text_opt(child_abs) {
                 .Some(content) => {
@@ -3081,7 +3225,10 @@ priv fn tool_mesh_quorum_decide(args: std.SecureMap<str, std.json.Value>) -> Too
         if tie {
             winning_weight = best_w
             reason = "tied_top_choices"
-        } else if total_weight > 0.0 && (best_w / total_weight) + 1.0e-12 >= quorum_ratio {
+        } else if bft && !(3.0 * best_w > 2.0 * total_weight) {
+            winning_weight = best_w
+            reason = "byzantine_supermajority_not_met"
+        } else if total_weight > 0.0 && (best_w / total_weight) > quorum_ratio {
             outcome = "consensus"
             winner_opt = .Some(choice_names[best_idx].clone())
             winning_weight = best_w

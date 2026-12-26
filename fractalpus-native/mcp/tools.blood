@@ -553,12 +553,90 @@ pub fn join_rel(rel: str, name: str) -> str {
     }
 }
 
+priv fn ledger_complete_tail(bytes: [u8]) -> bool needs { std.sys.Random } fails { std.sys.IoError } {
+    try {
+        let _obj = std.json.decode_secure_map_bytes<std.json.Value>(bytes)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+        err => fail err,
+    }
+}
+
+priv fn ledger_write_at_all(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written: u64 = 0u64
+    while written < data.len {
+        let n = std.sys.Fs.write_at(fd, at + written, data[written..data.len])?
+        if n == 0u64 {
+            fail std.sys.io(.BrokenPipe, "ledger_short_write")
+        }
+        written = written + n
+    }
+}
+
+priv fn ledger_repair_tail(fd: std.os.Fd) -> u64 needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    if size == 0u64 {
+        return 0u64
+    }
+    let last = std.sys.Fs.read_exact_at(fd, size - 1u64, 1u64)?
+    if last[0u64] == 10u8 {
+        return size
+    }
+    let end = size
+    while end > 0u64 {
+        let count = std.num.min(end, 4096u64)
+        let chunk = std.sys.Fs.read_exact_at(fd, end - count, count)?
+        let i = count
+        while i > 0u64 && chunk[i - 1u64] != 10u8 {
+            i = i - 1u64
+        }
+        end = end - (count - i)
+        if i > 0u64 {
+            break
+        }
+    }
+    let tail = std.sys.Fs.read_exact_at(fd, end, size - end)?
+    if ledger_complete_tail(tail.view_of())? {
+        ledger_write_at_all(fd, size, std.bytes.of_str("\n").view_of())?
+        return size + 1u64
+    }
+    std.sys.Fs.truncate(fd, end)?
+    end
+}
+
+priv fn encode_ledger_event_line(
+    mut out: std.bytes.Bytes,
+    ts_epoch_ms: i64,
+    tool_name: str,
+    status_val: str,
+    latency_ms: u64,
+) {
+    out.push_str("{\"schema_version\":\"1.0\",\"ts_epoch_ms\":")
+    push_i64(mut out, ts_epoch_ms)
+    out.push_str(",\"timestamp_utc\":\"$ts_epoch_ms\",\"ts_utc\":\"$ts_epoch_ms\",\"kind\":\"mcp_tool\",\"organ\":")
+    push_json_str(mut out, tool_name)
+    out.push_str(",\"organ_id\":")
+    push_json_str(mut out, tool_name)
+    out.push_str(",\"capability_id\":")
+    push_json_str(mut out, tool_name)
+    out.push_str(",\"status\":")
+    push_json_str(mut out, status_val)
+    out.push_str(",\"state\":")
+    push_json_str(mut out, status_val)
+    out.push_str(",\"event_type\":")
+    push_json_str(mut out, status_val)
+    out.push_str(",\"tokens_saved_est\":0,\"ms_saved\":0.0,\"latency_ms\":")
+    push_u64(mut out, latency_ms)
+    out.push_str(",\"detail\":\"mcp_tool\"}\n")
+}
+
 pub fn append_capability_ledger_entry(
     repo_root: str,
     tool_name: str,
     effective: bool,
     latency_ms: u64,
-) -> LedgerAppendResult needs { std.sys.Fs, std.sys.Clock } {
+) -> LedgerAppendResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     append_capability_ledger_entry_with_timeout(repo_root, tool_name, effective, latency_ms, 5000i64)
 }
 
@@ -568,7 +646,7 @@ pub fn append_capability_ledger_entry_with_timeout(
     effective: bool,
     latency_ms: u64,
     lock_timeout_ms: i64,
-) -> LedgerAppendResult needs { std.sys.Fs, std.sys.Clock } {
+) -> LedgerAppendResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if repo_root.trim().is_empty() || is_unsafe_root_or_path(repo_root) || is_plugin_install_dir_fs(repo_root) {
         return .Skipped
     }
@@ -584,22 +662,13 @@ pub fn append_capability_ledger_entry_with_timeout(
     let ledger_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl"))
     let lock_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl.lock"))
     let ts_epoch_ms = std.sys.Clock.wall().ns / 1_000_000
-    let status_val = if effective { "effective" } else { "invoked" }
 
-    let line = std.bytes.Bytes.with_capacity(256u64)
-    line.push_str("{\"schema_version\":\"1.0\",\"ts_epoch_ms\":")
-    push_i64(mut line, ts_epoch_ms)
-    line.push_str(",\"timestamp_utc\":\"$ts_epoch_ms\",\"kind\":\"mcp_tool\",\"organ\":")
-    push_json_str(mut line, tool_name)
-    line.push_str(",\"status\":")
-    push_json_str(mut line, status_val)
-    line.push_str(",\"invoked\":true,\"effective\":")
-    push_bool(mut line, effective)
-    line.push_str(",\"tokens_saved_est\":0,\"ms_saved\":0.0,\"latency_ms\":")
-    push_u64(mut line, latency_ms)
-    line.push_str(",\"detail\":\"mcp_tool\"}\n")
-    let line_str = line.to_str() ?? ""
-    if line_str.is_empty() {
+    let rec = std.bytes.Bytes.with_capacity(512u64)
+    encode_ledger_event_line(mut rec, ts_epoch_ms, tool_name, "invoked", latency_ms)
+    if effective {
+        encode_ledger_event_line(mut rec, ts_epoch_ms, tool_name, "effective", latency_ms)
+    }
+    if rec.is_empty() {
         return .Failed("ledger_encode_failed")
     }
 
@@ -610,66 +679,17 @@ pub fn append_capability_ledger_entry_with_timeout(
         std.sys.IoError { .. } => return .Failed("ledger_lock_failed"),
     }
 
-    let need_leading_nl = false
-    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(ledger_path)
-    match stat_res {
-        .Ok(st) => {
-            if st.len > 0u64 {
-                let rfd = try {
-                    std.sys.Fs.open(ledger_path, .Read)?
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Fs.Lock.release(move lock)
-                        return .Failed("ledger_read_failed")
-                    },
-                }
-                let tail = std.bytes.Bytes.with_capacity(1u64)
-                let read_ok = try {
-                    let _n = std.sys.Fs.read_at(rfd, st.len - 1u64, 1u64, mut tail)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                let _closed = try {
-                    std.sys.Fs.close(move rfd)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if !read_ok {
-                    std.sys.Fs.Lock.release(move lock)
-                    return .Failed("ledger_read_failed")
-                }
-                let tv = tail.view_of()
-                if tv.len > 0u64 && tv[tv.len - 1u64] != 10u8 {
-                    need_leading_nl = true
-                }
-            }
-        },
-        .Err(err) => {
-            if err.kind != .NotFound {
-                std.sys.Fs.Lock.release(move lock)
-                return .Failed("ledger_stat_failed")
-            }
-        },
-    }
-
-    let rec = std.bytes.Bytes.with_capacity(line_str.len() + 2u64)
-    if need_leading_nl {
-        rec.push_byte(10u8)
-    }
-    rec.push_str(line_str)
-
     let wfd = try {
-        std.sys.Fs.open(ledger_path, .Append)?
+        std.sys.Fs.open(ledger_path, .ReadWriteCreateNoFollow)?
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Fs.Lock.release(move lock)
-            return .Failed("ledger_open_append_failed")
+            return .Failed("ledger_open_failed")
         },
     }
     let wrote = try {
-        std.sys.Fs.write_all(wfd, rec.view_of())?
+        let offset = ledger_repair_tail(wfd)?
+        ledger_write_at_all(wfd, offset, rec.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -1077,7 +1097,9 @@ priv fn tool_smartscripts_run(repo_root: str, args: std.SecureMap<str, std.json.
     out.push_str(",\"store_present\":")
     push_bool(mut out, store_present)
     out.push_str(",\"validated\":")
-    push_bool(mut out, true)
+    push_bool(mut out, store_present)
+    out.push_str(",\"dry_run\":")
+    push_bool(mut out, mode == "dry_run")
     out.push_str(",\"scripts\":[")
     for i in 0u64..scripts.len() {
         if i > 0u64 {
@@ -1092,7 +1114,8 @@ priv fn tool_smartscripts_run(repo_root: str, args: std.SecureMap<str, std.json.
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"scripts\":[]}" }
+    let is_effective = store_present && mode != "dry_run"
+    ToolCallOutcome { ok: true, effective: is_effective, payload_json: out.to_str() ?? "{\"ok\":true,\"scripts\":[]}" }
 }
 
 priv fn comms_hex_nibble_lower(n: u8) -> u8 {
@@ -1106,9 +1129,10 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     }
     let priority = secure_get_str(args, "priority", "NORMAL")
     let sender = secure_get_str(args, "sender", "mcp")
-    let recipient = secure_get_str(args, "recipient", "")
+    let recipient = secure_get_str(args, "recipient", "").trim()
     let safe_topic = sanitize_filename_token(topic, "msg")
     let safe_sender = sanitize_filename_token(sender, "mcp")
+    let safe_recip = if !recipient.is_empty() { sanitize_filename_token(recipient, "recipient") } else { "" }
 
     let now_ns = std.sys.Clock.wall().ns
     let epoch_sec = now_ns / 1_000_000_000
@@ -1134,8 +1158,9 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
         std.sys.IoError { .. } => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"inbox_mkdir_failed\"}" },
     }
 
+    let fname_prefix = if !safe_recip.is_empty() { safe_recip.clone() } else { safe_topic.clone() }
     let fname_buf = std.bytes.Bytes.new()
-    fname_buf.push_str(safe_topic)
+    fname_buf.push_str(fname_prefix)
     fname_buf.push_byte(95u8)
     push_i64(mut fname_buf, epoch_ms)
     fname_buf.push_byte(95u8)
@@ -1164,6 +1189,8 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     push_i64(mut env, epoch_sec)
     env.push_str(",\"id\":")
     push_json_str(mut env, id)
+    env.push_str(",\"idempotency_key\":")
+    push_json_str(mut env, id)
     env.push_byte(125u8)
 
     let env_text = env.to_str() ?? "{}"
@@ -1171,6 +1198,32 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
         std.sys.Fs.write_atomic(target_path, std.bytes.of_str(env_text).view_of())?
     } catch {
         std.sys.IoError { .. } => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"spool_write_failed\"}" },
+    }
+
+    // When addressed to a specific recipient, also append a native bus_comms JSONL record
+    // into .ops/bus_inbox/<safe_recipient>.jsonl so both hooks and bus_comms/directory drainers receive it.
+    if !safe_recip.is_empty() {
+        let jsonl_path = canonicalize_path_lex(std.path.join(inbox_dir, "${safe_recip}.jsonl"))
+        let existing_jsonl = read_file_text_opt(jsonl_path) ?? ""
+        let jbuf = std.bytes.Bytes.with_capacity(existing_jsonl.len() + env_text.len() + 192u64)
+        if !existing_jsonl.is_empty() {
+            jbuf.push_str(existing_jsonl)
+            if existing_jsonl.byte(existing_jsonl.len() - 1u64) != 10u8 {
+                jbuf.push_byte(10u8)
+            }
+        }
+        jbuf.push_str("{\"recipient_key\":")
+        push_json_str(mut jbuf, recipient)
+        jbuf.push_str(",\"idempotency_key\":")
+        push_json_str(mut jbuf, id)
+        jbuf.push_str(",\"reason\":\"mcp_bus_send\",\"spooled_at_utc\":\"$epoch_ms\",\"envelope\":")
+        jbuf.push_str(env_text)
+        jbuf.push_str("}\n")
+        try {
+            std.sys.Fs.write_atomic(jsonl_path, jbuf.view_of())?
+        } catch {
+            std.sys.IoError { .. } => return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"spool_jsonl_write_failed\"}" },
+        }
     }
 
     let out = std.bytes.Bytes.new()
@@ -1215,7 +1268,7 @@ priv fn tool_federation_status(repo_root: str, args: std.SecureMap<str, std.json
         }
         let payload = build_publish_preview_json(repo_root, PublishPreviewRequest { peer: move peer, content: move content, source_path: move source_path })
         let allowed = payload.contains("\"allowed\":true")
-        return ToolCallOutcome { ok: allowed, effective: allowed, payload_json: payload }
+        return ToolCallOutcome { ok: true, effective: allowed, payload_json: payload }
     }
     ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_federation_action\"}" }
 }
@@ -1567,7 +1620,10 @@ pub fn tools_list_json() -> str {
     out.push_str("{\"name\":\"octopus_mesh\",\"description\":\"Unified dispatcher for mesh routing, wire dispatch, quorum, arena eval, polyglot onboarding, and probe status.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"route_task\",\"wire_dispatch\",\"quorum_decide\",\"arena_eval\",\"polyglot_onboard\",\"live_probes\"],\"default\":\"route_task\"},\"files\":{\"type\":\"integer\",\"minimum\":1},\"subsystems\":{\"type\":\"integer\",\"minimum\":1},\"shared_contracts\":{\"type\":\"boolean\"},\"risk_high\":{\"type\":\"boolean\"},\"sniper_max_files\":{\"type\":\"integer\",\"minimum\":1},\"allow_system2_fallback\":{\"type\":\"boolean\"},\"requested_model\":{\"type\":\"string\"},\"level\":{\"type\":\"string\"},\"gear\":{\"type\":\"string\"},\"votes\":{\"type\":\"array\"},\"min_voters\":{\"type\":\"integer\",\"minimum\":1},\"quorum_ratio\":{\"type\":\"number\"},\"require_diverse_models\":{\"type\":\"boolean\"},\"byzantine_fault_tolerance\":{\"type\":\"boolean\"}}}},")
     out.push_str("{\"name\":\"astra_sniper\",\"description\":\"Read-only fail-closed status check for peer sniper and codex reviewer opt-in flags.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"status\",\"dry_run\"],\"default\":\"status\"}}}},")
     out.push_str("{\"name\":\"epistemic_tablets\",\"description\":\"Read active arrival tablets from .ops/epistemic_tablets/ (fallback .ops/tablets/).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20}}}},")
-    out.push_str("{\"name\":\"reopen_radar\",\"description\":\"Scan .ops/graveyard.jsonl and .ops/reopen_radar.json for recurring scar and reopen signals.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}}")
+    out.push_str("{\"name\":\"reopen_radar\",\"description\":\"Scan .ops/graveyard.jsonl and .ops/reopen_radar.json for recurring scar and reopen signals.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
+    out.push_str("{\"name\":\"fractalpus_smartscripts_run\",\"description\":\"Compatibility alias for fractalpus_smartscript_run (read-only SmartScripts inspection and dry-run validation).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"skill_id\":{\"type\":\"string\",\"default\":\"\"},\"mode\":{\"type\":\"string\",\"enum\":[\"status\",\"dry_run\"],\"default\":\"status\"},\"store_dir\":{\"type\":\"string\",\"default\":\".ops/smartscripts\"}}}},")
+    out.push_str("{\"name\":\"fractalpus_comms_send\",\"description\":\"Compatibility alias for bus_send (atomically spool a typed push-comms envelope into .ops/bus_inbox).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"default\":\"NORMAL\"},\"sender\":{\"type\":\"string\",\"default\":\"mcp\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"payload\":{}},\"required\":[\"topic\"]}},")
+    out.push_str("{\"name\":\"fractalpus_federation_status\",\"description\":\"Compatibility alias for federation_status (inspect, grant, decline, or preview cross-repo federation sharing consent).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"grant\",\"decline\",\"publish_preview\"],\"default\":\"status\"},\"peers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_read\":{\"type\":\"boolean\",\"default\":true},\"allow_publish\":{\"type\":\"boolean\",\"default\":true},\"peer\":{\"type\":\"string\",\"default\":\"\"},\"content\":{\"type\":\"string\",\"default\":\"\"},\"source_path\":{\"type\":\"string\",\"default\":\"\"}}}}")
     out.push_str("]}")
     out.to_str() ?? "{\"tools\":[]}"
 }

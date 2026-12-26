@@ -85,6 +85,7 @@ test "cartograph detects unfamiliar rust repo with exact crate module fan in" {
 
         let tablet = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
         assert tablet.schema_version == C5_TABLET_SCHEMA_VERSION
+        assert tablet.schema_version == "c5.arrival_tablet.v2"
         assert tablet.analysis_mode == "heuristic_surface"
         assert tablet.repo_label == "unfamiliar_rust"
         assert tablet.files_scanned == 3u64
@@ -199,6 +200,9 @@ test "cartograph handles python ts go blood cpp godot scoped cmds and exclusions
         assert cart_test_has_entrypoint(ct.entrypoints, "src/main.cpp")
         assert cart_test_has_cmd(ct.build_commands, ".", ["cmake", "-S", ".", "-B", "build"])
         assert cart_test_has_cmd(ct.build_commands, ".", ["cmake", "--build", "build"])
+        assert ct.build_commands.len() >= 2u64
+        assert ct.build_commands[0u64].argv[1u64] == "-S"
+        assert ct.build_commands[1u64].argv[1u64] == "--build"
         assert cart_test_has_cmd(ct.test_commands, ".", ["ctest", "--test-dir", "build"])
 
         // Restored Go assertions
@@ -379,6 +383,7 @@ test "budget matrix and exact stdout equals out file" {
             assert parsed.is_object()
             let v_schema = std.json.Value.get(parsed, "schema_version") catch { _ => { assert false; return } }
             assert v_schema.as_str() == .Some(C5_TABLET_SCHEMA_VERSION)
+            assert v_schema.as_str() == .Some("c5.arrival_tablet.v2")
         }
 
         // Accepted MD budgets: 48, 4095, 4096
@@ -442,6 +447,42 @@ test "exceeding 32 subdirs preserves incomplete_scan in compact json and md fall
         write_file_in("/conf_rank_repo/rs_sub", "Cargo.toml", "[package]\nname = \"sub\"\n")?
         let crt = cartograph_directory(conf_root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
         match crt.recommended_verify_cmd {
+            .Some(rec) => {
+                assert rec.cwd == "rs_sub"
+                assert rec.confidence == "high"
+                assert rec.argv[0u64] == "cargo"
+            },
+            .None => assert false,
+        }
+
+        // P2 #5 regression: lookalike `[tool.pytestish]` & `[tool.ruffian]` must NOT get high
+        // confidence; genuine child Cargo (`high`) must win over root lookalike (`low`).
+        let look_root = "/lookalike_toml_repo"
+        write_file_in(look_root, "pyproject.toml", "[tool.pytestish]\nfoo = 1\n[tool.ruffian]\nbar = 2\n")?
+        write_file_in("/lookalike_toml_repo/rs_sub", "Cargo.toml", "[package]\nname = \"sub\"\n")?
+        let lrt = cartograph_directory(look_root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        let saw_low_pytest = false
+        let saw_high_cargo = false
+        for ti in 0u64..lrt.test_commands.len() {
+            let tc: view CommandSpec = lrt.test_commands[ti]
+            if tc.cwd == "." && tc.argv.len() == 1u64 && tc.argv[0u64] == "pytest" {
+                assert tc.confidence == "low"
+                saw_low_pytest = true
+            }
+            if tc.cwd == "rs_sub" && tc.argv.len() == 2u64 && tc.argv[0u64] == "cargo" {
+                assert tc.confidence == "high"
+                saw_high_cargo = true
+            }
+        }
+        assert saw_low_pytest
+        assert saw_high_cargo
+        for bi in 0u64..lrt.build_commands.len() {
+            let bc: view CommandSpec = lrt.build_commands[bi]
+            if bc.cwd == "." && bc.argv.len() >= 1u64 && bc.argv[0u64] == "ruff" {
+                assert bc.confidence == "low"
+            }
+        }
+        match lrt.recommended_verify_cmd {
             .Some(rec) => {
                 assert rec.cwd == "rs_sub"
                 assert rec.confidence == "high"
@@ -538,9 +579,16 @@ test "excludes sensitive paths and redacts caller metadata in both tablets" {
         assert j.contains("start_app")
         assert m.contains("start_app")
 
-        // Caller-provided sensitive metadata must ALSO be redacted at serialization time!
+        // Caller-provided sensitive metadata must ALSO be redacted at serialization time,
+        // and invalid/unsafe CommandSpec cwds (`CANARY_TOKEN`, `C:`, `C:\outside`, `a/b`)
+        // must be DROPPED completely; non-final `.env.example` dirs (`pkg/.env.example/main.py`)
+        // must be rejected/redacted!
         tablet.repo_label = "my_api_key_repo"
         tablet.safety_landmarks.push("CANARY_TOKEN/leak.yml")
+        tablet.safety_landmarks.push("pkg/.env.example/main.py")
+        tablet.build_commands.push(CommandSpec { cwd: "C:", argv: ["cargo", "check"], confidence: "high" })
+        tablet.build_commands.push(CommandSpec { cwd: "C:\\outside", argv: ["cargo", "check"], confidence: "high" })
+        tablet.build_commands.push(CommandSpec { cwd: "a/b", argv: ["cargo", "check"], confidence: "high" })
         tablet.recommended_verify_cmd = .Some(CommandSpec {
             cwd: "CANARY_TOKEN",
             argv: ["pytest"],
@@ -550,9 +598,16 @@ test "excludes sensitive paths and redacts caller metadata in both tablets" {
         let m_caller = render_tablet_markdown(tablet, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
         assert !j_caller.contains("my_api_key_repo")
         assert !j_caller.contains("CANARY_TOKEN")
+        assert !j_caller.contains("pkg/.env.example/main.py")
+        assert !j_caller.contains("\"cwd\":\"C:\"")
+        assert !j_caller.contains("outside")
+        assert !j_caller.contains("\"cwd\":\"a/b\"")
+        assert j_caller.contains("\"recommended_verify_cmd\":null")
         assert j_caller.contains("[redacted]")
         assert !m_caller.contains("my_api_key_repo")
         assert !m_caller.contains("CANARY_TOKEN")
+        assert !m_caller.contains("pkg/.env.example/main.py")
+        assert !m_caller.contains("C:\\outside")
         assert m_caller.contains("\\[redacted\\]")
     }
 }
@@ -675,5 +730,99 @@ test "rejects adversarial paths cli flag spoofing and broken pipe" {
         let root = "/bp_repo"
         write_file_in(root, "main.blood", "namespace bp_demo\npub fn main() -> u8 { 0u8 }\n")?
         assert run_cli_args(["cartograph", root, "--json"]) == 1u8
+    }
+}
+
+// ============================================================================
+// 11. Pass-4 behavioral regressions: true atomic rename failure, inaccessible
+//     `.ops`, symlinked Cargo.toml nofollow, and 64 x 512-KiB exact-fit budget
+// ============================================================================
+
+priv layer FailAtomicRename(target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to == target {
+            fail std.sys.io_of(std.os.EACCES, to)
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if to.to_str_lossy() == target {
+            fail std.sys.io_of(std.os.EACCES, target)
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+priv layer FailOpsList(blocked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == blocked {
+            fail std.sys.io_of(std.os.EACCES, dir)
+        }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "true atomic replacement failure preserves sentinel and inaccessible ops flags incomplete" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        // (a) True atomic replacement failure against an existing sentinel with valid input!
+        std.sys.Fs.make_dir_all("/atomic_out")?
+        let sentinel = "{\"sentinel\":\"preserved_on_rename_fail\"}"
+        let out_file = "/atomic_out/existing.json"
+        std.sys.Fs.write_atomic(out_file, std.bytes.of_str(sentinel).view_of())?
+        write_file_in("/valid_src_repo", "main.py", "def main():\n    return 1\n")?
+
+        let rc_fail = provide { FailAtomicRename(out_file) } {
+            run_cli_args(["cartograph", "/valid_src_repo", "--json", "--out", out_file.clone()])
+        }
+        assert rc_fail == 1u8
+        let after_bytes = std.sys.Fs.read_text(out_file)?
+        assert after_bytes == sentinel
+
+        // (b) Inaccessible `.ops` directory sets incomplete_scan and fabricates zero landmarks!
+        write_file_in("/inacc_ops_repo", "main.py", "def main():\n    return 1\n")?
+        write_file_in("/inacc_ops_repo/.ops", "MISSION.json", "{\"status\":\"active\"}\n")?
+        write_file_in("/inacc_ops_repo/.ops", "fractalpus.json", "{}\n")?
+        let ops_tab = provide { FailOpsList("/inacc_ops_repo/.ops") } {
+            cartograph_directory("/inacc_ops_repo", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        }
+        assert ops_tab.incomplete_scan
+        assert !cart_test_contains_str(ops_tab.safety_landmarks, ".ops/MISSION.json")
+        assert !cart_test_contains_str(ops_tab.safety_landmarks, ".ops/fractalpus.json")
+
+        // (c) Symlinked or invalid Cargo.toml must NOT emit Cargo commands!
+        write_file_in("/outside_target", "Cargo.toml", "[package]\nname = \"escaped\"\n")?
+        std.sys.Fs.make_dir_all("/symlink_cargo_repo")?
+        std.sys.Fs.symlink("/outside_target/Cargo.toml", "/symlink_cargo_repo/Cargo.toml")?
+        let sym_tab = cartograph_directory("/symlink_cargo_repo", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert sym_tab.build_commands.is_empty()
+        assert sym_tab.test_commands.is_empty()
+    }
+}
+
+test "exact 64x512KiB aggregate budget fits cleanly and 65th file flags incomplete" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let root = "/exact_32mib_repo"
+        let chunk = std.bytes.Bytes.with_capacity(524288u64)
+        chunk.push_str("def f():\n    return 1\n")
+        while chunk.len() < 524288u64 {
+            chunk.push_byte(35u8)
+        }
+        let body = chunk.to_str() ?? ""
+        assert body.len() == 524288u64
+
+        for i in 0u64..64u64 {
+            write_file_in(root, "mod_${i}.py", body)?
+        }
+        let fit_tab = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert fit_tab.files_scanned == 64u64
+        assert !fit_tab.incomplete_scan
+
+        // Adding a 65th file crosses CART_MAX_TOTAL_INPUT_BYTES (32 MiB) -> incomplete_scan = true!
+        write_file_in(root, "mod_64.py", "def extra():\n    return 2\n")?
+        let over_tab = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert over_tab.files_scanned == 64u64
+        assert over_tab.incomplete_scan
     }
 }

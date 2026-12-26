@@ -104,7 +104,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x10 (50-pair) with `mutation_
 - **Rev 40 QualityMaxx Model Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=1`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
+- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
 - **`v3.9.1` Highlights (`CHANGELOG.md`):** **Dogfood Self-Heal & Live Crucible Hardening (`PR #2291` / `#2283`, `2f569d5`):** Waiting-parent Heartbeat fix, mid-session urgent inbox… · **Flagship Docs Elegance & 0-Drift Parity (`PR #2304` / `#2286`, `#2287`, `#2288`, `697b725`):** Flagship `README.md`, refreshed… · **Installed-Wheel `_plugin_root` Scripts Resolution:** Updated `fractalpus/bus_cells/_deps.py`, `fractalpus/vitals/common.py`…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->

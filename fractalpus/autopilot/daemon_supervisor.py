@@ -52,6 +52,64 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "cerebellum": 120.0,
 }
 
+WIN32_CREATE_BREAKAWAY_FROM_JOB: int = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
+WIN32_DETACHED_PROCESS: int = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+WIN32_CREATE_NEW_PROCESS_GROUP: int = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+
+
+def _spawn_background_daemon(
+    cmd: Sequence[str],
+    *,
+    cwd: Path | str,
+    stderr_fh: Any,
+    platform: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Spawn the background daemon process with Win32 Job breakaway + graceful fallback."""
+    target_platform = platform if platform is not None else sys.platform
+    base_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": stderr_fh,
+    }
+    if target_platform == "win32":
+        primary_flags = (
+            WIN32_CREATE_BREAKAWAY_FROM_JOB
+            | WIN32_DETACHED_PROCESS
+            | WIN32_CREATE_NEW_PROCESS_GROUP
+        )
+        fallback_flags = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP
+        try:
+            proc = subprocess.Popen(cmd, **base_kwargs, creationflags=primary_flags)
+            telemetry: dict[str, Any] = {
+                "breakaway_requested": True,
+                "breakaway_applied": True,
+                "breakaway_fallback_used": False,
+                "breakaway_fallback_reason": None,
+                "creationflags": primary_flags,
+            }
+            return proc, telemetry
+        except OSError as exc:
+            proc = subprocess.Popen(cmd, **base_kwargs, creationflags=fallback_flags)
+            telemetry = {
+                "breakaway_requested": True,
+                "breakaway_applied": False,
+                "breakaway_fallback_used": True,
+                "breakaway_fallback_reason": f"{type(exc).__name__}: {exc}",
+                "creationflags": fallback_flags,
+            }
+            return proc, telemetry
+
+    proc = subprocess.Popen(cmd, **base_kwargs, start_new_session=True)
+    telemetry = {
+        "breakaway_requested": False,
+        "breakaway_applied": False,
+        "breakaway_fallback_used": False,
+        "breakaway_fallback_reason": None,
+        "creationflags": 0,
+    }
+    return proc, telemetry
+
 
 def _now_ts() -> float:
     return time.time()
@@ -748,22 +806,12 @@ class AutopilotDaemonSupervisor:
             log_path = self.repo_dir / ".ops" / "autopilot_daemon.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             stderr_fh = log_path.open("a", encoding="utf-8")
-            popen_kwargs: dict[str, Any] = {
-                "cwd": str(self.repo_dir),
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.DEVNULL,
-                "stderr": stderr_fh,
-            }
-            if os.name == "nt":
-                creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-                    subprocess, "DETACHED_PROCESS", 0
-                )
-                popen_kwargs["creationflags"] = creationflags
-            else:
-                popen_kwargs["start_new_session"] = True
-
             try:
-                proc = subprocess.Popen(cmd, **popen_kwargs)
+                proc, spawn_telemetry = _spawn_background_daemon(
+                    cmd,
+                    cwd=self.repo_dir,
+                    stderr_fh=stderr_fh,
+                )
             finally:
                 stderr_fh.close()
             deadline = time.monotonic() + 2.0
@@ -785,6 +833,11 @@ class AutopilotDaemonSupervisor:
                 "log_path": str(log_path),
                 "active_subsystems": list(self.active_subsystems),
                 "shifts_dir": str(self.shifts_dir),
+                "breakaway_requested": spawn_telemetry["breakaway_requested"],
+                "breakaway_applied": spawn_telemetry["breakaway_applied"],
+                "breakaway_fallback_used": spawn_telemetry["breakaway_fallback_used"],
+                "breakaway_fallback_reason": spawn_telemetry["breakaway_fallback_reason"],
+                "creationflags": spawn_telemetry["creationflags"],
             }
 
         lock = self.acquire_pid_lock()
@@ -948,5 +1001,8 @@ __all__ = [
     "PIDLockInfo",
     "SUBSYSTEM_NAMES",
     "SubsystemReceipt",
+    "WIN32_CREATE_BREAKAWAY_FROM_JOB",
+    "WIN32_CREATE_NEW_PROCESS_GROUP",
+    "WIN32_DETACHED_PROCESS",
     "is_pid_alive",
 ]

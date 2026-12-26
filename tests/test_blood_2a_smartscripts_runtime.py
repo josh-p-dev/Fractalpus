@@ -313,6 +313,12 @@ def test_zero_unsafe_or_std_map_in_smartscripts_sources() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _isolated_db(default: Path) -> Path:
+    """Allow a serial worker to supply its own disposable Blood store."""
+    override = os.environ.get("FRACTALPUS_BLOOD_TEST_DB")
+    return Path(override).resolve() if override else default
+
+
 @pytest.fixture(scope="module")
 def built_cli(tmp_path_factory: pytest.TempPathFactory) -> BuiltCli:
     blood_bin = _discover_blood_bin()
@@ -320,7 +326,7 @@ def built_cli(tmp_path_factory: pytest.TempPathFactory) -> BuiltCli:
         pytest.skip("Blood compiler binary not found (set BLOOD_BIN or install blood)")
 
     build_dir = tmp_path_factory.mktemp("blood_2a_smartscripts_build")
-    tmp_db = build_dir / "smartscripts_runtime.db"
+    tmp_db = _isolated_db(build_dir / "smartscripts_runtime.db")
     exe_name = "fractalpus-smartscripts.exe" if os.name == "nt" else "fractalpus-smartscripts"
     exe_path = build_dir / exe_name
 
@@ -363,10 +369,17 @@ def test_live_blood_check_lint_and_test(pkg_dir: Path, tmp_path: Path) -> None:
     if blood_bin is None:
         pytest.skip("Blood compiler binary not found (set BLOOD_BIN or install blood)")
 
-    tmp_db = tmp_path / f"{pkg_dir.name}_cache.db"
+    tmp_db = _isolated_db(tmp_path / f"{pkg_dir.name}_cache.db")
+    # An explicit DB stays bound to its first checkout. The proof package
+    # is outside workspace.blood, so load it and check that exact snapshot.
+    separate = pkg_dir == VERIFY_PROOFS_DIR and bool(os.getenv("FRACTALPUS_BLOOD_TEST_DB"))
+    flags = ["--db", str(tmp_db)]
     try:
+        if separate:
+            subprocess.run([str(blood_bin), "load", ".", *flags], cwd=pkg_dir, check=True, timeout=180)
+            flags.append("--frozen")
         check_res = subprocess.run(
-            [str(blood_bin), "check", "--db", str(tmp_db)],
+            [str(blood_bin), "check", *flags],
             cwd=str(pkg_dir),
             capture_output=True,
             text=True,
@@ -378,7 +391,7 @@ def test_live_blood_check_lint_and_test(pkg_dir: Path, tmp_path: Path) -> None:
         )
 
         lint_res = subprocess.run(
-            [str(blood_bin), "lint", "--db", str(tmp_db)],
+            [str(blood_bin), "lint", *flags],
             cwd=str(pkg_dir),
             capture_output=True,
             text=True,
@@ -393,7 +406,7 @@ def test_live_blood_check_lint_and_test(pkg_dir: Path, tmp_path: Path) -> None:
         )
 
         test_res = subprocess.run(
-            [str(blood_bin), "test", "--db", str(tmp_db)],
+            [str(blood_bin), "test", *flags],
             cwd=str(pkg_dir),
             capture_output=True,
             text=True,
@@ -411,6 +424,11 @@ def test_live_blood_check_lint_and_test(pkg_dir: Path, tmp_path: Path) -> None:
             f"Expected passed >= 1 in {pkg_dir.name}:\n{test_combined}"
         )
     finally:
+        if separate:
+            subprocess.run(
+                [str(blood_bin), "load", ".", "--db", str(tmp_db)],
+                cwd=SMARTSCRIPTS_DIR, check=True, timeout=180,
+            )
         subprocess.run(
             [str(blood_bin), "cache", "prune", "--db", str(tmp_db)],
             cwd=str(pkg_dir),
@@ -427,10 +445,12 @@ def test_live_neg_compile_test_fails(tmp_path: Path) -> None:
         pytest.skip("Blood compiler binary not found (set BLOOD_BIN or install blood)")
 
     assert NEG_COMPILE_DIR.is_dir(), f"Missing {NEG_COMPILE_DIR}"
-    tmp_db = tmp_path / "neg_compile_cache.db"
+    tmp_db = _isolated_db(tmp_path / "neg_compile_cache.db")
     try:
+        # Checked load explicitly targets this standalone package even
+        # when the worker DB already contains the main workspace.
         res = subprocess.run(
-            [str(blood_bin), "check", "--db", str(tmp_db)],
+            [str(blood_bin), "load", ".", "--db", str(tmp_db)],
             cwd=str(NEG_COMPILE_DIR),
             capture_output=True,
             text=True,
@@ -440,6 +460,8 @@ def test_live_neg_compile_test_fails(tmp_path: Path) -> None:
             f"Expected neg_compile_test to fail compilation, but rc=0!\n"
             f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         )
+        diagnostics = res.stdout + res.stderr
+        assert "std.Unsafe" in diagnostics and "std.sys.Net" in diagnostics, diagnostics
     finally:
         subprocess.run(
             [str(blood_bin), "cache", "prune", "--db", str(tmp_db)],
@@ -495,6 +517,11 @@ def test_cli_run_preserves_run_id_str_and_writes_ledger(
     assert inputs["run_id"] == "51884702668", f"Unexpected run_id: {inputs['run_id']!r}"
     for key in ("latency_us", "tokens_saved", "invoked", "executed", "effective"):
         assert key in data, f"Missing {key!r} in run JSON: {data}"
+    assert data["invoked"] == 1, f"Expected invoked==1 on dry-run: {data}"
+    assert data["executed"] == 0, f"Expected executed==0 on dry-run: {data}"
+    assert data["effective"] == 0, f"Expected effective==0 on dry-run: {data}"
+    assert data["tokens_saved"] == 0, f"Expected tokens_saved==0 on dry-run: {data}"
+    assert data["steps_executed"] == 0, f"Expected steps_executed==0 on dry-run: {data}"
 
     assert ledger_path.is_file(), f"Expected ledger file at {ledger_path}"
     ledger_res = subprocess.run(
@@ -514,11 +541,253 @@ def test_cli_run_preserves_run_id_str_and_writes_ledger(
         f"STDOUT:\n{ledger_res.stdout}\nSTDERR:\n{ledger_res.stderr}"
     )
     summary = _parse_json_stdout(ledger_res, "ledger summary")
-    assert summary["invoked"] > 0, f"Expected invoked > 0: {summary}"
-    assert summary["executed"] > 0, f"Expected executed > 0: {summary}"
-    assert summary["effective"] > 0, f"Expected effective > 0: {summary}"
+    assert summary["invoked"] == 1, f"Expected invoked == 1 on dry-run: {summary}"
+    assert summary["executed"] == 0, f"Expected executed == 0 on dry-run: {summary}"
+    assert summary["effective"] == 0, f"Expected effective == 0 on dry-run: {summary}"
     assert "total_ms" in summary, f"Missing total_ms: {summary}"
-    assert "total_tokens_saved" in summary, f"Missing total_tokens_saved: {summary}"
+    assert summary["total_tokens_saved"] == 0, (
+        f"Expected total_tokens_saved == 0 on dry-run: {summary}"
+    )
+
+
+@pytest.mark.parametrize("failure", ["optional-unexpected-zero", "required-missing-file"])
+def test_cli_failed_run_discards_prior_savings(
+    built_cli: BuiltCli, tmp_path: Path, failure: str
+) -> None:
+    target = tmp_path / "status.txt"
+    target.write_text("healthy", encoding="utf-8")
+    read = {"action": target.as_posix(), "step_kind": "fs_read", "avg_tokens_used": 320}
+    if failure == "optional-unexpected-zero":
+        failed_step = {
+            "action": "hostname.exe" if os.name == "nt" else "true",
+            "expected_exit_code": 1,
+            "optional": True,
+        }
+    else:
+        failed_step = {**read, "action": (tmp_path / "missing.txt").as_posix()}
+    manifest = {
+        "skill_id": "failed-run",
+        "workflow_name": "Failed run",
+        "steps": [read, failed_step],
+    }
+    path = tmp_path / "failed.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    ledger = tmp_path / "ledger.jsonl"
+    result = subprocess.run(
+        [str(built_cli.exe_path), "run", "--manifest", str(path), "--ledger", str(ledger)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    receipt = _parse_json_stdout(result, failure)
+    assert result.returncode == 1, receipt
+    assert receipt["ok"] is False
+    assert receipt["effective"] == receipt["tokens_saved"] == 0
+    if failure == "optional-unexpected-zero":
+        assert receipt["steps_executed"] == 2
+        assert receipt["exit_code"] != 0
+        rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+        assert [row["event"] for row in rows] == ["invoked", "executed"]
+        assert rows[-1]["exit_code"] == receipt["exit_code"]
+        assert all(row["tokens_saved"] == 0 for row in rows)
+    else:
+        assert receipt["error"] == "step_failed"
+        assert "missing.txt" in receipt["message"]
+        assert not ledger.exists()
+
+
+def test_cli_run_live_fs_read_step_records_effective_and_tokens_saved(
+    built_cli: BuiltCli, tmp_path: Path
+) -> None:
+    target_file = tmp_path / "health.txt"
+    target_file.write_text("status=healthy\n", encoding="utf-8")
+    manifest = {
+        "skill_id": "live-fs-read-check",
+        "workflow_name": "Live FS Read Check",
+        "enabled": True,
+        "degraded": False,
+        "consecutive_failures": 0,
+        "deopt_policy": {
+            "degrade_after": 1,
+            "max_consecutive_failures": 3,
+            "rollback_to_previous": True,
+        },
+        "input_schema": [
+            {
+                "name": "target_path",
+                "param_type": "str",
+                "required": True,
+            }
+        ],
+        "preconditions": [
+            {
+                "name": "target_non_empty",
+                "field_path": "inputs.target_path",
+                "operator": "non_empty",
+            }
+        ],
+        "steps": [
+            {
+                "step_index": 0,
+                "action": "fs.read_health",
+                "step_kind": "fs_read",
+                "modality": "fs",
+                "expected_exit_code": 0,
+                "optional": False,
+                "avg_tokens_used": 320,
+                "params": {
+                    "path": "{{target_path}}",
+                },
+            }
+        ],
+        "postconditions": [
+            {
+                "name": "has_healthy",
+                "field_path": "steps.0.outputs.stdout",
+                "operator": "contains",
+                "expected": "healthy",
+            }
+        ],
+    }
+    manifest_path = tmp_path / "live_fs_read.manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    ledger_path = tmp_path / "live_ledger.jsonl"
+
+    run_res = subprocess.run(
+        [
+            str(built_cli.exe_path),
+            "run",
+            "--manifest",
+            str(manifest_path),
+            "--input",
+            f"target_path={target_file.as_posix()}",
+            "--ledger",
+            str(ledger_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run_res.returncode == 0, (
+        f"live fs_read run failed (rc={run_res.returncode}):\n"
+        f"STDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
+    )
+    data = _parse_json_stdout(run_res, "live fs_read run")
+    assert data["ok"] is True
+    assert data["dry_run"] is False
+    assert data["steps_executed"] == 1
+    assert data["executed"] == 1
+    assert data["effective"] == 1
+    assert data["tokens_saved"] == 320
+    assert data["latency_us"] > 0
+
+    ledger_res = subprocess.run(
+        [
+            str(built_cli.exe_path),
+            "ledger",
+            "summary",
+            "--path",
+            str(ledger_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert ledger_res.returncode == 0, (
+        f"live ledger summary failed (rc={ledger_res.returncode}):\n"
+        f"STDOUT:\n{ledger_res.stdout}\nSTDERR:\n{ledger_res.stderr}"
+    )
+    summary = _parse_json_stdout(ledger_res, "live ledger summary")
+    assert summary["invoked"] == 1
+    assert summary["executed"] == 1
+    assert summary["effective"] == 1
+    assert summary["total_tokens_saved"] == 320
+
+
+def test_cli_run_empty_steps_null_work_records_zero_effective(
+    built_cli: BuiltCli, tmp_path: Path
+) -> None:
+    manifest = {
+        "skill_id": "empty-steps-null-work",
+        "workflow_name": "Empty Steps Null Work",
+        "enabled": True,
+        "degraded": False,
+        "consecutive_failures": 0,
+        "deopt_policy": {
+            "degrade_after": 1,
+            "max_consecutive_failures": 3,
+            "rollback_to_previous": True,
+        },
+        "input_schema": [
+            {
+                "name": "repo_root",
+                "param_type": "str",
+                "required": True,
+            }
+        ],
+        "preconditions": [],
+        "steps": [],
+        "postconditions": [
+            {
+                "name": "exit_zero",
+                "field_path": "outputs.exit_code",
+                "operator": "equals",
+                "expected": "0",
+            }
+        ],
+    }
+    manifest_path = tmp_path / "empty_steps.manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    ledger_path = tmp_path / "empty_ledger.jsonl"
+
+    run_res = subprocess.run(
+        [
+            str(built_cli.exe_path),
+            "run",
+            "--manifest",
+            str(manifest_path),
+            "--input",
+            "repo_root=.",
+            "--ledger",
+            str(ledger_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run_res.returncode == 0, (
+        f"empty steps run failed (rc={run_res.returncode}):\n"
+        f"STDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
+    )
+    data = _parse_json_stdout(run_res, "empty steps run")
+    assert data["ok"] is True
+    assert data["dry_run"] is False
+    assert data["steps_executed"] == 0
+    assert data["executed"] == 0
+    assert data["effective"] == 0
+    assert data["tokens_saved"] == 0
+
+    ledger_res = subprocess.run(
+        [
+            str(built_cli.exe_path),
+            "ledger",
+            "summary",
+            "--path",
+            str(ledger_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert ledger_res.returncode == 0, (
+        f"empty ledger summary failed (rc={ledger_res.returncode}):\n"
+        f"STDOUT:\n{ledger_res.stdout}\nSTDERR:\n{ledger_res.stderr}"
+    )
+    summary = _parse_json_stdout(ledger_res, "empty ledger summary")
+    assert summary["invoked"] == 1
+    assert summary["executed"] == 0
+    assert summary["effective"] == 0
+    assert summary["total_tokens_saved"] == 0
 
 
 def test_cli_run_rejects_shell_injection_fail_closed(

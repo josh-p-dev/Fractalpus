@@ -707,6 +707,7 @@ class BudgetLedger:
         now_ts: float,
         *,
         allow_expired: bool,
+        allow_missing: bool = True,
     ) -> CommitReceipt | None:
         row = conn.execute(
             """
@@ -718,6 +719,17 @@ class BudgetLedger:
             (reservation_id,),
         ).fetchone()
         if row is None:
+            if allow_missing and actual == _ZERO:
+                return CommitReceipt(
+                    reservation_id=reservation_id,
+                    scope_key="missing",
+                    estimated_usd=0.0,
+                    actual_usd=0.0,
+                    overage_usd=0.0,
+                    refund_usd=0.0,
+                    spent_usd_after=0.0,
+                    window_id="missing",
+                )
             raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
 
         state = row["state"]
@@ -905,6 +917,7 @@ class BudgetLedger:
         *,
         now: float | None = None,
         allow_expired: bool = True,
+        allow_missing: bool = True,
     ) -> list[CommitReceipt]:
         """Atomically commit multiple reservations in a single transaction."""
         actual = _to_decimal("actual_usd", actual_usd)
@@ -926,6 +939,7 @@ class BudgetLedger:
                     actual,
                     now_ts,
                     allow_expired=allow_expired,
+                    allow_missing=allow_missing,
                 )
                 if receipt is None:
                     raise ReservationStateError(
@@ -940,6 +954,8 @@ class BudgetLedger:
         self,
         handles: Sequence[ReservationHandle | str],
         reason: str = "",
+        *,
+        allow_missing: bool = True,
     ) -> int:
         """Roll back all un-committed handles in a single transaction."""
         res_ids = [
@@ -958,6 +974,8 @@ class BudgetLedger:
                     (reservation_id,),
                 ).fetchone()
                 if row is None:
+                    if allow_missing:
+                        continue
                     raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
                 state = row["state"]
                 if state == "COMMITTED":
@@ -988,6 +1006,7 @@ class BudgetLedger:
         *,
         now: float | None = None,
         allow_expired: bool = True,
+        allow_missing: bool = True,
     ) -> CommitReceipt:
         _validate_non_empty_str("reservation_id", reservation_id)
         actual = _to_decimal("actual_usd", actual_usd)
@@ -1001,6 +1020,7 @@ class BudgetLedger:
                 actual,
                 now_ts,
                 allow_expired=allow_expired,
+                allow_missing=allow_missing,
             )
 
         result = self._run_write_txn(_op)
@@ -1039,7 +1059,13 @@ class BudgetLedger:
             allow_expired=True,
         )
 
-    def rollback(self, reservation_id: str, reason: str = "") -> bool:
+    def rollback(
+        self,
+        reservation_id: str,
+        reason: str = "",
+        *,
+        allow_missing: bool = True,
+    ) -> bool:
         _validate_non_empty_str("reservation_id", reservation_id)
 
         def _op(conn: sqlite3.Connection) -> bool:
@@ -1049,6 +1075,8 @@ class BudgetLedger:
                 (reservation_id,),
             ).fetchone()
             if row is None:
+                if allow_missing:
+                    return False
                 raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
             state = row["state"]
             if state == "COMMITTED":
@@ -1058,6 +1086,47 @@ class BudgetLedger:
             if state in ("ROLLED_BACK", "EXPIRED"):
                 return False
 
+            cur = conn.execute(
+                """
+                UPDATE reservations
+                SET state = 'ROLLED_BACK',
+                    rolled_back_at = ?,
+                    rollback_reason = ?
+                WHERE reservation_id = ? AND state = 'RESERVED'
+                """,
+                (now_ts, reason, reservation_id),
+            )
+            return cur.rowcount == 1
+
+        return self._run_write_txn(_op)
+
+    def release_or_expire(self, reservation_id: str, reason: str = "") -> bool:
+        """Idempotently release or expire a reservation without raising on terminal/missing states."""
+        if not isinstance(reservation_id, str) or not reservation_id.strip():
+            return False
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            now_ts = time.time()
+            row = conn.execute(
+                "SELECT state, expires_at FROM reservations WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            state = row["state"]
+            if state in ("COMMITTED", "ROLLED_BACK", "EXPIRED"):
+                return False
+            if float(row["expires_at"]) <= now_ts:
+                cur = conn.execute(
+                    """
+                    UPDATE reservations
+                    SET state = 'EXPIRED',
+                        expired_at = ?
+                    WHERE reservation_id = ? AND state = 'RESERVED'
+                    """,
+                    (now_ts, reservation_id),
+                )
+                return cur.rowcount == 1
             cur = conn.execute(
                 """
                 UPDATE reservations

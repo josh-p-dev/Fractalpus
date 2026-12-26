@@ -201,6 +201,7 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
         fail .Disabled("smartscript '${manifest.skill_id}' is disabled")
     }
 
+    let t0: u64 = std.perf.now_ns()
     let cond_values = new_secure_str_map()?
     let outputs = new_secure_str_map()?
 
@@ -244,12 +245,9 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
             }
         }
 
-        tokens_saved += step.avg_tokens_used
-
         if dry_run {
             let status_key = "step_${step.step_index}_status"
             outputs.insert(move status_key, "dry_run")
-            steps_executed += 1
         } else if step.step_kind == "fs_read" {
             let raw_path = step.params.get_cloned_str("path") ?? step.action.clone()
             let target_path = interpolate_template(raw_path, inputs)?
@@ -258,7 +256,9 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                 if !step.optional {
                     fail .StepFailed("step ${step.step_index} ('${step.action}') missing file '${target_path}'")
                 }
-                exit_code = 1
+                if exit_code == 0 {
+                    exit_code = 1
+                }
             } else {
                 let content = SmartFs.read_file(target_path) catch {
                     e => fail .EffectErr(e),
@@ -267,6 +267,7 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                 outputs.insert(move out_key, content.clone())
                 let cond_out_key = "steps.${step.step_index}.outputs.stdout"
                 cond_values.insert(move cond_out_key, content)
+                tokens_saved += step.avg_tokens_used
             }
             steps_executed += 1
         } else {
@@ -282,7 +283,13 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                 if !step.optional {
                     fail .StepFailed("step ${step.step_index} ('${step.action}') exited with ${step_out.exit_code}, expected ${step.expected_exit_code}")
                 }
-                exit_code = step_out.exit_code
+                // Optional allows continuation. Keep the first failure even
+                // when the unexpected process exit itself was zero.
+                if exit_code == 0 {
+                    exit_code = if step_out.exit_code == 0 { 1 } else { step_out.exit_code }
+                }
+            } else {
+                tokens_saved += step.avg_tokens_used
             }
         }
     }
@@ -300,12 +307,25 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
     }
 
     let degraded_triggered = manifest.degraded || manifest.consecutive_failures >= manifest.deopt_policy.degrade_after
+    let t1: u64 = std.perf.now_ns()
+    let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    let latency_us: u64 = if elapsed_ns == 0u64 {
+        0u64
+    } else if elapsed_ns < 1000u64 {
+        1u64
+    } else {
+        elapsed_ns / 1000u64
+    }
 
+    // A failed run cannot retain partial credit in either ledger or result.
+    if exit_code != 0 {
+        tokens_saved = 0
+    }
     let entry = LedgerEntry {
         skill_id: manifest.skill_id.clone(),
         exit_code: exit_code,
         steps_executed: steps_executed,
-        latency_us: 0,
+        latency_us: latency_us,
         tokens_saved: tokens_saved,
         dry_run: dry_run,
     }
@@ -316,7 +336,7 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
     ExecutionResult {
         exit_code: exit_code,
         steps_executed: steps_executed,
-        latency_us: 0,
+        latency_us: latency_us,
         tokens_saved: tokens_saved,
         dry_run: dry_run,
         degraded_triggered: degraded_triggered,

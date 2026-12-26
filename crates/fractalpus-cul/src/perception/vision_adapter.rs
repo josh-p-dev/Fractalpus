@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -27,6 +27,7 @@ pub const HOSTED_JEV_DEFAULT_BASE_URL: &str = "https://api.typesafe.ai";
 /// Canonical default hosted Jev model slug.
 pub const HOSTED_JEV_DEFAULT_MODEL: &str = "jev-1.16.0";
 
+const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 4096;
 const MAX_DIAGNOSTIC_LEN: usize = 240;
 
@@ -313,8 +314,9 @@ impl Default for VisionBridgeTransport {
 /// the hosted Jev (`jev-1.16.0`) API or a persistent `culd-ipc` endpoint.
 #[derive(Clone)]
 pub struct JevBridgeVisionClient {
-    /// Optional explicit base URL or full endpoint URL. Falls back to `JEV_BASE_URL`
-    /// environment variable, then [`HOSTED_JEV_DEFAULT_BASE_URL`].
+    /// Optional explicit base URL. Falls back to `JEV_BASE_URL` environment
+    /// variable, then [`HOSTED_JEV_DEFAULT_BASE_URL`]. Raw URLs are never
+    /// emitted in `Debug` output; only sanitized endpoint metadata is shown.
     pub base_url: Option<String>,
     /// Hosted Jev model slug (defaults to [`HOSTED_JEV_DEFAULT_MODEL`]).
     pub model: String,
@@ -335,8 +337,11 @@ pub struct JevBridgeVisionClient {
 
 impl fmt::Debug for JevBridgeVisionClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sanitized_endpoint = self.base_url.as_deref().map(|raw| {
+            normalize_hosted_endpoint(raw).unwrap_or_else(|_| "[INVALID_ENDPOINT]".to_string())
+        });
         f.debug_struct("JevBridgeVisionClient")
-            .field("base_url", &self.base_url)
+            .field("endpoint_url", &sanitized_endpoint)
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("kill_switch_file", &self.kill_switch_file)
@@ -514,7 +519,6 @@ impl JevBridgeVisionClient {
             if !cleaned.is_empty() {
                 return Some(cleaned);
             }
-            return None;
         }
         if let Ok(key_file) = std::env::var("JEV_API_KEY_FILE") {
             let path = strip_key_value(&key_file);
@@ -530,24 +534,30 @@ impl JevBridgeVisionClient {
         None
     }
 
-    fn build_hosted_jev_payload(&self, query: &VisionQuery, png_b64: &str) -> Value {
+    fn build_hosted_jev_payload(
+        &self,
+        query: &VisionQuery,
+        png_b64: &str,
+        extra_secrets: &[&str],
+    ) -> Value {
         let task = match query.task {
             VisionTaskKind::Search => "search",
             VisionTaskKind::Localize => "localize",
             VisionTaskKind::Classify => "classify",
         };
+        let scrubbed_prompt = scrub_egress_text(&query.prompt, extra_secrets);
         let questions = match query.task {
             VisionTaskKind::Search | VisionTaskKind::Localize => json!({
                 "target_box": {
                     "type": "box",
-                    "instructions": query.prompt,
+                    "instructions": scrubbed_prompt,
                     "asset": "tile_crop",
                 },
                 "target_present": {
                     "type": "noul",
                     "instructions": format!(
                         "Is the requested target clearly visible in the tile crop: {}?",
-                        query.prompt
+                        scrubbed_prompt
                     ),
                     "asset": "tile_crop",
                 }
@@ -555,7 +565,7 @@ impl JevBridgeVisionClient {
             VisionTaskKind::Classify => json!({
                 "target_present": {
                     "type": "noul",
-                    "instructions": query.prompt,
+                    "instructions": scrubbed_prompt,
                     "asset": "tile_crop",
                 }
             }),
@@ -565,7 +575,7 @@ impl JevBridgeVisionClient {
             "state": {
                 "query_id": query.query_id,
                 "task": task,
-                "prompt": query.prompt,
+                "prompt": scrubbed_prompt,
                 "crop_rect": {
                     "x": query.crop.rect.x,
                     "y": query.crop.rect.y,
@@ -599,7 +609,7 @@ impl JevBridgeVisionClient {
                             output_tokens: Option<u64>| VisionReceipt {
             hosted: true,
             simulated: false,
-            model_id: model_id.or_else(|| Some(self.model.clone())),
+            model_id,
             endpoint_url: endpoint,
             http_status,
             latency_ms: started.elapsed().as_millis() as u64,
@@ -615,7 +625,7 @@ impl JevBridgeVisionClient {
                     query.query_id,
                     "bridge_spawn_failed: subprocess_transport_removed_use_hosted_http",
                 ),
-                make_receipt(None, None, None, 0, None, None),
+                make_receipt(None, Some(self.model.clone()), None, 0, None, None),
             );
         }
 
@@ -627,7 +637,7 @@ impl JevBridgeVisionClient {
                         query.query_id,
                         format!("hosted_jev_invalid_endpoint: {reason}"),
                     ),
-                    make_receipt(None, None, None, 0, None, None),
+                    make_receipt(None, Some(self.model.clone()), None, 0, None, None),
                 );
             }
         };
@@ -637,7 +647,14 @@ impl JevBridgeVisionClient {
             None => {
                 return (
                     Self::unavailable(query.query_id, "missing_jev_api_key"),
-                    make_receipt(Some(endpoint_url), None, None, 0, None, None),
+                    make_receipt(
+                        Some(endpoint_url),
+                        Some(self.model.clone()),
+                        None,
+                        0,
+                        None,
+                        None,
+                    ),
                 );
             }
         };
@@ -651,13 +668,20 @@ impl JevBridgeVisionClient {
             Err(reason) => {
                 return (
                     Self::unavailable(query.query_id, reason),
-                    make_receipt(Some(endpoint_url), None, None, 0, None, None),
+                    make_receipt(
+                        Some(endpoint_url),
+                        Some(self.model.clone()),
+                        None,
+                        0,
+                        None,
+                        None,
+                    ),
                 );
             }
         };
 
         let png_b64 = encode_base64(&png_bytes);
-        let payload = self.build_hosted_jev_payload(query, &png_b64);
+        let payload = self.build_hosted_jev_payload(query, &png_b64, &[&api_key]);
         let body_bytes = match serde_json::to_vec(&payload) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -665,13 +689,21 @@ impl JevBridgeVisionClient {
                     redact_diagnostic(&format!("hosted_jev_serialize_failed: {e}"), &[&api_key]);
                 return (
                     Self::unavailable(query.query_id, msg),
-                    make_receipt(Some(endpoint_url), None, None, 0, None, None),
+                    make_receipt(
+                        Some(endpoint_url),
+                        Some(self.model.clone()),
+                        None,
+                        0,
+                        None,
+                        None,
+                    ),
                 );
             }
         };
 
         let timeout = Duration::from_millis(self.timeout_ms.max(1));
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(timeout)
             .timeout_read(timeout)
             .timeout_write(timeout)
@@ -683,6 +715,21 @@ impl JevBridgeVisionClient {
         let mut attempts: u32 = 0;
 
         while attempts < max_attempts {
+            // Re-check kill switch immediately before every outbound send (including retries).
+            if self.is_kill_switch_active() {
+                return (
+                    Self::unavailable(query.query_id, "kill_switch_active"),
+                    make_receipt(
+                        Some(endpoint_url),
+                        Some(self.model.clone()),
+                        None,
+                        attempts,
+                        None,
+                        None,
+                    ),
+                );
+            }
+
             attempts += 1;
             let resp_result = agent
                 .post(&endpoint_url)
@@ -694,33 +741,69 @@ impl JevBridgeVisionClient {
             match resp_result {
                 Ok(resp) => {
                     let status_code = resp.status();
-                    let raw_body = match read_bounded_body(resp.into_reader(), 16 * 1024 * 1024) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            let reason = redact_diagnostic(
-                                &format!("hosted_jev_read_failed: {e}"),
-                                &[&api_key],
-                            );
-                            return (
-                                Self::unavailable(query.query_id, reason),
-                                make_receipt(
-                                    Some(endpoint_url),
-                                    None,
-                                    Some(status_code),
-                                    attempts,
-                                    None,
-                                    None,
-                                ),
-                            );
-                        }
-                    };
+                    if !(200..300).contains(&status_code) {
+                        let reason = if (300..400).contains(&status_code) {
+                            format!("hosted_jev_redirect_blocked: http_{status_code}")
+                        } else {
+                            format!("hosted_jev_unexpected_status: http_{status_code}")
+                        };
+                        return (
+                            Self::unavailable(query.query_id, reason),
+                            make_receipt(
+                                Some(endpoint_url),
+                                Some(self.model.clone()),
+                                Some(status_code),
+                                attempts,
+                                None,
+                                None,
+                            ),
+                        );
+                    }
+
+                    let raw_body =
+                        match read_bounded_body_exact(resp.into_reader(), MAX_RESPONSE_BODY_BYTES) {
+                            Ok(bytes) => bytes,
+                            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                                return (
+                                    Self::unavailable(
+                                        query.query_id,
+                                        "hosted_jev_response_too_large",
+                                    ),
+                                    make_receipt(
+                                        Some(endpoint_url),
+                                        Some(self.model.clone()),
+                                        Some(status_code),
+                                        attempts,
+                                        None,
+                                        None,
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                let reason = redact_diagnostic(
+                                    &format!("hosted_jev_read_failed: {e}"),
+                                    &[&api_key],
+                                );
+                                return (
+                                    Self::unavailable(query.query_id, reason),
+                                    make_receipt(
+                                        Some(endpoint_url),
+                                        Some(self.model.clone()),
+                                        Some(status_code),
+                                        attempts,
+                                        None,
+                                        None,
+                                    ),
+                                );
+                            }
+                        };
 
                     if raw_body.starts_with(&[0xEF, 0xBB, 0xBF]) {
                         return (
                             Self::unavailable(query.query_id, "hosted_jev_invalid_json_utf8_bom"),
                             make_receipt(
                                 Some(endpoint_url),
-                                None,
+                                Some(self.model.clone()),
                                 Some(status_code),
                                 attempts,
                                 None,
@@ -736,7 +819,7 @@ impl JevBridgeVisionClient {
                                 Self::unavailable(query.query_id, "hosted_jev_invalid_utf8"),
                                 make_receipt(
                                     Some(endpoint_url),
-                                    None,
+                                    Some(self.model.clone()),
                                     Some(status_code),
                                     attempts,
                                     None,
@@ -750,44 +833,90 @@ impl JevBridgeVisionClient {
                         query,
                         body_str,
                         &endpoint_url,
-                        &self.model,
                         status_code,
                         started.elapsed().as_millis() as u64,
                         attempts,
                     );
                 }
                 Err(ureq::Error::Status(code, resp)) => {
-                    let retry_after = parse_retry_after_header(resp.header("Retry-After"));
-                    let err_body = read_bounded_body(resp.into_reader(), MAX_ERROR_BODY_BYTES)
+                    let retry_after_raw = resp.header("Retry-After").map(str::to_string);
+                    let err_body = read_truncated_body(resp.into_reader(), MAX_ERROR_BODY_BYTES)
                         .unwrap_or_default();
-                    let err_snippet =
-                        redact_diagnostic(&String::from_utf8_lossy(&err_body), &[&api_key]);
+                    let safe_err_code = extract_allowlisted_error_code(&err_body);
 
                     if matches!(code, 429 | 529) && attempts < max_attempts {
-                        let backoff = retry_after.unwrap_or_else(|| {
+                        let backoff = if let Some(ref raw_ra) = retry_after_raw {
+                            match parse_retry_after_header(Some(raw_ra)) {
+                                Some(delay) if delay <= timeout => delay,
+                                Some(_) => {
+                                    return (
+                                        Self::unavailable(
+                                            query.query_id,
+                                            format!(
+                                                "hosted_jev_retry_after_exceeds_timeout: http_{code}"
+                                            ),
+                                        ),
+                                        make_receipt(
+                                            Some(endpoint_url),
+                                            Some(self.model.clone()),
+                                            Some(code),
+                                            attempts,
+                                            None,
+                                            None,
+                                        ),
+                                    );
+                                }
+                                None => Duration::from_millis(
+                                    (250u64 << (attempts - 1).min(4)).min(4_000),
+                                ),
+                            }
+                        } else {
                             Duration::from_millis((250u64 << (attempts - 1).min(4)).min(4_000))
-                        });
+                        };
+                        if backoff > timeout {
+                            return (
+                                Self::unavailable(
+                                    query.query_id,
+                                    format!("hosted_jev_retry_after_exceeds_timeout: http_{code}"),
+                                ),
+                                make_receipt(
+                                    Some(endpoint_url),
+                                    Some(self.model.clone()),
+                                    Some(code),
+                                    attempts,
+                                    None,
+                                    None,
+                                ),
+                            );
+                        }
                         if !backoff.is_zero() {
-                            thread::sleep(backoff.min(timeout));
+                            thread::sleep(backoff);
                         }
                         continue;
                     }
 
                     let reason = if code == 401 || code == 403 {
-                        if err_snippet.is_empty() {
-                            format!("hosted_jev_auth_failed: http_{code}")
-                        } else {
-                            format!("hosted_jev_auth_failed: http_{code} | {err_snippet}")
+                        match safe_err_code {
+                            Some(ec) => format!("hosted_jev_auth_failed: http_{code} | code={ec}"),
+                            None => format!("hosted_jev_auth_failed: http_{code}"),
                         }
-                    } else if err_snippet.is_empty() {
-                        format!("hosted_jev_http_error: http_{code}")
                     } else {
-                        format!("hosted_jev_http_error: http_{code} | {err_snippet}")
+                        match safe_err_code {
+                            Some(ec) => format!("hosted_jev_http_error: http_{code} | code={ec}"),
+                            None => format!("hosted_jev_http_error: http_{code}"),
+                        }
                     };
 
                     return (
                         Self::unavailable(query.query_id, reason),
-                        make_receipt(Some(endpoint_url), None, Some(code), attempts, None, None),
+                        make_receipt(
+                            Some(endpoint_url),
+                            Some(self.model.clone()),
+                            Some(code),
+                            attempts,
+                            None,
+                            None,
+                        ),
                     );
                 }
                 Err(ureq::Error::Transport(transport)) => {
@@ -795,20 +924,29 @@ impl JevBridgeVisionClient {
                     if !is_timeout && attempts < max_attempts {
                         let backoff =
                             Duration::from_millis((250u64 << (attempts - 1).min(4)).min(4_000));
-                        thread::sleep(backoff.min(timeout));
-                        continue;
+                        if backoff <= timeout {
+                            thread::sleep(backoff);
+                            continue;
+                        }
                     }
                     let reason = if is_timeout {
                         "hosted_jev_timeout".to_string()
                     } else {
                         redact_diagnostic(
-                            &format!("hosted_jev_transport_error: {transport}"),
+                            &format!("hosted_jev_transport_error: {}", transport.kind()),
                             &[&api_key],
                         )
                     };
                     return (
                         Self::unavailable(query.query_id, reason),
-                        make_receipt(Some(endpoint_url), None, None, attempts, None, None),
+                        make_receipt(
+                            Some(endpoint_url),
+                            Some(self.model.clone()),
+                            None,
+                            attempts,
+                            None,
+                            None,
+                        ),
                     );
                 }
             }
@@ -816,7 +954,14 @@ impl JevBridgeVisionClient {
 
         (
             Self::unavailable(query.query_id, "hosted_jev_retry_exhausted"),
-            make_receipt(Some(endpoint_url), None, None, attempts, None, None),
+            make_receipt(
+                Some(endpoint_url),
+                Some(self.model.clone()),
+                None,
+                attempts,
+                None,
+                None,
+            ),
         )
     }
 
@@ -922,6 +1067,38 @@ fn strip_key_value(raw: &str) -> String {
     raw.trim_start_matches('\u{feff}').trim().to_string()
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let stripped = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if stripped == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = stripped.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn extract_host_from_host_port(host_port: &str) -> Option<&str> {
+    if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        Some(&host_port[..=end])
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                Some(h)
+            }
+            _ => Some(host_port),
+        }
+    }
+}
+
+/// Normalizes a base URL to `scheme://host[:port]/v1/systemone`, stripping any
+/// userinfo, query string, fragment, and arbitrary path segments. Plaintext
+/// `http://` is permitted ONLY for loopback hosts.
 fn normalize_hosted_endpoint(base_url: &str) -> Result<String, String> {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
@@ -938,9 +1115,9 @@ fn normalize_hosted_endpoint(base_url: &str) -> Result<String, String> {
     };
 
     let without_query = rest.split(['?', '#']).next().unwrap_or("");
-    let (authority_raw, path_raw) = match without_query.find('/') {
-        Some(idx) => (&without_query[..idx], &without_query[idx..]),
-        None => (without_query, ""),
+    let authority_raw = match without_query.find('/') {
+        Some(idx) => &without_query[..idx],
+        None => without_query,
     };
     let host_port = match authority_raw.rsplit_once('@') {
         Some((_, hp)) => hp,
@@ -950,18 +1127,32 @@ fn normalize_hosted_endpoint(base_url: &str) -> Result<String, String> {
         return Err("missing_host".into());
     }
 
-    let path_trimmed = path_raw.trim_end_matches('/');
-    let final_path = if path_trimmed.is_empty() {
-        "/v1/systemone".to_string()
-    } else if path_trimmed.ends_with("/v1/systemone") {
-        path_trimmed.to_string()
-    } else {
-        format!("{path_trimmed}/v1/systemone")
-    };
-    Ok(format!("{scheme}://{host_port}{final_path}"))
+    let host = extract_host_from_host_port(host_port).ok_or_else(|| "invalid_host".to_string())?;
+    if host.is_empty() {
+        return Err("missing_host".into());
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err("plaintext_http_non_loopback_forbidden".into());
+    }
+
+    Ok(format!("{scheme}://{host_port}/v1/systemone"))
 }
 
-fn read_bounded_body(mut reader: impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+fn read_bounded_body_exact(mut reader: impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::new();
+    let mut limited = (&mut reader).take(limit);
+    limited.read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "response_body_too_large",
+        ));
+    }
+    Ok(out)
+}
+
+fn read_truncated_body(mut reader: impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut limited = (&mut reader).take(max_bytes as u64);
     limited.read_to_end(&mut out)?;
@@ -972,7 +1163,7 @@ fn parse_retry_after_header(raw: Option<&str>) -> Option<Duration> {
     let s = raw?.trim();
     let secs: f64 = s.parse().ok()?;
     if secs.is_finite() && secs >= 0.0 {
-        Some(Duration::from_secs_f64(secs.min(60.0)))
+        Some(Duration::from_secs_f64(secs.min(86_400.0)))
     } else {
         None
     }
@@ -991,6 +1182,221 @@ fn is_transport_timeout(transport: &ureq::Transport) -> bool {
     }
     let msg = transport.to_string().to_ascii_lowercase();
     msg.contains("timed out") || msg.contains("timeout")
+}
+
+fn is_safe_error_code_ident(s: &str) -> bool {
+    if s.is_empty() || s.len() > 48 {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("sk-")
+        || lower.starts_with("jev_")
+        || lower.starts_with("ts_")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("eyj")
+        || lower.contains("bearer")
+        || lower.contains("secret")
+        || lower.contains("token")
+    {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Extracts ONLY an allowlisted short error code identifier from a JSON error
+/// response body; suppresses arbitrary/free-form error text so structured
+/// secrets (e.g. `{"authorization":"Bearer ...","api_key":"..."}`) can never escape.
+fn extract_allowlisted_error_code(err_body: &[u8]) -> Option<String> {
+    let val = serde_json::from_slice::<Value>(err_body).ok()?;
+    let obj = val.as_object()?;
+    let candidate = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("error_code").and_then(Value::as_str))
+        .or_else(|| {
+            obj.get("error").and_then(|e| {
+                e.as_str().or_else(|| {
+                    e.as_object()
+                        .and_then(|eo| eo.get("code").or_else(|| eo.get("type")))
+                        .and_then(Value::as_str)
+                })
+            })
+        })?;
+    let trimmed = candidate.trim();
+    is_safe_error_code_ident(trimmed).then(|| trimmed.to_string())
+}
+
+/// Scrubs PII, secrets, cookies, JWTs, API keys, emails, and local user paths
+/// from outbound text before sending to hosted Jev (matching
+/// `fractalpus/jev_cells/cache_keys.py:scrub_egress_text`).
+fn scrub_egress_text(raw: &str, extra_secrets: &[&str]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut text = raw.to_string();
+    for secret in extra_secrets {
+        let s = secret.trim();
+        if !s.is_empty() {
+            text = text.replace(s, "[REDACTED]");
+        }
+    }
+
+    if let Ok(userprofile) = std::env::var("USERPROFILE") {
+        let up = userprofile.trim();
+        if !up.is_empty() {
+            text = text.replace(up, "<USERPROFILE>");
+            text = text.replace(&up.replace('\\', "/"), "<USERPROFILE>");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = home.trim();
+        if !h.is_empty() {
+            text = text.replace(h, "<USERPROFILE>");
+            text = text.replace(&h.replace('\\', "/"), "<USERPROFILE>");
+        }
+    }
+
+    // Line-level Authorization / Cookie header scrubbing.
+    let mut line_scrubbed = Vec::new();
+    for line in text.split('\n') {
+        let lower = line.to_ascii_lowercase();
+        if lower.trim_start().starts_with("authorization:") {
+            line_scrubbed.push("[REDACTED AUTH HEADER]".to_string());
+        } else if lower.trim_start().starts_with("cookie:")
+            || lower.trim_start().starts_with("set-cookie:")
+        {
+            line_scrubbed.push("[REDACTED_COOKIE]".to_string());
+        } else {
+            line_scrubbed.push(scrub_egress_line_tokens(line));
+        }
+    }
+    line_scrubbed.join("\n")
+}
+
+fn scrub_egress_line_tokens(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut skip_next_bearer = false;
+    let mut i = 0usize;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push_str(&line[start..i]);
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let token = &line[start..i];
+        if skip_next_bearer {
+            out.push_str("[REDACTED]");
+            skip_next_bearer = false;
+            continue;
+        }
+        let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
+        if trimmed.eq_ignore_ascii_case("bearer") {
+            out.push_str("Bearer");
+            skip_next_bearer = true;
+            continue;
+        }
+        if is_jwt_token(trimmed) {
+            out.push_str("[REDACTED_JWT]");
+            continue;
+        }
+        if is_api_key_token(trimmed) {
+            out.push_str("[REDACTED]");
+            continue;
+        }
+        if looks_like_email(trimmed) {
+            out.push_str("[REDACTED_EMAIL]");
+            continue;
+        }
+        if let Some(eq_pos) = token.find('=') {
+            let key = &token[..eq_pos];
+            let upper = key.to_ascii_uppercase();
+            if upper.contains("KEY")
+                || upper.contains("TOKEN")
+                || upper.contains("SECRET")
+                || upper.contains("PASS")
+                || upper.contains("AUTH")
+            {
+                out.push_str(key);
+                out.push_str("=[REDACTED]");
+                continue;
+            }
+        }
+        if let Some(scrubbed_path) = scrub_user_path_token(token) {
+            out.push_str(&scrubbed_path);
+            continue;
+        }
+        out.push_str(token);
+    }
+    out
+}
+
+fn is_jwt_token(tok: &str) -> bool {
+    let mut parts = tok.split('.');
+    let (Some(p1), Some(p2), Some(p3), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    p1.starts_with("eyJ") && p2.starts_with("eyJ") && p1.len() >= 8 && p2.len() >= 8 && p3.len() >= 8
+}
+
+fn is_api_key_token(tok: &str) -> bool {
+    tok.starts_with("sk-")
+        || tok.starts_with("jev_")
+        || tok.starts_with("ts_")
+        || tok.starts_with("ghp_")
+        || tok.starts_with("gho_")
+        || tok.starts_with("github_pat_")
+        || tok.starts_with("AIza")
+        || tok.starts_with("AKIA")
+        || tok.starts_with("xoxb-")
+        || tok.starts_with("xoxp-")
+        || tok.starts_with("xoxa-")
+        || tok.starts_with("xoxr-")
+        || tok.starts_with("xoxs-")
+}
+
+fn looks_like_email(tok: &str) -> bool {
+    let Some((local, domain)) = tok.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !tok.contains("://")
+}
+
+fn scrub_user_path_token(tok: &str) -> Option<String> {
+    let lower = tok.to_ascii_lowercase();
+    for marker in ["\\users\\", "/users/", "/home/"] {
+        if let Some(pos) = lower.find(marker) {
+            let after_marker = pos + marker.len();
+            let rest = &tok[after_marker..];
+            let end_rel = rest
+                .find(['\\', '/'])
+                .unwrap_or(rest.len());
+            if end_rel > 0 {
+                let mut rebuilt = String::with_capacity(tok.len());
+                rebuilt.push_str(&tok[..after_marker]);
+                rebuilt.push_str("<user>");
+                rebuilt.push_str(&rest[end_rel..]);
+                return Some(rebuilt);
+            }
+        }
+    }
+    None
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -1108,66 +1514,14 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 fn redact_diagnostic(raw: &str, extra_secrets: &[&str]) -> String {
-    let mut scrubbed = raw.to_string();
-    for secret in extra_secrets {
-        let s = secret.trim();
-        if !s.is_empty() {
-            scrubbed = scrubbed.replace(s, "[REDACTED]");
-        }
-    }
-
-    let collapsed: Vec<&str> = scrubbed.split_whitespace().collect();
-    if collapsed.is_empty() {
-        return String::new();
-    }
-
-    let mut out = String::new();
-    let mut skip_next_bearer = false;
-    for (idx, token) in collapsed.iter().enumerate() {
-        if idx > 0 {
-            out.push(' ');
-        }
-        if skip_next_bearer {
-            out.push_str("[REDACTED]");
-            skip_next_bearer = false;
-            continue;
-        }
-        if token.eq_ignore_ascii_case("bearer") {
-            out.push_str("Bearer");
-            skip_next_bearer = true;
-            continue;
-        }
-        let cleaned_tok = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
-        if cleaned_tok.starts_with("sk-")
-            || cleaned_tok.starts_with("jev_")
-            || cleaned_tok.starts_with("ts_")
-        {
-            out.push_str("[REDACTED]");
-            continue;
-        }
-        if let Some(eq_pos) = token.find('=') {
-            let key = &token[..eq_pos];
-            let upper = key.to_ascii_uppercase();
-            if upper.contains("KEY")
-                || upper.contains("TOKEN")
-                || upper.contains("SECRET")
-                || upper.contains("PASS")
-                || upper.contains("AUTH")
-            {
-                out.push_str(key);
-                out.push_str("=[REDACTED]");
-                continue;
-            }
-        }
-        out.push_str(token);
-    }
-
-    if out.chars().count() > MAX_DIAGNOSTIC_LEN {
-        let mut truncated: String = out.chars().take(MAX_DIAGNOSTIC_LEN - 3).collect();
+    let scrubbed = scrub_egress_text(raw, extra_secrets);
+    let collapsed = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > MAX_DIAGNOSTIC_LEN {
+        let mut truncated: String = collapsed.chars().take(MAX_DIAGNOSTIC_LEN - 3).collect();
         truncated.push_str("...");
         truncated
     } else {
-        out
+        collapsed
     }
 }
 
@@ -1192,14 +1546,29 @@ fn extract_noul_value(val: &Value) -> Option<f64> {
     }
     if let Some(obj) = val.as_object() {
         for key in ["noul", "score", "probability"] {
-            if let Some(f) = obj.get(key).and_then(Value::as_f64) {
-                if f.is_finite() && (0.0..=1.0).contains(&f) {
-                    return Some(f);
-                }
+            if let Some(v) = obj.get(key) {
+                let f = v.as_f64()?;
+                return (f.is_finite() && (0.0..=1.0).contains(&f)).then_some(f);
             }
         }
     }
     None
+}
+
+fn parse_optional_strict_confidence(
+    box_obj: &serde_json::Map<String, Value>,
+    parent_node: Option<&Value>,
+) -> Result<Option<f64>, &'static str> {
+    let raw = box_obj
+        .get("confidence")
+        .or_else(|| parent_node.and_then(|n| n.get("confidence")));
+    match raw {
+        None => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(c) if c.is_finite() && (0.0..=1.0).contains(&c) => Ok(Some(c)),
+            _ => Err("hosted_jev_invalid_box_confidence"),
+        },
+    }
 }
 
 fn project_normalized_box_to_rect(
@@ -1243,11 +1612,95 @@ fn project_normalized_box_to_rect(
     })
 }
 
+fn extract_best_box_candidate<'a>(
+    raw_box_node: &'a Value,
+    crop_rect: Rect,
+) -> Result<Option<(Rect, Option<f64>, Option<String>)>, &'static str> {
+    if raw_box_node.is_null() {
+        return Ok(None);
+    }
+    let Some(node_obj) = raw_box_node.as_object() else {
+        return Err("hosted_jev_invalid_box_answer");
+    };
+
+    // Case 1: direct `{ "top", "bottom", "left", "right", ... }`
+    if node_obj.contains_key("top")
+        || node_obj.contains_key("bottom")
+        || node_obj.contains_key("left")
+        || node_obj.contains_key("right")
+    {
+        let rect = project_normalized_box_to_rect(node_obj, crop_rect)
+            .ok_or("hosted_jev_invalid_box_coords")?;
+        let conf = parse_optional_strict_confidence(node_obj, None)?;
+        let label = node_obj
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        return Ok(Some((rect, conf, label)));
+    }
+
+    // Case 2: nested `{ "box": { ... }, "confidence"?: ..., "label"?: ... }`
+    if let Some(inner) = node_obj.get("box") {
+        if inner.is_null() {
+            return Ok(None);
+        }
+        let inner_map = inner.as_object().ok_or("hosted_jev_invalid_box_answer")?;
+        let rect = project_normalized_box_to_rect(inner_map, crop_rect)
+            .ok_or("hosted_jev_invalid_box_coords")?;
+        let conf = parse_optional_strict_confidence(inner_map, Some(raw_box_node))?;
+        let label = inner_map
+            .get("label")
+            .and_then(Value::as_str)
+            .or_else(|| node_obj.get("label").and_then(Value::as_str))
+            .map(str::to_string);
+        return Ok(Some((rect, conf, label)));
+    }
+
+    // Case 3: array `{ "boxes": [ { ... }, ... ] }` — validate all candidates and pick highest confidence.
+    if let Some(boxes_val) = node_obj.get("boxes") {
+        let boxes = boxes_val
+            .as_array()
+            .ok_or("hosted_jev_invalid_box_answer")?;
+        if boxes.is_empty() {
+            return Ok(None);
+        }
+        let mut best: Option<(Rect, Option<f64>, Option<String>)> = None;
+        for item in boxes {
+            let item_map = item.as_object().ok_or("hosted_jev_invalid_box_answer")?;
+            let box_map = if let Some(nested) = item_map.get("box") {
+                nested.as_object().ok_or("hosted_jev_invalid_box_answer")?
+            } else {
+                item_map
+            };
+            let rect = project_normalized_box_to_rect(box_map, crop_rect)
+                .ok_or("hosted_jev_invalid_box_coords")?;
+            let conf = parse_optional_strict_confidence(box_map, Some(item))
+                .or_else(|e| Err(e))?;
+            let label = box_map
+                .get("label")
+                .and_then(Value::as_str)
+                .or_else(|| item_map.get("label").and_then(Value::as_str))
+                .or_else(|| node_obj.get("label").and_then(Value::as_str))
+                .map(str::to_string);
+
+            let replace = match &best {
+                None => true,
+                Some((_, best_conf, _)) => conf.unwrap_or(-1.0) > best_conf.unwrap_or(-1.0),
+            };
+            if replace {
+                best = Some((rect, conf, label));
+            }
+        }
+        return Ok(best);
+    }
+
+    Ok(None)
+}
+
 fn parse_hosted_jev_json_result(
     query: &VisionQuery,
     json_body: &str,
     endpoint_url: &str,
-    requested_model: &str,
     http_status: u16,
     latency_ms: u64,
     attempts: u32,
@@ -1257,7 +1710,7 @@ fn parse_hosted_jev_json_result(
                         output_tokens: Option<u64>| VisionReceipt {
         hosted: true,
         simulated: false,
-        model_id: model_id.or_else(|| Some(requested_model.to_string())),
+        model_id,
         endpoint_url: Some(endpoint_url.to_string()),
         http_status: Some(http_status),
         latency_ms,
@@ -1290,63 +1743,98 @@ fn parse_hosted_jev_json_result(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let (input_tokens, output_tokens) = extract_usage_tokens(&value);
-    let receipt = base_receipt(answered_model, input_tokens, output_tokens);
 
-    if let Some(answers) = value.get("answers").and_then(Value::as_object) {
-        let present_noul = answers.get("target_present").and_then(extract_noul_value);
+    let Some(model_id) = answered_model else {
+        return (
+            VisionResult {
+                query_id: query.query_id,
+                status: VisionQueryStatus::Unavailable,
+                label: None,
+                localized_rect: None,
+                confidence_milli: 0,
+                abstention_reason: Some("hosted_jev_missing_model".into()),
+            },
+            base_receipt(None, input_tokens, output_tokens),
+        );
+    };
 
-        match query.task {
-            VisionTaskKind::Classify => {
-                let Some(score) = present_noul else {
-                    return (
-                        VisionResult {
-                            query_id: query.query_id,
-                            status: VisionQueryStatus::Unavailable,
-                            label: None,
-                            localized_rect: None,
-                            confidence_milli: 0,
-                            abstention_reason: Some("hosted_jev_missing_noul_answer".into()),
-                        },
-                        receipt,
-                    );
-                };
-                let confidence_milli = (score.clamp(0.0, 1.0) * 1000.0).round() as u32;
-                let label = answers
-                    .get("target_present")
-                    .and_then(|v| v.get("label"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| Some(query.prompt.clone()));
+    let receipt = base_receipt(Some(model_id), input_tokens, output_tokens);
+
+    let Some(answers) = value.get("answers").and_then(Value::as_object) else {
+        return (
+            VisionResult {
+                query_id: query.query_id,
+                status: VisionQueryStatus::Unavailable,
+                label: None,
+                localized_rect: None,
+                confidence_milli: 0,
+                abstention_reason: Some("hosted_jev_missing_answers".into()),
+            },
+            receipt,
+        );
+    };
+
+    let Some(present_noul) = answers.get("target_present").and_then(extract_noul_value) else {
+        return (
+            VisionResult {
+                query_id: query.query_id,
+                status: VisionQueryStatus::Unavailable,
+                label: None,
+                localized_rect: None,
+                confidence_milli: 0,
+                abstention_reason: Some("hosted_jev_invalid_or_missing_presence".into()),
+            },
+            receipt,
+        );
+    };
+
+    match query.task {
+        VisionTaskKind::Classify => {
+            let confidence_milli = (present_noul.clamp(0.0, 1.0) * 1000.0).round() as u32;
+            let label = answers
+                .get("target_present")
+                .and_then(|v| v.get("label"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| Some(query.prompt.clone()));
+            (
+                apply_confidence_gate(query, label, None, confidence_milli),
+                receipt,
+            )
+        }
+        VisionTaskKind::Search | VisionTaskKind::Localize => {
+            let Some(raw_box_node) = answers.get("target_box") else {
+                let conf = (present_noul.clamp(0.0, 1.0) * 1000.0).round() as u32;
                 return (
-                    apply_confidence_gate(query, label, None, confidence_milli),
+                    VisionResult {
+                        query_id: query.query_id,
+                        status: VisionQueryStatus::Abstained,
+                        label: None,
+                        localized_rect: None,
+                        confidence_milli: conf,
+                        abstention_reason: Some("hosted_jev_target_not_found".into()),
+                    },
                     receipt,
                 );
-            }
-            VisionTaskKind::Search | VisionTaskKind::Localize => {
-                let raw_box_node = answers.get("target_box");
-                let box_obj = raw_box_node.and_then(|node| {
-                    if node.get("top").is_some() {
-                        node.as_object()
-                    } else {
-                        node.get("box").and_then(Value::as_object)
-                    }
-                });
+            };
 
-                let Some(box_map) = box_obj else {
-                    if let Some(score) = present_noul {
-                        let conf = (score.clamp(0.0, 1.0) * 1000.0).round() as u32;
-                        return (
-                            VisionResult {
-                                query_id: query.query_id,
-                                status: VisionQueryStatus::Abstained,
-                                label: None,
-                                localized_rect: None,
-                                confidence_milli: conf,
-                                abstention_reason: Some("hosted_jev_target_not_found".into()),
-                            },
-                            receipt,
-                        );
-                    }
+            let candidate = match extract_best_box_candidate(raw_box_node, query.crop.rect) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    let conf = (present_noul.clamp(0.0, 1.0) * 1000.0).round() as u32;
+                    return (
+                        VisionResult {
+                            query_id: query.query_id,
+                            status: VisionQueryStatus::Abstained,
+                            label: None,
+                            localized_rect: None,
+                            confidence_milli: conf,
+                            abstention_reason: Some("hosted_jev_target_not_found".into()),
+                        },
+                        receipt,
+                    );
+                }
+                Err(reason) => {
                     return (
                         VisionResult {
                             query_id: query.query_id,
@@ -1354,78 +1842,30 @@ fn parse_hosted_jev_json_result(
                             label: None,
                             localized_rect: None,
                             confidence_milli: 0,
-                            abstention_reason: Some("hosted_jev_missing_box_answer".into()),
+                            abstention_reason: Some(reason.into()),
                         },
                         receipt,
                     );
-                };
+                }
+            };
 
-                let Some(projected_rect) = project_normalized_box_to_rect(box_map, query.crop.rect)
-                else {
-                    return (
-                        VisionResult {
-                            query_id: query.query_id,
-                            status: VisionQueryStatus::Unavailable,
-                            label: None,
-                            localized_rect: None,
-                            confidence_milli: 0,
-                            abstention_reason: Some("hosted_jev_invalid_box_coords".into()),
-                        },
-                        receipt,
-                    );
-                };
+            let (projected_rect, box_conf, box_label) = candidate;
+            let combined_conf = match box_conf {
+                Some(b) => b.min(present_noul),
+                None => present_noul,
+            };
+            let confidence_milli = (combined_conf.clamp(0.0, 1.0) * 1000.0).round() as u32;
+            let label = box_label.or_else(|| Some(query.prompt.clone()));
 
-                let box_conf = box_map
-                    .get("confidence")
-                    .and_then(Value::as_f64)
-                    .or_else(|| {
-                        raw_box_node
-                            .and_then(|n| n.get("confidence"))
-                            .and_then(Value::as_f64)
-                    })
-                    .filter(|c| c.is_finite() && (0.0..=1.0).contains(c));
-
-                let combined_conf = match (box_conf, present_noul) {
-                    (Some(b), Some(n)) => b.min(n),
-                    (Some(b), None) => b,
-                    (None, Some(n)) => n,
-                    (None, None) => {
-                        return (
-                            VisionResult {
-                                query_id: query.query_id,
-                                status: VisionQueryStatus::Unavailable,
-                                label: None,
-                                localized_rect: None,
-                                confidence_milli: 0,
-                                abstention_reason: Some("hosted_jev_missing_confidence".into()),
-                            },
-                            receipt,
-                        );
-                    }
-                };
-                let confidence_milli = (combined_conf.clamp(0.0, 1.0) * 1000.0).round() as u32;
-                let label = box_map
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        raw_box_node
-                            .and_then(|n| n.get("label"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(str::to_string)
-                    .or_else(|| Some(query.prompt.clone()));
-
-                return (
-                    apply_confidence_gate(query, label, Some(projected_rect), confidence_milli),
-                    receipt,
-                );
-            }
+            (
+                apply_confidence_gate(query, label, Some(projected_rect), confidence_milli),
+                receipt,
+            )
         }
     }
-
-    (parse_bridge_json_result(query, json_body), receipt)
 }
 
+/// IPC-only flat bridge JSON parser (`IpcLoopback` / `IpcNamedPipe`).
 fn parse_bridge_json_result(query: &VisionQuery, json: &str) -> VisionResult {
     let value: Value = match serde_json::from_str::<Value>(json.trim()) {
         Ok(v) if v.is_object() => v,
@@ -1449,7 +1889,8 @@ fn parse_bridge_json_result(query: &VisionQuery, json: &str) -> VisionResult {
         .get("abstention_reason")
         .and_then(Value::as_str)
         .or_else(|| value.get("reason").and_then(Value::as_str))
-        .map(str::to_string);
+        .map(|s| redact_diagnostic(s, &[]))
+        .filter(|s| !s.is_empty());
 
     if status_str.as_deref() == Some("unavailable") {
         return VisionResult {
@@ -1702,12 +2143,46 @@ mod tests {
     use crate::perception::batcher::BudgetLimits;
     use crate::perception::snapshot::Transform2D;
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicU32;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestTempFileGuard(std::path::PathBuf);
 
     impl Drop for TestTempFileGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn unique_test_file(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "fractalpus_vision_test_{}_{}_{}.tmp",
+            tag,
+            std::process::id(),
+            n
+        ))
+    }
+
+    fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Option<TcpStream> {
+        listener.set_nonblocking(true).ok()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    return Some(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
         }
     }
 
@@ -1963,10 +2438,8 @@ mod tests {
 
     #[test]
     fn jev_bridge_kill_switch_file_fails_closed() {
-        let kill_path = std::env::temp_dir().join(format!(
-            "fractalpus_vision_kill_{}.flag",
-            std::process::id()
-        ));
+        let _env = ENV_LOCK.lock().unwrap();
+        let kill_path = unique_test_file("kill_flag");
         std::fs::write(&kill_path, b"1").unwrap();
         let _guard = TestTempFileGuard(kill_path.clone());
 
@@ -1981,14 +2454,16 @@ mod tests {
     }
 
     #[test]
-    fn hosted_http_request_framing_auth_response_parsing_and_receipt() {
+    fn hosted_http_request_framing_auth_scrubbing_response_parsing_and_receipt() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(None::<(String, Vec<(String, String)>, Value)>));
         let captured_srv = Arc::clone(&captured);
 
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) else {
+                return;
+            };
             let (req_line, headers, body) = read_http_request(&mut stream);
             let parsed_body: Value = serde_json::from_slice(&body).unwrap();
             *captured_srv.lock().unwrap() = Some((req_line, headers, parsed_body));
@@ -2020,8 +2495,8 @@ mod tests {
                 resp_body.len(),
                 resp_body
             );
-            stream.write_all(resp.as_bytes()).unwrap();
-            stream.flush().unwrap();
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
         });
 
         let client = JevBridgeVisionClient {
@@ -2034,7 +2509,10 @@ mod tests {
             ..JevBridgeVisionClient::default()
         };
 
-        let query = make_sample_query(7, VisionTaskKind::Localize);
+        let mut query = make_sample_query(7, VisionTaskKind::Localize);
+        // P1 #5: Verify PII/secrets in prompt are scrubbed before outbound egress.
+        let synthetic_win_path = format!("{drive}:\\{dir}\\{name}\\docs", drive = "C", dir = "Users", name = "alice");
+        query.prompt = format!("click button for alice@example.com with Bearer secretTok123 and {synthetic_win_path}");
         let (res, receipt) = client.evaluate_with_receipt(&query);
         server.join().unwrap();
 
@@ -2073,6 +2551,13 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "content-type" && v == "application/json"));
         assert_eq!(body_json["model"], "jev-1.16.0");
+        let sent_prompt = body_json["state"]["prompt"].as_str().unwrap();
+        assert!(!sent_prompt.contains("alice@example.com"));
+        assert!(!sent_prompt.contains("secretTok123"));
+        assert!(!sent_prompt.contains("\\alice\\"));
+        assert!(sent_prompt.contains("[REDACTED_EMAIL]"));
+        assert!(sent_prompt.contains("Bearer [REDACTED]"));
+        assert!(sent_prompt.contains("<user>"));
         assert_eq!(body_json["questions"]["target_box"]["type"], "box");
         assert_eq!(body_json["questions"]["target_present"]["type"], "noul");
         assert_eq!(body_json["assets"]["tile_crop"]["type"], "image");
@@ -2088,8 +2573,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let server = thread::spawn(move || {
-            {
-                let (mut stream, _) = listener.accept().unwrap();
+            if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
                 let _ = read_http_request(&mut stream);
                 let body = r#"{"error":"rate_limited"}"#;
                 let resp = format!(
@@ -2097,10 +2581,9 @@ mod tests {
                     body.len(),
                     body
                 );
-                stream.write_all(resp.as_bytes()).unwrap();
+                let _ = stream.write_all(resp.as_bytes());
             }
-            {
-                let (mut stream, _) = listener.accept().unwrap();
+            if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
                 let _ = read_http_request(&mut stream);
                 let body = json!({
                     "model": "jev-1.16.0",
@@ -2115,7 +2598,7 @@ mod tests {
                     body.len(),
                     body
                 );
-                stream.write_all(resp.as_bytes()).unwrap();
+                let _ = stream.write_all(resp.as_bytes());
             }
         });
 
@@ -2127,7 +2610,8 @@ mod tests {
             ..JevBridgeVisionClient::default()
         };
 
-        let (res, receipt) = client.evaluate_with_receipt(&make_sample_query(11, VisionTaskKind::Classify));
+        let (res, receipt) =
+            client.evaluate_with_receipt(&make_sample_query(11, VisionTaskKind::Classify));
         server.join().unwrap();
 
         assert_eq!(res.status, VisionQueryStatus::Resolved);
@@ -2141,19 +2625,312 @@ mod tests {
     }
 
     #[test]
-    fn hosted_http_fails_closed_on_4xx_5xx_malformed_timeout_missing_key_and_redacts_secrets() {
+    fn hosted_http_rejects_response_bypass_invalid_confidence_and_supports_box_list() {
+        let query = make_sample_query(21, VisionTaskKind::Localize);
+
+        // P1 #1: Flat bridge payload `{"confidence":1}` without model/answers must fail closed.
+        let (bypass_res, bypass_rcpt) = parse_hosted_jev_json_result(
+            &query,
+            r#"{"confidence": 1}"#,
+            "https://api.typesafe.ai/v1/systemone",
+            200,
+            5,
+            1,
+        );
+        assert_eq!(bypass_res.status, VisionQueryStatus::Unavailable);
+        assert_eq!(
+            bypass_res.abstention_reason.as_deref(),
+            Some("hosted_jev_missing_model")
+        );
+        assert_eq!(bypass_rcpt.model_id, None);
+
+        // P1 #1: Missing answers object must fail closed.
+        let (no_ans_res, _) = parse_hosted_jev_json_result(
+            &query,
+            r#"{"model":"jev-1.16.0","confidence":0.99}"#,
+            "https://api.typesafe.ai/v1/systemone",
+            200,
+            5,
+            1,
+        );
+        assert_eq!(no_ans_res.status, VisionQueryStatus::Unavailable);
+        assert_eq!(
+            no_ans_res.abstention_reason.as_deref(),
+            Some("hosted_jev_missing_answers")
+        );
+
+        // P1 #2: Missing target_present fails closed even when target_box is valid.
+        let (no_pres_res, _) = parse_hosted_jev_json_result(
+            &query,
+            r#"{"model":"jev-1.16.0","answers":{"target_box":{"top":0.1,"bottom":0.5,"left":0.1,"right":0.5,"confidence":0.95}}}"#,
+            "https://api.typesafe.ai/v1/systemone",
+            200,
+            5,
+            1,
+        );
+        assert_eq!(no_pres_res.status, VisionQueryStatus::Unavailable);
+        assert_eq!(
+            no_pres_res.abstention_reason.as_deref(),
+            Some("hosted_jev_invalid_or_missing_presence")
+        );
+
+        // P1 #2: Out-of-range box confidence fails closed (never falls back to target_present).
+        let (bad_conf_res, _) = parse_hosted_jev_json_result(
+            &query,
+            r#"{"model":"jev-1.16.0","answers":{"target_present":{"noul":0.95},"target_box":{"top":0.1,"bottom":0.5,"left":0.1,"right":0.5,"confidence":1.7}}}"#,
+            "https://api.typesafe.ai/v1/systemone",
+            200,
+            5,
+            1,
+        );
+        assert_eq!(bad_conf_res.status, VisionQueryStatus::Unavailable);
+        assert_eq!(
+            bad_conf_res.abstention_reason.as_deref(),
+            Some("hosted_jev_invalid_box_confidence")
+        );
+
+        // P2 #11: `boxes` array selects highest-confidence valid candidate.
+        let (boxes_res, _) = parse_hosted_jev_json_result(
+            &query,
+            r#"{"model":"jev-1.16.0","answers":{"target_present":{"noul":0.95},"target_box":{"boxes":[{"top":0.0,"bottom":0.2,"left":0.0,"right":0.2,"confidence":0.72,"label":"weak"},{"top":0.2,"bottom":0.6,"left":0.1,"right":0.5,"confidence":0.91,"label":"best"}]}}}"#,
+            "https://api.typesafe.ai/v1/systemone",
+            200,
+            5,
+            1,
+        );
+        assert_eq!(boxes_res.status, VisionQueryStatus::Resolved);
+        assert_eq!(boxes_res.label.as_deref(), Some("best"));
+        assert_eq!(boxes_res.confidence_milli, 910);
+    }
+
+    #[test]
+    fn debug_and_endpoint_normalization_strip_creds_paths_and_block_remote_http() {
         let secret = "jev_super_secret_do_not_leak_987654";
 
-        // 1. Debug representation must NEVER leak api_key
+        // P1 #3: Debug never leaks api_key, userinfo, query params, or sensitive path segments.
         let debug_client = JevBridgeVisionClient {
+            base_url: Some("https://user:passSecret@api.typesafe.ai/secret-tenant?token=qSecret".into()),
             api_key: Some(secret.into()),
             ..JevBridgeVisionClient::default()
         };
         let debug_str = format!("{debug_client:?}");
         assert!(!debug_str.contains(secret));
-        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!debug_str.contains("passSecret"));
+        assert!(!debug_str.contains("qSecret"));
+        assert!(!debug_str.contains("secret-tenant"));
+        assert!(debug_str.contains("https://api.typesafe.ai/v1/systemone"));
 
-        // 2. Missing API key fails closed
+        // P1 #6: Remote plaintext HTTP forbidden; loopback HTTP allowed.
+        assert_eq!(
+            normalize_hosted_endpoint("http://api.typesafe.ai"),
+            Err("plaintext_http_non_loopback_forbidden".into())
+        );
+        assert_eq!(
+            normalize_hosted_endpoint("http://127.0.0.1:8080/ignored?x=1"),
+            Ok("http://127.0.0.1:8080/v1/systemone".into())
+        );
+        assert_eq!(
+            normalize_hosted_endpoint("http://localhost:9000"),
+            Ok("http://localhost:9000/v1/systemone".into())
+        );
+    }
+
+    #[test]
+    fn hosted_http_blocks_redirects_suppresses_structured_error_secrets_and_enforces_retry_after() {
+        let secret = "jev_super_secret_do_not_leak_987654";
+
+        // P1 #6: 302 redirect is NOT followed and fails closed.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = thread::spawn(move || {
+                if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
+                    let _ = read_http_request(&mut stream);
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let client = JevBridgeVisionClient {
+                base_url: Some(format!("http://{addr}")),
+                api_key: Some(secret.into()),
+                timeout_ms: 2_000,
+                max_retries: 0,
+                ..JevBridgeVisionClient::default()
+            };
+            let (res, rcpt) =
+                client.evaluate_with_receipt(&make_sample_query(31, VisionTaskKind::Search));
+            srv.join().unwrap();
+            assert_eq!(res.status, VisionQueryStatus::Unavailable);
+            assert!(res
+                .abstention_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("hosted_jev_redirect_blocked")));
+            assert_eq!(rcpt.http_status, Some(302));
+        }
+
+        // P1 #4: Structured JSON error with arbitrary secrets suppresses body completely.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = thread::spawn(move || {
+                if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
+                    let _ = read_http_request(&mut stream);
+                    let body = r#"{"authorization":"Bearer opaqueOtherToken","api_key":"otherSecretVal","message":"leaked"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let client = JevBridgeVisionClient {
+                base_url: Some(format!("http://{addr}")),
+                api_key: Some(secret.into()),
+                timeout_ms: 2_000,
+                max_retries: 0,
+                ..JevBridgeVisionClient::default()
+            };
+            let (res, rcpt) =
+                client.evaluate_with_receipt(&make_sample_query(32, VisionTaskKind::Search));
+            srv.join().unwrap();
+            assert_eq!(res.status, VisionQueryStatus::Unavailable);
+            let reason = res.abstention_reason.unwrap();
+            assert_eq!(reason, "hosted_jev_auth_failed: http_401");
+            assert!(!reason.contains("opaqueOtherToken"));
+            assert!(!reason.contains("otherSecretVal"));
+            assert_eq!(rcpt.http_status, Some(401));
+        }
+
+        // P2 #8: Retry-After exceeding timeout fails closed instead of retrying prematurely.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicU32::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let srv = thread::spawn(move || {
+                if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(2)) {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_http_request(&mut stream);
+                    let body = r#"{"code":"rate_limited"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 90\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let client = JevBridgeVisionClient {
+                base_url: Some(format!("http://{addr}")),
+                api_key: Some(secret.into()),
+                timeout_ms: 1_000,
+                max_retries: 2,
+                ..JevBridgeVisionClient::default()
+            };
+            let (res, rcpt) =
+                client.evaluate_with_receipt(&make_sample_query(33, VisionTaskKind::Search));
+            srv.join().unwrap();
+            assert_eq!(res.status, VisionQueryStatus::Unavailable);
+            assert!(res
+                .abstention_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("hosted_jev_retry_after_exceeds_timeout")));
+            assert_eq!(rcpt.attempts, 1);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn kill_switch_activated_during_retry_backoff_prevents_second_send() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let kill_path = unique_test_file("retry_kill");
+        let _guard = TestTempFileGuard(kill_path.clone());
+        let kill_path_srv = kill_path.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = thread::spawn(move || {
+            if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(3)) {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut stream);
+                // Activate kill switch before client wakes up from Retry-After backoff.
+                let _ = std::fs::write(&kill_path_srv, b"1");
+                let body = r#"{"code":"rate_limited"}"#;
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            if accept_with_timeout(&listener, Duration::from_millis(300)).is_some() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let client = JevBridgeVisionClient {
+            base_url: Some(format!("http://{addr}")),
+            api_key: Some("jev_kill_test_123".into()),
+            kill_switch_file: Some(kill_path),
+            timeout_ms: 2_000,
+            max_retries: 2,
+            ..JevBridgeVisionClient::default()
+        };
+        let (res, rcpt) =
+            client.evaluate_with_receipt(&make_sample_query(41, VisionTaskKind::Search));
+        srv.join().unwrap();
+
+        assert_eq!(res.status, VisionQueryStatus::Unavailable);
+        assert_eq!(res.abstention_reason.as_deref(), Some("kill_switch_active"));
+        assert_eq!(rcpt.attempts, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn empty_env_var_falls_through_to_key_file_and_oversized_body_rejected() {
+        // P2 #9: Empty JEV_API_KEY falls through to JEV_API_KEY_FILE.
+        {
+            let _env = ENV_LOCK.lock().unwrap();
+            let key_file = unique_test_file("jev_key_file");
+            std::fs::write(&key_file, "\u{feff}  jev_from_file_456 \n").unwrap();
+            let _guard = TestTempFileGuard(key_file.clone());
+
+            let prev_key = std::env::var("JEV_API_KEY").ok();
+            let prev_file = std::env::var("JEV_API_KEY_FILE").ok();
+            std::env::set_var("JEV_API_KEY", "   ");
+            std::env::set_var("JEV_API_KEY_FILE", &key_file);
+
+            let client = JevBridgeVisionClient::default();
+            let resolved = client.resolve_api_key();
+
+            match prev_key {
+                Some(v) => std::env::set_var("JEV_API_KEY", v),
+                None => std::env::remove_var("JEV_API_KEY"),
+            }
+            match prev_file {
+                Some(v) => std::env::set_var("JEV_API_KEY_FILE", v),
+                None => std::env::remove_var("JEV_API_KEY_FILE"),
+            }
+
+            assert_eq!(resolved.as_deref(), Some("jev_from_file_456"));
+        }
+
+        // P2 #10: read_bounded_body_exact rejects limit+1 byte overflow.
+        let payload = b"0123456789X";
+        let err = read_bounded_body_exact(&payload[..], 10).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(read_bounded_body_exact(&payload[..10], 10).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn hosted_http_fails_closed_on_5xx_malformed_bom_timeout_and_missing_key() {
+        let secret = "jev_super_secret_do_not_leak_987654";
+
+        // Missing API key fails closed
         let missing_key_client = JevBridgeVisionClient {
             base_url: Some("http://127.0.0.1:9".into()),
             api_key: Some("   ".into()),
@@ -2170,57 +2947,21 @@ mod tests {
         );
         assert!(missing_rcpt.hosted && !missing_rcpt.simulated);
 
-        // 3. HTTP 401 echoing secret in body fails closed AND redacts secret
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let secret_owned = secret.to_string();
-            let srv = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let _ = read_http_request(&mut stream);
-                let body = format!(
-                    "unauthorized Bearer {secret_owned} JEV_API_KEY={secret_owned} raw={secret_owned}"
-                );
-                let resp = format!(
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-            });
-            let client = JevBridgeVisionClient {
-                base_url: Some(format!("http://{addr}")),
-                api_key: Some(secret.into()),
-                timeout_ms: 2_000,
-                max_retries: 0,
-                ..JevBridgeVisionClient::default()
-            };
-            let (res, receipt) =
-                client.evaluate_with_receipt(&make_sample_query(2, VisionTaskKind::Search));
-            srv.join().unwrap();
-            assert_eq!(res.status, VisionQueryStatus::Unavailable);
-            let reason = res.abstention_reason.unwrap();
-            assert!(reason.contains("http_401"));
-            assert!(!reason.contains(secret), "secret leaked in 401 diagnostic: {reason}");
-            assert!(reason.contains("[REDACTED]"));
-            assert_eq!(receipt.http_status, Some(401));
-            assert!(receipt.hosted && !receipt.simulated);
-        }
-
-        // 4. HTTP 500 fails closed with redaction
+        // HTTP 500 fails closed without leaking body
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let srv = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let _ = read_http_request(&mut stream);
-                let body = "upstream error token=abc123 sk-live-secret-xyz";
-                let resp = format!(
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
+                if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
+                    let _ = read_http_request(&mut stream);
+                    let body = "upstream error token=abc123 sk-live-secret-xyz";
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
             });
             let client = JevBridgeVisionClient {
                 base_url: Some(format!("http://{addr}")),
@@ -2234,26 +2975,26 @@ mod tests {
             srv.join().unwrap();
             assert_eq!(res.status, VisionQueryStatus::Unavailable);
             let reason = res.abstention_reason.unwrap();
-            assert!(reason.contains("http_500"));
-            assert!(!reason.contains("abc123"));
-            assert!(!reason.contains("sk-live-secret-xyz"));
+            assert_eq!(reason, "hosted_jev_http_error: http_500");
             assert_eq!(receipt.http_status, Some(500));
         }
 
-        // 5. Malformed JSON fails closed
+        // UTF-8 BOM fails closed
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let srv = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let _ = read_http_request(&mut stream);
-                let body = "{not-valid-json";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
+                if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
+                    let _ = read_http_request(&mut stream);
+                    let mut body = vec![0xEF, 0xBB, 0xBF];
+                    body.extend_from_slice(br#"{"model":"jev-1.16.0","answers":{"target_present":0.9}}"#);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
             });
             let client = JevBridgeVisionClient {
                 base_url: Some(format!("http://{addr}")),
@@ -2262,24 +3003,23 @@ mod tests {
                 max_retries: 0,
                 ..JevBridgeVisionClient::default()
             };
-            let (res, receipt) =
-                client.evaluate_with_receipt(&make_sample_query(4, VisionTaskKind::Search));
+            let (res, _) =
+                client.evaluate_with_receipt(&make_sample_query(4, VisionTaskKind::Classify));
             srv.join().unwrap();
             assert_eq!(res.status, VisionQueryStatus::Unavailable);
             assert_eq!(
                 res.abstention_reason.as_deref(),
-                Some("hosted_jev_invalid_json")
+                Some("hosted_jev_invalid_json_utf8_bom")
             );
-            assert_eq!(receipt.http_status, Some(200));
         }
 
-        // 6. Timeout fails closed
+        // Timeout fails closed
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let srv = thread::spawn(move || {
-                let (_stream, _) = listener.accept().unwrap();
-                thread::sleep(Duration::from_millis(600));
+                let _stream = accept_with_timeout(&listener, Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(500));
             });
             let client = JevBridgeVisionClient {
                 base_url: Some(format!("http://{addr}")),
@@ -2307,7 +3047,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_bridge_json_result_handles_resolved_abstained_and_invalid() {
+    fn parse_bridge_json_result_handles_resolved_abstained_redacted_and_invalid() {
         let query = VisionQuery {
             query_id: 7,
             task: VisionTaskKind::Localize,
@@ -2347,10 +3087,12 @@ mod tests {
 
         let abstained = parse_bridge_json_result(
             &query,
-            r#"{"found":false,"abstention_reason":"not_visible"}"#,
+            r#"{"found":false,"abstention_reason":"not_visible Bearer bridgeSecretTok"}"#,
         );
         assert_eq!(abstained.status, VisionQueryStatus::Abstained);
-        assert_eq!(abstained.abstention_reason.as_deref(), Some("not_visible"));
+        let reason = abstained.abstention_reason.unwrap();
+        assert!(!reason.contains("bridgeSecretTok"));
+        assert!(reason.contains("Bearer [REDACTED]"));
 
         let invalid = parse_bridge_json_result(&query, "not json");
         assert_eq!(invalid.status, VisionQueryStatus::Unavailable);

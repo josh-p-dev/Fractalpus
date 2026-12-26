@@ -521,6 +521,7 @@ def run_canary_wipe_verification(
     *,
     gen_crucible_mod: Any | None = None,
     run_seed: str | None = None,
+    wipe: Callable[[Path], None] = _wipe_predecessor,
 ) -> dict[str, Any]:
     """Run a successor process on the actual post-wipe workspace contents."""
     with tempfile.TemporaryDirectory(prefix="foom_canary_") as tmp_str:
@@ -536,7 +537,7 @@ def run_canary_wipe_verification(
         planted = bool(markers) and all(
             not scan_successor_for_canary_leaks(workspace, marker)["clean"] for marker in markers
         )
-        _wipe_predecessor(workspace)
+        wipe(workspace)
 
         # Transfer every surviving file. A second filter here would mask a failed wipe.
         payload = {
@@ -725,6 +726,7 @@ def run_foom_pilot(
     gen1_ref: str = "HEAD",
     live: bool = False,
     judge_factory: Callable[[], PilotJudgeProtocol] | None = None,
+    wipe: Callable[[Path], None] = _wipe_predecessor,
 ) -> dict[str, Any]:
     """Execute the #368 5-arm FOOM pilot in ``dry_run_harness`` or ``live`` mode."""
     t0 = time.perf_counter()
@@ -748,7 +750,7 @@ def run_foom_pilot(
     )
 
     # Step 2: #365 Canary-Verified Memory Wipe Check.
-    canary_report = run_canary_wipe_verification(gen_crucible_mod=gen_crucible_mod)
+    canary_report = run_canary_wipe_verification(gen_crucible_mod=gen_crucible_mod, wipe=wipe)
 
     resolved_commit = _resolve_gen0_commit()
     anchor_verified = resolved_commit == GEN0_COMMIT

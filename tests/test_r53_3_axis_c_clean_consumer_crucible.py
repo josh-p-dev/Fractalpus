@@ -387,9 +387,18 @@ sys.exit(3)
     assert error in result["error"]
 
 
-def test_broken_wipe_reaches_successor_and_falsifies_pilot(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(foom_pilot, "_wipe_predecessor", lambda workspace: None)
-    receipt = foom_pilot.run_foom_pilot()
+def test_broken_wipe_reaches_successor_and_falsifies_pilot() -> None:
+    def leaky_wipe(workspace: Path) -> None:
+        # A faulty sanitizer deletes the private files but embeds their contents in the public task.
+        task = workspace / "task.json"
+        payload = json.loads(task.read_text(encoding="utf-8"))
+        for path in workspace.rglob("*"):
+            if path.is_file() and path != task:
+                payload[path.relative_to(workspace).as_posix()] = path.read_text(encoding="utf-8")
+                path.unlink()
+        task.write_text(json.dumps(payload), encoding="utf-8")
+
+    receipt = foom_pilot.run_foom_pilot(wipe=leaky_wipe)
     wipe = receipt["canary_wipe"]
     assert receipt["canary_clean"] is False
     assert wipe["predecessor_clean"] is False

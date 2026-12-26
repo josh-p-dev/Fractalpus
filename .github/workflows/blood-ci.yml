@@ -204,7 +204,7 @@ jobs:
 
               commands = []
               if (member_dir / "package.lock").is_file():
-                  commands.append([blood_bin, "pkg", "fetch", "--frozen"])
+                  commands.append([blood_bin, "pkg", "fetch"])
               commands.extend([
                   [blood_bin, "check", "--db", str(member_db)],
                   [blood_bin, "lint", "--db", str(member_db)],

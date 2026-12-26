@@ -234,19 +234,21 @@ def test_elapsed_includes_ledger_write(
     tmp_path: Path, hook_module: ModuleType, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ops = _init_ops(tmp_path)
-    append = hook_module._append_jsonl
+    real_open = Path.open
 
-    def delayed_append(path: Path, records: list[dict[str, Any]], deadline: float) -> None:
-        if path.name == "capability_ledger.jsonl":
+    def delayed_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if self.name == "capability_ledger.jsonl" and "a" in mode:
             time.sleep(0.020)
-        append(path, records, deadline)
+        return real_open(self, mode, *args, **kwargs)
 
-    monkeypatch.setattr(hook_module, "_append_jsonl", delayed_append)
+    monkeypatch.setattr(Path, "open", delayed_open)
     start = time.perf_counter()
     result = hook_module.run_stop_hook(_claude_code_payload(tmp_path))
     wall_ms = (time.perf_counter() - start) * 1000
-    assert _read_jsonl(ops / "capability_ledger.jsonl")
+    ledger_entries = _read_jsonl(ops / "capability_ledger.jsonl")
+    assert ledger_entries
     assert 20 <= result["elapsed_ms"] < 150
+    assert result["elapsed_ms"] >= ledger_entries[-1]["latency_ms"]
     assert result["elapsed_ms"] == pytest.approx(wall_ms, abs=5)
 
 

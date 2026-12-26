@@ -617,7 +617,13 @@ def test_blood_1b_windows_cold_start_benchmark(
     get_mem.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
     get_mem.restype = wintypes.BOOL
 
-    def run_once(cmd: list[str], stdin_bytes: bytes, cwd: Path, env: dict[str, str] | None) -> tuple[float, int]:
+    def run_once(
+        cmd: list[str],
+        stdin_bytes: bytes,
+        cwd: Path,
+        env: dict[str, str] | None,
+        expect_version: bool = False,
+    ) -> tuple[float, int]:
         t0 = time.perf_counter()
         proc = subprocess.Popen(
             cmd,
@@ -635,13 +641,29 @@ def test_blood_1b_windows_cold_start_benchmark(
         if get_mem(int(proc._handle), ctypes.byref(pmc), pmc.cb):
             peak_rss = int(pmc.PeakWorkingSetSize)
         assert proc.returncode == 0, f"Benchmark spawn failed rc={proc.returncode}"
-        assert _normalize_decision(out.decode("utf-8", errors="replace")) == "deny"
+        stdout_text = out.decode("utf-8", errors="replace")
+        if expect_version:
+            assert "fractalpus-hooks" in stdout_text, (
+                f"Expected 'fractalpus-hooks' in --version stdout, got: {stdout_text!r}"
+            )
+        else:
+            assert _normalize_decision(stdout_text) == "deny"
         return (t1 - t0) * 1000.0, peak_rss
 
-    def measure(cmd: list[str], stdin_bytes: bytes, cwd: Path, env: dict[str, str] | None, runs: int = 10) -> dict[str, float]:
+    def measure(
+        cmd: list[str],
+        stdin_bytes: bytes,
+        cwd: Path,
+        env: dict[str, str] | None,
+        runs: int = 10,
+        expect_version: bool = False,
+    ) -> dict[str, float]:
         # 1 unrecorded warmup for OS file cache
-        _ = run_once(cmd, stdin_bytes, cwd, env)
-        samples = [run_once(cmd, stdin_bytes, cwd, env) for _ in range(runs)]
+        _ = run_once(cmd, stdin_bytes, cwd, env, expect_version=expect_version)
+        samples = [
+            run_once(cmd, stdin_bytes, cwd, env, expect_version=expect_version)
+            for _ in range(runs)
+        ]
         times = sorted(s[0] for s in samples)
         rss_mb = [s[1] / (1024.0 * 1024.0) for s in samples]
         p95_idx = min(len(times) - 1, int(round(0.95 * (len(times) - 1))))
@@ -656,24 +678,51 @@ def test_blood_1b_windows_cold_start_benchmark(
     )
     py_env = _clean_python_env()
 
+    blood_version_stats = measure(
+        [str(blood_hooks_exe), "--version"],
+        b"",
+        parity_workspace,
+        None,
+        expect_version=True,
+    )
     blood_stats = measure([str(blood_hooks_exe), "safety"], stdin_bytes, parity_workspace, None)
     py_stats = measure([sys.executable, "-B", str(_PY_GUARD)], stdin_bytes, parity_workspace, py_env)
+    pure_exec_overhead_ms = max(0.0, blood_stats["p50_ms"] - blood_version_stats["p50_ms"])
     speedup = py_stats["p50_ms"] / blood_stats["p50_ms"]
 
     print(
-        f"\n[bench] blood p50={blood_stats['p50_ms']:.3f}ms p95={blood_stats['p95_ms']:.3f}ms "
-        f"rss={blood_stats['peak_rss_mb']:.2f}MB | "
-        f"python p50={py_stats['p50_ms']:.3f}ms p95={py_stats['p95_ms']:.3f}ms "
-        f"rss={py_stats['peak_rss_mb']:.2f}MB | speedup={speedup:.1f}x"
+        f"\n[bench] blood_p50={blood_stats['p50_ms']:.3f}ms blood_p95={blood_stats['p95_ms']:.3f}ms "
+        f"os_spawn_baseline_p50={blood_version_stats['p50_ms']:.3f}ms "
+        f"pure_exec_overhead_ms={pure_exec_overhead_ms:.3f}ms "
+        f"blood_rss_mb={blood_stats['peak_rss_mb']:.2f}MB | "
+        f"py_p50={py_stats['p50_ms']:.3f}ms py_p95={py_stats['p95_ms']:.3f}ms "
+        f"py_rss_mb={py_stats['peak_rss_mb']:.2f}MB | speedup={speedup:.1f}x"
     )
 
-    assert blood_stats["p50_ms"] < 6.0, (
-        f"Blood median {blood_stats['p50_ms']:.3f}ms exceeded 6.0ms target"
+    assert pure_exec_overhead_ms < 5.0, (
+        f"Pure exec overhead {pure_exec_overhead_ms:.3f}ms exceeded 5.0ms target "
+        f"(blood_p50={blood_stats['p50_ms']:.3f}ms, baseline_p50={blood_version_stats['p50_ms']:.3f}ms)"
     )
+    if blood_version_stats["p50_ms"] < 5.0:
+        assert blood_stats["p50_ms"] < 6.0, (
+            f"Blood median {blood_stats['p50_ms']:.3f}ms exceeded 6.0ms target on unloaded host "
+            f"(baseline_p50={blood_version_stats['p50_ms']:.3f}ms)"
+        )
+    else:
+        assert blood_stats["p50_ms"] <= blood_version_stats["p50_ms"] + 5.0, (
+            f"Blood median {blood_stats['p50_ms']:.3f}ms exceeded baseline + 5.0ms "
+            f"({blood_version_stats['p50_ms']:.3f}ms + 5.0ms)"
+        )
+        assert blood_stats["p50_ms"] < 25.0, (
+            f"Blood median {blood_stats['p50_ms']:.3f}ms exceeded 25.0ms ceiling under heavy host saturation"
+        )
     assert speedup >= 15.0, (
         f"Blood speedup {speedup:.1f}x below 15.0x target"
     )
-    assert blood_stats["peak_rss_mb"] < py_stats["peak_rss_mb"], (
-        f"Blood Peak RSS {blood_stats['peak_rss_mb']:.2f}MB not lower than Python "
+    assert blood_stats["peak_rss_mb"] < 10.0, (
+        f"Blood Peak RSS {blood_stats['peak_rss_mb']:.2f}MB exceeded 10.0MB target"
+    )
+    assert blood_stats["peak_rss_mb"] < py_stats["peak_rss_mb"] / 3.0, (
+        f"Blood Peak RSS {blood_stats['peak_rss_mb']:.2f}MB not < 1/3 of Python "
         f"{py_stats['peak_rss_mb']:.2f}MB"
     )

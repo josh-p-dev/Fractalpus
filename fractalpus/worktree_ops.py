@@ -23,7 +23,45 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+try:
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+except ImportError:  # pragma: no cover - direct-script / python -I -S fallback
+    import importlib.util as _importlib_util
+
+    _subproc_utils_path = Path(__file__).resolve().parent / "subprocess_utils.py"
+    _loaded_silent_kwargs: Any = None
+    if _subproc_utils_path.is_file():
+        _subproc_spec = _importlib_util.spec_from_file_location(
+            "_fractalpus_subprocess_utils_standalone", _subproc_utils_path
+        )
+        if _subproc_spec is not None and _subproc_spec.loader is not None:
+            _subproc_mod = _importlib_util.module_from_spec(_subproc_spec)
+            _subproc_spec.loader.exec_module(_subproc_mod)
+            _loaded_silent_kwargs = getattr(
+                _subproc_mod, "windows_silent_subprocess_kwargs", None
+            )
+
+    def windows_silent_subprocess_kwargs(
+        creationflags: int = 0,
+        *,
+        platform: str | None = None,
+    ) -> dict[str, Any]:
+        if callable(_loaded_silent_kwargs):
+            return _loaded_silent_kwargs(creationflags, platform=platform)
+        target_platform = platform if platform is not None else sys.platform
+        if target_platform == "win32":
+            detached = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+            new_console = int(getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))
+            no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            flags = (int(creationflags) & ~(detached | new_console)) | no_window
+            kwargs: dict[str, Any] = {"creationflags": flags}
+            if hasattr(subprocess, "STARTUPINFO"):
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
+                si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+                kwargs["startupinfo"] = si
+            return kwargs
+        return {"creationflags": int(creationflags)} if creationflags else {}
 
 try:
     from fractalpus import disk_guard as _disk_guard

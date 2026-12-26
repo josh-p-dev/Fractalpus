@@ -96,17 +96,59 @@ def _flag_tags_from_int(val: int) -> set[str]:
     return tags
 
 
+def _eval_const_int(expr: ast.AST) -> int | None:
+    """Evaluate a pure constant integer expression (including shifts and bitwise ops)."""
+    if isinstance(expr, ast.Constant):
+        if isinstance(expr.value, int) and not isinstance(expr.value, bool):
+            return expr.value
+        return None
+    if isinstance(expr, ast.UnaryOp):
+        val = _eval_const_int(expr.operand)
+        if val is None:
+            return None
+        if isinstance(expr.op, ast.UAdd):
+            return +val
+        if isinstance(expr.op, ast.USub):
+            return -val
+        if isinstance(expr.op, ast.Invert):
+            return ~val
+        return None
+    if isinstance(expr, ast.BinOp):
+        left = _eval_const_int(expr.left)
+        right = _eval_const_int(expr.right)
+        if left is None or right is None:
+            return None
+        if isinstance(expr.op, ast.BitOr):
+            return left | right
+        if isinstance(expr.op, ast.BitAnd):
+            return left & right
+        if isinstance(expr.op, ast.BitXor):
+            return left ^ right
+        if isinstance(expr.op, ast.LShift) and 0 <= right <= 64:
+            return left << right
+        if isinstance(expr.op, ast.RShift) and 0 <= right <= 64:
+            return left >> right
+        if isinstance(expr.op, ast.Add):
+            return left + right
+        if isinstance(expr.op, ast.Sub):
+            return left - right
+        if isinstance(expr.op, ast.Mult):
+            return left * right
+    return None
+
+
 def _resolve_flag_tags(expr: ast.AST, flag_bindings: dict[str, set[str]]) -> set[str]:
     """Resolve known Win32 console creation flag tags referenced by an expression."""
+    const_val = _eval_const_int(expr)
+    if const_val is not None:
+        return _flag_tags_from_int(const_val)
     if isinstance(expr, ast.Name):
-        tags = set(flag_bindings.get(expr.id, set()))
-        tags.update(_flag_tags_from_ident(expr.id))
-        return tags
+        if expr.id in flag_bindings:
+            return set(flag_bindings[expr.id])
+        return _flag_tags_from_ident(expr.id)
     if isinstance(expr, ast.Attribute):
         return _flag_tags_from_ident(expr.attr)
     if isinstance(expr, ast.Constant):
-        if isinstance(expr.value, int) and not isinstance(expr.value, bool):
-            return _flag_tags_from_int(expr.value)
         return set()
     if isinstance(expr, ast.BinOp):
         if isinstance(expr.op, ast.BitOr):
@@ -240,18 +282,25 @@ def _collect_silent_helpers(tree: ast.Module) -> set[str]:
     return helpers
 
 
+def _extract_target_names(target: ast.AST) -> set[str]:
+    """Extract all variable names bound by an assignment/loop/comprehension target."""
+    names: set[str] = set()
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.update(_extract_target_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.update(_extract_target_names(target.value))
+    return names
+
+
 def _collect_local_assigned_names(stmts: list[ast.stmt]) -> set[str]:
     """Collect names assigned directly inside a function body (excluding nested defs/classes)."""
     names: set[str] = set()
 
     def _visit_target(target: ast.AST) -> None:
-        if isinstance(target, ast.Name):
-            names.add(target.id)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for elt in target.elts:
-                _visit_target(elt)
-        elif isinstance(target, ast.Starred):
-            _visit_target(target.value)
+        names.update(_extract_target_names(target))
 
     def _visit_stmt(stmt: ast.stmt) -> None:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -313,14 +362,14 @@ def _collect_func_param_names(args: ast.arguments) -> set[str]:
 class _ScopeEnv:
     silent_vars: set[str] = field(default_factory=set)
     flag_bindings: dict[str, set[str]] = field(default_factory=dict)
-    module_aliases: dict[str, str] = field(
+    module_aliases: dict[str, set[str]] = field(
         default_factory=lambda: {
-            "subprocess": "subprocess",
-            "os": "os",
-            "asyncio": "asyncio",
+            "subprocess": {"subprocess"},
+            "os": {"os"},
+            "asyncio": {"asyncio"},
         }
     )
-    direct_call_aliases: dict[str, tuple[str, str]] = field(default_factory=dict)
+    direct_call_aliases: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     silent_helpers: set[str] = field(default_factory=set)
     in_non_win32_path: bool = False
 
@@ -328,8 +377,8 @@ class _ScopeEnv:
         return _ScopeEnv(
             silent_vars=set(self.silent_vars),
             flag_bindings={k: set(v) for k, v in self.flag_bindings.items()},
-            module_aliases=dict(self.module_aliases),
-            direct_call_aliases=dict(self.direct_call_aliases),
+            module_aliases={k: set(v) for k, v in self.module_aliases.items()},
+            direct_call_aliases={k: set(v) for k, v in self.direct_call_aliases.items()},
             silent_helpers=set(self.silent_helpers),
             in_non_win32_path=self.in_non_win32_path,
         )
@@ -341,16 +390,28 @@ def _merge_branch_envs(envs: list[_ScopeEnv]) -> _ScopeEnv:
     merged = envs[0].copy()
     for other in envs[1:]:
         merged.silent_vars &= other.silent_vars
+        merged.silent_helpers &= other.silent_helpers
         merged.in_non_win32_path = merged.in_non_win32_path and other.in_non_win32_path
+        for alias, targets in other.module_aliases.items():
+            merged.module_aliases.setdefault(alias, set()).update(targets)
+        for alias, targets in other.direct_call_aliases.items():
+            merged.direct_call_aliases.setdefault(alias, set()).update(targets)
         all_keys = set(merged.flag_bindings) | set(other.flag_bindings)
         new_flags: dict[str, set[str]] = {}
         for key in all_keys:
-            a = merged.flag_bindings.get(key, set())
-            b = other.flag_bindings.get(key, set())
+            a = (
+                merged.flag_bindings[key]
+                if key in merged.flag_bindings
+                else _flag_tags_from_ident(key)
+            )
+            b = (
+                other.flag_bindings[key]
+                if key in other.flag_bindings
+                else _flag_tags_from_ident(key)
+            )
             # Keep CREATE_NO_WINDOW only if guaranteed on all paths; keep any conflict from any path.
             combined = (a & b) | ((a | b) & _CONFLICTING_FLAGS)
-            if combined:
-                new_flags[key] = combined
+            new_flags[key] = combined
         merged.flag_bindings = new_flags
     return merged
 
@@ -399,14 +460,38 @@ def _is_silent_kwargs_expr(expr: ast.AST, env: _ScopeEnv) -> bool:
     return False
 
 
-def _resolve_target_call(func: ast.AST, env: _ScopeEnv) -> tuple[str, str] | None:
+def _resolve_target_calls(func: ast.AST, env: _ScopeEnv) -> set[tuple[str, str]]:
     if isinstance(func, ast.Name):
-        return env.direct_call_aliases.get(func.id)
+        return set(env.direct_call_aliases.get(func.id, set()))
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-        mod = env.module_aliases.get(func.value.id)
-        if mod is not None:
-            return mod, func.attr
-    return None
+        mods = env.module_aliases.get(func.value.id)
+        if mods:
+            return {(mod, func.attr) for mod in mods}
+    return set()
+
+
+def _extract_iterable_aliases(
+    iter_expr: ast.AST, env: _ScopeEnv
+) -> tuple[set[str], set[tuple[str, str]]]:
+    """Extract known module or direct-call aliases yielded by a literal iterable expression."""
+    elements: list[ast.AST] = []
+    if isinstance(iter_expr, (ast.List, ast.Tuple, ast.Set)):
+        elements.extend(iter_expr.elts)
+    elif (
+        isinstance(iter_expr, ast.Call)
+        and isinstance(iter_expr.func, ast.Attribute)
+        and iter_expr.func.attr == "values"
+        and isinstance(iter_expr.func.value, ast.Dict)
+    ):
+        elements.extend(iter_expr.func.value.values)
+
+    mod_targets: set[str] = set()
+    call_targets: set[tuple[str, str]] = set()
+    for elt in elements:
+        if isinstance(elt, ast.Name) and elt.id in env.module_aliases:
+            mod_targets.update(env.module_aliases[elt.id])
+        call_targets.update(_resolve_target_calls(elt, env))
+    return mod_targets, call_targets
 
 
 def _is_allowed_non_win32_daemon_call(
@@ -475,25 +560,99 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
         env: _ScopeEnv,
         *,
         current_func: str | None,
+        enclosing_non_class_env: _ScopeEnv | None = None,
     ) -> None:
         if expr is None:
             return
         if isinstance(expr, ast.Lambda):
-            lambda_env = env.copy()
+            for default in (*expr.args.defaults, *expr.args.kw_defaults):
+                _inspect_expr(
+                    default,
+                    env,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
+            base_env = enclosing_non_class_env if enclosing_non_class_env is not None else env
+            lambda_env = base_env.copy()
             for pname in _collect_func_param_names(expr.args):
                 lambda_env.silent_vars.discard(pname)
                 lambda_env.silent_helpers.discard(pname)
-                lambda_env.flag_bindings.pop(pname, None)
-            _inspect_expr(expr.body, lambda_env, current_func=current_func)
+                lambda_env.flag_bindings[pname] = set()
+                lambda_env.module_aliases.pop(pname, None)
+                lambda_env.direct_call_aliases.pop(pname, None)
+            _inspect_expr(
+                expr.body,
+                lambda_env,
+                current_func=current_func,
+                enclosing_non_class_env=None,
+            )
+            return
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # In Python 3, comprehensions execute in their own function-like scope whose
+            # enclosing lexical scope is the nearest non-class scope, except that the
+            # outermost generator's iterable is evaluated in the immediate enclosing scope.
+            comp_base = enclosing_non_class_env if enclosing_non_class_env is not None else env
+            comp_env = comp_base.copy()
+            for idx, gen in enumerate(expr.generators):
+                iter_env = env if idx == 0 else comp_env
+                iter_non_class = enclosing_non_class_env if idx == 0 else None
+                _inspect_expr(
+                    gen.iter,
+                    iter_env,
+                    current_func=current_func,
+                    enclosing_non_class_env=iter_non_class,
+                )
+                propagated_mods: set[str] = set()
+                propagated_calls: set[tuple[str, str]] = set()
+                if isinstance(gen.target, ast.Name):
+                    propagated_mods, propagated_calls = _extract_iterable_aliases(
+                        gen.iter, iter_env
+                    )
+                for name in _extract_target_names(gen.target):
+                    comp_env.silent_vars.discard(name)
+                    comp_env.silent_helpers.discard(name)
+                    comp_env.flag_bindings[name] = set()
+                    comp_env.module_aliases.pop(name, None)
+                    comp_env.direct_call_aliases.pop(name, None)
+                if isinstance(gen.target, ast.Name):
+                    if propagated_mods:
+                        comp_env.module_aliases[gen.target.id] = propagated_mods
+                    if propagated_calls:
+                        comp_env.direct_call_aliases[gen.target.id] = propagated_calls
+                for if_expr in gen.ifs:
+                    _inspect_expr(
+                        if_expr,
+                        comp_env,
+                        current_func=current_func,
+                        enclosing_non_class_env=None,
+                    )
+            if isinstance(expr, ast.DictComp):
+                _inspect_expr(
+                    expr.key,
+                    comp_env,
+                    current_func=current_func,
+                    enclosing_non_class_env=None,
+                )
+                _inspect_expr(
+                    expr.value,
+                    comp_env,
+                    current_func=current_func,
+                    enclosing_non_class_env=None,
+                )
+            else:
+                _inspect_expr(
+                    expr.elt,
+                    comp_env,
+                    current_func=current_func,
+                    enclosing_non_class_env=None,
+                )
             return
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
             tags = _resolve_flag_tags(expr, env.flag_bindings)
             if _has_conflicting_flags(tags):
                 _report_conflict(expr.lineno, tags)
         if isinstance(expr, ast.Call):
-            resolved = _resolve_target_call(expr.func, env)
-            if resolved is not None:
-                mod, fn = resolved
+            for mod, fn in sorted(_resolve_target_calls(expr.func, env)):
                 if mod == "os" and fn in _OS_FORBIDDEN_NAMES:
                     violations.append(f"{rel_path}:{expr.lineno}: forbidden os.{fn}(...) call")
                 elif mod == "asyncio" and fn in _ASYNCIO_SUBPROCESS_NAMES:
@@ -519,14 +678,20 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
                             f"{rel_path}:{expr.lineno}: subprocess.{fn}(...) missing silent creationflags / windows_silent_subprocess_kwargs"
                         )
         for child in ast.iter_child_nodes(expr):
-            _inspect_expr(child, env, current_func=current_func)
+            _inspect_expr(
+                child,
+                env,
+                current_func=current_func,
+                enclosing_non_class_env=enclosing_non_class_env,
+            )
 
     def _apply_import(stmt: ast.Import | ast.ImportFrom, env: _ScopeEnv) -> None:
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
                 bound = alias.asname or alias.name
                 if alias.name in {"subprocess", "os", "asyncio"}:
-                    env.module_aliases[bound] = alias.name
+                    env.module_aliases[bound] = {alias.name}
+                    env.direct_call_aliases.pop(bound, None)
                 else:
                     env.module_aliases.pop(bound, None)
                     env.direct_call_aliases.pop(bound, None)
@@ -538,14 +703,14 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
                 bound = alias.asname or alias.name
                 if mod == "subprocess":
                     if alias.name in _SUBPROCESS_CALL_NAMES:
-                        env.direct_call_aliases[bound] = ("subprocess", alias.name)
+                        env.direct_call_aliases[bound] = {("subprocess", alias.name)}
                     tags = _flag_tags_from_ident(alias.name)
                     if tags:
                         env.flag_bindings[bound] = tags
                 elif mod == "os" and alias.name in _OS_FORBIDDEN_NAMES:
-                    env.direct_call_aliases[bound] = ("os", alias.name)
+                    env.direct_call_aliases[bound] = {("os", alias.name)}
                 elif mod == "asyncio" and alias.name in _ASYNCIO_SUBPROCESS_NAMES:
-                    env.direct_call_aliases[bound] = ("asyncio", alias.name)
+                    env.direct_call_aliases[bound] = {("asyncio", alias.name)}
                 elif alias.name in _SILENT_HELPER_NAMES or (
                     "silent" in alias.name and "kwargs" in alias.name
                 ):
@@ -563,10 +728,20 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
             else:
                 env.silent_vars.discard(target.id)
             tags = _resolve_flag_tags(rhs, env.flag_bindings)
-            if tags:
-                env.flag_bindings[target.id] = tags
+            # Only clear identifier-derived conflict tags when RHS is a proven constant int;
+            # never infer CREATE_NO_WINDOW from an unknown RHS or proven zero.
+            if not tags and _eval_const_int(rhs) is None:
+                tags = _flag_tags_from_ident(target.id) & _CONFLICTING_FLAGS
+            env.flag_bindings[target.id] = tags
+            if isinstance(rhs, ast.Name) and rhs.id in env.module_aliases:
+                env.module_aliases[target.id] = set(env.module_aliases[rhs.id])
             else:
-                env.flag_bindings.pop(target.id, None)
+                env.module_aliases.pop(target.id, None)
+            rhs_calls = _resolve_target_calls(rhs, env)
+            if rhs_calls:
+                env.direct_call_aliases[target.id] = rhs_calls
+            else:
+                env.direct_call_aliases.pop(target.id, None)
         elif (
             isinstance(target, ast.Subscript)
             and isinstance(target.value, ast.Name)
@@ -579,11 +754,10 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
             else:
                 env.silent_vars.discard(target.value.id)
         elif isinstance(target, (ast.Tuple, ast.List)):
-            for elt in target.elts:
-                if isinstance(elt, ast.Name):
-                    env.silent_helpers.discard(elt.id)
-                    env.silent_vars.discard(elt.id)
-                    env.flag_bindings.pop(elt.id, None)
+            for name in _extract_target_names(target):
+                env.silent_helpers.discard(name)
+                env.silent_vars.discard(name)
+                env.flag_bindings[name] = set()
 
     def _apply_mutation_call(call: ast.Call, env: _ScopeEnv) -> None:
         if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)):
@@ -635,6 +809,7 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
         env: _ScopeEnv,
         *,
         current_func: str | None,
+        enclosing_non_class_env: _ScopeEnv | None = None,
     ) -> _ScopeEnv:
         cur = env.copy()
         for stmt in stmts:
@@ -642,10 +817,25 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
                 _apply_import(stmt, cur)
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for dec in stmt.decorator_list:
-                    _inspect_expr(dec, cur, current_func=current_func)
+                    _inspect_expr(
+                        dec,
+                        cur,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
                 for default in (*stmt.args.defaults, *stmt.args.kw_defaults):
-                    _inspect_expr(default, cur, current_func=current_func)
-                fn_env = cur.copy()
+                    _inspect_expr(
+                        default,
+                        cur,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
+                # Python class bodies do not form enclosing lexical scopes for methods;
+                # resolve method bodies against the enclosing non-class environment.
+                base_env = (
+                    enclosing_non_class_env if enclosing_non_class_env is not None else cur
+                )
+                fn_env = base_env.copy()
                 # Strict lexical scope: shadow parameters and all function-local assignments;
                 # never leak function-local bindings back into enclosing scope.
                 shadowed = _collect_func_param_names(stmt.args) | _collect_local_assigned_names(
@@ -654,61 +844,129 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
                 for name in shadowed:
                     fn_env.silent_vars.discard(name)
                     fn_env.silent_helpers.discard(name)
-                    fn_env.flag_bindings.pop(name, None)
+                    fn_env.flag_bindings[name] = set()
                     fn_env.module_aliases.pop(name, None)
                     fn_env.direct_call_aliases.pop(name, None)
                 fn_env.in_non_win32_path = False
-                _walk_block(stmt.body, fn_env, current_func=stmt.name)
+                _walk_block(
+                    stmt.body,
+                    fn_env,
+                    current_func=stmt.name,
+                    enclosing_non_class_env=None,
+                )
             elif isinstance(stmt, ast.ClassDef):
                 for dec in stmt.decorator_list:
-                    _inspect_expr(dec, cur, current_func=current_func)
+                    _inspect_expr(
+                        dec,
+                        cur,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
                 for base in stmt.bases:
-                    _inspect_expr(base, cur, current_func=current_func)
-                cls_env = cur.copy()
+                    _inspect_expr(
+                        base,
+                        cur,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
+                for kw in stmt.keywords:
+                    _inspect_expr(
+                        kw.value,
+                        cur,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
+                outer_non_class = (
+                    enclosing_non_class_env.copy()
+                    if enclosing_non_class_env is not None
+                    else cur.copy()
+                )
+                # Nested classes do not inherit enclosing class-body locals; start from
+                # the enclosing non-class environment.
+                cls_env = outer_non_class.copy()
                 cls_env.in_non_win32_path = False
-                _walk_block(stmt.body, cls_env, current_func=current_func)
+                _walk_block(
+                    stmt.body,
+                    cls_env,
+                    current_func=current_func,
+                    enclosing_non_class_env=outer_non_class,
+                )
             elif isinstance(stmt, ast.Assign):
-                _inspect_expr(stmt.value, cur, current_func=current_func)
+                _inspect_expr(
+                    stmt.value,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
                 for target in stmt.targets:
-                    _inspect_expr(target, cur, current_func=current_func)
+                    _inspect_expr(
+                        target,
+                        cur,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
                 for target in stmt.targets:
                     _apply_assign_target(target, stmt.value, cur)
             elif isinstance(stmt, ast.AnnAssign):
-                _inspect_expr(stmt.value, cur, current_func=current_func)
-                _inspect_expr(stmt.target, cur, current_func=current_func)
-                _inspect_expr(stmt.annotation, cur, current_func=current_func)
+                _inspect_expr(
+                    stmt.value,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
+                _inspect_expr(
+                    stmt.target,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
+                _inspect_expr(
+                    stmt.annotation,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
                 if stmt.value is not None:
                     _apply_assign_target(stmt.target, stmt.value, cur)
                 elif isinstance(stmt.target, ast.Name):
                     cur.silent_helpers.discard(stmt.target.id)
                     cur.silent_vars.discard(stmt.target.id)
-                    cur.flag_bindings.pop(stmt.target.id, None)
+                    cur.flag_bindings[stmt.target.id] = set()
             elif isinstance(stmt, ast.AugAssign):
-                _inspect_expr(stmt.value, cur, current_func=current_func)
-                _inspect_expr(stmt.target, cur, current_func=current_func)
+                _inspect_expr(
+                    stmt.value,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
+                _inspect_expr(
+                    stmt.target,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
                 if isinstance(stmt.target, ast.Name):
                     cur.silent_helpers.discard(stmt.target.id)
                     cur.silent_vars.discard(stmt.target.id)
+                    base_tags = (
+                        set(cur.flag_bindings[stmt.target.id])
+                        if stmt.target.id in cur.flag_bindings
+                        else _flag_tags_from_ident(stmt.target.id)
+                    )
                     if isinstance(stmt.op, ast.BitOr):
-                        combined = set(cur.flag_bindings.get(stmt.target.id, set())) | _resolve_flag_tags(
-                            stmt.value, cur.flag_bindings
-                        )
+                        combined = base_tags | _resolve_flag_tags(stmt.value, cur.flag_bindings)
                         if _has_conflicting_flags(combined):
                             _report_conflict(stmt.lineno, combined)
-                        if combined:
-                            cur.flag_bindings[stmt.target.id] = combined
+                        cur.flag_bindings[stmt.target.id] = combined
                     elif isinstance(stmt.op, ast.BitAnd) and isinstance(stmt.value, ast.UnaryOp) and isinstance(
                         stmt.value.op, ast.Invert
                     ):
-                        remaining = set(cur.flag_bindings.get(stmt.target.id, set())) - _resolve_flag_tags(
+                        remaining = base_tags - _resolve_flag_tags(
                             stmt.value.operand, cur.flag_bindings
                         )
-                        if remaining:
-                            cur.flag_bindings[stmt.target.id] = remaining
-                        else:
-                            cur.flag_bindings.pop(stmt.target.id, None)
+                        cur.flag_bindings[stmt.target.id] = remaining
                     else:
-                        cur.flag_bindings.pop(stmt.target.id, None)
+                        cur.flag_bindings[stmt.target.id] = set()
                 elif (
                     isinstance(stmt.target, ast.Subscript)
                     and isinstance(stmt.target.value, ast.Name)
@@ -727,16 +985,26 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
                     else:
                         cur.silent_vars.discard(var_name)
             elif isinstance(stmt, ast.Expr):
-                _inspect_expr(stmt.value, cur, current_func=current_func)
+                _inspect_expr(
+                    stmt.value,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
                 if isinstance(stmt.value, ast.Call):
                     _apply_mutation_call(stmt.value, cur)
             elif isinstance(stmt, ast.Delete):
                 for target in stmt.targets:
-                    _inspect_expr(target, cur, current_func=current_func)
+                    _inspect_expr(
+                        target,
+                        cur,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
                     if isinstance(target, ast.Name):
                         cur.silent_helpers.discard(target.id)
                         cur.silent_vars.discard(target.id)
-                        cur.flag_bindings.pop(target.id, None)
+                        cur.flag_bindings[target.id] = set()
                     elif (
                         isinstance(target, ast.Subscript)
                         and isinstance(target.value, ast.Name)
@@ -745,7 +1013,12 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
                     ):
                         cur.silent_vars.discard(target.value.id)
             elif isinstance(stmt, ast.If):
-                _inspect_expr(stmt.test, cur, current_func=current_func)
+                _inspect_expr(
+                    stmt.test,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
                 plat = _platform_comparison(stmt.test)
                 body_in = cur.copy()
                 orelse_in = cur.copy()
@@ -756,8 +1029,18 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
                     body_in.in_non_win32_path = True
                     orelse_in.in_non_win32_path = False
 
-                body_out = _walk_block(stmt.body, body_in, current_func=current_func)
-                orelse_out = _walk_block(stmt.orelse, orelse_in, current_func=current_func)
+                body_out = _walk_block(
+                    stmt.body,
+                    body_in,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
+                orelse_out = _walk_block(
+                    stmt.orelse,
+                    orelse_in,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
                 body_term = _block_always_terminates(stmt.body)
                 orelse_term = bool(stmt.orelse) and _block_always_terminates(stmt.orelse)
 
@@ -790,18 +1073,33 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
                     if live_branches:
                         cur = _merge_branch_envs(live_branches)
             elif isinstance(stmt, ast.Try):
-                body_out = _walk_block(stmt.body, cur, current_func=current_func)
+                body_out = _walk_block(
+                    stmt.body,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
                 handler_outs: list[_ScopeEnv] = []
                 for handler in stmt.handlers:
                     h_in = cur.copy()
                     if handler.name:
                         h_in.silent_vars.discard(handler.name)
-                        h_in.flag_bindings.pop(handler.name, None)
-                    h_out = _walk_block(handler.body, h_in, current_func=current_func)
+                        h_in.flag_bindings[handler.name] = set()
+                    h_out = _walk_block(
+                        handler.body,
+                        h_in,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
                     if not _block_always_terminates(handler.body):
                         handler_outs.append(h_out)
                 orelse_out = (
-                    _walk_block(stmt.orelse, body_out, current_func=current_func)
+                    _walk_block(
+                        stmt.orelse,
+                        body_out,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
                     if stmt.orelse
                     else body_out
                 )
@@ -813,55 +1111,152 @@ def scan_source_for_subprocess_violations(source: str, *, rel_path: str = "<snip
                 live.extend(handler_outs)
                 post_try = _merge_branch_envs(live) if live else cur.copy()
                 cur = (
-                    _walk_block(stmt.finalbody, post_try, current_func=current_func)
+                    _walk_block(
+                        stmt.finalbody,
+                        post_try,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
                     if stmt.finalbody
                     else post_try
                 )
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 for item in stmt.items:
-                    _inspect_expr(item.context_expr, cur, current_func=current_func)
+                    _inspect_expr(
+                        item.context_expr,
+                        cur,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
                     if item.optional_vars is not None:
-                        _inspect_expr(item.optional_vars, cur, current_func=current_func)
-                    if isinstance(item.optional_vars, ast.Name):
-                        cur.silent_helpers.discard(item.optional_vars.id)
-                        cur.silent_vars.discard(item.optional_vars.id)
-                        cur.flag_bindings.pop(item.optional_vars.id, None)
-                cur = _walk_block(stmt.body, cur, current_func=current_func)
+                        _inspect_expr(
+                            item.optional_vars,
+                            cur,
+                            current_func=current_func,
+                            enclosing_non_class_env=enclosing_non_class_env,
+                        )
+                        for name in _extract_target_names(item.optional_vars):
+                            cur.silent_helpers.discard(name)
+                            cur.silent_vars.discard(name)
+                            cur.flag_bindings[name] = set()
+                cur = _walk_block(
+                    stmt.body,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
             elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-                _inspect_expr(stmt.iter, cur, current_func=current_func)
-                _inspect_expr(stmt.target, cur, current_func=current_func)
+                _inspect_expr(
+                    stmt.iter,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
+                _inspect_expr(
+                    stmt.target,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
                 loop_in = cur.copy()
+                propagated_mods: set[str] = set()
+                propagated_calls: set[tuple[str, str]] = set()
                 if isinstance(stmt.target, ast.Name):
-                    loop_in.silent_helpers.discard(stmt.target.id)
-                    loop_in.silent_vars.discard(stmt.target.id)
-                    loop_in.flag_bindings.pop(stmt.target.id, None)
-                body_out = _walk_block(stmt.body, loop_in, current_func=current_func)
+                    propagated_mods, propagated_calls = _extract_iterable_aliases(
+                        stmt.iter, cur
+                    )
+                for name in _extract_target_names(stmt.target):
+                    loop_in.silent_helpers.discard(name)
+                    loop_in.silent_vars.discard(name)
+                    loop_in.flag_bindings[name] = set()
+                    loop_in.module_aliases.pop(name, None)
+                    loop_in.direct_call_aliases.pop(name, None)
+                if isinstance(stmt.target, ast.Name):
+                    if propagated_mods:
+                        loop_in.module_aliases[stmt.target.id] = propagated_mods
+                    if propagated_calls:
+                        loop_in.direct_call_aliases[stmt.target.id] = propagated_calls
+                body_out = _walk_block(
+                    stmt.body,
+                    loop_in,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
                 loop_in_2 = _merge_branch_envs([loop_in, body_out])
                 if (
                     loop_in_2.silent_vars != loop_in.silent_vars
                     or loop_in_2.flag_bindings != loop_in.flag_bindings
+                    or loop_in_2.module_aliases != loop_in.module_aliases
+                    or loop_in_2.direct_call_aliases != loop_in.direct_call_aliases
                 ):
-                    body_out = _walk_block(stmt.body, loop_in_2, current_func=current_func)
+                    body_out = _walk_block(
+                        stmt.body,
+                        loop_in_2,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
                 cur = _merge_branch_envs([cur, body_out])
-                cur = _walk_block(stmt.orelse, cur, current_func=current_func)
+                cur = _walk_block(
+                    stmt.orelse,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
             elif isinstance(stmt, ast.While):
-                _inspect_expr(stmt.test, cur, current_func=current_func)
-                body_out = _walk_block(stmt.body, cur, current_func=current_func)
+                _inspect_expr(
+                    stmt.test,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
+                body_out = _walk_block(
+                    stmt.body,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
                 loop_in_2 = _merge_branch_envs([cur, body_out])
                 if (
                     loop_in_2.silent_vars != cur.silent_vars
                     or loop_in_2.flag_bindings != cur.flag_bindings
+                    or loop_in_2.module_aliases != cur.module_aliases
+                    or loop_in_2.direct_call_aliases != cur.direct_call_aliases
                 ):
-                    _inspect_expr(stmt.test, loop_in_2, current_func=current_func)
-                    body_out = _walk_block(stmt.body, loop_in_2, current_func=current_func)
+                    _inspect_expr(
+                        stmt.test,
+                        loop_in_2,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
+                    body_out = _walk_block(
+                        stmt.body,
+                        loop_in_2,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
                 cur = _merge_branch_envs([cur, body_out])
-                cur = _walk_block(stmt.orelse, cur, current_func=current_func)
+                cur = _walk_block(
+                    stmt.orelse,
+                    cur,
+                    current_func=current_func,
+                    enclosing_non_class_env=enclosing_non_class_env,
+                )
             elif isinstance(stmt, (ast.Return, ast.Raise, ast.Assert)):
                 for child in ast.iter_child_nodes(stmt):
-                    _inspect_expr(child, cur, current_func=current_func)
+                    _inspect_expr(
+                        child,
+                        cur,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
             else:
                 for child in ast.iter_child_nodes(stmt):
-                    _inspect_expr(child, cur, current_func=current_func)
+                    _inspect_expr(
+                        child,
+                        cur,
+                        current_func=current_func,
+                        enclosing_non_class_env=enclosing_non_class_env,
+                    )
         return cur
 
     root_env = _ScopeEnv(silent_helpers=silent_helpers)
@@ -1088,6 +1483,92 @@ def test_ast_gate_scoped_files_have_no_popup_subprocesses() -> None:
             "    slots[subprocess.run(cmd).returncode] = 1\n",
             "subprocess.run",
         ),
+        (
+            "class_body_kw_does_not_shield_method",
+            "class_body_kw_does_not_shield_method.py",
+            "from subprocess import run\n"
+            "kw = {}\n"
+            "class C:\n"
+            "    kw = {'creationflags': 0x08000000}\n"
+            "    def f(self):\n"
+            "        return run(['cmd'], **kw)\n",
+            "subprocess.run",
+        ),
+        (
+            "comprehension_target_shadows_silent_kw",
+            "comprehension_target_shadows_silent_kw.py",
+            "from subprocess import run\n"
+            "from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs\n"
+            "kw = windows_silent_subprocess_kwargs()\n"
+            "procs = [run(['cmd'], **kw) for kw in [{}]]\n",
+            "subprocess.run",
+        ),
+        (
+            "else_branch_subprocess_alias",
+            "else_branch_subprocess_alias.py",
+            "debug = False\n"
+            "if debug:\n"
+            "    pass\n"
+            "else:\n"
+            "    from subprocess import run as launch\n"
+            "launch(['cmd'])\n",
+            "subprocess.run",
+        ),
+        (
+            "misleading_zero_create_no_window_binding",
+            "misleading_zero_create_no_window_binding.py",
+            "from subprocess import run\n"
+            "CREATE_NO_WINDOW = 0\n"
+            "run(['cmd'], creationflags=CREATE_NO_WINDOW)\n",
+            "subprocess.run",
+        ),
+        (
+            "class_comprehension_does_not_inherit_class_kw",
+            "class_comprehension_does_not_inherit_class_kw.py",
+            "from subprocess import run\n"
+            "kw = {}\n"
+            "class C:\n"
+            "    kw = {'creationflags': 0x08000000}\n"
+            "    procs = [run(['cmd'], **kw) for _ in range(1)]\n",
+            "subprocess.run",
+        ),
+        (
+            "nested_class_does_not_inherit_outer_class_kw",
+            "nested_class_does_not_inherit_outer_class_kw.py",
+            "from subprocess import run\n"
+            "kw = {}\n"
+            "class Outer:\n"
+            "    kw = {'creationflags': 0x08000000}\n"
+            "    class Inner:\n"
+            "        proc = run(['cmd'], **kw)\n",
+            "subprocess.run",
+        ),
+        (
+            "conflicting_branch_module_aliases",
+            "conflicting_branch_module_aliases.py",
+            "flag = False\n"
+            "if flag:\n"
+            "    import os as runner\n"
+            "else:\n"
+            "    import subprocess as runner\n"
+            "runner.run(['cmd'])\n",
+            "subprocess.run",
+        ),
+        (
+            "computed_conflicting_flag_shift",
+            "computed_conflicting_flag_shift.py",
+            "import subprocess\n"
+            "CREATE_NEW_CONSOLE = 1 << 4\n"
+            "subprocess.Popen(['cmd'], creationflags=CREATE_NEW_CONSOLE | subprocess.CREATE_NO_WINDOW)\n",
+            "CREATE_NEW_CONSOLE and CREATE_NO_WINDOW",
+        ),
+        (
+            "comprehension_callable_rebinding",
+            "comprehension_callable_rebinding.py",
+            "from subprocess import run\n"
+            "procs = [run(['cmd']) for run in [run]]\n",
+            "subprocess.run",
+        ),
     ],
 )
 def test_ast_gate_self_test_catches_bad_snippets(
@@ -1272,15 +1753,25 @@ def test_invoke_astra_portable_standalone_fallback(monkeypatch: pytest.MonkeyPat
         sys.modules.pop(mod_name, None)
 
 
-def test_hook_isolation_canary_standalone_isolated_invocation(
+@pytest.mark.parametrize(
+    "rel_script",
+    [
+        "fractalpus/hook_isolation_canary.py",
+        "fractalpus/doctor.py",
+        "fractalpus/worktree_ops.py",
+        "fractalpus/smartscripts/ops_autopilot.py",
+    ],
+)
+def test_standalone_entrypoints_isolated_help_and_fallback(
+    rel_script: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Verify both import-error fallback and direct -I -S -B / -B -E -S execution.
-    mod_name = "_hook_isolation_canary_standalone_test"
+    mod_name = f"_standalone_entry_{Path(rel_script).stem}_test"
     with monkeypatch.context() as mp:
         mp.setitem(sys.modules, "fractalpus.subprocess_utils", None)
         try:
-            mod = _load_module_from_path("fractalpus/hook_isolation_canary.py", mod_name)
+            mod = _load_module_from_path(rel_script, mod_name)
             raw = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_CONSOLE | WIN32_CREATE_NEW_PROCESS_GROUP
             kw_win = mod.windows_silent_subprocess_kwargs(creationflags=raw, platform="win32")
             flags = kw_win["creationflags"]
@@ -1288,24 +1779,25 @@ def test_hook_isolation_canary_standalone_isolated_invocation(
             assert (flags & WIN32_CREATE_NEW_CONSOLE) == 0
             assert (flags & WIN32_CREATE_NO_WINDOW) != 0
             assert (flags & WIN32_CREATE_NEW_PROCESS_GROUP) != 0
+            assert mod.windows_silent_subprocess_kwargs(0, platform="linux") == {}
         finally:
             sys.modules.pop(mod_name, None)
 
     from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
-    canary_script = str(REPO_ROOT / "fractalpus" / "hook_isolation_canary.py")
+    script_path = str(REPO_ROOT / rel_script)
     for flags_argv in (["-I", "-S", "-B"], ["-B", "-E", "-S"]):
         proc = subprocess.run(
-            [sys.executable, *flags_argv, canary_script, "--help"],
+            [sys.executable, *flags_argv, script_path, "--help"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=15,
             check=False,
             **windows_silent_subprocess_kwargs(),
         )
         assert proc.returncode == 0, (
-            f"Standalone hook_isolation_canary failed with {flags_argv}: {proc.stderr}"
+            f"Standalone {rel_script} failed with {flags_argv}: {proc.stderr}"
         )
 
 
@@ -1502,32 +1994,16 @@ def test_behavioral_invoke_astra_portable_git_and_popen(
 
         # Verify POSIX safety: even without subprocess.CREATE_NEW_PROCESS_GROUP, win32 kwargs build
         # cleanly without AttributeError, and linux returns start_new_session=True (no creationflags).
-        orig_popen_kwargs = mod._silent_codex_popen_kwargs
-        orig_silent_kwargs = mod.windows_silent_subprocess_kwargs
         with monkeypatch.context() as posix_mp:
             posix_mp.delattr(subprocess, "CREATE_NEW_PROCESS_GROUP", raising=False)
-            win_kw = orig_popen_kwargs(platform="win32")
+            win_kw = mod._silent_codex_popen_kwargs(platform="win32")
             _assert_no_popup_win32(win_kw, require_group=True)
-            linux_kw = orig_popen_kwargs(platform="linux")
+            linux_kw = mod._silent_codex_popen_kwargs(platform="linux")
             assert linux_kw == {"start_new_session": True}
 
-        # Inject Win32 kwargs locally without mutating global os.name or sys.platform across main(),
-        # so POSIX pathlib.Path and pytest internals stay untouched on Linux CI.
-        monkeypatch.setattr(
-            mod,
-            "windows_silent_subprocess_kwargs",
-            lambda creationflags=0, *, platform=None: orig_silent_kwargs(
-                creationflags=creationflags,
-                platform="win32" if platform is None else platform,
-            ),
-        )
-        monkeypatch.setattr(
-            mod,
-            "_silent_codex_popen_kwargs",
-            lambda *, platform=None: orig_popen_kwargs(
-                platform="win32" if platform is None else platform
-            ),
-        )
+        # Exercise public Win32 code paths by setting sys.platform (leaving os.name untouched so
+        # pathlib.Path and pytest internals stay POSIX-safe on Linux CI).
+        monkeypatch.setattr(sys, "platform", "win32")
 
         (tmp_path / ".git").mkdir()
         fake_codex = tmp_path / "codex.exe"

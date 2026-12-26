@@ -678,3 +678,86 @@ def test_wire_lexicon_guard_composted() -> None:
     assert not (REPO_ROOT / "hooks" / "wire_lexicon_guard.py").exists()
     hooks_json = (REPO_ROOT / "hooks.json").read_text(encoding="utf-8")
     assert "wire_lexicon_guard.py" not in hooks_json
+
+
+def test_astra_counterexamples_scorecard_concurrency_and_plugin_board_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from types import SimpleNamespace
+    from fractalpus.rsi.wave_scorecard import compute_wave_scorecard
+    from hooks import post_tool_use
+    from hooks.guards.octopus_quality_reflex_guard import _suppress_zero_file_ledger_writes
+
+    # 1-5: Scorecard counterexamples
+    sc = compute_wave_scorecard(
+        tmp_path,
+        wave_id="rev-57",
+        astra_receipts=[
+            # Missing both SHAs -> must NOT pass
+            {"pr_number": 201, "pass_index": 1, "verdict": "PASS"},
+        ],
+        host_upgrade_receipts=[
+            # Dry-run canary -> excluded
+            {"canary_5of5_ok": True, "lag_min": 9.0, "dry_run": True},
+        ],
+        reap_events=[
+            # Dry-run RUNNING -> excluded
+            {"live_state_at_reap": "RUNNING", "dry_run": True},
+        ],
+        smartscript_receipts=[
+            # Foreign wave fixture -> excluded
+            {"execution_mode": "system1", "success": True, "non_noop": True, "wave_id": "rev-56"},
+        ],
+        ledger_events=[
+            {"organ": "organ_idle", "state": "invoked", "provenance": {"source": "live_execution"}, "detail": {"files_checked": 1, "violations_caught": 0}},
+        ],
+        prev_scorecard={
+            # Same wave_id as current -> must NOT trigger autophagy_due
+            "wave_id": "rev-57",
+            "organ_breakdown": {"organ_idle": {"invoked": 1, "effective_with_benefit": 0}},
+        },
+    )
+    assert sc["pass1_astra_passed"] == 0
+    assert sc["host_self_upgrade_lag_min"] is None
+    assert sc["autonomous_reap_false_positive_count"] == 0
+    assert sc["zero_dollar_smartscript_share"] is None
+    assert sc["autophagy_due"] == []
+
+    # 6: Two-thread concurrency on _suppress_zero_file_ledger_writes restores original emitter
+    sentinel_emit = lambda *a, **k: {"ok": True, "events": []}
+    fake_mod = SimpleNamespace(emit_organ_receipt=sentinel_emit)
+    barrier = threading.Barrier(2)
+
+    def _worker() -> None:
+        barrier.wait(timeout=2.0)
+        with _suppress_zero_file_ledger_writes(fake_mod, enabled=True):
+            time.sleep(0.01)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert fake_mod.emit_organ_receipt is sentinel_emit
+
+    # 7: Failed shell command in plugin install dir never constructs StigmergicBoard or writes .ops
+    fake_plugin = tmp_path / ".gemini" / "config" / "plugins" / "fractalpus"
+    fake_plugin.mkdir(parents=True)
+    monkeypatch.chdir(fake_plugin)
+    monkeypatch.delenv("FRACTALPUS_WORKSPACE_ROOT", raising=False)
+    board_calls: list[Any] = []
+    monkeypatch.setattr(post_tool_use, "_get_cached_board", lambda anchor: board_calls.append(anchor))
+    post_tool_use.handle_post_tool_use(
+        {
+            "cwd": str(fake_plugin),
+            "tool_name": "Bash",
+            "tool_input": {"command": "pytest"},
+            "tool_response": {"exit_code": 1, "stderr": "boom"},
+        }
+    )
+    assert board_calls == []
+    assert not (fake_plugin / ".ops").exists()
+

@@ -110,12 +110,17 @@ def _get_merkle_append_fn() -> Any | None:
 
 
 def _get_cached_board(anchor: Path) -> Any | None:
-    """Return a cached `StigmergicBoard` for the resolved shared board root."""
+    """Return a cached `StigmergicBoard` for the resolved shared board root (refusing plugin dirs)."""
+    if _is_plugin_install_dir(anchor):
+        return None
     api = _get_stigmergy_api()
     if api is None:
         return None
     board_cls, resolve_fn, _ = api
     board_dir = resolve_fn(repo_path=anchor)
+    board_path = Path(board_dir)
+    if _is_plugin_install_dir(board_path) or _is_plugin_install_dir(board_path.parent):
+        return None
     key = str(board_dir)
     cached = _BOARD_CACHE.get(key)
     if cached is not None and cached.db_path.is_file():
@@ -1071,8 +1076,29 @@ def _maybe_audit_done_receipt(
                     out["jev_status"] = jev_status
                 out["dedup_key"] = dedup_key_str
 
+                needs_recheck = (
+                    out.get("claims_match_receipts") is False
+                    or out.get("unit_only_claiming_live") is True
+                )
+                recheck_ok = True
+                if needs_recheck:
+                    queue_path = _enqueue_done_audit_recheck(
+                        ops_dir,
+                        done_path=done_path,
+                        done_data=done_data,
+                        audit_result=out,
+                        source="post_tool_use",
+                    )
+                    if queue_path is not None:
+                        out["done_audit_recheck_queued"] = True
+                        out["done_audit_recheck_queue_path"] = str(queue_path)
+                    else:
+                        out["done_audit_recheck_queued"] = False
+                        recheck_ok = False
+
                 should_persist = (
-                    canonical not in _NON_COMPLETE_STATUSES
+                    recheck_ok
+                    and canonical not in _NON_COMPLETE_STATUSES
                     and (
                         jev_status == "ok"
                         or (not jev_status and raw_status in _FINAL_STATUSES_NO_JEV)
@@ -1109,17 +1135,6 @@ def _maybe_audit_done_receipt(
                             )
                     except Exception as exc:  # noqa: BLE001
                         print(f"[post_tool_use] org_vitals witnessed error: {exc}", file=sys.stderr)
-
-                queue_path = _enqueue_done_audit_recheck(
-                    ops_dir,
-                    done_path=done_path,
-                    done_data=done_data,
-                    audit_result=out,
-                    source="post_tool_use",
-                )
-                if queue_path is not None:
-                    out["done_audit_recheck_queued"] = True
-                    out["done_audit_recheck_queue_path"] = str(queue_path)
 
                 result_box.append(out)
             except Exception as exc:  # noqa: BLE001
@@ -1417,54 +1432,54 @@ def handle_post_tool_use(
             payload,
             fallback_path=Path(cwd) if cwd else None,
         )
-        anchor = ws_root if ws_root is not None else (Path(cwd) if cwd else Path.cwd())
         cmd = _extract_command_string(tool_input)
         cmd_scope = _derive_command_scope(cmd) if cmd else f"cmd/{tool_lower}"
         cmd_summary = cmd if cmd else f"{tool_name} exit={exit_code_int}"
         cmd_sha = hashlib.sha256(cmd_summary.encode("utf-8", errors="replace")).hexdigest()
-        _emit_merkle_receipt(
-            anchor=anchor,
-            tool_name=tool_name,
-            target_sha256=cmd_sha,
-            summary=cmd_summary,
-            exit_code=exit_code_int,
-            cid=conversation_id,
-            payload=payload,
-        )
-        if is_error or has_conflict:
-            _emit_stigmergy_signal(
-                anchor=anchor,
-                kind="repel",
-                scope=cmd_scope,
-                summary=f"command failed (exit={exit_code_int}): {cmd_summary}",
-                evidence=diag_text,
-                author_cid=conversation_id,
-                ttl_seconds=1800.0,
-                tags=("conflict",) if has_conflict else ("shell_error",),
+        if ws_root is not None and not _is_plugin_install_dir(ws_root):
+            _emit_merkle_receipt(
+                anchor=ws_root,
+                tool_name=tool_name,
+                target_sha256=cmd_sha,
+                summary=cmd_summary,
+                exit_code=exit_code_int,
+                cid=conversation_id,
+                payload=payload,
             )
-        elif exit_code == 0 or (exit_code is None and not is_error and _PR_CREATE_RE.search(cmd)):
-            if _PR_CREATE_RE.search(cmd):
+            if is_error or has_conflict:
                 _emit_stigmergy_signal(
-                    anchor=anchor,
-                    kind="attract",
-                    scope="git/pr",
-                    summary=f"PR created: {cmd_summary}",
-                    evidence=diag_text,
-                    author_cid=conversation_id,
-                    ttl_seconds=3600.0,
-                    tags=("pr_created",),
-                )
-            elif _TEST_CMD_RE.search(cmd):
-                _emit_stigmergy_signal(
-                    anchor=anchor,
-                    kind="attract",
+                    anchor=ws_root,
+                    kind="repel",
                     scope=cmd_scope,
-                    summary=f"tests green (exit=0): {cmd_summary}",
+                    summary=f"command failed (exit={exit_code_int}): {cmd_summary}",
                     evidence=diag_text,
                     author_cid=conversation_id,
                     ttl_seconds=1800.0,
-                    tags=("tests_green",),
+                    tags=("conflict",) if has_conflict else ("shell_error",),
                 )
+            elif exit_code == 0 or (exit_code is None and not is_error and _PR_CREATE_RE.search(cmd)):
+                if _PR_CREATE_RE.search(cmd):
+                    _emit_stigmergy_signal(
+                        anchor=ws_root,
+                        kind="attract",
+                        scope="git/pr",
+                        summary=f"PR created: {cmd_summary}",
+                        evidence=diag_text,
+                        author_cid=conversation_id,
+                        ttl_seconds=3600.0,
+                        tags=("pr_created",),
+                    )
+                elif _TEST_CMD_RE.search(cmd):
+                    _emit_stigmergy_signal(
+                        anchor=ws_root,
+                        kind="attract",
+                        scope=cmd_scope,
+                        summary=f"tests green (exit=0): {cmd_summary}",
+                        evidence=diag_text,
+                        author_cid=conversation_id,
+                        ttl_seconds=1800.0,
+                        tags=("tests_green",),
+                    )
         _dispatch_optional_tool_output_filter(payload)
 
     return False

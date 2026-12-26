@@ -28,11 +28,12 @@ def _suppress_zero_file_ledger_writes(fast_reflex_mod: Any, *, enabled: bool) ->
     if not enabled:
         yield
         return
-    orig_emit = getattr(fast_reflex_mod, "emit_organ_receipt", None)
-    if not callable(orig_emit):
-        yield
-        return
     with _ZERO_FILE_LEDGER_LOCK:
+        orig_emit = getattr(fast_reflex_mod, "emit_organ_receipt", None)
+        if not callable(orig_emit):
+            yield
+            return
+
         def _filtered_emit(
             target_ledger: Any,
             *,

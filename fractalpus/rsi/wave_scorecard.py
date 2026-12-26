@@ -234,17 +234,48 @@ def _load_astra_receipts(ops_dir: Path) -> list[dict[str, Any]]:
     return receipts
 
 
+def _is_non_synthetic_record(
+    rec: Mapping[str, Any],
+    *,
+    wave_id: str | None = None,
+) -> bool:
+    """Shared anti-theater filter: reject dry_run/fixture/synthetic_test and foreign-wave rows."""
+    for container in (rec, rec.get("provenance"), rec.get("detail")):
+        if not isinstance(container, Mapping):
+            continue
+        for flag in ("dry_run", "fixture", "synthetic_test"):
+            if container.get(flag) is True:
+                return False
+    prov = rec.get("provenance")
+    if isinstance(prov, Mapping):
+        src = str(prov.get("source") or "").strip().lower()
+        if src and src not in ("live_execution", "live", "organic"):
+            return False
+    elif isinstance(prov, str) and prov.strip():
+        if prov.strip().lower() not in ("live_execution", "live", "organic"):
+            return False
+    if wave_id:
+        rec_wave = str(rec.get("wave_id") or "").strip()
+        if rec_wave and rec_wave != wave_id:
+            return False
+    return True
+
+
 def _compute_pass1_astra_kpi(
     receipts: Sequence[Mapping[str, Any]],
+    *,
+    wave_id: str | None = None,
 ) -> dict[str, Any]:
-    """Compute Pass-1 Astra pass rate strictly excluding Pass-2+ retries and dry runs."""
+    """Compute Pass-1 Astra pass rate strictly excluding Pass-2+ retries, dry runs, and missing SHAs."""
     # Group by PR identity so Pass-2+ retries can NEVER overwrite a Pass-1 FAIL.
     pr_pass1_verdicts: dict[str, bool] = {}
 
     for idx, rec in enumerate(receipts):
         if not isinstance(rec, Mapping):
             continue
-        if rec.get("dry_run") is True or rec.get("skipped") is True:
+        if not _is_non_synthetic_record(rec, wave_id=wave_id):
+            continue
+        if rec.get("skipped") is True:
             continue
         verdict = str(rec.get("verdict") or rec.get("status") or "").strip().upper()
         if verdict in ("", "SKIPPED", "DRY_RUN"):
@@ -268,9 +299,8 @@ def _compute_pass1_astra_kpi(
 
         sha = str(rec.get("sha") or rec.get("head_sha") or "").strip()
         initial_sha = str(rec.get("initial_pr_sha") or "").strip()
-        sha_matches = True
-        if initial_sha:
-            sha_matches = bool(sha) and sha == initial_sha
+        # Require non-empty matching SHA evidence for Pass-1 PASS.
+        sha_matches = bool(sha) and bool(initial_sha) and sha == initial_sha
 
         is_pass = verdict == "PASS" and sha_matches
         if pr_key in pr_pass1_verdicts:
@@ -291,6 +321,8 @@ def _compute_pass1_astra_kpi(
 
 def _compute_pr_merge_kpi(
     merged_prs: Sequence[Mapping[str, Any]],
+    *,
+    wave_id: str | None = None,
 ) -> dict[str, Any]:
     """Compute median PR open->merge and first_commit->merge minutes across non-draft PRs."""
     open_to_merge: list[float] = []
@@ -299,6 +331,8 @@ def _compute_pr_merge_kpi(
 
     for pr in merged_prs:
         if not isinstance(pr, Mapping):
+            continue
+        if not _is_non_synthetic_record(pr, wave_id=wave_id):
             continue
         if pr.get("isDraft") is True or pr.get("is_draft") is True or pr.get("draft") is True:
             continue
@@ -334,6 +368,7 @@ def _compute_pr_merge_kpi(
 def _compute_organ_effectiveness_kpi(
     ledger_events: Sequence[Mapping[str, Any]],
     *,
+    wave_id: str | None = None,
     prev_scorecard: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute live organ effectiveness strictly excluding theater/zero-benefit rows."""
@@ -346,6 +381,10 @@ def _compute_organ_effectiveness_kpi(
     for row in ledger_events:
         if not isinstance(row, Mapping):
             continue
+        if wave_id:
+            row_wave = str(row.get("wave_id") or "").strip()
+            if row_wave and row_wave != wave_id:
+                continue
         organ = str(row.get("organ") or row.get("capability") or "").strip()
         if not organ:
             continue
@@ -401,11 +440,18 @@ def _compute_organ_effectiveness_kpi(
     }
 
     # Autophagy due: organs with invoked == 0 or effective_with_benefit == 0
-    # across 2 consecutive waves (current + prev_scorecard).
+    # across 2 distinct consecutive waves (never treat current wave as its own predecessor).
     autophagy_due: list[str] = []
+    prev_wave_id = (
+        str(prev_scorecard.get("wave_id") or "").strip()
+        if isinstance(prev_scorecard, Mapping)
+        else ""
+    )
+    is_distinct_prev = not (wave_id and prev_wave_id and prev_wave_id == wave_id)
     prev_organs = (
         prev_scorecard.get("organ_breakdown")
-        if isinstance(prev_scorecard, Mapping)
+        if is_distinct_prev
+        and isinstance(prev_scorecard, Mapping)
         and isinstance(prev_scorecard.get("organ_breakdown"), Mapping)
         else {}
     )
@@ -437,11 +483,15 @@ def _compute_organ_effectiveness_kpi(
 
 def _compute_host_upgrade_lag_kpi(
     receipts: Sequence[Mapping[str, Any]],
+    *,
+    wave_id: str | None = None,
 ) -> dict[str, Any]:
-    """Compute median host self-upgrade lag (minutes), strictly requiring canary_5of5_ok=True."""
+    """Compute median host self-upgrade lag (minutes), strictly requiring live canary_5of5_ok=True."""
     lags: list[float] = []
     for rec in receipts:
         if not isinstance(rec, Mapping):
+            continue
+        if not _is_non_synthetic_record(rec, wave_id=wave_id):
             continue
         if rec.get("canary_5of5_ok") is not True:
             continue
@@ -462,12 +512,16 @@ def _compute_host_upgrade_lag_kpi(
 
 def _compute_reap_false_positive_kpi(
     reap_events: Sequence[Mapping[str, Any]],
+    *,
+    wave_id: str | None = None,
 ) -> dict[str, Any]:
-    """Count autonomous reap false positives from reap_audit.jsonl."""
+    """Count autonomous reap false positives from live reap_audit.jsonl."""
     total = 0
     false_positives = 0
     for rec in reap_events:
         if not isinstance(rec, Mapping):
+            continue
+        if not _is_non_synthetic_record(rec, wave_id=wave_id):
             continue
         total += 1
         live_state = str(rec.get("live_state_at_reap") or "").strip().upper()
@@ -496,15 +550,17 @@ def _compute_reap_false_positive_kpi(
 def _compute_zero_dollar_smartscript_kpi(
     smartscript_receipts: Sequence[Mapping[str, Any]],
     mechanical_ops_receipts: Sequence[Mapping[str, Any]] = (),
+    *,
+    wave_id: str | None = None,
 ) -> dict[str, Any]:
-    """Compute non-noop $0 SmartScript share over all non-dry-run mechanical ops."""
+    """Compute non-noop $0 SmartScript share over all live non-dry-run mechanical ops."""
     zero_dollar_ops = 0
     total_mechanical_ops = 0
 
     for rec in smartscript_receipts:
         if not isinstance(rec, Mapping):
             continue
-        if rec.get("dry_run") is True:
+        if not _is_non_synthetic_record(rec, wave_id=wave_id):
             continue
         total_mechanical_ops += 1
         mode = str(rec.get("execution_mode") or "").strip().lower()
@@ -516,7 +572,7 @@ def _compute_zero_dollar_smartscript_kpi(
     for rec in mechanical_ops_receipts:
         if not isinstance(rec, Mapping):
             continue
-        if rec.get("dry_run") is True:
+        if not _is_non_synthetic_record(rec, wave_id=wave_id):
             continue
         total_mechanical_ops += 1
         mode = str(rec.get("execution_mode") or "").strip().lower()
@@ -537,11 +593,22 @@ def _compute_zero_dollar_smartscript_kpi(
     }
 
 
-def _load_previous_scorecard(ops_dir: Path) -> dict[str, Any] | None:
+def _load_previous_scorecard(
+    ops_dir: Path,
+    *,
+    current_wave_id: str | None = None,
+) -> dict[str, Any] | None:
     history = _read_jsonl(ops_dir / "rsi" / "wave_scorecard.jsonl")
-    if history:
-        return history[-1]
-    return _read_json_file(ops_dir / "rsi" / "latest_wave_scorecard.json")
+    for entry in reversed(history):
+        if current_wave_id and str(entry.get("wave_id") or "").strip() == current_wave_id:
+            continue
+        return entry
+    latest = _read_json_file(ops_dir / "rsi" / "latest_wave_scorecard.json")
+    if latest is not None:
+        if current_wave_id and str(latest.get("wave_id") or "").strip() == current_wave_id:
+            return None
+        return latest
+    return None
 
 
 def compute_wave_scorecard(
@@ -562,10 +629,11 @@ def compute_wave_scorecard(
     root = Path(repo_root)
     resolved_ops = Path(ops_dir) if ops_dir is not None else (root / ".ops")
 
+    eff_wave_id = str(wave_id or "wave-current").strip() or "wave-current"
     eff_prev = (
         dict(prev_scorecard)
         if isinstance(prev_scorecard, Mapping)
-        else _load_previous_scorecard(resolved_ops)
+        else _load_previous_scorecard(resolved_ops, current_wave_id=eff_wave_id)
     )
 
     eff_astra = (
@@ -604,16 +672,18 @@ def compute_wave_scorecard(
         else _read_jsonl(resolved_ops / "rsi" / "mechanical_ops.jsonl")
     )
 
-    kpi1 = _compute_pass1_astra_kpi(eff_astra)
-    kpi2 = _compute_pr_merge_kpi(eff_prs)
-    kpi3 = _compute_organ_effectiveness_kpi(eff_ledger, prev_scorecard=eff_prev)
-    kpi4 = _compute_host_upgrade_lag_kpi(eff_upgrades)
-    kpi5 = _compute_reap_false_positive_kpi(eff_reaps)
-    kpi6 = _compute_zero_dollar_smartscript_kpi(eff_ss, eff_mech)
+    kpi1 = _compute_pass1_astra_kpi(eff_astra, wave_id=eff_wave_id)
+    kpi2 = _compute_pr_merge_kpi(eff_prs, wave_id=eff_wave_id)
+    kpi3 = _compute_organ_effectiveness_kpi(
+        eff_ledger, wave_id=eff_wave_id, prev_scorecard=eff_prev
+    )
+    kpi4 = _compute_host_upgrade_lag_kpi(eff_upgrades, wave_id=eff_wave_id)
+    kpi5 = _compute_reap_false_positive_kpi(eff_reaps, wave_id=eff_wave_id)
+    kpi6 = _compute_zero_dollar_smartscript_kpi(eff_ss, eff_mech, wave_id=eff_wave_id)
 
     return {
         "schema_version": SCHEMA_VERSION,
-        "wave_id": str(wave_id or "wave-current"),
+        "wave_id": eff_wave_id,
         "computed_utc": _utc_now_iso(),
         **kpi1,
         **kpi2,

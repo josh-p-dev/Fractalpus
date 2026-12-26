@@ -808,19 +808,27 @@ def _read_arrival_tablets_cache(
     *,
     max_bytes: int = 4096,
     max_chars: int = 480,
-) -> list[str]:
-    """Read cached C5 Arrival Tablets alerts from ``.ops/arrival_tablets_cache.json`` (<2ms, pure stdlib)."""
+) -> list[str] | None:
+    """Read cached C5 Arrival Tablets alerts from ``.ops/arrival_tablets_cache.json`` (<2ms, pure stdlib).
+
+    Returns ``None`` when cache is missing, oversized, or malformed (so callers may
+    fall back to bounded live scan), or a list of bounded alert lines (possibly empty
+    when all cached tablets are CONFIRMED).
+    """
     cache_path = ops_dir / "arrival_tablets_cache.json"
     if not cache_path.is_file():
-        return []
+        return None
     try:
         if cache_path.stat().st_size > _ARRIVAL_TABLETS_CACHE_MAX_FILE_BYTES:
-            return []
+            return None
         raw = json.loads(cache_path.read_text(encoding="utf-8-sig"))
     except Exception:  # noqa: BLE001
-        return []
+        return None
     if not isinstance(raw, dict):
-        return []
+        return None
+    has_recognized_schema = any(k in raw for k in ("diffs", "alerts", "lines", "banner"))
+    if not has_recognized_schema:
+        return None
 
     lines: list[str] = []
     diffs = raw.get("diffs")
@@ -996,15 +1004,16 @@ def build_epistemic_turn0_hint(
     radar_path = ops_dir / "capability_radar.jsonl"
     cache_path = ops_dir / "arrival_tablets_cache.json"
 
-    # Fast synchronous path: when cache exists and radar is absent, return in <1ms without thread overhead.
+    # Fast synchronous path: when valid cache exists and radar is absent, return in <1ms without thread overhead.
     if cache_path.is_file() and not radar_path.is_file():
         cached_lines = _read_arrival_tablets_cache(ops_dir, max_bytes=4096, max_chars=max_chars)
-        if not cached_lines:
-            return ""
-        block = "\n".join(cached_lines)
-        if len(block) > max_chars:
-            block = block[: max(0, max_chars - 3)].rstrip() + "..."
-        return block
+        if cached_lines is not None:
+            if not cached_lines:
+                return ""
+            block = "\n".join(cached_lines)
+            if len(block) > max_chars:
+                block = block[: max(0, max_chars - 3)].rstrip() + "..."
+            return block
 
     hint = ""
 
@@ -1044,9 +1053,9 @@ def _collect_epistemic_hint(
     max_chars: int,
 ) -> str:
     lines: list[str] = []
-    cache_path = ops_dir / "arrival_tablets_cache.json"
-    if cache_path.is_file():
-        lines.extend(_read_arrival_tablets_cache(ops_dir, max_bytes=4096, max_chars=max_chars))
+    cached_lines = _read_arrival_tablets_cache(ops_dir, max_bytes=4096, max_chars=max_chars)
+    if cached_lines is not None:
+        lines.extend(cached_lines)
     elif scan_tablets and time.perf_counter() < deadline:
         ws_root = ops_dir.parent
         # 1. C5 Arrival Tablets — bounded fast fallback only when cache is absent.

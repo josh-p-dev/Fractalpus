@@ -314,6 +314,8 @@ def _is_effective_mcp_result(result: dict[str, Any]) -> bool:
     """Null-Work Falsification Probe for MCP tool capability ledger credit."""
     if not isinstance(result, dict) or not result:
         return False
+    if result.get("isError") is True:
+        return False
     if result.get("error") is not None:
         return False
     if result.get("dry_run") is True or result.get("skipped") is True:
@@ -361,6 +363,41 @@ def _should_record_mcp_ledger(tool_name: str, args: dict[str, Any]) -> bool:
     return True
 
 
+def _resolve_active_wave_id(repo_root: Path, args: dict[str, Any] | None = None) -> str:
+    """Resolve active wave identifier from args, env, ``MISSION.json``, or UTC date fallback."""
+    if isinstance(args, dict):
+        raw_arg = args.get("wave_id")
+        if isinstance(raw_arg, str) and raw_arg.strip():
+            return raw_arg.strip()
+    env_wave = os.environ.get("FRACTALPUS_WAVE_ID", "").strip()
+    if env_wave:
+        return env_wave
+    mission_path = repo_root / ".ops" / "MISSION.json"
+    if mission_path.is_file():
+        try:
+            mission = json.loads(mission_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
+            mission = None
+        if isinstance(mission, dict):
+            active_wave = mission.get("active_wave")
+            if isinstance(active_wave, dict):
+                for key in ("wave", "wave_id"):
+                    val = active_wave.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+                    if isinstance(val, int) and not isinstance(val, bool):
+                        return f"wave-{val}"
+            elif isinstance(active_wave, str) and active_wave.strip():
+                return active_wave.strip()
+            direct_wave = mission.get("wave_id")
+            if isinstance(direct_wave, str) and direct_wave.strip():
+                return direct_wave.strip()
+            revision = mission.get("revision")
+            if revision is not None and str(revision).strip():
+                return f"rev-{str(revision).strip()}"
+    return f"wave-{datetime.now(timezone.utc).strftime('%Y%m%d')}"
+
+
 def _record_mcp_ledger_event(
     repo_root: Path,
     tool_name: str,
@@ -372,6 +409,8 @@ def _record_mcp_ledger_event(
     args: dict[str, Any] | None = None,
 ) -> None:
     """Fail-open honest ledger emission into ``<repo_root>/.ops/capability_ledger.jsonl``."""
+    if _is_plugin_install_dir(repo_root):
+        return
     if not _should_record_mcp_ledger(tool_name, args or {}):
         return
     ops_dir = repo_root / ".ops"
@@ -380,16 +419,22 @@ def _record_mcp_ledger_event(
     ledger_path = ops_dir / "capability_ledger.jsonl"
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     cap_id = f"mcp:{tool_name}"
+    wave_id = _resolve_active_wave_id(repo_root, args)
+    elapsed_rounded = round(float(latency_ms), 3)
+    invoked_event_id = uuid.uuid4().hex
     detail: dict[str, Any] = {"tool": tool_name, "effective": bool(effective)}
     if error:
         detail["error"] = str(error)[:240]
     rows: list[dict[str, Any]] = [
         {
             "schema_version": "1.0",
-            "event_id": uuid.uuid4().hex,
+            "event_id": invoked_event_id,
+            "parent_event_id": None,
             "execution_id": execution_id,
+            "wave_id": wave_id,
             "capability_id": cap_id,
             "organ_id": cap_id,
+            "tool_name": tool_name,
             "kind": "mcp_tool",
             "event_type": "invoked",
             "stage": "invoked",
@@ -398,7 +443,8 @@ def _record_mcp_ledger_event(
             "ts_utc": now_iso,
             "timestamp_utc": now_iso,
             "provenance": "live_execution",
-            "latency_ms": round(float(latency_ms), 3),
+            "elapsed_ms": elapsed_rounded,
+            "latency_ms": elapsed_rounded,
             "tokens_saved_est": 0,
             "cost_usd_saved": 0.0,
             "detail": detail,
@@ -409,9 +455,12 @@ def _record_mcp_ledger_event(
             {
                 "schema_version": "1.0",
                 "event_id": uuid.uuid4().hex,
+                "parent_event_id": invoked_event_id,
                 "execution_id": execution_id,
+                "wave_id": wave_id,
                 "capability_id": cap_id,
                 "organ_id": cap_id,
+                "tool_name": tool_name,
                 "kind": "mcp_tool",
                 "event_type": "effective",
                 "stage": "effective",
@@ -420,7 +469,8 @@ def _record_mcp_ledger_event(
                 "ts_utc": now_iso,
                 "timestamp_utc": now_iso,
                 "provenance": "live_execution",
-                "latency_ms": round(float(latency_ms), 3),
+                "elapsed_ms": elapsed_rounded,
+                "latency_ms": elapsed_rounded,
                 "tokens_saved_est": 0,
                 "cost_usd_saved": 0.0,
                 "detail": detail,
@@ -642,12 +692,14 @@ def call_tool(
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     effective = _is_effective_mcp_result(safe_result)
+    result_err = safe_result.get("error") if isinstance(safe_result, dict) else None
     _record_mcp_ledger_event(
         root,
         name,
         execution_id=exec_id,
         effective=effective,
         latency_ms=elapsed_ms,
+        error=str(result_err) if result_err is not None else None,
         args=args,
     )
     return safe_result

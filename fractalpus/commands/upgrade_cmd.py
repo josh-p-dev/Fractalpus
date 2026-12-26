@@ -473,6 +473,11 @@ def _format_day0_line(info: dict[str, Any]) -> str:
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
+    if getattr(args, "local_main", False):
+        from fractalpus.local_self_upgrade import run_local_self_upgrade_cli
+
+        return int(run_local_self_upgrade_cli(args))
+
     cli = get_cli_module()
     should_refresh = _should_refresh_cul_binaries(args)
     should_awaken = _should_run_day0_awakening(args)
@@ -578,6 +583,26 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         "--skip-native-binaries",
         action="store_true",
         help="Skip auto-refreshing unified native Blood binary (fractalpus-native) after a GitHub upgrade.",
+    )
+    p_upgrade.add_argument(
+        "--local-main",
+        action="store_true",
+        help="Run canary-shielded local self-upgrade directly from a verified local main checkout.",
+    )
+    p_upgrade.add_argument(
+        "--repo-root",
+        default=None,
+        help="Local repository checkout root for --local-main (defaults to --repo or cwd).",
+    )
+    p_upgrade.add_argument(
+        "--skip-native",
+        action="store_true",
+        help="Skip rebuilding/staging unified native Blood binary during --local-main.",
+    )
+    p_upgrade.add_argument(
+        "--rebuild-native",
+        action="store_true",
+        help="Force rebuilding and staging unified native Blood binary during --local-main.",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)

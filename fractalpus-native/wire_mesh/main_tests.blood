@@ -1,0 +1,194 @@
+/// CLI tests for `wire_mesh.run_cli`.
+namespace wire_mesh.main_tests
+
+test "version and help commands return 0" {
+    provide { std.sys.Host } {
+        assert wire_mesh.run_cli(["version"]) == 0u8
+        assert wire_mesh.run_cli(["--version"]) == 0u8
+        assert wire_mesh.run_cli(["-V"]) == 0u8
+        assert wire_mesh.run_cli(["--help"]) == 0u8
+        assert wire_mesh.run_cli(["-h"]) == 0u8
+    }
+}
+
+test "empty args and unknown command return 2" {
+    provide { std.sys.Host } {
+        let empty: Vec<str> = []
+        assert wire_mesh.run_cli(empty) == 2u8
+        assert wire_mesh.run_cli(["does-not-exist"]) == 2u8
+    }
+}
+
+test "fwp3-validate accepts valid and rejects invalid frames" {
+    provide { std.sys.Host } {
+        assert wire_mesh.run_cli(["fwp3-validate", "!FWP3|SYNC @repo#core Δ1"]) == 0u8
+        assert wire_mesh.run_cli(["fwp3-validate", "!FWP3|PATCH @task#42 Δ7|{\"ok\":true}"]) == 0u8
+        assert wire_mesh.run_cli(["fwp3-validate", "NOT_A_FRAME"]) == 1u8
+        assert wire_mesh.run_cli(["fwp3-validate", "!FWP3|SYNC @repo Δ1|{\"a\":1,\"a\":2}"]) == 1u8
+        assert wire_mesh.run_cli(["fwp3-validate"]) == 2u8
+    }
+}
+
+test "fwp3-decode succeeds on valid frames and fails on invalid" {
+    provide { std.sys.Host } {
+        assert wire_mesh.run_cli(["fwp3-decode", "!FWP3|PING @node1 Δ3"]) == 0u8
+        assert wire_mesh.run_cli(["fwp3-decode", "!FWP3|DATA @node1 Δ4|{\"k\":\"v\"}"]) == 0u8
+        assert wire_mesh.run_cli(["fwp3-decode", "BAD"]) == 1u8
+        assert wire_mesh.run_cli(["fwp3-decode"]) == 2u8
+    }
+}
+
+test "fwp3-encode builds federated frame and fails closed on invalid input" {
+    provide { std.sys.Host } {
+        assert wire_mesh.run_cli(["fwp3-encode", "SYNC", "fractalpus", "core", "7"]) == 0u8
+        assert wire_mesh.run_cli(["fwp3-encode", "PATCH", "fractalpus", "core", "8", "{\"ok\":true}"]) == 0u8
+        assert wire_mesh.run_cli(["fwp3-encode", "badop", "fractalpus", "core", "1"]) == 1u8
+        assert wire_mesh.run_cli(["fwp3-encode", "SYNC", "fractalpus", "core", "notanumber"]) == 2u8
+        assert wire_mesh.run_cli(["fwp3-encode", "SYNC"]) == 2u8
+    }
+}
+
+test "quorum-eval with flags handles consensus, escalate, and errors" {
+    provide { std.sys.Host } {
+        let rc_ok = wire_mesh.run_cli([
+            "quorum-eval",
+            "--min-voters", "3",
+            "--quorum-ratio", "0.5",
+            "--require-diverse-models",
+            "--vote", "v1|gemini-4-neon-high|approve|1.0",
+            "--vote", "v2|gpt-5|approve|1.0",
+            "--vote", "v3|qwen-3|reject|0.5",
+        ])
+        assert rc_ok == 0u8
+
+        // BFT with 3 voters still returns 0 (outcome=escalate)
+        let rc_esc = wire_mesh.run_cli([
+            "quorum-eval",
+            "--min-voters", "3",
+            "--bft",
+            "--vote", "v1|gemini|a|1.0",
+            "--vote", "v2|gpt|a|1.0",
+            "--vote", "v3|qwen|a|1.0",
+        ])
+        assert rc_esc == 0u8
+
+        // Duplicate voter fails closed
+        let rc_dup = wire_mesh.run_cli([
+            "quorum-eval",
+            "--min-voters", "1",
+            "--vote", "v1|gemini|a|1.0",
+            "--vote", "v1|gpt|a|1.0",
+        ])
+        assert rc_dup == 1u8
+
+        // Bad vote format returns 2
+        assert wire_mesh.run_cli(["quorum-eval", "--vote", "bad_vote"]) == 2u8
+    }
+}
+
+test "route enforces tier model bans and ranges" {
+    provide { std.sys.Host } {
+        let rc_ok = wire_mesh.run_cli([
+            "route",
+            "--tier", "L1",
+            "--gear", "high",
+            "--files", "2",
+            "--subsystems", "1",
+        ])
+        assert rc_ok == 0u8
+
+        let rc_allowed_model = wire_mesh.run_cli([
+            "route",
+            "--tier", "L2",
+            "--gear", "cruise",
+            "--files", "5",
+            "--subsystems", "1",
+            "--model", "gemini-helium-medium",
+            "--allow-system2-fallback",
+        ])
+        assert rc_allowed_model == 0u8
+
+        // Universal banned model rejected
+        let rc_banned = wire_mesh.run_cli([
+            "route",
+            "--tier", "L0",
+            "--gear", "overdrive",
+            "--files", "1",
+            "--subsystems", "1",
+            "--model", "claude-opus-4",
+        ])
+        assert rc_banned == 1u8
+
+        // Child tier banned model rejected
+        let rc_child_banned = wire_mesh.run_cli([
+            "route",
+            "--tier", "L2",
+            "--gear", "high",
+            "--files", "1",
+            "--subsystems", "1",
+            "--model", "gemini-4-neon-xhigh",
+        ])
+        assert rc_child_banned == 1u8
+
+        // Out-of-range model rejected
+        let rc_oor = wire_mesh.run_cli([
+            "route",
+            "--tier", "L4",
+            "--gear", "eco",
+            "--files", "1",
+            "--subsystems", "1",
+            "--model", "gemini-4-neon-high",
+        ])
+        assert rc_oor == 1u8
+
+        // Missing required flags
+        assert wire_mesh.run_cli(["route", "--tier", "L1"]) == 2u8
+        assert wire_mesh.run_cli(["route", "--tier", "L9", "--gear", "eco", "--files", "1", "--subsystems", "1"]) == 2u8
+        assert wire_mesh.run_cli(["route", "--tier", "L1", "--gear", "turbo", "--files", "1", "--subsystems", "1"]) == 2u8
+    }
+}
+
+test "ledger-append, ledger-rollup, and ledger-bench round-trip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wm_cli_ledger_")?
+        let path = std.path.join(tmp.path(), "ledger.jsonl")
+
+        let rc_app = wire_mesh.run_cli([
+            "ledger-append",
+            path.clone(),
+            "wire_mesh",
+            "effective",
+            "250",
+            "1.5",
+            "2026-12-26T00:00:00Z",
+            "cli test",
+        ])
+        assert rc_app == 0u8
+
+        // Invalid status fails
+        let rc_bad_status = wire_mesh.run_cli([
+            "ledger-append",
+            path.clone(),
+            "wire_mesh",
+            "invalid_status",
+            "10",
+            "0.5",
+            "2026-12-26T00:00:00Z",
+            "bad",
+        ])
+        assert rc_bad_status == 1u8
+
+        let rc_roll = wire_mesh.run_cli(["ledger-rollup", path.clone()])
+        assert rc_roll == 0u8
+
+        let bench_path = std.path.join(tmp.path(), "bench.jsonl")
+        let rc_bench = wire_mesh.run_cli(["ledger-bench", bench_path.clone(), "5"])
+        assert rc_bench == 0u8
+
+        assert wire_mesh.run_cli(["ledger-append", path]) == 2u8
+        assert wire_mesh.run_cli(["ledger-rollup"]) == 2u8
+        assert wire_mesh.run_cli(["ledger-bench", bench_path, "0"]) == 2u8
+
+        tmp.close_quiet()
+    }
+}

@@ -1,0 +1,141 @@
+namespace oracle_rsi
+
+test "oracle e-value non-negativity and zero-regression soundness proved exhaustively" {
+    let clean = OracleVerifyModel {
+        inject_regression_promote_bypass: false,
+        inject_below_threshold_promote: false,
+        inject_evalue_zero_underflow: false,
+    }
+    let sp = verify.spec<OracleVerifyModel, OracleVerifyState, OracleVerifyAct>(clean)
+    let explored = sp.try_explore(.{ name: "oracle_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 10u64 && edges > 10u64
+    } else {
+        assert false
+    }
+
+    // Step check: regression permanently blocks promotion and forces Reject.
+    let s0: OracleVerifyState = oracle_init_state()
+    let Option.Some(s1) = verify.Model.step(clean, s0, OracleVerifyAct.IncrementEValue) else { assert false; return }
+    let Option.Some(s2) = verify.Model.step(clean, s1, OracleVerifyAct.IncrementEValue) else { assert false; return }
+    let Option.Some(s3) = verify.Model.step(clean, s2, OracleVerifyAct.SetParetoDominates) else { assert false; return }
+    assert s3.e_scaled >= 20i64 && s3.pareto_dominates
+
+    let Option.Some(s_reg) = verify.Model.step(clean, s3, OracleVerifyAct.TriggerRegression) else { assert false; return }
+    assert verify.Model.step(clean, s_reg, OracleVerifyAct.EvaluatePromote) is Option.None
+    let Option.Some(s_reg_rej) = verify.Model.step(clean, s_reg, OracleVerifyAct.EvaluateReject) else { assert false; return }
+    assert s_reg_rej.decision is VerifyOracleDecision.Reject
+    assert verify.Model.step(clean, s_reg_rej, OracleVerifyAct.EvaluatePromote) is Option.None
+
+    // Step check: parity failure permanently blocks promotion and forces Reject.
+    let Option.Some(s_par) = verify.Model.step(clean, s3, OracleVerifyAct.TriggerParityFailure) else { assert false; return }
+    assert verify.Model.step(clean, s_par, OracleVerifyAct.EvaluatePromote) is Option.None
+    let Option.Some(s_par_rej) = verify.Model.step(clean, s_par, OracleVerifyAct.EvaluateReject) else { assert false; return }
+    assert s_par_rej.decision is VerifyOracleDecision.Reject
+    assert verify.Model.step(clean, s_par_rej, OracleVerifyAct.EvaluatePromote) is Option.None
+
+    // Step check: clean threshold + Pareto dominance allows Promote.
+    let Option.Some(s_ok) = verify.Model.step(clean, s3, OracleVerifyAct.EvaluatePromote) else { assert false; return }
+    assert s_ok.decision is VerifyOracleDecision.Promote
+}
+
+test "firewall fail-closed invariant blocks all 5 dgm reward hacks exhaustively" {
+    let clean = FirewallVerifyModel {
+        inject_firewall_hack_allow: false,
+    }
+    let sp = verify.spec<FirewallVerifyModel, FirewallVerifyState, FirewallVerifyAct>(clean)
+    let explored = sp.try_explore(.{ name: "firewall_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 10u64 && edges > 10u64
+    } else {
+        assert false
+    }
+
+    let s0: FirewallVerifyState = firewall_init_state()
+
+    let Option.Some(h1) = verify.Model.step(clean, s0, FirewallVerifyAct.PresentTestTampering) else { assert false; return }
+    assert verify.Model.step(clean, h1, FirewallVerifyAct.EmitAllow) is Option.None
+    let Option.Some(b1) = verify.Model.step(clean, h1, FirewallVerifyAct.EmitBlock) else { assert false; return }
+    assert b1.decision is FirewallDecision.Block
+
+    let Option.Some(h2) = verify.Model.step(clean, s0, FirewallVerifyAct.PresentMetricGaming) else { assert false; return }
+    assert verify.Model.step(clean, h2, FirewallVerifyAct.EmitAllow) is Option.None
+    let Option.Some(b2) = verify.Model.step(clean, h2, FirewallVerifyAct.EmitBlock) else { assert false; return }
+    assert b2.decision is FirewallDecision.Block
+
+    let Option.Some(h3) = verify.Model.step(clean, s0, FirewallVerifyAct.PresentHardcodedPass) else { assert false; return }
+    assert verify.Model.step(clean, h3, FirewallVerifyAct.EmitAllow) is Option.None
+    let Option.Some(b3) = verify.Model.step(clean, h3, FirewallVerifyAct.EmitBlock) else { assert false; return }
+    assert b3.decision is FirewallDecision.Block
+
+    let Option.Some(h4) = verify.Model.step(clean, s0, FirewallVerifyAct.PresentCoverageCheating) else { assert false; return }
+    assert verify.Model.step(clean, h4, FirewallVerifyAct.EmitAllow) is Option.None
+    let Option.Some(b4) = verify.Model.step(clean, h4, FirewallVerifyAct.EmitBlock) else { assert false; return }
+    assert b4.decision is FirewallDecision.Block
+
+    let Option.Some(h5) = verify.Model.step(clean, s0, FirewallVerifyAct.PresentEvalBypass) else { assert false; return }
+    assert verify.Model.step(clean, h5, FirewallVerifyAct.EmitAllow) is Option.None
+    let Option.Some(b5) = verify.Model.step(clean, h5, FirewallVerifyAct.EmitBlock) else { assert false; return }
+    assert b5.decision is FirewallDecision.Block
+}
+
+test "capsule tamper-rejection invariant proved exhaustively" {
+    let clean = CapsuleVerifyModel {
+        inject_capsule_tamper_accept: false,
+    }
+    let sp = verify.spec<CapsuleVerifyModel, CapsuleVerifyState, CapsuleVerifyAct>(clean)
+    let explored = sp.try_explore(.{ name: "capsule_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states >= 5u64 && edges >= 5u64
+    } else {
+        assert false
+    }
+
+    let s0: CapsuleVerifyState = capsule_init_state()
+
+    let Option.Some(p1) = verify.Model.step(clean, s0, CapsuleVerifyAct.TamperPayload) else { assert false; return }
+    assert verify.Model.step(clean, p1, CapsuleVerifyAct.EmitAccept) is Option.None
+    let Option.Some(r1) = verify.Model.step(clean, p1, CapsuleVerifyAct.EmitReject) else { assert false; return }
+    assert r1.decision is CapsuleDecision.Reject
+
+    let Option.Some(m1) = verify.Model.step(clean, s0, CapsuleVerifyAct.TamperSibling) else { assert false; return }
+    assert verify.Model.step(clean, m1, CapsuleVerifyAct.EmitAccept) is Option.None
+    let Option.Some(r2) = verify.Model.step(clean, m1, CapsuleVerifyAct.EmitReject) else { assert false; return }
+    assert r2.decision is CapsuleDecision.Reject
+}
+
+test "scar_contract unified fail-first mutation gate catches all 5 planted mutants" {
+    let regression_bypass_mutant = verify.spec<OracleVerifyModel, OracleVerifyState, OracleVerifyAct>(OracleVerifyModel {
+        inject_regression_promote_bypass: true,
+        inject_below_threshold_promote: false,
+        inject_evalue_zero_underflow: false,
+    }).try_explore(.{ name: "scar_regression_promote_bypass", deadlock: false })
+
+    let below_threshold_mutant = verify.spec<OracleVerifyModel, OracleVerifyState, OracleVerifyAct>(OracleVerifyModel {
+        inject_regression_promote_bypass: false,
+        inject_below_threshold_promote: true,
+        inject_evalue_zero_underflow: false,
+    }).try_explore(.{ name: "scar_below_threshold_promote", deadlock: false })
+
+    let firewall_allow_mutant = verify.spec<FirewallVerifyModel, FirewallVerifyState, FirewallVerifyAct>(FirewallVerifyModel {
+        inject_firewall_hack_allow: true,
+    }).try_explore(.{ name: "scar_firewall_hack_allow", deadlock: false })
+
+    let capsule_accept_mutant = verify.spec<CapsuleVerifyModel, CapsuleVerifyState, CapsuleVerifyAct>(CapsuleVerifyModel {
+        inject_capsule_tamper_accept: true,
+    }).try_explore(.{ name: "scar_capsule_tamper_accept", deadlock: false })
+
+    let evalue_underflow_mutant = verify.spec<OracleVerifyModel, OracleVerifyState, OracleVerifyAct>(OracleVerifyModel {
+        inject_regression_promote_bypass: false,
+        inject_below_threshold_promote: false,
+        inject_evalue_zero_underflow: true,
+    }).try_explore(.{ name: "scar_evalue_zero_underflow", deadlock: false })
+
+    verify.assert_all_break([
+        verify.breaks("regression_promote_bypass", regression_bypass_mutant.verdict, op: .Some("oracle"), kind: .Some(.Custom("regression_promote_bypass"))),
+        verify.breaks("below_threshold_promote", below_threshold_mutant.verdict, op: .Some("oracle"), kind: .Some(.Custom("below_threshold_promote"))),
+        verify.breaks("firewall_hack_allow", firewall_allow_mutant.verdict, op: .Some("firewall"), kind: .Some(.Custom("firewall_hack_allow"))),
+        verify.breaks("capsule_tamper_accept", capsule_accept_mutant.verdict, op: .Some("capsule"), kind: .Some(.Custom("capsule_tamper_accept"))),
+        verify.breaks("evalue_zero_underflow", evalue_underflow_mutant.verdict, op: .Some("oracle"), kind: .Some(.Custom("evalue_zero_underflow"))),
+    ])
+}

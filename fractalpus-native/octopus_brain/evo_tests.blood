@@ -1,0 +1,277 @@
+/// Zero-mock unit tests for `map_elites.blood` (Rev 49 Blood-3A MAP-Elites).
+/// Mirrors `tests/test_evo_map_elites.py`.
+namespace fractalpus_octopus_brain;
+
+priv fn me_test_entry(
+    cid: str,
+    fitness: f64,
+    speed: f64,
+    cost: f64,
+    simplicity: f64,
+    generality: f64,
+    generation: u64,
+) -> EliteEntry {
+    let desc: BehavioralDescriptor = descriptor_new(speed, cost, simplicity, generality) ?? BehavioralDescriptor {
+        speed: 0.0,
+        cost: 0.0,
+        simplicity: 0.0,
+        generality: 0.0,
+    }
+    let payload: str = "artifacts/"
+    payload.push(cid)
+    payload.push(".json")
+    EliteEntry {
+        candidate_id: cid.clone(),
+        payload_ref: payload,
+        fitness: fitness,
+        descriptor: desc,
+        parent_id: "",
+        generation: generation,
+        mutation_operator: "mutate_prompt",
+        visit_count: 0,
+    }
+}
+
+priv fn me_approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "descriptor clamping and 4d cell mapping" {
+    let .Some(d_low) = descriptor_new(-0.5, 0.0, 0.01, -10.0) else {
+        assert false
+        return
+    }
+    assert me_approx_eq(d_low.speed, 0.0, 1e-12)
+    assert me_approx_eq(d_low.cost, 0.0, 1e-12)
+    assert me_approx_eq(d_low.simplicity, 0.01, 1e-12)
+    assert me_approx_eq(d_low.generality, 0.0, 1e-12)
+    let c_low: CellCoord = descriptor_to_cell(d_low, 4, 5, 2, 3)
+    assert c_low == CellCoord { d0: 0, d1: 0, d2: 0, d3: 0 }
+
+    let .Some(d_high) = descriptor_new(1.0, 1.5, 0.9999, 100.0) else {
+        assert false
+        return
+    }
+    assert me_approx_eq(d_high.cost, 1.0, 1e-12)
+    assert me_approx_eq(d_high.generality, 1.0, 1e-12)
+    let c_high: CellCoord = descriptor_to_cell(d_high, 4, 5, 2, 3)
+    assert c_high == CellCoord { d0: 3, d1: 4, d2: 1, d3: 2 }
+
+    let .Some(d_mid) = descriptor_new(0.5, 0.25, 0.75, 0.6) else {
+        assert false
+        return
+    }
+    let c_mid: CellCoord = descriptor_to_cell(d_mid, 4, 4, 4, 5)
+    assert c_mid == CellCoord { d0: 2, d1: 1, d2: 3, d3: 3 }
+
+    // NaN and Inf must be rejected
+    assert descriptor_new(std.f64.NAN, 0.5, 0.5, 0.5).is_none()
+    assert descriptor_new(0.5, std.f64.INFINITY, 0.5, 0.5).is_none()
+    assert descriptor_new(0.5, 0.5, std.f64.NEG_INFINITY, 0.5).is_none()
+}
+
+test "3d convenience helper maps generality to 0.5" {
+    let .Some(d3) = descriptor_from_3d(0.2, 0.3, 0.9) else {
+        assert false
+        return
+    }
+    assert me_approx_eq(d3.speed, 0.7, 1e-12)
+    assert me_approx_eq(d3.cost, 0.8, 1e-12)
+    assert me_approx_eq(d3.simplicity, 0.9, 1e-12)
+    assert me_approx_eq(d3.generality, 0.5, 1e-12)
+
+    let .Some(coord) = cell_coord_from_3d(0.2, 0.3, 0.9, 4, 4, 4, 4) else {
+        assert false
+        return
+    }
+    assert coord == CellCoord { d0: 2, d1: 3, d2: 3, d3: 2 }
+    assert descriptor_from_3d(std.f64.NAN, 0.3, 0.9).is_none()
+}
+
+test "insert displacement and exact 1e-12 tie break" {
+    let archive: MapElitesArchive = archive_new(4, 4, 4, 4, 42)
+
+    let r1: InsertOutcome = archive_insert(mut archive, me_test_entry("cand-1", 0.70, 0.1, 0.1, 0.1, 0.1, 0))
+    assert r1.accepted
+    assert r1.cell_key == "0,0,0,0"
+    assert r1.displaced_id == ""
+    assert r1.reason == "new_niche"
+
+    // Lower fitness rejected
+    let r_low: InsertOutcome = archive_insert(mut archive, me_test_entry("cand-low", 0.65, 0.12, 0.12, 0.12, 0.12, 1))
+    assert !r_low.accepted
+    assert r_low.reason == "rejected_lower_fitness"
+    let .Some(still_e1) = archive_get_cell(archive, "0,0,0,0") else {
+        assert false
+        return
+    }
+    assert still_e1.candidate_id == "cand-1"
+
+    // Higher fitness displaces
+    let r2: InsertOutcome = archive_insert(mut archive, me_test_entry("cand-2", 0.85, 0.15, 0.15, 0.15, 0.15, 1))
+    assert r2.accepted
+    assert r2.displaced_id == "cand-1"
+    assert r2.reason == "higher_fitness"
+
+    // Within 1e-12 tie uses (generation, candidate_id)
+    let r3: InsertOutcome = archive_insert(mut archive, me_test_entry("cand-3", 0.85 + 1e-13, 0.15, 0.15, 0.15, 0.15, 2))
+    assert r3.accepted
+    assert r3.displaced_id == "cand-2"
+    assert r3.reason == "tie_break_id"
+
+    // Same generation, lexicographically smaller id loses tie
+    let r4: InsertOutcome = archive_insert(mut archive, me_test_entry("cand-1", 0.85, 0.15, 0.15, 0.15, 0.15, 2))
+    assert !r4.accepted
+    assert r4.reason == "rejected_lower_fitness"
+
+    // Same generation, lexicographically larger id wins tie
+    let r5: InsertOutcome = archive_insert(mut archive, me_test_entry("cand-9", 0.85, 0.15, 0.15, 0.15, 0.15, 2))
+    assert r5.accepted
+    assert r5.displaced_id == "cand-3"
+    assert r5.reason == "tie_break_id"
+
+    // Invalid NaN fitness rejected gracefully
+    let r_bad: InsertOutcome = archive_insert(mut archive, me_test_entry("bad", std.f64.NAN, 0.5, 0.5, 0.5, 0.5, 3))
+    assert !r_bad.accepted
+    assert r_bad.reason == "rejected_invalid"
+}
+
+test "coverage qd score and best elite" {
+    let archive: MapElitesArchive = archive_new(2, 2, 2, 2, 7)
+    assert archive_filled_cells(archive) == 0
+    assert archive_total_cells(archive) == 16
+    assert me_approx_eq(archive_coverage(archive), 0.0, 1e-12)
+    assert me_approx_eq(archive_qd_score(archive), 0.0, 1e-12)
+    assert archive_best_elite(archive).is_none()
+
+    let _ = archive_insert(mut archive, me_test_entry("fast", 0.80, 0.9, 0.2, 0.3, 0.4, 0))
+    let _ = archive_insert(mut archive, me_test_entry("cheap", 0.90, 0.2, 0.9, 0.8, 0.9, 1))
+
+    assert archive_filled_cells(archive) == 2
+    assert me_approx_eq(archive_coverage(archive), 2.0 / 16.0, 1e-12)
+    assert me_approx_eq(archive_qd_score(archive), 1.70, 1e-12)
+    let .Some(best) = archive_best_elite(archive) else {
+        assert false
+        return
+    }
+    assert best.candidate_id == "cheap"
+    assert me_approx_eq(best.fitness, 0.90, 1e-12)
+
+    // Zero bins safely clamped to 1
+    let tiny: MapElitesArchive = archive_new(0, 0, 0, 0, 1)
+    assert archive_total_cells(tiny) == 1
+}
+
+test "parent selection determinism and statistical bias" {
+    let empty: MapElitesArchive = archive_new(4, 4, 4, 4, 1)
+    assert archive_select_parent(mut empty, "uniform", 99).is_none()
+
+    let archive: MapElitesArchive = archive_new(4, 4, 4, 4, 7)
+    let _ = archive_insert(mut archive, me_test_entry("dense-0", 0.20, 0.05, 0.05, 0.05, 0.05, 0))
+    let _ = archive_insert(mut archive, me_test_entry("dense-1", 0.25, 0.30, 0.05, 0.05, 0.05, 0))
+    let _ = archive_insert(mut archive, me_test_entry("dense-2", 0.30, 0.05, 0.30, 0.05, 0.05, 0))
+    let _ = archive_insert(mut archive, me_test_entry("sparse-hi", 0.98, 0.95, 0.95, 0.95, 0.95, 0))
+
+    // Uniform determinism with identical seed on fresh archives
+    let a1: MapElitesArchive = archive_new(4, 4, 4, 4, 7)
+    let a2: MapElitesArchive = archive_new(4, 4, 4, 4, 7)
+    let _ = archive_insert(mut a1, me_test_entry("x", 0.5, 0.1, 0.1, 0.1, 0.1, 0))
+    let _ = archive_insert(mut a1, me_test_entry("y", 0.5, 0.9, 0.9, 0.9, 0.9, 0))
+    let _ = archive_insert(mut a2, me_test_entry("x", 0.5, 0.1, 0.1, 0.1, 0.1, 0))
+    let _ = archive_insert(mut a2, me_test_entry("y", 0.5, 0.9, 0.9, 0.9, 0.9, 0))
+    let .Some(p1) = archive_select_parent(mut a1, "uniform", 12345) else {
+        assert false
+        return
+    }
+    let .Some(p2) = archive_select_parent(mut a2, "uniform", 12345) else {
+        assert false
+        return
+    }
+    assert p1.candidate_id == p2.candidate_id
+    assert p1.visit_count == 1
+
+    // Elite / fitness favors high-fitness candidate
+    let hi_count: u64 = 0
+    let low_count: u64 = 0
+    for i in 0..200 {
+        let strat: str = if i % 2 == 0 { "elite" } else { "fitness" }
+        let .Some(pick) = archive_select_parent(mut archive, strat, 1000 + i) else {
+            assert false
+            return
+        }
+        if pick.candidate_id == "sparse-hi" { hi_count += 1 }
+        if pick.candidate_id == "dense-0" { low_count += 1 }
+    }
+    assert hi_count > low_count * 2
+
+    // Curiosity / novelty favors isolated sparse niche
+    let ca: MapElitesArchive = archive_new(4, 4, 4, 4, 11)
+    let _ = archive_insert(mut ca, me_test_entry("a", 0.5, 0.05, 0.05, 0.05, 0.05, 0))
+    let _ = archive_insert(mut ca, me_test_entry("b", 0.5, 0.30, 0.05, 0.05, 0.05, 0))
+    let _ = archive_insert(mut ca, me_test_entry("c", 0.5, 0.05, 0.30, 0.05, 0.05, 0))
+    let _ = archive_insert(mut ca, me_test_entry("isolated", 0.5, 0.95, 0.95, 0.95, 0.95, 0))
+    let iso_count: u64 = 0
+    let center_count: u64 = 0
+    for i in 0..300 {
+        let strat: str = if i % 2 == 0 { "curiosity" } else { "novelty" }
+        let .Some(pick) = archive_select_parent(mut ca, strat, 2000 + i) else {
+            assert false
+            return
+        }
+        if pick.candidate_id == "isolated" { iso_count += 1 }
+        if pick.candidate_id == "a" { center_count += 1 }
+    }
+    assert iso_count > center_count
+}
+
+test "deterministic bounded descriptor mutation" {
+    let .Some(base) = descriptor_new(0.02, 0.98, 0.5, 0.5) else {
+        assert false
+        return
+    }
+    let m1: MutatedDescriptor = archive_mutate_descriptor(base, 77, 0.25)
+    let m2: MutatedDescriptor = archive_mutate_descriptor(base, 77, 0.25)
+    assert m1.operator_tag == m2.operator_tag
+    assert me_approx_eq(m1.descriptor.speed, m2.descriptor.speed, 1e-12)
+    assert me_approx_eq(m1.descriptor.cost, m2.descriptor.cost, 1e-12)
+    assert me_approx_eq(m1.descriptor.simplicity, m2.descriptor.simplicity, 1e-12)
+    assert me_approx_eq(m1.descriptor.generality, m2.descriptor.generality, 1e-12)
+    assert m1.descriptor.speed >= 0.0 && m1.descriptor.speed <= 1.0
+    assert m1.descriptor.cost >= 0.0 && m1.descriptor.cost <= 1.0
+    assert m1.descriptor.simplicity >= 0.0 && m1.descriptor.simplicity <= 1.0
+    assert m1.descriptor.generality >= 0.0 && m1.descriptor.generality <= 1.0
+}
+
+test "secure map handles many keys and overwrites" {
+    let archive: MapElitesArchive = archive_new(4, 4, 4, 4, 99)
+    for i in 0..64 {
+        let cid: str = "c-"
+        std.text.push_u64(mut cid, i)
+        let sp: f64 = ((i % 4).to_f64() + 0.5) / 4.0
+        let co: f64 = (((i / 4) % 4).to_f64() + 0.5) / 4.0
+        let si: f64 = (((i / 16) % 4).to_f64() + 0.5) / 4.0
+        let r: InsertOutcome = archive_insert(mut archive, me_test_entry(cid, 0.5 + i.to_f64() * 0.001, sp, co, si, 0.5, i))
+        assert r.accepted
+    }
+    assert archive_filled_cells(archive) == 64
+    let r_over: InsertOutcome = archive_insert(mut archive, me_test_entry("c-over", 2.0, 0.125, 0.125, 0.125, 0.5, 99))
+    assert r_over.accepted
+    assert r_over.reason == "higher_fitness"
+    assert archive_filled_cells(archive) == 64
+}
+
+test "export json and cli batch runner" {
+    let lines: Vec<str> = [
+        "{\"candidate_id\":\"seed-0\",\"payload_ref\":\"p/0\",\"fitness\":0.55,\"speed\":0.1,\"cost\":0.2,\"simplicity\":0.3,\"generality\":0.4,\"generation\":0}",
+        "{\"candidate_id\":\"evo-1\",\"payload_ref\":\"p/1\",\"fitness\":0.91,\"speed\":0.8,\"cost\":0.9,\"simplicity\":0.7,\"generality\":0.8,\"parent_id\":\"seed-0\",\"generation\":1,\"mutation_operator\":\"crossover\"}",
+        "",
+        "{\"candidate_id\":\"bad-nan\",\"fitness\":\"oops\",\"speed\":0.5,\"cost\":0.5,\"simplicity\":0.5,\"generality\":0.5}",
+    ]
+    let out: str = me_cli_run_batch(lines.view_of(), 3, "elite", 42)
+    assert out.contains("\"accepted_count\":2")
+    assert out.contains("\"parse_errors\":1")
+    assert out.contains("\"filled_cells\":2")
+    assert out.contains("\"total_cells\":81")
+    assert out.contains("\"best_candidate_id\":\"evo-1\"")
+    assert out.contains("\"schema_version\":\"fractalpus.map_elites.archive.v1\"")
+}

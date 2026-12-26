@@ -43,6 +43,7 @@ exclude = ["benchmarks*", "tests*"]
 "share/fractalpus" = [
     "LICENSE",
     "plugin.json",
+    "mcp_config.json",
     "fractalpus.config.json",
     "fractalpus.config.schema.json",
     "hooks.json",

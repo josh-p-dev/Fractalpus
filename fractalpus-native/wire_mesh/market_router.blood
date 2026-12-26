@@ -1,0 +1,1441 @@
+/// Flat Work-Market Router (`#1396`).
+///
+/// Deterministic, HashDoS-safe state machine and glob-disjointness router for
+/// flat work-market task leases. Uses `std.SecureMap` for all untrusted JSON
+/// decoding, duplicate-key checking, and dynamic task tables. Zero
+/// `std.Unsafe`, zero unseeded `std.Map`/`std.Set`/`std.OrderedMap`.
+namespace wire_mesh.market_router
+
+// ============================================================================
+// 1. Public Constants & Types
+// ============================================================================
+
+pub const DEFAULT_MAX_RECLAIMS: u64 = 3u64
+pub const DEFAULT_CONTENTION_THRESHOLD: u64 = 5u64
+
+@derive(std.Eq, Copy)
+pub enum MarketTaskState {
+    Queued,
+    Leased,
+    PatchSubmitted,
+    FalsifyPassed,
+    Merged,
+    Escalated,
+}
+
+@derive(std.Eq, Copy)
+pub enum MarketEventKind {
+    TaskQueued,
+    LeaseClaimed,
+    LeaseReclaimed,
+    PatchSubmitted,
+    FalsifyPassed,
+    FalsifyFailed,
+    Merged,
+    ContentionRecorded,
+    Escalated,
+}
+
+@derive(std.Eq, Copy)
+pub enum EscalationReason {
+    RepeatedLeaseExpiry,
+    FalsificationFailure,
+    ContentionDeadlock,
+    CorruptState,
+}
+
+@derive(std.Eq, Copy)
+pub enum MarketRouteAction {
+    DispatchLeafWorker,
+    DeferContended,
+    EscalateCoordinator,
+    AlreadyComplete,
+}
+
+pub enum MarketError {
+    InvalidJson { reason: str },
+    InvalidEvent { reason: str },
+    InvalidTransition { task_id: str, from_state: str, to_event: str },
+    UnknownTask { task_id: str },
+    GlobOverlap { task_id: str, blocking_task_id: str, pattern_a: str, pattern_b: str },
+    InvalidLease { reason: str },
+    DuplicateSeq { seq: u64 },
+    RandomSourceError,
+}
+
+pub struct MarketEvent {
+    pub seq: u64,
+    pub task_id: str,
+    pub kind: MarketEventKind,
+    pub timestamp_epoch: i64,
+    pub worker_id: str,
+    pub ttl_sec: i64,
+    pub owned_globs: Vec<str>,
+    pub max_reclaims: u64,
+    pub contention_threshold: u64,
+    pub detail: str,
+}
+
+pub struct MarketTaskRecord {
+    pub task_id: str,
+    pub state: MarketTaskState,
+    pub owned_globs: Vec<str>,
+    pub worker_id: Option<str>,
+    pub lease_expires_epoch: Option<i64>,
+    pub reclaim_count: u64,
+    pub max_reclaims: u64,
+    pub contention_count: u64,
+    pub contention_threshold: u64,
+    pub falsify_failed: bool,
+    pub escalation_reason: Option<EscalationReason>,
+    pub last_seq: u64,
+    pub last_event_epoch: i64,
+    pub detail: str,
+}
+
+pub struct MarketSnapshot {
+    pub tasks: std.SecureMap<str, MarketTaskRecord>,
+    pub task_order: Vec<str>,
+    pub event_count: u64,
+    pub last_seq: u64,
+    pub now_epoch: i64,
+}
+
+pub struct MarketRouteDecision {
+    pub task_id: str,
+    pub action: MarketRouteAction,
+    pub escalate_to_coordinator: bool,
+    pub escalation_reason: Option<EscalationReason>,
+    pub blocking_task_ids: Vec<str>,
+    pub reason: str,
+}
+
+// ============================================================================
+// 2. String Conversion Helpers
+// ============================================================================
+
+pub fn state_to_str(state: MarketTaskState) -> str {
+    match state {
+        .Queued => "Queued",
+        .Leased => "Leased",
+        .PatchSubmitted => "PatchSubmitted",
+        .FalsifyPassed => "FalsifyPassed",
+        .Merged => "Merged",
+        .Escalated => "Escalated",
+    }
+}
+
+priv fn event_kind_to_str(kind: MarketEventKind) -> str {
+    match kind {
+        .TaskQueued => "TaskQueued",
+        .LeaseClaimed => "LeaseClaimed",
+        .LeaseReclaimed => "LeaseReclaimed",
+        .PatchSubmitted => "PatchSubmitted",
+        .FalsifyPassed => "FalsifyPassed",
+        .FalsifyFailed => "FalsifyFailed",
+        .Merged => "Merged",
+        .ContentionRecorded => "ContentionRecorded",
+        .Escalated => "Escalated",
+    }
+}
+
+pub fn action_to_str(action: MarketRouteAction) -> str {
+    match action {
+        .DispatchLeafWorker => "DispatchLeafWorker",
+        .DeferContended => "DeferContended",
+        .EscalateCoordinator => "EscalateCoordinator",
+        .AlreadyComplete => "AlreadyComplete",
+    }
+}
+
+pub fn escalation_reason_to_str(reason: EscalationReason) -> str {
+    match reason {
+        .RepeatedLeaseExpiry => "RepeatedLeaseExpiry",
+        .FalsificationFailure => "FalsificationFailure",
+        .ContentionDeadlock => "ContentionDeadlock",
+        .CorruptState => "CorruptState",
+    }
+}
+
+pub fn market_error_msg(err: MarketError) -> str {
+    match err {
+        .InvalidJson { reason } => "invalid json: ${reason}",
+        .InvalidEvent { reason } => "invalid event: ${reason}",
+        .InvalidTransition { task_id, from_state, to_event } => "invalid transition for ${task_id}: ${from_state} -> ${to_event}",
+        .UnknownTask { task_id } => "unknown task: ${task_id}",
+        .GlobOverlap { task_id, blocking_task_id, pattern_a, pattern_b } => "glob overlap for ${task_id} blocked by ${blocking_task_id}: ${pattern_a} vs ${pattern_b}",
+        .InvalidLease { reason } => "invalid lease: ${reason}",
+        .DuplicateSeq { seq } => "duplicate sequence number: ${seq}",
+        .RandomSourceError => "failed to seed SecureMap from OS random source",
+    }
+}
+
+priv fn parse_event_kind(raw: str) -> Option<MarketEventKind> {
+    if raw == "TaskQueued" || raw == "task_queued" {
+        return .Some(.TaskQueued)
+    }
+    if raw == "LeaseClaimed" || raw == "lease_claimed" {
+        return .Some(.LeaseClaimed)
+    }
+    if raw == "LeaseReclaimed" || raw == "lease_reclaimed" {
+        return .Some(.LeaseReclaimed)
+    }
+    if raw == "PatchSubmitted" || raw == "patch_submitted" {
+        return .Some(.PatchSubmitted)
+    }
+    if raw == "FalsifyPassed" || raw == "falsify_passed" {
+        return .Some(.FalsifyPassed)
+    }
+    if raw == "FalsifyFailed" || raw == "falsify_failed" {
+        return .Some(.FalsifyFailed)
+    }
+    if raw == "Merged" || raw == "merged" {
+        return .Some(.Merged)
+    }
+    if raw == "ContentionRecorded" || raw == "contention_recorded" {
+        return .Some(.ContentionRecorded)
+    }
+    if raw == "Escalated" || raw == "escalated" {
+        return .Some(.Escalated)
+    }
+    .None
+}
+
+priv fn parse_escalation_reason(detail: str) -> EscalationReason {
+    let trimmed = detail.trim()
+    if trimmed == "repeated_lease_expiry" || trimmed == "RepeatedLeaseExpiry" {
+        return .RepeatedLeaseExpiry
+    }
+    if trimmed == "falsification_failure" || trimmed == "FalsificationFailure" {
+        return .FalsificationFailure
+    }
+    if trimmed == "contention_deadlock" || trimmed == "ContentionDeadlock" {
+        return .ContentionDeadlock
+    }
+    .CorruptState
+}
+
+// ============================================================================
+// 3. Internal Clone & Map Helpers
+// ============================================================================
+
+priv fn new_bool_map() -> std.SecureMap<str, bool> needs { std.sys.Random } fails { MarketError } {
+    std.SecureMap.new<str, bool>() catch {
+        std.sys.IoError { .. } => fail .RandomSourceError,
+    }
+}
+
+priv fn new_task_map() -> std.SecureMap<str, MarketTaskRecord> needs { std.sys.Random } fails { MarketError } {
+    std.SecureMap.new<str, MarketTaskRecord>() catch {
+        std.sys.IoError { .. } => fail .RandomSourceError,
+    }
+}
+
+priv fn clone_str_vec(xs: view Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn clone_opt_str(opt: view Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn clone_task_record(r: view MarketTaskRecord) -> MarketTaskRecord {
+    MarketTaskRecord {
+        task_id: r.task_id.clone(),
+        state: r.state,
+        owned_globs: clone_str_vec(r.owned_globs),
+        worker_id: clone_opt_str(r.worker_id),
+        lease_expires_epoch: r.lease_expires_epoch,
+        reclaim_count: r.reclaim_count,
+        max_reclaims: r.max_reclaims,
+        contention_count: r.contention_count,
+        contention_threshold: r.contention_threshold,
+        falsify_failed: r.falsify_failed,
+        escalation_reason: r.escalation_reason,
+        last_seq: r.last_seq,
+        last_event_epoch: r.last_event_epoch,
+        detail: r.detail.clone(),
+    }
+}
+
+priv fn effective_max_reclaims(v: u64) -> u64 {
+    if v == 0u64 { DEFAULT_MAX_RECLAIMS } else { v }
+}
+
+priv fn effective_contention_threshold(v: u64) -> u64 {
+    if v == 0u64 { DEFAULT_CONTENTION_THRESHOLD } else { v }
+}
+
+priv fn is_in_flight_state(state: MarketTaskState) -> bool {
+    match state {
+        .Leased | .PatchSubmitted | .FalsifyPassed => true,
+        .Queued | .Merged | .Escalated => false,
+    }
+}
+
+priv fn get_task_cloned(tasks: view std.SecureMap<str, MarketTaskRecord>, task_id: str) -> Option<MarketTaskRecord> {
+    match tasks.get_view_str(task_id) {
+        .Some(r) => .Some(clone_task_record(r)),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// 4. Glob Normalization & DP Overlap (No Exponential Backtracking)
+// ============================================================================
+
+priv fn normalize_glob_segments(raw: str) -> Vec<str> {
+    let trimmed = raw.trim()
+    let segs: Vec<str> = []
+    if trimmed.is_empty() {
+        return segs
+    }
+
+    let start = 0u64
+    let n = trimmed.len()
+    for i in 0u64..n {
+        let b = trimmed.byte(i)
+        if b == 47u8 || b == 92u8 {
+            if i > start {
+                let piece = slice_str(trimmed, start, i)
+                if !piece.is_empty() && piece != "." {
+                    if !(piece == "**" && !segs.is_empty() && segs[segs.len() - 1u64] == "**") {
+                        segs.push(piece)
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    if n > start {
+        let piece = slice_str(trimmed, start, n)
+        if !piece.is_empty() && piece != "." {
+            if !(piece == "**" && !segs.is_empty() && segs[segs.len() - 1u64] == "**") {
+                segs.push(piece)
+            }
+        }
+    }
+    segs
+}
+
+/// O(m * n) DP checking whether two single-segment glob patterns with `*`
+/// wildcards can match a common string.
+priv fn segments_overlap(sa: str, sb: str) -> bool {
+    let m = sa.len()
+    let n = sb.len()
+    let stride = n + 1u64
+    let total = (m + 1u64) * stride
+    let dp: Vec<bool> = []
+    for _k in 0u64..total {
+        dp.push(false)
+    }
+    dp[m * stride + n] = true
+
+    for ri in 0u64..(m + 1u64) {
+        let i = m - ri
+        for rj in 0u64..(n + 1u64) {
+            let j = n - rj
+            if i == m && j == n {
+                continue
+            }
+            let star_a = i < m && sa.byte(i) == 42u8
+            let star_b = j < n && sb.byte(j) == 42u8
+            if star_a {
+                let skip_a = dp[(i + 1u64) * stride + j]
+                let take_b = j < n && dp[i * stride + (j + 1u64)]
+                dp[i * stride + j] = skip_a || take_b
+            } else if star_b {
+                let skip_b = dp[i * stride + (j + 1u64)]
+                let take_a = i < m && dp[(i + 1u64) * stride + j]
+                dp[i * stride + j] = skip_b || take_a
+            } else if i < m && j < n && sa.byte(i) == sb.byte(j) {
+                dp[i * stride + j] = dp[(i + 1u64) * stride + (j + 1u64)]
+            }
+        }
+    }
+    dp[0u64]
+}
+
+/// Returns true iff normalized glob patterns `a` and `b` can match a common path.
+/// Uses O(na * nb) segment DP with `**` matching 0+ segments and O(m * n)
+/// intra-segment `*` DP. Empty or separator-only patterns never overlap.
+pub fn globs_overlap(a: str, b: str) -> bool {
+    let pa = normalize_glob_segments(a)
+    let pb = normalize_glob_segments(b)
+    if pa.is_empty() || pb.is_empty() {
+        return false
+    }
+
+    let na = pa.len()
+    let nb = pb.len()
+    let stride = nb + 1u64
+    let total = (na + 1u64) * stride
+    let dp: Vec<bool> = []
+    for _k in 0u64..total {
+        dp.push(false)
+    }
+    dp[na * stride + nb] = true
+
+    for ri in 0u64..(na + 1u64) {
+        let i = na - ri
+        for rj in 0u64..(nb + 1u64) {
+            let j = nb - rj
+            if i == na && j == nb {
+                continue
+            }
+            let globstar_a = i < na && pa[i] == "**"
+            let globstar_b = j < nb && pb[j] == "**"
+            if globstar_a {
+                let skip_a = dp[(i + 1u64) * stride + j]
+                let take_b = j < nb && dp[i * stride + (j + 1u64)]
+                dp[i * stride + j] = skip_a || take_b
+            } else if globstar_b {
+                let skip_b = dp[i * stride + (j + 1u64)]
+                let take_a = i < na && dp[(i + 1u64) * stride + j]
+                dp[i * stride + j] = skip_b || take_a
+            } else if i < na && j < nb && segments_overlap(pa[i], pb[j]) {
+                dp[i * stride + j] = dp[(i + 1u64) * stride + (j + 1u64)]
+            }
+        }
+    }
+    dp[0u64]
+}
+
+priv fn find_first_glob_pair_overlap(
+    globs_a: view Vec<str>,
+    globs_b: view Vec<str>,
+) -> Option<(str, str)> {
+    for i in 0u64..globs_a.len() {
+        for j in 0u64..globs_b.len() {
+            if globs_overlap(globs_a[i], globs_b[j]) {
+                return .Some((globs_a[i].clone(), globs_b[j].clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_first_blocking_conflict(
+    snapshot: view MarketSnapshot,
+    task_id: str,
+    owned_globs: view Vec<str>,
+) -> Option<(str, str, str)> {
+    for i in 0u64..snapshot.task_order.len() {
+        let other_id = snapshot.task_order[i]
+        if other_id == task_id {
+            continue
+        }
+        let .Some(other_v) = snapshot.tasks.get_view_str(other_id) else {
+            continue
+        }
+        if !is_in_flight_state(other_v.state) {
+            continue
+        }
+        match find_first_glob_pair_overlap(owned_globs, other_v.owned_globs) {
+            .Some((pa, pb)) => return .Some((other_id.clone(), pa, pb)),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn collect_blocking_task_ids(
+    snapshot: view MarketSnapshot,
+    task_id: str,
+    owned_globs: view Vec<str>,
+) -> Vec<str> {
+    let blockers: Vec<str> = []
+    for i in 0u64..snapshot.task_order.len() {
+        let other_id = snapshot.task_order[i]
+        if other_id == task_id {
+            continue
+        }
+        let .Some(other_v) = snapshot.tasks.get_view_str(other_id) else {
+            continue
+        }
+        if !is_in_flight_state(other_v.state) {
+            continue
+        }
+        match find_first_glob_pair_overlap(owned_globs, other_v.owned_globs) {
+            .Some(_) => blockers.push(other_id.clone()),
+            .None => (),
+        }
+    }
+    blockers
+}
+
+// ============================================================================
+// 5. Event Replay, Stale Reclaim, Lease Admission & Routing
+// ============================================================================
+
+pub fn replay_market_events(
+    events: [MarketEvent],
+    now_epoch: i64,
+) -> MarketSnapshot needs { std.sys.Random } fails { MarketError } {
+    let snapshot = MarketSnapshot {
+        tasks: new_task_map()?,
+        task_order: [],
+        event_count: 0u64,
+        last_seq: 0u64,
+        now_epoch: now_epoch,
+    }
+
+    for ev in events {
+        let tid = ev.task_id.trim()
+        if tid.is_empty() {
+            fail .InvalidEvent { reason: "task_id must not be empty" }
+        }
+        if ev.seq > 0u64 && ev.seq <= snapshot.last_seq {
+            fail .DuplicateSeq { seq: ev.seq }
+        }
+
+        match ev.kind {
+            .TaskQueued => {
+                match snapshot.tasks.get_view_str(tid) {
+                    .Some(existing) => {
+                        fail .InvalidTransition {
+                            task_id: tid.clone(),
+                            from_state: state_to_str(existing.state),
+                            to_event: event_kind_to_str(ev.kind),
+                        }
+                    },
+                    .None => (),
+                }
+                if ev.owned_globs.is_empty() {
+                    fail .InvalidEvent { reason: "TaskQueued requires non-empty owned_globs" }
+                }
+                let cleaned_globs: Vec<str> = []
+                for gi in 0u64..ev.owned_globs.len() {
+                    let pat = ev.owned_globs[gi].trim()
+                    if normalize_glob_segments(pat).is_empty() {
+                        fail .InvalidEvent { reason: "owned_globs contains empty or invalid pattern" }
+                    }
+                    cleaned_globs.push(pat.clone())
+                }
+                let rec = MarketTaskRecord {
+                    task_id: tid.clone(),
+                    state: .Queued,
+                    owned_globs: cleaned_globs,
+                    worker_id: .None,
+                    lease_expires_epoch: .None,
+                    reclaim_count: 0u64,
+                    max_reclaims: effective_max_reclaims(ev.max_reclaims),
+                    contention_count: 0u64,
+                    contention_threshold: effective_contention_threshold(ev.contention_threshold),
+                    falsify_failed: false,
+                    escalation_reason: .None,
+                    last_seq: ev.seq,
+                    last_event_epoch: ev.timestamp_epoch,
+                    detail: ev.detail.clone(),
+                }
+                snapshot.tasks.insert(tid.clone(), rec)
+                snapshot.task_order.push(tid.clone())
+            },
+
+            .LeaseClaimed => {
+                let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+                    fail .UnknownTask { task_id: tid.clone() }
+                }
+                if !(rec.state is .Queued) {
+                    fail .InvalidTransition {
+                        task_id: tid.clone(),
+                        from_state: state_to_str(rec.state),
+                        to_event: event_kind_to_str(ev.kind),
+                    }
+                }
+                let w = ev.worker_id.trim()
+                if w.is_empty() {
+                    fail .InvalidLease { reason: "worker_id must not be empty" }
+                }
+                if ev.ttl_sec <= 0i64 {
+                    fail .InvalidLease { reason: "ttl_sec must be positive" }
+                }
+                let exp = std.i64.checked_add(ev.timestamp_epoch, ev.ttl_sec) catch {
+                    std.Overflow => fail .InvalidLease { reason: "lease expiry overflow" },
+                }
+                if rec.falsify_failed || rec.reclaim_count >= effective_max_reclaims(rec.max_reclaims) {
+                    fail .InvalidTransition {
+                        task_id: tid.clone(),
+                        from_state: state_to_str(rec.state),
+                        to_event: event_kind_to_str(ev.kind),
+                    }
+                }
+                match find_first_blocking_conflict(snapshot, tid, rec.owned_globs) {
+                    .Some((blocker, pa, pb)) => {
+                        fail .GlobOverlap {
+                            task_id: tid.clone(),
+                            blocking_task_id: blocker,
+                            pattern_a: pa,
+                            pattern_b: pb,
+                        }
+                    },
+                    .None => (),
+                }
+                rec.state = .Leased
+                rec.worker_id = .Some(w.clone())
+                rec.lease_expires_epoch = .Some(exp)
+                rec.last_seq = ev.seq
+                rec.last_event_epoch = ev.timestamp_epoch
+                rec.detail = ev.detail.clone()
+                snapshot.tasks.insert(tid.clone(), rec)
+            },
+
+            .LeaseReclaimed => {
+                let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+                    fail .UnknownTask { task_id: tid.clone() }
+                }
+                if !(rec.state is .Leased) {
+                    fail .InvalidTransition {
+                        task_id: tid.clone(),
+                        from_state: state_to_str(rec.state),
+                        to_event: event_kind_to_str(ev.kind),
+                    }
+                }
+                rec.reclaim_count += 1u64
+                rec.worker_id = .None
+                rec.lease_expires_epoch = .None
+                if rec.reclaim_count >= effective_max_reclaims(rec.max_reclaims) {
+                    rec.state = .Escalated
+                    rec.escalation_reason = .Some(.RepeatedLeaseExpiry)
+                } else {
+                    rec.state = .Queued
+                }
+                rec.last_seq = ev.seq
+                rec.last_event_epoch = ev.timestamp_epoch
+                rec.detail = ev.detail.clone()
+                snapshot.tasks.insert(tid.clone(), rec)
+            },
+
+            .PatchSubmitted => {
+                let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+                    fail .UnknownTask { task_id: tid.clone() }
+                }
+                if !(rec.state is .Leased) {
+                    fail .InvalidTransition {
+                        task_id: tid.clone(),
+                        from_state: state_to_str(rec.state),
+                        to_event: event_kind_to_str(ev.kind),
+                    }
+                }
+                let w = ev.worker_id.trim()
+                if !w.is_empty() {
+                    match rec.worker_id {
+                        .Some(leased_w) => {
+                            if w != leased_w {
+                                fail .InvalidLease { reason: "PatchSubmitted worker_id does not match lease holder" }
+                            }
+                        },
+                        .None => {
+                            fail .InvalidLease { reason: "Leased task has no worker_id" }
+                        },
+                    }
+                }
+                rec.state = .PatchSubmitted
+                rec.last_seq = ev.seq
+                rec.last_event_epoch = ev.timestamp_epoch
+                rec.detail = ev.detail.clone()
+                snapshot.tasks.insert(tid.clone(), rec)
+            },
+
+            .FalsifyPassed => {
+                let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+                    fail .UnknownTask { task_id: tid.clone() }
+                }
+                if !(rec.state is .PatchSubmitted) {
+                    fail .InvalidTransition {
+                        task_id: tid.clone(),
+                        from_state: state_to_str(rec.state),
+                        to_event: event_kind_to_str(ev.kind),
+                    }
+                }
+                rec.state = .FalsifyPassed
+                rec.last_seq = ev.seq
+                rec.last_event_epoch = ev.timestamp_epoch
+                rec.detail = ev.detail.clone()
+                snapshot.tasks.insert(tid.clone(), rec)
+            },
+
+            .FalsifyFailed => {
+                let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+                    fail .UnknownTask { task_id: tid.clone() }
+                }
+                if !(rec.state is .PatchSubmitted) {
+                    fail .InvalidTransition {
+                        task_id: tid.clone(),
+                        from_state: state_to_str(rec.state),
+                        to_event: event_kind_to_str(ev.kind),
+                    }
+                }
+                rec.falsify_failed = true
+                rec.state = .Escalated
+                rec.escalation_reason = .Some(.FalsificationFailure)
+                rec.last_seq = ev.seq
+                rec.last_event_epoch = ev.timestamp_epoch
+                rec.detail = ev.detail.clone()
+                snapshot.tasks.insert(tid.clone(), rec)
+            },
+
+            .Merged => {
+                let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+                    fail .UnknownTask { task_id: tid.clone() }
+                }
+                if !(rec.state is .FalsifyPassed) {
+                    fail .InvalidTransition {
+                        task_id: tid.clone(),
+                        from_state: state_to_str(rec.state),
+                        to_event: event_kind_to_str(ev.kind),
+                    }
+                }
+                rec.state = .Merged
+                rec.worker_id = .None
+                rec.lease_expires_epoch = .None
+                rec.last_seq = ev.seq
+                rec.last_event_epoch = ev.timestamp_epoch
+                rec.detail = ev.detail.clone()
+                snapshot.tasks.insert(tid.clone(), rec)
+            },
+
+            .ContentionRecorded => {
+                let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+                    fail .UnknownTask { task_id: tid.clone() }
+                }
+                if !(rec.state is .Queued) {
+                    fail .InvalidTransition {
+                        task_id: tid.clone(),
+                        from_state: state_to_str(rec.state),
+                        to_event: event_kind_to_str(ev.kind),
+                    }
+                }
+                rec.contention_count += 1u64
+                rec.last_seq = ev.seq
+                rec.last_event_epoch = ev.timestamp_epoch
+                rec.detail = ev.detail.clone()
+                snapshot.tasks.insert(tid.clone(), rec)
+            },
+
+            .Escalated => {
+                let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+                    fail .UnknownTask { task_id: tid.clone() }
+                }
+                if rec.state is .Merged {
+                    fail .InvalidTransition {
+                        task_id: tid.clone(),
+                        from_state: state_to_str(rec.state),
+                        to_event: event_kind_to_str(ev.kind),
+                    }
+                }
+                rec.state = .Escalated
+                rec.escalation_reason = .Some(parse_escalation_reason(ev.detail))
+                rec.worker_id = .None
+                rec.lease_expires_epoch = .None
+                rec.last_seq = ev.seq
+                rec.last_event_epoch = ev.timestamp_epoch
+                rec.detail = ev.detail.clone()
+                snapshot.tasks.insert(tid.clone(), rec)
+            },
+        }
+
+        if ev.seq > 0u64 {
+            snapshot.last_seq = ev.seq
+        }
+        snapshot.event_count += 1u64
+    }
+
+    snapshot
+}
+
+pub fn reclaim_stale_leases(mut snapshot: MarketSnapshot, now_epoch: i64) -> Vec<str> {
+    let reclaimed: Vec<str> = []
+    for i in 0u64..snapshot.task_order.len() {
+        let tid = snapshot.task_order[i].clone()
+        let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+            continue
+        }
+        if !(rec.state is .Leased) {
+            continue
+        }
+        let is_stale = match rec.lease_expires_epoch {
+            .Some(exp) => exp <= now_epoch,
+            .None => false,
+        }
+        if !is_stale {
+            continue
+        }
+        rec.reclaim_count += 1u64
+        rec.worker_id = .None
+        rec.lease_expires_epoch = .None
+        if rec.reclaim_count >= effective_max_reclaims(rec.max_reclaims) {
+            rec.state = .Escalated
+            rec.escalation_reason = .Some(.RepeatedLeaseExpiry)
+        } else {
+            rec.state = .Queued
+        }
+        snapshot.tasks.insert(tid.clone(), rec)
+        reclaimed.push(tid)
+    }
+    snapshot.now_epoch = now_epoch
+    reclaimed
+}
+
+pub fn admit_lease_request(
+    mut snapshot: MarketSnapshot,
+    task_id: str,
+    worker_id: str,
+    ttl_sec: i64,
+    now_epoch: i64,
+) -> MarketTaskRecord fails { MarketError } {
+    let w = worker_id.trim()
+    if w.is_empty() {
+        fail .InvalidLease { reason: "worker_id must not be empty" }
+    }
+    if ttl_sec <= 0i64 {
+        fail .InvalidLease { reason: "ttl_sec must be positive" }
+    }
+    let exp = std.i64.checked_add(now_epoch, ttl_sec) catch {
+        std.Overflow => fail .InvalidLease { reason: "lease expiry overflow" },
+    }
+
+    let tid = task_id.trim()
+    let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+        fail .UnknownTask { task_id: tid.clone() }
+    }
+    if !(rec.state is .Queued) {
+        fail .InvalidTransition {
+            task_id: tid.clone(),
+            from_state: state_to_str(rec.state),
+            to_event: "LeaseClaimed",
+        }
+    }
+    if rec.falsify_failed || rec.reclaim_count >= effective_max_reclaims(rec.max_reclaims) {
+        fail .InvalidTransition {
+            task_id: tid.clone(),
+            from_state: state_to_str(rec.state),
+            to_event: "LeaseClaimed",
+        }
+    }
+
+    match find_first_blocking_conflict(snapshot, tid, rec.owned_globs) {
+        .Some((blocker, pa, pb)) => {
+            rec.contention_count += 1u64
+            snapshot.tasks.insert(tid.clone(), rec)
+            fail .GlobOverlap {
+                task_id: tid.clone(),
+                blocking_task_id: blocker,
+                pattern_a: pa,
+                pattern_b: pb,
+            }
+        },
+        .None => (),
+    }
+
+    rec.state = .Leased
+    rec.worker_id = .Some(w.clone())
+    rec.lease_expires_epoch = .Some(exp)
+    rec.last_event_epoch = now_epoch
+    let out = clone_task_record(rec)
+    snapshot.tasks.insert(tid.clone(), rec)
+    out
+}
+
+pub fn route_market_task(
+    snapshot: MarketSnapshot,
+    task_id: str,
+    now_epoch: i64,
+) -> MarketRouteDecision fails { MarketError } {
+    let tid = task_id.trim()
+    let .Some(rec) = get_task_cloned(snapshot.tasks, tid) else {
+        fail .UnknownTask { task_id: tid.clone() }
+    }
+    let eff_max = effective_max_reclaims(rec.max_reclaims)
+    let eff_threshold = effective_contention_threshold(rec.contention_threshold)
+
+    if rec.state is .Escalated {
+        let reason: Option<EscalationReason> = match rec.escalation_reason {
+            .Some(r) => .Some(r),
+            .None => .Some(.CorruptState),
+        }
+        return MarketRouteDecision {
+            task_id: tid.clone(),
+            action: .EscalateCoordinator,
+            escalate_to_coordinator: true,
+            escalation_reason: reason,
+            blocking_task_ids: [],
+            reason: "task_already_escalated",
+        }
+    }
+
+    if rec.falsify_failed {
+        return MarketRouteDecision {
+            task_id: tid.clone(),
+            action: .EscalateCoordinator,
+            escalate_to_coordinator: true,
+            escalation_reason: .Some(.FalsificationFailure),
+            blocking_task_ids: [],
+            reason: "falsification_failure",
+        }
+    }
+
+    if rec.reclaim_count >= eff_max {
+        return MarketRouteDecision {
+            task_id: tid.clone(),
+            action: .EscalateCoordinator,
+            escalate_to_coordinator: true,
+            escalation_reason: .Some(.RepeatedLeaseExpiry),
+            blocking_task_ids: [],
+            reason: "reclaim_limit_reached",
+        }
+    }
+
+    if rec.state is .Merged {
+        return MarketRouteDecision {
+            task_id: tid.clone(),
+            action: .AlreadyComplete,
+            escalate_to_coordinator: false,
+            escalation_reason: .None,
+            blocking_task_ids: [],
+            reason: "already_merged",
+        }
+    }
+
+    if rec.state is .Leased {
+        let is_stale = match rec.lease_expires_epoch {
+            .Some(exp) => exp <= now_epoch,
+            .None => false,
+        }
+        if is_stale {
+            if rec.reclaim_count + 1u64 >= eff_max {
+                return MarketRouteDecision {
+                    task_id: tid.clone(),
+                    action: .EscalateCoordinator,
+                    escalate_to_coordinator: true,
+                    escalation_reason: .Some(.RepeatedLeaseExpiry),
+                    blocking_task_ids: [],
+                    reason: "stale_lease_exceeds_reclaim_limit",
+                }
+            }
+            return MarketRouteDecision {
+                task_id: tid.clone(),
+                action: .DispatchLeafWorker,
+                escalate_to_coordinator: false,
+                escalation_reason: .None,
+                blocking_task_ids: [],
+                reason: "stale_lease_reclaimable_for_leaf_worker",
+            }
+        }
+        return MarketRouteDecision {
+            task_id: tid.clone(),
+            action: .DispatchLeafWorker,
+            escalate_to_coordinator: false,
+            escalation_reason: .None,
+            blocking_task_ids: [],
+            reason: "in_flight_no_coordinator",
+        }
+    }
+
+    if rec.state is .PatchSubmitted || rec.state is .FalsifyPassed {
+        return MarketRouteDecision {
+            task_id: tid.clone(),
+            action: .DispatchLeafWorker,
+            escalate_to_coordinator: false,
+            escalation_reason: .None,
+            blocking_task_ids: [],
+            reason: "in_flight_no_coordinator",
+        }
+    }
+
+    // Queued
+    let blockers = collect_blocking_task_ids(snapshot, tid, rec.owned_globs)
+    if rec.contention_count >= eff_threshold {
+        return MarketRouteDecision {
+            task_id: tid.clone(),
+            action: .EscalateCoordinator,
+            escalate_to_coordinator: true,
+            escalation_reason: .Some(.ContentionDeadlock),
+            blocking_task_ids: blockers,
+            reason: "contention_deadlock_threshold_reached",
+        }
+    }
+    if !blockers.is_empty() {
+        return MarketRouteDecision {
+            task_id: tid.clone(),
+            action: .DeferContended,
+            escalate_to_coordinator: false,
+            escalation_reason: .None,
+            blocking_task_ids: blockers,
+            reason: "contended_by_in_flight_globs",
+        }
+    }
+    MarketRouteDecision {
+        task_id: tid.clone(),
+        action: .DispatchLeafWorker,
+        escalate_to_coordinator: false,
+        escalation_reason: .None,
+        blocking_task_ids: [],
+        reason: "disjoint_ready_direct_leaf_dispatch",
+    }
+}
+
+// ============================================================================
+// 6. Duplicate-Key Scanner & JSON Codec (over std.SecureMap)
+// ============================================================================
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_json_ws(raw: str, pos: u64) -> u64 {
+    let i = pos
+    while i < raw.len() && is_json_ws(raw.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn is_json_delim(b: u8) -> bool {
+    is_json_ws(b) || b == 44u8 || b == 125u8 || b == 93u8
+}
+
+/// Scans a JSON string literal starting at `pos` (opening `"`) and returns the
+/// index immediately after the closing `"`, rejecting unterminated strings.
+priv fn scan_json_string_end(raw: str, pos: u64) -> u64 fails { MarketError } {
+    if pos >= raw.len() || raw.byte(pos) != 34u8 {
+        fail .InvalidJson { reason: "expected JSON string" }
+    }
+    let i = pos + 1u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 92u8 {
+            if i + 1u64 >= raw.len() {
+                fail .InvalidJson { reason: "unterminated escape sequence in JSON string" }
+            }
+            i += 2u64
+            continue
+        }
+        if b == 34u8 {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    fail .InvalidJson { reason: "unterminated JSON string" }
+}
+
+priv fn slice_str(raw: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw.byte(i))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn decode_json_string_token(token: str) -> str needs { std.sys.Random } fails { MarketError } {
+    let wrapped = "{\"k\":${token}}"
+    let m: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(wrapped)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson { reason: "malformed JSON string key" },
+        std.sys.IoError { .. } => fail .RandomSourceError,
+    }
+    match m.get_view_str("k") {
+        .Some(.Str { value }) => value.clone(),
+        _ => fail .InvalidJson { reason: "expected string key value" },
+    }
+}
+
+priv fn scan_json_value_no_dup_keys(
+    raw: str,
+    pos: u64,
+    depth: u64,
+) -> u64 needs { std.sys.Random } fails { MarketError } {
+    if depth > 64u64 {
+        fail .InvalidJson { reason: "JSON nesting depth exceeded" }
+    }
+    let i = skip_json_ws(raw, pos)
+    if i >= raw.len() {
+        fail .InvalidJson { reason: "unexpected end of JSON input" }
+    }
+    let b = raw.byte(i)
+    if b == 123u8 {
+        // Object
+        let seen = new_bool_map()?
+        i = skip_json_ws(raw, i + 1u64)
+        if i < raw.len() && raw.byte(i) == 125u8 {
+            return i + 1u64
+        }
+        loop {
+            i = skip_json_ws(raw, i)
+            let key_end = scan_json_string_end(raw, i)?
+            let key_token = slice_str(raw, i, key_end)
+            let key = decode_json_string_token(key_token)?
+            if seen.contains_str(key) {
+                fail .InvalidJson { reason: "duplicate JSON object key: ${key}" }
+            }
+            seen.insert(key, true)
+            i = skip_json_ws(raw, key_end)
+            if i >= raw.len() || raw.byte(i) != 58u8 {
+                fail .InvalidJson { reason: "expected ':' after JSON object key" }
+            }
+            i = scan_json_value_no_dup_keys(raw, i + 1u64, depth + 1u64)?
+            i = skip_json_ws(raw, i)
+            if i >= raw.len() {
+                fail .InvalidJson { reason: "unterminated JSON object" }
+            }
+            let sep = raw.byte(i)
+            if sep == 125u8 {
+                return i + 1u64
+            }
+            if sep == 44u8 {
+                i += 1u64
+                continue
+            }
+            fail .InvalidJson { reason: "expected ',' or '}' in JSON object" }
+        }
+    }
+    if b == 91u8 {
+        // Array
+        i = skip_json_ws(raw, i + 1u64)
+        if i < raw.len() && raw.byte(i) == 93u8 {
+            return i + 1u64
+        }
+        loop {
+            i = scan_json_value_no_dup_keys(raw, i, depth + 1u64)?
+            i = skip_json_ws(raw, i)
+            if i >= raw.len() {
+                fail .InvalidJson { reason: "unterminated JSON array" }
+            }
+            let sep = raw.byte(i)
+            if sep == 93u8 {
+                return i + 1u64
+            }
+            if sep == 44u8 {
+                i += 1u64
+                continue
+            }
+            fail .InvalidJson { reason: "expected ',' or ']' in JSON array" }
+        }
+    }
+    if b == 34u8 {
+        return scan_json_string_end(raw, i)?
+    }
+    // Primitive (number, true, false, null): advance to delimiter
+    while i < raw.len() && !is_json_delim(raw.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn extract_required_non_empty_str(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> str fails { MarketError } {
+    let .Some(v) = m.get_view_str(key) else {
+        fail .InvalidJson { reason: "missing required field '${key}'" }
+    }
+    match v {
+        .Str { value } => {
+            let t = value.trim()
+            if t.is_empty() {
+                fail .InvalidJson { reason: "field '${key}' must not be empty" }
+            }
+            t.clone()
+        },
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+            fail .InvalidJson { reason: "field '${key}' must be a JSON string" }
+        },
+    }
+}
+
+priv fn extract_optional_str(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> str fails { MarketError } {
+    let .Some(v) = m.get_view_str(key) else { return "" }
+    match v {
+        .Null => "",
+        .Str { value } => value.clone(),
+        .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+            fail .InvalidJson { reason: "field '${key}' must be a JSON string or null" }
+        },
+    }
+}
+
+priv fn extract_optional_u64(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> u64 fails { MarketError } {
+    let .Some(v) = m.get_view_str(key) else { return 0u64 }
+    match v {
+        .Null => 0u64,
+        .Number { value } => {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(value.text)?)
+            } catch {
+                std.Malformed => .None,
+                std.Overflow => .None,
+            }
+            match parsed {
+                .Some(n) => n,
+                .None => fail .InvalidJson { reason: "field '${key}' must be a non-negative integer (u64)" },
+            }
+        },
+        .Str { .. } | .Bool { .. } | .List { .. } | .Object { .. } => {
+            fail .InvalidJson { reason: "field '${key}' must be a JSON integer" }
+        },
+    }
+}
+
+priv fn extract_optional_i64(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> i64 fails { MarketError } {
+    let .Some(v) = m.get_view_str(key) else { return 0i64 }
+    match v {
+        .Null => 0i64,
+        .Number { value } => {
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(value.text)?)
+            } catch {
+                std.Malformed => .None,
+                std.Overflow => .None,
+            }
+            match parsed {
+                .Some(n) => n,
+                .None => fail .InvalidJson { reason: "field '${key}' must be a valid integer (i64)" },
+            }
+        },
+        .Str { .. } | .Bool { .. } | .List { .. } | .Object { .. } => {
+            fail .InvalidJson { reason: "field '${key}' must be a JSON integer" }
+        },
+    }
+}
+
+priv fn extract_optional_str_list(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> Vec<str> fails { MarketError } {
+    let out: Vec<str> = []
+    let .Some(v) = m.get_view_str(key) else { return out }
+    match v {
+        .Null => out,
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Str { value } => out.push(value.clone()),
+                    .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                        fail .InvalidJson { reason: "field '${key}' elements must be JSON strings" }
+                    },
+                }
+            }
+            out
+        },
+        .Str { .. } | .Bool { .. } | .Number { .. } | .Object { .. } => {
+            fail .InvalidJson { reason: "field '${key}' must be a JSON array of strings" }
+        },
+    }
+}
+
+pub fn decode_market_events_json(
+    raw: str,
+) -> Vec<MarketEvent> needs { std.sys.Random } fails { MarketError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidJson { reason: "empty JSON input" }
+    }
+
+    let first = trimmed.byte(0u64)
+    if first != 91u8 && first != 123u8 {
+        fail .InvalidJson { reason: "JSON input must be an object or array" }
+    }
+
+    let end_pos = scan_json_value_no_dup_keys(trimmed, 0u64, 0u64)?
+    let after = skip_json_ws(trimmed, end_pos)
+    if after != trimmed.len() {
+        fail .InvalidJson { reason: "trailing characters after JSON root value" }
+    }
+
+    let wrapped = if first == 91u8 {
+        "{\"events\":${trimmed}}"
+    } else {
+        trimmed.clone()
+    }
+
+    let root: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(wrapped)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson { reason: "malformed JSON" },
+        std.sys.IoError { .. } => fail .RandomSourceError,
+    }
+
+    let .Some(events_val) = root.get_view_str("events") else {
+        fail .InvalidJson { reason: "missing required 'events' array" }
+    }
+
+    let events: Vec<MarketEvent> = []
+    match events_val {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let item = items[i]
+                match item {
+                    .Object { .. } => (),
+                    .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                        fail .InvalidJson { reason: "each event entry must be a JSON object" }
+                    },
+                }
+                let encoded = std.json.encode(item)
+                let obj: std.SecureMap<str, std.json.Value> = try {
+                    std.json.decode_secure_map<std.json.Value>(encoded)?
+                } catch {
+                    std.json.Bad { .. } => fail .InvalidJson { reason: "malformed event JSON object" },
+                    std.sys.IoError { .. } => fail .RandomSourceError,
+                }
+                let obj_v: view std.SecureMap<str, std.json.Value> = obj
+                let task_id = extract_required_non_empty_str(obj_v, "task_id")?
+                let kind_str = extract_required_non_empty_str(obj_v, "kind")?
+                let .Some(kind) = parse_event_kind(kind_str) else {
+                    fail .InvalidJson { reason: "unknown event kind '${kind_str}'" }
+                }
+                let seq = extract_optional_u64(obj_v, "seq")?
+                let timestamp_epoch = extract_optional_i64(obj_v, "timestamp_epoch")?
+                let worker_id = extract_optional_str(obj_v, "worker_id")?
+                let ttl_sec = extract_optional_i64(obj_v, "ttl_sec")?
+                let owned_globs = extract_optional_str_list(obj_v, "owned_globs")?
+                let max_reclaims = extract_optional_u64(obj_v, "max_reclaims")?
+                let contention_threshold = extract_optional_u64(obj_v, "contention_threshold")?
+                let detail = extract_optional_str(obj_v, "detail")?
+
+                events.push(MarketEvent {
+                    seq: seq,
+                    task_id: task_id,
+                    kind: kind,
+                    timestamp_epoch: timestamp_epoch,
+                    worker_id: worker_id,
+                    ttl_sec: ttl_sec,
+                    owned_globs: owned_globs,
+                    max_reclaims: max_reclaims,
+                    contention_threshold: contention_threshold,
+                    detail: detail,
+                })
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+            fail .InvalidJson { reason: "'events' field must be a JSON array" }
+        },
+    }
+
+    events
+}
+
+priv fn push_str_array_json(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte('[')
+    for i in 0u64..xs.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str(std.json.encode(xs[i]))
+    }
+    out.push_byte(']')
+}
+
+priv fn push_str_vec_json(mut out: std.bytes.Bytes, xs: view Vec<str>) {
+    out.push_byte('[')
+    for i in 0u64..xs.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str(std.json.encode(xs[i]))
+    }
+    out.push_byte(']')
+}
+
+pub fn encode_snapshot_json(snapshot: MarketSnapshot, reclaimed: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"event_count\":")
+    out.push_str(std.json.encode(snapshot.event_count))
+    out.push_str(",\"last_seq\":")
+    out.push_str(std.json.encode(snapshot.last_seq))
+    out.push_str(",\"now_epoch\":")
+    out.push_str(std.json.encode(snapshot.now_epoch))
+    out.push_str(",\"reclaimed\":")
+    push_str_array_json(mut out, reclaimed)
+    out.push_str(",\"tasks\":[")
+
+    let emitted = 0u64
+    for i in 0u64..snapshot.task_order.len() {
+        let tid = snapshot.task_order[i]
+        let .Some(r) = snapshot.tasks.get_view_str(tid) else {
+            continue
+        }
+        if emitted > 0u64 {
+            out.push_byte(',')
+        }
+        emitted += 1u64
+        out.push_str("{\"task_id\":")
+        out.push_str(std.json.encode(r.task_id))
+        out.push_str(",\"state\":")
+        out.push_str(std.json.encode(state_to_str(r.state)))
+        out.push_str(",\"owned_globs\":")
+        push_str_vec_json(mut out, r.owned_globs)
+        out.push_str(",\"worker_id\":")
+        match r.worker_id {
+            .Some(w) => out.push_str(std.json.encode(w)),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"lease_expires_epoch\":")
+        match r.lease_expires_epoch {
+            .Some(exp) => out.push_str(std.json.encode(exp)),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"reclaim_count\":")
+        out.push_str(std.json.encode(r.reclaim_count))
+        out.push_str(",\"max_reclaims\":")
+        out.push_str(std.json.encode(r.max_reclaims))
+        out.push_str(",\"contention_count\":")
+        out.push_str(std.json.encode(r.contention_count))
+        out.push_str(",\"contention_threshold\":")
+        out.push_str(std.json.encode(r.contention_threshold))
+        out.push_str(",\"falsify_failed\":")
+        out.push_str(if r.falsify_failed { "true" } else { "false" })
+        out.push_str(",\"escalation_reason\":")
+        match r.escalation_reason {
+            .Some(er) => out.push_str(std.json.encode(escalation_reason_to_str(er))),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"last_seq\":")
+        out.push_str(std.json.encode(r.last_seq))
+        out.push_str(",\"last_event_epoch\":")
+        out.push_str(std.json.encode(r.last_event_epoch))
+        out.push_str(",\"detail\":")
+        out.push_str(std.json.encode(r.detail))
+        out.push_byte('}')
+    }
+
+    out.push_str("]}")
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn encode_route_decision_json(decision: MarketRouteDecision) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"task_id\":")
+    out.push_str(std.json.encode(decision.task_id))
+    out.push_str(",\"action\":")
+    out.push_str(std.json.encode(action_to_str(decision.action)))
+    out.push_str(",\"escalate_to_coordinator\":")
+    out.push_str(if decision.escalate_to_coordinator { "true" } else { "false" })
+    out.push_str(",\"escalation_reason\":")
+    match decision.escalation_reason {
+        .Some(er) => out.push_str(std.json.encode(escalation_reason_to_str(er))),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"blocking_task_ids\":")
+    push_str_vec_json(mut out, decision.blocking_task_ids)
+    out.push_str(",\"reason\":")
+    out.push_str(std.json.encode(decision.reason))
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

@@ -1,0 +1,924 @@
+// Native Blood wrapper around the `gh` CLI for Fractalpus board operations.
+// Uses argv-only execution (zero shell interpolation) and keyed SecureMap
+// decoding for every untrusted JSON object payload.
+namespace board_ship
+
+@derive(Eq, Show, std.Json)
+pub struct GhOutput {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+@derive(Eq, Show)
+pub enum GhError {
+    InvalidInput { detail: str },
+    ProcessFailed { detail: str },
+    MalformedOutput { detail: str },
+}
+
+pub service GhCli {
+    fn run(args: Vec<str>) -> GhOutput fails { GhError };
+}
+
+pub layer GhCli.Live: GhCli needs { std.sys.Process } {
+    fn run(args: Vec<str>) -> GhOutput fails { GhError } {
+        let base: std.sys.Command = std.sys.command("gh")
+        let cmd: std.sys.Command = std.sys.Command {
+            args: args.clone(),
+            ..base
+        }
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { path, .. } => {
+                fail GhError.ProcessFailed { detail: "gh process io error: $path" }
+            },
+        }
+        let code: i64 = match out.status {
+            .Code { code } => code.to_i64(),
+            .Signal { number } => -(number.to_i64()),
+            .Unknown => -1,
+        }
+        GhOutput {
+            exit_code: code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BoardIssue {
+    pub number: i64,
+    pub title: str,
+    pub state: str,
+    pub labels: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BoardOpResult {
+    pub ok: bool,
+    pub op: str,
+    pub issue: i64,
+    pub epic: i64,
+    pub status: str,
+    pub message: str,
+    pub sub_issues: Vec<i64>,
+    pub error: str,
+}
+
+// ---------------------------------------------------------------------------
+// Strict Input Validation
+// ---------------------------------------------------------------------------
+
+pub fn validate_positive_id(name: str, id: i64) fails { GhError } {
+    if id <= 0 {
+        fail GhError.InvalidInput { detail: "$name must be a positive integer" }
+    }
+}
+
+pub fn validate_safe_text(name: str, s: str, allow_empty: bool) fails { GhError } {
+    if !allow_empty && s.is_empty() {
+        fail GhError.InvalidInput { detail: "$name must not be empty" }
+    }
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 || b < 32u8 || b == 127u8 {
+            fail GhError.InvalidInput { detail: "$name contains disallowed control character" }
+        }
+    }
+}
+
+pub fn validate_flag_safe(name: str, s: str) fails { GhError } {
+    validate_safe_text(name, s, false)?
+    if s.byte(0u64) == 45u8 {
+        fail GhError.InvalidInput { detail: "$name must not start with '-'" }
+    }
+}
+
+pub fn validate_repo(repo: str) fails { GhError } {
+    validate_safe_text("repo", repo, false)?
+    if repo.byte(0u64) == 45u8 {
+        fail GhError.InvalidInput { detail: "repo must not start with '-'" }
+    }
+    let n: u64 = repo.len()
+    let slash_count: u64 = 0u64
+    let slash_idx: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = repo.byte(i)
+        if b == 32u8 || b == 9u8 {
+            fail GhError.InvalidInput { detail: "repo must not contain whitespace" }
+        }
+        if b == 47u8 {
+            slash_count = slash_count + 1u64
+            slash_idx = i
+        }
+        if i > 0u64 && repo.byte(i - 1u64) == 46u64 && b == 46u8 {
+            fail GhError.InvalidInput { detail: "repo must not contain '..'" }
+        }
+    }
+    if slash_count != 1u64 {
+        fail GhError.InvalidInput { detail: "repo must match <owner>/<repo>" }
+    }
+    if slash_idx == 0u64 || slash_idx + 1u64 >= n {
+        fail GhError.InvalidInput { detail: "repo owner and name must be non-empty" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers
+// ---------------------------------------------------------------------------
+
+priv fn format_gh_error(err: GhError) -> str {
+    match err {
+        .InvalidInput { detail } => "invalid input: $detail",
+        .ProcessFailed { detail } => "process failed: $detail",
+        .MalformedOutput { detail } => "malformed output: $detail",
+    }
+}
+
+priv fn op_err(op: str, issue: i64, epic: i64, msg: str) -> BoardOpResult {
+    BoardOpResult {
+        ok: false,
+        op: op.clone(),
+        issue,
+        epic,
+        status: "",
+        message: "",
+        sub_issues: [],
+        error: msg.clone(),
+    }
+}
+
+priv fn gh_stderr_or_default(out: GhOutput, fallback: str) -> str {
+    let trimmed: str = out.stderr.trim()
+    if trimmed.is_empty() {
+        fallback.clone()
+    } else {
+        trimmed
+    }
+}
+
+priv fn parse_positive_i64_str(s: str) -> Option<i64> {
+    let trimmed: str = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let val: i64 = try {
+        std.num.parse_i64(trimmed)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if val > 0 { .Some(val) } else { .None }
+}
+
+priv fn extract_json_positive_i64(v: view std.json.Value) -> Option<i64> {
+    match v.as_u64() {
+        .Some(n) => {
+            if n > 0u64 && n <= 9223372036854775807u64 {
+                .Some(n.to_i64())
+            } else {
+                .None
+            }
+        },
+        .None => match v.as_str() {
+            .Some(s) => parse_positive_i64_str(s),
+            .None => .None,
+        },
+    }
+}
+
+priv fn extract_issue_number_from_url(trimmed: str) -> Option<i64> {
+    let n: u64 = trimmed.len()
+    let last_slash: Option<u64> = .None
+    for i in 0u64..n {
+        if trimmed.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    let .Some(idx) = last_slash else {
+        return .None
+    }
+    let start: u64 = idx + 1u64
+    if start >= n {
+        return .None
+    }
+    let end: u64 = start
+    while end < n {
+        let b: u8 = trimmed.byte(end)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        end = end + 1u64
+    }
+    if end == start {
+        return .None
+    }
+    let digits: view str = trimmed[start..end]
+    parse_positive_i64_str(digits)
+}
+
+priv fn extract_issue_number(stdout: str) -> i64 needs { std.sys.Random } fails { GhError } {
+    let trimmed: str = stdout.trim()
+    if trimmed.is_empty() {
+        fail GhError.MalformedOutput { detail: "empty gh issue create output" }
+    }
+    if trimmed.starts_with("{") {
+        let obj: std.SecureMap<str, std.json.Value> = try {
+            std.json.decode_secure_map<std.json.Value>(trimmed)?
+        } catch {
+            std.json.Bad { at, .. } => {
+                fail GhError.MalformedOutput { detail: "invalid JSON in gh output at byte $at" }
+            },
+            std.sys.IoError { kind, .. } => {
+                fail GhError.ProcessFailed { detail: "random seed error ($kind)" }
+            },
+        }
+        let .Some(num_v) = obj.get_view_str("number") else {
+            fail GhError.MalformedOutput { detail: "gh JSON output missing 'number'" }
+        }
+        let .Some(num) = extract_json_positive_i64(num_v) else {
+            fail GhError.MalformedOutput { detail: "gh JSON field 'number' is not a positive integer" }
+        }
+        return num
+    }
+    if parse_positive_i64_str(trimmed) is .Some(num) {
+        return num
+    }
+    if extract_issue_number_from_url(trimmed) is .Some(num) {
+        return num
+    }
+    fail GhError.MalformedOutput { detail: "could not extract issue number from gh output" }
+}
+
+priv fn push_repo_flag(mut args: Vec<str>, repo: str) {
+    if !repo.is_empty() {
+        args.push("--repo")
+        args.push(repo.clone())
+    }
+}
+
+priv fn push_remove_label(mut args: Vec<str>, label: str) {
+    args.push("--remove-label")
+    args.push(label.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Public Board Operations
+// ---------------------------------------------------------------------------
+
+pub fn gh_seed_epic(
+    repo: str,
+    title: str,
+    body: str,
+    sub_titles: Vec<str>,
+) -> BoardOpResult needs { GhCli, std.sys.Random } {
+    try {
+        validate_repo(repo)?
+        validate_safe_text("title", title, false)?
+        validate_safe_text("body", body, true)?
+        for i in 0u64..sub_titles.len() {
+            validate_safe_text("sub_title", sub_titles[i], false)?
+        }
+    } catch {
+        err => return op_err("seed-epic", 0, 0, format_gh_error(err)),
+    }
+
+    let epic_args: Vec<str> = [
+        "issue",
+        "create",
+        "--repo",
+        repo.clone(),
+        "--title",
+        title.clone(),
+        "--body",
+        body.clone(),
+        "--label",
+        "type:epic",
+    ]
+    let epic_out: GhOutput = try {
+        GhCli.run(epic_args)?
+    } catch {
+        err => return op_err("seed-epic", 0, 0, format_gh_error(err)),
+    }
+    if epic_out.exit_code != 0 {
+        return op_err(
+            "seed-epic",
+            0,
+            0,
+            gh_stderr_or_default(epic_out, "gh issue create failed for epic"),
+        )
+    }
+
+    let epic_num: i64 = try {
+        extract_issue_number(epic_out.stdout)?
+    } catch {
+        err => return op_err("seed-epic", 0, 0, format_gh_error(err)),
+    }
+
+    let sub_issues: Vec<i64> = []
+    for i in 0u64..sub_titles.len() {
+        let sub_title: str = sub_titles[i].clone()
+        let sub_body: str = "Epic: #$epic_num"
+        let sub_args: Vec<str> = [
+            "issue",
+            "create",
+            "--repo",
+            repo.clone(),
+            "--title",
+            sub_title,
+            "--body",
+            sub_body,
+        ]
+        let sub_out: GhOutput = try {
+            GhCli.run(sub_args)?
+        } catch {
+            err => return op_err("seed-epic", 0, epic_num, format_gh_error(err)),
+        }
+        if sub_out.exit_code != 0 {
+            return op_err(
+                "seed-epic",
+                0,
+                epic_num,
+                gh_stderr_or_default(sub_out, "gh issue create failed for sub-issue"),
+            )
+        }
+        let sub_num: i64 = try {
+            extract_issue_number(sub_out.stdout)?
+        } catch {
+            err => return op_err("seed-epic", 0, epic_num, format_gh_error(err)),
+        }
+        sub_issues.push(sub_num)
+    }
+
+    BoardOpResult {
+        ok: true,
+        op: "seed-epic",
+        issue: epic_num,
+        epic: epic_num,
+        status: "created",
+        message: "seeded epic #$epic_num",
+        sub_issues,
+        error: "",
+    }
+}
+
+pub fn gh_claim_issue(
+    repo: str,
+    epic: i64,
+    issue: i64,
+) -> BoardOpResult needs { GhCli } {
+    try {
+        if !repo.is_empty() {
+            validate_repo(repo)?
+        }
+        validate_positive_id("epic", epic)?
+        validate_positive_id("issue", issue)?
+    } catch {
+        err => return op_err("claim", issue, epic, format_gh_error(err)),
+    }
+
+    let args: Vec<str> = ["issue", "edit", "$issue"]
+    push_repo_flag(mut args, repo)
+    args.push("--add-label")
+    args.push("status:in-progress")
+    push_remove_label(mut args, "status:todo")
+    push_remove_label(mut args, "status:ready")
+    push_remove_label(mut args, "status:in-review")
+    push_remove_label(mut args, "status:blocked")
+
+    let out: GhOutput = try {
+        GhCli.run(args)?
+    } catch {
+        err => return op_err("claim", issue, epic, format_gh_error(err)),
+    }
+    if out.exit_code != 0 {
+        return op_err("claim", issue, epic, gh_stderr_or_default(out, "gh issue edit failed"))
+    }
+
+    BoardOpResult {
+        ok: true,
+        op: "claim",
+        issue,
+        epic,
+        status: "in-progress",
+        message: "claimed issue #$issue for epic #$epic",
+        sub_issues: [],
+        error: "",
+    }
+}
+
+pub fn gh_transition_issue(
+    repo: str,
+    issue: i64,
+    status: str,
+    comment: str,
+) -> BoardOpResult needs { GhCli } {
+    try {
+        if !repo.is_empty() {
+            validate_repo(repo)?
+        }
+        validate_positive_id("issue", issue)?
+        if status != "in-progress" && status != "in-review" {
+            fail GhError.InvalidInput { detail: "status must be 'in-progress' or 'in-review'" }
+        }
+        validate_safe_text("comment", comment, true)?
+    } catch {
+        err => return op_err("transition", issue, 0, format_gh_error(err)),
+    }
+
+    let args: Vec<str> = ["issue", "edit", "$issue"]
+    push_repo_flag(mut args, repo)
+    args.push("--add-label")
+    args.push("status:$status")
+    push_remove_label(mut args, "status:todo")
+    push_remove_label(mut args, "status:ready")
+    push_remove_label(mut args, "status:blocked")
+    if status == "in-progress" {
+        push_remove_label(mut args, "status:in-review")
+    } else {
+        push_remove_label(mut args, "status:in-progress")
+    }
+
+    let out: GhOutput = try {
+        GhCli.run(args)?
+    } catch {
+        err => return op_err("transition", issue, 0, format_gh_error(err)),
+    }
+    if out.exit_code != 0 {
+        return op_err("transition", issue, 0, gh_stderr_or_default(out, "gh issue edit failed"))
+    }
+
+    if !comment.is_empty() {
+        let c_args: Vec<str> = ["issue", "comment", "$issue"]
+        push_repo_flag(mut c_args, repo)
+        c_args.push("--body")
+        c_args.push(comment.clone())
+        let c_out: GhOutput = try {
+            GhCli.run(c_args)?
+        } catch {
+            err => return op_err("transition", issue, 0, format_gh_error(err)),
+        }
+        if c_out.exit_code != 0 {
+            return op_err("transition", issue, 0, gh_stderr_or_default(c_out, "gh issue comment failed"))
+        }
+    }
+
+    BoardOpResult {
+        ok: true,
+        op: "transition",
+        issue,
+        epic: 0,
+        status: status.clone(),
+        message: "transitioned issue #$issue to $status",
+        sub_issues: [],
+        error: "",
+    }
+}
+
+pub fn gh_close_issue(
+    repo: str,
+    issue: i64,
+    comment: str,
+) -> BoardOpResult needs { GhCli } {
+    try {
+        if !repo.is_empty() {
+            validate_repo(repo)?
+        }
+        validate_positive_id("issue", issue)?
+        validate_safe_text("comment", comment, true)?
+    } catch {
+        err => return op_err("close", issue, 0, format_gh_error(err)),
+    }
+
+    let args: Vec<str> = ["issue", "close", "$issue"]
+    push_repo_flag(mut args, repo)
+    if !comment.is_empty() {
+        args.push("--comment")
+        args.push(comment.clone())
+    }
+
+    let out: GhOutput = try {
+        GhCli.run(args)?
+    } catch {
+        err => return op_err("close", issue, 0, format_gh_error(err)),
+    }
+    if out.exit_code != 0 {
+        return op_err("close", issue, 0, gh_stderr_or_default(out, "gh issue close failed"))
+    }
+
+    BoardOpResult {
+        ok: true,
+        op: "close",
+        issue,
+        epic: 0,
+        status: "closed",
+        message: "closed issue #$issue",
+        sub_issues: [],
+        error: "",
+    }
+}
+
+priv fn parse_label_list(
+    labels_val: view std.json.Value,
+) -> Vec<str> needs { std.sys.Random } fails { GhError } {
+    let out: Vec<str> = []
+    if !labels_val.is_array() {
+        fail GhError.MalformedOutput { detail: "issue field 'labels' must be an array" }
+    }
+    let n: u64 = labels_val.len()
+    for i in 0u64..n {
+        let .Some(item) = labels_val.at_view(i) else {
+            continue
+        }
+        if item.as_str() is .Some(s) {
+            out.push(s)
+        } else if item.is_object() {
+            let item_json: str = std.json.Value.encode(item)
+            let item_map: std.SecureMap<str, std.json.Value> = try {
+                std.json.decode_secure_map<std.json.Value>(item_json)?
+            } catch {
+                std.json.Bad { at, .. } => {
+                    fail GhError.MalformedOutput { detail: "invalid label JSON at byte $at" }
+                },
+                std.sys.IoError { kind, .. } => {
+                    fail GhError.ProcessFailed { detail: "random seed error ($kind)" }
+                },
+            }
+            if item_map.get_view_str("name") is .Some(name_v) {
+                if name_v.as_str() is .Some(name_s) {
+                    out.push(name_s)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn gh_list_issues(
+    repo: str,
+    label: str,
+    limit: i64,
+) -> Result<Vec<BoardIssue>, str> needs { GhCli, std.sys.Random } {
+    try {
+        if !repo.is_empty() {
+            validate_repo(repo)?
+        }
+        if !label.is_empty() {
+            validate_flag_safe("label", label)?
+        }
+    } catch {
+        err => return .Err(format_gh_error(err)),
+    }
+    if limit < 0 {
+        return .Err("invalid input: limit must be non-negative")
+    }
+    let effective_limit: i64 = if limit == 0 { 30 } else { limit }
+
+    let args: Vec<str> = [
+        "issue",
+        "list",
+        "--json",
+        "number,title,state,labels",
+    ]
+    push_repo_flag(mut args, repo)
+    if !label.is_empty() {
+        args.push("--label")
+        args.push(label.clone())
+    }
+    args.push("--limit")
+    args.push("$effective_limit")
+
+    let out: GhOutput = try {
+        GhCli.run(args)?
+    } catch {
+        err => return .Err(format_gh_error(err)),
+    }
+    if out.exit_code != 0 {
+        return .Err(gh_stderr_or_default(out, "gh issue list failed"))
+    }
+
+    let trimmed: str = out.stdout.trim()
+    if trimmed.is_empty() {
+        return .Err("malformed output: empty gh issue list output")
+    }
+    let root: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { at, .. } => {
+            return .Err("malformed output: invalid JSON array at byte $at")
+        },
+    }
+    if !root.is_array() {
+        return .Err("malformed output: gh issue list did not return a JSON array")
+    }
+
+    let issues: Vec<BoardIssue> = []
+    let count: u64 = root.len()
+    for i in 0u64..count {
+        let .Some(elem) = root.at_view(i) else {
+            continue
+        }
+        if !elem.is_object() {
+            return .Err("malformed output: issue entry must be a JSON object")
+        }
+        let elem_json: str = std.json.Value.encode(elem)
+        let obj: std.SecureMap<str, std.json.Value> = try {
+            std.json.decode_secure_map<std.json.Value>(elem_json)?
+        } catch {
+            std.json.Bad { at, .. } => {
+                return .Err("malformed output: invalid issue JSON at byte $at")
+            },
+            std.sys.IoError { kind, .. } => {
+                return .Err("process failed: random seed error ($kind)")
+            },
+        }
+        let .Some(num_v) = obj.get_view_str("number") else {
+            return .Err("malformed output: issue missing 'number'")
+        }
+        let .Some(number) = extract_json_positive_i64(num_v) else {
+            return .Err("malformed output: issue 'number' must be a positive integer")
+        }
+        let title: str = match obj.get_view_str("title") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let state: str = match obj.get_view_str("state") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let labels: Vec<str> = match obj.get_view_str("labels") {
+            .Some(lv) => try {
+                parse_label_list(lv)?
+            } catch {
+                err => return .Err(format_gh_error(err)),
+            },
+            .None => [],
+        }
+        issues.push(BoardIssue { number, title, state, labels })
+    }
+    .Ok(issues)
+}
+
+// ---------------------------------------------------------------------------
+// CLI Entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn board_write_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn format_simple_err_json(msg: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":false,\"error\":\"error\"}"
+}
+
+priv fn format_issues_json(issues: Vec<BoardIssue>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":true,\"issues\":")
+    out.push_str(std.json.encode<Vec<BoardIssue>>(issues))
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":true,\"issues\":[]}"
+}
+
+priv fn parse_sub_issues_json(raw: str) -> Result<Vec<str>, str> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .Ok([])
+    }
+    let val: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { at, .. } => {
+            return .Err("invalid --sub-issues-json at byte $at")
+        },
+    }
+    if !val.is_array() {
+        return .Err("--sub-issues-json must be a JSON array of strings")
+    }
+    let titles: Vec<str> = []
+    for i in 0u64..val.len() {
+        let .Some(item) = val.at_view(i) else {
+            continue
+        }
+        let .Some(s) = item.as_str() else {
+            return .Err("--sub-issues-json entries must be strings")
+        }
+        titles.push(s)
+    }
+    .Ok(titles)
+}
+
+pub fn run_board_cli(args: [str]) -> u8 needs { GhCli, std.sys.Stdio, std.sys.Random } {
+    if args.is_empty() {
+        let _ok = board_write_line(format_simple_err_json("usage: board_ship <seed-epic|claim|transition|close|list> [flags]"))
+        return 1u8
+    }
+
+    let subcmd: str = args[0u64].clone()
+    let n: u64 = args.len()
+
+    if subcmd == "seed-epic" {
+        let repo: str = ""
+        let title: str = ""
+        let body: str = ""
+        let sub_titles: Vec<str> = []
+        let i: u64 = 1u64
+        while i < n {
+            let flag: str = args[i].clone()
+            if flag == "--repo" && i + 1u64 < n {
+                repo = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if flag == "--title" && i + 1u64 < n {
+                title = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if flag == "--body" && i + 1u64 < n {
+                body = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if flag == "--sub-title" && i + 1u64 < n {
+                sub_titles.push(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if flag == "--sub-issues-json" && i + 1u64 < n {
+                match parse_sub_issues_json(args[i + 1u64]) {
+                    .Ok(extra) => {
+                        for j in 0u64..extra.len() {
+                            sub_titles.push(extra[j].clone())
+                        }
+                    },
+                    .Err(msg) => {
+                        let _ok = board_write_line(format_simple_err_json(msg))
+                        return 1u8
+                    },
+                }
+                i = i + 2u64
+            } else {
+                let _ok = board_write_line(format_simple_err_json("unknown or incomplete flag '$flag' for seed-epic"))
+                return 1u8
+            }
+        }
+        let res: BoardOpResult = gh_seed_epic(repo, title, body, sub_titles)
+        let _ok = board_write_line(std.json.encode<BoardOpResult>(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if subcmd == "claim" {
+        let repo: str = ""
+        let epic: i64 = 0
+        let issue: i64 = 0
+        let i: u64 = 1u64
+        while i < n {
+            let flag: str = args[i].clone()
+            if flag == "--repo" && i + 1u64 < n {
+                repo = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if flag == "--epic" && i + 1u64 < n {
+                let parsed: Option<i64> = parse_positive_i64_str(args[i + 1u64])
+                let .Some(v) = parsed else {
+                    let _ok = board_write_line(format_simple_err_json("invalid --epic value"))
+                    return 1u8
+                }
+                epic = v
+                i = i + 2u64
+            } else if flag == "--issue" && i + 1u64 < n {
+                let parsed: Option<i64> = parse_positive_i64_str(args[i + 1u64])
+                let .Some(v) = parsed else {
+                    let _ok = board_write_line(format_simple_err_json("invalid --issue value"))
+                    return 1u8
+                }
+                issue = v
+                i = i + 2u64
+            } else {
+                let _ok = board_write_line(format_simple_err_json("unknown or incomplete flag '$flag' for claim"))
+                return 1u8
+            }
+        }
+        let res: BoardOpResult = gh_claim_issue(repo, epic, issue)
+        let _ok = board_write_line(std.json.encode<BoardOpResult>(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if subcmd == "transition" {
+        let repo: str = ""
+        let issue: i64 = 0
+        let status: str = ""
+        let comment: str = ""
+        let i: u64 = 1u64
+        while i < n {
+            let flag: str = args[i].clone()
+            if flag == "--repo" && i + 1u64 < n {
+                repo = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if flag == "--issue" && i + 1u64 < n {
+                let parsed: Option<i64> = parse_positive_i64_str(args[i + 1u64])
+                let .Some(v) = parsed else {
+                    let _ok = board_write_line(format_simple_err_json("invalid --issue value"))
+                    return 1u8
+                }
+                issue = v
+                i = i + 2u64
+            } else if flag == "--status" && i + 1u64 < n {
+                status = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if flag == "--comment" && i + 1u64 < n {
+                comment = args[i + 1u64].clone()
+                i = i + 2u64
+            } else {
+                let _ok = board_write_line(format_simple_err_json("unknown or incomplete flag '$flag' for transition"))
+                return 1u8
+            }
+        }
+        let res: BoardOpResult = gh_transition_issue(repo, issue, status, comment)
+        let _ok = board_write_line(std.json.encode<BoardOpResult>(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if subcmd == "close" {
+        let repo: str = ""
+        let issue: i64 = 0
+        let comment: str = ""
+        let i: u64 = 1u64
+        while i < n {
+            let flag: str = args[i].clone()
+            if flag == "--repo" && i + 1u64 < n {
+                repo = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if flag == "--issue" && i + 1u64 < n {
+                let parsed: Option<i64> = parse_positive_i64_str(args[i + 1u64])
+                let .Some(v) = parsed else {
+                    let _ok = board_write_line(format_simple_err_json("invalid --issue value"))
+                    return 1u8
+                }
+                issue = v
+                i = i + 2u64
+            } else if flag == "--comment" && i + 1u64 < n {
+                comment = args[i + 1u64].clone()
+                i = i + 2u64
+            } else {
+                let _ok = board_write_line(format_simple_err_json("unknown or incomplete flag '$flag' for close"))
+                return 1u8
+            }
+        }
+        let res: BoardOpResult = gh_close_issue(repo, issue, comment)
+        let _ok = board_write_line(std.json.encode<BoardOpResult>(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if subcmd == "list" {
+        let repo: str = ""
+        let label: str = ""
+        let limit: i64 = 30
+        let i: u64 = 1u64
+        while i < n {
+            let flag: str = args[i].clone()
+            if flag == "--repo" && i + 1u64 < n {
+                repo = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if flag == "--label" && i + 1u64 < n {
+                label = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if flag == "--limit" && i + 1u64 < n {
+                let parsed: i64 = try {
+                    std.num.parse_i64(args[i + 1u64])?
+                } catch {
+                    std.Malformed { .. } => {
+                        let _ok = board_write_line(format_simple_err_json("invalid --limit value"))
+                        return 1u8
+                    },
+                    std.Overflow { .. } => {
+                        let _ok = board_write_line(format_simple_err_json("invalid --limit value"))
+                        return 1u8
+                    },
+                }
+                limit = parsed
+                i = i + 2u64
+            } else {
+                let _ok = board_write_line(format_simple_err_json("unknown or incomplete flag '$flag' for list"))
+                return 1u8
+            }
+        }
+        match gh_list_issues(repo, label, limit) {
+            .Ok(issues) => {
+                let _ok = board_write_line(format_issues_json(issues))
+                0u8
+            },
+            .Err(msg) => {
+                let _ok = board_write_line(format_simple_err_json(msg))
+                1u8
+            },
+        }
+    } else {
+        let _ok = board_write_line(format_simple_err_json("unknown subcommand '$subcmd'"))
+        1u8
+    }
+}

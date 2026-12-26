@@ -1,0 +1,1696 @@
+namespace board_ship
+
+// ===========================================================================
+// Git CLI Effect Service (argv-only, zero shell interpolation)
+// ===========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct GitOutput {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+@derive(Eq, Show)
+pub enum GitError {
+    InvalidInput { detail: str },
+    ProcessFailed { detail: str },
+}
+
+pub service GitCli {
+    fn run(args: Vec<str>) -> GitOutput fails { GitError };
+}
+
+pub layer GitCli.Live: GitCli needs { std.sys.Process } {
+    fn run(args: Vec<str>) -> GitOutput fails { GitError } {
+        if args.is_empty() {
+            fail .InvalidInput { detail: "empty git args" }
+        }
+        let base: std.sys.Command = std.sys.command("git")
+        let cmd: std.sys.Command = std.sys.Command {
+            args: args.clone(),
+            ..base
+        }
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { path, .. } => fail .ProcessFailed { detail: "git io error: $path" },
+        }
+        let code: i64 = match out.status {
+            .Code { code } => code.to_i64(),
+            .Signal { number } => -(number.to_i64()),
+            .Unknown => -1,
+        }
+        GitOutput {
+            exit_code: code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    }
+}
+
+// ===========================================================================
+// Secure JSON Helpers (std.SecureMap only; zero unseeded maps)
+// ===========================================================================
+
+priv fn mt_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Str { value } => Option.Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn mt_map_get_i64(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Number { value } => {
+                try {
+                    Option.Some(std.num.parse_i64(value.text)?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn decode_json_object(raw: str) -> Result<std.SecureMap<str, std.json.Value>, str> needs { std.sys.Random } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("empty_json")
+    }
+    try {
+        let parsed = std.json.decode_secure_map<std.json.Value>(trimmed)?
+        .Ok(parsed)
+    } catch {
+        std.json.Bad { .. } => .Err("malformed_json"),
+        std.sys.IoError { .. } => .Err("json_io_error"),
+    }
+}
+
+priv fn normalize_hex_sha(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let n: u64 = trimmed.len()
+    if n < 7u64 || n > 64u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = trimmed.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) {
+            out.push_byte(b)
+        } else if b >= 65u8 && b <= 70u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    try {
+        Option.Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn read_text_safe(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("receipt_read_failed"),
+        std.Malformed { .. } => .Err("receipt_invalid_utf8"),
+    }
+}
+
+// ===========================================================================
+// Self-Contained PR Lease Engine (exact pr_<N>.claim JSON schema)
+// ===========================================================================
+
+@derive(Eq, Show, std.Json)
+priv struct LocalClaimRecord {
+    pub pr: i64,
+    pub holder: str,
+    pub lease_token: str,
+    pub acquired_at: i64,
+    pub expires_at: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LocalClaimResult {
+    pub ok: bool,
+    pub claimed: bool,
+    pub pr: i64,
+    pub holder: str,
+    pub lease_token: str,
+    pub acquired_at: i64,
+    pub expires_at: i64,
+    pub reclaimed_stale: bool,
+    pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LocalStatusResult {
+    pub ok: bool,
+    pub pr: i64,
+    pub held: bool,
+    pub holder: str,
+    pub acquired_at: i64,
+    pub expires_at: i64,
+    pub stale: bool,
+}
+
+priv enum LocalReadClaimState {
+    Present { rec: LocalClaimRecord },
+    Missing,
+    Corrupt,
+    Transient,
+}
+
+priv fn mt_claim_file_path(lease_dir: str, pr: i64) -> str {
+    std.path.join(lease_dir, "pr_${pr}.claim")
+}
+
+priv fn mt_lock_claim(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.lock_path_within(path, std.time.Duration { ns: 2_000_000_000 })?
+}
+
+priv fn mt_now_epoch_sec(test_now: Option<i64>) -> i64 needs { std.sys.Clock } {
+    match test_now {
+        .Some(now) => now,
+        .None => std.sys.Clock.wall().ns / 1_000_000_000,
+    }
+}
+
+priv fn mt_sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 })
+}
+
+priv fn mt_is_transient_kind(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied => true,
+        .WouldBlock => true,
+        .Other { code } => code == 5 || code == 32 || code == 33,
+        _ => false,
+    }
+}
+
+priv fn mt_parse_claim_json(text: str) -> Option<LocalClaimRecord> needs { std.sys.Random } fails { std.sys.IoError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+        err => fail err,
+    }
+    let pr = match mt_map_get_i64(parsed, "pr") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let holder = match mt_map_get_str(parsed, "holder") {
+        .Some(s) => s,
+        .None => "",
+    }
+    if pr <= 0 || holder.is_empty() {
+        return .None
+    }
+    let acquired_at = match mt_map_get_i64(parsed, "acquired_at") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let expires_at = match mt_map_get_i64(parsed, "expires_at") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let lease_token = match mt_map_get_str(parsed, "lease_token") {
+        .Some(s) => s,
+        .None => "",
+    }
+    .Some(LocalClaimRecord { pr, holder, lease_token, acquired_at, expires_at })
+}
+
+priv fn mt_read_claim_once(path: str) -> LocalReadClaimState needs { std.sys.Fs, std.sys.Random } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => return .Missing,
+            _ => return .Transient,
+        },
+        std.Malformed { .. } => return .Corrupt,
+    }
+    let decoded = mt_parse_claim_json(text) catch {
+        std.sys.IoError { .. } => return .Transient,
+    }
+    match decoded {
+        .Some(rec) => .Present { rec },
+        .None => .Corrupt,
+    }
+}
+
+priv fn mt_read_claim_stable(path: str, retries: u64) -> LocalReadClaimState needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let attempt: u64 = 0
+    while attempt <= retries {
+        match mt_read_claim_once(path) {
+            .Present { rec } => return .Present { rec },
+            .Missing => return .Missing,
+            .Corrupt => return .Corrupt,
+            .Transient => {
+                if attempt < retries {
+                    mt_sleep_ms(2)
+                }
+            },
+        }
+        attempt += 1
+    }
+    .Transient
+}
+
+priv fn mt_write_atomic_retry(path: str, payload: str, retries: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let bytes = std.bytes.of_str(payload)
+    let attempt: u64 = 0
+    while attempt <= retries {
+        let ok = try {
+            std.sys.Fs.write_atomic(path, bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if mt_is_transient_kind(kind) && attempt < retries {
+                    mt_sleep_ms(2)
+                    false
+                } else {
+                    return false
+                }
+            },
+        }
+        if ok {
+            return true
+        }
+        attempt += 1
+    }
+    false
+}
+
+priv fn mt_remove_retry(path: str, retries: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let attempt: u64 = 0
+    while attempt <= retries {
+        let ok = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .NotFound => return true,
+                _ => {
+                    if mt_is_transient_kind(kind) && attempt < retries {
+                        mt_sleep_ms(2)
+                        false
+                    } else {
+                        return false
+                    }
+                },
+            },
+        }
+        if ok {
+            return true
+        }
+        attempt += 1
+    }
+    false
+}
+
+priv fn mt_local_claim_fail(pr: i64, holder: str, acquired_at: i64, expires_at: i64, err: str) -> LocalClaimResult {
+    LocalClaimResult {
+        ok: false,
+        claimed: false,
+        pr,
+        holder: holder.clone(),
+        lease_token: "",
+        acquired_at,
+        expires_at,
+        reclaimed_stale: false,
+        error: err.clone(),
+    }
+}
+
+priv fn mt_empty_status(pr: i64, ok: bool) -> LocalStatusResult {
+    LocalStatusResult {
+        ok,
+        pr,
+        held: !ok,
+        holder: "",
+        acquired_at: 0,
+        expires_at: 0,
+        stale: false,
+    }
+}
+
+priv fn mt_ownership_ok(rec: LocalClaimRecord, pr: i64, holder: str, token: str) -> bool {
+    rec.pr == pr && rec.holder == holder && !token.is_empty() && rec.lease_token == token
+}
+
+pub fn pr_lease_claim(
+    lease_dir: str, pr: i64, holder: str, ttl: i64, test_now: Option<i64>,
+) -> LocalClaimResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if lease_dir.is_empty() || pr <= 0 || holder.is_empty() || ttl <= 0 {
+        return mt_local_claim_fail(pr, holder, 0, 0, "invalid_args")
+    }
+    std.sys.Fs.make_dir_all(lease_dir) catch {
+        std.sys.IoError { .. } => return mt_local_claim_fail(pr, holder, 0, 0, "mkdir_failed"),
+    }
+    let path = mt_claim_file_path(lease_dir, pr)
+    let guard = mt_lock_claim(path) catch {
+        std.sys.IoError { .. } => return mt_local_claim_fail(pr, holder, 0, 0, "lock_busy"),
+    }
+    defer guard.release()
+
+    let current = mt_read_claim_stable(path, 15)
+    let now = mt_now_epoch_sec(test_now)
+    let reclaimed_stale = match current {
+        .Missing => false,
+        .Corrupt => true,
+        .Transient => return mt_local_claim_fail(pr, "", 0, 0, "lease_unreadable"),
+        .Present { rec } => {
+            if rec.pr != pr {
+                return mt_local_claim_fail(pr, "", 0, 0, "lease_unreadable")
+            }
+            if rec.expires_at > now {
+                return mt_local_claim_fail(pr, rec.holder, rec.acquired_at, rec.expires_at, "lease_held")
+            }
+            true
+        },
+    }
+    let expires_at = now.checked_add(ttl) catch {
+        std.Overflow { .. } => return mt_local_claim_fail(pr, holder, 0, 0, "ttl_overflow"),
+    }
+    let token_bytes = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => return mt_local_claim_fail(pr, holder, 0, 0, "random_failed"),
+    }
+    let rec = LocalClaimRecord {
+        pr,
+        holder: holder.clone(),
+        lease_token: std.text.to_hex(token_bytes),
+        acquired_at: now,
+        expires_at,
+    }
+    if !mt_write_atomic_retry(path, std.json.encode(rec), 25) {
+        return mt_local_claim_fail(pr, holder, 0, 0, "claim_write_failed")
+    }
+    LocalClaimResult {
+        ok: true,
+        claimed: true,
+        pr,
+        holder: holder.clone(),
+        lease_token: rec.lease_token,
+        acquired_at: now,
+        expires_at,
+        reclaimed_stale,
+        error: "",
+    }
+}
+
+pub fn pr_lease_release(
+    lease_dir: str, pr: i64, holder: str, token: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if lease_dir.is_empty() || pr <= 0 || holder.is_empty() {
+        return false
+    }
+    let path = mt_claim_file_path(lease_dir, pr)
+    let guard = mt_lock_claim(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer guard.release()
+
+    let rec = match mt_read_claim_stable(path, 15) {
+        .Present { rec } => rec,
+        _ => return false,
+    }
+    if !mt_ownership_ok(rec, pr, holder, token) {
+        return false
+    }
+    mt_remove_retry(path, 25)
+}
+
+pub fn pr_lease_status(
+    lease_dir: str, pr: i64, test_now: Option<i64>,
+) -> LocalStatusResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if lease_dir.is_empty() || pr <= 0 {
+        return mt_empty_status(pr, false)
+    }
+    let path = mt_claim_file_path(lease_dir, pr)
+    let guard = mt_lock_claim(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return mt_empty_status(pr, true),
+        std.sys.IoError { .. } => return mt_empty_status(pr, false),
+    }
+    defer guard.release()
+
+    match mt_read_claim_stable(path, 15) {
+        .Present { rec } if rec.pr == pr => LocalStatusResult {
+            ok: true,
+            pr,
+            held: true,
+            holder: rec.holder,
+            acquired_at: rec.acquired_at,
+            expires_at: rec.expires_at,
+            stale: rec.expires_at <= mt_now_epoch_sec(test_now),
+        },
+        .Missing => mt_empty_status(pr, true),
+        _ => mt_empty_status(pr, false),
+    }
+}
+
+// ===========================================================================
+// Pure Self-Contained POSIX Glob Overlap Matcher
+// (ported from board_ship/disjoint/glob_matcher.blood; zero package deps)
+// ===========================================================================
+
+priv const MT_BRACE_VARIANT_LIMIT: u64 = 64
+priv const MT_BRACE_DEPTH_LIMIT: u64 = 16
+
+@derive(Copy)
+priv struct MtClassMatch {
+    matched: bool,
+    next_idx: u64,
+}
+
+priv fn mt_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    b
+}
+
+priv fn mt_ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(mt_ascii_lower_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mt_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn mt_slice_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mt_contains_byte(s: str, target: u8) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn mt_validate_normalized_single(orig_pattern: str, candidate: str) -> Result<str, str> {
+    if candidate.is_empty() {
+        return .Err("owned_glob pattern cannot be empty.")
+    }
+    if candidate.starts_with("/") {
+        return .Err("owned_glob must be a repo-relative glob, not an absolute path: $orig_pattern")
+    }
+    if candidate.len() >= 2 && mt_is_ascii_alpha(candidate.byte(0)) && candidate.byte(1) == 58 {
+        if candidate.len() == 2 || candidate.byte(2) == 47 {
+            return .Err("owned_glob must be a repo-relative glob, not an absolute path: $orig_pattern")
+        }
+    }
+    let raw_parts = candidate.split("/")
+    let parts: Vec<str> = []
+    for seg in raw_parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            return .Err("owned_glob must not contain path traversal '..': $orig_pattern")
+        }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() {
+        return .Err("owned_glob normalized to an empty path: $orig_pattern")
+    }
+    .Ok(std.text.join(parts, "/"))
+}
+
+priv fn mt_is_glob_segment(seg: str) -> bool {
+    let n: u64 = seg.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = seg.byte(i)
+        if b == 42 || b == 63 || b == 91 || b == 93 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn mt_literal_extension(seg: str) -> Option<str> {
+    let n: u64 = seg.len()
+    let has_dot = false
+    let dot: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if seg.byte(i) == 46 {
+            has_dot = true
+            dot = i
+        }
+        i += 1
+    }
+    if !has_dot || dot == 0 {
+        return .None
+    }
+    let ext = mt_slice_str(seg, dot + 1, n)
+    if ext.is_empty() || mt_is_glob_segment(ext) {
+        return .None
+    }
+    .Some(ext)
+}
+
+priv fn mt_literal_prefix(seg: str) -> str {
+    let n: u64 = seg.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = seg.byte(i)
+        if b == 42 || b == 63 || b == 91 {
+            return mt_slice_str(seg, 0, i)
+        }
+        i += 1
+    }
+    seg.clone()
+}
+
+priv fn mt_str_to_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+priv fn mt_match_char_class(pat: [u32], start_idx: u64, ch: u32) -> Option<MtClassMatch> {
+    let plen: u64 = pat.len()
+    let j: u64 = start_idx + 1
+    let negate = false
+    if j < plen && pat[j] == 33 {
+        negate = true
+        j += 1
+    }
+    let scan: u64 = j
+    if scan < plen && pat[scan] == 93 {
+        scan += 1
+    }
+    while scan < plen && pat[scan] != 93 {
+        scan += 1
+    }
+    if scan >= plen {
+        return .None
+    }
+    let found = false
+    let k: u64 = j
+    while k < scan {
+        if k + 2 < scan && pat[k + 1] == 45 {
+            let lo: u32 = pat[k]
+            let hi: u32 = pat[k + 2]
+            if ch >= lo && ch <= hi {
+                found = true
+            }
+            k += 3
+        } else {
+            if ch == pat[k] {
+                found = true
+            }
+            k += 1
+        }
+    }
+    let matched = if negate { !found } else { found }
+    .Some(MtClassMatch { matched: matched, next_idx: scan + 1 })
+}
+
+priv fn mt_fnmatchcase(name: str, pat: str) -> bool {
+    let n_chars = mt_str_to_chars(name)
+    let p_chars = mt_str_to_chars(pat)
+    let nlen: u64 = n_chars.len()
+    let plen: u64 = p_chars.len()
+    let ni: u64 = 0
+    let pi: u64 = 0
+    let has_star = false
+    let star_pi: u64 = 0
+    let star_ni: u64 = 0
+
+    while ni < nlen {
+        if pi < plen {
+            let pc: u32 = p_chars[pi]
+            if pc == 42 {
+                has_star = true
+                star_pi = pi + 1
+                star_ni = ni
+                pi += 1
+                continue
+            }
+            if pc == 63 {
+                ni += 1
+                pi += 1
+                continue
+            }
+            if pc == 91 {
+                if mt_match_char_class(p_chars.view_of(), pi, n_chars[ni]) is .Some(res) {
+                    if res.matched {
+                        ni += 1
+                        pi = res.next_idx
+                        continue
+                    }
+                } else if n_chars[ni] == 91 {
+                    ni += 1
+                    pi += 1
+                    continue
+                }
+            } else if pc == n_chars[ni] {
+                ni += 1
+                pi += 1
+                continue
+            }
+        }
+        if has_star {
+            star_ni += 1
+            ni = star_ni
+            pi = star_pi
+            continue
+        }
+        return false
+    }
+    while pi < plen && p_chars[pi] == 42 {
+        pi += 1
+    }
+    pi == plen
+}
+
+priv fn mt_segments_may_overlap(pa: str, pb: str) -> bool {
+    let ga = mt_is_glob_segment(pa)
+    let gb = mt_is_glob_segment(pb)
+    if !ga && !gb {
+        return pa == pb
+    }
+    if ga && !gb {
+        return mt_fnmatchcase(pb, pa)
+    }
+    if gb && !ga {
+        return mt_fnmatchcase(pa, pb)
+    }
+    let ea = mt_literal_extension(pa)
+    let eb = mt_literal_extension(pb)
+    if ea is .Some(ext_a) {
+        if eb is .Some(ext_b) {
+            if ext_a != ext_b {
+                return false
+            }
+        }
+    }
+    let pre_a = mt_literal_prefix(pa)
+    let pre_b = mt_literal_prefix(pb)
+    if !pre_a.is_empty() && !pre_b.is_empty() {
+        if !pre_a.starts_with(pre_b) && !pre_b.starts_with(pre_a) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mt_split_top_level_braces(inner: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n: u64 = inner.len()
+    let depth: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = inner.byte(i)
+        if b == 123 {
+            depth += 1
+        } else if b == 125 && depth > 0 {
+            depth -= 1
+        } else if b == 44 && depth == 0 {
+            parts.push(mt_slice_str(inner, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    parts.push(mt_slice_str(inner, start, n))
+    parts
+}
+
+priv fn mt_expand_brace_segment_depth(seg: str, depth: u64) -> Vec<str> {
+    if depth > MT_BRACE_DEPTH_LIMIT {
+        return ["*"]
+    }
+    let n: u64 = seg.len()
+    let i: u64 = 0
+    let found = false
+    let open_idx: u64 = 0
+    let close_idx: u64 = 0
+    while i < n {
+        if seg.byte(i) == 123 {
+            let brace_depth: u64 = 1
+            let j: u64 = i + 1
+            let has_comma = false
+            while j < n && brace_depth > 0 {
+                let b: u8 = seg.byte(j)
+                if b == 123 {
+                    brace_depth += 1
+                } else if b == 125 {
+                    brace_depth -= 1
+                } else if b == 44 && brace_depth == 1 {
+                    has_comma = true
+                }
+                j += 1
+            }
+            if brace_depth == 0 && has_comma {
+                found = true
+                open_idx = i
+                close_idx = j - 1
+                break
+            }
+        }
+        i += 1
+    }
+    if !found {
+        return [seg.clone()]
+    }
+    let prefix = mt_slice_str(seg, 0, open_idx)
+    let inner = mt_slice_str(seg, open_idx + 1, close_idx)
+    let suffix = mt_slice_str(seg, close_idx + 1, n)
+    let raw_alts = mt_split_top_level_braces(inner)
+    let suffix_vars = mt_expand_brace_segment_depth(suffix, depth + 1)
+    let out: Vec<str> = []
+    for alt in raw_alts {
+        let alt_vars = mt_expand_brace_segment_depth(alt, depth + 1)
+        for av in alt_vars {
+            for sv in suffix_vars {
+                if out.len() >= MT_BRACE_VARIANT_LIMIT {
+                    return ["*"]
+                }
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(prefix)
+                buf.push_str(av)
+                buf.push_str(sv)
+                out.push(buf.to_str() ?? "")
+            }
+        }
+    }
+    out
+}
+
+priv fn mt_expand_brace_segments(segs: Vec<str>) -> Vec<Vec<str>> {
+    let has_brace = for seg in segs {
+        if mt_contains_byte(seg, 123) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_brace {
+        let copy: Vec<str> = []
+        for seg in segs {
+            copy.push(seg.clone())
+        }
+        return [copy]
+    }
+    let variants: Vec<Vec<str>> = [[]]
+    for seg in segs {
+        let seg_vars = mt_expand_brace_segment_depth(seg, 0)
+        if variants.len() * seg_vars.len() > MT_BRACE_VARIANT_LIMIT {
+            for v in mut variants {
+                v.push("*")
+            }
+            continue
+        }
+        let next_variants: Vec<Vec<str>> = []
+        for v in variants {
+            for sv in seg_vars {
+                let nv: Vec<str> = []
+                for item in v {
+                    nv.push(item.clone())
+                }
+                if !sv.is_empty() && sv != "." {
+                    nv.push(sv.clone())
+                }
+                next_variants.push(move nv)
+            }
+        }
+        variants = move next_variants
+    }
+    variants
+}
+
+priv fn mt_normalize_owned_glob(pattern: str) -> Result<str, str> {
+    let raw = pattern.trim()
+    if raw.is_empty() {
+        return .Err("owned_glob pattern cannot be empty.")
+    }
+    let posix = raw.replace("\\", "/")
+    let normalized = match mt_validate_normalized_single(pattern, posix) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    if mt_contains_byte(normalized, 123) {
+        let segs = normalized.split("/")
+        let expanded = mt_expand_brace_segments(segs)
+        for v in expanded {
+            let joined = std.text.join(v, "/")
+            match mt_validate_normalized_single(pattern, joined) {
+                .Ok(_) => (),
+                .Err(err) => return .Err(err),
+            }
+        }
+    }
+    .Ok(normalized)
+}
+
+priv fn mt_split_globstar_runs(seg: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n: u64 = seg.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if seg.byte(i) == 42 {
+            let run_end: u64 = i
+            while run_end < n && seg.byte(run_end) == 42 {
+                run_end += 1
+            }
+            if run_end - i >= 2 {
+                parts.push(mt_slice_str(seg, start, i))
+                start = run_end
+            }
+            i = run_end
+        } else {
+            i += 1
+        }
+    }
+    parts.push(mt_slice_str(seg, start, n))
+    parts
+}
+
+priv fn mt_collapse_globstar_runs(seg: str) -> str {
+    let n: u64 = seg.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if seg.byte(i) == 42 {
+            let run_end: u64 = i
+            while run_end < n && seg.byte(run_end) == 42 {
+                run_end += 1
+            }
+            out.push_byte(42)
+            i = run_end
+        } else {
+            out.push_byte(seg.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mt_vec_str_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn mt_expand_inline_globstar_variants(segs: Vec<str>) -> Vec<Vec<str>> {
+    let has_inline = for seg in segs {
+        if seg.contains("**") && seg != "**" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_inline {
+        let copy: Vec<str> = []
+        for seg in segs {
+            copy.push(seg.clone())
+        }
+        return [copy]
+    }
+    let multi: Vec<str> = []
+    let single: Vec<str> = []
+    for seg in segs {
+        if seg.contains("**") && seg != "**" {
+            let parts = mt_split_globstar_runs(seg)
+            let plen: u64 = parts.len()
+            let idx: u64 = 0
+            while idx < plen {
+                if idx > 0 {
+                    multi.push("**")
+                }
+                let part = parts[idx]
+                if !part.is_empty() {
+                    let buf = std.bytes.Bytes.new()
+                    if idx > 0 {
+                        buf.push_byte(42)
+                    }
+                    buf.push_str(part)
+                    if idx + 1 < plen {
+                        buf.push_byte(42)
+                    }
+                    multi.push(buf.to_str() ?? "")
+                }
+                idx += 1
+            }
+            single.push(mt_collapse_globstar_runs(seg))
+        } else {
+            multi.push(seg.clone())
+            single.push(seg.clone())
+        }
+    }
+    if mt_vec_str_eq(multi.view_of(), single.view_of()) {
+        return [multi]
+    }
+    [multi, single]
+}
+
+priv fn mt_strict_glob_segments_overlap(sa: [str], sb: [str]) -> bool {
+    let la: u64 = sa.len()
+    let lb: u64 = sb.len()
+    let head: u64 = 0
+    while head < la && head < lb && sa[head] != "**" && sb[head] != "**" {
+        if !mt_segments_may_overlap(sa[head], sb[head]) {
+            return false
+        }
+        head += 1
+    }
+    if head == la && head == lb {
+        return true
+    }
+    if head == la {
+        let rest: u64 = head
+        while rest < lb {
+            if sb[rest] != "**" {
+                return false
+            }
+            rest += 1
+        }
+        return true
+    }
+    if head == lb {
+        let rest: u64 = head
+        while rest < la {
+            if sa[rest] != "**" {
+                return false
+            }
+            rest += 1
+        }
+        return true
+    }
+    let tail_a: u64 = la
+    let tail_b: u64 = lb
+    while tail_a > head && tail_b > head && sa[tail_a - 1] != "**" && sb[tail_b - 1] != "**" {
+        if !mt_segments_may_overlap(sa[tail_a - 1], sb[tail_b - 1]) {
+            return false
+        }
+        tail_a -= 1
+        tail_b -= 1
+    }
+    let ra: u64 = tail_a - head
+    let rb: u64 = tail_b - head
+    if ra == 0 && rb == 0 {
+        return true
+    }
+    let cols: u64 = rb + 1
+    let dp = Vec.filled<bool>((ra + 1) * cols, false)
+    dp[ra * cols + rb] = true
+    let ri: u64 = 0
+    while ri <= ra {
+        let i: u64 = ra - ri
+        let rj: u64 = 0
+        while rj <= rb {
+            let j: u64 = rb - rj
+            if !(i == ra && j == rb) {
+                let val = false
+                if i < ra && sa[head + i] == "**" {
+                    val = dp[(i + 1) * cols + j] || (j < rb && dp[i * cols + (j + 1)])
+                } else if j < rb && sb[head + j] == "**" {
+                    val = dp[i * cols + (j + 1)] || (i < ra && dp[(i + 1) * cols + j])
+                } else if i < ra && j < rb {
+                    val = mt_segments_may_overlap(sa[head + i], sb[head + j]) && dp[(i + 1) * cols + (j + 1)]
+                }
+                dp[i * cols + j] = val
+            }
+            rj += 1
+        }
+        ri += 1
+    }
+    dp[0]
+}
+
+priv fn mt_glob_segment_pair_overlaps(sa: [str], sb: [str]) -> bool {
+    let la: u64 = sa.len()
+    let lb: u64 = sb.len()
+    if la == 0 || lb == 0 {
+        return la == 0 && lb == 0
+    }
+    let p: u64 = 0
+    while p < la && p < lb && sa[p] != "**" && sb[p] != "**" {
+        if !mt_segments_may_overlap(sa[p], sb[p]) {
+            return false
+        }
+        p += 1
+    }
+    if mt_strict_glob_segments_overlap(sa, sb) {
+        return true
+    }
+    let last_a = sa[la - 1]
+    if last_a != "**" {
+        let k: u64 = 1
+        while k < lb {
+            let prev_b = sb[k - 1]
+            if prev_b == "**" || mt_segments_may_overlap(last_a, prev_b) {
+                if mt_strict_glob_segments_overlap(sa, sb[0..k]) {
+                    return true
+                }
+            }
+            k += 1
+        }
+    }
+    let last_b = sb[lb - 1]
+    if last_b != "**" {
+        let k: u64 = 1
+        while k < la {
+            let prev_a = sa[k - 1]
+            if prev_a == "**" || mt_segments_may_overlap(last_b, prev_a) {
+                if mt_strict_glob_segments_overlap(sb, sa[0..k]) {
+                    return true
+                }
+            }
+            k += 1
+        }
+    }
+    false
+}
+
+priv fn mt_expand_all_variants(segs: Vec<str>) -> Vec<Vec<str>> {
+    let braced = mt_expand_brace_segments(segs)
+    let out: Vec<Vec<str>> = []
+    for bv in braced {
+        let expanded = mt_expand_inline_globstar_variants(bv)
+        for ev in expanded {
+            let ev_copy: Vec<str> = []
+            for s in ev {
+                ev_copy.push(s.clone())
+            }
+            out.push(move ev_copy)
+        }
+    }
+    out
+}
+
+pub fn globs_may_overlap_native(glob_a: str, glob_b: str) -> Result<bool, str> {
+    let norm_a = match mt_normalize_owned_glob(glob_a) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    let norm_b = match mt_normalize_owned_glob(glob_b) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    let a = mt_ascii_lower(norm_a)
+    let b = mt_ascii_lower(norm_b)
+    if a == b {
+        return .Ok(true)
+    }
+    let variants_a = mt_expand_all_variants(a.split("/"))
+    let variants_b = mt_expand_all_variants(b.split("/"))
+    for sa in variants_a {
+        for sb in variants_b {
+            if mt_glob_segment_pair_overlaps(sa.view_of(), sb.view_of()) {
+                return .Ok(true)
+            }
+        }
+    }
+    .Ok(false)
+}
+
+// ===========================================================================
+// Fail-Closed Astra Exact-HEAD Review Receipt Gate
+// ===========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct ReceiptGateResult {
+    pub ok: bool,
+    pub head_sha: str,
+    pub verdict: str,
+    pub p0_count: i64,
+    pub p1_count: i64,
+    pub error: str,
+}
+
+priv fn receipt_fail(head_sha: str, verdict: str, p0: i64, p1: i64, err: str) -> ReceiptGateResult {
+    ReceiptGateResult {
+        ok: false,
+        head_sha: head_sha.clone(),
+        verdict: verdict.clone(),
+        p0_count: p0,
+        p1_count: p1,
+        error: err.clone(),
+    }
+}
+
+pub fn verify_astra_head_receipt(
+    receipt_json: str,
+    current_head_sha: str,
+) -> ReceiptGateResult needs { std.sys.Random } {
+    if receipt_json.trim().is_empty() {
+        return receipt_fail("", "", -1, -1, "receipt_empty")
+    }
+    let norm_current = match normalize_hex_sha(current_head_sha) {
+        .Some(s) => s,
+        .None => return receipt_fail("", "", -1, -1, "invalid_current_head_sha"),
+    }
+    let obj = match decode_json_object(receipt_json) {
+        .Ok(m) => m,
+        .Err(err) => return receipt_fail("", "", -1, -1, "receipt_$err"),
+    }
+    let raw_receipt_sha = match mt_map_get_str(obj, "head_sha") {
+        .Some(s) => s,
+        .None => return receipt_fail("", "", -1, -1, "missing_head_sha"),
+    }
+    let norm_receipt_sha = match normalize_hex_sha(raw_receipt_sha) {
+        .Some(s) => s,
+        .None => return receipt_fail("", "", -1, -1, "invalid_receipt_head_sha"),
+    }
+    if norm_receipt_sha != norm_current {
+        return receipt_fail(norm_receipt_sha, "", -1, -1, "stale_head_sha")
+    }
+    let verdict = match mt_map_get_str(obj, "verdict") {
+        .Some(s) => s,
+        .None => return receipt_fail(norm_receipt_sha, "", -1, -1, "missing_verdict"),
+    }
+    if verdict != "PASS" {
+        return receipt_fail(norm_receipt_sha, verdict, -1, -1, "verdict_not_pass")
+    }
+    let p0_count = match mt_map_get_i64(obj, "p0_count") {
+        .Some(v) => v,
+        .None => return receipt_fail(norm_receipt_sha, verdict, -1, -1, "missing_or_invalid_p0_count"),
+    }
+    if p0_count < 0 || p0_count > 0 {
+        return receipt_fail(norm_receipt_sha, verdict, p0_count, -1, "nonzero_or_negative_p0_count")
+    }
+    let p1_count = match mt_map_get_i64(obj, "p1_count") {
+        .Some(v) => v,
+        .None => return receipt_fail(norm_receipt_sha, verdict, p0_count, -1, "missing_or_invalid_p1_count"),
+    }
+    if p1_count < 0 || p1_count > 0 {
+        return receipt_fail(norm_receipt_sha, verdict, p0_count, p1_count, "nonzero_or_negative_p1_count")
+    }
+    ReceiptGateResult {
+        ok: true,
+        head_sha: norm_receipt_sha,
+        verdict,
+        p0_count,
+        p1_count,
+        error: "",
+    }
+}
+
+// ===========================================================================
+// Serialized Merge Train Execution
+// ===========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct ActiveTrainPr {
+    pub pr: i64,
+    pub owned_globs: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrainMergeRequest {
+    pub lease_dir: str,
+    pub pr: i64,
+    pub holder: str,
+    pub ttl_sec: i64,
+    pub test_now: Option<i64>,
+    pub repo: str,
+    pub linked_issue: i64,
+    pub owned_globs: Vec<str>,
+    pub active_prs: Vec<ActiveTrainPr>,
+    pub receipt_json: str,
+    pub receipt_path: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrainMergeResult {
+    pub ok: bool,
+    pub merged: bool,
+    pub pr: i64,
+    pub head_sha: str,
+    pub issue_closed: bool,
+    pub lease_released: bool,
+    pub error: str,
+}
+
+priv fn train_fail(pr: i64, head_sha: str, merged: bool, issue_closed: bool, lease_released: bool, err: str) -> TrainMergeResult {
+    TrainMergeResult {
+        ok: false,
+        merged,
+        pr,
+        head_sha: head_sha.clone(),
+        issue_closed,
+        lease_released,
+        error: err.clone(),
+    }
+}
+
+priv fn gh_error_detail(err: GhError) -> str {
+    match err {
+        .InvalidInput { detail } => detail.clone(),
+        .ProcessFailed { detail } => detail.clone(),
+        .MalformedOutput { detail } => detail.clone(),
+    }
+}
+
+priv fn git_error_detail(err: GitError) -> str {
+    match err {
+        .InvalidInput { detail } => detail.clone(),
+        .ProcessFailed { detail } => detail.clone(),
+    }
+}
+
+priv fn validate_train_request(req: TrainMergeRequest) -> Result<(), str> {
+    try {
+        validate_positive_id("pr", req.pr)?
+        validate_safe_text("holder", req.holder, false)?
+        validate_safe_text("lease_dir", req.lease_dir, false)?
+        if req.ttl_sec <= 0 {
+            return .Err("invalid_ttl_sec")
+        }
+        if !req.repo.is_empty() {
+            validate_repo(req.repo)?
+        }
+        if req.linked_issue < 0 {
+            return .Err("invalid_linked_issue")
+        }
+        .Ok(())
+    } catch {
+        err => .Err(gh_error_detail(err)),
+    }
+}
+
+priv fn check_active_pr_disjointness(
+    pr: i64,
+    owned_globs: Vec<str>,
+    active_prs: Vec<ActiveTrainPr>,
+) -> Result<(), str> {
+    for i in 0u64..active_prs.len() {
+        let other = active_prs[i]
+        if other.pr == pr {
+            continue
+        }
+        for a in 0u64..owned_globs.len() {
+            let glob_a = owned_globs[a]
+            for b in 0u64..other.owned_globs.len() {
+                let glob_b = other.owned_globs[b]
+                match globs_may_overlap_native(glob_a, glob_b) {
+                    .Ok(true) => return .Err("glob_overlap: pr #${other.pr} ($glob_a vs $glob_b)"),
+                    .Ok(false) => (),
+                    .Err(err) => return .Err(err.clone()),
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn fetch_pr_head_sha(pr: i64, repo: str) -> Result<str, str> needs { GhCli, std.sys.Random } {
+    let args: Vec<str> = ["pr", "view", "$pr", "--json", "headRefOid"]
+    if !repo.is_empty() {
+        args.push("--repo")
+        args.push(repo.clone())
+    }
+    let out = try {
+        GhCli.run(args)?
+    } catch {
+        err => return .Err("gh_pr_view_failed: ${gh_error_detail(err)}"),
+    }
+    if out.exit_code != 0 {
+        return .Err("gh_pr_view_exit_${out.exit_code}: ${out.stderr.trim()}")
+    }
+    let obj = match decode_json_object(out.stdout) {
+        .Ok(m) => m,
+        .Err(err) => return .Err("gh_pr_view_bad_json: $err"),
+    }
+    let raw_sha = match mt_map_get_str(obj, "headRefOid") {
+        .Some(s) => s,
+        .None => return .Err("missing_headRefOid"),
+    }
+    match normalize_hex_sha(raw_sha) {
+        .Some(sha) => .Ok(sha),
+        .None => .Err("invalid_headRefOid"),
+    }
+}
+
+priv fn execute_train_merge_locked(
+    req: TrainMergeRequest,
+) -> TrainMergeResult needs { GhCli, GitCli, std.sys.Fs, std.sys.Random } {
+    // 4. Disjoint-glob check before touching gh or git.
+    match check_active_pr_disjointness(req.pr, req.owned_globs, req.active_prs) {
+        .Ok(()) => (),
+        .Err(err) => return train_fail(req.pr, "", false, false, false, err),
+    }
+
+    // 5. Fetch live PR headRefOid.
+    let head_sha = match fetch_pr_head_sha(req.pr, req.repo) {
+        .Ok(sha) => sha,
+        .Err(err) => return train_fail(req.pr, "", false, false, false, err),
+    }
+
+    // 6. Load receipt text.
+    let receipt_text = if !req.receipt_json.trim().is_empty() {
+        req.receipt_json.clone()
+    } else if !req.receipt_path.trim().is_empty() {
+        match read_text_safe(req.receipt_path) {
+            .Ok(text) => text,
+            .Err(err) => return train_fail(req.pr, head_sha, false, false, false, err),
+        }
+    } else {
+        return train_fail(req.pr, head_sha, false, false, false, "missing_receipt")
+    }
+
+    // 7. Verify exact-HEAD Astra review receipt (fail-closed).
+    let gate = verify_astra_head_receipt(receipt_text, head_sha)
+    if !gate.ok {
+        return train_fail(req.pr, head_sha, false, false, false, gate.error)
+    }
+
+    // 8a. Squash-merge PR and delete branch (argv-only).
+    let merge_args: Vec<str> = ["pr", "merge", "${req.pr}", "--squash", "--delete-branch"]
+    if !req.repo.is_empty() {
+        merge_args.push("--repo")
+        merge_args.push(req.repo.clone())
+    }
+    let merge_out = try {
+        GhCli.run(merge_args)?
+    } catch {
+        err => return train_fail(req.pr, head_sha, false, false, false, "gh_pr_merge_failed: ${gh_error_detail(err)}"),
+    }
+    if merge_out.exit_code != 0 {
+        return train_fail(req.pr, head_sha, false, false, false, "gh_pr_merge_exit_${merge_out.exit_code}: ${merge_out.stderr.trim()}")
+    }
+
+    // 8b. Fast-forward local main (argv-only).
+    let pull_args: Vec<str> = ["pull", "--ff-only", "origin", "main"]
+    let pull_out = try {
+        GitCli.run(pull_args)?
+    } catch {
+        err => return train_fail(req.pr, head_sha, true, false, false, "git_pull_failed: ${git_error_detail(err)}"),
+    }
+    if pull_out.exit_code != 0 {
+        return train_fail(req.pr, head_sha, true, false, false, "git_pull_exit_${pull_out.exit_code}: ${pull_out.stderr.trim()}")
+    }
+
+    // 8c. Close linked issue if requested.
+    let issue_closed = if req.linked_issue > 0 {
+        let close_args: Vec<str> = ["issue", "close", "${req.linked_issue}"]
+        if !req.repo.is_empty() {
+            close_args.push("--repo")
+            close_args.push(req.repo.clone())
+        }
+        let close_out = try {
+            GhCli.run(close_args)?
+        } catch {
+            err => return train_fail(req.pr, head_sha, true, false, false, "gh_issue_close_failed: ${gh_error_detail(err)}"),
+        }
+        if close_out.exit_code != 0 {
+            return train_fail(req.pr, head_sha, true, false, false, "gh_issue_close_exit_${close_out.exit_code}: ${close_out.stderr.trim()}")
+        }
+        true
+    } else {
+        false
+    }
+
+    TrainMergeResult {
+        ok: true,
+        merged: true,
+        pr: req.pr,
+        head_sha,
+        issue_closed,
+        lease_released: false,
+        error: "",
+    }
+}
+
+pub fn execute_train_merge(
+    req: TrainMergeRequest,
+) -> TrainMergeResult needs { GhCli, GitCli, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // 1. Validate request inputs.
+    match validate_train_request(req) {
+        .Ok(()) => (),
+        .Err(err) => return train_fail(req.pr, "", false, false, false, err),
+    }
+
+    // 2. Acquire atomic PR claim lease.
+    let claim = pr_lease_claim(req.lease_dir, req.pr, req.holder, req.ttl_sec, req.test_now)
+    if !claim.ok || !claim.claimed {
+        let reason = if claim.error.is_empty() { "claim_failed" } else { claim.error }
+        return train_fail(req.pr, "", false, false, false, reason)
+    }
+
+    // 3. Always release the lease on every exit path and report lease_released cleanly.
+    // execute_train_merge_locked has no `fails` clause, so pr_lease_release runs once after it returns.
+    let lease_token = claim.lease_token.clone()
+    let inner = execute_train_merge_locked(req)
+    let released = pr_lease_release(req.lease_dir, req.pr, req.holder, lease_token)
+    TrainMergeResult {
+        lease_released: released,
+        ..inner
+    }
+}
+
+// ===========================================================================
+// CLI Entrypoint (`board-ship train ...`)
+// ===========================================================================
+
+priv fn mt_write_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn mt_error_json(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":false,\"error\":\"error\"}"
+}
+
+priv fn mt_parse_i64(raw: str) -> Option<i64> {
+    try {
+        Option.Some(std.num.parse_i64(raw.trim())?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn run_verify_receipt_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let head_sha = ""
+    let receipt_file = ""
+    let receipt_json = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--head-sha" && i + 1u64 < args.len() {
+            head_sha = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--receipt-file" && i + 1u64 < args.len() {
+            receipt_file = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--receipt-json" && i + 1u64 < args.len() {
+            receipt_json = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            let _ok = mt_write_line(mt_error_json("usage: train verify-receipt --head-sha <sha> (--receipt-file <path> | --receipt-json <json>)"))
+            return 1u8
+        }
+    }
+    if head_sha.is_empty() {
+        let _ok = mt_write_line(mt_error_json("missing --head-sha"))
+        return 1u8
+    }
+    let payload = if !receipt_json.trim().is_empty() {
+        receipt_json
+    } else if !receipt_file.trim().is_empty() {
+        match read_text_safe(receipt_file) {
+            .Ok(text) => text,
+            .Err(err) => {
+                let _ok = mt_write_line(mt_error_json(err))
+                return 1u8
+            }
+        }
+    } else {
+        let _ok = mt_write_line(mt_error_json("missing --receipt-file or --receipt-json"))
+        return 1u8
+    }
+    let res = verify_astra_head_receipt(payload, head_sha)
+    let _ok = mt_write_line(std.json.encode(res))
+    if res.ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_merge_cli(args: [str]) -> u8 needs { GhCli, GitCli, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let lease_dir = ""
+    let pr: i64 = 0
+    let holder = ""
+    let ttl_sec: i64 = 300
+    let repo = ""
+    let linked_issue: i64 = 0
+    let receipt_file = ""
+    let receipt_json = ""
+    let globs: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--lease-dir" && i + 1u64 < args.len() {
+            lease_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--pr" && i + 1u64 < args.len() {
+            match mt_parse_i64(args[i + 1u64]) {
+                .Some(v) => pr = v,
+                .None => {
+                    let _ok = mt_write_line(mt_error_json("invalid --pr"))
+                    return 1u8
+                }
+            }
+            i += 2u64
+        } else if flag == "--holder" && i + 1u64 < args.len() {
+            holder = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--ttl" && i + 1u64 < args.len() {
+            match mt_parse_i64(args[i + 1u64]) {
+                .Some(v) => ttl_sec = v,
+                .None => {
+                    let _ok = mt_write_line(mt_error_json("invalid --ttl"))
+                    return 1u8
+                }
+            }
+            i += 2u64
+        } else if flag == "--repo" && i + 1u64 < args.len() {
+            repo = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--issue" && i + 1u64 < args.len() {
+            match mt_parse_i64(args[i + 1u64]) {
+                .Some(v) => linked_issue = v,
+                .None => {
+                    let _ok = mt_write_line(mt_error_json("invalid --issue"))
+                    return 1u8
+                }
+            }
+            i += 2u64
+        } else if flag == "--receipt-file" && i + 1u64 < args.len() {
+            receipt_file = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--receipt-json" && i + 1u64 < args.len() {
+            receipt_json = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--glob" && i + 1u64 < args.len() {
+            globs.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            let _ok = mt_write_line(mt_error_json("unknown or incomplete flag: $flag"))
+            return 1u8
+        }
+    }
+    let req = TrainMergeRequest {
+        lease_dir,
+        pr,
+        holder,
+        ttl_sec,
+        test_now: .None,
+        repo,
+        linked_issue,
+        owned_globs: globs,
+        active_prs: [],
+        receipt_json,
+        receipt_path: receipt_file,
+    }
+    let res = execute_train_merge(req)
+    let _ok = mt_write_line(std.json.encode(res))
+    if res.ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_lease_status_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let lease_dir = ""
+    let pr: i64 = 0
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--lease-dir" && i + 1u64 < args.len() {
+            lease_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--pr" && i + 1u64 < args.len() {
+            match mt_parse_i64(args[i + 1u64]) {
+                .Some(v) => pr = v,
+                .None => {
+                    let _ok = mt_write_line(mt_error_json("invalid --pr"))
+                    return 1u8
+                }
+            }
+            i += 2u64
+        } else {
+            let _ok = mt_write_line(mt_error_json("usage: train lease-status --lease-dir <dir> --pr <num>"))
+            return 1u8
+        }
+    }
+    let res = pr_lease_status(lease_dir, pr, .None)
+    let _ok = mt_write_line(std.json.encode(res))
+    if res.ok { 0u8 } else { 1u8 }
+}
+
+pub fn run_train_cli(args: [str]) -> u8 needs { GhCli, GitCli, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() {
+        let _ok = mt_write_line(mt_error_json("usage: train <verify-receipt|merge|lease-status> ..."))
+        return 1u8
+    }
+    let subcmd = args[0u64]
+    if subcmd == "verify-receipt" {
+        return run_verify_receipt_cli(args)
+    }
+    if subcmd == "merge" {
+        return run_merge_cli(args)
+    }
+    if subcmd == "lease-status" {
+        return run_lease_status_cli(args)
+    }
+    let _ok = mt_write_line(mt_error_json("unknown train subcommand: $subcmd"))
+    1u8
+}

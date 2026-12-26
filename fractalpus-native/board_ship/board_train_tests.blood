@@ -1,0 +1,545 @@
+/// Pure Blood tests for `board_ship` (`gh_board`, `merge_train`, `work_market`, and CLI dispatch).
+/// Zero mocks, zero Python, zero network calls.
+namespace board_ship.tests
+
+// ============================================================================
+// Deterministic in-memory GhCli / GitCli test layers
+// ============================================================================
+
+priv struct StubGhState {
+    next_issue: i64,
+    head_sha: str,
+    calls: Vec<str>,
+}
+
+priv fn new_stub_gh_state(head_sha: str) -> std.sync.Shared<std.sync.Mutex<StubGhState>> {
+    std.sync.Shared.new_mutex<StubGhState>(StubGhState {
+        next_issue: 101,
+        head_sha: head_sha.clone(),
+        calls: Vec.new(),
+    })
+}
+
+priv fn join_args(args: Vec<str>) -> str {
+    let out: str = ""
+    for i: u64 in 0..args.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push(args[i])
+    }
+    out
+}
+
+priv layer StubGh(move state: std.sync.Shared<std.sync.Mutex<StubGhState>>): board_ship.GhCli {
+    fn run(args: Vec<str>) -> board_ship.GhOutput fails { board_ship.GhError } {
+        std.sync.Shared.with_mutex<StubGhState, board_ship.GhOutput>(state, { mut st: StubGhState =>
+            st.calls.push(join_args(args))
+            if args.len() >= 2u64 && args[0u64] == "issue" && args[1u64] == "create" {
+                let n = st.next_issue
+                st.next_issue = n + 1
+                let url = "https://github.com/josh-p-dev/Fractalpus/issues/$n\n"
+                return board_ship.GhOutput { exit_code: 0, stdout: url, stderr: "" }
+            }
+            if args.len() >= 2u64 && args[0u64] == "issue" && args[1u64] == "list" {
+                let json = "[{\"number\":42,\"title\":\"Wire board-ship\",\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:in-progress\"},{\"name\":\"type:task\"}]},{\"number\":43,\"title\":\"Verify train\",\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"}]}]\n"
+                return board_ship.GhOutput { exit_code: 0, stdout: json, stderr: "" }
+            }
+            if args.len() >= 2u64 && args[0u64] == "pr" && args[1u64] == "view" {
+                let sha = st.head_sha.clone()
+                let json = "{\"headRefOid\":\"$sha\"}\n"
+                return board_ship.GhOutput { exit_code: 0, stdout: json, stderr: "" }
+            }
+            board_ship.GhOutput { exit_code: 0, stdout: "", stderr: "" }
+        })
+    }
+}
+
+priv struct StubGitState {
+    calls: Vec<str>,
+}
+
+priv fn new_stub_git_state() -> std.sync.Shared<std.sync.Mutex<StubGitState>> {
+    std.sync.Shared.new_mutex<StubGitState>(StubGitState {
+        calls: Vec.new(),
+    })
+}
+
+priv layer StubGit(move state: std.sync.Shared<std.sync.Mutex<StubGitState>>): board_ship.GitCli {
+    fn run(args: Vec<str>) -> board_ship.GitOutput fails { board_ship.GitError } {
+        std.sync.Shared.with_mutex<StubGitState, board_ship.GitOutput>(state, { mut st: StubGitState =>
+            st.calls.push(join_args(args))
+            board_ship.GitOutput { exit_code: 0, stdout: "Already up to date.\n", stderr: "" }
+        })
+    }
+}
+
+priv fn make_temp_dir(prefix: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix(prefix)?
+}
+
+priv fn close_temp_dir(move td: std.r#test.TempDir) needs { std.sys.Fs } {
+    try {
+        td.close()?
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+priv fn assert_valid_fails_id(name: str, id: i64) {
+    let failed = try {
+        board_ship.validate_positive_id(name, id)?
+        false
+    } catch {
+        board_ship.GhError.InvalidInput { .. } => true,
+        board_ship.GhError.ProcessFailed { .. } => true,
+        board_ship.GhError.MalformedOutput { .. } => true,
+    }
+    assert failed
+}
+
+priv fn assert_valid_fails_repo(repo: str) {
+    let failed = try {
+        board_ship.validate_repo(repo)?
+        false
+    } catch {
+        board_ship.GhError.InvalidInput { .. } => true,
+        board_ship.GhError.ProcessFailed { .. } => true,
+        board_ship.GhError.MalformedOutput { .. } => true,
+    }
+    assert failed
+}
+
+priv fn assert_valid_fails_text(name: str, text: str, allow_empty: bool) {
+    let failed = try {
+        board_ship.validate_safe_text(name, text, allow_empty)?
+        false
+    } catch {
+        board_ship.GhError.InvalidInput { .. } => true,
+        board_ship.GhError.ProcessFailed { .. } => true,
+        board_ship.GhError.MalformedOutput { .. } => true,
+    }
+    assert failed
+}
+
+priv fn assert_valid_fails_flag(name: str, val: str) {
+    let failed = try {
+        board_ship.validate_flag_safe(name, val)?
+        false
+    } catch {
+        board_ship.GhError.InvalidInput { .. } => true,
+        board_ship.GhError.ProcessFailed { .. } => true,
+        board_ship.GhError.MalformedOutput { .. } => true,
+    }
+    assert failed
+}
+
+// ============================================================================
+// a. gh_board tests
+// ============================================================================
+
+test "gh_board seed-epic, claim, transition, close, and list happy paths" {
+    provide { std.sys.Host } {
+        let gh_state = new_stub_gh_state("abcdef1234567890")
+        provide { StubGh(move gh_state) } {
+            // seed-epic
+            let subs: Vec<str> = ["Subtask A", "Subtask B"]
+            let seeded = board_ship.gh_seed_epic("josh-p-dev/Fractalpus", "Epic Root", "Body text", subs)
+            assert seeded.ok
+            assert seeded.epic == 101
+            assert seeded.sub_issues.len() == 2u64
+            assert seeded.sub_issues[0u64] == 102
+            assert seeded.sub_issues[1u64] == 103
+
+            // claim
+            let claimed = board_ship.gh_claim_issue("josh-p-dev/Fractalpus", 101, 102)
+            assert claimed.ok
+            assert claimed.status == "in-progress"
+
+            // transition -> in-progress & in-review with comment
+            let t1 = board_ship.gh_transition_issue("josh-p-dev/Fractalpus", 102, "in-progress", "Starting lane")
+            assert t1.ok
+            assert t1.status == "in-progress"
+
+            let t2 = board_ship.gh_transition_issue("josh-p-dev/Fractalpus", 102, "in-review", "Ready for review")
+            assert t2.ok
+            assert t2.status == "in-review"
+
+            // close with comment
+            let closed = board_ship.gh_close_issue("josh-p-dev/Fractalpus", 102, "Merged via train")
+            assert closed.ok
+
+            // list --json parsed via std.SecureMap
+            let listed = board_ship.gh_list_issues("josh-p-dev/Fractalpus", "", 30)
+            match listed {
+                .Ok(items) => {
+                    assert items.len() == 2u64
+                    assert items[0u64].number == 42
+                    assert items[0u64].title == "Wire board-ship"
+                    assert items[0u64].state == "OPEN"
+                    assert items[1u64].number == 43
+                },
+                .Err(msg) => {
+                    assert false
+                },
+            }
+        }
+    }
+}
+
+test "gh_board input validation and injection rejection" {
+    // ID <= 0
+    assert_valid_fails_id("issue", 0)
+    assert_valid_fails_id("issue", -7)
+
+    // Empty and malformed repo
+    assert_valid_fails_repo("")
+    assert_valid_fails_repo("Fractalpus")
+    assert_valid_fails_repo("josh-p-dev/Fractal pus")
+    assert_valid_fails_repo("josh-p-dev/../evil")
+    assert_valid_fails_repo("-org/repo")
+    assert_valid_fails_repo("a/b/c")
+
+    // Empty title and control chars
+    assert_valid_fails_text("title", "", false)
+    assert_valid_fails_text("title", "line1\nline2", false)
+    assert_valid_fails_text("title", "line1\rline2", false)
+    assert_valid_fails_text("title", "bad\0byte", false)
+
+    // Flag injection
+    assert_valid_fails_flag("label", "--evil")
+    assert_valid_fails_flag("label", "-r")
+    assert_valid_fails_flag("label", "")
+}
+
+// ============================================================================
+// b. merge_train tests
+// ============================================================================
+
+test "merge_train verify_astra_head_receipt rejects invalid receipts and accepts exact HEAD" {
+    provide { std.sys.Host } {
+        // Stale SHA
+        let stale = board_ship.verify_astra_head_receipt(
+            "{\"head_sha\":\"deadbeef\",\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0}",
+            "abc1234",
+        )
+        assert !stale.ok
+
+        // Missing / empty receipt
+        let empty = board_ship.verify_astra_head_receipt("", "abc1234")
+        assert !empty.ok
+
+        // Malformed JSON
+        let bad_json = board_ship.verify_astra_head_receipt("{not-json", "abc1234")
+        assert !bad_json.ok
+
+        // Non-hex SHA
+        let non_hex = board_ship.verify_astra_head_receipt(
+            "{\"head_sha\":\"zzzzzzzz\",\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0}",
+            "zzzzzzzz",
+        )
+        assert !non_hex.ok
+
+        // Short SHA (< 7)
+        let short_sha = board_ship.verify_astra_head_receipt(
+            "{\"head_sha\":\"abc12\",\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0}",
+            "abc12",
+        )
+        assert !short_sha.ok
+
+        // Non-PASS verdict
+        let fail_verdict = board_ship.verify_astra_head_receipt(
+            "{\"head_sha\":\"abcdef12\",\"verdict\":\"FAIL\",\"p0_count\":0,\"p1_count\":0}",
+            "abcdef12",
+        )
+        assert !fail_verdict.ok
+
+        // p0_count > 0
+        let p0_bad = board_ship.verify_astra_head_receipt(
+            "{\"head_sha\":\"abcdef12\",\"verdict\":\"PASS\",\"p0_count\":1,\"p1_count\":0}",
+            "abcdef12",
+        )
+        assert !p0_bad.ok
+
+        // p1_count > 0
+        let p1_bad = board_ship.verify_astra_head_receipt(
+            "{\"head_sha\":\"abcdef12\",\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":2}",
+            "abcdef12",
+        )
+        assert !p1_bad.ok
+
+        // Missing p0_count / p1_count
+        let missing_counts = board_ship.verify_astra_head_receipt(
+            "{\"head_sha\":\"abcdef12\",\"verdict\":\"PASS\"}",
+            "abcdef12",
+        )
+        assert !missing_counts.ok
+
+        // Exact HEAD PASS (case-insensitive hex)
+        let ok_res = board_ship.verify_astra_head_receipt(
+            "{\"head_sha\":\"ABCDEF12\",\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0}",
+            "abcdef12",
+        )
+        assert ok_res.ok
+        assert ok_res.verdict == "PASS"
+        assert ok_res.p0_count == 0
+        assert ok_res.p1_count == 0
+    }
+}
+
+test "merge_train globs_may_overlap_native detects disjoint vs overlapping globs" {
+    provide { std.sys.Host } {
+        let d = board_ship.globs_may_overlap_native("src/a/**", "src/b/**")
+        match d {
+            .Ok(overlap) => assert !overlap,
+            .Err(msg) => assert false,
+        }
+
+        let o = board_ship.globs_may_overlap_native("src/**", "src/a/file.blood")
+        match o {
+            .Ok(overlap) => assert overlap,
+            .Err(msg) => assert false,
+        }
+    }
+}
+
+test "merge_train execute_train_merge prevents duplicate lease, rejects overlap, and completes happy path" {
+    provide { std.sys.Host } {
+        let td = make_temp_dir("bs_train_")?
+        let lease_dir = td.path().clone()
+        let receipt_ok = "{\"head_sha\":\"abcdef1234567890\",\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0}"
+
+        // 1. Concurrent duplicate PR claim rejected with lease_held
+        let held_claim = board_ship.pr_lease_claim(lease_dir, 77, "other-holder", 120, .Some(1000))
+        assert held_claim.ok && held_claim.claimed
+
+        let gh_s1 = new_stub_gh_state("abcdef1234567890")
+        let git_s1 = new_stub_git_state()
+        provide { StubGh(move gh_s1), StubGit(move git_s1) } {
+            let dup_res = board_ship.execute_train_merge(board_ship.TrainMergeRequest {
+                lease_dir: lease_dir.clone(),
+                pr: 77,
+                holder: "train-a",
+                ttl_sec: 120,
+                test_now: .Some(1010),
+                repo: "josh-p-dev/Fractalpus",
+                linked_issue: 50,
+                owned_globs: ["src/a/**"],
+                active_prs: [],
+                receipt_json: receipt_ok.clone(),
+                receipt_path: "",
+            })
+            assert !dup_res.ok
+            assert !dup_res.merged
+            assert dup_res.error == "lease_held"
+        }
+        let rel_other = board_ship.pr_lease_release(lease_dir, 77, "other-holder", held_claim.lease_token)
+        assert rel_other
+
+        // 2. Overlapping PR globs against active_prs rejected
+        let gh_s2 = new_stub_gh_state("abcdef1234567890")
+        let git_s2 = new_stub_git_state()
+        provide { StubGh(move gh_s2), StubGit(move git_s2) } {
+            let ov_res = board_ship.execute_train_merge(board_ship.TrainMergeRequest {
+                lease_dir: lease_dir.clone(),
+                pr: 78,
+                holder: "train-a",
+                ttl_sec: 120,
+                test_now: .Some(1020),
+                repo: "josh-p-dev/Fractalpus",
+                linked_issue: 51,
+                owned_globs: ["src/shared/**"],
+                active_prs: [board_ship.ActiveTrainPr { pr: 70, owned_globs: ["src/shared/mod.blood"] }],
+                receipt_json: receipt_ok.clone(),
+                receipt_path: "",
+            })
+            assert !ov_res.ok
+            assert !ov_res.merged
+        }
+        let st_after_ov = board_ship.pr_lease_status(lease_dir, 78, .Some(1021))
+        assert st_after_ov.ok && !st_after_ov.held
+
+        // 3. Full merge happy path + lease released verified via status_pr
+        let gh_s3 = new_stub_gh_state("abcdef1234567890")
+        let git_s3 = new_stub_git_state()
+        provide { StubGh(move gh_s3), StubGit(git_s3.share()) } {
+            let ok_res = board_ship.execute_train_merge(board_ship.TrainMergeRequest {
+                lease_dir: lease_dir.clone(),
+                pr: 79,
+                holder: "train-a",
+                ttl_sec: 120,
+                test_now: .Some(1030),
+                repo: "josh-p-dev/Fractalpus",
+                linked_issue: 52,
+                owned_globs: ["src/c/**"],
+                active_prs: [board_ship.ActiveTrainPr { pr: 70, owned_globs: ["src/d/**"] }],
+                receipt_json: receipt_ok.clone(),
+                receipt_path: "",
+            })
+            assert ok_res.ok
+            assert ok_res.merged
+            assert ok_res.issue_closed
+            assert ok_res.lease_released
+            assert ok_res.head_sha == "abcdef1234567890"
+        }
+
+        let st_after_ok = board_ship.pr_lease_status(lease_dir, 79, .Some(1035))
+        assert st_after_ok.ok && !st_after_ok.held
+
+        // Verify git pull --ff-only origin main was invoked
+        let git_called_pull = std.sync.Shared.with_mutex<StubGitState, bool>(git_s3, { mut st: StubGitState =>
+            st.calls.len() == 1u64 && st.calls[0u64] == "pull --ff-only origin main"
+        })
+        assert git_called_pull
+        std.sync.Shared.release_mutex(move git_s3)
+
+        close_temp_dir(td)
+    }
+}
+
+// ============================================================================
+// c. work_market tests
+// ============================================================================
+
+test "work_market full happy path keeps needs_coordinator false at every step" {
+    provide { std.sys.Host } {
+        let td = make_temp_dir("bs_mkt_ok_")?
+        let log_path = std.path.join(td.path(), "market.jsonl")
+
+        let e = board_ship.market_enqueue(log_path, "task-1", ["src/a/**"], 2, 1000)
+        assert e.ok && e.state == "Queued" && !e.needs_coordinator
+
+        let l = board_ship.market_lease(log_path, "task-1", "worker-1", 60, 1010)
+        assert l.ok && l.state == "Leased" && !l.needs_coordinator
+
+        let s = board_ship.market_submit_patch(log_path, "task-1", 1020, "worker-1", "patch-sha-1")
+        assert s.ok && s.state == "PatchSubmitted" && !s.needs_coordinator
+
+        let f = board_ship.market_record_falsify(log_path, "task-1", "verifier-1", true, "all green", 1030)
+        assert f.ok && f.state == "FalsifyPassed" && !f.needs_coordinator
+
+        let m = board_ship.market_mark_merged(log_path, "task-1", 1040, "train-1", "merged #101")
+        assert m.ok && m.state == "Merged" && !m.needs_coordinator
+
+        close_temp_dir(td)
+    }
+}
+
+test "work_market lease expiry boundary and stale-lease reclaim escalation" {
+    provide { std.sys.Host } {
+        let td = make_temp_dir("bs_mkt_exp_")?
+        let log_path = std.path.join(td.path(), "market.jsonl")
+
+        let e = board_ship.market_enqueue(log_path, "task-exp", ["src/exp/**"], 2, 2000)
+        assert e.ok
+
+        let l1 = board_ship.market_lease(log_path, "task-exp", "w1", 50, 2000)
+        assert l1.ok && l1.lease_expires_at == 2050
+
+        // Too early: now < lease_expires_at -> lease_not_expired
+        let early = board_ship.market_reclaim_stale(log_path, "task-exp", "reaper", 2049)
+        assert !early.ok && early.error == "lease_not_expired"
+
+        // Exact boundary: now >= lease_expires_at -> reclaim #1 returns to Queued
+        let r1 = board_ship.market_reclaim_stale(log_path, "task-exp", "reaper", 2050)
+        assert r1.ok && r1.state == "Queued" && r1.reclaim_count == 1 && !r1.needs_coordinator
+
+        // Lease again and expire -> reclaim #2 hits max_reclaims (2) -> Escalated
+        let l2 = board_ship.market_lease(log_path, "task-exp", "w2", 50, 2060)
+        assert l2.ok && l2.lease_expires_at == 2110
+
+        let r2 = board_ship.market_reclaim_stale(log_path, "task-exp", "reaper", 2110)
+        assert r2.ok && r2.state == "Escalated" && r2.reclaim_count == 2 && r2.needs_coordinator
+
+        close_temp_dir(td)
+    }
+}
+
+test "work_market disjoint-glob admission rejects overlap with Leased, PatchSubmitted, and FalsifyPassed" {
+    provide { std.sys.Host } {
+        let td = make_temp_dir("bs_mkt_ov_")?
+        let log_path = std.path.join(td.path(), "market.jsonl")
+
+        let _e1 = board_ship.market_enqueue(log_path, "active", ["src/core/**"], 3, 3000)
+        let _e2 = board_ship.market_enqueue(log_path, "waiter", ["src/core/engine.blood"], 3, 3001)
+
+        // Active is Leased
+        let _l1 = board_ship.market_lease(log_path, "active", "w1", 100, 3010)
+        let ov1 = board_ship.market_lease(log_path, "waiter", "w2", 100, 3011)
+        assert !ov1.ok && ov1.error == "glob_overlap"
+
+        // Active is PatchSubmitted
+        let _s1 = board_ship.market_submit_patch(log_path, "active", 3020, "w1", "diff")
+        let ov2 = board_ship.market_lease(log_path, "waiter", "w2", 100, 3021)
+        assert !ov2.ok && ov2.error == "glob_overlap"
+
+        // Active is FalsifyPassed
+        let _f1 = board_ship.market_record_falsify(log_path, "active", "v1", true, "ok", 3030)
+        let ov3 = board_ship.market_lease(log_path, "waiter", "w2", 100, 3031)
+        assert !ov3.ok && ov3.error == "glob_overlap"
+
+        close_temp_dir(td)
+    }
+}
+
+test "work_market falsification failure and deadlock escalate to coordinator" {
+    provide { std.sys.Host } {
+        let td = make_temp_dir("bs_mkt_esc_")?
+        let log_path = std.path.join(td.path(), "market.jsonl")
+
+        // Falsification failure -> Escalated
+        let _e1 = board_ship.market_enqueue(log_path, "task-fail", ["src/fail/**"], 3, 4000)
+        let _l1 = board_ship.market_lease(log_path, "task-fail", "w1", 100, 4010)
+        let _s1 = board_ship.market_submit_patch(log_path, "task-fail", 4020, "w1", "diff")
+        let f1 = board_ship.market_record_falsify(log_path, "task-fail", "v1", false, "regression found", 4030)
+        assert f1.ok && f1.state == "Escalated" && f1.needs_coordinator
+
+        // Disjoint-glob deadlock -> Escalated
+        let _e2 = board_ship.market_enqueue(log_path, "blocker", ["src/shared/**"], 3, 4100)
+        let _l2 = board_ship.market_lease(log_path, "blocker", "w2", 100, 4110)
+        let _e3 = board_ship.market_enqueue(log_path, "stuck", ["src/shared/a.blood"], 3, 4111)
+        let dl = board_ship.market_detect_deadlock(log_path, "stuck", 4120)
+        assert dl.ok && dl.state == "Escalated" && dl.needs_coordinator
+
+        close_temp_dir(td)
+    }
+}
+
+// ============================================================================
+// d. CLI dispatch smoke tests via run_cli_args
+// ============================================================================
+
+test "cli run_cli_args version, unknown command, and verify-receipt smoke tests" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let v1 = board_ship.run_cli_args(["version"])
+            assert v1 == 0u8
+
+            let v2 = board_ship.run_cli_args(["--version"])
+            assert v2 == 0u8
+
+            let bad = board_ship.run_cli_args(["no-such-cmd"])
+            assert bad == 1u8
+
+            let ok_rc = board_ship.run_cli_args([
+                "train",
+                "verify-receipt",
+                "--head-sha",
+                "abc1234",
+                "--receipt-json",
+                "{\"head_sha\":\"abc1234\",\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0}",
+            ])
+            assert ok_rc == 0u8
+
+            let stale_rc = board_ship.run_cli_args([
+                "train",
+                "verify-receipt",
+                "--head-sha",
+                "abc1234",
+                "--receipt-json",
+                "{\"head_sha\":\"deadbeef\",\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0}",
+            ])
+            assert stale_rc == 1u8
+        }
+    }
+}

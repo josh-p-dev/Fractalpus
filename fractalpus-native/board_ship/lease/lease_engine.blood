@@ -285,7 +285,7 @@ priv fn release_fail(pr: i64, holder: str, err: str) -> ReleaseResult {
     }
 }
 
-priv fn claim_pr(
+pub fn claim_pr(
     lease_dir: str, pr: i64, holder: str, ttl: i64, test_now: Option<i64>,
 ) -> ClaimResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if lease_dir.is_empty() || pr <= 0 || holder.is_empty() || ttl <= 0 {
@@ -360,7 +360,7 @@ priv fn ownership_error(rec: ClaimRecord, pr: i64, holder: str, token: str) -> s
     ""
 }
 
-priv fn renew_pr(
+pub fn renew_pr(
     lease_dir: str, pr: i64, holder: str, token: str, ttl: i64, test_now: Option<i64>,
 ) -> RenewResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if lease_dir.is_empty() || pr <= 0 || holder.is_empty() || ttl <= 0 {
@@ -410,7 +410,7 @@ priv fn renew_pr(
     }
 }
 
-priv fn release_pr(
+pub fn release_pr(
     lease_dir: str, pr: i64, holder: str, token: str,
 ) -> ReleaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if lease_dir.is_empty() || pr <= 0 || holder.is_empty() {
@@ -457,7 +457,7 @@ priv fn empty_status(pr: i64, ok: bool) -> StatusResult {
     }
 }
 
-priv fn status_pr(
+pub fn status_pr(
     lease_dir: str, pr: i64, test_now: Option<i64>,
 ) -> StatusResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if lease_dir.is_empty() || pr <= 0 {

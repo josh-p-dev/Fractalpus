@@ -1,0 +1,1227 @@
+namespace board_ship
+
+// Flat event-sourced task market (#1396).
+// All untrusted JSON/JSONL lines are decoded exclusively through std.SecureMap
+// (SipHash-1-3 keyed via std.sys.Random); no unseeded maps/sets are used.
+// Zero std.Unsafe, zero pkg/bsqlite, zero shell interpolation.
+
+@derive(Eq, Show, std.Json)
+pub struct MarketEvent {
+    pub seq: i64,
+    pub task_id: str,
+    pub kind: str,
+    pub actor: str,
+    pub ts: i64,
+    pub lease_expires_at: i64,
+    pub owned_globs: Vec<str>,
+    pub detail: str,
+    pub max_reclaims: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MarketTask {
+    pub task_id: str,
+    pub state: str,
+    pub holder: str,
+    pub lease_expires_at: i64,
+    pub owned_globs: Vec<str>,
+    pub reclaim_count: i64,
+    pub max_reclaims: i64,
+    pub needs_coordinator: bool,
+    pub escalation_reason: str,
+    pub last_detail: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MarketOpResult {
+    pub ok: bool,
+    pub task_id: str,
+    pub state: str,
+    pub holder: str,
+    pub lease_expires_at: i64,
+    pub reclaim_count: i64,
+    pub needs_coordinator: bool,
+    pub escalation_reason: str,
+    pub error: str,
+}
+
+priv struct MarketLogState {
+    pub raw: str,
+    pub next_seq: i64,
+    pub events: Vec<MarketEvent>,
+    pub tasks: Vec<MarketTask>,
+}
+
+priv fn mkt_fail(task_id: str, err: str) -> MarketOpResult {
+    MarketOpResult {
+        ok: false,
+        task_id: task_id.clone(),
+        state: "",
+        holder: "",
+        lease_expires_at: 0,
+        reclaim_count: 0,
+        needs_coordinator: false,
+        escalation_reason: "",
+        error: err.clone(),
+    }
+}
+
+priv fn mkt_fail_task(task: MarketTask, err: str) -> MarketOpResult {
+    MarketOpResult {
+        ok: false,
+        task_id: task.task_id.clone(),
+        state: task.state.clone(),
+        holder: task.holder.clone(),
+        lease_expires_at: task.lease_expires_at,
+        reclaim_count: task.reclaim_count,
+        needs_coordinator: task.needs_coordinator,
+        escalation_reason: task.escalation_reason.clone(),
+        error: err.clone(),
+    }
+}
+
+priv fn mkt_ok_task(task: MarketTask) -> MarketOpResult {
+    MarketOpResult {
+        ok: true,
+        task_id: task.task_id.clone(),
+        state: task.state.clone(),
+        holder: task.holder.clone(),
+        lease_expires_at: task.lease_expires_at,
+        reclaim_count: task.reclaim_count,
+        needs_coordinator: task.needs_coordinator,
+        escalation_reason: task.escalation_reason.clone(),
+        error: "",
+    }
+}
+
+priv fn mkt_clone_globs(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn mkt_clone_task(t: MarketTask) -> MarketTask {
+    MarketTask {
+        task_id: t.task_id.clone(),
+        state: t.state.clone(),
+        holder: t.holder.clone(),
+        lease_expires_at: t.lease_expires_at,
+        owned_globs: mkt_clone_globs(t.owned_globs),
+        reclaim_count: t.reclaim_count,
+        max_reclaims: t.max_reclaims,
+        needs_coordinator: t.needs_coordinator,
+        escalation_reason: t.escalation_reason.clone(),
+        last_detail: t.last_detail.clone(),
+    }
+}
+
+priv fn mkt_is_active_state(state: str) -> bool {
+    state == "Leased" || state == "PatchSubmitted" || state == "FalsifyPassed"
+}
+
+priv fn mkt_is_valid_kind(kind: str) -> bool {
+    kind == "Queued"
+        || kind == "Leased"
+        || kind == "PatchSubmitted"
+        || kind == "FalsifyPassed"
+        || kind == "Merged"
+        || kind == "Reclaimed"
+        || kind == "Escalated"
+}
+
+priv fn mkt_find_task_idx(tasks: Vec<MarketTask>, task_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tasks.len() {
+        if tasks[i].task_id == task_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mkt_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    match m.get_view_str(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(sv) => sv.to_owned(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn mkt_map_get_i64(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Number { value } => {
+                try {
+                    Option.Some(std.num.parse_i64(value.text)?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn mkt_map_get_str_vec(m: std.SecureMap<str, std.json.Value>, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    match m.get_view_str(key) {
+        .None => .Ok(out),
+        .Some(v) => {
+            if !v.is_array() {
+                return .Err("invalid_owned_globs")
+            }
+            let n = v.len()
+            let i: u64 = 0u64
+            while i < n {
+                match v.at_view(i) {
+                    .Some(item) => match item.as_str_view() {
+                        .Some(sv) => out.push(sv.to_owned()),
+                        .None => return .Err("invalid_owned_globs_element"),
+                    },
+                    .None => return .Err("invalid_owned_globs_index"),
+                }
+                i += 1u64
+            }
+            .Ok(out)
+        },
+    }
+}
+
+priv fn mkt_parse_event_line(line: str) -> Result<MarketEvent, str> needs { std.sys.Random } {
+    let trimmed = line.trim()
+    let parsed: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed_event_json"),
+        std.sys.IoError { .. } => return .Err("random_seed_failed"),
+    }
+    let seq = match mkt_map_get_i64(parsed, "seq") {
+        .Some(v) => v,
+        .None => return .Err("missing_event_seq"),
+    }
+    if seq <= 0 {
+        return .Err("invalid_event_seq")
+    }
+    let task_id = mkt_map_get_str(parsed, "task_id")
+    if task_id.is_empty() {
+        return .Err("missing_event_task_id")
+    }
+    let kind = mkt_map_get_str(parsed, "kind")
+    if !mkt_is_valid_kind(kind) {
+        return .Err("invalid_event_kind")
+    }
+    let actor = mkt_map_get_str(parsed, "actor")
+    let ts = mkt_map_get_i64(parsed, "ts") ?? 0
+    let lease_expires_at = mkt_map_get_i64(parsed, "lease_expires_at") ?? 0
+    let owned_globs = match mkt_map_get_str_vec(parsed, "owned_globs") {
+        .Ok(gs) => gs,
+        .Err(e) => return .Err(e),
+    }
+    let detail = mkt_map_get_str(parsed, "detail")
+    let max_reclaims = mkt_map_get_i64(parsed, "max_reclaims") ?? 0
+    .Ok(MarketEvent {
+        seq,
+        task_id,
+        kind,
+        actor,
+        ts,
+        lease_expires_at,
+        owned_globs,
+        detail,
+        max_reclaims,
+    })
+}
+
+priv fn mkt_apply_event(tasks: Vec<MarketTask>, ev: MarketEvent) -> Result<Vec<MarketTask>, str> {
+    let out: Vec<MarketTask> = []
+    let found_idx = mkt_find_task_idx(tasks, ev.task_id)
+
+    if ev.kind == "Queued" {
+        if found_idx is .Some(_) {
+            return .Err("duplicate_task_id")
+        }
+        if ev.max_reclaims <= 0 {
+            return .Err("invalid_max_reclaims")
+        }
+        if ev.owned_globs.is_empty() {
+            return .Err("empty_owned_globs")
+        }
+        let i: u64 = 0u64
+        while i < tasks.len() {
+            out.push(mkt_clone_task(tasks[i]))
+            i += 1u64
+        }
+        out.push(MarketTask {
+            task_id: ev.task_id.clone(),
+            state: "Queued",
+            holder: "",
+            lease_expires_at: 0,
+            owned_globs: mkt_clone_globs(ev.owned_globs),
+            reclaim_count: 0,
+            max_reclaims: ev.max_reclaims,
+            needs_coordinator: false,
+            escalation_reason: "",
+            last_detail: ev.detail.clone(),
+        })
+        return .Ok(out)
+    }
+
+    let .Some(idx) = found_idx else {
+        return .Err("task_not_found")
+    }
+    let cur = tasks[idx]
+    let next_task = if ev.kind == "Leased" {
+        if cur.state != "Queued" {
+            return .Err("invalid_transition_to_leased")
+        }
+        MarketTask {
+            task_id: cur.task_id.clone(),
+            state: "Leased",
+            holder: ev.actor.clone(),
+            lease_expires_at: ev.lease_expires_at,
+            owned_globs: mkt_clone_globs(cur.owned_globs),
+            reclaim_count: cur.reclaim_count,
+            max_reclaims: cur.max_reclaims,
+            needs_coordinator: false,
+            escalation_reason: "",
+            last_detail: ev.detail.clone(),
+        }
+    } else if ev.kind == "PatchSubmitted" {
+        if cur.state != "Leased" {
+            return .Err("invalid_transition_to_patch_submitted")
+        }
+        MarketTask {
+            task_id: cur.task_id.clone(),
+            state: "PatchSubmitted",
+            holder: cur.holder.clone(),
+            lease_expires_at: cur.lease_expires_at,
+            owned_globs: mkt_clone_globs(cur.owned_globs),
+            reclaim_count: cur.reclaim_count,
+            max_reclaims: cur.max_reclaims,
+            needs_coordinator: false,
+            escalation_reason: "",
+            last_detail: ev.detail.clone(),
+        }
+    } else if ev.kind == "FalsifyPassed" {
+        if cur.state != "PatchSubmitted" {
+            return .Err("invalid_transition_to_falsify_passed")
+        }
+        MarketTask {
+            task_id: cur.task_id.clone(),
+            state: "FalsifyPassed",
+            holder: cur.holder.clone(),
+            lease_expires_at: cur.lease_expires_at,
+            owned_globs: mkt_clone_globs(cur.owned_globs),
+            reclaim_count: cur.reclaim_count,
+            max_reclaims: cur.max_reclaims,
+            needs_coordinator: false,
+            escalation_reason: "",
+            last_detail: ev.detail.clone(),
+        }
+    } else if ev.kind == "Merged" {
+        if cur.state != "FalsifyPassed" {
+            return .Err("invalid_transition_to_merged")
+        }
+        MarketTask {
+            task_id: cur.task_id.clone(),
+            state: "Merged",
+            holder: "",
+            lease_expires_at: 0,
+            owned_globs: mkt_clone_globs(cur.owned_globs),
+            reclaim_count: cur.reclaim_count,
+            max_reclaims: cur.max_reclaims,
+            needs_coordinator: false,
+            escalation_reason: "",
+            last_detail: ev.detail.clone(),
+        }
+    } else if ev.kind == "Reclaimed" {
+        if cur.state != "Leased" {
+            return .Err("invalid_transition_to_reclaimed")
+        }
+        MarketTask {
+            task_id: cur.task_id.clone(),
+            state: "Queued",
+            holder: "",
+            lease_expires_at: 0,
+            owned_globs: mkt_clone_globs(cur.owned_globs),
+            reclaim_count: cur.reclaim_count + 1,
+            max_reclaims: cur.max_reclaims,
+            needs_coordinator: false,
+            escalation_reason: "",
+            last_detail: ev.detail.clone(),
+        }
+    } else if ev.kind == "Escalated" {
+        if cur.state == "Merged" || cur.state == "Escalated" {
+            return .Err("invalid_transition_to_escalated")
+        }
+        MarketTask {
+            task_id: cur.task_id.clone(),
+            state: "Escalated",
+            holder: cur.holder.clone(),
+            lease_expires_at: 0,
+            owned_globs: mkt_clone_globs(cur.owned_globs),
+            reclaim_count: cur.reclaim_count,
+            max_reclaims: cur.max_reclaims,
+            needs_coordinator: true,
+            escalation_reason: ev.detail.clone(),
+            last_detail: ev.detail.clone(),
+        }
+    } else {
+        return .Err("invalid_event_kind")
+    }
+
+    let j: u64 = 0u64
+    while j < tasks.len() {
+        if j == idx {
+            out.push(mkt_clone_task(next_task))
+        } else {
+            out.push(mkt_clone_task(tasks[j]))
+        }
+        j += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn mkt_lock(log_path: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.lock_path_within(log_path, std.time.Duration { ns: 2_000_000_000 })?
+}
+
+priv fn mkt_ensure_parent_dir(log_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = try {
+        std.path.parent(log_path)?
+    } catch {
+        NotFound { .. } => return .Ok(()),
+    }
+    if parent.is_empty() || parent == "." {
+        return .Ok(())
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        std.sys.IoError { .. } => return .Err("mkdir_failed"),
+    }
+    .Ok(())
+}
+
+priv fn mkt_read_raw_log(log_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(log_path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => .Ok(""),
+            _ => .Err("log_read_failed"),
+        },
+        std.Malformed { .. } => .Err("log_invalid_utf8"),
+    }
+}
+
+priv fn mkt_load_state(log_path: str) -> Result<MarketLogState, str> needs { std.sys.Fs, std.sys.Random } {
+    if log_path.is_empty() {
+        return .Err("empty_log_path")
+    }
+    let raw = match mkt_read_raw_log(log_path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let events: Vec<MarketEvent> = []
+    let tasks: Vec<MarketTask> = []
+    let next_seq: i64 = 1
+    let lines = raw.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let ev = match mkt_parse_event_line(line) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            if ev.seq >= next_seq {
+                next_seq = ev.seq + 1
+            }
+            tasks = match mkt_apply_event(tasks, ev) {
+                .Ok(ts) => ts,
+                .Err(e) => return .Err(e),
+            }
+            events.push(ev)
+        }
+        i += 1u64
+    }
+    .Ok(MarketLogState {
+        raw,
+        next_seq,
+        events,
+        tasks,
+    })
+}
+
+priv fn mkt_append_events_atomic(
+    log_path: str,
+    existing_raw: str,
+    new_events: Vec<MarketEvent>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let combined = existing_raw.clone()
+    if !combined.is_empty() && !combined.ends_with("\n") {
+        combined.push("\n")
+    }
+    let i: u64 = 0u64
+    while i < new_events.len() {
+        combined.push(std.json.encode(new_events[i]))
+        combined.push("\n")
+        i += 1u64
+    }
+    let bytes = std.bytes.of_str(combined)
+    std.sys.Fs.write_atomic(log_path, bytes.view_of()) catch {
+        std.sys.IoError { .. } => return .Err("log_write_failed"),
+    }
+    .Ok(())
+}
+
+priv fn mkt_globs_list_overlap(
+    globs_a: Vec<str>,
+    globs_b: Vec<str>,
+) -> Result<bool, str> {
+    let i: u64 = 0u64
+    while i < globs_a.len() {
+        let j: u64 = 0u64
+        while j < globs_b.len() {
+            match globs_may_overlap_native(globs_a[i], globs_b[j]) {
+                .Ok(hit) => {
+                    if hit {
+                        return .Ok(true)
+                    }
+                },
+                .Err(e) => return .Err(e),
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(false)
+}
+
+priv fn mkt_task_overlaps_any_active(
+    tasks: Vec<MarketTask>,
+    task_idx: u64,
+) -> Result<bool, str> {
+    let target = tasks[task_idx]
+    let i: u64 = 0u64
+    while i < tasks.len() {
+        if i != task_idx && mkt_is_active_state(tasks[i].state) {
+            match mkt_globs_list_overlap(target.owned_globs, tasks[i].owned_globs) {
+                .Ok(hit) => {
+                    if hit {
+                        return .Ok(true)
+                    }
+                },
+                .Err(e) => return .Err(e),
+            }
+        }
+        i += 1u64
+    }
+    .Ok(false)
+}
+
+priv fn mkt_task_overlaps_any_other_queued(
+    tasks: Vec<MarketTask>,
+    task_idx: u64,
+) -> Result<bool, str> {
+    let target = tasks[task_idx]
+    let i: u64 = 0u64
+    while i < tasks.len() {
+        if i != task_idx && tasks[i].state == "Queued" {
+            match mkt_globs_list_overlap(target.owned_globs, tasks[i].owned_globs) {
+                .Ok(hit) => {
+                    if hit {
+                        return .Ok(true)
+                    }
+                },
+                .Err(e) => return .Err(e),
+            }
+        }
+        i += 1u64
+    }
+    .Ok(false)
+}
+
+pub fn market_load_tasks(log_path: str) -> Result<Vec<MarketTask>, str> needs { std.sys.Fs, std.sys.Random } {
+    match mkt_load_state(log_path) {
+        .Ok(st) => .Ok(st.tasks),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn market_enqueue(
+    log_path: str,
+    task_id: str,
+    owned_globs: Vec<str>,
+    max_reclaims: i64,
+    now: i64,
+) -> MarketOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if log_path.is_empty() {
+        return mkt_fail(task_id, "empty_log_path")
+    }
+    if task_id.trim().is_empty() {
+        return mkt_fail(task_id, "empty_task_id")
+    }
+    if max_reclaims <= 0 {
+        return mkt_fail(task_id, "invalid_max_reclaims")
+    }
+    if owned_globs.is_empty() {
+        return mkt_fail(task_id, "empty_owned_globs")
+    }
+    let gi: u64 = 0u64
+    while gi < owned_globs.len() {
+        if owned_globs[gi].trim().is_empty() {
+            return mkt_fail(task_id, "empty_glob_entry")
+        }
+        gi += 1u64
+    }
+    if mkt_ensure_parent_dir(log_path) is .Err(e) {
+        return mkt_fail(task_id, e)
+    }
+    let guard = mkt_lock(log_path) catch {
+        std.sys.IoError { .. } => return mkt_fail(task_id, "lock_busy"),
+    }
+    defer guard.release()
+
+    let st = match mkt_load_state(log_path) {
+        .Ok(s) => s,
+        .Err(e) => return mkt_fail(task_id, e),
+    }
+    if mkt_find_task_idx(st.tasks, task_id) is .Some(_) {
+        return mkt_fail(task_id, "duplicate_task_id")
+    }
+    let ev = MarketEvent {
+        seq: st.next_seq,
+        task_id: task_id.clone(),
+        kind: "Queued",
+        actor: "",
+        ts: now,
+        lease_expires_at: 0,
+        owned_globs: mkt_clone_globs(owned_globs),
+        detail: "enqueued",
+        max_reclaims,
+    }
+    let next_tasks = match mkt_apply_event(st.tasks, ev) {
+        .Ok(ts) => ts,
+        .Err(e) => return mkt_fail(task_id, e),
+    }
+    let batch: Vec<MarketEvent> = [ev]
+    if mkt_append_events_atomic(log_path, st.raw, batch) is .Err(e) {
+        return mkt_fail(task_id, e)
+    }
+    let .Some(idx) = mkt_find_task_idx(next_tasks, task_id) else {
+        return mkt_fail(task_id, "task_not_found")
+    }
+    mkt_ok_task(next_tasks[idx])
+}
+
+pub fn market_lease(
+    log_path: str,
+    task_id: str,
+    holder: str,
+    ttl_sec: i64,
+    now: i64,
+) -> MarketOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if log_path.is_empty() || task_id.trim().is_empty() || holder.trim().is_empty() || ttl_sec <= 0 {
+        return mkt_fail(task_id, "invalid_args")
+    }
+    if mkt_ensure_parent_dir(log_path) is .Err(e) {
+        return mkt_fail(task_id, e)
+    }
+    let guard = mkt_lock(log_path) catch {
+        std.sys.IoError { .. } => return mkt_fail(task_id, "lock_busy"),
+    }
+    defer guard.release()
+
+    let st = match mkt_load_state(log_path) {
+        .Ok(s) => s,
+        .Err(e) => return mkt_fail(task_id, e),
+    }
+    let .Some(idx) = mkt_find_task_idx(st.tasks, task_id) else {
+        return mkt_fail(task_id, "task_not_found")
+    }
+    let cur = st.tasks[idx]
+    if cur.state != "Queued" {
+        return mkt_fail_task(cur, "task_not_queued")
+    }
+    let overlap = match mkt_task_overlaps_any_active(st.tasks, idx) {
+        .Ok(hit) => hit,
+        .Err(e) => return mkt_fail_task(cur, e),
+    }
+    if overlap {
+        return mkt_fail_task(cur, "glob_overlap")
+    }
+    let lease_expires_at = now.checked_add(ttl_sec) catch {
+        std.Overflow { .. } => return mkt_fail_task(cur, "ttl_overflow"),
+    }
+    let ev = MarketEvent {
+        seq: st.next_seq,
+        task_id: task_id.clone(),
+        kind: "Leased",
+        actor: holder.clone(),
+        ts: now,
+        lease_expires_at,
+        owned_globs: [],
+        detail: "leased",
+        max_reclaims: 0,
+    }
+    let next_tasks = match mkt_apply_event(st.tasks, ev) {
+        .Ok(ts) => ts,
+        .Err(e) => return mkt_fail_task(cur, e),
+    }
+    let batch: Vec<MarketEvent> = [ev]
+    if mkt_append_events_atomic(log_path, st.raw, batch) is .Err(e) {
+        return mkt_fail_task(cur, e)
+    }
+    mkt_ok_task(next_tasks[idx])
+}
+
+pub fn market_reclaim_stale(
+    log_path: str,
+    task_id: str,
+    actor: str,
+    now: i64,
+) -> MarketOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if log_path.is_empty() || task_id.trim().is_empty() {
+        return mkt_fail(task_id, "invalid_args")
+    }
+    if mkt_ensure_parent_dir(log_path) is .Err(e) {
+        return mkt_fail(task_id, e)
+    }
+    let guard = mkt_lock(log_path) catch {
+        std.sys.IoError { .. } => return mkt_fail(task_id, "lock_busy"),
+    }
+    defer guard.release()
+
+    let st = match mkt_load_state(log_path) {
+        .Ok(s) => s,
+        .Err(e) => return mkt_fail(task_id, e),
+    }
+    let .Some(idx) = mkt_find_task_idx(st.tasks, task_id) else {
+        return mkt_fail(task_id, "task_not_found")
+    }
+    let cur = st.tasks[idx]
+    if cur.state != "Leased" {
+        return mkt_fail_task(cur, "task_not_leased")
+    }
+    if now < cur.lease_expires_at {
+        return mkt_fail_task(cur, "lease_not_expired")
+    }
+    let reclaim_ev = MarketEvent {
+        seq: st.next_seq,
+        task_id: task_id.clone(),
+        kind: "Reclaimed",
+        actor: actor.clone(),
+        ts: now,
+        lease_expires_at: 0,
+        owned_globs: [],
+        detail: "stale_lease_reclaimed",
+        max_reclaims: 0,
+    }
+    let tasks_after = match mkt_apply_event(st.tasks, reclaim_ev) {
+        .Ok(ts) => ts,
+        .Err(e) => return mkt_fail_task(cur, e),
+    }
+    let batch: Vec<MarketEvent> = [reclaim_ev]
+    let updated = tasks_after[idx]
+    if updated.reclaim_count >= updated.max_reclaims {
+        let esc_ev = MarketEvent {
+            seq: st.next_seq + 1,
+            task_id: task_id.clone(),
+            kind: "Escalated",
+            actor: actor.clone(),
+            ts: now,
+            lease_expires_at: 0,
+            owned_globs: [],
+            detail: "repeated_stale_lease_reclaim",
+            max_reclaims: 0,
+        }
+        tasks_after = match mkt_apply_event(tasks_after, esc_ev) {
+            .Ok(ts) => ts,
+            .Err(e) => return mkt_fail_task(cur, e),
+        }
+        batch.push(esc_ev)
+    }
+    if mkt_append_events_atomic(log_path, st.raw, batch) is .Err(e) {
+        return mkt_fail_task(cur, e)
+    }
+    mkt_ok_task(tasks_after[idx])
+}
+
+pub fn market_submit_patch(
+    log_path: str,
+    task_id: str,
+    now: i64,
+    holder: str,
+    detail: str,
+) -> MarketOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if log_path.is_empty() || task_id.trim().is_empty() || holder.trim().is_empty() {
+        return mkt_fail(task_id, "invalid_args")
+    }
+    if mkt_ensure_parent_dir(log_path) is .Err(e) {
+        return mkt_fail(task_id, e)
+    }
+    let guard = mkt_lock(log_path) catch {
+        std.sys.IoError { .. } => return mkt_fail(task_id, "lock_busy"),
+    }
+    defer guard.release()
+
+    let st = match mkt_load_state(log_path) {
+        .Ok(s) => s,
+        .Err(e) => return mkt_fail(task_id, e),
+    }
+    let .Some(idx) = mkt_find_task_idx(st.tasks, task_id) else {
+        return mkt_fail(task_id, "task_not_found")
+    }
+    let cur = st.tasks[idx]
+    if cur.state != "Leased" {
+        return mkt_fail_task(cur, "task_not_leased")
+    }
+    if cur.holder != holder {
+        return mkt_fail_task(cur, "holder_mismatch")
+    }
+    let ev = MarketEvent {
+        seq: st.next_seq,
+        task_id: task_id.clone(),
+        kind: "PatchSubmitted",
+        actor: holder.clone(),
+        ts: now,
+        lease_expires_at: 0,
+        owned_globs: [],
+        detail: detail.clone(),
+        max_reclaims: 0,
+    }
+    let next_tasks = match mkt_apply_event(st.tasks, ev) {
+        .Ok(ts) => ts,
+        .Err(e) => return mkt_fail_task(cur, e),
+    }
+    let batch: Vec<MarketEvent> = [ev]
+    if mkt_append_events_atomic(log_path, st.raw, batch) is .Err(e) {
+        return mkt_fail_task(cur, e)
+    }
+    mkt_ok_task(next_tasks[idx])
+}
+
+pub fn market_record_falsify(
+    log_path: str,
+    task_id: str,
+    actor: str,
+    passed: bool,
+    detail: str,
+    now: i64,
+) -> MarketOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if log_path.is_empty() || task_id.trim().is_empty() {
+        return mkt_fail(task_id, "invalid_args")
+    }
+    if mkt_ensure_parent_dir(log_path) is .Err(e) {
+        return mkt_fail(task_id, e)
+    }
+    let guard = mkt_lock(log_path) catch {
+        std.sys.IoError { .. } => return mkt_fail(task_id, "lock_busy"),
+    }
+    defer guard.release()
+
+    let st = match mkt_load_state(log_path) {
+        .Ok(s) => s,
+        .Err(e) => return mkt_fail(task_id, e),
+    }
+    let .Some(idx) = mkt_find_task_idx(st.tasks, task_id) else {
+        return mkt_fail(task_id, "task_not_found")
+    }
+    let cur = st.tasks[idx]
+    if cur.state != "PatchSubmitted" {
+        return mkt_fail_task(cur, "task_not_patch_submitted")
+    }
+    let ev_kind = if passed { "FalsifyPassed" } else { "Escalated" }
+    let ev_detail = if passed {
+        detail.clone()
+    } else if detail.is_empty() {
+        "falsification_failed"
+    } else {
+        "falsification_failed:$detail"
+    }
+    let ev = MarketEvent {
+        seq: st.next_seq,
+        task_id: task_id.clone(),
+        kind: ev_kind,
+        actor: actor.clone(),
+        ts: now,
+        lease_expires_at: 0,
+        owned_globs: [],
+        detail: ev_detail,
+        max_reclaims: 0,
+    }
+    let next_tasks = match mkt_apply_event(st.tasks, ev) {
+        .Ok(ts) => ts,
+        .Err(e) => return mkt_fail_task(cur, e),
+    }
+    let batch: Vec<MarketEvent> = [ev]
+    if mkt_append_events_atomic(log_path, st.raw, batch) is .Err(e) {
+        return mkt_fail_task(cur, e)
+    }
+    mkt_ok_task(next_tasks[idx])
+}
+
+pub fn market_mark_merged(
+    log_path: str,
+    task_id: str,
+    now: i64,
+    actor: str,
+    detail: str,
+) -> MarketOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if log_path.is_empty() || task_id.trim().is_empty() {
+        return mkt_fail(task_id, "invalid_args")
+    }
+    if mkt_ensure_parent_dir(log_path) is .Err(e) {
+        return mkt_fail(task_id, e)
+    }
+    let guard = mkt_lock(log_path) catch {
+        std.sys.IoError { .. } => return mkt_fail(task_id, "lock_busy"),
+    }
+    defer guard.release()
+
+    let st = match mkt_load_state(log_path) {
+        .Ok(s) => s,
+        .Err(e) => return mkt_fail(task_id, e),
+    }
+    let .Some(idx) = mkt_find_task_idx(st.tasks, task_id) else {
+        return mkt_fail(task_id, "task_not_found")
+    }
+    let cur = st.tasks[idx]
+    if cur.state != "FalsifyPassed" {
+        return mkt_fail_task(cur, "task_not_falsify_passed")
+    }
+    let ev = MarketEvent {
+        seq: st.next_seq,
+        task_id: task_id.clone(),
+        kind: "Merged",
+        actor: actor.clone(),
+        ts: now,
+        lease_expires_at: 0,
+        owned_globs: [],
+        detail: detail.clone(),
+        max_reclaims: 0,
+    }
+    let next_tasks = match mkt_apply_event(st.tasks, ev) {
+        .Ok(ts) => ts,
+        .Err(e) => return mkt_fail_task(cur, e),
+    }
+    let batch: Vec<MarketEvent> = [ev]
+    if mkt_append_events_atomic(log_path, st.raw, batch) is .Err(e) {
+        return mkt_fail_task(cur, e)
+    }
+    mkt_ok_task(next_tasks[idx])
+}
+
+pub fn market_detect_deadlock(
+    log_path: str,
+    task_id: str,
+    now: i64,
+) -> MarketOpResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if log_path.is_empty() {
+        return mkt_fail(task_id, "empty_log_path")
+    }
+    if mkt_ensure_parent_dir(log_path) is .Err(e) {
+        return mkt_fail(task_id, e)
+    }
+    let guard = mkt_lock(log_path) catch {
+        std.sys.IoError { .. } => return mkt_fail(task_id, "lock_busy"),
+    }
+    defer guard.release()
+
+    let st = match mkt_load_state(log_path) {
+        .Ok(s) => s,
+        .Err(e) => return mkt_fail(task_id, e),
+    }
+
+    let target_idx: Option<u64> = if !task_id.trim().is_empty() {
+        let .Some(idx) = mkt_find_task_idx(st.tasks, task_id) else {
+            return mkt_fail(task_id, "task_not_found")
+        }
+        let cur = st.tasks[idx]
+        if cur.state != "Queued" {
+            return mkt_ok_task(cur)
+        }
+        let blocked = match mkt_task_overlaps_any_active(st.tasks, idx) {
+            .Ok(hit) => hit,
+            .Err(e) => return mkt_fail_task(cur, e),
+        }
+        if !blocked {
+            return mkt_ok_task(cur)
+        }
+        .Some(idx)
+    } else {
+        let queued_count: u64 = 0u64
+        let progressable_count: u64 = 0u64
+        let first_deadlocked: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < st.tasks.len() {
+            if st.tasks[i].state == "Queued" {
+                queued_count += 1u64
+                let hit_active = match mkt_task_overlaps_any_active(st.tasks, i) {
+                    .Ok(h) => h,
+                    .Err(e) => return mkt_fail(task_id, e),
+                }
+                let hit_queued = match mkt_task_overlaps_any_other_queued(st.tasks, i) {
+                    .Ok(h) => h,
+                    .Err(e) => return mkt_fail(task_id, e),
+                }
+                if !hit_active {
+                    progressable_count += 1u64
+                }
+                if (hit_active || hit_queued) && first_deadlocked is .None {
+                    first_deadlocked = .Some(i)
+                }
+            }
+            i += 1u64
+        }
+        if queued_count == 0u64 || progressable_count > 0u64 {
+            return MarketOpResult {
+                ok: true,
+                task_id: "",
+                state: "",
+                holder: "",
+                lease_expires_at: 0,
+                reclaim_count: 0,
+                needs_coordinator: false,
+                escalation_reason: "",
+                error: "",
+            }
+        }
+        first_deadlocked
+    }
+
+    let .Some(esc_idx) = target_idx else {
+        return MarketOpResult {
+            ok: true,
+            task_id: "",
+            state: "",
+            holder: "",
+            lease_expires_at: 0,
+            reclaim_count: 0,
+            needs_coordinator: false,
+            escalation_reason: "",
+            error: "",
+        }
+    }
+    let esc_task = st.tasks[esc_idx]
+    let ev = MarketEvent {
+        seq: st.next_seq,
+        task_id: esc_task.task_id.clone(),
+        kind: "Escalated",
+        actor: "deadlock_detector",
+        ts: now,
+        lease_expires_at: 0,
+        owned_globs: [],
+        detail: "disjoint_glob_deadlock",
+        max_reclaims: 0,
+    }
+    let next_tasks = match mkt_apply_event(st.tasks, ev) {
+        .Ok(ts) => ts,
+        .Err(e) => return mkt_fail_task(esc_task, e),
+    }
+    let batch: Vec<MarketEvent> = [ev]
+    if mkt_append_events_atomic(log_path, st.raw, batch) is .Err(e) {
+        return mkt_fail_task(esc_task, e)
+    }
+    mkt_ok_task(next_tasks[esc_idx])
+}
+
+priv fn mkt_parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        Option.Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn mkt_write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn mkt_now_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+pub fn run_market_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        mkt_write_stdout_line("{\"ok\":false,\"error\":\"missing_subcommand\"}")
+        return 1u8
+    }
+    let cmd = args[0u64]
+    let log_path: str = ""
+    let task_id: str = ""
+    let holder: str = ""
+    let actor: str = ""
+    let detail: str = ""
+    let globs: Vec<str> = []
+    let max_reclaims: i64 = 3
+    let ttl_sec: i64 = 300
+    let passed: bool = false
+    let has_passed: bool = false
+    let now_opt: Option<i64> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--passed" {
+            passed = true
+            has_passed = true
+            i += 1u64
+            continue
+        }
+        if flag == "--failed" {
+            passed = false
+            has_passed = true
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= args.len() {
+            mkt_write_stdout_line("{\"ok\":false,\"error\":\"missing_flag_value\"}")
+            return 1u8
+        }
+        let val = args[i + 1u64]
+        if flag == "--log" || flag == "--log-path" {
+            log_path = val.clone()
+        } else if flag == "--task" || flag == "--task-id" {
+            task_id = val.clone()
+        } else if flag == "--holder" {
+            holder = val.clone()
+        } else if flag == "--actor" {
+            actor = val.clone()
+        } else if flag == "--detail" {
+            detail = val.clone()
+        } else if flag == "--glob" {
+            globs.push(val.clone())
+        } else if flag == "--max-reclaims" {
+            let .Some(n) = mkt_parse_i64_opt(val) else {
+                mkt_write_stdout_line("{\"ok\":false,\"error\":\"invalid_max_reclaims\"}")
+                return 1u8
+            }
+            max_reclaims = n
+        } else if flag == "--ttl" || flag == "--ttl-sec" {
+            let .Some(n) = mkt_parse_i64_opt(val) else {
+                mkt_write_stdout_line("{\"ok\":false,\"error\":\"invalid_ttl\"}")
+                return 1u8
+            }
+            ttl_sec = n
+        } else if flag == "--now" {
+            let .Some(n) = mkt_parse_i64_opt(val) else {
+                mkt_write_stdout_line("{\"ok\":false,\"error\":\"invalid_now\"}")
+                return 1u8
+            }
+            now_opt = .Some(n)
+        } else if flag == "--result" {
+            if val == "pass" || val == "passed" || val == "true" {
+                passed = true
+                has_passed = true
+            } else if val == "fail" || val == "failed" || val == "false" {
+                passed = false
+                has_passed = true
+            } else {
+                mkt_write_stdout_line("{\"ok\":false,\"error\":\"invalid_falsify_result\"}")
+                return 1u8
+            }
+        } else {
+            mkt_write_stdout_line("{\"ok\":false,\"error\":\"unknown_flag\"}")
+            return 1u8
+        }
+        i += 2u64
+    }
+
+    let now = now_opt ?? mkt_now_sec()
+
+    if cmd == "enqueue" {
+        let res = market_enqueue(log_path, task_id, globs, max_reclaims, now)
+        mkt_write_stdout_line(std.json.encode(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+    if cmd == "lease" {
+        let res = market_lease(log_path, task_id, holder, ttl_sec, now)
+        mkt_write_stdout_line(std.json.encode(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+    if cmd == "reclaim" {
+        let res = market_reclaim_stale(log_path, task_id, actor, now)
+        mkt_write_stdout_line(std.json.encode(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+    if cmd == "submit" {
+        let res = market_submit_patch(log_path, task_id, now, holder, detail)
+        mkt_write_stdout_line(std.json.encode(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+    if cmd == "falsify" {
+        if !has_passed {
+            mkt_write_stdout_line("{\"ok\":false,\"error\":\"missing_falsify_result\"}")
+            return 1u8
+        }
+        let res = market_record_falsify(log_path, task_id, actor, passed, detail, now)
+        mkt_write_stdout_line(std.json.encode(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+    if cmd == "merge" {
+        let res = market_mark_merged(log_path, task_id, now, actor, detail)
+        mkt_write_stdout_line(std.json.encode(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+    if cmd == "deadlock" {
+        let res = market_detect_deadlock(log_path, task_id, now)
+        mkt_write_stdout_line(std.json.encode(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+    if cmd == "status" {
+        let tasks = match market_load_tasks(log_path) {
+            .Ok(ts) => ts,
+            .Err(e) => {
+                mkt_write_stdout_line(std.json.encode(mkt_fail(task_id, e)))
+                return 1u8
+            },
+        }
+        let .Some(idx) = mkt_find_task_idx(tasks, task_id) else {
+            mkt_write_stdout_line(std.json.encode(mkt_fail(task_id, "task_not_found")))
+            return 1u8
+        }
+        mkt_write_stdout_line(std.json.encode(tasks[idx]))
+        return 0u8
+    }
+    if cmd == "list" {
+        let tasks = match market_load_tasks(log_path) {
+            .Ok(ts) => ts,
+            .Err(e) => {
+                mkt_write_stdout_line(std.json.encode(mkt_fail("", e)))
+                return 1u8
+            },
+        }
+        mkt_write_stdout_line(std.json.encode(tasks))
+        return 0u8
+    }
+    if cmd == "events" {
+        let st = match mkt_load_state(log_path) {
+            .Ok(s) => s,
+            .Err(e) => {
+                mkt_write_stdout_line(std.json.encode(mkt_fail("", e)))
+                return 1u8
+            },
+        }
+        mkt_write_stdout_line(std.json.encode(st.events))
+        return 0u8
+    }
+
+    mkt_write_stdout_line("{\"ok\":false,\"error\":\"unknown_subcommand\"}")
+    1u8
+}

@@ -1,0 +1,69 @@
+namespace board_ship
+
+priv fn cli_write_line(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn cli_json_error(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":false,\"error\":\"error\"}"
+}
+
+priv fn slice_tail(args: [str]) -> Vec<str> {
+    let rest: Vec<str> = []
+    for i in 1u64..args.len() {
+        rest.push(args[i].clone())
+    }
+    rest
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    if args.len() == 0u64 {
+        cli_write_line(cli_json_error("usage: board-ship <version|board|train|market> [args...]"))
+        return 1u8
+    }
+
+    let cmd = args[0u64]
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        cli_write_line("board-ship 0.1.0 (blood-native)")
+        return 0u8
+    }
+
+    let rest = slice_tail(args)
+    if cmd == "board" {
+        return provide { GhCli.Live } {
+            run_board_cli(rest.view_of())
+        }
+    }
+    if cmd == "train" {
+        return provide { GhCli.Live, GitCli.Live } {
+            run_train_cli(rest.view_of())
+        }
+    }
+    if cmd == "market" {
+        return run_market_cli(rest.view_of())
+    }
+
+    cli_write_line(cli_json_error("unknown command: $cmd"))
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

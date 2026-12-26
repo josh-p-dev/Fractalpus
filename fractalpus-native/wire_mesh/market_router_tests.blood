@@ -1,0 +1,628 @@
+/// Tests for `wire_mesh.market_router` (`#1396` Flat Work-Market Router).
+namespace wire_mesh.market_router_tests
+
+priv fn clone_globs(xs: view Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn make_event(
+    seq: u64,
+    task_id: str,
+    kind: wire_mesh.market_router.MarketEventKind,
+    ts: i64,
+    worker_id: str,
+    ttl_sec: i64,
+    globs: Vec<str>,
+    max_reclaims: u64,
+    contention_threshold: u64,
+    detail: str,
+) -> wire_mesh.market_router.MarketEvent {
+    wire_mesh.market_router.MarketEvent {
+        seq: seq,
+        task_id: task_id.clone(),
+        kind: kind,
+        timestamp_epoch: ts,
+        worker_id: worker_id.clone(),
+        ttl_sec: ttl_sec,
+        owned_globs: clone_globs(globs),
+        max_reclaims: max_reclaims,
+        contention_threshold: contention_threshold,
+        detail: detail.clone(),
+    }
+}
+
+priv fn ev_queued(seq: u64, task_id: str, ts: i64, globs: Vec<str>) -> wire_mesh.market_router.MarketEvent {
+    make_event(
+        seq,
+        task_id,
+        wire_mesh.market_router.MarketEventKind.TaskQueued,
+        ts,
+        "",
+        0i64,
+        globs,
+        wire_mesh.market_router.DEFAULT_MAX_RECLAIMS,
+        wire_mesh.market_router.DEFAULT_CONTENTION_THRESHOLD,
+        "queued",
+    )
+}
+
+priv fn ev_queued_limits(
+    seq: u64,
+    task_id: str,
+    ts: i64,
+    globs: Vec<str>,
+    max_reclaims: u64,
+    contention_threshold: u64,
+) -> wire_mesh.market_router.MarketEvent {
+    make_event(
+        seq,
+        task_id,
+        wire_mesh.market_router.MarketEventKind.TaskQueued,
+        ts,
+        "",
+        0i64,
+        globs,
+        max_reclaims,
+        contention_threshold,
+        "queued",
+    )
+}
+
+priv fn ev_lease(seq: u64, task_id: str, ts: i64, worker_id: str, ttl_sec: i64) -> wire_mesh.market_router.MarketEvent {
+    let empty: Vec<str> = []
+    make_event(
+        seq,
+        task_id,
+        wire_mesh.market_router.MarketEventKind.LeaseClaimed,
+        ts,
+        worker_id,
+        ttl_sec,
+        empty,
+        0u64,
+        0u64,
+        "leased",
+    )
+}
+
+priv fn ev_worker(
+    seq: u64,
+    task_id: str,
+    kind: wire_mesh.market_router.MarketEventKind,
+    ts: i64,
+    worker_id: str,
+    detail: str,
+) -> wire_mesh.market_router.MarketEvent {
+    let empty: Vec<str> = []
+    make_event(seq, task_id, kind, ts, worker_id, 0i64, empty, 0u64, 0u64, detail)
+}
+
+priv fn ev_simple(
+    seq: u64,
+    task_id: str,
+    kind: wire_mesh.market_router.MarketEventKind,
+    ts: i64,
+    detail: str,
+) -> wire_mesh.market_router.MarketEvent {
+    let empty: Vec<str> = []
+    make_event(seq, task_id, kind, ts, "", 0i64, empty, 0u64, 0u64, detail)
+}
+
+// ============================================================================
+// 1. Full Lifecycle Tests (No Coordinator Escalation)
+// ============================================================================
+
+test "full lifecycle executes without coordinator escalation and ends AlreadyComplete" {
+    provide { std.sys.Random.Fixed } {
+        let g1: Vec<str> = ["wire_mesh/a/**"]
+        let evs1: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t1", 100i64, g1),
+        ]
+        let s1 = wire_mesh.market_router.replay_market_events(evs1.view_of(), 100i64)?
+        let r1 = wire_mesh.market_router.route_market_task(s1, "t1", 100i64)?
+        assert r1.action == wire_mesh.market_router.MarketRouteAction.DispatchLeafWorker
+        assert !r1.escalate_to_coordinator
+        assert r1.escalation_reason.is_none()
+
+        let g2: Vec<str> = ["wire_mesh/a/**"]
+        let evs2: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t1", 100i64, g2),
+            ev_lease(2u64, "t1", 101i64, "w1", 60i64),
+        ]
+        let s2 = wire_mesh.market_router.replay_market_events(evs2.view_of(), 110i64)?
+        let r2 = wire_mesh.market_router.route_market_task(s2, "t1", 110i64)?
+        assert r2.action == wire_mesh.market_router.MarketRouteAction.DispatchLeafWorker
+        assert !r2.escalate_to_coordinator
+        assert r2.escalation_reason.is_none()
+
+        let g3: Vec<str> = ["wire_mesh/a/**"]
+        let evs3: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t1", 100i64, g3),
+            ev_lease(2u64, "t1", 101i64, "w1", 60i64),
+            ev_worker(3u64, "t1", wire_mesh.market_router.MarketEventKind.PatchSubmitted, 120i64, "w1", "patch"),
+        ]
+        let s3 = wire_mesh.market_router.replay_market_events(evs3.view_of(), 120i64)?
+        let r3 = wire_mesh.market_router.route_market_task(s3, "t1", 120i64)?
+        assert r3.action == wire_mesh.market_router.MarketRouteAction.DispatchLeafWorker
+        assert !r3.escalate_to_coordinator
+        assert r3.escalation_reason.is_none()
+
+        let g4: Vec<str> = ["wire_mesh/a/**"]
+        let evs4: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t1", 100i64, g4),
+            ev_lease(2u64, "t1", 101i64, "w1", 60i64),
+            ev_worker(3u64, "t1", wire_mesh.market_router.MarketEventKind.PatchSubmitted, 120i64, "w1", "patch"),
+            ev_simple(4u64, "t1", wire_mesh.market_router.MarketEventKind.FalsifyPassed, 125i64, "ok"),
+        ]
+        let s4 = wire_mesh.market_router.replay_market_events(evs4.view_of(), 125i64)?
+        let r4 = wire_mesh.market_router.route_market_task(s4, "t1", 125i64)?
+        assert r4.action == wire_mesh.market_router.MarketRouteAction.DispatchLeafWorker
+        assert !r4.escalate_to_coordinator
+        assert r4.escalation_reason.is_none()
+
+        let g5: Vec<str> = ["wire_mesh/a/**"]
+        let evs5: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t1", 100i64, g5),
+            ev_lease(2u64, "t1", 101i64, "w1", 60i64),
+            ev_worker(3u64, "t1", wire_mesh.market_router.MarketEventKind.PatchSubmitted, 120i64, "w1", "patch"),
+            ev_simple(4u64, "t1", wire_mesh.market_router.MarketEventKind.FalsifyPassed, 125i64, "ok"),
+            ev_simple(5u64, "t1", wire_mesh.market_router.MarketEventKind.Merged, 130i64, "merged"),
+        ]
+        let s5 = wire_mesh.market_router.replay_market_events(evs5.view_of(), 130i64)?
+        let r5 = wire_mesh.market_router.route_market_task(s5, "t1", 130i64)?
+        assert r5.action == wire_mesh.market_router.MarketRouteAction.AlreadyComplete
+        assert !r5.escalate_to_coordinator
+        assert r5.escalation_reason.is_none()
+        assert s5.event_count == 5u64
+        assert s5.last_seq == 5u64
+    }
+}
+
+// ============================================================================
+// 2. Lease Expiry Detection & Stale-Lease Reclaim Tests
+// ============================================================================
+
+test "reclaim_stale_leases resets lease and allows new worker admission" {
+    provide { std.sys.Random.Fixed } {
+        let g: Vec<str> = ["src/a/**"]
+        let evs: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued_limits(1u64, "t1", 100i64, g, 3u64, 5u64),
+            ev_lease(2u64, "t1", 100i64, "w1", 30i64),
+        ]
+        let snap = wire_mesh.market_router.replay_market_events(evs.view_of(), 150i64)?
+
+        // Before expiry: nothing reclaimed
+        let none_reclaimed = wire_mesh.market_router.reclaim_stale_leases(mut snap, 129i64)
+        assert none_reclaimed.is_empty()
+
+        // At expiry: reclaimed and returned to Queued
+        let reclaimed = wire_mesh.market_router.reclaim_stale_leases(mut snap, 130i64)
+        assert reclaimed.len() == 1u64
+        assert reclaimed[0u64] == "t1"
+
+        match snap.tasks.get_view_str("t1") {
+            .Some(rec) => {
+                assert rec.state == wire_mesh.market_router.MarketTaskState.Queued
+                assert rec.reclaim_count == 1u64
+                assert rec.worker_id.is_none()
+                assert rec.lease_expires_epoch.is_none()
+            },
+            .None => assert false,
+        }
+
+        // New worker claims the reclaimed task
+        let claimed = wire_mesh.market_router.admit_lease_request(mut snap, "t1", "w2", 45i64, 150i64)?
+        assert claimed.state == wire_mesh.market_router.MarketTaskState.Leased
+        assert claimed.worker_id == .Some("w2")
+        assert claimed.lease_expires_epoch == .Some(195i64)
+        assert claimed.reclaim_count == 1u64
+    }
+}
+
+test "stale lease reaching max_reclaims routes and reclaims as RepeatedLeaseExpiry" {
+    provide { std.sys.Random.Fixed } {
+        let g: Vec<str> = ["src/a/**"]
+        let evs: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued_limits(1u64, "t1", 10i64, g, 2u64, 5u64),
+            ev_lease(2u64, "t1", 10i64, "w1", 20i64),
+            ev_simple(3u64, "t1", wire_mesh.market_router.MarketEventKind.LeaseReclaimed, 35i64, "timeout"),
+            ev_lease(4u64, "t1", 40i64, "w2", 20i64),
+        ]
+        let snap = wire_mesh.market_router.replay_market_events(evs.view_of(), 100i64)?
+
+        // Routing at expiry detects reclaim_count + 1 >= max_reclaims (1 + 1 >= 2)
+        let route_before = wire_mesh.market_router.route_market_task(snap, "t1", 60i64)?
+        assert route_before.action == wire_mesh.market_router.MarketRouteAction.EscalateCoordinator
+        assert route_before.escalate_to_coordinator
+        assert route_before.escalation_reason == .Some(wire_mesh.market_router.EscalationReason.RepeatedLeaseExpiry)
+
+        // Reclaiming escalates the task
+        let reclaimed = wire_mesh.market_router.reclaim_stale_leases(mut snap, 60i64)
+        assert reclaimed.len() == 1u64
+        assert reclaimed[0u64] == "t1"
+        match snap.tasks.get_view_str("t1") {
+            .Some(rec) => {
+                assert rec.state == wire_mesh.market_router.MarketTaskState.Escalated
+                assert rec.reclaim_count == 2u64
+                assert rec.worker_id.is_none()
+                assert rec.lease_expires_epoch.is_none()
+                assert rec.escalation_reason == .Some(wire_mesh.market_router.EscalationReason.RepeatedLeaseExpiry)
+            },
+            .None => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// 3. Disjoint-Glob Overlap, Symmetry & Admission Tests
+// ============================================================================
+
+test "globs_overlap detects overlaps, disjoint paths, and symmetry" {
+    // Overlapping pairs
+    assert wire_mesh.market_router.globs_overlap("src/a/**", "src/a/foo.blood")
+    assert wire_mesh.market_router.globs_overlap("src/a/foo.blood", "src/a/**")
+    assert wire_mesh.market_router.globs_overlap("src/a/**", "src/a/sub/b.blood")
+    assert wire_mesh.market_router.globs_overlap("src/a/sub/b.blood", "src/a/**")
+    assert wire_mesh.market_router.globs_overlap("src/*", "src/x.blood")
+    assert wire_mesh.market_router.globs_overlap("src/x.blood", "src/*")
+    assert wire_mesh.market_router.globs_overlap("src/x.blood", "src/x.blood")
+    assert wire_mesh.market_router.globs_overlap("src/a/**", "src/a/sub/**")
+    assert wire_mesh.market_router.globs_overlap("src/a/sub/**", "src/a/**")
+    assert wire_mesh.market_router.globs_overlap("**", "foo.blood")
+    assert wire_mesh.market_router.globs_overlap("foo.blood", "**")
+    assert wire_mesh.market_router.globs_overlap("src\\a\\foo.blood", "./src//a/**")
+    assert wire_mesh.market_router.globs_overlap("./src//a/**", "src\\a\\foo.blood")
+    assert wire_mesh.market_router.globs_overlap("src/*.blood", "src/x.blood")
+    assert wire_mesh.market_router.globs_overlap("src/x.blood", "src/*.blood")
+
+    // Non-overlapping pairs
+    assert !wire_mesh.market_router.globs_overlap("src/a/**", "src/ab/foo.blood")
+    assert !wire_mesh.market_router.globs_overlap("src/ab/foo.blood", "src/a/**")
+    assert !wire_mesh.market_router.globs_overlap("src/*", "src/sub/x.blood")
+    assert !wire_mesh.market_router.globs_overlap("src/sub/x.blood", "src/*")
+    assert !wire_mesh.market_router.globs_overlap("board_ship/**", "wire_mesh/**")
+    assert !wire_mesh.market_router.globs_overlap("wire_mesh/**", "board_ship/**")
+    assert !wire_mesh.market_router.globs_overlap("src/*.rs", "src/*.blood")
+    assert !wire_mesh.market_router.globs_overlap("src/*.blood", "src/*.rs")
+    assert !wire_mesh.market_router.globs_overlap("", "src/a/**")
+    assert !wire_mesh.market_router.globs_overlap("src/a/**", "")
+    assert !wire_mesh.market_router.globs_overlap("", "")
+}
+
+test "admit_lease_request rejects overlapping glob and admits disjoint simultaneously" {
+    provide { std.sys.Random.Fixed } {
+        let ga: Vec<str> = ["wire_mesh/a/**"]
+        let gb: Vec<str> = ["wire_mesh/a/sub/file.blood"]
+        let gc: Vec<str> = ["board_ship/**"]
+        let evs: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "ta", 100i64, ga),
+            ev_lease(2u64, "ta", 100i64, "w1", 60i64),
+            ev_queued(3u64, "tb", 101i64, gb),
+            ev_queued(4u64, "tc", 102i64, gc),
+        ]
+        let snap = wire_mesh.market_router.replay_market_events(evs.view_of(), 110i64)?
+
+        // Overlapping task tb rejected and contention_count incremented
+        let res_overlap = try wire_mesh.market_router.admit_lease_request(mut snap, "tb", "w2", 60i64, 110i64)
+        match res_overlap {
+            .Err(wire_mesh.market_router.MarketError.GlobOverlap { task_id, blocking_task_id, .. }) => {
+                assert task_id == "tb"
+                assert blocking_task_id == "ta"
+            },
+            _ => assert false,
+        }
+        match snap.tasks.get_view_str("tb") {
+            .Some(rec) => {
+                assert rec.contention_count == 1u64
+                assert rec.state == wire_mesh.market_router.MarketTaskState.Queued
+            },
+            .None => assert false,
+        }
+
+        // Disjoint task tc admitted simultaneously
+        let admitted = wire_mesh.market_router.admit_lease_request(mut snap, "tc", "w3", 60i64, 110i64)?
+        assert admitted.state == wire_mesh.market_router.MarketTaskState.Leased
+        assert admitted.worker_id == .Some("w3")
+    }
+}
+
+// ============================================================================
+// 4. Exception-Only Coordinator Escalation Tests
+// ============================================================================
+
+test "routing escalates only on exceptions and defers or dispatches otherwise" {
+    provide { std.sys.Random.Fixed } {
+        let g_fail: Vec<str> = ["mod/fail/**"]
+        let g_hold: Vec<str> = ["mod/shared/**"]
+        let g_defer: Vec<str> = ["mod/shared/sub.blood"]
+        let g_dead: Vec<str> = ["mod/shared/other.blood"]
+        let g_ready: Vec<str> = ["mod/ready/**"]
+        let evs: Vec<wire_mesh.market_router.MarketEvent> = [
+            // Falsification failure
+            ev_queued(1u64, "t_fail", 10i64, g_fail),
+            ev_lease(2u64, "t_fail", 11i64, "w1", 60i64),
+            ev_worker(3u64, "t_fail", wire_mesh.market_router.MarketEventKind.PatchSubmitted, 12i64, "w1", "patch"),
+            ev_simple(4u64, "t_fail", wire_mesh.market_router.MarketEventKind.FalsifyFailed, 13i64, "failed check"),
+            // Active holder
+            ev_queued(5u64, "t_hold", 10i64, g_hold),
+            ev_lease(6u64, "t_hold", 11i64, "w2", 120i64),
+            // Blocked below contention threshold
+            ev_queued_limits(7u64, "t_defer", 12i64, g_defer, 3u64, 2u64),
+            ev_simple(8u64, "t_defer", wire_mesh.market_router.MarketEventKind.ContentionRecorded, 13i64, "busy"),
+            // Blocked at contention threshold (deadlock)
+            ev_queued_limits(9u64, "t_dead", 12i64, g_dead, 3u64, 2u64),
+            ev_simple(10u64, "t_dead", wire_mesh.market_router.MarketEventKind.ContentionRecorded, 13i64, "busy1"),
+            ev_simple(11u64, "t_dead", wire_mesh.market_router.MarketEventKind.ContentionRecorded, 14i64, "busy2"),
+            // Disjoint ready queued task
+            ev_queued(12u64, "t_ready", 15i64, g_ready),
+        ]
+        let snap = wire_mesh.market_router.replay_market_events(evs.view_of(), 20i64)?
+
+        let d_fail = wire_mesh.market_router.route_market_task(snap, "t_fail", 20i64)?
+        assert d_fail.action == wire_mesh.market_router.MarketRouteAction.EscalateCoordinator
+        assert d_fail.escalate_to_coordinator
+        assert d_fail.escalation_reason == .Some(wire_mesh.market_router.EscalationReason.FalsificationFailure)
+
+        let d_defer = wire_mesh.market_router.route_market_task(snap, "t_defer", 20i64)?
+        assert d_defer.action == wire_mesh.market_router.MarketRouteAction.DeferContended
+        assert !d_defer.escalate_to_coordinator
+        assert d_defer.escalation_reason.is_none()
+        assert d_defer.blocking_task_ids.len() == 1u64
+        assert d_defer.blocking_task_ids[0u64] == "t_hold"
+
+        let d_dead = wire_mesh.market_router.route_market_task(snap, "t_dead", 20i64)?
+        assert d_dead.action == wire_mesh.market_router.MarketRouteAction.EscalateCoordinator
+        assert d_dead.escalate_to_coordinator
+        assert d_dead.escalation_reason == .Some(wire_mesh.market_router.EscalationReason.ContentionDeadlock)
+        assert d_dead.blocking_task_ids.len() == 1u64
+        assert d_dead.blocking_task_ids[0u64] == "t_hold"
+
+        let d_ready = wire_mesh.market_router.route_market_task(snap, "t_ready", 20i64)?
+        assert d_ready.action == wire_mesh.market_router.MarketRouteAction.DispatchLeafWorker
+        assert !d_ready.escalate_to_coordinator
+        assert d_ready.escalation_reason.is_none()
+        assert d_ready.blocking_task_ids.is_empty()
+    }
+}
+
+// ============================================================================
+// 5. Fail-Closed Rejections & JSON Codec Tests
+// ============================================================================
+
+priv fn expect_invalid_transition(events: [wire_mesh.market_router.MarketEvent]) -> bool needs { std.sys.Random } {
+    match (try wire_mesh.market_router.replay_market_events(events, 100i64)) {
+        .Err(wire_mesh.market_router.MarketError.InvalidTransition { .. }) => true,
+        _ => false,
+    }
+}
+
+test "invalid state transitions fail closed" {
+    provide { std.sys.Random.Fixed } {
+        // Queued -> Merged
+        let g1: Vec<str> = ["a"]
+        let q_m: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t", 1i64, g1),
+            ev_simple(2u64, "t", wire_mesh.market_router.MarketEventKind.Merged, 2i64, "m"),
+        ]
+        assert expect_invalid_transition(q_m.view_of())
+
+        // Leased -> Merged
+        let g2: Vec<str> = ["a"]
+        let l_m: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t", 1i64, g2),
+            ev_lease(2u64, "t", 2i64, "w1", 30i64),
+            ev_simple(3u64, "t", wire_mesh.market_router.MarketEventKind.Merged, 3i64, "m"),
+        ]
+        assert expect_invalid_transition(l_m.view_of())
+
+        // PatchSubmitted -> Merged
+        let g3: Vec<str> = ["a"]
+        let p_m: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t", 1i64, g3),
+            ev_lease(2u64, "t", 2i64, "w1", 30i64),
+            ev_worker(3u64, "t", wire_mesh.market_router.MarketEventKind.PatchSubmitted, 3i64, "w1", "p"),
+            ev_simple(4u64, "t", wire_mesh.market_router.MarketEventKind.Merged, 4i64, "m"),
+        ]
+        assert expect_invalid_transition(p_m.view_of())
+
+        // Queued -> PatchSubmitted
+        let g4: Vec<str> = ["a"]
+        let q_p: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t", 1i64, g4),
+            ev_worker(2u64, "t", wire_mesh.market_router.MarketEventKind.PatchSubmitted, 2i64, "w1", "p"),
+        ]
+        assert expect_invalid_transition(q_p.view_of())
+
+        // Queued -> FalsifyPassed
+        let g5: Vec<str> = ["a"]
+        let q_f: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t", 1i64, g5),
+            ev_simple(2u64, "t", wire_mesh.market_router.MarketEventKind.FalsifyPassed, 2i64, "ok"),
+        ]
+        assert expect_invalid_transition(q_f.view_of())
+
+        // Duplicate TaskQueued
+        let g6a: Vec<str> = ["a"]
+        let g6b: Vec<str> = ["a"]
+        let dup_q: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t", 1i64, g6a),
+            ev_queued(2u64, "t", 2i64, g6b),
+        ]
+        assert expect_invalid_transition(dup_q.view_of())
+
+        // Escalated after Merged
+        let g7: Vec<str> = ["a"]
+        let esc_m: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t", 1i64, g7),
+            ev_lease(2u64, "t", 2i64, "w1", 30i64),
+            ev_worker(3u64, "t", wire_mesh.market_router.MarketEventKind.PatchSubmitted, 3i64, "w1", "p"),
+            ev_simple(4u64, "t", wire_mesh.market_router.MarketEventKind.FalsifyPassed, 4i64, "ok"),
+            ev_simple(5u64, "t", wire_mesh.market_router.MarketEventKind.Merged, 5i64, "m"),
+            ev_simple(6u64, "t", wire_mesh.market_router.MarketEventKind.Escalated, 6i64, "late"),
+        ]
+        assert expect_invalid_transition(esc_m.view_of())
+    }
+}
+
+test "duplicate seq, invalid leases, overflow, and unknown task fail closed" {
+    provide { std.sys.Random.Fixed } {
+        // Duplicate / non-monotonic seq
+        let g1: Vec<str> = ["a"]
+        let dup_seq: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(2u64, "t1", 10i64, g1),
+            ev_lease(2u64, "t1", 11i64, "w1", 30i64),
+        ]
+        match (try wire_mesh.market_router.replay_market_events(dup_seq.view_of(), 20i64)) {
+            .Err(wire_mesh.market_router.MarketError.DuplicateSeq { seq }) => assert seq == 2u64,
+            _ => assert false,
+        }
+
+        // Empty worker_id on lease
+        let g2: Vec<str> = ["a"]
+        let empty_w: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t1", 10i64, g2),
+            ev_lease(2u64, "t1", 11i64, "   ", 30i64),
+        ]
+        match (try wire_mesh.market_router.replay_market_events(empty_w.view_of(), 20i64)) {
+            .Err(wire_mesh.market_router.MarketError.InvalidLease { .. }) => assert true,
+            _ => assert false,
+        }
+
+        // Non-positive ttl_sec
+        let g3: Vec<str> = ["a"]
+        let bad_ttl: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t1", 10i64, g3),
+            ev_lease(2u64, "t1", 11i64, "w1", 0i64),
+        ]
+        match (try wire_mesh.market_router.replay_market_events(bad_ttl.view_of(), 20i64)) {
+            .Err(wire_mesh.market_router.MarketError.InvalidLease { .. }) => assert true,
+            _ => assert false,
+        }
+
+        // Wrong worker_id on PatchSubmitted
+        let g4: Vec<str> = ["a"]
+        let wrong_w: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t1", 10i64, g4),
+            ev_lease(2u64, "t1", 11i64, "w1", 30i64),
+            ev_worker(3u64, "t1", wire_mesh.market_router.MarketEventKind.PatchSubmitted, 12i64, "w2", "hijack"),
+        ]
+        match (try wire_mesh.market_router.replay_market_events(wrong_w.view_of(), 20i64)) {
+            .Err(wire_mesh.market_router.MarketError.InvalidLease { .. }) => assert true,
+            _ => assert false,
+        }
+
+        // i64 overflow in timestamp_epoch + ttl_sec
+        let g5: Vec<str> = ["a"]
+        let ovf: Vec<wire_mesh.market_router.MarketEvent> = [
+            ev_queued(1u64, "t1", 10i64, g5),
+            ev_lease(2u64, "t1", 9223372036854775800i64, "w1", 100i64),
+        ]
+        match (try wire_mesh.market_router.replay_market_events(ovf.view_of(), 20i64)) {
+            .Err(wire_mesh.market_router.MarketError.InvalidLease { .. }) => assert true,
+            _ => assert false,
+        }
+
+        // UnknownTask on route_market_task and admit_lease_request
+        let empty_evs: Vec<wire_mesh.market_router.MarketEvent> = []
+        let empty_snap = wire_mesh.market_router.replay_market_events(empty_evs.view_of(), 20i64)?
+        match (try wire_mesh.market_router.route_market_task(empty_snap, "missing", 20i64)) {
+            .Err(wire_mesh.market_router.MarketError.UnknownTask { task_id }) => assert task_id == "missing",
+            _ => assert false,
+        }
+        match (try wire_mesh.market_router.admit_lease_request(mut empty_snap, "missing", "w1", 30i64, 20i64)) {
+            .Err(wire_mesh.market_router.MarketError.UnknownTask { task_id }) => assert task_id == "missing",
+            _ => assert false,
+        }
+    }
+}
+
+priv fn expect_invalid_json(raw: str) -> bool needs { std.sys.Random } {
+    match (try wire_mesh.market_router.decode_market_events_json(raw)) {
+        .Err(wire_mesh.market_router.MarketError.InvalidJson { .. }) => true,
+        _ => false,
+    }
+}
+
+test "decode_market_events_json rejects malformed JSON fail-closed" {
+    provide { std.sys.Random.Fixed } {
+        assert expect_invalid_json("")
+        assert expect_invalid_json("   ")
+        assert expect_invalid_json("{not valid json")
+        assert expect_invalid_json("[{\"seq\":1,\"task_id\":\"t1\"}]")
+        assert expect_invalid_json("[{\"seq\":1,\"kind\":\"TaskQueued\"}]")
+        assert expect_invalid_json("[{\"seq\":1,\"task_id\":\"t1\",\"kind\":\"BogusKind\"}]")
+        assert expect_invalid_json("[{\"seq\":\"bad\",\"task_id\":\"t1\",\"kind\":\"TaskQueued\"}]")
+        assert expect_invalid_json("[42]")
+        assert expect_invalid_json("[{\"seq\":1,\"task_id\":\"t1\",\"kind\":\"TaskQueued\",\"max_reclaims\":-1}]")
+        assert expect_invalid_json("[{\"seq\":1,\"task_id\":\"t1\",\"task_id\":\"t2\",\"kind\":\"TaskQueued\"}]")
+        assert expect_invalid_json("[{\"seq\":1,\"task_id\":\"t1\",\"kind\":\"TaskQueued\"}] trailing")
+    }
+}
+
+test "JSON decode and encode round-trip both array and wrapper formats" {
+    provide { std.sys.Random.Fixed } {
+        let arr_json = "[{\"seq\":1,\"task_id\":\"t1\",\"kind\":\"TaskQueued\",\"timestamp_epoch\":100,\"owned_globs\":[\"src/a/**\"]}]"
+        let evs_arr = wire_mesh.market_router.decode_market_events_json(arr_json)?
+        assert evs_arr.len() == 1u64
+        assert evs_arr[0u64].task_id == "t1"
+        assert evs_arr[0u64].kind == wire_mesh.market_router.MarketEventKind.TaskQueued
+
+        let wrap_json = "{\"events\":[{\"seq\":1,\"task_id\":\"t2\",\"kind\":\"task_queued\",\"timestamp_epoch\":200,\"owned_globs\":[\"src/b/**\"]}]}"
+        let evs_wrap = wire_mesh.market_router.decode_market_events_json(wrap_json)?
+        assert evs_wrap.len() == 1u64
+        assert evs_wrap[0u64].task_id == "t2"
+
+        let snap = wire_mesh.market_router.replay_market_events(evs_wrap.view_of(), 210i64)?
+        let empty_reclaimed: Vec<str> = []
+        let snap_json = wire_mesh.market_router.encode_snapshot_json(snap, empty_reclaimed.view_of())
+        assert snap_json.contains("\"task_id\":\"t2\"")
+        assert snap_json.contains("\"event_count\":1")
+        assert snap_json.contains("\"reclaimed\"")
+
+        let decision = wire_mesh.market_router.route_market_task(snap, "t2", 210i64)?
+        let dec_json = wire_mesh.market_router.encode_route_decision_json(decision)
+        assert dec_json.contains("\"task_id\":\"t2\"")
+        assert dec_json.contains("\"escalate_to_coordinator\":false")
+        assert dec_json.contains("\"action\"")
+    }
+}
+
+// ============================================================================
+// 6. CLI Tests (`wire_mesh.run_cli`)
+// ============================================================================
+
+test "CLI market-replay and market-route handle valid, error, and usage cases" {
+    provide { std.sys.Host } {
+        assert wire_mesh.run_cli(["--help"]) == 0u8
+
+        let ready_json = "[{\"seq\":1,\"task_id\":\"t1\",\"kind\":\"TaskQueued\",\"timestamp_epoch\":100,\"owned_globs\":[\"src/a/**\"]}]"
+        assert wire_mesh.run_cli(["market-replay", "--input", ready_json.clone()]) == 0u8
+        assert wire_mesh.run_cli(["market-replay", "--input", ready_json.clone(), "--now", "120", "--reclaim-stale"]) == 0u8
+        assert wire_mesh.run_cli(["market-route", "--task", "t1", "--input", ready_json.clone(), "--now", "120"]) == 0u8
+
+        // Defer and escalation route cases return 0
+        let defer_json = "[{\"seq\":1,\"task_id\":\"t1\",\"kind\":\"TaskQueued\",\"timestamp_epoch\":100,\"owned_globs\":[\"src/a/**\"]},{\"seq\":2,\"task_id\":\"t1\",\"kind\":\"LeaseClaimed\",\"timestamp_epoch\":100,\"worker_id\":\"w1\",\"ttl_sec\":60},{\"seq\":3,\"task_id\":\"t2\",\"kind\":\"TaskQueued\",\"timestamp_epoch\":101,\"owned_globs\":[\"src/a/x.blood\"]}]"
+        assert wire_mesh.run_cli(["market-route", "--task", "t2", "--input", defer_json, "--now", "110", "--reclaim-stale"]) == 0u8
+
+        let esc_json = "[{\"seq\":1,\"task_id\":\"t1\",\"kind\":\"TaskQueued\",\"timestamp_epoch\":100,\"owned_globs\":[\"src/a/**\"]},{\"seq\":2,\"task_id\":\"t1\",\"kind\":\"LeaseClaimed\",\"timestamp_epoch\":100,\"worker_id\":\"w1\",\"ttl_sec\":60},{\"seq\":3,\"task_id\":\"t1\",\"kind\":\"PatchSubmitted\",\"timestamp_epoch\":105,\"worker_id\":\"w1\"},{\"seq\":4,\"task_id\":\"t1\",\"kind\":\"FalsifyFailed\",\"timestamp_epoch\":110}]"
+        assert wire_mesh.run_cli(["market-route", "--task", "t1", "--input", esc_json, "--now", "115"]) == 0u8
+
+        // Domain / JSON errors return 1
+        assert wire_mesh.run_cli(["market-replay", "--input", "{bad"]) == 1u8
+        let bad_trans_json = "[{\"seq\":1,\"task_id\":\"t1\",\"kind\":\"TaskQueued\",\"timestamp_epoch\":100,\"owned_globs\":[\"src/a/**\"]},{\"seq\":2,\"task_id\":\"t1\",\"kind\":\"Merged\",\"timestamp_epoch\":101}]"
+        assert wire_mesh.run_cli(["market-replay", "--input", bad_trans_json]) == 1u8
+        assert wire_mesh.run_cli(["market-route", "--task", "nope", "--input", ready_json.clone()]) == 1u8
+
+        // CLI usage errors return 2
+        assert wire_mesh.run_cli(["market-replay", "--bogus", "--input", ready_json.clone()]) == 2u8
+        assert wire_mesh.run_cli(["market-replay", "--input", ready_json.clone(), "--now"]) == 2u8
+        assert wire_mesh.run_cli(["market-replay", "--input", ready_json.clone(), "--now", "abc"]) == 2u8
+        assert wire_mesh.run_cli(["market-route", "--input", ready_json.clone()]) == 2u8
+        assert wire_mesh.run_cli(["market-route", "--task", "", "--input", ready_json]) == 2u8
+    }
+}

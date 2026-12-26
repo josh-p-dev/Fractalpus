@@ -6,7 +6,7 @@ namespace wire_mesh
 priv const VERSION_STR: str = "fractalpus-wire-mesh 0.1.0 (blood 0.0.23)"
 
 priv fn usage_str() -> str {
-    "usage: fractalpus-wire-mesh <command> [args]\ncommands:\n  fwp3-validate <frame>\n  fwp3-decode <frame>\n  fwp3-encode <op> <repo_id> <topic> <delta_seq> [payload_json]\n  quorum-eval [--min-voters N] [--quorum-ratio F] [--require-diverse-models] [--bft] [--vote id|family|choice|weight ...]  (or JSON on stdin)\n  route --tier <L0..L4> --gear <eco|cruise|high|overdrive> --files <N> --subsystems <N> [--model <slug>] [--allow-system2-fallback] [--shared-contracts] [--risk-high] [--sniper-max-files <N>]\n  ledger-append <path> <organ> <status> <tokens_saved_est> <ms_saved> <timestamp_utc> <detail> [rotate_bytes]\n  ledger-rollup <path>\n  ledger-bench <path> <iterations>\n  version | --version | -V | --help | -h"
+    "usage: fractalpus-wire-mesh <command> [args]\ncommands:\n  fwp3-validate <frame>\n  fwp3-decode <frame>\n  fwp3-encode <op> <repo_id> <topic> <delta_seq> [payload_json]\n  quorum-eval [--min-voters N] [--quorum-ratio F] [--require-diverse-models] [--bft] [--vote id|family|choice|weight ...]  (or JSON on stdin)\n  route --tier <L0..L4> --gear <eco|cruise|high|overdrive> --files <N> --subsystems <N> [--model <slug>] [--allow-system2-fallback] [--shared-contracts] [--risk-high] [--sniper-max-files <N>]\n  ledger-append <path> <organ> <status> <tokens_saved_est> <ms_saved> <timestamp_utc> <detail> [rotate_bytes]\n  ledger-rollup <path>\n  ledger-bench <path> <iterations>\n  market-replay [--input <events_json>] [--now <epoch>] [--reclaim-stale]\n  market-route --task <task_id> [--input <events_json>] [--now <epoch>] [--reclaim-stale]\n  version | --version | -V | --help | -h"
 }
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
@@ -884,6 +884,174 @@ priv fn cmd_ledger_bench(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs
 }
 
 // ---------------------------------------------------------------------------
+// Subcommands: market-replay, market-route
+// ---------------------------------------------------------------------------
+
+priv fn cmd_market_replay(args: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    let has_input: bool = false
+    let input_json: str = ""
+    let now_epoch: i64 = 0i64
+    let reclaim_stale: bool = false
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--input" && i + 1u64 < n {
+            input_json = args[i + 1u64].clone()
+            has_input = true
+            i += 2u64
+        } else if a == "--now" && i + 1u64 < n {
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(args[i + 1u64])?)
+            } catch {
+                std.Malformed => .None,
+                std.Overflow => .None,
+            }
+            let .Some(v) = parsed else {
+                write_err("market-replay: invalid --now value")
+                return 2u8
+            }
+            now_epoch = v
+            i += 2u64
+        } else if a == "--reclaim-stale" {
+            reclaim_stale = true
+            i += 1u64
+        } else {
+            write_err("market-replay: unknown or incomplete argument: ${a}")
+            return 2u8
+        }
+    }
+
+    let raw = if has_input {
+        input_json.trim()
+    } else {
+        read_all_stdin().trim()
+    }
+    if raw.is_empty() {
+        write_err("market-replay: provide --input <json> or JSON on stdin")
+        return 2u8
+    }
+
+    let ev_res = try wire_mesh.market_router.decode_market_events_json(raw)
+    let events = match ev_res {
+        .Ok(evs) => evs,
+        .Err(err) => {
+            write_err("market-replay failed: ${wire_mesh.market_router.market_error_msg(err)}")
+            return 1u8
+        },
+    }
+
+    let snap_res = try wire_mesh.market_router.replay_market_events(events.view_of(), now_epoch)
+    let snapshot = match snap_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            write_err("market-replay failed: ${wire_mesh.market_router.market_error_msg(err)}")
+            return 1u8
+        },
+    }
+
+    let reclaimed: Vec<str> = if reclaim_stale {
+        wire_mesh.market_router.reclaim_stale_leases(mut snapshot, now_epoch)
+    } else {
+        []
+    }
+
+    write_line(wire_mesh.market_router.encode_snapshot_json(snapshot, reclaimed.view_of()))
+    0u8
+}
+
+priv fn cmd_market_route(args: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    let task_id: str = ""
+    let has_input: bool = false
+    let input_json: str = ""
+    let now_epoch: i64 = 0i64
+    let reclaim_stale: bool = false
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--task" && i + 1u64 < n {
+            task_id = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--input" && i + 1u64 < n {
+            input_json = args[i + 1u64].clone()
+            has_input = true
+            i += 2u64
+        } else if a == "--now" && i + 1u64 < n {
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(args[i + 1u64])?)
+            } catch {
+                std.Malformed => .None,
+                std.Overflow => .None,
+            }
+            let .Some(v) = parsed else {
+                write_err("market-route: invalid --now value")
+                return 2u8
+            }
+            now_epoch = v
+            i += 2u64
+        } else if a == "--reclaim-stale" {
+            reclaim_stale = true
+            i += 1u64
+        } else {
+            write_err("market-route: unknown or incomplete argument: ${a}")
+            return 2u8
+        }
+    }
+
+    if task_id.trim().is_empty() {
+        write_err("usage: market-route --task <task_id> [--input <events_json>] [--now <epoch>] [--reclaim-stale]")
+        return 2u8
+    }
+
+    let raw = if has_input {
+        input_json.trim()
+    } else {
+        read_all_stdin().trim()
+    }
+    if raw.is_empty() {
+        write_err("market-route: provide --input <json> or JSON on stdin")
+        return 2u8
+    }
+
+    let ev_res = try wire_mesh.market_router.decode_market_events_json(raw)
+    let events = match ev_res {
+        .Ok(evs) => evs,
+        .Err(err) => {
+            write_err("market-route failed: ${wire_mesh.market_router.market_error_msg(err)}")
+            return 1u8
+        },
+    }
+
+    let snap_res = try wire_mesh.market_router.replay_market_events(events.view_of(), now_epoch)
+    let snapshot = match snap_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            write_err("market-route failed: ${wire_mesh.market_router.market_error_msg(err)}")
+            return 1u8
+        },
+    }
+
+    if reclaim_stale {
+        let _reclaimed = wire_mesh.market_router.reclaim_stale_leases(mut snapshot, now_epoch)
+    }
+
+    let dec_res = try wire_mesh.market_router.route_market_task(snapshot, task_id, now_epoch)
+    match dec_res {
+        .Ok(decision) => {
+            write_line(wire_mesh.market_router.encode_route_decision_json(decision))
+            0u8
+        },
+        .Err(err) => {
+            write_err("market-route failed: ${wire_mesh.market_router.market_error_msg(err)}")
+            1u8
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
 
@@ -915,6 +1083,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.
         cmd_ledger_rollup(args)
     } else if cmd == "ledger-bench" {
         cmd_ledger_bench(args)
+    } else if cmd == "market-replay" {
+        cmd_market_replay(args)
+    } else if cmd == "market-route" {
+        cmd_market_route(args)
     } else {
         write_err("unknown command: ${cmd}")
         2u8

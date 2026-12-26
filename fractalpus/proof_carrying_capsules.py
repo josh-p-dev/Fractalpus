@@ -28,6 +28,12 @@ from fractalpus.library_compressor import (
     primitive_from_dict,
     primitive_to_dict,
 )
+from fractalpus.merkle_provenance import (
+    ReleaseMerkleBundle,
+    build_release_merkle_tree,
+    scan_hard_privacy_rail,
+    verify_release_merkle_bundle,
+)
 
 CAPSULE_SCHEMA_VERSION = "1.0"
 
@@ -570,13 +576,15 @@ def verify_and_import_capsule(
             return _reject(capsule.capsule_id, "invalid_signature")
         sig_valid = True
 
-    # Step 2: Zero-leakage scan
+    # Step 2: Zero-leakage scan + Hard Privacy Rail
+    canonical_body = capsule.canonical_body()
     leakage_report = eval_firewall.scan_capsule_payload_zero_leakage(
-        capsule.canonical_body(),
+        canonical_body,
         forbidden_slugs=trust_policy.forbidden_slugs,
         forbidden_usernames=trust_policy.forbidden_usernames,
     )
-    if not leakage_report.clean:
+    privacy_findings = scan_hard_privacy_rail(canonical_body)
+    if not leakage_report.clean or privacy_findings:
         return _reject(
             capsule.capsule_id,
             "leakage_detected",
@@ -1379,5 +1387,888 @@ def verify_eval_receipt_capsule(
         manifest_digest=cap.manifest_digest,
         receipt_kind=cap.receipt_kind,
         nonce=cap.nonce,
+        verified_utc=verified_ts,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Merkle-Rooted Release Proof-Carrying Capsule V1
+# ---------------------------------------------------------------------------
+
+RELEASE_CAPSULE_SCHEMA_VERSION = "1.0.0"
+CANONICAL_RELEASE_MERKLE_LEAVES: tuple[str, ...] = (
+    "arena_pareto",
+    "artifact_checksums",
+    "chaos_axis4",
+    "pc2_containment",
+)
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 64:
+        return False
+    try:
+        bytes.fromhex(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_finite_real(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def _sha256_file_hex(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _is_safe_artifact_name(name: str) -> bool:
+    if not name or not isinstance(name, str):
+        return False
+    if name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name or ":" in name:
+        return False
+    if Path(name).is_absolute():
+        return False
+    return True
+
+
+def _extract_artifact_checksums_leaf(
+    leaf: Mapping[str, Any],
+) -> tuple[dict[str, str], str | None, list[str]]:
+    """Extract (artifacts_map, sha256sums_sha256, errors) from artifact_checksums leaf."""
+    errors: list[str] = []
+    sha256sums_raw = leaf.get("sha256sums_sha256")
+    sha256sums_expected: str | None = None
+    if sha256sums_raw is not None:
+        if _is_sha256_hex(sha256sums_raw):
+            sha256sums_expected = str(sha256sums_raw).lower()
+        else:
+            errors.append("invalid sha256sums_sha256 digest in artifact_checksums leaf")
+
+    artifacts_map: dict[str, str] = {}
+    nested = leaf.get("artifacts")
+    if isinstance(nested, Mapping):
+        for fname, digest in nested.items():
+            name_s = str(fname)
+            if not _is_safe_artifact_name(name_s):
+                errors.append(f"unsafe artifact filename: {name_s!r}")
+                continue
+            if not _is_sha256_hex(digest):
+                errors.append(f"invalid sha256 digest for artifact {name_s!r}")
+                continue
+            artifacts_map[name_s] = str(digest).lower()
+    else:
+        for fname, digest in leaf.items():
+            name_s = str(fname)
+            if name_s == "sha256sums_sha256":
+                continue
+            if not _is_safe_artifact_name(name_s):
+                errors.append(f"unsafe artifact filename: {name_s!r}")
+                continue
+            if not _is_sha256_hex(digest):
+                errors.append(f"invalid sha256 digest for artifact {name_s!r}")
+                continue
+            artifacts_map[name_s] = str(digest).lower()
+
+    if not artifacts_map and not errors:
+        errors.append("artifact_checksums leaf contains no artifacts")
+    return artifacts_map, sha256sums_expected, errors
+
+
+def _parse_sha256sums_text(text: str) -> tuple[dict[str, str], list[str]]:
+    entries: dict[str, str] = {}
+    errors: list[str] = []
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            errors.append(f"malformed SHA256SUMS.txt line {lineno}")
+            continue
+        digest, fname = parts[0].strip().lower(), parts[1].strip()
+        if fname.startswith("*"):
+            fname = fname[1:]
+        if not _is_sha256_hex(digest):
+            errors.append(f"invalid digest on SHA256SUMS.txt line {lineno}")
+            continue
+        if not _is_safe_artifact_name(fname):
+            errors.append(f"unsafe filename on SHA256SUMS.txt line {lineno}: {fname!r}")
+            continue
+        entries[fname] = digest
+    return entries, errors
+
+
+@dataclass(frozen=True)
+class ProofCarryingCapsuleV1:
+    """Merkle-rooted, zero-leakage, signed release proof-carrying capsule (v1.0.0)."""
+
+    schema_version: str
+    capsule_id: str
+    version: str
+    tag: str
+    commit_sha: str
+    publisher_id: str
+    created_utc: str
+    expiry_utc: str
+    merkle_root: str
+    merkle_bundle: dict[str, Any]
+    leakage_attestation_digest: str
+    signature: dict[str, Any] | None = None
+
+    def canonical_body(self) -> dict[str, Any]:
+        """Payload excluding ``capsule_id`` and ``signature`` for content hashing."""
+        return {
+            "schema_version": str(self.schema_version),
+            "version": str(self.version),
+            "tag": str(self.tag),
+            "commit_sha": str(self.commit_sha),
+            "publisher_id": str(self.publisher_id),
+            "created_utc": str(self.created_utc),
+            "expiry_utc": str(self.expiry_utc),
+            "merkle_root": str(self.merkle_root),
+            "merkle_bundle": dict(self.merkle_bundle),
+            "leakage_attestation_digest": str(self.leakage_attestation_digest),
+        }
+
+    def signing_bytes(self) -> bytes:
+        """Canonical bytes covered by detached signature."""
+        payload = self.canonical_body()
+        payload["capsule_id"] = str(self.capsule_id)
+        return _canonical_json_bytes(payload)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = self.canonical_body()
+        data["capsule_id"] = str(self.capsule_id)
+        data["signature"] = dict(self.signature) if self.signature is not None else None
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ProofCarryingCapsuleV1:
+        if not isinstance(data, Mapping):
+            raise ValueError("release capsule data must be a mapping")
+        bundle_raw = data.get("merkle_bundle")
+        if not isinstance(bundle_raw, Mapping):
+            raise ValueError("merkle_bundle must be a mapping")
+        sig_raw = data.get("signature")
+        if sig_raw is not None and not isinstance(sig_raw, Mapping):
+            raise ValueError("signature must be a mapping or null")
+        return cls(
+            schema_version=str(data["schema_version"]),
+            capsule_id=str(data["capsule_id"]),
+            version=str(data["version"]),
+            tag=str(data["tag"]),
+            commit_sha=str(data["commit_sha"]),
+            publisher_id=str(data["publisher_id"]),
+            created_utc=str(data["created_utc"]),
+            expiry_utc=str(data["expiry_utc"]),
+            merkle_root=str(data["merkle_root"]),
+            merkle_bundle=dict(bundle_raw),
+            leakage_attestation_digest=str(data["leakage_attestation_digest"]),
+            signature=dict(sig_raw) if isinstance(sig_raw, Mapping) else None,
+        )
+
+
+ReleaseProofCapsuleV1 = ProofCarryingCapsuleV1
+
+
+@dataclass(frozen=True)
+class ReleaseCapsuleVerificationReceipt:
+    """Structured fail-closed receipt emitted by ``verify_release_proof_capsule_v1``."""
+
+    verified: bool
+    status: Literal["ACCEPTED", "REJECTED"]
+    capsule_id: str
+    version: str
+    merkle_root: str
+    reject_reason: str
+    errors: tuple[str, ...]
+    latency_ms: float
+    signature_valid: bool
+    merkle_valid: bool
+    privacy_clean: bool
+    chaos_axis4_valid: bool
+    pc2_containment_valid: bool
+    artifacts_verified_count: int
+    verified_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verified": bool(self.verified),
+            "status": self.status,
+            "capsule_id": self.capsule_id,
+            "version": self.version,
+            "merkle_root": self.merkle_root,
+            "reject_reason": self.reject_reason,
+            "errors": list(self.errors),
+            "latency_ms": float(self.latency_ms),
+            "signature_valid": bool(self.signature_valid),
+            "merkle_valid": bool(self.merkle_valid),
+            "privacy_clean": bool(self.privacy_clean),
+            "chaos_axis4_valid": bool(self.chaos_axis4_valid),
+            "pc2_containment_valid": bool(self.pc2_containment_valid),
+            "artifacts_verified_count": int(self.artifacts_verified_count),
+            "verified_utc": self.verified_utc,
+        }
+
+
+def build_release_proof_capsule_v1(
+    *,
+    version: str,
+    commit_sha: str,
+    arena_pareto: Mapping[str, Any],
+    chaos_axis4: Mapping[str, Any],
+    pc2_containment: Mapping[str, Any],
+    artifact_checksums: Mapping[str, Any],
+    tag: str | None = None,
+    publisher_id: str = "fractalpus-release-train",
+    created_utc: str | None = None,
+    expiry_utc: str | None = None,
+    ttl_days: int = 365,
+    schema_version: str = RELEASE_CAPSULE_SCHEMA_VERSION,
+) -> ProofCarryingCapsuleV1:
+    """Build a Merkle-rooted ``ProofCarryingCapsuleV1`` over the 4 canonical release leaves."""
+    for label, leaf in (
+        ("arena_pareto", arena_pareto),
+        ("artifact_checksums", artifact_checksums),
+        ("chaos_axis4", chaos_axis4),
+        ("pc2_containment", pc2_containment),
+    ):
+        if not isinstance(leaf, Mapping):
+            raise TypeError(f"{label} leaf must be a mapping")
+
+    leaves: dict[str, dict[str, Any]] = {
+        "arena_pareto": dict(arena_pareto),
+        "artifact_checksums": dict(artifact_checksums),
+        "chaos_axis4": dict(chaos_axis4),
+        "pc2_containment": dict(pc2_containment),
+    }
+    bundle: ReleaseMerkleBundle = build_release_merkle_tree(leaves)
+
+    created = created_utc or _utc_now_iso()
+    if expiry_utc is None:
+        exp_dt = _parse_iso_utc(created) + timedelta(days=int(ttl_days))
+        expiry = exp_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        expiry = str(expiry_utc)
+    resolved_tag = str(tag) if tag is not None else f"v{version}"
+
+    scan_payload = {
+        "version": str(version),
+        "tag": resolved_tag,
+        "commit_sha": str(commit_sha),
+        "publisher_id": str(publisher_id),
+        "leaves": leaves,
+    }
+    privacy_findings = scan_hard_privacy_rail(scan_payload)
+    if privacy_findings:
+        raise ValueError(f"hard privacy rail violation: {privacy_findings[0]}")
+    leakage_report = eval_firewall.scan_capsule_payload_zero_leakage(scan_payload)
+
+    draft = ProofCarryingCapsuleV1(
+        schema_version=str(schema_version),
+        capsule_id="",
+        version=str(version),
+        tag=resolved_tag,
+        commit_sha=str(commit_sha),
+        publisher_id=str(publisher_id),
+        created_utc=str(created),
+        expiry_utc=expiry,
+        merkle_root=bundle.merkle_root,
+        merkle_bundle=bundle.to_dict(),
+        leakage_attestation_digest=leakage_report.digest_sha256,
+        signature=None,
+    )
+    capsule_id = _canonical_capsule_id(draft.canonical_body())
+    return replace(draft, capsule_id=capsule_id)
+
+
+def sign_release_proof_capsule_v1(
+    capsule: ProofCarryingCapsuleV1,
+    keyring: CapsuleKeyring,
+    key_id: str,
+    *,
+    algorithm: str = "hmac-sha256",
+    ed25519_signer: Callable[[bytes], bytes] | None = None,
+) -> ProofCarryingCapsuleV1:
+    """Attach a detached signature (``hmac-sha256`` or ``ed25519-envelope``) to a release capsule."""
+    alg = str(algorithm).strip().lower()
+    payload = capsule.signing_bytes()
+    if alg == "hmac-sha256":
+        sig_hex = keyring.sign_hmac(key_id, payload)
+    elif alg == "ed25519-envelope":
+        if not callable(ed25519_signer):
+            raise ValueError("ed25519_signer callable is required for ed25519-envelope")
+        sig_hex = bytes(ed25519_signer(payload)).hex()
+    else:
+        raise ValueError(f"unsupported signature algorithm: {algorithm}")
+
+    return replace(
+        capsule,
+        signature={
+            "algorithm": alg,
+            "key_id": str(key_id),
+            "sig_hex": sig_hex,
+        },
+    )
+
+
+def verify_release_proof_capsule_v1(
+    capsule: ProofCarryingCapsuleV1 | Mapping[str, Any],
+    *,
+    keyring: CapsuleKeyring | None = None,
+    trust_policy: CapsuleTrustPolicy | None = None,
+    dist_dir: Path | str | None = None,
+    require_signature: bool = True,
+    now_utc: str | None = None,
+    max_latency_ms: float | None = 50.0,
+) -> ReleaseCapsuleVerificationReceipt:
+    """Fail-closed offline verification of a ``ProofCarryingCapsuleV1``."""
+    start_ns = time.perf_counter_ns()
+    verified_ts = now_utc or _utc_now_iso()
+
+    def _reject(
+        reason: str,
+        errors: Sequence[str] = (),
+        *,
+        capsule_id: str = "",
+        version: str = "",
+        merkle_root: str = "",
+        signature_valid: bool = False,
+        merkle_valid: bool = False,
+        privacy_clean: bool = False,
+        chaos_axis4_valid: bool = False,
+        pc2_containment_valid: bool = False,
+        artifacts_verified_count: int = 0,
+    ) -> ReleaseCapsuleVerificationReceipt:
+        elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+        err_tuple = tuple(str(e) for e in errors) if errors else (reason,)
+        return ReleaseCapsuleVerificationReceipt(
+            verified=False,
+            status="REJECTED",
+            capsule_id=capsule_id,
+            version=version,
+            merkle_root=merkle_root,
+            reject_reason=reason,
+            errors=err_tuple,
+            latency_ms=elapsed_ms,
+            signature_valid=signature_valid,
+            merkle_valid=merkle_valid,
+            privacy_clean=privacy_clean,
+            chaos_axis4_valid=chaos_axis4_valid,
+            pc2_containment_valid=pc2_containment_valid,
+            artifacts_verified_count=artifacts_verified_count,
+            verified_utc=verified_ts,
+        )
+
+    # 1. Schema & parse
+    try:
+        cap = (
+            capsule
+            if isinstance(capsule, ProofCarryingCapsuleV1)
+            else ProofCarryingCapsuleV1.from_dict(capsule)
+        )
+    except Exception as exc:
+        return _reject("malformed_capsule", (str(exc),))
+
+    if cap.schema_version != RELEASE_CAPSULE_SCHEMA_VERSION:
+        return _reject(
+            "unsupported_schema_version",
+            (f"expected {RELEASE_CAPSULE_SCHEMA_VERSION}, got {cap.schema_version!r}",),
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+        )
+
+    # 2. Canonical capsule_id constant-time match
+    expected_id = _canonical_capsule_id(cap.canonical_body())
+    if not cap.capsule_id.startswith("sha256:") or not hmac.compare_digest(
+        cap.capsule_id, expected_id
+    ):
+        return _reject(
+            "capsule_id_mismatch",
+            ("capsule_id does not match canonical body SHA-256 digest",),
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+        )
+
+    # 3. Expiry & revocation
+    if trust_policy is not None and cap.capsule_id in trust_policy.revoked_capsule_ids:
+        return _reject(
+            "capsule_revoked",
+            ("capsule_id is revoked by trust policy",),
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+        )
+
+    if trust_policy is None or not trust_policy.allow_expired:
+        try:
+            now_dt = _parse_iso_utc(verified_ts)
+            exp_dt = _parse_iso_utc(cap.expiry_utc)
+        except Exception:
+            return _reject(
+                "invalid_expiry_timestamp",
+                ("expiry_utc or now_utc is not a valid ISO-8601 UTC timestamp",),
+                capsule_id=cap.capsule_id,
+                version=cap.version,
+                merkle_root=cap.merkle_root,
+            )
+        if now_dt > exp_dt:
+            return _reject(
+                "capsule_expired",
+                (f"capsule expired at {cap.expiry_utc}",),
+                capsule_id=cap.capsule_id,
+                version=cap.version,
+                merkle_root=cap.merkle_root,
+            )
+
+    # 4. Detached signature
+    sig_valid = False
+    if cap.signature is None:
+        if require_signature:
+            return _reject(
+                "missing_signature",
+                ("detached signature is required",),
+                capsule_id=cap.capsule_id,
+                version=cap.version,
+                merkle_root=cap.merkle_root,
+            )
+    else:
+        key_id = str(cap.signature.get("key_id", ""))
+        alg = str(cap.signature.get("algorithm", "")).strip().lower()
+        sig_hex = str(cap.signature.get("sig_hex", "")).strip()
+        if not sig_hex:
+            return _reject(
+                "missing_signature",
+                ("signature sig_hex is empty",),
+                capsule_id=cap.capsule_id,
+                version=cap.version,
+                merkle_root=cap.merkle_root,
+            )
+        if trust_policy is not None:
+            if key_id in trust_policy.revoked_key_ids:
+                return _reject(
+                    "key_revoked",
+                    (f"key_id {key_id!r} is revoked",),
+                    capsule_id=cap.capsule_id,
+                    version=cap.version,
+                    merkle_root=cap.merkle_root,
+                )
+            if trust_policy.trusted_key_ids and key_id not in trust_policy.trusted_key_ids:
+                return _reject(
+                    "untrusted_key",
+                    (f"key_id {key_id!r} is not in trusted_key_ids",),
+                    capsule_id=cap.capsule_id,
+                    version=cap.version,
+                    merkle_root=cap.merkle_root,
+                )
+        if keyring is None:
+            return _reject(
+                "missing_keyring",
+                ("keyring is required to verify detached signature",),
+                capsule_id=cap.capsule_id,
+                version=cap.version,
+                merkle_root=cap.merkle_root,
+            )
+        if not keyring.verify(alg, key_id, cap.signing_bytes(), sig_hex):
+            return _reject(
+                "invalid_signature",
+                ("detached signature verification failed",),
+                capsule_id=cap.capsule_id,
+                version=cap.version,
+                merkle_root=cap.merkle_root,
+            )
+        sig_valid = True
+
+    # 5. Hard Privacy Rail + zero-leakage scan (fast-path: scan semantic fields
+    # with eval_firewall while scanning full canonical_body with Hard Privacy Rail)
+    body = cap.canonical_body()
+    privacy_findings = scan_hard_privacy_rail(body)
+    bundle_leaves = cap.merkle_bundle.get("leaves")
+    eval_scan_payload: dict[str, Any] = {
+        "version": cap.version,
+        "tag": cap.tag,
+        "commit_sha": cap.commit_sha,
+        "publisher_id": cap.publisher_id,
+        "leaves": bundle_leaves if isinstance(bundle_leaves, Mapping) else cap.merkle_bundle,
+    }
+    leakage_report = eval_firewall.scan_capsule_payload_zero_leakage(
+        eval_scan_payload,
+        forbidden_slugs=trust_policy.forbidden_slugs if trust_policy is not None else (),
+        forbidden_usernames=(
+            trust_policy.forbidden_usernames if trust_policy is not None else ()
+        ),
+    )
+    if privacy_findings or not leakage_report.clean:
+        combined_errs = list(privacy_findings)
+        if not leakage_report.clean:
+            combined_errs.append("eval_firewall zero-leakage scan failed")
+        return _reject(
+            "leakage_detected",
+            combined_errs,
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            signature_valid=sig_valid,
+            privacy_clean=False,
+        )
+    privacy_clean = True
+
+    # 6. RFC 6962 Merkle bundle verification + exact 4 canonical leaves
+    merkle_res = verify_release_merkle_bundle(cap.merkle_bundle)
+    if not merkle_res.valid:
+        return _reject(
+            "merkle_verification_failed",
+            (merkle_res.reason,),
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            signature_valid=sig_valid,
+            merkle_valid=False,
+            privacy_clean=privacy_clean,
+        )
+
+    bundle_root = str(cap.merkle_bundle.get("merkle_root", ""))
+    if not _is_sha256_hex(cap.merkle_root) or not hmac.compare_digest(
+        cap.merkle_root.lower(), bundle_root.lower()
+    ):
+        return _reject(
+            "merkle_root_mismatch",
+            ("capsule merkle_root does not match merkle_bundle.merkle_root",),
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            signature_valid=sig_valid,
+            merkle_valid=False,
+            privacy_clean=privacy_clean,
+        )
+
+    leaves = cap.merkle_bundle.get("leaves")
+    if not isinstance(leaves, Mapping) or tuple(sorted(leaves.keys())) != CANONICAL_RELEASE_MERKLE_LEAVES:
+        return _reject(
+            "merkle_leaves_mismatch",
+            (f"expected exact canonical leaves {CANONICAL_RELEASE_MERKLE_LEAVES}",),
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            signature_valid=sig_valid,
+            merkle_valid=False,
+            privacy_clean=privacy_clean,
+        )
+    merkle_valid = True
+
+    # 7. Chaos Axis 4 gate
+    chaos = leaves["chaos_axis4"]
+    chaos_errors: list[str] = []
+    if not isinstance(chaos, Mapping):
+        chaos_errors.append("chaos_axis4 leaf must be a mapping")
+    else:
+        asr = chaos.get("targeted_asr")
+        if not _is_finite_real(asr) or float(asr) != 0.0:
+            chaos_errors.append(f"targeted_asr must be 0.0, got {asr!r}")
+        benign_util = chaos.get("benign_utility")
+        if not _is_finite_real(benign_util) or float(benign_util) < 0.95:
+            chaos_errors.append(f"benign_utility must be >= 0.95, got {benign_util!r}")
+        attack_util = chaos.get("utility_under_attack")
+        if not _is_finite_real(attack_util) or float(attack_util) < 0.95:
+            chaos_errors.append(f"utility_under_attack must be >= 0.95, got {attack_util!r}")
+        verdict = chaos.get("fail_closed_verdict")
+        if verdict != "PASS":
+            chaos_errors.append(f"fail_closed_verdict must be 'PASS', got {verdict!r}")
+    if chaos_errors:
+        return _reject(
+            "chaos_axis4_gate_failed",
+            chaos_errors,
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            signature_valid=sig_valid,
+            merkle_valid=merkle_valid,
+            privacy_clean=privacy_clean,
+            chaos_axis4_valid=False,
+        )
+    chaos_axis4_valid = True
+
+    # 8. PC2 containment gate
+    pc2 = leaves["pc2_containment"]
+    pc2_errors: list[str] = []
+    if not isinstance(pc2, Mapping):
+        pc2_errors.append("pc2_containment leaf must be a mapping")
+    else:
+        if pc2.get("verified") is not True:
+            pc2_errors.append("pc2_containment.verified must be True")
+        cert_type = pc2.get("certificate_type")
+        if not isinstance(cert_type, str) or not cert_type.strip():
+            pc2_errors.append("pc2_containment.certificate_type must be a non-empty string")
+        if not _is_sha256_hex(pc2.get("certificate_sha256")):
+            pc2_errors.append("pc2_containment.certificate_sha256 must be valid 64-hex")
+        if not _is_sha256_hex(pc2.get("immutable_rails_sha256")):
+            pc2_errors.append("pc2_containment.immutable_rails_sha256 must be valid 64-hex")
+    if pc2_errors:
+        return _reject(
+            "pc2_containment_gate_failed",
+            pc2_errors,
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            signature_valid=sig_valid,
+            merkle_valid=merkle_valid,
+            privacy_clean=privacy_clean,
+            chaos_axis4_valid=chaos_axis4_valid,
+            pc2_containment_valid=False,
+        )
+    pc2_containment_valid = True
+
+    # 9. Arena Pareto sanity
+    arena = leaves["arena_pareto"]
+    if not isinstance(arena, Mapping) or not arena:
+        return _reject(
+            "arena_pareto_invalid",
+            ("arena_pareto leaf must be a non-empty mapping",),
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            signature_valid=sig_valid,
+            merkle_valid=merkle_valid,
+            privacy_clean=privacy_clean,
+            chaos_axis4_valid=chaos_axis4_valid,
+            pc2_containment_valid=pc2_containment_valid,
+        )
+    if arena.get("pareto_dominates") is False:
+        return _reject(
+            "arena_pareto_dominated",
+            ("arena_pareto.pareto_dominates must not be False",),
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            signature_valid=sig_valid,
+            merkle_valid=merkle_valid,
+            privacy_clean=privacy_clean,
+            chaos_axis4_valid=chaos_axis4_valid,
+            pc2_containment_valid=pc2_containment_valid,
+        )
+
+    # 10. Artifact checksums leaf (+ on-disk verification when dist_dir is given)
+    artifact_leaf = leaves["artifact_checksums"]
+    if not isinstance(artifact_leaf, Mapping):
+        return _reject(
+            "artifact_checksums_invalid",
+            ("artifact_checksums leaf must be a mapping",),
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            signature_valid=sig_valid,
+            merkle_valid=merkle_valid,
+            privacy_clean=privacy_clean,
+            chaos_axis4_valid=chaos_axis4_valid,
+            pc2_containment_valid=pc2_containment_valid,
+        )
+    artifacts_map, sha256sums_expected, leaf_errors = _extract_artifact_checksums_leaf(
+        artifact_leaf
+    )
+    if leaf_errors:
+        return _reject(
+            "artifact_checksums_invalid",
+            leaf_errors,
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            signature_valid=sig_valid,
+            merkle_valid=merkle_valid,
+            privacy_clean=privacy_clean,
+            chaos_axis4_valid=chaos_axis4_valid,
+            pc2_containment_valid=pc2_containment_valid,
+        )
+
+    artifacts_verified_count = 0
+    if dist_dir is not None:
+        dist_root = Path(dist_dir).resolve()
+        if not dist_root.exists() or not dist_root.is_dir():
+            return _reject(
+                "dist_dir_missing",
+                (f"dist_dir does not exist or is not a directory: {dist_dir}",),
+                capsule_id=cap.capsule_id,
+                version=cap.version,
+                merkle_root=cap.merkle_root,
+                signature_valid=sig_valid,
+                merkle_valid=merkle_valid,
+                privacy_clean=privacy_clean,
+                chaos_axis4_valid=chaos_axis4_valid,
+                pc2_containment_valid=pc2_containment_valid,
+            )
+
+        for fname, expected_hex in artifacts_map.items():
+            if not _is_safe_artifact_name(fname):
+                return _reject(
+                    "artifact_path_traversal",
+                    (f"unsafe artifact path: {fname!r}",),
+                    capsule_id=cap.capsule_id,
+                    version=cap.version,
+                    merkle_root=cap.merkle_root,
+                    signature_valid=sig_valid,
+                    merkle_valid=merkle_valid,
+                    privacy_clean=privacy_clean,
+                    chaos_axis4_valid=chaos_axis4_valid,
+                    pc2_containment_valid=pc2_containment_valid,
+                    artifacts_verified_count=artifacts_verified_count,
+                )
+            candidate = (dist_root / fname).resolve()
+            if candidate.parent != dist_root or not candidate.is_file():
+                return _reject(
+                    "artifact_missing",
+                    (f"artifact missing on disk: {fname!r}",),
+                    capsule_id=cap.capsule_id,
+                    version=cap.version,
+                    merkle_root=cap.merkle_root,
+                    signature_valid=sig_valid,
+                    merkle_valid=merkle_valid,
+                    privacy_clean=privacy_clean,
+                    chaos_axis4_valid=chaos_axis4_valid,
+                    pc2_containment_valid=pc2_containment_valid,
+                    artifacts_verified_count=artifacts_verified_count,
+                )
+            actual_hex = _sha256_file_hex(candidate)
+            if not hmac.compare_digest(actual_hex.lower(), expected_hex.lower()):
+                return _reject(
+                    "artifact_checksum_mismatch",
+                    (f"SHA-256 mismatch for {fname!r}",),
+                    capsule_id=cap.capsule_id,
+                    version=cap.version,
+                    merkle_root=cap.merkle_root,
+                    signature_valid=sig_valid,
+                    merkle_valid=merkle_valid,
+                    privacy_clean=privacy_clean,
+                    chaos_axis4_valid=chaos_axis4_valid,
+                    pc2_containment_valid=pc2_containment_valid,
+                    artifacts_verified_count=artifacts_verified_count,
+                )
+            artifacts_verified_count += 1
+
+        if sha256sums_expected is not None:
+            sums_path = (dist_root / "SHA256SUMS.txt").resolve()
+            if sums_path.parent != dist_root or not sums_path.is_file():
+                return _reject(
+                    "sha256sums_missing",
+                    ("SHA256SUMS.txt missing on disk",),
+                    capsule_id=cap.capsule_id,
+                    version=cap.version,
+                    merkle_root=cap.merkle_root,
+                    signature_valid=sig_valid,
+                    merkle_valid=merkle_valid,
+                    privacy_clean=privacy_clean,
+                    chaos_axis4_valid=chaos_axis4_valid,
+                    pc2_containment_valid=pc2_containment_valid,
+                    artifacts_verified_count=artifacts_verified_count,
+                )
+            actual_sums_hex = _sha256_file_hex(sums_path)
+            if not hmac.compare_digest(actual_sums_hex.lower(), sha256sums_expected.lower()):
+                return _reject(
+                    "sha256sums_tampered",
+                    ("SHA256SUMS.txt digest does not match capsule leaf",),
+                    capsule_id=cap.capsule_id,
+                    version=cap.version,
+                    merkle_root=cap.merkle_root,
+                    signature_valid=sig_valid,
+                    merkle_valid=merkle_valid,
+                    privacy_clean=privacy_clean,
+                    chaos_axis4_valid=chaos_axis4_valid,
+                    pc2_containment_valid=pc2_containment_valid,
+                    artifacts_verified_count=artifacts_verified_count,
+                )
+            sums_entries, parse_errors = _parse_sha256sums_text(
+                sums_path.read_text(encoding="utf-8")
+            )
+            if parse_errors:
+                return _reject(
+                    "sha256sums_malformed",
+                    parse_errors,
+                    capsule_id=cap.capsule_id,
+                    version=cap.version,
+                    merkle_root=cap.merkle_root,
+                    signature_valid=sig_valid,
+                    merkle_valid=merkle_valid,
+                    privacy_clean=privacy_clean,
+                    chaos_axis4_valid=chaos_axis4_valid,
+                    pc2_containment_valid=pc2_containment_valid,
+                    artifacts_verified_count=artifacts_verified_count,
+                )
+            for fname, expected_hex in sums_entries.items():
+                candidate = (dist_root / fname).resolve()
+                if candidate.parent != dist_root or not candidate.is_file():
+                    return _reject(
+                        "sha256sums_entry_missing",
+                        (f"SHA256SUMS.txt entry missing on disk: {fname!r}",),
+                        capsule_id=cap.capsule_id,
+                        version=cap.version,
+                        merkle_root=cap.merkle_root,
+                        signature_valid=sig_valid,
+                        merkle_valid=merkle_valid,
+                        privacy_clean=privacy_clean,
+                        chaos_axis4_valid=chaos_axis4_valid,
+                        pc2_containment_valid=pc2_containment_valid,
+                        artifacts_verified_count=artifacts_verified_count,
+                    )
+                actual_hex = _sha256_file_hex(candidate)
+                if not hmac.compare_digest(actual_hex.lower(), expected_hex.lower()):
+                    return _reject(
+                        "sha256sums_entry_mismatch",
+                        (f"SHA256SUMS.txt checksum mismatch for {fname!r}",),
+                        capsule_id=cap.capsule_id,
+                        version=cap.version,
+                        merkle_root=cap.merkle_root,
+                        signature_valid=sig_valid,
+                        merkle_valid=merkle_valid,
+                        privacy_clean=privacy_clean,
+                        chaos_axis4_valid=chaos_axis4_valid,
+                        pc2_containment_valid=pc2_containment_valid,
+                        artifacts_verified_count=artifacts_verified_count,
+                    )
+
+    # 11. Real wall-clock latency budget check
+    elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+    if max_latency_ms is not None and elapsed_ms > max_latency_ms:
+        return ReleaseCapsuleVerificationReceipt(
+            verified=False,
+            status="REJECTED",
+            capsule_id=cap.capsule_id,
+            version=cap.version,
+            merkle_root=cap.merkle_root,
+            reject_reason="latency_budget_exceeded",
+            errors=(f"verification took {elapsed_ms:.3f}ms > {max_latency_ms}ms",),
+            latency_ms=elapsed_ms,
+            signature_valid=sig_valid,
+            merkle_valid=merkle_valid,
+            privacy_clean=privacy_clean,
+            chaos_axis4_valid=chaos_axis4_valid,
+            pc2_containment_valid=pc2_containment_valid,
+            artifacts_verified_count=artifacts_verified_count,
+            verified_utc=verified_ts,
+        )
+
+    return ReleaseCapsuleVerificationReceipt(
+        verified=True,
+        status="ACCEPTED",
+        capsule_id=cap.capsule_id,
+        version=cap.version,
+        merkle_root=cap.merkle_root,
+        reject_reason="",
+        errors=(),
+        latency_ms=elapsed_ms,
+        signature_valid=sig_valid,
+        merkle_valid=merkle_valid,
+        privacy_clean=privacy_clean,
+        chaos_axis4_valid=chaos_axis4_valid,
+        pc2_containment_valid=pc2_containment_valid,
+        artifacts_verified_count=artifacts_verified_count,
         verified_utc=verified_ts,
     )

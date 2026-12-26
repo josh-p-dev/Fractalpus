@@ -464,6 +464,51 @@ priv fn read_u64_field(map: std.SecureMap<str, std.json.Value>, key: str) -> Opt
     }
 }
 
+priv fn has_field(map: std.SecureMap<str, std.json.Value>, key: str) -> bool {
+    map.get_view_str(key) is .Some(_)
+}
+
+priv fn read_timestamp_str_field(map: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    match map.get_view_str(key) {
+        .Some(v) => match v {
+            .Str { value } => {
+                let t = value.trim()
+                if t.is_empty() { .None } else { .Some(t) }
+            },
+            .Number { value } => {
+                let t = value.text.trim()
+                if t.is_empty() { .None } else { .Some(t) }
+            },
+            .Null | .Bool { .. } | .List { .. } | .Object { .. } => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn push_unique_nonempty(mut out: Vec<str>, items: Vec<str>) {
+    for item in items {
+        let t = item.trim()
+        if !t.is_empty() && !vec_contains_str(out, t) {
+            out.push(move t)
+        }
+    }
+}
+
+priv fn join_str_vec(parts: Vec<str>, sep: str) -> str {
+    if parts.is_empty() {
+        return ""
+    }
+    let buf = std.bytes.Bytes.new()
+    let n = parts.len()
+    for i in 0u64..n {
+        if i > 0u64 {
+            buf.push_str(sep)
+        }
+        buf.push_str(parts[i])
+    }
+    buf.to_str() ?? ""
+}
+
 /// Decodes an untrusted JSON object via `std.SecureMap` and normalizes it into a `BiTemporalRecord`.
 pub fn normalize_json_record(raw_json: str) -> BiTemporalRecord needs { std.sys.Random } fails { MemoryError } {
     let trimmed: str = raw_json.trim()
@@ -482,35 +527,99 @@ pub fn normalize_json_record(raw_json: str) -> BiTemporalRecord needs { std.sys.
     }
 
     let record_id: str = read_nonempty_str_field(map, "record_id")
+        ?? read_nonempty_str_field(map, "claim_id")
+        ?? read_nonempty_str_field(map, "scar_id")
+        ?? read_nonempty_str_field(map, "pheromone_id")
         ?? read_nonempty_str_field(map, "id")
         ?? ""
-    let kind: str = read_nonempty_str_field(map, "kind")
-        ?? read_nonempty_str_field(map, "type")
-        ?? "episode"
+    let kind: str = match read_nonempty_str_field(map, "kind") {
+        .Some(k) => k,
+        .None => match read_nonempty_str_field(map, "type") {
+            .Some(k) => k,
+            .None => if has_field(map, "pheromone_id") {
+                "pheromone"
+            } else if has_field(map, "signature") && has_field(map, "e_value") {
+                "causal_scar"
+            } else if has_field(map, "antibody_advice") || has_field(map, "falsifying_receipt_sha256") {
+                "harvested_scar"
+            } else if has_field(map, "claim_id") || has_field(map, "source_url") {
+                "pyramid_claim"
+            } else {
+                "record"
+            },
+        },
+    }
     let capsule_kind: str = match read_nonempty_str_field(map, "capsule_kind") {
         .Some(ck) => ck,
         .None => map_capsule_kind(kind),
     }
-    let summary: str = read_nonempty_str_field(map, "summary")
-        ?? read_nonempty_str_field(map, "content")
-        ?? read_nonempty_str_field(map, "text")
-        ?? ""
-    let t_valid: str = read_nonempty_str_field(map, "t_valid")
-        ?? read_nonempty_str_field(map, "valid_from")
-        ?? ""
-    let t_invalid: Option<str> = match read_nonempty_str_field(map, "t_invalid") {
-        .Some(v) => .Some(v),
-        .None => read_nonempty_str_field(map, "valid_to"),
+
+    let summary_parts: Vec<str> = []
+    if read_nonempty_str_field(map, "title") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() && !vec_contains_str(summary_parts, t) { summary_parts.push(move t) }
     }
-    let t_tx_ingested: str = read_nonempty_str_field(map, "t_tx_ingested")
-        ?? read_nonempty_str_field(map, "ingested_at")
+    if read_nonempty_str_field(map, "summary") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() && !vec_contains_str(summary_parts, t) { summary_parts.push(move t) }
+    }
+    if read_nonempty_str_field(map, "symptom") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() && !vec_contains_str(summary_parts, t) { summary_parts.push(move t) }
+    }
+    if read_nonempty_str_field(map, "antibody_advice") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() && !vec_contains_str(summary_parts, t) { summary_parts.push(move t) }
+    }
+    if read_nonempty_str_field(map, "do_instead") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() && !vec_contains_str(summary_parts, t) { summary_parts.push(move t) }
+    }
+    let summary: str = if !summary_parts.is_empty() {
+        join_str_vec(summary_parts, " | ")
+    } else {
+        read_nonempty_str_field(map, "content")
+            ?? read_nonempty_str_field(map, "text")
+            ?? record_id.clone()
+    }
+
+    let t_valid: str = read_timestamp_str_field(map, "t_valid")
+        ?? read_timestamp_str_field(map, "valid_from")
+        ?? read_timestamp_str_field(map, "valid_at")
+        ?? read_timestamp_str_field(map, "created_utc")
+        ?? read_timestamp_str_field(map, "created_at")
+        ?? ""
+    let t_invalid: Option<str> = match read_timestamp_str_field(map, "t_invalid") {
+        .Some(v) => .Some(v),
+        .None => match read_timestamp_str_field(map, "invalid_at") {
+            .Some(v) => .Some(v),
+            .None => read_timestamp_str_field(map, "valid_to"),
+        },
+    }
+    let t_tx_ingested: str = read_timestamp_str_field(map, "t_tx_ingested")
+        ?? read_timestamp_str_field(map, "recorded_at")
+        ?? read_timestamp_str_field(map, "ingested_at")
+        ?? read_timestamp_str_field(map, "created_utc")
         ?? t_valid.clone()
     let superseded_by: Option<str> = read_nonempty_str_field(map, "superseded_by")
 
-    let parent_record_ids: Vec<str> = {
-        let p1 = read_str_vec_field(map, "parent_record_ids")
-        if !p1.is_empty() { p1 } else { read_str_vec_field(map, "parents") }
+    let parent_record_ids: Vec<str> = []
+    push_unique_nonempty(mut parent_record_ids, read_str_vec_field(map, "parent_record_ids"))
+    push_unique_nonempty(mut parent_record_ids, read_str_vec_field(map, "parents"))
+    push_unique_nonempty(mut parent_record_ids, read_str_vec_field(map, "caused_by"))
+    if read_nonempty_str_field(map, "parent_scar_id") is .Some(ps) {
+        let t = ps.trim()
+        if !t.is_empty() && !vec_contains_str(parent_record_ids, t) {
+            parent_record_ids.push(move t)
+        }
     }
+
+    let tags: Vec<str> = []
+    push_unique_nonempty(mut tags, read_str_vec_field(map, "tags"))
+    push_unique_nonempty(mut tags, read_str_vec_field(map, "scope_tags"))
+    push_unique_nonempty(mut tags, read_str_vec_field(map, "globs"))
+    push_unique_nonempty(mut tags, read_str_vec_field(map, "owned_globs"))
+
     let raw_entities: Vec<str> = read_str_vec_field(map, "entities")
     if read_nonempty_str_field(map, "source_url") is .Some(v) { raw_entities.push(move v) }
     if read_nonempty_str_field(map, "signature") is .Some(v) { raw_entities.push(move v) }
@@ -518,8 +627,10 @@ pub fn normalize_json_record(raw_json: str) -> BiTemporalRecord needs { std.sys.
     if read_nonempty_str_field(map, "command") is .Some(v) { raw_entities.push(move v) }
     if read_nonempty_str_field(map, "episode_id") is .Some(v) { raw_entities.push(move v) }
     if read_nonempty_str_field(map, "scope") is .Some(v) { raw_entities.push(move v) }
+    for tg in tags {
+        raw_entities.push(tg.clone())
+    }
     let entities: Vec<str> = extract_entities(summary, raw_entities)
-    let tags: Vec<str> = read_str_vec_field(map, "tags")
 
     let strength: f64 = read_f64_field(map, "strength") ?? 1.0
     if !std.f64.is_finite(strength) || strength < 0.0 {

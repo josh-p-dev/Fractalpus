@@ -124,11 +124,20 @@ priv fn record_to_json(r: BiTemporalRecord) -> str {
 }
 
 priv fn ppr_result_to_json(r: PprResult) -> str {
-    let rec_json = record_to_json(r.record)
+    let rec = r.record
+    let rid = std.json.encode(rec.record_id)
+    let kind = std.json.encode(rec.kind)
+    let ckind = std.json.encode(rec.capsule_kind)
     let sc = r.score
     let hd = r.hop_distance
     let me = vec_str_to_json(r.matched_entities)
-    "{\"record\":$rec_json,\"score\":$sc,\"hop_distance\":$hd,\"matched_entities\":$me}"
+    let summary = std.json.encode(rec.summary)
+    let tv = std.json.encode(rec.t_valid)
+    let ti = opt_str_to_json(rec.t_invalid)
+    let tx = std.json.encode(rec.t_tx_ingested)
+    let sup = opt_str_to_json(rec.superseded_by)
+    let parents = vec_str_to_json(rec.parent_record_ids)
+    "{\"record_id\":$rid,\"kind\":$kind,\"capsule_kind\":$ckind,\"score\":$sc,\"hop_distance\":$hd,\"matched_entities\":$me,\"summary\":$summary,\"valid_from\":$tv,\"valid_to\":$ti,\"recorded_at\":$tx,\"t_valid\":$tv,\"t_invalid\":$ti,\"t_tx_ingested\":$tx,\"superseded_by\":$sup,\"parent_record_ids\":$parents}"
 }
 
 priv fn ppr_results_to_json(results: Vec<PprResult>) -> str {
@@ -375,9 +384,10 @@ priv fn cmd_query(args: Vec<str>) -> u8 needs { MemoryRead, std.sys.Random, std.
     if json_mode {
         let q_json = std.json.encode(query_text)
         let inj_json = std.json.encode(injection)
+        let inj_chars = injection.len()
         let res_json = ppr_results_to_json(results.clone())
         let count = results.len()
-        write_line("{\"ok\":true,\"query\":$q_json,\"count\":$count,\"hops\":$hops,\"top_k\":$top_k,\"budget_chars\":$budget_chars,\"injection\":$inj_json,\"results\":$res_json}")
+        write_line("{\"ok\":true,\"query\":$q_json,\"count\":$count,\"hops\":$hops,\"top_k\":$top_k,\"budget_chars\":$budget_chars,\"injection_chars\":$inj_chars,\"injection\":$inj_json,\"results\":$res_json}")
     } else {
         write_line(injection)
     }

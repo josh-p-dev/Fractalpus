@@ -404,7 +404,7 @@ test "rpc_client validates loopback addresses, ops, and request_id matching" {
     assert (try validate_loopback_addr("localhost:9000")).is_ok()
     assert (try validate_loopback_addr("[::1]:7777")).is_ok()
 
-    assert match try validate_loopback_addr("192.168.1.1:8080") {
+    assert match try validate_loopback_addr("192.0.2.1:8080") {
         .Err(MemoryError.InvalidAddress { .. }) => true,
         _ => false,
     }

@@ -391,17 +391,19 @@ def test_heartbeat_supervisor_protects_unknown_dirty_wt_and_handles_retire_timeo
             "last_activity_epoch": now - 300,
         },
     )
-    # 3. Stalled clean lane whose retire command times out -> must NOT crash
+    # 3. Stalled clean lane (with a clean worktree) whose retire command times out -> must NOT crash
+    _, clean_wt = _init_temp_git_repo_with_worktree(tmp_path / "repo_clean", "feat/hb-clean")
     _write_json(
         shifts_dir / "lane-timeout.json",
         {
             "conversation_id": "lane-timeout",
             "level": "L2",
+            "worktree": str(clean_wt),
             "last_activity_epoch": now - 300,
         },
     )
 
-    # 4. Lane with live ConversationService runState == RUNNING -> MUST skip_live_running
+    # 4. Lane with live ConversationService runState == RUNNING -> MUST skip_live_running BEFORE nudge!
     _write_json(
         shifts_dir / "lane-live-running.json",
         {
@@ -416,6 +418,36 @@ def test_heartbeat_supervisor_protects_unknown_dirty_wt_and_handles_retire_timeo
         {
             "conversation_id": "lane-rescue-fails",
             "level": "L2",
+            "worktree": str(clean_wt),
+            "last_activity_epoch": now - 300,
+        },
+    )
+    # 6. Lane with null worktree -> MUST skip launch-sniper & skip retire, escalate to parent!
+    _write_json(
+        shifts_dir / "lane-null-wt.json",
+        {
+            "conversation_id": "lane-null-wt",
+            "level": "L2",
+            "parent_cid": "parent-l0",
+            "last_activity_epoch": now - 300,
+        },
+    )
+    # 7. Un-nudged IDLE lane -> nudge must use `--to` (NOT broken `--cid`)!
+    _write_json(
+        shifts_dir / "lane-needs-nudge.json",
+        {
+            "conversation_id": "lane-needs-nudge",
+            "level": "L2",
+            "last_activity_epoch": now - 150,
+        },
+    )
+    # 8. Confirmed dead clean lane -> retires and writes reap_audit.jsonl!
+    _write_json(
+        shifts_dir / "lane-audit-reap.json",
+        {
+            "conversation_id": "lane-audit-reap",
+            "level": "L2",
+            "worktree": str(clean_wt),
             "last_activity_epoch": now - 300,
         },
     )
@@ -428,20 +460,25 @@ def test_heartbeat_supervisor_protects_unknown_dirty_wt_and_handles_retire_timeo
                 "lane-unknown": {"nudged_at": now - 200},
                 "lane-dirty": {"nudged_at": now - 200},
                 "lane-timeout": {"nudged_at": now - 200},
-                "lane-live-running": {"nudged_at": now - 200},
                 "lane-rescue-fails": {"nudged_at": now - 200},
+                "lane-null-wt": {"nudged_at": now - 200},
+                "lane-audit-reap": {"nudged_at": now - 200},
             }
         },
     )
 
+    all_cmds: list[list[str]] = []
     retire_invocations: list[list[str]] = []
+    parent_pushes: list[tuple[str, dict[str, Any]]] = []
 
     def _runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        all_cmds.append(list(cmd))
         if "launch-sniper" in cmd and any("lane-rescue-fails" in arg for arg in cmd):
             return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="launch failed")
         if "retire" in cmd:
             retire_invocations.append(list(cmd))
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+            if "lane-timeout" in cmd:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     live_map = {
@@ -450,6 +487,9 @@ def test_heartbeat_supervisor_protects_unknown_dirty_wt_and_handles_retire_timeo
         "lane-timeout": "IDLE",
         "lane-live-running": "RUNNING",
         "lane-rescue-fails": "IDLE",
+        "lane-null-wt": "IDLE",
+        "lane-needs-nudge": "IDLE",
+        "lane-audit-reap": "IDLE",
     }
 
     gov = DynamicResourceGovernor(
@@ -471,10 +511,13 @@ def test_heartbeat_supervisor_protects_unknown_dirty_wt_and_handles_retire_timeo
         subprocess_runner=_runner,
         active_process_checker=lambda _wt: False,
         live_state_checker=lambda cid: live_map.get(cid, "IDLE"),
+        parent_push_dispatcher=lambda pcid, payload: parent_pushes.append((pcid, payload)),
         clock=lambda: now,
     )
 
-    assert {"blood", "codex", "pwsh"}.issubset(ACTIVE_SUBPROCESS_NAMES)
+    assert {"blood", "codex", "rustc", "cl", "link", "powershell", "pwsh", "cmd"}.issubset(
+        ACTIVE_SUBPROCESS_NAMES
+    )
 
     summary = daemon.run_once()
     assert summary["ok"] is True
@@ -486,8 +529,23 @@ def test_heartbeat_supervisor_protects_unknown_dirty_wt_and_handles_retire_timeo
     assert by_cid["lane-rescue-fails"]["rescue_returncode"] == 2
     assert by_cid["lane-rescue-fails"]["retire_skipped"] is True
     assert not any("lane-rescue-fails" in cmd for cmd in retire_invocations)
+    # Null worktree skips launch-sniper and retire, escalates to parent
+    assert by_cid["lane-null-wt"]["rescue_skipped"] is True
+    assert by_cid["lane-null-wt"]["retire_skipped"] is True
+    assert not any("lane-null-wt" in cmd for cmd in retire_invocations)
+    assert any(p[0] == "parent-l0" and p[1]["child_cid"] == "lane-null-wt" for p in parent_pushes)
+    # Nudge uses `--to` (NOT `--cid`)
+    nudge_cmds = [c for c in all_cmds if "send" in c and "lane-needs-nudge" in c]
+    assert len(nudge_cmds) == 1
+    assert "--to" in nudge_cmds[0] and "--cid" not in nudge_cmds[0]
+    # Timeout on retire is caught cleanly
     assert by_cid["lane-timeout"]["action"] == "rescue_and_retire"
     assert by_cid["lane-timeout"]["retire_returncode"] == 124
+    # Successful reap writes reap_audit.jsonl
+    audit_path = tmp_path / ".ops" / "autopilot" / "reap_audit.jsonl"
+    assert audit_path.is_file()
+    audit_lines = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(rec["cid"] == "lane-audit-reap" and rec["retire_returncode"] == 0 for rec in audit_lines)
 
 
 # ---------------------------------------------------------------------------

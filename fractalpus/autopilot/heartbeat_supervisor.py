@@ -42,8 +42,12 @@ ACTIVE_SUBPROCESS_NAMES: frozenset[str] = frozenset(
         "ruff",
         "blood",
         "codex",
+        "rustc",
+        "cl",
+        "link",
         "pwsh",
         "powershell",
+        "cmd",
     }
 )
 INACTIVE_CARD_STATUSES: frozenset[str] = frozenset(
@@ -873,6 +877,67 @@ class HeartbeatSupervisorDaemon:
             all_cards[cid] = card
         return all_cards
 
+    def _latest_auxiliary_activity_mtime(
+        self,
+        cid: str,
+        card: dict[str, Any] | None = None,
+    ) -> float:
+        """Check latest mtime across steps/, .ops/astra_runs/, and worktree .git/index."""
+        best = 0.0
+        # 1. Conversation steps/ directory
+        for steps_dir in (
+            self.brain_dir / cid / ".system_generated" / "steps",
+            self.brain_dir / cid / "steps",
+            self.shifts_dir / cid / "steps",
+        ):
+            try:
+                if steps_dir.is_dir():
+                    best = max(best, steps_dir.stat().st_mtime)
+                    for child in steps_dir.iterdir():
+                        try:
+                            best = max(best, child.stat().st_mtime)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+        # 2. .ops/astra_runs/ matching this cid or recent run logs
+        astra_dir = self.repo_root / ".ops" / "astra_runs"
+        try:
+            if astra_dir.is_dir():
+                for child in astra_dir.iterdir():
+                    if cid in child.name:
+                        try:
+                            best = max(best, child.stat().st_mtime)
+                        except OSError:
+                            continue
+        except OSError:
+            pass
+
+        # 3. Worktree .git/index (handles both normal .git/ dir and linked worktree .git file)
+        raw_wt = (card or {}).get("worktree") or (card or {}).get("worktree_path")
+        if raw_wt:
+            wt = Path(str(raw_wt))
+            git_entry = wt / ".git"
+            try:
+                if git_entry.is_dir():
+                    idx_path = git_entry / "index"
+                    if idx_path.is_file():
+                        best = max(best, idx_path.stat().st_mtime)
+                elif git_entry.is_file():
+                    raw_txt = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw_txt.lower().startswith("gitdir:"):
+                        gd_raw = raw_txt.split(":", 1)[1].strip()
+                        gd_path = Path(gd_raw)
+                        if not gd_path.is_absolute():
+                            gd_path = (wt / gd_path).resolve()
+                        idx_path = gd_path / "index"
+                        if idx_path.is_file():
+                            best = max(best, idx_path.stat().st_mtime)
+            except OSError:
+                pass
+        return best
+
     def _transcript_silence_age(
         self,
         cid: str,
@@ -880,9 +945,11 @@ class HeartbeatSupervisorDaemon:
         card: dict[str, Any] | None = None,
     ) -> tuple[float, str]:
         now = self.clock()
+        aux_mtime = self._latest_auxiliary_activity_mtime(cid, card)
         transcript_path = self._resolve_transcript_path(cid, card)
         if transcript_path is not None:
-            return max(0.0, now - transcript_path.stat().st_mtime), str(transcript_path)
+            latest = max(transcript_path.stat().st_mtime, aux_mtime)
+            return max(0.0, now - latest), str(transcript_path)
         if card is not None:
             raw_silence = card.get("silence_age_sec")
             if (
@@ -890,12 +957,19 @@ class HeartbeatSupervisorDaemon:
                 and not isinstance(raw_silence, bool)
                 and isinstance(raw_silence, (int, float))
             ):
-                return max(0.0, float(raw_silence)), str(card_path)
+                base_age = max(0.0, float(raw_silence))
+                if aux_mtime > 0.0:
+                    return min(base_age, max(0.0, now - aux_mtime)), str(card_path)
+                return base_age, str(card_path)
             ep = _parse_ts_epoch(card.get("last_activity_epoch"))
             if ep is not None:
-                return max(0.0, now - ep), str(card_path)
+                latest = max(ep, aux_mtime)
+                return max(0.0, now - latest), str(card_path)
         if card_path.is_file():
-            return max(0.0, now - card_path.stat().st_mtime), str(card_path)
+            latest = max(card_path.stat().st_mtime, aux_mtime)
+            return max(0.0, now - latest), str(card_path)
+        if aux_mtime > 0.0:
+            return max(0.0, now - aux_mtime), ""
         return 0.0, ""
 
     def _emit(self, event: dict[str, Any]) -> None:
@@ -1571,6 +1645,49 @@ class HeartbeatSupervisorDaemon:
                 actions.append(event)
                 continue
 
+            # Fail-safe: Check live ConversationService runState BEFORE any nudge OR reap!
+            live_state = ""
+            if callable(self.live_state_checker):
+                try:
+                    live_state = (
+                        str(self.live_state_checker(cid) or "")
+                        .strip()
+                        .upper()
+                        .replace("RUN_STATE_", "")
+                    )
+                except Exception:
+                    live_state = ""
+            if live_state == "RUNNING":
+                if lane_state.get("nudged_at"):
+                    lane_state.pop("nudged_at", None)
+                event = {
+                    "action": "skip_live_running",
+                    "cid": cid,
+                    "live_run_state": live_state,
+                    "silence_age_sec": round(age, 1),
+                    "effective_silence_sec": round(effective_silence, 1),
+                    "latest_child_done_ts": latest_child_done_ts_val,
+                }
+                self._emit(event)
+                actions.append(event)
+                continue
+            if (
+                live_state == "UNKNOWN"
+                or live_state.startswith("ERR(")
+                or _is_unknown_run_state(card)
+            ):
+                event = {
+                    "action": "skip_unknown_run_state",
+                    "cid": cid,
+                    "live_run_state": live_state or "UNKNOWN",
+                    "silence_age_sec": round(age, 1),
+                    "effective_silence_sec": round(effective_silence, 1),
+                    "latest_child_done_ts": latest_child_done_ts_val,
+                }
+                self._emit(event)
+                actions.append(event)
+                continue
+
             if not lane_state.get("nudged_at"):
                 jev_info = (
                     _jev_check_ambiguity(card, effective_silence)
@@ -1594,7 +1711,7 @@ class HeartbeatSupervisorDaemon:
                     f"[HEARTBEAT-NUDGE] No transcript activity for {int(effective_silence)}s. "
                     "Please report progress or close out."
                 )
-                cmd = ["fractalpus", "bus", "send", "--cid", cid, "--message", nudge_msg]
+                cmd = ["fractalpus", "bus", "send", "--to", cid, "--message", nudge_msg]
                 rc = 0
                 if not self.dry_run:
                     try:
@@ -1639,37 +1756,6 @@ class HeartbeatSupervisorDaemon:
                 continue
 
             if effective_silence >= self.rescue_sec and not lane_state.get("rescued_at"):
-                # Fail-safe 1: Check live ConversationService runState before declaring dead!
-                live_state = ""
-                if callable(self.live_state_checker):
-                    try:
-                        live_state = str(self.live_state_checker(cid) or "").strip().upper().replace("RUN_STATE_", "")
-                    except Exception:
-                        live_state = ""
-                if live_state == "RUNNING":
-                    event = {
-                        "action": "skip_live_running",
-                        "cid": cid,
-                        "live_run_state": live_state,
-                        "silence_age_sec": round(age, 1),
-                        "effective_silence_sec": round(effective_silence, 1),
-                        "latest_child_done_ts": latest_child_done_ts_val,
-                    }
-                    self._emit(event)
-                    actions.append(event)
-                    continue
-                if live_state == "UNKNOWN" or live_state.startswith("ERR(") or _is_unknown_run_state(card):
-                    event = {
-                        "action": "skip_unknown_run_state",
-                        "cid": cid,
-                        "live_run_state": live_state or "UNKNOWN",
-                        "silence_age_sec": round(age, 1),
-                        "effective_silence_sec": round(effective_silence, 1),
-                        "latest_child_done_ts": latest_child_done_ts_val,
-                    }
-                    self._emit(event)
-                    actions.append(event)
-                    continue
                 # Fail-safe 2: 15-min shift-rotation grace window on parent card.
                 p_cid_check = str(
                     card.get("parent_cid") or card.get("parent_conversation_id") or ""
@@ -1742,24 +1828,49 @@ class HeartbeatSupervisorDaemon:
                 ]
                 rescue_rc = 0
                 retire_rc = 0
+                rescue_skipped = False
                 retire_skipped = False
                 false_reap = False
+                confirmed_canceled_dead = bool(signal["canceled"]) and live_state != "RUNNING"
                 if not self.dry_run:
-                    try:
-                        rescue_rc = self.subprocess_runner(rescue_cmd).returncode
-                    except subprocess.TimeoutExpired:
-                        rescue_rc = 124
-                    # KILLER-BUG GUARD: NEVER retire the lane if launching the rescue
-                    # sniper failed (rescue_rc != 0)!
-                    if rescue_rc == 0:
+                    if worktree:
+                        try:
+                            rescue_rc = self.subprocess_runner(rescue_cmd).returncode
+                        except subprocess.TimeoutExpired:
+                            rescue_rc = 124
+                    else:
+                        # If worktree is null, do NOT invoke launch-sniper; escalate to parent.
+                        rescue_rc = -1
+                        rescue_skipped = True
+
+                    # KILLER-BUG GUARD: NEVER retire the lane if rescue_rc != 0
+                    # unless confirmed PLANNER_RESPONSE: CANCELED + live_state != RUNNING!
+                    if rescue_rc == 0 or confirmed_canceled_dead:
                         try:
                             retire_rc = self.subprocess_runner(retire_cmd).returncode
                         except subprocess.TimeoutExpired:
                             retire_rc = 124
+                        if retire_rc == 0:
+                            reap_audit_path = self.repo_root / ".ops" / "autopilot" / "reap_audit.jsonl"
+                            _append_jsonl(
+                                reap_audit_path,
+                                {
+                                    "ts": _utc_iso(now),
+                                    "source": "heartbeat_supervisor",
+                                    "cid": cid,
+                                    "worktree": str(worktree or ""),
+                                    "live_run_state": live_state,
+                                    "rescue_returncode": rescue_rc,
+                                    "retire_returncode": retire_rc,
+                                    "confirmed_canceled_dead": confirmed_canceled_dead,
+                                    "silence_age_sec": round(age, 1),
+                                    "reason": signal["reason"],
+                                },
+                            )
                     else:
                         retire_rc = -1
                         retire_skipped = True
-                    if rescue_rc == 0 and retire_rc == 0:
+                    if not retire_skipped and retire_rc == 0:
                         # A DONE can race either command. Retirement itself stamps
                         # retired/archived, so those flags are not proof of DONE.
                         current = _refresh_card(card)
@@ -1882,7 +1993,7 @@ class HeartbeatSupervisorDaemon:
                                     "fractalpus",
                                     "bus",
                                     "send",
-                                    "--cid",
+                                    "--to",
                                     parent_cid,
                                     "--message",
                                     json.dumps(push_payload, sort_keys=True),
@@ -1919,6 +2030,7 @@ class HeartbeatSupervisorDaemon:
                     "issue": issue,
                     "dry_run": self.dry_run,
                     "rescue_returncode": rescue_rc,
+                    "rescue_skipped": rescue_skipped,
                     "retire_returncode": retire_rc,
                     "retire_skipped": retire_skipped,
                     "false_reap": false_reap,

@@ -1,0 +1,646 @@
+/// Pure cognitive profiler for Fractalpus Octopus Brain.
+///
+/// Aggregates JSONL execution traces using HashDoS-resistant `std.SecureMap`,
+/// performs exact integer `u64` microdollar budget accounting and exact integer
+/// rational promotion/demotion checks, and emits deterministic JSON summaries.
+namespace fractalpus_octopus_brain;
+
+// ---------------------------------------------------------------------------
+// Exact Integer Policy Constants
+// ---------------------------------------------------------------------------
+
+/// Minimum total observations required before recommending T2 promotion.
+pub fn cp_promotion_min_count() -> u64 needs {} {
+    5u64
+}
+
+/// Minimum pass rate percentage (0..=100) required for T2 promotion.
+pub fn cp_promotion_min_pass_rate_pct() -> u64 needs {} {
+    95u64
+}
+
+/// Maximum residual slots allowed for T2 promotion.
+pub fn cp_promotion_max_residual_slots() -> u64 needs {} {
+    1u64
+}
+
+/// Sliding window size threshold for demotion / quarantine evaluation.
+pub fn cp_demotion_window_size() -> u64 needs {} {
+    20u64
+}
+
+/// Maximum bailout rate percentage allowed in the demotion window.
+pub fn cp_demotion_max_bailout_rate_pct() -> u64 needs {} {
+    15u64
+}
+
+// ---------------------------------------------------------------------------
+// Budget Gate
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CpBudgetCheck {
+    pub budget_microusd: u64,
+    pub spent_microusd: u64,
+    pub remaining_microusd: u64,
+    pub budget_exceeded: bool,
+}
+
+/// Exact integer `u64` microdollar budget gate (zero floating-point drift).
+pub fn cp_check_budget(spent_microusd: u64, budget_microusd: u64) -> CpBudgetCheck needs {} {
+    if spent_microusd > budget_microusd {
+        CpBudgetCheck {
+            budget_microusd: budget_microusd,
+            spent_microusd: spent_microusd,
+            remaining_microusd: 0u64,
+            budget_exceeded: true,
+        }
+    } else {
+        CpBudgetCheck {
+            budget_microusd: budget_microusd,
+            spent_microusd: spent_microusd,
+            remaining_microusd: budget_microusd - spent_microusd,
+            budget_exceeded: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact Integer Rational Tier Recommendation
+// ---------------------------------------------------------------------------
+
+priv fn cp_sat_add(a: u64, b: u64) -> u64 needs {} {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn cp_rate_gt_pct(num: u64, den: u64, pct: u64) -> bool needs {} {
+    if den == 0u64 {
+        return false
+    }
+    if num <= std.u64.MAX / 100u64 && den <= std.u64.MAX / 100u64 {
+        return num * 100u64 > den * pct
+    }
+    let lhs_q: u64 = num / den
+    let lhs_r: u64 = num % den
+    let rhs_num: u64 = pct
+    let rhs_q: u64 = rhs_num / 100u64
+    let rhs_r: u64 = rhs_num % 100u64
+    if lhs_q != rhs_q {
+        return lhs_q > rhs_q
+    }
+    lhs_r > (den / 100u64) * rhs_r + ((den % 100u64) * rhs_r) / 100u64
+}
+
+priv fn cp_rate_ge_pct(num: u64, den: u64, pct: u64) -> bool needs {} {
+    if den == 0u64 {
+        return false
+    }
+    if num <= std.u64.MAX / 100u64 && den <= std.u64.MAX / 100u64 {
+        return num * 100u64 >= den * pct
+    }
+    let lhs_q: u64 = num / den
+    let lhs_r: u64 = num % den
+    let rhs_q: u64 = pct / 100u64
+    let rhs_r: u64 = pct % 100u64
+    if lhs_q != rhs_q {
+        return lhs_q > rhs_q
+    }
+    let scaled_r: u64 = (den / 100u64) * rhs_r + ((den % 100u64) * rhs_r) / 100u64
+    let rem_exact: bool = ((den % 100u64) * rhs_r) % 100u64 == 0u64
+    if rem_exact {
+        lhs_r >= scaled_r
+    } else {
+        lhs_r > scaled_r
+    }
+}
+
+/// Recommends tier action using exact integer rational comparisons.
+pub fn cp_recommend_tier(
+    total_count: u64,
+    pass_count: u64,
+    bailout_count: u64,
+    residual_slots: u64,
+    window_total: u64,
+    window_bailouts: u64,
+    is_reflex: bool,
+) -> str needs {} {
+    let _unused_bailout_count: u64 = bailout_count
+    if window_total >= cp_demotion_window_size()
+        && cp_rate_gt_pct(window_bailouts, window_total, cp_demotion_max_bailout_rate_pct())
+    {
+        if is_reflex {
+            "quarantine_reflex"
+        } else {
+            "demote_to_t1"
+        }
+    } else if total_count >= cp_promotion_min_count()
+        && cp_rate_ge_pct(pass_count, total_count, cp_promotion_min_pass_rate_pct())
+        && residual_slots <= cp_promotion_max_residual_slots()
+    {
+        "promote_to_t2"
+    } else {
+        "hold_inconclusive"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HashDoS-Safe Map Helper
+// ---------------------------------------------------------------------------
+
+priv fn cp_new_secure_map<V>(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, V> needs {} {
+    let key_bytes: [u8; 16] = [
+        (seed_lo & 0xffu64).to_u8(),
+        ((seed_lo >> 8) & 0xffu64).to_u8(),
+        ((seed_lo >> 16) & 0xffu64).to_u8(),
+        ((seed_lo >> 24) & 0xffu64).to_u8(),
+        ((seed_lo >> 32) & 0xffu64).to_u8(),
+        ((seed_lo >> 40) & 0xffu64).to_u8(),
+        ((seed_lo >> 48) & 0xffu64).to_u8(),
+        ((seed_lo >> 56) & 0xffu64).to_u8(),
+        (seed_hi & 0xffu64).to_u8(),
+        ((seed_hi >> 8) & 0xffu64).to_u8(),
+        ((seed_hi >> 16) & 0xffu64).to_u8(),
+        ((seed_hi >> 24) & 0xffu64).to_u8(),
+        ((seed_hi >> 32) & 0xffu64).to_u8(),
+        ((seed_hi >> 40) & 0xffu64).to_u8(),
+        ((seed_hi >> 48) & 0xffu64).to_u8(),
+        ((seed_hi >> 56) & 0xffu64).to_u8(),
+    ]
+    std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+// ---------------------------------------------------------------------------
+// Internal Data Structures
+// ---------------------------------------------------------------------------
+
+priv struct CpEvent {
+    signature: str,
+    guard_result: str,
+    failure_class: str,
+    dimension: str,
+    cost_microusd: u64,
+    residual_slots: u64,
+    is_reflex: bool,
+}
+
+priv struct CpSigStat {
+    signature: str,
+    total_count: u64,
+    pass_count: u64,
+    bailout_count: u64,
+    residual_slots: u64,
+    window_total: u64,
+    window_bailouts: u64,
+    is_reflex: bool,
+    cost_microusd: u64,
+}
+
+priv struct CpClusterStat {
+    key: str,
+    signature: str,
+    guard_result: str,
+    failure_class: str,
+    dimension: str,
+    count: u64,
+}
+
+// ---------------------------------------------------------------------------
+// JSON Escaping & Safe JSONL Line Parsing
+// ---------------------------------------------------------------------------
+
+priv fn cp_hex_digit(v: u8) -> u8 needs {} {
+    if v < 10u8 {
+        48u8 + v
+    } else {
+        87u8 + v
+    }
+}
+
+priv fn cp_escape_json(s: str) -> str needs {} {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(cp_hex_digit((b >> 4) & 0x0fu8))
+            out.push_byte(cp_hex_digit(b & 0x0fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let encoded: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    encoded ?? s.clone()
+}
+
+priv fn cp_push_json_str(mut out: str, s: str) needs {} {
+    out.push("\"")
+    out.push(cp_escape_json(s))
+    out.push("\"")
+}
+
+priv fn cp_json_str_field(raw: [u8], name: str) -> str needs {} {
+    let cur: std.json.Cursor = std.json.Cursor.new(raw)
+    let found: Option<str> = try {
+        .Some(cur.field(name)?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    found ?? ""
+}
+
+priv fn cp_json_u64_field(raw: [u8], name: str) -> u64 needs {} {
+    let cur: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        cur.field(name)?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => 0u64,
+    }
+}
+
+priv fn cp_json_bool_field(raw: [u8], name: str) -> bool needs {} {
+    let cur: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        cur.field(name)?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn cp_parse_line(line: str) -> Option<CpEvent> needs {} {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return .None
+    }
+    let raw_vec: Vec<u8> = std.bytes.of_str(trimmed)
+    let raw: [u8] = raw_vec.view_of()
+    let valid_obj: bool = try {
+        let cur: std.json.Cursor = std.json.Cursor.new(raw)
+        let _sig: str = cur.field("signature")?.as_str()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid_obj {
+        return .None
+    }
+    let signature: str = cp_json_str_field(raw, "signature")
+    if signature.is_empty() {
+        return .None
+    }
+    let guard_result: str = cp_json_str_field(raw, "guard_result")
+    let failure_class: str = cp_json_str_field(raw, "failure_class")
+    let dimension: str = cp_json_str_field(raw, "dimension")
+    let cost_microusd: u64 = cp_json_u64_field(raw, "cost_microusd")
+    let residual_slots: u64 = cp_json_u64_field(raw, "residual_slots")
+    let is_reflex: bool = cp_json_bool_field(raw, "is_reflex")
+    .Some(CpEvent {
+        signature: signature,
+        guard_result: guard_result,
+        failure_class: failure_class,
+        dimension: dimension,
+        cost_microusd: cost_microusd,
+        residual_slots: residual_slots,
+        is_reflex: is_reflex,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Sorting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn cp_str_lt(a: str, b: str) -> bool needs {} {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let limit: u64 = if alen < blen { alen } else { blen }
+    for i: u64 in 0u64..limit {
+        let ab: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    alen < blen
+}
+
+priv fn cp_cluster_comes_before(a: CpClusterStat, b: CpClusterStat) -> bool needs {} {
+    if a.count != b.count {
+        a.count > b.count
+    } else {
+        cp_str_lt(a.key, b.key)
+    }
+}
+
+priv fn cp_sort_clusters(mut items: Vec<CpClusterStat>) needs {} {
+    let n: u64 = items.len()
+    if n <= 1u64 {
+        return
+    }
+    for i: u64 in 1u64..n {
+        let j: u64 = i
+        while j > 0u64 {
+            if cp_cluster_comes_before(items[j], items[j - 1u64]) {
+                items.swap(j, j - 1u64)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+}
+
+priv fn cp_sort_sig_stats(mut items: Vec<CpSigStat>) needs {} {
+    let n: u64 = items.len()
+    if n <= 1u64 {
+        return
+    }
+    for i: u64 in 1u64..n {
+        let j: u64 = i
+        while j > 0u64 {
+            if cp_str_lt(items[j].signature, items[j - 1u64].signature) {
+                items.swap(j, j - 1u64)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+}
+
+priv fn cp_is_pass(guard_result: str) -> bool needs {} {
+    guard_result == "pass" || guard_result == "ok" || guard_result == "allow"
+}
+
+priv fn cp_is_bailout(guard_result: str, failure_class: str) -> bool needs {} {
+    guard_result == "bailout"
+        || guard_result == "fail"
+        || guard_result == "deny"
+        || guard_result == "error"
+        || !failure_class.is_empty()
+}
+
+priv fn cp_cluster_key(signature: str, guard_result: str, failure_class: str) -> str needs {} {
+    let key: str = signature.clone()
+    key.push("|")
+    key.push(guard_result)
+    key.push("|")
+    key.push(failure_class)
+    key
+}
+
+// ---------------------------------------------------------------------------
+// Public Entrypoint
+// ---------------------------------------------------------------------------
+
+/// Profiles JSONL trace lines into a deterministic JSON summary with exact
+/// `u64` microdollar budget accounting, HashDoS-safe `std.SecureMap` aggregation,
+/// and deterministic cluster/signature ordering.
+pub fn cp_profile_jsonl(lines: [str], budget_microusd: u64) -> str needs {} {
+    let sig_map: std.SecureMap<str, CpSigStat> =
+        cp_new_secure_map<CpSigStat>(0x4652_4143_5441_4c31u64, 0x4350_5349_4753_5401u64)
+    let cluster_map: std.SecureMap<str, CpClusterStat> =
+        cp_new_secure_map<CpClusterStat>(0x4652_4143_5441_4c32u64, 0x4350_434c_5553_5402u64)
+
+    let total_lines: u64 = lines.len()
+    let valid_lines: u64 = 0u64
+    let malformed_lines: u64 = 0u64
+    let spent_microusd: u64 = 0u64
+    let overall_total: u64 = 0u64
+    let overall_pass: u64 = 0u64
+    let overall_bailout: u64 = 0u64
+    let overall_residual: u64 = 0u64
+    let overall_is_reflex: bool = false
+
+    for i: u64 in 0u64..total_lines {
+        match cp_parse_line(lines[i]) {
+            .None => {
+                malformed_lines += 1u64
+            },
+            .Some(ev) => {
+                valid_lines += 1u64
+                spent_microusd = cp_sat_add(spent_microusd, ev.cost_microusd)
+
+                let passed: bool = cp_is_pass(ev.guard_result)
+                let bailout: bool = cp_is_bailout(ev.guard_result, ev.failure_class)
+
+                overall_total += 1u64
+                if passed {
+                    overall_pass += 1u64
+                }
+                if bailout {
+                    overall_bailout += 1u64
+                }
+                if ev.residual_slots > overall_residual {
+                    overall_residual = ev.residual_slots
+                }
+                if ev.is_reflex {
+                    overall_is_reflex = true
+                }
+
+                // Update signature stats in SecureMap
+                match sig_map.index_of_str_opt(ev.signature) {
+                    .None => {
+                        let stat: CpSigStat = CpSigStat {
+                            signature: ev.signature.clone(),
+                            total_count: 1u64,
+                            pass_count: if passed { 1u64 } else { 0u64 },
+                            bailout_count: if bailout { 1u64 } else { 0u64 },
+                            residual_slots: ev.residual_slots,
+                            window_total: 1u64,
+                            window_bailouts: if bailout { 1u64 } else { 0u64 },
+                            is_reflex: ev.is_reflex,
+                            cost_microusd: ev.cost_microusd,
+                        }
+                        sig_map.insert(ev.signature.clone(), move stat)
+                    },
+                    .Some(idx) => {
+                        let vals: [CpSigStat] = sig_map.values_view_mut()
+                        vals[idx].total_count += 1u64
+                        if passed {
+                            vals[idx].pass_count += 1u64
+                        }
+                        if bailout {
+                            vals[idx].bailout_count += 1u64
+                            vals[idx].window_bailouts += 1u64
+                        }
+                        vals[idx].window_total += 1u64
+                        if ev.residual_slots > vals[idx].residual_slots {
+                            vals[idx].residual_slots = ev.residual_slots
+                        }
+                        if ev.is_reflex {
+                            vals[idx].is_reflex = true
+                        }
+                        vals[idx].cost_microusd = cp_sat_add(vals[idx].cost_microusd, ev.cost_microusd)
+                    },
+                }
+
+                // Update (signature, guard_result, failure_class) cluster stats in SecureMap
+                let ckey: str = cp_cluster_key(ev.signature, ev.guard_result, ev.failure_class)
+                match cluster_map.index_of_str_opt(ckey) {
+                    .None => {
+                        let cstat: CpClusterStat = CpClusterStat {
+                            key: ckey.clone(),
+                            signature: ev.signature.clone(),
+                            guard_result: ev.guard_result.clone(),
+                            failure_class: ev.failure_class.clone(),
+                            dimension: ev.dimension.clone(),
+                            count: 1u64,
+                        }
+                        cluster_map.insert(move ckey, move cstat)
+                    },
+                    .Some(idx) => {
+                        let cvals: [CpClusterStat] = cluster_map.values_view_mut()
+                        cvals[idx].count += 1u64
+                    },
+                }
+            },
+        }
+    }
+
+    let budget: CpBudgetCheck = cp_check_budget(spent_microusd, budget_microusd)
+    let overall_rec: str = cp_recommend_tier(
+        overall_total,
+        overall_pass,
+        overall_bailout,
+        overall_residual,
+        overall_total,
+        overall_bailout,
+        overall_is_reflex,
+    )
+
+    // Materialize and deterministically sort clusters (count desc, key asc)
+    let clusters: Vec<CpClusterStat> = Vec.new()
+    let raw_clusters: [CpClusterStat] = cluster_map.values_view()
+    for i: u64 in 0u64..raw_clusters.len() {
+        clusters.push(CpClusterStat {
+            key: raw_clusters[i].key.clone(),
+            signature: raw_clusters[i].signature.clone(),
+            guard_result: raw_clusters[i].guard_result.clone(),
+            failure_class: raw_clusters[i].failure_class.clone(),
+            dimension: raw_clusters[i].dimension.clone(),
+            count: raw_clusters[i].count,
+        })
+    }
+    cp_sort_clusters(mut clusters)
+
+    // Materialize and deterministically sort signatures (signature asc)
+    let sigs: Vec<CpSigStat> = Vec.new()
+    let raw_sigs: [CpSigStat] = sig_map.values_view()
+    for i: u64 in 0u64..raw_sigs.len() {
+        sigs.push(CpSigStat {
+            signature: raw_sigs[i].signature.clone(),
+            total_count: raw_sigs[i].total_count,
+            pass_count: raw_sigs[i].pass_count,
+            bailout_count: raw_sigs[i].bailout_count,
+            residual_slots: raw_sigs[i].residual_slots,
+            window_total: raw_sigs[i].window_total,
+            window_bailouts: raw_sigs[i].window_bailouts,
+            is_reflex: raw_sigs[i].is_reflex,
+            cost_microusd: raw_sigs[i].cost_microusd,
+        })
+    }
+    cp_sort_sig_stats(mut sigs)
+
+    // Emit deterministic JSON
+    let out: str = "{"
+    out.push("\"total_lines\":")
+    std.text.push_u64(mut out, total_lines)
+    out.push(",\"valid_lines\":")
+    std.text.push_u64(mut out, valid_lines)
+    out.push(",\"malformed_lines\":")
+    std.text.push_u64(mut out, malformed_lines)
+    out.push(",\"budget_microusd\":")
+    std.text.push_u64(mut out, budget.budget_microusd)
+    out.push(",\"spent_microusd\":")
+    std.text.push_u64(mut out, budget.spent_microusd)
+    out.push(",\"remaining_microusd\":")
+    std.text.push_u64(mut out, budget.remaining_microusd)
+    out.push(",\"budget_exceeded\":")
+    out.push(if budget.budget_exceeded { "true" } else { "false" })
+    out.push(",\"overall_recommendation\":")
+    cp_push_json_str(mut out, overall_rec)
+
+    out.push(",\"clusters\":[")
+    for i: u64 in 0u64..clusters.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"key\":")
+        cp_push_json_str(mut out, clusters[i].key)
+        out.push(",\"signature\":")
+        cp_push_json_str(mut out, clusters[i].signature)
+        out.push(",\"guard_result\":")
+        cp_push_json_str(mut out, clusters[i].guard_result)
+        out.push(",\"failure_class\":")
+        cp_push_json_str(mut out, clusters[i].failure_class)
+        out.push(",\"dimension\":")
+        cp_push_json_str(mut out, clusters[i].dimension)
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, clusters[i].count)
+        out.push("}")
+    }
+    out.push("]")
+
+    out.push(",\"signatures\":[")
+    for i: u64 in 0u64..sigs.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let rec: str = cp_recommend_tier(
+            sigs[i].total_count,
+            sigs[i].pass_count,
+            sigs[i].bailout_count,
+            sigs[i].residual_slots,
+            sigs[i].window_total,
+            sigs[i].window_bailouts,
+            sigs[i].is_reflex,
+        )
+        out.push("{\"signature\":")
+        cp_push_json_str(mut out, sigs[i].signature)
+        out.push(",\"total_count\":")
+        std.text.push_u64(mut out, sigs[i].total_count)
+        out.push(",\"pass_count\":")
+        std.text.push_u64(mut out, sigs[i].pass_count)
+        out.push(",\"bailout_count\":")
+        std.text.push_u64(mut out, sigs[i].bailout_count)
+        out.push(",\"residual_slots\":")
+        std.text.push_u64(mut out, sigs[i].residual_slots)
+        out.push(",\"window_total\":")
+        std.text.push_u64(mut out, sigs[i].window_total)
+        out.push(",\"window_bailouts\":")
+        std.text.push_u64(mut out, sigs[i].window_bailouts)
+        out.push(",\"is_reflex\":")
+        out.push(if sigs[i].is_reflex { "true" } else { "false" })
+        out.push(",\"cost_microusd\":")
+        std.text.push_u64(mut out, sigs[i].cost_microusd)
+        out.push(",\"recommendation\":")
+        cp_push_json_str(mut out, rec)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "neg_secret"
+    version: "0.1.0"
+    entry: "neg_secret.main"
+}

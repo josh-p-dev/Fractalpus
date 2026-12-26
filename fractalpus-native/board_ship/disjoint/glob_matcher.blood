@@ -1,0 +1,734 @@
+// Pure POSIX glob normalizer, brace/globstar expander, and conservative
+// segment-overlap matcher for board_ship_disjoint.
+// 100% parity with scripts/gh_board.py (lines 1106-1255) plus {a,b} brace expansion.
+// Pure (needs {}): zero std.Unsafe, zero unseeded maps/sets.
+
+namespace board_ship_disjoint
+
+const BRACE_VARIANT_LIMIT: u64 = 64
+const BRACE_DEPTH_LIMIT: u64 = 16
+
+@derive(Eq, Show)
+pub struct GlobError {
+    pub message: str,
+}
+
+@derive(Copy)
+priv struct ClassMatch {
+    matched: bool,
+    next_idx: u64,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    b
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn gm_slice_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn gm_contains_byte(s: str, target: u8) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn validate_normalized_single(orig_pattern: str, candidate: str) -> str fails { GlobError } {
+    if candidate.is_empty() {
+        fail GlobError { message: "owned_glob pattern cannot be empty." }
+    }
+    if candidate.starts_with("/") {
+        fail GlobError {
+            message: "owned_glob must be a repo-relative glob, not an absolute path: $orig_pattern",
+        }
+    }
+    if candidate.len() >= 2 && is_ascii_alpha(candidate.byte(0)) && candidate.byte(1) == 58 {
+        if candidate.len() == 2 || candidate.byte(2) == 47 {
+            fail GlobError {
+                message: "owned_glob must be a repo-relative glob, not an absolute path: $orig_pattern",
+            }
+        }
+    }
+    let raw_parts = candidate.split("/")
+    let parts: Vec<str> = []
+    for seg in raw_parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            fail GlobError {
+                message: "owned_glob must not contain path traversal '..': $orig_pattern",
+            }
+        }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() {
+        fail GlobError {
+            message: "owned_glob normalized to an empty path: $orig_pattern",
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn normalize_owned_glob(pattern: str) -> str fails { GlobError } {
+    let raw = pattern.trim()
+    if raw.is_empty() {
+        fail GlobError { message: "owned_glob pattern cannot be empty." }
+    }
+    let posix = raw.replace("\\", "/")
+    let normalized = validate_normalized_single(pattern, posix)?
+    if gm_contains_byte(normalized, 123) {
+        let segs = normalized.split("/")
+        let expanded = expand_brace_segments(segs)
+        for v in expanded {
+            let joined = std.text.join(v, "/")
+            let _ok = validate_normalized_single(pattern, joined)?
+        }
+    }
+    normalized
+}
+
+priv fn is_glob_segment(seg: str) -> bool {
+    let n: u64 = seg.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = seg.byte(i)
+        if b == 42 || b == 63 || b == 91 || b == 93 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn literal_extension(seg: str) -> Option<str> {
+    let n: u64 = seg.len()
+    let has_dot = false
+    let dot: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if seg.byte(i) == 46 {
+            has_dot = true
+            dot = i
+        }
+        i += 1
+    }
+    if !has_dot || dot == 0 {
+        return .None
+    }
+    let ext = gm_slice_str(seg, dot + 1, n)
+    if ext.is_empty() || is_glob_segment(ext) {
+        return .None
+    }
+    .Some(ext)
+}
+
+priv fn literal_prefix(seg: str) -> str {
+    let n: u64 = seg.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = seg.byte(i)
+        if b == 42 || b == 63 || b == 91 {
+            return gm_slice_str(seg, 0, i)
+        }
+        i += 1
+    }
+    seg.clone()
+}
+
+priv fn str_to_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+priv fn match_char_class(pat: [u32], start_idx: u64, ch: u32) -> Option<ClassMatch> {
+    let plen: u64 = pat.len()
+    let j: u64 = start_idx + 1
+    let negate = false
+    if j < plen && pat[j] == 33 {
+        negate = true
+        j += 1
+    }
+    let scan: u64 = j
+    if scan < plen && pat[scan] == 93 {
+        scan += 1
+    }
+    while scan < plen && pat[scan] != 93 {
+        scan += 1
+    }
+    if scan >= plen {
+        return .None
+    }
+    let found = false
+    let k: u64 = j
+    while k < scan {
+        if k + 2 < scan && pat[k + 1] == 45 {
+            let lo: u32 = pat[k]
+            let hi: u32 = pat[k + 2]
+            if ch >= lo && ch <= hi {
+                found = true
+            }
+            k += 3
+        } else {
+            if ch == pat[k] {
+                found = true
+            }
+            k += 1
+        }
+    }
+    let matched = if negate { !found } else { found }
+    .Some(ClassMatch { matched: matched, next_idx: scan + 1 })
+}
+
+priv fn fnmatchcase(name: str, pat: str) -> bool {
+    let n_chars = str_to_chars(name)
+    let p_chars = str_to_chars(pat)
+    let nlen: u64 = n_chars.len()
+    let plen: u64 = p_chars.len()
+    let ni: u64 = 0
+    let pi: u64 = 0
+    let has_star = false
+    let star_pi: u64 = 0
+    let star_ni: u64 = 0
+
+    while ni < nlen {
+        if pi < plen {
+            let pc: u32 = p_chars[pi]
+            if pc == 42 {
+                has_star = true
+                star_pi = pi + 1
+                star_ni = ni
+                pi += 1
+                continue
+            }
+            if pc == 63 {
+                ni += 1
+                pi += 1
+                continue
+            }
+            if pc == 91 {
+                if match_char_class(p_chars.view_of(), pi, n_chars[ni]) is .Some(res) {
+                    if res.matched {
+                        ni += 1
+                        pi = res.next_idx
+                        continue
+                    }
+                } else if n_chars[ni] == 91 {
+                    ni += 1
+                    pi += 1
+                    continue
+                }
+            } else if pc == n_chars[ni] {
+                ni += 1
+                pi += 1
+                continue
+            }
+        }
+        if has_star {
+            star_ni += 1
+            ni = star_ni
+            pi = star_pi
+            continue
+        }
+        return false
+    }
+    while pi < plen && p_chars[pi] == 42 {
+        pi += 1
+    }
+    pi == plen
+}
+
+priv fn segments_may_overlap(pa: str, pb: str) -> bool {
+    let ga = is_glob_segment(pa)
+    let gb = is_glob_segment(pb)
+    if !ga && !gb {
+        return pa == pb
+    }
+    if ga && !gb {
+        return fnmatchcase(pb, pa)
+    }
+    if gb && !ga {
+        return fnmatchcase(pa, pb)
+    }
+    let ea = literal_extension(pa)
+    let eb = literal_extension(pb)
+    if ea is .Some(ext_a) {
+        if eb is .Some(ext_b) {
+            if ext_a != ext_b {
+                return false
+            }
+        }
+    }
+    let pre_a = literal_prefix(pa)
+    let pre_b = literal_prefix(pb)
+    if !pre_a.is_empty() && !pre_b.is_empty() {
+        if !pre_a.starts_with(pre_b) && !pre_b.starts_with(pre_a) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_top_level_braces(inner: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n: u64 = inner.len()
+    let depth: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = inner.byte(i)
+        if b == 123 {
+            depth += 1
+        } else if b == 125 && depth > 0 {
+            depth -= 1
+        } else if b == 44 && depth == 0 {
+            parts.push(gm_slice_str(inner, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    parts.push(gm_slice_str(inner, start, n))
+    parts
+}
+
+priv fn expand_brace_segment_depth(seg: str, depth: u64) -> Vec<str> {
+    if depth > BRACE_DEPTH_LIMIT {
+        return ["*"]
+    }
+    let n: u64 = seg.len()
+    let i: u64 = 0
+    let found = false
+    let open_idx: u64 = 0
+    let close_idx: u64 = 0
+    while i < n {
+        if seg.byte(i) == 123 {
+            let brace_depth: u64 = 1
+            let j: u64 = i + 1
+            let has_comma = false
+            while j < n && brace_depth > 0 {
+                let b: u8 = seg.byte(j)
+                if b == 123 {
+                    brace_depth += 1
+                } else if b == 125 {
+                    brace_depth -= 1
+                } else if b == 44 && brace_depth == 1 {
+                    has_comma = true
+                }
+                j += 1
+            }
+            if brace_depth == 0 && has_comma {
+                found = true
+                open_idx = i
+                close_idx = j - 1
+                break
+            }
+        }
+        i += 1
+    }
+    if !found {
+        return [seg.clone()]
+    }
+    let prefix = gm_slice_str(seg, 0, open_idx)
+    let inner = gm_slice_str(seg, open_idx + 1, close_idx)
+    let suffix = gm_slice_str(seg, close_idx + 1, n)
+    let raw_alts = split_top_level_braces(inner)
+    let suffix_vars = expand_brace_segment_depth(suffix, depth + 1)
+    let out: Vec<str> = []
+    for alt in raw_alts {
+        let alt_vars = expand_brace_segment_depth(alt, depth + 1)
+        for av in alt_vars {
+            for sv in suffix_vars {
+                if out.len() >= BRACE_VARIANT_LIMIT {
+                    return ["*"]
+                }
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(prefix)
+                buf.push_str(av)
+                buf.push_str(sv)
+                out.push(buf.to_str() ?? "")
+            }
+        }
+    }
+    out
+}
+
+priv fn expand_brace_segments(segs: Vec<str>) -> Vec<Vec<str>> {
+    let has_brace = for seg in segs {
+        if gm_contains_byte(seg, 123) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_brace {
+        let copy: Vec<str> = []
+        for seg in segs {
+            copy.push(seg.clone())
+        }
+        return [copy]
+    }
+    let variants: Vec<Vec<str>> = [[]]
+    for seg in segs {
+        let seg_vars = expand_brace_segment_depth(seg, 0)
+        if variants.len() * seg_vars.len() > BRACE_VARIANT_LIMIT {
+            for v in mut variants {
+                v.push("*")
+            }
+            continue
+        }
+        let next_variants: Vec<Vec<str>> = []
+        for v in variants {
+            for sv in seg_vars {
+                let nv: Vec<str> = []
+                for item in v {
+                    nv.push(item.clone())
+                }
+                if !sv.is_empty() {
+                    nv.push(sv.clone())
+                }
+                next_variants.push(move nv)
+            }
+        }
+        variants = move next_variants
+    }
+    variants
+}
+
+priv fn split_globstar_runs(seg: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n: u64 = seg.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if seg.byte(i) == 42 {
+            let run_end: u64 = i
+            while run_end < n && seg.byte(run_end) == 42 {
+                run_end += 1
+            }
+            if run_end - i >= 2 {
+                parts.push(gm_slice_str(seg, start, i))
+                start = run_end
+            }
+            i = run_end
+        } else {
+            i += 1
+        }
+    }
+    parts.push(gm_slice_str(seg, start, n))
+    parts
+}
+
+priv fn collapse_globstar_runs(seg: str) -> str {
+    let n: u64 = seg.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if seg.byte(i) == 42 {
+            let run_end: u64 = i
+            while run_end < n && seg.byte(run_end) == 42 {
+                run_end += 1
+            }
+            out.push_byte(42)
+            i = run_end
+        } else {
+            out.push_byte(seg.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn vec_str_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn expand_inline_globstar_variants(segs: Vec<str>) -> Vec<Vec<str>> {
+    let has_inline = for seg in segs {
+        if seg.contains("**") && seg != "**" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_inline {
+        let copy: Vec<str> = []
+        for seg in segs {
+            copy.push(seg.clone())
+        }
+        return [copy]
+    }
+    let multi: Vec<str> = []
+    let single: Vec<str> = []
+    for seg in segs {
+        if seg.contains("**") && seg != "**" {
+            let parts = split_globstar_runs(seg)
+            let plen: u64 = parts.len()
+            let idx: u64 = 0
+            while idx < plen {
+                if idx > 0 {
+                    multi.push("**")
+                }
+                let part = parts[idx]
+                if !part.is_empty() {
+                    let buf = std.bytes.Bytes.new()
+                    if idx > 0 {
+                        buf.push_byte(42)
+                    }
+                    buf.push_str(part)
+                    if idx + 1 < plen {
+                        buf.push_byte(42)
+                    }
+                    multi.push(buf.to_str() ?? "")
+                }
+                idx += 1
+            }
+            single.push(collapse_globstar_runs(seg))
+        } else {
+            multi.push(seg.clone())
+            single.push(seg.clone())
+        }
+    }
+    if vec_str_eq(multi.view_of(), single.view_of()) {
+        return [multi]
+    }
+    [multi, single]
+}
+
+priv struct CompiledGlob {
+    norm: str,
+    lower: str,
+    variants: Vec<Vec<str>>,
+}
+
+priv fn strict_glob_segments_overlap(sa: [str], sb: [str]) -> bool {
+    let la: u64 = sa.len()
+    let lb: u64 = sb.len()
+    // Fast path: advance past matching leading non-globstar segments.
+    let head: u64 = 0
+    while head < la && head < lb && sa[head] != "**" && sb[head] != "**" {
+        if !segments_may_overlap(sa[head], sb[head]) {
+            return false
+        }
+        head += 1
+    }
+    if head == la && head == lb {
+        return true
+    }
+    if head == la {
+        let rest: u64 = head
+        while rest < lb {
+            if sb[rest] != "**" {
+                return false
+            }
+            rest += 1
+        }
+        return true
+    }
+    if head == lb {
+        let rest: u64 = head
+        while rest < la {
+            if sa[rest] != "**" {
+                return false
+            }
+            rest += 1
+        }
+        return true
+    }
+    // Trim matching trailing non-globstar segments before DP.
+    let tail_a: u64 = la
+    let tail_b: u64 = lb
+    while tail_a > head && tail_b > head && sa[tail_a - 1] != "**" && sb[tail_b - 1] != "**" {
+        if !segments_may_overlap(sa[tail_a - 1], sb[tail_b - 1]) {
+            return false
+        }
+        tail_a -= 1
+        tail_b -= 1
+    }
+    let ra: u64 = tail_a - head
+    let rb: u64 = tail_b - head
+    if ra == 0 && rb == 0 {
+        return true
+    }
+    let cols: u64 = rb + 1
+    let dp = Vec.filled<bool>((ra + 1) * cols, false)
+    dp[ra * cols + rb] = true
+    let ri: u64 = 0
+    while ri <= ra {
+        let i: u64 = ra - ri
+        let rj: u64 = 0
+        while rj <= rb {
+            let j: u64 = rb - rj
+            if !(i == ra && j == rb) {
+                let val = false
+                if i < ra && sa[head + i] == "**" {
+                    val = dp[(i + 1) * cols + j] || (j < rb && dp[i * cols + (j + 1)])
+                } else if j < rb && sb[head + j] == "**" {
+                    val = dp[i * cols + (j + 1)] || (i < ra && dp[(i + 1) * cols + j])
+                } else if i < ra && j < rb {
+                    val = segments_may_overlap(sa[head + i], sb[head + j]) && dp[(i + 1) * cols + (j + 1)]
+                }
+                dp[i * cols + j] = val
+            }
+            rj += 1
+        }
+        ri += 1
+    }
+    dp[0]
+}
+
+priv fn glob_segment_pair_overlaps(sa: [str], sb: [str]) -> bool {
+    let la: u64 = sa.len()
+    let lb: u64 = sb.len()
+    if la == 0 || lb == 0 {
+        return la == 0 && lb == 0
+    }
+    // Exact O(1)-per-segment early reject: any mismatch before the first `**`
+    // rules out both strict overlap and directory-prefix overlap in both directions.
+    let p: u64 = 0
+    while p < la && p < lb && sa[p] != "**" && sb[p] != "**" {
+        if !segments_may_overlap(sa[p], sb[p]) {
+            return false
+        }
+        p += 1
+    }
+    if strict_glob_segments_overlap(sa, sb) {
+        return true
+    }
+    let last_a = sa[la - 1]
+    if last_a != "**" {
+        let k: u64 = 1
+        while k < lb {
+            let prev_b = sb[k - 1]
+            if prev_b != "**" && segments_may_overlap(last_a, prev_b) {
+                if strict_glob_segments_overlap(sa, sb[0..k]) {
+                    return true
+                }
+            }
+            k += 1
+        }
+    }
+    let last_b = sb[lb - 1]
+    if last_b != "**" {
+        let k: u64 = 1
+        while k < la {
+            let prev_a = sa[k - 1]
+            if prev_a != "**" && segments_may_overlap(last_b, prev_a) {
+                if strict_glob_segments_overlap(sb, sa[0..k]) {
+                    return true
+                }
+            }
+            k += 1
+        }
+    }
+    false
+}
+
+priv fn expand_all_variants(segs: Vec<str>) -> Vec<Vec<str>> {
+    let braced = expand_brace_segments(segs)
+    let out: Vec<Vec<str>> = []
+    for bv in braced {
+        let expanded = expand_inline_globstar_variants(bv)
+        for ev in expanded {
+            let ev_copy: Vec<str> = []
+            for s in ev {
+                ev_copy.push(s.clone())
+            }
+            out.push(move ev_copy)
+        }
+    }
+    out
+}
+
+priv fn compile_normalized_glob(move norm: str, move lower: str) -> CompiledGlob {
+    let variants = expand_all_variants(lower.split("/"))
+    CompiledGlob {
+        norm: norm,
+        lower: lower,
+        variants: move variants,
+    }
+}
+
+priv fn compiled_globs_may_overlap(a: CompiledGlob, b: CompiledGlob) -> bool {
+    if a.lower == b.lower {
+        return true
+    }
+    let na: u64 = a.variants.len()
+    let nb: u64 = b.variants.len()
+    loop (i: u64 = 0u64) {
+        if i >= na {
+            break
+        }
+        loop (j: u64 = 0u64) {
+            if j >= nb {
+                break
+            }
+            if glob_segment_pair_overlaps(a.variants[i].view_of(), b.variants[j].view_of()) {
+                return true
+            }
+            continue(j + 1u64)
+        }
+        continue(i + 1u64)
+    }
+    false
+}
+
+priv fn globs_may_overlap(pat_a: str, pat_b: str) -> bool fails { GlobError } {
+    let a = ascii_lower(normalize_owned_glob(pat_a)?)
+    let b = ascii_lower(normalize_owned_glob(pat_b)?)
+    if a == b {
+        return true
+    }
+    let variants_a = expand_all_variants(a.split("/"))
+    let variants_b = expand_all_variants(b.split("/"))
+    for sa in variants_a {
+        for sb in variants_b {
+            if glob_segment_pair_overlaps(sa.view_of(), sb.view_of()) {
+                return true
+            }
+        }
+    }
+    false
+}

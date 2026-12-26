@@ -1,0 +1,8 @@
+Package {
+    name: "board_ship_browser_mcp"
+    version: "0.1.0"
+    entry: "board_ship_browser_mcp.main"
+    deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+}

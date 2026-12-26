@@ -1,0 +1,41 @@
+namespace board_ship_browser_mcp
+
+test "browser_mcp policy model proves ssrf block, auth strip, and output fencing exhaustively" {
+    let sp = verify.spec<BrowserPolicyModel, PolicyState, PolicyAct>(BrowserPolicyModel {
+        inject_ssrf_metadata_bypass: false,
+        inject_auth_header_leak: false,
+        inject_unfenced_output_bug: false,
+    })
+    let explored = sp.try_explore(.{ name: "browser_policy_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 5u64 && edges > 5u64
+    } else {
+        assert false
+    }
+}
+
+test "browser_mcp mutation gate catches all 3 planted policy mutants" {
+    let ssrf_mutant = verify.spec<BrowserPolicyModel, PolicyState, PolicyAct>(BrowserPolicyModel {
+        inject_ssrf_metadata_bypass: true,
+        inject_auth_header_leak: false,
+        inject_unfenced_output_bug: false,
+    }).try_explore(.{ name: "mutant_ssrf_metadata_bypass", deadlock: false })
+
+    let auth_mutant = verify.spec<BrowserPolicyModel, PolicyState, PolicyAct>(BrowserPolicyModel {
+        inject_ssrf_metadata_bypass: false,
+        inject_auth_header_leak: true,
+        inject_unfenced_output_bug: false,
+    }).try_explore(.{ name: "mutant_auth_header_leak", deadlock: false })
+
+    let fence_mutant = verify.spec<BrowserPolicyModel, PolicyState, PolicyAct>(BrowserPolicyModel {
+        inject_ssrf_metadata_bypass: false,
+        inject_auth_header_leak: false,
+        inject_unfenced_output_bug: true,
+    }).try_explore(.{ name: "mutant_unfenced_output", deadlock: false })
+
+    verify.assert_all_break([
+        verify.breaks("ssrf_metadata_bypass", ssrf_mutant.verdict, op: .Some("browser_policy"), kind: .Some(.Custom("ssrf_reached_mcp"))),
+        verify.breaks("auth_header_leak", auth_mutant.verdict, op: .Some("browser_policy"), kind: .Some(.Custom("auth_header_leaked"))),
+        verify.breaks("unfenced_output", fence_mutant.verdict, op: .Some("browser_policy"), kind: .Some(.Custom("unfenced_output"))),
+    ])
+}

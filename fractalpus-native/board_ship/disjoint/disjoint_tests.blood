@@ -1,0 +1,448 @@
+namespace board_ship_disjoint
+
+// Focused unit tests for board_ship_disjoint (glob normalization,
+// globstar DP overlap, brace expansion, plan/manifest validation,
+// and JSON formatting).
+
+priv fn norm_eq(pat: str, expected: str) -> bool {
+    try {
+        normalize_owned_glob(pat)? == expected
+    } catch {
+        GlobError { .. } => false
+    }
+}
+
+priv fn norm_is_err(pat: str) -> bool {
+    try {
+        let _ = normalize_owned_glob(pat)?
+        false
+    } catch {
+        GlobError { .. } => true
+    }
+}
+
+priv fn overlap_opt(a: str, b: str) -> Option<bool> {
+    try {
+        .Some(globs_may_overlap(a, b)?)
+    } catch {
+        GlobError { .. } => .None
+    }
+}
+
+priv fn errors_contain(errs: Vec<str>, needle: str) -> bool {
+    for e in errs {
+        if e.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+// =========================================================================
+// 1. normalize_owned_glob: valid inputs & canonicalization
+// =========================================================================
+
+test "normalize: backslash to slash and trimming" {
+    assert(norm_eq("src\\foo\\bar.py", "src/foo/bar.py"))
+    assert(norm_eq("  src\\foo.py  ", "src/foo.py"))
+    assert(norm_eq("\talpha\\beta/gamma.rs\n", "alpha/beta/gamma.rs"))
+}
+
+test "normalize: leading dot-slash, duplicate slashes, trailing slash, dot segments" {
+    assert(norm_eq("./src/foo.py", "src/foo.py"))
+    assert(norm_eq("././src/foo.py", "src/foo.py"))
+    assert(norm_eq("src//foo///bar.py", "src/foo/bar.py"))
+    assert(norm_eq("src/foo/", "src/foo"))
+    assert(norm_eq("src/./foo/./bar.py/", "src/foo/bar.py"))
+    assert(norm_eq("  ./src//./a\\\\b/  ", "src/a/b"))
+}
+
+// =========================================================================
+// 2. normalize_owned_glob: rejections
+// =========================================================================
+
+test "normalize: rejects empty and whitespace-only" {
+    assert(norm_is_err(""))
+    assert(norm_is_err("   "))
+    assert(norm_is_err("\t\r\n"))
+}
+
+test "normalize: rejects parent traversal segments" {
+    assert(norm_is_err("a/../b"))
+    assert(norm_is_err("../x"))
+    assert(norm_is_err(".."))
+    assert(norm_is_err("src/sub/.."))
+    assert(norm_is_err("src\\..\\secret"))
+}
+
+test "normalize: rejects brace-expanded traversal and invalid paths" {
+    assert(norm_is_err("src/{a,..}/b"))
+    assert(norm_is_err("{..,a}/b"))
+    assert(norm_is_err("src/{a,..}"))
+    assert(norm_is_err("{a,{b,..}}/c"))
+    assert(norm_is_err("{C:,src}/a"))
+    assert(norm_is_err("{,.}"))
+    assert(norm_is_err("{,}"))
+    assert(norm_is_err("{a,}"))
+    assert(norm_eq("src/{a,b}.py", "src/{a,b}.py"))
+    assert(norm_eq("src/foo{,.bak}", "src/foo{,.bak}"))
+}
+
+test "normalize: rejects absolute POSIX paths" {
+    assert(norm_is_err("/etc/passwd"))
+    assert(norm_is_err("/"))
+    assert(norm_is_err("//server/share"))
+    assert(norm_is_err("\\etc\\hosts"))
+}
+
+test "normalize: rejects Windows drive paths" {
+    assert(norm_is_err("C:/foo"))
+    assert(norm_is_err("d:\\bar"))
+    assert(norm_is_err("C:"))
+    assert(norm_is_err("Z:/"))
+}
+
+test "normalize: rejects dot-only paths" {
+    assert(norm_is_err("."))
+    assert(norm_is_err("./"))
+    assert(norm_is_err("././."))
+    assert(norm_is_err("///"))
+}
+
+// =========================================================================
+// 3. globs_may_overlap: exact, case-insensitivity, normalization
+// =========================================================================
+
+test "overlap: exact match and case-insensitive normalization equivalence" {
+    assert(overlap_opt("src/foo.py", "src/foo.py") is .Some(true))
+    assert(overlap_opt("Src\\Foo.py", "src/foo.py") is .Some(true))
+    assert(overlap_opt("./SRC//FOO.PY/", "src/foo.py") is .Some(true))
+    assert(overlap_opt("src/foo.py", "src/bar.py") is .Some(false))
+}
+
+// =========================================================================
+// 4. globs_may_overlap: globstar ** DP
+// =========================================================================
+
+test "overlap: globstar zero-segment and multi-segment matches" {
+    assert(overlap_opt("src/**/a.py", "src/a.py") is .Some(true))
+    assert(overlap_opt("src/**/a.py", "src/x/y/z/a.py") is .Some(true))
+    assert(overlap_opt("**/a.py", "a.py") is .Some(true))
+    assert(overlap_opt("**/a.py", "deep/nested/a.py") is .Some(true))
+}
+
+test "overlap: globstar disjoint subtrees and double-star pairs" {
+    assert(overlap_opt("src/**", "tests/**") is .Some(false))
+    assert(overlap_opt("a/**/b.py", "a/x/**/c.py") is .Some(false))
+    assert(overlap_opt("a/**/b.py", "a/x/**/b.py") is .Some(true))
+    assert(overlap_opt("a/**/b/*.py", "a/x/**/c/*.py") is .Some(false))
+    assert(overlap_opt("a/**/b/*.py", "a/x/**/b/*.py") is .Some(true))
+    assert(overlap_opt("a/**/b/*.py", "a/x/**/*.rs") is .Some(false))
+}
+
+// =========================================================================
+// 5. globs_may_overlap: inline **
+// =========================================================================
+
+test "overlap: inline globstar variants" {
+    assert(overlap_opt("src/foo**bar.py", "src/foo/x/bar.py") is .Some(true))
+    assert(overlap_opt("src/foo**bar.py", "src/fooxxxbar.py") is .Some(true))
+    assert(overlap_opt("src/foo**bar.py", "src/foobar.py") is .Some(true))
+    assert(overlap_opt("src/foo**bar.py", "tests/foo/bar.py") is .Some(false))
+}
+
+// =========================================================================
+// 6. globs_may_overlap: fnmatchcase wildcards (*, ?, [...], [!...], [^...])
+// =========================================================================
+
+test "overlap: character ranges and negated classes" {
+    assert(overlap_opt("src/file[0-9].py", "src/file5.py") is .Some(true))
+    assert(overlap_opt("src/file[0-9].py", "src/filea.py") is .Some(false))
+    assert(overlap_opt("src/file[!0-9].py", "src/filea.py") is .Some(true))
+    assert(overlap_opt("src/file[!0-9].py", "src/file5.py") is .Some(false))
+    assert(overlap_opt("src/file[^0-9].py", "src/file5.py") is .Some(true))
+    assert(overlap_opt("src/file[^0-9].py", "src/file^.py") is .Some(true))
+    assert(overlap_opt("src/file[^0-9].py", "src/filea.py") is .Some(false))
+}
+
+test "overlap: literal leading bracket, unclosed bracket, and question mark" {
+    assert(overlap_opt("src/[]a].py", "src/].py") is .Some(true))
+    assert(overlap_opt("src/[]a].py", "src/a.py") is .Some(true))
+    assert(overlap_opt("src/[]a].py", "src/b.py") is .Some(false))
+    assert(overlap_opt("src/foo[abc.py", "src/foo[abc.py") is .Some(true))
+    assert(overlap_opt("src/foo[abc.py", "src/fooa.py") is .Some(false))
+    assert(overlap_opt("src/f?o.py", "src/foo.py") is .Some(true))
+    assert(overlap_opt("src/f?o.py", "src/fo.py") is .Some(false))
+    assert(overlap_opt("src/f?o.py", "src/fxxo.py") is .Some(false))
+}
+
+// =========================================================================
+// 7. globs_may_overlap: literal extension & literal prefix disjointness
+// =========================================================================
+
+test "overlap: literal extension and literal prefix disjointness" {
+    assert(overlap_opt("src/*.py", "src/*.rs") is .Some(false))
+    assert(overlap_opt("src/foo_*.py", "src/bar_*.py") is .Some(false))
+    assert(overlap_opt("src/foo*.py", "src/foobar*.py") is .Some(true))
+    assert(overlap_opt("src/foo_*.py", "src/foo_*.rs") is .Some(false))
+}
+
+// =========================================================================
+// 8. globs_may_overlap: brace expansion {a,b}
+// =========================================================================
+
+test "overlap: brace expansion alternatives and empty option" {
+    assert(overlap_opt("src/{a,b}.py", "src/b.py") is .Some(true))
+    assert(overlap_opt("src/{a,b}.py", "src/{c,d}.py") is .Some(false))
+    assert(overlap_opt("src/{a,b}.py", "src/*.py") is .Some(true))
+    assert(overlap_opt("src/foo{,.bak}", "src/foo") is .Some(true))
+    assert(overlap_opt("src/foo{,.bak}", "src/foo.bak") is .Some(true))
+    assert(overlap_opt("src/foo{,.bak}", "src/bar") is .Some(false))
+}
+
+// =========================================================================
+// 9. globs_may_overlap: directory-prefix overlap
+// =========================================================================
+
+test "overlap: directory prefix overlap and sibling boundary" {
+    assert(overlap_opt("src/foo", "src/foo/bar.py") is .Some(true))
+    assert(overlap_opt("src/foo", "src/foobar/baz.py") is .Some(false))
+    assert(overlap_opt("src/foo*", "src/foobar/baz.py") is .Some(true))
+    assert(overlap_opt("src/**", "src/a/b") is .Some(true))
+}
+
+// =========================================================================
+// 10. check_plan_json: valid plans, overlaps, and read_only exemptions
+// =========================================================================
+
+test "check_plan: valid disjoint multi-epic plan" {
+    let raw = "{\"epics\":[{\"key\":\"ep-a\",\"title\":\"Alpha\",\"status\":\"ready\",\"owned_globs\":[\"src/alpha/**\"],\"sub_issues\":[{\"key\":\"ep-a-1\",\"title\":\"Alpha One\",\"owned_globs\":[\"src/alpha/one.py\"]}]},{\"key\":\"ep-b\",\"title\":\"Beta\",\"status\":\"in-progress\",\"owned_globs\":[\"src/beta/**\"]}]}"
+    provide { std.sys.Random.Live } {
+        let res = check_plan_json(raw)
+        assert(res.valid)
+        assert(res.errors.is_empty())
+        assert(res.overlaps.is_empty())
+    }
+}
+
+test "check_plan: detects overlapping sibling epics including sub_issues globs" {
+    let raw = "{\"epics\":[{\"key\":\"ep-a\",\"title\":\"Alpha\",\"owned_globs\":[\"src/shared/**\"]},{\"key\":\"ep-b\",\"title\":\"Beta\",\"owned_globs\":[\"src/beta/**\"],\"sub_issues\":[{\"key\":\"ep-b-1\",\"title\":\"Beta Leak\",\"owned_globs\":[\"src/shared/util.py\"]}]}]}"
+    provide { std.sys.Random.Live } {
+        let res = check_plan_json(raw)
+        assert(res.valid)
+        assert(res.errors.is_empty())
+        assert(!res.overlaps.is_empty())
+        assert(res.overlaps[0].epic_a == "ep-a")
+        assert(res.overlaps[0].epic_b == "ep-b")
+    }
+}
+
+test "check_plan: read_only and mode read_only exemptions on epic and sub_issue" {
+    let raw_epic = "{\"epics\":[{\"key\":\"ep-a\",\"title\":\"Alpha\",\"owned_globs\":[\"src/**\"]},{\"key\":\"ep-ro\",\"title\":\"ReadOnly\",\"read_only\":true,\"owned_globs\":[\"src/**\"]},{\"key\":\"ep-mode\",\"title\":\"ModeRO\",\"mode\":\"read_only\",\"owned_globs\":[\"src/**\"]}]}"
+    let raw_sub = "{\"epics\":[{\"key\":\"ep-a\",\"title\":\"Alpha\",\"owned_globs\":[\"src/shared/**\"]},{\"key\":\"ep-b\",\"title\":\"Beta\",\"owned_globs\":[\"src/beta/**\"],\"sub_issues\":[{\"key\":\"ep-b-ro\",\"title\":\"RO Sub\",\"read_only\":true,\"owned_globs\":[\"src/shared/**\"]},{\"key\":\"ep-b-mode\",\"title\":\"Mode Sub\",\"mode\":\"read_only\",\"owned_globs\":[\"src/shared/x.py\"]}]}]}"
+    provide { std.sys.Random.Live } {
+        let r1 = check_plan_json(raw_epic)
+        assert(r1.valid)
+        assert(r1.errors.is_empty())
+        assert(r1.overlaps.is_empty())
+
+        let r2 = check_plan_json(raw_sub)
+        assert(r2.valid)
+        assert(r2.errors.is_empty())
+        assert(r2.overlaps.is_empty())
+    }
+}
+
+// =========================================================================
+// 11. check_plan_json: schema errors
+// =========================================================================
+
+test "check_plan: non-object root and invalid JSON syntax" {
+    provide { std.sys.Random.Live } {
+        let r_arr = check_plan_json("[]")
+        assert(!r_arr.valid)
+        assert(errors_contain(r_arr.errors, "object"))
+
+        let r_bad = check_plan_json("{\"epics\":[")
+        assert(!r_bad.valid)
+        assert(!r_bad.errors.is_empty())
+    }
+}
+
+test "check_plan: duplicate key across epic sub_issue and standalone" {
+    let raw_sub = "{\"epics\":[{\"key\":\"dup-1\",\"title\":\"Epic\",\"sub_issues\":[{\"key\":\"dup-1\",\"title\":\"Sub\"}]}]}"
+    let raw_sa = "{\"epics\":[{\"key\":\"dup-2\",\"title\":\"Epic\"}],\"standalone_issues\":[{\"key\":\"dup-2\",\"title\":\"Standalone\"}]}"
+    provide { std.sys.Random.Live } {
+        let r1 = check_plan_json(raw_sub)
+        assert(!r1.valid)
+        assert(errors_contain(r1.errors, "duplicate"))
+
+        let r2 = check_plan_json(raw_sa)
+        assert(!r2.valid)
+        assert(errors_contain(r2.errors, "duplicate"))
+    }
+}
+
+test "check_plan: title and existing_issue rules" {
+    let missing_title = "{\"epics\":[{\"key\":\"k1\"}]}"
+    let ok_existing = "{\"epics\":[{\"key\":\"k1\",\"existing_issue\":42}]}"
+    let bad_bool = "{\"epics\":[{\"key\":\"k1\",\"existing_issue\":true}]}"
+    let bad_neg = "{\"epics\":[{\"key\":\"k1\",\"existing_issue\":-1}]}"
+    let bad_float = "{\"epics\":[{\"key\":\"k1\",\"existing_issue\":1.5}]}"
+    let bad_str = "{\"epics\":[{\"key\":\"k1\",\"existing_issue\":\"42\"}]}"
+    provide { std.sys.Random.Live } {
+        let r_miss = check_plan_json(missing_title)
+        assert(!r_miss.valid)
+        assert(errors_contain(r_miss.errors, "title"))
+
+        let r_ok = check_plan_json(ok_existing)
+        assert(r_ok.valid)
+        assert(r_ok.errors.is_empty())
+
+        assert(!check_plan_json(bad_bool).valid)
+        assert(!check_plan_json(bad_neg).valid)
+        assert(!check_plan_json(bad_float).valid)
+        assert(!check_plan_json(bad_str).valid)
+    }
+}
+
+test "check_plan: status validation and prefix stripping" {
+    let bad_done = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":\"done\"}]}"
+    let bad_bogus = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":\"bogus\"}]}"
+    let bad_obj = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":{\"bad\":true}}]}"
+    let bad_arr = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":[\"ready\"]}]}"
+    let bad_num = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":123}]}"
+    let bad_true = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":true}]}"
+    let bad_false = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":false}]}"
+    let bad_zero = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":0}]}"
+    let ok_null = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":null}]}"
+    let ok_empty = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":\"\"}]}"
+    let ok_prefix = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":\"status:in-review\"}]}"
+    let ok_gpu = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"status\":\"blocked-gpu\"}]}"
+    provide { std.sys.Random.Live } {
+        assert(!check_plan_json(bad_done).valid)
+        assert(!check_plan_json(bad_bogus).valid)
+        assert(!check_plan_json(bad_obj).valid)
+        assert(!check_plan_json(bad_arr).valid)
+        assert(!check_plan_json(bad_num).valid)
+        assert(!check_plan_json(bad_true).valid)
+        assert(!check_plan_json(bad_false).valid)
+        assert(!check_plan_json(bad_zero).valid)
+        assert(check_plan_json(ok_null).valid)
+        assert(check_plan_json(ok_empty).valid)
+        assert(check_plan_json(ok_prefix).valid)
+        assert(check_plan_json(ok_gpu).valid)
+    }
+}
+
+test "check_plan: bad labels and invalid owned_globs" {
+    let bad_labels_type = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"labels\":\"not-a-list\"}]}"
+    let bad_labels_elem = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"labels\":[123]}]}"
+    let glob_trav = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"owned_globs\":[\"a/../b\"]}]}"
+    let glob_brace_trav = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"owned_globs\":[\"src/{a,..}/b\"]}]}"
+    let glob_abs = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"owned_globs\":[\"/etc/passwd\"]}]}"
+    let glob_empty = "{\"epics\":[{\"key\":\"k1\",\"title\":\"T\",\"owned_globs\":[\"\"]}]}"
+    provide { std.sys.Random.Live } {
+        assert(!check_plan_json(bad_labels_type).valid)
+        assert(!check_plan_json(bad_labels_elem).valid)
+        assert(!check_plan_json(glob_trav).valid)
+        assert(!check_plan_json(glob_brace_trav).valid)
+        assert(!check_plan_json(glob_abs).valid)
+        assert(!check_plan_json(glob_empty).valid)
+    }
+}
+
+// =========================================================================
+// 12. check_manifest_json
+// =========================================================================
+
+test "check_manifest: disjoint and overlapping conversations" {
+    let ok_raw = "{\"conversations\":[{\"slot\":\"s1\",\"owned_globs\":[\"src/a/**\"]},{\"slot\":\"s2\",\"owned_globs\":[\"src/b/**\"]}]}"
+    let ov_raw = "{\"conversations\":[{\"slot\":\"s1\",\"owned_globs\":[\"src/{a,b}.py\"]},{\"slot\":\"s2\",\"owned_globs\":[\"src/b.py\"]}]}"
+    provide { std.sys.Random.Live } {
+        let r_ok = check_manifest_json(ok_raw)
+        assert(r_ok.valid)
+        assert(r_ok.overlaps.is_empty())
+
+        let r_ov = check_manifest_json(ov_raw)
+        assert(r_ov.valid)
+        assert(!r_ov.overlaps.is_empty())
+        assert(r_ov.overlaps[0].slot_a == "s1")
+        assert(r_ov.overlaps[0].slot_b == "s2")
+    }
+}
+
+test "check_manifest: read_only and mode READ_ONLY exemptions" {
+    let raw = "{\"conversations\":[{\"slot\":\"w1\",\"owned_globs\":[\"src/**\"]},{\"slot\":\"r1\",\"read_only\":true,\"owned_globs\":[\"src/**\"]},{\"slot\":\"r2\",\"mode\":\"READ_ONLY\",\"owned_globs\":[\"src/**\"]}]}"
+    provide { std.sys.Random.Live } {
+        let res = check_manifest_json(raw)
+        assert(res.valid)
+        assert(res.errors.is_empty())
+        assert(res.overlaps.is_empty())
+    }
+}
+
+test "check_manifest: duplicate slot, missing conversations, and invalid glob" {
+    let dup_raw = "{\"conversations\":[{\"slot\":\"s1\",\"owned_globs\":[\"a.py\"]},{\"slot\":\"s1\",\"owned_globs\":[\"b.py\"]}]}"
+    let missing_raw = "{}"
+    let bad_glob = "{\"conversations\":[{\"slot\":\"s1\",\"owned_globs\":[\"../escape.py\"]}]}"
+    provide { std.sys.Random.Live } {
+        let r_dup = check_manifest_json(dup_raw)
+        assert(!r_dup.valid)
+        assert(errors_contain(r_dup.errors, "duplicate"))
+
+        let r_miss = check_manifest_json(missing_raw)
+        assert(!r_miss.valid)
+        assert(errors_contain(r_miss.errors, "conversations"))
+
+        assert(!check_manifest_json(bad_glob).valid)
+    }
+}
+
+// =========================================================================
+// 13. JSON formatter sanity
+// =========================================================================
+
+test "format: plan and manifest JSON contain ok and elapsed_us" {
+    let plan_ok = PlanCheckResult {
+        valid: true,
+        errors: [],
+        overlaps: [],
+    }
+    let plan_ov = PlanCheckResult {
+        valid: true,
+        errors: [],
+        overlaps: [EpicOverlap {
+            epic_a: "a",
+            epic_a_title: "A",
+            glob_a: "src/**",
+            epic_b: "b",
+            epic_b_title: "B",
+            glob_b: "src/x.py",
+        }],
+    }
+    let man_ok = ManifestCheckResult {
+        valid: true,
+        errors: [],
+        overlaps: [],
+    }
+    let man_err = ManifestCheckResult {
+        valid: false,
+        errors: ["bad"],
+        overlaps: [],
+    }
+
+    let j_pok = format_plan_result_json(plan_ok, 42)
+    let j_pov = format_plan_result_json(plan_ov, 99)
+    let j_mok = format_manifest_result_json(man_ok, 7)
+    let j_merr = format_manifest_result_json(man_err, 12)
+
+    assert(j_pok.contains("\"ok\":true"))
+    assert(j_pok.contains("\"elapsed_us\":42"))
+    assert(j_pov.contains("\"ok\":false"))
+    assert(j_pov.contains("\"elapsed_us\":99"))
+    assert(j_mok.contains("\"ok\":true"))
+    assert(j_mok.contains("\"elapsed_us\":7"))
+    assert(j_merr.contains("\"ok\":false"))
+    assert(j_merr.contains("\"elapsed_us\":12"))
+}

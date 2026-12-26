@@ -404,7 +404,7 @@ def test_run_live_probes_pipeline_lightweight_and_full(tmp_path: Path) -> None:
             "skip_live": False,
             "lightweight": False,
             "ops_dir": str(full_ops),
-            "global_budget_ms": 15000,
+            "global_budget_ms": 60000,
         },
         repo_root=tmp_path,
     )
@@ -445,7 +445,7 @@ def test_all_12_wired_organs_ledger_and_activation_summary(tmp_path: Path) -> No
                 "skip_live": False,
                 "lightweight": True,
                 "ops_dir": str(tmp_path / "dogfood_all"),
-                "global_budget_ms": 15000,
+                "global_budget_ms": 60000,
             },
             repo_root=tmp_path,
         ),

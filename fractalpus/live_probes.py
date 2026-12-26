@@ -607,6 +607,17 @@ def _probe_organ_runtime_activation(repo_root: Path, temp_dir: Path, env: dict[s
     return "LIVE_VERIFIED", "", ""
 
 
+def _inspect_octopus_mesh_wiring() -> dict[str, Any]:
+    """Lazily verify Octopus Mesh router and Living MCP tool specs are importable."""
+    from fractalpus.mcp_server import octopus_mesh_tools
+    from fractalpus.octopus_mesh import router
+
+    return {
+        "router_organs": len(getattr(router, "WIRED_ORGANS", ())),
+        "mcp_tool_count": len(getattr(octopus_mesh_tools, "OCTOPUS_MESH_TOOL_SPECS", ())),
+    }
+
+
 def _probe_jev_adapter_offline(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
     mod = _load_module_from_path("_lp_jev_adapter", _resolve_engine_path(repo_root, "scripts/jev_adapter.py"))
     d1 = mod.compute_state_digest({"a": 1, "b": 2})

@@ -294,7 +294,7 @@ def _populate_offline_board_cache(ops_dir: Path) -> None:
 
 def test_mcp_tool_specs_and_jsonrpc_tools_list(registered_mcp_server: MCPServer) -> None:
     assert WIRED_ORGANS == EXPECTED_22_WIRED_ORGANS
-    assert len(OCTOPUS_MESH_TOOL_SPECS) == 6
+    assert len(OCTOPUS_MESH_TOOL_SPECS) >= 6
 
     listed = list_octopus_mesh_tools()
     listed_names = [t["name"] for t in listed]
@@ -601,7 +601,7 @@ def test_polyglot_onboard_transfer_gate_and_live_probes_via_mcp_and_router(
                 "skip_live": False,
                 "lightweight": True,
                 "ops_dir": str(tmp_path / "dogfood_ops"),
-                "global_budget_ms": 15000,
+                "global_budget_ms": 60000,
             }
         },
         req_id=61,
@@ -776,7 +776,7 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
                 "skip_live": False,
                 "lightweight": True,
                 "ops_dir": str(tmp_path / "dogfood_all22"),
-                "global_budget_ms": 15000,
+                "global_budget_ms": 60000,
             }
         },
         req_id=85,

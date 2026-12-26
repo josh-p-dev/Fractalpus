@@ -4,13 +4,31 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import io
 import json
 import sys
-from typing import Any
+from pathlib import Path
+from typing import Any, Iterator
 
 from fractalpus.commands import CommandSpec
 from fractalpus.commands._shared import get_cli_module
+
+_DAY0_BUDGET_SECONDS = 3.0
+_DEFER_DAY0_AWAKENING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fractalpus_defer_day0_awakening",
+    default=False,
+)
+
+
+@contextlib.contextmanager
+def defer_day0_awakening() -> Iterator[None]:
+    """Defer Day-0 awakening in ``cmd_upgrade`` so callers can seed SmartScripts first."""
+    token = _DEFER_DAY0_AWAKENING.set(True)
+    try:
+        yield
+    finally:
+        _DEFER_DAY0_AWAKENING.reset(token)
 
 
 def _refresh_plugin_install(*args: Any, **kwargs: Any) -> Any:
@@ -155,10 +173,125 @@ def _format_cul_refresh_line(info: dict[str, Any]) -> str:
     return f"  cul_bin  : [{status}]{suffix}"
 
 
+def _should_run_day0_awakening(args: argparse.Namespace) -> bool:
+    """Return True when ``args`` should run idempotent Day-0 awakening."""
+    return not (
+        _DEFER_DAY0_AWAKENING.get()
+        or getattr(args, "dry_run", False)
+        or getattr(args, "check", False)
+        or getattr(args, "no_smartscripts", False)
+    )
+
+
+def _resolve_upgrade_repo_dirs(
+    args: argparse.Namespace,
+    payload: dict[str, Any] | None = None,
+) -> list[Path]:
+    """Resolve existing target repository directories for single-repo or ``--all-repos`` upgrades."""
+    if not getattr(args, "all_repos", False):
+        repo_arg = getattr(args, "repo", None)
+        return [Path(repo_arg).expanduser().resolve() if repo_arg else Path.cwd().resolve()]
+
+    repo_dirs: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_candidate(raw_path: Any) -> None:
+        if not raw_path:
+            return
+        try:
+            resolved = Path(str(raw_path)).expanduser().resolve()
+        except Exception:
+            return
+        if resolved.is_dir() and resolved not in seen:
+            seen.add(resolved)
+            repo_dirs.append(resolved)
+
+    entries = payload.get("repos") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        from fractalpus.commands.cli_cells._shared import _try_load_migrations_module
+
+        mig = _try_load_migrations_module()
+        list_fn = getattr(mig, "list_fleet_repos", None) if mig is not None else None
+        try:
+            fleet = list_fn() if callable(list_fn) else []
+        except Exception:
+            fleet = []
+        entries = fleet.get("repos", []) if isinstance(fleet, dict) else fleet
+
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict):
+            if entry.get("status") == "missing" or entry.get("exists") is False:
+                continue
+            _add_candidate(entry.get("repo") or entry.get("path"))
+        elif isinstance(entry, (str, Path)):
+            _add_candidate(entry)
+
+    return repo_dirs
+
+
+def _run_day0_awakening(
+    *,
+    args: argparse.Namespace,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Best-effort idempotent Day-0 awakening after a successful upgrade.
+
+    Never raises or aborts a completed upgrade.
+    """
+    from fractalpus.octopus_bootstrap import awaken_repo_day0
+
+    if getattr(args, "all_repos", False):
+        repos_result: dict[str, Any] = {}
+        awakened = 0
+        for repo_dir in _resolve_upgrade_repo_dirs(args, payload=payload):
+            try:
+                result = awaken_repo_day0(repo_dir, budget_seconds=_DAY0_BUDGET_SECONDS)
+                repos_result[str(repo_dir)] = {
+                    "ok": True,
+                    "elapsed_seconds": round(float(result.elapsed_seconds), 4),
+                    "within_budget": bool(result.within_budget),
+                    "awakening_report_path": result.awakening_report_path,
+                }
+                awakened += 1
+            except Exception as exc:
+                repos_result[str(repo_dir)] = {"ok": False, "warning": str(exc)}
+        return {
+            "ok": all(entry.get("ok") for entry in repos_result.values()) if repos_result else True,
+            "all_repos": True,
+            "total_repos_awakened": awakened,
+            "repos": repos_result,
+        }
+
+    repo_dir = _resolve_upgrade_repo_dirs(args, payload=payload)[0]
+    try:
+        result = awaken_repo_day0(repo_dir, budget_seconds=_DAY0_BUDGET_SECONDS)
+        return {
+            "ok": True,
+            "elapsed_seconds": round(float(result.elapsed_seconds), 4),
+            "within_budget": bool(result.within_budget),
+            "detected_stacks": [str(s.get("stack_id", "")) for s in result.detected_stacks],
+            "awakening_report_path": result.awakening_report_path,
+        }
+    except Exception as exc:
+        return {"ok": False, "warning": str(exc)}
+
+
+def _format_day0_line(info: dict[str, Any]) -> str:
+    if info.get("all_repos"):
+        return f"  day0     : [awakened] {info.get('total_repos_awakened', 0)} repo(s)"
+    if info.get("ok") is True:
+        elapsed = float(info.get("elapsed_seconds", 0.0))
+        stacks = ", ".join(s for s in (info.get("detected_stacks") or []) if s) or "none"
+        return f"  day0     : [awakened] {elapsed:.2f}s (stacks={stacks})"
+    warning = str(info.get("warning") or "awakening skipped")
+    return f"  day0     : [warn] {warning}"
+
+
 def cmd_upgrade(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     should_refresh = _should_refresh_cul_binaries(args)
-    if not should_refresh:
+    should_awaken = _should_run_day0_awakening(args)
+    if not should_refresh and not should_awaken:
         return int(cli.cmd_upgrade(args))
 
     if getattr(args, "json", False):
@@ -177,15 +310,22 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         if not isinstance(payload, dict):
             sys.stdout.write(raw_out)
             return rc
-        cul_info = _refresh_cul_binaries(args=args, payload=payload, cli=cli)
-        payload.update(cul_info)
+        if should_refresh:
+            cul_info = _refresh_cul_binaries(args=args, payload=payload, cli=cli)
+            payload.update(cul_info)
+        if should_awaken:
+            payload["day0_awakening"] = _run_day0_awakening(args=args, payload=payload)
         print(json.dumps(payload, indent=2))
         return rc
 
     rc = int(cli.cmd_upgrade(args))
     if rc == 0:
-        cul_info = _refresh_cul_binaries(args=args, payload=None, cli=cli)
-        print(_format_cul_refresh_line(cul_info))
+        if should_refresh:
+            cul_info = _refresh_cul_binaries(args=args, payload=None, cli=cli)
+            print(_format_cul_refresh_line(cul_info))
+        if should_awaken:
+            day0_info = _run_day0_awakening(args=args, payload=None)
+            print(_format_day0_line(day0_info))
     return rc
 
 

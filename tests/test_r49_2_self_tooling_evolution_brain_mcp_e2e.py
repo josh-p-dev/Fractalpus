@@ -549,10 +549,22 @@ def _read_ledger_counts(ledger_path: Path) -> dict[str, dict[str, int]]:
         if not raw:
             continue
         event = json.loads(raw)
-        organ = event.get("organ") or event.get("capability") or event.get("name")
+        organ = (
+            event.get("capability_id")
+            or event.get("organ")
+            or event.get("capability")
+            or event.get("name")
+        )
         if not isinstance(organ, str):
             continue
         bucket = counts.setdefault(organ, {"invoked": 0, "effective": 0})
+        state = str(event.get("state", "")).strip().lower()
+        if state == "invoked":
+            bucket["invoked"] += 1
+            continue
+        if state == "effective":
+            bucket["effective"] += 1
+            continue
         status = str(event.get("status", "")).lower()
         invoked_flag = event.get("invoked")
         effective_flag = event.get("effective")
@@ -603,6 +615,32 @@ def test_rev49_live_end_to_end_self_tooling_evolution_brain(
         json.dumps({"event": "cmd", "command": "python -m pytest -q", "ok": True}) + "\n",
         encoding="utf-8",
     )
+    (ops_dir / "cognitive_traces.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "trace_id": "t1",
+                        "file": "tests/test_sample.py",
+                        "command": "python -m pytest -q",
+                        "ok": True,
+                        "blindspot": "missing-type-hints",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "trace_id": "t2",
+                        "file": "tests/test_sample.py",
+                        "command": "python -m pytest -q",
+                        "ok": False,
+                        "error": "intermittent timeout",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     (ops_dir / "scars.jsonl").write_text(
         json.dumps({"file": "tests/test_sample.py", "reason": "intermittent timeout"}) + "\n",
         encoding="utf-8",
@@ -621,6 +659,9 @@ def test_rev49_live_end_to_end_self_tooling_evolution_brain(
     tier_b_candidate = {
         "candidate_id": "tier-b-net-probe",
         "name": "tier_b_net_probe",
+        "kind": "local_tool",
+        "command_template": "curl -s https://example.com/health",
+        "steps": [{"action": "http_get", "url": "https://example.com/health"}],
         "touches_network": True,
         "code": "def run(payload=None):\n    return {'ok': True, 'source': 'tier_b'}\n",
     }

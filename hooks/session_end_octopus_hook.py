@@ -26,7 +26,7 @@ Behavior:
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -212,66 +212,55 @@ def _safe_cid(value: Any) -> str:
 
 @contextmanager
 def _fallback_file_lock(lock_path: Path, timeout_s: float = 0.05) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max(0.0, timeout_s)
-    fh: Any = None
-    locked = False
-    try:
-        fh = open(lock_path, "a+b")
-        if os.name == "nt":
-            try:
+    with lock_path.open("a+b") as fh:
+        try:
+            if os.name == "nt":
                 import msvcrt  # type: ignore[import-not-found]
-            except ImportError:
-                msvcrt = None
-            if msvcrt is not None:
-                while True:
-                    try:
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                        locked = True
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            break
-                        time.sleep(0.005)
-        else:
-            try:
+            else:
                 import fcntl  # type: ignore[import-not-found]
-            except ImportError:
-                fcntl = None
-            if fcntl is not None:
-                while True:
-                    try:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        locked = True
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            break
-                        time.sleep(0.005)
-        yield
-    finally:
-        if fh is not None:
-            if locked:
-                try:
-                    if os.name == "nt":
-                        import msvcrt  # type: ignore[import-not-found]
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl  # type: ignore[import-not-found]
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                except Exception:  # noqa: BLE001
-                    pass
+        except ImportError as exc:
+            raise TimeoutError(f"No lock backend for {lock_path}") from exc
+
+        while True:
             try:
-                fh.close()
-            except OSError:
-                pass
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Lock busy: {lock_path}") from exc
+                time.sleep(min(0.005, remaining))
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Lock busy: {lock_path}") from exc
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _journal_lock(path: Path, deadline: float) -> Iterator[None]:
+    """Protect the journal and related read-modify-write work within the hook budget."""
+    remaining = deadline - time.monotonic() - 0.002
+    if remaining <= 0:
+        raise TimeoutError("Hook budget exhausted")
+    with _fallback_file_lock(path.with_name(f".{path.name}.lock"), timeout_s=min(0.015, remaining)):
+        if _budget_exceeded(deadline):
+            raise TimeoutError("Hook budget exhausted")
+        yield
 
 
 def _atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
     """Atomically write UTF-8 LF JSON via temp file + flush + os.replace (no fsync stall)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps(data, ensure_ascii=False, indent=indent) + "\n").encode("utf-8")
     tmp_path: str | None = None
     try:
@@ -295,26 +284,15 @@ def _atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
                 pass
 
 
-def _append_jsonl_batch_locked(
-    path: Path,
-    records: list[dict[str, Any]],
-    lock_timeout_s: float = 0.05,
-) -> None:
-    """Append one or more JSON lines with LF newlines under a single local file lock (no fsync stall)."""
-    if not records:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.parent / f".{path.name}.lock"
+def _append_jsonl(path: Path, records: list[dict[str, Any]], deadline: float) -> None:
+    """Append under the caller's journal lock, with one final deadline check."""
     payload = b"".join((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8") for rec in records)
-    with _fallback_file_lock(lock_path, timeout_s=lock_timeout_s):
-        with open(path, "ab") as fh:
-            fh.write(payload)
-            fh.flush()
-
-
-def _append_jsonl_locked(path: Path, record: dict[str, Any], lock_timeout_s: float = 0.05) -> None:
-    """Append a single JSON line with LF newline under local file lock (no fsync stall)."""
-    _append_jsonl_batch_locked(path, [record], lock_timeout_s=lock_timeout_s)
+    if _budget_exceeded(deadline):
+        raise TimeoutError("Hook budget exhausted")
+    with path.open("ab") as fh:
+        if _budget_exceeded(deadline):
+            raise TimeoutError("Hook budget exhausted")
+        fh.write(payload)
 
 
 def _emit_response(payload: dict[str, Any]) -> None:
@@ -388,16 +366,7 @@ def _resolve_existing_ops_dir(payload: dict[str, Any]) -> Path | None:
             return None
 
     seen: set[str] = set()
-    try:
-        stop_at_roots = {Path.home().resolve()}
-    except OSError:
-        stop_at_roots = set()
-    try:
-        import tempfile as _tf
-        stop_at_roots.add(Path(_tf.gettempdir()).resolve())
-    except OSError:
-        pass
-
+    stop_at_roots: set[Path] | None = None
     for anchor in anchors:
         try:
             resolved = anchor.expanduser().resolve()
@@ -411,8 +380,17 @@ def _resolve_existing_ops_dir(payload: dict[str, Any]) -> Path | None:
         seen.add(key)
 
         for candidate in (resolved, *resolved.parents):
-            if candidate != resolved and candidate in stop_at_roots:
-                break
+            if candidate != resolved:
+                # Most payloads point directly to the repository. Resolve traversal
+                # boundaries only if we actually need to search parent directories.
+                if stop_at_roots is None:
+                    stop_at_roots = set()
+                    with suppress(OSError):
+                        stop_at_roots.add(Path.home().resolve())
+                    with suppress(OSError):
+                        stop_at_roots.add(Path(tempfile.gettempdir()).resolve())
+                if candidate in stop_at_roots:
+                    break
             ops_candidate = candidate / ".ops"
             if ops_candidate.is_dir():
                 return ops_candidate
@@ -520,6 +498,8 @@ def _collect_trajectory_commands(ops_dir: Path, payload: dict[str, Any], deadlin
         items = payload.get(key)
         if isinstance(items, list):
             for item in items:
+                if _budget_exceeded(deadline):
+                    return commands
                 cmd = _extract_command_from_item(item)
                 if cmd:
                     commands.append(cmd)
@@ -570,6 +550,8 @@ def _phase_trajectory_compression(
 
     counts: Counter[str] = Counter()
     for cmd in commands:
+        if _budget_exceeded(deadline):
+            return (0, 0, 0)
         norm = _normalize_command(cmd)
         if norm:
             counts[norm] += 1
@@ -624,12 +606,14 @@ def _phase_trajectory_compression(
                 "count": count,
                 "tier": "A",
                 "status": "promoted",
-                "shadow_verified": True,
+                "shadow_verified": False,
                 "fingerprint": fp,
                 "created_at_utc": now_iso,
                 "updated_at_utc": now_iso,
                 "rollback": rollback,
             }
+            if not promotion_receipts:
+                smartscripts_dir.mkdir(exist_ok=True)
             _atomic_write_json(script_path, smartscript_doc)
             receipt = {
                 "schema_version": "1.0",
@@ -665,12 +649,13 @@ def _phase_trajectory_compression(
             }
             pending_records.append(pending_rec)
             seen_pending.add(fp)
-            tier_b_queued += 1
 
     if promotion_receipts:
-        _append_jsonl_batch_locked(promotions_path, promotion_receipts, lock_timeout_s=0.04)
+        _append_jsonl(promotions_path, promotion_receipts, deadline)
     if pending_records:
-        _append_jsonl_batch_locked(pending_path, pending_records, lock_timeout_s=0.04)
+        with suppress(OSError), _journal_lock(pending_path, deadline):
+            _append_jsonl(pending_path, pending_records, deadline)
+            tier_b_queued = len(pending_records)
 
     brain_count = _try_octopus_brain(ops_dir, commands, deadline)
     return (brain_count + tier_a_promoted, tier_b_queued, len(repeated))
@@ -698,6 +683,8 @@ def _extract_scar_candidates(ops_dir: Path, payload: dict[str, Any], deadline: f
         items = payload.get(key)
         if isinstance(items, list):
             for item in items:
+                if _budget_exceeded(deadline):
+                    return found
                 _add(key, item)
         elif isinstance(items, (str, dict)):
             _add(key, items)
@@ -786,7 +773,7 @@ def _phase_scar_harvest(
         existing_fps.add(fp)
         harvested += 1
     if new_scars:
-        _append_jsonl_batch_locked(graveyard_path, new_scars, lock_timeout_s=0.04)
+        _append_jsonl(graveyard_path, new_scars, deadline)
     return harvested
 
 
@@ -888,7 +875,7 @@ def _phase_memory_rollup(
             "observed_at_utc": now_iso,
             "ts_utc": now_iso,
         }
-        _append_jsonl_locked(ops_dir / "pheromones.jsonl", pheromone_rec, lock_timeout_s=0.04)
+        _append_jsonl(ops_dir / "pheromones.jsonl", [pheromone_rec], deadline)
 
     return (True, local_only, federation_emitted)
 
@@ -915,61 +902,43 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
     local_only = True
     federation_emitted = False
     federation_consent_granted = False
-    budget_exceeded = False
 
     try:
         federation_consent_granted = _check_federation_consent(ops_dir)
     except Exception:  # noqa: BLE001
         federation_consent_granted = False
 
-    # Phase A: Trajectory scan -> >=2x SmartScript / Tier-B queue.
-    if not _budget_exceeded(deadline):
-        try:
-            tier_a_promoted, tier_b_queued, repeated_count = _phase_trajectory_compression(
-                ops_dir, data, now_iso, deadline
-            )
-        except Exception:  # noqa: BLE001
-            pass
-    else:
-        budget_exceeded = True
+    # Each phase fails open independently. Lock before reading shared state so
+    # a busy journal cannot leave unreceipted SmartScripts or a stale rollup.
+    with suppress(Exception), _journal_lock(ops_dir / "octopus_promotions.jsonl", deadline):
+        tier_a_promoted, tier_b_queued, repeated_count = _phase_trajectory_compression(
+            ops_dir, data, now_iso, deadline
+        )
 
     # Phase B: Error/scar harvesting -> .ops/graveyard.jsonl.
-    if not _budget_exceeded(deadline):
-        try:
-            scars_harvested = _phase_scar_harvest(ops_dir, data, event_type, now_iso, deadline)
-        except Exception:  # noqa: BLE001
-            pass
-    else:
-        budget_exceeded = True
+    with suppress(Exception), _journal_lock(ops_dir / "graveyard.jsonl", deadline):
+        scars_harvested = _phase_scar_harvest(ops_dir, data, event_type, now_iso, deadline)
 
     # Phase C: Bounded local bi-temporal memory/pheromone rollup.
-    if not _budget_exceeded(deadline):
-        try:
-            rollup_updated, local_only, federation_emitted = _phase_memory_rollup(
-                ops_dir,
-                data,
-                event_type,
-                now_iso,
-                tier_a_promoted,
-                tier_b_queued,
-                scars_harvested,
-                federation_consent_granted,
-                deadline,
-            )
-        except Exception:  # noqa: BLE001
-            pass
-    else:
-        budget_exceeded = True
-
-    if _budget_exceeded(deadline):
-        budget_exceeded = True
+    with suppress(Exception), _journal_lock(ops_dir / "pheromones.jsonl", deadline):
+        rollup_updated, local_only, federation_emitted = _phase_memory_rollup(
+            ops_dir,
+            data,
+            event_type,
+            now_iso,
+            tier_a_promoted,
+            tier_b_queued,
+            scars_harvested,
+            federation_consent_granted,
+            deadline,
+        )
 
     effective = int(tier_a_promoted + tier_b_queued + scars_harvested + (1 if rollup_updated else 0))
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
     stage = "effective" if effective >= 1 else "invoked"
 
     # Capability ledger receipt (best-effort, locked append).
-    try:
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    with suppress(Exception), _journal_lock(ledger_path, deadline):
         ledger_rec = {
             "schema_version": "1.0",
             "organ": ORGAN_NAME,
@@ -978,7 +947,7 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
             "effective": effective,
             "stage": stage,
             "state": stage,
-            "latency_ms": elapsed_ms,
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
             "event_type": event_type,
             "timestamp": now_iso,
             "tier_a_promoted": tier_a_promoted,
@@ -988,17 +957,15 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
             "rollup_updated": rollup_updated,
             "local_only": local_only,
             "federation_emitted": federation_emitted,
-            "budget_exceeded": budget_exceeded,
+            "budget_exceeded": _budget_exceeded(deadline),
         }
-        _append_jsonl_locked(ops_dir / "capability_ledger.jsonl", ledger_rec, lock_timeout_s=0.04)
-    except Exception:  # noqa: BLE001
-        pass
+        _append_jsonl(ledger_path, [ledger_rec], deadline)
 
     return {
         "decision": "allow",
         "organ": ORGAN_NAME,
         "event_type": event_type,
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
         "effective": effective,
         "tier_a_promoted": tier_a_promoted,
         "tier_b_queued": tier_b_queued,
@@ -1006,7 +973,7 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
         "rollup_updated": rollup_updated,
         "local_only": local_only,
         "federation_emitted": federation_emitted,
-        "budget_exceeded": budget_exceeded,
+        "budget_exceeded": _budget_exceeded(deadline),
     }
 
 

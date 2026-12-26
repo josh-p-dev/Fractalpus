@@ -1,11 +1,17 @@
-"""Behavioral, schema, and parity tests for Rev 49 Octopus-5 plugin.json Living MCP mount."""
+"""Behavioral, schema, and parity tests for Rev 49 Octopus-5 Antigravity and Codex integration."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_JSON = REPO_ROOT / "plugin.json"
@@ -31,7 +37,6 @@ REQUIRED_TOP_LEVEL_KEYS: frozenset[str] = frozenset({
     "repository",
     "description",
     "suggestedPrompts",
-    "mcpServers",
 })
 
 _SEMVER_RE = re.compile(
@@ -99,18 +104,55 @@ def test_plugin_json_version_matches_pyproject_and_is_semver() -> None:
     )
 
 
-def test_plugin_json_mounts_living_mcp_server() -> None:
-    data = _load_plugin_json()
-    mcp_servers = data.get("mcpServers")
-    assert isinstance(mcp_servers, dict), "mcpServers must be a JSON object"
-    server = mcp_servers.get("fractalpus")
-    assert isinstance(server, dict), "mcpServers.fractalpus must be a JSON object"
-    assert server.get("command") == "fractalpus"
-    assert server.get("args") == ["mcp", "serve"]
-    assert server.get("transport") == "stdio"
-    env = server.get("env")
-    assert isinstance(env, dict), "mcpServers.fractalpus.env must be a JSON object"
-    assert env.get("PYTHONUTF8") == "1"
+def test_mcp_config_mounts_local_living_mcp_server() -> None:
+    assert "mcpServers" not in _load_plugin_json()
+    config = json.loads((REPO_ROOT / "mcp_config.json").read_text(encoding="utf-8"))
+    server = config["mcpServers"]["fractalpus"]
+    assert server["command"] == "fractalpus"
+    assert server["args"] == ["mcp", "serve"]
+    assert server["env"]["PYTHONUTF8"] == "1"
+    assert server.get("disabled", False) is False
+    assert not {"url", "serverUrl", "httpUrl"}.intersection(server)
+
+
+def test_antigravity_discovers_one_living_mcp_server() -> None:
+    agy = shutil.which("agy")
+    if agy is None:
+        pytest.skip("Antigravity CLI is not installed")
+    proc = subprocess.run(
+        [agy, "plugin", "validate", ".", "--strict", "--json"],
+        cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["components"]["mcpServers"] == 1
+    assert not report["findings"]
+
+
+def test_stop_and_codex_session_end_run_the_octopus_hook(tmp_path: Path) -> None:
+    hooks = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
+    stop = hooks["fractalpus-session-end-octopus"]
+    assert stop["enabled"] is True and "SessionEnd" not in stop
+    assert stop["Stop"][0]["command"] == "python ./hooks/session_end_octopus_hook.py"
+
+    templates = REPO_ROOT / "templates"
+    codex = json.loads((templates / "codex_hooks.json").read_text(encoding="utf-8"))["hooks"]
+    handler = codex["SessionEnd"][0]["hooks"][0]
+    assert handler["timeout"] == 1
+    assert handler["command"] == codex["Stop"][0]["hooks"][0]["command"]
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".ops").mkdir()
+    shutil.copyfile(templates / "codex_run_hook.py", tmp_path / ".codex" / "run_hook.py")
+    payload = {"hook_event_name": "SessionEnd", "reason": "other", "cwd": str(tmp_path)}
+    env = dict(os.environ, FRACTALPUS_ROOT=str(REPO_ROOT), FRACTALPUS_OPS_DIR=str(tmp_path / ".ops"))
+    proc = subprocess.run(
+        shlex.split(handler["command"]), input=json.dumps(payload), cwd=tmp_path,
+        env=env, capture_output=True, text=True, timeout=handler["timeout"],
+    )
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    assert result["organ"] == "session_end_octopus_hook"
+    assert result["event_type"] == "SessionEnd"
 
 
 def test_plugin_json_description_highlights_octopus_v4_day0_and_living_mcp() -> None:
@@ -130,10 +172,10 @@ def test_plugin_json_description_highlights_octopus_v4_day0_and_living_mcp() -> 
 def test_plugin_json_suggested_prompts_cover_core_commands() -> None:
     data = _load_plugin_json()
     prompts = data.get("suggestedPrompts")
-    assert isinstance(prompts, list) and len(prompts) >= 4
+    assert isinstance(prompts, list) and len(prompts) <= 3
     assert all(isinstance(p, str) and p.strip() for p in prompts)
     combined = "\n".join(prompts)
-    for cmd in ("/init-org", "/l0", "/pcp", "/research-plan"):
+    for cmd in ("/init-org", "/l0", "/pcp"):
         assert cmd in combined, f"suggestedPrompts missing command {cmd}"
 
 

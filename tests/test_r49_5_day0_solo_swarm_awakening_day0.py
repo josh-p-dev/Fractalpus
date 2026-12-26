@@ -15,8 +15,11 @@ from typing import Any
 import pytest
 
 from fractalpus.octopus_bootstrap import Day0AwakeningResult, awaken_repo_day0
+from fractalpus.octopus_bootstrap.day0 import _ensure_federation_config, _verify_readiness
 
 BUDGET_SECONDS = 3.0
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+STOP_HOOK = "hooks/session_end_octopus_hook.py"
 
 
 def _git_init(repo: Path) -> None:
@@ -104,47 +107,9 @@ def _make_godot_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _make_synthetic_plugin_root(tmp_path: Path) -> Path:
-    plugin_root = tmp_path / "synthetic-plugin"
-    plugin_root.mkdir(parents=True, exist_ok=True)
-    _write(
-        plugin_root / "plugin.json",
-        json.dumps(
-            {
-                "name": "fractalpus",
-                "version": "0.1.0",
-                "mcpServers": {
-                    "fractalpus": {"command": "fractalpus", "args": ["mcp", "serve"]}
-                },
-            },
-            indent=2,
-        ),
-    )
-    _write(
-        plugin_root / "hooks.json",
-        json.dumps(
-            {
-                "hooks": {
-                    "SessionEnd": [
-                        {
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": "python hooks/session_end_octopus_hook.py",
-                                }
-                            ]
-                        }
-                    ]
-                }
-            },
-            indent=2,
-        ),
-    )
-    _write(
-        plugin_root / "hooks" / "session_end_octopus_hook.py",
-        "def main() -> int:\n    return 0\n",
-    )
-    return plugin_root
+def _copy_plugin_files(tmp_path: Path, *files: str) -> None:
+    for rel in files:
+        _write(tmp_path / rel, (PLUGIN_ROOT / rel).read_text(encoding="utf-8"))
 
 
 def _read_ledger_events(repo: Path) -> list[dict[str, Any]]:
@@ -314,51 +279,117 @@ def test_awaken_repo_day0_cli_json_across_stacks(
     assert expected_scripts.issubset(_seeded_names(repo))
 
 
-def test_readiness_with_and_without_synthetic_plugin_root(tmp_path: Path) -> None:
-    repo_without = _make_python_repo(tmp_path / "no-plugin")
-    res_without = awaken_repo_day0(repo_without, budget_seconds=BUDGET_SECONDS)
-    readiness_without = res_without.to_dict()["readiness"]
+def test_readiness_requires_local_config_and_shipped_hook(tmp_path: Path) -> None:
+    repo = _make_python_repo(tmp_path)
+    # The old inline declaration alone does not register an Antigravity server.
+    _copy_plugin_files(repo, "mcp_config.json")
+    (repo / "mcp_config.json").rename(repo / "plugin.json")
+    missing = awaken_repo_day0(repo).readiness
+    assert missing["living_mcp"]["importable"] is True
+    assert missing["living_mcp"]["mcp_servers_configured"] is False
+    assert missing["living_mcp"]["ready"] is False
+    assert missing["stop_session_end_hook"]["session_end_hook_present"] is False
+    assert missing["stop_session_end_hook"]["ready"] is False
 
-    mcp_without = readiness_without.get("living_mcp") or readiness_without.get("mcp")
-    stop_without = (
-        readiness_without.get("stop_session_end_hook")
-        or readiness_without.get("stop_session_end")
-        or readiness_without.get("session_end")
-        or readiness_without.get("hooks")
-    )
-    blood_without = readiness_without.get("native_blood") or readiness_without.get("blood")
+    installed = awaken_repo_day0(repo, plugin_root=PLUGIN_ROOT).readiness
+    assert installed["living_mcp"]["mcp_config_checked"] is True
+    assert installed["living_mcp"]["mcp_servers_configured"] is True
+    assert installed["living_mcp"]["ready"] is True
+    assert installed["stop_session_end_hook"]["hook_file"] == STOP_HOOK
+    assert installed["stop_session_end_hook"]["ready"] is True
 
-    assert isinstance(mcp_without["plugin_json_checked"], bool)
-    assert isinstance(mcp_without["mcp_servers_configured"], bool)
-    assert mcp_without["ready"] == bool(mcp_without["importable"])
-    assert isinstance(stop_without["session_end_hook_present"], bool)
-    assert stop_without["hooks_json_present"] is False
-    assert stop_without["stop_or_session_end_registered"] is False
-    assert stop_without["ready"] is False
-    assert blood_without["mode"] in {"native_blood", "python_fallback"}
 
-    repo_with = _make_python_repo(tmp_path / "with-plugin")
-    plugin_root = _make_synthetic_plugin_root(tmp_path / "with-plugin")
-    res_with = awaken_repo_day0(repo_with, budget_seconds=BUDGET_SECONDS, plugin_root=plugin_root)
-    readiness_with = res_with.to_dict()["readiness"]
+@pytest.mark.parametrize("overrides", [
+    {"command": "echo"}, {"args": ["mcp"]}, {"enabled": False}, {"disabled": True},
+    {"serverUrl": "https://example.invalid"}, {"transport": "sse"}, {"disabled": "false"},
+])
+def test_wrong_or_disabled_mcp_cannot_pass(tmp_path: Path, overrides: dict[str, Any]) -> None:
+    server = {"command": "fractalpus", "args": ["mcp", "serve"], **overrides}
+    _write(tmp_path / "mcp_config.json", json.dumps({"mcpServers": {"fractalpus": server}}))
+    assert _verify_readiness(tmp_path, None)["living_mcp"]["ready"] is False
 
-    mcp_with = readiness_with.get("living_mcp") or readiness_with.get("mcp")
-    stop_with = (
-        readiness_with.get("stop_session_end_hook")
-        or readiness_with.get("stop_session_end")
-        or readiness_with.get("session_end")
-        or readiness_with.get("hooks")
-    )
-    blood_with = readiness_with.get("native_blood") or readiness_with.get("blood")
 
-    assert mcp_with["plugin_json_checked"] is True
-    assert mcp_with["mcp_servers_configured"] is True
-    assert mcp_with["ready"] == bool(mcp_with["importable"])
-    assert stop_with["session_end_hook_present"] is True
-    assert stop_with["hooks_json_present"] is True
-    assert stop_with["stop_or_session_end_registered"] is True
-    assert stop_with["ready"] is True
-    assert blood_with["mode"] in {"native_blood", "python_fallback"}
+@pytest.mark.parametrize("registration", [
+    {"Stop": []},
+    {"Stop": [{"type": "command", "command": "python ./hooks/_stop_push_hook.py"}]},
+    {"Stop": [{"type": "command", "command": f"echo python ./{STOP_HOOK}"}]},
+    {"Stop": [{"type": "command", "command": f"python ./{STOP_HOOK}", "enabled": False}]},
+    {"enabled": False, "Stop": [{"type": "command", "command": f"python ./{STOP_HOOK}"}]},
+    {"disabled": True, "Stop": [{"type": "command", "command": f"python ./{STOP_HOOK}"}]},
+    {"SessionEnd": [{"type": "command", "command": f"python ./{STOP_HOOK}"}]},
+])
+def test_hook_requires_matching_enabled_stop(tmp_path: Path, registration: dict[str, Any]) -> None:
+    _copy_plugin_files(tmp_path, STOP_HOOK)
+    _write(tmp_path / "hooks.json", json.dumps({"octopus": registration}))
+    assert _verify_readiness(tmp_path, None)["stop_session_end_hook"]["ready"] is False
+
+
+def test_hook_must_be_in_same_root_and_not_a_placeholder(tmp_path: Path) -> None:
+    _copy_plugin_files(tmp_path, "hooks.json")
+    _write(tmp_path / "hooks/_stop_push_hook.py", "pass")
+    missing = _verify_readiness(PLUGIN_ROOT, tmp_path)
+    assert missing["stop_session_end_hook"]["ready"] is False
+    assert missing["living_mcp"]["ready"] is False
+    _write(tmp_path / STOP_HOOK, "def main():\n    return 0\n")
+    assert _verify_readiness(PLUGIN_ROOT, tmp_path)["stop_session_end_hook"]["ready"] is False
+    _copy_plugin_files(tmp_path, STOP_HOOK)
+    assert _verify_readiness(tmp_path, None)["stop_session_end_hook"]["ready"] is True
+
+
+def test_bom_config_preserves_airgap_and_seeds_only_absent_consent(tmp_path: Path) -> None:
+    path = _write(tmp_path / ".ops/fractalpus.json", '\ufeff{"airgap_mode":true,"custom":42}')
+    result = awaken_repo_day0(tmp_path)
+    assert json.loads(path.read_text(encoding="utf-8-sig")) == {
+        "airgap_mode": True, "custom": 42, "schema_version": "1.0",
+        "federation": {"consent_state": "unasked", "enabled": False},
+    }
+    assert result.federation["enabled"] is False
+
+
+@pytest.mark.parametrize("block", [
+    {"consent_state": "granted", "enabled": "false"},
+    {"consent_state": "granted", "enabled": "false", "scope": "all_local_repos"},
+    {"consent_state": "granted", "enabled": True},
+    {"consent_state": "granted", "scope": "selected_peer_repos", "enabled": True},
+    {"consent_state": "declined", "enabled": True},
+    None,
+])
+def test_malformed_consent_preserved_and_reported_fail_closed(tmp_path: Path, block: Any) -> None:
+    path = _write(tmp_path / ".ops/fractalpus.json", json.dumps({"federation": block}))
+    before = path.read_bytes()
+    result = _ensure_federation_config(tmp_path)
+    assert path.read_bytes() == before
+    assert result["enabled"] is False
+    assert result["consent_state"] == "declined"
+    assert result["preserved_explicit_choice"] is False
+
+
+@pytest.mark.parametrize("raw", [b'{"custom":"\\xff"}', b'{', b'[]'])
+def test_unreadable_config_never_replaced(tmp_path: Path, raw: bytes) -> None:
+    path = _write(tmp_path / ".ops/fractalpus.json", "")
+    path.write_bytes(raw)
+    assert _ensure_federation_config(tmp_path)["enabled"] is False
+    assert path.read_bytes() == raw
+
+
+def test_bom_airgap_overrides_existing_valid_grant_without_rewrite(tmp_path: Path) -> None:
+    cfg = {
+        "privacy": {"airgap_mode": True},
+        "federation": {"consent_state": "granted", "enabled": True, "scope": "all_local_repos"},
+    }
+    path = _write(tmp_path / ".ops/fractalpus.json", "\ufeff" + json.dumps(cfg))
+    before = path.read_bytes()
+    assert _ensure_federation_config(tmp_path)["enabled"] is False
+    assert path.read_bytes() == before
+
+
+def test_existing_partial_block_is_not_seeded(tmp_path: Path) -> None:
+    path = _write(tmp_path / ".ops/fractalpus.json", '{"federation":{"prompted_once":true}}')
+    before = path.read_bytes()
+    result = _ensure_federation_config(tmp_path)
+    assert result["consent_state"] == "unasked"
+    assert result["enabled"] is False
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize(
@@ -383,6 +414,7 @@ def test_federation_consent_preserved_and_other_keys_untouched(
                 "federation": {
                     "consent_state": consent_state,
                     "enabled": enabled,
+                    "scope": "all_local_repos" if enabled else "none",
                     "note": "user-decision",
                 },
             },

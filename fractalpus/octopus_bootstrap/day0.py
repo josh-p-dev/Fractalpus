@@ -21,6 +21,7 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import ast
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import importlib.util
@@ -216,14 +217,15 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _read_json_safe(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
+def _read_json_safe(path: Path) -> dict[str, Any] | None:
+    """Distinguish absent config ({}) from unreadable config (never overwrite)."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        return None
 
 
 def _sanitize_repo_label(root: Path) -> str:
@@ -586,46 +588,82 @@ def _seed_smartscripts(
     return seeded, preserved
 
 
-def _hooks_json_registers_stop_or_session_end(hooks_data: dict[str, Any]) -> bool:
+_STOP_HOOK = "hooks/session_end_octopus_hook.py"
+
+
+def _is_local_file(path: Path, root: Path) -> bool:
+    try:
+        return path.is_file() and path.resolve(strict=True).is_relative_to(root)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _enabled(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and entry.get("enabled", True) is True
+        and entry.get("disabled", False) is False
+    )
+
+
+def _registers_stop(hooks_data: dict[str, Any]) -> bool:
+    """Match the Antigravity command itself. SessionEnd is a Codex event."""
     for entry in hooks_data.values():
-        if not isinstance(entry, dict):
+        if not _enabled(entry):
             continue
-        if entry.get("enabled") is False:
+        commands = entry.get("Stop")
+        if not isinstance(commands, list):
             continue
-        if "Stop" in entry or "SessionEnd" in entry:
-            return True
+        for hook in commands:
+            if (
+                _enabled(hook)
+                and hook.get("type") == "command"
+                and hook.get("command") in (f"python ./{_STOP_HOOK}", f"python {_STOP_HOOK}")
+            ):
+                return True
     return False
+
+
+def _has_stop_hook(root: Path) -> bool:
+    """Check the entry point without executing an untrusted checkout."""
+    path = root / _STOP_HOOK
+    try:
+        if not _is_local_file(path, root):
+            return False
+        module = ast.parse(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, SyntaxError, RuntimeError):
+        return False
+    functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+    return "run_stop_hook" in functions and "main" in functions and any(
+        isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "run_stop_hook"
+        for call in ast.walk(functions["main"])
+    )
 
 
 def _verify_readiness(root: Path, plugin_root: Path | None) -> dict[str, Any]:
     """Verify Living MCP, native Blood binary vs Python fallback, and Stop/SessionEnd hooks."""
     # 1. Living MCP readiness
     mcp_importable = importlib.util.find_spec("fractalpus.mcp_server") is not None
-    plugin_candidates: list[Path] = []
-    if plugin_root is not None:
-        plugin_candidates.append(plugin_root)
-    plugin_candidates.append(root)
-    pkg_repo_root = Path(__file__).resolve().parent.parent.parent
-    if pkg_repo_root not in plugin_candidates:
-        plugin_candidates.append(pkg_repo_root)
-
-    plugin_json_checked = False
-    mcp_servers_configured = False
-    for cand in plugin_candidates:
-        pj = cand / "plugin.json"
-        if pj.is_file():
-            plugin_json_checked = True
-            pdata = _read_json_safe(pj)
-            servers = pdata.get("mcpServers")
-            if isinstance(servers, dict) and bool(servers):
-                mcp_servers_configured = True
-                break
+    inspected = plugin_root or root
+    mcp_path = inspected / "mcp_config.json"
+    mcp_present = _is_local_file(mcp_path, inspected)
+    servers = (_read_json_safe(mcp_path) or {}).get("mcpServers") if mcp_present else None
+    server = servers.get("fractalpus") if isinstance(servers, dict) else None
+    mcp_servers_configured = (
+        _enabled(server)
+        and server.get("command") == "fractalpus"
+        and server.get("args") == ["mcp", "serve"]
+        and server.get("transport", "stdio") == "stdio"
+        and server.get("type", "stdio") == "stdio"
+        and not any(key in server for key in ("url", "serverUrl", "httpUrl"))
+    )
 
     living_mcp = {
         "importable": mcp_importable,
-        "plugin_json_checked": plugin_json_checked,
+        "plugin_json_checked": _is_local_file(inspected / "plugin.json", inspected),
+        "mcp_config_checked": mcp_present,
         "mcp_servers_configured": mcp_servers_configured,
-        "ready": bool(mcp_importable),
+        "ready": mcp_importable and mcp_servers_configured,
     }
 
     # 2. Native Blood binary vs Python fallback
@@ -646,49 +684,16 @@ def _verify_readiness(root: Path, plugin_root: Path | None) -> dict[str, Any]:
     }
 
     # 3. Stop / SessionEnd hook readiness
-    hook_roots: list[Path] = []
-    if plugin_root is not None:
-        hook_roots.append(plugin_root)
-    hook_roots.append(root)
-    if pkg_repo_root not in hook_roots:
-        hook_roots.append(pkg_repo_root)
-
-    session_end_hook_present = False
-    hook_file_found: str | None = None
-    hooks_json_present = False
-    stop_or_session_end_registered = False
-
-    # Prefer inspecting explicit plugin_root or repo root for hooks.json registration.
-    inspection_roots = [plugin_root] if plugin_root is not None else [root]
-    for hroot in inspection_roots:
-        hj = hroot / "hooks.json"
-        if hj.is_file():
-            hooks_json_present = True
-            hdata = _read_json_safe(hj)
-            if _hooks_json_registers_stop_or_session_end(hdata):
-                stop_or_session_end_registered = True
-        for rel_hook in ("hooks/session_end_octopus_hook.py", "hooks/_stop_push_hook.py"):
-            if (hroot / rel_hook).is_file():
-                session_end_hook_present = True
-                hook_file_found = rel_hook
-                break
-
-    if not session_end_hook_present:
-        for hroot in hook_roots:
-            for rel_hook in ("hooks/session_end_octopus_hook.py", "hooks/_stop_push_hook.py"):
-                if (hroot / rel_hook).is_file():
-                    session_end_hook_present = True
-                    hook_file_found = rel_hook
-                    break
-            if session_end_hook_present:
-                break
-
+    hooks_path = inspected / "hooks.json"
+    hooks_present = _is_local_file(hooks_path, inspected)
+    registered = hooks_present and _registers_stop(_read_json_safe(hooks_path) or {})
+    present = _has_stop_hook(inspected)
     stop_session_end_hook = {
-        "session_end_hook_present": session_end_hook_present,
-        "hook_file": hook_file_found,
-        "hooks_json_present": hooks_json_present,
-        "stop_or_session_end_registered": stop_or_session_end_registered,
-        "ready": bool(session_end_hook_present and stop_or_session_end_registered),
+        "session_end_hook_present": present,
+        "hook_file": _STOP_HOOK if present else None,
+        "hooks_json_present": hooks_present,
+        "stop_or_session_end_registered": registered,
+        "ready": present and registered,
     }
 
     return {
@@ -703,35 +708,28 @@ def _ensure_federation_config(root: Path) -> dict[str, Any]:
 
     Preserves any explicit ``"granted"`` or ``"declined"`` ``consent_state``.
     """
+    from fractalpus.federation_consent.consent_store import _check_airgap, _parse_block
+
     cfg_path = root / ".ops" / "fractalpus.json"
     cfg = _read_json_safe(cfg_path)
-    existing_fed = cfg.get("federation") if isinstance(cfg.get("federation"), dict) else {}
-    raw_state = str(existing_fed.get("consent_state", "")).strip().lower()
+    if cfg is not None and "federation" not in cfg:
+        cfg["federation"] = {"consent_state": "unasked", "enabled": False}
+        cfg.setdefault("schema_version", SCHEMA_VERSION)
+        _atomic_write_json(cfg_path, cfg)
 
-    if raw_state in ("granted", "declined"):
-        consent_state = raw_state
-        if isinstance(existing_fed.get("enabled"), bool):
-            enabled = existing_fed["enabled"]
-        else:
-            enabled = consent_state == "granted"
-        preserved = True
-    else:
-        consent_state = "unasked"
-        enabled = False
-        preserved = False
-
-    fed_block = dict(existing_fed)
-    fed_block["consent_state"] = consent_state
-    fed_block["enabled"] = enabled
-
-    cfg["federation"] = fed_block
-    cfg.setdefault("schema_version", SCHEMA_VERSION)
-    _atomic_write_json(cfg_path, cfg)
+    # Parse only the local decision. Never promote a global grant into this repo.
+    airgap, corrupt = _check_airgap(cfg or {})
+    record, *_ = _parse_block(
+        None if cfg is None or corrupt else cfg["federation"],
+        source_name="repo_config",
+        prompted_once=False,
+        onboarding_prompted_utc=None,
+    )
 
     return {
-        "consent_state": consent_state,
-        "enabled": enabled,
-        "preserved_explicit_choice": preserved,
+        "consent_state": record.consent_state if record else "unasked",
+        "enabled": record.enabled and not airgap if record else False,
+        "preserved_explicit_choice": record is not None and record.source == "repo_config",
         "config_path": ".ops/fractalpus.json",
     }
 

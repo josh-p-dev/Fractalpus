@@ -197,13 +197,6 @@
         "command": "python ./hooks/session_end_octopus_hook.py",
         "timeout": 5
       }
-    ],
-    "SessionEnd": [
-      {
-        "type": "command",
-        "command": "python ./hooks/session_end_octopus_hook.py",
-        "timeout": 5
-      }
     ]
   }
 }

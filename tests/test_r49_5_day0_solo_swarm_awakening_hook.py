@@ -1,11 +1,14 @@
-"""Real-subprocess E2E tests for hooks/session_end_octopus_hook.py (R49.5 Day-0 solo/swarm awakening)."""
+"""Subprocess and lock contention tests for the R49.5 Stop/SessionEnd hook."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -38,7 +41,7 @@ def _run_hook(
         stderr=subprocess.PIPE,
         cwd=str(cwd),
         env=_make_clean_env(extra_env),
-        timeout=10,
+        timeout=3,  # Includes interpreter startup. Time the hook itself externally below.
         check=False,
     )
 
@@ -125,14 +128,18 @@ def test_hook_script_exists() -> None:
 
 
 def test_silent_noop_without_ops_and_does_not_create_ops(tmp_path: Path) -> None:
+    parent_ops = _init_ops(tmp_path)
+    repo = tmp_path / "uninitialized"
+    (repo / ".git").mkdir(parents=True)
     for payload in (
-        _antigravity_payload(tmp_path, commands=["pytest -q", "pytest -q"]),
-        _claude_code_payload(tmp_path, commands=["git status", "git status"]),
+        _antigravity_payload(repo, commands=["pytest -q", "pytest -q"]),
+        _claude_code_payload(repo, commands=["git status", "git status"]),
     ):
-        proc = _run_hook(json.dumps(payload), cwd=tmp_path)
+        proc = _run_hook(json.dumps(payload), cwd=repo)
         data = _assert_clean_json_exit(proc)
         assert data == {}, f"Expected silent {{}} on uninitialized repo, got {data!r}"
-        assert not (tmp_path / ".ops").exists(), "Hook MUST NOT create .ops/ on uninitialized repo"
+        assert not (repo / ".ops").exists(), "Hook MUST NOT create .ops/ on uninitialized repo"
+    assert not list(parent_ops.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -170,6 +177,79 @@ def test_utf8_bom_valid_payload_antigravity_and_budget(tmp_path: Path) -> None:
     assert float(data["elapsed_ms"]) < 150.0, f"Budget exceeded: {data['elapsed_ms']}ms"
 
 
+@pytest.fixture
+def hook_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
+    monkeypatch.delenv("FRACTALPUS_STOP_HOOK_BUDGET_MS", raising=False)
+    monkeypatch.syspath_prepend(str(HOOK_PATH.parent))
+    import session_end_octopus_hook
+
+    return session_end_octopus_hook
+
+
+def test_contended_journals_fail_open_without_unlocked_writes(tmp_path: Path, hook_module: ModuleType) -> None:
+    ops = _init_ops(tmp_path)
+    payload = _antigravity_payload(tmp_path, commands=["git status"] * 2, errors=["failed"])
+    journals = ("octopus_promotions", "graveyard", "pheromones", "capability_ledger")
+    with ExitStack() as locks:
+        for name in journals:
+            lock_path = ops / f".{name}.jsonl.lock"
+            locks.enter_context(hook_module._fallback_file_lock(lock_path))
+        with pytest.raises(TimeoutError):
+            with hook_module._fallback_file_lock(lock_path, timeout_s=0):
+                pytest.fail("Contended lock yielded without ownership")
+
+        start = time.perf_counter()
+        result = hook_module.run_stop_hook(payload)
+        wall_ms = (time.perf_counter() - start) * 1000
+
+    assert result["decision"] == "allow"
+    assert wall_ms < 150
+    assert result["elapsed_ms"] == pytest.approx(wall_ms, abs=5)
+    assert result["effective"] == 0
+    assert not list(ops.glob("*.jsonl"))
+    assert not (ops / "smartscripts").exists()
+    assert not (ops / "memory_rollup.json").exists()
+
+
+def test_busy_pending_queue_preserves_recorded_promotions(tmp_path: Path, hook_module: ModuleType) -> None:
+    ops = _init_ops(tmp_path)
+    payload = _antigravity_payload(tmp_path, commands=["git status", "git push"] * 2)
+    with hook_module._fallback_file_lock(ops / ".octopus_pending_tier_b.jsonl.lock"):
+        result = hook_module.run_stop_hook(payload)
+    assert result["tier_a_promoted"] == len(_read_jsonl(ops / "octopus_promotions.jsonl")) == 1
+    assert result["tier_b_queued"] == 0
+    assert not (ops / "octopus_pending_tier_b.jsonl").exists()
+
+
+def test_expired_budget_skips_ledger(tmp_path: Path, hook_module: ModuleType) -> None:
+    ops = _init_ops(tmp_path)
+    result = hook_module.run_stop_hook(_claude_code_payload(tmp_path), budget_ms=0.001)
+    assert result["decision"] == "allow"
+    assert result["budget_exceeded"] is True
+    assert not (ops / "capability_ledger.jsonl").exists()
+
+
+def test_elapsed_includes_ledger_write(
+    tmp_path: Path, hook_module: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ops = _init_ops(tmp_path)
+    append = hook_module._append_jsonl
+
+    def delayed_append(path: Path, records: list[dict[str, Any]], deadline: float) -> None:
+        if path.name == "capability_ledger.jsonl":
+            time.sleep(0.020)
+        append(path, records, deadline)
+
+    monkeypatch.setattr(hook_module, "_append_jsonl", delayed_append)
+    start = time.perf_counter()
+    result = hook_module.run_stop_hook(_claude_code_payload(tmp_path))
+    wall_ms = (time.perf_counter() - start) * 1000
+    assert _read_jsonl(ops / "capability_ledger.jsonl")
+    assert 20 <= result["elapsed_ms"] < 150
+    assert result["elapsed_ms"] == pytest.approx(wall_ms, abs=5)
+
+
 def test_tier_a_repeated_safe_commands_auto_promote_and_deduplicate(tmp_path: Path) -> None:
     ops_dir = _init_ops(tmp_path)
     payload = _antigravity_payload(
@@ -185,6 +265,8 @@ def test_tier_a_repeated_safe_commands_auto_promote_and_deduplicate(tmp_path: Pa
     assert smartscripts_dir.is_dir(), "Expected .ops/smartscripts/ to be created"
     smartscript_files = list(smartscripts_dir.glob("*.json"))
     assert len(smartscript_files) >= 2, f"Expected >=2 promoted smartscripts, found {smartscript_files}"
+    for script in smartscript_files:
+        assert json.loads(script.read_text(encoding="utf-8"))["shadow_verified"] is False
 
     promotions_path = ops_dir / "octopus_promotions.jsonl"
     promotions_1 = _read_jsonl(promotions_path)

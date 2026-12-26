@@ -1,0 +1,112 @@
+namespace fractalpus_cli
+
+priv struct RouteResult {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool needs {} {
+    for arg in args {
+        if arg == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn help_text() -> str needs {} {
+    "fractalpus-native 0.1.0 (blood 0.0.23)\n\nNative commands:\n  --version, -V, version   Print binary version (supports --json)\n  health                   Print structured JSON health receipt\n  capabilities             Print structured JSON capabilities receipt\n  --help, -h, help         Print this help message\n\nWave-1 commands (python fallback until linked):\n  hook-pre                 Target lane: 1B-hooks\n  hook-post                Target lane: 1B-hooks\n  hook-pre-invocation      Target lane: 1B-hooks\n  status                   Target lane: 1A-kernel\n  bus                      Target lane: 1C-bus-comms\n  comms                    Target lane: 1C-bus-comms\n  autopilot                Target lane: 1D-autopilot\n  heartbeat                Target lane: 1D-autopilot\n"
+}
+
+priv fn route_args(args: [str]) -> RouteResult needs {} {
+    if args.is_empty() {
+        return RouteResult {
+            exit_code: 0,
+            stdout: help_text(),
+            stderr: "",
+        }
+    }
+    let json = has_flag(args, "--json")
+    let cmd = args[0]
+    match cmd {
+        "--version" | "-V" | "version" => {
+            if json {
+                let body = version_json()
+                RouteResult {
+                    exit_code: 0,
+                    stdout: "$body\n",
+                    stderr: "",
+                }
+            } else {
+                RouteResult {
+                    exit_code: 0,
+                    stdout: "fractalpus-native 0.1.0 (blood 0.0.23)\n",
+                    stderr: "",
+                }
+            }
+        }
+        "health" => {
+            let body = health_json()
+            RouteResult {
+                exit_code: 0,
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
+        "capabilities" => {
+            let body = capabilities_json()
+            RouteResult {
+                exit_code: 0,
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
+        "--help" | "-h" | "help" => {
+            RouteResult {
+                exit_code: 0,
+                stdout: help_text(),
+                stderr: "",
+            }
+        }
+        "hook-pre" | "hook-post" | "hook-pre-invocation" => {
+            let body = not_linked_json(cmd, "1B-hooks")
+            RouteResult {
+                exit_code: 78,
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
+        "status" => {
+            let body = not_linked_json(cmd, "1A-kernel")
+            RouteResult {
+                exit_code: 78,
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
+        "bus" | "comms" => {
+            let body = not_linked_json(cmd, "1C-bus-comms")
+            RouteResult {
+                exit_code: 78,
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
+        "autopilot" | "heartbeat" => {
+            let body = not_linked_json(cmd, "1D-autopilot")
+            RouteResult {
+                exit_code: 78,
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
+        _ => {
+            RouteResult {
+                exit_code: 2,
+                stdout: "",
+                stderr: "fractalpus-native: unknown command '$cmd' (run --help for usage)\n",
+            }
+        }
+    }
+}

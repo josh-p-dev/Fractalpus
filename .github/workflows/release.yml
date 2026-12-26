@@ -33,16 +33,101 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      - name: Reuse verified Windows Ghost Hands binaries if CUL is unchanged
+        id: cul_reuse
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import tempfile
+          import zipfile
+
+          cli = "cul_cli-windows-x86_64.exe"
+          daemon = "culd-windows-x86_64.exe"
+          archive = "fractalpus-cul-windows-x86_64.zip"
+          assets = (cli, daemon, archive)
+
+          def reuse():
+              # HEAD is the checked-out release, including for workflow_dispatch.
+              previous = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
+                  text=True,
+              ).strip()
+              if subprocess.check_output([
+                  "git", "diff", "--name-only", f"refs/tags/{previous}..HEAD", "--", "crates/fractalpus-cul/",
+              ]):
+                  print("CUL changed; building from source")
+                  return False
+
+              # Keep partial downloads and the previous manifest out of dist-win/*.
+              with tempfile.TemporaryDirectory(dir=".") as tmp:
+                  root = Path(tmp)
+                  download = ["gh", "release", "download", previous, "--dir", tmp]
+                  for name in (*assets, "SHA256SUMS.txt"):
+                      download.extend(["--pattern", name])
+                  subprocess.run(download, check=True)
+
+                  hashes = {}
+                  for line in (root / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+                      digest, name = line.split("  ")
+                      if name in hashes:
+                          raise ValueError(f"Duplicate checksum for {name}")
+                      hashes[name] = digest
+                  for name in assets:
+                      if hashlib.sha256((root / name).read_bytes()).hexdigest() != hashes[name]:
+                          raise ValueError(f"SHA-256 mismatch for {name}")
+
+                  with zipfile.ZipFile(root / archive) as zf:
+                      if sorted(zf.namelist()) != ["cul_cli.exe", "culd.exe"]:
+                          raise ValueError("Unexpected CUL archive entries")
+                      for member, name in (("cul_cli.exe", cli), ("culd.exe", daemon)):
+                          if zf.read(member) != (root / name).read_bytes():
+                              raise ValueError(f"Archive mismatch for {name}")
+
+                  smoke = subprocess.run(
+                      [str((root / cli).resolve()), "status", "--json"],
+                      check=True, capture_output=True, text=True,
+                      env={k: v for k, v in os.environ.items() if k != "GH_TOKEN"},
+                  )
+                  if not isinstance(json.loads(smoke.stdout), dict):
+                      raise ValueError("Expected JSON object from cul_cli status --json")
+
+                  stage = root / "verified"
+                  stage.mkdir()
+                  for name in assets:
+                      (root / name).rename(stage / name)
+                  stage.rename("dist-win")
+              print(f"Verified and reused Windows CUL artifacts from {previous}")
+              return True
+
+          try:
+              reused = reuse()
+          except Exception as exc:
+              print(f"CUL reuse unavailable; building from source ({exc})")
+              reused = False
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"reused={str(reused).lower()}\n")
+          PY
+
+      - name: Set up Rust toolchain
+        if: steps.cul_reuse.outputs.reused != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Cache Cargo registry and target
+        if: steps.cul_reuse.outputs.reused != 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -54,9 +139,11 @@ jobs:
             ${{ runner.os }}-cargo-cul-
 
       - name: Build Windows Ghost Hands release binaries
+        if: steps.cul_reuse.outputs.reused != 'true'
         run: cargo build --manifest-path crates/fractalpus-cul/Cargo.toml --release --features windows_live --bins
 
       - name: Verify & package Windows Ghost Hands binaries
+        if: steps.cul_reuse.outputs.reused != 'true'
         shell: bash
         run: |
           python -B - <<'PY'

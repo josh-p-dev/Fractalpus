@@ -15,6 +15,7 @@ from fractalpus.map_elites.archive import (
     build_cli_parser,
     run_cli,
 )
+from fractalpus.map_elites.runtime import update_archive_from_outcomes
 
 __all__ = [
     "BehavioralDescriptor",
@@ -30,4 +31,5 @@ __all__ = [
     "VALID_SAMPLING_STRATEGIES",
     "build_cli_parser",
     "run_cli",
+    "update_archive_from_outcomes",
 ]

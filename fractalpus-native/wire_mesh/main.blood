@@ -1,0 +1,933 @@
+/// Native CLI entrypoint for `wire_mesh` (`fwp3`, `quorum-eval`, `route`, `ledger-*`).
+/// Zero `std.Unsafe`, zero `std.crypto`/`pkg/tls`, zero `pkg/bsqlite`.
+/// Uses HashDoS-safe `std.SecureMap` (via `std.json.decode_secure_map`) for untrusted JSON input.
+namespace wire_mesh
+
+priv const VERSION_STR: str = "fractalpus-wire-mesh 0.1.0 (blood 0.0.23)"
+
+priv fn usage_str() -> str {
+    "usage: fractalpus-wire-mesh <command> [args]\ncommands:\n  fwp3-validate <frame>\n  fwp3-decode <frame>\n  fwp3-encode <op> <repo_id> <topic> <delta_seq> [payload_json]\n  quorum-eval [--min-voters N] [--quorum-ratio F] [--require-diverse-models] [--bft] [--vote id|family|choice|weight ...]  (or JSON on stdin)\n  route --tier <L0..L4> --gear <eco|cruise|high|overdrive> --files <N> --subsystems <N> [--model <slug>] [--allow-system2-fallback] [--shared-contracts] [--risk-high] [--sniper-max-files <N>]\n  ledger-append <path> <organ> <status> <tokens_saved_est> <ms_saved> <timestamp_utc> <detail>\n  ledger-rollup <path>\n  ledger-bench <path> <iterations>\n  version | --version | -V | --help | -h"
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("stdout write failed"),
+    }
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n_opt: Option<u64> = try std.sys.Stdio.read_in(mut chunk)
+        let n = match n_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        buf.push_bytes(chunk.view_of())
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn fwp3_error_name(err: wire_mesh.fwp3_codec.Fwp3Error) -> str {
+    match err {
+        .InvalidOp => "InvalidOp",
+        .InvalidEntityId => "InvalidEntityId",
+        .MalformedHeader => "MalformedHeader",
+        .InvalidDeltaSeq => "InvalidDeltaSeq",
+        .DeltaSeqOverflow => "DeltaSeqOverflow",
+        .TrailingGarbage => "TrailingGarbage",
+        .InvalidJson => "InvalidJson",
+        .DuplicateJsonKey => "DuplicateJsonKey",
+        .ZeroWidthStego => "ZeroWidthStego",
+        .PolicyEvasion => "PolicyEvasion",
+        .OpaqueBlob => "OpaqueBlob",
+        .InvalidFederatedId => "InvalidFederatedId",
+    }
+}
+
+priv fn quorum_error_name(err: wire_mesh.quorum_policy.QuorumError) -> str {
+    match err {
+        .InvalidConfig => "InvalidConfig",
+        .InvalidVote => "InvalidVote",
+        .DuplicateVoter => "DuplicateVoter",
+        .RandomSourceError => "RandomSourceError",
+    }
+}
+
+priv fn ledger_error_msg(err: wire_mesh.capability_ledger.LedgerError) -> str {
+    match err {
+        .InvalidStatus { status } => "invalid status: ${status}",
+        .InvalidOrgan { reason } => "invalid organ: ${reason}",
+        .MalformedJsonl { line, reason } => "malformed jsonl at line ${line}: ${reason}",
+        .IoFailed { detail } => "io failed: ${detail}",
+    }
+}
+
+priv fn tier_to_str(level: wire_mesh.topology_modality_router.TierLevel) -> str {
+    match level {
+        .L0 => "L0",
+        .L1 => "L1",
+        .L2 => "L2",
+        .L3 => "L3",
+        .L4 => "L4",
+    }
+}
+
+priv fn parse_tier(raw: str) -> Option<wire_mesh.topology_modality_router.TierLevel> {
+    let t = raw.trim()
+    if t == "L0" || t == "l0" { return .Some(.L0) }
+    if t == "L1" || t == "l1" { return .Some(.L1) }
+    if t == "L2" || t == "l2" { return .Some(.L2) }
+    if t == "L3" || t == "l3" { return .Some(.L3) }
+    if t == "L4" || t == "l4" { return .Some(.L4) }
+    .None
+}
+
+priv fn gear_to_str(gear: wire_mesh.topology_modality_router.GearMode) -> str {
+    match gear {
+        .Eco => "eco",
+        .Cruise => "cruise",
+        .High => "high",
+        .Overdrive => "overdrive",
+    }
+}
+
+priv fn parse_gear(raw: str) -> Option<wire_mesh.topology_modality_router.GearMode> {
+    let t = raw.trim()
+    if t == "eco" || t == "ECO" { return .Some(.Eco) }
+    if t == "cruise" || t == "CRUISE" { return .Some(.Cruise) }
+    if t == "high" || t == "HIGH" { return .Some(.High) }
+    if t == "overdrive" || t == "OVERDRIVE" { return .Some(.Overdrive) }
+    .None
+}
+
+priv fn topology_to_str(t: wire_mesh.topology_modality_router.TopologyArm) -> str {
+    match t {
+        .SingleAgent => "SingleAgent",
+        .FlatPeerGuild => "FlatPeerGuild",
+        .TwoTierLean => "TwoTierLean",
+        .Heterogeneous4Tier => "Heterogeneous4Tier",
+    }
+}
+
+priv fn modality_to_str(m: wire_mesh.topology_modality_router.ModalityTier) -> str {
+    match m {
+        .CliApi => "CliApi",
+        .BrowserDomUia => "BrowserDomUia",
+        .CulDirtyTileVision => "CulDirtyTileVision",
+        .System2Llm => "System2Llm",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helper extractors over HashDoS-safe std.SecureMap
+// ---------------------------------------------------------------------------
+
+priv fn map_get_opt_str(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> Option<str> {
+    match m.get_view_str(key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn map_get_opt_bool(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> Option<bool> {
+    match m.get_view_str(key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn map_get_opt_u64(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> Option<u64> {
+    match m.get_view_str(key) {
+        .Some(.Number { value }) => {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(value.text)?)
+            } catch {
+                std.Malformed => .None,
+                std.Overflow => .None,
+            }
+            parsed
+        },
+        _ => .None,
+    }
+}
+
+priv fn map_get_opt_f64(
+    m: view std.SecureMap<str, std.json.Value>,
+    key: str,
+) -> Option<f64> {
+    match m.get_view_str(key) {
+        .Some(.Number { value }) => {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(value.text)?)
+            } catch {
+                std.Malformed => .None,
+            }
+            parsed
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_val_to_secure_map(
+    v: view std.json.Value,
+) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    match v {
+        .Object { .. } => {
+            let encoded = std.json.encode(v)
+            let parsed: Option<std.SecureMap<str, std.json.Value>> = try {
+                .Some(std.json.decode_secure_map<std.json.Value>(encoded)?)
+            } catch {
+                std.json.Bad { .. } => .None,
+                std.sys.IoError { .. } => .None,
+            }
+            parsed
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: fwp3-validate
+// ---------------------------------------------------------------------------
+
+priv fn cmd_fwp3_validate(args: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        write_err("usage: fwp3-validate <frame>")
+        return 2u8
+    }
+    let frame = args[1u64]
+    if wire_mesh.fwp3_codec.validate_fwp3(frame) {
+        write_line("{\"valid\":true}")
+        0u8
+    } else {
+        write_line("{\"valid\":false}")
+        1u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: fwp3-decode
+// ---------------------------------------------------------------------------
+
+priv fn cmd_fwp3_decode(args: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        write_err("usage: fwp3-decode <frame>")
+        return 2u8
+    }
+    let frame = args[1u64]
+    let res = try wire_mesh.fwp3_codec.decode_fwp3(frame)
+    match res {
+        .Ok(decoded) => {
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            out.push_str("{\"op\":")
+            out.push_str(std.json.encode(decoded.op))
+            out.push_str(",\"entity_id\":")
+            out.push_str(std.json.encode(decoded.entity_id))
+            out.push_str(",\"delta_seq\":${decoded.delta_seq}")
+            out.push_str(",\"payload_json\":")
+            match decoded.payload_json {
+                .Some(p) => out.push_str(std.json.encode(p)),
+                .None => out.push_str("null"),
+            }
+            out.push_byte('}')
+            write_line(std.bytes.Bytes.into_str(move out) ?? "{}")
+            0u8
+        },
+        .Err(err) => {
+            let name = fwp3_error_name(err)
+            write_err("fwp3 decode failed: ${name}")
+            1u8
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: fwp3-encode
+// ---------------------------------------------------------------------------
+
+priv fn cmd_fwp3_encode(args: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    if args.len() < 5u64 {
+        write_err("usage: fwp3-encode <op> <repo_id> <topic> <delta_seq> [payload_json]")
+        return 2u8
+    }
+    let op = args[1u64]
+    let repo_id = args[2u64]
+    let topic = args[3u64]
+    let seq_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(args[4u64])?)
+    } catch {
+        std.Malformed => .None,
+        std.Overflow => .None,
+    }
+    let .Some(delta_seq) = seq_opt else {
+        write_err("fwp3-encode: invalid delta_seq '${args[4u64]}'")
+        return 2u8
+    }
+    let payload_opt: Option<str> = if args.len() >= 6u64 && !args[5u64].is_empty() {
+        .Some(args[5u64].clone())
+    } else {
+        .None
+    }
+
+    let eid_res = try wire_mesh.fwp3_codec.make_federated_entity_id(repo_id, topic)
+    let entity_id = match eid_res {
+        .Ok(eid) => eid,
+        .Err(err) => {
+            write_err("fwp3 encode failed: ${fwp3_error_name(err)}")
+            return 1u8
+        },
+    }
+    let frame = wire_mesh.fwp3_codec.Fwp3Frame {
+        op: op.clone(),
+        entity_id: move entity_id,
+        delta_seq: delta_seq,
+        payload_json: move payload_opt,
+    }
+    let enc_res = try wire_mesh.fwp3_codec.encode_fwp3(frame)
+    match enc_res {
+        .Ok(wire) => {
+            write_line(wire)
+            0u8
+        },
+        .Err(err) => {
+            write_err("fwp3 encode failed: ${fwp3_error_name(err)}")
+            1u8
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: quorum-eval
+// ---------------------------------------------------------------------------
+
+priv fn parse_vote_flag(raw: str) -> Option<wire_mesh.quorum_policy.WeightedVote> {
+    let parts = raw.split("|")
+    if parts.len() < 4u64 {
+        return .None
+    }
+    let voter_id = parts[0u64].trim()
+    let model_family = parts[1u64].trim()
+    let choice = parts[2u64].trim()
+    let weight_opt: Option<f64> = try {
+        .Some(std.num.parse_f64(parts[3u64].trim())?)
+    } catch {
+        std.Malformed => .None,
+    }
+    let .Some(weight) = weight_opt else { return .None }
+    let rationale = if parts.len() >= 5u64 { parts[4u64].trim() } else { "" }
+    .Some(wire_mesh.quorum_policy.WeightedVote {
+        voter_id: move voter_id,
+        model_family: move model_family,
+        choice: move choice,
+        weight: weight,
+        rationale: move rationale,
+    })
+}
+
+priv fn parse_quorum_stdin_json(
+    raw: str,
+) -> Option<(Vec<wire_mesh.quorum_policy.WeightedVote>, wire_mesh.quorum_policy.QuorumConfig)> needs { std.sys.Random } {
+    let root: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(raw)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+        std.sys.IoError { .. } => return .None,
+    }
+    let root_v: view std.SecureMap<str, std.json.Value> = root
+    let min_voters = map_get_opt_u64(root_v, "min_voters") ?? 3u64
+    let quorum_ratio = map_get_opt_f64(root_v, "quorum_ratio") ?? 0.5
+    let require_diverse = map_get_opt_bool(root_v, "require_diverse_models") ?? true
+    let bft = map_get_opt_bool(root_v, "byzantine_fault_tolerance")
+        ?? (map_get_opt_bool(root_v, "bft") ?? false)
+
+    let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = []
+    match root_v.get_view_str("votes") {
+        .Some(.List { items }) => {
+            for item in items.view_of() {
+                let .Some(vm) = json_val_to_secure_map(item) else { return .None }
+                let vm_v: view std.SecureMap<str, std.json.Value> = vm
+                let .Some(voter_id) = map_get_opt_str(vm_v, "voter_id") else { return .None }
+                let .Some(model_family) = map_get_opt_str(vm_v, "model_family") else { return .None }
+                let .Some(choice) = map_get_opt_str(vm_v, "choice") else { return .None }
+                let weight = map_get_opt_f64(vm_v, "weight") ?? 1.0
+                let rationale = map_get_opt_str(vm_v, "rationale") ?? ""
+                votes.push(wire_mesh.quorum_policy.WeightedVote {
+                    voter_id: move voter_id,
+                    model_family: move model_family,
+                    choice: move choice,
+                    weight: weight,
+                    rationale: move rationale,
+                })
+            }
+        },
+        _ => return .None,
+    }
+
+    let cfg = wire_mesh.quorum_policy.QuorumConfig {
+        min_voters: min_voters,
+        require_diverse_models: require_diverse,
+        quorum_ratio: quorum_ratio,
+        byzantine_fault_tolerance: bft,
+    }
+    .Some((move votes, cfg))
+}
+
+priv fn format_quorum_result_json(r: wire_mesh.quorum_policy.QuorumResult) -> str {
+    let outcome_str = match r.outcome {
+        .Consensus => "consensus",
+        .Escalate => "escalate",
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"outcome\":")
+    out.push_str(std.json.encode(outcome_str))
+    out.push_str(",\"winner\":")
+    match r.winner {
+        .Some(w) => out.push_str(std.json.encode(w)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"total_weight\":")
+    out.push_str(std.json.encode(r.total_weight))
+    out.push_str(",\"winning_weight\":")
+    out.push_str(std.json.encode(r.winning_weight))
+    out.push_str(",\"distinct_families\":${r.distinct_families}")
+    out.push_str(",\"voter_count\":${r.voter_count}")
+    out.push_str(",\"reason\":")
+    out.push_str(std.json.encode(r.reason))
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+priv fn cmd_quorum_eval(args: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    let min_voters: u64 = 3u64
+    let quorum_ratio: f64 = 0.5
+    let require_diverse: bool = false
+    let bft: bool = false
+    let votes: Vec<wire_mesh.quorum_policy.WeightedVote> = []
+    let used_flags: bool = false
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--min-voters" && i + 1u64 < n {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(args[i + 1u64])?)
+            } catch {
+                std.Malformed => .None,
+                std.Overflow => .None,
+            }
+            let .Some(v) = parsed else {
+                write_err("quorum-eval: invalid --min-voters value")
+                return 2u8
+            }
+            min_voters = v
+            used_flags = true
+            i += 2u64
+        } else if a == "--quorum-ratio" && i + 1u64 < n {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(args[i + 1u64])?)
+            } catch {
+                std.Malformed => .None,
+            }
+            let .Some(v) = parsed else {
+                write_err("quorum-eval: invalid --quorum-ratio value")
+                return 2u8
+            }
+            quorum_ratio = v
+            used_flags = true
+            i += 2u64
+        } else if a == "--require-diverse-models" {
+            require_diverse = true
+            used_flags = true
+            i += 1u64
+        } else if a == "--bft" {
+            bft = true
+            used_flags = true
+            i += 1u64
+        } else if a == "--vote" && i + 1u64 < n {
+            let .Some(v) = parse_vote_flag(args[i + 1u64]) else {
+                write_err("quorum-eval: invalid --vote format (expected voter_id|model_family|choice|weight)")
+                return 2u8
+            }
+            votes.push(move v)
+            used_flags = true
+            i += 2u64
+        } else {
+            write_err("quorum-eval: unknown or incomplete argument: ${a}")
+            return 2u8
+        }
+    }
+
+    let (eff_votes, eff_cfg) = if used_flags {
+        let cfg = wire_mesh.quorum_policy.QuorumConfig {
+            min_voters: min_voters,
+            require_diverse_models: require_diverse,
+            quorum_ratio: quorum_ratio,
+            byzantine_fault_tolerance: bft,
+        }
+        (move votes, cfg)
+    } else {
+        let raw = read_all_stdin().trim()
+        if raw.is_empty() {
+            write_err("quorum-eval: provide --vote flags or JSON on stdin")
+            return 2u8
+        }
+        let .Some(pair) = parse_quorum_stdin_json(raw) else {
+            write_err("quorum-eval: invalid JSON on stdin")
+            return 1u8
+        }
+        pair
+    }
+
+    let res = try wire_mesh.quorum_policy.evaluate_quorum(eff_votes, eff_cfg)
+    match res {
+        .Ok(r) => {
+            write_line(format_quorum_result_json(r))
+            0u8
+        },
+        .Err(err) => {
+            let name = quorum_error_name(err)
+            write_err("quorum-eval failed: ${name}")
+            1u8
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: route
+// ---------------------------------------------------------------------------
+
+priv fn cmd_route(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let tier_str: str = ""
+    let gear_str: str = ""
+    let files: u64 = 0u64
+    let has_files: bool = false
+    let subsystems: u64 = 0u64
+    let has_subsystems: bool = false
+    let model_opt: Option<str> = .None
+    let allow_system2_fallback: bool = false
+    let shared_contracts: bool = false
+    let risk_high: bool = false
+    let sniper_max_files: u64 = 0u64
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--tier" && i + 1u64 < n {
+            tier_str = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--gear" && i + 1u64 < n {
+            gear_str = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--files" && i + 1u64 < n {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(args[i + 1u64])?)
+            } catch {
+                std.Malformed => .None,
+                std.Overflow => .None,
+            }
+            let .Some(v) = parsed else {
+                write_err("route: invalid --files value")
+                return 2u8
+            }
+            files = v
+            has_files = true
+            i += 2u64
+        } else if a == "--subsystems" && i + 1u64 < n {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(args[i + 1u64])?)
+            } catch {
+                std.Malformed => .None,
+                std.Overflow => .None,
+            }
+            let .Some(v) = parsed else {
+                write_err("route: invalid --subsystems value")
+                return 2u8
+            }
+            subsystems = v
+            has_subsystems = true
+            i += 2u64
+        } else if a == "--model" && i + 1u64 < n {
+            model_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--allow-system2-fallback" {
+            allow_system2_fallback = true
+            i += 1u64
+        } else if a == "--shared-contracts" {
+            shared_contracts = true
+            i += 1u64
+        } else if a == "--risk-high" {
+            risk_high = true
+            i += 1u64
+        } else if a == "--sniper-max-files" && i + 1u64 < n {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(args[i + 1u64])?)
+            } catch {
+                std.Malformed => .None,
+                std.Overflow => .None,
+            }
+            let .Some(v) = parsed else {
+                write_err("route: invalid --sniper-max-files value")
+                return 2u8
+            }
+            sniper_max_files = v
+            i += 2u64
+        } else {
+            write_err("route: unknown or incomplete argument: ${a}")
+            return 2u8
+        }
+    }
+
+    if tier_str.is_empty() || gear_str.is_empty() || !has_files || !has_subsystems {
+        write_err("usage: route --tier <L0..L4> --gear <eco|cruise|high|overdrive> --files <N> --subsystems <N> [--model <slug>] [--allow-system2-fallback]")
+        return 2u8
+    }
+
+    let .Some(level) = parse_tier(tier_str) else {
+        write_err("route: invalid tier '${tier_str}' (expected L0..L4)")
+        return 2u8
+    }
+    let .Some(gear) = parse_gear(gear_str) else {
+        write_err("route: invalid gear '${gear_str}' (expected eco|cruise|high|overdrive)")
+        return 2u8
+    }
+
+    if model_opt is .Some(ref_model) {
+        if wire_mesh.topology_modality_router.is_model_banned(ref_model, level) {
+            write_err("route: model banned for tier ${tier_to_str(level)}: ${ref_model}")
+            return 1u8
+        }
+        if !wire_mesh.topology_modality_router.is_model_allowed_for_tier(ref_model, level) {
+            write_err("route: model out of range for tier ${tier_to_str(level)}: ${ref_model}")
+            return 1u8
+        }
+    }
+
+    let req = wire_mesh.topology_modality_router.RouteRequest {
+        files: files,
+        subsystems: subsystems,
+        shared_contracts: shared_contracts,
+        risk_high: risk_high,
+        sniper_max_files: sniper_max_files,
+        allow_system2_fallback: allow_system2_fallback,
+        requested_model: move model_opt,
+        level: level,
+        gear: gear,
+    }
+
+    let res = try wire_mesh.topology_modality_router.route_task(req)
+    match res {
+        .Ok(d) => {
+            let budget_ms = wire_mesh.topology_modality_router.modality_budget_ms(d.modality)
+            let budget_cost = wire_mesh.topology_modality_router.modality_budget_cost(d.modality)
+            let next_tier = wire_mesh.topology_modality_router.next_modality_tier(d.modality, allow_system2_fallback)
+            let out = std.bytes.Bytes.with_capacity(320u64)
+            out.push_str("{\"topology\":")
+            out.push_str(std.json.encode(topology_to_str(d.topology)))
+            out.push_str(",\"modality\":")
+            out.push_str(std.json.encode(modality_to_str(d.modality)))
+            out.push_str(",\"next_modality_tier\":")
+            match next_tier {
+                .Some(nt) => out.push_str(std.json.encode(modality_to_str(nt))),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"selected_model\":")
+            out.push_str(std.json.encode(d.selected_model))
+            out.push_str(",\"use_sniper_fast_lane\":")
+            out.push_str(if d.use_sniper_fast_lane { "true" } else { "false" })
+            out.push_str(",\"tier\":")
+            out.push_str(std.json.encode(tier_to_str(level)))
+            out.push_str(",\"gear\":")
+            out.push_str(std.json.encode(gear_to_str(gear)))
+            out.push_str(",\"modality_budget_ms\":")
+            out.push_str(std.json.encode(budget_ms))
+            out.push_str(",\"modality_budget_cost\":")
+            out.push_str(std.json.encode(budget_cost))
+            out.push_str(",\"reason\":")
+            out.push_str(std.json.encode(d.reason))
+            out.push_byte('}')
+            write_line(std.bytes.Bytes.into_str(move out) ?? "{}")
+            0u8
+        },
+        .Err(.BannedModel { model }) => {
+            write_err("route: model banned: ${model}")
+            1u8
+        },
+        .Err(.OutOfTierRange { model }) => {
+            write_err("route: model out of tier range: ${model}")
+            1u8
+        },
+        .Err(.InvalidRequest { reason }) => {
+            write_err("route: invalid request: ${reason}")
+            1u8
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommands: ledger-append, ledger-rollup, ledger-bench
+// ---------------------------------------------------------------------------
+
+priv fn format_ledger_summary_json(s: wire_mesh.capability_ledger.LedgerSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"total_events\":${s.total_events}")
+    out.push_str(",\"available\":${s.available}")
+    out.push_str(",\"enabled\":${s.enabled}")
+    out.push_str(",\"invoked\":${s.invoked}")
+    out.push_str(",\"effective\":${s.effective}")
+    out.push_str(",\"tokens_saved_est\":${s.tokens_saved_est}")
+    out.push_str(",\"ms_saved\":")
+    out.push_str(std.json.encode(s.ms_saved))
+    out.push_str(",\"organs\":[")
+    for i in 0u64..s.organs.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let o = s.organs[i]
+        out.push_str("{\"organ\":")
+        out.push_str(std.json.encode(o.organ))
+        out.push_str(",\"available\":${o.available}")
+        out.push_str(",\"enabled\":${o.enabled}")
+        out.push_str(",\"invoked\":${o.invoked}")
+        out.push_str(",\"effective\":${o.effective}")
+        out.push_str(",\"tokens_saved_est\":${o.tokens_saved_est}")
+        out.push_str(",\"ms_saved\":")
+        out.push_str(std.json.encode(o.ms_saved))
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+priv fn cmd_ledger_append(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 8u64 {
+        write_err("usage: ledger-append <path> <organ> <status> <tokens_saved_est> <ms_saved> <timestamp_utc> <detail>")
+        return 2u8
+    }
+    let path = args[1u64]
+    let organ = args[2u64]
+    let status = args[3u64]
+    let tokens_opt: Option<i64> = try {
+        .Some(std.num.parse_i64(args[4u64])?)
+    } catch {
+        std.Malformed => .None,
+        std.Overflow => .None,
+    }
+    let .Some(tokens_saved_est) = tokens_opt else {
+        write_err("ledger-append: invalid tokens_saved_est '${args[4u64]}'")
+        return 2u8
+    }
+    let ms_opt: Option<f64> = try {
+        .Some(std.num.parse_f64(args[5u64])?)
+    } catch {
+        std.Malformed => .None,
+    }
+    let .Some(ms_saved) = ms_opt else {
+        write_err("ledger-append: invalid ms_saved '${args[5u64]}'")
+        return 2u8
+    }
+    let timestamp_utc = args[6u64]
+    let detail = args[7u64]
+
+    let ev = wire_mesh.capability_ledger.CapabilityEvent {
+        organ: organ.clone(),
+        status: status.clone(),
+        tokens_saved_est: tokens_saved_est,
+        ms_saved: ms_saved,
+        timestamp_utc: timestamp_utc.clone(),
+        detail: detail.clone(),
+    }
+    let res = try wire_mesh.capability_ledger.append_event(path, ev)
+    match res {
+        .Ok(_) => {
+            write_line("{\"ok\":true}")
+            0u8
+        },
+        .Err(err) => {
+            write_err("ledger-append failed: ${ledger_error_msg(err)}")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_ledger_rollup(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        write_err("usage: ledger-rollup <path>")
+        return 2u8
+    }
+    let path = args[1u64]
+    let res = try wire_mesh.capability_ledger.rollup_ledger(path)
+    match res {
+        .Ok(summary) => {
+            write_line(format_ledger_summary_json(summary))
+            0u8
+        },
+        .Err(err) => {
+            write_err("ledger-rollup failed: ${ledger_error_msg(err)}")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_ledger_bench(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        write_err("usage: ledger-bench <path> <iterations>")
+        return 2u8
+    }
+    let path = args[1u64]
+    let iter_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(args[2u64])?)
+    } catch {
+        std.Malformed => .None,
+        std.Overflow => .None,
+    }
+    let .Some(iterations) = iter_opt else {
+        write_err("ledger-bench: invalid iterations '${args[2u64]}'")
+        return 2u8
+    }
+    if iterations == 0u64 {
+        write_err("ledger-bench: iterations must be >= 1")
+        return 2u8
+    }
+
+    let sample_ev = wire_mesh.capability_ledger.CapabilityEvent {
+        organ: "wire_mesh",
+        status: "effective",
+        tokens_saved_est: 100i64,
+        ms_saved: 1.0,
+        timestamp_utc: "2026-12-26T00:00:00Z",
+        detail: "bench",
+    }
+    let sample_line = match try wire_mesh.capability_ledger.serialize_event_jsonl(sample_ev) {
+        .Ok(line) => line,
+        .Err(err) => {
+            write_err("ledger-bench serialize failed: ${ledger_error_msg(err)}")
+            return 1u8
+        },
+    }
+
+    let t_append_0: u64 = std.sys.Clock.now()
+    for i in 0u64..iterations {
+        let organ = if (i % 2u64) == 0u64 { "wire_mesh" } else { "bus_comms" }
+        let status = match i % 4u64 {
+            0u64 => "available",
+            1u64 => "enabled",
+            2u64 => "invoked",
+            _ => "effective",
+        }
+        let ev = wire_mesh.capability_ledger.CapabilityEvent {
+            organ: organ,
+            status: status,
+            tokens_saved_est: 100i64,
+            ms_saved: 1.0,
+            timestamp_utc: "2026-12-26T00:00:00Z",
+            detail: "bench",
+        }
+        let app_res = try wire_mesh.capability_ledger.append_event(path, ev)
+        match app_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                write_err("ledger-bench append failed: ${ledger_error_msg(err)}")
+                return 1u8
+            },
+        }
+    }
+    let t_append_1: u64 = std.sys.Clock.now()
+    let append_ns: u64 = if t_append_1 >= t_append_0 { t_append_1 - t_append_0 } else { 0u64 }
+
+    let t_rollup_0: u64 = std.sys.Clock.now()
+    for _j in 0u64..iterations {
+        let r_res = try wire_mesh.capability_ledger.rollup_jsonl_text(sample_line)
+        match r_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                write_err("ledger-bench rollup failed: ${ledger_error_msg(err)}")
+                return 1u8
+            },
+        }
+    }
+    let t_rollup_1: u64 = std.sys.Clock.now()
+    let rollup_ns: u64 = if t_rollup_1 >= t_rollup_0 { t_rollup_1 - t_rollup_0 } else { 0u64 }
+
+    let append_ms: f64 = append_ns.to_f64() / 1000000.0
+    let rollup_ms: f64 = rollup_ns.to_f64() / 1000000.0
+    let per_op_ms: f64 = (append_ms + rollup_ms) / (2.0 * iterations.to_f64())
+
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"iterations\":${iterations}")
+    out.push_str(",\"append_ms\":")
+    out.push_str(std.json.encode(append_ms))
+    out.push_str(",\"rollup_ms\":")
+    out.push_str(std.json.encode(rollup_ms))
+    out.push_str(",\"per_op_ms\":")
+    out.push_str(std.json.encode(per_op_ms))
+    out.push_byte('}')
+    write_line(std.bytes.Bytes.into_str(move out) ?? "{}")
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() {
+        write_err(usage_str())
+        return 2u8
+    }
+    let cmd = args[0u64]
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        write_line(VERSION_STR)
+        0u8
+    } else if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        write_line(usage_str())
+        0u8
+    } else if cmd == "fwp3-validate" {
+        cmd_fwp3_validate(args)
+    } else if cmd == "fwp3-decode" {
+        cmd_fwp3_decode(args)
+    } else if cmd == "fwp3-encode" {
+        cmd_fwp3_encode(args)
+    } else if cmd == "quorum-eval" {
+        cmd_quorum_eval(args)
+    } else if cmd == "route" {
+        cmd_route(args)
+    } else if cmd == "ledger-append" {
+        cmd_ledger_append(args)
+    } else if cmd == "ledger-rollup" {
+        cmd_ledger_rollup(args)
+    } else if cmd == "ledger-bench" {
+        cmd_ledger_bench(args)
+    } else {
+        write_err("unknown command: ${cmd}")
+        2u8
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args)
+}

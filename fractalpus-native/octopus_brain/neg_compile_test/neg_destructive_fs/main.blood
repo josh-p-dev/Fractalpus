@@ -1,0 +1,13 @@
+namespace neg_destructive_fs
+
+pub service DestructiveFs {
+    fn delete_file(path: str) -> bool;
+}
+
+pub fn evaluate_pure(_path: str) -> bool needs {} {
+    DestructiveFs.delete_file("/tmp/x")
+}
+
+pub fn main() -> u8 {
+    if evaluate_pure("/tmp/x") { 0 } else { 1 }
+}

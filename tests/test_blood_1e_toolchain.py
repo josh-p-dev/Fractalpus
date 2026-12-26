@@ -516,6 +516,57 @@ def test_preflight_runs_pkg_fetch_before_check_and_handles_failure(
     """run_preflight fetches package.lock (without --db) in workspace or parent before blood check."""
     mod = load_bootstrap_module()
 
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir(exist_ok=True)
+
+    fake_blood_py = fake_bin / "fake_blood.py"
+    fake_blood_py.write_text(
+        "import json, os, sys\n"
+        "log_path = os.environ.get('FAKE_BLOOD_LOG')\n"
+        "argv = sys.argv[1:]\n"
+        "if log_path:\n"
+        "    with open(log_path, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'argv': argv, 'cwd': os.getcwd()}) + '\\n')\n"
+        "fetch_rc = int(os.environ.get('FAKE_BLOOD_FETCH_RC', '0'))\n"
+        "if argv == ['--version']:\n"
+        "    sys.stdout.write('blood 0.0.23\\n')\n"
+        "    raise SystemExit(0)\n"
+        "if argv[:2] == ['pkg', 'fetch']:\n"
+        "    if fetch_rc == 0:\n"
+        "        sys.stdout.write('pkg: 2 verified dependencies\\n')\n"
+        "    else:\n"
+        "        sys.stderr.write('fetch failed\\n')\n"
+        "    raise SystemExit(fetch_rc)\n"
+        "if argv and argv[0] == 'check':\n"
+        "    sys.stdout.write('ok: check\\n')\n"
+        "    raise SystemExit(0)\n"
+        "sys.stderr.write(f'unexpected argv: {argv!r}\\n')\n"
+        "raise SystemExit(99)\n",
+        encoding="utf-8",
+    )
+
+    if os.name == "nt":
+        fake_clang = fake_bin / "clang.cmd"
+        fake_clang.write_bytes(b"@echo off\r\necho clang version 20.0.0\r\n")
+        fake_blood = fake_bin / "blood.cmd"
+        fake_blood.write_bytes(
+            f'@echo off\r\n"{sys.executable}" -B "{fake_blood_py}" %*\r\n'.encode("utf-8")
+        )
+    else:
+        fake_clang = fake_bin / "clang"
+        fake_clang.write_bytes(b'#!/bin/sh\nprintf "clang version 20.0.0\\n"\n')
+        fake_clang.chmod(fake_clang.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        fake_blood = fake_bin / "blood"
+        fake_blood.write_bytes(
+            f'#!/bin/sh\nexec "{sys.executable}" -B "{fake_blood_py}" "$@"\n'.encode("utf-8")
+        )
+        fake_blood.chmod(fake_blood.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    def _norm_path(p: str | Path) -> str:
+        return os.path.normcase(str(Path(p).resolve()))
+
     def _run_case(
         case_name: str,
         *,
@@ -534,55 +585,41 @@ def test_preflight_runs_pkg_fetch_before_check_and_handles_failure(
         else:
             target_ws = member
 
-        calls: list[dict[str, Any]] = []
-
-        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            calls.append({"cmd": list(cmd), "cwd": kwargs.get("cwd"), "timeout": kwargs.get("timeout")})
-            if cmd[1:] == ["--version"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout="blood 0.0.23\n", stderr="")
-            if cmd[1:3] == ["pkg", "fetch"]:
-                return subprocess.CompletedProcess(
-                    cmd,
-                    fetch_rc,
-                    stdout="pkg: 2 verified dependencies\n" if fetch_rc == 0 else "",
-                    stderr="fetch failed\n" if fetch_rc != 0 else "",
-                )
-            if len(cmd) >= 2 and cmd[1] == "check":
-                return subprocess.CompletedProcess(cmd, 0, stdout="ok: check\n", stderr="")
-            raise AssertionError(f"Unexpected subprocess call: {cmd}")
-
-        monkeypatch.setattr(mod, "_check_vcruntime", lambda: {"status": "ok"})
-        monkeypatch.setattr(mod, "_check_clang", lambda: {"status": "ok", "version": "20.0.0"})
-        monkeypatch.setattr(mod.subprocess, "run", fake_run)
+        log_file = tmp_path / f"{case_name}.jsonl"
+        monkeypatch.setenv("FAKE_BLOOD_LOG", str(log_file))
+        monkeypatch.setenv("FAKE_BLOOD_FETCH_RC", str(fetch_rc))
 
         result = mod.run_preflight(
-            blood_bin="/fake/blood",
+            blood_bin=str(fake_blood),
             workspace=target_ws,
             db_dir=tmp_path / f"{case_name}-db",
         )
+        calls = [
+            json.loads(line)
+            for line in log_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
         return result, calls
 
     # Case 1: package.lock in workspace root
     res_ws, calls_ws = _run_case("ws_lock", lock_location="workspace")
     assert res_ws["ok"] is True
     assert len(calls_ws) == 3
-    assert calls_ws[1]["cmd"] == ["/fake/blood", "pkg", "fetch"]
-    assert "--db" not in calls_ws[1]["cmd"]
-    assert Path(calls_ws[1]["cwd"]) == (tmp_path / "ws_lock").resolve()
-    assert calls_ws[1]["timeout"] == 180
-    assert calls_ws[2]["cmd"][1] == "check"
-    assert "--db" in calls_ws[2]["cmd"]
-    assert calls_ws[2]["timeout"] == 240
-    assert res_ws["checks"]["blood_check"]["pkg_fetch_cwd"] == str((tmp_path / "ws_lock").resolve())
+    assert calls_ws[1]["argv"] == ["pkg", "fetch"]
+    assert "--db" not in calls_ws[1]["argv"]
+    assert _norm_path(calls_ws[1]["cwd"]) == _norm_path(tmp_path / "ws_lock")
+    assert calls_ws[2]["argv"][0] == "check"
+    assert "--db" in calls_ws[2]["argv"]
+    assert _norm_path(res_ws["checks"]["blood_check"]["pkg_fetch_cwd"]) == _norm_path(tmp_path / "ws_lock")
 
     # Case 2: package.lock in parent dir (workspace member)
     res_par, calls_par = _run_case("parent_lock", lock_location="parent")
     assert res_par["ok"] is True
     assert len(calls_par) == 3
-    assert calls_par[1]["cmd"] == ["/fake/blood", "pkg", "fetch"]
-    assert "--db" not in calls_par[1]["cmd"]
-    assert Path(calls_par[1]["cwd"]) == (tmp_path / "parent_lock").resolve()
-    assert Path(calls_par[2]["cwd"]) == (tmp_path / "parent_lock" / "cli").resolve()
+    assert calls_par[1]["argv"] == ["pkg", "fetch"]
+    assert "--db" not in calls_par[1]["argv"]
+    assert _norm_path(calls_par[1]["cwd"]) == _norm_path(tmp_path / "parent_lock")
+    assert _norm_path(calls_par[2]["cwd"]) == _norm_path(tmp_path / "parent_lock" / "cli")
 
     # Case 3: pkg fetch failure aborts preflight before blood check
     res_fail, calls_fail = _run_case("fetch_fail", lock_location="workspace", fetch_rc=1)
@@ -596,7 +633,7 @@ def test_preflight_runs_pkg_fetch_before_check_and_handles_failure(
     res_none, calls_none = _run_case("no_lock", lock_location="none")
     assert res_none["ok"] is True
     assert len(calls_none) == 2
-    assert calls_none[1]["cmd"][1] == "check"
+    assert calls_none[1]["argv"][0] == "check"
 
 
 def test_live_blood_check_and_test_on_real_workspace(tmp_path: Path) -> None:

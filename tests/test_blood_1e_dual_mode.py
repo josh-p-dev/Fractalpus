@@ -395,7 +395,7 @@ def test_real_blood_binary_dispatch_health_and_version_api_and_cli(
     health_body = json.loads(health_res.stdout)
     assert health_body["ok"] is True
     assert health_body["unsafe_free"] is True
-    assert health_body["mode"] == "native_standalone"
+    assert health_body["mode"] == "native_unified"
 
     # Python API: --version
     ver_res = dmd.dispatch(
@@ -437,7 +437,7 @@ def test_real_blood_binary_dispatch_health_and_version_api_and_cli(
     inner_health = json.loads(dispatch_obj["stdout"])
     assert inner_health["ok"] is True
     assert inner_health["unsafe_free"] is True
-    assert inner_health["mode"] == "native_standalone"
+    assert inner_health["mode"] == "native_unified"
 
     # CLI subprocess: dispatch --target cli --json -- --version
     cli_ver = _run_dispatch_cli(
@@ -464,7 +464,7 @@ def test_real_blood_binary_dispatch_health_and_version_api_and_cli(
     assert "fractalpus-native" in ver_obj["stdout"]
 
 
-def test_real_blood_binary_hook_pre_exit_78_fallback(
+def test_real_blood_binary_guard_safety_native_allow_and_deny(
     compiled_blood_cli: dict[str, Any],
     tmp_path: Path,
 ) -> None:
@@ -482,9 +482,9 @@ def test_real_blood_binary_hook_pre_exit_78_fallback(
         manifest_path=sums,
         telemetry_path=telemetry,
     )
-    assert res_allow.mode == "python_fallback"
+    assert res_allow.mode == "native"
     assert res_allow.sha256_verified is True
-    assert res_allow.fallback_reason == "native_not_yet_linked"
+    assert res_allow.fallback_reason is None
     assert _is_allow_result(res_allow.stdout, res_allow.exit_code)
 
     danger_payload = json.dumps(
@@ -497,9 +497,9 @@ def test_real_blood_binary_hook_pre_exit_78_fallback(
         manifest_path=sums,
         telemetry_path=telemetry,
     )
-    assert res_block.mode == "python_fallback"
+    assert res_block.mode == "native"
     assert res_block.sha256_verified is True
-    assert res_block.fallback_reason == "native_not_yet_linked"
+    assert res_block.fallback_reason is None
     assert _is_deny_result(res_block.stdout, res_block.exit_code)
 
 

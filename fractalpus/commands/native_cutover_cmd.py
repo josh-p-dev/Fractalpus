@@ -7,7 +7,10 @@ import sys
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.native_cutover.__main__ import main as native_cutover_main
+from fractalpus.native_cutover.__main__ import (
+    DEFAULT_ACTIVATE_MODE,
+    main as native_cutover_main,
+)
 
 _SUBCOMMANDS = ("status", "install", "evaluate", "activate", "rollback")
 
@@ -152,7 +155,7 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
         default=None,
         help="Specific installed version to activate",
     )
-    p_activate.add_argument("--mode", default="native_direct", help="Target hook mode")
+    p_activate.add_argument("--mode", default=DEFAULT_ACTIVATE_MODE, help="Target hook mode")
     p_activate.add_argument(
         "--fallback-mode",
         default="python_fallback",

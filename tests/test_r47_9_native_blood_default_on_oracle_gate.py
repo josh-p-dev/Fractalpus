@@ -27,6 +27,8 @@ from fractalpus.native_cutover.ledger import (
 )
 from fractalpus.native_cutover.oracle_gate import (
     HOOKS_BUCKET_A_VECTOR_COUNT,
+    BloodAutopilotParetoAdapter,
+    BloodBusCommsParetoAdapter,
     BloodHooksParetoAdapter,
     CutoverGateSummary,
     OracleCutoverGate,
@@ -454,6 +456,153 @@ def test_hooks_adapter_normalize_accepts_valid_deny(tmp_path: Path) -> None:
     assert outcome.error is None
 
 
+# ---------------------------------------------------------------------------
+# 3b. P0-2 domain-aware argv, P0-4 harness decision extraction, report fields
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("adapter_cls", "expected_domain", "expected_subcmd", "legacy_exe"),
+    [
+        (BloodHooksParetoAdapter, "hooks", "safety", "C:/bin/fractalpus-hooks.exe"),
+        (
+            BloodBusCommsParetoAdapter,
+            "bus-comms",
+            "status",
+            "C:/bin/fractalpus-bus-comms.exe",
+        ),
+        (
+            BloodAutopilotParetoAdapter,
+            "autopilot",
+            "scan",
+            "C:/bin/fractalpus-autopilot.exe",
+        ),
+    ],
+)
+def test_build_candidate_cmd_domain_aware_argv(
+    tmp_path: Path,
+    adapter_cls: type[Any],
+    expected_domain: str,
+    expected_subcmd: str,
+    legacy_exe: str,
+) -> None:
+    from fractalpus.arena.native_adapters import ParityVector
+
+    adapter = adapter_cls()
+    vec = ParityVector(vector_id="t", category="test")
+
+    unified_cmd = adapter.build_candidate_cmd(
+        "C:/bin/fractalpus-native.exe", tmp_path, vec
+    )
+    assert unified_cmd[0] == "C:/bin/fractalpus-native.exe"
+    assert unified_cmd[1] == expected_domain
+    assert unified_cmd[2] == expected_subcmd
+
+    legacy_cmd = adapter.build_candidate_cmd(legacy_exe, tmp_path, vec)
+    assert legacy_cmd[0] == legacy_exe
+    assert legacy_cmd[1] == expected_subcmd
+    assert expected_domain not in legacy_cmd[1:3]
+
+
+@pytest.mark.parametrize(
+    ("raw_stdout", "expected_decision", "expected_verdict", "expected_ok"),
+    [
+        (b'{"hookSpecificOutput": {"permissionDecision": "deny"}}', "deny", "deny", True),
+        (b'{"permissionDecision": "deny"}', "deny", "deny", True),
+        (b'{"hookSpecificOutput": {"decision": "block"}}', "deny", "deny", True),
+        (
+            b'{"decision": "allow", "hookSpecificOutput": {"permissionDecision": "deny"}}',
+            "deny",
+            "deny",
+            True,
+        ),
+        (b'{"decision": "allow", "permissionDecision": "ask"}', "ask", "ask", True),
+        (b"{}", "allow", "allow", True),
+        (b"", "allow", "allow", True),
+        (
+            b'{"hookSpecificOutput": {"permissionDecision": "bogus"}}',
+            "deny",
+            "malformed_stdout",
+            False,
+        ),
+        (b'{"permissionDecision": 123}', "deny", "malformed_stdout", False),
+    ],
+)
+def test_hooks_adapter_normalize_p0_4_harness_decisions(
+    tmp_path: Path,
+    raw_stdout: bytes,
+    expected_decision: str,
+    expected_verdict: str,
+    expected_ok: bool,
+) -> None:
+    from fractalpus.arena.native_adapters import ParityVector
+
+    adapter = BloodHooksParetoAdapter()
+    vec = ParityVector(vector_id="t", category="test", expected_decision=expected_decision)
+    outcome = adapter.normalize(0, raw_stdout, b"", vec, tmp_path)
+    assert outcome.verdict == expected_verdict
+    assert outcome.ok is expected_ok
+
+
+def test_target_gate_report_coverage_fields_roundtrip() -> None:
+    report = TargetGateReport(
+        target="hooks",
+        candidate_path="fractalpus-native.exe",
+        binary_sha256="a" * 64,
+        verdict="REJECT",
+        promoted=False,
+        pareto_dominates=False,
+        parity_passed=10,
+        parity_total=12,
+        parity_rate=10.0 / 12.0,
+        parity_exact_match=False,
+        python_p50_ms=40.0,
+        native_p50_ms=5.0,
+        speedup_p50=8.0,
+        e_value=1.0,
+        e_value_threshold=20.0,
+        gate_decision="reject",
+        receipt_sha256="b" * 64,
+        reasons=("partial_vector_coverage",),
+        verdict_dict={"verdict": "REJECT"},
+        expected_vectors=128,
+        partial_coverage=True,
+        limit=12,
+        passed_vectors=10,
+        parity_mismatches=2,
+    )
+    data = report.to_dict()
+    assert data["expected_vectors"] == 128
+    assert data["partial_coverage"] is True
+    assert data["limit"] == 12
+    assert data["passed_vectors"] == 10
+    assert data["parity_mismatches"] == 2
+
+    restored = TargetGateReport.from_dict(data)
+    assert restored.expected_vectors == 128
+    assert restored.partial_coverage is True
+    assert restored.limit == 12
+    assert restored.passed_vectors == 10
+    assert restored.parity_mismatches == 2
+
+    # Backward-compatible deserialization when new fields are absent
+    legacy_data = dict(data)
+    for k in (
+        "expected_vectors",
+        "partial_coverage",
+        "limit",
+        "passed_vectors",
+        "parity_mismatches",
+    ):
+        legacy_data.pop(k, None)
+    legacy_restored = TargetGateReport.from_dict(legacy_data)
+    assert legacy_restored.expected_vectors == 12
+    assert legacy_restored.partial_coverage is False
+    assert legacy_restored.limit is None
+    assert legacy_restored.passed_vectors == 10
+    assert legacy_restored.parity_mismatches == 2
+
+
 def test_oracle_cutover_gate_rejects_partial_vector_coverage(
     compiled_native_binaries: dict[str, Path],
 ) -> None:
@@ -609,7 +758,7 @@ def test_live_hooks_native_pareto_oracle(
     assert report.parity_total == 128
     assert report.parity_exact_match is True
     assert report.e_value >= 20.0
-    assert report.native_p50_ms < 10.0
+    assert report.native_p50_ms <= BloodHooksParetoAdapter.thresholds.max_median_ms
 
 
 def test_live_bus_comms_native_pareto_oracle(

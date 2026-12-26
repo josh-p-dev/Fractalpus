@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sys
+import urllib.error
 from pathlib import Path
 from typing import Any, Callable
 
@@ -21,11 +22,49 @@ from fractalpus.commands.cli_cells._shared import (
 _NO_SMARTSCRIPTS_HELP = "Skip Default-ON universal + stack SmartScript seeding."
 _SKIP_NATIVE_BINARIES_HELP = "Skip auto-installing verified unified native Blood binary (fractalpus-native)."
 _DAY0_BUDGET_SECONDS = 3.0
-_CHECKSUM_MISMATCH_TOKENS = ("sha256", "checksum", "tamper", "hash_mismatch", "digest")
+_TRANSPORT_ERROR_TOKENS = (
+    "download_sha256sums_failed",
+    "download_manifest_failed",
+    "download_asset_failed",
+    "timeout",
+    "timed out",
+    "urlerror",
+    "http error",
+    "connection",
+    "network",
+    "offline",
+    "dns",
+    "gaierror",
+    "oserror",
+    "ssl",
+    "unreachable",
+    "refused",
+    "reset",
+    "eof",
+)
+_CHECKSUM_MISMATCH_TOKENS = (
+    "sha256_mismatch",
+    "checksum_mismatch",
+    "hash_mismatch",
+    "source_verification_failed",
+    "staged_hash_mismatch",
+    "tampered",
+    "digest_mismatch",
+    "invalid_digest",
+    "sha256 mismatch",
+    "checksum mismatch",
+    "hash mismatch",
+    "digest mismatch",
+    "tamper",
+)
 
 
-def _is_checksum_mismatch(reason: str) -> bool:
+def _is_checksum_mismatch(reason: str, exc: BaseException | None = None) -> bool:
+    if exc is not None and isinstance(exc, (TimeoutError, OSError, urllib.error.URLError)):
+        return False
     lowered = str(reason or "").lower()
+    if any(token in lowered for token in _TRANSPORT_ERROR_TOKENS):
+        return False
     return any(token in lowered for token in _CHECKSUM_MISMATCH_TOKENS)
 
 
@@ -39,6 +78,8 @@ def _maybe_auto_install_native_binary(args: argparse.Namespace) -> dict[str, Any
         or os.environ.get("FRACTALPUS_SKIP_NATIVE_AUTO_INSTALL") == "1"
     ):
         return {"native_binaries_refresh": "skipped_flag"}
+    if getattr(args, "airgap", False) or os.environ.get("FRACTALPUS_AIRGAP") == "1":
+        return {"native_binaries_refresh": "skipped_airgap"}
 
     try:
         import fractalpus
@@ -82,7 +123,7 @@ def _maybe_auto_install_native_binary(args: argparse.Namespace) -> dict[str, Any
     except Exception as exc:
         status = (
             "blocked_checksum_mismatch"
-            if _is_checksum_mismatch(str(exc))
+            if _is_checksum_mismatch(str(exc), exc=exc)
             else "warn_offline_fallback"
         )
         return {

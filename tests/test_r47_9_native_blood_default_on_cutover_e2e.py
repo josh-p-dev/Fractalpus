@@ -137,6 +137,11 @@ def _promoted_summary(binary_hash: str) -> CutoverGateSummary:
         parity_total=128,
         parity_rate=1.0,
         parity_exact_match=True,
+        expected_vectors=128,
+        passed_vectors=128,
+        parity_mismatches=0,
+        partial_coverage=False,
+        limit=None,
         python_p50_ms=42.0,
         native_p50_ms=3.5,
         speedup_p50=12.0,
@@ -517,3 +522,231 @@ def test_full_blood_pipeline_install_oracle_activate_and_tamper(tmp_path: Path) 
     assert tamper_res["fallback_used"] is True
     assert mgr.breaker.get_state("hooks").state == CircuitState.OPEN
     assert detect_hooks_mode(hooks_json)["mode"] == "python_fallback"
+
+
+def test_r53_2_p0_4_partial_and_cross_domain_oracle_rejected(tmp_path: Path) -> None:
+    """R53-2 P0-4: validate_oracle_target_report rejects cross-domain, partial, and mismatched reports."""
+    from fractalpus.native_cutover.manifest import validate_oracle_target_report
+
+    sha = "a" * 64
+
+    def _report(
+        *,
+        target: str = "hooks",
+        parity_passed: int = 128,
+        parity_total: int = 128,
+        expected_vectors: int = 128,
+        passed_vectors: int = 128,
+        parity_mismatches: int = 0,
+        partial_coverage: bool = False,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "target": target,
+            "binary_sha256": sha,
+            "verdict": "PROMOTE",
+            "promoted": True,
+            "pareto_dominates": True,
+            "parity_passed": parity_passed,
+            "parity_total": parity_total,
+            "parity_rate": 1.0,
+            "parity_exact_match": True,
+            "expected_vectors": expected_vectors,
+            "passed_vectors": passed_vectors,
+            "parity_mismatches": parity_mismatches,
+            "partial_coverage": partial_coverage,
+            "limit": limit,
+            "e_value": 64.0,
+            "e_value_threshold": 20.0,
+            "gate_decision": "promote",
+        }
+
+    # (a) single "native" bucket must not authorize "memory" or "hooks"
+    for dom in ("memory", "hooks"):
+        ok, reason, _ = validate_oracle_target_report(
+            {"native": _report(target="native")},
+            domain=dom,
+            actual_sha256=sha,
+            e_value_threshold=20.0,
+            resolved_target="native",
+        )
+        assert ok is False, f"Expected rejection for {dom}, got ok=True ({reason})"
+
+    # (b) partial coverage: parity_total=1, passed_vectors=1 for "hooks"
+    ok, reason, _ = validate_oracle_target_report(
+        {"hooks": _report(parity_passed=1, parity_total=1, expected_vectors=128, passed_vectors=1)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False, reason
+
+    # (c) partial_coverage=True or limit=1
+    ok, reason, _ = validate_oracle_target_report(
+        {"hooks": _report(partial_coverage=True)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False, reason
+
+    ok, reason, _ = validate_oracle_target_report(
+        {"hooks": _report(limit=1)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False, reason
+
+    # (d) passed_vectors != parity_total
+    ok, reason, _ = validate_oracle_target_report(
+        {"hooks": _report(parity_passed=128, parity_total=128, expected_vectors=128, passed_vectors=127)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False, reason
+
+
+def test_r53_2_p0_5_fallback_zero_rewrites_fails_when_missing_or_legacy(tmp_path: Path) -> None:
+    """R53-2 P0-5: python_fallback fails when hooks.json is missing, succeeds when already clean."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    mgr = NativeCutoverManager(repo, install_root=tmp_path / "bin")
+
+    missing_hooks = repo / "hooks" / "hooks.json"
+    missing_res = mgr.activate_default_on(hooks_json_path=missing_hooks, mode="python_fallback")
+    assert missing_res["ok"] is False
+    assert missing_res["reason"] == "hooks_json_missing"
+
+    clean_hooks = _write_hooks_json(missing_hooks)
+    clean_res = mgr.activate_default_on(hooks_json_path=clean_hooks, mode="python_fallback")
+    assert clean_res["ok"] is True, clean_res.get("reason")
+
+
+def test_r53_2_p1_8_half_open_exception_releases_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R53-2 P1-8: exception during HALF_OPEN probe releases probe_in_flight."""
+    from fractalpus.native_cutover.circuit_breaker import NativeCircuitBreaker
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    hooks_json = _write_hooks_json(repo / "hooks" / "hooks.json")
+
+    now = [1000.0]
+    mgr = NativeCutoverManager(repo, install_root=tmp_path / "bin")
+    mgr.breaker = NativeCircuitBreaker(
+        mgr.breaker_path,
+        failure_threshold=1,
+        cooldown_seconds=10.0,
+        clock=lambda: now[0],
+    )
+    mgr.breaker.trip_open("hooks", "initial_fault")
+    assert mgr.breaker.get_state("hooks").state == CircuitState.OPEN
+
+    # Advance past cooldown so allow_native transitions OPEN -> HALF_OPEN (probe_in_flight=True)
+    now[0] += 20.0
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("sharing violation")
+
+    monkeypatch.setattr(mgr.installer, "resolve_verified_binary", _boom)
+
+    with pytest.raises(OSError, match="sharing violation"):
+        mgr.activate_default_on(hooks_json_path=hooks_json, version="1.0.0")
+
+    assert mgr.breaker.get_state("hooks").probe_in_flight is False
+
+
+def test_r53_2_p1_9_dispatcher_rejects_bad_outputs_zero_effective_credit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R53-2 P1-9: dispatcher rejects malformed/error/empty/NaN outputs with zero effective credit."""
+    from types import SimpleNamespace
+    from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    fake_exe = _make_pe_stub(tmp_path / "fractalpus-native.exe")
+    fake_sha = "b" * 64
+
+    dispatcher = NativeHotPathDispatcher(
+        repo,
+        install_root=tmp_path / "bin",
+        breaker_path=tmp_path / ".ops" / "breaker.json",
+        verdict_path=tmp_path / ".ops" / "verdict.json",
+        ledger_path=tmp_path / ".ops" / "ledger.jsonl",
+    )
+
+    fake_vr = SimpleNamespace(
+        verified=True,
+        tampered=False,
+        reason="ok",
+        binary_path=str(fake_exe),
+        actual_sha256=fake_sha,
+    )
+    monkeypatch.setattr(
+        dispatcher.installer,
+        "resolve_verified_binary",
+        lambda *args, **kwargs: (fake_exe, fake_vr),
+    )
+    monkeypatch.setattr(
+        dispatcher,
+        "_validate_verdict_report",
+        lambda **kwargs: (True, "ok", False),
+    )
+
+    bad_outputs = [
+        b"   ",
+        b"null",
+        b"{}",
+        b'{"ok": false}',
+        b'{"error": "boom"}',
+        b'{"x": NaN}',
+    ]
+    for stdout_bytes in bad_outputs:
+        dispatcher.breaker.reset("quality-gates")
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *args, _out=stdout_bytes, **kwargs: subprocess.CompletedProcess(
+                args=args[0] if args else [],
+                returncode=0,
+                stdout=_out,
+                stderr=b"",
+            ),
+        )
+        res = dispatcher.dispatch(
+            "quality-gates",
+            ("check",),
+            fallback_fn=lambda: {"fallback": True},
+        )
+        assert res.used_native is False, f"Accepted bad output {stdout_bytes!r}: {res}"
+        assert res.fallback_used is True, f"Expected fallback for {stdout_bytes!r}"
+
+    ledger = summarize_native_ledger(repo, ledger_path=dispatcher.ledger_path)
+    assert ledger["effective"] == 0
+
+
+def test_r53_2_p1_10_hook_canary_rejects_python_fallback(tmp_path: Path) -> None:
+    """R53-2 P1-10: _run_hook_canary rejects a shim run that falls back to Python."""
+    from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
+
+    repo = tmp_path / "repo"
+    (repo / "hooks").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(SHIM_PATH, repo / "hooks" / "native_hook_shim.py")
+
+    dispatcher = NativeHotPathDispatcher(
+        repo,
+        install_root=tmp_path / "bin",
+        breaker_path=tmp_path / ".ops" / "breaker.json",
+        verdict_path=tmp_path / ".ops" / "verdict.json",
+        ledger_path=tmp_path / ".ops" / "ledger.jsonl",
+    )
+
+    missing_exe = tmp_path / "does_not_exist.exe"
+    ok, reason = dispatcher._run_hook_canary(missing_exe, "a" * 64, timeout_s=10.0)
+    assert ok is False, f"Expected canary rejection when shim falls back to Python, got ok=True ({reason})"

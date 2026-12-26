@@ -391,7 +391,7 @@ def resolve_verified_native_hook_binary(
     event: Any | None = None,
 ) -> Path | None:
     """Resolve and SHA-256-verify the optional `fractalpus-native` hook binary."""
-    if _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_HOOKS"):
+    if _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_HOOKS") or _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_BLOOD"):
         return None
 
     explicit_raw = os.environ.get("FRACTALPUS_NATIVE_HOOK_BIN", "").strip()
@@ -875,21 +875,22 @@ def _run_shift_staleness_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]
     return None
 
 
-def dispatch_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
+def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
     """Dispatch a parsed PreToolUse payload through all active guards in-process."""
     env = _get_envelope()
     if not isinstance(payload, dict) or not payload:
         return {}
 
     event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
-    native_resp = try_native_pre_tool_use_handoff(payload, event=event)
-    if native_resp is not None:
-        if _is_deny_response(native_resp):
+    if allow_native:
+        native_resp = try_native_pre_tool_use_handoff(payload, event=event)
+        if native_resp is not None:
+            if _is_deny_response(native_resp):
+                return native_resp
+            stale_deny = _run_shift_staleness_pre_tool_use(payload)
+            if stale_deny is not None:
+                return stale_deny
             return native_resp
-        stale_deny = _run_shift_staleness_pre_tool_use(payload)
-        if stale_deny is not None:
-            return stale_deny
-        return native_resp
 
     tool_lower = str(event.tool_name or "").strip().lower()
 

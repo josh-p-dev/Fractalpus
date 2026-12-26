@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -19,12 +20,19 @@ class CircuitState(str, Enum):
     HALF_OPEN = "HALF_OPEN"
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
 def _coerce_optional_float(value: Any, field_name: str) -> float | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be a number or None")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{field_name} must be a finite number or None")
+    return result
 
 
 def _coerce_int(value: Any, field_name: str) -> int:
@@ -142,14 +150,22 @@ class NativeCircuitBreaker:
         return float(self._clock())
 
     def _load_targets(self) -> tuple[dict[str, TargetBreakerState], bool]:
-        if not self.state_path.exists():
+        try:
+            exists = self.state_path.exists()
+        except OSError:
+            self.corrupt_state_file = True
+            return {}, True
+        if not exists:
             self.corrupt_state_file = False
             return {}, False
 
         try:
+            if not self.state_path.is_file():
+                self.corrupt_state_file = True
+                return {}, True
             raw_text = self.state_path.read_text(encoding="utf-8")
-            payload = json.loads(raw_text)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = json.loads(raw_text, parse_constant=_reject_json_constant)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             self.corrupt_state_file = True
             return {}, True
 

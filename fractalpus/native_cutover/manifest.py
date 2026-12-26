@@ -12,6 +12,7 @@ import datetime as _dt
 import hmac
 import hashlib
 import json
+import math
 import os
 import platform as _platform
 import re
@@ -48,6 +49,205 @@ SUPPORTED_PLATFORMS: tuple[str, ...] = ("windows-x86_64", "macos-arm64", "linux-
 SHA256SUMS_FILENAME: str = "fractalpus-native-SHA256SUMS.txt"
 MAIN_RELEASE_SHA256SUMS_FILENAME: str = "SHA256SUMS.txt"
 MANIFEST_FILENAME: str = "fractalpus-native-manifest.json"
+UNIFIED_MANIFEST_FILENAME: str = "fractalpus-native-unified-manifest.json"
+
+DOMAIN_SUBCOMMAND_MAP: dict[str, str] = {
+    "hooks": "hooks",
+    "bus_comms": "bus-comms",
+    "bus-comms": "bus-comms",
+    "status": "status",
+    "autopilot": "autopilot",
+    "smartscripts": "smartscripts",
+    "architect": "architect",
+    "memory": "memory",
+    "mcp": "mcp",
+    "oracle": "oracle",
+    "oracle_rsi": "oracle",
+    "oracle-rsi": "oracle",
+    "board": "board",
+    "board_ship": "board",
+    "board-ship": "board",
+    "octopus_brain": "octopus-brain",
+    "octopus-brain": "octopus-brain",
+    "quality_gates": "quality-gates",
+    "quality-gates": "quality-gates",
+    "wire_mesh": "wire-mesh",
+    "wire-mesh": "wire-mesh",
+    "kernel": "kernel",
+}
+
+MIN_EXPECTED_VECTORS: dict[str, int] = {
+    "hooks": 128,
+    "bus_comms": 4,
+    "bus-comms": 4,
+    "autopilot": 3,
+}
+
+_ALLOWED_NESTED: dict[str, frozenset[str]] = {
+    "bus-comms": frozenset({"status"}),
+}
+
+_NON_BINARY_SUFFIXES: tuple[str, ...] = (".json", ".txt", ".md", ".sha256", ".sig")
+
+
+def is_unified_native_binary(binary_path: Path | str) -> bool:
+    name = Path(binary_path).name.lower()
+    if name in ("fractalpus-native", "fractalpus-native.exe"):
+        return True
+    if name.startswith("fractalpus-native-"):
+        if name.endswith(_NON_BINARY_SUFFIXES):
+            return False
+        if "manifest" in name or "sha256sums" in name:
+            return False
+        return True
+    return False
+
+
+def canonical_domain_subcommand(domain: str) -> str:
+    if not isinstance(domain, str):
+        raise ValueError(f"Unsupported domain {domain!r}: expected non-empty string")
+    key = domain.strip().lower()
+    if not key or key not in DOMAIN_SUBCOMMAND_MAP:
+        raise ValueError(f"Unsupported domain {domain!r}")
+    return DOMAIN_SUBCOMMAND_MAP[key]
+
+
+def build_domain_argv(
+    binary_path: Path | str,
+    domain: str,
+    args: Sequence[str] = (),
+) -> list[str]:
+    subcmd = canonical_domain_subcommand(domain)
+    args_list = [str(a) for a in args]
+    if is_unified_native_binary(binary_path):
+        if args_list:
+            first = args_list[0].strip().lower()
+            if (
+                first in DOMAIN_SUBCOMMAND_MAP
+                and DOMAIN_SUBCOMMAND_MAP[first] != subcmd
+                and first not in _ALLOWED_NESTED.get(subcmd, frozenset())
+            ):
+                raise ValueError(f"cross_domain_argv_rejected:{domain}:{args_list[0]}")
+            if first == subcmd or DOMAIN_SUBCOMMAND_MAP.get(first) == subcmd:
+                return [str(binary_path), subcmd, *args_list[1:]]
+        return [str(binary_path), subcmd, *args_list]
+    return [str(binary_path), *args_list]
+
+
+def validate_oracle_target_report(
+    targets_map: Mapping[str, Any],
+    *,
+    domain: str,
+    actual_sha256: str,
+    e_value_threshold: float,
+    resolved_target: str | None = None,
+) -> tuple[bool, str, bool]:
+    if not isinstance(targets_map, Mapping):
+        return (False, f"oracle_target_missing:{domain}", False)
+
+    candidate_keys: list[str] = []
+    for key in (domain, domain.replace("-", "_"), domain.replace("_", "-")):
+        if key not in candidate_keys:
+            candidate_keys.append(key)
+    if resolved_target is not None and not (
+        resolved_target == "native" and domain != "native"
+    ):
+        if resolved_target not in candidate_keys:
+            candidate_keys.append(resolved_target)
+
+    raw_report: Any = None
+    for key in candidate_keys:
+        if key in targets_map and targets_map[key] is not None:
+            raw_report = targets_map[key]
+            break
+
+    if raw_report is None:
+        return (False, f"oracle_target_missing:{domain}", False)
+
+    if hasattr(raw_report, "to_dict") and callable(raw_report.to_dict):
+        report = raw_report.to_dict()
+    elif isinstance(raw_report, Mapping):
+        report = raw_report
+    else:
+        return (False, f"oracle_report_invalid:{domain}", False)
+
+    if not isinstance(report, Mapping):
+        return (False, f"oracle_report_invalid:{domain}", False)
+
+    if report.get("promoted") is not True:
+        return (False, f"oracle_not_promoted:{domain}", False)
+
+    raw_e_value = report.get("e_value")
+    if (
+        isinstance(raw_e_value, bool)
+        or not isinstance(raw_e_value, (int, float))
+        or not math.isfinite(float(raw_e_value))
+    ):
+        return (False, f"oracle_invalid_e_value:{domain}", False)
+    if float(raw_e_value) < float(e_value_threshold):
+        return (False, f"oracle_e_value_below_threshold:{domain}", False)
+
+    raw_parity_rate = report.get("parity_rate")
+    if (
+        isinstance(raw_parity_rate, bool)
+        or not isinstance(raw_parity_rate, (int, float))
+        or not math.isfinite(float(raw_parity_rate))
+    ):
+        return (False, f"oracle_invalid_parity_rate:{domain}", False)
+    if float(raw_parity_rate) != 1.0:
+        return (False, f"oracle_parity_below_100pct:{domain}", False)
+
+    raw_vectors = report.get("vectors_evaluated")
+    if raw_vectors is None:
+        raw_vectors = report.get("parity_total")
+    if isinstance(raw_vectors, bool) or not isinstance(raw_vectors, int) or raw_vectors <= 0:
+        return (False, f"oracle_invalid_vectors:{domain}", False)
+    vectors_evaluated = raw_vectors
+
+    if report.get("partial_coverage") is True or report.get("limit") is not None:
+        return (False, f"oracle_partial_coverage:{domain}:flagged", False)
+
+    dom_lower = domain.strip().lower()
+    min_required = MIN_EXPECTED_VECTORS.get(
+        dom_lower,
+        MIN_EXPECTED_VECTORS.get(dom_lower.replace("-", "_"), 1),
+    )
+    for exp_key in ("expected_vectors", "total_vectors"):
+        expected = report.get(exp_key)
+        if expected is not None:
+            if not isinstance(expected, bool) and isinstance(expected, int) and expected > 0:
+                min_required = max(min_required, expected)
+    if vectors_evaluated < min_required:
+        return (
+            False,
+            f"oracle_partial_coverage:{domain}:{vectors_evaluated}<{min_required}",
+            False,
+        )
+
+    if "passed_vectors" in report and report["passed_vectors"] is not None:
+        pv = report["passed_vectors"]
+        if isinstance(pv, bool) or not isinstance(pv, int) or pv != vectors_evaluated:
+            return (False, f"oracle_parity_count_mismatch:{domain}:passed_vectors", False)
+    if "parity_passed" in report and report["parity_passed"] is not None:
+        pp = report["parity_passed"]
+        if isinstance(pp, bool) or not isinstance(pp, int) or pp != vectors_evaluated:
+            return (False, f"oracle_parity_count_mismatch:{domain}:parity_passed", False)
+    if "parity_mismatches" in report and report["parity_mismatches"] is not None:
+        pm = report["parity_mismatches"]
+        if isinstance(pm, bool) or not isinstance(pm, int) or pm != 0:
+            return (False, f"oracle_parity_mismatches:{domain}:{pm}", False)
+
+    raw_bin_sha = report.get("binary_sha256")
+    if not isinstance(raw_bin_sha, str) or not raw_bin_sha.strip():
+        return (False, f"oracle_missing_binary_sha256:{domain}", True)
+    expected_sha = raw_bin_sha.strip().lower()
+    actual_norm = (
+        actual_sha256.strip().lower() if isinstance(actual_sha256, str) else ""
+    )
+    if not actual_norm or not hmac.compare_digest(expected_sha, actual_norm):
+        return (False, f"oracle_binary_sha256_mismatch:{domain}", True)
+
+    return (True, "ok", False)
 
 PINNED_BLOOD_TOOLCHAIN_SHA256: dict[str, dict[str, str]] = {
     "windows-x86_64": {

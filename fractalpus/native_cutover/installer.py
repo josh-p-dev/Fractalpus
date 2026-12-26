@@ -29,6 +29,7 @@ from fractalpus.native_cutover.manifest import (
     NATIVE_TARGETS,
     SHA256SUMS_FILENAME,
     UNIFIED_BINARY_TARGET,
+    UNIFIED_MANIFEST_FILENAME,
     BinaryVerificationResult,
     NativeReleaseManifest,
     asset_name_for,
@@ -384,7 +385,10 @@ class NativeBinaryInstaller:
         except Exception as exc:
             return _fail(f"invalid_sha256sums:{exc}")
 
-        manifest_path = dist_path / MANIFEST_FILENAME
+        is_unified_only = selected_targets == (UNIFIED_BINARY_TARGET,)
+        manifest_filename = UNIFIED_MANIFEST_FILENAME if is_unified_only else MANIFEST_FILENAME
+
+        manifest_path = dist_path / manifest_filename
         active_manifest_path: Path | None = manifest_path if manifest_path.is_file() else None
         if active_manifest_path is not None:
             try:
@@ -468,7 +472,7 @@ class NativeBinaryInstaller:
                 use_installed_names=True,
             )
             staged_sums_path = staging_dir / SHA256SUMS_FILENAME
-            staged_manifest_path = staging_dir / MANIFEST_FILENAME
+            staged_manifest_path = staging_dir / manifest_filename
             write_sha256sums(
                 staged_manifest.entries,
                 staged_sums_path,
@@ -476,7 +480,10 @@ class NativeBinaryInstaller:
             )
             staged_manifest.write_json(staged_manifest_path)
 
-            verify_results = verify_manifest_directory(staging_dir)
+            verify_results = verify_manifest_directory(
+                staging_dir,
+                manifest_filename=manifest_filename,
+            )
             for name, vr in verify_results.items():
                 if not vr.verified:
                     return _fail(f"staging_manifest_verification_failed:{name}:{vr.reason}")
@@ -506,7 +513,7 @@ class NativeBinaryInstaller:
                 installed_binaries=installed_binaries,
                 verified_hashes=verified_hashes,
                 sha256sums_path=str(target_dir / SHA256SUMS_FILENAME),
-                manifest_path=str(target_dir / MANIFEST_FILENAME),
+                manifest_path=str(target_dir / manifest_filename),
                 smoke_results=smoke_results,
                 abi_preflight=abi_preflight,
                 reason="installed_and_verified",
@@ -657,7 +664,7 @@ class NativeBinaryInstaller:
         base_url = f"https://github.com/{clean_repo}/releases/download/{tag}"
         main_sums_url = validate_github_release_url(f"{base_url}/{MAIN_RELEASE_SHA256SUMS_FILENAME}")
         fallback_sums_url = validate_github_release_url(f"{base_url}/{SHA256SUMS_FILENAME}")
-        manifest_url = validate_github_release_url(f"{base_url}/{MANIFEST_FILENAME}")
+        manifest_url = validate_github_release_url(f"{base_url}/{UNIFIED_MANIFEST_FILENAME}")
         asset_url = validate_github_release_url(f"{base_url}/{asset_name}")
 
         active_opener: Any = (
@@ -706,7 +713,7 @@ class NativeBinaryInstaller:
                 else:
                     return _fail(f"download_manifest_failed:{exc}")
             if manifest_bytes is not None:
-                (tmp_path / MANIFEST_FILENAME).write_bytes(manifest_bytes)
+                (tmp_path / UNIFIED_MANIFEST_FILENAME).write_bytes(manifest_bytes)
 
             try:
                 asset_data = _fetch_url_bytes(asset_url, active_opener, timeout)
@@ -736,11 +743,18 @@ class NativeBinaryInstaller:
         vdir = self.version_dir(clean_version)
         sums_path = vdir / SHA256SUMS_FILENAME
         fallback_sums_path = vdir / MAIN_RELEASE_SHA256SUMS_FILENAME
-        manifest_path = vdir / MANIFEST_FILENAME
-        active_manifest_path: Path | None = manifest_path if manifest_path.is_file() else None
 
         results: dict[str, BinaryVerificationResult] = {}
         for target in selected_targets:
+            manifest_filename = (
+                UNIFIED_MANIFEST_FILENAME
+                if target == UNIFIED_BINARY_TARGET
+                else MANIFEST_FILENAME
+            )
+            manifest_path = vdir / manifest_filename
+            active_manifest_path: Path | None = (
+                manifest_path if manifest_path.is_file() else None
+            )
             binary_name = installed_binary_name(target, resolved_platform)
             binary_path = vdir / binary_name
             results[target] = verify_binary_sha256(
@@ -808,7 +822,12 @@ class NativeBinaryInstaller:
         binary_path = vdir / binary_name
         sums_path = vdir / SHA256SUMS_FILENAME
         fallback_sums_path = vdir / MAIN_RELEASE_SHA256SUMS_FILENAME
-        manifest_path = vdir / MANIFEST_FILENAME
+        manifest_filename = (
+            UNIFIED_MANIFEST_FILENAME
+            if target == UNIFIED_BINARY_TARGET
+            else MANIFEST_FILENAME
+        )
+        manifest_path = vdir / manifest_filename
         active_manifest_path: Path | None = manifest_path if manifest_path.is_file() else None
 
         result = verify_binary_sha256(

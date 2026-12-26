@@ -37,6 +37,7 @@ from fractalpus.arena.native_pareto_oracle import (
     attest_native_pareto_verdict,
     verify_native_pareto_verdict,
 )
+from fractalpus.native_cutover.manifest import build_domain_argv
 
 __all__ = (
     "SCHEMA_VERSION",
@@ -588,7 +589,7 @@ class BloodHooksParetoAdapter:
         self, candidate_exe: Path | str, workdir: Path, vector: ParityVector
     ) -> list[str]:
         del workdir, vector
-        return [str(candidate_exe), "safety"]
+        return build_domain_argv(candidate_exe, "hooks", ["safety"])
 
     def normalize(
         self,
@@ -634,20 +635,40 @@ class BloodHooksParetoAdapter:
                     raw_stdout_excerpt=out_text[:240],
                     raw_stderr_excerpt=err_text[:240],
                 )
-            raw_decision = parsed.get("decision")
-            if raw_decision is None or raw_decision == "":
+            hso = parsed.get("hookSpecificOutput")
+            raw_candidates: list[Any] = [
+                parsed.get("decision"),
+                parsed.get("permissionDecision"),
+            ]
+            if isinstance(hso, dict):
+                raw_candidates.append(hso.get("decision"))
+                raw_candidates.append(hso.get("permissionDecision"))
+            normalized_decisions: list[str] = []
+            for raw_decision in raw_candidates:
+                if raw_decision is None or raw_decision == "":
+                    continue
+                if (
+                    isinstance(raw_decision, str)
+                    and raw_decision.strip().lower() in _VALID_HOOK_DECISIONS
+                ):
+                    normalized_decisions.append(raw_decision.strip().lower())
+                else:
+                    return NormalizedOutcome(
+                        exit_code=exit_code,
+                        verdict="malformed_stdout",
+                        ok=False,
+                        error="malformed_stdout",
+                        raw_stdout_excerpt=out_text[:240],
+                        raw_stderr_excerpt=err_text[:240],
+                    )
+            if not normalized_decisions:
                 decision = "allow"
-            elif isinstance(raw_decision, str) and raw_decision.strip().lower() in _VALID_HOOK_DECISIONS:
-                decision = raw_decision.strip().lower()
+            elif any(d in ("deny", "block") for d in normalized_decisions):
+                decision = "deny"
+            elif any(d == "ask" for d in normalized_decisions):
+                decision = "ask"
             else:
-                return NormalizedOutcome(
-                    exit_code=exit_code,
-                    verdict="malformed_stdout",
-                    ok=False,
-                    error="malformed_stdout",
-                    raw_stdout_excerpt=out_text[:240],
-                    raw_stderr_excerpt=err_text[:240],
-                )
+                decision = "allow"
         ok = exit_code == 0 and (
             vector.expected_decision is None or decision == vector.expected_decision
         )
@@ -845,17 +866,20 @@ class BloodBusCommsParetoAdapter:
         self, candidate_exe: Path | str, workdir: Path, vector: ParityVector
     ) -> list[str]:
         del vector
-        return [
-            str(candidate_exe),
-            "status",
-            "--json",
-            "--repo",
-            str(workdir),
-            "--ops-dir",
-            str(Path(workdir) / ".ops"),
-            "--shifts-dir",
-            str(Path(workdir) / ".ops" / "shifts"),
-        ]
+        return build_domain_argv(
+            candidate_exe,
+            "bus_comms",
+            [
+                "status",
+                "--json",
+                "--repo",
+                str(workdir),
+                "--ops-dir",
+                str(Path(workdir) / ".ops"),
+                "--shifts-dir",
+                str(Path(workdir) / ".ops" / "shifts"),
+            ],
+        )
 
     def normalize(
         self,
@@ -1197,22 +1221,25 @@ class BloodAutopilotParetoAdapter:
     ) -> list[str]:
         del vector
         wd = Path(workdir)
-        return [
-            str(candidate_exe),
-            "scan",
-            "--shifts-dir",
-            str(wd / "shifts"),
-            "--inbox-dir",
-            str(wd / "inbox"),
-            "--now",
-            str(_AUTOPILOT_FIXED_NOW),
-            "--nudge-sec",
-            "120",
-            "--rescue-sec",
-            "240",
-            "--state-file",
-            str(wd / "blood_state.json"),
-        ]
+        return build_domain_argv(
+            candidate_exe,
+            "autopilot",
+            [
+                "scan",
+                "--shifts-dir",
+                str(wd / "shifts"),
+                "--inbox-dir",
+                str(wd / "inbox"),
+                "--now",
+                str(_AUTOPILOT_FIXED_NOW),
+                "--nudge-sec",
+                "120",
+                "--rescue-sec",
+                "240",
+                "--state-file",
+                str(wd / "blood_state.json"),
+            ],
+        )
 
     def normalize(
         self,
@@ -1388,6 +1415,11 @@ class TargetGateReport:
     reasons: tuple[str, ...]
     verdict_dict: dict[str, Any]
     formal_proofs: dict[str, Any] | None = None
+    expected_vectors: int = 0
+    partial_coverage: bool = False
+    limit: int | None = None
+    passed_vectors: int = 0
+    parity_mismatches: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -1410,6 +1442,11 @@ class TargetGateReport:
             "receipt_sha256": self.receipt_sha256,
             "reasons": list(self.reasons),
             "verdict_dict": dict(self.verdict_dict),
+            "expected_vectors": self.expected_vectors,
+            "partial_coverage": self.partial_coverage,
+            "limit": self.limit,
+            "passed_vectors": self.passed_vectors,
+            "parity_mismatches": self.parity_mismatches,
         }
         if self.formal_proofs is not None:
             data["formal_proofs"] = dict(self.formal_proofs)
@@ -1418,6 +1455,9 @@ class TargetGateReport:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TargetGateReport:
         fp = data.get("formal_proofs")
+        parity_passed = int(data["parity_passed"])
+        parity_total = int(data["parity_total"])
+        raw_limit = data.get("limit")
         return cls(
             target=str(data["target"]),
             candidate_path=str(data["candidate_path"]),
@@ -1425,8 +1465,8 @@ class TargetGateReport:
             verdict=str(data["verdict"]),
             promoted=bool(data["promoted"]),
             pareto_dominates=bool(data["pareto_dominates"]),
-            parity_passed=int(data["parity_passed"]),
-            parity_total=int(data["parity_total"]),
+            parity_passed=parity_passed,
+            parity_total=parity_total,
             parity_rate=float(data["parity_rate"]),
             parity_exact_match=bool(data["parity_exact_match"]),
             python_p50_ms=float(data["python_p50_ms"]),
@@ -1439,6 +1479,13 @@ class TargetGateReport:
             reasons=tuple(str(r) for r in (data.get("reasons") or ())),
             verdict_dict=dict(data.get("verdict_dict") or {}),
             formal_proofs=dict(fp) if isinstance(fp, Mapping) else None,
+            expected_vectors=int(data.get("expected_vectors", parity_total)),
+            partial_coverage=bool(data.get("partial_coverage", False)),
+            limit=int(raw_limit) if raw_limit is not None else None,
+            passed_vectors=int(data.get("passed_vectors", parity_passed)),
+            parity_mismatches=int(
+                data.get("parity_mismatches", max(0, parity_total - parity_passed))
+            ),
         )
 
 
@@ -1582,7 +1629,10 @@ class OracleCutoverGate:
             and verdict.parity.total > 0
             and verdict.e_value >= self.e_value_threshold
         )
-        if (limit is not None and limit < total_vectors) or (verdict.parity.total < total_vectors):
+        is_partial = (limit is not None and limit < total_vectors) or (
+            verdict.parity.total < total_vectors
+        )
+        if is_partial:
             promoted = False
             if "partial_vector_coverage" not in reasons:
                 reasons.append("partial_vector_coverage")
@@ -1613,6 +1663,11 @@ class OracleCutoverGate:
             reasons=tuple(reasons),
             verdict_dict=verdict.to_dict(),
             formal_proofs=formal_proofs,
+            expected_vectors=total_vectors,
+            partial_coverage=is_partial,
+            limit=limit,
+            passed_vectors=verdict.parity.passed,
+            parity_mismatches=max(0, verdict.parity.total - verdict.parity.passed),
         )
 
     def evaluate_all(

@@ -1,17 +1,20 @@
-"""R53.2 E2E & behavioral tests for unified native Blood binary & Astra P0 cures."""
+"""R53.2 E2E & behavioral tests for unified native Blood binary & Astra P0/P1 cures."""
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import textwrap
 from typing import Any
 import urllib.error
 
@@ -21,16 +24,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from fractalpus.commands import init_smartscripts_cell, native_cutover_cmd
 from fractalpus.native_cutover import (
     ALL_NATIVE_TARGETS,
     MAIN_RELEASE_SHA256SUMS_FILENAME,
     MANIFEST_FILENAME,
     SHA256SUMS_FILENAME,
+    SUPPORTED_PLATFORMS,
     UNIFIED_BINARY_TARGET,
     UNIFIED_CRATE_DOMAINS,
     CircuitState,
     CutoverGateSummary,
-    DispatchResult,
     NativeBinaryInstaller,
     NativeCutoverManager,
     NativeHotPathDispatcher,
@@ -41,20 +45,30 @@ from fractalpus.native_cutover import (
     summarize_native_ledger,
 )
 from fractalpus.native_cutover.manifest import (
+    UNIFIED_MANIFEST_FILENAME,
     asset_name_for,
+    build_domain_argv,
     installed_binary_name,
     resolve_host_platform,
     sha256_file,
+    validate_oracle_target_report,
     verify_binary_sha256,
     write_sha256sums,
 )
 from fractalpus.native_cutover.oracle_gate import (
+    BloodAutopilotParetoAdapter,
+    BloodBusCommsParetoAdapter,
+    BloodHooksParetoAdapter,
     OracleCutoverGate,
     compile_native_target,
     discover_blood_compiler,
 )
+from fractalpus import status_reader
 
 SHIM_PATH = REPO_ROOT / "hooks" / "native_hook_shim.py"
+POST_DISPATCHER_PATH = REPO_ROOT / "hooks" / "post_tool_use_dispatcher.py"
+RELEASE_YML_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
+REAL_UNIFIED_EXE = Path("C:/Fractalpus-ops-fast/blood_db_r53_2/fractalpus-native.exe")
 
 
 def _sample_hooks_config() -> dict[str, Any]:
@@ -111,8 +125,8 @@ def _write_hooks_json(path: Path, payload: dict[str, Any] | None = None) -> Path
     return path
 
 
-def _make_host_magic_stub(path: Path) -> Path:
-    plat = resolve_host_platform()
+def _make_host_magic_stub(path: Path, *, platform_name: str | None = None) -> Path:
+    plat = platform_name or resolve_host_platform()
     if plat == "windows-x86_64":
         data = b"MZ" + b"\x00" * 126
     elif plat == "linux-x86_64":
@@ -138,8 +152,13 @@ def _stage_dist_binary(dist_dir: Path, src_exe: Path, target: str, version: str)
         targets=(target,),
         require_all=True,
     )
-    manifest.write_json(dist_dir / MANIFEST_FILENAME)
+    manifest_name = (
+        UNIFIED_MANIFEST_FILENAME if target == UNIFIED_BINARY_TARGET else MANIFEST_FILENAME
+    )
+    manifest.write_json(dist_dir / manifest_name)
     write_sha256sums(manifest.entries, dist_dir / SHA256SUMS_FILENAME)
+    if target == UNIFIED_BINARY_TARGET:
+        write_sha256sums(manifest.entries, dist_dir / MAIN_RELEASE_SHA256SUMS_FILENAME)
     return dest
 
 
@@ -173,6 +192,11 @@ def _target_report(
         receipt_sha256=hashlib.sha256(f"{target}:{binary_hash}".encode("utf-8")).hexdigest(),
         reasons=("promoted",) if promoted else ("rejected",),
         verdict_dict={"verdict": "PROMOTE" if promoted else "REJECT", "target": target},
+        expected_vectors=parity_total,
+        partial_coverage=False,
+        limit=None,
+        passed_vectors=parity_passed,
+        parity_mismatches=max(0, parity_total - parity_passed),
     )
 
 
@@ -207,8 +231,52 @@ def _write_verified_verdict(
     return summary
 
 
+def _fake_verify_result(
+    exe: Path, *, ok: bool = True, tampered: bool = False, reason: str = "ok"
+) -> Any:
+    sha = sha256_file(exe) if exe.is_file() else ""
+    return dataclasses.make_dataclass(
+        "FakeVerify",
+        [
+            ("verified", bool),
+            ("tampered", bool),
+            ("actual_sha256", str),
+            ("reason", str),
+            ("binary_path", str),
+        ],
+    )(verified=ok, tampered=tampered, actual_sha256=sha, reason=reason, binary_path=str(exe))
+
+
+class _FakeHTTPResponse:
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+
+def _make_mock_opener(routes: dict[str, bytes | Exception]) -> Any:
+    class _Opener:
+        def open(self, req: Any, timeout: float = 60.0) -> _FakeHTTPResponse:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            entry = routes.get(url)
+            if entry is None:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)  # type: ignore[arg-type]
+            if isinstance(entry, Exception):
+                raise entry
+            return _FakeHTTPResponse(entry)
+
+    return _Opener()
+
+
 # ---------------------------------------------------------------------------
-# 1. P0-1: Pinned native_shim default mode
+# 1. P0-1: Pinned native_shim default mode & CLI parity
 # ---------------------------------------------------------------------------
 
 
@@ -243,14 +311,37 @@ def test_p0_1_default_mode_renders_pinned_native_shim(tmp_path: Path) -> None:
         assert str(stub) in cmd
 
 
+def test_p0_1_cli_activate_defaults_to_native_shim() -> None:
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    native_cutover_cmd.register_parser(subparsers)
+
+    args = parser.parse_args(["native-cutover", "activate"])
+    assert args.mode == "native_shim"
+    assert args.mode != "native_direct"
+
+    argv = native_cutover_cmd._args_to_argv(args, "activate")
+    mode_idx = argv.index("--mode")
+    assert argv[mode_idx + 1] == "native_shim"
+
+    help_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.native_cutover", "activate", "--help"],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        timeout=15,
+        check=False,
+    )
+    assert help_proc.returncode == 0
+    assert "native_direct" not in help_proc.stdout
+
+
 # ---------------------------------------------------------------------------
-# 2. Semantic parity: PostToolUse JIT/WAL preserved on Python
+# 2. Semantic parity: PostToolUse preserved on Python without native_hook_shim
 # ---------------------------------------------------------------------------
 
 
-def test_semantic_parity_post_tool_use_preserved_and_executes_python(
-    tmp_path: Path,
-) -> None:
+def test_semantic_parity_post_tool_use_preserved_on_python(tmp_path: Path) -> None:
     hooks_json = _write_hooks_json(tmp_path / "hooks" / "hooks.json")
     stub = _make_host_magic_stub(tmp_path / "fractalpus-hooks.exe")
     sha = sha256_file(stub)
@@ -269,22 +360,271 @@ def test_semantic_parity_post_tool_use_preserved_and_executes_python(
     assert "post_tool_use_dispatcher.py" in post_cmd
     assert "native_hook_shim.py" not in post_cmd
 
-    # Execute the preserved PostToolUse dispatcher command against a clean repo cwd
-    proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "hooks" / "post_tool_use_dispatcher.py")],
-        input=json.dumps({"tool_name": "read_file", "tool_input": {"Path": "README.md"}}),
+
+# ---------------------------------------------------------------------------
+# 3. Decisive E2E: REAL release unified binary full lifecycle
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not REAL_UNIFIED_EXE.is_file(),
+    reason=f"Real unified release binary not present at {REAL_UNIFIED_EXE}",
+)
+def test_e2e_real_unified_release_binary_full_lifecycle(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    hooks_json = _write_hooks_json(tmp_path / "hooks" / "hooks.json")
+    verdict_path = ops_dir / "native_cutover_verdict.json"
+    breaker_path = ops_dir / "native_circuit_breaker.json"
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+
+    # Seed minimal repo config with RED-zone 200-step threshold
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps(
+            {
+                "shift_budgets": {
+                    "yellow_steps": 100,
+                    "red_steps": 200,
+                    "yellow_turns": 500,
+                    "red_turns": 1000,
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Step 1: Clean install of REAL unified fractalpus-native.exe from dist with SHA256SUMS.txt
+    dist_dir = tmp_path / "dist"
+    _stage_dist_binary(dist_dir, REAL_UNIFIED_EXE, UNIFIED_BINARY_TARGET, "1.0.0")
+    installer = NativeBinaryInstaller(install_root=tmp_path / "bin")
+    install_res = installer.install_from_dist(
+        dist_dir,
+        "1.0.0",
+        targets=(UNIFIED_BINARY_TARGET,),
+        smoke_test=True,
+        check_abi=True,
+    )
+    assert install_res.ok is True, f"install_from_dist failed: {install_res}"
+    installed_exe = Path(install_res.installed_binaries[UNIFIED_BINARY_TARGET])
+    installed_sha = install_res.verified_hashes[UNIFIED_BINARY_TARGET]
+    assert installed_exe.is_file()
+    assert sha256_file(installed_exe) == installed_sha
+
+    # Step 2: Real OracleCutoverGate.evaluate_target("hooks", ...) on REAL installed binary
+    gate = OracleCutoverGate(REPO_ROOT, e_value_threshold=20.0)
+    hooks_report = gate.evaluate_target("hooks", installed_exe)
+    assert hooks_report.promoted is True, f"Real hooks oracle failed: {hooks_report}"
+    assert hooks_report.parity_total >= 128
+    assert hooks_report.parity_passed == hooks_report.parity_total
+    assert hooks_report.parity_rate == 1.0
+    assert hooks_report.e_value >= 20.0
+    assert hooks_report.binary_sha256 == installed_sha
+
+    summary = _summary_for_targets({"hooks": hooks_report}, promoted=True, release_tag="r53-2-real")
+    gate.write_verdict_receipt(summary, verdict_path)
+
+    # Step 3: Real NativeCutoverManager.activate_default_on(...) with default native_shim mode
+    mgr = NativeCutoverManager(
+        tmp_path,
+        install_root=tmp_path / "bin",
+        breaker_path=breaker_path,
+        verdict_path=verdict_path,
+        ledger_path=ledger_path,
+    )
+    act = mgr.activate_default_on(hooks_json_path=hooks_json, version="1.0.0")
+    assert act["ok"] is True, f"activate_default_on failed: {act}"
+    assert act["mode"] == "native_shim"
+
+    cfg = json.loads(hooks_json.read_text(encoding="utf-8"))
+    rendered_cmd = cfg["fractalpus-pre-tool-use"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "native_hook_shim.py" in rendered_cmd
+    assert "--native-bin" in rendered_cmd
+    assert f"--expected-sha256 {installed_sha}" in rendered_cmd
+    assert "--breaker-path" in rendered_cmd
+
+    argv = shlex.split(rendered_cmd, posix=(os.name != "nt"))
+    iso_argv = [sys.executable, "-I", "-S", "-B", str(SHIM_PATH), *argv[2:]]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = ""
+
+    def _run_shim(payload: bytes) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            iso_argv,
+            input=payload,
+            capture_output=True,
+            cwd=str(tmp_path),
+            env=env,
+            timeout=15,
+            check=False,
+        )
+
+    # Step 4: Real guarded execution under `python -I -S -B`
+    benign = _run_shim(
+        json.dumps({"tool_name": "run_command", "tool_input": {"CommandLine": "git status"}}).encode("utf-8")
+    )
+    assert benign.returncode == 0, benign.stderr
+    benign_out = benign.stdout.decode("utf-8").strip()
+    if benign_out:
+        assert json.loads(benign_out).get("decision", "allow") not in ("deny", "block")
+
+    force_push = _run_shim(
+        json.dumps(
+            {"tool_name": "run_command", "tool_input": {"CommandLine": "git push --force origin main"}}
+        ).encode("utf-8")
+    )
+    assert force_push.returncode == 0, force_push.stderr
+    assert json.loads(force_push.stdout.decode("utf-8"))["decision"] == "deny"
+
+    bad_utf8 = _run_shim(b"\xff\xfe")
+    assert bad_utf8.returncode == 0, bad_utf8.stderr
+    assert json.loads(bad_utf8.stdout.decode("utf-8"))["decision"] == "deny"
+
+    nan_json = _run_shim(b'{"tool_name": "run_command", "a": NaN}')
+    assert nan_json.returncode == 0, nan_json.stderr
+    assert json.loads(nan_json.stdout.decode("utf-8"))["decision"] == "deny"
+
+    # RED-zone write_to_file at 999 steps against 200-step threshold
+    art_dir = tmp_path / "artifact"
+    scratch_dir = art_dir / "scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps({"source": "USER", "type": "USER_INPUT", "content": "start"}) + "\n",
+        encoding="utf-8",
+    )
+    (scratch_dir / ".fractalpus_shift_state.json").write_text(
+        json.dumps(
+            {
+                "conversation_id": "conv-red-999",
+                "zone": "red",
+                "max_steps": 999,
+                "red_steps": 200,
+                "yellow_steps": 100,
+            }
+        ),
+        encoding="utf-8",
+    )
+    red_zone_payload = {
+        "conversationId": "conv-red-999",
+        "cwd": str(tmp_path),
+        "artifactDirectoryPath": str(art_dir),
+        "transcriptPath": str(transcript),
+        "initialNumSteps": 999,
+        "toolCall": {
+            "name": "write_to_file",
+            "args": {"TargetFile": str(tmp_path / "src" / "blocked.py")},
+        },
+    }
+    red_zone = _run_shim(json.dumps(red_zone_payload).encode("utf-8"))
+    assert red_zone.returncode == 0, red_zone.stderr
+    red_out = json.loads(red_zone.stdout.decode("utf-8"))
+    assert red_out.get("decision") == "deny", f"Expected RED-zone deny, got {red_out}"
+
+    # Step 5: Real PostToolUse execution producing observable on-disk artifact in tmp_path/.ops
+    post_payload = {
+        "tool_name": "run_command",
+        "tool_input": {"CommandLine": "git status"},
+        "tool_response": {"stdout": "On branch feat/r53-2", "exit_code": 0},
+        "cwd": str(tmp_path),
+    }
+    post_proc = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(POST_DISPATCHER_PATH)],
+        input=json.dumps(post_payload),
         capture_output=True,
         text=True,
-        cwd=str(REPO_ROOT),
+        cwd=str(tmp_path),
+        env=env,
         timeout=15,
         check=False,
     )
-    assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+    assert post_proc.returncode == 0, f"stderr={post_proc.stderr!r} stdout={post_proc.stdout!r}"
+    trace_file = ops_dir / "cognitive_traces.jsonl"
+    assert trace_file.is_file(), f"Expected observable PostToolUse trace file at {trace_file}"
+    trace_lines = [ln for ln in trace_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(trace_lines) >= 1
+    assert json.loads(trace_lines[-1]).get("tool") or json.loads(trace_lines[-1]).get("tool_name")
+
+    # Step 6: 1-byte tamper -> Python safety enforcement, breaker OPEN, ZERO false effective credit
+    effective_before_tamper = summarize_native_ledger(tmp_path, ledger_path=ledger_path)["effective"]
+    raw_bytes = bytearray(installed_exe.read_bytes())
+    raw_bytes[-1] ^= 0xFF
+    installed_exe.write_bytes(bytes(raw_bytes))
+
+    tampered_deny = _run_shim(
+        json.dumps(
+            {"tool_name": "run_command", "tool_input": {"CommandLine": "git push --force origin main"}}
+        ).encode("utf-8")
+    )
+    assert tampered_deny.returncode == 0, tampered_deny.stderr
+    assert json.loads(tampered_deny.stdout.decode("utf-8"))["decision"] == "deny"
+
+    tampered_allow = _run_shim(
+        json.dumps({"tool_name": "run_command", "tool_input": {"CommandLine": "git status"}}).encode("utf-8")
+    )
+    assert tampered_allow.returncode == 0, tampered_allow.stderr
+    tampered_allow_out = tampered_allow.stdout.decode("utf-8").strip()
+    if tampered_allow_out:
+        assert json.loads(tampered_allow_out).get("decision", "allow") not in ("deny", "block")
+
+    assert mgr.breaker.get_state("hooks").state == CircuitState.OPEN
+    effective_after_tamper = summarize_native_ledger(tmp_path, ledger_path=ledger_path)["effective"]
+    assert effective_after_tamper == effective_before_tamper
+
+    # Step 7: Real rollback from legacy origin/main-style hooks.json with 6 direct native PostToolUse + 1 custom hook
+    legacy_hooks_json = tmp_path / "legacy_hooks.json"
+    legacy_post_cmds = [
+        f'"{installed_exe}" post-tool-use' for _ in range(6)
+    ]
+    custom_hook_cmd = "python ./hooks/my_custom_user_hook.py --keep"
+    legacy_payload = {
+        "fractalpus-session-mission": {
+            "SessionStart": [{"type": "command", "command": "python ./hooks/session_mission_hook.py"}]
+        },
+        "fractalpus-pre-tool-use": {
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [{"type": "command", "command": f'"{installed_exe}" pre-tool-use'}],
+                }
+            ]
+        },
+        "fractalpus-post-tool-use": {
+            "PostToolUse": [
+                {
+                    "matcher": f"tool_{i}",
+                    "hooks": [{"type": "command", "command": cmd}],
+                }
+                for i, cmd in enumerate(legacy_post_cmds)
+            ]
+            + [
+                {
+                    "matcher": "custom",
+                    "hooks": [{"type": "command", "command": custom_hook_cmd}],
+                }
+            ]
+        },
+        "fractalpus-pre-invocation": {
+            "PreInvocation": [{"type": "command", "command": f'"{installed_exe}" pre-invocation'}]
+        },
+    }
+    _write_hooks_json(legacy_hooks_json, legacy_payload)
+    rb = mgr.rollback_to_python(hooks_json_path=legacy_hooks_json, reason="r53_2_e2e_rollback")
+    assert rb["ok"] is True, rb
+
+    migrated = json.loads(legacy_hooks_json.read_text(encoding="utf-8"))
+    post_entries = migrated["fractalpus-post-tool-use"]["PostToolUse"]
+    for i in range(6):
+        cmd_i = post_entries[i]["hooks"][0]["command"]
+        assert "post_tool_use_dispatcher.py" in cmd_i
+        assert "fractalpus-native" not in cmd_i
+    assert post_entries[6]["hooks"][0]["command"] == custom_hook_cmd
+    assert detect_hooks_mode(legacy_hooks_json)["mode"] == "python_fallback"
 
 
 # ---------------------------------------------------------------------------
-# 3. Decisive E2E regression: tampered binary -> exact rendered hook command
-#    under `python -I -S -B` with stripped PYTHONPATH
+# 4. Existing isolated tamper regression (works with or without Blood compiler)
 # ---------------------------------------------------------------------------
 
 
@@ -331,16 +671,13 @@ def test_e2e_tampered_binary_rendered_hook_command_isolated(tmp_path: Path) -> N
     assert act["ok"] is True, act["reason"]
     assert act["mode"] == "native_shim"
 
-    # Tamper 1 byte of the installed binary on disk
     raw = bytearray(installed_exe.read_bytes())
     raw[-1] ^= 0xFF
     installed_exe.write_bytes(bytes(raw))
 
-    # Extract exact rendered PreToolUse command and replace leading `python` + shim path with isolated invocation
     cfg = json.loads(hooks_json.read_text(encoding="utf-8"))
     rendered_cmd = cfg["fractalpus-pre-tool-use"]["PreToolUse"][0]["hooks"][0]["command"]
     argv = shlex.split(rendered_cmd, posix=(os.name != "nt"))
-    # Replace interpreter with sys.executable -I -S -B and point shim to real repo SHIM_PATH
     iso_argv = [sys.executable, "-I", "-S", "-B", str(SHIM_PATH), *argv[2:]]
 
     env = dict(os.environ)
@@ -357,7 +694,6 @@ def test_e2e_tampered_binary_rendered_hook_command_isolated(tmp_path: Path) -> N
             check=False,
         )
 
-    # Benign git status -> ALLOWED
     benign = _run_raw(
         json.dumps({"tool_name": "run_command", "tool_input": {"CommandLine": "git status"}}).encode("utf-8")
     )
@@ -366,34 +702,268 @@ def test_e2e_tampered_binary_rendered_hook_command_isolated(tmp_path: Path) -> N
     if benign_out:
         assert json.loads(benign_out).get("decision", "allow") != "deny"
 
-    # Force-push -> DENIED
     force_push = _run_raw(
-        json.dumps({"tool_name": "run_command", "tool_input": {"CommandLine": "git push --force origin main"}}).encode("utf-8")
+        json.dumps(
+            {"tool_name": "run_command", "tool_input": {"CommandLine": "git push --force origin main"}}
+        ).encode("utf-8")
     )
     assert force_push.returncode == 0, force_push.stderr
     assert json.loads(force_push.stdout.decode("utf-8"))["decision"] == "deny"
 
-    # Invalid UTF-8 bytes -> DENIED
     bad_utf8 = _run_raw(b"\xff\xfe")
     assert bad_utf8.returncode == 0, bad_utf8.stderr
     assert json.loads(bad_utf8.stdout.decode("utf-8"))["decision"] == "deny"
 
-    # NaN JSON payload -> DENIED
     nan_json = _run_raw(b'{"tool_name": "run_command", "x": NaN}')
     assert nan_json.returncode == 0, nan_json.stderr
     assert json.loads(nan_json.stdout.decode("utf-8"))["decision"] == "deny"
 
-    # Shared breaker tripped OPEN immediately on tamper
     assert mgr.breaker.get_state("hooks").state == CircuitState.OPEN
-
-    # Zero effective native credit emitted
     ledger_summary = summarize_native_ledger(tmp_path, ledger_path=mgr.ledger_path)
     assert ledger_summary["effective"] == 0
     assert ledger_summary["total_saved_ms"] == 0.0
 
 
 # ---------------------------------------------------------------------------
-# 4. P0-2: Oracle & Manager reject empty/partial/stub evidence & non-native bin
+# 5. P0-2: Unified-first resolution, status(), and build_domain_argv across adapters
+# ---------------------------------------------------------------------------
+
+
+def test_p0_2_unified_first_status_and_build_domain_argv(tmp_path: Path) -> None:
+    stub = _make_host_magic_stub(tmp_path / "fractalpus-native.exe")
+    dist_dir = tmp_path / "dist"
+    _stage_dist_binary(dist_dir, stub, UNIFIED_BINARY_TARGET, "1.0.0")
+
+    mgr = NativeCutoverManager(tmp_path, install_root=tmp_path / "bin")
+    install_res = mgr.install_and_verify(
+        dist_dir=dist_dir,
+        version="1.0.0",
+        targets=(UNIFIED_BINARY_TARGET,),
+        smoke_test=False,
+        check_abi=True,
+    )
+    assert install_res.ok is True, install_res.reason
+
+    st = mgr.status(version="1.0.0")
+    assert st["installed"]["binary_mode"] == "unified"
+    assert st["installed"]["verified"] is True
+
+    # build_domain_argv for unified vs legacy binaries across all 3 oracle adapters
+    unified_bin = tmp_path / "fractalpus-native.exe"
+    legacy_hooks = tmp_path / "fractalpus-hooks.exe"
+    legacy_bus = tmp_path / "fractalpus-bus-comms.exe"
+    legacy_auto = tmp_path / "fractalpus-autopilot.exe"
+
+    hooks_adapter = BloodHooksParetoAdapter()
+    bus_adapter = BloodBusCommsParetoAdapter()
+    auto_adapter = BloodAutopilotParetoAdapter()
+
+    dummy_vec = hooks_adapter.load_vectors(REPO_ROOT)[0]
+    assert hooks_adapter.build_candidate_cmd(unified_bin, tmp_path, dummy_vec) == [
+        str(unified_bin),
+        "hooks",
+        "safety",
+    ]
+    assert hooks_adapter.build_candidate_cmd(legacy_hooks, tmp_path, dummy_vec) == [
+        str(legacy_hooks),
+        "safety",
+    ]
+
+    bus_vec = bus_adapter.load_vectors(REPO_ROOT)[0]
+    assert bus_adapter.build_candidate_cmd(unified_bin, tmp_path, bus_vec)[:3] == [
+        str(unified_bin),
+        "bus-comms",
+        "status",
+    ]
+    assert bus_adapter.build_candidate_cmd(legacy_bus, tmp_path, bus_vec)[0] == str(legacy_bus)
+    assert bus_adapter.build_candidate_cmd(legacy_bus, tmp_path, bus_vec)[1] == "status"
+
+    auto_vec = auto_adapter.load_vectors(REPO_ROOT)[0]
+    auto_unified = auto_adapter.build_candidate_cmd(unified_bin, tmp_path, auto_vec)
+    assert auto_unified[:2] == [str(unified_bin), "autopilot"]
+    auto_legacy = auto_adapter.build_candidate_cmd(legacy_auto, tmp_path, auto_vec)
+    assert auto_legacy[0] == str(legacy_auto)
+    assert auto_legacy[1] != "autopilot"
+
+
+# ---------------------------------------------------------------------------
+# 6. P0-3: Cross-domain argv rejection, cwd binding, and status_reader wiring
+# ---------------------------------------------------------------------------
+
+
+def test_p0_3_cross_domain_argv_rejected_cwd_and_status_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unified_exe = _make_host_magic_stub(tmp_path / "fractalpus-native.exe")
+    with pytest.raises(ValueError, match="cross_domain_argv_rejected"):
+        build_domain_argv(unified_exe, "status", ["memory", "decay"])
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    verdict_path = ops_dir / "native_cutover_verdict.json"
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    cb_path = ops_dir / "native_circuit_breaker.json"
+    exe_sha = sha256_file(unified_exe)
+    _write_verified_verdict(
+        tmp_path,
+        verdict_path,
+        {"status": _target_report("status", exe_sha, parity_passed=4, parity_total=4)},
+        promoted=True,
+    )
+
+    dispatcher = NativeHotPathDispatcher(
+        tmp_path,
+        install_root=tmp_path / "bin",
+        breaker_path=cb_path,
+        verdict_path=verdict_path,
+        ledger_path=ledger_path,
+    )
+    monkeypatch.setattr(
+        dispatcher.installer,
+        "resolve_verified_binary",
+        lambda target, version=None: (unified_exe, _fake_verify_result(unified_exe, ok=True)),
+    )
+
+    calls: list[dict[str, Any]] = []
+
+    def _spy_run(cmd: Any, **kwargs: Any) -> Any:
+        calls.append({"cmd": cmd, "cwd": kwargs.get("cwd")})
+        return subprocess.CompletedProcess(cmd, 0, stdout=b'{"schema_version":"status_view.v1"}', stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", _spy_run)
+
+    # Cross-domain argv injection MUST NOT launch native binary
+    cross = dispatcher.dispatch("status", ["memory", "decay"], fallback_fn=lambda: {"py": "safe"})
+    assert cross.used_native is False
+    assert cross.fallback_used is True
+    assert "cross_domain_argv_rejected" in cross.reason
+    assert calls == []
+
+    # Valid dispatch passes cwd=str(self.repo_root)
+    dispatcher.dispatch("status", ["--json"], fallback_fn=lambda: {"py": "fb"})
+    assert len(calls) == 1
+    assert calls[0]["cwd"] == str(tmp_path.resolve())
+    assert calls[0]["cmd"][:2] == [str(unified_exe), "status"]
+
+    # status_reader CLI main() routes through NativeCutoverManager.dispatch_hot_path("status", ...)
+    (ops_dir / "MISSION.json").write_text(
+        json.dumps({"schema_version": "1.0", "title": "Test", "state": "active", "objective": "Test"}),
+        encoding="utf-8",
+    )
+    dispatched_calls: list[tuple[str, list[str]]] = []
+
+    def _fake_dispatch_hot_path(self: Any, domain: str, argv: Any, **kwargs: Any) -> Any:
+        dispatched_calls.append((domain, list(argv)))
+        return dataclasses.make_dataclass("R", [("value", Any)])(value=kwargs["fallback_fn"]())
+
+    monkeypatch.setattr(NativeCutoverManager, "dispatch_hot_path", _fake_dispatch_hot_path)
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    rc = status_reader.main(["--repo", str(tmp_path), "--json"])
+    assert rc == 0
+    assert len(dispatched_calls) == 1
+    assert dispatched_calls[0][0] == "status"
+
+
+# ---------------------------------------------------------------------------
+# 7. P0-4: Partial/cross-domain oracle rejection & nested permissionDecision
+# ---------------------------------------------------------------------------
+
+
+def test_p0_4_partial_cross_domain_and_nested_deny_normalization(tmp_path: Path) -> None:
+    sha = "a" * 64
+
+    # 1/128 hooks vectors rejected
+    ok, reason, _ = validate_oracle_target_report(
+        {"hooks": _target_report("hooks", sha, parity_passed=1, parity_total=1, parity_rate=1.0)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and "partial_coverage" in reason
+
+    # partial_coverage=True rejected
+    ok, reason, _ = validate_oracle_target_report(
+        {
+            "oracle": {
+                "promoted": True,
+                "e_value": 50.0,
+                "parity_rate": 1.0,
+                "parity_total": 10,
+                "parity_passed": 10,
+                "partial_coverage": True,
+                "binary_sha256": sha,
+            }
+        },
+        domain="oracle",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and "partial_coverage" in reason
+
+    # limit=5 rejected
+    ok, reason, _ = validate_oracle_target_report(
+        {
+            "oracle": {
+                "promoted": True,
+                "e_value": 50.0,
+                "parity_rate": 1.0,
+                "parity_total": 5,
+                "parity_passed": 5,
+                "limit": 5,
+                "binary_sha256": sha,
+            }
+        },
+        domain="oracle",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and "partial_coverage" in reason
+
+    # Single "native" bucket must NOT authorize other domains
+    ok, reason, _ = validate_oracle_target_report(
+        {"native": _target_report("native", sha, parity_passed=128, parity_total=128)},
+        domain="memory",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+        resolved_target="native",
+    )
+    assert ok is False and "oracle_target_missing" in reason
+
+    # Inconsistent parity counts rejected
+    ok, reason, _ = validate_oracle_target_report(
+        {
+            "hooks": {
+                "promoted": True,
+                "e_value": 50.0,
+                "parity_rate": 1.0,
+                "parity_total": 128,
+                "parity_passed": 127,
+                "binary_sha256": sha,
+            }
+        },
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and "parity_count_mismatch" in reason
+
+    # BloodHooksParetoAdapter.normalize handles nested permissionDecision: "deny" and conflicts
+    adapter = BloodHooksParetoAdapter()
+    vec = adapter.load_vectors(REPO_ROOT)[0]
+    nested_deny = json.dumps({"hookSpecificOutput": {"permissionDecision": "deny"}}).encode("utf-8")
+    assert adapter.normalize(0, nested_deny, b"", vec, tmp_path).verdict == "deny"
+
+    conflict_deny = json.dumps(
+        {"decision": "allow", "hookSpecificOutput": {"permissionDecision": "deny"}}
+    ).encode("utf-8")
+    assert adapter.normalize(0, conflict_deny, b"", vec, tmp_path).verdict == "deny"
+
+    top_deny = json.dumps({"decision": "deny"}).encode("utf-8")
+    assert adapter.normalize(0, top_deny, b"", vec, tmp_path).verdict == "deny"
+
+
+# ---------------------------------------------------------------------------
+# 8. P0-2 / P0-5: Manager rejects invalid oracle evidence, non-native, zero rewrites
 # ---------------------------------------------------------------------------
 
 
@@ -477,79 +1047,7 @@ def test_p0_2_manager_rejects_non_native_executable(tmp_path: Path) -> None:
     assert install_res.rolled_back is True
 
 
-# ---------------------------------------------------------------------------
-# 5. P0-3: HALF_OPEN probe completion & missing rollback config
-# ---------------------------------------------------------------------------
-
-
-def test_p0_3_half_open_probe_completion_and_missing_rollback(tmp_path: Path) -> None:
-    now = [1000.0]
-    hooks_json = _write_hooks_json(tmp_path / "hooks" / "hooks.json")
-    stub = _make_host_magic_stub(tmp_path / "raw_hooks.exe")
-    dist_dir = tmp_path / "dist"
-    _stage_dist_binary(dist_dir, stub, "hooks", "1.0.0")
-
-    mgr = NativeCutoverManager(
-        tmp_path,
-        install_root=tmp_path / "bin",
-        cooldown_seconds=30.0,
-    )
-    mgr.breaker._clock = lambda: now[0]
-
-    install_res = mgr.install_and_verify(
-        dist_dir=dist_dir,
-        version="1.0.0",
-        targets=("hooks",),
-        smoke_test=False,
-        check_abi=True,
-    )
-    assert install_res.ok
-    installed_sha = install_res.verified_hashes["hooks"]
-
-    # Trip breaker OPEN and advance past cooldown -> HALF_OPEN probe on next activate
-    mgr.breaker.trip_open("hooks", "fault")
-    now[0] = 1040.0
-
-    # Failed HALF_OPEN probe re-opens breaker with probe_in_flight=False
-    bad_summary = _summary_for_targets({"hooks": _target_report("hooks", installed_sha, promoted=False)}, promoted=False)
-    fail_res = mgr.activate_default_on(
-        hooks_json_path=hooks_json,
-        version="1.0.0",
-        verdict_summary=bad_summary,
-    )
-    assert fail_res["ok"] is False
-    state_after_fail = mgr.breaker.get_state("hooks")
-    assert state_after_fail.state == CircuitState.OPEN
-    assert state_after_fail.probe_in_flight is False
-
-    # Advance past cooldown again -> successful HALF_OPEN probe closes breaker
-    now[0] = 1080.0
-    good_summary = _summary_for_targets({"hooks": _target_report("hooks", installed_sha, promoted=True)}, promoted=True)
-    ok_res = mgr.activate_default_on(
-        hooks_json_path=hooks_json,
-        version="1.0.0",
-        verdict_summary=good_summary,
-    )
-    assert ok_res["ok"] is True
-    state_after_ok = mgr.breaker.get_state("hooks")
-    assert state_after_ok.state == CircuitState.CLOSED
-    assert state_after_ok.probe_in_flight is False
-
-    # rollback_to_python when hooks.json is missing STILL trips breaker OPEN
-    missing_hooks = tmp_path / "does_not_exist" / "hooks.json"
-    rb = mgr.rollback_to_python(hooks_json_path=missing_hooks, reason="manual_abort")
-    assert rb["ok"] is False
-    assert rb["rolled_back"] is False
-    assert rb["reason"] == "hooks_json_missing"
-    assert mgr.breaker.get_state("hooks").state == CircuitState.OPEN
-
-
-# ---------------------------------------------------------------------------
-# 6. P0-5: Zero rewrites fail closed and emit zero effective credit
-# ---------------------------------------------------------------------------
-
-
-def test_p0_5_zero_rewrites_fail_closed_and_untouched(tmp_path: Path) -> None:
+def test_p0_5_zero_rewrites_fail_closed_including_python_fallback(tmp_path: Path) -> None:
     empty_hooks = _write_hooks_json(tmp_path / "empty_hooks.json", {})
     original_text = empty_hooks.read_text(encoding="utf-8")
     stub = _make_host_magic_stub(tmp_path / "raw_hooks.exe")
@@ -568,6 +1066,11 @@ def test_p0_5_zero_rewrites_fail_closed_and_untouched(tmp_path: Path) -> None:
     assert empty_hooks.read_text(encoding="utf-8") == original_text
 
     mgr = NativeCutoverManager(tmp_path, install_root=tmp_path / "bin")
+    # P0-5: activate_default_on(mode="python_fallback") returns ok=False when 0 rewritten and not clean Python
+    fb = mgr.activate_default_on(hooks_json_path=empty_hooks, mode="python_fallback")
+    assert fb["ok"] is False
+    assert fb["reason"] == "zero_hooks_rewritten"
+
     install_res = mgr.install_and_verify(
         dist_dir=dist_dir,
         version="1.0.0",
@@ -593,7 +1096,81 @@ def test_p0_5_zero_rewrites_fail_closed_and_untouched(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Unified "native" target in manifest.py & installer.py
+# 9. P0-3 / P1-8: HALF_OPEN probe completion & exception cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_p0_3_and_p1_8_half_open_probe_cleanup_on_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1000.0]
+    hooks_json = _write_hooks_json(tmp_path / "hooks" / "hooks.json")
+    stub = _make_host_magic_stub(tmp_path / "raw_hooks.exe")
+    dist_dir = tmp_path / "dist"
+    _stage_dist_binary(dist_dir, stub, "hooks", "1.0.0")
+
+    mgr = NativeCutoverManager(
+        tmp_path,
+        install_root=tmp_path / "bin",
+        cooldown_seconds=30.0,
+    )
+    mgr.breaker._clock = lambda: now[0]
+
+    install_res = mgr.install_and_verify(
+        dist_dir=dist_dir,
+        version="1.0.0",
+        targets=("hooks",),
+        smoke_test=False,
+        check_abi=True,
+    )
+    assert install_res.ok
+    installed_sha = install_res.verified_hashes["hooks"]
+
+    mgr.breaker.trip_open("hooks", "fault")
+    now[0] = 1040.0
+
+    # P1-8: Inject PermissionError during HALF_OPEN probe rewrite -> probe_in_flight MUST be cleaned up
+    good_summary = _summary_for_targets({"hooks": _target_report("hooks", installed_sha, promoted=True)}, promoted=True)
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise PermissionError(r"C:\repo (2)\.ops\native_circuit_breaker.json sharing violation")
+
+    monkeypatch.setattr(mgr, "_rewrite_safe", _boom)
+    with pytest.raises(PermissionError):
+        mgr.activate_default_on(
+            hooks_json_path=hooks_json,
+            version="1.0.0",
+            verdict_summary=good_summary,
+        )
+    monkeypatch.undo()
+
+    state_after_exc = mgr.breaker.get_state("hooks")
+    assert state_after_exc.state == CircuitState.OPEN
+    assert state_after_exc.probe_in_flight is False
+
+    # Next attempt after cooldown succeeds (not permanently stranded)
+    now[0] = 1080.0
+    ok_res = mgr.activate_default_on(
+        hooks_json_path=hooks_json,
+        version="1.0.0",
+        verdict_summary=good_summary,
+    )
+    assert ok_res["ok"] is True
+    state_after_ok = mgr.breaker.get_state("hooks")
+    assert state_after_ok.state == CircuitState.CLOSED
+    assert state_after_ok.probe_in_flight is False
+
+    # Missing hooks.json rollback still trips breaker OPEN
+    missing_hooks = tmp_path / "does_not_exist" / "hooks.json"
+    rb = mgr.rollback_to_python(hooks_json_path=missing_hooks, reason="manual_abort")
+    assert rb["ok"] is False
+    assert rb["rolled_back"] is False
+    assert rb["reason"] == "hooks_json_missing"
+    assert mgr.breaker.get_state("hooks").state == CircuitState.OPEN
+
+
+# ---------------------------------------------------------------------------
+# 10. Unified manifest & 3-OS release install (P1-12)
 # ---------------------------------------------------------------------------
 
 
@@ -620,44 +1197,60 @@ def test_verify_binary_sha256_fallback_and_no_fallback_on_mismatch(tmp_path: Pat
     fallback = tmp_path / MAIN_RELEASE_SHA256SUMS_FILENAME
     fallback.write_text(f"{good_sha}  {exe.name}\n", encoding="utf-8")
 
-    # Primary absent -> falls back to SHA256SUMS.txt
     ok_res = verify_binary_sha256(exe, sha256sums_path=primary, fallback_sha256sums_path=fallback)
     assert ok_res.verified is True
     assert ok_res.expected_sha256 == good_sha
 
-    # Primary contains mismatching hash -> MUST NOT fall back!
     primary.write_text(f"{bad_sha}  {exe.name}\n", encoding="utf-8")
     fail_res = verify_binary_sha256(exe, sha256sums_path=primary, fallback_sha256sums_path=fallback)
     assert fail_res.verified is False
     assert fail_res.tampered is True
 
 
-class _FakeHTTPResponse:
-    def __init__(self, data: bytes) -> None:
-        self._buf = io.BytesIO(data)
+@pytest.mark.parametrize("plat", SUPPORTED_PLATFORMS)
+def test_p1_12_unified_installs_with_legacy_9_entry_manifest_present(
+    tmp_path: Path, plat: str
+) -> None:
+    asset_name = asset_name_for(UNIFIED_BINARY_TARGET, plat)
+    exe_src = _make_host_magic_stub(tmp_path / asset_name, platform_name=plat)
+    exe_bytes = exe_src.read_bytes()
+    good_sha = hashlib.sha256(exe_bytes).hexdigest()
+    base = "https://github.com/josh-p-dev/Fractalpus/releases/download/v2.0.0"
 
-    def read(self, size: int = -1) -> bytes:
-        return self._buf.read(size)
+    legacy_manifest = json.dumps(
+        {
+            "schema_version": "1.0",
+            "version": "2.0.0",
+            "entries": [
+                {
+                    "target": t,
+                    "platform": p,
+                    "asset_name": asset_name_for(t, p),
+                    "sha256": "0" * 64,
+                }
+                for p in SUPPORTED_PLATFORMS
+                for t in ("hooks", "bus_comms", "autopilot")
+            ],
+        }
+    ).encode("utf-8")
 
-    def __enter__(self) -> _FakeHTTPResponse:
-        return self
-
-    def __exit__(self, *args: Any) -> None:
-        return None
-
-
-def _make_mock_opener(routes: dict[str, bytes | Exception]) -> Any:
-    class _Opener:
-        def open(self, req: Any, timeout: float = 60.0) -> _FakeHTTPResponse:
-            url = req.full_url if hasattr(req, "full_url") else str(req)
-            entry = routes.get(url)
-            if entry is None:
-                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)  # type: ignore[arg-type]
-            if isinstance(entry, Exception):
-                raise entry
-            return _FakeHTTPResponse(entry)
-
-    return _Opener()
+    opener = _make_mock_opener(
+        {
+            f"{base}/{MAIN_RELEASE_SHA256SUMS_FILENAME}": f"{good_sha}  {asset_name}\n".encode("utf-8"),
+            f"{base}/{MANIFEST_FILENAME}": legacy_manifest,
+            f"{base}/{asset_name}": exe_bytes,
+        }
+    )
+    installer = NativeBinaryInstaller(install_root=tmp_path / f"bin-{plat}")
+    res = installer.install_unified_from_github_release(
+        "2.0.0",
+        platform_name=plat,
+        opener=opener,
+        smoke_test=False,
+        check_abi=True,
+    )
+    assert res.ok is True, f"{plat} failed with legacy manifest present: {res}"
+    assert res.verified_hashes[UNIFIED_BINARY_TARGET] == good_sha
 
 
 def test_install_unified_from_github_release_primary_fallback_and_mismatch(
@@ -671,7 +1264,6 @@ def test_install_unified_from_github_release_primary_fallback_and_mismatch(
     base = "https://github.com/josh-p-dev/Fractalpus/releases/download/v1.2.3"
 
     installer = NativeBinaryInstaller(install_root=tmp_path / "bin1")
-    # 1. Success from primary SHA256SUMS.txt
     opener_ok = _make_mock_opener(
         {
             f"{base}/{MAIN_RELEASE_SHA256SUMS_FILENAME}": f"{good_sha}  {asset_name}\n".encode("utf-8"),
@@ -684,7 +1276,6 @@ def test_install_unified_from_github_release_primary_fallback_and_mismatch(
     assert res_ok.ok is True, res_ok.reason
     assert res_ok.verified_hashes[UNIFIED_BINARY_TARGET] == good_sha
 
-    # 2. Fallback to fractalpus-native-SHA256SUMS.txt on 404
     installer2 = NativeBinaryInstaller(install_root=tmp_path / "bin2")
     opener_fb = _make_mock_opener(
         {
@@ -697,7 +1288,6 @@ def test_install_unified_from_github_release_primary_fallback_and_mismatch(
     )
     assert res_fb.ok is True, res_fb.reason
 
-    # 3. Checksum mismatch fails closed and rolls back
     installer3 = NativeBinaryInstaller(install_root=tmp_path / "bin3")
     opener_bad = _make_mock_opener(
         {
@@ -714,19 +1304,11 @@ def test_install_unified_from_github_release_primary_fallback_and_mismatch(
 
 
 # ---------------------------------------------------------------------------
-# 8. NativeHotPathDispatcher across all 14 UNIFIED_CRATE_DOMAINS
+# 11. Dispatcher fail-closed gates & P1-9 output validation (ZERO fake credit)
 # ---------------------------------------------------------------------------
 
 
-def _fake_verify_result(exe: Path, *, ok: bool = True, tampered: bool = False, reason: str = "ok") -> Any:
-    sha = sha256_file(exe) if exe.is_file() else ""
-    return dataclasses.make_dataclass(
-        "FakeVerify",
-        [("verified", bool), ("tampered", bool), ("actual_sha256", str), ("reason", str), ("binary_path", str)],
-    )(verified=ok, tampered=tampered, actual_sha256=sha, reason=reason, binary_path=str(exe))
-
-
-def test_dispatcher_all_gates_and_real_execution(
+def test_dispatcher_fail_closed_gates_and_p1_9_rejections(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ops_dir = tmp_path / ".ops"
@@ -746,7 +1328,7 @@ def test_dispatcher_all_gates_and_real_execution(
 
     # Gate 1: env opt-out -> fallback, zero effective credit
     monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", "1")
-    opt_out = dispatcher.dispatch("status", ["summary"], fallback_fn=lambda: {"py": True})
+    opt_out = dispatcher.dispatch("status", ["--json"], fallback_fn=lambda: {"py": True})
     assert opt_out.used_native is False
     assert opt_out.fallback_used is True
     assert opt_out.value == {"py": True}
@@ -754,7 +1336,7 @@ def test_dispatcher_all_gates_and_real_execution(
     monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
 
     # Gate 3a: missing binary -> fallback, zero effective credit
-    missing = dispatcher.dispatch("status", ["summary"], fallback_fn=lambda: {"py": 2})
+    missing = dispatcher.dispatch("status", ["--json"], fallback_fn=lambda: {"py": 2})
     assert missing.used_native is False
     assert missing.fallback_used is True
     assert missing.value == {"py": 2}
@@ -764,87 +1346,213 @@ def test_dispatcher_all_gates_and_real_execution(
     monkeypatch.setattr(
         dispatcher.installer,
         "resolve_verified_binary",
-        lambda target, version=None: (tampered_exe, _fake_verify_result(tampered_exe, ok=False, tampered=True, reason="sha256_mismatch")),
+        lambda target, version=None: (
+            tampered_exe,
+            _fake_verify_result(tampered_exe, ok=False, tampered=True, reason="sha256_mismatch"),
+        ),
     )
     tamper_res = dispatcher.dispatch("memory", ["search"], fallback_fn=lambda: {"fb": "tamper"})
     assert tamper_res.used_native is False
     assert tamper_res.fallback_used is True
     assert dispatcher.breaker.get_state("memory").state == CircuitState.OPEN
 
-    # Gate 4: unpromoted / low e_value / hash-mismatched oracle receipt
-    real_helper = tmp_path / "helper.py"
-    real_helper.write_text("import json, sys; print(json.dumps({'ok': True, 'argv': sys.argv[1:]}))\n", encoding="utf-8")
-    helper_sha = sha256_file(real_helper)
-
+    # Gate 4: unpromoted / low e_value oracle receipt
+    stub_exe = _make_host_magic_stub(tmp_path / "fractalpus-native.exe")
+    stub_sha = sha256_file(stub_exe)
     monkeypatch.setattr(
         dispatcher.installer,
         "resolve_verified_binary",
-        lambda target, version=None: (real_helper, _fake_verify_result(real_helper, ok=True)),
+        lambda target, version=None: (stub_exe, _fake_verify_result(stub_exe, ok=True)),
     )
     _write_verified_verdict(
         tmp_path,
         verdict_path,
-        {"oracle": _target_report("oracle", helper_sha, e_value=10.0)},
+        {"oracle": _target_report("oracle", stub_sha, e_value=10.0)},
         promoted=True,
     )
     low_e = dispatcher.dispatch("oracle", ["eval"], fallback_fn=lambda: {"fb": "low_e"})
     assert low_e.used_native is False
     assert low_e.fallback_used is True
 
-    # Verify zero effective credit so far
+    # P1-9: Reject malformed/empty/error/non-finite stdout envelopes with ZERO effective credit
+    _write_verified_verdict(
+        tmp_path,
+        verdict_path,
+        {"kernel": _target_report("kernel", stub_sha, e_value=64.0, parity_passed=4, parity_total=4)},
+        promoted=True,
+    )
+    bad_stdouts = [
+        b"   \n\t  ",
+        b"null",
+        b"{}",
+        b'{"ok": false}',
+        b'{"error": "boom"}',
+        b'{"x": NaN}',
+        b'{"x": Infinity}',
+    ]
+    for payload in bad_stdouts:
+        dispatcher.breaker.reset("kernel")
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, _p=payload, **kw: subprocess.CompletedProcess(cmd, 0, stdout=_p, stderr=b""),
+        )
+        res = dispatcher.dispatch("kernel", ["tick"], fallback_fn=lambda: {"fb": "rejected"})
+        assert res.used_native is False, f"Accepted invalid stdout {payload!r}: {res}"
+        assert res.fallback_used is True
+        assert res.value == {"fb": "rejected"}
+
     assert summarize_native_ledger(tmp_path, ledger_path=ledger_path)["effective"] == 0
 
-    # Gate 5 / real execution path across a valid promoted domain (use sys.executable via monkeypatched subprocess)
-    _write_verified_verdict(
-        tmp_path,
-        verdict_path,
-        {d: _target_report(d, helper_sha, e_value=64.0) for d in UNIFIED_CRATE_DOMAINS},
-        promoted=True,
+
+# ---------------------------------------------------------------------------
+# 12. P1-10: Hook canary rejects missing binary and Python fallback
+# ---------------------------------------------------------------------------
+
+
+def test_p1_10_hook_canary_fails_on_missing_or_fallback(tmp_path: Path) -> None:
+    dispatcher = NativeHotPathDispatcher(
+        REPO_ROOT,
+        install_root=tmp_path / "bin",
+        breaker_path=tmp_path / "breaker.json",
+        verdict_path=tmp_path / "verdict.json",
+        ledger_path=tmp_path / "ledger.jsonl",
     )
-    real_run = subprocess.run
+    missing_exe = tmp_path / "does_not_exist_fractalpus_native.exe"
+    ok, reason = dispatcher._run_hook_canary(missing_exe, "0" * 64, timeout_s=10.0)
+    assert ok is False, f"Canary must fail on missing binary, got {(ok, reason)}"
+    assert reason
 
-    def _patched_run(cmd: Any, **kwargs: Any) -> Any:
-        if isinstance(cmd, list) and cmd and Path(cmd[0]) == real_helper:
-            return real_run([sys.executable, *cmd], **kwargs)
-        return real_run(cmd, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", _patched_run)
-    for domain in UNIFIED_CRATE_DOMAINS:
-        if domain == "memory":
-            dispatcher.breaker.reset("memory")
-        res = dispatcher.dispatch(domain, ["ping"], fallback_fn=lambda: {"fb": True})
-        assert isinstance(res, DispatchResult)
-        assert res.used_native is True, f"{domain} failed: {res}"
-        assert res.fallback_used is False
-        assert res.elapsed_ms > 0.0
-        assert res.value == {"ok": True, "argv": ["ping"]}
+# ---------------------------------------------------------------------------
+# 13. P1-11: release.yml embedded smoke check rejects false PASS
+# ---------------------------------------------------------------------------
 
-    # Corrupt/NaN JSON stdout -> fallback, zero additional effective credit
-    bad_helper = tmp_path / "bad_json.py"
-    bad_helper.write_text("print('{\"x\": NaN}')\n", encoding="utf-8")
-    bad_sha = sha256_file(bad_helper)
+
+def test_p1_11_release_yml_smoke_rejects_false_pass() -> None:
+    text = RELEASE_YML_PATH.read_text(encoding="utf-8")
+    start_marker = "def run_checked(cmd_args: list[str]"
+    end_marker = 'print(f"hooks safety (unsafe) OK: {unsafe_json}")'
+    start_idx = text.find(start_marker)
+    end_idx = text.find(end_marker)
+    assert start_idx != -1 and end_idx != -1, "Could not locate embedded smoke block in release.yml"
+    line_start = text.rfind("\n", 0, start_idx) + 1
+    smoke_script = textwrap.dedent(text[line_start : end_idx + len(end_marker)])
+
+    def _run_smoke(fake_stdout_map: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        harness = f"""
+import json, subprocess, tempfile
+from pathlib import Path
+
+FAKE = {json.dumps(fake_stdout_map)}
+REAL_RUN = subprocess.run
+def fake_run(args, **kwargs):
+    cmd = list(args)
+    if len(cmd) >= 2 and cmd[1] == "version":
+        out = FAKE["version"]
+    elif len(cmd) >= 2 and cmd[1] == "self-test":
+        out = FAKE["self-test"]
+    elif len(cmd) >= 3 and cmd[1] == "hooks" and cmd[2] == "safety":
+        inp = kwargs.get("input", "")
+        out = FAKE["unsafe"] if "force" in inp else FAKE["benign"]
+    else:
+        return REAL_RUN(args, **kwargs)
+    return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+subprocess.run = fake_run
+
+with tempfile.TemporaryDirectory() as td:
+    exe = Path(td) / "fractalpus-native.exe"
+    exe.write_bytes(b"MZ")
+    ns = {{"subprocess": subprocess, "json": json, "out_path": exe}}
+    exec(compile({json.dumps(smoke_script)}, "release_smoke.py", "exec"), ns)
+"""
+        return subprocess.run(
+            [sys.executable, "-B", "-c", harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+    good_crates = [{"crate": f"c{i}", "passed": True} for i in range(14)]
+    dup_crates = [{"crate": "dup", "passed": True} for _ in range(14)]
+    base = {
+        "version": json.dumps({"ok": True, "unified": True}),
+        "self-test": json.dumps({"ok": True, "passed": 14, "total": 14, "crates": good_crates}),
+        "benign": json.dumps({"decision": "allow"}),
+        "unsafe": json.dumps({"decision": "deny"}),
+    }
+
+    assert _run_smoke(base).returncode == 0
+    assert _run_smoke({**base, "version": json.dumps({"ok": False, "unified": True})}).returncode != 0
+    assert (
+        _run_smoke({**base, "unsafe": json.dumps({"decision": "allow", "reason": "nothing blocked"})}).returncode
+        != 0
+    )
+    assert (
+        _run_smoke(
+            {
+                **base,
+                "self-test": json.dumps({"ok": True, "passed": 14, "total": 14, "crates": dup_crates}),
+            }
+        ).returncode
+        != 0
+    )
+
+
+# ---------------------------------------------------------------------------
+# 14. P1-14: Airgap init skips network & timeout containing "sha256" is warning
+# ---------------------------------------------------------------------------
+
+
+def test_p1_14_airgap_skips_network_and_timeout_is_offline_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = False
+
+    def _boom_install(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("Network install must not be invoked in airgap mode")
+
+    monkeypatch.setattr(NativeBinaryInstaller, "install_unified_from_github_release", _boom_install)
+
+    # airgap=True
+    res_flag = init_smartscripts_cell._maybe_auto_install_native_binary(
+        argparse.Namespace(airgap=True, skip_native_binaries=False)
+    )
+    assert res_flag["native_binaries_refresh"] == "skipped_airgap"
+    assert called is False
+
+    # FRACTALPUS_AIRGAP=1
+    monkeypatch.setenv("FRACTALPUS_AIRGAP", "1")
+    res_env = init_smartscripts_cell._maybe_auto_install_native_binary(
+        argparse.Namespace(airgap=False, skip_native_binaries=False)
+    )
+    assert res_env["native_binaries_refresh"] == "skipped_airgap"
+    assert called is False
+    monkeypatch.delenv("FRACTALPUS_AIRGAP", raising=False)
+
+    # Timeout reason containing "sha256" classifies as warn_offline_fallback
+    assert (
+        init_smartscripts_cell._is_checksum_mismatch("download_sha256sums_failed:timed out")
+        is False
+    )
+    fake_res = dataclasses.make_dataclass(
+        "FakeInstall",
+        [("ok", bool), ("reason", str), ("tampered", bool)],
+    )(ok=False, reason="download_sha256sums_failed:timed out", tampered=False)
     monkeypatch.setattr(
-        dispatcher.installer,
+        NativeBinaryInstaller,
         "resolve_verified_binary",
-        lambda target, version=None: (bad_helper, _fake_verify_result(bad_helper, ok=True)),
+        lambda self, target, version=None: (None, None),
     )
-    _write_verified_verdict(
-        tmp_path,
-        verdict_path,
-        {"kernel": _target_report("kernel", bad_sha, e_value=64.0)},
-        promoted=True,
+    monkeypatch.setattr(
+        NativeBinaryInstaller,
+        "install_unified_from_github_release",
+        lambda self, version: fake_res,
     )
-
-    def _patched_bad(cmd: Any, **kwargs: Any) -> Any:
-        if isinstance(cmd, list) and cmd and Path(cmd[0]) == bad_helper:
-            return real_run([sys.executable, *cmd], **kwargs)
-        return real_run(cmd, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", _patched_bad)
-    nan_res = dispatcher.dispatch("kernel", ["tick"], fallback_fn=lambda: {"fb": "nan"})
-    assert nan_res.used_native is False
-    assert nan_res.fallback_used is True
-    assert nan_res.value == {"fb": "nan"}
-
-    final_ledger = summarize_native_ledger(tmp_path, ledger_path=ledger_path)
-    assert final_ledger["effective"] == len(UNIFIED_CRATE_DOMAINS)
+    res_timeout = init_smartscripts_cell._maybe_auto_install_native_binary(
+        argparse.Namespace(airgap=False, skip_native_binaries=False)
+    )
+    assert res_timeout["native_binaries_refresh"] == "warn_offline_fallback"

@@ -1141,3 +1141,560 @@ def test_shim_post_tool_use_python_parity_bypasses_native(tmp_path: Path) -> Non
     degraded = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "degraded"]
     assert degraded and degraded[-1]["provenance"]["fallback_reason"] == "post_tool_use_python_parity"
     assert degraded[-1]["provenance"]["used_native"] is False
+
+
+# ---------------------------------------------------------------------------
+# 7. P0-2 / P0-5 / P0-6 / P0-7 cured Astra P0 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_p0_2_binary_candidates_and_version_dir_prefer_unified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shim = _load_shim_module()
+    candidates = shim._binary_candidates()
+    first_unified = min(i for i, name in enumerate(candidates) if name.startswith("fractalpus-native"))
+    first_legacy = min(i for i, name in enumerate(candidates) if name.startswith("fractalpus-hooks"))
+    assert first_unified < first_legacy, f"Expected unified before legacy in {candidates}"
+
+    bin_root = tmp_path / "bins"
+    ver_dir = bin_root / "v1.2.3"
+    ver_dir.mkdir(parents=True)
+    legacy_name = "fractalpus-hooks.exe" if os.name == "nt" else "fractalpus-hooks"
+    unified_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+    legacy_bin = ver_dir / legacy_name
+    unified_bin = ver_dir / unified_name
+    legacy_bin.write_bytes(b"legacy")
+    unified_bin.write_bytes(b"unified")
+
+    monkeypatch.delenv("FRACTALPUS_NATIVE_HOOKS_BIN", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN_DIR", str(bin_root))
+    resolved = shim._resolve_native_binary(None)
+    assert resolved == unified_bin
+
+    # Also verify newer version dir wins even when older version has unified binary
+    newer_dir = bin_root / "v2.0.0"
+    newer_dir.mkdir()
+    newer_legacy = newer_dir / legacy_name
+    newer_legacy.write_bytes(b"newer-legacy")
+    assert shim._resolve_native_binary(None) == newer_legacy
+
+
+def test_p0_2_build_native_cmd_and_auto_revert_unified_legacy_and_shim(tmp_path: Path) -> None:
+    shim = _load_shim_module()
+
+    for phase in ("pre-tool-use", "post-tool-use", "pre-invocation", "safety"):
+        unified_bin = Path("/opt/bin/fractalpus-native.exe")
+        legacy_bin = Path("/opt/bin/fractalpus-hooks.exe")
+        assert shim._build_native_cmd(unified_bin, phase) == [str(unified_bin), "hooks", phase]
+        assert shim._build_native_cmd(legacy_bin, phase) == [str(legacy_bin), phase]
+
+    hooks_json_path = tmp_path / "hooks.json"
+    hooks_cfg = {
+        "fractalpus-pre-tool-use": {
+            "PreToolUse": [
+                {
+                    "matcher": "run_command",
+                    "hooks": [
+                        {"type": "command", "command": "/opt/bin/fractalpus-native hooks pre-tool-use"},
+                        {"type": "command", "command": "/opt/bin/fractalpus-hooks pre-tool-use"},
+                        {"type": "command", "command": "python ./hooks/native_hook_shim.py pre-tool-use"},
+                    ],
+                },
+                {
+                    "matcher": "edit_file",
+                    "hooks": [
+                        {"type": "command", "command": "fractalpus-native.exe", "args": ["/opt/bin/fractalpus-native.exe", "hooks", "pre-tool-use"]},
+                        {"type": "command", "command": "fractalpus-hooks.exe", "args": ["/opt/bin/fractalpus-hooks.exe", "pre-tool-use"]},
+                    ],
+                },
+            ]
+        },
+        "fractalpus-pre-invocation": {
+            "PreInvocation": [
+                {"type": "command", "command": "fractalpus-native hooks pre-invocation"},
+            ]
+        },
+        "fractalpus-session-mission": {
+            "PreInvocation": [
+                {"type": "command", "command": "python ./hooks/session_mission.py fractalpus-native hooks pre-invocation"},
+            ]
+        },
+    }
+    hooks_json_path.write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+    assert shim._auto_revert_hooks_json(hooks_json_path) is True
+    reverted = json.loads(hooks_json_path.read_text(encoding="utf-8"))
+
+    cmd_hooks = reverted["fractalpus-pre-tool-use"]["PreToolUse"][0]["hooks"]
+    for h in cmd_hooks:
+        assert "pre_tool_use_dispatcher.py" in h["command"]
+        assert "fractalpus-native" not in h["command"]
+        assert "fractalpus-hooks" not in h["command"]
+        assert "native_hook_shim.py" not in h["command"]
+
+    args_hooks = reverted["fractalpus-pre-tool-use"]["PreToolUse"][1]["hooks"]
+    assert args_hooks[0]["args"] == ["./hooks/pre_tool_use_dispatcher.py"]
+    assert args_hooks[1]["args"] == ["./hooks/pre_tool_use_dispatcher.py"]
+
+    assert reverted["fractalpus-pre-invocation"]["PreInvocation"][0]["command"] == "python ./hooks/pre_invocation_dispatcher.py"
+    assert (
+        reverted["fractalpus-session-mission"]["PreInvocation"][0]["command"]
+        == "python ./hooks/session_mission.py fractalpus-native hooks pre-invocation"
+    )
+
+
+@pytest.mark.parametrize("target_mode", ["native_shim", "python_fallback"])
+def test_p0_5_migrate_legacy_direct_post_tool_use_and_preserve_custom_hooks(
+    target_mode: str,
+    tmp_path: Path,
+) -> None:
+    hooks_json_path = tmp_path / "hooks.json"
+    custom_plain = "echo custom-user-hook"
+    custom_mentioning_native = "python ./scripts/my_audit.py --tool fractalpus-hooks post-tool-use"
+    owned_post_commands = [
+        "/opt/bin/fractalpus-hooks post-tool-use",
+        "/opt/bin/fractalpus-native hooks post-tool-use",
+        "python ./hooks/native_hook_shim.py post-tool-use",
+        "fractalpus-hooks.exe post-tool-use",
+        "fractalpus-native.exe hooks post-tool-use",
+        "python -B ./hooks/native_hook_shim.py post-tool-use",
+    ]
+    custom_post_commands = [custom_plain, custom_mentioning_native]
+
+    legacy_cfg = {
+        "fractalpus-pre-tool-use": {
+            "PreToolUse": [
+                {"matcher": "run_command", "hooks": [{"type": "command", "command": "/opt/bin/fractalpus-native hooks pre-tool-use"}]},
+            ]
+        },
+        "fractalpus-pre-invocation": {
+            "PreInvocation": [
+                {"type": "command", "command": "/opt/bin/fractalpus-hooks pre-invocation"},
+            ]
+        },
+        "fractalpus-post-tool-use": {
+            "PostToolUse": [
+                {
+                    "matcher": "run_command",
+                    "hooks": [
+                        {"type": "command", "command": cmd}
+                        for cmd in (*owned_post_commands, *custom_post_commands)
+                    ],
+                }
+            ]
+        },
+    }
+    hooks_json_path.write_text(json.dumps(legacy_cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+    initial = detect_hooks_mode(hooks_json_path)
+    assert initial["mode"] in ("native_direct", "mixed")
+    assert initial["mode"] != "python_fallback"
+    post_cmds_detected = initial["commands_by_section"]["fractalpus-post-tool-use"]
+    assert post_cmds_detected == owned_post_commands
+    assert custom_plain not in post_cmds_detected
+    assert custom_mentioning_native not in post_cmds_detected
+
+    result = rewrite_hooks_json(hooks_json_path, mode=target_mode)
+    assert result.ok is True
+    assert result.commands_rewritten == 2 + len(owned_post_commands)
+
+    migrated = json.loads(hooks_json_path.read_text(encoding="utf-8"))
+    post_hooks = [
+        h["command"] for h in migrated["fractalpus-post-tool-use"]["PostToolUse"][0]["hooks"]
+    ]
+    expected_migrated = [format_python_hook_command("post-tool-use")] * len(owned_post_commands)
+    assert post_hooks == [*expected_migrated, *custom_post_commands]
+
+    after = detect_hooks_mode(hooks_json_path)
+    assert after["mode"] == target_mode
+
+
+@pytest.mark.parametrize(
+    "bad_breaker_content",
+    [
+        "{bad",
+        "[]",
+        '{"targets": "nope"}',
+        '{"corrupt_state_file": true}',
+        '{"targets": {"hooks": {"state": "BOGUS"}}}',
+        '{"targets": {"hooks": {"last_failure_epoch": NaN}}}',
+        '{"cooldown_seconds": Infinity}',
+    ],
+)
+def test_p0_6_corrupt_or_non_finite_breaker_fails_closed_without_spawn(
+    bad_breaker_content: str,
+    tmp_path: Path,
+) -> None:
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
+    breaker_path.parent.mkdir(parents=True, exist_ok=True)
+    breaker_path.write_text(bad_breaker_content, encoding="utf-8", newline="\n")
+
+    marker = tmp_path / "native_spawned.txt"
+    fake_bin = _make_fake_native_binary(
+        tmp_path / "bin",
+        "fractalpus-native",
+        (
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(marker)!r}).write_text('spawned', encoding='utf-8')\n"
+            "sys.stdout.write('{\"decision\":\"allow\"}\\n')\n"
+        ),
+    )
+    expected_sha = _sha256_file(fake_bin)
+
+    proc = _run_shim(
+        "pre-tool-use",
+        _antigravity_run_command_payload("git status"),
+        extra_args=[
+            "--native-bin",
+            str(fake_bin),
+            "--expected-sha256",
+            expected_sha,
+            "--breaker-path",
+            str(breaker_path),
+            "--ledger-path",
+            str(ledger_path),
+        ],
+    )
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout.decode("utf-8")).get("decision") == "allow"
+    assert not marker.exists(), f"Native binary MUST NOT spawn on corrupt breaker: {bad_breaker_content}"
+    degraded = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "degraded"]
+    assert degraded and degraded[-1]["provenance"]["fallback_reason"] == "breaker_corrupt"
+    assert _count_ledger_stage(ledger_path, "effective") == 0
+
+
+def test_p0_6_half_open_occupied_denied_and_unoccupied_transitions(tmp_path: Path) -> None:
+    # 1. Occupied HALF_OPEN probe is denied without spawning native binary
+    ledger_occ = tmp_path / "occ.jsonl"
+    breaker_occ = tmp_path / "breaker_occ.json"
+    breaker_occ.write_text(
+        json.dumps({"targets": {"hooks": {"state": "HALF_OPEN", "probe_in_flight": True}}}) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    marker_occ = tmp_path / "occ_spawned.txt"
+    fake_occ = _make_fake_native_binary(
+        tmp_path / "bin_occ",
+        "fractalpus-native",
+        (
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(marker_occ)!r}).write_text('spawned', encoding='utf-8')\n"
+            "sys.stdout.write('{\"decision\":\"allow\"}\\n')\n"
+        ),
+    )
+    proc_occ = _run_shim(
+        "pre-tool-use",
+        _antigravity_run_command_payload("git status"),
+        extra_args=[
+            "--native-bin",
+            str(fake_occ),
+            "--expected-sha256",
+            _sha256_file(fake_occ),
+            "--breaker-path",
+            str(breaker_occ),
+            "--ledger-path",
+            str(ledger_occ),
+        ],
+    )
+    assert proc_occ.returncode == 0
+    assert json.loads(proc_occ.stdout.decode("utf-8")).get("decision") == "allow"
+    assert not marker_occ.exists()
+    degraded_occ = [r for r in _read_ledger_records(ledger_occ) if r.get("stage") == "degraded"]
+    assert degraded_occ and degraded_occ[-1]["provenance"]["fallback_reason"] == "half_open_probe_in_flight"
+
+    # 2. Unoccupied HALF_OPEN probe acquires probe_in_flight=True, then resets to CLOSED on success
+    ledger_ok = tmp_path / "ok.jsonl"
+    breaker_ok = tmp_path / "breaker_ok.json"
+    breaker_ok.write_text(
+        json.dumps({"targets": {"hooks": {"state": "HALF_OPEN", "probe_in_flight": False}}}) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    snapshot_ok = tmp_path / "snapshot_ok.json"
+    fake_ok = _make_fake_native_binary(
+        tmp_path / "bin_ok",
+        "fractalpus-native",
+        (
+            "import pathlib, shutil, sys\n"
+            f"shutil.copy2({str(breaker_ok)!r}, {str(snapshot_ok)!r})\n"
+            "sys.stdout.write('{\"decision\":\"allow\",\"reason\":\"probe-ok\"}\\n')\n"
+        ),
+    )
+    proc_ok = _run_shim(
+        "pre-tool-use",
+        _antigravity_run_command_payload("git status"),
+        extra_args=[
+            "--native-bin",
+            str(fake_ok),
+            "--expected-sha256",
+            _sha256_file(fake_ok),
+            "--breaker-path",
+            str(breaker_ok),
+            "--ledger-path",
+            str(ledger_ok),
+        ],
+    )
+    assert proc_ok.returncode == 0
+    assert json.loads(proc_ok.stdout.decode("utf-8")).get("reason") == "probe-ok"
+    during_ok = json.loads(snapshot_ok.read_text(encoding="utf-8"))
+    assert during_ok["targets"]["hooks"]["state"] == "HALF_OPEN"
+    assert during_ok["targets"]["hooks"]["probe_in_flight"] is True
+    after_ok = json.loads(breaker_ok.read_text(encoding="utf-8"))
+    assert after_ok["targets"]["hooks"]["state"] == "CLOSED"
+    assert after_ok["targets"]["hooks"]["probe_in_flight"] is False
+
+    # 3. Unoccupied HALF_OPEN probe reopens OPEN with probe_in_flight=False on native failure
+    ledger_fail = tmp_path / "fail.jsonl"
+    breaker_fail = tmp_path / "breaker_fail.json"
+    breaker_fail.write_text(
+        json.dumps({"targets": {"hooks": {"state": "HALF_OPEN", "probe_in_flight": False}}}) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    fake_fail = _make_fake_native_binary(
+        tmp_path / "bin_fail",
+        "fractalpus-native",
+        "import sys\nsys.exit(2)\n",
+    )
+    proc_fail = _run_shim(
+        "pre-tool-use",
+        _antigravity_run_command_payload("git status"),
+        extra_args=[
+            "--native-bin",
+            str(fake_fail),
+            "--expected-sha256",
+            _sha256_file(fake_fail),
+            "--breaker-path",
+            str(breaker_fail),
+            "--ledger-path",
+            str(ledger_fail),
+        ],
+    )
+    assert proc_fail.returncode == 0
+    assert json.loads(proc_fail.stdout.decode("utf-8")).get("decision") == "allow"
+    after_fail = json.loads(breaker_fail.read_text(encoding="utf-8"))
+    assert after_fail["targets"]["hooks"]["state"] == "OPEN"
+    assert after_fail["targets"]["hooks"]["probe_in_flight"] is False
+
+
+@pytest.mark.parametrize("native_succeeds", [True, False])
+def test_p0_6_expired_open_transitions_through_half_open(
+    native_succeeds: bool,
+    tmp_path: Path,
+) -> None:
+    past_iso = (datetime.now(timezone.utc) - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    breaker_path = tmp_path / "breaker.json"
+    ledger_path = tmp_path / "ledger.jsonl"
+    snapshot_path = tmp_path / "during.json"
+    breaker_path.write_text(
+        json.dumps(
+            {
+                "targets": {
+                    "hooks": {
+                        "state": "OPEN",
+                        "failure_count": 3,
+                        "cooldown_until": past_iso,
+                        "probe_in_flight": False,
+                    }
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    if native_succeeds:
+        body = (
+            "import shutil, sys\n"
+            f"shutil.copy2({str(breaker_path)!r}, {str(snapshot_path)!r})\n"
+            "sys.stdout.write('{\"decision\":\"allow\"}\\n')\n"
+        )
+    else:
+        body = (
+            "import shutil, sys\n"
+            f"shutil.copy2({str(breaker_path)!r}, {str(snapshot_path)!r})\n"
+            "sys.exit(3)\n"
+        )
+    fake_bin = _make_fake_native_binary(tmp_path / "bin", "fractalpus-native", body)
+
+    proc = _run_shim(
+        "pre-tool-use",
+        _antigravity_run_command_payload("git status"),
+        extra_args=[
+            "--native-bin",
+            str(fake_bin),
+            "--expected-sha256",
+            _sha256_file(fake_bin),
+            "--breaker-path",
+            str(breaker_path),
+            "--ledger-path",
+            str(ledger_path),
+        ],
+    )
+    assert proc.returncode == 0
+    during = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert during["targets"]["hooks"]["state"] == "HALF_OPEN"
+    assert during["targets"]["hooks"]["probe_in_flight"] is True
+
+    after = json.loads(breaker_path.read_text(encoding="utf-8"))
+    expected_state = "CLOSED" if native_succeeds else "OPEN"
+    assert after["targets"]["hooks"]["state"] == expected_state
+    assert after["targets"]["hooks"]["probe_in_flight"] is False
+
+
+def test_p0_6_disable_env_and_allow_native_false_zero_spawns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = tmp_path / "sentinel_spawned.txt"
+    sentinel_bin = _make_fake_native_binary(
+        tmp_path / "bin",
+        "fractalpus-native",
+        (
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(marker)!r}).write_text('spawned', encoding='utf-8')\n"
+            "sys.stdout.write('{\"decision\":\"allow\"}\\n')\n"
+        ),
+    )
+    sentinel_sha = _sha256_file(sentinel_bin)
+    payload_dict = {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}}
+    payload_bytes = json.dumps(payload_dict).encode("utf-8")
+    ledger_path = tmp_path / "ledger.jsonl"
+    breaker_path = tmp_path / "breaker.json"
+
+    # 1. native_hook_shim.py with FRACTALPUS_DISABLE_NATIVE_BLOOD=1 -> zero spawns
+    proc = _run_shim(
+        "pre-tool-use",
+        payload_bytes,
+        extra_args=[
+            "--native-bin",
+            str(sentinel_bin),
+            "--expected-sha256",
+            sentinel_sha,
+            "--breaker-path",
+            str(breaker_path),
+            "--ledger-path",
+            str(ledger_path),
+        ],
+        env=_isolated_env(
+            FRACTALPUS_DISABLE_NATIVE_BLOOD="1",
+            FRACTALPUS_NATIVE_HOOK_BIN=str(sentinel_bin),
+            FRACTALPUS_NATIVE_HOOK_SHA256=sentinel_sha,
+        ),
+    )
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout.decode("utf-8")).get("decision") == "allow"
+    assert not marker.exists(), "Shim must not spawn native binary when FRACTALPUS_DISABLE_NATIVE_BLOOD=1"
+
+    # Load pre_tool_use_dispatcher directly
+    dispatcher_path = REPO_ROOT / "hooks" / "pre_tool_use_dispatcher.py"
+    spec = importlib.util.spec_from_file_location("pre_tool_use_dispatcher_p0_6", str(dispatcher_path))
+    assert spec is not None and spec.loader is not None
+    dispatcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dispatcher)
+
+    # 2. direct dispatch_pre_tool_use with FRACTALPUS_DISABLE_NATIVE_BLOOD=1 -> zero spawns
+    monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", "1")
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_HOOKS", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_BIN", str(sentinel_bin))
+    monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_SHA256", sentinel_sha)
+    resp_env = dispatcher.dispatch_pre_tool_use(payload_dict)
+    assert resp_env.get("decision") == "allow"
+    assert not marker.exists(), "Dispatcher must not spawn native binary when FRACTALPUS_DISABLE_NATIVE_BLOOD=1"
+
+    # 3. direct dispatch_pre_tool_use(..., allow_native=False) with disable env unset -> zero spawns
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    resp_flag = dispatcher.dispatch_pre_tool_use(payload_dict, allow_native=False)
+    assert resp_flag.get("decision") == "allow"
+    assert not marker.exists(), "Dispatcher must not spawn native binary when allow_native=False"
+
+
+@pytest.mark.parametrize("native_allow_json", ["{}", '{"decision": "allow"}'])
+def test_p0_7_red_zone_staleness_overrides_native_allow(
+    native_allow_json: str,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    ops_dir = repo / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps(
+            {
+                "shift_budgets": {
+                    "yellow_steps": 100,
+                    "red_steps": 200,
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    art_dir = tmp_path / "art"
+    breaker_path = ops_dir / "native_circuit_breaker.json"
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+
+    # Start breaker OPEN-expired or with failure_count=1 so we verify reset to CLOSED
+    breaker_path.write_text(
+        json.dumps({"targets": {"hooks": {"state": "CLOSED", "failure_count": 2}}}) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    fake_bin = _make_fake_native_binary(
+        tmp_path / "bin",
+        "fractalpus-native",
+        f"import sys\nsys.stdout.write({native_allow_json!r} + '\\n')\n",
+    )
+    expected_sha = _sha256_file(fake_bin)
+
+    payload = json.dumps(
+        {
+            "conversationId": "p0-7-stale-conv",
+            "initialNumSteps": 999,
+            "cwd": str(repo),
+            "artifactDirectoryPath": str(art_dir),
+            "toolCall": {
+                "name": "write_to_file",
+                "args": {"TargetFile": str(repo / "src" / "app.py"), "CodeContent": "x = 1\n"},
+            },
+        }
+    ).encode("utf-8")
+
+    env = _isolated_env()
+    env.pop("FRACTALPUS_DISABLE_SHIFT_STALENESS_BLOCK", None)
+    proc = _run_shim(
+        "pre-tool-use",
+        payload,
+        extra_args=[
+            "--native-bin",
+            str(fake_bin),
+            "--expected-sha256",
+            expected_sha,
+            "--breaker-path",
+            str(breaker_path),
+            "--ledger-path",
+            str(ledger_path),
+        ],
+        env=env,
+    )
+    assert proc.returncode == 0
+    resp = json.loads(proc.stdout.decode("utf-8"))
+    assert resp.get("decision") == "deny", f"Expected RED staleness deny, got {resp}"
+    assert "999" in str(resp.get("reason", "")) or "RED" in str(resp.get("reason", "")).upper()
+
+    # Breaker must still reset to CLOSED because native binary itself succeeded
+    after = json.loads(breaker_path.read_text(encoding="utf-8"))
+    assert after["targets"]["hooks"]["state"] == "CLOSED"
+    assert after["targets"]["hooks"]["failure_count"] == 0
+    assert after["targets"]["hooks"]["probe_in_flight"] is False
+
+    # Ledger must record staleness_denied: True
+    effective = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "effective"]
+    assert len(effective) == 1
+    assert effective[0]["provenance"]["staleness_denied"] is True
+    assert effective[0]["detail"]["staleness_denied"] is True
+

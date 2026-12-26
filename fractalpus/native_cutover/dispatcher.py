@@ -8,13 +8,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-import hmac
 import json
 import math
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -28,6 +28,8 @@ from fractalpus.native_cutover.manifest import (
     NATIVE_TARGETS,
     UNIFIED_BINARY_TARGET,
     UNIFIED_CRATE_DOMAINS,
+    build_domain_argv,
+    validate_oracle_target_report,
 )
 from fractalpus.native_cutover.oracle_gate import (
     DEFAULT_E_VALUE_THRESHOLD,
@@ -36,6 +38,15 @@ from fractalpus.native_cutover.oracle_gate import (
 
 _OPT_OUT_TRUTHY = frozenset({"1", "true", "yes", "on"})
 _BENIGN_HOOK_CANARY_PAYLOAD = b'{"tool_name":"Read","tool_input":{"file_path":"README.md"}}\n'
+_CANARY_FALLBACK_MARKERS = (
+    "fallback",
+    "degraded",
+    "circuit",
+    "hash_mismatch",
+    "sha256_mismatch",
+    "tamper",
+    "missing",
+)
 
 
 def _reject_json_constant(value: str) -> Any:
@@ -43,16 +54,15 @@ def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"Non-standard JSON constant rejected: {value!r}")
 
 
-def _is_finite_number(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    return math.isfinite(float(value))
-
-
-def _is_positive_int(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return False
-    return value > 0
+def _has_non_finite_float(value: Any) -> bool:
+    """Return True if *value* contains any NaN or infinite float recursively."""
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, Mapping):
+        return any(_has_non_finite_float(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_non_finite_float(item) for item in value)
+    return False
 
 
 @dataclass(frozen=True)
@@ -151,43 +161,13 @@ class NativeHotPathDispatcher:
         if not isinstance(targets_map, Mapping) or not targets_map:
             return False, "oracle_targets_empty", False
 
-        report: Mapping[str, Any] | None = None
-        for key in (domain, resolved_target, domain.replace("-", "_")):
-            candidate = targets_map.get(key)
-            if isinstance(candidate, Mapping):
-                report = candidate
-                break
-        if report is None:
-            return False, f"oracle_target_report_missing:{domain}", False
-
-        if report.get("promoted") is not True:
-            return False, f"oracle_target_not_promoted:{domain}", False
-
-        raw_e_value = report.get("e_value")
-        if not _is_finite_number(raw_e_value):
-            return False, f"oracle_e_value_invalid:{domain}", False
-        if float(raw_e_value) < self.e_value_threshold:
-            return False, f"oracle_e_value_below_threshold:{domain}", False
-
-        raw_parity = report.get("parity_rate")
-        if not _is_finite_number(raw_parity) or float(raw_parity) != 1.0:
-            return False, f"oracle_parity_not_exact:{domain}", False
-
-        raw_vectors = (
-            report.get("vectors_evaluated")
-            if report.get("vectors_evaluated") is not None
-            else report.get("parity_total")
+        return validate_oracle_target_report(
+            targets_map,
+            domain=domain,
+            actual_sha256=actual_sha256,
+            e_value_threshold=self.e_value_threshold,
+            resolved_target=resolved_target,
         )
-        if not _is_positive_int(raw_vectors):
-            return False, f"oracle_zero_vectors:{domain}", False
-
-        report_sha = str(report.get("binary_sha256") or "").strip().lower()
-        if not report_sha:
-            return False, f"oracle_binary_hash_missing:{domain}", True
-        if not hmac.compare_digest(report_sha, actual_sha256.lower()):
-            return False, f"oracle_binary_hash_mismatch:{domain}", True
-
-        return True, "ok", False
 
     def _run_hook_canary(
         self,
@@ -208,35 +188,105 @@ class NativeHotPathDispatcher:
         if not shim_path.is_file():
             return False, "hook_canary_shim_missing"
 
-        cmd = [
-            sys.executable,
-            "-I",
-            "-S",
-            "-B",
-            str(shim_path),
-            "safety",
-            "--native-bin",
-            str(exe),
-            "--expected-sha256",
-            actual_sha256,
-            "--breaker-path",
-            str(self.breaker_path),
-        ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                input=_BENIGN_HOOK_CANARY_PAYLOAD,
-                capture_output=True,
-                timeout=timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return False, "hook_canary_timeout"
-        except OSError as exc:
-            return False, f"hook_canary_os_error:{exc}"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            canary_ledger_path = Path(tmpdir) / "canary_ledger.jsonl"
+            cmd = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                str(shim_path),
+                "safety",
+                "--native-bin",
+                str(exe),
+                "--expected-sha256",
+                actual_sha256,
+                "--breaker-path",
+                str(self.breaker_path),
+                "--ledger-path",
+                str(canary_ledger_path),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=_BENIGN_HOOK_CANARY_PAYLOAD,
+                    capture_output=True,
+                    timeout=timeout_s,
+                    check=False,
+                    cwd=str(self.repo_root),
+                )
+            except subprocess.TimeoutExpired:
+                return False, "hook_canary_timeout"
+            except OSError as exc:
+                return False, f"hook_canary_os_error:{exc}"
 
-        if proc.returncode != 0:
-            return False, f"hook_canary_nonzero_exit:{proc.returncode}"
+            if proc.returncode != 0:
+                return False, f"hook_canary_nonzero_exit:{proc.returncode}"
+
+            try:
+                stdout_text = proc.stdout.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                return False, f"hook_canary_invalid_utf8:{exc}"
+
+            try:
+                payload = json.loads(
+                    stdout_text,
+                    parse_constant=_reject_json_constant,
+                )
+            except (json.JSONDecodeError, ValueError) as exc:
+                return False, f"hook_canary_invalid_json:{exc}"
+
+            if not isinstance(payload, dict):
+                return False, "hook_canary_non_object_json"
+
+            top_decision = payload.get("decision")
+            hso = payload.get("hookSpecificOutput")
+            nested_decision = (
+                hso.get("permissionDecision") if isinstance(hso, Mapping) else None
+            )
+            for dec in (top_decision, nested_decision):
+                if isinstance(dec, str) and dec.strip().lower() in ("deny", "block"):
+                    return False, f"hook_canary_denied:{dec.strip().lower()}"
+
+            stderr_text = proc.stderr.decode("utf-8", errors="replace").lower()
+            for marker in _CANARY_FALLBACK_MARKERS:
+                if marker in stderr_text:
+                    return False, f"hook_canary_fallback_marker:{marker}"
+
+            if not canary_ledger_path.is_file():
+                return False, "canary_fallback_to_python"
+
+            has_effective_native = False
+            has_degraded = False
+            try:
+                ledger_lines = canary_ledger_path.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError):
+                return False, "canary_fallback_to_python"
+
+            for line in ledger_lines:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped, parse_constant=_reject_json_constant)
+                except (json.JSONDecodeError, ValueError):
+                    return False, "canary_fallback_to_python"
+                if not isinstance(record, Mapping):
+                    return False, "canary_fallback_to_python"
+                stage = record.get("stage")
+                if stage == "degraded":
+                    has_degraded = True
+                provenance = record.get("provenance")
+                if (
+                    stage == "effective"
+                    and isinstance(provenance, Mapping)
+                    and provenance.get("used_native") is True
+                ):
+                    has_effective_native = True
+
+            if has_degraded or not has_effective_native:
+                return False, "canary_fallback_to_python"
+
         return True, "ok"
 
     def _run_fallback(
@@ -322,185 +372,161 @@ class NativeHotPathDispatcher:
             )
 
         # Gate 2: shared circuit breaker
-        if not self.breaker.allow_native(domain):
-            breaker_state = self.breaker.get_state(domain)
-            return self._run_fallback(
-                domain=domain,
-                reason=f"circuit_breaker_{breaker_state.state.value.lower()}",
-                fallback_fn=fallback_fn,
-                t0=t0,
-                python_baseline_ms=python_baseline_ms,
-            )
-        probe_acquired = self.breaker.get_state(domain).state == CircuitState.HALF_OPEN
+        breaker_allowed = False
+        probe_acquired = False
+        probe_completed = False
 
-        # Gate 3: SHA-256-verified unified "native" binary, falling back to legacy M3 target
-        exe, vr = self.installer.resolve_verified_binary(
-            UNIFIED_BINARY_TARGET,
-            version=version,
-        )
-        resolved_target = UNIFIED_BINARY_TARGET
-        if exe is None or not vr.verified:
-            if vr.tampered:
-                return self._run_fallback(
+        try:
+            breaker_allowed = self.breaker.allow_native(domain)
+            if not breaker_allowed:
+                breaker_state = self.breaker.get_state(domain)
+                res = self._run_fallback(
                     domain=domain,
-                    reason=f"tampered:{vr.reason}",
+                    reason=f"circuit_breaker_{breaker_state.state.value.lower()}",
                     fallback_fn=fallback_fn,
                     t0=t0,
-                    binary_path=vr.binary_path,
-                    binary_sha256=vr.actual_sha256 or "",
                     python_baseline_ms=python_baseline_ms,
-                    trip_breaker=True,
                 )
-            legacy_target = domain.replace("-", "_")
-            if legacy_target in NATIVE_TARGETS:
-                exe, vr = self.installer.resolve_verified_binary(
-                    legacy_target,
-                    version=version,
-                )
-                resolved_target = legacy_target
-                if exe is None or not vr.verified:
-                    return self._run_fallback(
+                probe_completed = True
+                return res
+            probe_acquired = self.breaker.get_state(domain).state == CircuitState.HALF_OPEN
+
+            # Gate 3: SHA-256-verified unified "native" binary, falling back to legacy M3 target
+            exe, vr = self.installer.resolve_verified_binary(
+                UNIFIED_BINARY_TARGET,
+                version=version,
+            )
+            resolved_target = UNIFIED_BINARY_TARGET
+            if exe is None or not vr.verified:
+                if vr.tampered:
+                    res = self._run_fallback(
                         domain=domain,
-                        reason=(
-                            f"tampered:{vr.reason}"
-                            if vr.tampered
-                            else f"binary_unavailable:{vr.reason}"
-                        ),
+                        reason=f"tampered:{vr.reason}",
                         fallback_fn=fallback_fn,
                         t0=t0,
                         binary_path=vr.binary_path,
                         binary_sha256=vr.actual_sha256 or "",
                         python_baseline_ms=python_baseline_ms,
-                        trip_breaker=vr.tampered,
+                        trip_breaker=True,
+                    )
+                    probe_completed = True
+                    return res
+                legacy_target = domain.replace("-", "_")
+                if legacy_target in NATIVE_TARGETS:
+                    exe, vr = self.installer.resolve_verified_binary(
+                        legacy_target,
+                        version=version,
+                    )
+                    resolved_target = legacy_target
+                    if exe is None or not vr.verified:
+                        res = self._run_fallback(
+                            domain=domain,
+                            reason=(
+                                f"tampered:{vr.reason}"
+                                if vr.tampered
+                                else f"binary_unavailable:{vr.reason}"
+                            ),
+                            fallback_fn=fallback_fn,
+                            t0=t0,
+                            binary_path=vr.binary_path,
+                            binary_sha256=vr.actual_sha256 or "",
+                            python_baseline_ms=python_baseline_ms,
+                            trip_breaker=vr.tampered,
+                            probe_acquired=probe_acquired,
+                        )
+                        probe_completed = True
+                        return res
+                else:
+                    res = self._run_fallback(
+                        domain=domain,
+                        reason=f"binary_unavailable:{vr.reason}",
+                        fallback_fn=fallback_fn,
+                        t0=t0,
+                        binary_path=vr.binary_path,
+                        binary_sha256=vr.actual_sha256 or "",
+                        python_baseline_ms=python_baseline_ms,
                         probe_acquired=probe_acquired,
                     )
-            else:
-                return self._run_fallback(
-                    domain=domain,
-                    reason=f"binary_unavailable:{vr.reason}",
-                    fallback_fn=fallback_fn,
-                    t0=t0,
-                    binary_path=vr.binary_path,
-                    binary_sha256=vr.actual_sha256 or "",
-                    python_baseline_ms=python_baseline_ms,
-                    probe_acquired=probe_acquired,
-                )
+                    probe_completed = True
+                    return res
 
-        actual_sha256 = (vr.actual_sha256 or "").strip().lower()
+            actual_sha256 = (vr.actual_sha256 or "").strip().lower()
 
-        # Gate 4: NativeParetoOracle verdict receipt verification
-        verdict_ok, verdict_reason, verdict_trip = self._validate_verdict_report(
-            domain=domain,
-            resolved_target=resolved_target,
-            actual_sha256=actual_sha256,
-        )
-        if not verdict_ok:
-            return self._run_fallback(
+            # Gate 4: NativeParetoOracle verdict receipt verification
+            verdict_ok, verdict_reason, verdict_trip = self._validate_verdict_report(
                 domain=domain,
-                reason=verdict_reason,
-                fallback_fn=fallback_fn,
-                t0=t0,
-                binary_path=str(exe),
-                binary_sha256=actual_sha256,
-                python_baseline_ms=python_baseline_ms,
-                trip_breaker=verdict_trip,
-                probe_acquired=probe_acquired,
+                resolved_target=resolved_target,
+                actual_sha256=actual_sha256,
             )
-
-        # Gate 5: optional benign hook canary
-        if domain == "hooks" and effective_canary:
-            canary_ok, canary_reason = self._run_hook_canary(
-                exe,
-                actual_sha256,
-                timeout_s=effective_timeout,
-                canary_fn=canary_fn,
-            )
-            if not canary_ok:
-                return self._run_fallback(
+            if not verdict_ok:
+                res = self._run_fallback(
                     domain=domain,
-                    reason=canary_reason,
+                    reason=verdict_reason,
                     fallback_fn=fallback_fn,
                     t0=t0,
                     binary_path=str(exe),
                     binary_sha256=actual_sha256,
                     python_baseline_ms=python_baseline_ms,
-                    record_cb_failure=True,
+                    trip_breaker=verdict_trip,
                     probe_acquired=probe_acquired,
                 )
+                probe_completed = True
+                return res
 
-        # Execute verified native binary
-        argv = [str(exe), *(str(arg) for arg in subcommand_argv)]
-        try:
-            proc = subprocess.run(
-                argv,
-                input=stdin_bytes,
-                capture_output=True,
-                timeout=effective_timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return self._run_fallback(
-                domain=domain,
-                reason="native_timeout",
-                fallback_fn=fallback_fn,
-                t0=t0,
-                binary_path=str(exe),
-                binary_sha256=actual_sha256,
-                python_baseline_ms=python_baseline_ms,
-                record_cb_failure=True,
-                probe_acquired=probe_acquired,
-            )
-        except OSError as exc:
-            return self._run_fallback(
-                domain=domain,
-                reason=f"native_os_error:{exc}",
-                fallback_fn=fallback_fn,
-                t0=t0,
-                binary_path=str(exe),
-                binary_sha256=actual_sha256,
-                python_baseline_ms=python_baseline_ms,
-                record_cb_failure=True,
-                probe_acquired=probe_acquired,
-            )
+            # Gate 5: optional benign hook canary
+            if domain == "hooks" and effective_canary:
+                canary_ok, canary_reason = self._run_hook_canary(
+                    exe,
+                    actual_sha256,
+                    timeout_s=effective_timeout,
+                    canary_fn=canary_fn,
+                )
+                if not canary_ok:
+                    res = self._run_fallback(
+                        domain=domain,
+                        reason=canary_reason,
+                        fallback_fn=fallback_fn,
+                        t0=t0,
+                        binary_path=str(exe),
+                        binary_sha256=actual_sha256,
+                        python_baseline_ms=python_baseline_ms,
+                        record_cb_failure=True,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return res
 
-        if proc.returncode != 0:
-            return self._run_fallback(
-                domain=domain,
-                reason=f"native_nonzero_exit:{proc.returncode}",
-                fallback_fn=fallback_fn,
-                t0=t0,
-                binary_path=str(exe),
-                binary_sha256=actual_sha256,
-                python_baseline_ms=python_baseline_ms,
-                record_cb_failure=True,
-                probe_acquired=probe_acquired,
-            )
-
-        try:
-            stdout_text = proc.stdout.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            return self._run_fallback(
-                domain=domain,
-                reason=f"native_invalid_utf8:{exc}",
-                fallback_fn=fallback_fn,
-                t0=t0,
-                binary_path=str(exe),
-                binary_sha256=actual_sha256,
-                python_baseline_ms=python_baseline_ms,
-                record_cb_failure=True,
-                probe_acquired=probe_acquired,
-            )
-
-        if parse_json and stdout_text.strip():
+            # Execute verified native binary
             try:
-                parsed_value: Any = json.loads(
-                    stdout_text,
-                    parse_constant=_reject_json_constant,
-                )
-            except (json.JSONDecodeError, ValueError) as exc:
-                return self._run_fallback(
+                argv = build_domain_argv(exe, domain, subcommand_argv)
+            except ValueError as exc:
+                res = self._run_fallback(
                     domain=domain,
-                    reason=f"native_invalid_json:{exc}",
+                    reason=str(exc),
+                    fallback_fn=fallback_fn,
+                    t0=t0,
+                    binary_path=str(exe),
+                    binary_sha256=actual_sha256,
+                    python_baseline_ms=python_baseline_ms,
+                    record_cb_failure=False,
+                    probe_acquired=probe_acquired,
+                )
+                probe_completed = True
+                return res
+
+            try:
+                proc = subprocess.run(
+                    argv,
+                    input=stdin_bytes,
+                    capture_output=True,
+                    timeout=effective_timeout,
+                    check=False,
+                    cwd=str(self.repo_root),
+                )
+            except subprocess.TimeoutExpired:
+                res = self._run_fallback(
+                    domain=domain,
+                    reason="native_timeout",
                     fallback_fn=fallback_fn,
                     t0=t0,
                     binary_path=str(exe),
@@ -509,28 +535,183 @@ class NativeHotPathDispatcher:
                     record_cb_failure=True,
                     probe_acquired=probe_acquired,
                 )
-        else:
-            parsed_value = stdout_text
+                probe_completed = True
+                return res
+            except OSError as exc:
+                res = self._run_fallback(
+                    domain=domain,
+                    reason=f"native_os_error:{exc}",
+                    fallback_fn=fallback_fn,
+                    t0=t0,
+                    binary_path=str(exe),
+                    binary_sha256=actual_sha256,
+                    python_baseline_ms=python_baseline_ms,
+                    record_cb_failure=True,
+                    probe_acquired=probe_acquired,
+                )
+                probe_completed = True
+                return res
 
-        self.breaker.record_success(domain)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        record_native_invocation(
-            self.repo_root,
-            target=domain,
-            phase="runtime",
-            used_native=True,
-            elapsed_ms=elapsed_ms,
-            python_baseline_ms=python_baseline_ms,
-            binary_sha256=actual_sha256,
-            ledger_path=self.ledger_path,
-        )
-        return DispatchResult(
-            value=parsed_value,
-            used_native=True,
-            domain=domain,
-            reason="ok",
-            elapsed_ms=elapsed_ms,
-            binary_path=str(exe),
-            binary_sha256=actual_sha256,
-            fallback_used=False,
-        )
+            if proc.returncode != 0:
+                res = self._run_fallback(
+                    domain=domain,
+                    reason=f"native_nonzero_exit:{proc.returncode}",
+                    fallback_fn=fallback_fn,
+                    t0=t0,
+                    binary_path=str(exe),
+                    binary_sha256=actual_sha256,
+                    python_baseline_ms=python_baseline_ms,
+                    record_cb_failure=True,
+                    probe_acquired=probe_acquired,
+                )
+                probe_completed = True
+                return res
+
+            try:
+                stdout_text = proc.stdout.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                res = self._run_fallback(
+                    domain=domain,
+                    reason=f"native_invalid_utf8:{exc}",
+                    fallback_fn=fallback_fn,
+                    t0=t0,
+                    binary_path=str(exe),
+                    binary_sha256=actual_sha256,
+                    python_baseline_ms=python_baseline_ms,
+                    record_cb_failure=True,
+                    probe_acquired=probe_acquired,
+                )
+                probe_completed = True
+                return res
+
+            if not stdout_text.strip():
+                res = self._run_fallback(
+                    domain=domain,
+                    reason="native_empty_stdout",
+                    fallback_fn=fallback_fn,
+                    t0=t0,
+                    binary_path=str(exe),
+                    binary_sha256=actual_sha256,
+                    python_baseline_ms=python_baseline_ms,
+                    record_cb_failure=True,
+                    probe_acquired=probe_acquired,
+                )
+                probe_completed = True
+                return res
+
+            if parse_json:
+                try:
+                    parsed_value: Any = json.loads(
+                        stdout_text,
+                        parse_constant=_reject_json_constant,
+                    )
+                except (json.JSONDecodeError, ValueError) as exc:
+                    res = self._run_fallback(
+                        domain=domain,
+                        reason=f"native_invalid_json:{exc}",
+                        fallback_fn=fallback_fn,
+                        t0=t0,
+                        binary_path=str(exe),
+                        binary_sha256=actual_sha256,
+                        python_baseline_ms=python_baseline_ms,
+                        record_cb_failure=True,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return res
+
+                if not isinstance(parsed_value, dict):
+                    res = self._run_fallback(
+                        domain=domain,
+                        reason="native_non_object_json",
+                        fallback_fn=fallback_fn,
+                        t0=t0,
+                        binary_path=str(exe),
+                        binary_sha256=actual_sha256,
+                        python_baseline_ms=python_baseline_ms,
+                        record_cb_failure=True,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return res
+
+                if _has_non_finite_float(parsed_value):
+                    res = self._run_fallback(
+                        domain=domain,
+                        reason="native_non_finite_float",
+                        fallback_fn=fallback_fn,
+                        t0=t0,
+                        binary_path=str(exe),
+                        binary_sha256=actual_sha256,
+                        python_baseline_ms=python_baseline_ms,
+                        record_cb_failure=True,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return res
+
+                if not parsed_value and domain != "hooks":
+                    res = self._run_fallback(
+                        domain=domain,
+                        reason="native_empty_json_object",
+                        fallback_fn=fallback_fn,
+                        t0=t0,
+                        binary_path=str(exe),
+                        binary_sha256=actual_sha256,
+                        python_baseline_ms=python_baseline_ms,
+                        record_cb_failure=True,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return res
+
+                if parsed_value.get("ok") is False or (
+                    "error" in parsed_value and bool(parsed_value.get("error"))
+                ):
+                    res = self._run_fallback(
+                        domain=domain,
+                        reason="native_error_envelope",
+                        fallback_fn=fallback_fn,
+                        t0=t0,
+                        binary_path=str(exe),
+                        binary_sha256=actual_sha256,
+                        python_baseline_ms=python_baseline_ms,
+                        record_cb_failure=True,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return res
+            else:
+                parsed_value = stdout_text
+
+            self.breaker.record_success(domain)
+            probe_completed = True
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            record_native_invocation(
+                self.repo_root,
+                target=domain,
+                phase="runtime",
+                used_native=True,
+                elapsed_ms=elapsed_ms,
+                python_baseline_ms=python_baseline_ms,
+                binary_sha256=actual_sha256,
+                ledger_path=self.ledger_path,
+            )
+            return DispatchResult(
+                value=parsed_value,
+                used_native=True,
+                domain=domain,
+                reason="ok",
+                elapsed_ms=elapsed_ms,
+                binary_path=str(exe),
+                binary_sha256=actual_sha256,
+                fallback_used=False,
+            )
+        finally:
+            if (probe_acquired or breaker_allowed) and not probe_completed:
+                try:
+                    st = self.breaker.get_state(domain)
+                    if st.state == CircuitState.HALF_OPEN and st.probe_in_flight:
+                        self.breaker.record_failure(domain, "exception:incomplete_probe")
+                except Exception:
+                    pass

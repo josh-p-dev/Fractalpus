@@ -182,35 +182,70 @@ def test_live_check_build_and_startup(tmp_path, monkeypatch):
     if blood is None:
         pytest.skip("Blood compiler unavailable")
     monkeypatch.setenv("BLOOD_BIN", str(blood))
+    expected_crates = discover_crates(ROOT)
+    assert expected_crates
+    assert "cli" in [p.name for p in expected_crates]
     native = tmp_path / "fractalpus-native"
-    shutil.copytree(NATIVE / "hooks", native / "hooks")
-    shutil.copytree(NATIVE / "kernel", native / "kernel")
+    shutil.copytree(
+        NATIVE,
+        native,
+        ignore=shutil.ignore_patterns(".blood-db", "__pycache__", "target"),
+    )
     db = tmp_path / "db"
     report = run_blood_bench(
         tmp_path, compile=True, verify=True, db_root=db, record_ledger=True, prune_cache=True
     )
     assert report["status"] == "ok", report
+    assert report["crate_count"] == len(expected_crates)
+    assert [r["name"] for r in report["crates"]] == [p.name for p in expected_crates]
     assert report["python_cli_startup"]["latency_ms"] > 0
-    hooks, library = report["crates"]
-    for row in (hooks, library):
+    step_commands = (
+        ("check", ["check"]),
+        ("test", ["test"]),
+        ("prune", ["cache", "prune"]),
+    )
+    for row in report["crates"]:
         cache = db / row["name"]
         assert cache.is_dir()
-        for step, command in (
-            ("check", ["check"]),
-            ("test", ["test"]),
-            ("prune", ["cache", "prune"]),
-        ):
+        for step, _command in step_commands:
             receipt = row["steps"][step]
-            assert receipt["argv"] == [str(blood), "--db", str(cache), *command]
-            assert receipt["returncode"] == 0 and receipt["latency_ms"] > 0
-    assert set(library["steps"]) == {"check", "test", "prune"}
-    artifact = tmp_path / ".ops" / "native_bin" / ("hooks.exe" if os.name == "nt" else "hooks")
-    assert Path(hooks["steps"]["build"]["artifact"]) == artifact
+            assert receipt["returncode"] == 0 and receipt["latency_ms"] > 0, (
+                row["name"],
+                step,
+                receipt,
+            )
+        subpackages = row.get("subpackages")
+        if subpackages:
+            for sub_name, sub_row in subpackages.items():
+                sub_cache = cache / sub_name
+                assert Path(sub_row["db"]) == sub_cache
+                assert sub_cache.is_dir()
+                for step, command in step_commands:
+                    sub_receipt = sub_row["steps"][step]
+                    assert sub_receipt["argv"] == [str(blood), "--db", str(sub_cache), *command]
+                    assert sub_receipt["returncode"] == 0 and sub_receipt["latency_ms"] > 0, (
+                        row["name"],
+                        sub_name,
+                        step,
+                        sub_receipt,
+                    )
+        else:
+            for step, command in step_commands:
+                receipt = row["steps"][step]
+                assert receipt["argv"] == [str(blood), "--db", str(cache), *command]
+    cli_row = next(r for r in report["crates"] if r["name"] == "cli")
+    artifact = tmp_path / ".ops" / "native_bin" / ("cli.exe" if os.name == "nt" else "cli")
+    assert Path(cli_row["steps"]["build"]["artifact"]) == artifact
     assert artifact.stat().st_size > 0
-    assert hooks["steps"]["execute"]["latency_ms"] > 0
-    assert hooks["steps"]["execute"]["fraction_of_python_startup"] > 0
-    assert "fractalpus-hooks" in hooks["steps"]["execute"]["stdout"]
+    assert cli_row["steps"]["execute"]["returncode"] == 0
+    assert cli_row["steps"]["execute"]["latency_ms"] > 0
+    assert cli_row["steps"]["execute"]["fraction_of_python_startup"] > 0
+    self_test = cli_row["steps"]["self_test"]
+    assert self_test["returncode"] == 0 and self_test["ok"] is True
+    parsed = json.loads(self_test["stdout"])
+    assert parsed["ok"] is True
+    assert parsed["passed"] == parsed["total"] == len(expected_crates)
     event = _ledger(tmp_path)[-1]
     assert event["state"] == "effective"
     assert event["detail"]["scope"] == "native"
-    assert event["detail"]["checked_count"] == event["detail"]["crate_count"] == 2
+    assert event["detail"]["checked_count"] == event["detail"]["crate_count"] == len(expected_crates)

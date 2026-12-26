@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import hmac
-import math
 from pathlib import Path
 import time
 from typing import Any
@@ -36,13 +35,16 @@ from fractalpus.native_cutover.ledger import (
     summarize_native_ledger,
 )
 from fractalpus.native_cutover.manifest import (
+    BinaryVerificationResult,
     MANIFEST_FILENAME,
     NATIVE_TARGETS,
     SCHEMA_VERSION,
     SHA256SUMS_FILENAME,
+    UNIFIED_BINARY_TARGET,
     check_host_abi_preflight,
     resolve_host_platform,
     sha256_file,
+    validate_oracle_target_report,
     verify_binary_sha256,
 )
 from fractalpus.native_cutover.oracle_gate import (
@@ -146,56 +148,43 @@ class NativeCutoverManager:
         )
         return res.to_dict()
 
+    def _resolve_preferred_binary(
+        self,
+        target: str,
+        version: str | None = None,
+    ) -> tuple[Path | None, BinaryVerificationResult, str]:
+        """Resolve unified binary first (fail-closed on tamper), else fall back to legacy target."""
+        unified_path, unified_vr = self.installer.resolve_verified_binary(
+            UNIFIED_BINARY_TARGET,
+            version=version,
+        )
+        if unified_path is not None and unified_vr.verified:
+            return unified_path, unified_vr, UNIFIED_BINARY_TARGET
+        if unified_vr.tampered:
+            return unified_path, unified_vr, UNIFIED_BINARY_TARGET
+        legacy_path, legacy_vr = self.installer.resolve_verified_binary(
+            target,
+            version=version,
+        )
+        return legacy_path, legacy_vr, target
+
     def _validate_target_oracle_report(
         self,
         target: str,
         targets_map: Mapping[str, Any] | None,
         actual_sha256: str,
+        *,
+        resolved_target: str | None = None,
     ) -> tuple[bool, str]:
         """Strictly validate per-target oracle report (fail-closed)."""
-        if not isinstance(targets_map, Mapping) or not targets_map:
-            return False, "oracle_targets_empty"
-
-        raw_report = targets_map.get(target)
-        if raw_report is None:
-            return False, f"oracle_target_report_missing:{target}"
-        if hasattr(raw_report, "to_dict") and callable(raw_report.to_dict):
-            report: Mapping[str, Any] = raw_report.to_dict()
-        elif isinstance(raw_report, Mapping):
-            report = raw_report
-        else:
-            return False, f"oracle_target_report_invalid:{target}"
-
-        if report.get("promoted") is not True:
-            return False, f"oracle_target_not_promoted:{target}"
-
-        raw_e_value = report.get("e_value")
-        if isinstance(raw_e_value, bool) or not isinstance(raw_e_value, (int, float)):
-            return False, f"oracle_e_value_invalid:{target}"
-        if not math.isfinite(float(raw_e_value)) or float(raw_e_value) < self.e_value_threshold:
-            return False, f"oracle_e_value_below_threshold:{target}"
-
-        raw_parity = report.get("parity_rate")
-        if isinstance(raw_parity, bool) or not isinstance(raw_parity, (int, float)):
-            return False, f"oracle_parity_invalid:{target}"
-        if not math.isfinite(float(raw_parity)) or float(raw_parity) != 1.0:
-            return False, f"oracle_parity_not_exact:{target}"
-
-        raw_vectors = (
-            report.get("vectors_evaluated")
-            if report.get("vectors_evaluated") is not None
-            else report.get("parity_total")
+        ok, reason, _trip = validate_oracle_target_report(
+            targets_map,
+            domain=target,
+            actual_sha256=actual_sha256,
+            e_value_threshold=self.e_value_threshold,
+            resolved_target=resolved_target,
         )
-        if isinstance(raw_vectors, bool) or not isinstance(raw_vectors, int) or raw_vectors <= 0:
-            return False, f"oracle_zero_vectors:{target}"
-
-        report_sha = str(report.get("binary_sha256") or "").strip().lower()
-        if not report_sha:
-            return False, f"oracle_binary_hash_missing:{target}"
-        if not hmac.compare_digest(report_sha, actual_sha256.lower()):
-            return False, f"oracle_binary_hash_mismatch:{target}"
-
-        return True, "ok"
+        return ok, reason
 
     def install_unified_release(
         self,
@@ -473,21 +462,46 @@ class NativeCutoverManager:
                 backup_path=backup_path,
                 template_path=template_path,
             )
+            if rewrite_dict is None:
+                fallback_ok = False
+                fallback_reason = "hooks_json_missing"
+            elif rewrite_dict.get("ok") is False:
+                fallback_ok = False
+                fallback_reason = str(rewrite_dict.get("reason") or "hooks_rewrite_failed")
+            elif int(rewrite_dict.get("commands_rewritten", 0)) == 0:
+                detected = detect_hooks_mode(hooks_json_path)
+                checks["detected_hooks"] = detected
+                if (
+                    detected.get("mode") == "python_fallback"
+                    and not detected.get("native_binary_paths")
+                    and int(detected.get("legacy_direct_count", 0)) == 0
+                    and int(detected.get("native_command_count", 0)) == 0
+                ):
+                    fallback_ok = True
+                    fallback_reason = "explicit_python_fallback"
+                else:
+                    fallback_ok = False
+                    fallback_reason = str(
+                        rewrite_dict.get("reason") or "zero_hooks_rewritten"
+                    )
+            else:
+                fallback_ok = True
+                fallback_reason = "explicit_python_fallback"
             record_native_invocation(
                 self.repo_root,
                 target=target,
                 phase="activate",
                 used_native=False,
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                fallback_reason="explicit_python_fallback",
+                fallback_reason=fallback_reason,
                 ledger_path=self.ledger_path,
             )
             return {
-                "ok": rewrite_dict is not None,
+                "ok": fallback_ok,
                 "activated": False,
                 "mode": "python_fallback",
                 "fallback_used": True,
-                "reason": "explicit_python_fallback" if rewrite_dict is not None else "hooks_json_missing",
+                "reason": fallback_reason,
                 "target": target,
                 "binary_path": None,
                 "binary_sha256": None,
@@ -513,80 +527,131 @@ class NativeCutoverManager:
         checks["mode"] = {"ok": True, "mode": mode}
 
         breaker_allowed = self.breaker.allow_native(target)
-        breaker_state = self.breaker.get_state(target)
-        probe_acquired = bool(breaker_allowed and breaker_state.state == CircuitState.HALF_OPEN)
-        checks["circuit_breaker"] = {
-            "ok": breaker_allowed,
-            "state": breaker_state.state.value,
-            "failure_count": breaker_state.failure_count,
-            "last_failure_reason": breaker_state.last_failure_reason,
-            "probe_acquired": probe_acquired,
-        }
-        if not breaker_allowed:
-            return self._fail_closed_activate(
-                hooks_json_path=hooks_json_path,
-                fallback_mode=fallback_mode,
-                reason=f"circuit_breaker_{breaker_state.state.value.lower()}",
-                target=target,
-                binary_path=None,
-                binary_sha256="",
-                checks=checks,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                python_exe=python_exe,
-                backup_path=backup_path,
-                template_path=template_path,
-            )
-
-        # Resolve and SHA-256 verify binary
-        hooks_exe: Path | None = None
-        actual_sha256 = ""
-        if binaries is not None and target in binaries:
-            candidate = Path(binaries[target])
-            if not candidate.is_file():
-                checks["binary_verification"] = {
-                    "ok": False,
-                    "tampered": False,
-                    "reason": "binary_absent",
-                    "binary_path": str(candidate),
-                }
+        probe_acquired = False
+        probe_completed = False
+        try:
+            breaker_state = self.breaker.get_state(target)
+            probe_acquired = bool(breaker_allowed and breaker_state.state == CircuitState.HALF_OPEN)
+            checks["circuit_breaker"] = {
+                "ok": breaker_allowed,
+                "state": breaker_state.state.value,
+                "failure_count": breaker_state.failure_count,
+                "last_failure_reason": breaker_state.last_failure_reason,
+                "probe_acquired": probe_acquired,
+            }
+            if not breaker_allowed:
                 return self._fail_closed_activate(
                     hooks_json_path=hooks_json_path,
                     fallback_mode=fallback_mode,
-                    reason="binary_absent",
+                    reason=f"circuit_breaker_{breaker_state.state.value.lower()}",
                     target=target,
-                    binary_path=str(candidate),
+                    binary_path=None,
                     binary_sha256="",
                     checks=checks,
                     elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                     python_exe=python_exe,
                     backup_path=backup_path,
                     template_path=template_path,
-                    probe_acquired=probe_acquired,
                 )
 
-            sibling_sums = candidate.parent / SHA256SUMS_FILENAME
-            sibling_manifest = candidate.parent / MANIFEST_FILENAME
-            exp_hash = (
-                str(expected_binary_hashes[target]).strip().lower()
-                if expected_binary_hashes and target in expected_binary_hashes
-                else None
-            )
-            if sibling_sums.is_file() or sibling_manifest.is_file() or exp_hash is not None:
-                vr = verify_binary_sha256(
-                    candidate,
-                    expected_sha256=exp_hash,
-                    sha256sums_path=sibling_sums if sibling_sums.is_file() else None,
-                    manifest_path=sibling_manifest if sibling_manifest.is_file() else None,
-                    target=target,
+            # Resolve and SHA-256 verify binary (unified-first, fail-closed on tamper)
+            hooks_exe: Path | None = None
+            actual_sha256 = ""
+            resolved_target = target
+            resolved_bin_key: str | None = None
+            if binaries is not None:
+                if target in binaries:
+                    resolved_bin_key = target
+                elif UNIFIED_BINARY_TARGET in binaries:
+                    resolved_bin_key = UNIFIED_BINARY_TARGET
+
+            if binaries is not None and resolved_bin_key is not None:
+                resolved_target = resolved_bin_key
+                candidate = Path(binaries[resolved_bin_key])
+                if not candidate.is_file():
+                    checks["binary_verification"] = {
+                        "ok": False,
+                        "tampered": False,
+                        "reason": "binary_absent",
+                        "binary_path": str(candidate),
+                    }
+                    result = self._fail_closed_activate(
+                        hooks_json_path=hooks_json_path,
+                        fallback_mode=fallback_mode,
+                        reason="binary_absent",
+                        target=target,
+                        binary_path=str(candidate),
+                        binary_sha256="",
+                        checks=checks,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        python_exe=python_exe,
+                        backup_path=backup_path,
+                        template_path=template_path,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return result
+
+                sibling_sums = candidate.parent / SHA256SUMS_FILENAME
+                sibling_manifest = candidate.parent / MANIFEST_FILENAME
+                exp_hash: str | None = None
+                if expected_binary_hashes:
+                    if target in expected_binary_hashes:
+                        exp_hash = str(expected_binary_hashes[target]).strip().lower()
+                    elif resolved_bin_key in expected_binary_hashes:
+                        exp_hash = str(expected_binary_hashes[resolved_bin_key]).strip().lower()
+                if sibling_sums.is_file() or sibling_manifest.is_file() or exp_hash is not None:
+                    vr = verify_binary_sha256(
+                        candidate,
+                        expected_sha256=exp_hash,
+                        sha256sums_path=sibling_sums if sibling_sums.is_file() else None,
+                        manifest_path=sibling_manifest if sibling_manifest.is_file() else None,
+                        target=resolved_bin_key,
+                    )
+                    checks["binary_verification"] = vr.to_dict()
+                    if not vr.verified:
+                        result = self._fail_closed_activate(
+                            hooks_json_path=hooks_json_path,
+                            fallback_mode=fallback_mode,
+                            reason=f"binary_verification_failed:{vr.reason}",
+                            target=target,
+                            binary_path=str(candidate),
+                            binary_sha256=vr.actual_sha256 or "",
+                            checks=checks,
+                            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                            python_exe=python_exe,
+                            backup_path=backup_path,
+                            template_path=template_path,
+                            trip_breaker=vr.tampered,
+                            probe_acquired=probe_acquired,
+                        )
+                        probe_completed = True
+                        return result
+                    actual_sha256 = vr.actual_sha256 or ""
+                else:
+                    actual_sha256 = sha256_file(candidate)
+                    checks["binary_verification"] = {
+                        "verified": True,
+                        "tampered": False,
+                        "target": resolved_bin_key,
+                        "binary_path": str(candidate),
+                        "actual_sha256": actual_sha256,
+                        "reason": "computed_for_verdict_check",
+                    }
+                hooks_exe = candidate
+            else:
+                resolved_path, vr, resolved_target = self._resolve_preferred_binary(
+                    target,
+                    version=version,
                 )
                 checks["binary_verification"] = vr.to_dict()
-                if not vr.verified:
-                    return self._fail_closed_activate(
+                if resolved_path is None or not vr.verified:
+                    result = self._fail_closed_activate(
                         hooks_json_path=hooks_json_path,
                         fallback_mode=fallback_mode,
                         reason=f"binary_verification_failed:{vr.reason}",
                         target=target,
-                        binary_path=str(candidate),
+                        binary_path=vr.binary_path,
                         binary_sha256=vr.actual_sha256 or "",
                         checks=checks,
                         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
@@ -596,50 +661,22 @@ class NativeCutoverManager:
                         trip_breaker=vr.tampered,
                         probe_acquired=probe_acquired,
                     )
+                    probe_completed = True
+                    return result
                 actual_sha256 = vr.actual_sha256 or ""
-            else:
-                actual_sha256 = sha256_file(candidate)
-                checks["binary_verification"] = {
-                    "verified": True,
-                    "tampered": False,
-                    "target": target,
-                    "binary_path": str(candidate),
-                    "actual_sha256": actual_sha256,
-                    "reason": "computed_for_verdict_check",
-                }
-            hooks_exe = candidate
-        else:
-            resolved_path, vr = self.installer.resolve_verified_binary(
-                target,
-                version=version,
-            )
-            checks["binary_verification"] = vr.to_dict()
-            if resolved_path is None or not vr.verified:
-                return self._fail_closed_activate(
-                    hooks_json_path=hooks_json_path,
-                    fallback_mode=fallback_mode,
-                    reason=f"binary_verification_failed:{vr.reason}",
-                    target=target,
-                    binary_path=vr.binary_path,
-                    binary_sha256=vr.actual_sha256 or "",
-                    checks=checks,
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                    python_exe=python_exe,
-                    backup_path=backup_path,
-                    template_path=template_path,
-                    trip_breaker=vr.tampered,
-                    probe_acquired=probe_acquired,
-                )
-            actual_sha256 = vr.actual_sha256 or ""
-            if expected_binary_hashes and target in expected_binary_hashes:
-                exp_hash = str(expected_binary_hashes[target]).strip().lower()
-                if not hmac.compare_digest(actual_sha256.lower(), exp_hash):
+                exp_hash = None
+                if expected_binary_hashes:
+                    if target in expected_binary_hashes:
+                        exp_hash = str(expected_binary_hashes[target]).strip().lower()
+                    elif resolved_target in expected_binary_hashes:
+                        exp_hash = str(expected_binary_hashes[resolved_target]).strip().lower()
+                if exp_hash is not None and not hmac.compare_digest(actual_sha256.lower(), exp_hash):
                     checks["expected_hash_match"] = {
                         "ok": False,
                         "expected": exp_hash,
                         "actual": actual_sha256,
                     }
-                    return self._fail_closed_activate(
+                    result = self._fail_closed_activate(
                         hooks_json_path=hooks_json_path,
                         fallback_mode=fallback_mode,
                         reason="expected_binary_hash_mismatch",
@@ -654,86 +691,23 @@ class NativeCutoverManager:
                         trip_breaker=True,
                         probe_acquired=probe_acquired,
                     )
-            hooks_exe = resolved_path
+                    probe_completed = True
+                    return result
+                hooks_exe = resolved_path
 
-        # Host ABI preflight
-        abi_res = check_host_abi_preflight(hooks_exe)
-        checks["abi_preflight"] = abi_res.to_dict()
-        if not abi_res.ok:
-            return self._fail_closed_activate(
-                hooks_json_path=hooks_json_path,
-                fallback_mode=fallback_mode,
-                reason=f"abi_preflight_failed:{abi_res.reason}",
-                target=target,
-                binary_path=str(hooks_exe),
-                binary_sha256=actual_sha256,
-                checks=checks,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                python_exe=python_exe,
-                backup_path=backup_path,
-                template_path=template_path,
-                probe_acquired=probe_acquired,
-            )
-
-        # Oracle verdict check
-        if verdict_summary is not None:
-            hash_ok = True
-            hash_reason = "ok"
-            if target not in verdict_summary.binary_hashes:
-                hash_ok = False
-                hash_reason = f"verdict_binary_hash_missing:{target}"
-            else:
-                verdict_hash = str(verdict_summary.binary_hashes[target]).strip().lower()
-                if not hmac.compare_digest(verdict_hash, actual_sha256.lower()):
-                    hash_ok = False
-                    hash_reason = f"verdict_binary_hash_mismatch:{target}"
-            report_ok, report_reason = self._validate_target_oracle_report(
-                target,
-                verdict_summary.targets,
-                actual_sha256,
-            )
-            checks["oracle_verdict"] = {
-                "ok": bool(verdict_summary.promoted and hash_ok and report_ok),
-                "promoted": bool(verdict_summary.promoted),
-                "receipt_sha256": verdict_summary.receipt_sha256,
-                "reasons": list(verdict_summary.reasons),
-                "hash_match": hash_ok,
-                "report_ok": report_ok,
-                "reason": (
-                    "ok"
-                    if (verdict_summary.promoted and hash_ok and report_ok)
-                    else (
-                        hash_reason
-                        if not hash_ok
-                        else (
-                            report_reason
-                            if not report_ok
-                            else "oracle_verdict_rejected"
-                        )
-                    )
-                ),
+            checks["binary_resolution"] = {
+                "resolved_target": resolved_target,
+                "binary_path": str(hooks_exe),
             }
-            if not hash_ok:
-                return self._fail_closed_activate(
+
+            # Host ABI preflight
+            abi_res = check_host_abi_preflight(hooks_exe)
+            checks["abi_preflight"] = abi_res.to_dict()
+            if not abi_res.ok:
+                result = self._fail_closed_activate(
                     hooks_json_path=hooks_json_path,
                     fallback_mode=fallback_mode,
-                    reason=hash_reason,
-                    target=target,
-                    binary_path=str(hooks_exe),
-                    binary_sha256=actual_sha256,
-                    checks=checks,
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                    python_exe=python_exe,
-                    backup_path=backup_path,
-                    template_path=template_path,
-                    trip_breaker=True,
-                    probe_acquired=probe_acquired,
-                )
-            if not verdict_summary.promoted:
-                return self._fail_closed_activate(
-                    hooks_json_path=hooks_json_path,
-                    fallback_mode=fallback_mode,
-                    reason="oracle_verdict_not_promoted",
+                    reason=f"abi_preflight_failed:{abi_res.reason}",
                     target=target,
                     binary_path=str(hooks_exe),
                     binary_sha256=actual_sha256,
@@ -744,184 +718,286 @@ class NativeCutoverManager:
                     template_path=template_path,
                     probe_acquired=probe_acquired,
                 )
-            if not report_ok:
-                trip = "hash_mismatch" in report_reason or "hash_missing" in report_reason
-                return self._fail_closed_activate(
-                    hooks_json_path=hooks_json_path,
-                    fallback_mode=fallback_mode,
-                    reason=report_reason,
-                    target=target,
-                    binary_path=str(hooks_exe),
-                    binary_sha256=actual_sha256,
-                    checks=checks,
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                    python_exe=python_exe,
-                    backup_path=backup_path,
-                    template_path=template_path,
-                    trip_breaker=trip,
-                    probe_acquired=probe_acquired,
-                )
-        else:
-            rpath = Path(receipt_path) if receipt_path is not None else self.verdict_path
-            exp_map = dict(expected_binary_hashes) if expected_binary_hashes else {}
-            if target not in exp_map and actual_sha256:
-                exp_map[target] = actual_sha256
-            receipt_check = self.gate.load_and_verify_verdict_receipt(
-                rpath,
-                expected_binary_hashes=exp_map or None,
-                signing_key=signing_key,
-            )
-            summary_obj = receipt_check.get("summary")
-            targets_map = (
-                summary_obj.get("targets")
-                if isinstance(summary_obj, Mapping)
-                else None
-            )
-            report_ok = False
-            report_reason = str(receipt_check.get("reason", ""))
-            if receipt_check.get("ok") and receipt_check.get("promoted"):
+                probe_completed = True
+                return result
+
+            # Oracle verdict check
+            if verdict_summary is not None:
+                hash_ok = True
+                hash_reason = "ok"
+                verdict_hash_raw = verdict_summary.binary_hashes.get(target)
+                if verdict_hash_raw is None and resolved_target == UNIFIED_BINARY_TARGET:
+                    verdict_hash_raw = verdict_summary.binary_hashes.get(UNIFIED_BINARY_TARGET)
+                if verdict_hash_raw is None:
+                    hash_ok = False
+                    hash_reason = f"verdict_binary_hash_missing:{target}"
+                else:
+                    verdict_hash = str(verdict_hash_raw).strip().lower()
+                    if not hmac.compare_digest(verdict_hash, actual_sha256.lower()):
+                        hash_ok = False
+                        hash_reason = f"verdict_binary_hash_mismatch:{target}"
                 report_ok, report_reason = self._validate_target_oracle_report(
                     target,
-                    targets_map if isinstance(targets_map, Mapping) else None,
+                    verdict_summary.targets,
                     actual_sha256,
+                    resolved_target=resolved_target,
                 )
-            checks["oracle_verdict"] = {
-                "ok": bool(
-                    receipt_check.get("ok")
-                    and receipt_check.get("promoted")
-                    and report_ok
-                ),
-                "receipt_ok": bool(receipt_check.get("ok")),
-                "promoted": bool(receipt_check.get("promoted")),
-                "report_ok": report_ok,
-                "receipt_sha256": receipt_check.get("receipt_sha256", ""),
-                "reason": report_reason,
-                "receipt_path": str(rpath),
+                checks["oracle_verdict"] = {
+                    "ok": bool(verdict_summary.promoted and hash_ok and report_ok),
+                    "promoted": bool(verdict_summary.promoted),
+                    "receipt_sha256": verdict_summary.receipt_sha256,
+                    "reasons": list(verdict_summary.reasons),
+                    "hash_match": hash_ok,
+                    "report_ok": report_ok,
+                    "reason": (
+                        "ok"
+                        if (verdict_summary.promoted and hash_ok and report_ok)
+                        else (
+                            hash_reason
+                            if not hash_ok
+                            else (
+                                report_reason
+                                if not report_ok
+                                else "oracle_verdict_rejected"
+                            )
+                        )
+                    ),
+                }
+                if not hash_ok:
+                    result = self._fail_closed_activate(
+                        hooks_json_path=hooks_json_path,
+                        fallback_mode=fallback_mode,
+                        reason=hash_reason,
+                        target=target,
+                        binary_path=str(hooks_exe),
+                        binary_sha256=actual_sha256,
+                        checks=checks,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        python_exe=python_exe,
+                        backup_path=backup_path,
+                        template_path=template_path,
+                        trip_breaker=True,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return result
+                if not verdict_summary.promoted:
+                    result = self._fail_closed_activate(
+                        hooks_json_path=hooks_json_path,
+                        fallback_mode=fallback_mode,
+                        reason="oracle_verdict_not_promoted",
+                        target=target,
+                        binary_path=str(hooks_exe),
+                        binary_sha256=actual_sha256,
+                        checks=checks,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        python_exe=python_exe,
+                        backup_path=backup_path,
+                        template_path=template_path,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return result
+                if not report_ok:
+                    trip = "hash_mismatch" in report_reason or "hash_missing" in report_reason
+                    result = self._fail_closed_activate(
+                        hooks_json_path=hooks_json_path,
+                        fallback_mode=fallback_mode,
+                        reason=report_reason,
+                        target=target,
+                        binary_path=str(hooks_exe),
+                        binary_sha256=actual_sha256,
+                        checks=checks,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        python_exe=python_exe,
+                        backup_path=backup_path,
+                        template_path=template_path,
+                        trip_breaker=trip,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return result
+            else:
+                rpath = Path(receipt_path) if receipt_path is not None else self.verdict_path
+                exp_map = dict(expected_binary_hashes) if expected_binary_hashes else {}
+                if target not in exp_map and actual_sha256:
+                    exp_map[target] = actual_sha256
+                receipt_check = self.gate.load_and_verify_verdict_receipt(
+                    rpath,
+                    expected_binary_hashes=exp_map or None,
+                    signing_key=signing_key,
+                )
+                summary_obj = receipt_check.get("summary")
+                targets_map = (
+                    summary_obj.get("targets")
+                    if isinstance(summary_obj, Mapping)
+                    else None
+                )
+                report_ok = False
+                report_reason = str(receipt_check.get("reason", ""))
+                if receipt_check.get("ok") and receipt_check.get("promoted"):
+                    report_ok, report_reason = self._validate_target_oracle_report(
+                        target,
+                        targets_map if isinstance(targets_map, Mapping) else None,
+                        actual_sha256,
+                        resolved_target=resolved_target,
+                    )
+                checks["oracle_verdict"] = {
+                    "ok": bool(
+                        receipt_check.get("ok")
+                        and receipt_check.get("promoted")
+                        and report_ok
+                    ),
+                    "receipt_ok": bool(receipt_check.get("ok")),
+                    "promoted": bool(receipt_check.get("promoted")),
+                    "report_ok": report_ok,
+                    "receipt_sha256": receipt_check.get("receipt_sha256", ""),
+                    "reason": report_reason,
+                    "receipt_path": str(rpath),
+                }
+                if not receipt_check.get("ok"):
+                    trip = "hash_mismatch" in str(receipt_check.get("reason", ""))
+                    result = self._fail_closed_activate(
+                        hooks_json_path=hooks_json_path,
+                        fallback_mode=fallback_mode,
+                        reason=f"verdict_receipt_invalid:{receipt_check.get('reason')}",
+                        target=target,
+                        binary_path=str(hooks_exe),
+                        binary_sha256=actual_sha256,
+                        checks=checks,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        python_exe=python_exe,
+                        backup_path=backup_path,
+                        template_path=template_path,
+                        trip_breaker=trip,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return result
+                if not receipt_check.get("promoted"):
+                    result = self._fail_closed_activate(
+                        hooks_json_path=hooks_json_path,
+                        fallback_mode=fallback_mode,
+                        reason="oracle_verdict_not_promoted",
+                        target=target,
+                        binary_path=str(hooks_exe),
+                        binary_sha256=actual_sha256,
+                        checks=checks,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        python_exe=python_exe,
+                        backup_path=backup_path,
+                        template_path=template_path,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return result
+                if not report_ok:
+                    trip = "hash_mismatch" in report_reason or "hash_missing" in report_reason
+                    result = self._fail_closed_activate(
+                        hooks_json_path=hooks_json_path,
+                        fallback_mode=fallback_mode,
+                        reason=report_reason,
+                        target=target,
+                        binary_path=str(hooks_exe),
+                        binary_sha256=actual_sha256,
+                        checks=checks,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        python_exe=python_exe,
+                        backup_path=backup_path,
+                        template_path=template_path,
+                        trip_breaker=trip,
+                        probe_acquired=probe_acquired,
+                    )
+                    probe_completed = True
+                    return result
+
+            # All fail-closed gates passed -> rewrite hooks.json and log config activation
+            rewrite_dict = self._rewrite_safe(
+                hooks_json_path,
+                mode=mode,
+                native_hooks_exe=hooks_exe,
+                expected_sha256=actual_sha256 if mode == "native_shim" else None,
+                breaker_path=self.breaker_path if mode == "native_shim" else None,
+                python_exe=python_exe,
+                backup_path=backup_path,
+                template_path=template_path,
+            )
+            if rewrite_dict is None:
+                result = self._fail_closed_activate(
+                    hooks_json_path=hooks_json_path,
+                    fallback_mode=fallback_mode,
+                    reason="hooks_json_missing",
+                    target=target,
+                    binary_path=str(hooks_exe),
+                    binary_sha256=actual_sha256,
+                    checks=checks,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    python_exe=python_exe,
+                    backup_path=backup_path,
+                    template_path=template_path,
+                    probe_acquired=probe_acquired,
+                )
+                probe_completed = True
+                return result
+            if (
+                rewrite_dict.get("ok") is False
+                or int(rewrite_dict.get("commands_rewritten", 0)) == 0
+            ):
+                fail_reason = (
+                    "zero_hooks_rewritten"
+                    if int(rewrite_dict.get("commands_rewritten", 0)) == 0
+                    else str(rewrite_dict.get("reason") or "hooks_rewrite_failed")
+                )
+                result = self._fail_closed_activate(
+                    hooks_json_path=hooks_json_path,
+                    fallback_mode=fallback_mode,
+                    reason=fail_reason,
+                    target=target,
+                    binary_path=str(hooks_exe),
+                    binary_sha256=actual_sha256,
+                    checks=checks,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    python_exe=python_exe,
+                    backup_path=backup_path,
+                    template_path=template_path,
+                    probe_acquired=probe_acquired,
+                )
+                probe_completed = True
+                return result
+
+            self.breaker.record_success(target)
+            probe_completed = True
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            record_native_invocation(
+                self.repo_root,
+                target=target,
+                phase="activate",
+                used_native=False,
+                elapsed_ms=elapsed_ms,
+                binary_sha256=actual_sha256,
+                fallback_reason="config_rewrite_not_native_exec",
+                ledger_path=self.ledger_path,
+            )
+            return {
+                "ok": True,
+                "activated": True,
+                "mode": mode,
+                "fallback_used": False,
+                "reason": "activated",
+                "target": target,
+                "binary_path": str(hooks_exe),
+                "binary_sha256": actual_sha256,
+                "rewrite": rewrite_dict,
+                "checks": checks,
             }
-            if not receipt_check.get("ok"):
-                trip = "hash_mismatch" in str(receipt_check.get("reason", ""))
-                return self._fail_closed_activate(
-                    hooks_json_path=hooks_json_path,
-                    fallback_mode=fallback_mode,
-                    reason=f"verdict_receipt_invalid:{receipt_check.get('reason')}",
-                    target=target,
-                    binary_path=str(hooks_exe),
-                    binary_sha256=actual_sha256,
-                    checks=checks,
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                    python_exe=python_exe,
-                    backup_path=backup_path,
-                    template_path=template_path,
-                    trip_breaker=trip,
-                    probe_acquired=probe_acquired,
-                )
-            if not receipt_check.get("promoted"):
-                return self._fail_closed_activate(
-                    hooks_json_path=hooks_json_path,
-                    fallback_mode=fallback_mode,
-                    reason="oracle_verdict_not_promoted",
-                    target=target,
-                    binary_path=str(hooks_exe),
-                    binary_sha256=actual_sha256,
-                    checks=checks,
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                    python_exe=python_exe,
-                    backup_path=backup_path,
-                    template_path=template_path,
-                    probe_acquired=probe_acquired,
-                )
-            if not report_ok:
-                trip = "hash_mismatch" in report_reason or "hash_missing" in report_reason
-                return self._fail_closed_activate(
-                    hooks_json_path=hooks_json_path,
-                    fallback_mode=fallback_mode,
-                    reason=report_reason,
-                    target=target,
-                    binary_path=str(hooks_exe),
-                    binary_sha256=actual_sha256,
-                    checks=checks,
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                    python_exe=python_exe,
-                    backup_path=backup_path,
-                    template_path=template_path,
-                    trip_breaker=trip,
-                    probe_acquired=probe_acquired,
-                )
-
-        # All fail-closed gates passed -> rewrite hooks.json and log config activation
-        rewrite_dict = self._rewrite_safe(
-            hooks_json_path,
-            mode=mode,
-            native_hooks_exe=hooks_exe,
-            expected_sha256=actual_sha256 if mode == "native_shim" else None,
-            breaker_path=self.breaker_path if mode == "native_shim" else None,
-            python_exe=python_exe,
-            backup_path=backup_path,
-            template_path=template_path,
-        )
-        if rewrite_dict is None:
-            return self._fail_closed_activate(
-                hooks_json_path=hooks_json_path,
-                fallback_mode=fallback_mode,
-                reason="hooks_json_missing",
-                target=target,
-                binary_path=str(hooks_exe),
-                binary_sha256=actual_sha256,
-                checks=checks,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                python_exe=python_exe,
-                backup_path=backup_path,
-                template_path=template_path,
-                probe_acquired=probe_acquired,
-            )
-        if (
-            rewrite_dict.get("ok") is False
-            or int(rewrite_dict.get("commands_rewritten", 0)) == 0
-        ):
-            fail_reason = (
-                "zero_hooks_rewritten"
-                if int(rewrite_dict.get("commands_rewritten", 0)) == 0
-                else str(rewrite_dict.get("reason") or "hooks_rewrite_failed")
-            )
-            return self._fail_closed_activate(
-                hooks_json_path=hooks_json_path,
-                fallback_mode=fallback_mode,
-                reason=fail_reason,
-                target=target,
-                binary_path=str(hooks_exe),
-                binary_sha256=actual_sha256,
-                checks=checks,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                python_exe=python_exe,
-                backup_path=backup_path,
-                template_path=template_path,
-                probe_acquired=probe_acquired,
-            )
-
-        self.breaker.record_success(target)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        record_native_invocation(
-            self.repo_root,
-            target=target,
-            phase="activate",
-            used_native=False,
-            elapsed_ms=elapsed_ms,
-            binary_sha256=actual_sha256,
-            fallback_reason="config_rewrite_not_native_exec",
-            ledger_path=self.ledger_path,
-        )
-        return {
-            "ok": True,
-            "activated": True,
-            "mode": mode,
-            "fallback_used": False,
-            "reason": "activated",
-            "target": target,
-            "binary_path": str(hooks_exe),
-            "binary_sha256": actual_sha256,
-            "rewrite": rewrite_dict,
-            "checks": checks,
-        }
+        finally:
+            if (probe_acquired or breaker_allowed) and not probe_completed:
+                try:
+                    st = self.breaker.get_state(target)
+                    if st.state == CircuitState.HALF_OPEN and st.probe_in_flight:
+                        self.breaker.record_failure(target, "exception:incomplete_probe")
+                except Exception:
+                    pass
 
     def rollback_to_python(
         self,
@@ -1000,16 +1076,39 @@ class NativeCutoverManager:
         installed_info: dict[str, Any] = {
             "version": selected_version,
             "verified": False,
+            "binary_mode": "none",
+            "unified": None,
             "targets": {},
         }
         if selected_version is not None and not platform_name.startswith("unsupported:"):
+            _unified_path, unified_vr = self.installer.resolve_verified_binary(
+                UNIFIED_BINARY_TARGET,
+                version=selected_version,
+            )
+            unified_verified = bool(unified_vr.verified)
+            if unified_vr.reason != "binary_absent":
+                installed_info["unified"] = unified_vr.to_dict()
+
             checks = self.installer.verify_installed(
                 selected_version,
                 platform_name=platform_name,
                 targets=NATIVE_TARGETS,
             )
             installed_info["targets"] = {k: v.to_dict() for k, v in checks.items()}
-            installed_info["verified"] = bool(checks) and all(v.verified for v in checks.values())
+            legacy_verified = bool(checks) and all(v.verified for v in checks.values())
+
+            if unified_vr.tampered:
+                installed_info["verified"] = False
+                installed_info["binary_mode"] = "unified"
+            elif unified_verified:
+                installed_info["verified"] = True
+                installed_info["binary_mode"] = "unified"
+            elif legacy_verified:
+                installed_info["verified"] = True
+                installed_info["binary_mode"] = "legacy"
+            else:
+                installed_info["verified"] = False
+                installed_info["binary_mode"] = "none"
 
         verdict_info: dict[str, Any] | None = None
         if self.verdict_path.is_file():

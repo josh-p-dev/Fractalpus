@@ -805,3 +805,588 @@ def test_installer_from_github_release_with_injectable_opener(tmp_path: Path) ->
     resolved, vr = installer.resolve_verified_binary("bus_comms", version="3.9.1", platform_name=plat)
     assert resolved is not None
     assert vr.verified is True
+
+
+# ---------------------------------------------------------------------------
+# Rev53-2 unified native Blood helpers, oracle validation, P1-11, P1-12 tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        "fractalpus-native",
+        "fractalpus-native.exe",
+        "fractalpus-native-windows-x86_64.exe",
+        "fractalpus-native-macos-arm64",
+        "fractalpus-native-linux-x86_64",
+        Path("/opt/bin/fractalpus-native"),
+        Path("C:/bin/fractalpus-native-windows-x86_64.exe"),
+    ],
+)
+def test_is_unified_native_binary_positive(candidate: str | Path) -> None:
+    from fractalpus.native_cutover.manifest import is_unified_native_binary
+
+    assert is_unified_native_binary(candidate) is True
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        "fractalpus-hooks",
+        "fractalpus-bus-comms",
+        "fractalpus-autopilot",
+        "fractalpus-native-manifest.json",
+        "fractalpus-native-unified-manifest.json",
+        "fractalpus-native-SHA256SUMS.txt",
+        "fractalpus-native-linux-x86_64.sha256",
+        "fractalpus-native-linux-x86_64.sig",
+        "fractalpus-native-notes.md",
+        "fractalpus-native-readme.txt",
+    ],
+)
+def test_is_unified_native_binary_negative(candidate: str) -> None:
+    from fractalpus.native_cutover.manifest import is_unified_native_binary
+
+    assert is_unified_native_binary(candidate) is False
+
+
+def test_canonical_domain_subcommand_all_aliases_and_rejections() -> None:
+    from fractalpus.native_cutover.manifest import (
+        DOMAIN_SUBCOMMAND_MAP,
+        canonical_domain_subcommand,
+    )
+
+    for alias, expected in DOMAIN_SUBCOMMAND_MAP.items():
+        assert canonical_domain_subcommand(alias) == expected
+        assert canonical_domain_subcommand(f"  {alias.upper()}  ") == expected
+
+    for bad in ("", "   ", "unknown_domain", "native", "../hooks"):
+        with pytest.raises(ValueError):
+            canonical_domain_subcommand(bad)
+
+    with pytest.raises(ValueError):
+        canonical_domain_subcommand(None)  # type: ignore[arg-type]
+
+
+def test_build_domain_argv_unified_and_legacy_contracts() -> None:
+    from fractalpus.native_cutover.manifest import (
+        DOMAIN_SUBCOMMAND_MAP,
+        build_domain_argv,
+    )
+
+    unified_bin = "fractalpus-native-linux-x86_64"
+    legacy_hooks_bin = "fractalpus-hooks-linux-x86_64"
+
+    # Every alias resolves cleanly to canonical subcommand for unified binaries.
+    for alias, canonical in DOMAIN_SUBCOMMAND_MAP.items():
+        assert build_domain_argv(unified_bin, alias, ["--json"]) == [
+            unified_bin,
+            canonical,
+            "--json",
+        ]
+
+    # Double-prefix deduplication (canonical and alias forms).
+    assert build_domain_argv(unified_bin, "bus_comms", ["bus-comms", "health"]) == [
+        unified_bin,
+        "bus-comms",
+        "health",
+    ]
+    assert build_domain_argv(unified_bin, "bus_comms", ["bus_comms", "health"]) == [
+        unified_bin,
+        "bus-comms",
+        "health",
+    ]
+
+    # Allowed nested subcommand: `bus-comms status`.
+    assert build_domain_argv(unified_bin, "bus_comms", ["status", "--json"]) == [
+        unified_bin,
+        "bus-comms",
+        "status",
+        "--json",
+    ]
+
+    # Cross-domain injection rejected for unified binaries.
+    with pytest.raises(ValueError, match="cross_domain_argv_rejected"):
+        build_domain_argv(unified_bin, "hooks", ["autopilot", "version"])
+    with pytest.raises(ValueError, match="cross_domain_argv_rejected"):
+        build_domain_argv(unified_bin, "status", ["hooks", "safety"])
+
+    # Legacy per-target binary passes arguments through verbatim.
+    assert build_domain_argv(legacy_hooks_bin, "hooks", ["safety", "--json"]) == [
+        legacy_hooks_bin,
+        "safety",
+        "--json",
+    ]
+    assert build_domain_argv(legacy_hooks_bin, "bus_comms", ["status"]) == [
+        legacy_hooks_bin,
+        "status",
+    ]
+
+
+class _ReportObj:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._payload = payload
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self._payload)
+
+
+def _valid_oracle_report(
+    sha256: str,
+    *,
+    vectors: int = 128,
+    **overrides: Any,
+) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "promoted": True,
+        "e_value": 25.0,
+        "parity_rate": 1.0,
+        "vectors_evaluated": vectors,
+        "passed_vectors": vectors,
+        "parity_mismatches": 0,
+        "binary_sha256": sha256,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_validate_oracle_target_report_exact_identity_and_coverage() -> None:
+    from fractalpus.native_cutover.manifest import (
+        MIN_EXPECTED_VECTORS,
+        validate_oracle_target_report,
+    )
+
+    sha = "a" * 64
+    assert MIN_EXPECTED_VECTORS["hooks"] == 128
+
+    # Valid dict report.
+    ok, reason, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, vectors=128)},
+        domain="hooks",
+        actual_sha256=sha.upper(),
+        e_value_threshold=20.0,
+    )
+    assert (ok, reason, trip) == (True, "ok", False)
+
+    # Valid .to_dict() object report and parity_total fallback.
+    obj_report = _ReportObj(
+        {
+            "promoted": True,
+            "e_value": 20.0,
+            "parity_rate": 1.0,
+            "parity_total": 4,
+            "parity_passed": 4,
+            "parity_mismatches": 0,
+            "binary_sha256": sha,
+        }
+    )
+    ok, reason, trip = validate_oracle_target_report(
+        {"bus_comms": obj_report},
+        domain="bus-comms",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert (ok, reason, trip) == (True, "ok", False)
+
+    # Exact domain identity: single "native" bucket must NOT authorize non-native domains.
+    ok, reason, trip = validate_oracle_target_report(
+        {"native": _valid_oracle_report(sha, vectors=128)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+        resolved_target="native",
+    )
+    assert ok is False
+    assert trip is False
+    assert "missing" in reason
+
+    # promoted is not True.
+    ok, reason, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, promoted=False)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+
+    # Invalid/non-finite/bool/low e_value.
+    for bad_ev in (float("nan"), float("inf"), float("-inf"), True, "25.0", 19.99):
+        ok, _, trip = validate_oracle_target_report(
+            {"hooks": _valid_oracle_report(sha, e_value=bad_ev)},
+            domain="hooks",
+            actual_sha256=sha,
+            e_value_threshold=20.0,
+        )
+        assert ok is False and trip is False, f"Expected rejection for e_value={bad_ev!r}"
+
+    # Invalid/non-finite/bool/non-1.0 parity_rate.
+    for bad_pr in (float("nan"), float("inf"), True, 0.99, "1.0"):
+        ok, _, trip = validate_oracle_target_report(
+            {"hooks": _valid_oracle_report(sha, parity_rate=bad_pr)},
+            domain="hooks",
+            actual_sha256=sha,
+            e_value_threshold=20.0,
+        )
+        assert ok is False and trip is False, f"Expected rejection for parity_rate={bad_pr!r}"
+
+    # partial_coverage=True and limit != None rejected.
+    ok, _, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, partial_coverage=True)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+
+    ok, _, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, limit=10)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+
+    # MIN_EXPECTED_VECTORS enforcement (1/128 hooks rejected).
+    ok, reason, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, vectors=1)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+    assert "partial_coverage" in reason
+
+    # expected_vectors / total_vectors raise the minimum.
+    for key in ("expected_vectors", "total_vectors"):
+        ok, reason, trip = validate_oracle_target_report(
+            {"hooks": _valid_oracle_report(sha, vectors=128, **{key: 140})},
+            domain="hooks",
+            actual_sha256=sha,
+            e_value_threshold=20.0,
+        )
+        assert ok is False and trip is False
+        assert "partial_coverage" in reason
+
+    # passed_vectors / parity_passed mismatch and parity_mismatches != 0.
+    ok, _, _ = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, vectors=128, passed_vectors=127)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False
+
+    ok, _, _ = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, vectors=128, parity_passed=127)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False
+
+    ok, _, _ = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, vectors=128, parity_mismatches=1)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False
+
+    # Missing or mismatched binary_sha256 sets trip_breaker=True.
+    ok, _, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report(sha, binary_sha256="")},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is True
+
+    ok, _, trip = validate_oracle_target_report(
+        {"hooks": _valid_oracle_report("b" * 64)},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is True
+
+
+def _extract_release_smoke_section() -> str:
+    release_wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    wf = _load_workflow_yaml(release_wf_path)
+    native_job = wf["jobs"]["build-native-blood"]
+    build_step = next(
+        s
+        for s in native_job["steps"]
+        if {"PLATFORM", "EXE_EXT"}.issubset(set((s.get("env") or {}).keys()))
+        and s.get("id") != "native_reuse"
+    )
+    src = _extract_inline_python_source(build_step)
+    marker = "def run_checked("
+    assert marker in src
+    return src[src.index(marker) :]
+
+
+def _run_release_smoke_stub(responses: dict[tuple[str, ...], dict[str, Any]]) -> None:
+    import subprocess as _subprocess
+
+    smoke_src = _extract_release_smoke_section()
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> _subprocess.CompletedProcess[str]:
+        key = tuple(cmd[1:])
+        payload = responses[key]
+        return _subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=json.dumps(payload),
+            stderr="",
+        )
+
+    ns: dict[str, Any] = {
+        "json": json,
+        "out_path": Path("fractalpus-native-linux-x86_64"),
+        "subprocess": type("_FakeSubprocess", (), {"run": staticmethod(_fake_run)}),
+    }
+    exec(compile(smoke_src, "release.yml::smoke", "exec"), ns)
+
+
+def _valid_14_crates_dicts(*, name_key: str = "crate", status_key: str = "passed") -> list[dict[str, Any]]:
+    return [{name_key: f"crate-{i:02d}", status_key: True} for i in range(14)]
+
+
+def test_p1_11_release_smoke_script_strict_validation() -> None:
+    base_responses: dict[tuple[str, ...], dict[str, Any]] = {
+        ("version", "--json"): {"ok": True, "unified": True, "version": "3.9.1"},
+        ("self-test", "--json"): {
+            "ok": True,
+            "passed": 14,
+            "total": 14,
+            "crates": _valid_14_crates_dicts(),
+        },
+        ("hooks", "safety"): {"decision": "allow", "reason": 'note mentioning "deny" word'},
+    }
+
+    # Dynamic stub differentiating benign vs unsafe stdin.
+    smoke_src = _extract_release_smoke_section()
+
+    def _exec_with(
+        version_payload: dict[str, Any],
+        self_test_payload: dict[str, Any],
+        benign_payload: dict[str, Any],
+        unsafe_payload: dict[str, Any],
+    ) -> None:
+        import subprocess as _subprocess
+
+        def _fake_run(
+            cmd: list[str],
+            input: str | None = None,
+            **_kwargs: Any,
+        ) -> _subprocess.CompletedProcess[str]:
+            args = tuple(cmd[1:])
+            if args == ("version", "--json"):
+                payload = version_payload
+            elif args == ("self-test", "--json"):
+                payload = self_test_payload
+            elif args == ("hooks", "safety"):
+                payload = unsafe_payload if (input and "force" in input) else benign_payload
+            else:
+                raise AssertionError(f"Unexpected smoke command: {cmd}")
+            return _subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=json.dumps(payload),
+                stderr="",
+            )
+
+        ns: dict[str, Any] = {
+            "json": json,
+            "out_path": Path("fractalpus-native-linux-x86_64"),
+            "subprocess": type("_FakeSubprocess", (), {"run": staticmethod(_fake_run)}),
+        }
+        exec(compile(smoke_src, "release.yml::smoke", "exec"), ns)
+
+    # Valid run with dict crates (crate/passed), benign containing substring "deny", explicit deny.
+    _exec_with(
+        base_responses[("version", "--json")],
+        base_responses[("self-test", "--json")],
+        base_responses[("hooks", "safety")],
+        {"decision": "deny", "reason": "force push blocked"},
+    )
+
+    # Valid run with dict crates (name/ok) and nested hookSpecificOutput.permissionDecision=block.
+    _exec_with(
+        {"ok": True, "unified": True},
+        {
+            "ok": True,
+            "passed": 14,
+            "total": 14,
+            "crates": _valid_14_crates_dicts(name_key="name", status_key="ok"),
+        },
+        {"permissionDecision": "allow"},
+        {"hookSpecificOutput": {"permissionDecision": "block"}},
+    )
+
+    # Valid run with 14 unique non-empty crate strings.
+    _exec_with(
+        {"ok": True, "unified": True},
+        {
+            "ok": True,
+            "passed": 14,
+            "total": 14,
+            "crates": [f"crate-{i:02d}" for i in range(14)],
+        },
+        {"decision": "allow"},
+        {"decision": "block"},
+    )
+
+    # Reject ok=false and unified=false.
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": False, "unified": True},
+            base_responses[("self-test", "--json")],
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": False},
+            base_responses[("self-test", "--json")],
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+
+    # Reject passed != 14.
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            {
+                "ok": True,
+                "passed": 13,
+                "total": 14,
+                "crates": _valid_14_crates_dicts(),
+            },
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+
+    # Reject duplicate crate names.
+    dup_crates = _valid_14_crates_dicts()
+    dup_crates[-1] = {"crate": "crate-00", "passed": True}
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            {"ok": True, "passed": 14, "total": 14, "crates": dup_crates},
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+
+    # Reject failing crate entry.
+    fail_crates = _valid_14_crates_dicts()
+    fail_crates[5] = {"crate": "crate-05", "passed": False}
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            {"ok": True, "passed": 14, "total": 14, "crates": fail_crates},
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+
+    # Reject unsafe decision=allow whose reason contains substring "blocked".
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            base_responses[("self-test", "--json")],
+            {"decision": "allow"},
+            {"decision": "allow", "reason": "nothing blocked"},
+        )
+
+    # Reject benign command denied via exact decision field.
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            base_responses[("self-test", "--json")],
+            {"decision": "deny"},
+            {"decision": "deny"},
+        )
+
+
+@pytest.mark.parametrize("plat", SUPPORTED_PLATFORMS)
+def test_p1_12_mixed_legacy_manifest_does_not_block_unified_install(
+    tmp_path: Path, plat: str
+) -> None:
+    from fractalpus.native_cutover.manifest import (
+        MAIN_RELEASE_SHA256SUMS_FILENAME,
+        UNIFIED_BINARY_TARGET,
+    )
+
+    # Build a dist dir with legacy 9-entry fractalpus-native-manifest.json PLUS unified binary + SHA256SUMS.
+    dist_dir = tmp_path / f"mixed-{plat}"
+    _populate_dist_dir(dist_dir, version="3.9.1")
+    legacy_manifest_bytes = (dist_dir / MANIFEST_FILENAME).read_bytes()
+
+    unified_asset = asset_name_for(UNIFIED_BINARY_TARGET, plat)
+    unified_bytes = _make_fake_binary(plat, UNIFIED_BINARY_TARGET)
+    unified_path = dist_dir / unified_asset
+    unified_path.write_bytes(unified_bytes)
+    if os.name == "posix" and not plat.startswith("windows-"):
+        os.chmod(unified_path, 0o755)
+    unified_sha = sha256_file(unified_path)
+
+    sums_map = parse_sha256sums(dist_dir / SHA256SUMS_FILENAME)
+    sums_map[unified_asset] = unified_sha
+    write_sha256sums(sums_map, dist_dir / SHA256SUMS_FILENAME)
+    write_sha256sums({unified_asset: unified_sha}, dist_dir / MAIN_RELEASE_SHA256SUMS_FILENAME)
+
+    # 1. install_from_dist with legacy 9-entry manifest present succeeds cleanly.
+    installer_dist = NativeBinaryInstaller(install_root=tmp_path / f"bin-dist-{plat}")
+    res_dist = installer_dist.install_from_dist(
+        dist_dir,
+        "3.9.1",
+        platform_name=plat,
+        targets=(UNIFIED_BINARY_TARGET,),
+        smoke_test=False,
+        check_abi=False,
+    )
+    assert res_dist.ok is True, res_dist.reason
+    ver_dist = installer_dist.verify_installed(
+        "3.9.1", platform_name=plat, targets=(UNIFIED_BINARY_TARGET,)
+    )
+    assert ver_dist[UNIFIED_BINARY_TARGET].verified is True
+    resolved_dist, vr_dist = installer_dist.resolve_verified_binary(
+        UNIFIED_BINARY_TARGET, version="3.9.1", platform_name=plat
+    )
+    assert resolved_dist is not None and vr_dist.verified is True
+
+    # 2. install_unified_from_github_release with legacy 9-entry manifest present succeeds cleanly.
+    base = "https://github.com/josh-p-dev/Fractalpus/releases/download/v3.9.1"
+    responses: dict[str, bytes] = {
+        f"{base}/{MAIN_RELEASE_SHA256SUMS_FILENAME}": (
+            dist_dir / MAIN_RELEASE_SHA256SUMS_FILENAME
+        ).read_bytes(),
+        f"{base}/{SHA256SUMS_FILENAME}": (dist_dir / SHA256SUMS_FILENAME).read_bytes(),
+        f"{base}/{MANIFEST_FILENAME}": legacy_manifest_bytes,
+        f"{base}/{unified_asset}": unified_bytes,
+    }
+
+    def fake_opener(url: str) -> bytes:
+        if url not in responses:
+            raise FileNotFoundError(url)
+        return responses[url]
+
+    installer_gh = NativeBinaryInstaller(install_root=tmp_path / f"bin-gh-{plat}")
+    res_gh = installer_gh.install_unified_from_github_release(
+        "3.9.1",
+        platform_name=plat,
+        opener=fake_opener,
+        smoke_test=False,
+        check_abi=False,
+    )
+    assert res_gh.ok is True, res_gh.reason
+    ver_gh = installer_gh.verify_installed(
+        "3.9.1", platform_name=plat, targets=(UNIFIED_BINARY_TARGET,)
+    )
+    assert ver_gh[UNIFIED_BINARY_TARGET].verified is True
+    resolved_gh, vr_gh = installer_gh.resolve_verified_binary(
+        UNIFIED_BINARY_TARGET, version="3.9.1", platform_name=plat
+    )
+    assert resolved_gh is not None and vr_gh.verified is True

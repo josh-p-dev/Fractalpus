@@ -1,9 +1,11 @@
 namespace wire_mesh.fwp3_codec
 
 // FractalWire Gen-3 (!FWP3) fail-closed wire codec.
-// Canonical frame format:
-//   Without payload: !FWP3|<OP> @<ENTITY_ID> Δ<DELTA_SEQ>
-//   With payload:    !FWP3|<OP> @<ENTITY_ID> Δ<DELTA_SEQ>|<JSON_PAYLOAD>
+// Header-only references retain !FWP3|<OP> @<ENTITY_ID> Δ<DELTA_SEQ>.
+// The json-v1 dialect shared with Python uses !FWP3|J1:<size>:<adler32>|<body>
+// where body is <OP> @<ENTITY_ID> Δ<DELTA_SEQ>|<JSON_OBJECT>. Both decimal
+// fields cover the exact UTF-8 body, including its header and separators.
+// Legacy unprotected native JSON remains readable.
 // Uses std.SecureMap (keyed SipHash) for duplicate JSON key detection on untrusted input.
 
 @derive(Copy, Eq, Show)
@@ -760,6 +762,37 @@ priv fn validate_json_payload(payload: str) needs { std.sys.Random } fails { Fwp
 // Public FWP3 API
 // ---------------------------------------------------------------------------
 
+// Adler-32 detects accidental corruption. It does not authenticate the sender.
+priv fn json_v1_prefix(body: str) -> str {
+    let size = body.len()
+    let checksum: u64 = loop (i: u64 = 0, a: u64 = 1, b: u64 = 0) {
+        if i == size {
+            break (b << 16) | a
+        }
+        let next_a = (a + body.byte(i).to_u64()) % 65521
+        continue(i + 1, next_a, (b + next_a) % 65521)
+    }
+    "!FWP3|J1:${size}:${checksum}|"
+}
+
+priv fn checked_body_start(raw: str) -> u64 fails { Fwp3Error } {
+    // 9 prefix bytes, up to 20 length digits, colon, 10 checksum digits.
+    let start: u64 = loop (i: u64 = 9) {
+        if i >= raw.len() || i > 40 {
+            fail .MalformedHeader
+        }
+        if raw.byte(i) == 124 {
+            break i + 1
+        }
+        continue(i + 1)
+    }
+    let body: view str = raw[start..]
+    if !raw.starts_with(json_v1_prefix(body.to_owned())) {
+        fail .MalformedHeader
+    }
+    start
+}
+
 pub fn encode_fwp3(frame: Fwp3Frame) -> str needs { std.sys.Random } fails { Fwp3Error } {
     if !is_valid_op(frame.op) {
         fail .InvalidOp
@@ -771,7 +804,11 @@ pub fn encode_fwp3(frame: Fwp3Frame) -> str needs { std.sys.Random } fails { Fwp
         .None => "!FWP3|${frame.op} @${frame.entity_id} Δ${frame.delta_seq}",
         .Some(p) => {
             validate_json_payload(p)?
-            "!FWP3|${frame.op} @${frame.entity_id} Δ${frame.delta_seq}|${p}"
+            if !p.trim().starts_with("{") {
+                fail .InvalidJson
+            }
+            let body = "${frame.op} @${frame.entity_id} Δ${frame.delta_seq}|${p}"
+            "${json_v1_prefix(body)}${body}"
         },
     }
 }
@@ -784,7 +821,8 @@ pub fn decode_fwp3(raw: str) -> Fwp3Frame needs { std.sys.Random } fails { Fwp3E
         fail .ZeroWidthStego
     }
     let n = raw.len()
-    let pos: u64 = 6
+    let protected = raw.starts_with("!FWP3|J1:")
+    let pos: u64 = if protected { checked_body_start(raw)? } else { 6 }
 
     // Parse OP up to first whitespace
     let op_end: u64 = loop (i: u64 = pos) {
@@ -870,6 +908,9 @@ pub fn decode_fwp3(raw: str) -> Fwp3Frame needs { std.sys.Random } fails { Fwp3E
     }
 
     if seq_end == n {
+        if protected {
+            fail .InvalidJson
+        }
         return Fwp3Frame {
             op: move op,
             entity_id: move entity_id,
@@ -882,6 +923,9 @@ pub fn decode_fwp3(raw: str) -> Fwp3Frame needs { std.sys.Random } fails { Fwp3E
     let p_view: view str = raw[seq_end + 1..]
     let payload_str = p_view.to_owned()
     validate_json_payload(payload_str)?
+    if protected && !payload_str.trim().starts_with("{") {
+        fail .InvalidJson
+    }
     Fwp3Frame {
         op: move op,
         entity_id: move entity_id,

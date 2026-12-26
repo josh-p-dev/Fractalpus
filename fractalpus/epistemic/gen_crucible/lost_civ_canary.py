@@ -457,12 +457,24 @@ def _worker() -> None:
     """
     request = json.load(sys.stdin)
     root = Path.cwd().resolve()
-    module = importlib.util.spec_from_file_location(request["module"], request["file"])
-    if module is None or module.loader is None:
-        raise ImportError("successor module unavailable")
-    loaded = importlib.util.module_from_spec(module)
-    sys.modules[module.name] = loaded
-    module.loader.exec_module(loaded)
+    module_name = request["module"]
+    target_file = Path(request["file"]).resolve()
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file is not None and Path(existing_file).resolve() == target_file:
+            loaded = existing
+        else:
+            raise ImportError(
+                f"refusing to clobber existing module {module_name!r} in sys.modules"
+            )
+    else:
+        module = importlib.util.spec_from_file_location(module_name, str(target_file))
+        if module is None or module.loader is None:
+            raise ImportError("successor module unavailable")
+        loaded = importlib.util.module_from_spec(module)
+        sys.modules[module.name] = loaded
+        module.loader.exec_module(loaded)
     callback = getattr(loaded, request["name"])
     environment = dict(os.environ)
     violations = []

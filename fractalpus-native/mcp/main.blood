@@ -1,6 +1,6 @@
 namespace fractalpus.mcp
 
-pub fn parse_repo_root(args: Vec<str>) -> str needs { std.sys.Env } {
+priv fn parse_explicit_server_root(args: Vec<str>) -> str {
     let i: u64 = 0u64
     let n: u64 = args.len()
     while i < n {
@@ -39,6 +39,21 @@ pub fn parse_repo_root(args: Vec<str>) -> str needs { std.sys.Env } {
         }
         i += 1u64
     }
+    ""
+}
+
+pub fn parse_repo_root(args: Vec<str>) -> str needs { std.sys.Env } {
+    let explicit = parse_explicit_server_root(args)
+    if !explicit.is_empty() {
+        return explicit
+    }
+    match std.sys.Env.var("FRACTALPUS_WORKSPACE_ROOT") {
+        .Some(v) => {
+            let t = v.trim()
+            if !t.is_empty() { return t }
+        },
+        .None => (),
+    }
     match std.sys.Env.var("FRACTALPUS_REPO_ROOT") {
         .Some(v) => {
             let t = v.trim()
@@ -48,26 +63,37 @@ pub fn parse_repo_root(args: Vec<str>) -> str needs { std.sys.Env } {
     }
 }
 
-priv fn process_line(repo_root: str, raw_line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    out.push_str(line)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn process_line_session(
+    mut session: McpSession,
+    raw_line: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let trimmed = raw_line.trim()
     if trimmed.is_empty() {
         return
     }
-    match handle_jsonrpc_line(repo_root, trimmed) {
-        .Some(resp) => {
-            let out = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
-            out.push_str(resp)
-            out.push_byte(10u8)
-            match try std.sys.Stdio.write_out(out.view_of()) {
-                .Ok(_) => (),
-                .Err(_) => (),
-            }
-        },
+    match handle_jsonrpc_line_session(mut session, trimmed) {
+        .Some(resp) => write_stdout_line(resp),
+        .None => (),
+    }
+    match take_pending_roots_request(mut session) {
+        .Some(req_line) => write_stdout_line(req_line),
         .None => (),
     }
 }
 
-pub fn run_stdio_server(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn run_stdio_server_session(
+    mut session: McpSession,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let pending = std.bytes.Bytes.new()
     loop {
         let chunk = std.bytes.Bytes.new()
@@ -85,7 +111,7 @@ pub fn run_stdio_server(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Clock,
             if b == 10u8 {
                 let line = pending.to_str() ?? ""
                 pending = std.bytes.Bytes.new()
-                process_line(repo_root, line)
+                process_line_session(mut session, line)
             } else if b != 13u8 {
                 pending.push_byte(b)
             }
@@ -93,9 +119,14 @@ pub fn run_stdio_server(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Clock,
     }
     if pending.len() > 0u64 {
         let line = pending.to_str() ?? ""
-        process_line(repo_root, line)
+        process_line_session(mut session, line)
     }
     0u8
+}
+
+pub fn run_stdio_server(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let session = McpSession.new(repo_root)
+    run_stdio_server_session(mut session)
 }
 
 pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
@@ -124,8 +155,11 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     for i in 0u64..args.len() {
         owned.push(args[i].clone())
     }
-    let root = parse_repo_root(owned)
-    run_stdio_server(root)
+    let explicit = parse_explicit_server_root(owned)
+    let env_ws = std.sys.Env.var("FRACTALPUS_WORKSPACE_ROOT") ?? ""
+    let env_repo = std.sys.Env.var("FRACTALPUS_REPO_ROOT") ?? ""
+    let session = McpSession.with_env(explicit, env_ws, env_repo)
+    run_stdio_server_session(mut session)
 }
 
 pub fn main() -> u8 {

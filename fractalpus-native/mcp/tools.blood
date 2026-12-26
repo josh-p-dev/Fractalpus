@@ -21,7 +21,7 @@ priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
 }
 
-priv fn ascii_lower_str(s: str) -> str {
+pub fn ascii_lower_str(s: str) -> str {
     let b: [u8] = s
     let out = std.bytes.Bytes.with_capacity(b.len)
     for i in 0u64..b.len {
@@ -103,8 +103,8 @@ priv fn has_dotdot_component(norm: str) -> bool {
     false
 }
 
-priv fn is_unsafe_path_syntax(candidate: str) -> bool {
-    if contains_null_byte(candidate) {
+pub fn is_unsafe_path_syntax(candidate: str) -> bool {
+    if is_unsafe_root_or_path(candidate) {
         return true
     }
     let norm = canonicalize_path_lex(candidate)
@@ -120,7 +120,7 @@ priv fn is_unsafe_path_syntax(candidate: str) -> bool {
     false
 }
 
-priv fn starts_with_str(s: str, prefix: str) -> bool {
+pub fn starts_with_str(s: str, prefix: str) -> bool {
     let sb: [u8] = s
     let pb: [u8] = prefix
     if pb.len > sb.len {
@@ -134,7 +134,7 @@ priv fn starts_with_str(s: str, prefix: str) -> bool {
     true
 }
 
-priv fn ends_with_ci(s: str, suffix: str) -> bool {
+pub fn ends_with_ci(s: str, suffix: str) -> bool {
     let sb: [u8] = s
     let pb: [u8] = suffix
     if pb.len > sb.len {
@@ -181,20 +181,17 @@ pub fn validate_safe_repo_path(repo_root: str, candidate: str) -> Option<str> {
     if contains_null_byte(candidate) {
         return .None
     }
+    if is_unsafe_root_or_path(repo_root) || is_plugin_install_dir(repo_root) {
+        return .None
+    }
     if candidate.is_empty() {
         return .Some(repo_root.clone())
     }
     let norm = canonicalize_path_lex(candidate)
-    if has_drive_relative_prefix(norm) {
+    if is_unsafe_path_syntax(candidate) || is_unsafe_path_syntax(norm) {
         return .None
     }
-    if has_ads_colon(norm) {
-        return .None
-    }
-    if has_dotdot_component(norm) {
-        return .None
-    }
-    if is_forbidden_secret_path(norm) {
+    if is_forbidden_secret_path(norm) || is_plugin_install_dir(norm) {
         return .None
     }
     let is_abs = starts_with_str(norm, "/") || has_windows_drive_prefix(norm)
@@ -206,21 +203,21 @@ pub fn validate_safe_repo_path(repo_root: str, candidate: str) -> Option<str> {
         return .None
     }
     let norm_joined = canonicalize_path_lex(std.path.join(repo_root, candidate))
-    if has_dotdot_component(norm_joined) || is_forbidden_secret_path(norm_joined) {
+    if has_dotdot_component(norm_joined) || is_forbidden_secret_path(norm_joined) || is_plugin_install_dir(norm_joined) {
         return .None
     }
     .Some(norm_joined)
 }
 
-priv fn push_i64(mut out: std.bytes.Bytes, n: i64) {
+pub fn push_i64(mut out: std.bytes.Bytes, n: i64) {
     out.push_str("$n")
 }
 
-priv fn push_u64(mut out: std.bytes.Bytes, n: u64) {
+pub fn push_u64(mut out: std.bytes.Bytes, n: u64) {
     out.push_str("$n")
 }
 
-priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+pub fn push_bool(mut out: std.bytes.Bytes, b: bool) {
     if b {
         out.push_str("true")
     } else {
@@ -228,11 +225,11 @@ priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
     }
 }
 
-priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
     std.json.push_str(mut out, s)
 }
 
-priv fn encode_json_val_into(mut out: std.bytes.Bytes, v: std.json.Value) {
+pub fn encode_json_val_into(mut out: std.bytes.Bytes, v: std.json.Value) {
     match v {
         .Null => out.push_str("null"),
         .Bool { value } => push_bool(mut out, value),
@@ -272,7 +269,7 @@ priv fn encode_json_val_into(mut out: std.bytes.Bytes, v: std.json.Value) {
     }
 }
 
-priv fn extract_str_list_arg(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<str> {
+pub fn extract_str_list_arg(m: std.SecureMap<str, std.json.Value>, key: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     match m.get_view_str(key) {
         .Some(v) => {
@@ -296,7 +293,7 @@ priv fn extract_str_list_arg(m: std.SecureMap<str, std.json.Value>, key: str) ->
     out
 }
 
-priv fn find_substr_ci(haystack: str, needle: str) -> Option<u64> {
+pub fn find_substr_ci(haystack: str, needle: str) -> Option<u64> {
     let hb: [u8] = haystack
     let nb: [u8] = needle
     if nb.len == 0u64 {
@@ -321,7 +318,7 @@ priv fn find_substr_ci(haystack: str, needle: str) -> Option<u64> {
     .None
 }
 
-priv fn wildcard_match_ci(pattern: str, text: str) -> bool {
+pub fn wildcard_match_ci(pattern: str, text: str) -> bool {
     if pattern.is_empty() {
         return true
     }
@@ -356,7 +353,7 @@ priv fn wildcard_match_ci(pattern: str, text: str) -> bool {
     pi == p.len
 }
 
-priv fn slice_utf8_prefix(s: str, max_bytes: u64) -> str {
+pub fn slice_utf8_prefix(s: str, max_bytes: u64) -> str {
     let b: [u8] = s
     if b.len <= max_bytes {
         return s.clone()
@@ -395,7 +392,7 @@ priv fn make_snippet(content: str, match_idx: u64, max_len: u64) -> str {
     out.to_str() ?? ""
 }
 
-priv fn count_lines(text: str) -> u64 {
+pub fn count_lines(text: str) -> u64 {
     let b: [u8] = text
     if b.len == 0u64 {
         return 0u64
@@ -424,7 +421,7 @@ priv fn is_script_meta_ext(name: str) -> bool {
         || ends_with_ci(name, ".py")
 }
 
-priv fn is_scan_skip_dir(name: str) -> bool {
+pub fn is_scan_skip_dir(name: str) -> bool {
     name == ".git"
         || name == "target"
         || name == "node_modules"
@@ -432,7 +429,7 @@ priv fn is_scan_skip_dir(name: str) -> bool {
         || name == ".venv"
 }
 
-priv fn sanitize_filename_token(raw: str, fallback: str) -> str {
+pub fn sanitize_filename_token(raw: str, fallback: str) -> str {
     let b: [u8] = raw
     let out = std.bytes.Bytes.with_capacity(b.len)
     let prev_dot: bool = false
@@ -455,7 +452,7 @@ priv fn sanitize_filename_token(raw: str, fallback: str) -> str {
     if s.is_empty() { fallback.clone() } else { s }
 }
 
-priv fn read_file_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+pub fn read_file_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
         .Some(std.sys.Fs.read_text(path)?)
     } catch {
@@ -464,7 +461,7 @@ priv fn read_file_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn path_exists_safe(path: str) -> bool needs { std.sys.Fs } {
+pub fn path_exists_safe(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.exists(path)?
     } catch {
@@ -472,11 +469,67 @@ priv fn path_exists_safe(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn join_rel(rel: str, name: str) -> str {
+pub fn join_rel(rel: str, name: str) -> str {
     if rel.is_empty() {
         name.clone()
     } else {
         "$rel/$name"
+    }
+}
+
+pub fn append_capability_ledger_entry(
+    repo_root: str,
+    tool_name: str,
+    effective: bool,
+    latency_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if repo_root.trim().is_empty() || is_unsafe_root_or_path(repo_root) || is_plugin_install_dir(repo_root) {
+        return
+    }
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
+    if !path_exists_safe(ops_dir) {
+        return
+    }
+    let ledger_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl"))
+    let ts_epoch_ms = std.sys.Clock.wall().ns / 1_000_000
+
+    let line = std.bytes.Bytes.with_capacity(192u64)
+    line.push_str("{\"schema_version\":\"1.0\",\"ts_epoch_ms\":")
+    push_i64(mut line, ts_epoch_ms)
+    line.push_str(",\"kind\":\"mcp_tool\",\"organ\":")
+    push_json_str(mut line, tool_name)
+    line.push_str(",\"invoked\":true,\"effective\":")
+    push_bool(mut line, effective)
+    line.push_str(",\"latency_ms\":")
+    push_u64(mut line, latency_ms)
+    line.push_str("}\n")
+    let line_str = line.to_str() ?? ""
+    if line_str.is_empty() {
+        return
+    }
+
+    let combined = std.bytes.Bytes.with_capacity(line_str.len() + 256u64)
+    match read_file_text_opt(ledger_path) {
+        .Some(prev) => {
+            if !prev.is_empty() {
+                combined.push_str(prev)
+                if prev.byte(prev.len() - 1u64) != 10u8 {
+                    combined.push_byte(10u8)
+                }
+            }
+        },
+        .None => (),
+    }
+    combined.push_str(line_str)
+    let payload = combined.to_str() ?? ""
+    if payload.is_empty() {
+        return
+    }
+    let _wrote: bool = try {
+        std.sys.Fs.write_atomic(ledger_path, std.bytes.of_str(payload).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -863,6 +916,7 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     }
     let priority = secure_get_str(args, "priority", "NORMAL")
     let sender = secure_get_str(args, "sender", "mcp")
+    let recipient = secure_get_str(args, "recipient", "")
     let safe_topic = sanitize_filename_token(topic, "msg")
     let safe_sender = sanitize_filename_token(sender, "mcp")
 
@@ -907,6 +961,10 @@ priv fn tool_comms_send(repo_root: str, args: std.SecureMap<str, std.json.Value>
     push_json_str(mut env, priority)
     env.push_str(",\"sender\":")
     push_json_str(mut env, safe_sender)
+    if !recipient.is_empty() {
+        env.push_str(",\"recipient\":")
+        push_json_str(mut env, recipient)
+    }
     env.push_str(",\"payload\":")
     match args.get_view_str("payload") {
         .Some(pv) => encode_json_val_into(mut env, pv),
@@ -949,10 +1007,14 @@ priv fn tool_federation_status(repo_root: str, args: std.SecureMap<str, std.json
         let peers = extract_str_list_arg(args, "peers")
         let allow_read = secure_get_bool(args, "allow_read", true)
         let allow_publish = secure_get_bool(args, "allow_publish", true)
-        return ToolCallOutcome { ok: true, payload_json: grant_consent_json(repo_root, PeerScope { peers: move peers, allow_read: allow_read, allow_publish: allow_publish }) }
+        let payload = grant_consent_json(repo_root, PeerScope { peers: move peers, allow_read: allow_read, allow_publish: allow_publish })
+        let ok = !payload.contains("\"ok\":false")
+        return ToolCallOutcome { ok, payload_json: payload }
     }
     if action == "decline" {
-        return ToolCallOutcome { ok: true, payload_json: decline_consent_json(repo_root) }
+        let payload = decline_consent_json(repo_root)
+        let ok = !payload.contains("\"ok\":false")
+        return ToolCallOutcome { ok, payload_json: payload }
     }
     if action == "publish_preview" {
         let peer = secure_get_str(args, "peer", "")
@@ -961,16 +1023,74 @@ priv fn tool_federation_status(repo_root: str, args: std.SecureMap<str, std.json
         if !source_path.is_empty() && is_unsafe_path_syntax(source_path) {
             return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" }
         }
-        return ToolCallOutcome { ok: true, payload_json: build_publish_preview_json(repo_root, PublishPreviewRequest { peer: move peer, content: move content, source_path: move source_path }) }
+        let payload = build_publish_preview_json(repo_root, PublishPreviewRequest { peer: move peer, content: move content, source_path: move source_path })
+        let allowed = payload.contains("\"allowed\":true")
+        return ToolCallOutcome { ok: allowed, payload_json: payload }
     }
-    ToolCallOutcome { ok: false, payload_json: "{\"error\":\"unknown_federation_action\"}" }
+    ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unknown_federation_action\"}" }
 }
 
 pub fn tools_list_json() -> str {
-    "{\"tools\":[{\"name\":\"fractalpus_status\",\"description\":\"Read repo .ops/CURRENT.md and .ops/MISSION.json status.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"include_excerpt\":{\"type\":\"boolean\",\"default\":true}}}},{\"name\":\"fractalpus_memory_query\",\"description\":\"Query intra-repo .ops markdown and JSON memory files with substring and glob filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"default\":\"\"},\"glob\":{\"type\":\"string\",\"default\":\"\"},\"ops_dir\":{\"type\":\"string\",\"default\":\".ops\"},\"max_results\":{\"type\":\"integer\",\"default\":10}}}},{\"name\":\"fractalpus_architect_scan\",\"description\":\"Scan repo files for line-count hotspots while skipping build/VCS/secret paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"subpath\":{\"type\":\"string\",\"default\":\"\"},\"top_n\":{\"type\":\"integer\",\"default\":10},\"line_threshold\":{\"type\":\"integer\",\"default\":400}}}},{\"name\":\"fractalpus_smartscripts_run\",\"description\":\"Inspect and dry-run validate SmartScripts metadata files (read-only, no execution).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"skill_id\":{\"type\":\"string\",\"default\":\"\"},\"mode\":{\"type\":\"string\",\"enum\":[\"status\",\"dry_run\"],\"default\":\"status\"},\"store_dir\":{\"type\":\"string\",\"default\":\".ops/smartscripts\"}}}},{\"name\":\"fractalpus_comms_send\",\"description\":\"Atomically spool a typed push-comms envelope into .ops/bus_inbox.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"default\":\"NORMAL\"},\"sender\":{\"type\":\"string\",\"default\":\"mcp\"},\"payload\":{}},\"required\":[\"topic\"]}},{\"name\":\"fractalpus_federation_status\",\"description\":\"Inspect, grant, decline, or preview cross-repo federation sharing consent.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"grant\",\"decline\",\"publish_preview\"],\"default\":\"status\"},\"peers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_read\":{\"type\":\"boolean\",\"default\":true},\"allow_publish\":{\"type\":\"boolean\",\"default\":true},\"peer\":{\"type\":\"string\",\"default\":\"\"},\"content\":{\"type\":\"string\",\"default\":\"\"},\"source_path\":{\"type\":\"string\",\"default\":\"\"}}}}]}"
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"tools\":[")
+    out.push_str("{\"name\":\"fractalpus_status\",\"description\":\"Read repo .ops/CURRENT.md and .ops/MISSION.json status.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"include_excerpt\":{\"type\":\"boolean\",\"default\":true}}}},")
+    out.push_str("{\"name\":\"fractalpus_vitals\",\"description\":\"Read repo .ops vitals, manifest presence, ledger counts, and federation consent state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
+    out.push_str("{\"name\":\"fractalpus_doctor\",\"description\":\"Validate fractalpus configs, MISSION.json authority, CURRENT.md, hooks/plugin manifests, and consent state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
+    out.push_str("{\"name\":\"fractalpus_capabilities\",\"description\":\"List all 23 enabled native MCP tools and ledger activation summary.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
+    out.push_str("{\"name\":\"fractalpus_architect_scan\",\"description\":\"Scan repo files for line-count hotspots while skipping build/VCS/secret paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\",\"default\":\"\"},\"top_n\":{\"type\":\"integer\",\"default\":10},\"line_threshold\":{\"type\":\"integer\",\"default\":400}}}},")
+    out.push_str("{\"name\":\"fractalpus_memory_query\",\"description\":\"Query intra-repo .ops markdown and JSON memory files with substring and glob filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"query\":{\"type\":\"string\",\"default\":\"\"},\"glob\":{\"type\":\"string\",\"default\":\"\"},\"ops_dir\":{\"type\":\"string\",\"default\":\".ops\"},\"max_results\":{\"type\":\"integer\",\"default\":10}}}},")
+    out.push_str("{\"name\":\"fractalpus_smartscript_run\",\"description\":\"Inspect and dry-run validate SmartScripts metadata files (read-only, no execution).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"skill_id\":{\"type\":\"string\",\"default\":\"\"},\"mode\":{\"type\":\"string\",\"enum\":[\"status\",\"dry_run\"],\"default\":\"status\"},\"store_dir\":{\"type\":\"string\",\"default\":\".ops/smartscripts\"}}}},")
+    out.push_str("{\"name\":\"fractalpus_exorcise\",\"description\":\"Read-only brownfield hygiene, monolith hotspot, cruft, and .ops artifact scan.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\",\"default\":\"\"},\"top_n\":{\"type\":\"integer\",\"default\":15},\"line_threshold\":{\"type\":\"integer\",\"default\":400}}}},")
+    out.push_str("{\"name\":\"bus_directory\",\"description\":\"Read .ops/bus_directory.json logical role and topic directory.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
+    out.push_str("{\"name\":\"bus_inbox\",\"description\":\"List and inspect spooled envelopes in .ops/bus_inbox with optional filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\",\"default\":\"\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"limit\":{\"type\":\"integer\",\"default\":20}}}},")
+    out.push_str("{\"name\":\"bus_send\",\"description\":\"Atomically spool a typed push-comms envelope into .ops/bus_inbox.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"default\":\"NORMAL\"},\"sender\":{\"type\":\"string\",\"default\":\"mcp\"},\"recipient\":{\"type\":\"string\",\"default\":\"\"},\"payload\":{}},\"required\":[\"topic\"]}},")
+    out.push_str("{\"name\":\"federation_status\",\"description\":\"Inspect, grant, decline, or preview cross-repo federation sharing consent.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"grant\",\"decline\",\"publish_preview\"],\"default\":\"status\"},\"peers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_read\":{\"type\":\"boolean\",\"default\":true},\"allow_publish\":{\"type\":\"boolean\",\"default\":true},\"peer\":{\"type\":\"string\",\"default\":\"\"},\"content\":{\"type\":\"string\",\"default\":\"\"},\"source_path\":{\"type\":\"string\",\"default\":\"\"}}}},")
+    out.push_str("{\"name\":\"federation_registry\",\"description\":\"Read .ops/federation_registry.json only when federation consent is granted.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
+    out.push_str("{\"name\":\"federation_publish\",\"description\":\"Fail-closed redacted publish preview gated on federation consent and peer scope.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"peer\":{\"type\":\"string\",\"default\":\"\"},\"content\":{\"type\":\"string\",\"default\":\"\"},\"source_path\":{\"type\":\"string\",\"default\":\"\"}}}},")
+    out.push_str("{\"name\":\"octopus_census\",\"description\":\"Aggregate .ops/capability_ledger.jsonl per-organ invocation, effectiveness, top ROI, and autophagy candidates.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}},")
+    out.push_str("{\"name\":\"wave_compile\",\"description\":\"Read-only wave conflict, disjointness, and hotspot analysis from manifest or target globs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"manifest_path\":{\"type\":\"string\",\"default\":\"\"},\"targets\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"globs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"lanes\":{\"type\":\"array\"}}}},")
+    out.push_str("{\"name\":\"blood_bench\",\"description\":\"Inventory native Blood crates under fractalpus-native/ with manifest metadata and line counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\",\"default\":\"fractalpus-native\"}}}},")
+    out.push_str("{\"name\":\"octopus_brain\",\"description\":\"Unified dispatcher for cognitive profile, cycle, rollback, autophagy, and Tier B approval state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"profile\",\"cycle\",\"rollback\",\"autophagy\",\"approve_tier_b\"],\"default\":\"profile\"}}}},")
+    out.push_str("{\"name\":\"octopus_quality\",\"description\":\"Unified dispatcher for reflex path/secret checks, capsule verification, and causal replay inspection.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"reflex\",\"verify_capsule\",\"causal_replay\"],\"default\":\"reflex\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"content\":{\"type\":\"string\",\"default\":\"\"},\"schema\":{\"type\":\"string\",\"default\":\"\"},\"source_path\":{\"type\":\"string\",\"default\":\"\"}}}},")
+    out.push_str("{\"name\":\"octopus_mesh\",\"description\":\"Unified dispatcher for mesh routing, wire dispatch, quorum, arena eval, polyglot onboarding, and probe status.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"route_task\",\"wire_dispatch\",\"quorum_decide\",\"arena_eval\",\"polyglot_onboard\",\"live_probes\"],\"default\":\"route_task\"}}}},")
+    out.push_str("{\"name\":\"astra_sniper\",\"description\":\"Read-only fail-closed status check for peer sniper and codex reviewer opt-in flags.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"status\",\"dry_run\"],\"default\":\"status\"}}}},")
+    out.push_str("{\"name\":\"epistemic_tablets\",\"description\":\"Read active arrival tablets from .ops/epistemic_tablets/ (fallback .ops/tablets/).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"default\":20}}}},")
+    out.push_str("{\"name\":\"reopen_radar\",\"description\":\"Scan .ops/graveyard.jsonl and .ops/reopen_radar.json for recurring scar and reopen signals.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo_root\":{\"type\":\"string\"}}}}")
+    out.push_str("]}")
+    out.to_str() ?? "{\"tools\":[]}"
 }
 
 pub fn dispatch_tool_call(
+    repo_root: str,
+    tool_name: str,
+    args: std.SecureMap<str, std.json.Value>,
+) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let t0_ns = std.sys.Clock.wall().ns
+
+    // Never touch unsafe or plugin install dirs at all (including no ledger write).
+    if is_unsafe_root_or_path(repo_root) {
+        return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unsafe_path\"}" }
+    }
+    if is_plugin_install_dir(repo_root) {
+        return ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"plugin_install_dir_forbidden\"}" }
+    }
+
+    let outcome = dispatch_tool_call_inner(repo_root, tool_name, args)
+
+    let t1_ns = std.sys.Clock.wall().ns
+    let latency_ms: u64 = if t1_ns > t0_ns {
+        ((t1_ns - t0_ns) / 1_000_000).to_u64()
+    } else {
+        0u64
+    }
+    let effective = outcome.ok
+        && !outcome.payload_json.trim().is_empty()
+        && !outcome.payload_json.contains("\"ok\":false")
+    append_capability_ledger_entry(repo_root, tool_name, effective, latency_ms)
+    outcome
+}
+
+priv fn dispatch_tool_call_inner(
     repo_root: str,
     tool_name: str,
     args: std.SecureMap<str, std.json.Value>,
@@ -984,23 +1104,78 @@ pub fn dispatch_tool_call(
         }
     }
 
+    // Core Tools (14)
     if tool_name == "fractalpus_status" {
         return tool_status(repo_root, args)
     }
-    if tool_name == "fractalpus_memory_query" {
-        return tool_memory_query(repo_root, args)
+    if tool_name == "fractalpus_vitals" {
+        return tool_vitals(repo_root, args)
+    }
+    if tool_name == "fractalpus_doctor" {
+        return tool_doctor(repo_root, args)
+    }
+    if tool_name == "fractalpus_capabilities" {
+        return tool_capabilities(repo_root, args)
     }
     if tool_name == "fractalpus_architect_scan" {
         return tool_architect_scan(repo_root, args)
     }
-    if tool_name == "fractalpus_smartscripts_run" {
+    if tool_name == "fractalpus_memory_query" {
+        return tool_memory_query(repo_root, args)
+    }
+    if tool_name == "fractalpus_smartscript_run" || tool_name == "fractalpus_smartscripts_run" {
         return tool_smartscripts_run(repo_root, args)
     }
-    if tool_name == "fractalpus_comms_send" {
+    if tool_name == "fractalpus_exorcise" {
+        return tool_exorcise(repo_root, args)
+    }
+    if tool_name == "bus_directory" {
+        return tool_bus_directory(repo_root, args)
+    }
+    if tool_name == "bus_inbox" {
+        return tool_bus_inbox(repo_root, args)
+    }
+    if tool_name == "bus_send" || tool_name == "fractalpus_comms_send" {
         return tool_comms_send(repo_root, args)
     }
-    if tool_name == "fractalpus_federation_status" {
+    if tool_name == "federation_status" || tool_name == "fractalpus_federation_status" {
         return tool_federation_status(repo_root, args)
     }
-    ToolCallOutcome { ok: false, payload_json: "{\"error\":\"unknown_tool\"}" }
+    if tool_name == "federation_registry" {
+        return tool_federation_registry(repo_root, args)
+    }
+    if tool_name == "federation_publish" {
+        return tool_federation_publish(repo_root, args)
+    }
+
+    // Unified Octopus Tools (9)
+    if tool_name == "octopus_census" {
+        return tool_octopus_census(repo_root, args)
+    }
+    if tool_name == "wave_compile" {
+        return tool_wave_compile(repo_root, args)
+    }
+    if tool_name == "blood_bench" {
+        return tool_blood_bench(repo_root, args)
+    }
+    if tool_name == "octopus_brain" {
+        return tool_octopus_brain(repo_root, args)
+    }
+    if tool_name == "octopus_quality" {
+        return tool_octopus_quality(repo_root, args)
+    }
+    if tool_name == "octopus_mesh" {
+        return tool_octopus_mesh(repo_root, args)
+    }
+    if tool_name == "astra_sniper" {
+        return tool_astra_sniper(repo_root, args)
+    }
+    if tool_name == "epistemic_tablets" {
+        return tool_epistemic_tablets(repo_root, args)
+    }
+    if tool_name == "reopen_radar" {
+        return tool_reopen_radar(repo_root, args)
+    }
+
+    ToolCallOutcome { ok: false, payload_json: "{\"ok\":false,\"error\":\"unknown_tool\"}" }
 }

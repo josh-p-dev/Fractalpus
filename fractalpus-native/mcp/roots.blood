@@ -1,0 +1,591 @@
+namespace fractalpus.mcp
+
+pub struct McpSession {
+    pub explicit_server_root: str,
+    pub env_workspace_root: str,
+    pub env_repo_root: str,
+    pub client_roots: Vec<str>,
+    pub client_supports_roots: bool,
+    pub pending_roots_req_id: i64,
+    pub next_req_id: i64,
+    pub initialized: bool,
+    pub needs_roots_refresh: bool,
+}
+
+pub enum RootResolveResult {
+    Ok(str),
+    Err(str),
+}
+
+pub fn McpSession.new(explicit_server_root: str) -> McpSession {
+    McpSession {
+        explicit_server_root: explicit_server_root.clone(),
+        env_workspace_root: "",
+        env_repo_root: "",
+        client_roots: Vec.new(),
+        client_supports_roots: false,
+        pending_roots_req_id: 0,
+        next_req_id: 1,
+        initialized: false,
+        needs_roots_refresh: false,
+    }
+}
+
+pub fn McpSession.with_env(
+    explicit_server_root: str,
+    env_workspace_root: str,
+    env_repo_root: str,
+) -> McpSession {
+    McpSession {
+        explicit_server_root: explicit_server_root.clone(),
+        env_workspace_root: env_workspace_root.clone(),
+        env_repo_root: env_repo_root.clone(),
+        client_roots: Vec.new(),
+        client_supports_roots: false,
+        pending_roots_req_id: 0,
+        next_req_id: 1,
+        initialized: false,
+        needs_roots_refresh: false,
+    }
+}
+
+priv fn roots_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn roots_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn roots_normalize_slashes(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 92u8 {
+            out.push_byte(47u8)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1u64)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn roots_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push_byte(roots_ascii_lower_byte(s.byte(i)))
+        continue(i + 1u64)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn roots_match_at_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > s.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= nlen { break true }
+        if roots_ascii_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn roots_starts_with_ci(s: str, needle_lower: str) -> bool {
+    roots_match_at_ci(s, 0u64, needle_lower)
+}
+
+priv fn roots_strip_trailing_slashes(s: str) -> str {
+    let n = s.len()
+    let end = n
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        if end == 3u64 && roots_is_ascii_alpha(s.byte(0u64)) && s.byte(1u64) == 58u8 {
+            break
+        }
+        end = end - 1u64
+    }
+    if end == n {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    loop (i: u64 = 0) {
+        if i >= end { break }
+        out.push_byte(s.byte(i))
+        continue(i + 1u64)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn roots_contains_plugin_marker(low: str, needle: str) -> bool {
+    let slen = low.len()
+    let nlen = needle.len()
+    if nlen == 0u64 || nlen > slen { return false }
+    let limit = slen - nlen
+    loop (i: u64 = 0) {
+        if i > limit { break false }
+        let matched = loop (j: u64 = 0) {
+            if j >= nlen { break true }
+            if low.byte(i + j) != needle.byte(j) {
+                break false
+            }
+            continue(j + 1u64)
+        }
+        if matched {
+            let after = i + nlen
+            if after == slen || low.byte(after) == 47u8 {
+                break true
+            }
+        }
+        continue(i + 1u64)
+    }
+}
+
+pub fn is_plugin_install_dir(path: str) -> bool {
+    let norm = roots_strip_trailing_slashes(roots_ascii_lower(canonicalize_path_lex(path.trim())))
+    if norm.is_empty() { return false }
+    let rel_marker = ".gemini/config/plugins/fractalpus"
+    let abs_marker = "/.gemini/config/plugins/fractalpus"
+    if norm.starts_with(rel_marker) {
+        let mlen = rel_marker.len()
+        if norm.len() == mlen || norm.byte(mlen) == 47u8 {
+            return true
+        }
+    }
+    roots_contains_plugin_marker(norm, abs_marker)
+}
+
+priv fn roots_contains_nul(s: str) -> bool {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        if s.byte(i) == 0u8 {
+            break true
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn roots_has_windows_drive_prefix(norm: str) -> bool {
+    norm.len() >= 3u64
+        && roots_is_ascii_alpha(norm.byte(0u64))
+        && norm.byte(1u64) == 58u8
+        && norm.byte(2u64) == 47u8
+}
+
+priv fn roots_has_drive_relative(norm: str) -> bool {
+    if norm.len() >= 2u64
+        && roots_is_ascii_alpha(norm.byte(0u64))
+        && norm.byte(1u64) == 58u8
+    {
+        if norm.len() == 2u64 {
+            return true
+        }
+        if norm.byte(2u64) != 47u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn roots_has_ads_colon(norm: str) -> bool {
+    let start: u64 = if roots_has_windows_drive_prefix(norm) { 3u64 } else { 0u64 }
+    let n = norm.len()
+    loop (i: u64 = start) {
+        if i >= n { break false }
+        if norm.byte(i) == 58u8 {
+            break true
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn roots_has_dotdot_segment(norm: str) -> bool {
+    let n = norm.len()
+    let seg_start: u64 = 0
+    loop (i: u64 = 0) {
+        if i > n { break false }
+        let at_end = i == n
+        let is_sep = !at_end && norm.byte(i) == 47u8
+        if at_end || is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64 && norm.byte(seg_start) == 46u8 && norm.byte(seg_start + 1u64) == 46u8 {
+                break true
+            }
+            seg_start = i + 1u64
+        }
+        continue(i + 1u64)
+    }
+}
+
+pub fn is_unsafe_root_or_path(candidate: str) -> bool {
+    if roots_contains_nul(candidate) {
+        return true
+    }
+    let norm = roots_normalize_slashes(candidate)
+    if roots_has_drive_relative(norm) {
+        return true
+    }
+    if roots_has_ads_colon(norm) {
+        return true
+    }
+    if roots_has_dotdot_segment(norm) {
+        return true
+    }
+    false
+}
+
+priv fn roots_hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+pub fn decode_file_uri(uri: str) -> Option<str> {
+    if !roots_starts_with_ci(uri, "file://") {
+        return .None
+    }
+    let n = uri.len()
+    let pos: u64 = 7
+    if pos >= n {
+        return .None
+    }
+    let path_start: u64 = 0
+    if uri.byte(pos) == 47u8 {
+        path_start = pos
+    } else if roots_match_at_ci(uri, pos, "localhost")
+        && pos + 9u64 < n
+        && uri.byte(pos + 9u64) == 47u8
+    {
+        path_start = pos + 9u64
+    } else {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n - path_start)
+    let i: u64 = path_start
+    while i < n {
+        let b = uri.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= n {
+                return .None
+            }
+            let hi = match roots_hex_val(uri.byte(i + 1u64)) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let lo = match roots_hex_val(uri.byte(i + 2u64)) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let dec = hi * 16u8 + lo
+            if dec == 0u8 {
+                return .None
+            }
+            out.push_byte(dec)
+            i = i + 3u64
+        } else {
+            if b == 0u8 {
+                return .None
+            }
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+
+    let decoded = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let norm = roots_normalize_slashes(decoded)
+    let path: str = if norm.len() >= 3u64
+        && norm.byte(0u64) == 47u8
+        && roots_is_ascii_alpha(norm.byte(1u64))
+        && norm.byte(2u64) == 58u8
+    {
+        if norm.len() == 3u64 {
+            return .None
+        }
+        let stripped: view str = norm[1u64..norm.len()]
+        stripped.to_owned()
+    } else {
+        norm
+    }
+    if path.is_empty() {
+        return .None
+    }
+    if is_unsafe_root_or_path(path) {
+        return .None
+    }
+    .Some(canonicalize_path_lex(path))
+}
+
+pub fn normalize_root_entry(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if roots_starts_with_ci(trimmed, "file://") {
+        return decode_file_uri(trimmed)
+    }
+    let norm = roots_normalize_slashes(trimmed)
+    if is_unsafe_root_or_path(norm) {
+        return .None
+    }
+    .Some(canonicalize_path_lex(norm))
+}
+
+priv fn roots_push_unique(mut dst: Vec<str>, cand: str) {
+    let n = dst.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if dst[i] == cand {
+            return
+        }
+        continue(i + 1u64)
+    }
+    dst.push(cand.clone())
+}
+
+priv fn roots_collect_normalized(mut dst: Vec<str>, raw: str) {
+    match normalize_root_entry(raw) {
+        .Some(norm) => roots_push_unique(mut dst, norm),
+        .None => {},
+    }
+}
+
+priv fn roots_extract_obj_uri(item: std.json.Value) -> Option<str> {
+    if !item.is_object() {
+        return .None
+    }
+    match item.get_view("uri") {
+        .Some(uv) => match uv.as_str_view() {
+            .Some(sv) => .Some(sv.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn roots_extract_uri_or_str(item: std.json.Value) -> Option<str> {
+    if item.is_object() {
+        return roots_extract_obj_uri(item)
+    }
+    match item.as_str_view() {
+        .Some(sv) => .Some(sv.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn build_roots_list_request(mut session: McpSession) -> str {
+    if session.next_req_id <= 0 {
+        session.next_req_id = 1
+    }
+    let id = session.next_req_id
+    session.next_req_id = id + 1
+    session.pending_roots_req_id = id
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"roots/list\",\"params\":{}}"
+}
+
+pub fn take_pending_roots_request(mut session: McpSession) -> Option<str> {
+    if session.needs_roots_refresh && session.pending_roots_req_id == 0 {
+        session.needs_roots_refresh = false
+        return .Some(build_roots_list_request(mut session))
+    }
+    .None
+}
+
+pub fn record_initialize_params(mut session: McpSession, params_val: std.json.Value) {
+    if params_val.get_view("capabilities") is .Some(cap) {
+        if cap.get_view("roots") is .Some(rv) {
+            if rv.is_object() || (rv.as_bool() ?? false) {
+                session.client_supports_roots = true
+            }
+        }
+    }
+
+    let collected: Vec<str> = []
+    if params_val.get_view("rootUri") is .Some(ru) {
+        if ru.as_str_view() is .Some(sv) {
+            roots_collect_normalized(mut collected, sv.to_owned())
+        }
+    }
+    if params_val.get_view("rootPath") is .Some(rp) {
+        if rp.as_str_view() is .Some(sv) {
+            roots_collect_normalized(mut collected, sv.to_owned())
+        }
+    }
+    if params_val.get_view("workspaceFolders") is .Some(wf) {
+        if wf.is_array() {
+            let n = wf.len()
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                if wf.at_view(i) is .Some(item) {
+                    if roots_extract_obj_uri(item) is .Some(uri) {
+                        roots_collect_normalized(mut collected, uri)
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+    }
+    if params_val.get_view("roots") is .Some(rs) {
+        if rs.is_array() {
+            let n = rs.len()
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                if rs.at_view(i) is .Some(item) {
+                    if roots_extract_uri_or_str(item) is .Some(uri) {
+                        roots_collect_normalized(mut collected, uri)
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+    }
+    if !collected.is_empty() {
+        session.client_roots = collected
+    }
+}
+
+pub fn apply_roots_list_response(
+    mut session: McpSession,
+    root: std.SecureMap<str, std.json.Value>,
+) -> bool {
+    session.pending_roots_req_id = 0
+    if root.get_view_str("error") is .Some(_) {
+        session.client_roots = Vec.new()
+        return false
+    }
+    let res = match root.get_view_str("result") {
+        .Some(v) => v,
+        .None => {
+            session.client_roots = Vec.new()
+            return false
+        },
+    }
+    if !res.is_object() {
+        session.client_roots = Vec.new()
+        return false
+    }
+    let roots_arr = match res.get_view("roots") {
+        .Some(v) => v,
+        .None => {
+            session.client_roots = Vec.new()
+            return false
+        },
+    }
+    if !roots_arr.is_array() {
+        session.client_roots = Vec.new()
+        return false
+    }
+    let new_roots: Vec<str> = []
+    let n = roots_arr.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if roots_arr.at_view(i) is .Some(item) {
+            if roots_extract_uri_or_str(item) is .Some(uri) {
+                roots_collect_normalized(mut new_roots, uri)
+            }
+        }
+        continue(i + 1u64)
+    }
+    session.client_roots = new_roots
+    true
+}
+
+priv fn roots_path_to_file_uri(path: str) -> str {
+    let norm = roots_normalize_slashes(path)
+    if roots_starts_with_ci(norm, "file://") {
+        return norm
+    }
+    if norm.len() >= 1u64 && norm.byte(0u64) == 47u8 {
+        return "file://${norm}"
+    }
+    "file:///${norm}"
+}
+
+pub fn encode_roots_list_result(session: McpSession) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("{\"roots\":[")
+    let n = session.client_roots.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"uri\":")
+        std.json.push_str(mut out, roots_path_to_file_uri(session.client_roots[i]))
+        out.push_byte(125u8)
+        continue(i + 1u64)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"roots\":[]}"
+}
+
+priv fn roots_validate_candidate(cand: str) -> RootResolveResult {
+    if is_unsafe_root_or_path(cand) {
+        return .Err("unsafe_path")
+    }
+    if is_plugin_install_dir(cand) {
+        return .Err("plugin_install_dir_forbidden")
+    }
+    if cand == "." {
+        return .Ok(".")
+    }
+    .Ok(canonicalize_path_lex(cand))
+}
+
+pub fn resolve_workspace_root_with_env(
+    arg_repo_root: str,
+    session: McpSession,
+    env_workspace_root: str,
+    env_repo_root: str,
+) -> RootResolveResult {
+    let arg = arg_repo_root.trim()
+    if !arg.is_empty() {
+        return roots_validate_candidate(arg)
+    }
+
+    let n = session.client_roots.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let cr = session.client_roots[i].trim()
+        if !cr.is_empty() {
+            return roots_validate_candidate(cr)
+        }
+        continue(i + 1u64)
+    }
+
+    let exp = session.explicit_server_root.trim()
+    if !exp.is_empty() && exp != "." {
+        return roots_validate_candidate(exp)
+    }
+
+    let ews = env_workspace_root.trim()
+    if !ews.is_empty() {
+        return roots_validate_candidate(ews)
+    }
+
+    let erp = env_repo_root.trim()
+    if !erp.is_empty() {
+        return roots_validate_candidate(erp)
+    }
+
+    roots_validate_candidate(".")
+}
+
+pub fn resolve_workspace_root(
+    arg_repo_root: str,
+    session: McpSession,
+) -> RootResolveResult needs { std.sys.Env } {
+    let env_ws = std.sys.Env.var("FRACTALPUS_WORKSPACE_ROOT") ?? ""
+    let env_repo = std.sys.Env.var("FRACTALPUS_REPO_ROOT") ?? ""
+    resolve_workspace_root_with_env(arg_repo_root, session, env_ws, env_repo)
+}

@@ -1,8 +1,8 @@
 namespace fractalpus.mcp
 
 // Zero-mock tests for the Fractalpus native MCP stdio server (`fractalpus.mcp`).
-// Uses `std.sys.MemFs`, `std.sys.Clock.Fixed`, `std.sys.Random.Fixed`, and
-// `std.sys.Stdio.Capture` for deterministic, host-isolated verification.
+// Uses `std.sys.MemFs`, `std.sys.Clock.Fixed`, `std.sys.Random.Fixed`,
+// `std.sys.Stdio.Capture`, and `std.sys.Env.Test` for deterministic, host-isolated verification.
 
 priv fn strip_spaces(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
@@ -34,12 +34,16 @@ priv fn seed_mcp_repo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } 
     let mem_dir = std.path.join(ops, "memory")
     let scripts_dir = std.path.join(ops, "smartscripts")
     let cap_dir = std.path.join(ops, "captures")
+    let tablets_dir = std.path.join(ops, "epistemic_tablets")
     let src_dir = std.path.join(root, "src")
+    let demo_pkg_dir = std.path.join(std.path.join(root, "fractalpus-native"), "demo")
 
     std.sys.Fs.make_dir_all(mem_dir)?
     std.sys.Fs.make_dir_all(scripts_dir)?
     std.sys.Fs.make_dir_all(cap_dir)?
+    std.sys.Fs.make_dir_all(tablets_dir)?
     std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.Fs.make_dir_all(demo_pkg_dir)?
 
     std.sys.write_text(
         std.path.join(ops, "CURRENT.md"),
@@ -48,6 +52,14 @@ priv fn seed_mcp_repo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } 
     std.sys.write_text(
         std.path.join(ops, "MISSION.json"),
         "{\"title\":\"MCP Test Mission\",\"state\":\"ACTIVE\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "fractalpus.json"),
+        "{\"schema_version\":\"1.0\",\"models\":{\"l0\":\"gemini-4-neon-xhigh\",\"peer_sniper_enabled\":false},\"peer_reviewers\":{\"codex\":{\"enabled\":false}}}",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "bus_directory.json"),
+        "{\"roles\":[{\"role\":\"l0\",\"topic\":\"portfolio\"},{\"role\":\"l1\",\"topic\":\"wave\"}]}",
     )?
     std.sys.write_text(
         std.path.join(mem_dir, "scar.md"),
@@ -60,6 +72,34 @@ priv fn seed_mcp_repo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } 
     std.sys.write_text(
         std.path.join(cap_dir, "snap.cul-capture.png"),
         "synthetic-capture-placeholder",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "federation_registry.json"),
+        "{\"peers\":[{\"name\":\"peer-alpha\",\"marker\":\"FED_REG_SECRET_MARKER\"}]}",
+    )?
+    std.sys.write_text(
+        std.path.join(tablets_dir, "t1.md"),
+        "# Tablet T1\nVerified zero-trust root boundary invariant.\n",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "graveyard.jsonl"),
+        "{\"id\":\"scar-1\",\"topic\":\"root-resolution\",\"reason\":\"plugin dir fallback\"}\n",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "reopen_radar.json"),
+        "{\"signals\":[{\"id\":\"rr-1\",\"topic\":\"roots\",\"severity\":\"high\"}]}",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "cognitive_profile.json"),
+        "{\"mode\":\"balanced\",\"autophagy_enabled\":false,\"tier_b_strict\":true}",
+    )?
+    std.sys.write_text(
+        std.path.join(demo_pkg_dir, "package.blood"),
+        "Package {\n    name: \"demo_pkg\"\n    version: \"0.1.0\"\n    entry: \"demo.main\"\n    caps: [.Fs]\n}\n",
+    )?
+    std.sys.write_text(
+        std.path.join(demo_pkg_dir, "main.blood"),
+        "namespace demo\n\npub fn main() -> u8 {\n    0u8\n}\n",
     )?
     std.sys.write_text(
         std.path.join(root, ".env"),
@@ -92,6 +132,86 @@ priv fn expect_none(opt: Option<str>) {
     }
 }
 
+priv fn expect_root_ok(res: RootResolveResult) -> str {
+    match res {
+        .Ok(p) => p.clone(),
+        .Err(_) => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn expect_root_err(res: RootResolveResult) -> str {
+    match res {
+        .Ok(_) => {
+            assert false
+            ""
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn parse_json_obj_opt(json_text: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    try {
+        .Some(std.json.decode_secure_map<std.json.Value>(json_text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn extract_tool_result(rpc_resp: str) -> (bool, str) needs { std.sys.Random } {
+    let root = match parse_json_obj_opt(rpc_resp) {
+        .Some(m) => m,
+        .None => {
+            assert false
+            return (true, "")
+        },
+    }
+    let res = match root.get_view_str("result") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return (true, "")
+        },
+    }
+    let is_err = val_get_bool(res, "isError", false)
+    let text = match res.get_view("content") {
+        .Some(arr) => {
+            if arr.is_array() && arr.len() > 0u64 {
+                match arr.at_view(0u64) {
+                    .Some(item) => val_get_str(item, "text", ""),
+                    .None => "",
+                }
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+    (is_err, text)
+}
+
+priv fn call_tool_json(root: str, id: i64, tool_name: str, args_json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tn_json = json_str(tool_name)
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":$tn_json,\"arguments\":$args_json}}"
+    let resp = expect_some(handle_jsonrpc_line(root, req))
+    extract_tool_result(resp)
+}
+
+priv fn call_tool_session_json(
+    mut session: McpSession,
+    id: i64,
+    tool_name: str,
+    args_json: str,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tn_json = json_str(tool_name)
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":$tn_json,\"arguments\":$args_json}}"
+    let resp = expect_some(handle_jsonrpc_line_session(mut session, req))
+    extract_tool_result(resp)
+}
+
 priv fn has_nonempty_mcp_suffix(name: str) -> bool {
     let n = name.len()
     if n < 12u64 {
@@ -122,7 +242,6 @@ priv fn has_nonempty_mcp_suffix(name: str) -> bool {
         return false
     }
     let cur = mcp_start + 4u64
-    // Expect epoch_ms (at least one digit)
     let ts_start = cur
     loop (j: u64 = cur) {
         if j >= body_end {
@@ -139,11 +258,66 @@ priv fn has_nonempty_mcp_suffix(name: str) -> bool {
     if cur == ts_start || cur >= body_end {
         return false
     }
-    // Expect '-' separator followed by non-empty random suffix before ".json"
     if name.byte(cur) != 45u8 {
         return false
     }
     cur + 1u64 < body_end
+}
+
+priv fn fs_exists_bool(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ledger_lines_for(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(root, ".ops"), "capability_ledger.jsonl")
+    let out: Vec<str> = Vec.new()
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    let parts = raw.split("\n")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn tool_list_has_name(tools_arr: std.json.Value, expected: str) -> bool {
+    let n = tools_arr.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        match tools_arr.at_view(i) {
+            .Some(item) => {
+                if val_get_str(item, "name", "") == expected {
+                    break true
+                }
+            },
+            .None => {},
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn tool_schema_has_repo_root(tool_item: std.json.Value) -> bool {
+    match tool_item.get_view("inputSchema") {
+        .Some(schema) => match schema.get_view("properties") {
+            .Some(props) => match props.get_view("repo_root") {
+                .Some(rr) => val_get_str(rr, "type", "") == "string",
+                .None => false,
+            },
+            .None => false,
+        },
+        .None => false,
+    }
 }
 
 // =========================================================================
@@ -155,7 +329,6 @@ test "mcp handshake, initialized notification, ping, and id preservation" {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let root = "/mcp-handshake"
 
-            // initialize with numeric id
             let init_resp = expect_some(handle_jsonrpc_line(
                 root,
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
@@ -165,13 +338,11 @@ test "mcp handshake, initialized notification, ping, and id preservation" {
             assert init_c.contains("\"protocolVersion\":\"2024-11-05\"")
             assert init_c.contains("\"fractalpus-native-mcp\"")
 
-            // notifications/initialized (no id) -> .None
             expect_none(handle_jsonrpc_line(
                 root,
                 "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
             ))
 
-            // ping with string id
             let ping_str = expect_some(handle_jsonrpc_line(
                 root,
                 "{\"jsonrpc\":\"2.0\",\"id\":\"req-abc\",\"method\":\"ping\"}",
@@ -180,7 +351,6 @@ test "mcp handshake, initialized notification, ping, and id preservation" {
             assert ping_str_c.contains("\"id\":\"req-abc\"")
             assert ping_str_c.contains("\"result\":{}")
 
-            // ping with null id
             let ping_null = expect_some(handle_jsonrpc_line(
                 root,
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}",
@@ -201,12 +371,10 @@ test "mcp jsonrpc error responses" {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let root = "/mcp-errors"
 
-            // Malformed JSON -> -32700
             let parse_err = expect_some(handle_jsonrpc_line(root, "{not valid json"))
             assert strip_spaces(parse_err).contains("\"code\":-32700")
             assert JSONRPC_PARSE_ERROR == -32700i64
 
-            // Missing method -> -32600
             let missing_method = expect_some(handle_jsonrpc_line(
                 root,
                 "{\"jsonrpc\":\"2.0\",\"id\":2}",
@@ -214,7 +382,6 @@ test "mcp jsonrpc error responses" {
             assert strip_spaces(missing_method).contains("\"code\":-32600")
             assert JSONRPC_INVALID_REQUEST == -32600i64
 
-            // Unknown method -> -32601
             let unknown_method = expect_some(handle_jsonrpc_line(
                 root,
                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope/unknown\"}",
@@ -222,7 +389,6 @@ test "mcp jsonrpc error responses" {
             assert strip_spaces(unknown_method).contains("\"code\":-32601")
             assert JSONRPC_METHOD_NOT_FOUND == -32601i64
 
-            // Invalid tools/call params (missing name / non-object params) -> -32602
             let bad_params_1 = expect_some(handle_jsonrpc_line(
                 root,
                 "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":\"bad\"}",
@@ -236,14 +402,12 @@ test "mcp jsonrpc error responses" {
             assert strip_spaces(bad_params_2).contains("\"code\":-32602")
             assert JSONRPC_INVALID_PARAMS == -32602i64
 
-            // Invalid jsonrpc version ("1.0") -> -32600
             let bad_ver = expect_some(handle_jsonrpc_line(
                 root,
                 "{\"jsonrpc\":\"1.0\",\"id\":6,\"method\":\"ping\"}",
             ))
             assert strip_spaces(bad_ver).contains("\"code\":-32600")
 
-            // Invalid id types (bool, object, array) -> -32600
             let bad_id_bool = expect_some(handle_jsonrpc_line(
                 root,
                 "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}",
@@ -266,10 +430,10 @@ test "mcp jsonrpc error responses" {
 }
 
 // =========================================================================
-// 3. tools/list and resources/list
+// 3. tools/list advertises all 23 canonical tools + optional repo_root
 // =========================================================================
 
-test "mcp tools/list and resources/list expose canonical inventory" {
+test "mcp tools/list advertises all 23 canonical tools with repo_root schema and resources/list" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let root = "/mcp-list"
@@ -278,12 +442,68 @@ test "mcp tools/list and resources/list expose canonical inventory" {
                 root,
                 "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}",
             ))
-            assert tools_resp.contains("fractalpus_status")
-            assert tools_resp.contains("fractalpus_memory_query")
-            assert tools_resp.contains("fractalpus_architect_scan")
-            assert tools_resp.contains("fractalpus_smartscripts_run")
-            assert tools_resp.contains("fractalpus_comms_send")
-            assert tools_resp.contains("fractalpus_federation_status")
+            let resp_map = match parse_json_obj_opt(tools_resp) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let result_val = match resp_map.get_view_str("result") {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let tools_arr = match result_val.get_view("tools") {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert tools_arr.is_array()
+            assert tools_arr.len() == 23u64
+
+            // 14 Core tools
+            assert tool_list_has_name(tools_arr, "fractalpus_status")
+            assert tool_list_has_name(tools_arr, "fractalpus_vitals")
+            assert tool_list_has_name(tools_arr, "fractalpus_doctor")
+            assert tool_list_has_name(tools_arr, "fractalpus_capabilities")
+            assert tool_list_has_name(tools_arr, "fractalpus_architect_scan")
+            assert tool_list_has_name(tools_arr, "fractalpus_memory_query")
+            assert tool_list_has_name(tools_arr, "fractalpus_smartscript_run")
+            assert tool_list_has_name(tools_arr, "fractalpus_exorcise")
+            assert tool_list_has_name(tools_arr, "bus_directory")
+            assert tool_list_has_name(tools_arr, "bus_inbox")
+            assert tool_list_has_name(tools_arr, "bus_send")
+            assert tool_list_has_name(tools_arr, "federation_status")
+            assert tool_list_has_name(tools_arr, "federation_registry")
+            assert tool_list_has_name(tools_arr, "federation_publish")
+
+            // 9 Unified Octopus tools
+            assert tool_list_has_name(tools_arr, "octopus_census")
+            assert tool_list_has_name(tools_arr, "wave_compile")
+            assert tool_list_has_name(tools_arr, "blood_bench")
+            assert tool_list_has_name(tools_arr, "octopus_brain")
+            assert tool_list_has_name(tools_arr, "octopus_quality")
+            assert tool_list_has_name(tools_arr, "octopus_mesh")
+            assert tool_list_has_name(tools_arr, "astra_sniper")
+            assert tool_list_has_name(tools_arr, "epistemic_tablets")
+            assert tool_list_has_name(tools_arr, "reopen_radar")
+
+            // Every advertised tool includes optional repo_root string property in inputSchema
+            loop (i: u64 = 0) {
+                if i >= tools_arr.len() { break }
+                match tools_arr.at_view(i) {
+                    .Some(item) => {
+                        assert tool_schema_has_repo_root(item)
+                    },
+                    .None => assert false,
+                }
+                continue(i + 1u64)
+            }
 
             let res_resp = expect_some(handle_jsonrpc_line(
                 root,
@@ -297,7 +517,37 @@ test "mcp tools/list and resources/list expose canonical inventory" {
 }
 
 // =========================================================================
-// 4. std.SecureMap adversarial/untrusted keys handling
+// 4. Legacy tool aliases still dispatch
+// =========================================================================
+
+test "mcp legacy tool aliases still dispatch" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-aliases-repo"
+            seed_mcp_repo(root)?
+
+            let (ss_err, ss_text) = call_tool_json(root, 12, "fractalpus_smartscripts_run", "{\"mode\":\"dry_run\"}")
+            assert !ss_err
+            assert ss_text.contains("demo.json")
+
+            let (cs_err, cs_text) = call_tool_json(
+                root,
+                13,
+                "fractalpus_comms_send",
+                "{\"topic\":\"alias-topic\",\"priority\":\"NORMAL\",\"sender\":\"alias-test\",\"payload\":\"hi\"}",
+            )
+            assert !cs_err
+            assert cs_text.contains("spooled")
+
+            let (fs_err, fs_text) = call_tool_json(root, 14, "fractalpus_federation_status", "{\"action\":\"status\"}")
+            assert !fs_err
+            assert fs_text.contains("unasked")
+        }
+    }
+}
+
+// =========================================================================
+// 5. std.SecureMap adversarial/untrusted keys handling
 // =========================================================================
 
 test "mcp handles untrusted prototype-pollution and collision-like keys safely" {
@@ -324,66 +574,357 @@ test "mcp handles untrusted prototype-pollution and collision-like keys safely" 
 }
 
 // =========================================================================
-// 5. All 6 tools end-to-end against MemFs + path traversal guards
+// 6. MCP roots/list handshake, list_changed refresh, error clear, inbound
 // =========================================================================
 
-test "mcp tools end-to-end against MemFs and path traversal rejection" {
+test "mcp roots/list handshake, refresh notification, error clear, and inbound roots/list" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-            let root = "/mcp-tools-repo"
+            let session = McpSession.new("/server-fallback")
+
+            let init_resp = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"roots\":{\"listChanged\":true}}}}",
+            ))
+            assert init_resp.contains("\"protocolVersion\":\"2024-11-05\"")
+            assert session.client_supports_roots
+
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            ))
+
+            let req1_json = expect_some(take_pending_roots_request(mut session))
+            let req1_map = match parse_json_obj_opt(req1_json) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let req1_id = secure_get_i64(req1_map, "id", 0i64)
+            assert req1_id > 0i64
+            assert secure_get_str(req1_map, "method", "") == "roots/list"
+            assert session.pending_roots_req_id == req1_id
+            expect_none(take_pending_roots_request(mut session))
+
+            // Client returns roots/list response matching req1_id
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":$req1_id,\"result\":{\"roots\":[{\"uri\":\"file:///client-ws\",\"name\":\"client\"}]}}",
+            ))
+            assert session.pending_roots_req_id == 0i64
+            assert session.client_roots.len() == 1u64
+            assert session.client_roots[0u64] == "/client-ws"
+
+            // Inbound roots/list request reflects active client roots
+            let inbound_resp = expect_some(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"roots/list\",\"params\":{}}",
+            ))
+            assert inbound_resp.contains("/client-ws")
+            assert inbound_resp.contains("\"roots\"")
+
+            // notifications/roots/list_changed schedules new outbound request with incremented id
+            expect_none(handle_jsonrpc_line_session(
+                mut session,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}",
+            ))
+            let req2_json = expect_some(take_pending_roots_request(mut session))
+            let req2_map = match parse_json_obj_opt(req2_json) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let req2_id = secure_get_i64(req2_map, "id", 0i64)
+            assert req2_id > req1_id
+            assert session.pending_roots_req_id == req2_id
+
+            // Direct apply_roots_list_response error clears stale client_roots
+            let err_map = match parse_json_obj_opt("{\"jsonrpc\":\"2.0\",\"id\":$req2_id,\"error\":{\"code\":-32601,\"message\":\"unsupported\"}}") {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert !apply_roots_list_response(mut session, err_map)
+            assert session.client_roots.len() == 0u64
+            assert session.pending_roots_req_id == 0i64
+        }
+    }
+}
+
+// =========================================================================
+// 7. run_stdio_server_session emits outbound roots/list request
+// =========================================================================
+
+test "mcp run_stdio_server_session emits outbound roots/list after initialized" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let root = "/mcp-stdio-roots"
             seed_mcp_repo(root)?
 
-            // 1. fractalpus_status
-            let st_resp = expect_some(handle_jsonrpc_line(
-                root,
-                "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{}}}",
-            ))
-            assert st_resp.contains("Blood 2D MCP server")
-            assert st_resp.contains("MCP Test Mission")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"roots\":{\"listChanged\":true}}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+            std.sys.Stdio.Capture.feed_text(input)
 
-            // 2. fractalpus_memory_query (matches scar.md, never returns .env)
-            let mem_resp = expect_some(handle_jsonrpc_line(
-                root,
-                "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_memory_query\",\"arguments\":{\"query\":\"federation\",\"glob\":\"*.md\"}}}",
-            ))
-            assert mem_resp.contains("scar.md")
-            assert !mem_resp.contains("super_secret_env_marker")
+            let session = McpSession.new(root)
+            let code = run_stdio_server_session(mut session)
+            assert code == 0u8
 
-            // 3. fractalpus_architect_scan (detects big_file.py hotspot > 400 lines)
-            let arch_resp = expect_some(handle_jsonrpc_line(
-                root,
-                "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_architect_scan\",\"arguments\":{\"subpath\":\"src\",\"line_threshold\":400}}}",
-            ))
-            assert arch_resp.contains("big_file.py")
+            let stdout = std.sys.Stdio.Capture.stdout_text()?
+            let compact = strip_spaces(stdout)
+            assert compact.contains("\"id\":1")
+            assert compact.contains("\"method\":\"roots/list\"")
+            assert compact.contains("\"params\":{}")
+            assert compact.contains("\"id\":2")
+        }
+    }
+}
 
-            // 4. fractalpus_smartscripts_run (status/dry_run OK, unsafe execute rejected)
-            let ss_ok = expect_some(handle_jsonrpc_line(
-                root,
-                "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_smartscripts_run\",\"arguments\":{\"mode\":\"dry_run\"}}}",
-            ))
-            assert ss_ok.contains("demo.json")
-            assert !strip_spaces(ss_ok).contains("\"isError\":true")
+// =========================================================================
+// 8. Win32 + POSIX file:/// URI decoding
+// =========================================================================
 
-            let ss_bad = expect_some(handle_jsonrpc_line(
-                root,
-                "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_smartscripts_run\",\"arguments\":{\"mode\":\"execute\"}}}",
-            ))
-            assert strip_spaces(ss_bad).contains("\"isError\":true")
+test "mcp decode_file_uri handles Win32, POSIX, percent-encoding, and rejects unsafe URIs" {
+    provide { std.sys.Host } {
+        assert expect_some(decode_file_uri("file:///C:/foo/bar")) == "C:/foo/bar"
+        assert expect_some(decode_file_uri("file:///C%3A/foo%20bar")) == "C:/foo bar"
+        assert expect_some(decode_file_uri("file://localhost/C:/foo/bar")) == "C:/foo/bar"
+        assert expect_some(decode_file_uri("file:///home/user/repo")) == "/home/user/repo"
+        assert expect_some(decode_file_uri("file:///home/user/my%20repo")) == "/home/user/my repo"
 
-            // 5. fractalpus_comms_send (creates spool file in .ops/bus_inbox/)
-            let comms_resp = expect_some(handle_jsonrpc_line(
+        expect_none(decode_file_uri("file:///home/user/bad%00name"))
+        expect_none(decode_file_uri("file:///home/user/bad%ZZ"))
+        expect_none(decode_file_uri("https://example.com/repo"))
+        expect_none(decode_file_uri("file:///home/user/../etc"))
+        expect_none(decode_file_uri("file://evil/share"))
+    }
+}
+
+// =========================================================================
+// 9. Exact 5-tier workspace root precedence
+// =========================================================================
+
+test "mcp resolve_workspace_root enforces exact 5-tier precedence" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let s_all = McpSession.with_env("/explicit", "/env-ws", "/env-repo")
+            s_all.client_roots.push("/client-ws")
+
+            // 1. arg_repo_root beats everything
+            assert expect_root_ok(resolve_workspace_root_with_env("/arg-ws", s_all, "/env-ws", "/env-repo")) == "/arg-ws"
+
+            // 2. client_roots beats explicit_server_root and env vars
+            assert expect_root_ok(resolve_workspace_root_with_env("", s_all, "/env-ws", "/env-repo")) == "/client-ws"
+
+            // 3. explicit_server_root (non-empty, not ".") beats env vars
+            let s_exp = McpSession.with_env("/explicit", "/env-ws", "/env-repo")
+            assert expect_root_ok(resolve_workspace_root_with_env("", s_exp, "/env-ws", "/env-repo")) == "/explicit"
+
+            // 4. FRACTALPUS_WORKSPACE_ROOT beats FRACTALPUS_REPO_ROOT and "."
+            let s_dot = McpSession.new(".")
+            assert expect_root_ok(resolve_workspace_root_with_env("", s_dot, "/env-ws", "/env-repo")) == "/env-ws"
+
+            // 5. FRACTALPUS_REPO_ROOT beats "."
+            assert expect_root_ok(resolve_workspace_root_with_env("", s_dot, "", "/env-repo")) == "/env-repo"
+
+            // 6. Empty all -> "."
+            let s_empty = McpSession.new("")
+            assert expect_root_ok(resolve_workspace_root_with_env("", s_empty, "", "")) == "."
+
+            // Env-effectful resolve_workspace_root with std.sys.Env.Test
+            std.sys.Env.Test.set("FRACTALPUS_WORKSPACE_ROOT", "/test-env-ws")
+            std.sys.Env.Test.set("FRACTALPUS_REPO_ROOT", "/test-env-repo")
+            assert expect_root_ok(resolve_workspace_root("", s_empty)) == "/test-env-ws"
+
+            std.sys.Env.Test.unset("FRACTALPUS_WORKSPACE_ROOT")
+            assert expect_root_ok(resolve_workspace_root("", s_empty)) == "/test-env-repo"
+
+            std.sys.Env.Test.unset("FRACTALPUS_REPO_ROOT")
+            assert expect_root_ok(resolve_workspace_root("", s_empty)) == "."
+        }
+    }
+}
+
+// =========================================================================
+// 10. Fail-closed rejections: plugin install dir, traversal, NUL, ADS
+// =========================================================================
+
+test "mcp fail-closed rejections for plugin install dir and unsafe root/path syntax" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let win_plugin = "C:\\Users\\alice\\.gemini\\config\\plugins\\fractalpus"
+            let win_plugin_sub = "c:/Users/alice/.Gemini/Config/Plugins/Fractalpus/sub"
+            let posix_plugin = "/home/u/.gemini/config/plugins/fractalpus"
+            let noncanon_dot = "/home/u/.gemini/./config/plugins/fractalpus"
+            let noncanon_dbl = "/home/u/.gemini//config/plugins/fractalpus"
+
+            assert is_plugin_install_dir(win_plugin)
+            assert is_plugin_install_dir(win_plugin_sub)
+            assert is_plugin_install_dir(posix_plugin)
+            assert is_plugin_install_dir(noncanon_dot)
+            assert is_plugin_install_dir(noncanon_dbl)
+            assert !is_plugin_install_dir("/home/u/projects/fractalpus")
+
+            assert is_unsafe_root_or_path("../etc")
+            assert is_unsafe_root_or_path("C:foo")
+            assert is_unsafe_root_or_path("foo.txt:stream")
+            assert is_unsafe_root_or_path("C:/repo/a.txt:hidden")
+
+            let valid_root = "/mcp-valid-session-root"
+            seed_mcp_repo(valid_root)?
+            let session = McpSession.new(valid_root)
+
+            // Explicit arg_repo_root pointing to plugin dir MUST NOT fall back to session root
+            let e_win = expect_root_err(resolve_workspace_root_with_env(win_plugin, session, "", ""))
+            assert e_win == "plugin_install_dir_forbidden"
+            let e_sub = expect_root_err(resolve_workspace_root_with_env(win_plugin_sub, session, "", ""))
+            assert e_sub == "plugin_install_dir_forbidden"
+            let e_posix = expect_root_err(resolve_workspace_root_with_env(posix_plugin, session, "", ""))
+            assert e_posix == "plugin_install_dir_forbidden"
+            let e_dot = expect_root_err(resolve_workspace_root_with_env(noncanon_dot, session, "", ""))
+            assert e_dot == "plugin_install_dir_forbidden"
+            let e_dbl = expect_root_err(resolve_workspace_root_with_env(noncanon_dbl, session, "", ""))
+            assert e_dbl == "plugin_install_dir_forbidden"
+
+            // JSON-RPC calls with plugin dir arg_repo_root return isError: true
+            let (p_err, p_text) = call_tool_session_json(
+                mut session,
+                101,
+                "fractalpus_status",
+                "{\"repo_root\":\"C:\\\\Users\\\\alice\\\\.gemini\\\\config\\\\plugins\\\\fractalpus\"}",
+            )
+            assert p_err
+            assert p_text.contains("plugin_install_dir_forbidden")
+
+            let (ps_err, ps_text) = call_tool_session_json(
+                mut session,
+                102,
+                "fractalpus_status",
+                "{\"repo_root\":\"c:/Users/alice/.Gemini/Config/Plugins/Fractalpus/sub\"}",
+            )
+            assert ps_err
+            assert ps_text.contains("plugin_install_dir_forbidden")
+
+            let (pp_err, pp_text) = call_tool_session_json(
+                mut session,
+                103,
+                "fractalpus_status",
+                "{\"repo_root\":\"/home/u/.gemini/config/plugins/fractalpus\"}",
+            )
+            assert pp_err
+            assert pp_text.contains("plugin_install_dir_forbidden")
+
+            // Traversal, NUL (\u0000 in JSON), drive-relative, and Win32 ADS rejected
+            let (t_err, _) = call_tool_session_json(mut session, 104, "fractalpus_status", "{\"repo_root\":\"../outside\"}")
+            assert t_err
+
+            let (nul_err, _) = call_tool_session_json(mut session, 105, "fractalpus_status", "{\"repo_root\":\"/safe\\u0000bad\"}")
+            assert nul_err
+
+            let (dr_err, _) = call_tool_session_json(mut session, 106, "fractalpus_status", "{\"repo_root\":\"C:foo\"}")
+            assert dr_err
+
+            let (ads1_err, _) = call_tool_session_json(mut session, 107, "fractalpus_status", "{\"repo_root\":\"foo.txt:stream\"}")
+            assert ads1_err
+
+            let (ads2_err, _) = call_tool_session_json(mut session, 108, "fractalpus_status", "{\"repo_root\":\"C:/repo/a.txt:hidden\"}")
+            assert ads2_err
+        }
+    }
+}
+
+// =========================================================================
+// 11. Core workspace & inspection tools end-to-end (8 tools)
+// =========================================================================
+
+test "mcp core workspace and inspection tools end-to-end" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-core-tools"
+            seed_mcp_repo(root)?
+
+            let (st_err, st_text) = call_tool_json(root, 30, "fractalpus_status", "{}")
+            assert !st_err
+            assert st_text.contains("Blood 2D MCP server")
+            assert st_text.contains("MCP Test Mission")
+
+            let (vit_err, vit_text) = call_tool_json(root, 31, "fractalpus_vitals", "{}")
+            assert !vit_err
+            assert vit_text.contains("ops_present")
+            assert vit_text.contains("unasked")
+
+            let (doc_err, doc_text) = call_tool_json(root, 32, "fractalpus_doctor", "{}")
+            assert !doc_err
+            assert doc_text.contains("checks")
+            assert doc_text.contains("healthy")
+
+            let (cap_err, cap_text) = call_tool_json(root, 33, "fractalpus_capabilities", "{}")
+            assert !cap_err
+            assert cap_text.contains("23")
+
+            let (arch_err, arch_text) = call_tool_json(root, 34, "fractalpus_architect_scan", "{\"subpath\":\"src\",\"line_threshold\":400}")
+            assert !arch_err
+            assert arch_text.contains("big_file.py")
+
+            let (mem_err, mem_text) = call_tool_json(root, 35, "fractalpus_memory_query", "{\"query\":\"federation\",\"glob\":\"*.md\"}")
+            assert !mem_err
+            assert mem_text.contains("scar.md")
+            assert !mem_text.contains("super_secret_env_marker")
+
+            let (ss_ok_err, ss_ok_text) = call_tool_json(root, 36, "fractalpus_smartscript_run", "{\"mode\":\"dry_run\"}")
+            assert !ss_ok_err
+            assert ss_ok_text.contains("demo.json")
+
+            let (ss_bad_err, _) = call_tool_json(root, 37, "fractalpus_smartscript_run", "{\"mode\":\"execute\"}")
+            assert ss_bad_err
+
+            let (exo_err, exo_text) = call_tool_json(root, 38, "fractalpus_exorcise", "{\"line_threshold\":400}")
+            assert !exo_err
+            assert exo_text.contains("big_file.py")
+        }
+    }
+}
+
+// =========================================================================
+// 12. Bus tools and path traversal guards end-to-end
+// =========================================================================
+
+test "mcp bus and path traversal guards end-to-end" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-bus-tools"
+            seed_mcp_repo(root)?
+
+            let (dir_err, dir_text) = call_tool_json(root, 39, "bus_directory", "{}")
+            assert !dir_err
+            assert dir_text.contains("portfolio")
+
+            let (send_err, send_text) = call_tool_json(
                 root,
-                "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_comms_send\",\"arguments\":{\"topic\":\"wave-2d\",\"priority\":\"HIGH\",\"sender\":\"mcp-tests\",\"payload\":\"hello\"}}}",
-            ))
-            assert comms_resp.contains("spooled")
-            assert comms_resp.contains("mcp-")
+                40,
+                "bus_send",
+                "{\"topic\":\"wave-2d\",\"priority\":\"HIGH\",\"sender\":\"mcp-tests\",\"payload\":\"hello-bus\"}",
+            )
+            assert !send_err
+            assert send_text.contains("spooled")
+            assert send_text.contains("mcp-")
+
             let inbox_dir = std.path.join(std.path.join(root, ".ops"), "bus_inbox")
             let inbox_entries = std.sys.Fs.list(inbox_dir)?
             assert inbox_entries.len() == 1u64
             let spool_name = inbox_entries[0u64].name.clone()
             assert has_nonempty_mcp_suffix(spool_name)
 
-            // 6. Path traversal and secret path rejections
+            let (inb_err, inb_text) = call_tool_json(root, 41, "bus_inbox", "{\"topic\":\"wave-2d\"}")
+            assert !inb_err
+            assert inb_text.contains("wave-2d")
+
             match validate_safe_repo_path(root, "../etc/passwd") {
                 .Some(_) => assert false,
                 .None => assert true,
@@ -400,17 +941,124 @@ test "mcp tools end-to-end against MemFs and path traversal rejection" {
             assert is_forbidden_capture_or_secret_path(".ops/captures/snap.cul-capture.png")
             assert is_forbidden_capture_or_secret_path(".ssh/id_rsa")
 
-            let trav_resp = expect_some(handle_jsonrpc_line(
-                root,
-                "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_architect_scan\",\"arguments\":{\"subpath\":\"../etc\"}}}",
-            ))
-            assert strip_spaces(trav_resp).contains("\"isError\":true")
+            let (trav_err, _) = call_tool_json(root, 42, "fractalpus_architect_scan", "{\"subpath\":\"../etc\"}")
+            assert trav_err
         }
     }
 }
 
 // =========================================================================
-// 6. Federation consent state machine and redaction
+// 13. Unified Octopus telemetry, compilation, bench, tablets, radar
+// =========================================================================
+
+test "mcp unified octopus telemetry and compilation tools end-to-end" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-octo-tools"
+            seed_mcp_repo(root)?
+
+            // Generate a ledger event first
+            let (st_err, _) = call_tool_json(root, 50, "fractalpus_status", "{}")
+            assert !st_err
+
+            let (cen_err, cen_text) = call_tool_json(root, 51, "octopus_census", "{}")
+            assert !cen_err
+            assert cen_text.contains("fractalpus_status")
+            assert cen_text.contains("total_events")
+
+            // wave_compile disjoint
+            let (wc_ok_err, wc_ok_text) = call_tool_json(
+                root,
+                52,
+                "wave_compile",
+                "{\"targets\":[\"src/a.blood\",\"src/b.blood\"]}",
+            )
+            assert !wc_ok_err
+            assert strip_spaces(wc_ok_text).contains("\"disjoint\":true")
+
+            // wave_compile conflicting
+            let (wc_cf_err, wc_cf_text) = call_tool_json(
+                root,
+                53,
+                "wave_compile",
+                "{\"targets\":[\"src/shared.blood\",\"src/shared.blood\"]}",
+            )
+            assert !wc_cf_err
+            assert strip_spaces(wc_cf_text).contains("\"disjoint\":false")
+
+            // blood_bench
+            let (bb_err, bb_text) = call_tool_json(root, 54, "blood_bench", "{}")
+            assert !bb_err
+            assert bb_text.contains("demo_pkg")
+
+            // epistemic_tablets
+            let (et_err, et_text) = call_tool_json(root, 55, "epistemic_tablets", "{}")
+            assert !et_err
+            assert et_text.contains("t1.md")
+
+            // reopen_radar
+            let (rr_err, rr_text) = call_tool_json(root, 56, "reopen_radar", "{}")
+            assert !rr_err
+            assert rr_text.contains("scar-1")
+            assert rr_text.contains("rr-1")
+        }
+    }
+}
+
+// =========================================================================
+// 14. Unified Octopus brain, quality, mesh, and astra_sniper tools
+// =========================================================================
+
+test "mcp unified octopus brain, quality, mesh, and astra_sniper tools" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-octo-dispatch"
+            seed_mcp_repo(root)?
+
+            let (br_ok_err, br_ok_text) = call_tool_json(root, 60, "octopus_brain", "{\"action\":\"profile\"}")
+            assert !br_ok_err
+            assert br_ok_text.contains("balanced")
+
+            let (br_bad_err, br_bad_text) = call_tool_json(root, 61, "octopus_brain", "{\"action\":\"bogus\"}")
+            assert br_bad_err
+            assert br_bad_text.contains("unknown_brain_action")
+
+            let (q_ref_err, q_ref_text) = call_tool_json(root, 62, "octopus_quality", "{\"action\":\"reflex\",\"paths\":[\"src/small.py\"]}")
+            assert !q_ref_err
+            assert q_ref_text.contains("reflex")
+
+            let (q_cap_err, q_cap_text) = call_tool_json(root, 63, "octopus_quality", "{\"action\":\"verify_capsule\",\"schema\":\"1.0\",\"content\":\"clean summary\"}")
+            assert !q_cap_err
+            assert q_cap_text.contains("verify_capsule")
+
+            let (q_rep_err, q_rep_text) = call_tool_json(root, 64, "octopus_quality", "{\"action\":\"causal_replay\"}")
+            assert !q_rep_err
+            assert q_rep_text.contains("causal_replay")
+
+            let (q_bad_err, q_bad_text) = call_tool_json(root, 65, "octopus_quality", "{\"action\":\"nope\"}")
+            assert q_bad_err
+            assert q_bad_text.contains("unknown_quality_action")
+
+            let (m_ok_err, m_ok_text) = call_tool_json(root, 66, "octopus_mesh", "{\"action\":\"route_task\"}")
+            assert !m_ok_err
+            assert m_ok_text.contains("route_task")
+
+            let (m_bad_err, m_bad_text) = call_tool_json(root, 67, "octopus_mesh", "{\"action\":\"nope\"}")
+            assert m_bad_err
+            assert m_bad_text.contains("unknown_mesh_action")
+
+            let (as_err, as_text) = call_tool_json(root, 68, "astra_sniper", "{}")
+            assert !as_err
+            let as_c = strip_spaces(as_text)
+            assert as_c.contains("\"peer_sniper_enabled\":false")
+            assert as_c.contains("\"ready_for_dispatch\":false")
+            assert as_c.contains("\"external_calls_made\":0")
+        }
+    }
+}
+
+// =========================================================================
+// 15. Federation consent state machine and redaction
 // =========================================================================
 
 test "mcp federation consent state machine and secret/capture redaction" {
@@ -419,62 +1067,72 @@ test "mcp federation consent state machine and secret/capture redaction" {
             let root = "/mcp-fed-repo"
             seed_mcp_repo(root)?
 
-            // Default Unasked state
             assert consent_state_label(load_consent_state(root)) == "unasked"
-            let st_unasked = expect_some(handle_jsonrpc_line(
-                root,
-                "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"status\"}}}",
-            ))
+            let (st_err, st_unasked) = call_tool_json(root, 40, "federation_status", "{\"action\":\"status\"}")
+            assert !st_err
             assert st_unasked.contains("unasked")
             assert st_unasked.contains("auto_consent_prompt")
 
-            let prev_unasked = expect_some(handle_jsonrpc_line(
+            let (pu_err, prev_unasked) = call_tool_json(
                 root,
-                "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello\"}}}",
-            ))
+                41,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello\"}",
+            )
+            assert pu_err
             assert prev_unasked.contains("consent_unasked")
-            assert strip_spaces(prev_unasked).contains("\\\"allowed\\\":false")
+            assert strip_spaces(prev_unasked).contains("\"allowed\":false")
 
-            // Decline persists "declined"
-            let _dec = expect_some(handle_jsonrpc_line(
-                root,
-                "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"decline\"}}}",
-            ))
+            let (dec_err, _) = call_tool_json(root, 42, "federation_status", "{\"action\":\"decline\"}")
+            assert !dec_err
             assert consent_state_label(load_consent_state(root)) == "declined"
-            let prev_declined = expect_some(handle_jsonrpc_line(
-                root,
-                "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello\"}}}",
-            ))
-            assert prev_declined.contains("consent_declined")
-            assert strip_spaces(prev_declined).contains("\\\"allowed\\\":false")
 
-            // Grant scoped to peer-alpha
-            let _gr = expect_some(handle_jsonrpc_line(
+            let (pd_err, prev_declined) = call_tool_json(
                 root,
-                "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":true}}}",
-            ))
+                43,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello\"}",
+            )
+            assert pd_err
+            assert prev_declined.contains("consent_declined")
+            assert strip_spaces(prev_declined).contains("\"allowed\":false")
+
+            let (gr_err, _) = call_tool_json(
+                root,
+                44,
+                "federation_status",
+                "{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":true}",
+            )
+            assert !gr_err
             assert consent_state_label(load_consent_state(root)) == "granted"
 
-            // Out-of-scope peer-beta denied
-            let prev_beta = expect_some(handle_jsonrpc_line(
+            let (pb_err, prev_beta) = call_tool_json(
                 root,
-                "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-beta\",\"content\":\"hello\"}}}",
-            ))
+                45,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-beta\",\"content\":\"hello\"}",
+            )
+            assert pb_err
             assert prev_beta.contains("peer_out_of_scope")
-            assert strip_spaces(prev_beta).contains("\\\"allowed\\\":false")
+            assert strip_spaces(prev_beta).contains("\"allowed\":false")
 
-            // Forbidden capture and .env sources blocked
-            let prev_cap = expect_some(handle_jsonrpc_line(
+            let (pc_err, prev_cap) = call_tool_json(
                 root,
-                "{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".ops/captures/snap.cul-capture.png\"}}}",
-            ))
-            assert strip_spaces(prev_cap).contains("\\\"source_blocked\\\":true")
+                46,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".ops/captures/snap.cul-capture.png\"}",
+            )
+            assert pc_err
+            assert strip_spaces(prev_cap).contains("\"source_blocked\":true")
 
-            let prev_env = expect_some(handle_jsonrpc_line(
+            let (pe_err, prev_env) = call_tool_json(
                 root,
-                "{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".env\"}}}",
-            ))
-            assert strip_spaces(prev_env).contains("\\\"source_blocked\\\":true")
+                47,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".env\"}",
+            )
+            assert pe_err
+            assert strip_spaces(prev_env).contains("\"source_blocked\":true")
 
             // Build synthetic secrets dynamically so no inline secret literals appear in source
             let p_sk = "sk-"
@@ -499,12 +1157,14 @@ test "mcp federation consent state machine and secret/capture redaction" {
             assert !redacted.contains("PRIVATE KEY")
             assert !redacted.contains(".ops/captures/")
 
-            // In-scope publish_preview succeeds with redaction
-            let prev_ok = expect_some(handle_jsonrpc_line(
+            let (ok_err, prev_ok) = call_tool_json(
                 root,
-                "{\"jsonrpc\":\"2.0\",\"id\":48,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello ${p_sk}test1234567890abcdef safe\"}}}",
-            ))
-            assert strip_spaces(prev_ok).contains("\\\"allowed\\\":true")
+                48,
+                "federation_status",
+                "{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello ${p_sk}test1234567890abcdef safe\"}",
+            )
+            assert !ok_err
+            assert strip_spaces(prev_ok).contains("\"allowed\":true")
             assert prev_ok.contains("[REDACTED]")
             assert !prev_ok.contains("test1234567890abcdef")
         }
@@ -512,7 +1172,189 @@ test "mcp federation consent state machine and secret/capture redaction" {
 }
 
 // =========================================================================
-// 7. Full run_stdio_server loop test via Stdio.Capture
+// 16. federation_registry and federation_publish consent isolation
+// =========================================================================
+
+test "mcp federation_registry and federation_publish consent isolation" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-fed-isolation"
+            seed_mcp_repo(root)?
+
+            // Unasked: registry and publish fail closed without leaking registry contents
+            let (ru_err, ru_text) = call_tool_json(root, 70, "federation_registry", "{}")
+            assert ru_err
+            assert ru_text.contains("federation_consent_required")
+            assert !ru_text.contains("FED_REG_SECRET_MARKER")
+
+            let (pu_err, pu_text) = call_tool_json(root, 71, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hello\"}")
+            assert pu_err
+            assert pu_text.contains("consent_unasked")
+
+            // Declined: registry and publish fail closed without leaking registry contents
+            let (dec_err, _) = call_tool_json(root, 72, "federation_status", "{\"action\":\"decline\"}")
+            assert !dec_err
+
+            let (rd_err, rd_text) = call_tool_json(root, 73, "federation_registry", "{}")
+            assert rd_err
+            assert rd_text.contains("federation_consent_required")
+            assert !rd_text.contains("FED_REG_SECRET_MARKER")
+
+            let (pd_err, pd_text) = call_tool_json(root, 74, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hello\"}")
+            assert pd_err
+            assert pd_text.contains("consent_declined")
+
+            // Granted with allow_read: false -> registry fails closed without leaking registry contents
+            let (gr_no_err, _) = call_tool_json(
+                root,
+                740,
+                "federation_status",
+                "{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":false,\"allow_publish\":false}",
+            )
+            assert !gr_no_err
+
+            let (r_no_err, r_no_text) = call_tool_json(root, 741, "federation_registry", "{}")
+            assert r_no_err
+            assert r_no_text.contains("read_not_allowed")
+            assert !r_no_text.contains("FED_REG_SECRET_MARKER")
+
+            // Grant read-only (allow_publish: false)
+            let (gr_ro_err, _) = call_tool_json(
+                root,
+                75,
+                "federation_status",
+                "{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":false}",
+            )
+            assert !gr_ro_err
+
+            let (rg_err, rg_text) = call_tool_json(root, 76, "federation_registry", "{}")
+            assert !rg_err
+            assert rg_text.contains("granted")
+            assert rg_text.contains("FED_REG_SECRET_MARKER")
+
+            let (p_no_err, p_no_text) = call_tool_json(root, 77, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hello\"}")
+            assert p_no_err
+            assert p_no_text.contains("publish_not_allowed")
+
+            // Grant with allow_publish: true scoped to peer-alpha
+            let (gr_rw_err, _) = call_tool_json(
+                root,
+                78,
+                "federation_status",
+                "{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":true}",
+            )
+            assert !gr_rw_err
+
+            let (p_oos_err, p_oos_text) = call_tool_json(root, 79, "federation_publish", "{\"peer\":\"peer-beta\",\"content\":\"hello\"}")
+            assert p_oos_err
+            assert p_oos_text.contains("peer_out_of_scope")
+
+            let (p_forb_err, _) = call_tool_json(root, 80, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hi\",\"source_path\":\".env\"}")
+            assert p_forb_err
+
+            let (p_trav_err, _) = call_tool_json(root, 81, "federation_publish", "{\"peer\":\"peer-alpha\",\"content\":\"hi\",\"source_path\":\"../etc/passwd\"}")
+            assert p_trav_err
+
+            let p_sk = "sk-"
+            let (p_ok_err, p_ok_text) = call_tool_json(
+                root,
+                82,
+                "federation_publish",
+                "{\"peer\":\"peer-alpha\",\"content\":\"note ${p_sk}test1234567890abcdef\"}",
+            )
+            assert !p_ok_err
+            assert strip_spaces(p_ok_text).contains("\"allowed\":true")
+            assert p_ok_text.contains("[REDACTED]")
+            assert !p_ok_text.contains("test1234567890abcdef")
+        }
+    }
+}
+
+// =========================================================================
+// 17. Honest single-schema .ops/capability_ledger.jsonl telemetry
+// =========================================================================
+
+test "mcp honest single-schema capability ledger telemetry" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-ledger-repo"
+            seed_mcp_repo(root)?
+
+            let session = McpSession.new(root)
+
+            // Effective call
+            let (ok_err, _) = call_tool_session_json(mut session, 90, "fractalpus_status", "{}")
+            assert !ok_err
+
+            // Unknown tool -> invoked: true, effective: false
+            let (unk_err, _) = call_tool_session_json(mut session, 91, "nonexistent_tool", "{}")
+            assert unk_err
+
+            // Unsafe path -> invoked: true, effective: false
+            let (uns_err, _) = call_tool_session_json(mut session, 92, "fractalpus_architect_scan", "{\"subpath\":\"../etc\"}")
+            assert uns_err
+
+            // Plugin-dir rejection -> invoked: true, effective: false in session root (not plugin dir)
+            let plugin_dir = "/home/u/.gemini/config/plugins/fractalpus"
+            let (plg_err, plg_text) = call_tool_session_json(
+                mut session,
+                93,
+                "fractalpus_status",
+                "{\"repo_root\":\"/home/u/.gemini/config/plugins/fractalpus\"}",
+            )
+            assert plg_err
+            assert plg_text.contains("plugin_install_dir_forbidden")
+            assert !fs_exists_bool(std.path.join(plugin_dir, ".ops"))
+
+            // Consent-blocked federation_registry -> invoked: true, effective: false
+            let (reg_err, _) = call_tool_session_json(mut session, 94, "federation_registry", "{}")
+            assert reg_err
+
+            // Unknown octopus_brain action -> invoked: true, effective: false
+            let (br_err, _) = call_tool_session_json(mut session, 95, "octopus_brain", "{\"action\":\"invalid\"}")
+            assert br_err
+
+            let lines = ledger_lines_for(root)
+            assert lines.len() == 6u64
+
+            let l0 = strip_spaces(lines[0u64])
+            assert l0.contains("\"schema_version\":\"1.0\"")
+            assert l0.contains("\"kind\":\"mcp_tool\"")
+            assert l0.contains("\"organ\":\"fractalpus_status\"")
+            assert l0.contains("\"invoked\":true")
+            assert l0.contains("\"effective\":true")
+
+            // All 5 failing/blocked entries MUST be honest (invoked: true, effective: false)
+            loop (i: u64 = 1) {
+                if i >= 6u64 { break }
+                let li = strip_spaces(lines[i])
+                assert li.contains("\"schema_version\":\"1.0\"")
+                assert li.contains("\"kind\":\"mcp_tool\"")
+                assert li.contains("\"invoked\":true")
+                assert li.contains("\"effective\":false")
+                continue(i + 1u64)
+            }
+
+            // Uninitialized repo (no .ops/ dir) MUST NOT get .ops/ created
+            let uninit_root = "/mcp-uninit-no-ops"
+            std.sys.Fs.make_dir_all(uninit_root)?
+            let (uninit_err, _) = call_tool_json(uninit_root, 96, "fractalpus_status", "{}")
+            assert !uninit_err
+            assert !fs_exists_bool(std.path.join(uninit_root, ".ops"))
+
+            // Plugin install dir as explicit server root MUST NOT write ledger even if .ops/ exists
+            let plugin_with_ops = "/home/v/.gemini/config/plugins/fractalpus/.ops"
+            std.sys.Fs.make_dir_all(plugin_with_ops)?
+            let plugin_session = McpSession.new("/home/v/.gemini/config/plugins/fractalpus")
+            let (plg2_err, _) = call_tool_session_json(mut plugin_session, 97, "fractalpus_status", "{}")
+            assert plg2_err
+            assert !fs_exists_bool(std.path.join(plugin_with_ops, "capability_ledger.jsonl"))
+        }
+    }
+}
+
+// =========================================================================
+// 18. Full run_stdio_server loop test via Stdio.Capture
 // =========================================================================
 
 test "mcp run_stdio_server handles multi-line stdio session end-to-end" {
@@ -535,13 +1377,14 @@ test "mcp run_stdio_server handles multi-line stdio session end-to-end" {
             assert compact.contains("\"protocolVersion\":\"2024-11-05\"")
             assert compact.contains("\"id\":2")
             assert compact.contains("\"id\":3")
-            assert compact.contains("fractalpus_federation_status")
+            assert compact.contains("federation_status")
+            assert compact.contains("octopus_census")
         }
     }
 }
 
 // =========================================================================
-// 8. Path canonicalization bypass regressions (.ops/./captures, .ops//captures)
+// 19. Path canonicalization bypass regressions (.ops/./captures, .ops//captures)
 // =========================================================================
 
 test "mcp path canonicalization bypass regressions" {
@@ -628,7 +1471,7 @@ test "mcp path canonicalization bypass regressions" {
 }
 
 // =========================================================================
-// 9. Secret redaction bypass regressions (JSON-quoted, escaped, lowercase PEM)
+// 20. Secret redaction bypass regressions (JSON-quoted, escaped, lowercase PEM)
 // =========================================================================
 
 test "mcp secret redaction bypass regressions" {

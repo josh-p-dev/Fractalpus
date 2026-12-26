@@ -228,8 +228,37 @@ priv fn resources_list_result_json() -> str {
     "{\"resources\":[{\"uri\":\"fractalpus://ops/current\",\"name\":\"CURRENT.md\",\"mimeType\":\"text/markdown\"},{\"uri\":\"fractalpus://ops/mission\",\"name\":\"MISSION.json\",\"mimeType\":\"application/json\"},{\"uri\":\"fractalpus://federation/consent\",\"name\":\"federation_consent.json\",\"mimeType\":\"application/json\"}]}"
 }
 
-pub fn handle_jsonrpc_line(
-    repo_root: str,
+priv fn extract_numeric_id(root: std.SecureMap<str, std.json.Value>) -> Option<i64> {
+    match root.get_view_str("id") {
+        .Some(v) => match v {
+            .Number { value } => try {
+                .Some(std.num.parse_i64(value.text)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn log_rejected_root_ledger(session: McpSession, tool_name: str) needs { std.sys.Fs, std.sys.Clock } {
+    let exp = session.explicit_server_root.trim()
+    if !exp.is_empty() && exp != "." && !is_unsafe_root_or_path(exp) && !is_plugin_install_dir(exp) {
+        append_capability_ledger_entry(canonicalize_path_lex(exp), tool_name, false, 0u64)
+        return
+    }
+    if session.client_roots.len() > 0u64 {
+        let cr0 = session.client_roots[0u64].trim()
+        if !cr0.is_empty() && !is_unsafe_root_or_path(cr0) && !is_plugin_install_dir(cr0) {
+            append_capability_ledger_entry(canonicalize_path_lex(cr0), tool_name, false, 0u64)
+        }
+    }
+}
+
+pub fn handle_jsonrpc_line_session(
+    mut session: McpSession,
     line: str,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let root = try {
@@ -268,13 +297,37 @@ pub fn handle_jsonrpc_line(
             .Some(sv) => sv.to_owned(),
             .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'")),
         },
-        .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'")),
+        .None => {
+            if session.pending_roots_req_id != 0 {
+                if extract_numeric_id(root) is .Some(rid) {
+                    if rid == session.pending_roots_req_id {
+                        if apply_roots_list_response(mut session, root) {
+                            return .None
+                        }
+                        return .None
+                    }
+                }
+            }
+            return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'"))
+        },
     }
     if method.is_empty() {
         return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'"))
     }
 
     if method == "notifications/initialized" {
+        session.initialized = true
+        if session.client_supports_roots && session.pending_roots_req_id == 0 {
+            session.needs_roots_refresh = true
+        }
+        if !has_id {
+            return .None
+        }
+        return .Some(encode_rpc_result(id_json, "{}"))
+    }
+
+    if method == "notifications/roots/list_changed" {
+        session.needs_roots_refresh = true
         if !has_id {
             return .None
         }
@@ -286,7 +339,17 @@ pub fn handle_jsonrpc_line(
     }
 
     if method == "initialize" {
+        if root.get_view_str("params") is .Some(pv) {
+            if pv.is_object() {
+                record_initialize_params(mut session, pv)
+            }
+        }
+        session.initialized = true
         return .Some(encode_rpc_result(id_json, initialize_result_json()))
+    }
+
+    if method == "roots/list" {
+        return .Some(encode_rpc_result(id_json, encode_roots_list_result(session)))
     }
 
     if method == "ping" {
@@ -332,9 +395,26 @@ pub fn handle_jsonrpc_line(
             std.json.Bad { .. } => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Invalid arguments object")),
             std.sys.IoError { .. } => return .Some(encode_rpc_error(id_json, JSONRPC_INTERNAL_ERROR, "Failed to decode arguments")),
         }
-        let outcome = dispatch_tool_call(repo_root, tool_name, args_map)
-        return .Some(encode_rpc_result(id_json, encode_tool_response(outcome.payload_json, !outcome.ok)))
+        let arg_repo_root = secure_get_str(args_map, "repo_root", "")
+        match resolve_workspace_root_with_env(arg_repo_root, session, session.env_workspace_root, session.env_repo_root) {
+            .Err(err_code) => {
+                log_rejected_root_ledger(session, tool_name)
+                return .Some(encode_rpc_result(id_json, encode_tool_response("{\"ok\":false,\"error\":\"${err_code}\"}", true)))
+            },
+            .Ok(resolved_root) => {
+                let outcome = dispatch_tool_call(resolved_root, tool_name, args_map)
+                return .Some(encode_rpc_result(id_json, encode_tool_response(outcome.payload_json, !outcome.ok)))
+            },
+        }
     }
 
     .Some(encode_rpc_error(id_json, JSONRPC_METHOD_NOT_FOUND, "Method not found: ${method}"))
+}
+
+pub fn handle_jsonrpc_line(
+    repo_root: str,
+    line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let session = McpSession.new(repo_root)
+    handle_jsonrpc_line_session(mut session, line)
 }

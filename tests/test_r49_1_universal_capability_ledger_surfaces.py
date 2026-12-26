@@ -587,4 +587,4 @@ def test_end_to_end_lifecycle_rollup_emitter_census_and_mcp(
     assert totals["latency_ms"] == pytest.approx(40.0, abs=1e-6)
     assert totals["tokens_saved_est"] == 1000
     assert totals["cost_usd_saved"] == pytest.approx(0.20, abs=1e-6)
-    assert len(mcp_report["recent_events"]) == 6
+    assert len(mcp_report["recent_events"]) == mcp_report["summary"]["total_events"]

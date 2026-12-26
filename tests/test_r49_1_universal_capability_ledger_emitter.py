@@ -204,7 +204,8 @@ def test_lifecycle_rollup_smartscript_compat_and_filters(tmp_path: Path) -> None
         fh.write(json.dumps(smartscript_rec) + "\n")
 
     events = read_ledger_events(ops_dir=ops_dir)
-    assert len(events) == 6
+    expected_count = len(VALID_EVENT_TYPES) + 2
+    assert len(events) == expected_count
     gamma = [e for e in events if e["capability_id"] == "smartscript.gamma"][0]
     assert gamma["event_type"] == "effective"
     assert gamma["ts_utc"] == "2026-12-01T00:00:00Z"

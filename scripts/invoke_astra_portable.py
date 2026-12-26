@@ -26,7 +26,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
@@ -475,9 +477,102 @@ def _post_astra_gh_receipt(
         return False
 
 
+def _record_astra_capability_ledger(receipt: PortableAstraReceipt) -> None:
+    """Emit honest ``peer_reviewer:codex`` rows into ``<cwd>/.ops/capability_ledger.jsonl``.
+
+    Null-Work Falsification Probe:
+      - Skipped / dry-run runs emit ``execution_mode="dry_run"`` with ``effective=0``.
+      - Missing binary, errors, non-zero exits, or empty output emit ``invoked`` with ``effective=0``.
+      - Only real non-skipped runs with ``exit_code == 0``, ``output_bytes > 0``,
+        ``output_sha256``, and ``error is None`` emit an ``effective`` row.
+    """
+    try:
+        ops_dir = Path(receipt.cwd) / ".ops"
+        if not ops_dir.is_dir():
+            return
+        ledger_path = ops_dir / "capability_ledger.jsonl"
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        exec_id = f"astra_{receipt.session_id or uuid.uuid4().hex[:12]}"
+        is_skipped = bool(receipt.skipped or receipt.effort == "skip")
+        is_effective = (
+            not is_skipped
+            and receipt.exit_code == 0
+            and receipt.error is None
+            and isinstance(receipt.output_bytes, int)
+            and receipt.output_bytes > 0
+            and bool(receipt.output_sha256)
+        )
+        detail = {
+            "mode": receipt.mode,
+            "model": receipt.model,
+            "effort": receipt.effort,
+            "exit_code": receipt.exit_code,
+            "output_bytes": receipt.output_bytes,
+            "output_sha256": receipt.output_sha256,
+            "skipped": is_skipped,
+            "execution_mode": "dry_run" if is_skipped else "live",
+            "effective": 1 if is_effective else 0,
+            "error": receipt.error,
+        }
+        latency_ms = round(float(receipt.elapsed_s) * 1000.0, 2)
+        rows = [
+            {
+                "schema_version": "1.0",
+                "event_id": uuid.uuid4().hex,
+                "execution_id": exec_id,
+                "capability_id": "peer_reviewer:codex",
+                "organ_id": "peer_reviewer:codex",
+                "kind": "peer_reviewer",
+                "event_type": "invoked",
+                "stage": "invoked",
+                "state": "invoked",
+                "phase": "peer_review",
+                "invoked": 0 if is_skipped else 1,
+                "effective": 1 if is_effective else 0,
+                "ts_utc": now_iso,
+                "timestamp_utc": now_iso,
+                "provenance": "live_execution",
+                "latency_ms": latency_ms,
+                "tokens_saved_est": 0,
+                "cost_usd_saved": 0.0,
+                "detail": detail,
+            }
+        ]
+        if is_effective:
+            rows.append(
+                {
+                    "schema_version": "1.0",
+                    "event_id": uuid.uuid4().hex,
+                    "execution_id": exec_id,
+                    "capability_id": "peer_reviewer:codex",
+                    "organ_id": "peer_reviewer:codex",
+                    "kind": "peer_reviewer",
+                    "event_type": "effective",
+                    "stage": "effective",
+                    "state": "effective",
+                    "phase": "peer_review",
+                    "invoked": 1,
+                    "effective": 1,
+                    "ts_utc": now_iso,
+                    "timestamp_utc": now_iso,
+                    "provenance": "live_execution",
+                    "latency_ms": latency_ms,
+                    "tokens_saved_est": 0,
+                    "cost_usd_saved": 0.0,
+                    "detail": detail,
+                }
+            )
+        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(payload)
+    except OSError:
+        pass
+
+
 def _write_meta_and_print(
     receipt: PortableAstraReceipt, meta_json: Path | None, *, summary: bool = False
 ) -> int:
+    _record_astra_capability_ledger(receipt)
     payload = asdict(receipt)
     if meta_json is not None:
         meta_json.parent.mkdir(parents=True, exist_ok=True)

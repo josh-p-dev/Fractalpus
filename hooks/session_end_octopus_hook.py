@@ -933,33 +933,42 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
             deadline,
         )
 
-    effective = int(tier_a_promoted + tier_b_queued + scars_harvested + (1 if rollup_updated else 0))
-    stage = "effective" if effective >= 1 else "invoked"
+    effective = int(tier_a_promoted + tier_b_queued + scars_harvested)
+    is_productive = effective >= 1
+    execution_id = f"stop_{hashlib.sha256(f'{now_iso}:{event_type}:{effective}'.encode('utf-8')).hexdigest()[:12]}"
 
     # Capability ledger receipt (best-effort, locked append).
+    # Null-Work Falsification Probe: empty/no-op sessions emit ONLY `invoked` with effective=0.
     ledger_path = ops_dir / "capability_ledger.jsonl"
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    base_rec: dict[str, Any] = {
+        "schema_version": "1.0",
+        "execution_id": execution_id,
+        "organ": ORGAN_NAME,
+        "capability_id": ORGAN_NAME,
+        "organ_id": ORGAN_NAME,
+        "kind": "hook",
+        "invoked": 1,
+        "effective": effective,
+        "latency_ms": elapsed_ms,
+        "event_type": event_type,
+        "hook_event_name": event_type,
+        "outcome": "productive" if is_productive else "noop",
+        "timestamp": now_iso,
+        "tier_a_promoted": tier_a_promoted,
+        "tier_b_queued": tier_b_queued,
+        "repeated_patterns": repeated_count,
+        "scars_harvested": scars_harvested,
+        "rollup_updated": rollup_updated,
+        "local_only": local_only,
+        "federation_emitted": federation_emitted,
+        "budget_exceeded": _budget_exceeded(deadline),
+    }
+    ledger_recs = [{**base_rec, "stage": "invoked", "state": "invoked"}]
+    if is_productive:
+        ledger_recs.append({**base_rec, "stage": "effective", "state": "effective"})
     with suppress(Exception), _journal_lock(ledger_path, deadline):
-        ledger_rec = {
-            "schema_version": "1.0",
-            "organ": ORGAN_NAME,
-            "capability_id": ORGAN_NAME,
-            "invoked": 1,
-            "effective": effective,
-            "stage": stage,
-            "state": stage,
-            "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
-            "event_type": event_type,
-            "timestamp": now_iso,
-            "tier_a_promoted": tier_a_promoted,
-            "tier_b_queued": tier_b_queued,
-            "repeated_patterns": repeated_count,
-            "scars_harvested": scars_harvested,
-            "rollup_updated": rollup_updated,
-            "local_only": local_only,
-            "federation_emitted": federation_emitted,
-            "budget_exceeded": _budget_exceeded(deadline),
-        }
-        _append_jsonl(ledger_path, [ledger_rec], deadline)
+        _append_jsonl(ledger_path, ledger_recs, deadline)
 
     return {
         "decision": "allow",

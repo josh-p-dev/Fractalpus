@@ -13,7 +13,13 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
-from .tools import MCPToolError, call_tool, list_tools
+from .tools import (
+    MCPToolError,
+    call_tool,
+    list_tools,
+    parse_root_uri_or_path,
+    resolve_workspace_root,
+)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -58,15 +64,91 @@ class MCPServer:
         server_name: str = "fractalpus",
         protocol_version: str = MCP_PROTOCOL_VERSION,
     ) -> None:
-        self.repo_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+        self._explicit_repo_root: Path | None = (
+            Path(repo_root).expanduser().resolve() if repo_root is not None else None
+        )
+        self._client_roots: list[Path] = []
+        self._client_supports_roots: bool = False
+        self._roots_dirty: bool = False
+        self._next_request_id: int = 1
+        self._pending_roots_req_id: int | None = None
+        self.repo_root = resolve_workspace_root(explicit_server_root=self._explicit_repo_root)
         self.server_name = server_name
         self.protocol_version = protocol_version
         self.initialized = False
+
+    def _update_client_roots(self, raw_roots: Any) -> list[Path]:
+        """Parse and store valid MCP client roots from ``roots/list`` or ``initialize``."""
+        parsed: list[Path] = []
+        if isinstance(raw_roots, list):
+            for entry in raw_roots:
+                raw_val: str | Path | None = None
+                if isinstance(entry, dict):
+                    raw_val = entry.get("uri") or entry.get("path")
+                elif isinstance(entry, (str, Path)):
+                    raw_val = entry
+                resolved = parse_root_uri_or_path(raw_val)
+                if resolved is not None and resolved not in parsed:
+                    parsed.append(resolved)
+        self._client_roots = parsed
+        self._roots_dirty = False
+        self.repo_root = resolve_workspace_root(
+            client_roots=self._client_roots,
+            explicit_server_root=self._explicit_repo_root,
+        )
+        return list(self._client_roots)
+
+    def _extract_initialize_roots(self, params: Any) -> list[str]:
+        """Extract optional ``rootUri``, ``workspaceFolders``, or ``roots`` from ``initialize``."""
+        if not isinstance(params, dict):
+            return []
+        caps = params.get("capabilities")
+        if isinstance(caps, dict) and isinstance(caps.get("roots"), dict):
+            self._client_supports_roots = True
+        found: list[str] = []
+        root_uri = params.get("rootUri") or params.get("rootPath")
+        if isinstance(root_uri, str) and root_uri.strip():
+            found.append(root_uri.strip())
+        ws_folders = params.get("workspaceFolders")
+        if isinstance(ws_folders, list):
+            for folder in ws_folders:
+                if isinstance(folder, dict):
+                    f_uri = folder.get("uri") or folder.get("path")
+                    if isinstance(f_uri, str) and f_uri.strip():
+                        found.append(f_uri.strip())
+                elif isinstance(folder, str) and folder.strip():
+                    found.append(folder.strip())
+        roots = params.get("roots")
+        if isinstance(roots, list):
+            for entry in roots:
+                if isinstance(entry, dict):
+                    r_uri = entry.get("uri") or entry.get("path")
+                    if isinstance(r_uri, str) and r_uri.strip():
+                        found.append(r_uri.strip())
+                elif isinstance(entry, str) and entry.strip():
+                    found.append(entry.strip())
+        return found
+
+    def build_roots_list_request(self) -> dict[str, Any]:
+        """Build an outbound JSON-RPC ``roots/list`` request to send to the MCP client."""
+        req_id = self._next_request_id
+        self._next_request_id += 1
+        self._pending_roots_req_id = req_id
+        return {"jsonrpc": "2.0", "id": req_id, "method": "roots/list", "params": {}}
 
     def handle_message(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         """Process a decoded JSON-RPC 2.0 message and return a response dict or None (for notifications)."""
         if not isinstance(payload, dict):
             return _error_response(None, JSONRPC_INVALID_REQUEST, "Request must be a JSON object.")
+
+        # Handle client response to an outbound `roots/list` request.
+        if "method" not in payload and "id" in payload:
+            res = payload.get("result")
+            if isinstance(res, dict) and isinstance(res.get("roots"), list):
+                if self._pending_roots_req_id is None or payload.get("id") == self._pending_roots_req_id:
+                    self._pending_roots_req_id = None
+                    self._update_client_roots(res["roots"])
+            return None
 
         req_id = payload.get("id")
         method = payload.get("method")
@@ -81,10 +163,19 @@ class MCPServer:
             self.initialized = True
             return None if is_notification else _result_response(req_id, {})
 
+        if method == "notifications/roots/list_changed":
+            self._roots_dirty = True
+            if isinstance(params, dict) and isinstance(params.get("roots"), list):
+                self._update_client_roots(params["roots"])
+            return None if is_notification else _result_response(req_id, {})
+
         if is_notification:
             return None
 
         if method == "initialize":
+            init_roots = self._extract_initialize_roots(params)
+            if init_roots:
+                self._update_client_roots(init_roots)
             return _result_response(
                 req_id,
                 {
@@ -95,6 +186,25 @@ class MCPServer:
                         "version": _get_package_version(),
                     },
                 },
+            )
+
+        if method == "roots/list":
+            # Support both inspecting current resolved roots and clients pushing roots.
+            if isinstance(params, dict) and isinstance(params.get("roots"), list):
+                self._update_client_roots(params["roots"])
+            roots_out = (
+                self._client_roots
+                if self._client_roots
+                else [
+                    resolve_workspace_root(
+                        client_roots=self._client_roots,
+                        explicit_server_root=self._explicit_repo_root,
+                    )
+                ]
+            )
+            return _result_response(
+                req_id,
+                {"roots": [{"uri": p.as_uri(), "name": p.name} for p in roots_out]},
             )
 
         if method == "ping":
@@ -113,7 +223,17 @@ class MCPServer:
             if tool_args is not None and not isinstance(tool_args, dict):
                 return _error_response(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'arguments' must be an object.")
             try:
-                output = call_tool(tool_name, tool_args or {}, repo_root=self.repo_root)
+                effective_root = resolve_workspace_root(
+                    client_roots=self._client_roots,
+                    explicit_server_root=self._explicit_repo_root,
+                )
+                self.repo_root = effective_root
+                output = call_tool(
+                    tool_name,
+                    tool_args or {},
+                    repo_root=self._explicit_repo_root,
+                    client_roots=self._client_roots,
+                )
                 return _result_response(
                     req_id,
                     {
@@ -209,6 +329,8 @@ class MCPServer:
             response = self.handle_message(payload)
             if response is not None:
                 self._write_message(bin_out, response, framing)
+            if self._roots_dirty and self._client_supports_roots and self._pending_roots_req_id is None:
+                self._write_message(bin_out, self.build_roots_list_request(), framing)
 
         return 0
 

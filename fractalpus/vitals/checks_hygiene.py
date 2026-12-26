@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
 import json
@@ -271,6 +272,63 @@ def _collect_enabled_hook_commands(node: Any, out: list[str]) -> None:
             _collect_enabled_hook_commands(item, out)
 
 
+def _discover_dispatcher_wired_hooks(
+    target_hooks_dir: Path,
+    commands: Sequence[str],
+    discovered_hooks: Sequence[str],
+) -> set[str]:
+    """Return hook filenames referenced by enabled ``*_dispatcher.py`` scripts in ``hooks.json``."""
+    wired: set[str] = set()
+    if not target_hooks_dir.is_dir() or not commands:
+        return wired
+    stem_to_filename = {Path(name).stem: name for name in discovered_hooks}
+    dispatcher_files = sorted(
+        entry
+        for entry in target_hooks_dir.iterdir()
+        if entry.is_file() and entry.name.endswith("_dispatcher.py")
+    )
+    active_dispatchers: list[Path] = []
+    for disp in dispatcher_files:
+        pat = re.compile(rf"(?:^|[/\\ \t'\"]){re.escape(disp.name)}(?:$|[\s'\"])")
+        if any(pat.search(cmd) for cmd in commands):
+            active_dispatchers.append(disp)
+
+    for disp in active_dispatchers:
+        try:
+            source = disp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        referenced_stems: set[str] = set()
+        try:
+            tree = ast.parse(source, filename=str(disp))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    func_name = (
+                        func.id
+                        if isinstance(func, ast.Name)
+                        else (func.attr if isinstance(func, ast.Attribute) else "")
+                    )
+                    if func_name in {"_load_sibling_module", "load_sibling_module"} and node.args:
+                        arg0 = node.args[0]
+                        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                            referenced_stems.add(arg0.value.strip().removesuffix(".py"))
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    for mod_part in (node.module, *(alias.name for alias in node.names)):
+                        referenced_stems.add(mod_part.rsplit(".", 1)[-1])
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        referenced_stems.add(alias.name.rsplit(".", 1)[-1])
+        except SyntaxError:
+            for match in re.finditer(r"load_sibling_module\(\s*['\"]([A-Za-z0-9_]+)['\"]", source):
+                referenced_stems.add(match.group(1))
+        for stem in referenced_stems:
+            fname = stem_to_filename.get(stem)
+            if fname is not None:
+                wired.add(fname)
+    return wired
+
+
 def check_compounding_hooks_unwired(
     repo_root: Path,
     *,
@@ -336,11 +394,15 @@ def check_compounding_hooks_unwired(
                 continue
             _collect_enabled_hook_commands(value, commands)
 
+    dispatcher_wired = _discover_dispatcher_wired_hooks(
+        target_hooks_dir, commands, discovered_hooks
+    )
+
     wired_hooks: list[str] = []
     unwired_hooks: list[str] = []
     for name in discovered_hooks:
         pat = re.compile(rf"(?:^|[/\\ \t'\"]){re.escape(name)}(?:$|[\s'\"])")
-        if any(pat.search(cmd) for cmd in commands):
+        if any(pat.search(cmd) for cmd in commands) or name in dispatcher_wired:
             wired_hooks.append(name)
         else:
             unwired_hooks.append(name)
@@ -348,14 +410,14 @@ def check_compounding_hooks_unwired(
     if unwired_hooks:
         remediation = (
             "Register each unwired hook in hooks.json under the appropriate lifecycle event "
-            "(or remove/rename obsolete files)."
+            "(or wire through an active dispatcher, or remove/rename obsolete files)."
         )
         alarm = {
             "code": "COMPOUNDING_HOOKS_UNWIRED",
             "severity": _ADVISORY_SEVERITY,
             "detail": (
                 f"Unwired hook file(s) in {target_hooks_dir.name}/ not referenced in "
-                f"{target_hooks_json.name}: {', '.join(unwired_hooks)}. "
+                f"{target_hooks_json.name} or any active dispatcher: {', '.join(unwired_hooks)}. "
                 f"Remediation: {remediation}"
             ),
             "remediation": remediation,
@@ -367,6 +429,7 @@ def check_compounding_hooks_unwired(
             "hooks_json_exists": hooks_json_exists,
             "discovered_hooks": discovered_hooks,
             "wired_hooks": wired_hooks,
+            "dispatcher_wired_hooks": sorted(dispatcher_wired),
             "unwired_hooks": unwired_hooks,
             "remediation": remediation,
             "alarms": [alarm],
@@ -379,6 +442,7 @@ def check_compounding_hooks_unwired(
         "hooks_json_exists": hooks_json_exists,
         "discovered_hooks": discovered_hooks,
         "wired_hooks": wired_hooks,
+        "dispatcher_wired_hooks": sorted(dispatcher_wired),
         "unwired_hooks": unwired_hooks,
         "remediation": None,
         "alarms": [],

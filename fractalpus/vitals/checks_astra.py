@@ -439,3 +439,163 @@ def _check_astra_coverage(
         },
         [],
     )
+
+
+def _read_astra_ledger_counts(ops_dir: Path) -> tuple[int, int]:
+    """Count honest ``invoked`` and ``effective`` rows for ``peer_reviewer:codex``."""
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    if not ledger_path.is_file():
+        return 0, 0
+    invoked = 0
+    effective = 0
+    for rec in _read_jsonl_objects(ledger_path):
+        cap = str(rec.get("capability_id") or rec.get("organ_id") or "").strip().lower()
+        if cap not in {"peer_reviewer:codex", "astra_sniper", "invoke_astra_portable"}:
+            continue
+        detail = rec.get("detail") if isinstance(rec.get("detail"), Mapping) else {}
+        if (
+            detail.get("execution_mode") == "dry_run"
+            or detail.get("skipped") is True
+            or rec.get("skipped") is True
+        ):
+            continue
+        stage = str(rec.get("stage") or rec.get("state") or rec.get("event_type") or "").strip().lower()
+        if stage == "invoked":
+            invoked += 1
+        elif stage == "effective":
+            effective += 1
+        else:
+            raw_inv = rec.get("invoked")
+            if isinstance(raw_inv, int) and not isinstance(raw_inv, bool) and raw_inv > 0:
+                invoked += raw_inv
+            raw_eff = rec.get("effective")
+            if isinstance(raw_eff, int) and not isinstance(raw_eff, bool) and raw_eff > 0:
+                effective += raw_eff
+    return invoked, effective
+
+
+def _resolve_astra_config_flags(repo_root: Path, overlay: Mapping[str, Any] | None = None) -> tuple[bool, bool]:
+    """Inspect live ``peer_sniper_enabled`` and ``peer_reviewers.codex.enabled`` flags."""
+    peer_sniper_enabled = False
+    codex_enabled = False
+    sources: list[Mapping[str, Any]] = []
+    if isinstance(overlay, Mapping):
+        sources.append(overlay)
+    for cfg_path in (repo_root / "fractalpus.config.json", repo_root / ".ops" / "fractalpus.json"):
+        data = _read_json_object(cfg_path)
+        if isinstance(data, Mapping):
+            sources.append(data)
+    for src in sources:
+        models = src.get("models")
+        if isinstance(models, Mapping) and "peer_sniper_enabled" in models:
+            peer_sniper_enabled = bool(models.get("peer_sniper_enabled"))
+        pr = src.get("peer_reviewers")
+        if isinstance(pr, Mapping):
+            codex_cfg = pr.get("codex")
+            if isinstance(codex_cfg, Mapping) and "enabled" in codex_cfg:
+                codex_enabled = bool(codex_cfg.get("enabled"))
+    try:
+        from fractalpus._paths import load_plugin_script
+
+        cfg_loader = load_plugin_script("config_loader")
+        if cfg_loader is not None:
+            loaded = cfg_loader.load_config(repo_root)
+            models = loaded.get("models") if isinstance(loaded.get("models"), Mapping) else {}
+            if "peer_sniper_enabled" in models:
+                peer_sniper_enabled = bool(models.get("peer_sniper_enabled"))
+            pr_cfg = cfg_loader.resolve_peer_reviewers_config(cwd=repo_root, cfg=loaded)
+            codex_cfg = pr_cfg.get("codex") if isinstance(pr_cfg.get("codex"), Mapping) else {}
+            if "enabled" in codex_cfg:
+                codex_enabled = bool(codex_cfg.get("enabled"))
+    except Exception:
+        pass
+    return peer_sniper_enabled, codex_enabled
+
+
+def inspect_astra_coverage(
+    repo_root: Path,
+    ops_dir: Path,
+    *,
+    active_gear: str = "cruise",
+    overlay: Mapping[str, Any] | None = None,
+    extra_dirs: Sequence[Path | str] | None = None,
+    cold_day1_repo: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """Honest live Astra coverage check backed by config, ledger, and receipt inspection."""
+    peer_sniper_enabled, codex_enabled = _resolve_astra_config_flags(repo_root, overlay=overlay)
+    any_enabled = peer_sniper_enabled or codex_enabled
+
+    scan_extras: list[Path | str] = list(extra_dirs or [])
+    for sub in ("astra_meta", "peer_reviews", "astra_pool"):
+        cand = ops_dir / sub
+        if cand.is_dir():
+            scan_extras.append(cand)
+    if isinstance(overlay, Mapping):
+        scan_extras.extend(_resolve_extra_astra_dirs(overlay))
+
+    receipt_count = _count_astra_receipts(ops_dir, extra_dirs=scan_extras)
+    invoked_count, effective_count = _read_astra_ledger_counts(ops_dir)
+    proportional_effort, explicitly_non_proportional = _resolve_proportional_effort_state(
+        overlay if isinstance(overlay, Mapping) else {}
+    )
+    ephemeral_worktree = _is_ephemeral_worktree(repo_root, ops_dir)
+
+    if not any_enabled and receipt_count == 0 and invoked_count == 0:
+        return (
+            {
+                "status": "disabled",
+                "required": False,
+                "active_gear": active_gear,
+                "peer_sniper_enabled": peer_sniper_enabled,
+                "codex_enabled": codex_enabled,
+                "invoked_count": invoked_count,
+                "effective_count": effective_count,
+                "receipt_count": receipt_count,
+                "proportional_effort": proportional_effort,
+                "ephemeral_worktree": ephemeral_worktree,
+                "reason": "peer_sniper_and_codex_disabled",
+            },
+            [],
+        )
+
+    alarms: list[dict[str, str]] = []
+    required = any_enabled and (active_gear in HIGH_EFFORT_GEARS)
+    if effective_count > 0 or receipt_count > 0:
+        status = "ok"
+        reason = "live_receipts_present"
+    elif invoked_count > 0:
+        status = "invoked_only"
+        reason = "invoked_without_verified_effective_receipt"
+    elif cold_day1_repo:
+        status = "no_opportunity"
+        reason = "cold_day1_repo"
+    elif required and not proportional_effort and not ephemeral_worktree and explicitly_non_proportional:
+        status = "alarm"
+        reason = "high_effort_without_receipts"
+        alarms.append(
+            {
+                "code": "SUBSYSTEM_DORMANT",
+                "severity": "alarm",
+                "detail": f"No Astra audit receipts found for high-effort gear '{active_gear}'.",
+            }
+        )
+    else:
+        status = "no_opportunity"
+        reason = "enabled_awaiting_first_receipt"
+
+    return (
+        {
+            "status": status,
+            "required": required,
+            "active_gear": active_gear,
+            "peer_sniper_enabled": peer_sniper_enabled,
+            "codex_enabled": codex_enabled,
+            "invoked_count": invoked_count,
+            "effective_count": effective_count,
+            "receipt_count": receipt_count,
+            "proportional_effort": proportional_effort,
+            "ephemeral_worktree": ephemeral_worktree,
+            "reason": reason,
+        },
+        alarms,
+    )

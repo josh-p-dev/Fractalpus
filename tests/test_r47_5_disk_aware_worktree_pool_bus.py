@@ -523,12 +523,14 @@ def test_disk_guard_does_not_trust_an_unprovisioned_plan_on_distinct_ok_volume(
 def test_disk_guard_checks_actual_destinations_even_when_source_is_healthy(
     monkeypatch: pytest.MonkeyPatch, destination: str,
 ) -> None:
-    _install_fake_disk_guard(monkeypatch, {"E:": "block"})
-    monkeypatch.setattr(org_bus, "_disk_root_dedup_key", lambda p: str(p)[:2])
+    source, target = ("D:/repo", "E:/pool/worker") if os.name == "nt" else ("/repo", "/dev/pool/worker")
+    if os.name != "nt" and os.stat("/").st_dev == os.stat("/dev").st_dev:
+        pytest.skip("Requires two distinct filesystems for the disk guard")
+    _install_fake_disk_guard(monkeypatch, {str(Path(target)): "block"})
     ok, report = launch_mod._enforce_prelaunch_disk_guard(
-        ["D:/repo"], worktree_pool_plan={destination: "E:/pool/worker"}, org_bus_mod=org_bus,
+        [source], worktree_pool_plan={destination: target}, org_bus_mod=org_bus,
     )
-    assert not ok and report["checked_path"] == str(Path("E:/pool/worker"))
+    assert not ok and report["checked_path"] == str(Path(target))
 
 
 def test_disk_guard_fails_closed_when_all_volumes_blocked(

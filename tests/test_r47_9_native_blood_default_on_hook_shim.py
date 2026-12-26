@@ -33,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from fractalpus.capability_discovery import _read_ledger_summary_fast
+from fractalpus.native_cutover.circuit_breaker import CircuitState, NativeCircuitBreaker
 from fractalpus.native_cutover.hooks_rewriter import (
     NATIVE_HOOK_SECTIONS,
     detect_hooks_mode,
@@ -212,7 +213,7 @@ def _run_shim(
     extra_args: list[str] | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    cmd = [sys.executable, "-B", "-I", str(SHIM_SCRIPT), phase]
+    cmd = [sys.executable, "-I", "-S", "-B", str(SHIM_SCRIPT), phase]
     if extra_args:
         cmd.extend(extra_args)
     return subprocess.run(
@@ -264,6 +265,28 @@ def _collect_section_commands(hooks_config: dict[str, Any]) -> dict[str, list[st
                         cmds.append(str(hook["command"]))
         result[section_name] = cmds
     return result
+
+
+def _make_fake_native_binary(bin_dir: Path, name_stem: str, py_body: str) -> Path:
+    """Create an executable fake native binary named `name_stem` (.cmd on Windows)."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    helper_py = bin_dir / f"_{name_stem}_impl.py"
+    helper_py.write_text(py_body, encoding="utf-8", newline="\n")
+    if os.name == "nt":
+        wrapper = bin_dir / f"{name_stem}.cmd"
+        wrapper.write_text(
+            f'@echo off\r\n"{sys.executable}" -B -I "{helper_py}" %*\r\n',
+            encoding="utf-8",
+        )
+        return wrapper
+    wrapper = bin_dir / name_stem
+    wrapper.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" -B -I "{helper_py}" "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    wrapper.chmod(0o755)
+    return wrapper
 
 
 def _load_shim_module() -> Any:
@@ -404,6 +427,12 @@ def test_rewrite_hooks_json_atomic_and_detect_hooks_mode(tmp_path: Path) -> None
     backup = tmp_path / "hooks.json.bak"
     exe_with_space = r"C:\Program Files\Fractalpus Bin\fractalpus-hooks.exe"
 
+    template_cfg = json.loads(HOOKS_JSON_TEMPLATE.read_text(encoding="utf-8"))
+    expected_rewritten = sum(
+        len(cmds) for cmds in _collect_section_commands(template_cfg).values()
+    )
+    original_post_tool_use = template_cfg["fractalpus-post-tool-use"]
+
     res_direct = rewrite_hooks_json(
         target,
         mode="native_direct",
@@ -411,8 +440,9 @@ def test_rewrite_hooks_json_atomic_and_detect_hooks_mode(tmp_path: Path) -> None
         template_path=HOOKS_JSON_TEMPLATE,
     )
     assert res_direct.ok is True
-    assert res_direct.commands_rewritten == 17
+    assert res_direct.commands_rewritten == expected_rewritten
     assert b"\r\n" not in target.read_bytes()
+    assert json.loads(target.read_text(encoding="utf-8"))["fractalpus-post-tool-use"] == original_post_tool_use
 
     detected_direct = detect_hooks_mode(target)
     assert detected_direct["mode"] == "native_direct"
@@ -424,14 +454,16 @@ def test_rewrite_hooks_json_atomic_and_detect_hooks_mode(tmp_path: Path) -> None
         backup_path=backup,
     )
     assert res_shim.ok is True
-    assert res_shim.commands_rewritten == 17
+    assert res_shim.commands_rewritten == expected_rewritten
     assert backup.is_file()
     assert detect_hooks_mode(target)["mode"] == "native_shim"
+    assert json.loads(target.read_text(encoding="utf-8"))["fractalpus-post-tool-use"] == original_post_tool_use
 
     res_py = rewrite_hooks_json(target, mode="python_fallback")
     assert res_py.ok is True
-    assert res_py.commands_rewritten == 17
+    assert res_py.commands_rewritten == expected_rewritten
     assert detect_hooks_mode(target)["mode"] == "python_fallback"
+    assert json.loads(target.read_text(encoding="utf-8"))["fractalpus-post-tool-use"] == original_post_tool_use
 
     # Mixed mode detection
     mixed_cfg = json.loads(target.read_text(encoding="utf-8"))
@@ -528,17 +560,8 @@ def test_shim_verified_native_hit_and_1byte_tamper_fail_closed_fallback(
     manifest_path = bin_dir / MANIFEST_FILENAME
     _write_sha256sums(installed_bin, manifest_path)
 
-    breaker_path = tmp_path / ".ops" / "native_cutover_breaker.json"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
     ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
-    hooks_json_path = tmp_path / "hooks.json"
-
-    rewrite_hooks_json(
-        hooks_json_path,
-        mode="native_direct",
-        native_hooks_exe=installed_bin,
-        template_path=HOOKS_JSON_TEMPLATE,
-    )
-    assert detect_hooks_mode(hooks_json_path)["mode"] == "native_direct"
 
     common_args = [
         "--native-bin",
@@ -549,8 +572,6 @@ def test_shim_verified_native_hit_and_1byte_tamper_fail_closed_fallback(
         str(breaker_path),
         "--ledger-path",
         str(ledger_path),
-        "--hooks-json",
-        str(hooks_json_path),
     ]
 
     benign_payload = _antigravity_run_command_payload("git status")
@@ -586,8 +607,9 @@ def test_shim_verified_native_hit_and_1byte_tamper_fail_closed_fallback(
     assert breaker_data.get("state") == "OPEN"
     assert breaker_data.get("reason") == "sha256_tamper"
 
-    mode_after = detect_hooks_mode(hooks_json_path)["mode"]
-    assert mode_after != "native_direct", f"Expected hooks.json auto-revert away from native_direct, got {mode_after}"
+    cb = NativeCircuitBreaker(breaker_path)
+    assert cb.get_state("hooks").state == CircuitState.OPEN
+    assert cb.corrupt_state_file is False
 
     assert _count_ledger_stage(ledger_path, "degraded") > 0
 
@@ -599,7 +621,7 @@ def test_shim_verified_native_hit_and_1byte_tamper_fail_closed_fallback(
 
 def test_shim_binary_absent_fallback(tmp_path: Path) -> None:
     ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
-    breaker_path = tmp_path / ".ops" / "native_cutover_breaker.json"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
     missing_bin = tmp_path / "missing" / _hooks_exe_name()
     args = [
         "--native-bin",
@@ -627,7 +649,7 @@ def test_shim_binary_absent_fallback(tmp_path: Path) -> None:
 
 def test_shim_opt_out_env_and_open_breaker_short_circuit(tmp_path: Path) -> None:
     ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
-    breaker_path = tmp_path / ".ops" / "native_cutover_breaker.json"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
     payload = _antigravity_run_command_payload("git status")
 
     opt_out_env = _isolated_env(FRACTALPUS_DISABLE_NATIVE_BLOOD="1")
@@ -757,3 +779,365 @@ def test_shim_catastrophic_double_failure_guard_antigravity_and_codex() -> None:
         )
         is True
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. R53.2 strict UTF-8 / JSON constants / --expected-sha256 / parity tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("phase", ["pre-tool-use", "safety"])
+def test_shim_invalid_utf8_stdin_fail_closed(phase: str, tmp_path: Path) -> None:
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
+    marker = tmp_path / "native_called.txt"
+    fake_bin = _make_fake_native_binary(
+        tmp_path / "bin",
+        "fractalpus-native",
+        (
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(marker)!r}).write_text('called', encoding='utf-8')\n"
+            "sys.stdout.write('{\"decision\":\"allow\"}\\n')\n"
+        ),
+    )
+    expected_sha = _sha256_file(fake_bin)
+
+    proc = _run_shim(
+        phase,
+        b'{"toolCall": "\xff\xfe"}',
+        extra_args=[
+            "--native-bin",
+            str(fake_bin),
+            "--expected-sha256",
+            expected_sha,
+            "--breaker-path",
+            str(breaker_path),
+            "--ledger-path",
+            str(ledger_path),
+        ],
+    )
+    assert proc.returncode == 0
+    resp = json.loads(proc.stdout.decode("utf-8"))
+    assert resp.get("decision") == "deny"
+    assert not marker.exists(), "Native binary must NOT be invoked on invalid UTF-8 stdin"
+    assert _count_ledger_stage(ledger_path, "effective") == 0
+    degraded = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "degraded"]
+    assert degraded and degraded[-1]["provenance"]["fallback_reason"] == "invalid_stdin_utf8"
+    assert degraded[-1]["provenance"]["used_native"] is False
+
+
+@pytest.mark.parametrize("phase", ["pre-tool-use", "safety"])
+@pytest.mark.parametrize("bad_const", [b"NaN", b"Infinity", b"-Infinity"])
+def test_shim_nonstandard_json_constants_stdin_fail_closed(
+    phase: str,
+    bad_const: bytes,
+    tmp_path: Path,
+) -> None:
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
+    marker = tmp_path / "native_called.txt"
+    fake_bin = _make_fake_native_binary(
+        tmp_path / "bin",
+        "fractalpus-native",
+        (
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(marker)!r}).write_text('called', encoding='utf-8')\n"
+            "sys.stdout.write('{\"decision\":\"allow\"}\\n')\n"
+        ),
+    )
+    expected_sha = _sha256_file(fake_bin)
+    payload = b'{"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}, "x": ' + bad_const + b"}"
+
+    proc = _run_shim(
+        phase,
+        payload,
+        extra_args=[
+            "--native-bin",
+            str(fake_bin),
+            "--expected-sha256",
+            expected_sha,
+            "--breaker-path",
+            str(breaker_path),
+            "--ledger-path",
+            str(ledger_path),
+        ],
+    )
+    assert proc.returncode == 0
+    resp = json.loads(proc.stdout.decode("utf-8"))
+    assert resp.get("decision") == "deny"
+    assert not marker.exists(), "Native binary must NOT be invoked on non-standard JSON stdin"
+    assert _count_ledger_stage(ledger_path, "effective") == 0
+    degraded = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "degraded"]
+    assert degraded and degraded[-1]["provenance"]["fallback_reason"] == "invalid_stdin_json"
+    assert degraded[-1]["provenance"]["used_native"] is False
+
+
+@pytest.mark.parametrize(
+    "stdout_bytes",
+    [b'{"decision":"allow","x":NaN}\n', b'{"decision":"allow","x":Infinity}\n', b'{"decision":"allow","x":-Infinity}\n', b'{"decision":"\xff\xfe"}\n'],
+)
+def test_shim_native_invalid_stdout_records_breaker_and_falls_back(
+    stdout_bytes: bytes,
+    tmp_path: Path,
+) -> None:
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
+    fake_bin = _make_fake_native_binary(
+        tmp_path / "bin",
+        "fractalpus-native",
+        f"import sys\nsys.stdout.buffer.write({stdout_bytes!r})\nsys.stdout.buffer.flush()\n",
+    )
+    expected_sha = _sha256_file(fake_bin)
+    args = [
+        "--native-bin",
+        str(fake_bin),
+        "--expected-sha256",
+        expected_sha,
+        "--breaker-path",
+        str(breaker_path),
+        "--ledger-path",
+        str(ledger_path),
+    ]
+
+    benign = _run_shim("pre-tool-use", _antigravity_run_command_payload("git status"), extra_args=args)
+    assert benign.returncode == 0
+    assert json.loads(benign.stdout.decode("utf-8")).get("decision") == "allow"
+
+    unsafe = _run_shim(
+        "pre-tool-use",
+        _antigravity_run_command_payload("git push --force origin main"),
+        extra_args=args,
+    )
+    assert unsafe.returncode == 0
+    assert json.loads(unsafe.stdout.decode("utf-8")).get("decision") == "deny"
+
+    assert _count_ledger_stage(ledger_path, "effective") == 0
+    cb = NativeCircuitBreaker(breaker_path)
+    assert cb.corrupt_state_file is False
+    st = cb.get_state("hooks")
+    assert st.failure_count >= 2
+    assert st.last_failure_reason == "native_invalid_json"
+
+
+@pytest.mark.parametrize(
+    ("name_stem", "expected_argv"),
+    [
+        ("fractalpus-native", ["hooks", "pre-tool-use"]),
+        ("fractalpus-hooks", ["pre-tool-use"]),
+    ],
+)
+def test_shim_expected_sha256_supports_unified_and_legacy_binary_names(
+    name_stem: str,
+    expected_argv: list[str],
+    tmp_path: Path,
+) -> None:
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
+    argv_log = tmp_path / f"{name_stem}_argv.json"
+    fake_bin = _make_fake_native_binary(
+        tmp_path / "bin",
+        name_stem,
+        (
+            "import json, pathlib, sys\n"
+            f"pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+            "sys.stdout.write(json.dumps({'decision': 'allow', 'reason': 'native-ok'}) + '\\n')\n"
+        ),
+    )
+    expected_sha = _sha256_file(fake_bin)
+
+    proc = _run_shim(
+        "pre-tool-use",
+        _antigravity_run_command_payload("git status"),
+        extra_args=[
+            "--native-bin",
+            str(fake_bin),
+            "--expected-sha256",
+            expected_sha,
+            "--breaker-path",
+            str(breaker_path),
+            "--ledger-path",
+            str(ledger_path),
+        ],
+    )
+    assert proc.returncode == 0
+    resp = json.loads(proc.stdout.decode("utf-8"))
+    assert resp.get("decision") == "allow"
+    assert resp.get("reason") == "native-ok"
+    assert json.loads(argv_log.read_text(encoding="utf-8")) == expected_argv
+    effective = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "effective"]
+    assert len(effective) == 1
+    assert effective[0]["provenance"]["used_native"] is True
+    assert effective[0]["detail"]["used_native"] is True
+
+
+def test_shim_expected_sha256_1byte_tamper_trips_default_breaker_path(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    ops_dir = repo_root / ".ops"
+    ops_dir.mkdir(parents=True)
+    default_breaker = ops_dir / "native_circuit_breaker.json"
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+
+    fake_bin = _make_fake_native_binary(
+        tmp_path / "bin",
+        "fractalpus-native",
+        "import sys\nsys.stdout.write('{\"decision\":\"allow\"}\\n')\n",
+    )
+    original_sha = _sha256_file(fake_bin)
+
+    # Flip 1 byte in the binary (tamper)
+    raw = bytearray(fake_bin.read_bytes())
+    raw[0] ^= 0x01
+    fake_bin.write_bytes(bytes(raw))
+
+    args = [
+        "--native-bin",
+        str(fake_bin),
+        "--expected-sha256",
+        original_sha,
+        "--repo-root",
+        str(repo_root),
+    ]
+
+    benign = _run_shim("pre-tool-use", _antigravity_run_command_payload("git status"), extra_args=args)
+    assert benign.returncode == 0
+    assert json.loads(benign.stdout.decode("utf-8")).get("decision") == "allow"
+
+    unsafe = _run_shim(
+        "pre-tool-use",
+        _antigravity_run_command_payload("git push --force origin main"),
+        extra_args=args,
+    )
+    assert unsafe.returncode == 0
+    assert json.loads(unsafe.stdout.decode("utf-8")).get("decision") == "deny"
+
+    assert default_breaker.is_file()
+    cb = NativeCircuitBreaker(default_breaker)
+    st = cb.get_state("hooks")
+    assert cb.corrupt_state_file is False
+    assert st.state == CircuitState.OPEN
+    assert st.last_failure_reason == "sha256_mismatch"
+    assert st.immediate_open is True
+    assert _count_ledger_stage(ledger_path, "effective") == 0
+
+
+def test_shim_explicit_missing_native_bin_does_not_rediscover_env(tmp_path: Path) -> None:
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
+    marker = tmp_path / "env_bin_called.txt"
+    env_bin = _make_fake_native_binary(
+        tmp_path / "env_bin",
+        "fractalpus-hooks",
+        (
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(marker)!r}).write_text('called', encoding='utf-8')\n"
+            "sys.stdout.write('{\"decision\":\"allow\"}\\n')\n"
+        ),
+    )
+    env = _isolated_env(FRACTALPUS_NATIVE_HOOKS_BIN=str(env_bin))
+    missing_bin = tmp_path / "missing" / "fractalpus-native"
+    dummy_sha = "0" * 64
+
+    proc = _run_shim(
+        "pre-tool-use",
+        _antigravity_run_command_payload("git status"),
+        extra_args=[
+            "--native-bin",
+            str(missing_bin),
+            "--expected-sha256",
+            dummy_sha,
+            "--breaker-path",
+            str(breaker_path),
+            "--ledger-path",
+            str(ledger_path),
+        ],
+        env=env,
+    )
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout.decode("utf-8")).get("decision") == "allow"
+    assert not marker.exists(), "Explicit --native-bin must never fall through to FRACTALPUS_NATIVE_HOOKS_BIN"
+    cb = NativeCircuitBreaker(breaker_path)
+    assert cb.corrupt_state_file is False
+    st = cb.get_state("hooks")
+    assert st.state == CircuitState.OPEN
+    assert st.last_failure_reason == "native_binary_missing"
+    assert _count_ledger_stage(ledger_path, "effective") == 0
+
+
+def test_shim_malformed_expected_sha256_trips_breaker_open(tmp_path: Path) -> None:
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
+    fake_bin = _make_fake_native_binary(
+        tmp_path / "bin",
+        "fractalpus-native",
+        "import sys\nsys.stdout.write('{\"decision\":\"allow\"}\\n')\n",
+    )
+
+    proc = _run_shim(
+        "pre-tool-use",
+        _antigravity_run_command_payload("git status"),
+        extra_args=[
+            "--native-bin",
+            str(fake_bin),
+            "--expected-sha256",
+            "NOT-A-VALID-SHA",
+            "--breaker-path",
+            str(breaker_path),
+            "--ledger-path",
+            str(ledger_path),
+        ],
+    )
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout.decode("utf-8")).get("decision") == "allow"
+    cb = NativeCircuitBreaker(breaker_path)
+    assert cb.corrupt_state_file is False
+    st = cb.get_state("hooks")
+    assert st.state == CircuitState.OPEN
+    assert st.last_failure_reason == "expected_sha256_invalid"
+    assert _count_ledger_stage(ledger_path, "effective") == 0
+
+
+def test_shim_post_tool_use_python_parity_bypasses_native(tmp_path: Path) -> None:
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    breaker_path = tmp_path / ".ops" / "native_circuit_breaker.json"
+    marker = tmp_path / "native_post_called.txt"
+    fake_bin = _make_fake_native_binary(
+        tmp_path / "bin",
+        "fractalpus-native",
+        (
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(marker)!r}).write_text('called', encoding='utf-8')\n"
+            "sys.stdout.write('{\"decision\":\"allow\"}\\n')\n"
+        ),
+    )
+    expected_sha = _sha256_file(fake_bin)
+    payload = json.dumps(
+        {
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            "toolResult": {"exitCode": 0, "output": "clean"},
+        }
+    ).encode("utf-8")
+
+    proc = _run_shim(
+        "post-tool-use",
+        payload,
+        extra_args=[
+            "--native-bin",
+            str(fake_bin),
+            "--expected-sha256",
+            expected_sha,
+            "--breaker-path",
+            str(breaker_path),
+            "--ledger-path",
+            str(ledger_path),
+        ],
+    )
+    assert proc.returncode == 0
+    resp = json.loads(proc.stdout.decode("utf-8"))
+    assert isinstance(resp, dict)
+    assert not marker.exists(), "post-tool-use must always delegate to Python for semantic parity"
+    cb = NativeCircuitBreaker(breaker_path)
+    assert cb.get_state("hooks").state == CircuitState.CLOSED
+    assert _count_ledger_stage(ledger_path, "effective") == 0
+    degraded = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "degraded"]
+    assert degraded and degraded[-1]["provenance"]["fallback_reason"] == "post_tool_use_python_parity"
+    assert degraded[-1]["provenance"]["used_native"] is False

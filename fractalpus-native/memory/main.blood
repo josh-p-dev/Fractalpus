@@ -825,7 +825,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { MemoryRead, MemoryWrite, std.sys.Cl
         return 2u8
     }
     let cmd = args[0u64]
-    if cmd == "query" {
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        write_line("fractalpus-memory 0.1.0 (blood 0.0.23)")
+        0u8
+    } else if cmd == "query" {
         cmd_query(args)
     } else if cmd == "benchmark" {
         cmd_benchmark(args)
@@ -838,6 +841,16 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { MemoryRead, MemoryWrite, std.sys.Cl
     } else {
         let json_mode = has_flag(args, "--json")
         emit_error(json_mode, "InvalidArgs", "unknown subcommand: $cmd", 2u8)
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let owned: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    provide { MemoryRead.Live, MemoryWrite.Live } {
+        run_cli(owned)
     }
 }
 

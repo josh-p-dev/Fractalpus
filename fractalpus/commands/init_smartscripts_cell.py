@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -18,7 +19,105 @@ from fractalpus.commands.cli_cells._shared import (
 )
 
 _NO_SMARTSCRIPTS_HELP = "Skip Default-ON universal + stack SmartScript seeding."
+_SKIP_NATIVE_BINARIES_HELP = "Skip auto-installing verified unified native Blood binary (fractalpus-native)."
 _DAY0_BUDGET_SECONDS = 3.0
+_CHECKSUM_MISMATCH_TOKENS = ("sha256", "checksum", "tamper", "hash_mismatch", "digest")
+
+
+def _is_checksum_mismatch(reason: str) -> bool:
+    lowered = str(reason or "").lower()
+    return any(token in lowered for token in _CHECKSUM_MISMATCH_TOKENS)
+
+
+def _maybe_auto_install_native_binary(args: argparse.Namespace) -> dict[str, Any]:
+    """Best-effort auto-install of verified unified native Blood binary on ``init``.
+
+    Never raises or aborts repository initialization.
+    """
+    if (
+        getattr(args, "skip_native_binaries", False)
+        or os.environ.get("FRACTALPUS_SKIP_NATIVE_AUTO_INSTALL") == "1"
+    ):
+        return {"native_binaries_refresh": "skipped_flag"}
+
+    try:
+        import fractalpus
+
+        raw_version = str(getattr(fractalpus, "__version__", "") or "").strip()
+        version = raw_version[1:] if raw_version.startswith("v") else raw_version
+    except Exception:
+        version = ""
+    if not version:
+        return {
+            "native_binaries_refresh": "warn_offline_fallback",
+            "native_binaries_warning": "could not determine plugin version",
+        }
+
+    target_tag = f"v{version}"
+    try:
+        from fractalpus.native_cutover.installer import NativeBinaryInstaller
+
+        installer = NativeBinaryInstaller()
+        try:
+            existing_path, vr = installer.resolve_verified_binary("native", version=version)
+        except Exception:
+            existing_path, vr = None, None
+        if existing_path is not None and vr is not None and getattr(vr, "verified", False):
+            return {
+                "native_binaries_refresh": "already_installed",
+                "native_binaries_tag": target_tag,
+                "native_binaries_path": str(existing_path),
+            }
+
+        install_fn = getattr(installer, "install_unified_from_github_release", None)
+        if not callable(install_fn):
+            return {
+                "native_binaries_refresh": "warn_offline_fallback",
+                "native_binaries_tag": target_tag,
+                "native_binaries_warning": (
+                    "install_unified_from_github_release not available on NativeBinaryInstaller"
+                ),
+            }
+        result = install_fn(version)
+    except Exception as exc:
+        status = (
+            "blocked_checksum_mismatch"
+            if _is_checksum_mismatch(str(exc))
+            else "warn_offline_fallback"
+        )
+        return {
+            "native_binaries_refresh": status,
+            "native_binaries_tag": target_tag,
+            "native_binaries_warning": str(exc),
+        }
+
+    ok = bool(getattr(result, "ok", False))
+    reason = str(getattr(result, "reason", "") or "")
+    tampered = bool(getattr(result, "tampered", False))
+    binary_path = getattr(result, "binary_path", None)
+    if not binary_path:
+        installed_binaries = getattr(result, "installed_binaries", None)
+        if isinstance(installed_binaries, dict):
+            binary_path = installed_binaries.get("native") or next(
+                iter(installed_binaries.values()), None
+            )
+    if not ok:
+        if tampered or _is_checksum_mismatch(reason):
+            return {
+                "native_binaries_refresh": "blocked_checksum_mismatch",
+                "native_binaries_tag": target_tag,
+                "native_binaries_warning": reason or "checksum mismatch",
+            }
+        return {
+            "native_binaries_refresh": "warn_offline_fallback",
+            "native_binaries_tag": target_tag,
+            "native_binaries_warning": reason or "install failed",
+        }
+    return {
+        "native_binaries_refresh": "refreshed",
+        "native_binaries_tag": target_tag,
+        "native_binaries_path": str(binary_path or ""),
+    }
 
 
 def _format_stacks(summary: dict[str, Any]) -> str:
@@ -98,6 +197,33 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
     """Run ``fractalpus init`` and seed Default-ON SmartScripts unless disabled."""
     base_init = _cli_attr("cmd_init", init_cell.cmd_init)
     rc = int(base_init(args))
+    if rc == 0:
+        native_info = _maybe_auto_install_native_binary(args)
+        status = native_info.get("native_binaries_refresh")
+        is_json = bool(getattr(args, "json", False))
+        if status == "refreshed" and not is_json:
+            print(
+                f"[NativeBin] installed {native_info.get('native_binaries_tag', '')} "
+                f"({native_info.get('native_binaries_path', '')})"
+            )
+        elif status == "already_installed" and not is_json:
+            print(
+                f"[NativeBin] verified {native_info.get('native_binaries_tag', '')} "
+                f"({native_info.get('native_binaries_path', '')})"
+            )
+        elif status == "blocked_checksum_mismatch":
+            print(
+                f"[WARN] native binary checksum mismatch blocked "
+                f"({native_info.get('native_binaries_tag', '')}): "
+                f"{native_info.get('native_binaries_warning', '')}",
+                file=sys.stderr,
+            )
+        elif status == "warn_offline_fallback":
+            print(
+                f"[WARN] native binary auto-install skipped (offline/unavailable): "
+                f"{native_info.get('native_binaries_warning', '')}",
+                file=sys.stderr,
+            )
     if rc == 0 and not getattr(args, "no_smartscripts", False):
         repo_dir = Path(getattr(args, "repo_dir", ".")).expanduser().resolve()
         try:
@@ -221,6 +347,14 @@ def register_parser(subparsers: Any) -> Any:
                 default=False,
                 dest="no_smartscripts",
                 help=_NO_SMARTSCRIPTS_HELP,
+            )
+        if "--skip-native-binaries" not in p_init._option_string_actions:
+            p_init.add_argument(
+                "--skip-native-binaries",
+                action="store_true",
+                default=False,
+                dest="skip_native_binaries",
+                help=_SKIP_NATIVE_BINARIES_HELP,
             )
         p_init.set_defaults(func=cmd_init_with_smartscripts)
 

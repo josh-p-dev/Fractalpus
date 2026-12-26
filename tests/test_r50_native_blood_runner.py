@@ -183,7 +183,7 @@ def test_live_check_build_and_startup(tmp_path, monkeypatch):
         pytest.skip("Blood compiler unavailable")
     monkeypatch.setenv("BLOOD_BIN", str(blood))
     native = tmp_path / "fractalpus-native"
-    shutil.copytree(NATIVE / "cli", native / "cli")
+    shutil.copytree(NATIVE / "hooks", native / "hooks")
     shutil.copytree(NATIVE / "kernel", native / "kernel")
     db = tmp_path / "db"
     report = run_blood_bench(
@@ -191,8 +191,8 @@ def test_live_check_build_and_startup(tmp_path, monkeypatch):
     )
     assert report["status"] == "ok", report
     assert report["python_cli_startup"]["latency_ms"] > 0
-    cli, library = report["crates"]
-    for row in (cli, library):
+    hooks, library = report["crates"]
+    for row in (hooks, library):
         cache = db / row["name"]
         assert cache.is_dir()
         for step, command in (
@@ -204,12 +204,12 @@ def test_live_check_build_and_startup(tmp_path, monkeypatch):
             assert receipt["argv"] == [str(blood), "--db", str(cache), *command]
             assert receipt["returncode"] == 0 and receipt["latency_ms"] > 0
     assert set(library["steps"]) == {"check", "test", "prune"}
-    artifact = tmp_path / ".ops" / "native_bin" / ("cli.exe" if os.name == "nt" else "cli")
-    assert Path(cli["steps"]["build"]["artifact"]) == artifact
+    artifact = tmp_path / ".ops" / "native_bin" / ("hooks.exe" if os.name == "nt" else "hooks")
+    assert Path(hooks["steps"]["build"]["artifact"]) == artifact
     assert artifact.stat().st_size > 0
-    assert cli["steps"]["execute"]["latency_ms"] > 0
-    assert cli["steps"]["execute"]["fraction_of_python_startup"] > 0
-    assert "fractalpus-native" in cli["steps"]["execute"]["stdout"]
+    assert hooks["steps"]["execute"]["latency_ms"] > 0
+    assert hooks["steps"]["execute"]["fraction_of_python_startup"] > 0
+    assert "fractalpus-hooks" in hooks["steps"]["execute"]["stdout"]
     event = _ledger(tmp_path)[-1]
     assert event["state"] == "effective"
     assert event["detail"]["scope"] == "native"

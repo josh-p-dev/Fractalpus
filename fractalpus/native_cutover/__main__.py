@@ -80,7 +80,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional explicit TARGET=PATH binary mapping (repeatable)",
     )
     p_activate.add_argument("--version", default=None, help="Specific installed version to activate")
-    p_activate.add_argument("--mode", default="native_direct", help="Target hook mode")
+    p_activate.add_argument("--mode", default="native_shim", help="Target hook mode")
     p_activate.add_argument("--fallback-mode", default="python_fallback", help="Fail-closed fallback mode")
 
     p_rollback = sub.add_parser("rollback", parents=[common], help="Trip breaker OPEN and roll back hooks")

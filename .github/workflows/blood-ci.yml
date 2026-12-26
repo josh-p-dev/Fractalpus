@@ -175,6 +175,7 @@ jobs:
           BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
         run: |
           python -B - <<'PY'
+          import json
           import os
           import pathlib
           import re
@@ -185,14 +186,100 @@ jobs:
           db_root = pathlib.Path(os.environ["BLOOD_DB_ROOT"])
           workspace = pathlib.Path("fractalpus-native").resolve()
 
+          if (workspace / "package.lock").is_file():
+              print(f"=== Workspace pkg fetch ({workspace}) ===")
+              fetch_cmd = [blood_bin, "pkg", "fetch"]
+              print(f"+ {' '.join(fetch_cmd)}")
+              res = subprocess.run(fetch_cmd, cwd=str(workspace))
+              if res.returncode != 0:
+                  print(f"Workspace pkg fetch failed with exit code {res.returncode}", file=sys.stderr)
+                  sys.exit(res.returncode)
+
+          entry_re = re.compile(r"^\s*entry\s*:", re.MULTILINE)
+          name_re = re.compile(r'\bname\s*:\s*"([^"]+)"')
+
+          # Blood v0.0.23 ignores member-level blood-lint.json files when linting
+          # from a unified workspace root. Map each package/module prefix dynamically
+          # to its own blood-lint.json allowlist so un-allowed findings still fail CI.
+          allow_by_owner: dict[str, set[str]] = {}
+          for pkg_manifest in sorted(workspace.rglob("package.blood")):
+              rel_parts = pkg_manifest.relative_to(workspace).parts
+              if any(p.startswith("neg_compile") or p.startswith("negative_compile") for p in rel_parts):
+                  continue
+              pkg_dir = pkg_manifest.parent
+              lint_cfg = pkg_dir / "blood-lint.json"
+              allowed: set[str] = set()
+              if lint_cfg.is_file():
+                  cfg_data = json.loads(lint_cfg.read_text(encoding="utf-8"))
+                  raw_allow = cfg_data.get("allow", [])
+                  if isinstance(raw_allow, list):
+                      allowed = {str(r) for r in raw_allow}
+              rel_dir = pkg_dir.relative_to(workspace)
+              keys: list[str] = []
+              if str(rel_dir) != ".":
+                  keys.append(".".join(rel_dir.parts))
+              manifest_text = pkg_manifest.read_text(encoding="utf-8", errors="replace")
+              nm = name_re.search(manifest_text)
+              if nm:
+                  pkg_name = nm.group(1)
+                  keys.append(pkg_name)
+                  keys.append(pkg_name.replace("_", "."))
+              for key in keys:
+                  if key not in allow_by_owner:
+                      allow_by_owner[key] = set(allowed)
+                  else:
+                      allow_by_owner[key] &= allowed
+
+          def check_lint_with_member_allowlists(cmd: list[str], cwd: pathlib.Path) -> int:
+              proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+              if proc.returncode == 0:
+                  if proc.stdout:
+                      print(proc.stdout.strip())
+                  return 0
+              raw = (proc.stdout or "").strip()
+              try:
+                  payload = json.loads(raw)
+              except json.JSONDecodeError:
+                  if proc.stdout:
+                      print(proc.stdout, end="")
+                  if proc.stderr:
+                      print(proc.stderr, end="", file=sys.stderr)
+                  return proc.returncode
+              findings = payload.get("findings")
+              if not isinstance(findings, list) or not findings:
+                  if proc.stdout:
+                      print(proc.stdout, end="")
+                  if proc.stderr:
+                      print(proc.stderr, end="", file=sys.stderr)
+                  return proc.returncode
+              owner_keys = sorted(allow_by_owner.keys(), key=len, reverse=True)
+              unallowed = []
+              allowed_count = 0
+              for item in findings:
+                  rule = str(item.get("rule", ""))
+                  def_name = str(item.get("def_name", ""))
+                  matched_owner = next(
+                      (k for k in owner_keys if def_name == k or def_name.startswith(k + ".")),
+                      None,
+                  )
+                  if matched_owner is not None and rule in allow_by_owner[matched_owner]:
+                      allowed_count += 1
+                  else:
+                      unallowed.append((matched_owner, def_name, rule, item.get("message", "")))
+              if unallowed:
+                  print(f"ERROR: {len(unallowed)} unallowed lint finding(s):", file=sys.stderr)
+                  for owner, def_name, rule, msg in unallowed:
+                      print(f"  - [{rule}] {def_name} (owner={owner}): {msg}", file=sys.stderr)
+                  return proc.returncode
+              print(f"ok: {allowed_count} lint finding(s) allowed by owning member blood-lint.json")
+              return 0
+
           root_manifest = workspace / "package.blood"
           members = [("root", workspace, root_manifest if root_manifest.is_file() else None)]
 
           for manifest in sorted(workspace.glob("*/package.blood")):
               member_dir = manifest.parent
               members.append((member_dir.name, member_dir, manifest))
-
-          entry_re = re.compile(r"^\s*entry\s*:", re.MULTILINE)
 
           for name, member_dir, manifest in members:
               member_db = db_root / name
@@ -201,25 +288,30 @@ jobs:
               if manifest is not None and manifest.is_file():
                   text = manifest.read_text(encoding="utf-8", errors="replace")
                   has_entry = bool(entry_re.search(text))
+              has_own_workspace = (member_dir / "workspace.blood").is_file() and name != "root"
 
-              commands = []
-              if (member_dir / "package.lock").is_file():
-                  commands.append([blood_bin, "pkg", "fetch"])
-              commands.extend([
-                  [blood_bin, "check", "--db", str(member_db)],
-                  [blood_bin, "lint", "--db", str(member_db)],
-                  [blood_bin, "test", "--db", str(member_db)],
-              ])
+              commands: list[tuple[str, list[str]]] = []
+              if name != "root" and (member_dir / "package.lock").is_file():
+                  commands.append(("run", [blood_bin, "pkg", "fetch"]))
+              if name == "root" or has_own_workspace:
+                  commands.extend([
+                      ("run", [blood_bin, "check", "--db", str(member_db)]),
+                      ("lint", [blood_bin, "lint", "--format=json", "--db", str(member_db)]),
+                      ("run", [blood_bin, "test", "--db", str(member_db)]),
+                  ])
               if has_entry:
-                  commands.append([blood_bin, "build", "--release", "--db", str(member_db)])
+                  commands.append(("run", [blood_bin, "build", "--release", "--db", str(member_db)]))
 
               print(f"=== Member: {name} ({member_dir}) ===")
-              for cmd in commands:
+              for kind, cmd in commands:
                   print(f"+ {' '.join(cmd)}")
-                  res = subprocess.run(cmd, cwd=str(member_dir))
-                  if res.returncode != 0:
-                      print(f"Command failed for member '{name}' with exit code {res.returncode}", file=sys.stderr)
-                      sys.exit(res.returncode)
+                  if kind == "lint":
+                      rc = check_lint_with_member_allowlists(cmd, member_dir)
+                  else:
+                      rc = subprocess.run(cmd, cwd=str(member_dir)).returncode
+                  if rc != 0:
+                      print(f"Command failed for member '{name}' with exit code {rc}", file=sys.stderr)
+                      sys.exit(rc)
           PY
 
       - name: Run Blood Python test suite

@@ -6,6 +6,10 @@ from fractalpus.native_cutover.circuit_breaker import (
     CircuitState,
     NativeCircuitBreaker,
 )
+from fractalpus.native_cutover.dispatcher import (
+    DispatchResult,
+    NativeHotPathDispatcher,
+)
 from fractalpus.native_cutover.hooks_rewriter import (
     HooksRewriteResult,
     detect_hooks_mode,
@@ -21,11 +25,15 @@ from fractalpus.native_cutover.ledger import (
 )
 from fractalpus.native_cutover.manager import NativeCutoverManager
 from fractalpus.native_cutover.manifest import (
+    ALL_NATIVE_TARGETS,
+    MAIN_RELEASE_SHA256SUMS_FILENAME,
     MANIFEST_FILENAME,
     NATIVE_TARGETS,
     SCHEMA_VERSION,
     SHA256SUMS_FILENAME,
     SUPPORTED_PLATFORMS,
+    UNIFIED_BINARY_TARGET,
+    UNIFIED_CRATE_DOMAINS,
     AbiPreflightResult,
     BinaryVerificationResult,
     build_release_manifest,
@@ -42,18 +50,24 @@ from fractalpus.native_cutover.oracle_gate import (
 __all__ = (
     "SCHEMA_VERSION",
     "NATIVE_TARGETS",
+    "UNIFIED_BINARY_TARGET",
+    "ALL_NATIVE_TARGETS",
+    "UNIFIED_CRATE_DOMAINS",
     "SUPPORTED_PLATFORMS",
     "SHA256SUMS_FILENAME",
+    "MAIN_RELEASE_SHA256SUMS_FILENAME",
     "MANIFEST_FILENAME",
     "DEFAULT_E_VALUE_THRESHOLD",
     "CircuitState",
     "CutoverGateSummary",
     "TargetGateReport",
+    "DispatchResult",
     "InstallResult",
     "HooksRewriteResult",
     "BinaryVerificationResult",
     "AbiPreflightResult",
     "NativeCutoverManager",
+    "NativeHotPathDispatcher",
     "OracleCutoverGate",
     "NativeBinaryInstaller",
     "NativeCircuitBreaker",

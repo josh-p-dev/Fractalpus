@@ -322,7 +322,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.
     if cmd == "--help" || cmd == "-h" {
         cli_write_line(cli_usage_text())
         0u8
-    } else if cmd == "--version" || cmd == "-V" {
+    } else if cmd == "--version" || cmd == "-V" || cmd == "version" {
         cli_write_line(ARCHITECT_VERSION)
         0u8
     } else if cmd == "scan" {
@@ -336,6 +336,14 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.
         cli_write_err(cli_usage_text())
         2u8
     }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let owned: Vec<str> = []
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    run_cli(owned)
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {

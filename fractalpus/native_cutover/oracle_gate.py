@@ -132,6 +132,11 @@ _SYN_WIN_README = _SYN_WIN_REPO + "\\README.md"
 
 _STATUS_VOLATILE_KEYS = frozenset({"read_ms", "elapsed_ms", "generated_utc", "timestamp_utc"})
 _AUTOPILOT_FIXED_NOW = 1_700_000_000
+_VALID_HOOK_DECISIONS = frozenset({"allow", "deny", "block", "ask"})
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {value!r}")
 
 
 def _utc_now_iso() -> str:
@@ -594,19 +599,55 @@ class BloodHooksParetoAdapter:
         workdir: Path,
     ) -> NormalizedOutcome:
         del workdir
-        out_text = stdout.decode("utf-8", errors="replace").strip()
         err_text = stderr.decode("utf-8", errors="replace").strip()
+        try:
+            out_text = stdout.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return NormalizedOutcome(
+                exit_code=exit_code,
+                verdict="malformed_stdout",
+                ok=False,
+                error="invalid_utf8_stdout",
+                raw_stdout_excerpt=stdout[:240].decode("utf-8", errors="replace").strip(),
+                raw_stderr_excerpt=err_text[:240],
+            )
         if not out_text:
             decision = "allow"
         else:
             try:
-                parsed = json.loads(out_text)
-                if isinstance(parsed, dict) and parsed.get("decision") == "deny":
-                    decision = "deny"
-                else:
-                    decision = "allow"
+                parsed = json.loads(out_text, parse_constant=_reject_json_constant)
             except (ValueError, TypeError):
-                decision = "deny"
+                return NormalizedOutcome(
+                    exit_code=exit_code,
+                    verdict="malformed_stdout",
+                    ok=False,
+                    error="malformed_stdout",
+                    raw_stdout_excerpt=out_text[:240],
+                    raw_stderr_excerpt=err_text[:240],
+                )
+            if not isinstance(parsed, dict):
+                return NormalizedOutcome(
+                    exit_code=exit_code,
+                    verdict="malformed_stdout",
+                    ok=False,
+                    error="malformed_stdout",
+                    raw_stdout_excerpt=out_text[:240],
+                    raw_stderr_excerpt=err_text[:240],
+                )
+            raw_decision = parsed.get("decision")
+            if raw_decision is None or raw_decision == "":
+                decision = "allow"
+            elif isinstance(raw_decision, str) and raw_decision.strip().lower() in _VALID_HOOK_DECISIONS:
+                decision = raw_decision.strip().lower()
+            else:
+                return NormalizedOutcome(
+                    exit_code=exit_code,
+                    verdict="malformed_stdout",
+                    ok=False,
+                    error="malformed_stdout",
+                    raw_stdout_excerpt=out_text[:240],
+                    raw_stderr_excerpt=err_text[:240],
+                )
         ok = exit_code == 0 and (
             vector.expected_decision is None or decision == vector.expected_decision
         )
@@ -1532,13 +1573,19 @@ class OracleCutoverGate:
                 self.repo_root, run_blood_test=False
             )
 
+        total_vectors = len(adapter.load_vectors(self.repo_root))
         reasons = list(verdict.reasons)
         promoted = (
             verdict.verdict == "PROMOTE"
             and verdict.pareto_dominates is True
             and verdict.parity.exact_match is True
+            and verdict.parity.total > 0
             and verdict.e_value >= self.e_value_threshold
         )
+        if (limit is not None and limit < total_vectors) or (verdict.parity.total < total_vectors):
+            promoted = False
+            if "partial_vector_coverage" not in reasons:
+                reasons.append("partial_vector_coverage")
         if verdict.e_value < self.e_value_threshold and "e_value_below_threshold" not in reasons:
             reasons.append("e_value_below_threshold")
         if formal_proofs is not None and not formal_proofs.get("ok", False):
@@ -1616,6 +1663,7 @@ class OracleCutoverGate:
                 and report.verdict == "PROMOTE"
                 and report.pareto_dominates is True
                 and report.parity_exact_match is True
+                and report.parity_total > 0
                 and report.e_value >= self.e_value_threshold
             ):
                 reasons.append(f"{target}_rejected")
@@ -1625,6 +1673,7 @@ class OracleCutoverGate:
             and r.verdict == "PROMOTE"
             and r.pareto_dominates is True
             and r.parity_exact_match is True
+            and r.parity_total > 0
             and r.e_value >= self.e_value_threshold
             for r in reports.values()
         )

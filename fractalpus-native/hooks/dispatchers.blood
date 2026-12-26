@@ -3,25 +3,6 @@ namespace fractalpus_hooks
 // Thin effectful hook dispatchers for safety, pre-tool-use, post-tool-use, and pre-invocation.
 // Effect row is strictly bounded to Stdio, Fs, Env, and Random (zero Net, Process, or FFI).
 
-priv fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
-    let args = std.os.args()
-    if args.len() > 0 && args[0] == "--version" {
-        let _ok = write_json_line("fractalpus-hooks 0.1.0 (blood-native)")
-        return 0
-    }
-    let subcmd: str = if args.is_empty() { "pre-tool-use" } else { args[0].clone() }
-    if subcmd == "safety" {
-        return run_safety()
-    }
-    if subcmd == "post-tool-use" {
-        return run_post_tool_use()
-    }
-    if subcmd == "pre-invocation" {
-        return run_pre_invocation()
-    }
-    run_pre_tool_use()
-}
-
 priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } {
     try {
         let raw = std.sys.Stdio.read_all_bytes(1048576)?

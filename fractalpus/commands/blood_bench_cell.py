@@ -33,6 +33,18 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     return parser
 
 
+def _print_step(name: str, step: dict[str, Any], indent: str) -> None:
+    duration = (
+        f"{step['latency_ms']:.2f} ms"
+        if step["latency_ms"] is not None
+        else "unavailable"
+    )
+    ok_suffix = f"  ok={step['ok']}" if name == "self_test" and "ok" in step else ""
+    print(f"{indent}{name}  {duration}  exit={step['returncode']}{ok_suffix}")
+    if step["returncode"] != 0:
+        print(step["stderr"] or step.get("stdout", ""))
+
+
 @register_command(name="blood-bench", help=_HELP, register_parser=register_parser, group="native")
 def cmd_blood_bench(args: argparse.Namespace) -> int:
     from fractalpus.native_blood_runner import run_blood_bench
@@ -58,14 +70,13 @@ def cmd_blood_bench(args: argparse.Namespace) -> int:
             for hit in row.get("audit", {}).get("unsafe_violations", []):
                 print(f"  {hit['file']}:{hit['line']}  std.Unsafe")
             for name, step in row["steps"].items():
-                duration = (
-                    f"{step['latency_ms']:.2f} ms"
-                    if step["latency_ms"] is not None
-                    else "unavailable"
-                )
-                print(f"  {name}  {duration}  exit={step['returncode']}")
-                if step["returncode"] != 0:
-                    print(step["stderr"] or step.get("stdout", ""))
+                _print_step(name, step, "  ")
+            subpackages = row.get("subpackages")
+            if isinstance(subpackages, dict) and subpackages:
+                for sub_name, sub_row in subpackages.items():
+                    print(f"  subpackage {sub_name}  {sub_row['status']}")
+                    for step_name, step in sub_row["steps"].items():
+                        _print_step(step_name, step, "    ")
         if report["python_cli_startup"]:
             baseline = report["python_cli_startup"]
             if baseline["returncode"] == 0:

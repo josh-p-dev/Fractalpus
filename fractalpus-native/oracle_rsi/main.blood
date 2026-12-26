@@ -8,8 +8,17 @@ priv const SHA256_ABC_EXPECTED: str = "ba7816bf8f01cfea414140de5dae2223b00361a39
 
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
-        run_cli()
+        let args = std.os.args()
+        run_cli(args)
     }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let owned: Vec<str> = []
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    run_cli(owned)
 }
 
 priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
@@ -156,14 +165,13 @@ priv fn run_self_test() -> u8 needs { std.sys.Stdio, std.sys.Random } {
     if all_ok { 0u8 } else { 1u8 }
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
-    let args = std.os.args()
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     if args.is_empty() {
         write_stderr_line("oracle_rsi: missing command (try --help)")
         return 2u8
     }
     let cmd = args[0u64].clone()
-    if cmd == "--version" {
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
         write_stdout_line(VERSION_JSON)
         return 0u8
     }

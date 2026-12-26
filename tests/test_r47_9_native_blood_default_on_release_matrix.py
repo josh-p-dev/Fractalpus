@@ -12,8 +12,10 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import json
 import os
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -131,23 +133,194 @@ def test_workflow_exists_and_uses_minimal_permissions() -> None:
     # Top-level permissions must be read-only.
     assert wf.get("permissions") == {"contents": "read"}
 
-    # Triggers: workflow_dispatch only (push tag trigger removed to prevent v* tag race with release.yml).
+    # Triggers: workflow_dispatch and workflow_call only (NO push tag trigger; release.yml is sole publisher).
     on_block = wf.get("on") if "on" in wf else wf.get(True)
     assert isinstance(on_block, dict)
     assert "push" not in on_block
-    dispatch_inputs = on_block["workflow_dispatch"]["inputs"]
-    assert "tag" in dispatch_inputs
-    assert "publish_release" in dispatch_inputs
-    assert dispatch_inputs["publish_release"]["default"] is False
+    assert "schedule" not in on_block
+    assert "workflow_dispatch" in on_block
+    assert "workflow_call" in on_block
+    assert not (set(on_block) - {"workflow_dispatch", "workflow_call"})
+    for trigger_name in ("workflow_dispatch", "workflow_call"):
+        inputs = on_block[trigger_name]["inputs"]
+        assert "tag" in inputs
+        assert "publish_release" in inputs
+        assert inputs["publish_release"]["default"] is False
 
     jobs = wf["jobs"]
     assert jobs["build-native-matrix"]["permissions"] == {"contents": "read"}
     assert jobs["package-and-attest"]["permissions"] == {"contents": "read"}
-    # Only the publish job gets contents: write, and it is strictly gated.
-    assert jobs["publish-release"]["permissions"] == {"contents": "write"}
-    publish_if = str(jobs["publish-release"].get("if", ""))
-    assert "refs/tags/v" in publish_if
-    assert "publish_release" in publish_if
+    # Only the publish job gets contents: write, and it is strictly gated to workflow_dispatch.
+    publish_job = jobs["publish-release"]
+    assert publish_job["permissions"] == {"contents": "write"}
+    publish_if = str(publish_job.get("if", ""))
+    assert publish_if == "github.event_name == 'workflow_dispatch' && inputs.publish_release == true"
+    step_uses = [str(s.get("uses", "")) for s in publish_job.get("steps", [])]
+    assert any(u.startswith("actions/checkout@") for u in step_uses)
+    raw_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "--repo" in raw_text
+
+
+def test_blood_release_matrix_bootstrap_install_and_blood_bin_export() -> None:
+    raw_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "bootstrap_blood.py" in raw_text
+    assert '"install"' in raw_text
+    assert '"--platform"' in raw_text
+    assert '"--dest"' in raw_text
+    assert '"--json"' in raw_text
+    assert "BLOOD_BIN=" in raw_text
+    assert "GITHUB_ENV" in raw_text
+    assert "Cache hit" in raw_text
+    assert "python -B fractalpus-native/toolchain/bootstrap_blood.py\n" not in raw_text
+
+
+def _extract_inline_python_source(step: dict[str, Any]) -> str:
+    run_script = str(step.get("run", ""))
+    marker = "<<'PY'"
+    start = run_script.index(marker) + len(marker)
+    end = run_script.index("\nPY", start)
+    return textwrap.dedent(run_script[start:end].lstrip("\n"))
+
+
+def _step_contains_all(step: dict[str, Any], tokens: tuple[str, ...]) -> bool:
+    run_script = str(step.get("run", ""))
+    return all(tok in run_script for tok in tokens)
+
+
+def _find_step_by_id(job: dict[str, Any], step_id: str) -> dict[str, Any]:
+    return next(s for s in job["steps"] if s.get("id") == step_id)
+
+
+def _find_step_by_env_keys(job: dict[str, Any], keys: set[str]) -> dict[str, Any]:
+    return next(
+        s for s in job["steps"] if keys.issubset(set((s.get("env") or {}).keys()))
+    )
+
+
+def _parse_provenance_script_contracts(script_source: str) -> tuple[set[str], dict[str, str]]:
+    tree = ast.parse(script_source)
+    required_native_assets: set[str] = set()
+    receipts: dict[str, str] = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "required_native_names"
+                    and isinstance(node.value, ast.Tuple)
+                ):
+                    required_native_assets = {
+                        elt.value
+                        for elt in node.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    }
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if (
+                    isinstance(key, ast.Constant)
+                    and key.value == "verificationReceipts"
+                    and isinstance(value, ast.Dict)
+                ):
+                    receipts = {
+                        k.value: v.value
+                        for k, v in zip(value.keys, value.values)
+                        if isinstance(k, ast.Constant)
+                        and isinstance(k.value, str)
+                        and isinstance(v, ast.Constant)
+                        and isinstance(v.value, str)
+                    }
+
+    return required_native_assets, receipts
+
+
+def test_release_workflow_sole_publisher_with_3os_native_blood_matrix() -> None:
+    release_wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    assert release_wf_path.is_file(), f"Missing workflow: {release_wf_path}"
+    wf = _load_workflow_yaml(release_wf_path)
+
+    # release.yml is the sole tag-triggered publisher.
+    on_block = wf.get("on") if "on" in wf else wf.get(True)
+    assert isinstance(on_block, dict)
+    assert on_block["push"]["tags"] == ["v*"]
+
+    jobs = wf["jobs"]
+    assert jobs.get("build-cul-windows") is not None
+    native_job = jobs["build-native-blood"]
+    assert native_job["permissions"] == {"contents": "read"}
+    matrix_entries = native_job["strategy"]["matrix"]["include"]
+    by_platform = {entry["platform"]: entry for entry in matrix_entries}
+    assert set(by_platform) == {"windows-x86_64", "macos-arm64", "linux-x86_64"}
+    assert by_platform["windows-x86_64"]["os"] == "windows-latest"
+    assert by_platform["macos-arm64"]["os"] == "macos-latest"
+    assert by_platform["linux-x86_64"]["os"] == "ubuntu-latest"
+
+    # Fast-reuse, Windows ABI, bootstrap install, build, and smoke tests.
+    reuse_step = _find_step_by_id(native_job, "native_reuse")
+    assert _step_contains_all(reuse_step, ("fractalpus-native/",))
+
+    win_preflight = next(
+        s for s in native_job["steps"] if "runner.os == 'Windows'" in str(s.get("if", ""))
+    )
+    assert _step_contains_all(win_preflight, ("VCRUNTIME140.dll",))
+
+    bootstrap_step = _find_step_by_env_keys(native_job, {"BLOOD_PLATFORM", "BLOOD_DEST"})
+    assert _step_contains_all(
+        bootstrap_step,
+        ("bootstrap_blood.py", '"install"', "BLOOD_BIN="),
+    )
+
+    build_step = next(
+        s
+        for s in native_job["steps"]
+        if {"PLATFORM", "EXE_EXT"}.issubset(set((s.get("env") or {}).keys()))
+        and s.get("id") != "native_reuse"
+    )
+    assert _step_contains_all(
+        build_step,
+        (
+            '"pkg", "fetch"',
+            "fractalpus-native/cli",
+            '"--db"',
+            '"cache", "prune"',
+            '"version", "--json"',
+            '"self-test", "--json"',
+            '"hooks", "safety"',
+        ),
+    )
+
+    # Upload artifact contract.
+    upload_step = next(
+        s for s in native_job["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    )
+    assert upload_step["with"]["name"] == "native-blood-${{ matrix.platform }}"
+    assert upload_step["with"]["path"] == "dist-native/fractalpus-native-*"
+
+    # release job depends on both build jobs, downloads native-blood-*, and includes all 3 assets.
+    release_job = jobs["release"]
+    assert release_job["needs"] == ["build-cul-windows", "build-native-blood"]
+    download_steps = [
+        s for s in release_job["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact@")
+    ]
+    native_dl = next(s for s in download_steps if s.get("with", {}).get("pattern") == "native-blood-*")
+    assert native_dl["with"]["merge-multiple"] is True
+    assert native_dl["with"]["path"] == "dist"
+
+    provenance_step = next(
+        s
+        for s in release_job["steps"]
+        if "SHA256SUMS" in str(s.get("name", "")) or "SLSA" in str(s.get("name", ""))
+    )
+    required_native_assets, receipts = _parse_provenance_script_contracts(
+        _extract_inline_python_source(provenance_step)
+    )
+    assert required_native_assets == {
+        "fractalpus-native-windows-x86_64.exe",
+        "fractalpus-native-macos-arm64",
+        "fractalpus-native-linux-x86_64",
+    }
+    assert receipts.get("unifiedNativeBloodBinaries") == "PASS"
+    assert receipts.get("windowsGhostHandsBinaries") == "PASS"
 
 
 def test_workflow_matrix_platforms_targets_and_pinned_blood_hashes() -> None:

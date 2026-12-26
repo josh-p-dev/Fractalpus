@@ -1,43 +1,54 @@
 namespace fractalpus_cli
 
-priv fn assert_not_linked_slot(cmd: str, expected_lane: str) needs {} {
-    let args = [cmd.clone()]
-    let res = route_args(args)
-    assert(res.exit_code == 78)
-    assert(res.stderr.is_empty())
-    assert(std.text.contains(res.stdout, "\"not_yet_linked\""))
-    assert(std.text.contains(res.stdout, "\"fallback\":\"python\""))
-    assert(std.text.contains(res.stdout, expected_lane))
-    assert(std.text.contains(res.stdout, cmd))
-}
-
 priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"ok\":true"))
     assert(std.text.contains(out, "\"binary\":\"fractalpus-native\""))
     assert(std.text.contains(out, "\"version\":\"0.1.0\""))
     assert(std.text.contains(out, "\"blood_toolchain\":\"0.0.23\""))
-    assert(std.text.contains(out, "\"mode\":\"native_standalone\""))
+    assert(std.text.contains(out, "\"mode\":\"native_unified\""))
     assert(std.text.contains(out, "\"linked_modules\""))
-    assert(std.text.contains(out, "\"pending_modules\""))
+    assert(std.text.contains(out, "\"kernel\""))
+    assert(std.text.contains(out, "\"hooks\""))
+    assert(std.text.contains(out, "\"bus_comms\""))
+    assert(std.text.contains(out, "\"autopilot\""))
+    assert(std.text.contains(out, "\"smartscripts\""))
+    assert(std.text.contains(out, "\"architect\""))
+    assert(std.text.contains(out, "\"memory\""))
+    assert(std.text.contains(out, "\"mcp\""))
+    assert(std.text.contains(out, "\"oracle_rsi\""))
+    assert(std.text.contains(out, "\"board_ship\""))
+    assert(std.text.contains(out, "\"octopus_brain\""))
+    assert(std.text.contains(out, "\"quality_gates\""))
+    assert(std.text.contains(out, "\"wire_mesh\""))
+    assert(std.text.contains(out, "\"cli\""))
+    assert(std.text.contains(out, "\"pending_modules\":[]"))
     assert(std.text.contains(out, "\"unsafe_free\":true"))
 }
 
 priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"ok\":true"))
     assert(std.text.contains(out, "\"native_commands\""))
+    assert(std.text.contains(out, "\"linked_crates\""))
     assert(std.text.contains(out, "\"--version\""))
     assert(std.text.contains(out, "\"health\""))
     assert(std.text.contains(out, "\"capabilities\""))
+    assert(std.text.contains(out, "\"self-test\""))
     assert(std.text.contains(out, "\"help\""))
-    assert(std.text.contains(out, "\"fallback_commands\""))
-    assert(std.text.contains(out, "\"hook-pre\""))
-    assert(std.text.contains(out, "\"hook-post\""))
-    assert(std.text.contains(out, "\"hook-pre-invocation\""))
+    assert(std.text.contains(out, "\"hooks\""))
     assert(std.text.contains(out, "\"status\""))
-    assert(std.text.contains(out, "\"bus\""))
-    assert(std.text.contains(out, "\"comms\""))
+    assert(std.text.contains(out, "\"bus-comms\""))
     assert(std.text.contains(out, "\"autopilot\""))
-    assert(std.text.contains(out, "\"heartbeat\""))
+    assert(std.text.contains(out, "\"smartscripts\""))
+    assert(std.text.contains(out, "\"architect\""))
+    assert(std.text.contains(out, "\"memory\""))
+    assert(std.text.contains(out, "\"mcp\""))
+    assert(std.text.contains(out, "\"oracle\""))
+    assert(std.text.contains(out, "\"board\""))
+    assert(std.text.contains(out, "\"octopus-brain\""))
+    assert(std.text.contains(out, "\"quality-gates\""))
+    assert(std.text.contains(out, "\"wire-mesh\""))
+    assert(std.text.contains(out, "\"kernel\""))
+    assert(std.text.contains(out, "\"fallback_commands\":[]"))
 }
 
 test "route version flags and json" {
@@ -63,6 +74,8 @@ test "route version flags and json" {
     assert(std.text.contains(r4.stdout, "\"binary\":\"fractalpus-native\""))
     assert(std.text.contains(r4.stdout, "\"version\":\"0.1.0\""))
     assert(std.text.contains(r4.stdout, "\"blood_toolchain\":\"0.0.23\""))
+    assert(std.text.contains(r4.stdout, "\"crates\":14"))
+    assert(std.text.contains(r4.stdout, "\"unified\":true"))
 }
 
 test "route health and health json" {
@@ -89,37 +102,39 @@ test "route capabilities and capabilities json" {
     assert_valid_capabilities(r2.stdout)
 }
 
+test "route kernel pure policy self-check" {
+    let r1 = route_args(["kernel"])
+    assert(r1.exit_code == 0)
+    assert(r1.stderr.is_empty())
+    assert(std.text.contains(r1.stdout, "pc2: ok"))
+
+    let r2 = route_args(["kernel", "--json"])
+    assert(r2.exit_code == 0)
+    assert(r2.stderr.is_empty())
+    assert(std.text.contains(r2.stdout, "\"ok\":true"))
+    assert(std.text.contains(r2.stdout, "\"crate\":\"kernel\""))
+}
+
 test "route help and empty args" {
     let r_empty = route_args([])
     assert(r_empty.exit_code == 0)
     assert(r_empty.stderr.is_empty())
-    assert(std.text.contains(r_empty.stdout, "Native commands:"))
+    assert(std.text.contains(r_empty.stdout, "Core commands:"))
 
     let r_flag = route_args(["--help"])
     assert(r_flag.exit_code == 0)
     assert(r_flag.stderr.is_empty())
-    assert(std.text.contains(r_flag.stdout, "Native commands:"))
+    assert(std.text.contains(r_flag.stdout, "Domain commands"))
 
     let r_short = route_args(["-h"])
     assert(r_short.exit_code == 0)
     assert(r_short.stderr.is_empty())
-    assert(std.text.contains(r_short.stdout, "Native commands:"))
+    assert(std.text.contains(r_short.stdout, "Core commands:"))
 
     let r_word = route_args(["help"])
     assert(r_word.exit_code == 0)
     assert(r_word.stderr.is_empty())
-    assert(std.text.contains(r_word.stdout, "Native commands:"))
-}
-
-test "route all 8 wave-1 slots" {
-    assert_not_linked_slot("hook-pre", "1B-hooks")
-    assert_not_linked_slot("hook-post", "1B-hooks")
-    assert_not_linked_slot("hook-pre-invocation", "1B-hooks")
-    assert_not_linked_slot("status", "1A-kernel")
-    assert_not_linked_slot("bus", "1C-bus-comms")
-    assert_not_linked_slot("comms", "1C-bus-comms")
-    assert_not_linked_slot("autopilot", "1D-autopilot")
-    assert_not_linked_slot("heartbeat", "1D-autopilot")
+    assert(std.text.contains(r_word.stdout, "Core commands:"))
 }
 
 test "route unknown command" {
@@ -132,85 +147,113 @@ test "route unknown command" {
 }
 
 test "stdio capture run_cli version" {
-    provide { std.sys.Stdio.Capture } {
-        try {
-            let code = run_cli(["--version"])?
-            assert(code == 0)
-            let out = std.sys.Stdio.Capture.stdout_text()?
-            let err = std.sys.Stdio.Capture.stderr_text()?
-            assert(std.text.contains(out, "fractalpus-native 0.1.0"))
-            assert(err.is_empty())
-        } catch {
-            std.sys.IoError { .. } => assert(false)
-            std.Malformed { .. } => assert(false)
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = run_cli(["--version"])?
+                assert(code == 0)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert(std.text.contains(out, "fractalpus-native 0.1.0"))
+                assert(err.is_empty())
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
         }
     }
 }
 
 test "stdio capture run_cli health json" {
-    provide { std.sys.Stdio.Capture } {
-        try {
-            let code = run_cli(["health", "--json"])?
-            assert(code == 0)
-            let out = std.sys.Stdio.Capture.stdout_text()?
-            let err = std.sys.Stdio.Capture.stderr_text()?
-            assert_valid_health(out)
-            assert(err.is_empty())
-        } catch {
-            std.sys.IoError { .. } => assert(false)
-            std.Malformed { .. } => assert(false)
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = run_cli(["health", "--json"])?
+                assert(code == 0)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert_valid_health(out)
+                assert(err.is_empty())
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
         }
     }
 }
 
 test "stdio capture run_cli capabilities json" {
-    provide { std.sys.Stdio.Capture } {
-        try {
-            let code = run_cli(["capabilities", "--json"])?
-            assert(code == 0)
-            let out = std.sys.Stdio.Capture.stdout_text()?
-            let err = std.sys.Stdio.Capture.stderr_text()?
-            assert_valid_capabilities(out)
-            assert(err.is_empty())
-        } catch {
-            std.sys.IoError { .. } => assert(false)
-            std.Malformed { .. } => assert(false)
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = run_cli(["capabilities", "--json"])?
+                assert(code == 0)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert_valid_capabilities(out)
+                assert(err.is_empty())
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
         }
     }
 }
 
-test "stdio capture run_cli hook-pre" {
-    provide { std.sys.Stdio.Capture } {
-        try {
-            let code = run_cli(["hook-pre"])?
-            assert(code == 78)
-            let out = std.sys.Stdio.Capture.stdout_text()?
-            let err = std.sys.Stdio.Capture.stderr_text()?
-            assert(std.text.contains(out, "\"not_yet_linked\""))
-            assert(std.text.contains(out, "\"fallback\":\"python\""))
-            assert(std.text.contains(out, "1B-hooks"))
-            assert(err.is_empty())
-        } catch {
-            std.sys.IoError { .. } => assert(false)
-            std.Malformed { .. } => assert(false)
+test "stdio capture run_cli self-test json" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = run_cli(["self-test", "--json"])?
+                assert(code == 0)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert(std.text.contains(out, "\"ok\":true"))
+                assert(std.text.contains(out, "\"passed\":14"))
+                assert(std.text.contains(out, "\"total\":14"))
+                assert(err.is_empty())
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
+        }
+    }
+}
+
+test "stdio capture run_cli board version and health" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let c1 = run_cli(["board", "--version"])?
+                assert(c1 == 0)
+                let c2 = run_cli(["board", "health"])?
+                assert(c2 == 0)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert(std.text.contains(out, "\"board_ship\""))
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
         }
     }
 }
 
 test "stdio capture run_cli unknown_cmd" {
-    provide { std.sys.Stdio.Capture } {
-        try {
-            let code = run_cli(["unknown_cmd"])?
-            assert(code == 2)
-            let out = std.sys.Stdio.Capture.stdout_text()?
-            let err = std.sys.Stdio.Capture.stderr_text()?
-            assert(out.is_empty())
-            assert(!err.is_empty())
-            assert(std.text.contains(err, "unknown command"))
-            assert(std.text.contains(err, "unknown_cmd"))
-        } catch {
-            std.sys.IoError { .. } => assert(false)
-            std.Malformed { .. } => assert(false)
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = run_cli(["unknown_cmd"])?
+                assert(code == 2)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert(out.is_empty())
+                assert(!err.is_empty())
+                assert(std.text.contains(err, "unknown command"))
+                assert(std.text.contains(err, "unknown_cmd"))
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
         }
     }
 }
@@ -224,7 +267,7 @@ test "property fuzz route_args 250 random argv trials" {
             args.push(t.ascii(24))
         }
         let res = route_args(args.view_of())
-        let valid = res.exit_code == 0 || res.exit_code == 2 || res.exit_code == 78
+        let valid = res.exit_code == 0 || res.exit_code == 1 || res.exit_code == 2
         assert(valid)
         if res.exit_code == 2 {
             assert(res.stdout.is_empty())

@@ -921,6 +921,14 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.
     }
 }
 
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let owned: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        owned.push(args[i].clone())
+    }
+    run_cli(owned)
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let args = std.os.args()
     run_cli(args)

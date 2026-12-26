@@ -12,17 +12,23 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any, Mapping
 
 NATIVE_HOOK_SECTIONS: dict[str, tuple[str, str]] = {
     "fractalpus-pre-tool-use": ("pre-tool-use", "./hooks/pre_tool_use_dispatcher.py"),
-    "fractalpus-post-tool-use": ("post-tool-use", "./hooks/post_tool_use_dispatcher.py"),
     "fractalpus-pre-invocation": ("pre-invocation", "./hooks/pre_invocation_dispatcher.py"),
+}
+
+PRESERVED_PYTHON_HOOK_SECTIONS: dict[str, tuple[str, str]] = {
+    "fractalpus-post-tool-use": ("post-tool-use", "./hooks/post_tool_use_dispatcher.py"),
 }
 
 VALID_HOOK_MODES = frozenset({"native_direct", "native_shim", "python_fallback"})
 VALID_HOOK_SUBCOMMANDS = frozenset({"pre-tool-use", "post-tool-use", "pre-invocation", "safety"})
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _PYTHON_DISPATCHERS: dict[str, str] = {
     "pre-tool-use": "./hooks/pre_tool_use_dispatcher.py",
@@ -76,6 +82,16 @@ def _validate_shell_safe(value: str, *, label: str) -> str:
     return value.strip()
 
 
+def _validate_sha256_hex(digest: str, *, label: str = "expected_sha256") -> str:
+    if not isinstance(digest, str):
+        raise ValueError(f"{label} must be a string")
+    if not _SHA256_HEX_RE.match(digest):
+        raise ValueError(
+            f"Invalid {label} digest {digest!r}: expected exact 64 lowercase hex characters"
+        )
+    return digest
+
+
 def _validate_subcommand(subcommand: str) -> str:
     cleaned = _validate_shell_safe(subcommand, label="subcommand")
     if cleaned not in VALID_HOOK_SUBCOMMANDS:
@@ -104,12 +120,24 @@ def format_shim_hook_command(
     *,
     shim_relpath: str = "./hooks/native_hook_shim.py",
     python_exe: str = "python",
+    native_bin: Path | str | None = None,
+    expected_sha256: str | None = None,
+    breaker_path: Path | str | None = None,
 ) -> str:
     """Format a Python shim hook command string."""
     cmd = _validate_subcommand(subcommand)
     py = _validate_shell_safe(python_exe, label="python_exe")
     shim = _validate_shell_safe(shim_relpath, label="shim_relpath")
-    return f"{_quote_if_whitespace(py)} {_quote_if_whitespace(shim)} {cmd}"
+    parts = [_quote_if_whitespace(py), _quote_if_whitespace(shim), cmd]
+    if native_bin is not None:
+        raw_native = str(native_bin) if isinstance(native_bin, Path) else native_bin
+        parts.extend(["--native-bin", _quote_if_whitespace(_validate_shell_safe(raw_native, label="native_bin"))])
+    if expected_sha256 is not None:
+        parts.extend(["--expected-sha256", _validate_sha256_hex(expected_sha256)])
+    if breaker_path is not None:
+        raw_breaker = str(breaker_path) if isinstance(breaker_path, Path) else breaker_path
+        parts.extend(["--breaker-path", _quote_if_whitespace(_validate_shell_safe(raw_breaker, label="breaker_path"))])
+    return " ".join(parts)
 
 
 def format_python_hook_command(subcommand: str, *, python_exe: str = "python") -> str:
@@ -126,13 +154,22 @@ def _command_for_mode(
     mode: str,
     native_hooks_exe: Path | str | None,
     python_exe: str,
+    native_bin: Path | str | None = None,
+    expected_sha256: str | None = None,
+    breaker_path: Path | str | None = None,
 ) -> str:
     if mode == "native_direct":
         if native_hooks_exe is None:
             raise ValueError("native_hooks_exe is required when mode is 'native_direct'")
         return format_native_hook_command(native_hooks_exe, subcommand)
     if mode == "native_shim":
-        return format_shim_hook_command(subcommand, python_exe=python_exe)
+        return format_shim_hook_command(
+            subcommand,
+            python_exe=python_exe,
+            native_bin=native_bin if native_bin is not None else native_hooks_exe,
+            expected_sha256=expected_sha256,
+            breaker_path=breaker_path,
+        )
     if mode == "python_fallback":
         return format_python_hook_command(subcommand, python_exe=python_exe)
     raise ValueError(f"Unsupported hook mode {mode!r}; expected one of {sorted(VALID_HOOK_MODES)}")
@@ -159,9 +196,12 @@ def _iter_section_command_entries(section_obj: Mapping[str, Any]) -> list[dict[s
 def _render_hooks_config_with_count(
     base_config: Mapping[str, Any],
     *,
-    mode: str,
+    mode: str = "native_shim",
     native_hooks_exe: Path | str | None = None,
     python_exe: str = "python",
+    native_bin: Path | str | None = None,
+    expected_sha256: str | None = None,
+    breaker_path: Path | str | None = None,
 ) -> tuple[dict[str, Any], int]:
     if mode not in VALID_HOOK_MODES:
         raise ValueError(f"Unsupported hook mode {mode!r}; expected one of {sorted(VALID_HOOK_MODES)}")
@@ -172,6 +212,9 @@ def _render_hooks_config_with_count(
         mode=mode,
         native_hooks_exe=native_hooks_exe,
         python_exe=python_exe,
+        native_bin=native_bin,
+        expected_sha256=expected_sha256,
+        breaker_path=breaker_path,
     )
 
     rendered: dict[str, Any] = copy.deepcopy(dict(base_config))
@@ -186,6 +229,9 @@ def _render_hooks_config_with_count(
             mode=mode,
             native_hooks_exe=native_hooks_exe,
             python_exe=python_exe,
+            native_bin=native_bin,
+            expected_sha256=expected_sha256,
+            breaker_path=breaker_path,
         )
         for entry in _iter_section_command_entries(section_obj):
             entry["command"] = new_command
@@ -197,20 +243,26 @@ def _render_hooks_config_with_count(
 def render_hooks_config(
     base_config: Mapping[str, Any],
     *,
-    mode: str,
+    mode: str = "native_shim",
     native_hooks_exe: Path | str | None = None,
     python_exe: str = "python",
+    native_bin: Path | str | None = None,
+    expected_sha256: str | None = None,
+    breaker_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Return a deep copy of ``base_config`` rewritten for ``mode``.
 
-    Leaves ``fractalpus-session-mission`` and all unrelated keys, matchers,
-    and timeouts untouched.
+    Leaves ``fractalpus-session-mission``, ``fractalpus-post-tool-use``, and
+    all unrelated keys, matchers, and timeouts untouched.
     """
     rendered, _count = _render_hooks_config_with_count(
         base_config,
         mode=mode,
         native_hooks_exe=native_hooks_exe,
         python_exe=python_exe,
+        native_bin=native_bin,
+        expected_sha256=expected_sha256,
+        breaker_path=breaker_path,
     )
     return rendered
 
@@ -248,11 +300,14 @@ def _atomic_write_text_lf(path: Path, text: str) -> None:
 def rewrite_hooks_json(
     hooks_json_path: Path | str,
     *,
-    mode: str,
+    mode: str = "native_shim",
     native_hooks_exe: Path | str | None = None,
     template_path: Path | str | None = None,
     python_exe: str = "python",
     backup_path: Path | str | None = None,
+    native_bin: Path | str | None = None,
+    expected_sha256: str | None = None,
+    breaker_path: Path | str | None = None,
 ) -> HooksRewriteResult:
     """Atomically rewrite ``hooks_json_path`` for the requested hook ``mode``."""
     target = Path(hooks_json_path)
@@ -267,7 +322,21 @@ def rewrite_hooks_json(
         mode=mode,
         native_hooks_exe=native_hooks_exe,
         python_exe=python_exe,
+        native_bin=native_bin,
+        expected_sha256=expected_sha256,
+        breaker_path=breaker_path,
     )
+
+    if commands_rewritten == 0:
+        return HooksRewriteResult(
+            ok=False,
+            mode=mode,
+            hooks_json_path=str(target),
+            commands_rewritten=0,
+            native_binary_path=str(native_hooks_exe) if native_hooks_exe is not None else None,
+            backup_path=None,
+            reason="zero_hooks_rewritten",
+        )
 
     if backup_path is not None and target.exists():
         _atomic_write_bytes(Path(backup_path), target.read_bytes())

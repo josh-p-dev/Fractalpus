@@ -19,6 +19,7 @@ from fractalpus.native_cutover import (
     CircuitState,
     CutoverGateSummary,
     NativeCutoverManager,
+    TargetGateReport,
     build_release_manifest,
     detect_hooks_mode,
     summarize_native_ledger,
@@ -125,6 +126,27 @@ def _rejected_summary(binary_hash: str) -> CutoverGateSummary:
 
 
 def _promoted_summary(binary_hash: str) -> CutoverGateSummary:
+    report = TargetGateReport(
+        target="hooks",
+        candidate_path="fractalpus-hooks",
+        binary_sha256=binary_hash,
+        verdict="PROMOTE",
+        promoted=True,
+        pareto_dominates=True,
+        parity_passed=128,
+        parity_total=128,
+        parity_rate=1.0,
+        parity_exact_match=True,
+        python_p50_ms=42.0,
+        native_p50_ms=3.5,
+        speedup_p50=12.0,
+        e_value=64.0,
+        e_value_threshold=20.0,
+        gate_decision="promote",
+        receipt_sha256="a" * 64,
+        reasons=("promoted",),
+        verdict_dict={"verdict": "PROMOTE", "target": "hooks"},
+    )
     return CutoverGateSummary(
         schema_version="1.0",
         release_tag="test-promote",
@@ -133,7 +155,7 @@ def _promoted_summary(binary_hash: str) -> CutoverGateSummary:
         promoted=True,
         e_value_threshold=20.0,
         reasons=("all_targets_promoted",),
-        targets={},
+        targets={"hooks": report},
         binary_hashes={"hooks": binary_hash},
     )
 
@@ -266,7 +288,7 @@ def test_activate_fail_closed_rejected_verdict_open_breaker_and_tamper(tmp_path:
     assert open_res["reason"] == "circuit_breaker_open"
     assert detect_hooks_mode(hooks_json)["mode"] == "python_fallback"
 
-    # Reset breaker, confirm activation succeeds with promoted verdict
+    # Reset breaker, confirm activation succeeds with promoted verdict in native_shim default mode
     mgr.breaker.reset("hooks")
     ok_res = mgr.activate_default_on(
         hooks_json_path=hooks_json,
@@ -275,8 +297,26 @@ def test_activate_fail_closed_rejected_verdict_open_breaker_and_tamper(tmp_path:
     )
     assert ok_res["ok"] is True
     assert ok_res["activated"] is True
-    assert ok_res["mode"] == "native_direct"
-    assert detect_hooks_mode(hooks_json)["mode"] == "native_direct"
+    assert ok_res["mode"] == "native_shim"
+    assert detect_hooks_mode(hooks_json)["mode"] == "native_shim"
+
+    # P0-1: rendered commands use pinned native_hook_shim.py flags
+    activated_cfg = json.loads(hooks_json.read_text(encoding="utf-8"))
+    pre_cmd = activated_cfg["fractalpus-pre-tool-use"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "native_hook_shim.py" in pre_cmd
+    assert "--native-bin" in pre_cmd
+    assert f"--expected-sha256 {installed_sha}" in pre_cmd
+    assert "--breaker-path" in pre_cmd
+
+    # SEMANTIC PARITY: PostToolUse stays on Python post_tool_use_dispatcher.py
+    post_cmd = activated_cfg["fractalpus-post-tool-use"]["PostToolUse"][0]["hooks"][0]["command"]
+    assert "post_tool_use_dispatcher.py" in post_cmd
+    assert "native_hook_shim.py" not in post_cmd
+
+    # P0-5: config rewrite activation MUST NOT emit effective native credit
+    after_act_ledger = summarize_native_ledger(repo, ledger_path=mgr.ledger_path)
+    assert after_act_ledger["effective"] == 0
+    assert after_act_ledger["total_saved_ms"] == 0.0
 
     # (c) 1-byte tamper -> fail closed, trip breaker OPEN, revert hooks.json
     raw = bytearray(installed_exe.read_bytes())
@@ -295,11 +335,12 @@ def test_activate_fail_closed_rejected_verdict_open_breaker_and_tamper(tmp_path:
     assert mgr.breaker.get_state("hooks").state == CircuitState.OPEN
     assert detect_hooks_mode(hooks_json)["mode"] == "python_fallback"
 
-    # Ledger recorded both effective (activation) and degraded (fallbacks) events
+    # Ledger recorded degraded events and zero effective credit for config rewrites
     summary = summarize_native_ledger(repo, ledger_path=mgr.ledger_path)
     assert summary["invoked"] >= 4
-    assert summary["effective"] >= 1
-    assert summary["degraded"] >= 3
+    assert summary["effective"] == 0
+    assert summary["total_saved_ms"] == 0.0
+    assert summary["degraded"] >= 4
 
 
 def test_rollback_to_python_trips_breaker_and_preserves_session_mission(tmp_path: Path) -> None:
@@ -327,7 +368,7 @@ def test_rollback_to_python_trips_breaker_and_preserves_session_mission(tmp_path
         verdict_summary=_promoted_summary(installed_sha),
     )
     assert act["ok"] is True
-    assert detect_hooks_mode(hooks_json)["mode"] == "native_direct"
+    assert detect_hooks_mode(hooks_json)["mode"] == "native_shim"
 
     rb = mgr.rollback_to_python(hooks_json_path=hooks_json, reason="operator_abort")
     assert rb["ok"] is True
@@ -434,8 +475,19 @@ def test_full_blood_pipeline_install_oracle_activate_and_tamper(tmp_path: Path) 
 
     act = mgr.activate_default_on(hooks_json_path=hooks_json, version="1.0.0")
     assert act["ok"] is True, act["reason"]
-    assert act["mode"] == "native_direct"
-    assert detect_hooks_mode(hooks_json)["mode"] == "native_direct"
+    assert act["mode"] == "native_shim"
+    assert detect_hooks_mode(hooks_json)["mode"] == "native_shim"
+
+    activated_cfg = json.loads(hooks_json.read_text(encoding="utf-8"))
+    pre_cmd = activated_cfg["fractalpus-pre-tool-use"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "native_hook_shim.py" in pre_cmd
+    assert "--native-bin" in pre_cmd
+    assert "--expected-sha256" in pre_cmd
+    assert "--breaker-path" in pre_cmd
+
+    post_cmd = activated_cfg["fractalpus-post-tool-use"]["PostToolUse"][0]["hooks"][0]["command"]
+    assert "post_tool_use_dispatcher.py" in post_cmd
+    assert "native_hook_shim.py" not in post_cmd
 
     # Execute the real installed native hooks binary directly
     deny_proc = subprocess.run(
@@ -449,9 +501,11 @@ def test_full_blood_pipeline_install_oracle_activate_and_tamper(tmp_path: Path) 
     assert deny_proc.returncode == 0
     assert json.loads(deny_proc.stdout)["decision"] == "deny"
 
+    # P0-5: config rewrite activation does NOT emit effective native credit
     ledger_before_tamper = summarize_native_ledger(REPO_ROOT, ledger_path=mgr.ledger_path)
     assert ledger_before_tamper["invoked"] > 0
-    assert ledger_before_tamper["effective"] > 0
+    assert ledger_before_tamper["effective"] == 0
+    assert ledger_before_tamper["total_saved_ms"] == 0.0
 
     # Tamper 1 byte -> fail-closed fallback + breaker OPEN + hooks.json rollback
     raw = bytearray(installed_exe.read_bytes())

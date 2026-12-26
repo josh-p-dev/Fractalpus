@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import io
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Iterator
@@ -15,6 +16,8 @@ from fractalpus.commands import CommandSpec
 from fractalpus.commands._shared import get_cli_module
 
 _DAY0_BUDGET_SECONDS = 3.0
+_CHECKSUM_MISMATCH_TOKENS = ("sha256", "checksum", "tamper", "hash_mismatch", "digest")
+_SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$")
 _DEFER_DAY0_AWAKENING: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "fractalpus_defer_day0_awakening",
     default=False,
@@ -150,6 +153,146 @@ def _refresh_cul_binaries(
         "cul_binaries_refresh": "refreshed",
         "cul_binaries_tag": str(result.get("tag") or target_tag),
     }
+
+
+def _is_checksum_mismatch(reason: str) -> bool:
+    lowered = str(reason or "").lower()
+    return any(token in lowered for token in _CHECKSUM_MISMATCH_TOKENS)
+
+
+def _resolve_native_target_tag(
+    *,
+    ref: str | None,
+    payload: dict[str, Any] | None,
+    cli: Any,
+) -> tuple[str, str]:
+    """Resolve ``(tag, version)`` as ``('vX.Y.Z', 'X.Y.Z')`` or ``('latest', '')``."""
+    try:
+        from fractalpus.cul import binary_installer
+
+        resolved = _resolve_cul_target_tag(
+            ref=ref,
+            payload=payload,
+            cli=cli,
+            binary_installer=binary_installer,
+        )
+        if isinstance(resolved, str) and resolved.strip() and resolved.strip() != "latest":
+            match = _SEMVER_RE.match(resolved.strip())
+            if match:
+                version = match.group(1)
+                return (f"v{version}", version)
+    except Exception:
+        pass
+
+    candidates: list[Any] = []
+    if isinstance(payload, dict):
+        candidates.append(payload.get("latest_release"))
+    candidates.append(ref)
+    if isinstance(payload, dict):
+        candidates.append(payload.get("installed_version"))
+    try:
+        candidates.append(cli.get_plugin_version())
+    except Exception:
+        pass
+
+    for raw in candidates:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        match = _SEMVER_RE.match(raw.strip())
+        if match:
+            version = match.group(1)
+            return (f"v{version}", version)
+    return ("latest", "")
+
+
+def _refresh_native_blood_binaries(
+    *,
+    args: argparse.Namespace,
+    payload: dict[str, Any] | None,
+    cli: Any,
+) -> dict[str, Any]:
+    """Best-effort refresh of unified native Blood binary after a GitHub upgrade.
+
+    Never raises or aborts a completed wheel/plugin upgrade.
+    """
+    if getattr(args, "skip_native_binaries", False):
+        return {"native_binaries_refresh": "skipped_flag"}
+
+    target_tag, version = _resolve_native_target_tag(
+        ref=getattr(args, "ref", None),
+        payload=payload,
+        cli=cli,
+    )
+    if not version:
+        return {
+            "native_binaries_refresh": "warn_offline_fallback",
+            "native_binaries_tag": target_tag,
+            "native_binaries_warning": "could not resolve concrete release version",
+        }
+
+    try:
+        from fractalpus.native_cutover.installer import NativeBinaryInstaller
+
+        installer = NativeBinaryInstaller()
+        install_fn = getattr(installer, "install_unified_from_github_release", None)
+        if not callable(install_fn):
+            return {
+                "native_binaries_refresh": "warn_offline_fallback",
+                "native_binaries_tag": target_tag,
+                "native_binaries_warning": (
+                    "install_unified_from_github_release not available on NativeBinaryInstaller"
+                ),
+            }
+        result = install_fn(version)
+    except Exception as exc:
+        status = (
+            "blocked_checksum_mismatch"
+            if _is_checksum_mismatch(str(exc))
+            else "warn_offline_fallback"
+        )
+        return {
+            "native_binaries_refresh": status,
+            "native_binaries_tag": target_tag,
+            "native_binaries_warning": str(exc),
+        }
+
+    ok = bool(getattr(result, "ok", False))
+    reason = str(getattr(result, "reason", "") or "")
+    tampered = bool(getattr(result, "tampered", False))
+    binary_path = getattr(result, "binary_path", None)
+    if not binary_path:
+        installed_binaries = getattr(result, "installed_binaries", None)
+        if isinstance(installed_binaries, dict):
+            binary_path = installed_binaries.get("native") or next(
+                iter(installed_binaries.values()), None
+            )
+    if not ok:
+        if tampered or _is_checksum_mismatch(reason):
+            return {
+                "native_binaries_refresh": "blocked_checksum_mismatch",
+                "native_binaries_tag": target_tag,
+                "native_binaries_warning": reason or "checksum mismatch",
+            }
+        return {
+            "native_binaries_refresh": "warn_offline_fallback",
+            "native_binaries_tag": target_tag,
+            "native_binaries_warning": reason or "install failed",
+        }
+    return {
+        "native_binaries_refresh": "refreshed",
+        "native_binaries_tag": target_tag,
+        "native_binaries_path": str(binary_path or ""),
+    }
+
+
+def _format_native_refresh_line(info: dict[str, Any]) -> str:
+    status = str(info.get("native_binaries_refresh") or "")
+    tag = str(info.get("native_binaries_tag") or "").strip()
+    detail = str(info.get("native_binaries_warning") or info.get("native_binaries_path") or "").strip()
+    suffix = f" {tag}" if tag else ""
+    if detail:
+        suffix = f"{suffix} ({detail})" if suffix else f" {detail}"
+    return f"  native_bin: [{status}]{suffix}"
 
 
 def _should_refresh_cul_binaries(args: argparse.Namespace) -> bool:
@@ -313,6 +456,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         if should_refresh:
             cul_info = _refresh_cul_binaries(args=args, payload=payload, cli=cli)
             payload.update(cul_info)
+            native_info = _refresh_native_blood_binaries(args=args, payload=payload, cli=cli)
+            payload.update(native_info)
         if should_awaken:
             payload["day0_awakening"] = _run_day0_awakening(args=args, payload=payload)
         print(json.dumps(payload, indent=2))
@@ -323,6 +468,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         if should_refresh:
             cul_info = _refresh_cul_binaries(args=args, payload=None, cli=cli)
             print(_format_cul_refresh_line(cul_info))
+            native_info = _refresh_native_blood_binaries(args=args, payload=None, cli=cli)
+            print(_format_native_refresh_line(native_info))
         if should_awaken:
             day0_info = _run_day0_awakening(args=args, payload=None)
             print(_format_day0_line(day0_info))
@@ -384,6 +531,11 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         "--skip-cul-binaries",
         action="store_true",
         help="Skip auto-refreshing Windows Ghost Hands binaries (cul_cli.exe/culd.exe) after a GitHub upgrade.",
+    )
+    p_upgrade.add_argument(
+        "--skip-native-binaries",
+        action="store_true",
+        help="Skip auto-refreshing unified native Blood binary (fractalpus-native) after a GitHub upgrade.",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)

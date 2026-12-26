@@ -420,6 +420,55 @@ def test_oracle_cutover_gate_evaluate_all_empty_fails_closed() -> None:
     assert summary.receipt_sha256
 
 
+@pytest.mark.parametrize(
+    ("raw_stdout", "expected_error"),
+    [
+        (b"{broken", "malformed_stdout"),
+        (b"\xff\xfe", "invalid_utf8_stdout"),
+        (b'{"decision": "allow", "x": NaN}', "malformed_stdout"),
+        (b'{"decision": "yolo"}', "malformed_stdout"),
+    ],
+)
+def test_hooks_adapter_normalize_rejects_malformed_stdout(
+    tmp_path: Path, raw_stdout: bytes, expected_error: str
+) -> None:
+    from fractalpus.arena.native_adapters import ParityVector
+
+    adapter = BloodHooksParetoAdapter()
+    vec = ParityVector(vector_id="t", category="test", expected_decision="deny")
+    outcome = adapter.normalize(0, raw_stdout, b"", vec, tmp_path)
+    assert outcome.ok is False
+    assert outcome.verdict == "malformed_stdout"
+    assert outcome.verdict != "deny"
+    assert outcome.error == expected_error
+
+
+def test_hooks_adapter_normalize_accepts_valid_deny(tmp_path: Path) -> None:
+    from fractalpus.arena.native_adapters import ParityVector
+
+    adapter = BloodHooksParetoAdapter()
+    vec = ParityVector(vector_id="t", category="test", expected_decision="deny")
+    outcome = adapter.normalize(0, b'{"decision": "deny"}', b"", vec, tmp_path)
+    assert outcome.ok is True
+    assert outcome.verdict == "deny"
+    assert outcome.error is None
+
+
+def test_oracle_cutover_gate_rejects_partial_vector_coverage(
+    compiled_native_binaries: dict[str, Path],
+) -> None:
+    gate = OracleCutoverGate(REPO_ROOT)
+    report = gate.evaluate_target(
+        "hooks",
+        compiled_native_binaries["hooks"],
+        limit=1,
+        warmup_runs=0,
+        measured_runs=1,
+    )
+    assert report.promoted is False
+    assert "partial_vector_coverage" in report.reasons
+
+
 def _synthetic_target_report(target: str, binary_sha: str) -> TargetGateReport:
     return TargetGateReport(
         target=target,

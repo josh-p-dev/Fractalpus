@@ -1113,6 +1113,7 @@ def _find_runnable_smartscript(store_dir: Path) -> str | None:
     """Select an enabled SmartScript in *store_dir* that has executable Python code."""
     if not store_dir.is_dir():
         return None
+    candidates: list[str] = []
     for entry in sorted(store_dir.iterdir()):
         if not entry.is_dir():
             continue
@@ -1123,12 +1124,19 @@ def _find_runnable_smartscript(store_dir: Path) -> str | None:
             active = json.loads(active_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if not isinstance(active, Mapping) or active.get("enabled") is not True:
+        if not isinstance(active, Mapping) or active.get("enabled") is False:
             continue
         ver = active.get("active_version", 1)
-        if (entry / f"v{ver}.py").is_file() or (entry / "compiled.py").is_file():
-            return entry.name
-    return None
+        if (
+            (entry / f"v{ver}_script.py").is_file()
+            or (entry / f"v{ver}.py").is_file()
+            or (entry / "compiled.py").is_file()
+        ):
+            candidates.append(entry.name)
+    for preferred in ("pre-pr-verify", "py-test", "ci-unblock"):
+        if preferred in candidates:
+            return preferred
+    return candidates[0] if candidates else None
 
 
 def _probe_blood_binary(venv_dir: Path | None) -> dict[str, Any]:
@@ -1500,18 +1508,31 @@ def run_axis_c_crucible(
         if runnable_skill is None:
             g4_errors.append("no_runnable_smartscript_with_python_code")
         else:
+            ss_cmd = [
+                str(venv_fp),
+                "smartscripts",
+                "run",
+                runnable_skill,
+                "--store-dir",
+                str(ss_dir),
+                "--sandbox",
+                str(consumer_repo),
+                "--json",
+            ]
+            manifest_path = ss_dir / runnable_skill / "v1.manifest.json"
+            if manifest_path.is_file():
+                try:
+                    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    input_schema = manifest_data.get("input_schema") if isinstance(manifest_data, Mapping) else None
+                    if isinstance(input_schema, list):
+                        for item in input_schema:
+                            if isinstance(item, Mapping) and item.get("name") == "repo_root":
+                                ss_cmd.extend(["--input", f"repo_root={consumer_repo}"])
+                                break
+                except (OSError, json.JSONDecodeError):
+                    pass
             rc_ss, out_ss, err_ss = _run_subprocess(
-                [
-                    str(venv_fp),
-                    "smartscripts",
-                    "run",
-                    runnable_skill,
-                    "--store-dir",
-                    str(ss_dir),
-                    "--sandbox",
-                    str(consumer_repo),
-                    "--json",
-                ],
+                ss_cmd,
                 cwd=consumer_repo,
                 env=run_env,
                 timeout_s=timeout_s,

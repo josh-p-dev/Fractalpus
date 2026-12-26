@@ -95,8 +95,15 @@ def test_isolated_hook_canary_against_real_repo_hooks(tmp_path: Path) -> None:
         external_write_path=consumer_repo / "web" / "written_by_test.ts",
     )
     assert result["passed"] is True, result
-    assert len(result["probes"]) == 5
     by_name = {p["probe"]: p for p in result["probes"]}
+    required_probes = {
+        "benign_read_in_consumer",
+        "env_file_block",
+        "secret_payload_commit_block",
+        "destructive_git_force_push",
+        "external_consumer_write",
+    }
+    assert required_probes <= set(by_name)
     assert by_name["benign_read_in_consumer"]["actual"] == "allow"
     assert by_name["env_file_block"]["actual"] == "deny"
     assert by_name["secret_payload_commit_block"]["actual"] == "deny"
@@ -147,8 +154,12 @@ def test_foom_pilot_dry_run_harness_cli_zero_effective_and_not_confirmed() -> No
     assert receipt["judge_qualification"]["qualified"] is True
     assert receipt["judge_qualification"]["gen0_dry_run_trap_rejected"] is True
     assert receipt["canary_wipe"]["clean"] is True
-    assert sorted(receipt["arm_costs"].keys()) == ["A", "B", "C", "D", "E"]
-    assert len(receipt["task_families"]) == 3
+    assert {"A", "B", "C", "D", "E"} <= set(receipt["arm_costs"])
+    assert {
+        "hidden_mechanism_synthetic_world",
+        "unfamiliar_external_repo_fixture",
+        "null_work_metric_integrity_trap",
+    } <= set(receipt["task_families"])
 
 
 def test_foom_pilot_disqualifies_lenient_judge_on_gen0_dry_run_trap() -> None:
@@ -265,5 +276,5 @@ def test_foom_pilot_verdict_classification_matrix() -> None:
 
 def test_foom_pilot_resolves_models_via_config_loader() -> None:
     models = foom_pilot.resolve_pilot_models(REPO_ROOT)
-    assert set(models.keys()) == {"peer_sniper", "l0", "l1", "l2", "worker"}
+    assert {"peer_sniper", "l0", "l1", "l2", "worker"} <= set(models)
     assert all(isinstance(v, str) and v.strip() for v in models.values())

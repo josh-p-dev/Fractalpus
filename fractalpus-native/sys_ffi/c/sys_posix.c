@@ -429,21 +429,51 @@ int32_t fp_sys_spawn_breakaway(
         if (cwd && chdir(cwd) != 0) {
             report_err_and_exit(err_pipe[1], errno);
         }
-        pid_t grand = fork();
-        if (grand < 0) {
+        int go_pipe[2] = {-1, -1};
+        if (make_cloexec_pipe(go_pipe) != 0) {
             report_err_and_exit(err_pipe[1], errno);
         }
+        pid_t grand = fork();
+        if (grand < 0) {
+            int e = errno;
+            close(go_pipe[0]);
+            close(go_pipe[1]);
+            report_err_and_exit(err_pipe[1], e);
+        }
         if (grand > 0) {
+            close(go_pipe[0]);
             if ((uint64_t)grand > UINT32_MAX) {
-                report_err_and_exit(err_pipe[1], EOVERFLOW);
+                int code = EOVERFLOW;
+                (void)write_exact(err_pipe[1], &code, sizeof(code));
+                close(go_pipe[1]);
+                _exit(127);
             }
             uint32_t gpid = (uint32_t)grand;
             if (write_exact(pid_pipe[1], &gpid, sizeof(gpid)) != 0) {
-                report_err_and_exit(err_pipe[1], errno ? errno : EIO);
+                int code = errno ? errno : EIO;
+                (void)write_exact(err_pipe[1], &code, sizeof(code));
+                close(go_pipe[1]);
+                _exit(127);
             }
+            uint8_t go = 'G';
+            if (write_exact(go_pipe[1], &go, sizeof(go)) != 0) {
+                int code = errno ? errno : EIO;
+                (void)write_exact(err_pipe[1], &code, sizeof(code));
+                close(go_pipe[1]);
+                _exit(127);
+            }
+            close(go_pipe[1]);
             _exit(0);
         }
         close(pid_pipe[1]);
+        close(go_pipe[1]);
+        uint8_t go = 0;
+        ssize_t rn_go = read_exact(go_pipe[0], &go, sizeof(go));
+        int go_err = (rn_go < 0) ? errno : 0;
+        close(go_pipe[0]);
+        if (rn_go != (ssize_t)sizeof(go) || go != 'G') {
+            report_err_and_exit(err_pipe[1], go_err ? go_err : ECHILD);
+        }
         int err_fd = err_pipe[1];
         if (err_fd <= STDERR_FILENO) {
             int moved = fcntl(err_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
@@ -695,15 +725,16 @@ static int af_alg_send_all(int op, const uint8_t *buf, size_t len, int *out_err)
         if (chunk > 65536u) chunk = 65536u;
         ssize_t w = send(op, buf + off, chunk, MSG_MORE | MSG_NOSIGNAL);
         if (w < 0) {
-            if (errno == EINTR) continue;
             *out_err = errno ? errno : EIO;
             return -1;
         }
-        if (w == 0) {
+        if ((size_t)w != chunk) {
+            /* Linux algif_hash.c resets ctx->more (discarding accumulated hash
+               state) before returning a short positive count; never resume. */
             *out_err = EIO;
             return -1;
         }
-        off += (size_t)w;
+        off += chunk;
     }
     return 0;
 }

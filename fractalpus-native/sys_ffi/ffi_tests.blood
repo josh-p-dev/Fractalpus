@@ -116,6 +116,9 @@ test "live_raw_ffi_malformed_inputs_rejected_macos" {
 
 test "live_sha256_nist_vectors" {
     provide { RawSys, AuditedCrypto.Live, std.sys.Host } {
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(_) {
+            return
+        }
         // NIST FIPS 180-4 empty string ""
         let empty_digest = sha256_bytes([])?
         assert empty_digest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -691,13 +694,55 @@ if ($$RunAllow -ne 0) {
 
 @target(os: "linux")
 test "live_spawn_breakaway_linux" {
-    provide { RawSys, DetachedProcess.Live, std.sys.Host } {
+    provide { RawSys, DetachedProcess.Live, AuditedCrypto.Live, std.sys.Host } {
         if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(mode) {
             let probe_cwd = std.sys.Env.var("FP_SYS_FFI_PROBE_CWD") ?? "."
             let report_path = std.sys.Env.var("FP_SYS_FFI_PROBE_REPORT") ?? ""
             let probe_out = std.sys.Env.var("FP_SYS_FFI_PROBE_OUT") ?? ""
             let high_fd = std.sys.Env.var("FP_SYS_FFI_PROBE_HIGH_FD") ?? ""
             assert !report_path.is_empty() && !probe_out.is_empty()
+            if mode == "af_alg_ok" {
+                let r_abc = try sha256_bytes(std.bytes.of_str("abc"))
+                match r_abc {
+                    .Ok(d) => {
+                        assert d == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                        let file_d = sha256_file(report_path)?
+                        assert file_d == "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
+                        std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("AF_ALG_OK"))?
+                    }
+                    .Err(SysFfiError.OsError { op: "sha256_bytes", code: c }) => {
+                        assert c == 97 || c == 93 || c == 2 || c == 38 || c == 1
+                        std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("AF_ALG_UNAVAILABLE"))?
+                    }
+                    .Err(other) => {
+                        fail other
+                    }
+                }
+                return
+            }
+            if mode == "af_alg_short_send" {
+                // Forced AF_ALG fallback + short positive send(): MUST fail with EIO (5)
+                // for both bytes and file hashing, never silently returning a suffix digest.
+                let r_bytes = try sha256_bytes(std.bytes.of_str("abc"))
+                assert r_bytes is .Err(SysFfiError.OsError { op: "sha256_bytes", code: 5 })
+                let r_file = try sha256_file(report_path)
+                assert r_file is .Err(SysFfiError.OsError { op: "sha256_file", code: 5 })
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("SHORT_SEND_EIO"))?
+                return
+            }
+            if mode == "kill_mid" {
+                // Interrupted PID handoff: mid dies before writing PID or 'G' to go_pipe.
+                // spawn_breakaway MUST fail AND grand MUST exit without execing.
+                let res = try spawn_breakaway(
+                    "/bin/sh",
+                    ["-c", "printf 'ORPHAN' > \"$$1\"", "_", report_path.clone()],
+                    probe_cwd,
+                )
+                assert res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 10 })
+                assert !(std.sys.Fs.exists(report_path) ?? true)
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("KILL_MID_OK"))?
+                return
+            }
             if mode == "sigchld_ign" {
                 let reap_cmd = "printf 'REAP_OK\\n' > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
                 let pid_reap = spawn_breakaway("/bin/sh", ["-c", reap_cmd, "_", report_path.clone()], probe_cwd)?
@@ -835,7 +880,7 @@ exec "$$exe" $${1+"$$@"}
         std.sys.write_text(reap_driver, reap_src)?
         let reap_cmd = std.sys.command("/bin/sh")
         reap_cmd.args.push(reap_driver)
-        reap_cmd.args.push(self_exe)
+        reap_cmd.args.push(self_exe.clone())
         reap_cmd.args.push(sub_dir.clone())
         reap_cmd.args.push(reap_report)
         reap_cmd.args.push(reap_out.clone())
@@ -844,6 +889,217 @@ exec "$$exe" $${1+"$$@"}
         }
         let _ = std.sys.Process.run(reap_cmd)?
         assert (std.sys.Fs.read_text(reap_out)?).trim() == "REAP_OK"
+
+        // Forced AF_ALG fallback (dlopen libcrypto -> NULL), short-send EIO rejection,
+        // and interrupted mid-process PID handoff (go_pipe prevents unreported orphan exec).
+        let preload_c = td.join("fp_linux_fault_preload.c")?
+        let preload_so = td.join("fp_linux_fault_preload.so")?
+        let preload_src = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <linux/if_alg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static void *(*real_dlopen)(const char *, int) = NULL;
+static int (*real_socket)(int, int, int) = NULL;
+static int (*real_bind)(int, const struct sockaddr *, socklen_t) = NULL;
+static int (*real_accept4)(int, struct sockaddr *, socklen_t *, int) = NULL;
+static ssize_t (*real_send)(int, const void *, size_t, int) = NULL;
+static int (*real_close)(int) = NULL;
+static pid_t (*real_setsid)(void) = NULL;
+static pid_t (*real_fork)(void) = NULL;
+static ssize_t (*real_write)(int, const void *, size_t) = NULL;
+
+static int g_block_libcrypto = 0;
+static int g_short_send = 0;
+static int g_kill_mid = 0;
+static int g_in_mid = 0;
+static int g_after_grand_fork = 0;
+static int g_fake_tfm = -1;
+static int g_fake_op = -1;
+static int g_fake_peer = -1;
+
+static void load_sym(const char *name, void *dst) {
+    void *sym = dlsym(RTLD_NEXT, name);
+    memcpy(dst, &sym, sizeof(sym));
+}
+
+__attribute__((constructor))
+static void fp_preload_init(void) {
+    load_sym("dlopen", &real_dlopen);
+    load_sym("socket", &real_socket);
+    load_sym("bind", &real_bind);
+    load_sym("accept4", &real_accept4);
+    load_sym("send", &real_send);
+    load_sym("close", &real_close);
+    load_sym("setsid", &real_setsid);
+    load_sym("fork", &real_fork);
+    load_sym("write", &real_write);
+    const char *m = getenv("FP_SYS_FFI_PROBE_MODE");
+    if (m) {
+        g_kill_mid = (strcmp(m, "kill_mid") == 0);
+        g_short_send = (strcmp(m, "af_alg_short_send") == 0);
+        g_block_libcrypto = (g_short_send || strcmp(m, "af_alg_ok") == 0);
+    }
+}
+
+void *dlopen(const char *filename, int flags) {
+    if (!real_dlopen) load_sym("dlopen", &real_dlopen);
+    if (g_block_libcrypto && filename && strstr(filename, "libcrypto") != NULL) {
+        return NULL;
+    }
+    return real_dlopen ? real_dlopen(filename, flags) : NULL;
+}
+
+int socket(int domain, int type, int protocol) {
+    if (!real_socket) load_sym("socket", &real_socket);
+    int fd = real_socket(domain, type, protocol);
+    if (fd < 0 && domain == AF_ALG && g_short_send) {
+        int sp[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0) {
+            real_close(sp[1]);
+            g_fake_tfm = sp[0];
+            return sp[0];
+        }
+    }
+    return fd;
+}
+
+int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    if (!real_bind) load_sym("bind", &real_bind);
+    if (g_short_send && sockfd >= 0 && sockfd == g_fake_tfm) return 0;
+    int rc = real_bind(sockfd, addr, addrlen);
+    if (rc < 0 && g_short_send && addr && addr->sa_family == AF_ALG) {
+        g_fake_tfm = sockfd;
+        return 0;
+    }
+    return rc;
+}
+
+int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags) {
+    if (!real_accept4) load_sym("accept4", &real_accept4);
+    if (g_short_send && sockfd >= 0 && sockfd == g_fake_tfm) {
+        int sp[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0) {
+            g_fake_op = sp[0];
+            g_fake_peer = sp[1];
+            return sp[0];
+        }
+        return -1;
+    }
+    return real_accept4(sockfd, addr, addrlen, flags);
+}
+
+ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
+    if (!real_send) load_sym("send", &real_send);
+    if (g_short_send && (flags & MSG_MORE) != 0 && len > 1) {
+        return 1;
+    }
+    return real_send(sockfd, buf, len, flags);
+}
+
+int close(int fd) {
+    if (!real_close) load_sym("close", &real_close);
+    if (fd >= 0 && fd == g_fake_tfm) g_fake_tfm = -1;
+    if (fd >= 0 && fd == g_fake_op) {
+        g_fake_op = -1;
+        if (g_fake_peer >= 0) {
+            int p = g_fake_peer;
+            g_fake_peer = -1;
+            real_close(p);
+        }
+    }
+    return real_close(fd);
+}
+
+pid_t setsid(void) {
+    if (!real_setsid) load_sym("setsid", &real_setsid);
+    pid_t r = real_setsid();
+    if (r >= 0) g_in_mid = 1;
+    return r;
+}
+
+pid_t fork(void) {
+    if (!real_fork) load_sym("fork", &real_fork);
+    pid_t r = real_fork();
+    if (r == 0) {
+        g_in_mid = 0;
+        g_after_grand_fork = 0;
+    } else if (g_in_mid && r > 0) {
+        g_after_grand_fork = 1;
+    }
+    return r;
+}
+
+ssize_t write(int fd, const void *buf, size_t count) {
+    if (g_kill_mid && g_in_mid && g_after_grand_fork && count == 4) {
+        _exit(99);
+    }
+    if (!real_write) load_sym("write", &real_write);
+    return real_write(fd, buf, count);
+}
+"""
+        std.sys.write_text(preload_c, preload_src)?
+        let af_file = td.join("af_alg_100k.bin")?
+        std.sys.Fs.write(af_file, Vec.filled<u8>(100000, 97))?
+        let af_ok_out = td.join("af_alg_ok.txt")?
+        let af_short_out = td.join("af_alg_short.txt")?
+        let kill_mid_marker = td.join("kill_mid_orphan.marker")?
+        let kill_mid_out = td.join("kill_mid_ok.txt")?
+        let fault_driver = td.join("linux_fault_driver.sh")?
+        let fault_src = """
+#!/bin/sh
+set -eu
+src="$$1"
+so="$$2"
+exe="$$3"
+workdir="$$4"
+af_file="$$5"
+af_ok_out="$$6"
+af_short_out="$$7"
+km_marker="$$8"
+km_out="$$9"
+shift 9
+cc_bin=""
+for cand in "$${CC:-}" cc gcc clang; do
+  if [ -n "$$cand" ] && command -v "$$cand" >/dev/null 2>&1; then
+    cc_bin="$$cand"
+    break
+  fi
+done
+[ -n "$$cc_bin" ]
+"$$cc_bin" -shared -fPIC -O2 -o "$$so" "$$src" -ldl
+LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_ok FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_ok_out" "$$exe" $${1+"$$@"}
+LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_short_send FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_short_out" "$$exe" $${1+"$$@"}
+LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=kill_mid FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$km_marker" FP_SYS_FFI_PROBE_OUT="$$km_out" "$$exe" $${1+"$$@"}
+sleep 0.2
+[ ! -e "$$km_marker" ]
+"""
+        std.sys.write_text(fault_driver, fault_src)?
+        let fault_cmd = std.sys.command("/bin/sh")
+        fault_cmd.args.push(fault_driver)
+        fault_cmd.args.push(preload_c)
+        fault_cmd.args.push(preload_so)
+        fault_cmd.args.push(self_exe)
+        fault_cmd.args.push(sub_dir.clone())
+        fault_cmd.args.push(af_file)
+        fault_cmd.args.push(af_ok_out.clone())
+        fault_cmd.args.push(af_short_out.clone())
+        fault_cmd.args.push(kill_mid_marker)
+        fault_cmd.args.push(kill_mid_out.clone())
+        for i in 0..orig_args.len() {
+            fault_cmd.args.push(orig_args[i].clone())
+        }
+        let _ = std.sys.Process.run(fault_cmd)?
+        let af_ok_txt = (std.sys.Fs.read_text(af_ok_out)?).trim()
+        assert af_ok_txt == "AF_ALG_OK" || af_ok_txt == "AF_ALG_UNAVAILABLE"
+        assert (std.sys.Fs.read_text(af_short_out)?).trim() == "SHORT_SEND_EIO"
+        assert (std.sys.Fs.read_text(kill_mid_out)?).trim() == "KILL_MID_OK"
 
         // Direct execve without implicit /bin/sh fallback: executable text lacking #! fails ENOEXEC (8).
         let no_shebang = td.join("no_shebang_script")?

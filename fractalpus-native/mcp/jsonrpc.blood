@@ -1,0 +1,318 @@
+namespace fractalpus.mcp
+
+pub const PROTOCOL_VERSION: str = "2024-11-05"
+pub const SERVER_NAME: str = "fractalpus-native-mcp"
+pub const SERVER_VERSION: str = "0.1.0"
+
+pub const JSONRPC_PARSE_ERROR: i64 = -32700
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603
+
+pub fn json_escape_append(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+pub fn json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    std.json.push_str(mut out, s)
+    out.to_str() ?? "\"\""
+}
+
+pub fn secure_get_str(m: std.SecureMap<str, std.json.Value>, key: str, fallback: str) -> str {
+    match m.get_view_str(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(sv) => sv.to_owned(),
+            .None => fallback.clone(),
+        },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn secure_get_bool(m: std.SecureMap<str, std.json.Value>, key: str, fallback: bool) -> bool {
+    match m.get_view_str(key) {
+        .Some(v) => v.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn secure_get_i64(m: std.SecureMap<str, std.json.Value>, key: str, fallback: i64) -> i64 {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Number { value } => try {
+                std.num.parse_i64(value.text)?
+            } catch {
+                std.Malformed { .. } => fallback,
+                std.Overflow { .. } => fallback,
+            },
+            .Str { value } => try {
+                std.num.parse_i64(value)?
+            } catch {
+                std.Malformed { .. } => fallback,
+                std.Overflow { .. } => fallback,
+            },
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn val_get_str(v: std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => match f.as_str_view() {
+            .Some(sv) => sv.to_owned(),
+            .None => fallback.clone(),
+        },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn val_get_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn val_get_i64(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(f) => match f {
+            .Number { value } => try {
+                std.num.parse_i64(value.text)?
+            } catch {
+                std.Malformed { .. } => fallback,
+                std.Overflow { .. } => fallback,
+            },
+            .Str { value } => try {
+                std.num.parse_i64(value)?
+            } catch {
+                std.Malformed { .. } => fallback,
+                std.Overflow { .. } => fallback,
+            },
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn val_get_str_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match v.get_view(key) {
+        .Some(f) => {
+            if f.is_array() {
+                let n = f.len()
+                loop (i: u64 = 0) {
+                    if i >= n { break }
+                    if f.at_view(i) is .Some(item) {
+                        if item.as_str_view() is .Some(sv) {
+                            let s = sv.to_owned()
+                            if !s.is_empty() {
+                                out.push(move s)
+                            }
+                        }
+                    }
+                    continue(i + 1u64)
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn encode_json_value(mut out: std.bytes.Bytes, v: std.json.Value) {
+    if v.is_array() {
+        out.push_byte(91u8)
+        let n = v.len()
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            if i > 0u64 { out.push_byte(44u8) }
+            if v.at_view(i) is .Some(item) {
+                encode_json_value(mut out, item)
+            } else {
+                out.push_str("null")
+            }
+            continue(i + 1u64)
+        }
+        out.push_byte(93u8)
+        return
+    }
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => {
+            if value {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        },
+        .Number { value } => out.push_str(value.text),
+        .Str { value } => std.json.push_str(mut out, value),
+        .Object { keys, values } => {
+            out.push_byte(123u8)
+            let n = keys.len()
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                if i > 0u64 { out.push_byte(44u8) }
+                std.json.push_str(mut out, keys[i])
+                out.push_byte(58u8)
+                encode_json_value(mut out, values[i])
+                continue(i + 1u64)
+            }
+            out.push_byte(125u8)
+        },
+        _ => out.push_str("null"),
+    }
+}
+
+pub fn encode_rpc_error(id_json: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 96u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"error\":{\"code\":$code,\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    out.to_str() ?? "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"encode_error\"}}"
+}
+
+pub fn encode_rpc_result(id_json: str, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + id_json.len() + 48u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"encode_error\"}}"
+}
+
+pub fn encode_tool_response(text_json: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text_json.len() + 64u64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, text_json)
+    out.push_str("}],\"isError\":")
+    if is_error {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"content\":[],\"isError\":true}"
+}
+
+pub fn extract_id_json(root: std.SecureMap<str, std.json.Value>) -> (bool, str) {
+    match root.get_view_str("id") {
+        .None => (false, "null"),
+        .Some(v) => match v {
+            .Null => (true, "null"),
+            .Str { value } => (true, json_str(value)),
+            .Number { value } => (true, value.text.clone()),
+            _ => (true, "null"),
+        },
+    }
+}
+
+priv fn initialize_result_json() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocolVersion\":")
+    std.json.push_str(mut out, PROTOCOL_VERSION)
+    out.push_str(",\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false}},\"serverInfo\":{\"name\":")
+    std.json.push_str(mut out, SERVER_NAME)
+    out.push_str(",\"version\":")
+    std.json.push_str(mut out, SERVER_VERSION)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+priv fn resources_list_result_json() -> str {
+    "{\"resources\":[{\"uri\":\"fractalpus://ops/current\",\"name\":\"CURRENT.md\",\"mimeType\":\"text/markdown\"},{\"uri\":\"fractalpus://ops/mission\",\"name\":\"MISSION.json\",\"mimeType\":\"application/json\"},{\"uri\":\"fractalpus://federation/consent\",\"name\":\"federation_consent.json\",\"mimeType\":\"application/json\"}]}"
+}
+
+pub fn handle_jsonrpc_line(
+    repo_root: str,
+    line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let root = try {
+        std.json.decode_secure_map<std.json.Value>(line)?
+    } catch {
+        std.json.Bad { .. } => return .Some(encode_rpc_error("null", JSONRPC_PARSE_ERROR, "Parse error")),
+        std.sys.IoError { .. } => return .Some(encode_rpc_error("null", JSONRPC_PARSE_ERROR, "Parse error")),
+    }
+
+    let (has_id, id_json) = extract_id_json(root)
+
+    let method = match root.get_view_str("method") {
+        .Some(mv) => match mv.as_str_view() {
+            .Some(sv) => sv.to_owned(),
+            .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'")),
+        },
+        .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'")),
+    }
+    if method.is_empty() {
+        return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'"))
+    }
+
+    if method == "notifications/initialized" {
+        if !has_id {
+            return .None
+        }
+        return .Some(encode_rpc_result(id_json, "{}"))
+    }
+
+    if !has_id {
+        return .None
+    }
+
+    if method == "initialize" {
+        return .Some(encode_rpc_result(id_json, initialize_result_json()))
+    }
+
+    if method == "ping" {
+        return .Some(encode_rpc_result(id_json, "{}"))
+    }
+
+    if method == "tools/list" {
+        return .Some(encode_rpc_result(id_json, tools_list_json()))
+    }
+
+    if method == "resources/list" {
+        return .Some(encode_rpc_result(id_json, resources_list_result_json()))
+    }
+
+    if method == "tools/call" {
+        let params_val = match root.get_view_str("params") {
+            .Some(pv) => {
+                if !pv.is_object() {
+                    return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "params must be an object"))
+                }
+                pv
+            },
+            .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing params object")),
+        }
+        let tool_name = val_get_str(params_val, "name", "")
+        if tool_name.is_empty() {
+            return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing or invalid tool 'name'"))
+        }
+        let args_text: str = "{}"
+        if params_val.get_view("arguments") is .Some(av) {
+            if !av.is_null() {
+                if !av.is_object() {
+                    return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "'arguments' must be an object"))
+                }
+                let buf = std.bytes.Bytes.with_capacity(128)
+                encode_json_value(mut buf, av)
+                args_text = buf.to_str() ?? "{}"
+            }
+        }
+        let args_map = try {
+            std.json.decode_secure_map<std.json.Value>(args_text)?
+        } catch {
+            std.json.Bad { .. } => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Invalid arguments object")),
+            std.sys.IoError { .. } => return .Some(encode_rpc_error(id_json, JSONRPC_INTERNAL_ERROR, "Failed to decode arguments")),
+        }
+        let outcome = dispatch_tool_call(repo_root, tool_name, args_map)
+        return .Some(encode_rpc_result(id_json, encode_tool_response(outcome.payload_json, !outcome.ok)))
+    }
+
+    .Some(encode_rpc_error(id_json, JSONRPC_METHOD_NOT_FOUND, "Method not found: ${method}"))
+}

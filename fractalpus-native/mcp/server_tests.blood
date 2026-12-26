@@ -1,0 +1,458 @@
+namespace fractalpus.mcp
+
+// Zero-mock tests for the Fractalpus native MCP stdio server (`fractalpus.mcp`).
+// Uses `std.sys.MemFs`, `std.sys.Clock.Fixed`, `std.sys.Random.Fixed`, and
+// `std.sys.Stdio.Capture` for deterministic, host-isolated verification.
+
+priv fn strip_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn make_lines(count: u64, prefix: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(count * 16)
+    loop (i: u64 = 0) {
+        if i >= count { break }
+        out.push_str(prefix)
+        out.push_str("\n")
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn seed_mcp_repo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ops = std.path.join(root, ".ops")
+    let mem_dir = std.path.join(ops, "memory")
+    let scripts_dir = std.path.join(ops, "smartscripts")
+    let cap_dir = std.path.join(ops, "captures")
+    let src_dir = std.path.join(root, "src")
+
+    std.sys.Fs.make_dir_all(mem_dir)?
+    std.sys.Fs.make_dir_all(scripts_dir)?
+    std.sys.Fs.make_dir_all(cap_dir)?
+    std.sys.Fs.make_dir_all(src_dir)?
+
+    std.sys.write_text(
+        std.path.join(ops, "CURRENT.md"),
+        "# Current State\nActive wave: Blood 2D MCP server.\n",
+    )?
+    std.sys.write_text(
+        std.path.join(ops, "MISSION.json"),
+        "{\"title\":\"MCP Test Mission\",\"state\":\"ACTIVE\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(mem_dir, "scar.md"),
+        "# Scar Note\nNever leak secret paths across federation boundaries.\n",
+    )?
+    std.sys.write_text(
+        std.path.join(scripts_dir, "demo.json"),
+        "{\"id\":\"demo\",\"description\":\"Read-only demo smartscript\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(cap_dir, "snap.cul-capture.png"),
+        "synthetic-capture-placeholder",
+    )?
+    std.sys.write_text(
+        std.path.join(root, ".env"),
+        "SECRET_TOKEN=super_secret_env_marker\n",
+    )?
+    std.sys.write_text(
+        std.path.join(src_dir, "big_file.py"),
+        make_lines(450u64, "x = 1"),
+    )?
+    std.sys.write_text(
+        std.path.join(src_dir, "small.py"),
+        "def ok():\n    return True\n",
+    )?
+}
+
+priv fn expect_some(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn expect_none(opt: Option<str>) {
+    match opt {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+}
+
+// =========================================================================
+// 1. Handshake, notifications, ping, and ID preservation
+// =========================================================================
+
+test "mcp handshake, initialized notification, ping, and id preservation" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-handshake"
+
+            // initialize with numeric id
+            let init_resp = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+            ))
+            let init_c = strip_spaces(init_resp)
+            assert init_c.contains("\"id\":1")
+            assert init_c.contains("\"protocolVersion\":\"2024-11-05\"")
+            assert init_c.contains("\"fractalpus-native-mcp\"")
+
+            // notifications/initialized (no id) -> .None
+            expect_none(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            ))
+
+            // ping with string id
+            let ping_str = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":\"req-abc\",\"method\":\"ping\"}",
+            ))
+            let ping_str_c = strip_spaces(ping_str)
+            assert ping_str_c.contains("\"id\":\"req-abc\"")
+            assert ping_str_c.contains("\"result\":{}")
+
+            // ping with null id
+            let ping_null = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}",
+            ))
+            let ping_null_c = strip_spaces(ping_null)
+            assert ping_null_c.contains("\"id\":null")
+            assert ping_null_c.contains("\"result\":{}")
+        }
+    }
+}
+
+// =========================================================================
+// 2. JSON-RPC error codes (-32700, -32600, -32601, -32602)
+// =========================================================================
+
+test "mcp jsonrpc error responses" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-errors"
+
+            // Malformed JSON -> -32700
+            let parse_err = expect_some(handle_jsonrpc_line(root, "{not valid json"))
+            assert strip_spaces(parse_err).contains("\"code\":-32700")
+            assert JSONRPC_PARSE_ERROR == -32700i64
+
+            // Missing method -> -32600
+            let missing_method = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":2}",
+            ))
+            assert strip_spaces(missing_method).contains("\"code\":-32600")
+            assert JSONRPC_INVALID_REQUEST == -32600i64
+
+            // Unknown method -> -32601
+            let unknown_method = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope/unknown\"}",
+            ))
+            assert strip_spaces(unknown_method).contains("\"code\":-32601")
+            assert JSONRPC_METHOD_NOT_FOUND == -32601i64
+
+            // Invalid tools/call params (missing name / non-object params) -> -32602
+            let bad_params_1 = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":\"bad\"}",
+            ))
+            assert strip_spaces(bad_params_1).contains("\"code\":-32602")
+
+            let bad_params_2 = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"arguments\":{}}}",
+            ))
+            assert strip_spaces(bad_params_2).contains("\"code\":-32602")
+            assert JSONRPC_INVALID_PARAMS == -32602i64
+        }
+    }
+}
+
+// =========================================================================
+// 3. tools/list and resources/list
+// =========================================================================
+
+test "mcp tools/list and resources/list expose canonical inventory" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-list"
+
+            let tools_resp = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}",
+            ))
+            assert tools_resp.contains("fractalpus_status")
+            assert tools_resp.contains("fractalpus_memory_query")
+            assert tools_resp.contains("fractalpus_architect_scan")
+            assert tools_resp.contains("fractalpus_smartscripts_run")
+            assert tools_resp.contains("fractalpus_comms_send")
+            assert tools_resp.contains("fractalpus_federation_status")
+
+            let res_resp = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"resources/list\"}",
+            ))
+            assert res_resp.contains("fractalpus://ops/current")
+            assert res_resp.contains("fractalpus://ops/mission")
+            assert res_resp.contains("fractalpus://federation/consent")
+        }
+    }
+}
+
+// =========================================================================
+// 4. std.SecureMap adversarial/untrusted keys handling
+// =========================================================================
+
+test "mcp handles untrusted prototype-pollution and collision-like keys safely" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-secure-keys"
+            seed_mcp_repo(root)?
+
+            let init_adv = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"initialize\",\"__proto__\":{\"polluted\":true},\"constructor\":{\"x\":1},\"params\":{\"__proto__\":\"bad\",\"hasOwnProperty\":\"override\"}}",
+            ))
+            assert strip_spaces(init_adv).contains("\"protocolVersion\":\"2024-11-05\"")
+
+            let call_adv = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"__proto__\":{},\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{\"__proto__\":{},\"constructor\":\"x\",\"toString\":\"y\",\"k0\":1,\"k1\":2,\"k2\":3,\"k3\":4,\"k4\":5}}}",
+            ))
+            let call_c = strip_spaces(call_adv)
+            assert call_c.contains("\"id\":21")
+            assert call_c.contains("MCPTestMission")
+        }
+    }
+}
+
+// =========================================================================
+// 5. All 6 tools end-to-end against MemFs + path traversal guards
+// =========================================================================
+
+test "mcp tools end-to-end against MemFs and path traversal rejection" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-tools-repo"
+            seed_mcp_repo(root)?
+
+            // 1. fractalpus_status
+            let st_resp = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":{}}}",
+            ))
+            assert st_resp.contains("Blood 2D MCP server")
+            assert st_resp.contains("MCP Test Mission")
+
+            // 2. fractalpus_memory_query (matches scar.md, never returns .env)
+            let mem_resp = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_memory_query\",\"arguments\":{\"query\":\"federation\",\"glob\":\"*.md\"}}}",
+            ))
+            assert mem_resp.contains("scar.md")
+            assert !mem_resp.contains("super_secret_env_marker")
+
+            // 3. fractalpus_architect_scan (detects big_file.py hotspot > 400 lines)
+            let arch_resp = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_architect_scan\",\"arguments\":{\"subpath\":\"src\",\"line_threshold\":400}}}",
+            ))
+            assert arch_resp.contains("big_file.py")
+
+            // 4. fractalpus_smartscripts_run (status/dry_run OK, unsafe execute rejected)
+            let ss_ok = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_smartscripts_run\",\"arguments\":{\"mode\":\"dry_run\"}}}",
+            ))
+            assert ss_ok.contains("demo.json")
+            assert !strip_spaces(ss_ok).contains("\"isError\":true")
+
+            let ss_bad = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_smartscripts_run\",\"arguments\":{\"mode\":\"execute\"}}}",
+            ))
+            assert strip_spaces(ss_bad).contains("\"isError\":true")
+
+            // 5. fractalpus_comms_send (creates spool file in .ops/bus_inbox/)
+            let comms_resp = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_comms_send\",\"arguments\":{\"topic\":\"wave-2d\",\"priority\":\"HIGH\",\"sender\":\"mcp-tests\",\"payload\":\"hello\"}}}",
+            ))
+            assert comms_resp.contains("spooled")
+            let inbox_dir = std.path.join(std.path.join(root, ".ops"), "bus_inbox")
+            let inbox_entries = std.sys.Fs.list(inbox_dir)?
+            assert inbox_entries.len() == 1u64
+
+            // 6. Path traversal and secret path rejections
+            match validate_safe_repo_path(root, "../etc/passwd") {
+                .Some(_) => assert false,
+                .None => assert true,
+            }
+            match validate_safe_repo_path(root, ".env") {
+                .Some(_) => assert false,
+                .None => assert true,
+            }
+            match validate_safe_repo_path(root, ".ssh/id_rsa") {
+                .Some(_) => assert false,
+                .None => assert true,
+            }
+            assert is_forbidden_capture_or_secret_path(".env")
+            assert is_forbidden_capture_or_secret_path(".ops/captures/snap.cul-capture.png")
+            assert is_forbidden_capture_or_secret_path(".ssh/id_rsa")
+
+            let trav_resp = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_architect_scan\",\"arguments\":{\"subpath\":\"../etc\"}}}",
+            ))
+            assert strip_spaces(trav_resp).contains("\"isError\":true")
+        }
+    }
+}
+
+// =========================================================================
+// 6. Federation consent state machine and redaction
+// =========================================================================
+
+test "mcp federation consent state machine and secret/capture redaction" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-fed-repo"
+            seed_mcp_repo(root)?
+
+            // Default Unasked state
+            assert consent_state_label(load_consent_state(root)) == "unasked"
+            let st_unasked = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"status\"}}}",
+            ))
+            assert st_unasked.contains("unasked")
+            assert st_unasked.contains("auto_consent_prompt")
+
+            let prev_unasked = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello\"}}}",
+            ))
+            assert prev_unasked.contains("consent_unasked")
+            assert strip_spaces(prev_unasked).contains("\\\"allowed\\\":false")
+
+            // Decline persists "declined"
+            let _dec = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"decline\"}}}",
+            ))
+            assert consent_state_label(load_consent_state(root)) == "declined"
+            let prev_declined = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello\"}}}",
+            ))
+            assert prev_declined.contains("consent_declined")
+            assert strip_spaces(prev_declined).contains("\\\"allowed\\\":false")
+
+            // Grant scoped to peer-alpha
+            let _gr = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"grant\",\"peers\":[\"peer-alpha\"],\"allow_read\":true,\"allow_publish\":true}}}",
+            ))
+            assert consent_state_label(load_consent_state(root)) == "granted"
+
+            // Out-of-scope peer-beta denied
+            let prev_beta = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-beta\",\"content\":\"hello\"}}}",
+            ))
+            assert prev_beta.contains("peer_out_of_scope")
+            assert strip_spaces(prev_beta).contains("\\\"allowed\\\":false")
+
+            // Forbidden capture and .env sources blocked
+            let prev_cap = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".ops/captures/snap.cul-capture.png\"}}}",
+            ))
+            assert strip_spaces(prev_cap).contains("\\\"source_blocked\\\":true")
+
+            let prev_env = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"note\",\"source_path\":\".env\"}}}",
+            ))
+            assert strip_spaces(prev_env).contains("\\\"source_blocked\\\":true")
+
+            // Build synthetic secrets dynamically so no inline secret literals appear in source
+            let p_sk = "sk-"
+            let p_ghp = "ghp_"
+            let p_aiza = "AIza"
+            let p_akia = "AKIA"
+            let p_bearer = "Bearer "
+            let p_apikey = "api_key="
+            let p_pwd = "password="
+            let p_pem = "-----BEGIN "
+            let p_pem_end = "-----END "
+            let raw_secret = "${p_sk}test1234567890abcdef ${p_ghp}test1234567890abcdef ${p_aiza}Test1234567890 ${p_akia}1234567890ABCDEF ${p_bearer}mysecret ${p_apikey}abc123 ${p_pwd}hunter2 ${p_pem}RSA PRIVATE KEY-----\nMIIE\n${p_pem_end}RSA PRIVATE KEY----- .ops/captures/shot.png"
+
+            let (redacted, count) = redact_sensitive_text(raw_secret)
+            assert count >= 6u64
+            assert redacted.contains("[REDACTED]")
+            assert !redacted.contains("test1234567890abcdef")
+            assert !redacted.contains("Test1234567890")
+            assert !redacted.contains("1234567890ABCDEF")
+            assert !redacted.contains("mysecret")
+            assert !redacted.contains("hunter2")
+            assert !redacted.contains("PRIVATE KEY")
+            assert !redacted.contains(".ops/captures/")
+
+            // In-scope publish_preview succeeds with redaction
+            let prev_ok = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":48,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_federation_status\",\"arguments\":{\"action\":\"publish_preview\",\"peer\":\"peer-alpha\",\"content\":\"hello ${p_sk}test1234567890abcdef safe\"}}}",
+            ))
+            assert strip_spaces(prev_ok).contains("\\\"allowed\\\":true")
+            assert prev_ok.contains("[REDACTED]")
+            assert !prev_ok.contains("test1234567890abcdef")
+        }
+    }
+}
+
+// =========================================================================
+// 7. Full run_stdio_server loop test via Stdio.Capture
+// =========================================================================
+
+test "mcp run_stdio_server handles multi-line stdio session end-to-end" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let root = "/mcp-stdio-loop"
+            seed_mcp_repo(root)?
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n"
+            std.sys.Stdio.Capture.feed_text(input)
+
+            let code = run_stdio_server(root)
+            assert code == 0u8
+
+            let stdout = std.sys.Stdio.Capture.stdout_text()?
+            let compact = strip_spaces(stdout)
+            assert compact.contains("\"id\":1")
+            assert compact.contains("\"protocolVersion\":\"2024-11-05\"")
+            assert compact.contains("\"id\":2")
+            assert compact.contains("\"id\":3")
+            assert compact.contains("fractalpus_federation_status")
+        }
+    }
+}

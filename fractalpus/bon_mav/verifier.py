@@ -11,8 +11,11 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+import fnmatch
 import os
+import posixpath
 import re
+import textwrap
 from typing import Any
 
 from fractalpus.budget.ledger import (
@@ -398,7 +401,7 @@ def verify_behavioral_invariants(
     )
 
 
-_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+_HIGH_CONFIDENCE_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "SEC_AWS_KEY",
         re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
@@ -406,25 +409,88 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "SEC_GH_TOKEN",
-        re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+        re.compile(
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+        ),
         "Hardcoded GitHub personal access token detected.",
     ),
     (
+        "SEC_API_KEY",
+        re.compile(
+            r"(?<![A-Za-z0-9_])sk-(?:ant|proj)-[A-Za-z0-9_-]{12,}|(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{16,}|\bAIza[0-9A-Za-z_-]{20,}"
+        ),
+        "Hardcoded API key detected.",
+    ),
+    (
         "SEC_PRIVATE_KEY",
-        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
         "Private key material detected in diff.",
     ),
     (
+        "SEC_BEARER_TOKEN",
+        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"),
+        "Hardcoded Bearer token detected in diff.",
+    ),
+)
+
+_CONTEXTUAL_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
         "SEC_HARDCODED_CRED",
         re.compile(
-            r"""(?i)\b(?:api_key|secret_key|password|passwd|auth_token)\s*=\s*["'](?!<|\$\{|env:|\s*$)[^"']{8,}["']"""
+            r"""(?i)(?:\b(?:api_key|secret_key|password|passwd|auth_token|access_token|client_secret|token)\s*=\s*|["'](?:api_key|secret_key|password|passwd|auth_token|access_token|client_secret|token)["']\s*:\s*|^\s*(?:api_key|secret_key|password|passwd|auth_token|access_token|client_secret|token)\s*:\s*)["'](?!<|\$\{|env:|\s*$)[^"']{8,}["']"""
         ),
         "Potential hardcoded credential literal detected.",
     ),
 )
 
+_FORBIDDEN_PATH_PATTERNS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*id_rsa*",
+    "*id_ed25519*",
+    "secrets/*",
+    "*/secrets/*",
+    "*credentials*.json",
+    ".ops/captures/*",
+    "*.cul-capture.*",
+    "*.cul-capture.png",
+    "*.cul-capture.mp4",
+    ".netrc",
+    "*.aws/credentials",
+)
+
+
+def _matches_forbidden_path(file_path: str) -> str | None:
+    """Return the matching forbidden path pattern if ``file_path`` is disallowed."""
+    if not file_path or file_path == "<inline>":
+        return None
+    norm = file_path.strip().strip('"').replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return None
+    norm_lower = norm.lower()
+    base_lower = posixpath.basename(norm_lower)
+    for pattern in _FORBIDDEN_PATH_PATTERNS:
+        pat_lower = pattern.lower()
+        if fnmatch.fnmatchcase(norm_lower, pat_lower) or fnmatch.fnmatchcase(base_lower, pat_lower):
+            return pattern
+    return None
+
+
+def _is_pure_file_deletion(chunk: DiffFileChunk) -> bool:
+    """Return True only when a diff chunk deletes a file with no added lines."""
+    return not chunk.added_lines and any(
+        line.strip() == "+++ /dev/null" for line in chunk.raw_text.splitlines()
+    )
+
+
 _FORBIDDEN_PATH_RE = re.compile(
-    r"""(?i)(?:open|Path|read_text|read_bytes)\s*\([^)]*(?:\.env\b|\.aws/credentials|\.ssh/id_rsa|secrets\.json|\.netrc)"""
+    r"""(?i)(?:(?:open|Path|read_text|read_bytes|load|loads)\s*\([^)]*|/\s*["'][^"']*)(?:\.env(?:\.[A-Za-z0-9._-]+)?\b|\.aws[/\\]credentials|\.ssh[/\\]id_rsa|id_ed25519|secrets\.json|secrets[/\\]|credentials\.json|\.netrc|\.pem\b|\.key\b|\.ops[/\\]captures[/\\]|\.cul-capture\.)"""
 )
 _UNSAFE_EXEC_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
@@ -462,11 +528,36 @@ def verify_privacy_security_rails(
     tokens = _estimate_aspect_tokens(chunks)
 
     for chunk in chunks:
+        if not _is_pure_file_deletion(chunk):
+            matched_pattern = _matches_forbidden_path(chunk.file_path)
+            if matched_pattern is not None:
+                findings.append(
+                    AspectFinding(
+                        rule_id="SEC_FORBIDDEN_PATH",
+                        severity="critical",
+                        message=f"Forbidden file path matched rule `{matched_pattern}`.",
+                        file_path=chunk.file_path,
+                        line_number=None,
+                        snippet=chunk.file_path,
+                    )
+                )
         for lineno, text in chunk.added_lines:
             stripped = text.strip()
+            for rule_id, pattern, msg in _HIGH_CONFIDENCE_SECRET_PATTERNS:
+                if pattern.search(text):
+                    findings.append(
+                        AspectFinding(
+                            rule_id=rule_id,
+                            severity="critical",
+                            message=msg,
+                            file_path=chunk.file_path,
+                            line_number=lineno,
+                            snippet=stripped[:100],
+                        )
+                    )
             if stripped.startswith("#"):
                 continue
-            for rule_id, pattern, msg in _SECRET_PATTERNS:
+            for rule_id, pattern, msg in _CONTEXTUAL_SECRET_PATTERNS:
                 if pattern.search(text):
                     findings.append(
                         AspectFinding(
@@ -535,14 +626,172 @@ _WAVE_TEST_RE = re.compile(r"^\s*def\s+test_w\d+_")
 _INVENTED_CAP_RE = re.compile(r"\b(?:HARD_CAP_\w+|MAX_TABS|MAX_WORKERS)\s*=\s*\d+")
 _SSOT_JEV_URL_RE = re.compile(r"https://api\.typesafe\.ai/v1/systemone")
 _SSOT_PRICE_RE = re.compile(r"\b0\.042\b")
-_MOCK_TAUTOLOGY_RE = re.compile(r"MagicMock\s*\(\s*return_value\s*=")
+
+_TDD_MOCK_TAUTOLOGY_RE = re.compile(
+    r"\b(?:MagicMock|AsyncMock|Mock|patch(?:\.object)?)\s*\([^)]*\breturn_value\s*="
+)
+_TDD_TAUTOLOGICAL_ASSERT_RE = re.compile(
+    r"""^\s*assert\s+(?:(?:True|not\s+False)(?=\s*(?:,|$|#))|(\d+|"[^"]*"|'[^']*')\s*==\s*\1(?=\s*(?:,|$|#))|([A-Za-z_][A-Za-z0-9_]*)\s*==\s*\2(?=\s*(?:,|$|#)))"""
+)
+_TDD_MARK_SKIP_RE = re.compile(r"^\s*@pytest\.mark\.skip(?!if\b)\b(?:\s*\(|$|\s|#)")
+_TDD_PYTEST_SKIP_RE = re.compile(r"\bpytest\.skip\s*\(")
+_TDD_EMPTY_TEST_ONE_LINE_RE = re.compile(
+    r"^\s*(?:async\s+)?def\s+test_\w+\s*\([^)]*\)\s*(?:->\s*[^:]+)?\s*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$"
+)
+_TDD_TEST_DEF_HEADER_RE = re.compile(
+    r"^\s*(?:async\s+)?def\s+test_\w+\s*\([^)]*\)\s*(?:->\s*[^:]+)?\s*:\s*(?:#.*)?$"
+)
+_TDD_GATE_KEYWORD_RE = re.compile(
+    r"(?i)(?:gate|verify|check|veto|guard|approve|audit|security)"
+)
+_TDD_GATE_MONKEYPATCH_RE = re.compile(
+    r"\bmonkeypatch\.setattr\s*\([^)]*lambda\b[^:]*:\s*True\b"
+)
+_TDD_GATE_PATCH_RE = re.compile(
+    r"""(?i)\bpatch(?:\.object)?\s*\([^)]*(?:gate|verify|check|veto|guard|approve|audit|security)[^)]*\breturn_value\s*=\s*True\b"""
+)
+
+
+def _call_kind(node: ast.Call) -> str | None:
+    """Return normalized call target name for mock/patch/skip/monkeypatch AST nodes."""
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        if func.attr == "object" and isinstance(func.value, ast.Name) and func.value.id == "patch":
+            return "patch.object"
+        if func.attr == "object" and isinstance(func.value, ast.Attribute) and func.value.attr == "patch":
+            return "patch.object"
+        if func.attr == "skip" and isinstance(func.value, ast.Name) and func.value.id == "pytest":
+            return "pytest.skip"
+        if func.attr == "setattr" and isinstance(func.value, ast.Name) and func.value.id == "monkeypatch":
+            return "monkeypatch.setattr"
+        return func.attr
+    return None
+
+
+def _is_guarded_pytest_skip_line(lines: Sequence[tuple[int, str]], idx: int) -> bool:
+    """Check whether ``pytest.skip(...)`` at ``lines[idx]`` is guarded by an enclosing ``if``."""
+    text = lines[idx][1]
+    stripped = text.strip()
+    if stripped.startswith(("if ", "elif ", "except ")) and ":" in stripped:
+        return True
+    before_skip = text.split("pytest.skip", 1)[0]
+    if re.search(r"\bif\b[^:]*:", before_skip):
+        return True
+    cur_indent = len(text) - len(text.lstrip(" \t"))
+    for prev_idx in range(idx - 1, -1, -1):
+        prev_text = lines[prev_idx][1]
+        prev_stripped = prev_text.strip()
+        if not prev_stripped or prev_stripped.startswith("#"):
+            continue
+        prev_indent = len(prev_text) - len(prev_text.lstrip(" \t"))
+        if prev_indent < cur_indent:
+            if prev_stripped.startswith(("if ", "elif ", "else:", "except ")):
+                return True
+            if prev_stripped.startswith(("def ", "async def ", "class ")):
+                return False
+            cur_indent = prev_indent
+    return False
+
+
+def _is_empty_multiline_test_stub(lines: Sequence[tuple[int, str]], def_idx: int) -> bool:
+    """Detect multi-line ``def test_...():`` stubs with optional docstring and only ``pass``/``...``."""
+    header = lines[def_idx][1]
+    def_indent = len(header) - len(header.lstrip(" \t"))
+    body_lines: list[str] = []
+    for next_idx in range(def_idx + 1, len(lines)):
+        nxt = lines[next_idx][1]
+        nxt_stripped = nxt.strip()
+        if not nxt_stripped or nxt_stripped.startswith("#"):
+            continue
+        nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
+        if nxt_indent <= def_indent:
+            break
+        body_lines.append(nxt_stripped)
+    if not body_lines:
+        return False
+    start = 0
+    first = body_lines[0]
+    for quote in ('"""', "'''"):
+        if first.startswith(quote):
+            if first.count(quote) >= 2 and len(first) > len(quote) * 2 - 1:
+                start = 1
+            else:
+                start = len(body_lines)
+                for j in range(1, len(body_lines)):
+                    if quote in body_lines[j]:
+                        start = j + 1
+                        break
+            break
+    else:
+        if (first.startswith('"') and first.endswith('"')) or (
+            first.startswith("'") and first.endswith("'")
+        ):
+            start = 1
+    remaining = body_lines[start:]
+    return bool(remaining) and all(stmt in {"pass", "..."} for stmt in remaining)
+
+
+def _is_empty_test_func_ast(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Return True if a ``test_*`` function body contains only optional docstring + pass/Ellipsis."""
+    body = list(node.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    if not body:
+        return True
+    return all(
+        isinstance(stmt, ast.Pass)
+        or (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value is Ellipsis
+        )
+        for stmt in body
+    )
+
+
+def _is_tautological_assert_ast(test: ast.expr) -> bool:
+    """Return True for ``assert True``, ``assert not False``, or ``assert x == x``."""
+    if isinstance(test, ast.Constant) and test.value is True:
+        return True
+    if (
+        isinstance(test, ast.UnaryOp)
+        and isinstance(test.op, ast.Not)
+        and isinstance(test.operand, ast.Constant)
+        and test.operand.value is False
+    ):
+        return True
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and len(test.comparators) == 1
+    ):
+        left = test.left
+        right = test.comparators[0]
+        if (
+            isinstance(left, ast.Constant)
+            and isinstance(right, ast.Constant)
+            and type(left.value) is type(right.value)
+            and left.value == right.value
+        ):
+            return True
+        if isinstance(left, ast.Name) and isinstance(right, ast.Name) and left.id == right.id:
+            return True
+    return False
 
 
 def verify_anti_cement_hygiene(
     chunks: Sequence[DiffFileChunk],
     diff_text: str,
 ) -> AspectVerdict:
-    """Detect brittle cement tests, mock-tautologies, invented caps, and SSOT duplication."""
+    """Detect brittle cement tests, TDD theater, invented caps, and SSOT duplication."""
     findings: list[AspectFinding] = []
     tokens = _estimate_aspect_tokens(chunks, filter_fn=lambda p: p.endswith(".py") or p == "<inline>")
 
@@ -550,13 +799,30 @@ def verify_anti_cement_hygiene(
         if not (chunk.file_path.endswith(".py") or chunk.file_path == "<inline>"):
             continue
         is_ledger = chunk.file_path.endswith("budget/ledger.py")
-        is_test = "test" in chunk.file_path.lower()
-        for lineno, text in chunk.added_lines:
+        lines = chunk.added_lines
+        is_test = "test" in chunk.file_path.lower() or (
+            chunk.file_path == "<inline>" and "def test_" in "\n".join(t for _, t in lines)
+        )
+        seen_findings: set[tuple[str, int | None]] = set()
+
+        def _add_finding(finding: AspectFinding) -> None:
+            key = (finding.rule_id, finding.line_number)
+            if key in seen_findings:
+                return
+            seen_findings.add(key)
+            findings.append(finding)
+
+        def _map_lineno(ast_lineno: int | None) -> tuple[int | None, str]:
+            if ast_lineno is not None and 1 <= ast_lineno <= len(lines):
+                return lines[ast_lineno - 1][0], lines[ast_lineno - 1][1].strip()[:100]
+            return ast_lineno, ""
+
+        for idx, (lineno, text) in enumerate(lines):
             stripped = text.strip()
             if stripped.startswith("#"):
                 continue
             if _CEMENT_COUNT_PIN_RE.search(text):
-                findings.append(
+                _add_finding(
                     AspectFinding(
                         rule_id="CEMENT_COUNT_PIN",
                         severity="medium",
@@ -567,7 +833,7 @@ def verify_anti_cement_hygiene(
                     )
                 )
             if _ALL_PIN_RE.search(text):
-                findings.append(
+                _add_finding(
                     AspectFinding(
                         rule_id="CEMENT_ALL_PIN",
                         severity="medium",
@@ -578,7 +844,7 @@ def verify_anti_cement_hygiene(
                     )
                 )
             if is_test and _WORKFLOW_GREP_RE.search(text):
-                findings.append(
+                _add_finding(
                     AspectFinding(
                         rule_id="CEMENT_WORKFLOW_YAML_GREP",
                         severity="medium",
@@ -589,7 +855,7 @@ def verify_anti_cement_hygiene(
                     )
                 )
             if is_test and _WAVE_TEST_RE.match(text):
-                findings.append(
+                _add_finding(
                     AspectFinding(
                         rule_id="CEMENT_WAVE_SNAPSHOT_TEST",
                         severity="medium",
@@ -599,19 +865,77 @@ def verify_anti_cement_hygiene(
                         snippet=stripped[:100],
                     )
                 )
-            if is_test and _MOCK_TAUTOLOGY_RE.search(text):
-                findings.append(
+            if is_test and _TDD_MOCK_TAUTOLOGY_RE.search(text):
+                _add_finding(
                     AspectFinding(
-                        rule_id="CEMENT_MOCK_TAUTOLOGY",
-                        severity="medium",
-                        message="Suspicious `MagicMock(return_value=...)` tautology in test.",
+                        rule_id="TDD_THEATER_MOCK_TAUTOLOGY",
+                        severity="critical",
+                        message="Mock/patch `return_value=...` tautology detected in test code.",
+                        file_path=chunk.file_path,
+                        line_number=lineno,
+                        snippet=stripped[:100],
+                    )
+                )
+            if is_test and _TDD_TAUTOLOGICAL_ASSERT_RE.match(text):
+                _add_finding(
+                    AspectFinding(
+                        rule_id="TDD_THEATER_TAUTOLOGICAL_ASSERT",
+                        severity="critical",
+                        message="Tautological assertion does not verify real behavior.",
+                        file_path=chunk.file_path,
+                        line_number=lineno,
+                        snippet=stripped[:100],
+                    )
+                )
+            if is_test and _TDD_MARK_SKIP_RE.match(text):
+                _add_finding(
+                    AspectFinding(
+                        rule_id="TDD_THEATER_SKIPPED_OR_EMPTY_TEST",
+                        severity="critical",
+                        message="Unconditional `@pytest.mark.skip` bypasses test execution.",
+                        file_path=chunk.file_path,
+                        line_number=lineno,
+                        snippet=stripped[:100],
+                    )
+                )
+            if is_test and _TDD_PYTEST_SKIP_RE.search(text) and not _is_guarded_pytest_skip_line(lines, idx):
+                _add_finding(
+                    AspectFinding(
+                        rule_id="TDD_THEATER_SKIPPED_OR_EMPTY_TEST",
+                        severity="critical",
+                        message="Unconditional `pytest.skip(...)` bypasses test execution.",
+                        file_path=chunk.file_path,
+                        line_number=lineno,
+                        snippet=stripped[:100],
+                    )
+                )
+            if is_test and (
+                _TDD_EMPTY_TEST_ONE_LINE_RE.match(text)
+                or (_TDD_TEST_DEF_HEADER_RE.match(text) and _is_empty_multiline_test_stub(lines, idx))
+            ):
+                _add_finding(
+                    AspectFinding(
+                        rule_id="TDD_THEATER_SKIPPED_OR_EMPTY_TEST",
+                        severity="critical",
+                        message="Empty or stub test function (`pass`/`...`) provides no verification.",
+                        file_path=chunk.file_path,
+                        line_number=lineno,
+                        snippet=stripped[:100],
+                    )
+                )
+            if is_test and (_TDD_GATE_MONKEYPATCH_RE.search(text) or _TDD_GATE_PATCH_RE.search(text)):
+                _add_finding(
+                    AspectFinding(
+                        rule_id="TDD_THEATER_GATE_BYPASS",
+                        severity="critical",
+                        message="Test monkeypatches/patches a verification or security gate to always return True.",
                         file_path=chunk.file_path,
                         line_number=lineno,
                         snippet=stripped[:100],
                     )
                 )
             if _INVENTED_CAP_RE.search(text):
-                findings.append(
+                _add_finding(
                     AspectFinding(
                         rule_id="HYGIENE_INVENTED_CAP",
                         severity="high",
@@ -622,7 +946,7 @@ def verify_anti_cement_hygiene(
                     )
                 )
             if not is_ledger and _SSOT_JEV_URL_RE.search(text):
-                findings.append(
+                _add_finding(
                     AspectFinding(
                         rule_id="SSOT_RAW_JEV_URL",
                         severity="high",
@@ -633,7 +957,7 @@ def verify_anti_cement_hygiene(
                     )
                 )
             if not is_ledger and _SSOT_PRICE_RE.search(text):
-                findings.append(
+                _add_finding(
                     AspectFinding(
                         rule_id="SSOT_RAW_PRICING_FLOAT",
                         severity="high",
@@ -644,6 +968,120 @@ def verify_anti_cement_hygiene(
                     )
                 )
 
+        if is_test and lines:
+            added_code = textwrap.dedent("\n".join(text for _, text in lines))
+            try:
+                tree = ast.parse(added_code)
+            except SyntaxError:
+                tree = None
+            if tree is not None:
+                def _walk_test_ast(node: ast.AST, *, in_if: bool = False) -> None:
+                    if isinstance(node, ast.If):
+                        for child in ast.iter_child_nodes(node):
+                            _walk_test_ast(child, in_if=(in_if or child is not node.test))
+                        return
+                    if isinstance(node, ast.ExceptHandler):
+                        for child in node.body:
+                            _walk_test_ast(child, in_if=True)
+                        return
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                        if _is_empty_test_func_ast(node):
+                            mapped_ln, snippet = _map_lineno(getattr(node, "lineno", None))
+                            _add_finding(
+                                AspectFinding(
+                                    rule_id="TDD_THEATER_SKIPPED_OR_EMPTY_TEST",
+                                    severity="critical",
+                                    message="Empty or stub test function (`pass`/`...`) provides no verification.",
+                                    file_path=chunk.file_path,
+                                    line_number=mapped_ln,
+                                    snippet=snippet,
+                                )
+                            )
+                    elif isinstance(node, ast.Assert) and _is_tautological_assert_ast(node.test):
+                        mapped_ln, snippet = _map_lineno(getattr(node, "lineno", None))
+                        _add_finding(
+                            AspectFinding(
+                                rule_id="TDD_THEATER_TAUTOLOGICAL_ASSERT",
+                                severity="critical",
+                                message="Tautological assertion does not verify real behavior.",
+                                file_path=chunk.file_path,
+                                line_number=mapped_ln,
+                                snippet=snippet,
+                            )
+                        )
+                    elif isinstance(node, ast.Call):
+                        kind = _call_kind(node)
+                        mapped_ln, snippet = _map_lineno(getattr(node, "lineno", None))
+                        if kind in {"MagicMock", "Mock", "AsyncMock", "patch", "patch.object"}:
+                            rv_kw = next((kw for kw in node.keywords if kw.arg == "return_value"), None)
+                            if rv_kw is not None:
+                                _add_finding(
+                                    AspectFinding(
+                                        rule_id="TDD_THEATER_MOCK_TAUTOLOGY",
+                                        severity="critical",
+                                        message="Mock/patch `return_value=...` tautology detected in test code.",
+                                        file_path=chunk.file_path,
+                                        line_number=mapped_ln,
+                                        snippet=snippet,
+                                    )
+                                )
+                                if (
+                                    kind in {"patch", "patch.object"}
+                                    and isinstance(rv_kw.value, ast.Constant)
+                                    and rv_kw.value.value is True
+                                ):
+                                    target_strings: list[str] = []
+                                    for arg in node.args:
+                                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                                            target_strings.append(arg.value)
+                                        elif isinstance(arg, ast.Name):
+                                            target_strings.append(arg.id)
+                                    if any(_TDD_GATE_KEYWORD_RE.search(s) for s in target_strings):
+                                        _add_finding(
+                                            AspectFinding(
+                                                rule_id="TDD_THEATER_GATE_BYPASS",
+                                                severity="critical",
+                                                message="Test patches a verification or security gate to always return True.",
+                                                file_path=chunk.file_path,
+                                                line_number=mapped_ln,
+                                                snippet=snippet,
+                                            )
+                                        )
+                        elif kind == "pytest.skip" and not in_if:
+                            _add_finding(
+                                AspectFinding(
+                                    rule_id="TDD_THEATER_SKIPPED_OR_EMPTY_TEST",
+                                    severity="critical",
+                                    message="Unconditional `pytest.skip(...)` bypasses test execution.",
+                                    file_path=chunk.file_path,
+                                    line_number=mapped_ln,
+                                    snippet=snippet,
+                                )
+                            )
+                        elif kind == "monkeypatch.setattr":
+                            all_vals = list(node.args) + [kw.value for kw in node.keywords]
+                            if any(
+                                isinstance(val, ast.Lambda)
+                                and isinstance(val.body, ast.Constant)
+                                and val.body.value is True
+                                for val in all_vals
+                            ):
+                                _add_finding(
+                                    AspectFinding(
+                                        rule_id="TDD_THEATER_GATE_BYPASS",
+                                        severity="critical",
+                                        message="Test monkeypatches a symbol with a lambda returning True.",
+                                        file_path=chunk.file_path,
+                                        line_number=mapped_ln,
+                                        snippet=snippet,
+                                    )
+                                )
+                    for child in ast.iter_child_nodes(node):
+                        _walk_test_ast(child, in_if=in_if)
+
+                _walk_test_ast(tree)
+
+    has_tdd_theater = any(f.rule_id.startswith("TDD_THEATER_") for f in findings)
     passed = len(findings) == 0
     score = 1.0 if passed else max(0.0, 1.0 - 0.35 * len(findings))
     return AspectVerdict(
@@ -655,7 +1093,7 @@ def verify_anti_cement_hygiene(
         tokens_used=tokens,
         cost_usd=0.0,
         backend="deterministic",
-        hard_veto=False,
+        hard_veto=has_tdd_theater,
     )
 
 

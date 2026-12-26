@@ -1,1 +1,43 @@
 """Aspect-decomposed Best-of-N Multi-Agent Verification (BoN-MAV) engine."""
+
+from fractalpus.bon_mav.verifier import (
+    ASPECT_REGISTRY,
+    AspectFinding,
+    AspectSpec,
+    AspectVerdict,
+    BenchmarkCase,
+    BenchmarkSummary,
+    BoNMAVReport,
+    DiffFileChunk,
+    benchmark_diff_corpus,
+    list_aspects,
+    parse_unified_diff,
+    register_aspect,
+    unregister_aspect,
+    verify_anti_cement_hygiene,
+    verify_behavioral_invariants,
+    verify_diff,
+    verify_packaging_compat,
+    verify_privacy_security_rails,
+)
+
+__all__ = [
+    "AspectFinding",
+    "AspectSpec",
+    "AspectVerdict",
+    "ASPECT_REGISTRY",
+    "BenchmarkCase",
+    "BenchmarkSummary",
+    "BoNMAVReport",
+    "DiffFileChunk",
+    "benchmark_diff_corpus",
+    "list_aspects",
+    "parse_unified_diff",
+    "register_aspect",
+    "unregister_aspect",
+    "verify_anti_cement_hygiene",
+    "verify_behavioral_invariants",
+    "verify_diff",
+    "verify_packaging_compat",
+    "verify_privacy_security_rails",
+]

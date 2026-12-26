@@ -423,7 +423,9 @@ pub fn evaluate_oracle(receipts: Vec<PairedReceipt>, config: OracleConfig) -> Or
     let e_value_rss = rss.e_promote()
     let e_regress_latency = lat.e_regress()
     let e_regress_rss = rss.e_regress()
-    let combined_e_value = std.f64.max(e_value_latency, e_value_rss)
+    // Fixed weights preserve the null expectation bound even for dependent axes.
+    let combined_e_value = 0.5 * (e_value_latency + e_value_rss)
+    let promote_threshold = std.f64.max(config.evalue_promote_threshold, 1.0 / config.alpha)
 
     let base_lat_mean = mean_f64(base_lats)
     let cand_lat_mean = mean_f64(cand_lats)
@@ -487,7 +489,7 @@ pub fn evaluate_oracle(receipts: Vec<PairedReceipt>, config: OracleConfig) -> Or
     } else if config.require_strict_pareto && !pareto_dominates {
         decision = .Hold
         reason = "strict_pareto_not_satisfied"
-    } else if combined_e_value < config.evalue_promote_threshold {
+    } else if combined_e_value < promote_threshold {
         decision = .Hold
         reason = "evalue_below_promote_threshold"
     } else {

@@ -1,0 +1,168 @@
+namespace fractalpus_quality_gates
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+// =========================================================================
+// 1. Split-conformal finite-sample quantile tests
+// =========================================================================
+
+test "conformal: alpha 0.1 with unsorted residuals and covered point" {
+    let residuals: Vec<f64> = [0.9, 0.1, 0.5, 0.2, 0.8, 0.3, 0.7, 0.4, 0.6]
+    // n = 9, (n+1)*(1-0.1) = 9.0 -> k = 9 -> idx = 8 -> q = 0.9
+    let ci = compute_conformal_interval(residuals, 0.1, 10.0, 10.5)
+    assert ci.n_cal == 9
+    assert approx_eq(ci.alpha, 0.1, 1e-9)
+    assert approx_eq(ci.quantile, 0.9, 1e-9)
+    assert approx_eq(ci.lower, 9.1, 1e-9)
+    assert approx_eq(ci.upper, 10.9, 1e-9)
+    assert ci.covered
+}
+
+test "conformal: alpha 0.05 clamped k = n and uncovered point" {
+    let residuals: Vec<f64> = [0.2, 0.4, 0.6, 0.8]
+    // n = 4, (4+1)*(0.95) = 4.75 -> ceil = 5 -> clamped to n = 4 -> idx = 3 -> q = 0.8
+    let ci = compute_conformal_interval(residuals, 0.05, 5.0, 6.0)
+    assert ci.n_cal == 4
+    assert approx_eq(ci.quantile, 0.8, 1e-9)
+    assert approx_eq(ci.lower, 4.2, 1e-9)
+    assert approx_eq(ci.upper, 5.8, 1e-9)
+    assert !ci.covered
+}
+
+test "conformal: negative residuals normalized via abs" {
+    let residuals: Vec<f64> = [-0.5, -0.1, 0.3, -0.9]
+    // abs -> [0.1, 0.3, 0.5, 0.9], n=4, alpha=0.5 -> ceil(5*0.5)=3 -> idx=2 -> q=0.5
+    let ci = compute_conformal_interval(residuals, 0.5, 2.0, 2.5)
+    assert approx_eq(ci.quantile, 0.5, 1e-9)
+    assert approx_eq(ci.lower, 1.5, 1e-9)
+    assert approx_eq(ci.upper, 2.5, 1e-9)
+    assert ci.covered
+}
+
+test "conformal: single residual small n" {
+    let residuals: Vec<f64> = [1.25]
+    let ci = compute_conformal_interval(residuals, 0.1, 0.0, -1.25)
+    assert ci.n_cal == 1
+    assert approx_eq(ci.quantile, 1.25, 1e-9)
+    assert ci.covered
+}
+
+test "conformal: empty residuals handled safely" {
+    let empty: Vec<f64> = []
+    let ci_hit = compute_conformal_interval(empty, 0.1, 3.0, 3.0)
+    assert ci_hit.n_cal == 0
+    assert approx_eq(ci_hit.quantile, 0.0, 1e-9)
+    assert ci_hit.covered
+
+    let ci_miss = compute_conformal_interval(empty, 0.1, 3.0, 3.1)
+    assert !ci_miss.covered
+}
+
+// =========================================================================
+// 2. Holdout / Eval-Firewall contamination tests
+// =========================================================================
+
+test "contamination: clean disjoint sets" {
+    let holdout: Vec<str> = ["task-h1", "task-h2"]
+    let train: Vec<str> = ["task-t1", "task-t2", "task-t3"]
+    let r = check_holdout_contamination(holdout, train)
+    assert r.clean
+    assert r.leaked_count == 0
+    assert r.leaked_ids.is_empty()
+    assert approx_eq(r.contamination_rate, 0.0, 1e-9)
+}
+
+test "contamination: exact, whitespace, case-insensitive, and substring overlap" {
+    let holdout: Vec<str> = ["  Holdout-Alpha ", "holdout-beta"]
+    let train: Vec<str> = [
+        "train-clean",
+        "holdout-alpha",
+        "HOLDOUT-ALPHA",
+        "prefix_holdout-beta_suffix",
+    ]
+    let r = check_holdout_contamination(holdout, train)
+    assert !r.clean
+    assert r.leaked_count == 2
+    assert r.leaked_ids[0] == "holdout-alpha"
+    assert r.leaked_ids[1] == "holdout-beta"
+    assert approx_eq(r.contamination_rate, 0.5, 1e-9)
+}
+
+test "contamination: eval-firewall markers detected" {
+    let holdout: Vec<str> = ["safe-h1"]
+    let train: Vec<str> = [
+        "notes from .ops/eval_holdout/task_01.json",
+        "leaked HOLDOUT_SECRET_CANARY value",
+        "copied benchmarks/frontier_holdout_pack.json",
+        "field contamination_canary present",
+        "answer witness_solution included",
+    ]
+    let r = check_holdout_contamination(holdout, train)
+    assert !r.clean
+    assert r.leaked_count == 5
+    assert r.leaked_ids.contains(".ops/eval_holdout/")
+    assert r.leaked_ids.contains("HOLDOUT_SECRET_CANARY")
+    assert r.leaked_ids.contains("benchmarks/frontier_holdout_pack.json")
+    assert r.leaked_ids.contains("contamination_canary")
+    assert r.leaked_ids.contains("witness_solution")
+    assert approx_eq(r.contamination_rate, 1.0, 1e-9)
+}
+
+test "contamination: empty train_ids gives zero rate" {
+    let holdout: Vec<str> = ["h1"]
+    let train: Vec<str> = []
+    let r = check_holdout_contamination(holdout, train)
+    assert r.clean
+    assert r.leaked_count == 0
+    assert approx_eq(r.contamination_rate, 0.0, 1e-9)
+}
+
+// =========================================================================
+// 3. JSON encoding & payload round-trip tests
+// =========================================================================
+
+test "json: encode conformal and contamination reports" {
+    let ci = compute_conformal_interval([0.1, 0.2, 0.5], 0.1, 1.0, 1.2)
+    let ci_json = encode_conformal_report_json(ci)
+    assert ci_json.contains("\"quantile\":")
+    assert ci_json.contains("\"lower\":")
+    assert ci_json.contains("\"upper\":")
+    assert ci_json.contains("\"covered\":true")
+    assert ci_json.contains("\"n_cal\":3")
+    assert ci_json.contains("\"alpha\":")
+
+    // Verify it parses back as valid JSON
+    let parsed_ci = std.json.Value.parse(ci_json)?
+    assert parsed_ci.is_object()
+
+    let cr = check_holdout_contamination(["h-1"], ["  H-1  ", "ok-1"])
+    let cr_json = encode_contamination_report_json(cr)
+    assert cr_json.contains("\"clean\":false")
+    assert cr_json.contains("\"leaked_count\":1")
+    assert cr_json.contains("\"h-1\"")
+    assert cr_json.contains("\"contamination_rate\":")
+
+    let parsed_cr = std.json.Value.parse(cr_json)?
+    assert parsed_cr.is_object()
+}
+
+test "json: check_conformal_holdout_json_payload valid and malformed" {
+    let payload = "{\"residuals\":[0.2,0.4,0.6,0.8],\"alpha\":0.1,\"point_pred\":10.0,\"observed_y\":10.5,\"holdout_ids\":[\"h1\"],\"train_ids\":[\"t1\",\"HOLDOUT_SECRET_CANARY\"]}"
+    let res = check_conformal_holdout_json_payload(payload)
+    assert res.contains("\"ok\":true")
+    assert res.contains("\"covered\":true")
+    assert res.contains("\"clean\":false")
+    assert res.contains("HOLDOUT_SECRET_CANARY")
+
+    let parsed = std.json.Value.parse(res)?
+    assert parsed.is_object()
+
+    let bad = check_conformal_holdout_json_payload("{not valid json")
+    assert bad.contains("\"ok\":false")
+    assert bad.contains("invalid_json_payload")
+
+    let empty = check_conformal_holdout_json_payload("   ")
+    assert empty.contains("\"ok\":false")
+}

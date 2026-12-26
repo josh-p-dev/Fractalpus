@@ -1565,9 +1565,18 @@ fn is_sensitive_key_name(key: &str) -> bool {
         || lower.contains("authkey")
         || lower.contains("accesskey")
         || lower.contains("privatekey")
+        || lower.contains("credential")
+        || lower.contains("signature")
         || lower.contains("authpass")
+        || lower.contains("authpwd")
         || lower.contains("authcode")
         || lower.contains("authheader")
+        || lower.contains("authcookie")
+        || lower.contains("authjwt")
+        || lower.contains("authbearer")
+        || lower.contains("authsession")
+        || lower.contains("authsid")
+        || lower.contains("authsig")
         || lower.contains("authorization")
         || lower.starts_with("auth_")
         || lower.starts_with("auth-")
@@ -1664,13 +1673,65 @@ fn scrub_json_sensitive_kv(input: &str) -> String {
     out
 }
 
+/// Scans a single inline header value starting at `start`, handling:
+/// - bare quoted values (`"..."` / `'...'`),
+/// - unquoted composed values (stepping cleanly over exact redaction markers via
+///   [`scan_secret_value_end`]),
+/// - attached quoted assignments/segments such as `token="sk-...tail"` without
+///   consuming an outer closing quote that wraps the whole header (`"X-API-Key: sk-..."`),
+/// - unclosed quotes (redacting at least the immediate token without crossing whitespace).
+fn scan_header_value_end(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == b'"' || bytes[j] == b'\'' {
+            let attached_prefix =
+                j > start && matches!(bytes[j - 1], b'=' | b':' | b'>');
+            if j == start || attached_prefix {
+                let q = bytes[j];
+                let mut v_end = j + 1;
+                while v_end < bytes.len()
+                    && bytes[v_end] != q
+                    && bytes[v_end] != b'\n'
+                    && bytes[v_end] != b'\r'
+                {
+                    if bytes[v_end] == b'\\' && v_end + 1 < bytes.len() {
+                        v_end += 2;
+                    } else {
+                        v_end += 1;
+                    }
+                }
+                if v_end < bytes.len() && bytes[v_end] == q {
+                    j = v_end + 1;
+                    continue;
+                }
+                // Unclosed quote: consume at least the token immediately following the quote
+                // without crossing whitespace into adjacent benign fields.
+                let fallback_end = scan_secret_value_end(input, j + 1);
+                if fallback_end > j + 1 {
+                    j = fallback_end;
+                }
+                break;
+            }
+            break;
+        }
+        let next = scan_secret_value_end(input, j);
+        if next == j {
+            break;
+        }
+        j = next;
+    }
+    j
+}
+
 /// Scrubs inline credential headers:
-/// - Line-scoped headers: `Proxy-Authorization:` / `Authorization:` / `Authorization%3A`
-///   (without word-start restriction, matching `HTTP_AUTHORIZATION:` and `cache_keys.py:24`)
-///   and `Set-Cookie:` / `Cookie:` up to `\r`/`\n`.
-/// - Token-value headers: `X-API-Key:`, `API-Key:`, `X-Auth-Token:`, `X-API-Token:`,
-///   and `X-Auth-Key:` (plus underscore and `%3A` variants), consuming only the full
-///   (possibly composed) credential value via `scan_secret_value_end` so adjacent benign
+/// - Line-scoped headers: `Authorization:` / `Authorization%3A` (without word-start
+///   restriction, matching `HTTP_AUTHORIZATION:` and `cache_keys.py:24`) and
+///   `Set-Cookie:` / `Cookie:` up to `\r`/`\n`.
+/// - Token-value headers: `Proxy-Authorization:`, `X-API-Key:`, `API-Key:`,
+///   `X-Auth-Token:`, `X-API-Token:`, and `X-Auth-Key:` (plus underscore and `%3A`
+///   variants), consuming the full (possibly composed, quoted, or `Bearer`/`Basic`
+///   scheme-prefixed) credential value via [`scan_header_value_end`] so adjacent benign
 ///   fields on the same line remain intact.
 fn scrub_inline_headers(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -1680,7 +1741,6 @@ fn scrub_inline_headers(input: &str) -> String {
         let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
         let at_alnum_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         let line_candidates: &[(&[u8], &str, bool)] = &[
-            (b"proxy-authorization", "[REDACTED AUTH HEADER]", false),
             (b"authorization", "[REDACTED AUTH HEADER]", false),
             (b"set-cookie", "[REDACTED_COOKIE]", true),
             (b"cookie", "[REDACTED_COOKIE]", true),
@@ -1715,6 +1775,8 @@ fn scrub_inline_headers(input: &str) -> String {
 
         if at_alnum_start {
             let token_header_prefixes: &[&[u8]] = &[
+                b"proxy-authorization",
+                b"proxy_authorization",
                 b"x-api-key",
                 b"x_api_key",
                 b"x-auth-token",
@@ -1750,32 +1812,8 @@ fn scrub_inline_headers(input: &str) -> String {
                                 break;
                             }
                         }
-                        if k < bytes.len() && (bytes[k] == b'"' || bytes[k] == b'\'') {
-                            let q = bytes[k];
-                            let mut v_end = k + 1;
-                            while v_end < bytes.len()
-                                && bytes[v_end] != q
-                                && bytes[v_end] != b'\n'
-                                && bytes[v_end] != b'\r'
-                            {
-                                if bytes[v_end] == b'\\' && v_end + 1 < bytes.len() {
-                                    v_end += 2;
-                                } else {
-                                    v_end += 1;
-                                }
-                            }
-                            if v_end < bytes.len() && bytes[v_end] == q {
-                                out.push_str(&input[i..i + prefix.len()]);
-                                out.push_str(": ");
-                                out.push(q as char);
-                                out.push_str("[REDACTED]");
-                                out.push(q as char);
-                                i = v_end + 1;
-                                matched = true;
-                                break;
-                            }
-                        } else if k < bytes.len() {
-                            let mut val_end = scan_secret_value_end(input, k);
+                        if k < bytes.len() {
+                            let mut val_end = scan_header_value_end(input, k);
                             if val_end > k {
                                 let first_tok = &input[k..val_end];
                                 if first_tok.eq_ignore_ascii_case("bearer")
@@ -1790,7 +1828,7 @@ fn scrub_inline_headers(input: &str) -> String {
                                         }
                                     }
                                     if ws_end > val_end && ws_end < bytes.len() {
-                                        let second_end = scan_secret_value_end(input, ws_end);
+                                        let second_end = scan_header_value_end(input, ws_end);
                                         if second_end > ws_end {
                                             val_end = second_end;
                                         }
@@ -3439,12 +3477,15 @@ mod tests {
         query.prompt = format!(
             "author=Alice {{\"author\":\"Alice\"}} click for alice@example.com. with Bearer secretTok123 Bearer%20Q9vd02LpXa Bearer+Q9vd02LpXb \
              Bearer\u{00a0}Q9vd02LpXi token = Q9vd02LpXc token =\nQ9vd02LpXj password=>Q9vd02LpXl auth=Q9vd02LpXm authKey=Q9vd02LpXv {{\"authKey\":\"Q9vd02LpXw\"}} \
+             authCredential=Q9vd02LpX4 {{\"authCredential\":\"Q9vd02LpX5\"}} authSignature=Q9vd02LpX6 {{\"authSignature\":\"Q9vd02LpX7\"}} \
              token=sk-1234567890ab.Q9vd02LpXo password=pre:{api_key_with_specials}:Q9vd02LpXp Bearer {api_key_with_specials}.Q9vd02LpXq \
              X-API-Key: sk-1234567890ab.Q9vd02LpXy X-API-Key: pre:{api_key_with_specials}.Q9vd02LpXz API-Key: sk-1234567890ab.Q9vd02LpX1 X-Auth-Token: sk-1234567890ab.Q9vd02LpX2 \
+             X-API-Key: token=\"sk-1234567890ab.Q9vd02LpX8\" X-API-Key: Bearer \"sk-1234567890ab.Q9vd02LpX9\" X-API-Key: Basic \"pre:{api_key_with_specials}.Q9vd02LpX0\" \
+             Proxy-Authorization: Basic sk-1234567890ab.Q9vd02LpX3 author=Dave Proxy-Authorization: Basic pre:{api_key_with_specials}.Q9vd02LpXa1 author=Erin \
              token=pre[REDACTED author=Bob password=\"{api_key_with_specials} Q9vd02LpXr\" \
              {{\"token\": pre:{api_key_with_specials}:Q9vd02LpXs, \"secret\": {api_key_with_specials}.Q9vd02LpXt}} \
              {{\"api_key\":\"Q9vd02LpXd\",\"authorization\":\"Q9vd02LpXe\",\"token\":\"Q9vd02LpXf\"}} \
-             jev_test%2Fsecret%2Bval%3D999 {synthetic_win_path}\nAuthorization: Bearer Q9vd02LpXg\nfoo Authorization%3ABearer%20Q9vd02LpXh\nAuthorization\n:Q9vd02LpXk\nHTTP_AUTHORIZATION: Basic Q9vd02LpXn\nProxy-Authorization: Basic Q9vd02LpX3"
+             jev_test%2Fsecret%2Bval%3D999 {synthetic_win_path}\nAuthorization: Bearer Q9vd02LpXg\nfoo Authorization%3ABearer%20Q9vd02LpXh\nAuthorization\n:Q9vd02LpXk\nHTTP_AUTHORIZATION: Basic Q9vd02LpXn"
         );
         let (res, receipt) = client.evaluate_with_receipt(&query);
         server.join().unwrap();
@@ -3516,6 +3557,14 @@ mod tests {
             "Q9vd02LpX1",
             "Q9vd02LpX2",
             "Q9vd02LpX3",
+            "Q9vd02LpX4",
+            "Q9vd02LpX5",
+            "Q9vd02LpX6",
+            "Q9vd02LpX7",
+            "Q9vd02LpX8",
+            "Q9vd02LpX9",
+            "Q9vd02LpX0",
+            "Q9vd02LpXa1",
             "sk-1234567890ab",
             "jev_test%2Fsecret%2Bval%3D999",
             api_key_with_specials,
@@ -3529,12 +3578,19 @@ mod tests {
         let sent_prompt = body_json["state"]["prompt"].as_str().unwrap();
         assert!(sent_prompt.contains("author=Alice"));
         assert!(sent_prompt.contains("author=Bob"));
+        assert!(sent_prompt.contains("author=Dave"));
+        assert!(sent_prompt.contains("author=Erin"));
         assert!(sent_prompt.contains(r#"{"author":"Alice"}"#));
         assert!(sent_prompt.contains("authKey=[REDACTED]"));
         assert!(sent_prompt.contains(r#"{"authKey":"[REDACTED]"}"#));
+        assert!(sent_prompt.contains("authCredential=[REDACTED]"));
+        assert!(sent_prompt.contains(r#"{"authCredential":"[REDACTED]"}"#));
+        assert!(sent_prompt.contains("authSignature=[REDACTED]"));
+        assert!(sent_prompt.contains(r#"{"authSignature":"[REDACTED]"}"#));
         assert!(sent_prompt.contains("X-API-Key: [REDACTED]"));
         assert!(sent_prompt.contains("API-Key: [REDACTED]"));
         assert!(sent_prompt.contains("X-Auth-Token: [REDACTED]"));
+        assert!(sent_prompt.contains("Proxy-Authorization: [REDACTED]"));
         assert!(sent_prompt.contains(r#"password="[REDACTED]""#));
         assert!(sent_prompt.contains(r#"{"token": "[REDACTED]", "secret": "[REDACTED]"}"#));
         assert!(sent_prompt.contains("[REDACTED_EMAIL]."));
@@ -4565,11 +4621,11 @@ mod tests {
             "IPC composed abstention_reason unexpectedly truncated: `{composed_reason}`"
         );
 
-        // Pass-5 P1 #1 & #2: camelCase `authKey` (assignment + JSON) and composed colon headers
-        // (`X-API-Key:`, `API-Key:`, `X-Auth-Token:`, `Proxy-Authorization:`) are fully redacted
-        // without eating adjacent benign `author` fields or truncating the diagnostic.
+        // Pass-5/Pass-6 P1 #1 & #2: camelCase `authKey` (assignment + JSON) and composed colon
+        // headers (`X-API-Key:`, `API-Key:`, `X-Auth-Token:`) are fully redacted without eating
+        // adjacent benign `author` fields or truncating the diagnostic.
         let header_and_authkey_json = format!(
-            "{{\"found\":false,\"abstention_reason\":\"authKey=Q9vd02LpXv {{\\\"authKey\\\":\\\"Q9vd02LpXw\\\"}} X-API-Key: sk-1234567890ab.Q9vd02LpXy X-API-Key: pre:{ipc_api_key}.Q9vd02LpXz API-Key: sk-1234567890ab.Q9vd02LpX1 X-Auth-Token: sk-1234567890ab.Q9vd02LpX2 author=Carol\\nProxy-Authorization: Basic Q9vd02LpX3\\nEND\"}}"
+            "{{\"found\":false,\"abstention_reason\":\"authKey=Q9vd02LpXv {{\\\"authKey\\\":\\\"Q9vd02LpXw\\\"}} X-API-Key: sk-1234567890ab.Q9vd02LpXy X-API-Key: pre:{ipc_api_key}.Q9vd02LpXz API-Key: sk-1234567890ab.Q9vd02LpX1 X-Auth-Token: sk-1234567890ab.Q9vd02LpX2 author=Carol END\"}}"
         );
         let header_and_authkey =
             parse_bridge_json_result_with_secrets(&query, &header_and_authkey_json, &[ipc_api_key]);
@@ -4582,7 +4638,6 @@ mod tests {
             "Q9vd02LpXz",
             "Q9vd02LpX1",
             "Q9vd02LpX2",
-            "Q9vd02LpX3",
             "sk-1234567890ab",
             ipc_api_key,
         ] {
@@ -4597,10 +4652,66 @@ mod tests {
         assert!(header_reason.contains("API-Key: [REDACTED]"));
         assert!(header_reason.contains("X-Auth-Token: [REDACTED]"));
         assert!(header_reason.contains("author=Carol"));
-        assert!(header_reason.contains("[REDACTED AUTH HEADER]"));
         assert!(
             header_reason.ends_with("END"),
             "IPC header/authKey abstention_reason unexpectedly truncated: `{header_reason}`"
+        );
+
+        // Pass-6 P1 #1: Residual camelCase credential names (`authCredential`, `authSignature`)
+        // redacted in assignment and JSON while preserving benign `author`.
+        let camel_cred_json = "{\"found\":false,\"abstention_reason\":\"author=Alice authCredential=Q9vd02LpX4 {\\\"authCredential\\\":\\\"Q9vd02LpX5\\\"} authSignature=Q9vd02LpX6 {\\\"authSignature\\\":\\\"Q9vd02LpX7\\\"} END\"}";
+        let camel_cred =
+            parse_bridge_json_result_with_secrets(&query, camel_cred_json, &[ipc_api_key]);
+        assert_eq!(camel_cred.status, VisionQueryStatus::Abstained);
+        let camel_reason = camel_cred.abstention_reason.unwrap();
+        for forbidden in ["Q9vd02LpX4", "Q9vd02LpX5", "Q9vd02LpX6", "Q9vd02LpX7"] {
+            assert!(
+                !camel_reason.contains(forbidden),
+                "IPC camelCase credential abstention_reason leaked forbidden token: {forbidden} in `{camel_reason}`"
+            );
+        }
+        assert!(camel_reason.contains("author=Alice"));
+        assert!(camel_reason.contains("authCredential=[REDACTED]"));
+        assert!(camel_reason.contains(r#"{"authCredential":"[REDACTED]"}"#));
+        assert!(camel_reason.contains("authSignature=[REDACTED]"));
+        assert!(camel_reason.contains(r#"{"authSignature":"[REDACTED]"}"#));
+        assert!(
+            camel_reason.ends_with("END"),
+            "IPC camelCase credential abstention_reason unexpectedly truncated: `{camel_reason}`"
+        );
+
+        // Pass-6 P1 #2 + P2 #3: Quoted credentials inside colon headers (`token="..."`,
+        // `Bearer "..."`, `Basic "..."`) and composed `Proxy-Authorization:` values are fully
+        // redacted while preserving adjacent same-line benign fields.
+        let quoted_and_proxy_json = format!(
+            "{{\"found\":false,\"abstention_reason\":\"X-API-Key: token=\\\"sk-1234567890ab.Q9vd02LpX8\\\" X-API-Key: Bearer \\\"sk-1234567890ab.Q9vd02LpX9\\\" X-API-Key: Basic \\\"pre:{ipc_api_key}.Q9vd02LpX0\\\" author=Bob Proxy-Authorization: Basic sk-1234567890ab.Q9vd02LpX3 author=Dave Proxy-Authorization: Basic pre:{ipc_api_key}.Q9vd02LpXa1 author=Erin END\"}}"
+        );
+        let quoted_and_proxy =
+            parse_bridge_json_result_with_secrets(&query, &quoted_and_proxy_json, &[ipc_api_key]);
+        assert_eq!(quoted_and_proxy.status, VisionQueryStatus::Abstained);
+        let qp_reason = quoted_and_proxy.abstention_reason.unwrap();
+        for forbidden in [
+            "Q9vd02LpX8",
+            "Q9vd02LpX9",
+            "Q9vd02LpX0",
+            "Q9vd02LpX3",
+            "Q9vd02LpXa1",
+            "sk-1234567890ab",
+            ipc_api_key,
+        ] {
+            assert!(
+                !qp_reason.contains(forbidden),
+                "IPC quoted/proxy abstention_reason leaked forbidden token: {forbidden} in `{qp_reason}`"
+            );
+        }
+        assert!(qp_reason.contains("X-API-Key: [REDACTED]"));
+        assert!(qp_reason.contains("Proxy-Authorization: [REDACTED]"));
+        assert!(qp_reason.contains("author=Bob"));
+        assert!(qp_reason.contains("author=Dave"));
+        assert!(qp_reason.contains("author=Erin"));
+        assert!(
+            qp_reason.ends_with("END"),
+            "IPC quoted/proxy abstention_reason unexpectedly truncated: `{qp_reason}`"
         );
 
         // Cross-field unclosed `[REDACTED` boundary preservation + unquoted JSON composed canary.

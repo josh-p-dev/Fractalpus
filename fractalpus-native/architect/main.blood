@@ -344,7 +344,7 @@ priv fn cmd_cartograph(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random,
                 return 2u8
             }
             let raw_val = args[i + 1u64]
-            if raw_val.starts_with("--") {
+            if raw_val.is_empty() || raw_val.starts_with("-") {
                 cli_write_err("fractalpus-architect: missing value for --max-bytes")
                 return 2u8
             }
@@ -362,14 +362,14 @@ priv fn cmd_cartograph(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random,
                 return 2u8
             }
             let raw_out = args[i + 1u64]
-            if raw_out.is_empty() || raw_out.starts_with("--") {
+            if raw_out.is_empty() || raw_out.starts_with("-") {
                 cli_write_err("fractalpus-architect: invalid --out path")
                 return 2u8
             }
             has_out = true
             out_path = raw_out.clone()
             i = i + 2u64
-        } else if a.starts_with("--") {
+        } else if a.starts_with("-") {
             cli_write_err("fractalpus-architect: unknown flag for cartograph: $a")
             return 2u8
         } else if dir.is_empty() {

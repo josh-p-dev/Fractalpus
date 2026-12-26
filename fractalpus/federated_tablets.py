@@ -1639,6 +1639,7 @@ def _detect_artifact_kind(obj: Any, raw: Mapping[str, Any]) -> str:
         or "golden_vectors" in raw
         or "schema_version" in raw
         or "merkle_root" in raw
+        or "merkle_bundle" in raw
         or "leaves" in raw
         or "merkle_proofs" in raw
     ):
@@ -2261,7 +2262,7 @@ def verify_downstream_activation_gate(
     is_v1_merkle_capsule = (
         isinstance(raw, Mapping)
         and "capsule_id" in raw
-        and any(k in raw for k in ("merkle_root", "leaves", "merkle_proofs"))
+        and any(k in raw for k in ("merkle_root", "merkle_bundle", "leaves", "merkle_proofs"))
         and "primitives" not in raw
         and "primitive" not in raw
     )
@@ -2409,6 +2410,45 @@ def verify_downstream_activation_gate(
                             }
                         )
 
+            raw_merkle_bundle = raw.get("merkle_bundle")
+            has_merkle_bundle = False
+            if isinstance(raw_merkle_bundle, Mapping):
+                has_merkle_bundle = True
+                from fractalpus.merkle_provenance import verify_release_merkle_bundle
+
+                bundle_ver = verify_release_merkle_bundle(raw_merkle_bundle)
+                if not bundle_ver.valid:
+                    merkle_ok = False
+                    violations.append(
+                        {
+                            "code": "merkle_bundle_invalid",
+                            "path": "$.merkle_bundle",
+                            "detail": f"RFC 6962 Merkle bundle verification failed: {bundle_ver.reason}",
+                        }
+                    )
+                raw_bundle_root = raw_merkle_bundle.get("merkle_root")
+                bundle_root = raw_bundle_root.strip().lower() if isinstance(raw_bundle_root, str) else ""
+                if merkle_root_norm and (
+                    not bundle_root or not hmac.compare_digest(bundle_root, merkle_root_norm)
+                ):
+                    merkle_ok = False
+                    violations.append(
+                        {
+                            "code": "merkle_root_mismatch",
+                            "path": "$.merkle_bundle.merkle_root",
+                            "detail": "merkle_bundle.merkle_root does not match capsule merkle_root.",
+                        }
+                    )
+            elif raw_merkle_bundle is not None:
+                merkle_ok = False
+                violations.append(
+                    {
+                        "code": "invalid_merkle_bundle",
+                        "path": "$.merkle_bundle",
+                        "detail": "ProofCarryingCapsuleV1 merkle_bundle must be a mapping.",
+                    }
+                )
+
             raw_proofs = raw.get("merkle_proofs")
             proof_entries: list[Any] = []
             if isinstance(raw_proofs, (list, tuple)):
@@ -2425,7 +2465,7 @@ def verify_downstream_activation_gate(
             if merkle_proof is not None:
                 proof_entries.append(merkle_proof)
 
-            if len(proof_entries) == 0:
+            if not has_merkle_bundle and len(proof_entries) == 0:
                 merkle_ok = False
                 violations.append(
                     {

@@ -40,6 +40,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "build_entropy_reaper_pr_plan",
     "detect_cement_tests",
+    "detect_stagnant_overlays_and_organs",
     "emit_graveyard_antibodies",
     "main",
     "run_autophagy_sweep",
@@ -220,6 +221,17 @@ def _sha256_canonical_json(payload: Any) -> str:
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
 
 
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 5) -> None:
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -230,7 +242,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.write(normalized)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -1297,6 +1309,8 @@ def build_entropy_reaper_pr_plan(
                     cwd=str(root),
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     shell=False,
                     timeout=_GIT_TIMEOUT_SECONDS,
                     check=False,
@@ -1337,6 +1351,199 @@ def build_entropy_reaper_pr_plan(
     }
 
 
+def _read_jsonl_records(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                records.append(parsed)
+    return records
+
+
+def _is_active_or_qualified(state: Any) -> bool:
+    normalized = str(state or "ACTIVE").strip().upper()
+    return normalized in {"ACTIVE", "QUALIFIED"}
+
+
+def _count_trailing_non_dominating(history: Sequence[Mapping[str, Any]]) -> int:
+    count = 0
+    for entry in reversed(history):
+        if not isinstance(entry, Mapping):
+            continue
+        dominates = entry.get("pareto_dominates")
+        if dominates is None:
+            dominates = entry.get("dominates")
+        if dominates is None:
+            dominates = entry.get("on_pareto_front")
+        if bool(dominates):
+            break
+        count += 1
+    return count
+
+
+def _extract_explicit_non_dominating(record: Mapping[str, Any]) -> int | None:
+    for key in ("consecutive_non_dominating_releases", "non_dominating_releases"):
+        val = record.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return max(0, val)
+    history = record.get("release_history")
+    if isinstance(history, list) and history:
+        return _count_trailing_non_dominating(history)
+    return None
+
+
+def _build_overlay_release_histories(ops_path: Path) -> dict[str, list[dict[str, Any]]]:
+    outcomes_path = ops_path / "specialization" / "role_outcomes.jsonl"
+    if not outcomes_path.is_file():
+        outcomes_path = ops_path / "role_outcomes.jsonl"
+    records = _read_jsonl_records(outcomes_path)
+    per_overlay: dict[str, dict[str, bool]] = {}
+    for rec in records:
+        tag = str(rec.get("release_tag") or rec.get("release") or "").strip()
+        if not tag:
+            continue
+        raw_ids = rec.get("overlay_ids")
+        if isinstance(raw_ids, list):
+            ids = [str(item).strip() for item in raw_ids if str(item).strip()]
+        elif rec.get("overlay_id"):
+            ids = [str(rec["overlay_id"]).strip()]
+        else:
+            ids = []
+        dominates = bool(rec.get("pareto_dominates") or rec.get("dominates"))
+        for oid in ids:
+            bucket = per_overlay.setdefault(oid, {})
+            bucket[tag] = bucket.get(tag, False) or dominates
+    return {
+        oid: [{"release_tag": tag, "pareto_dominates": dom} for tag, dom in tags.items()]
+        for oid, tags in per_overlay.items()
+    }
+
+
+def _collect_organ_entries(ops_path: Path) -> dict[str, dict[str, Any]]:
+    sources = (
+        ops_path / "consolidation" / "organ_release_history.jsonl",
+        ops_path / "specialization" / "organ_metrics.jsonl",
+        ops_path / "evolution" / "state" / "pareto_leaderboard.jsonl",
+    )
+    organs: dict[str, dict[str, Any]] = {}
+    for source in sources:
+        for rec in _read_jsonl_records(source):
+            item_id = str(
+                rec.get("organ_id")
+                or rec.get("smartscript_id")
+                or rec.get("script_id")
+                or rec.get("id")
+                or rec.get("name")
+                or ""
+            ).strip()
+            if not item_id:
+                continue
+            raw_kind = str(rec.get("kind") or rec.get("type") or "").strip().lower()
+            kind = "smartscript" if "smartscript" in raw_kind or "smartscript" in item_id.lower() else "organ"
+            state = str(rec.get("state") or rec.get("status") or "ACTIVE").strip().upper() or "ACTIVE"
+            entry = organs.setdefault(
+                item_id,
+                {"id": item_id, "kind": kind, "state": state, "explicit": None, "history": []},
+            )
+            entry["kind"] = kind
+            entry["state"] = state
+            explicit = _extract_explicit_non_dominating(rec)
+            if explicit is not None:
+                entry["explicit"] = explicit
+            elif rec.get("release_tag") or rec.get("release"):
+                dom = rec.get("pareto_dominates")
+                if dom is None:
+                    dom = rec.get("dominates")
+                if dom is None:
+                    dom = rec.get("on_pareto_front")
+                if dom is None:
+                    dom = rec.get("is_pareto_optimal")
+                entry["history"].append(
+                    {
+                        "release_tag": str(rec.get("release_tag") or rec.get("release")),
+                        "pareto_dominates": bool(dom),
+                    }
+                )
+    return organs
+
+
+def _make_stagnant_candidate(
+    item_id: str,
+    kind: str,
+    state: str,
+    count: int,
+    threshold: int,
+) -> dict[str, Any]:
+    return {
+        "id": item_id,
+        "kind": kind,
+        "current_state": state,
+        "consecutive_non_dominating_releases": count,
+        "max_non_dominating_releases": threshold,
+        "compost_candidate": True,
+        "recommended_state": "RETIRED",
+        "reason": f"non_dominating_for_{count}_consecutive_releases",
+    }
+
+
+def detect_stagnant_overlays_and_organs(
+    ops_dir: Path | str,
+    *,
+    max_non_dominating_releases: int = 2,
+) -> dict[str, Any]:
+    """Detect active/qualified overlays and organs stagnant across consecutive releases."""
+    ops_path = Path(ops_dir)
+    threshold = max(1, int(max_non_dominating_releases))
+    outcome_histories = _build_overlay_release_histories(ops_path)
+
+    overlays_by_id: dict[str, dict[str, Any]] = {}
+    for rec in _read_jsonl_records(ops_path / "specialization" / "overlays.jsonl"):
+        oid = str(rec.get("overlay_id") or rec.get("id") or "").strip()
+        if oid:
+            overlays_by_id[oid] = rec
+
+    candidates: list[dict[str, Any]] = []
+    for oid, rec in overlays_by_id.items():
+        state = str(rec.get("state") or rec.get("status") or "ACTIVE").strip().upper() or "ACTIVE"
+        if not _is_active_or_qualified(state):
+            continue
+        count = _extract_explicit_non_dominating(rec)
+        if count is None:
+            count = _count_trailing_non_dominating(outcome_histories.get(oid, []))
+        if count >= threshold:
+            candidates.append(_make_stagnant_candidate(oid, "overlay", state, count, threshold))
+
+    organs = _collect_organ_entries(ops_path)
+    for item_id, entry in organs.items():
+        state = entry["state"]
+        if not _is_active_or_qualified(state):
+            continue
+        count = entry["explicit"]
+        if count is None:
+            count = _count_trailing_non_dominating(entry["history"])
+        if count >= threshold:
+            candidates.append(_make_stagnant_candidate(item_id, entry["kind"], state, count, threshold))
+
+    candidates.sort(key=lambda item: (item["kind"], item["id"]))
+    return {
+        "max_non_dominating_releases": threshold,
+        "overlays_inspected": len(overlays_by_id),
+        "organs_inspected": len(organs),
+        "stagnant_count": len(candidates),
+        "stagnant_candidates": candidates,
+        "compost_ids": [item["id"] for item in candidates],
+    }
+
+
 def run_autophagy_sweep(
     repo_root: Path | str = ".",
     *,
@@ -1354,6 +1561,7 @@ def run_autophagy_sweep(
     auto_merge_safe: bool = False,
     ttl_days: int = DEFAULT_AUTOPHAGY_TTL_DAYS,
     ttl_waves: int = DEFAULT_AUTOPHAGY_TTL_WAVES,
+    max_non_dominating_releases: int = 2,
 ) -> dict[str, Any]:
     """Run a full Layer 4 Sleep Autophagy sweep and return a sealed receipt."""
     start = time.perf_counter()
@@ -1369,6 +1577,10 @@ def run_autophagy_sweep(
         min_commits=min_commits,
     )
     drift = scan_ssot_literal_drift(root, min_files=min_literal_files)
+    stagnant = detect_stagnant_overlays_and_organs(
+        resolved_ops,
+        max_non_dominating_releases=max_non_dominating_releases,
+    )
     findings = {"cement_tests": cement, "ssot_drift": drift}
     entropy_score = _compute_entropy_score(
         cement.get("cement_tests") or [],
@@ -1414,6 +1626,7 @@ def run_autophagy_sweep(
         "entropy_score": entropy_score,
         "cement_tests": cement,
         "ssot_drift": drift,
+        "stagnant_overlays_and_organs": stagnant,
         "graveyard": graveyard,
         "entropy_reaper_pr": pr_plan,
         "report_written": False,

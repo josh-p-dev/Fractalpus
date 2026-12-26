@@ -88,14 +88,6 @@ static int make_cloexec_pipe(int p[2]) {
 #endif
 }
 
-static int is_sigchld_auto_reap(void) {
-    struct sigaction sa;
-    if (sigaction(SIGCHLD, NULL, &sa) != 0) return 0;
-    if ((sa.sa_flags & SA_SIGINFO) == 0 && sa.sa_handler == SIG_IGN) return 1;
-    if ((sa.sa_flags & SA_NOCLDWAIT) != 0) return 1;
-    return 0;
-}
-
 static ssize_t read_exact(int fd, void *dst, size_t n) {
     uint8_t *p = (uint8_t *)dst;
     size_t got = 0;
@@ -390,7 +382,6 @@ int32_t fp_sys_spawn_breakaway(
         return -1;
     }
     int max_fd = compute_max_fd_before_fork();
-    int auto_reap = is_sigchld_auto_reap();
     int pid_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
 #if !(defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
@@ -560,8 +551,10 @@ int32_t fp_sys_spawn_breakaway(
         return -1;
     }
     if (wrc < 0) {
-        int allow_echild = (wait_errno == ECHILD) && (auto_reap || is_sigchld_auto_reap());
-        if (!allow_echild) {
+        /* ECHILD means the intermediate child was already reaped (SIGCHLD=SIG_IGN,
+           SA_NOCLDWAIT, or a competing thread/handler). Clean err_pipe EOF above
+           and exact nonzero gpid below prove the grandchild launched cleanly. */
+        if (wait_errno != ECHILD) {
             *out_err = wait_errno ? wait_errno : ECHILD;
             return -1;
         }

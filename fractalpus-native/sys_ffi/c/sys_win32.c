@@ -155,13 +155,41 @@ int32_t fp_sys_spawn_breakaway(
     ZeroMemory(&si, sizeof(si));
     ZeroMemory(&pi, sizeof(pi));
     si.cb = sizeof(si);
-    /* Request CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB cleanly (never combine DETACHED_PROCESS
-       with CREATE_NO_WINDOW, and never silently retry without breakaway). */
-    DWORD flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB;
+    /* Request CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED, verify
+       complete detachment from any enclosing Job Object (including nested outer jobs)
+       before resuming, and terminate cleanly on partial breakaway. */
+    DWORD flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED;
     BOOL spawned = CreateProcessW(NULL, cmd.buf, NULL, NULL, FALSE, flags, NULL, wcwd, &si, &pi);
     if (!spawned) {
         *out_err = (int64_t)GetLastError();
         free(wprog); free(wcwd); free(cmd.buf);
+        return -1;
+    }
+    BOOL in_job = FALSE;
+    if (!IsProcessInJob(pi.hProcess, NULL, &in_job)) {
+        DWORD jerr = GetLastError();
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        free(wprog); free(wcwd); free(cmd.buf);
+        *out_err = (int64_t)(jerr ? jerr : ERROR_ACCESS_DENIED);
+        return -1;
+    }
+    if (in_job) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        free(wprog); free(wcwd); free(cmd.buf);
+        *out_err = (int64_t)ERROR_ACCESS_DENIED;
+        return -1;
+    }
+    if (ResumeThread(pi.hThread) == (DWORD)-1) {
+        DWORD rerr = GetLastError();
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        free(wprog); free(wcwd); free(cmd.buf);
+        *out_err = (int64_t)(rerr ? rerr : ERROR_ACCESS_DENIED);
         return -1;
     }
     *out_pid = (uint32_t)pi.dwProcessId;

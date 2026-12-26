@@ -50,41 +50,67 @@ test "vm_stub_handlers_and_validation" {
     }
 }
 
-test "live_raw_ffi_malformed_inputs_rejected" {
+priv fn assert_raw_ffi_malformed_inputs(einval: i64) needs { RawSys } {
+    let prog = std.bytes.of_str("echo")
+    let empty: Vec<u8> = []
+    let out_pid: Vec<u32> = Vec.filled(1, 0)
+    let out_err: Vec<i64> = Vec.filled(1, 0)
+
+    // P1 #1: argc == UINT32_MAX must fail before allocation (never wrap/double-free)
+    let rc_max = RawSys.spawn_breakaway(prog, empty, std.u32.MAX, empty, mut out_pid, mut out_err)
+    assert rc_max != 0
+    assert out_pid[0] == 0
+    assert out_err[0] == einval
+
+    // P1 #1 / P2 #5: argc > args_len rejected
+    out_pid[0] = 99
+    out_err[0] = 0
+    let rc_short = RawSys.spawn_breakaway(prog, empty, 1, empty, mut out_pid, mut out_err)
+    assert rc_short != 0
+    assert out_pid[0] == 0
+    assert out_err[0] == einval
+
+    // P2 #5: trailing packed bytes after argc items rejected
+    let trailing = std.bytes.Bytes.new()
+    trailing.push_str("a")
+    trailing.push_byte(0)
+    trailing.push_str("extra")
+    trailing.push_byte(0)
+    let trailing_vec = std.bytes.Bytes.into_vec(move trailing)
+    out_pid[0] = 99
+    out_err[0] = 0
+    let rc_trail = RawSys.spawn_breakaway(prog, trailing_vec, 1, empty, mut out_pid, mut out_err)
+    assert rc_trail != 0
+    assert out_pid[0] == 0
+    assert out_err[0] == einval
+
+    // P2 #5: argc == 0 with non-empty packed args rejected
+    out_pid[0] = 99
+    out_err[0] = 0
+    let rc_zero_trail = RawSys.spawn_breakaway(prog, trailing_vec, 0, empty, mut out_pid, mut out_err)
+    assert rc_zero_trail != 0
+    assert out_pid[0] == 0
+    assert out_err[0] == einval
+}
+
+@target(os: "windows")
+test "live_raw_ffi_malformed_inputs_rejected_windows" {
     provide { RawSys } {
-        let prog = std.bytes.of_str("echo")
-        let empty: Vec<u8> = []
-        let out_pid: Vec<u32> = Vec.filled(1, 0)
-        let out_err: Vec<i64> = Vec.filled(1, 0)
+        assert_raw_ffi_malformed_inputs(87)
+    }
+}
 
-        // P1 #1: argc == UINT32_MAX must fail before allocation (never wrap/double-free)
-        let rc_max = RawSys.spawn_breakaway(prog, empty, std.u32.MAX, empty, mut out_pid, mut out_err)
-        assert rc_max != 0
-        assert out_err[0] != 0
+@target(os: "linux")
+test "live_raw_ffi_malformed_inputs_rejected_linux" {
+    provide { RawSys } {
+        assert_raw_ffi_malformed_inputs(22)
+    }
+}
 
-        // P1 #1 / P2 #5: argc > args_len rejected
-        out_err[0] = 0
-        let rc_short = RawSys.spawn_breakaway(prog, empty, 1, empty, mut out_pid, mut out_err)
-        assert rc_short != 0
-        assert out_err[0] != 0
-
-        // P2 #5: trailing packed bytes after argc items rejected
-        let trailing = std.bytes.Bytes.new()
-        trailing.push_str("a")
-        trailing.push_byte(0)
-        trailing.push_str("extra")
-        trailing.push_byte(0)
-        let trailing_vec = std.bytes.Bytes.into_vec(move trailing)
-        out_err[0] = 0
-        let rc_trail = RawSys.spawn_breakaway(prog, trailing_vec, 1, empty, mut out_pid, mut out_err)
-        assert rc_trail != 0
-        assert out_err[0] != 0
-
-        // P2 #5: argc == 0 with non-empty packed args rejected
-        out_err[0] = 0
-        let rc_zero_trail = RawSys.spawn_breakaway(prog, trailing_vec, 0, empty, mut out_pid, mut out_err)
-        assert rc_zero_trail != 0
-        assert out_err[0] != 0
+@target(os: "macos")
+test "live_raw_ffi_malformed_inputs_rejected_macos" {
+    provide { RawSys } {
+        assert_raw_ffi_malformed_inputs(22)
     }
 }
 
@@ -170,24 +196,61 @@ test "live_spawn_breakaway_windows" {
         let sub_dir = td.join("work_cwd")?
         std.sys.Fs.create_dir(sub_dir)?
 
-        // 1. Controlled denying Job Object (LimitFlags == 0 -> MUST fail ERROR_ACCESS_DENIED == 5)
-        //    AND outer breakaway capability probe -> if outer Job allows breakaway, MUST pass
-        //    controlled permissive Job (JOB_OBJECT_LIMIT_BREAKAWAY_OK, IsProcessInJob == false) +
-        //    proven-inheritable (HANDLE_FLAG_INHERIT) exclusive file handle sentinel + atomic
-        //    argv/cwd report. If outer harness Job (e.g. Blood v0.0.23 win_process.blood 0x2000
-        //    KILL_ON_JOB_CLOSE-only job) denies breakaway, direct spawn_breakaway MUST fail with 5.
+        // 1. Probe direct spawn_breakaway FIRST from the Blood process itself (never infer
+        //    outer breakaway policy through std.sys.Process.run, which assigns its own
+        //    0x2000-only job in Blood v0.0.23). When direct breakaway succeeds, also launch
+        //    win_job_driver.ps1 via spawn_breakaway so it runs outside Blood's child job and
+        //    exercises RunDenyProbe, RunNestedPartialBreakawayProbe, AND RunAllowAndSentinelProbe.
+        let report_path = td.join("report.txt")?
+        let script_path = td.join("report.ps1")?
+        let script_src = "param([string]$$out, [string]$$a1, [string]$$a2)\n$$cwd = (Get-Location).Path\n$$tmp = \"$$out.tmp\"\n[System.IO.File]::WriteAllText($$tmp, \"$$cwd`n$$a1`n$$a2\")\n[System.IO.File]::Move($$tmp, $$out)\n"
+        std.sys.write_text(script_path, script_src)?
+
+        let direct_res = try spawn_breakaway(
+            "powershell.exe",
+            ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, report_path.clone(), "hello world", "quote\"arg"],
+            sub_dir.clone(),
+        )
+        let can_breakaway = false
+        match direct_res {
+            .Ok(pid_rep) => {
+                assert pid_rep > 0
+                let report = wait_for_published_file(report_path, 200)?
+                let lines = report.lines()
+                assert lines.len() == 3
+                assert lines[0].ends_with("work_cwd")
+                assert lines[1] == "hello world"
+                assert lines[2] == "quote\"arg"
+                can_breakaway = true
+            }
+            .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 5 }) => {
+                // Outer harness Job (e.g. Blood v0.0.23 test runner 0x2000 job) denies breakaway.
+                can_breakaway = false
+            }
+            .Err(other) => {
+                fail other
+            }
+        }
+
         let deny_out = td.join("deny_probe.txt")?
+        let nested_out = td.join("nested_probe.txt")?
         let allow_out = td.join("allow_probe.txt")?
-        let mode_out = td.join("outer_mode.txt")?
+        let done_out = td.join("driver_done.txt")?
         let sentinel_path = td.join("inheritable_sentinel.lock")?
+        let self_exe = std.sys.Process.self_path()?
+        assert !self_exe.is_empty()
         let driver_path = td.join("win_job_driver.ps1")?
         let driver_src = """
 param(
+    [string]$$ExePath,
     [string]$$WorkDir,
     [string]$$DenyOut,
+    [string]$$NestedOut,
     [string]$$AllowOut,
-    [string]$$ModeOut,
-    [string]$$SentinelPath
+    [string]$$DoneOut,
+    [string]$$SentinelPath,
+    [int]$$RunAllow,
+    [string[]]$$OrigArgs
 )
 $$ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -209,7 +272,6 @@ public static class FpWinJobDriver {
     public const uint PROCESS_TERMINATE = 0x0001;
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     public const uint STILL_ACTIVE = 259;
-    public const uint ERROR_ACCESS_DENIED = 5;
     public const uint ERROR_SHARING_VIOLATION = 32;
     public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
 
@@ -348,22 +410,6 @@ public static class FpWinJobDriver {
         return job;
     }
 
-    public static bool OuterAllowsBreakaway() {
-        var si = new STARTUPINFOW();
-        si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
-        PROCESS_INFORMATION pi;
-        var cmd = new System.Text.StringBuilder("cmd.exe /c exit 0");
-        if (!CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, false, CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, IntPtr.Zero, null, ref si, out pi)) {
-            int err = Marshal.GetLastWin32Error();
-            if (err == ERROR_ACCESS_DENIED) return false;
-            throw new InvalidOperationException("Outer breakaway probe failed unexpectedly: " + err);
-        }
-        WaitForSingleObject(pi.hProcess, 10000);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return true;
-    }
-
     public static void RunDenyProbe(string exePath, string cmdLine, string workDir, string denyOut) {
         IntPtr hJob = CreateConfiguredJob(0);
         var si = new STARTUPINFOW();
@@ -402,6 +448,58 @@ public static class FpWinJobDriver {
             }
         } finally {
             CloseHandle(hJob);
+        }
+    }
+
+    public static void RunNestedPartialBreakawayProbe(string exePath, string cmdLine, string workDir, string nestedOut) {
+        // Outer restrictive job (LimitFlags == 0) + inner permissive job (BREAKAWAY_OK):
+        // CreateProcessW(..., CREATE_BREAKAWAY_FROM_JOB) succeeds out of inner job only while
+        // leaving grandchild in outer job; fp_sys_spawn_breakaway MUST detect IsProcessInJob(NULL),
+        // terminate the partially detached child, and return ERROR_ACCESS_DENIED (5).
+        IntPtr hOuter = CreateConfiguredJob(0);
+        IntPtr hInner = CreateConfiguredJob(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        var si = new STARTUPINFOW();
+        si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+        PROCESS_INFORMATION pi;
+        try {
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_MODE", "deny_job");
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_CWD", workDir);
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_OUT", nestedOut);
+            var cmdBuf = new System.Text.StringBuilder(cmdLine);
+            if (!CreateProcessW(exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero, false, CREATE_SUSPENDED | CREATE_NO_WINDOW, IntPtr.Zero, workDir, ref si, out pi)) {
+                throw new InvalidOperationException("CreateProcessW(nested) failed: " + Marshal.GetLastWin32Error());
+            }
+            try {
+                if (!AssignProcessToJobObject(hOuter, pi.hProcess)) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("AssignProcessToJobObject(outer) failed: " + err);
+                }
+                if (!AssignProcessToJobObject(hInner, pi.hProcess)) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("AssignProcessToJobObject(inner) failed: " + err);
+                }
+                if (ResumeThread(pi.hThread) == 0xFFFFFFFF) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("ResumeThread(nested) failed: " + err);
+                }
+                if (WaitForSingleObject(pi.hProcess, 30000) != 0) {
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("nested_job child timed out");
+                }
+                uint ec;
+                if (!GetExitCodeProcess(pi.hProcess, out ec) || ec != 0) {
+                    throw new InvalidOperationException("nested_job child exited with " + ec);
+                }
+            } finally {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        } finally {
+            CloseHandle(hInner);
+            CloseHandle(hOuter);
         }
     }
 
@@ -477,12 +575,12 @@ public static class FpWinJobDriver {
             if (!GetExitCodeProcess(hGrand, out grandEc) || grandEc != STILL_ACTIVE) {
                 throw new InvalidOperationException("detached grandchild not alive (exit=" + grandEc + ")");
             }
-            bool inAllowJob;
-            if (!IsProcessInJob(hGrand, hJob, out inAllowJob)) {
-                throw new InvalidOperationException("IsProcessInJob(grandchild) failed: " + Marshal.GetLastWin32Error());
+            bool inAnyJob;
+            if (!IsProcessInJob(hGrand, IntPtr.Zero, out inAnyJob)) {
+                throw new InvalidOperationException("IsProcessInJob(grandchild, NULL) failed: " + Marshal.GetLastWin32Error());
             }
-            if (inAllowJob) {
-                throw new InvalidOperationException("detached grandchild failed to break away from controlled permissive job");
+            if (inAnyJob) {
+                throw new InvalidOperationException("detached grandchild still belongs to a Windows Job Object");
             }
             var saNoInherit = new SECURITY_ATTRIBUTES();
             saNoInherit.nLength = (uint)Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
@@ -506,72 +604,74 @@ public static class FpWinJobDriver {
     }
 }
 '@
-$$me = Get-CimInstance Win32_Process -Filter "ProcessId=$$PID"
-$$parent = Get-CimInstance Win32_Process -Filter "ProcessId=$$($$me.ParentProcessId)"
-if (-not $$parent -or -not $$parent.ExecutablePath) { throw "Unable to locate parent Blood test executable" }
-$$exe = $$parent.ExecutablePath
-$$cmdLine = if ($$parent.CommandLine) { $$parent.CommandLine } else { '"' + $$exe + '"' }
-[FpWinJobDriver]::RunDenyProbe($$exe, $$cmdLine, $$WorkDir, $$DenyOut)
-if ([FpWinJobDriver]::OuterAllowsBreakaway()) {
-    [FpWinJobDriver]::RunAllowAndSentinelProbe($$exe, $$cmdLine, $$WorkDir, $$AllowOut, $$SentinelPath)
-    [System.IO.File]::WriteAllText("$$ModeOut.tmp", "ALLOWED")
-} else {
-    [System.IO.File]::WriteAllText("$$ModeOut.tmp", "OUTER_DENIED")
+function Quote-WinArg([string]$$a) {
+    if ([string]::IsNullOrEmpty($$a)) { return '""' }
+    if ($$a -notmatch '[\\s"]') { return $$a }
+    return '"' + ($$a -replace '(\\\\*)"', '$$1$$1\\"' -replace '(\\\\+)$$', '$$1$$1') + '"'
 }
-[System.IO.File]::Move("$$ModeOut.tmp", $$ModeOut)
+$$cmdParts = @((Quote-WinArg $$ExePath))
+if ($$OrigArgs) {
+    foreach ($$oa in $$OrigArgs) { $$cmdParts += (Quote-WinArg $$oa) }
+}
+$$cmdLine = [string]::Join(' ', $$cmdParts)
+[FpWinJobDriver]::RunDenyProbe($$ExePath, $$cmdLine, $$WorkDir, $$DenyOut)
+[FpWinJobDriver]::RunNestedPartialBreakawayProbe($$ExePath, $$cmdLine, $$WorkDir, $$NestedOut)
+if ($$RunAllow -ne 0) {
+    [FpWinJobDriver]::RunAllowAndSentinelProbe($$ExePath, $$cmdLine, $$WorkDir, $$AllowOut, $$SentinelPath)
+    [System.IO.File]::WriteAllText("$$DoneOut.tmp", "ALLOWED")
+} else {
+    [System.IO.File]::WriteAllText("$$DoneOut.tmp", "OUTER_DENIED")
+}
+[System.IO.File]::Move("$$DoneOut.tmp", $$DoneOut)
 """
         std.sys.write_text(driver_path, driver_src)?
-        let cmd = std.sys.command("powershell.exe")
-        cmd.args.push("-NoProfile")
-        cmd.args.push("-ExecutionPolicy")
-        cmd.args.push("Bypass")
-        cmd.args.push("-File")
-        cmd.args.push(driver_path)
-        cmd.args.push("-WorkDir")
-        cmd.args.push(sub_dir.clone())
-        cmd.args.push("-DenyOut")
-        cmd.args.push(deny_out.clone())
-        cmd.args.push("-AllowOut")
-        cmd.args.push(allow_out.clone())
-        cmd.args.push("-ModeOut")
-        cmd.args.push(mode_out.clone())
-        cmd.args.push("-SentinelPath")
-        cmd.args.push(sentinel_path)
-        let _ = std.sys.Process.run(cmd)?
-        assert (std.sys.Fs.read_text(deny_out)?).trim() == "DENIED:5"
-
-        let outer_mode = (std.sys.Fs.read_text(mode_out)?).trim()
-        let report_path = td.join("report.txt")?
-        let script_path = td.join("report.ps1")?
-        let script_src = "param([string]$$out, [string]$$a1, [string]$$a2)\n$$cwd = (Get-Location).Path\n$$tmp = \"$$out.tmp\"\n[System.IO.File]::WriteAllText($$tmp, \"$$cwd`n$$a1`n$$a2\")\n[System.IO.File]::Move($$tmp, $$out)\n"
-        std.sys.write_text(script_path, script_src)?
-
-        if outer_mode == "ALLOWED" {
+        let driver_args: Vec<str> = [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            driver_path,
+            "-ExePath",
+            self_exe,
+            "-WorkDir",
+            sub_dir.clone(),
+            "-DenyOut",
+            deny_out.clone(),
+            "-NestedOut",
+            nested_out.clone(),
+            "-AllowOut",
+            allow_out.clone(),
+            "-DoneOut",
+            done_out.clone(),
+            "-SentinelPath",
+            sentinel_path,
+            "-RunAllow",
+            if can_breakaway { "1" } else { "0" },
+        ]
+        let orig_args = std.os.args()
+        if orig_args.len() > 0 {
+            driver_args.push("-OrigArgs")
+            for i in 0..orig_args.len() {
+                driver_args.push(orig_args[i].clone())
+            }
+        }
+        if can_breakaway {
+            let drv_pid = spawn_breakaway("powershell.exe", driver_args, sub_dir.clone())?
+            assert drv_pid > 0
+            let done_mode = (wait_for_published_file(done_out, 600)?).trim()
+            assert done_mode == "ALLOWED"
             let allow_pid_txt = (std.sys.Fs.read_text(allow_out)?).trim()
             assert std.num.parse_u64(allow_pid_txt)? > 0
-            // Atomic report child: MUST succeed when outer Job allows breakaway.
-            let pid_rep = spawn_breakaway(
-                "powershell.exe",
-                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, report_path.clone(), "hello world", "quote\"arg"],
-                sub_dir,
-            )?
-            assert pid_rep > 0
-            let report = wait_for_published_file(report_path, 200)?
-            let lines = report.lines()
-            assert lines.len() == 3
-            assert lines[0].ends_with("work_cwd")
-            assert lines[1] == "hello world"
-            assert lines[2] == "quote\"arg"
         } else {
-            assert outer_mode == "OUTER_DENIED"
-            // Outer harness Job denies breakaway: spawn_breakaway MUST fail with ERROR_ACCESS_DENIED (5).
-            let denied_direct = try spawn_breakaway(
-                "powershell.exe",
-                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, report_path, "hello world", "quote\"arg"],
-                sub_dir,
-            )
-            assert denied_direct is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 5 })
+            let cmd = std.sys.command("powershell.exe")
+            for i in 0..driver_args.len() {
+                cmd.args.push(driver_args[i].clone())
+            }
+            let _ = std.sys.Process.run(cmd)?
+            assert (std.sys.Fs.read_text(done_out)?).trim() == "OUTER_DENIED"
         }
+        assert (std.sys.Fs.read_text(deny_out)?).trim() == "DENIED:5"
+        assert (std.sys.Fs.read_text(nested_out)?).trim() == "DENIED:5"
 
         // Oversized command line (> 32,766 UTF-16 units) rejected cleanly before CreateProcessW
         let huge_bytes = Vec.filled<u8>(33000, 97)
@@ -593,12 +693,20 @@ if ([FpWinJobDriver]::OuterAllowsBreakaway()) {
 test "live_spawn_breakaway_linux" {
     provide { RawSys, DetachedProcess.Live, std.sys.Host } {
         if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(mode) {
-            assert mode == "posix_fd_sentinel"
             let probe_cwd = std.sys.Env.var("FP_SYS_FFI_PROBE_CWD") ?? "."
             let report_path = std.sys.Env.var("FP_SYS_FFI_PROBE_REPORT") ?? ""
             let probe_out = std.sys.Env.var("FP_SYS_FFI_PROBE_OUT") ?? ""
             let high_fd = std.sys.Env.var("FP_SYS_FFI_PROBE_HIGH_FD") ?? ""
             assert !report_path.is_empty() && !probe_out.is_empty()
+            if mode == "sigchld_ign" {
+                let reap_cmd = "printf 'REAP_OK\\n' > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
+                let pid_reap = spawn_breakaway("/bin/sh", ["-c", reap_cmd, "_", report_path.clone()], probe_cwd)?
+                assert pid_reap > 0
+                assert (wait_for_published_file(report_path, 200)?).trim() == "REAP_OK"
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("REAP_OK"))?
+                return
+            }
+            assert mode == "posix_fd_sentinel"
             let sh_cmd = "extra=\"\"; for p in /proc/$$$$/fd/*; do [ -e \"$$p\" ] || continue; n=$${p##*/}; case \"$$n\" in 0|1|2) ;; *) extra=\"$${extra}$${n},\" ;; esac; done; fd9=CLOSED; if (true >&9) 2>/dev/null; then fd9=OPEN; fi; fdhi=CLOSED; if [ -n \"$$4\" ] && [ -e \"/proc/$$$$/fd/$$4\" ]; then fdhi=OPEN; fi; printf '%s\\n%s\\n%s\\nfd9=%s\\nfdhi=%s\\nextra=%s\\n' \"$$(pwd)\" \"$$2\" \"$$3\" \"$$fd9\" \"$$fdhi\" \"$$extra\" > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
             let pid_rep = spawn_breakaway(
                 "/bin/sh",
@@ -692,7 +800,7 @@ exec "$$exe" $${1+"$$@"}
         std.sys.write_text(driver_path, driver_src)?
         let cmd = std.sys.command("/bin/sh")
         cmd.args.push(driver_path)
-        cmd.args.push(self_exe)
+        cmd.args.push(self_exe.clone())
         cmd.args.push(sub_dir.clone())
         cmd.args.push(report_path)
         cmd.args.push(probe_out.clone())
@@ -703,6 +811,39 @@ exec "$$exe" $${1+"$$@"}
         }
         let _ = std.sys.Process.run(cmd)?
         assert (std.sys.Fs.read_text(probe_out)?).trim() == "OK"
+
+        // Competing / automatic child reaper (SIGCHLD=SIG_IGN -> waitpid ECHILD): MUST NOT
+        // report failure after valid grandchild PID + clean error-pipe EOF.
+        let reap_report = td.join("reap_report.txt")?
+        let reap_out = td.join("reap_ok.txt")?
+        let reap_driver = td.join("linux_reap_driver.sh")?
+        let reap_src = """
+#!/bin/sh
+set -eu
+exe="$$1"
+workdir="$$2"
+report="$$3"
+out="$$4"
+shift 4
+trap '' CHLD
+export FP_SYS_FFI_PROBE_MODE=sigchld_ign
+export FP_SYS_FFI_PROBE_CWD="$$workdir"
+export FP_SYS_FFI_PROBE_REPORT="$$report"
+export FP_SYS_FFI_PROBE_OUT="$$out"
+exec "$$exe" $${1+"$$@"}
+"""
+        std.sys.write_text(reap_driver, reap_src)?
+        let reap_cmd = std.sys.command("/bin/sh")
+        reap_cmd.args.push(reap_driver)
+        reap_cmd.args.push(self_exe)
+        reap_cmd.args.push(sub_dir.clone())
+        reap_cmd.args.push(reap_report)
+        reap_cmd.args.push(reap_out.clone())
+        for i in 0..orig_args.len() {
+            reap_cmd.args.push(orig_args[i].clone())
+        }
+        let _ = std.sys.Process.run(reap_cmd)?
+        assert (std.sys.Fs.read_text(reap_out)?).trim() == "REAP_OK"
 
         // Direct execve without implicit /bin/sh fallback: executable text lacking #! fails ENOEXEC (8).
         let no_shebang = td.join("no_shebang_script")?
@@ -734,11 +875,19 @@ exec "$$exe" $${1+"$$@"}
 test "live_spawn_breakaway_macos" {
     provide { RawSys, DetachedProcess.Live, std.sys.Host } {
         if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(mode) {
-            assert mode == "posix_fd_sentinel"
             let probe_cwd = std.sys.Env.var("FP_SYS_FFI_PROBE_CWD") ?? "."
             let report_path = std.sys.Env.var("FP_SYS_FFI_PROBE_REPORT") ?? ""
             let probe_out = std.sys.Env.var("FP_SYS_FFI_PROBE_OUT") ?? ""
             assert !report_path.is_empty() && !probe_out.is_empty()
+            if mode == "sigchld_ign" {
+                let reap_cmd = "printf 'REAP_OK\\n' > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
+                let pid_reap = spawn_breakaway("/bin/sh", ["-c", reap_cmd, "_", report_path.clone()], probe_cwd)?
+                assert pid_reap > 0
+                assert (wait_for_published_file(report_path, 200)?).trim() == "REAP_OK"
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("REAP_OK"))?
+                return
+            }
+            assert mode == "posix_fd_sentinel"
             let sh_cmd = "extra=\"\"; for p in /dev/fd/*; do n=$${p##*/}; case \"$$n\" in 0|1|2) ;; *[!0-9]*|'') ;; *) if (true >&\"$$n\") 2>/dev/null; then extra=\"$${extra}$${n},\"; fi ;; esac; done; fd9=CLOSED; if (true >&9) 2>/dev/null; then fd9=OPEN; fi; printf '%s\\n%s\\n%s\\nfd9=%s\\nextra=%s\\n' \"$$(pwd)\" \"$$2\" \"$$3\" \"$$fd9\" \"$$extra\" > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
             let pid_rep = spawn_breakaway(
                 "/bin/sh",
@@ -789,7 +938,7 @@ exec "$$exe" $${1+"$$@"}
         std.sys.write_text(driver_path, driver_src)?
         let cmd = std.sys.command("/bin/sh")
         cmd.args.push(driver_path)
-        cmd.args.push(self_exe)
+        cmd.args.push(self_exe.clone())
         cmd.args.push(sub_dir.clone())
         cmd.args.push(report_path)
         cmd.args.push(probe_out.clone())
@@ -800,6 +949,39 @@ exec "$$exe" $${1+"$$@"}
         }
         let _ = std.sys.Process.run(cmd)?
         assert (std.sys.Fs.read_text(probe_out)?).trim() == "OK"
+
+        // Competing / automatic child reaper (SIGCHLD=SIG_IGN -> waitpid ECHILD): MUST NOT
+        // report failure after valid grandchild PID + clean error-pipe EOF.
+        let reap_report = td.join("reap_report.txt")?
+        let reap_out = td.join("reap_ok.txt")?
+        let reap_driver = td.join("macos_reap_driver.sh")?
+        let reap_src = """
+#!/bin/sh
+set -eu
+exe="$$1"
+workdir="$$2"
+report="$$3"
+out="$$4"
+shift 4
+trap '' CHLD
+export FP_SYS_FFI_PROBE_MODE=sigchld_ign
+export FP_SYS_FFI_PROBE_CWD="$$workdir"
+export FP_SYS_FFI_PROBE_REPORT="$$report"
+export FP_SYS_FFI_PROBE_OUT="$$out"
+exec "$$exe" $${1+"$$@"}
+"""
+        std.sys.write_text(reap_driver, reap_src)?
+        let reap_cmd = std.sys.command("/bin/sh")
+        reap_cmd.args.push(reap_driver)
+        reap_cmd.args.push(self_exe)
+        reap_cmd.args.push(sub_dir.clone())
+        reap_cmd.args.push(reap_report)
+        reap_cmd.args.push(reap_out.clone())
+        for i in 0..orig_args.len() {
+            reap_cmd.args.push(orig_args[i].clone())
+        }
+        let _ = std.sys.Process.run(reap_cmd)?
+        assert (std.sys.Fs.read_text(reap_out)?).trim() == "REAP_OK"
 
         // Direct execve without implicit /bin/sh fallback: executable text lacking #! fails ENOEXEC (8).
         let no_shebang = td.join("no_shebang_script")?

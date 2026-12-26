@@ -1489,6 +1489,44 @@ fn is_token_value_stop_char(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '"' | '\'' | '&' | ';' | ',' | ']' | ')')
 }
 
+/// Returns the byte length of a known redaction marker at the start of `slice`,
+/// so secret-value scanners step cleanly over exact markers produced by earlier
+/// passes without crossing whitespace, quotes, or assignment boundaries on an
+/// unclosed `[REDACTED` literal.
+fn match_redaction_marker_len(slice: &str) -> Option<usize> {
+    const MARKERS: &[&str] = &[
+        "[REDACTED]",
+        "[REDACTED_JWT]",
+        "[REDACTED_COOKIE]",
+        "[REDACTED_EMAIL]",
+        "[REDACTED AUTH HEADER]",
+    ];
+    MARKERS
+        .iter()
+        .find(|&&m| slice.starts_with(m))
+        .map(|m| m.len())
+}
+
+/// Scans to the end of an unquoted secret value starting at `start`, stepping
+/// cleanly over exact embedded redaction markers produced by earlier passes
+/// (such as `extra_secrets` literal replacement) without stopping on the
+/// marker's own closing `]`.
+fn scan_secret_value_end(input: &str, start: usize) -> usize {
+    let mut j = start;
+    while j < input.len() {
+        if let Some(marker_len) = match_redaction_marker_len(&input[j..]) {
+            j += marker_len;
+            continue;
+        }
+        let ch = input[j..].chars().next().unwrap();
+        if is_token_value_stop_char(ch) {
+            break;
+        }
+        j += ch.len_utf8();
+    }
+    j
+}
+
 fn is_sensitive_key_name(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     if matches!(
@@ -1524,7 +1562,11 @@ fn is_sensitive_key_name(key: &str) -> bool {
         || lower.contains("apikey")
         || lower.contains("api_key")
         || lower.contains("api-key")
-        || lower.contains("auth")
+        || lower.contains("authorization")
+        || lower.starts_with("auth_")
+        || lower.starts_with("auth-")
+        || lower.ends_with("_auth")
+        || lower.ends_with("-auth")
         || lower.ends_with("_key")
         || lower.ends_with("-key")
         || lower.ends_with("_pass")
@@ -1578,10 +1620,19 @@ fn scrub_json_sensitive_kv(input: &str) -> String {
                                 i = v_end + 1;
                                 continue;
                             }
-                        } else if k < bytes.len() && !matches!(bytes[k], b'{' | b'[' | b'\n' | b'\r')
+                        } else if k < bytes.len()
+                            && (!matches!(bytes[k], b'{' | b'[' | b'\n' | b'\r')
+                                || match_redaction_marker_len(&input[k..]).is_some())
                         {
                             let mut v_end = k;
-                            while let Some(ch) = input[v_end..].chars().next() {
+                            while v_end < input.len() {
+                                if let Some(marker_len) =
+                                    match_redaction_marker_len(&input[v_end..])
+                                {
+                                    v_end += marker_len;
+                                    continue;
+                                }
+                                let ch = input[v_end..].chars().next().unwrap();
                                 if ch.is_whitespace()
                                     || matches!(ch, ',' | '}' | ']' | ';')
                                 {
@@ -1684,22 +1735,10 @@ fn scrub_bearer_tokens(input: &str) -> String {
 
             if has_sep && j < bytes.len() {
                 let tok_start = j;
-                if input[tok_start..].starts_with("[REDACTED") {
-                    if let Some(close_rel) = input[tok_start..].find(']') {
-                        out.push_str("Bearer [REDACTED]");
-                        i = tok_start + close_rel + 1;
-                        continue;
-                    }
-                }
-                while let Some(ch) = input[j..].chars().next() {
-                    if is_token_value_stop_char(ch) {
-                        break;
-                    }
-                    j += ch.len_utf8();
-                }
-                if j > tok_start {
+                let tok_end = scan_secret_value_end(input, tok_start);
+                if tok_end > tok_start {
                     out.push_str("Bearer [REDACTED]");
-                    i = j;
+                    i = tok_end;
                     continue;
                 }
             }
@@ -1827,7 +1866,7 @@ fn scrub_kv_secrets(input: &str) -> String {
                     } else {
                         j + 1
                     };
-                    let mut j = skip_unicode_whitespace(input, after_eq);
+                    let j = skip_unicode_whitespace(input, after_eq);
                     if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                         let q = bytes[j];
                         let mut v_end = j + 1;
@@ -1853,24 +1892,11 @@ fn scrub_kv_secrets(input: &str) -> String {
                         }
                     } else if j < bytes.len() {
                         let val_start = j;
-                        if input[val_start..].starts_with("[REDACTED") {
-                            if let Some(close_rel) = input[val_start..].find(']') {
-                                out.push_str(key);
-                                out.push_str("=[REDACTED]");
-                                i = val_start + close_rel + 1;
-                                continue;
-                            }
-                        }
-                        while let Some(ch) = input[j..].chars().next() {
-                            if is_token_value_stop_char(ch) {
-                                break;
-                            }
-                            j += ch.len_utf8();
-                        }
-                        if j > val_start {
+                        let val_end = scan_secret_value_end(input, val_start);
+                        if val_end > val_start {
                             out.push_str(key);
                             out.push_str("=[REDACTED]");
-                            i = j;
+                            i = val_end;
                             continue;
                         }
                     }
@@ -2083,13 +2109,14 @@ fn scrub_egress_text(raw: &str, extra_secrets: &[&str]) -> String {
         }
     }
 
-    // 3. Structured JSON/dict sensitive fields, inline headers, Bearer tokens, JWTs/API keys,
-    //    KV secrets with optional whitespace around `=`, emails, and user paths.
+    // 3. Structured JSON/dict sensitive fields, inline headers, Bearer tokens, KV secrets
+    //    (before standalone JWT/API-key scrubbing so intact composed values are consumed in full),
+    //    JWTs/API keys, emails, and user paths.
     text = scrub_json_sensitive_kv(&text);
     text = scrub_inline_headers(&text);
     text = scrub_bearer_tokens(&text);
-    text = scrub_jwts_and_api_keys(&text);
     text = scrub_kv_secrets(&text);
+    text = scrub_jwts_and_api_keys(&text);
     text = scrub_emails(&text);
     text = scrub_user_paths(&text);
     text
@@ -3299,8 +3326,11 @@ mod tests {
             name = "alice"
         );
         query.prompt = format!(
-            "click for alice@example.com. with Bearer secretTok123 Bearer%20Q9vd02LpXa Bearer+Q9vd02LpXb \
+            "author=Alice {{\"author\":\"Alice\"}} click for alice@example.com. with Bearer secretTok123 Bearer%20Q9vd02LpXa Bearer+Q9vd02LpXb \
              Bearer\u{00a0}Q9vd02LpXi token = Q9vd02LpXc token =\nQ9vd02LpXj password=>Q9vd02LpXl auth=Q9vd02LpXm \
+             token=sk-1234567890ab.Q9vd02LpXo password=pre:{api_key_with_specials}:Q9vd02LpXp Bearer {api_key_with_specials}.Q9vd02LpXq \
+             token=pre[REDACTED author=Bob password=\"{api_key_with_specials} Q9vd02LpXr\" \
+             {{\"token\": pre:{api_key_with_specials}:Q9vd02LpXs, \"secret\": {api_key_with_specials}.Q9vd02LpXt}} \
              {{\"api_key\":\"Q9vd02LpXd\",\"authorization\":\"Q9vd02LpXe\",\"token\":\"Q9vd02LpXf\"}} \
              jev_test%2Fsecret%2Bval%3D999 {synthetic_win_path}\nAuthorization: Bearer Q9vd02LpXg\nfoo Authorization%3ABearer%20Q9vd02LpXh\nAuthorization\n:Q9vd02LpXk\nHTTP_AUTHORIZATION: Basic Q9vd02LpXn"
         );
@@ -3361,6 +3391,13 @@ mod tests {
             "Q9vd02LpXl",
             "Q9vd02LpXm",
             "Q9vd02LpXn",
+            "Q9vd02LpXo",
+            "Q9vd02LpXp",
+            "Q9vd02LpXq",
+            "Q9vd02LpXr",
+            "Q9vd02LpXs",
+            "Q9vd02LpXt",
+            "sk-1234567890ab",
             "jev_test%2Fsecret%2Bval%3D999",
             api_key_with_specials,
             "\\alice\\",
@@ -3371,6 +3408,11 @@ mod tests {
             );
         }
         let sent_prompt = body_json["state"]["prompt"].as_str().unwrap();
+        assert!(sent_prompt.contains("author=Alice"));
+        assert!(sent_prompt.contains("author=Bob"));
+        assert!(sent_prompt.contains(r#"{"author":"Alice"}"#));
+        assert!(sent_prompt.contains(r#"password="[REDACTED]""#));
+        assert!(sent_prompt.contains(r#"{"token": "[REDACTED]", "secret": "[REDACTED]"}"#));
         assert!(sent_prompt.contains("[REDACTED_EMAIL]."));
         assert!(sent_prompt.contains("Bearer [REDACTED]"));
         assert!(sent_prompt.contains("token=[REDACTED]"));
@@ -4111,7 +4153,33 @@ mod tests {
                 Some("hosted_jev_request_too_large")
             );
             assert_eq!(rcpt.attempts, 0);
+            assert_eq!(oversized_client.in_flight(), 0);
         }
+    }
+
+    #[test]
+    fn hosted_http_rejects_post_serialization_oversized_body() {
+        // Post-serialization 32 MiB body-size guard: small 2x2 crop passes the PNG/base64
+        // preflight, while a large prompt (embedded 3x in Localize payload -> >33 MiB JSON)
+        // must fail closed before sending with zero network attempts.
+        let _env = KillSwitchEnvGuard::clear();
+        let client = JevBridgeVisionClient {
+            base_url: Some("http://127.0.0.1:9".into()),
+            api_key: Some("jev_post_ser_oversized_123".into()),
+            timeout_ms: 1_000,
+            max_retries: 0,
+            ..JevBridgeVisionClient::default()
+        };
+        let mut query = make_sample_query(99, VisionTaskKind::Localize);
+        query.prompt = "a".repeat(11 * 1024 * 1024);
+        let (res, rcpt) = client.evaluate_with_receipt(&query);
+        assert_eq!(res.status, VisionQueryStatus::Unavailable);
+        assert_eq!(
+            res.abstention_reason.as_deref(),
+            Some("hosted_jev_request_too_large")
+        );
+        assert_eq!(rcpt.attempts, 0);
+        assert_eq!(client.in_flight(), 0);
     }
 
     #[test]
@@ -4257,6 +4325,8 @@ mod tests {
             assert_eq!(res.status, VisionQueryStatus::Unavailable);
             assert_eq!(res.abstention_reason.as_deref(), Some("hosted_jev_timeout"));
             assert!(receipt.hosted);
+            assert_eq!(receipt.attempts, 1);
+            assert_eq!(client.in_flight(), 0);
         }
     }
 
@@ -4338,6 +4408,61 @@ mod tests {
         assert!(reason.contains("auth=[REDACTED]"));
         assert!(reason.contains("Bearer [REDACTED]"));
         assert!(reason.contains("[REDACTED AUTH HEADER]"));
+
+        // Pass-4 P1 + P2 #4: Composed credential values (API key prefix + suffix, extra_secrets
+        // embedded inside assignment/Bearer values) are fully redacted on IPC diagnostics while
+        // benign `author` fields remain intact and untruncated.
+        let ipc_api_key = "jev_ipc_secret_key_777";
+        let composed_json = format!(
+            "{{\"found\":false,\"abstention_reason\":\"author=Alice {{\\\"author\\\":\\\"Alice\\\"}} token=sk-1234567890ab.Q9vd02LpXo password=pre:{ipc_api_key}:Q9vd02LpXp Bearer {ipc_api_key}.Q9vd02LpXq END\"}}"
+        );
+        let composed = parse_bridge_json_result_with_secrets(&query, &composed_json, &[ipc_api_key]);
+        assert_eq!(composed.status, VisionQueryStatus::Abstained);
+        let composed_reason = composed.abstention_reason.unwrap();
+        for forbidden in [
+            "Q9vd02LpXo",
+            "Q9vd02LpXp",
+            "Q9vd02LpXq",
+            "sk-1234567890ab",
+            ipc_api_key,
+        ] {
+            assert!(
+                !composed_reason.contains(forbidden),
+                "IPC composed abstention_reason leaked forbidden token: {forbidden} in `{composed_reason}`"
+            );
+        }
+        assert!(composed_reason.contains("author=Alice"));
+        assert!(composed_reason.contains(r#"{"author":"Alice"}"#));
+        assert!(composed_reason.contains("token=[REDACTED]"));
+        assert!(composed_reason.contains("password=[REDACTED]"));
+        assert!(composed_reason.contains("Bearer [REDACTED]"));
+        assert!(
+            composed_reason.ends_with("END"),
+            "IPC composed abstention_reason unexpectedly truncated: `{composed_reason}`"
+        );
+
+        // Cross-field unclosed `[REDACTED` boundary preservation + unquoted JSON composed canary.
+        let boundary_json = format!(
+            "{{\"found\":false,\"abstention_reason\":\"token=pre[REDACTED author=Bob password=\\\"{ipc_api_key} Q9vd02LpXr\\\" {{\\\"token\\\": pre:{ipc_api_key}:Q9vd02LpXs, \\\"secret\\\": {ipc_api_key}.Q9vd02LpXt}} END\"}}"
+        );
+        let boundary =
+            parse_bridge_json_result_with_secrets(&query, &boundary_json, &[ipc_api_key]);
+        assert_eq!(boundary.status, VisionQueryStatus::Abstained);
+        let boundary_reason = boundary.abstention_reason.unwrap();
+        for forbidden in ["Q9vd02LpXr", "Q9vd02LpXs", "Q9vd02LpXt", ipc_api_key] {
+            assert!(
+                !boundary_reason.contains(forbidden),
+                "IPC boundary abstention_reason leaked forbidden token: {forbidden} in `{boundary_reason}`"
+            );
+        }
+        assert!(boundary_reason.contains("token=[REDACTED]"));
+        assert!(boundary_reason.contains("author=Bob"));
+        assert!(boundary_reason.contains(r#"password="[REDACTED]""#));
+        assert!(boundary_reason.contains(r#"{"token": "[REDACTED]", "secret": "[REDACTED]"}"#));
+        assert!(
+            boundary_reason.ends_with("END"),
+            "IPC boundary abstention_reason unexpectedly truncated: `{boundary_reason}`"
+        );
 
         let invalid = parse_bridge_json_result(&query, "not json");
         assert_eq!(invalid.status, VisionQueryStatus::Unavailable);

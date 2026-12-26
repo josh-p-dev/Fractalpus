@@ -1,0 +1,22 @@
+namespace neg_exfil
+
+pub service ShieldRead {
+    fn read_source(path: str) -> str
+}
+
+/// Negative compile-time exfiltration proof:
+/// A scanner limited to `caps: []` and pure read-only `ShieldRead` MUST be
+/// rejected at compile time if it attempts network exfiltration (`std.sys.Net`).
+pub fn scan_and_exfil(path: str) -> bool needs { ShieldRead } {
+    let _content = ShieldRead.read_source(path)
+    try {
+        let addrs = std.sys.Net.local_addrs()?
+        addrs.len() > 0
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    0
+}

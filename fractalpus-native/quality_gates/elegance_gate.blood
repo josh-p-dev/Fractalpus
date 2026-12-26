@@ -1,0 +1,580 @@
+namespace fractalpus_quality_gates
+
+@derive(Eq, Show)
+pub struct EleganceIssue {
+    pub code: str,
+    pub severity: str,
+    pub file_path: str,
+    pub line: u64,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct EleganceReport {
+    pub passed: bool,
+    pub score: u64,
+    pub loc: u64,
+    pub max_fn_loc: u64,
+    pub duplicate_blocks: u64,
+    pub god_file: bool,
+    pub issues: Vec<EleganceIssue>,
+}
+
+priv fn make_issue(
+    code: str,
+    severity: str,
+    file_path: str,
+    line: u64,
+    detail: str,
+) -> EleganceIssue {
+    EleganceIssue {
+        code: code.clone(),
+        severity: severity.clone(),
+        file_path: file_path.clone(),
+        line: line,
+        detail: detail.clone(),
+    }
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn normalize_ws(s: str) -> str {
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_space = false
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = trimmed.byte(i)
+        if is_ascii_space(b) {
+            if !in_space {
+                out.push_byte(32)
+                in_space = true
+            }
+        } else {
+            out.push_byte(b)
+            in_space = false
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? trimmed.clone()
+}
+
+priv fn is_blank_or_comment(trimmed: str) -> bool {
+    trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("//")
+}
+
+priv fn leading_spaces(raw: str) -> u64 {
+    let n = raw.len()
+    let count: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = raw.byte(i)
+        if b == 32 {
+            count += 1
+        } else if b == 9 {
+            count += 4
+        } else {
+            break
+        }
+        continue(i + 1)
+    }
+    count
+}
+
+/// Derives a non-cryptographic SipKey purely to seed `std.SecureMap` under `caps: []`.
+@overflow(wrap)
+priv fn make_sip_key(seed_text: str) -> std.crypto.SipKey {
+    let n = seed_text.len()
+    let h1: u64 = 0x517cc1b727220a95 ^ n
+    let h2: u64 = 0x9e3779b97f4a7c15 ^ (n * 0xbf58476d1ce4e5b9)
+    let step: u64 = if n > 64 { n / 64 } else { 1 }
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = seed_text.byte(i).to_u64()
+        h1 = (h1 ^ b) * 0x100000001b3
+        h2 = (h2 ^ (b + i)) * 0x9e3779b185ebca87
+        continue(i + step)
+    }
+    let key: [u8; 16] = [
+        (h1 & 0xff).to_u8(),
+        ((h1 >> 8) & 0xff).to_u8(),
+        ((h1 >> 16) & 0xff).to_u8(),
+        ((h1 >> 24) & 0xff).to_u8(),
+        ((h1 >> 32) & 0xff).to_u8(),
+        ((h1 >> 40) & 0xff).to_u8(),
+        ((h1 >> 48) & 0xff).to_u8(),
+        ((h1 >> 56) & 0xff).to_u8(),
+        (h2 & 0xff).to_u8(),
+        ((h2 >> 8) & 0xff).to_u8(),
+        ((h2 >> 16) & 0xff).to_u8(),
+        ((h2 >> 24) & 0xff).to_u8(),
+        ((h2 >> 32) & 0xff).to_u8(),
+        ((h2 >> 40) & 0xff).to_u8(),
+        ((h2 >> 48) & 0xff).to_u8(),
+        ((h2 >> 56) & 0xff).to_u8(),
+    ]
+    std.crypto.SipKey.from_bytes(key)
+}
+
+priv fn is_fn_start(trimmed: str) -> bool {
+    trimmed.starts_with("def ")
+        || trimmed.starts_with("async def ")
+        || trimmed.starts_with("fn ")
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("priv fn ")
+        || trimmed.starts_with("function ")
+}
+
+priv fn is_brace_fn(trimmed: str) -> bool {
+    trimmed.starts_with("fn ")
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("priv fn ")
+        || trimmed.starts_with("function ")
+}
+
+@derive(Copy)
+priv struct BraceCounts {
+    opens: u64,
+    closes: u64,
+}
+
+priv fn count_braces_outside_quotes(s: str) -> BraceCounts {
+    let n = s.len()
+    let opens: u64 = 0
+    let closes: u64 = 0
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if escaped {
+            escaped = false
+            continue(i + 1)
+        }
+        if (in_double || in_single) && b == 92 {
+            escaped = true
+            continue(i + 1)
+        }
+        if !in_single && b == 34 {
+            in_double = !in_double
+        } else if !in_double && b == 39 {
+            in_single = !in_single
+        } else if !in_double && !in_single {
+            if b == 47 && i + 1 < n && s.byte(i + 1) == 47 {
+                break
+            }
+            if b == 35 {
+                break
+            }
+            if b == 123 {
+                opens += 1
+            } else if b == 125 {
+                closes += 1
+            }
+        }
+        continue(i + 1)
+    }
+    BraceCounts { opens: opens, closes: closes }
+}
+
+priv fn record_function_length(
+    file_path: str,
+    start_line: u64,
+    fn_len: u64,
+    mut max_fn_loc: u64,
+    mut issues: Vec<EleganceIssue>,
+) -> u64 {
+    let next_max = if fn_len > max_fn_loc { fn_len } else { max_fn_loc }
+    if fn_len > 90 {
+        issues.push(make_issue(
+            "function_too_long",
+            "p1",
+            file_path,
+            start_line,
+            "Function starting at line $start_line is $fn_len lines (limit: 90).",
+        ))
+    } else if fn_len > 60 {
+        issues.push(make_issue(
+            "function_too_long",
+            "p2",
+            file_path,
+            start_line,
+            "Function starting at line $start_line is $fn_len lines (limit: 60).",
+        ))
+    }
+    next_max
+}
+
+priv fn has_central_registry_smell(trimmed: str) -> bool {
+    trimmed.contains("COMMAND_REGISTRY")
+        || trimmed.contains("SKILL_REGISTRY")
+        || trimmed.contains("HANDLER_REGISTRY")
+        || trimmed.contains("TOOL_REGISTRY")
+        || trimmed.contains("_HANDLERS = {")
+        || trimmed.contains("_HANDLERS={")
+        || trimmed.contains("COMMANDS = {")
+        || trimmed.contains("COMMANDS={")
+}
+
+priv fn build_window_key(texts: Vec<str>, start: u64, win_size: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    loop (j: u64 = 0) {
+        if j >= win_size {
+            break
+        }
+        if j > 0 {
+            out.push_byte(10)
+        }
+        out.push_str(texts[start + j])
+        continue(j + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn detect_duplicate_blocks(
+    file_path: str,
+    seed_text: str,
+    norm_lines: Vec<u64>,
+    norm_texts: Vec<str>,
+    mut issues: Vec<EleganceIssue>,
+) -> u64 {
+    let win_size: u64 = 4
+    let count = norm_texts.len()
+    if count < win_size * 2 {
+        return 0
+    }
+    let seen: std.SecureMap<str, u64> = std.SecureMap.with_key(make_sip_key(seed_text))
+    let reported: std.SecureMap<str, bool> = std.SecureMap.with_key(make_sip_key(file_path))
+    let dup_count: u64 = 0
+    let limit = count - win_size + 1
+    loop (i: u64 = 0) {
+        if i >= limit {
+            break
+        }
+        let key = build_window_key(norm_texts, i, win_size)
+        let prev = seen.get_cloned_str(key)
+        if prev is .Some(first_i) {
+            if i >= first_i + win_size && !reported.contains_str(key) {
+                dup_count += 1
+                let first_line = norm_lines[first_i]
+                let dup_line = norm_lines[i]
+                issues.push(make_issue(
+                    "duplicate_block",
+                    "p2",
+                    file_path,
+                    dup_line,
+                    "Duplicate block of 4+ lines (matches lines starting at $first_line).",
+                ))
+                reported.insert(move key, true)
+            }
+        } else {
+            seen.insert(move key, i)
+        }
+        continue(i + 1)
+    }
+    dup_count
+}
+
+priv fn compute_score(issues: Vec<EleganceIssue>) -> (u64, u64) {
+    let p1: u64 = 0
+    let p2: u64 = 0
+    for issue in issues {
+        if issue.severity == "p1" {
+            p1 += 1
+        } else if issue.severity == "p2" {
+            p2 += 1
+        }
+    }
+    let penalty = (p1 * 15) + (p2 * 5)
+    let score = if penalty >= 100 { 0 } else { 100 - penalty }
+    (p1, score)
+}
+
+pub fn score_elegance(file_path: str, content: str) -> EleganceReport {
+    let lines = content.lines()
+    let total_lines = lines.len()
+    let loc: u64 = 0
+    let max_fn_loc: u64 = 0
+    let god_file = false
+    let issues: Vec<EleganceIssue> = []
+    let norm_lines: Vec<u64> = []
+    let norm_texts: Vec<str> = []
+
+    let brace_depth: i64 = 0
+    let in_fn = false
+    let fn_is_brace = false
+    let fn_start_line: u64 = 0
+    let fn_start_indent: u64 = 0
+    let fn_start_depth: i64 = 0
+    let fn_saw_open_brace = false
+    let fn_last_nonblank_line: u64 = 0
+
+    loop (i: u64 = 0) {
+        if i >= total_lines {
+            break
+        }
+        let raw = lines[i]
+        let line_num = i + 1
+        let trimmed = raw.trim()
+        let bc = count_braces_outside_quotes(trimmed)
+        let depth_before = brace_depth
+        brace_depth = brace_depth + bc.opens.to_i64() - bc.closes.to_i64()
+
+        let non_code = is_blank_or_comment(trimmed)
+        if !non_code {
+            loc += 1
+            norm_lines.push(line_num)
+            norm_texts.push(normalize_ws(trimmed))
+            if has_central_registry_smell(trimmed) {
+                issues.push(make_issue(
+                    "central_registry_smell",
+                    "p2",
+                    file_path,
+                    line_num,
+                    "Central registry table detected; prefer drop-in cell discovery.",
+                ))
+            }
+        }
+
+        if in_fn {
+            if fn_is_brace {
+                if bc.opens > 0 {
+                    fn_saw_open_brace = true
+                }
+                if fn_saw_open_brace && brace_depth <= fn_start_depth {
+                    let fn_len = line_num - fn_start_line + 1
+                    max_fn_loc = record_function_length(file_path, fn_start_line, fn_len, mut max_fn_loc, mut issues)
+                    in_fn = false
+                    continue(i + 1)
+                }
+                if !fn_saw_open_brace && !non_code && trimmed.ends_with(";") {
+                    in_fn = false
+                }
+            } else {
+                if !non_code {
+                    let indent = leading_spaces(raw)
+                    if indent <= fn_start_indent {
+                        let end_line = if fn_last_nonblank_line >= fn_start_line {
+                            fn_last_nonblank_line
+                        } else {
+                            fn_start_line
+                        }
+                        let fn_len = end_line - fn_start_line + 1
+                        max_fn_loc = record_function_length(file_path, fn_start_line, fn_len, mut max_fn_loc, mut issues)
+                        in_fn = false
+                    } else {
+                        fn_last_nonblank_line = line_num
+                    }
+                }
+            }
+        }
+
+        if !in_fn && !non_code && is_fn_start(trimmed) {
+            let brace_fn = is_brace_fn(trimmed)
+            if brace_fn && bc.opens > 0 && brace_depth <= depth_before {
+                max_fn_loc = record_function_length(file_path, line_num, 1, mut max_fn_loc, mut issues)
+            } else {
+                in_fn = true
+                fn_is_brace = brace_fn
+                fn_start_line = line_num
+                fn_start_indent = leading_spaces(raw)
+                fn_start_depth = depth_before
+                fn_saw_open_brace = bc.opens > 0
+                fn_last_nonblank_line = line_num
+            }
+        }
+
+        continue(i + 1)
+    }
+
+    if in_fn {
+        let end_line = if fn_is_brace {
+            total_lines
+        } else if fn_last_nonblank_line >= fn_start_line {
+            fn_last_nonblank_line
+        } else {
+            fn_start_line
+        }
+        let fn_len = end_line - fn_start_line + 1
+        max_fn_loc = record_function_length(file_path, fn_start_line, fn_len, mut max_fn_loc, mut issues)
+    }
+
+    if loc > 1500 {
+        god_file = true
+        issues.push(make_issue(
+            "god_file",
+            "p1",
+            file_path,
+            1,
+            "File has $loc LOC (exceeds god-file threshold of 1500).",
+        ))
+    } else if loc > 800 {
+        issues.push(make_issue(
+            "large_file",
+            "p2",
+            file_path,
+            1,
+            "File has $loc LOC (exceeds warning threshold of 800).",
+        ))
+    }
+
+    let duplicate_blocks = detect_duplicate_blocks(file_path, content, norm_lines, norm_texts, mut issues)
+    let (p1_count, score) = compute_score(issues)
+    let passed = p1_count == 0 && !god_file
+
+    EleganceReport {
+        passed: passed,
+        score: score,
+        loc: loc,
+        max_fn_loc: max_fn_loc,
+        duplicate_blocks: duplicate_blocks,
+        god_file: god_file,
+        issues: issues,
+    }
+}
+
+priv fn push_json_str_field(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    std.json.push_str(mut out, val)
+}
+
+priv fn push_json_u64_field(mut out: std.bytes.Bytes, first: bool, key: str, val: u64) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    out.push_u64(val)
+}
+
+priv fn push_json_bool_field(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    out.push_str(if val { "true" } else { "false" })
+}
+
+pub fn encode_elegance_report_json(report: EleganceReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    push_json_bool_field(mut out, true, "passed", report.passed)
+    push_json_u64_field(mut out, false, "score", report.score)
+    push_json_u64_field(mut out, false, "loc", report.loc)
+    push_json_u64_field(mut out, false, "max_fn_loc", report.max_fn_loc)
+    push_json_u64_field(mut out, false, "duplicate_blocks", report.duplicate_blocks)
+    push_json_bool_field(mut out, false, "god_file", report.god_file)
+    out.push_str(",\"issues\":[")
+    let n = report.issues.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        let issue = report.issues[i]
+        out.push_byte(123)
+        push_json_str_field(mut out, true, "code", issue.code)
+        push_json_str_field(mut out, false, "severity", issue.severity)
+        push_json_str_field(mut out, false, "file_path", issue.file_path)
+        push_json_u64_field(mut out, false, "line", issue.line)
+        push_json_str_field(mut out, false, "detail", issue.detail)
+        out.push_byte(125)
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"passed\":false,\"score\":0}"
+}
+
+priv fn secure_map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    let v_opt = m.get_view_str(key)
+    let .Some(v) = v_opt else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn invalid_json_report(detail: str) -> EleganceReport {
+    EleganceReport {
+        passed: false,
+        score: 0,
+        loc: 0,
+        max_fn_loc: 0,
+        duplicate_blocks: 0,
+        god_file: false,
+        issues: [make_issue("invalid_json", "p1", "<payload>", 1, detail)],
+    }
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+pub fn score_elegance_json_payload(raw_json: str) -> str {
+    let no_bom = strip_utf8_bom(raw_json)
+    let cleaned = no_bom.trim()
+    let decoded = try {
+        std.json.decode<std.json.Value>(cleaned)?
+    } catch {
+        std.json.Bad { .. } => {
+            return encode_elegance_report_json(invalid_json_report("Invalid JSON payload."))
+        }
+    }
+
+    let root: std.SecureMap<str, std.json.Value> = std.SecureMap.with_key(make_sip_key(cleaned))
+    match decoded {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0) {
+                if i >= n {
+                    break
+                }
+                root.insert(keys[i].clone(), values[i].clone())
+                continue(i + 1)
+            }
+        }
+        _ => {
+            return encode_elegance_report_json(invalid_json_report("JSON payload must be an object."))
+        }
+    }
+
+    let fp1 = secure_map_get_str(root, "file_path")
+    let fp2 = secure_map_get_str(root, "path")
+    let file_path = if !fp1.is_empty() {
+        fp1
+    } else if !fp2.is_empty() {
+        fp2
+    } else {
+        "<memory>"
+    }
+
+    let c1 = secure_map_get_str(root, "content")
+    let c2 = secure_map_get_str(root, "source")
+    let content = if !c1.is_empty() { c1 } else { c2 }
+
+    let report = score_elegance(file_path, content)
+    encode_elegance_report_json(report)
+}

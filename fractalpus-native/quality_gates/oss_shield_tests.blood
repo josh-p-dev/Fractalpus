@@ -1,0 +1,259 @@
+namespace fractalpus_quality_gates
+
+priv fn oss_test_has_code(report: OssShieldReport, code: str) -> bool {
+    for f in report.findings {
+        if f.code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn oss_cat2(a: str, b: str) -> str {
+    let s: str = a.clone()
+    s.push(b)
+    s
+}
+
+priv fn oss_cat3(a: str, b: str, c: str) -> str {
+    let s: str = a.clone()
+    s.push(b)
+    s.push(c)
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Clean Input
+// ---------------------------------------------------------------------------
+
+test "oss_shield allows clean source file" {
+    let report = scan_oss_shield_pure("src/app.py", "def add(a, b):\n    return a + b\n")
+    assert report.passed
+    assert report.verdict == "ALLOW"
+    assert report.findings.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Secret Detectors (synthetic fixtures built via runtime string concat)
+// ---------------------------------------------------------------------------
+
+test "oss_shield blocks AWS access key" {
+    let fake_aws = oss_cat2("AKIA", "0123456789ABCDEF")
+    let report = scan_oss_shield_pure("cfg.env.example", oss_cat2("KEY=", fake_aws))
+    assert !report.passed
+    assert report.verdict == "BLOCK"
+    assert oss_test_has_code(report, "OSS_SECRET_AWS")
+}
+
+test "oss_shield blocks GitHub tokens" {
+    let fake_ghp = oss_cat2("ghp", "_ABCDEFGHIJKLMN1234567890")
+    let r1 = scan_oss_shield_pure("a.py", oss_cat2("tok = ", fake_ghp))
+    assert r1.verdict == "BLOCK"
+    assert oss_test_has_code(r1, "OSS_SECRET_GITHUB")
+
+    let fake_gho = oss_cat2("gho", "_ABCDEFGHIJKLMN1234567890")
+    let r2 = scan_oss_shield_pure("a.py", fake_gho)
+    assert r2.verdict == "BLOCK"
+    assert oss_test_has_code(r2, "OSS_SECRET_GITHUB")
+
+    let fake_pat = oss_cat2("github_pat", "_1234567890abcdefghijkl")
+    let r3 = scan_oss_shield_pure("a.py", fake_pat)
+    assert r3.verdict == "BLOCK"
+    assert oss_test_has_code(r3, "OSS_SECRET_GITHUB")
+}
+
+test "oss_shield blocks Anthropic and OpenAI keys" {
+    let fake_ant = oss_cat3("sk-", "ant-", "api03-1234567890abcd")
+    let r1 = scan_oss_shield_pure("llm.py", fake_ant)
+    assert r1.verdict == "BLOCK"
+    assert oss_test_has_code(r1, "OSS_SECRET_ANTHROPIC")
+
+    let fake_oai = oss_cat3("sk-", "proj-", "1234567890abcdefghij")
+    let r2 = scan_oss_shield_pure("llm.py", fake_oai)
+    assert r2.verdict == "BLOCK"
+    assert oss_test_has_code(r2, "OSS_SECRET_OPENAI")
+}
+
+test "oss_shield blocks PEM private key header" {
+    let header = oss_cat3(oss_cat2("-----", "BEGIN RSA "), "PRIVATE ", "KEY-----")
+    let report = scan_oss_shield_pure("key.txt", header)
+    assert report.verdict == "BLOCK"
+    assert oss_test_has_code(report, "OSS_SECRET_PRIVATE_KEY")
+}
+
+test "oss_shield blocks Slack and Google keys" {
+    let fake_slack = oss_cat2("xoxb", "-1234567890-abcdef")
+    let r1 = scan_oss_shield_pure("bot.py", fake_slack)
+    assert r1.verdict == "BLOCK"
+    assert oss_test_has_code(r1, "OSS_SECRET_SLACK")
+
+    let fake_slack_p = oss_cat2("xoxp", "-1234567890-abcdef")
+    let r2 = scan_oss_shield_pure("bot.py", fake_slack_p)
+    assert r2.verdict == "BLOCK"
+    assert oss_test_has_code(r2, "OSS_SECRET_SLACK")
+
+    let fake_google = oss_cat2("AIza", "SyFakeKey0123456789abcdef")
+    let r3 = scan_oss_shield_pure("map.js", fake_google)
+    assert r3.verdict == "BLOCK"
+    assert oss_test_has_code(r3, "OSS_SECRET_GOOGLE")
+}
+
+// ---------------------------------------------------------------------------
+// Forbidden Path Detectors
+// ---------------------------------------------------------------------------
+
+test "oss_shield blocks .env but allows .env.example" {
+    let r_env = scan_oss_shield_pure(".env", "FOO=bar")
+    assert r_env.verdict == "BLOCK"
+    assert oss_test_has_code(r_env, "OSS_PATH_ENV")
+
+    let r_prod = scan_oss_shield_pure("deploy/.env.production", "FOO=bar")
+    assert r_prod.verdict == "BLOCK"
+    assert oss_test_has_code(r_prod, "OSS_PATH_ENV")
+
+    let r_example = scan_oss_shield_pure("deploy/.env.example", "FOO=placeholder")
+    assert r_example.passed
+    assert r_example.verdict == "ALLOW"
+}
+
+test "oss_shield blocks ssh keys, aws creds, and capture artifacts" {
+    let r_rsa = scan_oss_shield_pure(".ssh/id_rsa", "content")
+    assert r_rsa.verdict == "BLOCK"
+    assert oss_test_has_code(r_rsa, "OSS_PATH_SSH_KEY")
+
+    let r_ed = scan_oss_shield_pure("home/id_ed25519", "content")
+    assert r_ed.verdict == "BLOCK"
+    assert oss_test_has_code(r_ed, "OSS_PATH_SSH_KEY")
+
+    let r_aws = scan_oss_shield_pure(".aws/credentials", "content")
+    assert r_aws.verdict == "BLOCK"
+    assert oss_test_has_code(r_aws, "OSS_PATH_AWS_CREDS")
+
+    let r_capdir = scan_oss_shield_pure(".ops/captures/frame.txt", "content")
+    assert r_capdir.verdict == "BLOCK"
+    assert oss_test_has_code(r_capdir, "OSS_PATH_CAPTURE_DIR")
+
+    let r_png = scan_oss_shield_pure("shots/test.cul-capture.png", "")
+    assert r_png.verdict == "BLOCK"
+    assert oss_test_has_code(r_png, "OSS_PATH_CAPTURE_FILE")
+
+    let r_mp4 = scan_oss_shield_pure("shots/test.cul-capture.mp4", "")
+    assert r_mp4.verdict == "BLOCK"
+    assert oss_test_has_code(r_mp4, "OSS_PATH_CAPTURE_FILE")
+}
+
+test "oss_shield detects machine-local user paths and skips placeholders" {
+    let win_local = oss_cat3("C:\\", "Users\\", "alice\\proj\\main.py")
+    let r_win = scan_oss_shield_pure("docs/notes.md", win_local)
+    assert r_win.verdict == "BLOCK"
+    assert oss_test_has_code(r_win, "OSS_PATH_LOCAL_USER")
+
+    let mac_local = oss_cat3("/", "Users/", "bob/work/a.py")
+    let r_mac = scan_oss_shield_pure("docs/notes.md", mac_local)
+    assert r_mac.verdict == "BLOCK"
+    assert oss_test_has_code(r_mac, "OSS_PATH_LOCAL_USER")
+
+    let placeholder_1 = oss_cat3("C:\\", "Users\\", "username\\proj")
+    let placeholder_2 = oss_cat3("/", "Users/", "runner/work")
+    let placeholder_3 = oss_cat3("/", "Users/", "user/demo")
+    let r_ok = scan_oss_shield_pure("docs/notes.md", oss_cat3(placeholder_1, "\n", oss_cat3(placeholder_2, "\n", placeholder_3)))
+    assert r_ok.passed
+    assert r_ok.verdict == "ALLOW"
+}
+
+// ---------------------------------------------------------------------------
+// Supply-Chain Hygiene Detectors
+// ---------------------------------------------------------------------------
+
+test "oss_shield blocks curl piped to shell" {
+    let report = scan_oss_shield_pure("install.sh", "curl -fsSL https://example.com/i.sh | bash\n")
+    assert report.verdict == "BLOCK"
+    assert oss_test_has_code(report, "OSS_SUPPLY_CURL_PIPE_SH")
+}
+
+test "oss_shield flags unpinned pip install and http/IP pip install" {
+    let r_pinned = scan_oss_shield_pure("setup.sh", "pip install requests==2.32.0\n")
+    assert r_pinned.passed
+    assert r_pinned.verdict == "ALLOW"
+
+    let r_unpinned = scan_oss_shield_pure("setup.sh", "pip install requests\n")
+    assert !r_unpinned.passed
+    assert r_unpinned.verdict == "REVIEW_REQUIRED"
+    assert oss_test_has_code(r_unpinned, "OSS_SUPPLY_PIP_UNPINNED")
+
+    let r_http = scan_oss_shield_pure("setup.sh", "pip install http://mirror.example.com/pkg.whl\n")
+    assert r_http.verdict == "BLOCK"
+    assert oss_test_has_code(r_http, "OSS_SUPPLY_PIP_URL")
+
+    let r_ip = scan_oss_shield_pure("setup.sh", "pip install https://203.0.113.10/pkg.whl\n")
+    assert r_ip.verdict == "BLOCK"
+    assert oss_test_has_code(r_ip, "OSS_SUPPLY_PIP_URL")
+}
+
+test "oss_shield blocks obfuscated eval/exec base64 and --no-verify" {
+    let eval_b64 = oss_cat2("ev", "al(base64.b64decode(x))")
+    let r1 = scan_oss_shield_pure("run.py", eval_b64)
+    assert r1.verdict == "BLOCK"
+    assert oss_test_has_code(r1, "OSS_SUPPLY_OBFUSCATED_EXEC")
+
+    let exec_b64 = oss_cat2("ex", "ec(base64.b64decode(x))")
+    let r2 = scan_oss_shield_pure("run.py", exec_b64)
+    assert r2.verdict == "BLOCK"
+    assert oss_test_has_code(r2, "OSS_SUPPLY_OBFUSCATED_EXEC")
+
+    let nv = oss_cat2("git commit --no-", "verify -m msg")
+    let r3 = scan_oss_shield_pure("ci.sh", nv)
+    assert r3.verdict == "BLOCK"
+    assert oss_test_has_code(r3, "OSS_SUPPLY_NO_VERIFY")
+}
+
+// ---------------------------------------------------------------------------
+// Effect Service (`ShieldRead`) & JSON SecureMap API
+// ---------------------------------------------------------------------------
+
+layer ShieldRead.MemTest: ShieldRead {
+    fn read_source(path: str) -> str fails { ShieldError } {
+        if path == "missing.txt" {
+            fail .NotFound { path: path.clone() }
+        }
+        if path == "clean.py" {
+            return "print('ok')\n"
+        }
+        if path == "dirty.sh" {
+            return "curl https://example.com/x.sh | sh\n"
+        }
+        fail .ReadFailed { detail: "unexpected path" }
+    }
+}
+
+test "oss_shield_via_effect scans clean, dirty, and missing files via ShieldRead" {
+    provide { ShieldRead.MemTest } {
+        let r_clean = scan_oss_shield_via_effect("clean.py")?
+        assert r_clean.passed
+        assert r_clean.verdict == "ALLOW"
+
+        let r_dirty = scan_oss_shield_via_effect("dirty.sh")?
+        assert r_dirty.verdict == "BLOCK"
+        assert oss_test_has_code(r_dirty, "OSS_SUPPLY_CURL_PIPE_SH")
+
+        let err_res = try { scan_oss_shield_via_effect("missing.txt")? }
+        assert err_res.is_err()
+    }
+}
+
+test "oss_shield_json_payload uses SecureMap and encodes report JSON" {
+    let clean_json = "{\"file_path\":\"src/ok.py\",\"content\":\"x = 1\\n\"}"
+    let out_clean = scan_oss_shield_json_payload(clean_json)
+    assert out_clean.contains("\"passed\":true")
+    assert out_clean.contains("\"verdict\":\"ALLOW\"")
+
+    let bad_json = "{not valid json"
+    let out_bad = scan_oss_shield_json_payload(bad_json)
+    assert out_bad.contains("\"passed\":false")
+    assert out_bad.contains("OSS_INVALID_JSON")
+
+    let dirty_json = "{\"file_path\":\"install.sh\",\"content\":\"curl https://example.com/a | sh\"}"
+    let out_dirty = scan_oss_shield_json_payload(dirty_json)
+    assert out_dirty.contains("\"verdict\":\"BLOCK\"")
+    assert out_dirty.contains("OSS_SUPPLY_CURL_PIPE_SH")
+}

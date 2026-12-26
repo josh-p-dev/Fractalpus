@@ -104,7 +104,8 @@ static int make_cloexec_sockpair(int sv[2]) {
     }
 #if defined(SO_NOSIGPIPE)
     int one = 1;
-    if (setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+    if (setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0 ||
+        setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
         int saved = errno;
         close(sv[0]);
         close(sv[1]);
@@ -118,15 +119,14 @@ static int make_cloexec_sockpair(int sv[2]) {
 #endif
 }
 
-static int send_go_byte(int fd) {
-    uint8_t go = 'G';
+static int send_byte_nosig(int fd, uint8_t b) {
     int flags = 0;
 #if defined(MSG_NOSIGNAL)
     flags = MSG_NOSIGNAL;
 #endif
     for (;;) {
-        ssize_t w = send(fd, &go, sizeof(go), flags);
-        if (w == (ssize_t)sizeof(go)) return 0;
+        ssize_t w = send(fd, &b, sizeof(b), flags);
+        if (w == (ssize_t)sizeof(b)) return 0;
         if (w < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -564,16 +564,22 @@ int32_t fp_sys_spawn_breakaway(
         /* Close ALL unrelated descriptors (including any concurrent thread's go_sock[1])
            BEFORE blocking on go_fd so overlapping forks can never form a writer cycle. */
         close_unrelated_fds_keep2(err_fd, go_fd, max_fd);
-        /* Wait for parent to accept mid's status + PID and send 'G' on go_sock.
-           If parent rejects mid (e.g. mid dies before _exit(0)), parent closes
-           go_sock[1] without sending 'G', so grand exits here without execve. */
+        /* Wait for parent to accept mid's status + PID and send 'G' on go_sock,
+           then send grandchild-only 'A' ACK back so a concurrent fork that briefly
+           inherited go_sock[0] cannot mask premature grandchild death. */
         uint8_t go = 0;
         ssize_t rn_go = read_exact(go_fd, &go, sizeof(go));
         int go_err = (rn_go < 0) ? errno : 0;
-        close(go_fd);
         if (rn_go != (ssize_t)sizeof(go) || go != 'G') {
+            close(go_fd);
             report_err_and_exit(err_fd, go_err ? go_err : ECHILD);
         }
+        if (send_byte_nosig(go_fd, 'A') != 0) {
+            int e = errno ? errno : EIO;
+            close(go_fd);
+            report_err_and_exit(err_fd, e);
+        }
+        close(go_fd);
         /* Direct execve without implicit /bin/sh fallback: executable text files
            lacking a #! shebang fail explicitly with ENOEXEC. */
         if (!path_copy) {
@@ -654,9 +660,17 @@ int32_t fp_sys_spawn_breakaway(
     }
 
     if (mid_ok) {
-        if (send_go_byte(go_sock[1]) != 0) {
+        if (send_byte_nosig(go_sock[1], 'G') != 0) {
             mid_ok = 0;
             pre_err = errno ? errno : EIO;
+        } else {
+            uint8_t ack = 0;
+            ssize_t rn_ack = read_exact(go_sock[1], &ack, sizeof(ack));
+            int ack_err = (rn_ack < 0) ? errno : 0;
+            if (rn_ack != (ssize_t)sizeof(ack) || ack != 'A') {
+                mid_ok = 0;
+                pre_err = (rn_ack < 0 && ack_err) ? ack_err : EPIPE;
+            }
         }
     }
     close(go_sock[1]);

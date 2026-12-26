@@ -14,10 +14,17 @@ import json
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autophagy import score_organ_roi_from_ledger
 from fractalpus.capability_discovery import _read_ledger_summary_fast
 from fractalpus.cognitive_profiler import profile_repo_cognitive_state
 from fractalpus.invention_synthesizer import synthesize_repo_inventions
 from fractalpus.library_compressor import compress_repo_trajectories
+from fractalpus.octopus_brain import (
+    ORGAN_CAPABILITY_IDS,
+    read_ledger_events,
+    run_self_tooling_cycle,
+    summarize_organ_ledger,
+)
 
 REQUIRED_CANDIDATE_KEYS = {
     "candidate_id",
@@ -362,15 +369,21 @@ def test_end_to_end_three_organ_pipeline(tmp_path: Path) -> None:
 
     ledger_path = repo / ".ops" / "capability_ledger.jsonl"
     summary = _read_ledger_summary_fast(ledger_path)
-    assert summary["invoked"] >= 3
-    assert summary["effective"] >= 3
+    assert summary["invoked"] == 3
+    assert summary["effective"] == 3
 
     events = _read_ledger_events(ledger_path)
     invoked_caps = {e["capability_id"] for e in events if e.get("stage") == "invoked"}
     effective_caps = {e["capability_id"] for e in events if e.get("stage") == "effective"}
     expected_caps = {"cognitive_profiler", "library_compressor", "invention_synthesizer"}
-    assert expected_caps.issubset(invoked_caps)
-    assert expected_caps.issubset(effective_caps)
+    assert invoked_caps == effective_caps == expected_caps
+    for result in (prof, comp, synth):
+        invocation, success = [e for e in events if e["capability_id"] == result["organ"]]
+        assert success["parent_event_id"] == invocation["event_id"]
+        assert success["execution_id"] == invocation["execution_id"]
+        for key in ("tokens_saved_est", "ms_saved"):
+            assert invocation["detail"][key] == 0
+            assert success["detail"][key] == result[key]
 
 
 def test_empty_repo_and_no_repetition_honest_ineffective(tmp_path: Path) -> None:
@@ -418,3 +431,105 @@ def test_empty_repo_and_no_repetition_honest_ineffective(tmp_path: Path) -> None
     events = _read_ledger_events(ledger_path)
     assert len(events) == 3
     assert all(e["stage"] == "invoked" for e in events)
+
+
+def test_cycle_records_one_wave_from_supplied_inputs_and_profile(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    trajectory = {"steps": ["review_widget --summary"]}
+    _write_jsonl(tmp_path / ".ops" / "trajectories.jsonl", [trajectory])
+    outcome = {
+        "candidate_id": "widget",
+        "ok": True,
+        "fitness": 0.95,
+        "e_value": 1000,
+        "tokens_saved_est": 51,
+        "ms_saved": 10.5,
+    }
+    report = run_self_tooling_cycle(
+        tmp_path,
+        trajectories=[trajectory, trajectory],
+        outcomes=[outcome],
+        execution_id="widget-wave",
+    )
+    organs = report["organs"]
+    compression = organs["library_compressor"]
+    assert compression["trajectories_analyzed"] == 2
+    (primitive,) = compression["primitives"]
+    assert primitive["occurrences"] == 2
+    candidates = organs["invention_synthesizer"]["candidates"]
+    assert {c["source_primitive_id"] for c in candidates} == {
+        primitive["primitive_id"], "profile_stack_python_pyproject"
+    }
+    assert {c["candidate_id"] for c in report["pending_approval"]} == {
+        c["candidate_id"] for c in candidates
+    }
+    assert report["promoted"] == []
+    assert organs["map_elites"]["inserted"] == 1
+    assert organs["evolution"]["evaluated"] == 1
+    (winner,) = organs["evolution"]["promoted_strategies"]
+    assert winner["candidate_id"] == "widget"
+    assert "autophagy" not in organs["autophagy"]["organ_scores"]
+
+    events = read_ledger_events(tmp_path)
+    assert len(events) == 2 * len(ORGAN_CAPABILITY_IDS)
+    assert {e["execution_id"] for e in events} == {"widget-wave"}
+    for name in ORGAN_CAPABILITY_IDS:
+        invoked, effective = [e for e in events if e["capability_id"] == name]
+        assert (invoked["state"], effective["state"]) == ("invoked", "effective")
+        assert effective["parent_event_id"] == invoked["event_id"]
+        assert report["ledger_summary"][name]["observation_waves"] == 1
+    for key in ("tokens_saved_est", "ms_saved"):
+        expected = organs["cognitive_profiler"][key] + compression[key] + outcome[key]
+        assert sum(e["detail"][key] for e in events) == expected
+        assert organs["autophagy"][key] == expected
+
+
+def test_empty_cycles_never_turn_invocations_into_successes(tmp_path: Path) -> None:
+    for wave in ("first", "second"):
+        report = run_self_tooling_cycle(tmp_path, execution_id=wave)
+        assert all(result["effective"] is False for result in report["organs"].values())
+        events = [e for e in read_ledger_events(tmp_path) if e["execution_id"] == wave]
+        assert len(events) == len(ORGAN_CAPABILITY_IDS)
+        assert {e["capability_id"] for e in events} == set(ORGAN_CAPABILITY_IDS)
+        assert all(e["state"] == "invoked" for e in events)
+        assert all(s["effective"] == 0 for s in report["ledger_summary"].values())
+
+
+def test_legacy_invoked_savings_are_not_credited_again(tmp_path: Path) -> None:
+    rows = [
+        {
+            "capability_id": "library_compressor",
+            "state": state,
+            "execution_id": "once",
+            "detail": {"tokens_saved_est": 19, "ms_saved": 6.5},
+        }
+        for state in ("invoked", "effective")
+    ]
+    _write_jsonl(tmp_path / ".ops" / "capability_ledger.jsonl", rows)
+    summary = summarize_organ_ledger(tmp_path)["library_compressor"]
+    roi = score_organ_roi_from_ledger(tmp_path, emit_ledger=False)
+    assert summary["tokens_saved_est"] == roi["tokens_saved_est"] == 19
+    assert summary["ms_saved"] == roi["ms_saved"] == 6.5
+
+
+def test_no_credit_for_replaying_an_existing_archive(tmp_path: Path) -> None:
+    winning = {
+        "candidate_id": "winner",
+        "ok": True,
+        "fitness": 0.95,
+        "e_value": 1000,
+        "tokens_saved_est": 100,
+        "ms_saved": 12.5,
+    }
+    run_self_tooling_cycle(tmp_path, outcomes=[winning], execution_id="initial")
+    report = run_self_tooling_cycle(tmp_path, outcomes=[], execution_id="replay")
+    evolution = report["organs"]["evolution"]
+    assert evolution["evaluated"] == 1
+    assert evolution["effective"] is False
+    assert evolution["tokens_saved_est"] == evolution["ms_saved"] == 0
+    assert [
+        e["state"] for e in read_ledger_events(tmp_path) if e["execution_id"] == "replay"
+    ] == ["invoked"] * len(ORGAN_CAPABILITY_IDS)
+    summary = report["ledger_summary"]
+    assert sum(v["tokens_saved_est"] for v in summary.values()) == 100
+    assert sum(v["ms_saved"] for v in summary.values()) == 12.5

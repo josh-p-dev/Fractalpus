@@ -2,24 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import math
-import os
 from pathlib import Path
-import sys
 from typing import Any
-from uuid import uuid4
 
 __all__ = ["score_organ_roi_from_ledger"]
 
 _ORGAN_ID = "autophagy"
 _LEDGER_REL_PATH = Path(".ops") / "capability_ledger.jsonl"
 _ALLOWED_KINDS = frozenset((None, "", "organ"))
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _extract_numeric(record: dict[str, Any], key: str) -> float | None:
@@ -39,84 +31,6 @@ def _extract_numeric(record: dict[str, Any], key: str) -> float | None:
     if not math.isfinite(val):
         return None
     return val
-
-
-def _append_jsonl_atomic(ledger_path: Path, payload: dict[str, Any]) -> None:
-    """Atomically append a single-line JSON event to the capability ledger."""
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-
-    with ledger_path.open("a+b") as handle:
-        if sys.platform == "win32":
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                handle.seek(0, os.SEEK_END)
-                handle.write(line)
-                handle.flush()
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                handle.seek(0, os.SEEK_END)
-                handle.write(line)
-                handle.flush()
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
-def _emit_autophagy_event(
-    root: Path,
-    *,
-    state: str,
-    execution_id: str,
-    tokens_saved_est: int = 0,
-    ms_saved: float = 0.0,
-) -> None:
-    """Emit an autophagy organ event using the shared ledger writer when available."""
-    detail = {
-        "tokens_saved_est": int(tokens_saved_est),
-        "ms_saved": float(ms_saved),
-    }
-
-    try:
-        from fractalpus.octopus_brain.ledger import emit_organ_event  # type: ignore[import-not-found]
-    except ImportError:
-        emit_organ_event = None
-
-    if emit_organ_event is not None:
-        try:
-            emit_organ_event(
-                root,
-                capability_id=_ORGAN_ID,
-                state=state,
-                execution_id=execution_id,
-                provenance="live",
-                detail=detail,
-            )
-            return
-        except TypeError:
-            pass
-
-    event: dict[str, Any] = {
-        "schema_version": "1.0",
-        "timestamp_utc": _utc_now_iso(),
-        "event_id": uuid4().hex,
-        "execution_id": execution_id,
-        "parent_event_id": None,
-        "capability_id": _ORGAN_ID,
-        "kind": "organ",
-        "state": state,
-        "provenance": "live",
-        "detail": detail,
-    }
-    _append_jsonl_atomic(root / _LEDGER_REL_PATH, event)
 
 
 def score_organ_roi_from_ledger(
@@ -191,6 +105,8 @@ def score_organ_roi_from_ledger(
                     entry["waves"].add(exec_clean)
                     all_waves.add(exec_clean)
 
+            if state != "effective":
+                continue
             tok = _extract_numeric(record, "tokens_saved_est")
             if tok is not None:
                 entry["tokens_saved_est"] += max(0, int(tok))
@@ -261,24 +177,17 @@ def score_organ_roi_from_ledger(
 
     tokens_saved_est = int(sum(s["tokens_saved_est"] for s in organ_scores.values()))
     ms_saved = float(sum(s["ms_saved"] for s in organ_scores.values()))
-    effective = bool(len(organ_scores) > 0)
+    effective = any(cap_id != _ORGAN_ID for cap_id in organ_scores)
 
     if emit_ledger:
-        _emit_autophagy_event(
+        from fractalpus.octopus_brain.ledger import record_organ_result
+
+        record_organ_result(
             root,
-            state="invoked",
+            capability_id=_ORGAN_ID,
             execution_id=execution_id,
-            tokens_saved_est=0,
-            ms_saved=0.0,
+            effective=effective,
         )
-        if effective:
-            _emit_autophagy_event(
-                root,
-                state="effective",
-                execution_id=execution_id,
-                tokens_saved_est=0,
-                ms_saved=0.0,
-            )
 
     return {
         "organ": _ORGAN_ID,

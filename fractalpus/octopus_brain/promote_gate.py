@@ -14,90 +14,44 @@ Pure Python 3.10+ stdlib.
 
 from __future__ import annotations
 
-import copy
+import base64
 import hashlib
+import hmac
 import json
 import os
 import re
-import shlex
+import secrets
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 TIER_A_SAFE = "TIER_A_SAFE"
 TIER_B_CONFIRM = "TIER_B_CONFIRM"
 
 _DEFAULT_TIMEOUT_S = 30.0
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_UNSAFE_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_RESERVED_DEVICE = re.compile(r"(?:CON|NUL|PRN|AUX|COM[1-9¹²³]|LPT[1-9¹²³])", re.I)
+_APPROVAL_KEY = "FRACTALPUS_OCTOPUS_APPROVAL_KEY_HEX"
+_CONFIRMATION_REQUIRED = "Operator confirmation required for this Tier-B candidate."
 
-_ALLOWED_SIDE_EFFECTS = frozenset(
-    {
-        None,
-        "",
-        "none",
-        "read_only",
-        "local_read",
-        "local_transform",
-        "deterministic",
-        "pure",
-    }
-)
-
-_ALLOWED_KINDS = frozenset(
-    {
-        "",
-        "tool",
-        "local_tool",
-        "smartscript",
-        "transform",
-        "ast",
-        "command",
-        "script",
-        "macro",
-        "read",
-        "test",
-        "lint",
-        "build",
-        "deterministic",
-        "local_transform",
-        "pure",
-        "analysis",
-        "query",
-        "pipeline",
-    }
-)
-
-_RECOGNIZED_SPEC_KEYS = (
-    "command",
-    "command_template",
-    "commands",
-    "steps",
-    "transform",
-    "ast",
-    "python_expr",
-    "operation",
-)
-
-_INSPECT_TEXT_KEYS = (
-    "command",
-    "command_template",
-    "commands",
-    "script",
-    "code",
-    "steps",
-    "target_paths",
-    "paths",
-    "files",
-    "description",
-    "kind",
-    "transform",
-    "ast",
-    "python_expr",
-    "operation",
-)
+_ALLOWED_SIDE_EFFECTS = frozenset({
+    "none", "read_only", "local_read", "local_transform", "deterministic", "pure",
+})
+_ALLOWED_KINDS = frozenset({
+    "tool", "local_tool", "smartscript", "transform", "ast", "local_transform", "pure",
+})
+_PURE_FIELDS = frozenset({
+    "candidate_id", "id", "name", "kind", "description", "side_effects",
+    "transform", "operation", "ast", "replace_old", "replace_new",
+    "sample_input", "inputs", "baseline_ms", "estimated_ms_saved", "estimated_tokens_saved",
+    "source_primitive_id", "touches_network", "destructive", "requires_auth",
+    "target_paths", "paths", "files",
+})
 
 _PATH_KEYS = ("target_paths", "paths", "files")
 
@@ -173,39 +127,25 @@ def _utc_now_iso() -> str:
 
 
 def sanitize_candidate_id(raw_id: Any) -> str:
-    """Validate and return a safe ``candidate_id`` string.
-
-    Rejects empty values, ``..``, ``/``, ``\\``, and control characters.
-    """
+    """Reject unsafe names on every host, including Windows devices and streams."""
     if not isinstance(raw_id, str):
         raise ValueError(f"Invalid candidate_id type: {type(raw_id).__name__}")
     candidate_id = raw_id.strip()
-    if not candidate_id:
-        raise ValueError("candidate_id must not be empty")
-    if candidate_id in (".", ".."):
+    if (
+        not candidate_id
+        or raw_id != candidate_id
+        or candidate_id.endswith(".")
+        or ".." in candidate_id
+        or _UNSAFE_FILENAME.search(candidate_id)
+        or _RESERVED_DEVICE.fullmatch(candidate_id.partition(".")[0].rstrip())
+    ):
         raise ValueError(f"Invalid candidate_id: {raw_id!r}")
-    if ".." in candidate_id:
-        raise ValueError(f"candidate_id must not contain '..': {raw_id!r}")
-    if "/" in candidate_id or "\\" in candidate_id:
-        raise ValueError(f"candidate_id must not contain path separators: {raw_id!r}")
-    if _CONTROL_CHAR_RE.search(candidate_id):
-        raise ValueError(f"candidate_id must not contain control characters: {raw_id!r}")
     return candidate_id
 
 
 def _derive_candidate_id(candidate: Mapping[str, Any]) -> str:
     raw = candidate.get("candidate_id") or candidate.get("id") or candidate.get("name")
     return sanitize_candidate_id(raw)
-
-
-def _ops_dirs(repo_root: Path | str) -> tuple[Path, Path, Path, Path]:
-    root = Path(repo_root)
-    base = root / ".ops" / "octopus_tools"
-    active_dir = base / "active"
-    pending_dir = base / "pending_approval"
-    rollback_dir = base / "rollback"
-    smartscripts_dir = root / ".ops" / "smartscripts"
-    return active_dir, pending_dir, rollback_dir, smartscripts_dir
 
 
 def _collect_strings(value: Any) -> list[str]:
@@ -264,17 +204,29 @@ def _path_escapes_repo(path_str: str, repo_root_resolved: Path) -> bool:
     return False
 
 
-def _has_recognized_spec(candidate: Mapping[str, Any]) -> bool:
-    for key in _RECOGNIZED_SPEC_KEYS:
-        val = candidate.get(key)
-        if val is None:
-            continue
-        if isinstance(val, str) and not val.strip():
-            continue
-        if isinstance(val, (list, tuple, dict, set)) and len(val) == 0:
-            continue
-        return True
-    return False
+def _is_pure_spec(candidate: Mapping[str, Any]) -> bool:
+    # Exactly one recognized operation. Never infer safety from command text.
+    if set(candidate) - _PURE_FIELDS:
+        return False
+    if any(candidate.get(key, False) is not False for key in (
+        "touches_network", "destructive", "requires_auth",
+    )):
+        return False
+    operations = candidate.keys() & {"transform", "operation", "ast"}
+    if len(operations) != 1:
+        return False
+    key = operations.pop()
+    value = candidate[key]
+    if key != "ast":
+        return isinstance(value, str) and value in _SUPPORTED_TRANSFORMS
+
+    from fractalpus.invention_synthesizer import ast_from_dict, ast_to_dict
+
+    try:
+        # Round-trip also rejects extra, unvalidated keys on nested nodes.
+        return ast_to_dict(ast_from_dict(value)) == value
+    except (TypeError, ValueError):
+        return False
 
 
 def classify_invention(
@@ -292,33 +244,13 @@ def classify_invention(
 
     repo_root_resolved = Path(repo_root).resolve()
 
-    # Collect all text from candidate fields to scan (both known keys and any extras).
-    all_texts: list[str] = []
-    for key in _INSPECT_TEXT_KEYS:
-        if key in candidate:
-            all_texts.extend(_collect_strings(candidate[key]))
-    for key, val in candidate.items():
-        if key not in _INSPECT_TEXT_KEYS and key not in (
-            "candidate_id",
-            "id",
-            "name",
-            "touches_network",
-            "destructive",
-            "requires_auth",
-            "side_effects",
-            "baseline_ms",
-            "sample_input",
-            "sample_inputs",
-            "inputs",
-            "replace_old",
-            "replace_new",
-            "timeout_s",
-            "metadata",
-            "tags",
-        ):
-            all_texts.extend(_collect_strings(val))
-
-    joined_lower = "\n".join(all_texts).lower()
+    inspected = (
+        "description", "kind", "transform", "ast", "operation", *_PATH_KEYS,
+        "command", "commands", "command_template", "steps", "script", "shell", "code",
+    )
+    joined_lower = "\n".join(
+        text for key in inspected for text in _collect_strings(candidate.get(key))
+    ).lower()
 
     # 1. Network checks
     if candidate.get("touches_network") is True:
@@ -351,53 +283,182 @@ def classify_invention(
                     reasons.append(f"Target path escapes repo_root: {path_str!r}.")
                     break
 
-    # 4. Side effects, recognized spec, and kind
-    side_effects = candidate.get("side_effects")
-    if isinstance(side_effects, str):
-        side_effects_norm: str | None = side_effects.strip().lower()
-    else:
-        side_effects_norm = side_effects
-    if side_effects_norm not in _ALLOWED_SIDE_EFFECTS:
-        reasons.append(f"Disallowed or ambiguous side_effects: {side_effects!r}.")
-
-    raw_kind = candidate.get("kind")
-    if raw_kind is not None:
-        if not isinstance(raw_kind, str) or raw_kind.strip().lower() not in _ALLOWED_KINDS:
-            reasons.append(f"Unknown or unsafe candidate kind: {raw_kind!r}.")
-
-    if not _has_recognized_spec(candidate):
-        reasons.append(
-            "Candidate has no recognized executable spec "
-            f"(expected one of {', '.join(_RECOGNIZED_SPEC_KEYS)})."
-        )
+    effects = candidate.get("side_effects")
+    if not isinstance(effects, str) or effects.strip().lower() not in _ALLOWED_SIDE_EFFECTS:
+        reasons.append("Missing or unsafe side_effects declaration.")
+    kind = candidate.get("kind", "tool")
+    if not isinstance(kind, str) or kind not in _ALLOWED_KINDS:
+        reasons.append("Unknown or unsafe candidate kind.")
+    if not _is_pure_spec(candidate):
+        reasons.append("Only a single built-in transform or validated pure AST can auto-promote.")
 
     if reasons:
         return {"tier": TIER_B_CONFIRM, "reasons": reasons, "safe": False}
     return {"tier": TIER_A_SAFE, "reasons": [], "safe": True}
 
 
-def _snapshot_files(paths: list[Path]) -> list[dict[str, Any]]:
-    snapshot: list[dict[str, Any]] = []
-    for p in paths:
-        if p.exists():
-            snapshot.append(
-                {
-                    "path": str(p),
-                    "existed": True,
-                    "content": p.read_text(encoding="utf-8", errors="replace"),
-                }
-            )
-        else:
-            snapshot.append({"path": str(p), "existed": False, "content": None})
-    return snapshot
+@dataclass(frozen=True)
+class _Files:
+    active: Path
+    pending: Path
+    rollback: Path
+    smartscript: Path
+
+    @property
+    def destinations(self) -> tuple[Path, ...]:
+        return self.active, self.smartscript, self.pending, self.rollback
+
+    @property
+    def journal(self) -> Path:
+        return self.rollback.with_suffix(".journal")
+
+
+def _check_path(path: Path) -> None:
+    # All paths are constructed from a resolved repo root and fixed components.
+    # Redirects (including parent symlinks and Windows junctions) are forbidden.
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError(f"Unconfined Octopus path: {path}")
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    _check_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def _write_json_atomic(path: Path, data: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    text = json.dumps(data, indent=2, ensure_ascii=False)
-    tmp_path.write_text(text, encoding="utf-8")
-    os.replace(tmp_path, path)
+    _write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"))
+
+
+def _snapshot_files(paths: tuple[Path, ...]) -> list[dict[str, Any]]:
+    snapshot = []
+    for path in paths:
+        _check_path(path)
+        content = base64.b64encode(path.read_bytes()).decode("ascii") if path.exists() else None
+        snapshot.append({"path": str(path), "existed": content is not None, "base64": content})
+    return snapshot
+
+
+def _validate_snapshot(entries: Any, allowed: tuple[Path, ...]) -> dict[Path, bytes | None]:
+    """Preflight every entry before touching any file. Never use paths from disk for I/O."""
+    targets = {str(path): path for path in allowed}
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Missing rollback files")
+    restored: dict[Path, bytes | None] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise ValueError("Malformed rollback entry")
+        path = targets.get(entry["path"])
+        if path is None or path in restored:
+            raise ValueError("Invalid rollback destination")
+        _check_path(path)
+        if entry.get("existed") is False:
+            restored[path] = None
+        elif entry.get("existed") is True and isinstance(entry.get("base64"), str):
+            restored[path] = base64.b64decode(entry["base64"], validate=True)
+        elif entry.get("existed") is True and isinstance(entry.get("content"), str):
+            # Earlier manifests stored prior UTF-8 text directly.
+            restored[path] = entry["content"].encode("utf-8")
+        else:
+            raise ValueError("Malformed rollback snapshot")
+    return restored
+
+
+def _restore_files(snapshot: Mapping[Path, bytes | None]) -> None:
+    for path, data in snapshot.items():
+        _check_path(path)
+        if data is None:
+            path.unlink(missing_ok=True)
+        elif not path.exists() or path.read_bytes() != data:
+            _write_atomic(path, data)
+
+
+def _recover(files: _Files) -> None:
+    if files.journal.exists():
+        journal = json.loads(files.journal.read_bytes())
+        _restore_files(_validate_snapshot(journal["files"], files.destinations))
+        files.journal.unlink()
+
+
+@contextmanager
+def _locked_files(root: Path, candidate_id: str) -> Iterator[_Files]:
+    """Serialize readers and writers across processes. Closing releases the OS lock."""
+    ops = root / ".ops"
+    tools = ops / "octopus_tools"
+    filename = f"{sanitize_candidate_id(candidate_id)}.json"
+    files = _Files(
+        tools / "active" / filename,
+        tools / "pending_approval" / filename,
+        tools / "rollback" / filename,
+        ops / "smartscripts" / filename,
+    )
+    lock = files.rollback.with_suffix(".lock")
+    _check_path(lock)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        for path in (*files.destinations, files.journal):
+            _check_path(path)
+        _recover(files)
+        yield files
+
+
+@contextmanager
+def _transaction(files: _Files, targets: tuple[Path, ...]) -> Iterator[list[dict[str, Any]]]:
+    # The transient journal protects the previous rollback manifest too. If
+    # interrupted during compensation, the next lock holder retries recovery.
+    before = _snapshot_files(targets)
+    _write_json_atomic(files.journal, {"files": before})
+    try:
+        yield before
+        files.journal.unlink()
+    except BaseException:
+        _recover(files)
+        raise
+
+
+def _activate(files: _Files, record: dict[str, Any]) -> dict[str, Any]:
+    live = (files.active,)
+    if record["candidate"].get("kind") == "smartscript":
+        live += (files.smartscript,)
+    approving = record["tier"] == TIER_B_CONFIRM
+    targets = (*live, files.rollback)
+    if approving:
+        targets += (files.pending,)
+    manifest = {key: record[key] for key in (
+        "candidate_id", "tier", "execution_id", "approved_by", "approved_at_utc", "reason"
+    ) if key in record}
+    with _transaction(files, targets) as before:
+        manifest.update(created_at_utc=_utc_now_iso(), files=before[:len(live)], rolled_back=False)
+        _write_json_atomic(files.rollback, manifest)
+        for path in live:
+            _write_json_atomic(path, record)
+        if approving:
+            files.pending.unlink()
+    return {
+        "status": "promoted",
+        "tier": record["tier"],
+        "candidate_id": record["candidate_id"],
+        "active_path": str(files.active),
+        "smartscript_path": str(files.smartscript) if files.smartscript in live else None,
+        "rollback_path": str(files.rollback),
+    }
 
 
 def _apply_transform(
@@ -455,6 +516,33 @@ def _apply_transform(
     return False, None, "", f"Unsupported transform/operation: {op_name!r}"
 
 
+def _validate_argv(cmd: Any) -> None:
+    if (
+        not isinstance(cmd, (list, tuple))
+        or not cmd
+        or not all(isinstance(part, str) and "\x00" not in part for part in cmd)
+        or not cmd[0].strip()
+    ):
+        raise ValueError("Command requires a structured argv list of strings.")
+
+
+def _validate_commands(candidate: Mapping[str, Any]) -> None:
+    for key in ("command", "command_template"):
+        if key in candidate:
+            _validate_argv(candidate[key])
+    for key in ("commands", "steps"):
+        if key not in candidate:
+            continue
+        if not isinstance(candidate[key], list):
+            raise ValueError("Expected a list of steps or commands.")
+        for step in candidate[key]:
+            if isinstance(step, dict):
+                if "command" in step:
+                    _validate_argv(step["command"])
+            else:
+                _validate_argv(step)
+
+
 def _run_subprocess_step(
     cmd: Any,
     *,
@@ -462,21 +550,10 @@ def _run_subprocess_step(
     stdin_text: str | None = None,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
 ) -> tuple[int, str, str]:
-    if isinstance(cmd, (list, tuple)):
-        argv = [str(part) for part in cmd]
-    elif isinstance(cmd, str):
-        argv = shlex.split(cmd, posix=(os.name != "nt"))
-    else:
-        return 1, "", f"Unsupported command type: {type(cmd).__name__}"
-
-    if not argv:
-        return 1, "", "Empty command."
-
-    if argv[0].lower() == "echo":
-        return 0, " ".join(argv[1:]) + "\n", ""
-
+    _validate_argv(cmd)
     proc = subprocess.run(
-        argv,
+        list(cmd),
+        env={k: v for k, v in os.environ.items() if k.upper() != _APPROVAL_KEY},
         cwd=str(cwd),
         input=stdin_text,
         capture_output=True,
@@ -502,6 +579,8 @@ def _execute_candidate_spec(
         sample = candidate.get("sample_input") or candidate.get("inputs")
         if isinstance(sample, Mapping):
             inp = dict(sample)
+        elif isinstance(sample, str):
+            inp = {"text": sample}
     timeout_s = float(candidate.get("timeout_s", _DEFAULT_TIMEOUT_S))
 
     try:
@@ -696,30 +775,34 @@ def shadow_verify_and_promote(
     execution_id: str = "",
 ) -> dict[str, Any]:
     """Classify, shadow-verify (2x deterministic), and promote or queue a candidate."""
+    # Freeze one JSON representation for classification, shadowing and activation.
+    candidate = json.loads(json.dumps(dict(candidate), allow_nan=False))
     candidate_id = _derive_candidate_id(candidate)
-    active_dir, pending_dir, rollback_dir, smartscripts_dir = _ops_dirs(repo_root)
-
-    classification = classify_invention(candidate, repo_root)
-    tier = classification["tier"]
-    reasons = classification["reasons"]
-
-    if tier == TIER_B_CONFIRM:
-        pending_path = pending_dir / f"{candidate_id}.json"
+    root = Path(repo_root).resolve()
+    classification = classify_invention(candidate, root)
+    if classification["tier"] == TIER_B_CONFIRM:
+        digest = _candidate_digest(candidate)
+        nonce = secrets.token_hex(16)
         pending_record = {
             "candidate_id": candidate_id,
             "tier": TIER_B_CONFIRM,
-            "reasons": reasons,
+            "reasons": classification["reasons"],
             "queued_at_utc": _utc_now_iso(),
             "execution_id": str(execution_id),
-            "candidate": copy.deepcopy(dict(candidate)),
+            "candidate": candidate,
+            "candidate_sha256": digest,
+            "approval_nonce": nonce,
         }
-        _write_json_atomic(pending_path, pending_record)
+        with _locked_files(root, candidate_id) as files:
+            _write_json_atomic(files.pending, pending_record)
         return {
             "status": "pending_approval",
             "tier": TIER_B_CONFIRM,
             "candidate_id": candidate_id,
-            "pending_path": str(pending_path),
-            "reasons": reasons,
+            "pending_path": str(files.pending),
+            "candidate_sha256": digest,
+            "approval_nonce": nonce,
+            "reasons": classification["reasons"],
         }
 
     # TIER_A_SAFE: isolated shadow execution x2
@@ -727,13 +810,6 @@ def shadow_verify_and_promote(
         run1 = _execute_candidate_spec(candidate, cwd=Path(td1))
     with tempfile.TemporaryDirectory(prefix=f"fractalpus_shadow_{candidate_id}_") as td2:
         run2 = _execute_candidate_spec(candidate, cwd=Path(td2))
-
-    # Pytest exit code 5 ("no tests collected") in an empty temp dir: re-run 2x
-    # read-only against repo_root so repo-scoped test runners can verify cleanly.
-    repo_path = Path(repo_root)
-    if run1["exit_code"] == 5 and run2["exit_code"] == 5 and repo_path.is_dir():
-        run1 = _execute_candidate_spec(candidate, cwd=repo_path)
-        run2 = _execute_candidate_spec(candidate, cwd=repo_path)
 
     shadow_ms_run1 = float(run1["elapsed_ms"])
     shadow_ms_run2 = float(run2["elapsed_ms"])
@@ -779,47 +855,19 @@ def shadow_verify_and_promote(
             "shadow_receipt": shadow_receipt,
         }
 
-    # Promote with exact prior-state snapshot for rollback.
-    active_path = active_dir / f"{candidate_id}.json"
-    is_smartscript = candidate.get("kind") == "smartscript"
-    smartscript_path = smartscripts_dir / f"{candidate_id}.json" if is_smartscript else None
-    rollback_path = rollback_dir / f"{candidate_id}.json"
-
-    target_files = [active_path] + ([smartscript_path] if smartscript_path is not None else [])
-    prior_state = _snapshot_files(target_files)
-
-    promoted_record: dict[str, Any] = {
+    record = {
         "candidate_id": candidate_id,
         "tier": TIER_A_SAFE,
         "promoted_at_utc": _utc_now_iso(),
         "execution_id": str(execution_id),
         "shadow_receipt": shadow_receipt,
-        "candidate": copy.deepcopy(dict(candidate)),
+        "candidate": candidate,
     }
-    _write_json_atomic(active_path, promoted_record)
-    if smartscript_path is not None:
-        _write_json_atomic(smartscript_path, promoted_record)
-
-    rollback_manifest: dict[str, Any] = {
-        "candidate_id": candidate_id,
-        "tier": TIER_A_SAFE,
-        "execution_id": str(execution_id),
-        "created_at_utc": _utc_now_iso(),
-        "files": prior_state,
-        "rolled_back": False,
-    }
-    _write_json_atomic(rollback_path, rollback_manifest)
-
-    return {
-        "status": "promoted",
-        "tier": TIER_A_SAFE,
-        "candidate_id": candidate_id,
-        "active_path": str(active_path),
-        "smartscript_path": str(smartscript_path) if smartscript_path is not None else None,
-        "rollback_path": str(rollback_path),
-        "toast": f"[Octopus Auto-Promoted TIER_A] {candidate_id} (deterministic x2, {avg_ms:.1f}ms)",
-        "shadow_receipt": shadow_receipt,
-    }
+    with _locked_files(root, candidate_id) as files:
+        result = _activate(files, record)
+    result["toast"] = f"[Octopus Auto-Promoted TIER_A] {candidate_id} (deterministic x2, {avg_ms:.1f}ms)"
+    result["shadow_receipt"] = shadow_receipt
+    return result
 
 
 def execute_promoted_tool(
@@ -828,16 +876,21 @@ def execute_promoted_tool(
     *,
     inputs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute a promoted tool from ``.ops/octopus_tools/active/<candidate_id>.json``."""
+    """Require current safety evidence even for legacy or restored records."""
+    root = Path(repo_root).resolve()
     safe_id = sanitize_candidate_id(candidate_id)
-    active_dir, _pending_dir, _rollback_dir, _smartscripts_dir = _ops_dirs(repo_root)
-    active_path = active_dir / f"{safe_id}.json"
-    if not active_path.is_file():
-        raise FileNotFoundError(f"Promoted tool not found: {active_path}")
-
-    record = json.loads(active_path.read_text(encoding="utf-8"))
-    spec = record.get("candidate") if isinstance(record.get("candidate"), Mapping) else record
-    result = _execute_candidate_spec(spec, cwd=Path(repo_root), inputs=inputs)
+    with _locked_files(root, safe_id) as files:
+        record = json.loads(files.active.read_bytes())
+    spec = record["candidate"]
+    if record.get("tier") == TIER_B_CONFIRM:
+        _verify_confirmation(record, root, safe_id, record.get("approval_receipt"), "activated")
+    elif (
+        record.get("tier") != TIER_A_SAFE
+        or _derive_candidate_id(spec) != safe_id
+        or not classify_invention(spec, root)["safe"]
+    ):
+        raise PermissionError(_CONFIRMATION_REQUIRED)
+    result = _execute_candidate_spec(spec, cwd=root, inputs=inputs)
     return {
         "status": result["status"],
         "candidate_id": safe_id,
@@ -854,119 +907,103 @@ def rollback_promotion(
     candidate_id: str,
     repo_root: Path | str,
 ) -> dict[str, Any]:
-    """Rollback a promoted tool using its manifest and restore exact prior file states."""
+    """Restore a candidate's exact prior active and smartscript bytes."""
     safe_id = sanitize_candidate_id(candidate_id)
-    _active_dir, _pending_dir, rollback_dir, _smartscripts_dir = _ops_dirs(repo_root)
-    rollback_path = rollback_dir / f"{safe_id}.json"
-    if not rollback_path.is_file():
-        raise FileNotFoundError(f"Rollback manifest not found: {rollback_path}")
-
-    manifest = json.loads(rollback_path.read_text(encoding="utf-8"))
-    removed_files: list[str] = []
-    restored_files: list[str] = []
-
-    for entry in manifest.get("files", []):
-        if not isinstance(entry, Mapping):
-            continue
-        raw_path = entry.get("path")
-        if not isinstance(raw_path, str) or not raw_path:
-            continue
-        p = Path(raw_path)
-        existed = bool(entry.get("existed"))
-        if existed:
-            prior_content = entry.get("content")
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text("" if prior_content is None else str(prior_content), encoding="utf-8")
-            restored_files.append(str(p))
-        else:
-            if p.exists():
-                p.unlink()
-                removed_files.append(str(p))
-
-    manifest["rolled_back"] = True
-    manifest["rolled_back_at_utc"] = _utc_now_iso()
-    _write_json_atomic(rollback_path, manifest)
-
+    with _locked_files(Path(repo_root).resolve(), safe_id) as files:
+        manifest = json.loads(files.rollback.read_bytes())
+        if manifest.get("candidate_id") != safe_id or manifest.get("rolled_back") is not False:
+            raise ValueError("Invalid or already consumed rollback manifest")
+        snapshot = _validate_snapshot(manifest.get("files"), (files.active, files.smartscript))
+        if files.active not in snapshot:
+            raise ValueError("Missing active rollback destination")
+        removed = [str(p) for p, data in snapshot.items() if data is None and p.exists()]
+        with _transaction(files, (*snapshot, files.rollback)):
+            _restore_files(snapshot)
+            manifest.update(rolled_back=True, rolled_back_at_utc=_utc_now_iso())
+            _write_json_atomic(files.rollback, manifest)
     return {
         "status": "rolled_back",
         "candidate_id": safe_id,
-        "removed_files": removed_files,
-        "restored_files": restored_files,
-        "rollback_path": str(rollback_path),
+        "removed_files": removed,
+        "restored_files": [str(p) for p, data in snapshot.items() if data is not None],
+        "rollback_path": str(files.rollback),
     }
+
+
+def _canonical_json(data: Any) -> bytes:
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _candidate_digest(candidate: Mapping[str, Any]) -> str:
+    return hashlib.sha256(_canonical_json(candidate)).hexdigest()
+
+
+def _verify_confirmation(
+    record: Mapping[str, Any], root: Path, candidate_id: str, token: str | None, purpose: str,
+) -> str:
+    """Verify a server-keyed token and derive a separate, non-authorizing receipt."""
+    key_hex = os.environ.get(_APPROVAL_KEY, "")
+    candidate = record.get("candidate")
+    approver = record.get("approved_by")
+    nonce = record.get("approval_nonce")
+    if (
+        not re.fullmatch(r"[0-9a-fA-F]{64}", key_hex)
+        or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token)
+        or not isinstance(approver, str) or not approver.strip()
+        or not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce)
+        or record.get("tier") != TIER_B_CONFIRM
+        or record.get("candidate_id") != candidate_id
+        or not isinstance(candidate, dict) or _derive_candidate_id(candidate) != candidate_id
+    ):
+        raise PermissionError(_CONFIRMATION_REQUIRED)
+    digest = _candidate_digest(candidate)
+    if digest != record.get("candidate_sha256"):
+        raise PermissionError(_CONFIRMATION_REQUIRED)
+
+    def mac(action: str) -> str:
+        message = _canonical_json([
+            "octopus-tier-b-v1", action, str(root), candidate_id, digest, nonce,
+            approver, record["reason"],
+        ])
+        return hmac.digest(bytes.fromhex(key_hex), message, "sha256").hex()
+
+    if not hmac.compare_digest(token, mac(purpose)):
+        raise PermissionError(_CONFIRMATION_REQUIRED)
+    return mac("activated")
 
 
 def approve_tier_b_candidate(
     candidate_id: str,
     repo_root: Path | str,
     *,
-    approved_by: str = "human",
+    approved_by: str | None = None,
+    approval_token: str | None = None,
     reason: str = "",
 ) -> dict[str, Any]:
-    """Explicitly approve and promote a pending Tier B candidate."""
-    if not str(approved_by).strip():
-        raise ValueError("approved_by must be a non-empty string")
+    """Consume a one-queue operator confirmation under the candidate lock.
 
+    Provision FRACTALPUS_OCTOPUS_APPROVAL_KEY_HEX (32 random bytes, hex)
+    only to the trusted server and out-of-band operator. After reviewing the
+    pending candidate, sign the compact ASCII JSON array ["octopus-tier-b-v1",
+    "approve", resolved_repo_path, candidate_id, candidate_sha256, approval_nonce,
+    approved_by, reason] with HMAC-SHA256 and submit its lowercase hex digest.
+    The candidate digest covers compact, sorted-key ASCII JSON. Requeuing
+    rotates the nonce. Raw approval tokens are never persisted.
+    """
     safe_id = sanitize_candidate_id(candidate_id)
-    active_dir, pending_dir, rollback_dir, smartscripts_dir = _ops_dirs(repo_root)
-    pending_path = pending_dir / f"{safe_id}.json"
-    if not pending_path.is_file():
-        raise FileNotFoundError(f"Pending Tier B candidate not found: {pending_path}")
-
-    pending_record = json.loads(pending_path.read_text(encoding="utf-8"))
-    candidate = (
-        pending_record.get("candidate")
-        if isinstance(pending_record.get("candidate"), Mapping)
-        else pending_record
-    )
-
-    active_path = active_dir / f"{safe_id}.json"
-    is_smartscript = candidate.get("kind") == "smartscript"
-    smartscript_path = smartscripts_dir / f"{safe_id}.json" if is_smartscript else None
-    rollback_path = rollback_dir / f"{safe_id}.json"
-
-    target_files = [active_path] + ([smartscript_path] if smartscript_path is not None else [])
-    prior_state = _snapshot_files(target_files)
-    approved_at = _utc_now_iso()
-
-    promoted_record: dict[str, Any] = {
-        "candidate_id": safe_id,
-        "tier": TIER_B_CONFIRM,
-        "approved_by": str(approved_by).strip(),
-        "reason": str(reason),
-        "approved_at_utc": approved_at,
-        "promoted_at_utc": approved_at,
-        "execution_id": str(pending_record.get("execution_id", "")),
-        "candidate": copy.deepcopy(dict(candidate)),
-    }
-    _write_json_atomic(active_path, promoted_record)
-    if smartscript_path is not None:
-        _write_json_atomic(smartscript_path, promoted_record)
-
-    pending_path.unlink()
-
-    rollback_manifest: dict[str, Any] = {
-        "candidate_id": safe_id,
-        "tier": TIER_B_CONFIRM,
-        "approved_by": str(approved_by).strip(),
-        "reason": str(reason),
-        "approved_at_utc": approved_at,
-        "created_at_utc": approved_at,
-        "files": prior_state,
-        "rolled_back": False,
-    }
-    _write_json_atomic(rollback_path, rollback_manifest)
-
-    return {
-        "status": "promoted",
-        "tier": TIER_B_CONFIRM,
-        "candidate_id": safe_id,
-        "approved_by": str(approved_by).strip(),
-        "reason": str(reason),
-        "active_path": str(active_path),
-        "smartscript_path": str(smartscript_path) if smartscript_path is not None else None,
-        "rollback_path": str(rollback_path),
-    }
+    if not approval_token or not isinstance(approved_by, str) or not approved_by.strip():
+        raise PermissionError(_CONFIRMATION_REQUIRED)
+    root = Path(repo_root).resolve()
+    with _locked_files(root, safe_id) as files:
+        record = json.loads(files.pending.read_bytes())
+        record.update(approved_by=approved_by.strip(), reason=reason)
+        receipt = _verify_confirmation(record, root, safe_id, approval_token, "approve")
+        _validate_commands(record["candidate"])
+        now = _utc_now_iso()
+        record.update(approved_at_utc=now, promoted_at_utc=now, approval_receipt=receipt)
+        result = _activate(files, record)
+    result.update(approved_by=record["approved_by"], reason=reason)
+    return result
 
 
 __all__ = [

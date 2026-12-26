@@ -875,52 +875,6 @@ def _infer_safety_flags(
     }
 
 
-def _emit_organ_ledger_event(
-    repo_root: Path,
-    *,
-    capability_id: str,
-    stage: str,
-    execution_id: str,
-    detail: Mapping[str, Any],
-) -> None:
-    """Emit an organ lifecycle event via octopus_brain.ledger or pure-stdlib JSONL fallback."""
-    try:
-        from fractalpus.octopus_brain.ledger import emit_organ_event  # type: ignore[import-not-found]
-
-        emit_organ_event(
-            repo_root,
-            capability_id=capability_id,
-            stage=stage,
-            execution_id=execution_id,
-            detail=dict(detail),
-        )
-        return
-    except (ImportError, TypeError):
-        pass
-
-    ledger_path = repo_root / ".ops" / "capability_ledger.jsonl"
-    try:
-        ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        record = {
-            "schema_version": "1.0",
-            "event_id": f"evt_{uuid.uuid4().hex[:16]}",
-            "execution_id": execution_id,
-            "capability_id": capability_id,
-            "kind": "organ",
-            "stage": stage,
-            "state": stage,
-            "provenance": "live",
-            "detail": dict(detail),
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        line = json.dumps(record, sort_keys=True) + "\n"
-        with ledger_path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-    except OSError:
-        pass
-
-
 def _load_compressed_primitives(repo_root: Path) -> list[Mapping[str, Any]]:
     """Load compressed primitives from .ops/octopus_tools/compressed_primitives.json."""
     prim_path = repo_root / ".ops" / "octopus_tools" / "compressed_primitives.json"
@@ -1241,26 +1195,17 @@ def synthesize_repo_inventions(
     effective = candidate_count > 0
 
     if emit_ledger:
-        detail = {
-            "tokens_saved_est": tokens_saved_est,
-            "ms_saved": ms_saved,
-            "candidate_count": candidate_count,
-        }
-        _emit_organ_ledger_event(
+        from fractalpus.octopus_brain.ledger import record_organ_result
+
+        record_organ_result(
             root,
             capability_id="invention_synthesizer",
-            stage="invoked",
             execution_id=exec_id,
-            detail=detail,
+            effective=effective,
+            tokens_saved_est=tokens_saved_est,
+            ms_saved=ms_saved,
+            detail={"candidate_count": candidate_count},
         )
-        if effective:
-            _emit_organ_ledger_event(
-                root,
-                capability_id="invention_synthesizer",
-                stage="effective",
-                execution_id=exec_id,
-                detail=detail,
-            )
 
     return {
         "organ": "invention_synthesizer",

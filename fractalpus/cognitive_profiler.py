@@ -1941,60 +1941,6 @@ _PROFILE_SKIP_DIRS = frozenset({
 })
 
 
-def _emit_cognitive_profiler_ledger_event(
-    repo_root: Path,
-    *,
-    stage: str,
-    execution_id: str,
-    detail: Mapping[str, Any],
-) -> bool:
-    """Emit a cognitive_profiler organ event via shared ledger helper or stdlib fallback."""
-    try:
-        from fractalpus.octopus_brain.ledger import emit_organ_event  # type: ignore[import-not-found]
-
-        emit_organ_event(
-            repo_root,
-            capability_id="cognitive_profiler",
-            stage=stage,
-            execution_id=execution_id,
-            detail=dict(detail),
-            provenance="live",
-        )
-        return True
-    except (ImportError, TypeError):
-        pass
-
-    ledger_path = repo_root / ".ops" / "capability_ledger.jsonl"
-    try:
-        ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        event_id = f"evt_{os.urandom(8).hex()}"
-        record: dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION,
-            "event_id": event_id,
-            "execution_id": execution_id,
-            "capability_id": "cognitive_profiler",
-            "kind": "organ",
-            "stage": stage,
-            "state": stage,
-            "provenance": "live",
-            "detail": dict(detail),
-            "timestamp": utc_now_iso(),
-        }
-        line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-        if hasattr(os, "O_BINARY"):
-            flags |= os.O_BINARY
-        fd = os.open(str(ledger_path), flags, 0o644)
-        try:
-            os.write(fd, line)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        return True
-    except OSError:
-        return False
-
-
 def _load_repo_scars(ops_dir: Path) -> list[dict[str, Any]]:
     """Load scar records from ``.ops/scars*.jsonl`` and ``.ops/scars.json``."""
     scars: list[dict[str, Any]] = []
@@ -2365,28 +2311,22 @@ def profile_repo_cognitive_state(
     # 6. Emit capability ledger events when requested
     ledger_events_emitted = 0
     if emit_ledger:
-        detail: dict[str, Any] = {
-            "tokens_saved_est": tokens_saved_est,
-            "ms_saved": ms_saved,
-            "trace_count": trace_count,
-            "scar_count": scar_count,
-            "hotspot_count": len(failure_hotspots),
-            "blindspot_count": len(blindspots),
-        }
-        if _emit_cognitive_profiler_ledger_event(
+        from fractalpus.octopus_brain.ledger import record_organ_result
+
+        ledger_events_emitted = record_organ_result(
             root,
-            stage="invoked",
+            capability_id="cognitive_profiler",
             execution_id=exec_id,
-            detail=detail,
-        ):
-            ledger_events_emitted += 1
-        if effective and _emit_cognitive_profiler_ledger_event(
-            root,
-            stage="effective",
-            execution_id=exec_id,
-            detail=detail,
-        ):
-            ledger_events_emitted += 1
+            effective=effective,
+            tokens_saved_est=tokens_saved_est,
+            ms_saved=ms_saved,
+            detail={
+                "trace_count": trace_count,
+                "scar_count": scar_count,
+                "hotspot_count": len(failure_hotspots),
+                "blindspot_count": len(blindspots),
+            },
+        )
 
     return {
         "organ": "cognitive_profiler",

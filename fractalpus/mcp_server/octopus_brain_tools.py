@@ -2,7 +2,8 @@
 
 Pure Python 3.10+ stdlib only, zero import-time side effects.
 Does NOT mutate ``fractalpus.mcp_server.tools._TOOL_REGISTRY`` at import time;
-call ``register_octopus_brain_tools()`` explicitly to opt in.
+call ``register_octopus_brain_tools()`` explicitly or start the opt-in stdio
+server with ``python -m fractalpus.mcp_server.octopus_brain_tools --repo-root PATH``.
 """
 
 from __future__ import annotations
@@ -209,9 +210,12 @@ def _handle_octopus_autophagy_report(args: dict[str, Any], repo_root: Path) -> d
 
 def _handle_octopus_approve_tier_b(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     candidate_id = _require_non_empty_str(args, "candidate_id")
-    approved_by = _require_non_empty_str(args, "approved_by")
-    reason = _optional_str(args, "reason", default="")
     target_root = _resolve_target_root(args, repo_root)
+    token = args.get("approval_token")
+    approved_by = args.get("approved_by")
+    if not all(isinstance(s, str) and s.strip() for s in (token, approved_by)):
+        raise MCPToolError("Operator confirmation required for this pending Tier B candidate.")
+    reason = _optional_str(args, "reason", default="")
 
     try:
         from fractalpus.octopus_brain.promote_gate import approve_tier_b_candidate
@@ -220,12 +224,16 @@ def _handle_octopus_approve_tier_b(args: dict[str, Any], repo_root: Path) -> dic
             f"fractalpus.octopus_brain.promote_gate is not available: {exc}"
         ) from exc
 
-    result = approve_tier_b_candidate(
-        candidate_id,
-        target_root,
-        approved_by=approved_by,
-        reason=reason,
-    )
+    try:
+        result = approve_tier_b_candidate(
+            candidate_id,
+            target_root,
+            approved_by=approved_by,
+            approval_token=token,
+            reason=reason,
+        )
+    except PermissionError as exc:
+        raise MCPToolError(str(exc)) from exc
     return _finalize_json_safe(result)
 
 
@@ -366,8 +374,8 @@ _OCTOPUS_AUTOPHAGY_REPORT_SPEC = MCPToolSpec(
 _OCTOPUS_APPROVE_TIER_B_SPEC = MCPToolSpec(
     name="octopus_approve_tier_b",
     description=(
-        "Explicitly approve a Tier B Octopus Brain candidate for promotion. "
-        "Requires non-empty candidate_id and approved_by."
+        "Promote a pending Tier B candidate with operator confirmation bound "
+        "to its SHA-256 digest, approver and reason."
     ),
     input_schema={
         "type": "object",
@@ -378,7 +386,11 @@ _OCTOPUS_APPROVE_TIER_B_SPEC = MCPToolSpec(
             },
             "approved_by": {
                 "type": "string",
-                "description": "Required non-empty approver identity.",
+                "description": "Operator identity bound to the approval token.",
+            },
+            "approval_token": {
+                "type": "string",
+                "description": "Operator authorization for the exact pending candidate.",
             },
             "reason": {
                 "type": "string",
@@ -390,7 +402,7 @@ _OCTOPUS_APPROVE_TIER_B_SPEC = MCPToolSpec(
                 "description": "Optional relative path inside repo_root (validated by Hard Privacy Rail).",
             },
         },
-        "required": ["candidate_id", "approved_by"],
+        "required": ["candidate_id", "approved_by", "approval_token"],
         "additionalProperties": False,
     },
     handler=_handle_octopus_approve_tier_b,
@@ -451,3 +463,10 @@ def call_octopus_brain_tool(
     safe_result = _json_safe(result)
     json.dumps(safe_result)
     return safe_result
+
+
+if __name__ == "__main__":
+    from .__main__ import main
+
+    register_octopus_brain_tools()
+    raise SystemExit(main())

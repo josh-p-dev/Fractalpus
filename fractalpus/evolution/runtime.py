@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-import hashlib
 import json
 import math
 import os
@@ -19,21 +18,15 @@ from pathlib import Path
 import tempfile
 import time
 from typing import Any
-import uuid
 
 from fractalpus.evolution.gepa_dgm_daemon import DEFAULT_E_VALUE_THRESHOLD
+from fractalpus.map_elites.runtime import outcome_candidate_id
 from fractalpus.rsi.immutable_rails import (
     ImmutableRailViolation,
     check_path_immutable,
 )
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
-
 _CAPABILITY_ID = "evolution"
-_LEDGER_SCHEMA_VERSION = "1.0"
 _RECEIPT_SCHEMA_VERSION = "fractalpus.evolution.strategies.v1"
 _PARETO_MIN_FITNESS = 0.7
 
@@ -155,44 +148,23 @@ def _extract_candidate_paths(record: Mapping[str, Any]) -> list[str]:
     return paths
 
 
-def _check_immutable_rail_violation(
-    record: Mapping[str, Any], root: Path
-) -> tuple[bool, str]:
-    if record.get("mutates_immutable_rails") is True:
-        return True, "immutable_rail_violation"
+def _violates_immutable_rail(record: Mapping[str, Any], root: Path) -> bool:
+    if record.get("mutates_immutable_rails") or record.get("immutable_rail"):
+        return True
 
     candidate_paths = _extract_candidate_paths(record)
     for raw_path in candidate_paths:
         normalized = raw_path.replace("\\", "/").lower()
         for keyword in _SAFETY_KEYWORDS:
             if keyword in normalized:
-                return True, "immutable_rail_violation"
+                return True
         try:
             check_path_immutable(raw_path, repo_root=root, ops_dir=None)
-        except ImmutableRailViolation:
-            return True, "immutable_rail_violation"
-        except (ValueError, OSError):
+        except (ImmutableRailViolation, ValueError, OSError):
             # Treat unparseable/out-of-repo mutation paths fail-closed.
-            return True, "immutable_rail_violation"
+            return True
 
-    return False, ""
-
-
-def _derive_candidate_id(
-    record: Mapping[str, Any], source: str, index: int
-) -> str:
-    for key in ("candidate_id", "id", "strategy_id", "tool_id", "gear", "name"):
-        val = record.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    digest = hashlib.sha256(
-        json.dumps(
-            {"source": source, "index": index, "record": dict(record)},
-            sort_keys=True,
-            default=str,
-        ).encode("utf-8")
-    ).hexdigest()[:12]
-    return f"{source}-{digest}"
+    return False
 
 
 def _derive_fitness(record: Mapping[str, Any]) -> float:
@@ -211,20 +183,18 @@ def _has_explicit_negative_verdict(record: Mapping[str, Any]) -> bool:
     verdict = record.get("verdict")
     if isinstance(verdict, str) and verdict.strip().lower() in _NEGATIVE_VERDICTS:
         return True
-    for flag in ("ok", "success", "succeeded"):
+    for flag in ("ok", "success", "succeeded", "passed"):
         if record.get(flag) is False:
             return True
     return False
 
 
 def _normalize_candidate(
-    record: Mapping[str, Any], *, source: str, index: int
+    record: Mapping[str, Any], *, source: str, candidate_id: str, e_value: float | None
 ) -> dict[str, Any]:
-    candidate_id = _derive_candidate_id(record, source, index)
     paths = _extract_candidate_paths(record)
     target_path = paths[0] if paths else ""
     fitness = _derive_fitness(record)
-    e_value = _to_finite_float(record.get("e_value"))
     tokens_saved_est = _to_nonneg_int(
         record.get("tokens_saved_est")
         if record.get("tokens_saved_est") is not None
@@ -313,95 +283,12 @@ def _atomic_write_json_retry(
                 pass
 
 
-def _append_jsonl_locked(ledger_path: Path, record: Mapping[str, Any]) -> None:
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-    data = line.encode("utf-8")
-    fd = os.open(str(ledger_path), os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o644)
-    locked = False
-    try:
-        if os.name == "nt":
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                locked = True
-            except OSError:
-                locked = False
-        else:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                locked = True
-            except OSError:
-                locked = False
-        os.lseek(fd, 0, os.SEEK_END)
-        os.write(fd, data)
-    finally:
-        if locked:
-            try:
-                if os.name == "nt":
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
-def _emit_ledger_event(
-    root: Path,
-    *,
-    state: str,
-    execution_id: str,
-    tokens_saved_est: int,
-    ms_saved: float,
-) -> None:
-    ledger_path = root / ".ops" / "capability_ledger.jsonl"
-    try:
-        from fractalpus.octopus_brain.ledger import emit_organ_event  # type: ignore[import-not-found]
-    except ImportError:
-        emit_organ_event = None
-
-    if emit_organ_event is not None:
-        try:
-            emit_organ_event(
-                repo_root=root,
-                capability_id=_CAPABILITY_ID,
-                state=state,
-                execution_id=execution_id,
-                tokens_saved_est=tokens_saved_est,
-                ms_saved=ms_saved,
-            )
-            return
-        except TypeError:
-            pass
-
-    event = {
-        "schema_version": _LEDGER_SCHEMA_VERSION,
-        "timestamp_utc": _utc_now_iso(),
-        "event_id": uuid.uuid4().hex,
-        "execution_id": execution_id,
-        "parent_event_id": None,
-        "capability_id": _CAPABILITY_ID,
-        "kind": "organ",
-        "state": state,
-        "provenance": "live",
-        "detail": {
-            "tokens_saved_est": int(tokens_saved_est),
-            "ms_saved": float(ms_saved),
-        },
-    }
-    _append_jsonl_locked(ledger_path, event)
-
-
 def evolve_repo_strategies(
     repo_root: Path | str,
     *,
     outcomes: Sequence[Mapping[str, Any]] | None = None,
     elites: Sequence[Mapping[str, Any]] | None = None,
+    credit_archive: bool = True,
     execution_id: str = "",
     emit_ledger: bool = True,
 ) -> dict[str, Any]:
@@ -410,7 +297,8 @@ def evolve_repo_strategies(
     Enforces fail-closed immutable-rail checks, uses anytime-valid e-value
     thresholds (``DEFAULT_E_VALUE_THRESHOLD``) when an explicit ``e_value`` is
     present, and falls back to honest Pareto-frontier scoring (without
-    fabricating e-values) otherwise. Never mutates repository source files.
+    fabricating e-values) otherwise. Cycles set credit_archive=False to keep
+    historical competitors in the ranking without reclaiming their savings.
     """
     root = Path(repo_root)
     ledger_path = root / ".ops" / "evolution_strategies.json"
@@ -423,25 +311,51 @@ def evolve_repo_strategies(
     reverted_strategies: list[dict[str, Any]] = []
     non_reverted_candidates: list[dict[str, Any]] = []
 
-    raw_items: list[tuple[str, int, Mapping[str, Any]]] = []
-    for idx, rec in enumerate(raw_outcomes):
-        raw_items.append(("outcome", idx, rec))
-    for idx, rec in enumerate(raw_elites):
-        raw_items.append(("elite", idx, rec))
+    # Prefer live metrics to archive copies, but never discard a safety veto or
+    # let a duplicate without an e-value switch the candidate to Pareto scoring.
+    groups: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    for source, records in (("outcome", raw_outcomes), ("elite", raw_elites)):
+        for record in records:
+            groups.setdefault(outcome_candidate_id(record), []).append((source, record))
 
-    for source, idx, rec in raw_items:
-        candidate = _normalize_candidate(rec, source=source, index=idx)
-        violated, violation_reason = _check_immutable_rail_violation(rec, root)
-        if violated:
+    for candidate_id, copies in groups.items():
+        source, primary = copies[0]
+        evidence = []
+        for _, record in copies:
+            evidence.append(record)
+            metadata = record.get("metadata")
+            if isinstance(metadata, Mapping):
+                evidence.append(metadata)
+                prior = metadata.get("prior_evidence")
+                if isinstance(prior, Mapping):
+                    evidence.append(prior)
+
+        metrics = primary.get("metadata")
+        if isinstance(metrics, Mapping):
+            primary = {**metrics, **primary}
+        values = [_to_finite_float(item["e_value"]) for item in evidence if "e_value" in item]
+        candidate = _normalize_candidate(
+            primary, source=source, candidate_id=candidate_id,
+            e_value=min((v for v in values if v is not None), default=None),
+        )
+        if any(_violates_immutable_rail(item, root) for item in evidence):
+            candidate["immutable_rail"] = True
             candidate["verdict"] = "reverted"
-            candidate["reason"] = violation_reason
+            candidate["reason"] = "immutable_rail_violation"
             reverted_strategies.append(candidate)
             continue
 
-        if _has_explicit_negative_verdict(rec):
+        if any(_has_explicit_negative_verdict(item) for item in evidence):
             candidate["verdict"] = "reverted"
             candidate["reason"] = "explicit_negative_verdict"
             reverted_strategies.append(candidate)
+            continue
+
+        if None in values:
+            candidate["scoring_basis"] = "e_value"
+            candidate["verdict"] = "held"
+            candidate["reason"] = "invalid_e_value"
+            held_strategies.append(candidate)
             continue
 
         non_reverted_candidates.append(candidate)
@@ -473,14 +387,14 @@ def evolve_repo_strategies(
             candidate["reason"] = "pareto_dominated"
             held_strategies.append(candidate)
 
-    evaluated = len(raw_items)
-    tokens_saved_est = max(
-        0, sum(int(item["tokens_saved_est"]) for item in promoted_strategies)
-    )
-    ms_saved = max(0.0, sum(float(item["ms_saved"]) for item in promoted_strategies))
-    effective = bool(
-        evaluated > 0
-        and (len(promoted_strategies) > 0 or len(reverted_strategies) > 0)
+    evaluated = len(groups)
+    credited = [
+        item for item in promoted_strategies if credit_archive or item["source"] == "outcome"
+    ]
+    tokens_saved_est = sum(int(item["tokens_saved_est"]) for item in credited)
+    ms_saved = sum((float(item["ms_saved"]) for item in credited), 0.0)
+    effective = bool(credited) or any(
+        credit_archive or item["source"] == "outcome" for item in reverted_strategies
     )
 
     result: dict[str, Any] = {
@@ -505,20 +419,15 @@ def evolve_repo_strategies(
     _atomic_write_json_retry(ledger_path, receipt)
 
     if emit_ledger:
-        _emit_ledger_event(
+        from fractalpus.octopus_brain.ledger import record_organ_result
+
+        record_organ_result(
             root,
-            state="invoked",
+            capability_id=_CAPABILITY_ID,
             execution_id=execution_id,
-            tokens_saved_est=0,
-            ms_saved=0.0,
+            effective=effective,
+            tokens_saved_est=tokens_saved_est,
+            ms_saved=ms_saved,
         )
-        if effective:
-            _emit_ledger_event(
-                root,
-                state="effective",
-                execution_id=execution_id,
-                tokens_saved_est=tokens_saved_est,
-                ms_saved=ms_saved,
-            )
 
     return result

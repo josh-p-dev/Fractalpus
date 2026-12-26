@@ -16,7 +16,6 @@ import re
 import sys
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -932,51 +931,6 @@ def _extract_compressed_primitives(
     return selected[:_MAX_COMPRESSED_PRIMITIVES]
 
 
-def _emit_organ_ledger_event(
-    repo_root: Path,
-    *,
-    stage: str,
-    execution_id: str,
-    detail: Mapping[str, Any],
-) -> None:
-    """Emit a capability ledger event via shared helper or pure-stdlib JSONL fallback."""
-    try:
-        from fractalpus.octopus_brain.ledger import emit_organ_event  # type: ignore[import-not-found]
-
-        try:
-            emit_organ_event(
-                repo_root,
-                capability_id="library_compressor",
-                stage=stage,
-                execution_id=execution_id,
-                provenance="live",
-                detail=dict(detail),
-            )
-            return
-        except TypeError:
-            pass
-    except ImportError:
-        pass
-
-    ledger_path = repo_root / ".ops" / "capability_ledger.jsonl"
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    record: dict[str, Any] = {
-        "schema_version": "1.0",
-        "event_id": f"evt_{uuid.uuid4().hex[:16]}",
-        "execution_id": execution_id,
-        "capability_id": "library_compressor",
-        "kind": "organ",
-        "stage": stage,
-        "state": stage,
-        "provenance": "live",
-        "detail": dict(detail),
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
-    line = json.dumps(record, sort_keys=True) + "\n"
-    with ledger_path.open("a", encoding="utf-8") as fh:
-        fh.write(line)
-
-
 def compress_repo_trajectories(
     repo_root: Path | str,
     *,
@@ -987,7 +941,7 @@ def compress_repo_trajectories(
 ) -> dict[str, Any]:
     """Compress repeated command/tool trajectories into reusable parameterized primitives.
 
-    Reads trajectories from the ``trajectories`` argument and/or
+    Reads trajectories from the ``trajectories`` argument or, when omitted,
     ``<repo_root>/.ops/trajectories.jsonl`` and ``<repo_root>/.ops/cognitive_traces.jsonl``,
     extracts DreamCoder-style parameterized abstractions with ``count >= min_occurrences``,
     atomically persists them to ``<repo_root>/.ops/octopus_tools/compressed_primitives.json``,
@@ -996,15 +950,14 @@ def compress_repo_trajectories(
     root = Path(repo_root).expanduser().resolve()
     exec_id = execution_id.strip() if isinstance(execution_id, str) and execution_id.strip() else f"exec_{uuid.uuid4().hex[:16]}"
 
-    raw_rows: list[Mapping[str, Any]] = []
-    if trajectories is not None:
-        for item in trajectories:
-            if isinstance(item, Mapping):
-                raw_rows.append(item)
-
     ops_dir = root / ".ops"
-    raw_rows.extend(_read_jsonl_rows(ops_dir / "trajectories.jsonl"))
-    raw_rows.extend(_read_jsonl_rows(ops_dir / "cognitive_traces.jsonl"))
+    if trajectories is None:
+        raw_rows = _read_jsonl_rows(ops_dir / "trajectories.jsonl")
+        if not raw_rows:
+            raw_rows = _read_jsonl_rows(ops_dir / "traces.jsonl")
+        raw_rows.extend(_read_jsonl_rows(ops_dir / "cognitive_traces.jsonl"))
+    else:
+        raw_rows = [dict(item) for item in trajectories if isinstance(item, Mapping)]
 
     sequences = _extract_trajectory_sequences(raw_rows)
     primitives = _extract_compressed_primitives(sequences, min_occurrences=min_occurrences)
@@ -1033,25 +986,17 @@ def compress_repo_trajectories(
     )
 
     if emit_ledger:
-        detail = {
-            "tokens_saved_est": tokens_saved_est,
-            "ms_saved": ms_saved,
-            "primitive_count": primitive_count,
-            "trajectories_analyzed": trajectories_analyzed,
-        }
-        _emit_organ_ledger_event(
+        from fractalpus.octopus_brain.ledger import record_organ_result
+
+        record_organ_result(
             root,
-            stage="invoked",
+            capability_id="library_compressor",
             execution_id=exec_id,
-            detail=detail,
+            effective=effective,
+            tokens_saved_est=tokens_saved_est,
+            ms_saved=ms_saved,
+            detail={"primitive_count": primitive_count, "trajectories_analyzed": trajectories_analyzed},
         )
-        if effective:
-            _emit_organ_ledger_event(
-                root,
-                stage="effective",
-                execution_id=exec_id,
-                detail=detail,
-            )
 
     return {
         "organ": "library_compressor",

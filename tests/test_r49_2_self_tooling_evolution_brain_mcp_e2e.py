@@ -2,14 +2,16 @@
 
 Part A: Always-run MCP tool registration, schema, metadata, fail-closed
 security/validation, Hard Privacy Rail, and dispatch-wiring tests.
-Part B: Live end-to-end Rev 49 behavioral test across all 6 organs
-(gated with ``pytest.importorskip("fractalpus.octopus_brain.cycle")``).
+Part B: Live end-to-end Rev 49 behavioral test across all 6 organs.
 """
 
 from __future__ import annotations
 
+import hmac
 import importlib
 import json
+import secrets
+import subprocess
 import sys
 import types
 from dataclasses import dataclass
@@ -130,17 +132,37 @@ def test_json_schema_and_read_only_metadata(registered_octopus_tools: tuple[str,
             assert spec.read_only is False, f"{name} must be read_only=False"
 
 
-def test_mcp_server_tools_list_includes_all_five(
-    tmp_path: Path,
-    registered_octopus_tools: tuple[str, ...],
-) -> None:
-    server = MCPServer(repo_root=tmp_path)
-    resp = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+def _stdio_requests(root: Path, *requests: dict[str, Any]) -> list[dict[str, Any]]:
+    """Launch the opt-in CLI with a clean registry and exchange newline-delimited JSON-RPC."""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.mcp_server.octopus_brain_tools",
+         "--repo-root", str(root)],
+        cwd=Path(__file__).resolve().parents[1],
+        input="".join(json.dumps(request) + "\n" for request in requests),
+        encoding="utf-8",
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    responses = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert [msg["id"] for msg in responses] == [req["id"] for req in requests]
+    return responses
+
+
+def test_mcp_server_tools_list_includes_all_five(tmp_path: Path) -> None:
+    init, resp = _stdio_requests(
+        tmp_path,
+        {"jsonrpc": "2.0", "id": 0, "method": "initialize"},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    )
+    assert "tools" in init["result"]["capabilities"]
     assert resp is not None
     assert resp["jsonrpc"] == "2.0"
     assert resp["id"] == 1
     tools = resp["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
+    approval = by_name["octopus_approve_tier_b"]["inputSchema"]
+    assert set(approval["required"]) == {"candidate_id", "approved_by", "approval_token"}
     for name in EXPECTED_TOOL_NAMES:
         assert name in by_name
         assert isinstance(by_name[name]["description"], str) and by_name[name]["description"]
@@ -231,6 +253,9 @@ def test_rollback_invalid_candidate_id_fails_closed(
         {"approved_by": "founder"},
         {"candidate_id": "", "approved_by": "founder"},
         {"candidate_id": "cand-1", "approved_by": 42},
+        {"candidate_id": "cand-1", "approved_by": "founder"},
+        {"candidate_id": "cand-1", "approved_by": "founder", "approval_token": " "},
+        {"candidate_id": "cand-1", "approval_token": "forged"},
     ],
 )
 def test_approve_tier_b_missing_or_blank_fields_fail_closed(
@@ -322,19 +347,18 @@ def test_brain_cycle_invalid_args_fail_closed(
     assert is_error is True
 
 
-def test_mcp_server_dispatch_wiring_to_all_backend_functions(
+def test_mcp_server_dispatch_wiring(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     registered_octopus_tools: tuple[str, ...],
 ) -> None:
-    """Verify exact kwargs and JSON-safe envelopes across all 5 MCP tools."""
+    """Verify kwargs and JSON-safe envelopes. Approval uses the real gate below."""
     calls: dict[str, list[tuple[tuple[Any, ...], dict[str, Any]]]] = {
         "run_self_tooling_cycle": [],
         "profile_repo_cognitive_state": [],
         "summarize_organ_ledger": [],
         "rollback_promotion": [],
         "score_organ_roi_from_ledger": [],
-        "approve_tier_b_candidate": [],
     }
 
     @dataclass
@@ -376,16 +400,11 @@ def test_mcp_server_dispatch_wiring_to_all_backend_functions(
         calls["score_organ_roi_from_ledger"].append((args, kwargs))
         return {"eligible_for_pruning": False, "compost_recommendations": []}
 
-    def _fake_approve(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        calls["approve_tier_b_candidate"].append((args, kwargs))
-        return {"approved": True, "candidate_id": args[0], "approved_by": kwargs["approved_by"]}
-
     fake_cycle.run_self_tooling_cycle = _fake_run_cycle  # type: ignore[attr-defined]
     fake_profiler.profile_repo_cognitive_state = _fake_profile  # type: ignore[attr-defined]
     fake_ledger.summarize_organ_ledger = _fake_summarize  # type: ignore[attr-defined]
     fake_promote_gate.rollback_promotion = _fake_rollback  # type: ignore[attr-defined]
     fake_autophagy.score_organ_roi_from_ledger = _fake_autophagy  # type: ignore[attr-defined]
-    fake_promote_gate.approve_tier_b_candidate = _fake_approve  # type: ignore[attr-defined]
 
     monkeypatch.setitem(sys.modules, "fractalpus.octopus_brain", fake_pkg)
     monkeypatch.setitem(sys.modules, "fractalpus.octopus_brain.cycle", fake_cycle)
@@ -508,320 +527,166 @@ def test_mcp_server_dispatch_wiring_to_all_backend_functions(
         "emit_ledger": True,
     }
 
-    # 5. octopus_approve_tier_b
-    is_err, payload = _parse_tool_call_response(
-        server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 14,
-                "method": "tools/call",
-                "params": {
-                    "name": "octopus_approve_tier_b",
-                    "arguments": {
-                        "candidate_id": "tier-b-1",
-                        "approved_by": "founder",
-                        "reason": "Reviewed network call scope",
-                    },
-                },
-            }
-        )
-    )
-    assert is_err is False
-    assert payload["approved"] is True
-    assert payload["approved_by"] == "founder"
-    b_args, b_kwargs = calls["approve_tier_b_candidate"][0]
-    assert b_args == ("tier-b-1", resolved_root)
-    assert b_kwargs == {
-        "approved_by": "founder",
-        "reason": "Reviewed network call scope",
-    }
-
 
 # ---------------------------------------------------------------------------
 # Part B — Full Live End-to-End Rev 49 Behavioral Test (zero mocks)
 # ---------------------------------------------------------------------------
 
 
-def _read_ledger_counts(ledger_path: Path) -> dict[str, dict[str, int]]:
-    counts: dict[str, dict[str, int]] = {}
-    for line in ledger_path.read_text(encoding="utf-8").splitlines():
-        raw = line.strip()
-        if not raw:
-            continue
-        event = json.loads(raw)
-        organ = (
-            event.get("capability_id")
-            or event.get("organ")
-            or event.get("capability")
-            or event.get("name")
-        )
-        if not isinstance(organ, str):
-            continue
-        bucket = counts.setdefault(organ, {"invoked": 0, "effective": 0})
-        state = str(event.get("state", "")).strip().lower()
-        if state == "invoked":
-            bucket["invoked"] += 1
-            continue
-        if state == "effective":
-            bucket["effective"] += 1
-            continue
-        status = str(event.get("status", "")).lower()
-        invoked_flag = event.get("invoked")
-        effective_flag = event.get("effective")
-        if invoked_flag is None:
-            bucket["invoked"] += 1
-        elif invoked_flag:
-            bucket["invoked"] += 1
-        if effective_flag is True or (
-            effective_flag is None and status in {"effective", "ok", "pass", "passed", "success"}
-        ):
-            bucket["effective"] += 1
-    return counts
-
-
-def _extract_candidate_id(entry: Any) -> str | None:
-    if isinstance(entry, str) and entry.strip():
-        return entry.strip()
-    if isinstance(entry, dict):
-        for key in ("candidate_id", "id", "tool_id", "name"):
-            val = entry.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    return None
-
-
-def test_rev49_live_end_to_end_self_tooling_evolution_brain(
-    tmp_path: Path,
-    registered_octopus_tools: tuple[str, ...],
-) -> None:
-    """Zero-mock end-to-end Rev 49 test exercising all 6 organs through MCPServer."""
-    pytest.importorskip("fractalpus.octopus_brain.cycle")
-    from fractalpus.octopus_brain.promote_gate import execute_promoted_tool
-
-    # Seed realistic minimal repo with traces, scars, and test directory.
-    (tmp_path / "pyproject.toml").write_text(
-        '[project]\nname = "r49-e2e-fixture"\nversion = "0.1.0"\n',
-        encoding="utf-8",
-    )
-    tests_dir = tmp_path / "tests"
-    tests_dir.mkdir(parents=True, exist_ok=True)
-    (tests_dir / "test_sample.py").write_text(
-        "def test_ok():\n    assert 1 + 1 == 2\n",
-        encoding="utf-8",
-    )
-    ops_dir = tmp_path / ".ops"
-    ops_dir.mkdir(parents=True, exist_ok=True)
-    (ops_dir / "traces.jsonl").write_text(
-        json.dumps({"event": "cmd", "command": "python -m pytest -q", "ok": True}) + "\n",
-        encoding="utf-8",
-    )
-    (ops_dir / "cognitive_traces.jsonl").write_text(
-        "\n".join(
-            [
-                json.dumps(
-                    {
-                        "trace_id": "t1",
-                        "file": "tests/test_sample.py",
-                        "command": "python -m pytest -q",
-                        "ok": True,
-                        "blindspot": "missing-type-hints",
-                    }
-                ),
-                json.dumps(
-                    {
-                        "trace_id": "t2",
-                        "file": "tests/test_sample.py",
-                        "command": "python -m pytest -q",
-                        "ok": False,
-                        "error": "intermittent timeout",
-                    }
-                ),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    (ops_dir / "scars.jsonl").write_text(
-        json.dumps({"file": "tests/test_sample.py", "reason": "intermittent timeout"}) + "\n",
-        encoding="utf-8",
-    )
-
-    trajectories = [
-        {"trace_id": "t1", "steps": ["echo alpha", "echo beta", "echo done"]},
-        {"trace_id": "t2", "steps": ["echo alpha", "echo beta", "echo done"]},
-        {"trace_id": "t3", "steps": ["echo alpha", "echo beta", "echo done"]},
-    ]
-    outcomes = [
-        {"trace_id": "t1", "ok": True, "duration_ms": 120},
-        {"trace_id": "t2", "ok": True, "duration_ms": 115},
-        {"trace_id": "t3", "ok": True, "duration_ms": 110},
-    ]
-    tier_b_candidate = {
-        "candidate_id": "tier-b-net-probe",
-        "name": "tier_b_net_probe",
-        "kind": "local_tool",
-        "command_template": "curl -s https://example.com/health",
-        "steps": [{"action": "http_get", "url": "https://example.com/health"}],
-        "touches_network": True,
-        "code": "def run(payload=None):\n    return {'ok': True, 'source': 'tier_b'}\n",
+def _tool_request(request_id: int, name: str, **arguments: Any) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
     }
 
-    server = MCPServer(repo_root=tmp_path)
 
-    # 1. Run live cycle through MCPServer
-    is_err, cycle_payload = _parse_tool_call_response(
-        server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 100,
-                "method": "tools/call",
-                "params": {
-                    "name": "octopus_brain_cycle",
-                    "arguments": {
-                        "trajectories": trajectories,
-                        "outcomes": outcomes,
-                        "extra_candidates": [tier_b_candidate],
-                        "min_observation_waves": 1,
-                        "execution_id": "r49-live-e2e-1",
-                    },
-                },
-            }
-        )
+def test_mcp_cannot_self_approve_pending_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.octopus_brain.promote_gate import shadow_verify_and_promote
+
+    key = secrets.token_bytes(32)
+    monkeypatch.setenv("FRACTALPUS_OCTOPUS_APPROVAL_KEY_HEX", key.hex())
+    candidate = {"candidate_id": "probe", "command": [sys.executable, "--version"]}
+    receipt = shadow_verify_and_promote(candidate, tmp_path)
+    assert receipt["status"] == "pending_approval"
+    tools = tmp_path / ".ops" / "octopus_tools"
+    pending = tools / "pending_approval" / "probe.json"
+    before = pending.read_bytes()
+    responses = _stdio_requests(
+        tmp_path,
+        _tool_request(1, "octopus_approve_tier_b", candidate_id="probe", approved_by="human"),
+        _tool_request(
+            2, "octopus_approve_tier_b", candidate_id="probe",
+            approved_by="founder", approval_token="0" * 64,
+        ),
     )
-    assert is_err is False, f"octopus_brain_cycle failed: {cycle_payload}"
+    for resp in responses:
+        is_error, payload = _parse_tool_call_response(resp)
+        assert is_error
+        assert "operator confirmation required" in payload["error"].lower()
+    assert pending.read_bytes() == before
+    assert not (tools / "active" / "probe.json").exists()
+    assert not (tools / "rollback" / "probe.json").exists()
 
-    # 2. Verify Tier-A auto-promoted tool exists, executes locally, and rolls back cleanly
-    active_dir = ops_dir / "octopus_tools" / "active"
-    assert active_dir.exists(), f"Expected active tools dir at {active_dir}"
-    active_entries = list(active_dir.iterdir())
-    assert active_entries, "Expected at least one promoted Tier-A tool artifact"
-
-    promoted_list = cycle_payload.get("promoted") or cycle_payload.get("promoted_tools") or []
-    promoted_id = _extract_candidate_id(promoted_list[0]) if promoted_list else active_entries[0].stem
-
-    assert promoted_id is not None
-    exec_result = execute_promoted_tool(promoted_id, tmp_path)
-    assert exec_result is not None
-
-    is_err, rollback_payload = _parse_tool_call_response(
-        server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 101,
-                "method": "tools/call",
-                "params": {
-                    "name": "octopus_brain_rollback",
-                    "arguments": {"candidate_id": promoted_id},
-                },
-            }
-        )
+    # Sign the exact queue entry independently of the server's verifier.
+    record = json.loads(before)
+    assert record["candidate"] == candidate
+    message = [
+        "octopus-tier-b-v1", "approve", str(tmp_path.resolve()), "probe",
+        record["candidate_sha256"], record["approval_nonce"], "operator", "version check",
+    ]
+    token = hmac.digest(key, json.dumps(message, separators=(",", ":")).encode(), "sha256").hex()
+    (resp,) = _stdio_requests(
+        tmp_path,
+        _tool_request(
+            3, "octopus_approve_tier_b", candidate_id="probe",
+            approved_by="operator", reason="version check", approval_token=token,
+        ),
     )
-    assert is_err is False, f"octopus_brain_rollback failed: {rollback_payload}"
-    assert not list(active_dir.glob(f"*{promoted_id}*"))
+    is_error, payload = _parse_tool_call_response(resp)
+    assert not is_error, payload
+    assert payload["status"] == "promoted"
+    assert payload["approved_by"] == "operator"
+    assert not pending.exists()
+    active = (tools / "active" / "probe.json").read_text(encoding="utf-8")
+    assert json.loads(active)["candidate"] == candidate
+    assert token not in active
 
-    # 3. Verify Tier-B candidate failed closed into pending_approval/, then approves explicitly
-    pending_dir = ops_dir / "octopus_tools" / "pending_approval"
-    assert pending_dir.exists(), f"Expected pending approval dir at {pending_dir}"
-    assert list(pending_dir.glob("*tier-b-net-probe*")), "Tier-B candidate must fail closed to pending_approval/"
 
-    is_err, _ = _parse_tool_call_response(
-        server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 102,
-                "method": "tools/call",
-                "params": {
-                    "name": "octopus_approve_tier_b",
-                    "arguments": {"candidate_id": "tier-b-net-probe"},
-                },
-            }
-        )
+def test_mcp_promotes_executes_and_rolls_back_pure_transform(tmp_path: Path) -> None:
+    from fractalpus.octopus_brain.promote_gate import execute_promoted_tool
+
+    candidate = {"candidate_id": "shout", "transform": "upper", "side_effects": "pure"}
+    (resp,) = _stdio_requests(
+        tmp_path,
+        _tool_request(1, "octopus_brain_cycle", extra_candidates=[candidate]),
     )
-    assert is_err is True, "Tier-B approval without approved_by must fail closed"
+    is_error, cycle = _parse_tool_call_response(resp)
+    assert not is_error, cycle
+    assert [item["candidate_id"] for item in cycle["promoted"]] == ["shout"]
+    result = execute_promoted_tool("shout", tmp_path, inputs={"text": "evidence"})
+    assert result["status"] == "ok"
+    assert result["output"] == "EVIDENCE"
 
-    is_err, approve_payload = _parse_tool_call_response(
-        server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 103,
-                "method": "tools/call",
-                "params": {
-                    "name": "octopus_approve_tier_b",
-                    "arguments": {
-                        "candidate_id": "tier-b-net-probe",
-                        "approved_by": "founder",
-                        "reason": "Explicit E2E approval",
-                    },
-                },
-            }
-        )
+    (resp,) = _stdio_requests(
+        tmp_path, _tool_request(2, "octopus_brain_rollback", candidate_id="shout")
     )
-    assert is_err is False, f"octopus_approve_tier_b failed: {approve_payload}"
+    is_error, rollback = _parse_tool_call_response(resp)
+    assert not is_error, rollback
+    assert rollback["status"] == "rolled_back"
+    assert not (tmp_path / ".ops" / "octopus_tools" / "active" / "shout.json").exists()
 
-    # 4. Verify octopus_brain_profile returns cognitive profile + live ledger_summary
-    is_err, profile_payload = _parse_tool_call_response(
-        server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 104,
-                "method": "tools/call",
-                "params": {
-                    "name": "octopus_brain_profile",
-                    "arguments": {"execution_id": "r49-live-e2e-profile", "emit_ledger": True},
-                },
-            }
-        )
+
+def test_rev49_live_end_to_end_self_tooling_evolution_brain(tmp_path: Path) -> None:
+    """Exercise the six real organs with no extra candidates, seeded winners or mocks."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "r49-e2e-fixture"\nversion = "0.1.0"\n', encoding="utf-8"
     )
-    assert is_err is False, f"octopus_brain_profile failed: {profile_payload}"
-    for key in ("blindspots", "failure_hotspots", "stack_idioms", "ledger_summary"):
-        assert key in profile_payload, f"Missing '{key}' in octopus_brain_profile response"
-
-    # 5. Verify octopus_autophagy_report respects >= 1 observation wave guard
-    is_err, report_high = _parse_tool_call_response(
-        server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 105,
-                "method": "tools/call",
-                "params": {
-                    "name": "octopus_autophagy_report",
-                    "arguments": {
-                        "min_observation_waves": 99,
-                        "execution_id": "r49-live-e2e-autophagy-high",
-                        "emit_ledger": True,
-                    },
-                },
-            }
-        )
+    steps = ["echo alpha", "echo beta", "echo done"]
+    execution_id = "r49-live-e2e-1"
+    responses = _stdio_requests(
+        tmp_path,
+        _tool_request(
+            1, "octopus_brain_cycle",
+            trajectories=[{"trace_id": i, "steps": steps} for i in ("t1", "t2", "t3")],
+            outcomes=[{"candidate_id": "trial", "fitness": 0.95, "e_value": 50, "ok": True}],
+            execution_id=execution_id,
+        ),
+        _tool_request(2, "octopus_brain_profile", emit_ledger=False),
+        _tool_request(3, "octopus_autophagy_report", min_observation_waves=2, emit_ledger=False),
+        _tool_request(4, "octopus_autophagy_report", min_observation_waves=1, emit_ledger=False),
     )
-    assert is_err is False, f"octopus_autophagy_report (99) failed: {report_high}"
-    assert report_high.get("eligible_for_pruning") is False
-    assert report_high.get("compost_recommendations") == []
+    payloads = []
+    for response in responses:
+        is_error, result = _parse_tool_call_response(response)
+        assert not is_error, result
+        payloads.append(result)
+    cycle, profile, report_two, report_one = payloads
+    organs = cycle["organs"]
+    assert set(organs) == set(ALL_SIX_ORGANS)
+    assert "python:pyproject" in profile["stack_idioms"]
+    assert profile["ledger_summary"] == cycle["ledger_summary"]
 
-    is_err, report_one = _parse_tool_call_response(
-        server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 106,
-                "method": "tools/call",
-                "params": {
-                    "name": "octopus_autophagy_report",
-                    "arguments": {
-                        "min_observation_waves": 1,
-                        "execution_id": "r49-live-e2e-autophagy-1",
-                        "emit_ledger": True,
-                    },
-                },
-            }
-        )
-    )
-    assert is_err is False, f"octopus_autophagy_report (1) failed: {report_one}"
+    # Both the supplied trajectories and the inferred profile must reach synthesis.
+    compressor = organs["library_compressor"]
+    assert compressor["trajectories_analyzed"] == 3
+    (primitive,) = [p for p in compressor["primitives"] if p["steps"] == steps]
+    assert primitive["occurrences"] == 3
+    candidates = organs["invention_synthesizer"]["candidates"]
+    by_source = {row["source_primitive_id"]: row for row in candidates}
+    assert any(key.startswith("profile_stack_python") for key in by_source)
+    synthesized = by_source[primitive["primitive_id"]]
+    assert synthesized["command_template"] == primitive["pattern"]
+    assert cycle["promoted"] == []
+    assert cycle["rejected"] == []
+    assert {row["candidate_id"] for row in cycle["pending_approval"]} == {
+        row["candidate_id"] for row in candidates
+    }
+    ops = tmp_path / ".ops"
+    pending = ops / "octopus_tools" / "pending_approval" / f"{synthesized['candidate_id']}.json"
+    assert json.loads(pending.read_text(encoding="utf-8"))["candidate"] == synthesized
 
-    # 6. Verify all 6 organs emitted invoked > 0 and effective > 0 to capability_ledger.jsonl
-    ledger_path = ops_dir / "capability_ledger.jsonl"
-    assert ledger_path.exists(), f"Expected capability ledger at {ledger_path}"
-    counts = _read_ledger_counts(ledger_path)
+    # One outcome must reach both organs and be evaluated exactly once.
+    assert organs["map_elites"]["inserted"] == 1
+    assert organs["map_elites"]["top_elites"][0]["candidate_id"] == "trial"
+    evolution = organs["evolution"]
+    assert evolution["evaluated"] == 1
+    (strategy,) = evolution["promoted_strategies"]
+    assert strategy["candidate_id"] == "trial"
+    assert strategy["e_value"] == 50
+
+    ledger = (ops / "capability_ledger.jsonl").read_text(encoding="utf-8")
+    events = [json.loads(line) for line in ledger.splitlines()]
+    assert {event["execution_id"] for event in events} == {execution_id}
+    assert len(events) == 2 * len(ALL_SIX_ORGANS)
     for organ in ALL_SIX_ORGANS:
-        assert organ in counts, f"Missing ledger events for organ '{organ}': {counts}"
-        assert counts[organ]["invoked"] > 0, f"Organ '{organ}' invoked count was 0"
-        assert counts[organ]["effective"] > 0, f"Organ '{organ}' effective count was 0"
+        rows = [event for event in events if event["capability_id"] == organ]
+        assert [event["state"] for event in rows] == ["invoked", "effective"], organ
+        assert rows[1]["parent_event_id"] == rows[0]["event_id"]
+    assert report_two["observation_waves_seen"] == 1
+    assert report_two["eligible_for_pruning"] is False
+    assert report_two["compost_recommendations"] == []
+    assert report_one["eligible_for_pruning"] is True

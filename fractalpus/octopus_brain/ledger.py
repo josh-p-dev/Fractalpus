@@ -106,8 +106,8 @@ def emit_organ_event(
         )
 
     merged_detail: dict[str, Any] = copy.deepcopy(dict(detail)) if detail is not None else {}
-    merged_detail["tokens_saved_est"] = int(tokens_saved_est)
-    merged_detail["ms_saved"] = float(ms_saved)
+    merged_detail["tokens_saved_est"] = int(tokens_saved_est) if state == "effective" else 0
+    merged_detail["ms_saved"] = float(ms_saved) if state == "effective" else 0.0
 
     record: dict[str, Any] = {
         "schema_version": "1.0",
@@ -117,6 +117,7 @@ def emit_organ_event(
         "parent_event_id": str(parent_event_id) if parent_event_id is not None else None,
         "capability_id": str(capability_id),
         "kind": str(kind),
+        "stage": str(state),
         "state": str(state),
         "provenance": str(provenance),
         "detail": merged_detail,
@@ -141,6 +142,40 @@ def emit_organ_event(
                 pass
 
     return record
+
+
+def record_organ_result(
+    repo_root: Path | str,
+    *,
+    capability_id: str,
+    execution_id: str,
+    effective: bool,
+    tokens_saved_est: int = 0,
+    ms_saved: float = 0.0,
+    detail: dict[str, Any] | None = None,
+) -> int:
+    """Record a single invocation and link any successful result to it."""
+    exec_id = execution_id.strip() or uuid.uuid4().hex
+    invoked = emit_organ_event(
+        repo_root,
+        capability_id=capability_id,
+        state="invoked",
+        execution_id=exec_id,
+        detail=detail,
+    )
+    if effective is not True:
+        return 1
+    emit_organ_event(
+        repo_root,
+        capability_id=capability_id,
+        state="effective",
+        execution_id=exec_id,
+        parent_event_id=invoked["event_id"],
+        tokens_saved_est=tokens_saved_est,
+        ms_saved=ms_saved,
+        detail=detail,
+    )
+    return 2
 
 
 def read_ledger_events(
@@ -216,7 +251,8 @@ def summarize_organ_ledger(repo_root: Path | str) -> dict[str, dict[str, Any]]:
             entry[state] += 1
 
         detail = ev.get("detail")
-        if isinstance(detail, dict):
+        # Older writers attached the same savings to both lifecycle events.
+        if state == "effective" and isinstance(detail, dict):
             raw_tokens = detail.get("tokens_saved_est", 0)
             if isinstance(raw_tokens, (int, float)) and not isinstance(raw_tokens, bool):
                 entry["tokens_saved_est"] += int(raw_tokens)

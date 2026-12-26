@@ -136,8 +136,8 @@ def test_map_elites_ingest_outcomes_persists_archive_and_emits_ledger(tmp_path: 
 
     rows = _read_ledger(tmp_path)
     events = _organ_events(rows, "map_elites")
-    assert len(events["invoked"]) >= 1
-    assert len(events["effective"]) >= 1
+    assert len(events["invoked"]) == 1
+    assert len(events["effective"]) == 1
     eff = events["effective"][-1]
     assert eff["kind"] == "organ"
     assert eff["provenance"] == "live"
@@ -263,6 +263,19 @@ def test_map_elites_emit_ledger_false_suppresses_ledger(tmp_path: Path) -> None:
     assert not (tmp_path / ".ops" / "capability_ledger.jsonl").exists()
 
 
+def test_map_elites_replay_does_not_credit_the_same_insert_twice(tmp_path: Path) -> None:
+    receipts = [{"candidate_id": "once", "fitness": 0.95, "tokens_saved_est": 51}]
+    update_archive_from_outcomes(tmp_path, outcomes=receipts)
+    replay = update_archive_from_outcomes(tmp_path, outcomes=receipts)
+
+    assert replay["inserted"] == 0
+    assert replay["effective"] is False
+    events = _organ_events(_read_ledger(tmp_path), "map_elites")
+    assert len(events["invoked"]) == 2
+    assert len(events["effective"]) == 1
+    assert events["effective"][0]["detail"]["tokens_saved_est"] == 51
+
+
 # ---------------------------------------------------------------------------
 # 2. evolution.evolve_repo_strategies
 # ---------------------------------------------------------------------------
@@ -305,8 +318,8 @@ def test_evolution_reads_elites_from_map_elites_archive(tmp_path: Path) -> None:
         execution_id="wave-evo-from-arch",
     )
 
-    assert result["evaluated"] >= 1
-    assert len(result["promoted_strategies"]) >= 1
+    assert result["evaluated"] == 1
+    assert len(result["promoted_strategies"]) == 1
     assert result["effective"] is True
     assert Path(result["ledger_path"]) == tmp_path / ".ops" / "evolution_strategies.json"
     assert Path(result["ledger_path"]).is_file()
@@ -334,7 +347,9 @@ def test_evolution_promotes_high_e_value_and_holds_low_e_value(tmp_path: Path) -
         },
     ]
 
-    result = evolve_repo_strategies(tmp_path, outcomes=candidates, elites=[], execution_id="wave-eval-1")
+    update_archive_from_outcomes(tmp_path, outcomes=candidates, emit_ledger=False)
+    result = evolve_repo_strategies(tmp_path, outcomes=candidates, execution_id="wave-eval-1")
+    assert result["evaluated"] == 2
 
     promoted_ids = {s["candidate_id"] for s in result["promoted_strategies"]}
     held_ids = {s["candidate_id"] for s in result["held_strategies"]}
@@ -349,10 +364,61 @@ def test_evolution_promotes_high_e_value_and_holds_low_e_value(tmp_path: Path) -
     assert isinstance(persisted, dict)
 
     events = _organ_events(_read_ledger(tmp_path), "evolution")
-    assert len(events["invoked"]) >= 1
-    assert len(events["effective"]) >= 1
+    assert len(events["invoked"]) == 1
+    assert len(events["effective"]) == 1
     assert events["effective"][-1]["kind"] == "organ"
     assert events["effective"][-1]["provenance"] == "live"
+
+
+@pytest.mark.parametrize("flag", ["immutable_rail", "mutates_immutable_rails"])
+def test_evolution_archive_safety_survives_conflicting_live_duplicates(tmp_path: Path, flag: str) -> None:
+    receipts = [
+        {"candidate_id": "weak", "fitness": 1.0, "e_value": 3, "speed": 0.1},
+        {"candidate_id": "unsafe", "fitness": 1.0, "e_value": 99, "speed": 0.4, flag: True,
+         "tokens_saved_est": 800, "ms_saved": 300},
+        {"candidate_id": "conflict", "fitness": 1.0, "e_value": 99, "speed": 0.7, flag: False,
+         "metadata": {flag: True}, "tokens_saved_est": 900},
+        {"candidate_id": "masked", "fitness": 1.0, "speed": 0.9,
+         "payload_ref": "safe.py", "file_path": ".github/workflows/ci.yml"},
+    ]
+    archive = update_archive_from_outcomes(tmp_path, outcomes=receipts, emit_ledger=False)
+    assert archive["inserted"] == 4
+    copies = [
+        {"candidate_id": item["candidate_id"], "fitness": 1.0, "e_value": 100,
+         "tokens_saved_est": 700, "ms_saved": 250}
+        for item in receipts
+    ]
+    for live in ([], copies, copies + receipts):
+        result = evolve_repo_strategies(tmp_path, outcomes=live, emit_ledger=False)
+        assert result["evaluated"] == 4
+        assert result["promoted_strategies"] == []
+        assert (result["tokens_saved_est"], result["ms_saved"]) == (0, 0)
+        held, = result["held_strategies"]
+        assert (held["candidate_id"], held["e_value"], held["reason"]) == (
+            "weak", 3, "insufficient_e_value",
+        )
+        assert {row["candidate_id"] for row in result["reverted_strategies"]} == {
+            "unsafe", "conflict", "masked",
+        }
+
+
+def test_anonymous_outcomes_have_one_identity_and_one_credit(tmp_path: Path) -> None:
+    receipt = {"fitness": 0.96, "tokens_saved_est": 88, "ms_saved": 12}
+    archive = update_archive_from_outcomes(tmp_path, outcomes=[receipt], emit_ledger=False)
+    result = evolve_repo_strategies(tmp_path, outcomes=[receipt, receipt])
+    assert result["evaluated"] == 1
+    promoted, = result["promoted_strategies"]
+    assert promoted["candidate_id"] == archive["top_elites"][0]["candidate_id"]
+    assert (result["tokens_saved_est"], result["ms_saved"]) == (88, 12)
+
+
+def test_invalid_evidence_never_falls_back_to_pareto(tmp_path: Path) -> None:
+    receipt = {"candidate_id": "invalid", "fitness": 1.0, "e_value": "NaN"}
+    update_archive_from_outcomes(tmp_path, outcomes=[receipt], emit_ledger=False)
+    result = evolve_repo_strategies(tmp_path, outcomes=[])
+    assert result["promoted_strategies"] == []
+    held, = result["held_strategies"]
+    assert held["reason"] == "invalid_e_value"
 
 
 def test_evolution_promotes_pareto_nondominated_without_fabricating_e_value(tmp_path: Path) -> None:
@@ -375,7 +441,9 @@ def test_evolution_promotes_pareto_nondominated_without_fabricating_e_value(tmp_
         },
     ]
 
-    result = evolve_repo_strategies(tmp_path, outcomes=candidates, elites=[], execution_id="wave-pareto")
+    update_archive_from_outcomes(tmp_path, outcomes=candidates, emit_ledger=False)
+    result = evolve_repo_strategies(tmp_path, outcomes=candidates, execution_id="wave-pareto")
+    assert result["evaluated"] == 2
 
     promoted = {s["candidate_id"]: s for s in result["promoted_strategies"]}
     held = {s["candidate_id"]: s for s in result["held_strategies"]}
@@ -417,7 +485,9 @@ def test_evolution_fail_closed_immutable_rails_guard(tmp_path: Path) -> None:
         },
     ]
 
-    result = evolve_repo_strategies(tmp_path, outcomes=candidates, elites=[], execution_id="wave-rails")
+    update_archive_from_outcomes(tmp_path, outcomes=candidates, emit_ledger=False)
+    result = evolve_repo_strategies(tmp_path, outcomes=candidates, execution_id="wave-rails")
+    assert result["evaluated"] == 3
 
     reverted_ids = {s["candidate_id"] for s in result["reverted_strategies"]}
     assert reverted_ids == {"attack-rails-path", "attack-ci-workflow", "attack-mutates-flag"}
@@ -595,8 +665,8 @@ def test_autophagy_honest_compost_and_savings_aggregation_and_read_before_emit(t
         except json.JSONDecodeError:
             continue
     events = _organ_events(valid_after, "autophagy")
-    assert len(events["invoked"]) >= 1
-    assert len(events["effective"]) >= 1
+    assert len(events["invoked"]) == 1
+    assert len(events["effective"]) == 1
     assert events["effective"][-1]["kind"] == "organ"
     assert events["effective"][-1]["execution_id"] == "wave-audit"
 
@@ -651,5 +721,5 @@ def test_end_to_end_three_organ_chain_same_wave(tmp_path: Path) -> None:
     rows = _read_ledger(tmp_path)
     for organ in ("map_elites", "evolution", "autophagy"):
         events = _organ_events(rows, organ)
-        assert len(events["invoked"]) > 0, f"missing invoked event for {organ}"
-        assert len(events["effective"]) > 0, f"missing effective event for {organ}"
+        assert len(events["invoked"]) == 1, f"missing invoked event for {organ}"
+        assert len(events["effective"]) == 1, f"missing effective event for {organ}"

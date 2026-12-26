@@ -9,11 +9,17 @@ Covers:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import secrets
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
+
+from fractalpus.octopus_brain import promote_gate as gate
 
 from fractalpus.octopus_brain import (
     ORGAN_CAPABILITY_IDS,
@@ -211,8 +217,8 @@ def test_summarize_organ_ledger_aggregates_counts_savings_waves_and_timestamps(
     assert lc["enabled"] == 0
     assert lc["invoked"] == 1
     assert lc["effective"] == 2
-    assert lc["tokens_saved_est"] == 150
-    assert lc["ms_saved"] == pytest.approx(15.0)
+    assert lc["tokens_saved_est"] == 140
+    assert lc["ms_saved"] == pytest.approx(13.5)
     assert lc["observation_waves"] == 2
     assert lc["first_ts"] == e1["timestamp_utc"]
     assert lc["last_ts"] == e3["timestamp_utc"]
@@ -221,8 +227,8 @@ def test_summarize_organ_ledger_aggregates_counts_savings_waves_and_timestamps(
     evo = summary["evolution"]
     assert evo["invoked"] == 1
     assert evo["effective"] == 1
-    assert evo["tokens_saved_est"] == 20
-    assert evo["ms_saved"] == pytest.approx(5.0)
+    assert evo["tokens_saved_est"] == 15
+    assert evo["ms_saved"] == pytest.approx(3.0)
     assert evo["observation_waves"] == 1
 
 
@@ -243,16 +249,66 @@ def test_classify_invention_tier_a_safe_cases(tmp_path: Path) -> None:
     assert res1["safe"] is True
     assert res1["reasons"] == []
 
-    cmd_cand = {
-        "candidate_id": "local-py-check",
-        "kind": "tool",
-        "command": [sys.executable, "-c", "print('deterministic-ok')"],
+    ast_cand = {
+        "candidate_id": "local-add",
+        "ast": {"op": "ADD", "args": [{"op": "CONST", "args": [1]}, {"op": "VAR", "args": ["x"]}]},
+        "sample_input": {"x": 2},
         "side_effects": "read_only",
     }
-    res2 = classify_invention(cmd_cand, tmp_path)
-    assert res2["tier"] == TIER_A_SAFE
-    assert res2["safe"] is True
-    assert res2["reasons"] == []
+    assert shadow_verify_and_promote(ast_cand, tmp_path)["tier"] == TIER_A_SAFE
+    assert execute_promoted_tool("local-add", tmp_path, inputs={"x": 4})["output"] == 5
+
+
+@pytest.mark.parametrize("spec", [
+    {"command": [sys.executable, "--version"]},
+    {"commands": [[sys.executable, "--version"]]},
+    {"steps": [{"command": [sys.executable, "--version"]}]},
+    {"command_template": "echo hello"},
+    {"transform": "upper", "shell": "echo hello"},
+    {"transform": "upper", "command": [sys.executable, "--version"]},
+    {"transform": "upper", "side_effects": None},
+    {"transform": "upper", "side_effects": []},
+    {"transform": "unknown"},
+    {"ast": {"op": "EXEC", "args": []}},
+    {"ast": {"op": "CONST", "args": [1], "command": "echo hello"}},
+])
+def test_unsafe_spec_never_reaches_shadow(tmp_path: Path, spec: dict, monkeypatch) -> None:
+    monkeypatch.setattr(gate, "_execute_candidate_spec", lambda *a, **kw: pytest.fail("shadow ran"))
+    candidate = {"candidate_id": "fenced", "side_effects": "pure", **spec}
+    receipt = shadow_verify_and_promote(candidate, tmp_path)
+    assert receipt["tier"] == TIER_B_CONFIRM
+    assert json.loads(Path(receipt["pending_path"]).read_bytes())["candidate"] == candidate
+
+
+def test_undeclared_effects_always_require_confirmation(tmp_path: Path) -> None:
+    for operation in ({"command": [sys.executable, "--version"]}, {"transform": "strip"}):
+        assert classify_invention(operation, tmp_path)["tier"] == TIER_B_CONFIRM
+
+
+def test_exit_five_never_retries_in_repo(tmp_path: Path, monkeypatch) -> None:
+    seen = []
+
+    def fail(candidate, *, cwd):
+        seen.append(cwd)
+        return {"exit_code": 5, "elapsed_ms": 1, "stderr": "no tests", "output_sha256": ""}
+
+    monkeypatch.setattr(gate, "_execute_candidate_spec", fail)
+    result = shadow_verify_and_promote(
+        {"candidate_id": "exit5", "transform": "upper", "side_effects": "pure"}, tmp_path
+    )
+    assert result["status"] == "rejected"
+    assert len(seen) == len(set(seen)) == 2
+    assert tmp_path not in seen
+
+
+@pytest.mark.parametrize("name", [
+    "CON", "prn.log", "AUX", "nUl", "COM1", "com9.ext", "lpt1", "LPT9",
+    "report:old", "../other", "x\\y", "bad.", "CON .txt",
+])
+def test_unsafe_candidate_names_fail_before_writes(tmp_path: Path, name: str) -> None:
+    with pytest.raises(ValueError, match="candidate_id"):
+        shadow_verify_and_promote({"candidate_id": name, "command": ["echo"]}, tmp_path)
+    assert not (tmp_path / ".ops").exists()
 
 
 @pytest.mark.parametrize(
@@ -386,7 +442,39 @@ def test_shadow_verify_and_promote_tier_a_smartscript(tmp_path: Path) -> None:
     assert rollback_path.is_file()
 
 
-def test_execute_promoted_tool_transform_and_command(tmp_path: Path) -> None:
+@pytest.fixture
+def operator_key(monkeypatch) -> bytes:
+    key = secrets.token_bytes(32)
+    monkeypatch.setenv("FRACTALPUS_OCTOPUS_APPROVAL_KEY_HEX", key.hex())
+    return key
+
+
+def _sign(key: bytes, repo: Path, queued: dict, reason: str = "") -> str:
+    # Independent operator side of the wire format. Check the content before signing.
+    candidate = json.loads(Path(queued["pending_path"]).read_bytes())["candidate"]
+    canonical = json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(canonical).hexdigest()
+    assert digest == queued["candidate_sha256"]
+    message = json.dumps([
+        "octopus-tier-b-v1", "approve", str(repo.resolve()), queued["candidate_id"],
+        digest, queued["approval_nonce"], "maintainer-1", reason,
+    ], separators=(",", ":"))
+    return hmac.digest(key, message.encode(), "sha256").hex()
+
+
+def test_signed_string_command_still_requires_structured_argv(tmp_path: Path, operator_key: bytes) -> None:
+    candidate = {"candidate_id": "quoted", "command": f'"{sys.executable}" --version'}
+    queued = shadow_verify_and_promote(candidate, tmp_path)
+    with pytest.raises(ValueError, match="structured argv"):
+        approve_tier_b_candidate(
+            "quoted", tmp_path, approved_by="maintainer-1",
+            approval_token=_sign(operator_key, tmp_path, queued),
+        )
+    assert Path(queued["pending_path"]).is_file()
+    assert not (tmp_path / ".ops/octopus_tools/active/quoted.json").exists()
+
+
+def test_execute_promoted_tool_transform_and_command(tmp_path: Path, operator_key: bytes) -> None:
     # 1. Transform tool
     transform_cand = {
         "candidate_id": "exec-dedupe",
@@ -421,7 +509,11 @@ def test_execute_promoted_tool_transform_and_command(tmp_path: Path) -> None:
         "side_effects": "local_read",
     }
     promoted_c = shadow_verify_and_promote(cmd_cand, tmp_path)
-    assert promoted_c["status"] == "promoted"
+    assert promoted_c["status"] == "pending_approval"
+    approve_tier_b_candidate(
+        "exec-cmd", tmp_path, approved_by="maintainer-1",
+        approval_token=_sign(operator_key, tmp_path, promoted_c),
+    )
 
     res_c = execute_promoted_tool(
         "exec-cmd",
@@ -435,7 +527,7 @@ def test_execute_promoted_tool_transform_and_command(tmp_path: Path) -> None:
     assert isinstance(res_c["output_sha256"], str) and len(res_c["output_sha256"]) == 64
     assert res_c["output_sha256"] == hashlib.sha256(
         str(res_c["output"]).encode("utf-8")
-    ).hexdigest() or len(res_c["output_sha256"]) == 64
+    ).hexdigest()
 
 
 def test_rollback_promotion_removes_created_and_restores_overwritten(
@@ -514,20 +606,12 @@ def test_shadow_verify_and_promote_tier_b_fail_closed(tmp_path: Path) -> None:
     assert not active_path.exists()
 
 
-def test_approve_tier_b_candidate_validation_and_promotion(tmp_path: Path) -> None:
-    # Empty approved_by -> ValueError
-    with pytest.raises(ValueError):
-        approve_tier_b_candidate("some-id", tmp_path, approved_by="   ")
-
-    # Missing pending candidate -> FileNotFoundError
-    with pytest.raises(FileNotFoundError):
-        approve_tier_b_candidate("does-not-exist", tmp_path, approved_by="alice")
-
+def test_approve_tier_b_candidate_validation_and_promotion(tmp_path: Path, operator_key: bytes) -> None:
     # Valid approval promotes pending -> active and records rollback manifest.
     cand = {
         "candidate_id": "gated-tool",
         "kind": "tool",
-        "command": "curl https://example.com/health",
+        "command": [sys.executable, "--version"],
     }
     queued = shadow_verify_and_promote(cand, tmp_path, execution_id="exec-b2")
     assert queued["status"] == "pending_approval"
@@ -540,23 +624,194 @@ def test_approve_tier_b_candidate_validation_and_promotion(tmp_path: Path) -> No
     assert pending_path.is_file()
     assert not active_path.exists()
 
+    reason = "Reviewed exact argv"
+    token = _sign(operator_key, tmp_path, queued, reason)
+    for kwargs in (
+        {}, {"approved_by": "human"},
+        {"approved_by": "maintainer-1", "approval_token": queued["candidate_sha256"]},
+        {"approved_by": "someone-else", "approval_token": token},
+    ):
+        with pytest.raises(PermissionError, match="Operator confirmation required"):
+            approve_tier_b_candidate("gated-tool", tmp_path, reason=reason, **kwargs)
+    original = pending_path.read_bytes()
+    altered = json.loads(original)
+    altered["candidate"]["command"] = [sys.executable, "-V"]
+    pending_path.write_text(json.dumps(altered), encoding="utf-8")
+    with pytest.raises(PermissionError):
+        approve_tier_b_candidate(
+            "gated-tool", tmp_path, approved_by="maintainer-1", reason=reason, approval_token=token,
+        )
+    assert not active_path.exists()
+    pending_path.write_bytes(original)
+
     approved = approve_tier_b_candidate(
         "gated-tool",
         tmp_path,
         approved_by="maintainer-1",
-        reason="Reviewed URL target",
+        reason=reason,
+        approval_token=token,
     )
     assert approved["status"] == "promoted"
     assert approved["tier"] == TIER_B_CONFIRM
     assert approved["approved_by"] == "maintainer-1"
-    assert approved["reason"] == "Reviewed URL target"
+    assert approved["reason"] == reason
     assert not pending_path.exists()
     assert active_path.is_file()
     assert rollback_path.is_file()
 
     rb = json.loads(rollback_path.read_text(encoding="utf-8"))
     assert rb["approved_by"] == "maintainer-1"
-    assert rb["reason"] == "Reviewed URL target"
+    assert rb["reason"] == reason
+    assert token not in active_path.read_text(encoding="utf-8")
+    shadow_verify_and_promote(cand, tmp_path)
+    with pytest.raises(PermissionError):
+        approve_tier_b_candidate(
+            "gated-tool", tmp_path, approved_by="maintainer-1", reason=reason, approval_token=token,
+        )
+    active = json.loads(active_path.read_bytes())
+    active["candidate"]["command"] = [sys.executable, "-V"]
+    active_path.write_text(json.dumps(active), encoding="utf-8")
+    with pytest.raises(PermissionError):
+        execute_promoted_tool("gated-tool", tmp_path)
+    active["tier"] = TIER_A_SAFE
+    active_path.write_text(json.dumps(active), encoding="utf-8")
+    with pytest.raises(PermissionError):
+        execute_promoted_tool("gated-tool", tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Promotion and rollback transactions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tier_b", [False, True])
+@pytest.mark.parametrize("failure", ["rollback", "smartscripts"])
+def test_promotion_compensates_failure(
+    tmp_path: Path, monkeypatch, operator_key: bytes, tier_b: bool, failure: str,
+) -> None:
+    old = {"candidate_id": "txn", "kind": "smartscript", "transform": "strip", "side_effects": "pure"}
+    original = shadow_verify_and_promote(old, tmp_path)
+    paths = [Path(original[key]) for key in ("active_path", "smartscript_path", "rollback_path")]
+    previous = {path: path.read_bytes() for path in paths}
+    replacement = dict(old, transform="upper")
+    if tier_b:
+        replacement["requires_auth"] = True
+        queued = shadow_verify_and_promote(replacement, tmp_path)
+        pending = Path(queued["pending_path"])
+        previous[pending] = pending.read_bytes()
+        token = _sign(operator_key, tmp_path, queued)
+
+    real_write = gate._write_json_atomic
+    writes = []
+
+    def inject(path, data):
+        writes.append(path)
+        if path.parent.name == failure and path.suffix == ".json":
+            assert paths[2].with_suffix(".journal").is_file()
+            if failure == "smartscripts":
+                assert paths[0].read_bytes() != previous[paths[0]]
+            raise OSError("injected failure")
+        real_write(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gate, "_write_json_atomic", inject)
+        with pytest.raises(OSError, match="injected failure"):
+            if tier_b:
+                approve_tier_b_candidate(
+                    "txn", tmp_path, approved_by="maintainer-1", approval_token=token,
+                )
+            else:
+                shadow_verify_and_promote(replacement, tmp_path)
+    assert writes[:2] == [paths[2].with_suffix(".journal"), paths[2]]
+    assert {p: p.read_bytes() for p in previous} == previous
+    assert not paths[2].with_suffix(".journal").exists()
+    assert rollback_promotion("txn", tmp_path)["status"] == "rolled_back"
+    assert not paths[0].exists() and not paths[1].exists()
+
+
+def test_two_writers_leave_one_coherent_rollback(tmp_path: Path) -> None:
+    start = Barrier(2)
+
+    def promote(transform):
+        candidate = {
+            "candidate_id": "shared", "transform": transform,
+            "side_effects": "pure", "kind": "smartscript",
+        }
+        start.wait(timeout=10)
+        return shadow_verify_and_promote(candidate, tmp_path)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(promote, ("upper", "lower"))
+    active = Path(first["active_path"])
+    smart = Path(second["smartscript_path"])
+    assert active.read_bytes() == smart.read_bytes()
+    latest = json.loads(active.read_bytes())["candidate"]["transform"]
+    rollback_promotion("shared", tmp_path)
+    assert active.read_bytes() == smart.read_bytes()
+    previous = json.loads(active.read_bytes())["candidate"]["transform"]
+    assert {latest, previous} == {"upper", "lower"}
+
+
+def test_interrupted_compensation_recovered_before_next_read(tmp_path: Path, monkeypatch) -> None:
+    old = {"candidate_id": "recover", "kind": "smartscript", "transform": "lower", "side_effects": "pure"}
+    prior = shadow_verify_and_promote(old, tmp_path)
+    paths = [Path(prior[k]) for k in ("active_path", "smartscript_path", "rollback_path")]
+    before = [p.read_bytes() for p in paths]
+    write = gate._write_atomic
+    failed = False
+
+    def interrupt(path, data):
+        nonlocal failed
+        if path == paths[1]:
+            failed = True
+        if failed:
+            raise OSError("storage unavailable")
+        write(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gate, "_write_atomic", interrupt)
+        with pytest.raises(OSError, match="storage unavailable"):
+            shadow_verify_and_promote(dict(old, transform="upper"), tmp_path)
+    journal = paths[2].with_suffix(".journal")
+    assert journal.is_file()
+    assert paths[0].read_bytes() != before[0]
+    assert execute_promoted_tool("recover", tmp_path, inputs={"text": "HELLO"})["output"] == "hello"
+    assert [p.read_bytes() for p in paths] == before
+    assert not journal.exists()
+
+
+def test_rollback_preflights_all_destinations_and_compensates(tmp_path: Path, monkeypatch) -> None:
+    candidate = {"candidate_id": "foo", "kind": "smartscript", "transform": "strip", "side_effects": "pure"}
+    receipt = shadow_verify_and_promote(candidate, tmp_path)
+    manifest = Path(receipt["rollback_path"])
+    active = Path(receipt["active_path"])
+    script = Path(receipt["smartscript_path"])
+    other = tmp_path / "outside.json"
+    other.write_bytes(b"untouched")
+    original = manifest.read_bytes()
+    for invalid in (other, script.with_name("other.json"), script.parent / ".." / script.parent.name / script.name):
+        corrupted = json.loads(original)
+        corrupted["files"][1]["path"] = str(invalid)
+        manifest.write_text(json.dumps(corrupted), encoding="utf-8")
+        with pytest.raises(ValueError, match="destination"):
+            rollback_promotion("foo", tmp_path)
+        assert active.read_bytes() == script.read_bytes()
+        assert other.read_bytes() == b"untouched"
+    manifest.write_bytes(original)
+    before = active.read_bytes()
+    write = gate._write_json_atomic
+
+    def fail_commit(path, data):
+        if path == manifest:
+            assert not active.exists() and not script.exists()
+            raise OSError("rollback commit failed")
+        write(path, data)
+
+    monkeypatch.setattr(gate, "_write_json_atomic", fail_commit)
+    with pytest.raises(OSError, match="rollback commit failed"):
+        rollback_promotion("foo", tmp_path)
+    assert active.read_bytes() == script.read_bytes() == before
+    assert manifest.read_bytes() == original
 
 
 # ---------------------------------------------------------------------------
@@ -630,12 +885,13 @@ def test_run_self_tooling_cycle_end_to_end(tmp_path: Path) -> None:
     for organ_id in ORGAN_CAPABILITY_IDS:
         assert organ_id in report["organs"]
 
-    # All 6 organs recorded invoked >= 1 and effective >= 1 in the ledger.
+    # Each organ owns one invocation in this execution. An empty repo has no profile evidence.
     ledger_summary = summarize_organ_ledger(tmp_path)
     for organ_id in ORGAN_CAPABILITY_IDS:
         assert organ_id in ledger_summary
-        assert ledger_summary[organ_id]["invoked"] >= 1
-        assert ledger_summary[organ_id]["effective"] >= 1
+        assert ledger_summary[organ_id]["invoked"] == 1
+        assert ledger_summary[organ_id]["observation_waves"] == 1
+        assert ledger_summary[organ_id]["effective"] == int(organ_id != "cognitive_profiler")
 
     # last_cycle.json written and valid JSON.
     last_cycle_path = tmp_path / ".ops" / "octopus_tools" / "last_cycle.json"

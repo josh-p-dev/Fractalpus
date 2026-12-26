@@ -11,10 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
-import uuid
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,30 +21,15 @@ from fractalpus.map_elites.archive import (
     MapElitesArchive,
 )
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None  # type: ignore[assignment]
-
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover - POSIX
-    msvcrt = None  # type: ignore[assignment]
-
 _FAILED_VERDICTS: frozenset[str] = frozenset(
     {"fail", "failed", "reject", "rejected", "revert", "reverted"}
 )
 _CAPABILITY_ID = "map_elites"
-_LEDGER_RELPATH = Path(".ops") / "capability_ledger.jsonl"
 _ARCHIVE_RELPATH = Path(".ops") / "map_elites_archive.json"
 _DEFAULT_OUTCOME_FILES: tuple[tuple[str, Path], ...] = (
     ("outcomes.jsonl", Path(".ops") / "octopus_tools" / "outcomes.jsonl"),
     ("cognitive_traces.jsonl", Path(".ops") / "cognitive_traces.jsonl"),
 )
-
-
-def _utc_now_iso_z() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _clamp01(value: float) -> float:
@@ -87,7 +69,13 @@ def _is_usable_outcome(record: Mapping[str, Any]) -> bool:
     return True
 
 
-def _deterministic_candidate_id(record: Mapping[str, Any]) -> str:
+def outcome_candidate_id(record: Mapping[str, Any]) -> str:
+    """Use the same identity before and after archive ingestion, even without an ID."""
+    explicit_id = _first_nonempty_str(
+        record, ("candidate_id", "id", "strategy_id", "tool_id", "gear", "name")
+    )
+    if explicit_id:
+        return explicit_id
     try:
         canonical = json.dumps(dict(record), sort_keys=True, separators=(",", ":"), default=str)
     except (TypeError, ValueError):
@@ -186,12 +174,7 @@ def _extract_savings(record: Mapping[str, Any]) -> tuple[int, float]:
 def _record_to_entry(
     record: Mapping[str, Any], *, default_source: str = "outcome_ingest"
 ) -> tuple[EliteEntry, int, float]:
-    candidate_id = (
-        _first_nonempty_str(
-            record, ("candidate_id", "id", "strategy_id", "tool_id", "gear", "name")
-        )
-        or _deterministic_candidate_id(record)
-    )
+    candidate_id = outcome_candidate_id(record)
     payload_ref = (
         _first_nonempty_str(
             record, ("payload_ref", "target_path", "strategy", "tool", "gear", "kind")
@@ -219,6 +202,20 @@ def _record_to_entry(
         "tokens_saved_est": tokens_saved_est,
         "ms_saved": ms_saved,
     }
+    # payload_ref can be a strategy name unrelated to the mutation target.
+    # Retain every path checked by evolution in the entry's hashed metadata.
+    prior = record.get("metadata")
+    for key in (
+        "e_value", "immutable_rail", "mutates_immutable_rails",
+        "target_path", "payload_ref", "path", "file_path",
+    ):
+        if key in record:
+            metadata[key] = record[key]
+        if isinstance(prior, Mapping) and key in prior:
+            if key in record and prior[key] != record[key]:
+                metadata.setdefault("prior_evidence", {})[key] = prior[key]
+            else:
+                metadata[key] = prior[key]
     raw_verdict = record.get("verdict")
     if isinstance(raw_verdict, str) and raw_verdict.strip():
         metadata["raw_verdict"] = raw_verdict.strip()
@@ -266,82 +263,6 @@ def _load_archive_safe(archive_path: Path) -> MapElitesArchive:
         return MapElitesArchive()
 
 
-def _append_jsonl_locked(ledger_path: Path, event: Mapping[str, Any]) -> None:
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(dict(event), ensure_ascii=False, separators=(",", ":")) + "\n"
-    encoded = line.encode("utf-8")
-    with open(ledger_path, "ab+") as fh:
-        locked = False
-        try:
-            if msvcrt is not None:
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-                locked = True
-            elif fcntl is not None:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                locked = True
-            fh.seek(0, os.SEEK_END)
-            fh.write(encoded)
-            fh.flush()
-            os.fsync(fh.fileno())
-        finally:
-            if locked:
-                try:
-                    if msvcrt is not None:
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                    elif fcntl is not None:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
-
-
-def _emit_ledger_event(
-    root: Path,
-    *,
-    state: str,
-    execution_id: str,
-    tokens_saved_est: int,
-    ms_saved: float,
-) -> None:
-    detail = {
-        "tokens_saved_est": int(max(0, tokens_saved_est)),
-        "ms_saved": float(max(0.0, ms_saved)),
-    }
-    ledger_path = root / _LEDGER_RELPATH
-    try:
-        from fractalpus.octopus_brain.ledger import emit_organ_event  # type: ignore[import-not-found]
-    except ImportError:
-        emit_organ_event = None
-
-    if emit_organ_event is not None:
-        try:
-            emit_organ_event(
-                root,
-                capability_id=_CAPABILITY_ID,
-                state=state,
-                execution_id=execution_id,
-                detail=detail,
-            )
-            return
-        except TypeError:
-            pass
-
-    event = {
-        "schema_version": "1.0",
-        "timestamp_utc": _utc_now_iso_z(),
-        "event_id": uuid.uuid4().hex,
-        "execution_id": str(execution_id),
-        "parent_event_id": None,
-        "capability_id": _CAPABILITY_ID,
-        "kind": "organ",
-        "state": state,
-        "provenance": "live",
-        "detail": detail,
-    }
-    _append_jsonl_locked(ledger_path, event)
-
-
 def update_archive_from_outcomes(
     repo_root: Path | str,
     *,
@@ -366,14 +287,12 @@ def update_archive_from_outcomes(
 
     inserted = 0
     displaced = 0
-    usable_count = 0
     total_tokens_saved = 0
     total_ms_saved = 0.0
 
     for record, default_source in raw_items:
         if not _is_usable_outcome(record):
             continue
-        usable_count += 1
         try:
             entry, tok_saved, ms_saved = _record_to_entry(
                 record, default_source=default_source
@@ -393,24 +312,19 @@ def update_archive_from_outcomes(
 
     tokens_saved_est = max(0, int(total_tokens_saved))
     ms_saved = max(0.0, float(total_ms_saved))
-    effective = bool(inserted > 0 or (usable_count > 0 and len(archive) > 0))
+    effective = inserted > 0
 
     if emit_ledger:
-        _emit_ledger_event(
+        from fractalpus.octopus_brain.ledger import record_organ_result
+
+        record_organ_result(
             root,
-            state="invoked",
+            capability_id=_CAPABILITY_ID,
             execution_id=execution_id,
-            tokens_saved_est=0,
-            ms_saved=0.0,
+            effective=effective,
+            tokens_saved_est=tokens_saved_est,
+            ms_saved=ms_saved,
         )
-        if effective:
-            _emit_ledger_event(
-                root,
-                state="effective",
-                execution_id=execution_id,
-                tokens_saved_est=tokens_saved_est,
-                ms_saved=ms_saved,
-            )
 
     return {
         "organ": _CAPABILITY_ID,

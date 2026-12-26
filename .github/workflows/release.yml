@@ -281,8 +281,11 @@ jobs:
       - name: Run release parity dry-run
         run: python -B scripts/check_release_parity.py --dry-run
 
-      - name: Run runtime organ-activation audit
-        run: python -B -m fractalpus.organ_activation_audit --strict --json
+      - name: Run runtime organ-activation audit (strict wiring)
+        run: python -B -m fractalpus.organ_activation_audit --strict-wiring --json
+
+      - name: Verify core organ dogfood smoke execution
+        run: python -B -m fractalpus.organ_activation_audit --verify-dogfood-smoke --json
 
       - name: Verify isolated hook decisions and imports
         run: python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json

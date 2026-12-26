@@ -502,10 +502,53 @@ def _resolve_default_repo_root(repo_root: Path | str | None) -> Path:
     return _resolve_repo_root(None)
 
 
+def _select_organ_records(
+    organ_ids: Sequence[str] | None,
+) -> tuple[dict[str, Any], ...]:
+    """Return discovered organ probe records filtered by optional ``organ_ids``."""
+    registry = get_organ_probe_registry()
+    if organ_ids is None:
+        return registry
+    by_id = {rec["id"]: rec for rec in registry}
+    selected_ids = list(organ_ids)
+    unknown = [oid for oid in selected_ids if oid not in by_id]
+    if unknown:
+        raise ValueError(f"Unknown organ id(s): {', '.join(unknown)}")
+    return tuple(by_id[oid] for oid in selected_ids)
+
+
+def _setup_dogfood_sandbox(sandbox_root: Path, shipped_cfg: dict[str, Any]) -> Path:
+    """Initialize an isolated temp git repo for organ dogfood runs; returns ``.ops`` path."""
+    subprocess.run(
+        ["git", "init", "-q"],
+        cwd=str(sandbox_root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    ops_dir = sandbox_root / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps(shipped_cfg, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (sandbox_root / ".gitignore").write_text(
+        ".env\n*.local.json\n.ops/captures/\n",
+        encoding="utf-8",
+    )
+    (sandbox_root / "AGENTS.md").write_text(
+        "# Fractalpus Sandbox\n",
+        encoding="utf-8",
+    )
+    return ops_dir
+
+
 def run_organ_activation_audit(
     repo_root: Path | str | None = None,
     *,
     strict: bool = False,
+    strict_wiring: bool = False,
     strict_live: bool = False,
     require_effective_work: bool | None = None,
     include_downstream_init: bool = True,
@@ -526,17 +569,7 @@ def run_organ_activation_audit(
     )
     has_prior_waves = _has_prior_wave_receipts(root)
 
-    registry = get_organ_probe_registry()
-    by_id = {rec["id"]: rec for rec in registry}
-
-    if organ_ids is not None:
-        selected_ids = list(organ_ids)
-        unknown = [oid for oid in selected_ids if oid not in by_id]
-        if unknown:
-            raise ValueError(f"Unknown organ id(s): {', '.join(unknown)}")
-        records = tuple(by_id[oid] for oid in selected_ids)
-    else:
-        records = registry
+    records = _select_organ_records(organ_ids)
 
     init_res: dict[str, Any] | None = None
     if include_downstream_init:
@@ -627,13 +660,22 @@ def run_organ_activation_audit(
                         "records invoked>0, effective>0, and positive measured benefit."
                     )
                 gate_failing_organs.append(oid)
+    elif strict_wiring:
+        for o in organs:
+            if o.get("verdict") == "OPTIONAL_UNMERGED":
+                continue
+            o["levels"]["l5_effective_work"] = _make_level(
+                "skip",
+                "Skipped under --strict-wiring (clean CI checkout without live .ops/capability_ledger.jsonl); "
+                "use --strict on live repos or Axis-C Consumer Crucible.",
+            )
 
     counts = {v.lower(): 0 for v in VERDICTS}
     counts.setdefault("ineffective_shelfware", 0)
     fail_set = (
         STRICT_LIVE_FAILING_VERDICTS
         if strict_live
-        else (STRICT_FAILING_VERDICTS if strict else FAILING_VERDICTS)
+        else (STRICT_FAILING_VERDICTS if (strict or strict_wiring) else FAILING_VERDICTS)
     )
     if gate_enabled:
         fail_set = fail_set | EFFECTIVE_WORK_FAILING_VERDICTS
@@ -661,6 +703,7 @@ def run_organ_activation_audit(
         "repo_root": str(root),
         "ok": ok,
         "strict": bool(strict),
+        "strict_wiring": bool(strict_wiring),
         "strict_live": bool(strict_live),
         "exit_code": exit_code,
         "elapsed_ms": elapsed_ms,
@@ -704,16 +747,7 @@ def run_effective_dogfood_verification(
     source_root = _resolve_default_repo_root(repo_root)
     shipped_cfg, _active_cfg, _sources = _load_configs(source_root, pkg_root, None, None)
 
-    registry = get_organ_probe_registry()
-    by_id = {rec["id"]: rec for rec in registry}
-    if organ_ids is not None:
-        selected_ids = list(organ_ids)
-        unknown = [oid for oid in selected_ids if oid not in by_id]
-        if unknown:
-            raise ValueError(f"Unknown organ id(s): {', '.join(unknown)}")
-        records = tuple(by_id[oid] for oid in selected_ids)
-    else:
-        records = registry
+    records = _select_organ_records(organ_ids)
 
     dogfood_results: dict[str, dict[str, Any]] = {}
     dogfood_failures: list[str] = []
@@ -722,29 +756,7 @@ def run_effective_dogfood_verification(
     with tempfile.TemporaryDirectory(prefix="fractalpus_effective_dogfood_") as tmp_dir_str:
         sandbox_root = Path(tmp_dir_str)
         try:
-            subprocess.run(
-                ["git", "init", "-q"],
-                cwd=str(sandbox_root),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            ops_dir = sandbox_root / ".ops"
-            ops_dir.mkdir(parents=True, exist_ok=True)
-            (ops_dir / "fractalpus.json").write_text(
-                json.dumps(shipped_cfg, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            (sandbox_root / ".gitignore").write_text(
-                ".env\n*.local.json\n.ops/captures/\n",
-                encoding="utf-8",
-            )
-            (sandbox_root / "AGENTS.md").write_text(
-                "# Fractalpus Sandbox\n",
-                encoding="utf-8",
-            )
-
+            ops_dir = _setup_dogfood_sandbox(sandbox_root, shipped_cfg)
             ledger_path = ops_dir / "capability_ledger.jsonl"
 
             for rec in records:
@@ -869,6 +881,114 @@ def run_effective_dogfood_verification(
     }
 
 
+def run_dogfood_smoke_verification(
+    repo_root: Path | str | None = None,
+    *,
+    organ_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Run isolated dogfood smoke execution for all registered core organs without fabricating savings."""
+    t0 = time.perf_counter()
+    pkg_root = _package_root()
+    source_root = _resolve_default_repo_root(repo_root)
+    shipped_cfg, _active_cfg, _sources = _load_configs(source_root, pkg_root, None, None)
+
+    records = _select_organ_records(organ_ids)
+
+    core_organs: list[str] = []
+    dogfood_results: dict[str, dict[str, Any]] = {}
+    dogfood_failures: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="fractalpus_dogfood_smoke_") as tmp_dir_str:
+        sandbox_root = Path(tmp_dir_str)
+        try:
+            _setup_dogfood_sandbox(sandbox_root, shipped_cfg)
+
+            for rec in records:
+                oid = rec["id"]
+                dogfood_fn = rec.get("dogfood_fn")
+                is_optional = bool(rec.get("optional_until_merged")) and not bool(
+                    rec.get("required", True)
+                )
+                if not callable(dogfood_fn):
+                    if is_optional:
+                        dogfood_results[oid] = {
+                            "ok": True,
+                            "skipped": True,
+                            "reason": "optional_unmerged",
+                        }
+                        continue
+                    core_organs.append(oid)
+                    dogfood_results[oid] = {
+                        "ok": False,
+                        "error": f"Core organ {oid!r} is missing self-registered dogfood_fn.",
+                    }
+                    dogfood_failures.append(oid)
+                    continue
+
+                core_organs.append(oid)
+
+                organ_t0 = time.perf_counter()
+                try:
+                    res = dogfood_fn(sandbox_root, pkg_root, shipped_cfg)
+                except Exception as exc:  # noqa: BLE001
+                    dogfood_results[oid] = {
+                        "ok": False,
+                        "elapsed_ms": (time.perf_counter() - organ_t0) * 1000.0,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                    dogfood_failures.append(oid)
+                    continue
+
+                organ_elapsed_ms = (time.perf_counter() - organ_t0) * 1000.0
+                if not isinstance(res, Mapping):
+                    dogfood_results[oid] = {
+                        "ok": False,
+                        "elapsed_ms": organ_elapsed_ms,
+                        "error": f"dogfood_fn returned non-mapping: {type(res).__name__}",
+                    }
+                    dogfood_failures.append(oid)
+                    continue
+
+                res_dict = dict(res)
+                if res_dict.get("ok") is not True:
+                    entry: dict[str, Any] = {
+                        "ok": False,
+                        "elapsed_ms": organ_elapsed_ms,
+                        "evidence": res_dict.get("evidence", {}),
+                    }
+                    if "error" in res_dict:
+                        entry["error"] = res_dict["error"]
+                    if "detail" in res_dict:
+                        entry["detail"] = res_dict["detail"]
+                    dogfood_results[oid] = entry
+                    dogfood_failures.append(oid)
+                    continue
+
+                dogfood_results[oid] = {
+                    "ok": True,
+                    "elapsed_ms": organ_elapsed_ms,
+                    "evidence": res_dict.get("evidence", {}),
+                }
+        finally:
+            _safe_rmtree(sandbox_root)
+
+    min_core_met = (organ_ids is not None) or (len(core_organs) >= 10)
+    ok = bool(core_organs) and min_core_met and len(dogfood_failures) == 0
+    exit_code = 0 if ok else 1
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "command": "fractalpus.organ_activation_audit.verify_dogfood_smoke",
+        "ok": ok,
+        "exit_code": exit_code,
+        "elapsed_ms": elapsed_ms,
+        "core_organs": core_organs,
+        "dogfood_failures": dogfood_failures,
+        "dogfood_results": dogfood_results,
+    }
+
+
 def format_human(report: dict[str, Any]) -> str:
     """Render a human-readable summary of an organ activation audit report."""
     s = report.get("summary", {})
@@ -897,6 +1017,8 @@ def format_human(report: dict[str, Any]) -> str:
         if gate_failing:
             gate_line += f" failing=[{', '.join(gate_failing)}]"
         lines.append(gate_line)
+    elif report.get("strict_wiring"):
+        lines.append("Mode: strict-wiring (L5 effective work gate skipped)")
     lines.append("")
     for o in report.get("organs", []):
         verdict = o.get("verdict", "")
@@ -925,6 +1047,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--strict-wiring",
+        dest="strict_wiring",
+        action="store_true",
+        help=(
+            "Enforce all STRICT_FAILING_VERDICTS (L1/L2/L3 + AST subpackage wiring) "
+            "while skipping L5 EffectiveWorkGate on clean checkouts without .ops/ ledgers. "
+            "Cannot weaken --strict or --require-effective-work."
+        ),
+    )
+    parser.add_argument(
         "--strict-live",
         dest="strict_live",
         action="store_true",
@@ -942,6 +1074,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="verify_effective_dogfood",
         action="store_true",
         help="Run isolated live dogfood verification across all registered core organs.",
+    )
+    parser.add_argument(
+        "--verify-dogfood-smoke",
+        dest="verify_dogfood_smoke",
+        action="store_true",
+        help=(
+            "Run isolated dogfood smoke execution across all registered core organs "
+            "without fabricating savings metrics."
+        ),
     )
     parser.add_argument(
         "--no-init",
@@ -963,6 +1104,35 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    if args.verify_dogfood_smoke:
+        result = run_dogfood_smoke_verification(
+            repo_root=args.repo,
+            organ_ids=args.organs,
+        )
+        if args.as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            status = "OK" if result.get("ok") else "FAIL"
+            print(
+                f"Dogfood Smoke Verification: {status} "
+                f"(exit_code={result.get('exit_code')}, "
+                f"organs={len(result.get('core_organs', []))}, "
+                f"failures={len(result.get('dogfood_failures', []))}, "
+                f"elapsed={result.get('elapsed_ms')}ms)"
+            )
+            if result.get("dogfood_failures"):
+                print(f"  dogfood_failures: {', '.join(result['dogfood_failures'])}")
+            for oid in result.get("core_organs", []):
+                entry = result.get("dogfood_results", {}).get(oid, {})
+                mark = "PASS" if entry.get("ok") is True else "FAIL"
+                line = f"  [{mark}] {oid}"
+                if entry.get("elapsed_ms") is not None:
+                    line += f" ({entry['elapsed_ms']:.2f}ms)"
+                if entry.get("error"):
+                    line += f" — {entry['error']}"
+                print(line)
+        return int(result["exit_code"])
+
     if args.verify_effective_dogfood:
         result = run_effective_dogfood_verification(
             repo_root=args.repo,
@@ -987,6 +1157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = run_organ_activation_audit(
         repo_root=args.repo,
         strict=args.strict,
+        strict_wiring=args.strict_wiring,
         strict_live=args.strict_live,
         require_effective_work=args.require_effective_work,
         include_downstream_init=not args.no_init,

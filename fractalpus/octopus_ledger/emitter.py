@@ -7,6 +7,7 @@ typical overhead.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import functools
 import inspect
@@ -93,17 +94,42 @@ def _win32_open_append_handle(path_str: str) -> int | None:
     return None
 
 
+@dataclass
+class Win32AppendOps:
+    """Public seam for Win32 FILE_APPEND_DATA handle operations."""
+
+    open_append: Callable[[str], int | None] | None
+    write_file: Callable[..., Any] | None
+    close_handle: Callable[[int], Any] | None
+
+
+win32_ops = (
+    Win32AppendOps(
+        open_append=_win32_open_append_handle,
+        write_file=_WriteFile,
+        close_handle=_CloseHandle,
+    )
+    if _IS_WINDOWS
+    else Win32AppendOps(open_append=None, write_file=None, close_handle=None)
+)
+
+
 def _win32_atomic_append(path_str: str, payload: bytes) -> bool:
     """Use one FILE_APPEND_DATA write. A short write may already have committed a prefix."""
-    handle = _win32_open_append_handle(path_str)
+    open_append = win32_ops.open_append
+    write_file = win32_ops.write_file
+    close_handle = win32_ops.close_handle
+    if open_append is None or write_file is None or close_handle is None:
+        return False
+    handle = open_append(path_str)
     if handle is None:
         return False
     try:
         written = wintypes.DWORD()
-        ok = _WriteFile(handle, payload, len(payload), ctypes.byref(written), None)
+        ok = write_file(handle, payload, len(payload), ctypes.byref(written), None)
         return bool(ok) and written.value == len(payload)
     finally:
-        _CloseHandle(handle)
+        close_handle(handle)
 
 
 _SECRET_KEY_RE = re.compile(
@@ -226,7 +252,7 @@ def _atomic_append_records(path: Path, records: list[dict[str, Any]]) -> bool:
         ).encode("utf-8")
         path_str = os.fspath(path)
         with _WRITE_LOCK:
-            if _IS_WINDOWS:
+            if os.name == "nt":
                 return _win32_atomic_append(path_str, payload)
             try:
                 fd = os.open(path_str, _APPEND_FLAGS, 0o644)

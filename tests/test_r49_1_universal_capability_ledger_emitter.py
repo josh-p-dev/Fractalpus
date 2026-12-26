@@ -164,8 +164,8 @@ def test_emit_overhead_p95_under_1ms(tmp_path: Path) -> None:
 @pytest.mark.skipif(os.name != "nt", reason="native Win32 handles")
 def test_win32_rotation_and_handle_lifetime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     opened, closed = [], []
-    native_open = emitter._win32_open_append_handle
-    native_close = emitter._CloseHandle
+    native_open = emitter.win32_ops.open_append
+    native_close = emitter.win32_ops.close_handle
 
     def track_open(path):
         handle = native_open(path)
@@ -178,8 +178,8 @@ def test_win32_rotation_and_handle_lifetime(tmp_path: Path, monkeypatch: pytest.
             closed.append(handle)
         return result
 
-    monkeypatch.setattr(emitter, "_win32_open_append_handle", track_open)
-    monkeypatch.setattr(emitter, "_CloseHandle", track_close)
+    monkeypatch.setattr(emitter.win32_ops, "open_append", track_open)
+    monkeypatch.setattr(emitter.win32_ops, "close_handle", track_close)
     active = tmp_path / LEDGER_FILENAME
     rotated = tmp_path / "old.jsonl"
     assert emit_organ_event("before", "invoked", ops_dir=tmp_path)
@@ -199,7 +199,7 @@ def test_win32_rotation_and_handle_lifetime(tmp_path: Path, monkeypatch: pytest.
 def test_win32_failed_append_closes_without_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raise_error: bool
 ) -> None:
-    native_write, native_close = emitter._WriteFile, emitter._CloseHandle
+    native_write, native_close = emitter.win32_ops.write_file, emitter.win32_ops.close_handle
     attempted, closed = [], []
 
     def fail_write(handle, payload, size, written, overlapped):
@@ -216,8 +216,8 @@ def test_win32_failed_append_closes_without_retry(
             closed.append(handle)
         return result
 
-    monkeypatch.setattr(emitter, "_WriteFile", fail_write)
-    monkeypatch.setattr(emitter, "_CloseHandle", track_close)
+    monkeypatch.setattr(emitter.win32_ops, "write_file", fail_write)
+    monkeypatch.setattr(emitter.win32_ops, "close_handle", track_close)
     assert record_organ_activation("short", effective=True, ops_dir=tmp_path) is None
     assert len(attempted) == 1
     assert closed == attempted
@@ -226,7 +226,8 @@ def test_win32_failed_append_closes_without_retry(
 
 def test_posix_short_write_fails_without_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     native_write = os.write
-    monkeypatch.setattr(emitter, "_IS_WINDOWS", False)
+    monkeypatch.setattr(emitter, "Path", type(tmp_path))
+    monkeypatch.setattr(os, "name", "posix")
     monkeypatch.setattr(os, "write", lambda fd, data: native_write(fd, data[:2]))
     assert emit_organ_event("short", "invoked", ops_dir=tmp_path) is None
     assert (tmp_path / LEDGER_FILENAME).read_bytes() == b'{"'

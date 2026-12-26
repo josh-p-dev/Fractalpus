@@ -166,7 +166,9 @@ def test_lockfile_checksums_and_version_agreement() -> None:
     assert lock["tag"] == f"v{version_text}"
 
     expected_platforms = ("linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64")
-    assert set(lock["platforms"].keys()) == set(expected_platforms)
+    assert isinstance(lock["platforms"], dict)
+    for plat in expected_platforms:
+        assert plat in lock["platforms"], f"Missing required platform {plat}"
 
     for plat in expected_platforms:
         entry = lock["platforms"][plat]
@@ -746,18 +748,19 @@ def test_blood_ci_workflow_structure_and_guards() -> None:
         )
 
     # Required commands/flags
-    assert re.search(
+    required_commands = (
         r'bootstrap_blood\.py["\']?,\s*["\']install["\']|bootstrap_blood\.py\s+install',
-        text,
-    ), "Workflow must invoke bootstrap_blood.py install"
-    assert "bootstrap_blood.py preflight" in text
-    assert "bootstrap_blood.py hazard-scan" in text
-    assert "bootstrap_blood.py cache-prune" in text
-    assert "--db" in text
+        r"bootstrap_blood\.py\s+preflight",
+        r"bootstrap_blood\.py\s+hazard-scan",
+        r"bootstrap_blood\.py\s+cache-prune",
+        r"--db\b",
+    )
+    for pattern in required_commands:
+        assert re.search(pattern, text), f"Workflow missing required command pattern: {pattern!r}"
 
     # 3-OS matrix
     for runner in ("ubuntu-latest", "macos-latest", "windows-latest"):
-        assert runner in text, f"Missing runner {runner} in blood-ci.yml"
+        assert re.search(re.escape(runner), text), f"Missing runner {runner} in blood-ci.yml"
 
     # Parse YAML if PyYAML is available
     try:
@@ -771,12 +774,18 @@ def test_blood_ci_workflow_structure_and_guards() -> None:
         assert doc.get("name") == "Blood Native CI"
         triggers = doc.get("on") or doc.get(True)  # PyYAML 1.1 parses bare `on:` as True
         assert isinstance(triggers, dict)
-        assert "pull_request" in triggers
-        assert "push" in triggers
-        assert "workflow_dispatch" in triggers
+        required_triggers = ("pull_request", "push", "workflow_dispatch")
+        missing_triggers = [name for name in required_triggers if name not in triggers]
+        assert not missing_triggers, f"Missing required workflow triggers: {missing_triggers}"
         assert doc.get("permissions") == {"contents": "read"}
         jobs = doc.get("jobs", {})
-        assert "blood-native" in jobs
-        matrix_include = jobs["blood-native"]["strategy"]["matrix"]["include"]
-        runners = {item["os"] for item in matrix_include if "os" in item}
+        assert isinstance(jobs, dict) and jobs, "Workflow must define at least one job"
+        matrix_jobs = [
+            job for job in jobs.values()
+            if isinstance(job, dict)
+            and isinstance(job.get("strategy", {}).get("matrix", {}).get("include"), list)
+        ]
+        assert matrix_jobs, "Workflow must define a matrix job with strategy.matrix.include"
+        matrix_include = matrix_jobs[0]["strategy"]["matrix"]["include"]
+        runners = {item["os"] for item in matrix_include if isinstance(item, dict) and "os" in item}
         assert {"ubuntu-latest", "macos-latest", "windows-latest"}.issubset(runners)

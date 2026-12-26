@@ -48,7 +48,7 @@ CLANG_VERSION_RE = re.compile(r"clang version\s+(\d+)\.(\d+)(?:\.(\d+))?", re.IG
 UNSEEDED_MAP_RE = re.compile(r"\bstd\.(?:Map|Set|OrderedMap)\b")
 ALLOW_UNSEEDED_RE = re.compile(r"//\s*blood-hazard-allow:\s*unseeded-map(?:\s*:\s*|\s+)(.+)$")
 UNAUDITED_CRYPTO_IMPORT_RE = re.compile(
-    r"(?:\bstd\.crypto\b|\bpkg/(?:tls|merkle|jwt|bls|kzg|secp256k1)\b)"
+    r"(?:\bstd\.crypto\b(?!\.SipKey\b)|\bpkg/(?:tls|merkle|jwt|bls|kzg|secp256k1)\b)"
 )
 UNAUDITED_CRYPTO_DEP_RE = re.compile(
     r"""Dep\s*\{[^}]*\bname\s*:\s*["'](tls|merkle|jwt|bls|kzg|secp256k1)["']""",

@@ -55,8 +55,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install pytest
-        run: python -m pip install --upgrade pytest
+      - name: Install Fractalpus and pytest
+        run: python -m pip install --disable-pip-version-check -e ".[dev]"
 
       - name: Verify Clang 16+ (Linux)
         if: runner.os == 'Linux'
@@ -222,7 +222,8 @@ jobs:
       - name: Run Blood Python test suite
         env:
           PYTHONPATH: ""
-        run: pytest -q tests/test_blood_*.py
+        run: >
+          python -B -c "import glob, subprocess, sys; files = sorted(glob.glob('tests/test_blood_*.py')); assert files, 'No tests/test_blood_*.py files found'; raise SystemExit(subprocess.call([sys.executable, '-B', '-m', 'pytest', '-q', *files]))"
 
       - name: Prune Blood cache
         if: always()

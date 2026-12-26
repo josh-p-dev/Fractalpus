@@ -694,97 +694,100 @@ def test_blood_live_loopback_tcp_culd_parity(tmp_path: Path) -> None:
         port = server.port
         source = (
             "namespace culd_tcp_parity\n\n"
-            "pub fn main() -> i32 {\n"
+            "pub fn main() -> u8 {\n"
             "    provide { std.sys.Host } {\n"
-            f'        let tcp_res = try provide {{ fractalpus.kernel.CuldTransport.Tcp("127.0.0.1", {port}), fractalpus.kernel.PolicyAudit.Mem, fractalpus.kernel.TierA_Actuate.Culd }} {{\n'
-            "            // 1. Safe Tier-A desktop_create succeeds over real TCP loopback\n"
-            "            let safe_req: fractalpus.kernel.TierARequest = fractalpus.kernel.TierARequest {\n"
-            '                op: "desktop_create",\n'
-            '                surface: "desktop",\n'
-            '                desktop_tier: "isolated_hdesk",\n'
-            '                target: "workspace-desktop",\n'
-            '                params_json: "{}",\n'
-            '                capture_path: "",\n'
-            "                kill_switch: false\n"
-            "            }\n"
-            "            let ok_out = try fractalpus.kernel.TierA_Actuate.actuate(safe_req) catch {\n"
-            '                _ => { std.sys.Stdio.eprintln("FAIL:safe_tier_a"); return 11 }\n'
-            "            }\n"
-            "            if !ok_out.ok {\n"
-            '                std.sys.Stdio.eprintln("FAIL:safe_tier_a_not_ok")\n'
-            "                return 12\n"
-            "            }\n"
-            '            std.sys.Stdio.eprintln("PASS:safe_tier_a")\n'
+            f'        let tcp_res: u8 = try {{\n'
+            f'            provide {{ fractalpus.kernel.CuldTransport.Tcp("127.0.0.1", {port}u16), fractalpus.kernel.PolicyAudit.Mem, fractalpus.kernel.TierA_Actuate.Culd }} {{\n'
+            "                // 1. Safe Tier-A desktop_create succeeds over real TCP loopback\n"
+            "                let safe_req: fractalpus.kernel.TierARequest = fractalpus.kernel.TierARequest {\n"
+            '                    op: "desktop_create",\n'
+            '                    surface: "desktop",\n'
+            '                    desktop_tier: "isolated_hdesk",\n'
+            '                    target: "workspace-desktop",\n'
+            '                    params_json: "{}",\n'
+            '                    capture_path: "",\n'
+            "                    kill_switch: false\n"
+            "                }\n"
+            "                let ok_out = try {\n"
+            "                    fractalpus.kernel.TierA_Actuate.actuate(safe_req)?\n"
+            "                } catch {\n"
+            '                    _ => { std.sys.Stdio.eprintln("FAIL:safe_tier_a"); return 11u8 }\n'
+            "                }\n"
+            "                if !ok_out.ok {\n"
+            '                    std.sys.Stdio.eprintln("FAIL:safe_tier_a_not_ok")\n'
+            "                    return 12u8\n"
+            "                }\n"
+            '                std.sys.Stdio.eprintln("PASS:safe_tier_a")\n'
             "\n"
-            "            // 2. Tier-B payment action rejected fail-closed (PolicyDenied) with 0 TCP bytes\n"
-            "            let pay_req: fractalpus.kernel.TierARequest = fractalpus.kernel.TierARequest {\n"
-            '                op: "checkout",\n'
-            '                surface: "browser",\n'
-            '                desktop_tier: "isolated_hdesk",\n'
-            '                target: "https://shop.example/pay",\n'
-            '                params_json: "{}",\n'
-            '                capture_path: "",\n'
-            "                kill_switch: false\n"
-            "            }\n"
-            "            let _pay_denied: bool = try {\n"
-            "                let _res = fractalpus.kernel.TierA_Actuate.actuate(pay_req)?\n"
-            "                false\n"
-            "            } catch {\n"
-            "                fractalpus.kernel.PolicyDenied { .. } => true,\n"
-            "                _ => false\n"
-            "            }\n"
-            "            if !_pay_denied {\n"
-            '                std.sys.Stdio.eprintln("FAIL:tier_b_not_denied")\n'
-            "                return 13\n"
-            "            }\n"
-            '            std.sys.Stdio.eprintln("PASS:tier_b_denied")\n'
+            "                // 2. Tier-B payment action rejected fail-closed (PolicyDenied) with 0 TCP bytes\n"
+            "                let pay_req: fractalpus.kernel.TierARequest = fractalpus.kernel.TierARequest {\n"
+            '                    op: "checkout",\n'
+            '                    surface: "browser",\n'
+            '                    desktop_tier: "isolated_hdesk",\n'
+            '                    target: "https://shop.example/pay",\n'
+            '                    params_json: "{}",\n'
+            '                    capture_path: "",\n'
+            "                    kill_switch: false\n"
+            "                }\n"
+            "                let _pay_denied: bool = try {\n"
+            "                    let _res = fractalpus.kernel.TierA_Actuate.actuate(pay_req)?\n"
+            "                    false\n"
+            "                } catch {\n"
+            "                    fractalpus.kernel.PolicyDenied { .. } => true,\n"
+            "                    _ => false\n"
+            "                }\n"
+            "                if !_pay_denied {\n"
+            '                    std.sys.Stdio.eprintln("FAIL:tier_b_not_denied")\n'
+            "                    return 13u8\n"
+            "                }\n"
+            '                std.sys.Stdio.eprintln("PASS:tier_b_denied")\n'
             "\n"
-            "            // 3. Hard Privacy Rail capture path rejected fail-closed (PrivacyViolation) with 0 TCP bytes\n"
-            "            let priv_req: fractalpus.kernel.TierARequest = fractalpus.kernel.TierARequest {\n"
-            '                op: "desktop_capture",\n'
-            '                surface: "desktop",\n'
-            '                desktop_tier: "isolated_hdesk",\n'
-            '                target: "screen-0",\n'
-            '                params_json: "{}",\n'
-            '                capture_path: "../escape.png",\n'
-            "                kill_switch: false\n"
+            "                // 3. Hard Privacy Rail capture path rejected fail-closed (PrivacyViolation) with 0 TCP bytes\n"
+            "                let priv_req: fractalpus.kernel.TierARequest = fractalpus.kernel.TierARequest {\n"
+            '                    op: "desktop_capture",\n'
+            '                    surface: "desktop",\n'
+            '                    desktop_tier: "isolated_hdesk",\n'
+            '                    target: "screen-0",\n'
+            '                    params_json: "{}",\n'
+            '                    capture_path: "../escape.png",\n'
+            "                    kill_switch: false\n"
+            "                }\n"
+            "                let _priv_denied: bool = try {\n"
+            "                    let _res = fractalpus.kernel.TierA_Actuate.actuate(priv_req)?\n"
+            "                    false\n"
+            "                } catch {\n"
+            "                    fractalpus.kernel.PrivacyViolation { .. } => true,\n"
+            "                    _ => false\n"
+            "                }\n"
+            "                if !_priv_denied {\n"
+            '                    std.sys.Stdio.eprintln("FAIL:privacy_not_denied")\n'
+            "                    return 14u8\n"
+            "                }\n"
+            '                std.sys.Stdio.eprintln("PASS:privacy_denied")\n'
+            "                0u8\n"
             "            }\n"
-            "            let _priv_denied: bool = try {\n"
-            "                let _res = fractalpus.kernel.TierA_Actuate.actuate(priv_req)?\n"
-            "                false\n"
-            "            } catch {\n"
-            "                fractalpus.kernel.PrivacyViolation { .. } => true,\n"
-            "                _ => false\n"
-            "            }\n"
-            "            if !_priv_denied {\n"
-            '                std.sys.Stdio.eprintln("FAIL:privacy_not_denied")\n'
-            "                return 14\n"
-            "            }\n"
-            '            std.sys.Stdio.eprintln("PASS:privacy_denied")\n'
-            "            0\n"
             "        } catch {\n"
-            '            _ => { std.sys.Stdio.eprintln("FAIL:loopback_provide"); 15 }\n'
+            '            _ => { std.sys.Stdio.eprintln("FAIL:loopback_provide"); 15u8 }\n'
             "        }\n"
-            "        if tcp_res != 0 {\n"
+            "        if tcp_res != 0u8 {\n"
             "            return tcp_res\n"
             "        }\n"
             "\n"
             "        // 4. Non-loopback host (8.8.8.8) rejected fail-closed (TransportError) without dialing\n"
             "        let non_loopback_rejected: bool = try {\n"
-            '            provide { fractalpus.kernel.CuldTransport.Tcp("8.8.8.8", 19999) } {\n'
+            '            provide { fractalpus.kernel.CuldTransport.Tcp("8.8.8.8", 19999u16) } {\n'
             '                let _r = fractalpus.kernel.CuldTransport.roundtrip("{\\"v\\":1,\\"id\\":\\"x\\",\\"op\\":\\"ping\\",\\"params\\":{}}\\n")?\n'
             "                false\n"
             "            }\n"
             "        } catch {\n"
-            "            fractalpus.kernel.TransportError { .. } => true,\n"
-            "            _ => false\n"
+            "            fractalpus.kernel.TransportError { .. } => true\n"
             "        }\n"
             "        if !non_loopback_rejected {\n"
             '            std.sys.Stdio.eprintln("FAIL:non_loopback_not_rejected")\n'
-            "            return 16\n"
+            "            return 16u8\n"
             "        }\n"
             '        std.sys.Stdio.eprintln("PASS:non_loopback_rejected")\n'
-            "        0\n"
+            "        0u8\n"
             "    }\n"
             "}\n"
         )

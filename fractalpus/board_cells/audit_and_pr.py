@@ -1,0 +1,241 @@
+"""PR closing-keyword formatting and board drift audit commands for gh_board."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from typing import Any
+
+from ._common import (
+    _facade_attr,
+    _parse_paginated_json_list,
+    resolve_repo,
+    run_gh,
+)
+
+VALID_CLOSING_KEYWORDS: tuple[str, ...] = ("Closes", "Fixes", "Resolves")
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    text = str(raw).strip().lstrip("#")
+    if text.isdigit():
+        val = int(text)
+        return val if val > 0 else None
+    return None
+
+
+def format_pr_closes_lines(
+    root_issue: int,
+    sub_issues: list[dict[str, Any]],
+    *,
+    include_closed: bool = False,
+    keyword: str = "Closes",
+    fmt: str = "text",
+    repo: str = "",
+) -> dict[str, Any]:
+    """Format PR closing-keyword references for a root issue and its sub-issues."""
+    if isinstance(root_issue, bool) or not isinstance(root_issue, int) or root_issue <= 0:
+        raise ValueError(f"root_issue must be a positive integer, got {root_issue!r}")
+    keyword_map = {kw.lower(): kw for kw in VALID_CLOSING_KEYWORDS}
+    canonical_keyword = keyword_map.get(str(keyword or "").strip().lower())
+    if canonical_keyword is None:
+        raise ValueError(
+            f"Invalid closing keyword {keyword!r}; expected one of {VALID_CLOSING_KEYWORDS}"
+        )
+    norm_fmt = str(fmt or "").strip().lower()
+    if norm_fmt not in {"text", "markdown", "lines", "json"}:
+        raise ValueError(
+            f"Invalid format {fmt!r}; expected one of ('text', 'markdown', 'lines', 'json')"
+        )
+
+    root_num = int(root_issue)
+    open_sub_issues: list[int] = []
+    closed_sub_issues: list[int] = []
+    seen: set[int] = {root_num}
+    for entry in sub_issues or []:
+        if not isinstance(entry, dict):
+            continue
+        num = _parse_positive_int(entry.get("number"))
+        if num is None or num in seen:
+            continue
+        seen.add(num)
+        state = str(entry.get("state") or "").strip().upper()
+        if state == "CLOSED":
+            closed_sub_issues.append(num)
+        else:
+            open_sub_issues.append(num)
+
+    open_sub_issues.sort()
+    closed_sub_issues.sort()
+    if include_closed:
+        included_children = sorted(open_sub_issues + closed_sub_issues)
+        closed_sub_issues_skipped: list[int] = []
+    else:
+        included_children = list(open_sub_issues)
+        closed_sub_issues_skipped = list(closed_sub_issues)
+
+    all_issues = [root_num, *included_children]
+    lines = [f"{canonical_keyword} #{n}" for n in all_issues]
+    footer = ", ".join(lines)
+    payload: dict[str, Any] = {
+        "repo": repo,
+        "issue": root_num,
+        "issues": all_issues,
+        "open_sub_issues": open_sub_issues,
+        "closed_sub_issues_skipped": closed_sub_issues_skipped,
+        "footer": footer,
+        "lines": lines,
+    }
+    if norm_fmt == "text":
+        rendered = footer
+    elif norm_fmt in ("markdown", "lines"):
+        rendered = "\n".join(lines)
+    else:
+        rendered = json.dumps(payload)
+
+    return {
+        **payload,
+        "keyword": canonical_keyword,
+        "format": norm_fmt,
+        "rendered": rendered,
+    }
+
+
+def cmd_pr_closes(args: argparse.Namespace) -> int:
+    from .graphql_fetch import fetch_issue_subissues
+
+    _resolve_repo = _facade_attr("resolve_repo", resolve_repo)
+    _fetch_issue_subissues = _facade_attr("fetch_issue_subissues", fetch_issue_subissues)
+    _format_pr_closes_lines = _facade_attr("format_pr_closes_lines", format_pr_closes_lines)
+
+    repo = _resolve_repo(args.repo)
+    fmt = "json" if getattr(args, "json", False) else getattr(args, "format", "text")
+    tree = _fetch_issue_subissues(
+        repo,
+        args.issue,
+        recursive=bool(getattr(args, "recursive", True)),
+    )
+    result = _format_pr_closes_lines(
+        args.issue,
+        tree["sub_issues"],
+        include_closed=bool(getattr(args, "include_closed", False)),
+        keyword=getattr(args, "keyword", "Closes"),
+        fmt=fmt,
+        repo=repo,
+    )
+    print(result["rendered"])
+    return 0
+
+
+def _fetch_audit_data(
+    repo: str,
+    *,
+    merged_limit: int = 100,
+    use_cursor_pagination: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    from .graphql_fetch import fetch_paginated_issues
+    from .subissues import _enrich_native_parent_links
+
+    _run_gh = _facade_attr("run_gh", run_gh)
+    _fetch_paginated_issues = _facade_attr("fetch_paginated_issues", fetch_paginated_issues)
+    _enrich_links = _facade_attr("_enrich_native_parent_links", _enrich_native_parent_links)
+    _parse_paginated = _facade_attr("_parse_paginated_json_list", _parse_paginated_json_list)
+
+    def _list_issues() -> list[dict[str, Any]]:
+        return json.loads(
+            _run_gh([
+                "issue", "list", "-R", repo, "--state", "open", "--limit", "200",
+                "--json", "number,title,body,labels,state,createdAt,updatedAt,url",
+            ]) or "[]"
+        )
+
+    if use_cursor_pagination:
+        try:
+            issues = _fetch_paginated_issues(repo)
+        except Exception:
+            issues = _enrich_links(repo, _list_issues())
+    else:
+        issues = _list_issues()
+        if len(issues) >= 200:
+            try:
+                issues = _fetch_paginated_issues(repo)
+            except Exception:
+                issues = _enrich_links(repo, issues)
+        else:
+            issues = _enrich_links(repo, issues)
+    open_prs = json.loads(
+        _run_gh([
+            "pr", "list", "-R", repo, "--state", "open", "--limit", "100",
+            "--json", "number,title,body,headRefName,url,closingIssuesReferences",
+        ]) or "[]"
+    )
+    if len(open_prs) >= 100:
+        open_prs = _parse_paginated(
+            _run_gh(["api", "--paginate", f"repos/{repo}/pulls?state=open&per_page=100"])
+        )
+    merged_prs = json.loads(
+        _run_gh([
+            "pr", "list", "-R", repo, "--state", "merged", "--limit", str(merged_limit),
+            "--json", "number,title,body,mergedAt,url,closingIssuesReferences",
+        ]) or "[]"
+    )
+    return issues, open_prs, merged_prs
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    from .drift_analysis import analyze_board_drift
+    from .drift_helpers import load_ops_shift_cards, render_board_audit_markdown
+
+    if args.stale_hours < 0:
+        raise ValueError(f"--stale-hours must be >= 0, got {args.stale_hours!r}")
+
+    _resolve_repo = _facade_attr("resolve_repo", resolve_repo)
+    _fetch_data = _facade_attr("_fetch_audit_data", _fetch_audit_data)
+    _load_shift_cards = _facade_attr("load_ops_shift_cards", load_ops_shift_cards)
+    _analyze_drift = _facade_attr("analyze_board_drift", analyze_board_drift)
+    _render_markdown = _facade_attr("render_board_audit_markdown", render_board_audit_markdown)
+
+    repo = _resolve_repo(args.repo)
+    issues, open_prs, merged_prs = _fetch_data(repo)
+    ops_dir = str(args.ops_dir or "").strip()
+    ops_dir_provided = bool(ops_dir)
+    shift_cards = _load_shift_cards(ops_dir) if ops_dir_provided else []
+    report = _analyze_drift(
+        issues,
+        open_prs=open_prs,
+        merged_prs=merged_prs,
+        shift_cards=shift_cards,
+        ops_dir_provided=ops_dir_provided,
+        stale_hours=float(args.stale_hours),
+        repo=repo,
+        strict=bool(args.strict),
+    )
+    if getattr(args, "summary", False):
+        summary = report.get("summary") or {}
+        by_sev = summary.get("by_severity") or {}
+        summary_payload = {
+            "repo": repo,
+            "total": summary.get("total_findings", 0),
+            "P0": by_sev.get("P0", 0),
+            "P1": by_sev.get("P1", 0),
+            "P2": by_sev.get("P2", 0),
+            "strict_failed": bool(report.get("strict_failed", False)),
+        }
+        if args.json:
+            print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
+        else:
+            print(
+                f"[gh_board audit] repo={repo} total={summary_payload['total']} "
+                f"P0={summary_payload['P0']} P1={summary_payload['P1']} P2={summary_payload['P2']} "
+                f"strict_failed={summary_payload['strict_failed']}"
+            )
+        return 1 if report["strict_failed"] else 0
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(_render_markdown(report))
+    return 1 if report["strict_failed"] else 0

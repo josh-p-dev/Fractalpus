@@ -456,7 +456,7 @@ def test_sha256_nist_and_boundary_vectors_parity() -> None:
     for length in SHA256_BOUNDARY_LENGTHS:
         payload = "a" * length
         digest = _py_sha256_hex(payload)
-        assert len(digest) == 64
+        assert re.fullmatch(r"[0-9a-f]{64}", digest) is not None
         assert digest == hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 

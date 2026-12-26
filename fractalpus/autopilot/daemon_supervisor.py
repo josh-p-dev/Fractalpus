@@ -11,6 +11,7 @@ import ctypes
 import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,82 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "stigmergic_reaper": 60.0,
     "cerebellum": 120.0,
 }
+
+WIN32_CREATE_BREAKAWAY_FROM_JOB: int = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
+WIN32_DETACHED_PROCESS: int = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+WIN32_CREATE_NEW_PROCESS_GROUP: int = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+WIN32_ERROR_ACCESS_DENIED = 5
+
+
+def _win32_job_independent(proc: subprocess.Popen[Any]) -> bool | None:
+    """Check for membership in *any* job, including an enclosing job. None means unknown."""
+    # Borrow Popen's live process handle to avoid reopening a recycled PID.
+    handle = getattr(proc, "_handle", None)
+    if not handle:
+        return None
+    try:
+        in_job = ctypes.c_int()
+        query = ctypes.WinDLL("kernel32").IsProcessInJob
+        query.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        query.restype = ctypes.c_int
+        if query(int(handle), None, ctypes.byref(in_job)):
+            return not in_job.value
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _spawn_background_daemon(
+    cmd: Sequence[str],
+    *,
+    cwd: Path | str,
+    stderr_fh: Any,
+    platform: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Spawn the background daemon process with Win32 Job breakaway + graceful fallback."""
+    target_platform = platform if platform is not None else sys.platform
+    base_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": stderr_fh,
+    }
+    if target_platform == "win32":
+        fallback_flags = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP
+        flags = fallback_flags | WIN32_CREATE_BREAKAWAY_FROM_JOB
+        fallback_reason = None
+        try:
+            proc = subprocess.Popen(cmd, **base_kwargs, creationflags=flags)
+        except OSError as exc:
+            # Prefer WinError since unrelated failures can also map to EACCES.
+            winerror = getattr(exc, "winerror", None)
+            if winerror != WIN32_ERROR_ACCESS_DENIED and not (
+                winerror is None and exc.errno == errno.EACCES
+            ):
+                raise
+            flags = fallback_flags
+            fallback_reason = f"{type(exc).__name__}: {exc}"
+            proc = subprocess.Popen(cmd, **base_kwargs, creationflags=flags)
+
+        independent = _win32_job_independent(proc)
+        return proc, {
+            "breakaway_requested": True,
+            "breakaway_applied": fallback_reason is None and independent is True,
+            "job_independent": independent,
+            "breakaway_fallback_used": fallback_reason is not None,
+            "breakaway_fallback_reason": fallback_reason,
+            "creationflags": flags,
+        }
+
+    proc = subprocess.Popen(cmd, **base_kwargs, start_new_session=True)
+    return proc, {
+        "breakaway_requested": False,
+        "breakaway_applied": False,
+        "job_independent": None,
+        "breakaway_fallback_used": False,
+        "breakaway_fallback_reason": None,
+        "creationflags": 0,
+    }
 
 
 def _now_ts() -> float:
@@ -748,22 +825,12 @@ class AutopilotDaemonSupervisor:
             log_path = self.repo_dir / ".ops" / "autopilot_daemon.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             stderr_fh = log_path.open("a", encoding="utf-8")
-            popen_kwargs: dict[str, Any] = {
-                "cwd": str(self.repo_dir),
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.DEVNULL,
-                "stderr": stderr_fh,
-            }
-            if os.name == "nt":
-                creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-                    subprocess, "DETACHED_PROCESS", 0
-                )
-                popen_kwargs["creationflags"] = creationflags
-            else:
-                popen_kwargs["start_new_session"] = True
-
             try:
-                proc = subprocess.Popen(cmd, **popen_kwargs)
+                proc, spawn_telemetry = _spawn_background_daemon(
+                    cmd,
+                    cwd=self.repo_dir,
+                    stderr_fh=stderr_fh,
+                )
             finally:
                 stderr_fh.close()
             deadline = time.monotonic() + 2.0
@@ -785,6 +852,7 @@ class AutopilotDaemonSupervisor:
                 "log_path": str(log_path),
                 "active_subsystems": list(self.active_subsystems),
                 "shifts_dir": str(self.shifts_dir),
+                **spawn_telemetry,
             }
 
         lock = self.acquire_pid_lock()
@@ -948,5 +1016,8 @@ __all__ = [
     "PIDLockInfo",
     "SUBSYSTEM_NAMES",
     "SubsystemReceipt",
+    "WIN32_CREATE_BREAKAWAY_FROM_JOB",
+    "WIN32_CREATE_NEW_PROCESS_GROUP",
+    "WIN32_DETACHED_PROCESS",
     "is_pid_alive",
 ]

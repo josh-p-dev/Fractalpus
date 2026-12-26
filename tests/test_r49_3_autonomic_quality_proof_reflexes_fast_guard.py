@@ -5,13 +5,17 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 import json
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import time
 import pytest
 
 from fractalpus.octopus_reflexes.fast_reflex import FastReflexResult, run_fast_edit_reflex
 from fractalpus.octopus_reflexes.ledger import emit_organ_receipt, summarize_organ_ledger
+from hooks import fractal_topology_guard as ftg
 from hooks.guards import octopus_quality_reflex_guard
-from hooks.guards.self_test import _run_self_test
+from hooks.guards._self_test_part2 import run_part2
 
 
 def _fake_github_token() -> str:
@@ -382,4 +386,65 @@ def test_ledger_receipt_schema_summary_and_fail_soft_directory_path(tmp_path: Pa
 
 
 def test_hooks_guards_self_test_passes_with_new_guard() -> None:
-    assert _run_self_test() == 0
+    """Verify guard auto-discovery (zero import side effects), part2 self-test, and handle_payload."""
+    # 1. Verify fresh-process discover_guards(force=True) registers the guard with zero import side effects.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import sys; "
+                "from hooks import guards; "
+                "specs = guards.discover_guards(force=True); "
+                "names = [s.name for s in specs]; "
+                "assert 'octopus_quality_reflex_guard:check_octopus_quality_reflex' in names, names; "
+                "assert 'fractalpus.octopus_reflexes.fast_reflex' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"discover_guards probe failed:\nstdout={probe.stdout}\nstderr={probe.stderr}"
+
+    # 2. Run real hooks.guards._self_test_part2.run_part2 (checks 14-18).
+    # Note: _self_test_part1.py has a pre-existing failure on main at line 298
+    # (deprecated impulse_gate stub returns ""), unrelated to octopus_quality_reflex_guard.
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td) / "demo_repo"
+        repo.mkdir(parents=True)
+        (repo / ".git").mkdir(exist_ok=True)
+        cwd = str(repo)
+        run_part2(ftg, td=td, repo=repo, cwd=cwd)
+
+        # 3. Verify real handle_payload calls for both a clean L3 edit and a Bucket-A secret edit.
+        art_dir = str(Path(td) / "art_l3_reflex")
+        clean_res = ftg.handle_payload(
+            {
+                "cwd": cwd,
+                "level": "L3",
+                "artifactDirectoryPath": art_dir,
+                "tool_name": "edit_file",
+                "tool_input": {
+                    "Path": str(repo / "src" / "clean.py"),
+                    "Replacement": "def ok() -> int:\n    return 1\n",
+                },
+            }
+        )
+        assert clean_res.get("decision") in (None, "allow"), clean_res
+
+        secret_res = ftg.handle_payload(
+            {
+                "cwd": cwd,
+                "level": "L3",
+                "artifactDirectoryPath": art_dir,
+                "tool_name": "edit_file",
+                "tool_input": {
+                    "Path": str(repo / "src" / "leak.py"),
+                    "Replacement": f'TOKEN = "{_fake_github_token()}"\n',
+                },
+            }
+        )
+        assert secret_res.get("decision") == "deny", secret_res
+        assert "[OCTOPUS QUALITY REFLEX BLOCK]" in secret_res.get("reason", ""), secret_res

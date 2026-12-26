@@ -1890,10 +1890,8 @@ def verify_release_proof_capsule_v1(
             )
         sig_valid = True
 
-    # 5. Hard Privacy Rail + zero-leakage scan (fast-path: scan semantic fields
-    # with eval_firewall while scanning full canonical_body with Hard Privacy Rail)
-    body = cap.canonical_body()
-    privacy_findings = scan_hard_privacy_rail(body)
+    # 5. Hard Privacy Rail + zero-leakage scan (scan semantic metadata + leaves
+    # without re-walking 64-hex Merkle inclusion proof hashes)
     bundle_leaves = cap.merkle_bundle.get("leaves")
     eval_scan_payload: dict[str, Any] = {
         "version": cap.version,
@@ -1902,6 +1900,15 @@ def verify_release_proof_capsule_v1(
         "publisher_id": cap.publisher_id,
         "leaves": bundle_leaves if isinstance(bundle_leaves, Mapping) else cap.merkle_bundle,
     }
+    privacy_scan_payload: dict[str, Any] = {
+        **eval_scan_payload,
+        "schema_version": cap.schema_version,
+        "created_utc": cap.created_utc,
+        "expiry_utc": cap.expiry_utc,
+        "merkle_root": cap.merkle_root,
+        "leakage_attestation_digest": cap.leakage_attestation_digest,
+    }
+    privacy_findings = scan_hard_privacy_rail(privacy_scan_payload)
     leakage_report = eval_firewall.scan_capsule_payload_zero_leakage(
         eval_scan_payload,
         forbidden_slugs=trust_policy.forbidden_slugs if trust_policy is not None else (),
@@ -2107,6 +2114,7 @@ def verify_release_proof_capsule_v1(
                 pc2_containment_valid=pc2_containment_valid,
             )
 
+        verified_digests: dict[str, str] = {}
         for fname, expected_hex in artifacts_map.items():
             if not _is_safe_artifact_name(fname):
                 return _reject(
@@ -2152,6 +2160,7 @@ def verify_release_proof_capsule_v1(
                     pc2_containment_valid=pc2_containment_valid,
                     artifacts_verified_count=artifacts_verified_count,
                 )
+            verified_digests[fname] = actual_hex
             artifacts_verified_count += 1
 
         if sha256sums_expected is not None:
@@ -2170,7 +2179,8 @@ def verify_release_proof_capsule_v1(
                     pc2_containment_valid=pc2_containment_valid,
                     artifacts_verified_count=artifacts_verified_count,
                 )
-            actual_sums_hex = _sha256_file_hex(sums_path)
+            sums_raw = sums_path.read_bytes()
+            actual_sums_hex = hashlib.sha256(sums_raw).hexdigest()
             if not hmac.compare_digest(actual_sums_hex.lower(), sha256sums_expected.lower()):
                 return _reject(
                     "sha256sums_tampered",
@@ -2186,7 +2196,7 @@ def verify_release_proof_capsule_v1(
                     artifacts_verified_count=artifacts_verified_count,
                 )
             sums_entries, parse_errors = _parse_sha256sums_text(
-                sums_path.read_text(encoding="utf-8")
+                sums_raw.decode("utf-8")
             )
             if parse_errors:
                 return _reject(
@@ -2203,11 +2213,10 @@ def verify_release_proof_capsule_v1(
                     artifacts_verified_count=artifacts_verified_count,
                 )
             for fname, expected_hex in sums_entries.items():
-                candidate = (dist_root / fname).resolve()
-                if candidate.parent != dist_root or not candidate.is_file():
+                if not _is_safe_artifact_name(fname):
                     return _reject(
-                        "sha256sums_entry_missing",
-                        (f"SHA256SUMS.txt entry missing on disk: {fname!r}",),
+                        "artifact_path_traversal",
+                        (f"unsafe artifact path: {fname!r}",),
                         capsule_id=cap.capsule_id,
                         version=cap.version,
                         merkle_root=cap.merkle_root,
@@ -2218,7 +2227,25 @@ def verify_release_proof_capsule_v1(
                         pc2_containment_valid=pc2_containment_valid,
                         artifacts_verified_count=artifacts_verified_count,
                     )
-                actual_hex = _sha256_file_hex(candidate)
+                actual_hex = verified_digests.get(fname)
+                if actual_hex is None:
+                    candidate = (dist_root / fname).resolve()
+                    if candidate.parent != dist_root or not candidate.is_file():
+                        return _reject(
+                            "sha256sums_entry_missing",
+                            (f"SHA256SUMS.txt entry missing on disk: {fname!r}",),
+                            capsule_id=cap.capsule_id,
+                            version=cap.version,
+                            merkle_root=cap.merkle_root,
+                            signature_valid=sig_valid,
+                            merkle_valid=merkle_valid,
+                            privacy_clean=privacy_clean,
+                            chaos_axis4_valid=chaos_axis4_valid,
+                            pc2_containment_valid=pc2_containment_valid,
+                            artifacts_verified_count=artifacts_verified_count,
+                        )
+                    actual_hex = _sha256_file_hex(candidate)
+                    verified_digests[fname] = actual_hex
                 if not hmac.compare_digest(actual_hex.lower(), expected_hex.lower()):
                     return _reject(
                         "sha256sums_entry_mismatch",

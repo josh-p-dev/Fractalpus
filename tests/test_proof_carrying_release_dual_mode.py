@@ -26,6 +26,8 @@ from fractalpus.release_train import (
     verify_native_blood_release_manifest,
 )
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -308,6 +310,7 @@ def test_cli_verify_dist_and_version_required_without_verify_dist(tmp_path: Path
             "--require-signature",
             "--json",
         ],
+        cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
         check=False,
@@ -340,6 +343,7 @@ def test_cli_verify_dist_and_version_required_without_verify_dist(tmp_path: Path
             "--require-signature",
             "--json",
         ],
+        cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
         check=False,

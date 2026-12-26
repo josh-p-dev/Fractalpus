@@ -21,6 +21,9 @@ from fractalpus.commands.cli_cells._shared import (
 
 _NO_SMARTSCRIPTS_HELP = "Skip Default-ON universal + stack SmartScript seeding."
 _SKIP_NATIVE_BINARIES_HELP = "Skip auto-installing verified unified native Blood binary (fractalpus-native)."
+_INSTALL_NATIVE_HELP = (
+    "Synchronously download and verify the unified native Blood binary from GitHub Releases during init."
+)
 _DAY0_BUDGET_SECONDS = 3.0
 _TRANSPORT_ERROR_TOKENS = (
     "download_sha256sums_failed",
@@ -68,10 +71,17 @@ def _is_checksum_mismatch(reason: str, exc: BaseException | None = None) -> bool
     return any(token in lowered for token in _CHECKSUM_MISMATCH_TOKENS)
 
 
-def _maybe_auto_install_native_binary(args: argparse.Namespace) -> dict[str, Any]:
+def _maybe_auto_install_native_binary(
+    args: argparse.Namespace,
+    *,
+    allow_network: bool = True,
+) -> dict[str, Any]:
     """Best-effort auto-install of verified unified native Blood binary on ``init``.
 
-    Never raises or aborts repository initialization.
+    Never raises or aborts repository initialization. When ``allow_network`` is
+    ``False`` (the Day-0 fast-init default), locally installed binaries are
+    still verified in <2ms while remote GitHub downloads are deferred so
+    ``fractalpus init`` never breaches the <3.0s Day-0 Awakening budget.
     """
     if (
         getattr(args, "skip_native_binaries", False)
@@ -108,6 +118,16 @@ def _maybe_auto_install_native_binary(args: argparse.Namespace) -> dict[str, Any
                 "native_binaries_refresh": "already_installed",
                 "native_binaries_tag": target_tag,
                 "native_binaries_path": str(existing_path),
+            }
+
+        if not allow_network:
+            return {
+                "native_binaries_refresh": "deferred_day0_budget",
+                "native_binaries_tag": target_tag,
+                "native_binaries_hint": (
+                    "Run 'fractalpus upgrade --from-github' or "
+                    "'fractalpus init --install-native' to install the verified native binary."
+                ),
             }
 
         install_fn = getattr(installer, "install_unified_from_github_release", None)
@@ -239,7 +259,11 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
     base_init = _cli_attr("cmd_init", init_cell.cmd_init)
     rc = int(base_init(args))
     if rc == 0:
-        native_info = _maybe_auto_install_native_binary(args)
+        allow_network = bool(
+            getattr(args, "install_native", False)
+            or os.environ.get("FRACTALPUS_INIT_SYNC_NATIVE_INSTALL") == "1"
+        )
+        native_info = _maybe_auto_install_native_binary(args, allow_network=allow_network)
         status = native_info.get("native_binaries_refresh")
         is_json = bool(getattr(args, "json", False))
         if status == "refreshed" and not is_json:
@@ -251,6 +275,11 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
             print(
                 f"[NativeBin] verified {native_info.get('native_binaries_tag', '')} "
                 f"({native_info.get('native_binaries_path', '')})"
+            )
+        elif status == "deferred_day0_budget" and not is_json:
+            print(
+                f"[NativeBin] deferred remote fetch for {native_info.get('native_binaries_tag', '')} "
+                f"(Day-0 <3.0s budget); {native_info.get('native_binaries_hint', '')}"
             )
         elif status == "blocked_checksum_mismatch":
             print(
@@ -396,6 +425,14 @@ def register_parser(subparsers: Any) -> Any:
                 default=False,
                 dest="skip_native_binaries",
                 help=_SKIP_NATIVE_BINARIES_HELP,
+            )
+        if "--install-native" not in p_init._option_string_actions:
+            p_init.add_argument(
+                "--install-native",
+                action="store_true",
+                default=False,
+                dest="install_native",
+                help=_INSTALL_NATIVE_HELP,
             )
         p_init.set_defaults(func=cmd_init_with_smartscripts)
 

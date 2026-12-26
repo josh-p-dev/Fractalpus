@@ -157,6 +157,7 @@ def _run_cmd(
     *,
     cwd: Path,
     timeout_s: float = 60.0,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     try:
         run_kwargs: dict[str, Any] = {
@@ -168,7 +169,9 @@ def _run_cmd(
             "shell": False,
             "timeout": timeout_s,
         }
-        if any("anti_theater_guard.py" in str(a) for a in argv):
+        if env is not None:
+            run_kwargs["env"] = dict(env)
+        elif any("anti_theater_guard.py" in str(a) for a in argv):
             run_kwargs["env"] = {**os.environ, "PYTHONPATH": ""}
         proc = subprocess.run(argv, **run_kwargs)
         return int(proc.returncode), proc.stdout, proc.stderr
@@ -1070,19 +1073,30 @@ def _has_python_tests(root: Path) -> bool:
     return False
 
 
-def _detect_consumer_test_checks(
+def _resolve_external_pytest_bin(root: Path) -> str | None:
+    """Locate a ``pytest`` executable in the consumer repo's virtualenv or on ``PATH``."""
+    for venv_name in (".venv", "venv"):
+        for rel in (
+            Path(venv_name) / "Scripts" / "pytest.exe",
+            Path(venv_name) / "Scripts" / "pytest",
+            Path(venv_name) / "bin" / "pytest",
+        ):
+            cand = root / rel
+            if cand.is_file():
+                return str(cand)
+    return shutil.which("pytest")
+
+
+def _build_pytest_command(
     root: Path,
     resolved_targets: list[str],
     *,
-    skip_pytest: bool,
     has_xdist_fn: Callable[[], bool],
-) -> list[tuple[str, list[str]]]:
-    """Build language/stack-appropriate test checks for Fractalpus or polyglot consumer repos."""
-    test_checks: list[tuple[str, list[str]]] = []
-
-    if not skip_pytest and resolved_targets:
-        if has_xdist_fn() and len(resolved_targets) > 1:
-            pytest_cmd = [
+) -> list[str] | None:
+    """Build a portable pytest invocation that works even when Fractalpus runs in an isolated venv."""
+    if importlib.util.find_spec("pytest") is not None:
+        if resolved_targets and has_xdist_fn() and len(resolved_targets) > 1:
+            return [
                 sys.executable,
                 "-B",
                 "-m",
@@ -1096,35 +1110,59 @@ def _detect_consumer_test_checks(
                 "-q",
                 *resolved_targets,
             ]
-        else:
-            pytest_cmd = [
-                sys.executable,
-                "-B",
-                "-m",
-                "pytest",
-                "-p",
-                "no:cacheprovider",
-                "-q",
-                *resolved_targets,
-            ]
-        test_checks.append(("pytest", pytest_cmd))
-    elif not skip_pytest and _has_python_tests(root) and (
-        importlib.util.find_spec("pytest") is not None or shutil.which("pytest") is not None
-    ):
-        test_checks.append(
-            (
-                "pytest",
-                [
-                    sys.executable,
-                    "-B",
-                    "-m",
-                    "pytest",
-                    "-p",
-                    "no:cacheprovider",
-                    "-q",
-                ],
-            )
+        return [
+            sys.executable,
+            "-B",
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            *resolved_targets,
+        ]
+
+    pytest_bin = _resolve_external_pytest_bin(root)
+    if pytest_bin:
+        return [
+            pytest_bin,
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            *resolved_targets,
+        ]
+
+    if resolved_targets:
+        return [
+            sys.executable,
+            "-B",
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            *resolved_targets,
+        ]
+    return None
+
+
+def _detect_consumer_test_checks(
+    root: Path,
+    resolved_targets: list[str],
+    *,
+    skip_pytest: bool,
+    has_xdist_fn: Callable[[], bool],
+) -> list[tuple[str, list[str]]]:
+    """Build language/stack-appropriate test checks for Fractalpus or polyglot consumer repos."""
+    test_checks: list[tuple[str, list[str]]] = []
+
+    if not skip_pytest and (resolved_targets or _has_python_tests(root)):
+        pytest_cmd = _build_pytest_command(
+            root,
+            resolved_targets,
+            has_xdist_fn=has_xdist_fn,
         )
+        if pytest_cmd is not None:
+            test_checks.append(("pytest", pytest_cmd))
 
     pkg_json = root / "package.json"
     if pkg_json.is_file():
@@ -1264,7 +1302,13 @@ def _fleet_pre_pr_checks(
 
     def _execute_check(name: str, cmd: list[str]) -> tuple[str, list[str], int, str, str, float]:
         t0 = time.monotonic()
-        rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=120.0)
+        if name == "pytest" and cmd and cmd[0] != sys.executable:
+            existing_pp = os.environ.get("PYTHONPATH", "")
+            parts = [str(root)] + ([existing_pp] if existing_pp else [])
+            check_env = {**os.environ, "PYTHONPATH": os.pathsep.join(parts)}
+            rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=120.0, env=check_env)
+        else:
+            rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=120.0)
         elapsed = round(time.monotonic() - t0, 3)
         return name, cmd, rc, out, err_txt, elapsed
 
@@ -1752,6 +1796,7 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                         "base_ref": "{{base_ref}}",
                         "dry_run": "{{dry_run}}",
                     },
+                    avg_tokens_used=250,
                 ),
             ),
             postconditions=(
@@ -2098,4 +2143,5 @@ def run_fleet_script(
         effective_inputs,
         version=version,
         auto_heal=auto_heal,
+        dry_run=bool(effective_inputs.get("dry_run", dry_run)),
     )

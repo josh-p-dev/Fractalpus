@@ -1,0 +1,107 @@
+namespace fractalpus.mcp
+
+pub fn parse_repo_root(args: Vec<str>) -> str needs { std.sys.Env } {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--repo-root" && i + 1u64 < n {
+            let val = args[i + 1u64].trim()
+            if !val.is_empty() {
+                return val
+            }
+            i += 2u64
+            continue
+        }
+        let ab: [u8] = a
+        if ab.len > 12u64
+            && ab[0u64] == 45u8
+            && ab[1u64] == 45u8
+            && ab[2u64] == 114u8
+            && ab[3u64] == 101u8
+            && ab[4u64] == 112u8
+            && ab[5u64] == 111u8
+            && ab[6u64] == 45u8
+            && ab[7u64] == 114u8
+            && ab[8u64] == 111u8
+            && ab[9u64] == 111u8
+            && ab[10u64] == 116u8
+            && ab[11u64] == 61u8
+        {
+            let val_bytes = std.bytes.Bytes.with_capacity(ab.len - 12u64)
+            for j in 12u64..ab.len {
+                val_bytes.push_byte(ab[j])
+            }
+            let val = (val_bytes.to_str() ?? "").trim()
+            if !val.is_empty() {
+                return val
+            }
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var("FRACTALPUS_REPO_ROOT") {
+        .Some(v) => {
+            let t = v.trim()
+            if !t.is_empty() { t } else { "." }
+        },
+        .None => ".",
+    }
+}
+
+priv fn process_line(repo_root: str, raw_line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    match handle_jsonrpc_line(repo_root, trimmed) {
+        .Some(resp) => {
+            let out = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+            out.push_str(resp)
+            out.push_byte(10u8)
+            match try std.sys.Stdio.write_out(out.view_of()) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn run_stdio_server(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n_opt: Option<u64> = try std.sys.Stdio.read_in(mut chunk)
+        let n = match n_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        let view = chunk.view_of()
+        for i in 0u64..view.len {
+            let b = view[i]
+            if b == 10u8 {
+                let line = pending.to_str() ?? ""
+                pending = std.bytes.Bytes.new()
+                process_line(repo_root, line)
+            } else if b != 13u8 {
+                pending.push_byte(b)
+            }
+        }
+    }
+    if pending.len() > 0u64 {
+        let line = pending.to_str() ?? ""
+        process_line(repo_root, line)
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let args = std.os.args()
+        let root = parse_repo_root(args)
+        run_stdio_server(root)
+    }
+}

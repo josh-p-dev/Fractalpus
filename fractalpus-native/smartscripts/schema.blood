@@ -1,0 +1,151 @@
+namespace smartscripts
+
+@derive(Eq, Show)
+pub enum TypedValue {
+    Str(str),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+@derive(Eq, Show)
+pub struct InputParam {
+    pub name: str,
+    pub param_type: str,
+    pub required: bool,
+    pub default_val: Option<str>,
+    pub allowed_values: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub enum SchemaError {
+    MissingRequired(str),
+    InvalidFormat(str),
+    TypeMismatch(str),
+    DisallowedValue(str),
+    UnknownParam(str),
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn typed_value_to_str(val: TypedValue) -> str {
+    match val {
+        .Str(s) => s.clone(),
+        .Int(n) => "${n}",
+        .Float(f) => "${f}",
+        .Bool(b) => if b { "true" } else { "false" },
+    }
+}
+
+priv fn is_allowed(raw: str, coerced_str: str, allowed: Vec<str>) -> bool {
+    if allowed.is_empty() {
+        return true
+    }
+    for a in allowed {
+        if a == raw || a == coerced_str {
+            return true
+        }
+    }
+    false
+}
+
+pub fn coerce_value(raw: str, param: InputParam) -> TypedValue fails { SchemaError } {
+    let ptype = ascii_lower_str(param.param_type.trim())
+    let val: TypedValue = if ptype == "str" || ptype == "string" {
+        // CRITICAL: Never coerce numeric-looking strings (e.g. run_id=51884702668, pr=0042).
+        .Str(raw.clone())
+    } else if ptype == "int" || ptype == "i64" || ptype == "integer" {
+        let trimmed = raw.trim()
+        let parsed = std.num.parse_i64(trimmed) catch {
+            std.Malformed { .. } => fail .TypeMismatch("param '${param.name}' expected int, got '${raw}'"),
+            std.Overflow { .. } => fail .TypeMismatch("param '${param.name}' int overflow: '${raw}'"),
+        }
+        .Int(parsed)
+    } else if ptype == "float" || ptype == "f64" || ptype == "number" {
+        let trimmed = raw.trim()
+        let parsed = std.num.parse_f64(trimmed) catch {
+            std.Malformed { .. } => fail .TypeMismatch("param '${param.name}' expected float, got '${raw}'"),
+        }
+        .Float(parsed)
+    } else if ptype == "bool" || ptype == "boolean" {
+        let low = ascii_lower_str(raw.trim())
+        if low == "true" || low == "1" || low == "yes" {
+            .Bool(true)
+        } else if low == "false" || low == "0" || low == "no" {
+            .Bool(false)
+        } else {
+            fail .TypeMismatch("param '${param.name}' expected bool, got '${raw}'")
+        }
+    } else {
+        fail .TypeMismatch("param '${param.name}' has unsupported type '${param.param_type}'")
+    }
+
+    let as_str = typed_value_to_str(val)
+    if !is_allowed(raw, as_str, param.allowed_values) {
+        fail .DisallowedValue("param '${param.name}' value '${raw}' is not in allowed_values")
+    }
+    val
+}
+
+priv fn find_param(schema: Vec<InputParam>, name: str) -> Option<InputParam> {
+    for p in schema {
+        if p.name == name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn parse_input_pairs(raw_pairs: Vec<str>, schema: Vec<InputParam>) -> std.SecureMap<str, TypedValue> needs { std.sys.Random } fails { SchemaError } {
+    let out: std.SecureMap<str, TypedValue> = std.SecureMap.new<str, TypedValue>() catch {
+        std.sys.IoError { .. } => fail .InvalidFormat("failed to initialize SecureMap RNG"),
+    }
+
+    for pair in raw_pairs {
+        let eq_idx = pair.find("=") catch {
+            NotFound { .. } => fail .InvalidFormat("expected key=value pair, got '${pair}'"),
+        }
+        let k_view: view str = pair[..eq_idx]
+        let v_view: view str = pair[eq_idx + 1..]
+        let key = k_view.trim()
+        let raw_val = v_view.to_owned()
+        if key.is_empty() {
+            fail .InvalidFormat("empty parameter key in '${pair}'")
+        }
+        let .Some(param) = find_param(schema, key) else {
+            fail .UnknownParam("unknown parameter '${key}'")
+        }
+        let coerced = coerce_value(raw_val, param)?
+        out.insert(move key, move coerced)
+    }
+
+    for param in schema {
+        if !out.contains_str(param.name) {
+            if param.default_val is .Some(dv) {
+                let coerced = coerce_value(dv, param)?
+                let pname = param.name.clone()
+                out.insert(move pname, move coerced)
+            } else if param.required {
+                fail .MissingRequired("missing required parameter '${param.name}'")
+            }
+        }
+    }
+
+    out
+}

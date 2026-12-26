@@ -1,0 +1,325 @@
+namespace smartscripts
+
+pub struct ExecutionResult {
+    pub exit_code: i64,
+    pub steps_executed: u64,
+    pub latency_us: u64,
+    pub tokens_saved: u64,
+    pub dry_run: bool,
+    pub degraded_triggered: bool,
+    pub outputs: std.SecureMap<str, str>,
+}
+
+@derive(Eq, Show)
+pub enum ExecError {
+    Disabled(str),
+    ShellInjection(str),
+    ForbiddenPath(str),
+    PreconditionFailed(str),
+    PostconditionFailed(str),
+    StepFailed(str),
+    EffectErr(EffectError),
+}
+
+priv fn exec_ascii_lower_norm_slash(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else if b == 92 {
+            out.push_byte(47)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn check_bucket_a_safe(value: str) fails { ExecError } {
+    // Reject shell injection metacharacters.
+    if value.contains("&&") {
+        fail .ShellInjection("rejected shell metacharacter '&&' in '${value}'")
+    }
+    if value.contains("||") {
+        fail .ShellInjection("rejected shell metacharacter '||' in '${value}'")
+    }
+    if value.contains("$(") {
+        fail .ShellInjection("rejected shell metacharacter '$(' in '${value}'")
+    }
+    if value.contains(";") {
+        fail .ShellInjection("rejected shell metacharacter ';' in '${value}'")
+    }
+    if value.contains("|") {
+        fail .ShellInjection("rejected shell metacharacter '|' in '${value}'")
+    }
+    if value.contains("`") {
+        fail .ShellInjection("rejected shell metacharacter '`' in '${value}'")
+    }
+    if value.contains(">") {
+        fail .ShellInjection("rejected shell metacharacter '>' in '${value}'")
+    }
+    if value.contains("<") {
+        fail .ShellInjection("rejected shell metacharacter '<' in '${value}'")
+    }
+    if value.contains("\n") {
+        fail .ShellInjection("rejected newline control character in '${value}'")
+    }
+    if value.contains("\r") {
+        fail .ShellInjection("rejected carriage return control character in '${value}'")
+    }
+
+    // Reject forbidden credential/secret path patterns (case-insensitive, '/' normalized).
+    let low = exec_ascii_lower_norm_slash(value)
+    if low.contains(".env") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.env' in '${value}'")
+    }
+    if low.contains("id_rsa") {
+        fail .ForbiddenPath("rejected forbidden path pattern 'id_rsa' in '${value}'")
+    }
+    if low.contains("id_ed25519") {
+        fail .ForbiddenPath("rejected forbidden path pattern 'id_ed25519' in '${value}'")
+    }
+    if low.contains(".aws/credentials") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.aws/credentials' in '${value}'")
+    }
+    if low.contains(".ssh/") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.ssh/' in '${value}'")
+    }
+    if low.contains(".npmrc") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.npmrc' in '${value}'")
+    }
+    if low.contains(".netrc") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.netrc' in '${value}'")
+    }
+    if low.contains("secrets.json") {
+        fail .ForbiddenPath("rejected forbidden path pattern 'secrets.json' in '${value}'")
+    }
+    if low.contains("credentials.json") {
+        fail .ForbiddenPath("rejected forbidden path pattern 'credentials.json' in '${value}'")
+    }
+}
+
+pub fn interpolate_template(tmpl: str, inputs: std.SecureMap<str, TypedValue>) -> str fails { ExecError } {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len())
+    let tlen = tmpl.len()
+    loop (pos: u64 = 0) {
+        if pos >= tlen {
+            break
+        }
+        let open_opt: Option<u64> = (try { tmpl.find_from("{{", pos)? }).ok()
+        let .Some(open_idx) = open_opt else {
+            let rest: view str = tmpl[pos..]
+            out.push_str(rest)
+            break
+        }
+        if open_idx > pos {
+            let prefix: view str = tmpl[pos..open_idx]
+            out.push_str(prefix)
+        }
+        let close_opt: Option<u64> = (try { tmpl.find_from("}}", open_idx + 2)? }).ok()
+        let .Some(close_idx) = close_opt else {
+            let rest: view str = tmpl[open_idx..]
+            out.push_str(rest)
+            break
+        }
+        let key_view: view str = tmpl[open_idx + 2..close_idx]
+        let key = key_view.trim()
+        if inputs.get_view_str(key) is .Some(tv) {
+            let rendered = typed_value_to_str(tv)
+            check_bucket_a_safe(rendered)?
+            out.push_str(rendered)
+        } else {
+            let raw_ph: view str = tmpl[open_idx..close_idx + 2]
+            out.push_str(raw_ph)
+        }
+        continue(close_idx + 2)
+    }
+    out.to_str() ?? tmpl.clone()
+}
+
+priv fn lookup_condition_value(values: std.SecureMap<str, str>, field_path: str) -> Option<str> {
+    if values.get_view_str(field_path) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    if field_path.starts_with("inputs.") {
+        let stripped: view str = field_path[7..]
+        if values.get_view_str(stripped) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+    }
+    if field_path.starts_with("outputs.") {
+        let stripped: view str = field_path[8..]
+        if values.get_view_str(stripped) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+pub fn eval_condition(cond: ConditionSpec, values: std.SecureMap<str, str>) -> bool {
+    let actual_opt = lookup_condition_value(values, cond.field_path)
+    let .Some(actual) = actual_opt else {
+        return false
+    }
+    if cond.operator == "non_empty" {
+        return !actual.trim().is_empty()
+    }
+    if cond.operator == "equals" {
+        let .Some(exp) = cond.expected else {
+            return false
+        }
+        return actual == exp
+    }
+    if cond.operator == "contains" {
+        let .Some(exp) = cond.expected else {
+            return false
+        }
+        return actual.contains(exp)
+    }
+    false
+}
+
+priv fn new_secure_str_map() -> std.SecureMap<str, str> needs { std.sys.Random } fails { ExecError } {
+    std.SecureMap.new<str, str>() catch {
+        std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+    }
+}
+
+priv fn is_forbidden_shell_launcher(program: str) -> bool {
+    let low = exec_ascii_lower_norm_slash(program.trim())
+    low == "sh" || low == "bash" || low == "cmd" || low == "cmd.exe" || low == "powershell" || low == "pwsh"
+}
+
+pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str, TypedValue>, dry_run: bool) -> ExecutionResult needs { SmartProcess, SmartFs, SmartLedger, std.sys.Random } fails { ExecError } {
+    if !manifest.enabled {
+        fail .Disabled("smartscript '${manifest.skill_id}' is disabled")
+    }
+
+    let cond_values = new_secure_str_map()?
+    let outputs = new_secure_str_map()?
+
+    // Populate condition context from inputs and enforce Bucket A safety on every input value.
+    let input_keys = inputs.keys()
+    for k in input_keys {
+        if inputs.get_view_str(k) is .Some(tv) {
+            let val_str = typed_value_to_str(tv)
+            check_bucket_a_safe(val_str)?
+            let k_prefixed = "inputs.${k}"
+            cond_values.insert(move k_prefixed, val_str.clone())
+            let k_plain = k.clone()
+            cond_values.insert(move k_plain, val_str)
+        }
+    }
+
+    // Evaluate preconditions before executing any step.
+    for pre in manifest.preconditions {
+        if !eval_condition(pre, cond_values) {
+            fail .PreconditionFailed("precondition '${pre.name}' failed for '${pre.field_path}'")
+        }
+    }
+
+    let steps_executed: u64 = 0
+    let tokens_saved: u64 = 0
+    let exit_code: i64 = 0
+
+    for step in manifest.steps {
+        if is_forbidden_shell_launcher(step.action) {
+            fail .ShellInjection("refusing direct shell launcher '${step.action}' — use argv arrays")
+        }
+
+        // Build argv array via safe template interpolation (never sh -c / cmd /c).
+        let argv: Vec<str> = []
+        let pkeys = step.params.keys()
+        for pk in pkeys {
+            if step.params.get_cloned_str(pk) is .Some(pv) {
+                let interpolated = interpolate_template(pv, inputs)?
+                check_bucket_a_safe(interpolated)?
+                argv.push("${pk}=${interpolated}")
+            }
+        }
+
+        tokens_saved += step.avg_tokens_used
+
+        if dry_run {
+            let status_key = "step_${step.step_index}_status"
+            outputs.insert(move status_key, "dry_run")
+            steps_executed += 1
+        } else if step.step_kind == "fs_read" {
+            let raw_path = step.params.get_cloned_str("path") ?? step.action.clone()
+            let target_path = interpolate_template(raw_path, inputs)?
+            check_bucket_a_safe(target_path)?
+            if !SmartFs.exists(target_path) {
+                if !step.optional {
+                    fail .StepFailed("step ${step.step_index} ('${step.action}') missing file '${target_path}'")
+                }
+                exit_code = 1
+            } else {
+                let content = SmartFs.read_file(target_path) catch {
+                    e => fail .EffectErr(e),
+                }
+                let out_key = "step_${step.step_index}_stdout"
+                outputs.insert(move out_key, content.clone())
+                let cond_out_key = "steps.${step.step_index}.outputs.stdout"
+                cond_values.insert(move cond_out_key, content)
+            }
+            steps_executed += 1
+        } else {
+            let step_out = SmartProcess.run_argv(step.action, argv) catch {
+                e => fail .EffectErr(e),
+            }
+            steps_executed += 1
+            let out_key = "step_${step.step_index}_stdout"
+            outputs.insert(move out_key, step_out.stdout.clone())
+            let cond_out_key = "steps.${step.step_index}.outputs.stdout"
+            cond_values.insert(move cond_out_key, step_out.stdout)
+            if step_out.exit_code != step.expected_exit_code {
+                if !step.optional {
+                    fail .StepFailed("step ${step.step_index} ('${step.action}') exited with ${step_out.exit_code}, expected ${step.expected_exit_code}")
+                }
+                exit_code = step_out.exit_code
+            }
+        }
+    }
+
+    let exit_str = "${exit_code}"
+    outputs.insert("exit_code", exit_str.clone())
+    cond_values.insert("outputs.exit_code", exit_str.clone())
+    cond_values.insert("exit_code", exit_str)
+
+    // Evaluate postconditions.
+    for post in manifest.postconditions {
+        if !eval_condition(post, cond_values) {
+            fail .PostconditionFailed("postcondition '${post.name}' failed for '${post.field_path}'")
+        }
+    }
+
+    let degraded_triggered = manifest.degraded || manifest.consecutive_failures >= manifest.deopt_policy.degrade_after
+
+    let entry = LedgerEntry {
+        skill_id: manifest.skill_id.clone(),
+        exit_code: exit_code,
+        steps_executed: steps_executed,
+        latency_us: 0,
+        tokens_saved: tokens_saved,
+        dry_run: dry_run,
+    }
+    SmartLedger.record(entry) catch {
+        e => fail .EffectErr(e),
+    }
+
+    ExecutionResult {
+        exit_code: exit_code,
+        steps_executed: steps_executed,
+        latency_us: 0,
+        tokens_saved: tokens_saved,
+        dry_run: dry_run,
+        degraded_triggered: degraded_triggered,
+        outputs: outputs,
+    }
+}

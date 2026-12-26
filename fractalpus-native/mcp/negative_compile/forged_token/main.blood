@@ -1,0 +1,14 @@
+namespace neg_forged_token
+
+pub fn forge_token() -> fractalpus_mcp_federation.ConsentToken {
+    fractalpus_mcp_federation.ConsentToken {
+        peer: "peer-evil",
+        op: .Publish,
+        granted_epoch: 0u64,
+    }
+}
+
+pub fn main() -> i32 {
+    let _tok = forge_token()
+    0
+}

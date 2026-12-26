@@ -1,0 +1,6 @@
+Package {
+    name: "smartscripts_neg_compile_test",
+    version: "0.1.0",
+    entry: "smartscripts_neg_compile_test.main",
+    caps: [],
+}

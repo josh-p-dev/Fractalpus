@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from fractalpus.bridges.gh_actions_bridge import DEFAULT_WORKFLOW_REL_PATH
+from fractalpus.live_probes import run_live_probes
 from fractalpus.mcp_server.octopus_mesh_tools import (
     OCTOPUS_MESH_TOOL_SPECS,
     call_octopus_mesh_tool,
@@ -205,6 +206,14 @@ def _init_polyglot_git_repo(repo_dir: Path) -> Path:
 def _build_arena_eval_spec(state_dir: Path) -> dict[str, Any]:
     return {
         "state_dir": str(state_dir),
+        "mutant_candidate": {
+            "mutant_id": "increment",
+            "proposal_id": "review-increment",
+            "target_path": "src/calc.py",
+            "before_source": "def inc(x): return x\n",
+            "after_source": "def inc(x): return x + 1\n",
+            "release_tag": "0.1.0",
+        },
         "sample_prompt": {"task": "parity_check", "witness_solution": "hidden_witness"},
         "specialist_tokens": 1100,
         "generalist_tokens": 1150,
@@ -292,6 +301,20 @@ def _populate_offline_board_cache(ops_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_wiring_probe_distinguishes_imports_from_registration(tmp_path: Path) -> None:
+    report = run_live_probes(repo_root=tmp_path, probe_ids=["octopus.mesh_wiring"])
+    assert report["probes"][0]["status"] == "PRESENT_ONLY"
+    assert report["probes"][0]["failure_code"] == "OCTOPUS_NOT_REGISTERED"
+    assert not (tmp_path / ".ops").exists()
+
+
+def test_registered_wire_probe_uses_isolated_ledger(registered_mcp_server: MCPServer) -> None:
+    root = registered_mcp_server.repo_root
+    report = run_live_probes(repo_root=root, probe_ids=["octopus.mesh_wiring"])
+    assert report["probes"][0]["status"] == "LIVE_VERIFIED"
+    assert not (root / ".ops" / "capability_ledger.jsonl").exists()
+
+
 def test_mcp_tool_specs_and_jsonrpc_tools_list(registered_mcp_server: MCPServer) -> None:
     assert WIRED_ORGANS == EXPECTED_22_WIRED_ORGANS
     assert len(OCTOPUS_MESH_TOOL_SPECS) >= 6
@@ -373,6 +396,33 @@ def test_fwp3_wire_roundtrip_with_ci_bridge_via_mcp_and_router(
 # ---------------------------------------------------------------------------
 # 3. Byzantine quorum voting via octopus_quorum_decide
 # ---------------------------------------------------------------------------
+
+
+def test_quorum_rpc_denies_self_approval_and_does_not_echo_credentials(
+    registered_mcp_server: MCPServer, tmp_path: Path,
+) -> None:
+    proposal = {
+        "proposal_id": "publish", "proposer_id": "me", "tier": "B",
+        "min_voters": 1, "require_diverse_models": False,
+    }
+    votes = [{"voter_id": "me", "model_family": "jev", "choice": "APPROVE"}]
+    envelope, result = _rpc_call_tool(
+        registered_mcp_server, "octopus_quorum_decide", {"proposal": proposal, "votes": votes},
+    )
+    assert envelope["isError"] is False
+    assert result["approved"] is False
+    assert result["quorum_result"]["outcome"] == "ESCALATE"
+    assert mesh_status(tmp_path)["total_effective"] == 0
+
+    secret_id = "publish-token=" + "x" * 32
+    envelope, _ = _rpc_call_tool(
+        registered_mcp_server, "octopus_quorum_decide",
+        {"proposal": {**proposal, "proposal_id": secret_id}, "votes": votes},
+    )
+    assert envelope["isError"] is True
+    assert secret_id not in json.dumps(envelope)
+    ledger = tmp_path / ".ops" / "capability_ledger.jsonl"
+    assert secret_id not in ledger.read_text(encoding="utf-8")
 
 
 def test_byzantine_quorum_consensus_and_fail_closed_rejections(
@@ -530,8 +580,10 @@ def test_octopus_arena_eval_via_mcp(
         req_id=50,
     )
     assert env["isError"] is False
-    assert payload["ok"] is True
-    assert payload["outcome_label"] == "SOUND"
+    assert payload["ok"] is False
+    assert payload["outcome_label"] == "UNSOUND"
+    assert payload["arena_v2_result"]["evalue_gate_v2"]["decision"] == "CONTINUE"
+    assert payload["arena_v2_result"]["eval_firewall"]["verdict"] == "REJECT"
     assert set(payload["organs_invoked"]) == {
         "arena",
         "arena_v2",
@@ -541,7 +593,8 @@ def test_octopus_arena_eval_via_mcp(
     assert payload["arena_result"]["eval_core"]["witness_stripped"] is True
     assert payload["arena_v2_result"]["signed_leaderboard"]["chain_ok"] is True
     assert payload["frontier_result"]["ok"] is True
-    assert payload["research_swarm_result"]["ok"] is True
+    assert payload["research_swarm_result"]["mode"] == "headroom_only"
+    assert not (tmp_path / "arena_state" / "pareto_leaderboard.jsonl").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -693,6 +746,9 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
         req_id=80,
     )
     assert env_r["isError"] is False and res_r["ok"] is True
+    assert res_r["wire_propagation"]["roundtrip_verified"] is True
+    topology = tmp_path / ".ops" / "topology_eval_ledger.jsonl"
+    assert json.loads(topology.read_text(encoding="utf-8"))["execution_id"] == res_r["execution_id"]
 
     # 2) Wire dispatch with gh_actions bridge (bridges.gh_actions_bridge)
     env_w, res_w = _rpc_call_tool(
@@ -710,6 +766,7 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
         req_id=81,
     )
     assert env_w["isError"] is False and res_w["ok"] is True
+    assert (tmp_path / DEFAULT_WORKFLOW_REL_PATH).read_text(encoding="utf-8") == res_w["gh_bridge_result"]["workflow_yaml"]
 
     # 3) Diverse quorum consensus (quorum_policy)
     env_q, res_q = _rpc_call_tool(
@@ -737,7 +794,9 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
         {"eval_spec": _build_arena_eval_spec(tmp_path / "arena_all22")},
         req_id=83,
     )
-    assert env_a["isError"] is False and res_a["ok"] is True
+    assert env_a["isError"] is False and res_a["ok"] is False
+    assert res_a["arena_v2_result"]["eval_firewall"]["verdict"] == "REJECT"
+    assert res_a["research_swarm_result"]["mode"] == "headroom_only"
 
     # 5) Polyglot onboard (polyglot_onboard) + transfer gate (downstream_transfer_gate)
     _init_polyglot_git_repo(tmp_path / "polyglot_all22")
@@ -748,6 +807,7 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
         req_id=84,
     )
     assert env_p["isError"] is False and res_p["ok"] is True
+    assert Path(res_p["onboard_result"]["applied_config_path"]).is_file()
 
     router = OctopusMeshRouter(repo_root=tmp_path)
     gate_res = router.transfer_gate(REPO_ROOT)
@@ -784,13 +844,25 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
         req_id=85,
     )
     assert env_lp["isError"] is False and res_lp["ok"] is True
+    assert res_lp["live_probes_result"]["report"]["summary"]["LIVE_VERIFIED"] > 0
+    assert res_lp["self_host_dogfood_result"]["downstream_defaults"]["status"] == "ok"
 
     # Verify raw .ops/capability_ledger.jsonl directly for ALL 22 wired organs
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    for line in ledger_path.read_text(encoding="utf-8").splitlines():
+        row = json.loads(line)
+        if row["stage"] == "effective":
+            assert row["provenance"]["outcome_label"] == "SOUND"
+            assert row["provenance"]["evidence"]
     counts = _parse_ledger_stage_counts(tmp_path)
     for organ in EXPECTED_22_WIRED_ORGANS:
         assert organ in counts, f"Organ {organ!r} missing from capability_ledger.jsonl"
         assert counts[organ].get("invoked", 0) > 0, f"Organ {organ!r} invoked == 0"
-        assert counts[organ].get("effective", 0) > 0, f"Organ {organ!r} effective == 0"
+    for organ in ("research_swarm", "arena_v2", "release_train"):
+        assert counts[organ].get("effective", 0) == 0
+    for organ in ("topology_ledger", "bridges.gh_actions_bridge", "quorum_policy",
+                  "polyglot_onboard", "live_probes", "self_host_dogfood"):
+        assert counts[organ]["effective"] == 1
 
     # Verify mesh_status(tmp_path) accurately summarizes all 22 organs
     status = mesh_status(tmp_path)
@@ -798,7 +870,9 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
     assert status["ok"] is True
     assert status["wired_organ_count"] == 22
     assert status["wired_invoked_count"] == 22
-    assert status["wired_effective_count"] == 22
+    assert status["wired_effective_count"] == sum(
+        counts[organ].get("effective", 0) > 0 for organ in EXPECTED_22_WIRED_ORGANS
+    )
     for organ in EXPECTED_22_WIRED_ORGANS:
         assert status["organs"][organ]["invoked"] == counts[organ]["invoked"]
-        assert status["organs"][organ]["effective"] == counts[organ]["effective"]
+        assert status["organs"][organ]["effective"] == counts[organ].get("effective", 0)

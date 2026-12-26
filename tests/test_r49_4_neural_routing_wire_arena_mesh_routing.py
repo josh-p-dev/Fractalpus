@@ -12,7 +12,9 @@ from pathlib import Path
 
 import pytest
 
+from fractalpus import jev_adapter, jev_receipts
 from fractalpus.capability_discovery import _read_ledger_summary_fast
+from fractalpus.jev_features import extract_routing_feature_vector
 from fractalpus.octopus_mesh.ledger import emit_organ_receipt, summarize_mesh_ledger
 from fractalpus.octopus_mesh.neural_routing import (
     REV48_BANNED_TOKENS,
@@ -63,13 +65,17 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 
 def test_ledger_receipt_chaining_and_fast_summary_compat(tmp_path: Path) -> None:
+    sample = tmp_path / "sample.py"
+    sample.write_text("value = 42\n", encoding="utf-8")
+    features = extract_routing_feature_vector({"files": [sample.name]}).to_dict()
     rec = emit_organ_receipt(
         tmp_path,
         capability_id="jev_features",
         execution_id="exec_chain_001",
         effective=True,
+        evidence=features,
         latency_ms=1.25,
-        detail={"nested_path": tmp_path / "sample.py"},
+        detail={"nested_path": sample},
     )
 
     assert rec["execution_id"] == "exec_chain_001"
@@ -95,6 +101,7 @@ def test_ledger_receipt_chaining_and_fast_summary_compat(tmp_path: Path) -> None
     assert executed["stage"] == "executed"
     assert executed["parent_event_id"] == invoked["event_id"]
     assert effective["stage"] == "effective"
+    assert effective["provenance"]["evidence"] == features
     assert effective["parent_event_id"] == executed["event_id"]
 
     summary = summarize_mesh_ledger(tmp_path)
@@ -108,6 +115,12 @@ def test_ledger_receipt_chaining_and_fast_summary_compat(tmp_path: Path) -> None
         "effective": 1,
     }
     assert summary["stage_counts"] == _read_ledger_summary_fast(ledger_path)
+    replay = emit_organ_receipt(
+        tmp_path, capability_id="jev_features", execution_id=rec["execution_id"],
+        effective=True, evidence=features,
+    )
+    assert replay["effective"] is False
+    assert summarize_mesh_ledger(tmp_path)["total_effective"] == 1
 
 
 def test_ledger_effective_false_defaults_unobserved_and_skips_effective_event(
@@ -150,11 +163,11 @@ def test_ledger_distinct_auto_execution_ids_do_not_collapse(tmp_path: Path) -> N
     assert summary["capabilities"]["jev_features"] == {
         "invoked": 2,
         "executed": 2,
-        "effective": 2,
+        "effective": 0,
     }
     assert summary["total_invoked"] == 2
     assert summary["total_executed"] == 2
-    assert summary["total_effective"] == 2
+    assert summary["total_effective"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +318,64 @@ def test_hosted_jev_honesty_offline_and_unconfigured(
     assert offline_receipt["cost_provenance"] == "deterministic_rule"
 
 
+@pytest.mark.parametrize("case", ["missing", "other_call", "wrong_response", "tampered", "matched"])
+def test_hosted_jev_requires_matching_verified_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    (tmp_path / "review.py").write_text("value = 1\n", encoding="utf-8")
+    ledger = tmp_path / ".ops" / "jev_receipts.jsonl"
+    decision = jev_adapter.JevDecision(
+        status="ok",
+        answer={"answers": {"pr_risk": "critical", "merge_ready": 0.99}},
+        requested_model="jev-1.16.0",
+        answered_model="jev-1.16.0",
+        state_digest="a" * 64,
+        latency_ms=1,
+        attempts=1,
+        input_tokens=10,
+        fallback_reason=None,
+        call_id="test-call",
+        input_sha256="b" * 64,
+        response_sha256="c" * 64,
+        receipt_emitted=case != "missing",
+    )
+    if case != "missing":
+        row = jev_receipts.append_receipt(
+            {
+                "call_id": "another-call" if case == "other_call" else decision.call_id,
+                "caller_scope": "fractalpus.jev.triage_reflex",
+                "model": decision.answered_model,
+                "input_sha256": decision.input_sha256,
+                "response_sha256": "d" * 64 if case == "wrong_response" else decision.response_sha256,
+                "status": "ok",
+            },
+            path=ledger,
+        )
+        if case == "tampered":
+            ledger.write_text(json.dumps({**row, "latency_ms": 900}) + "\n", encoding="utf-8")
+        assert jev_receipts.verify_receipt_chain(ledger)["ok"] is (case != "tampered")
+
+    monkeypatch.setattr(jev_adapter, "ask_pack", lambda *args, **kwargs: decision)
+    result = route_task_neural(
+        {"files": ["review.py"], "live_jev": True, "force_live_jev": True}, tmp_path
+    )
+    triage = result["triage"]
+    receipt = result["jev_receipt"]
+    assert triage["jev_status"] == "ok"
+    assert triage["call_id"] == decision.call_id
+    assert triage["receipt_verified"] is (case == "matched")
+    assert triage["live_verified"] is (case == "matched")
+    assert receipt["live_verified"] is (case == "matched")
+    if case == "matched":
+        assert receipt["cost_provenance"] == "hosted_api_receipt"
+        assert receipt["ledger_sha256"] == row["receipt_sha256"]
+        assert triage["merge_ready_prob"] == 0.99
+    else:
+        assert triage["ledger_sha256"] is None
+        assert triage["merge_ready_prob"] is None
+        assert receipt["cost_provenance"] == "deterministic_rule"
+
+
 # ---------------------------------------------------------------------------
 # 5. decide_quorum Byzantine / diverse-model consensus and fail-closed cases
 # ---------------------------------------------------------------------------
@@ -329,6 +400,32 @@ def test_decide_quorum_diverse_models_consensus_approved(tmp_path: Path) -> None
     assert result["quorum_result"]["outcome"] == "CONSENSUS"
     assert result["quorum_result"]["winner"] == "APPROVE"
     assert result["quorum_result"]["rejected_votes"] == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "voters", "reason"),
+    [
+        ({"min_voters": 1, "require_diverse_models": False}, ["me"], "invalid_quorum_policy"),
+        ({}, [" ME ", "other"], "byzantine_or_malformed_votes"),
+        ({"require_diverse_models": False}, ["v1", "v2"], "invalid_quorum_policy"),
+        ({"require_human_approval": False}, ["v1", "v2"], "invalid_quorum_policy"),
+        ({"human_approved": True}, ["v1", "v2"], "independent_human_approval_required"),
+    ],
+)
+def test_tier_b_rejects_self_approval_and_untrusted_authorization(
+    tmp_path: Path, overrides: dict, voters: list[str], reason: str
+) -> None:
+    proposal = {"proposal_id": "publish", "tier": "B", "proposer_id": "me", **overrides}
+    votes = [
+        {"voter_id": voter, "model_family": family, "choice": "APPROVE"}
+        for voter, family in zip(voters, ["gemini", "jev"])
+    ]
+    result = decide_quorum(proposal, votes, tmp_path)
+    assert result["approved"] is False
+    assert result["outcome_label"] != "SOUND"
+    assert result["quorum_result"]["outcome"] == "ESCALATE"
+    assert result["quorum_result"]["reason"].startswith(reason)
+    assert summarize_mesh_ledger(tmp_path)["total_effective"] == 0
 
 
 def test_decide_quorum_monoculture_rejected_when_diversity_required(tmp_path: Path) -> None:
@@ -408,7 +505,7 @@ def test_decide_quorum_malformed_and_duplicate_votes_fail_closed_unsound(
 
 
 # ---------------------------------------------------------------------------
-# 6. All 7 wired organs emit invoked + executed + effective > 0
+# 6. Cross-check the route and ballot artifacts against lifecycle receipts
 # ---------------------------------------------------------------------------
 
 
@@ -418,16 +515,23 @@ def test_all_seven_organs_recorded_invoked_executed_effective(
     monkeypatch.delenv("JEV_API_KEY", raising=False)
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
 
+    (tmp_path / "input.py").write_text("value = 42\n", encoding="utf-8")
     route_res = route_task_neural(
         {
             "task_id": "seven-organs-route",
             "title": "Verify all seven wired organs",
-            "files": ["fractalpus/octopus_mesh/neural_routing.py"],
+            "files": ["input.py"],
             "risk": "low",
         },
         repo_root=tmp_path,
     )
     assert route_res["ok"] is True
+    assert route_res["triage"]["changed_files"] == ["input.py"]
+    assert route_res["modality"]["modality_selected"] == "cli_api"
+    [record] = read_ledger_records(tmp_path / ".ops" / "topology_eval_ledger.jsonl")
+    assert record["execution_id"] == route_res["execution_id"]
+    assert record["features"]["files"] == 1
+    assert record["predicted_topology"] == route_res["topology"]["dispatch_prediction"]["topology"]
 
     quorum_res = decide_quorum(
         {
@@ -442,6 +546,7 @@ def test_all_seven_organs_recorded_invoked_executed_effective(
         repo_root=tmp_path,
     )
     assert quorum_res["approved"] is True
+    assert quorum_res["quorum_result"]["tallies"] == {"APPROVE": 2}
 
     summary = summarize_mesh_ledger(tmp_path)
     caps = summary["capabilities"]

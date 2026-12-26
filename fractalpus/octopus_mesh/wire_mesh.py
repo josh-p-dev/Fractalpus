@@ -25,6 +25,7 @@ from fractalpus.bridges.gh_actions_bridge import (
     write_gh_actions_workflow,
 )
 from fractalpus.capability_discovery import record_capability_event
+from fractalpus.octopus_mesh.ledger import emit_organ_receipt, work_allowed
 from fractalpus.wire_fleet_bridge import (
     ShadowTraceRecord,
     default_federation_standing_rules,
@@ -133,7 +134,15 @@ def _emit_organ_lifecycle(
     if not isinstance(safe_prov, dict):
         safe_prov = {}
 
-    emitted: list[dict[str, Any]] = []
+    if succeeded:
+        return emit_organ_receipt(
+            repo_root,
+            capability_id=capability_id,
+            execution_id=execution_id,
+            effective=True,
+            evidence=safe_prov,
+        )["events"]
+
     invoked = record_capability_event(
         repo_root,
         stage="invoked",
@@ -141,33 +150,7 @@ def _emit_organ_lifecycle(
         execution_id=execution_id,
         provenance=safe_prov,
     )
-    emitted.append(_to_json_safe(invoked))
-
-    if not succeeded:
-        return emitted
-
-    invoked_id = invoked.get("event_id")
-    executed = record_capability_event(
-        repo_root,
-        stage="executed",
-        capability_id=capability_id,
-        execution_id=execution_id,
-        parent_event_id=str(invoked_id) if invoked_id is not None else None,
-        provenance=safe_prov,
-    )
-    emitted.append(_to_json_safe(executed))
-
-    executed_id = executed.get("event_id")
-    effective = record_capability_event(
-        repo_root,
-        stage="effective",
-        capability_id=capability_id,
-        execution_id=execution_id,
-        parent_event_id=str(executed_id) if executed_id is not None else None,
-        provenance=safe_prov,
-    )
-    emitted.append(_to_json_safe(effective))
-    return emitted
+    return [_to_json_safe(invoked)]
 
 
 def roundtrip_wire_frame(
@@ -216,6 +199,8 @@ def roundtrip_wire_frame(
     raw_extra = payload.get("extra_delta")
     extra_delta: dict[str, Any] | None = dict(raw_extra) if isinstance(raw_extra, dict) else None
     explicit_wire_frame = "wire_frame" in payload and payload["wire_frame"] is not None
+    if repo_root is not None and not work_allowed(Path(repo_root), payload):
+        repo_root = None
 
     wire_frame: str | None = None
     decoded_frame: DecodedFrame | None = None
@@ -297,7 +282,7 @@ def roundtrip_wire_frame(
         repo_root,
         capability_id="wire_protocol",
         execution_id=f"{execution_id}_wire_protocol",
-        succeeded=(ok and roundtrip_verified),
+        succeeded=ok and bool(state_delta or extra_delta or explicit_wire_frame),
         provenance={
             "source": "octopus_mesh.wire_mesh.roundtrip_wire_frame",
             "dispatch_execution_id": execution_id,
@@ -387,6 +372,8 @@ def bridge_ci_event(
             "ledger_events": ledger_events,
         }
 
+    if repo_root is not None and not work_allowed(Path(repo_root), ci_event):
+        repo_root = None
     wants_write = bool(ci_event.get("write")) and repo_root is not None
     has_raw_yaml = "workflow_yaml" in ci_event and ci_event["workflow_yaml"] is not None
 
@@ -440,7 +427,7 @@ def bridge_ci_event(
         repo_root,
         capability_id="bridges.gh_actions_bridge",
         execution_id=f"{execution_id}_gh_actions_bridge",
-        succeeded=ok,
+        succeeded=ok and (not wants_write or bool(written_result and written_result.get("written"))),
         provenance={
             "source": "octopus_mesh.wire_mesh.bridge_ci_event",
             "dispatch_execution_id": execution_id,
@@ -486,6 +473,8 @@ def dispatch_wire_frame(
             "errors": [f"event_spec must be a dict, got {type(event_spec).__name__}"],
         }
 
+    if repo_root is not None and not work_allowed(Path(repo_root), event_spec):
+        repo_root = None
     msg_type = _extract_msg_type(event_spec)
     entity_id = _extract_entity_id(event_spec)
     state_delta = _extract_state_delta(event_spec)
@@ -552,7 +541,7 @@ def dispatch_wire_frame(
         repo_root,
         capability_id="wire_fleet_bridge",
         execution_id=f"{execution_id}_wire_fleet_bridge",
-        succeeded=fleet_ok,
+        succeeded=rt_ok and fleet_ok and bool(state_delta or prose_text),
         provenance={
             "source": "octopus_mesh.wire_mesh.dispatch_wire_frame",
             "dispatch_execution_id": execution_id,

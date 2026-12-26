@@ -10,6 +10,7 @@ Pure Python stdlib plus local ``fractalpus`` imports.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import uuid
 from pathlib import Path
@@ -39,18 +40,27 @@ def _make_json_safe(value: Any) -> Any:
         return repr(value)
 
 
+def work_allowed(root: Path, spec: Mapping[str, Any] | None = None) -> bool:
+    """Snapshot eligibility before the first receipt can create a missing root."""
+    return root.is_dir() and not (spec or {}).get("dry_run")
+
+
 def emit_organ_receipt(
     repo_root: str | Path,
     *,
     capability_id: str,
     execution_id: str | None = None,
-    effective: bool = True,
+    effective: bool = False,
+    evidence: Mapping[str, Any] | None = None,
     outcome_label: str | None = None,
     detail: dict[str, Any] | None = None,
     latency_ms: float | None = None,
     kind: str = "organ",
 ) -> dict[str, Any]:
     """Emit canonical ``invoked -> executed -> (effective)`` receipt events for a mesh organ.
+
+    Callers must verify completion and supply the corresponding evidence in
+    ``evidence``. Descriptive ``detail``, a success label or a latency alone earns no credit.
 
     Note that ``record_capability_event`` deduplicates ``stage == "invoked"`` by
     ``execution_id`` alone (not ``(execution_id, capability_id)``). When ``execution_id``
@@ -67,6 +77,15 @@ def emit_organ_receipt(
         if not exec_id:
             raise ValueError("execution_id must be a non-empty string when provided")
 
+    effective = (
+        effective is True
+        and isinstance(evidence, Mapping)
+        and bool(evidence)
+        and work_allowed(Path(repo_root).expanduser(), detail)
+        and not (detail or {}).get("skipped")
+        and not evidence.get("skipped")
+        and not evidence.get("dry_run")
+    )
     if outcome_label is None:
         resolved_outcome = (
             OutcomeLabel.SOUND.value if effective else OutcomeLabel.UNOBSERVED.value
@@ -74,6 +93,7 @@ def emit_organ_receipt(
     else:
         resolved_outcome = normalize_outcome_label(outcome_label).value
 
+    effective = effective and resolved_outcome == OutcomeLabel.SOUND.value
     provenance: dict[str, Any] = {
         "kind": str(kind),
         "outcome_label": resolved_outcome,
@@ -82,6 +102,8 @@ def emit_organ_receipt(
         provenance["latency_ms"] = float(latency_ms)
     if detail is not None:
         provenance["detail"] = _make_json_safe(dict(detail))
+    if effective and evidence is not None:
+        provenance["evidence"] = _make_json_safe(dict(evidence))
 
     invoked_evt = record_capability_event(
         repo_root,
@@ -92,6 +114,9 @@ def emit_organ_receipt(
         provenance=provenance,
     )
     invoked_event_id: str | None = invoked_evt.get("event_id")
+    # Replaying an execution ID cannot turn an old invocation into new work.
+    if invoked_evt.get("duplicate"):
+        effective = False
 
     executed_evt = record_capability_event(
         repo_root,
@@ -191,4 +216,4 @@ def summarize_mesh_ledger(repo_root: str | Path) -> dict[str, Any]:
     }
 
 
-__all__ = ["emit_organ_receipt", "summarize_mesh_ledger"]
+__all__ = ["emit_organ_receipt", "summarize_mesh_ledger", "work_allowed"]

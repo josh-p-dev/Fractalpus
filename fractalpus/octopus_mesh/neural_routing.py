@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 import uuid
@@ -32,7 +33,7 @@ from fractalpus.modality_router import (
     ModalityRouter,
     ModalityTier,
 )
-from fractalpus.octopus_mesh.ledger import emit_organ_receipt
+from fractalpus.octopus_mesh.ledger import emit_organ_receipt, work_allowed
 from fractalpus.outcome_labels import (
     OutcomeLabel,
     normalize_outcome_label,
@@ -69,6 +70,7 @@ __all__ = [
     "REV48_BANNED_TOKENS",
     "REV48_L3_MODELS",
     "REV48_L4_WORKER_MODELS",
+    "has_routing_input",
     "route_task_neural",
     "decide_quorum",
 ]
@@ -341,18 +343,30 @@ def _emit_organ(
 ) -> dict[str, Any]:
     """Emit canonical ledger events with a unique per-organ ``execution_id``."""
     per_organ_exec_id = f"{run_execution_id}:{capability_id}"
-    enriched_detail = dict(detail)
-    enriched_detail["run_execution_id"] = run_execution_id
     return emit_organ_receipt(
         repo_root,
         capability_id=capability_id,
         execution_id=per_organ_exec_id,
         effective=effective,
         outcome_label=outcome_label,
-        detail=enriched_detail,
+        evidence=detail,
+        detail={"run_execution_id": run_execution_id, **({} if effective else detail)},
         latency_ms=round(max(0.0, float(latency_ms)), 4),
         kind="organ",
     )
+
+
+def has_routing_input(task: Mapping[str, Any]) -> bool:
+    """Distinguish a task or file workload from IDs and routing controls alone."""
+    for field in ("task", "title", "description", "pr_body", "action", "prompt"):
+        value = task.get(field)
+        if isinstance(value, str) and value.strip():
+            return True
+    files = task.get("files")
+    if isinstance(files, (list, tuple, set)):
+        return any(isinstance(f, (str, Path)) and str(f).strip() for f in files)
+    count = task.get("file_count", files)
+    return type(count) is int and count > 0
 
 
 def route_task_neural(
@@ -370,6 +384,7 @@ def route_task_neural(
 
     task = dict(task_spec)
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    eligible = has_routing_input(task) and work_allowed(root, task)
     run_execution_id = _new_run_id("nr")
     ledger_events: list[dict[str, Any]] = []
     organ_labels: list[str] = []
@@ -387,14 +402,16 @@ def route_task_neural(
         "context_vector": [round(float(v), 6) for v in context_vec],
     }
     organs_invoked.append("jev_features")
-    organ_labels.append(OutcomeLabel.SOUND.value)
+    feat_effective = eligible and bool(topo_features and context_vec)
+    feat_label = OutcomeLabel.SOUND.value if feat_effective else OutcomeLabel.UNOBSERVED.value
+    organ_labels.append(feat_label)
     ledger_events.append(
         _emit_organ(
             root,
             run_execution_id,
             "jev_features",
-            effective=True,
-            outcome_label=OutcomeLabel.SOUND.value,
+            effective=feat_effective,
+            outcome_label=feat_label,
             latency_ms=feat_latency_ms,
             detail={
                 "cognitive_depth": topo_features["cognitive_depth"],
@@ -406,7 +423,7 @@ def route_task_neural(
 
     # 2. jev_triage_reflex (strict Hosted-Jev Honesty)
     t0 = time.perf_counter()
-    force_offline = bool(task.get("offline", False))
+    force_offline = not eligible or bool(task.get("offline", False))
     explicit_live = bool(task.get("live_jev", False))
     has_api_key = bool(
         os.environ.get("JEV_API_KEY") or os.environ.get("TYPESAFE_API_KEY")
@@ -414,13 +431,13 @@ def route_task_neural(
     should_call_live = (not force_offline) and (explicit_live or has_api_key)
 
     raw_files_arg = task.get("files")
-    triage_files: list[str] | None = None
-    if isinstance(raw_files_arg, (list, tuple)):
+    triage_files: list[str] | None = None if eligible else []
+    if eligible and isinstance(raw_files_arg, (list, tuple)):
         triage_files = [str(f) for f in raw_files_arg]
 
-    pr_body = str(task.get("pr_body") or task.get("description") or task.get("title") or "")
-    triage_effective = True
-    triage_label = OutcomeLabel.SOUND.value
+    pr_body = str(
+        task.get("pr_body") or task.get("description") or task.get("title") or task.get("task") or ""
+    )
     try:
         report = run_jev_triage_reflex(
             repo_root=root,
@@ -433,7 +450,18 @@ def route_task_neural(
         )
         triage_payload = report.to_dict()
         risk_tier = str(report.risk_tier or feature_vec.risk_tier or "low").lower()
-        if report.live_verified:
+        triage_effective = eligible and bool(report.risk_tier and report.verdict)
+        triage_label = OutcomeLabel.SOUND.value if triage_effective else OutcomeLabel.UNOBSERVED.value
+        verified = (
+            should_call_live
+            and report.live_verified is True
+            and report.receipt_verified is True
+            and report.jev_status == "ok"
+            and bool(report.call_id)
+            and bool(re.fullmatch(r"[0-9a-f]{64}", report.ledger_sha256 or ""))
+        )
+        triage_payload["live_verified"] = verified
+        if verified:
             jev_receipt: dict[str, Any] = {
                 "jev_mode": "hosted_api",
                 "model": report.jev_model,
@@ -504,7 +532,9 @@ def route_task_neural(
     t0 = time.perf_counter()
     modality_payload = _route_modality_deterministic(task, run_execution_id)
     mod_latency_ms = (time.perf_counter() - t0) * 1000.0
-    mod_effective = bool(modality_payload.get("success", False))
+    mod_effective = eligible and modality_payload.get("success") is True and bool(
+        modality_payload.get("modality_selected")
+    )
     mod_label = OutcomeLabel.SOUND.value if mod_effective else OutcomeLabel.UNOBSERVED.value
     organs_invoked.append("modality_router")
     organ_labels.append(mod_label)
@@ -541,14 +571,16 @@ def route_task_neural(
     }
     topo_latency_ms = (time.perf_counter() - t0) * 1000.0
     organs_invoked.append("topology_router")
-    organ_labels.append(OutcomeLabel.SOUND.value)
+    topo_effective = eligible and bool(topo_decision.topology and dispatch_pred.get("topology"))
+    topo_label = OutcomeLabel.SOUND.value if topo_effective else OutcomeLabel.UNOBSERVED.value
+    organ_labels.append(topo_label)
     ledger_events.append(
         _emit_organ(
             root,
             run_execution_id,
             "topology_router",
-            effective=True,
-            outcome_label=OutcomeLabel.SOUND.value,
+            effective=topo_effective,
+            outcome_label=topo_label,
             latency_ms=topo_latency_ms,
             detail={
                 "topology": topo_decision.topology,
@@ -563,8 +595,8 @@ def route_task_neural(
     # 5. topology_ledger (strict zero-leakage validation + append)
     t0 = time.perf_counter()
     eval_ledger_path = root / _TOPOLOGY_EVAL_LEDGER_REL
-    tl_effective = True
-    tl_label = OutcomeLabel.SOUND.value
+    tl_effective = False
+    tl_label = OutcomeLabel.UNOBSERVED.value
     tl_detail: dict[str, Any] = {"ledger_path": str(eval_ledger_path)}
     try:
         clean_dispatch_features = validate_dispatch_features(
@@ -581,13 +613,16 @@ def route_task_neural(
             "gear": gearing_payload["gear"],
             "jev_mode": jev_receipt["jev_mode"],
         }
-        append_ledger_record(
-            eval_ledger_path,
-            ledger_record,
-            feature_key="features",
-            context="neural_routing.topology_ledger",
-        )
-        tl_detail["predicted_topology"] = dispatch_pred["topology"]
+        if topo_effective:
+            appended = append_ledger_record(
+                eval_ledger_path,
+                ledger_record,
+                feature_key="features",
+                context="neural_routing.topology_ledger",
+            )
+            tl_effective = appended == ledger_record
+            tl_label = OutcomeLabel.SOUND.value if tl_effective else OutcomeLabel.UNSOUND.value
+            tl_detail["predicted_topology"] = dispatch_pred["topology"]
     except (LeakageError, ValueError, OSError) as exc:
         tl_effective = False
         tl_label = OutcomeLabel.UNSOUND.value
@@ -619,7 +654,7 @@ def route_task_neural(
             root,
             run_execution_id,
             "outcome_labels",
-            effective=True,
+            effective=eligible and final_label == OutcomeLabel.SOUND.value,
             outcome_label=final_label,
             latency_ms=ol_latency_ms,
             detail={
@@ -685,6 +720,9 @@ def decide_quorum(
 
     proposal_map = proposal if isinstance(proposal, Mapping) else {}
     proposal_id = str(proposal_map.get("proposal_id") or proposal_map.get("id") or run_execution_id)
+    proposer_id = proposal_map.get("proposer_id", "")
+    tier = re.sub(r"[-_\s]", "", str(proposal_map.get("tier", "A")).upper())
+    tier_b = tier in {"B", "TIERB"}
     rejected_votes: list[dict[str, Any]] = []
 
     t0 = time.perf_counter()
@@ -699,6 +737,11 @@ def decide_quorum(
             proposal_id=proposal_id,
             rejected_votes=[],
             extra_reason=f"invalid_proposal_type:{type(proposal).__name__}",
+        )
+    elif not proposal_map or not work_allowed(root, proposal_map):
+        outcome_label = OutcomeLabel.UNOBSERVED.value
+        quorum_result_dict = _quorum_result_to_dict(
+            None, proposal_id=proposal_id, rejected_votes=[], extra_reason="no_actionable_proposal"
         )
     elif not isinstance(votes, Sequence) or isinstance(votes, (str, bytes, bytearray)):
         quorum_result_dict = _quorum_result_to_dict(
@@ -719,6 +762,18 @@ def decide_quorum(
 
         ballot: QuorumBallot | None = None
         try:
+            if not tier_b and tier not in {"A", "TIERA"}:
+                raise ValueError("unknown authorization tier")
+            if not isinstance(proposer_id, str) or (tier_b and not proposer_id.strip()):
+                raise ValueError("invalid or missing proposer_id")
+            if tier_b and (
+                min_voters < 2
+                or require_diverse_models is not True
+                or quorum_ratio < 0.5
+                or proposal_map.get("require_human_approval", True) is not True
+                or raw_approve is not None
+            ):
+                raise ValueError("Tier B authorization policy cannot be weakened")
             ballot = QuorumBallot(
                 min_voters=min_voters,
                 require_diverse_models=require_diverse_models,
@@ -749,9 +804,11 @@ def decide_quorum(
                     )
                     continue
                 try:
+                    if proposer_id and voter_id.strip().casefold() == proposer_id.strip().casefold():
+                        raise ValueError("proposer cannot vote on own proposal")
                     ballot.record_vote(
                         Vote(
-                            voter_id=voter_id,
+                            voter_id=voter_id.casefold(),
                             model_family=model_family,
                             choice=choice,
                             rationale=rationale,
@@ -775,10 +832,10 @@ def decide_quorum(
                 )
             else:
                 qr = ballot.tally()
-                qp_effective = True
                 if qr.outcome == BallotOutcome.CONSENSUS:
                     winner_norm = str(qr.winner or "").strip().upper()
                     approved = winner_norm in approve_choices
+                    qp_effective = True
                     outcome_label = OutcomeLabel.SOUND.value
                 else:
                     approved = False
@@ -788,6 +845,17 @@ def decide_quorum(
                     proposal_id=proposal_id,
                     rejected_votes=[],
                 )
+                if tier_b and approved:
+                    # A caller-provided ballot cannot attest to an independent
+                    # human action. Preserve the tally for the human handoff.
+                    approved = False
+                    qp_effective = False
+                    outcome_label = OutcomeLabel.UNOBSERVED.value
+                    quorum_result_dict.update(
+                        outcome=BallotOutcome.ESCALATE.value,
+                        winner=None,
+                        reason="independent_human_approval_required",
+                    )
 
     qp_latency_ms = (time.perf_counter() - t0) * 1000.0
     ledger_events.append(
@@ -815,7 +883,7 @@ def decide_quorum(
             root,
             run_execution_id,
             "outcome_labels",
-            effective=True,
+            effective=qp_effective,
             outcome_label=normalized_label,
             latency_ms=ol_latency_ms,
             detail={

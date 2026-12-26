@@ -16,6 +16,7 @@ call ``register_octopus_mesh_tools()`` explicitly to opt in.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from fractalpus.mcp_server.tools import (
     _json_safe,
     validate_safe_repo_path,
 )
+from fractalpus.stigmergic_board.privacy import PrivacyViolationError, validate_no_secrets
 
 _PATH_KEYS: tuple[str, ...] = (
     "target_repo",
@@ -33,6 +35,56 @@ _PATH_KEYS: tuple[str, ...] = (
     "state_dir",
     "out_path",
 )
+_CI_ALIASES = ("ci_event", "gh_actions", "github_actions")
+_CREDENTIAL_SUFFIXES = (
+    "apikey", "accesskey", "token", "secret", "password", "passwd", "privatekey",
+    "authorization", "credentials", "authheader",
+)
+_INLINE_CREDENTIAL = re.compile(
+    r"""(?:api[_ -]?key|token|secret|password|authorization)["']?\s*[:=]\s*\S"""
+    r"|\bbearer\s+\S|(?<![a-z0-9])(?:sk-|gh[pousr]_|github_pat_|AIza)\w[\w-]{5,}",
+    re.IGNORECASE,
+)
+
+
+def _reject_secrets(value: Any) -> None:
+    """Scan every key and value before even a path error can echo supplied text."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise MCPToolError("Tool argument names must be strings.")
+            field = re.sub(r"[^a-z0-9]", "", key.casefold())
+            # Numeric "*_tokens" fields are arena telemetry.
+            if field.endswith(_CREDENTIAL_SUFFIXES) or (
+                field.endswith("tokens") and not isinstance(item, (int, float))
+            ):
+                raise MCPToolError("Hard Privacy Rail rejected a credential field.")
+            _reject_secrets(key)
+            _reject_secrets(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_secrets(item)
+    elif isinstance(value, (str, Path)):
+        text = str(value)
+        try:
+            validate_no_secrets(text)
+        except PrivacyViolationError:
+            raise MCPToolError("Hard Privacy Rail rejected sensitive text.") from None
+        if _INLINE_CREDENTIAL.search(text):
+            raise MCPToolError("Hard Privacy Rail rejected sensitive text.")
+
+
+def _normalize_ci_aliases(mapping: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(mapping)
+    events = [normalized.pop(key) for key in _CI_ALIASES if key in normalized]
+    if len(events) > 1:
+        raise MCPToolError("Provide only one CI event.")
+    if events:
+        event = events[0]
+        if event is not None and not isinstance(event, dict):
+            raise MCPToolError("Field 'ci_event' must be a JSON object when provided.")
+        normalized["ci_event"] = dict(event) if event is not None else None
+    return normalized
 
 
 def _validate_path_field(value: Any, field_name: str, repo_root: Path) -> Path:
@@ -44,22 +96,38 @@ def _validate_path_field(value: Any, field_name: str, repo_root: Path) -> Path:
     return validate_safe_repo_path(value, repo_root, allow_none=False)
 
 
-def _validate_mapping_paths(mapping: dict[str, Any], repo_root: Path, *, prefix: str = "") -> None:
-    """Validate all path-like fields inside ``mapping`` (including ``ci_event.out_path``)."""
-    for key in _PATH_KEYS:
-        if key in mapping and mapping[key] is not None:
-            field_label = f"{prefix}{key}"
-            _validate_path_field(mapping[key], field_label, repo_root)
+def _prepare_args(args: dict[str, Any], spec_key: str, repo_root: Path) -> dict[str, Any]:
+    """Validate copies of both the envelope and the operative spec, forwarding resolved paths."""
+    if not isinstance(args, dict):
+        raise MCPToolError("Tool arguments must be a JSON object.")
+    args = _normalize_ci_aliases(args)
+    wrapped = _require_dict_if_present(args, spec_key)
+    mappings = [args]
+    if wrapped is not None:
+        args[spec_key] = _normalize_ci_aliases(wrapped)
+        mappings.append(args[spec_key])
+    _reject_secrets(args)
+    # A nested spec cannot opt out of a dry run requested on the envelope.
+    if args.get("dry_run"):
+        if wrapped is not None:
+            args[spec_key]["dry_run"] = True
+        elif spec_key == "options":
+            args["options"] = {"dry_run": True}
+        elif spec_key == "probe_spec" and spec_key in args:
+            args["probe_spec"] = {"dry_run": True}
+    for mapping in mappings:
+        event = mapping.get("ci_event")
+        if event and event.get("write") and event.get("out_path") is None:
+            from fractalpus.bridges.gh_actions_bridge import DEFAULT_WORKFLOW_REL_PATH
 
-    if "ci_event" in mapping and mapping["ci_event"] is not None:
-        ci_event = mapping["ci_event"]
-        if not isinstance(ci_event, dict):
-            raise MCPToolError(f"Field '{prefix}ci_event' must be a JSON object when provided.")
-        if "out_path" in ci_event and ci_event["out_path"] is not None:
-            _validate_path_field(ci_event["out_path"], f"{prefix}ci_event.out_path", repo_root)
-        for key in ("ops_dir", "state_dir", "target_repo"):
-            if key in ci_event and ci_event[key] is not None:
-                _validate_path_field(ci_event[key], f"{prefix}ci_event.{key}", repo_root)
+            event["out_path"] = DEFAULT_WORKFLOW_REL_PATH
+        for fields in (mapping, event or {}):
+            for key in _PATH_KEYS:
+                if fields.get(key) is not None:
+                    fields[key] = str(_validate_path_field(fields[key], key, repo_root))
+        if spec_key == "task_spec" and mapping.get("files") is not None:
+            mapping["files"] = _validate_files_list(mapping["files"], "files", repo_root)
+    return args
 
 
 def _validate_files_list(value: Any, field_name: str, repo_root: Path) -> list[str]:
@@ -72,8 +140,7 @@ def _validate_files_list(value: Any, field_name: str, repo_root: Path) -> list[s
             raise MCPToolError(
                 f"Field '{field_name}[{idx}]' must be a non-empty file path string."
             )
-        validate_safe_repo_path(entry, repo_root, allow_none=False)
-        validated.append(entry)
+        validated.append(str(validate_safe_repo_path(entry, repo_root, allow_none=False)))
     return validated
 
 
@@ -88,10 +155,9 @@ def _require_dict_if_present(args: dict[str, Any], field_name: str) -> dict[str,
 
 def _extract_spec(args: dict[str, Any], spec_key: str, repo_root: Path) -> dict[str, Any]:
     """Extract a spec dict either from ``args[spec_key]`` or from top-level ``args``."""
-    _validate_mapping_paths(args, repo_root)
-    wrapped = _require_dict_if_present(args, spec_key)
+    args = _prepare_args(args, spec_key, repo_root)
+    wrapped = args.get(spec_key)
     if wrapped is not None:
-        _validate_mapping_paths(wrapped, repo_root, prefix=f"{spec_key}.")
         return wrapped
     return {k: v for k, v in args.items() if k != spec_key}
 
@@ -115,15 +181,7 @@ def _import_router() -> Any:
 
 
 def _handle_octopus_route_task(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    if not isinstance(args, dict):
-        raise MCPToolError("Tool arguments must be a JSON object.")
-
     task_spec = _extract_spec(args, "task_spec", repo_root)
-
-    if "files" in args and args["files"] is not None:
-        _validate_files_list(args["files"], "files", repo_root)
-    if "files" in task_spec and task_spec["files"] is not None:
-        _validate_files_list(task_spec["files"], "task_spec.files", repo_root)
 
     if "propagate_wire" in task_spec and task_spec["propagate_wire"] is not None:
         if not isinstance(task_spec["propagate_wire"], bool):
@@ -134,9 +192,6 @@ def _handle_octopus_route_task(args: dict[str, Any], repo_root: Path) -> dict[st
 
 
 def _handle_octopus_wire_dispatch(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    if not isinstance(args, dict):
-        raise MCPToolError("Tool arguments must be a JSON object.")
-
     event_spec = _extract_spec(args, "event_spec", repo_root)
 
     router = _import_router()
@@ -144,15 +199,11 @@ def _handle_octopus_wire_dispatch(args: dict[str, Any], repo_root: Path) -> dict
 
 
 def _handle_octopus_quorum_decide(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    if not isinstance(args, dict):
-        raise MCPToolError("Tool arguments must be a JSON object.")
-
-    _validate_mapping_paths(args, repo_root)
+    args = _prepare_args(args, "proposal", repo_root)
 
     proposal = args.get("proposal")
     if not isinstance(proposal, dict):
         raise MCPToolError("Field 'proposal' is required and must be a JSON object.")
-    _validate_mapping_paths(proposal, repo_root, prefix="proposal.")
 
     votes = args.get("votes")
     if not isinstance(votes, list):
@@ -166,9 +217,6 @@ def _handle_octopus_quorum_decide(args: dict[str, Any], repo_root: Path) -> dict
 
 
 def _handle_octopus_arena_eval(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    if not isinstance(args, dict):
-        raise MCPToolError("Tool arguments must be a JSON object.")
-
     eval_spec = _extract_spec(args, "eval_spec", repo_root)
 
     router = _import_router()
@@ -176,38 +224,19 @@ def _handle_octopus_arena_eval(args: dict[str, Any], repo_root: Path) -> dict[st
 
 
 def _handle_octopus_polyglot_onboard(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    if not isinstance(args, dict):
-        raise MCPToolError("Tool arguments must be a JSON object.")
-
-    _validate_mapping_paths(args, repo_root)
+    args = _prepare_args(args, "options", repo_root)
 
     if "target_repo" not in args or args["target_repo"] is None:
         raise MCPToolError("Field 'target_repo' is required and must be a non-empty path string.")
-    validated_target = _validate_path_field(args["target_repo"], "target_repo", repo_root)
-
-    options = _require_dict_if_present(args, "options")
-    if options is not None:
-        _validate_mapping_paths(options, repo_root, prefix="options.")
-
     router = _import_router()
     return _finalize_result(
-        router.polyglot_onboard(validated_target, repo_root=repo_root, options=options)
+        router.polyglot_onboard(args["target_repo"], repo_root=repo_root, options=args.get("options"))
     )
 
 
 def _handle_octopus_live_probes(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    if not isinstance(args, dict):
-        raise MCPToolError("Tool arguments must be a JSON object.")
-
-    _validate_mapping_paths(args, repo_root)
-
-    probe_spec: dict[str, Any] | None
-    if "probe_spec" in args:
-        probe_spec = _require_dict_if_present(args, "probe_spec")
-        if probe_spec is not None:
-            _validate_mapping_paths(probe_spec, repo_root, prefix="probe_spec.")
-    else:
-        probe_spec = dict(args) if args else None
+    args = _prepare_args(args, "probe_spec", repo_root)
+    probe_spec = args.get("probe_spec", args or None)
 
     router = _import_router()
     return _finalize_result(router.live_probes(probe_spec, repo_root=repo_root))

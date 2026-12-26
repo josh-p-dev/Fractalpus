@@ -21,10 +21,9 @@ import tempfile
 import uuid
 from typing import Any
 
-from fractalpus.capability_discovery import record_capability_event
+from fractalpus.octopus_mesh.ledger import emit_organ_receipt, work_allowed
 from fractalpus.outcome_labels import (
     OutcomeLabel,
-    normalize_outcome_label,
     reduce_outcome_labels,
 )
 
@@ -79,83 +78,28 @@ def _emit_organ_lifecycle(
     *,
     pipeline_exec_id: str,
     capability_id: str,
-    outcome_label: OutcomeLabel | str,
-    effective: bool = True,
+    outcome_label: OutcomeLabel,
+    effective: bool = False,
     provenance: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Emit ``invoked`` -> ``executed`` -> ``effective`` ledger receipts.
-
-    Prefers ``fractalpus.octopus_mesh.ledger.emit_organ_receipt`` when Lane A's
-    ledger helper is present, otherwise falls back directly to
-    ``fractalpus.capability_discovery.record_capability_event``.
-    """
-    label = normalize_outcome_label(outcome_label).value
-    base_prov: dict[str, Any] = {
-        "pipeline_exec_id": pipeline_exec_id,
-        "outcome_label": label,
-        "lane": "octopus_4_c_eval_release",
-    }
-    if provenance:
-        base_prov.update(_to_json_safe(dict(provenance)))
-
-    organ_exec_id = f"{pipeline_exec_id}:{capability_id}"
-
-    # Lazy hook into Lane A's canonical ledger helper when available.
-    try:
-        from fractalpus.octopus_mesh.ledger import emit_organ_receipt  # type: ignore[import-not-found]
-
-        emitted = emit_organ_receipt(
-            ledger_root,
-            capability_id=capability_id,
-            execution_id=organ_exec_id,
-            outcome_label=label,
-            effective=effective,
-            provenance=base_prov,
-        )
-        if isinstance(emitted, list):
-            return [_to_json_safe(ev) for ev in emitted]
-        if isinstance(emitted, dict):
-            return [_to_json_safe(emitted)]
-    except ImportError:
-        pass
-    except Exception:
-        # Fall back cleanly to capability_discovery if signature differs.
-        pass
-
-    events: list[dict[str, Any]] = []
-    ev_invoked = record_capability_event(
+    """Keep every pipeline stage on the same evidence-gated mesh ledger."""
+    receipt = emit_organ_receipt(
         ledger_root,
-        stage="invoked",
         capability_id=capability_id,
-        execution_id=organ_exec_id,
-        provenance=base_prov,
+        execution_id=f"{pipeline_exec_id}:{capability_id}",
+        outcome_label=outcome_label.value,
+        effective=effective,
+        evidence=provenance,
+        detail={"pipeline_exec_id": pipeline_exec_id},
     )
-    events.append(_to_json_safe(ev_invoked))
-    parent_id = ev_invoked.get("event_id") if isinstance(ev_invoked, dict) else None
+    return receipt["events"]
 
-    ev_executed = record_capability_event(
-        ledger_root,
-        stage="executed",
-        capability_id=capability_id,
-        execution_id=organ_exec_id,
-        parent_event_id=parent_id,
-        provenance=base_prov,
-    )
-    events.append(_to_json_safe(ev_executed))
-    exec_parent_id = ev_executed.get("event_id") if isinstance(ev_executed, dict) else parent_id
 
-    if effective:
-        ev_effective = record_capability_event(
-            ledger_root,
-            stage="effective",
-            capability_id=capability_id,
-            execution_id=organ_exec_id,
-            parent_event_id=exec_parent_id,
-            provenance=base_prov,
-        )
-        events.append(_to_json_safe(ev_effective))
-
-    return events
+def _work_dir(root: Path, raw: str | Path) -> Path:
+    path = (root / Path(raw).expanduser()).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("Working directory must be inside repo_root")
+    return path
 
 
 def _sha256_text(text: str) -> str:
@@ -179,6 +123,7 @@ def run_arena_eval(
     """
     spec = dict(eval_spec or {})
     ledger_root = _resolve_repo_root(repo_root)
+    can_credit = work_allowed(ledger_root, spec)
     execution_id = _new_execution_id("arena_eval")
     organs_invoked: list[str] = []
     ledger_events: list[dict[str, Any]] = []
@@ -186,8 +131,8 @@ def run_arena_eval(
 
     state_dir_raw = spec.get("state_dir")
     tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
-    if state_dir_raw:
-        work_dir = Path(state_dir_raw).expanduser().resolve()
+    if state_dir_raw and can_credit:
+        work_dir = _work_dir(ledger_root, state_dir_raw)
         work_dir.mkdir(parents=True, exist_ok=True)
     else:
         tmp_ctx = tempfile.TemporaryDirectory(prefix="fractalpus-arena-eval-")
@@ -218,56 +163,39 @@ def run_arena_eval(
                 compare_release_receipts,
             )
 
-            sample_prompt = sanitize_prompt_obj(
-                spec.get("sample_prompt", {"task": "eval_smoke", "witness_solution": "hidden"})
-            )
-            parity_ok, parity_ratio = check_budget_parity(
-                int(spec.get("specialist_tokens", 1000)),
-                int(spec.get("generalist_tokens", 1020)),
-            )
-            wilson_lb = wilson_lower_bound(
-                int(spec.get("wins", 8)),
-                int(spec.get("total_trials", 10)),
-            )
-            eval_core_info = {
-                "prompt_sha256": canonical_sha256(sample_prompt),
-                "witness_stripped": "witness_solution" not in sample_prompt,
-                "budget_parity_ok": parity_ok,
-                "budget_parity_ratio": round(parity_ratio, 6),
-                "wilson_lower_bound": round(wilson_lb, 6),
-            }
+            eval_core_info: dict[str, Any] = {}
+            if spec.get("sample_prompt"):
+                sample_prompt = sanitize_prompt_obj(spec["sample_prompt"])
+                eval_core_info.update(
+                    prompt_sha256=canonical_sha256(sample_prompt),
+                    witness_stripped="witness_solution" not in sample_prompt,
+                )
+            if "specialist_tokens" in spec or "generalist_tokens" in spec:
+                parity_ok, parity_ratio = check_budget_parity(
+                    int(spec["specialist_tokens"]), int(spec["generalist_tokens"])
+                )
+                eval_core_info.update(
+                    budget_parity_ok=parity_ok, budget_parity_ratio=round(parity_ratio, 6)
+                )
+            if "wins" in spec or "total_trials" in spec:
+                wilson_lb = wilson_lower_bound(int(spec["wins"]), int(spec["total_trials"]))
+                eval_core_info["wilson_lower_bound"] = round(wilson_lb, 6)
 
             archive = ParetoArchive(work_dir / "pareto_archive")
-            candidates = spec.get("pareto_candidates") or [
-                {
-                    "candidate_id": "cand_base",
-                    "holdout_pass_rate": 0.72,
-                    "median_latency_ms": 140.0,
-                    "est_cost_usd": 0.02,
-                    "anti_fossilization_score": 0.65,
-                },
-                {
-                    "candidate_id": "cand_next",
-                    "parent_id": "cand_base",
-                    "holdout_pass_rate": 0.85,
-                    "median_latency_ms": 110.0,
-                    "est_cost_usd": 0.015,
-                    "anti_fossilization_score": 0.78,
-                },
-            ]
+            candidates = spec.get("pareto_candidates") or []
             for idx, cand in enumerate(candidates):
                 metrics = ParetoMetrics(
-                    holdout_pass_rate=float(cand.get("holdout_pass_rate", 0.5)),
-                    median_latency_ms=float(cand.get("median_latency_ms", 100.0)),
-                    est_cost_usd=float(cand.get("est_cost_usd", 0.01)),
-                    anti_fossilization_score=float(cand.get("anti_fossilization_score", 0.5)),
+                    holdout_pass_rate=float(cand["holdout_pass_rate"]),
+                    median_latency_ms=float(cand["median_latency_ms"]),
+                    est_cost_usd=float(cand["est_cost_usd"]),
+                    anti_fossilization_score=float(cand["anti_fossilization_score"]),
                 )
                 archive.add_node(
                     candidate_id=str(cand.get("candidate_id", f"cand_{idx}")),
                     parent_id=cand.get("parent_id"),
                     artifact_kind=str(cand.get("artifact_kind", "prompt_cell")),
                     metrics=metrics,
-                    patch_sha256=str(cand.get("patch_sha256", _sha256_text(f"cand_{idx}"))),
+                    patch_sha256=str(cand.get("patch_sha256", canonical_sha256(cand))),
                     generation=int(cand.get("generation", idx)),
                 )
             ranks = compute_pareto_ranks(archive.nodes())
@@ -289,7 +217,11 @@ def run_arena_eval(
                 comparison_info = _to_json_safe(comp)
 
             arena_result = {
-                "ok": bool(integrity.get("ok", True)) if isinstance(integrity, dict) else True,
+                "ok": (
+                    integrity[0] is True
+                    and eval_core_info.get("budget_parity_ok", True)
+                    and not (comparison_info and comparison_info["regressed"])
+                ),
                 "eval_core": eval_core_info,
                 "pareto_archive": _to_json_safe(pareto_info),
                 "organ_discovery": {
@@ -303,6 +235,13 @@ def run_arena_eval(
                 },
             }
             lbl = OutcomeLabel.SOUND if arena_result["ok"] else OutcomeLabel.UNSOUND
+            has_measurements = (
+                candidates or spec.get("sample_prompt") or spec.get("total_trials")
+                or spec.get("specialist_tokens") or spec.get("generalist_tokens")
+                or (comparison_info and comparison_info["domain_deltas"])
+            )
+            if arena_result["ok"] and not has_measurements:
+                lbl = OutcomeLabel.UNOBSERVED
         except Exception as exc:
             arena_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             lbl = OutcomeLabel.UNSOUND
@@ -315,7 +254,12 @@ def run_arena_eval(
                 pipeline_exec_id=execution_id,
                 capability_id="arena",
                 outcome_label=lbl,
-                effective=(lbl is OutcomeLabel.SOUND),
+                effective=can_credit and lbl is OutcomeLabel.SOUND,
+                provenance={
+                    "candidates": len(candidates),
+                    "eval_core": eval_core_info,
+                    "compared": comparison_info is not None,
+                } if lbl is OutcomeLabel.SOUND else None,
             )
         )
 
@@ -327,6 +271,7 @@ def run_arena_eval(
                 MutantCandidate,
             )
             from fractalpus.arena_v2.evalue_gate_v2 import (
+                GateDecision,
                 MultiMetricEValueGateV2,
                 default_canonical_axes,
             )
@@ -336,73 +281,67 @@ def run_arena_eval(
             )
 
             axes = default_canonical_axes()
-            gate = MultiMetricEValueGateV2(axes=axes, alpha=float(spec.get("alpha", 0.05)))
-            pairs = spec.get("paired_metrics") or [
-                (
-                    {"quality": 0.72, "latency": 140.0, "cost_per_task": 0.02, "anti_fossilization": 0.65, "visual_grounding": 0.7},
-                    {"quality": 0.85, "latency": 110.0, "cost_per_task": 0.015, "anti_fossilization": 0.78, "visual_grounding": 0.82},
-                )
-            ]
+            alpha = float(spec.get("alpha", 0.05))
+            gate = MultiMetricEValueGateV2(axes=axes, alpha=alpha)
+            pairs = spec.get("paired_metrics") or []
             for base_m, cand_m in pairs:
                 gate.update_pair(base_m, cand_m)
-            evalue_verdict = gate.evaluate(critical_checks_ok=bool(spec.get("critical_checks_ok", True)))
+            evalue_verdict = gate.evaluate(
+                critical_checks_ok=spec.get("critical_checks_ok", True) is True
+                and arena_result["ok"]
+            )
+            gate_ok = evalue_verdict.decision is GateDecision.PROMOTE
 
             lb_path = work_dir / "pareto_leaderboard.jsonl"
-            neg_ledger_path = work_dir / "negative_ledger.jsonl"
             lb = SignedParetoLeaderboard(lb_path)
-            rel_metrics = ReleaseMetrics(
-                quality_score=float(spec.get("quality_score", 0.85)),
-                median_latency_ms=float(spec.get("median_latency_ms", 110.0)),
-                cost_per_task_usd=float(spec.get("cost_per_task_usd", 0.015)),
-                effective_parallelism=float(spec.get("effective_parallelism", 4.0)),
-            )
-            lb.append_entry(
-                release_tag=str(spec.get("release_tag", "0.1.0")),
-                commit_sha=str(spec.get("commit_sha", "0" * 40)),
-                metrics=rel_metrics,
-                evidence_sha256=_sha256_text(execution_id),
-                evidence_class="sandbox_verified",
-            )
-            chain_check = lb.verify_chain()
-            frontier_entries = lb.compute_pareto_frontier()
-
+            # Only the firewall may append a promotion, and only when both
+            # gates pass on supplied observations and measured release data.
             fw = EvalFirewall(
                 EvalFirewallConfig(
-                    negative_ledger_path=neg_ledger_path,
-                    leaderboard_path=lb_path,
+                    negative_ledger_path=work_dir / "negative_ledger.jsonl",
+                    leaderboard_path=lb_path if can_credit and gate_ok else None,
+                    alpha=alpha,
                     require_holdout_novelty=False,
                 )
             )
-            cand_spec = spec.get("mutant_candidate") or {}
-            mutant = MutantCandidate(
-                mutant_id=str(cand_spec.get("mutant_id", "mut_smoke_001")),
-                proposal_id=str(cand_spec.get("proposal_id", "prop_smoke_001")),
-                target_path=str(cand_spec.get("target_path", "sample_module.py")),
-                before_source=cand_spec.get("before_source", "def f(x):\n    return x\n"),
-                after_source=cand_spec.get("after_source", "def f(x):\n    return x + 1\n"),
-                diff_text=cand_spec.get("diff_text", ""),
-                release_tag=str(cand_spec.get("release_tag", "0.1.1")),
-                paired_observations=pairs,
-            )
-            fw_verdict = fw.evaluate(mutant)
+            cand_spec = spec.get("mutant_candidate")
+            fw_verdict = None
+            if cand_spec:
+                metric_keys = (
+                    "quality_score", "median_latency_ms", "cost_per_task_usd", "effective_parallelism",
+                )
+                metrics = None
+                if any(key in spec for key in metric_keys):
+                    metrics = ReleaseMetrics(**{key: float(spec[key]) for key in metric_keys})
+                mutant = MutantCandidate(
+                    mutant_id=cand_spec["mutant_id"],
+                    proposal_id=cand_spec["proposal_id"],
+                    target_path=cand_spec["target_path"],
+                    before_source=cand_spec.get("before_source"),
+                    after_source=cand_spec["after_source"],
+                    diff_text=cand_spec.get("diff_text", ""),
+                    release_tag=cand_spec["release_tag"],
+                    commit_sha=spec.get("commit_sha", ""),
+                    release_metrics=metrics,
+                    paired_observations=pairs,
+                )
+                fw_verdict = fw.evaluate(mutant)
 
-            chain_ok = (
-                bool(chain_check[0])
-                if isinstance(chain_check, tuple)
-                else bool(chain_check)
-            )
+            chain_check = lb.verify_chain()
+            chain_ok = chain_check.valid is True
+            firewall_ok = fw_verdict is not None and fw_verdict.verdict == "PROMOTE"
             arena_v2_result = {
-                "ok": chain_ok,
+                "ok": chain_ok and gate_ok and firewall_ok,
                 "evalue_gate_v2": _to_json_safe(evalue_verdict),
                 "axes": [a.name if hasattr(a, "name") else str(a) for a in axes],
                 "eval_firewall": _to_json_safe(fw_verdict),
                 "signed_leaderboard": {
                     "chain_ok": chain_ok,
                     "chain_detail": _to_json_safe(chain_check),
-                    "frontier_count": len(frontier_entries),
+                    "frontier_count": len(lb.compute_pareto_frontier()) if chain_ok else 0,
                 },
             }
-            lbl = OutcomeLabel.SOUND if chain_ok else OutcomeLabel.UNSOUND
+            lbl = OutcomeLabel.SOUND if arena_v2_result["ok"] else OutcomeLabel.UNSOUND
         except Exception as exc:
             arena_v2_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             lbl = OutcomeLabel.UNSOUND
@@ -415,7 +354,12 @@ def run_arena_eval(
                 pipeline_exec_id=execution_id,
                 capability_id="arena_v2",
                 outcome_label=lbl,
-                effective=(lbl is OutcomeLabel.SOUND),
+                effective=can_credit and lbl is OutcomeLabel.SOUND,
+                provenance={
+                    "pair_count": len(pairs),
+                    "patch_sha256": fw_verdict.patch_sha256,
+                    "gate_sha256": evalue_verdict.receipt_sha256,
+                } if lbl is OutcomeLabel.SOUND else None,
             )
         )
 
@@ -430,20 +374,7 @@ def run_arena_eval(
             fa = FrontierArenaV2()
             suite_id = str(spec.get("suite_id", "suite_smoke_v1"))
             domain = str(spec.get("domain", "core_eval"))
-            raw_tasks = spec.get("frontier_tasks") or [
-                {
-                    "task_id": "t1",
-                    "difficulty": 0.5,
-                    "prompt_or_ast": {"expr": "1+1"},
-                    "witness_solution": 2,
-                },
-                {
-                    "task_id": "t2",
-                    "difficulty": 0.7,
-                    "prompt_or_ast": {"expr": "2*3"},
-                    "witness_solution": 6,
-                },
-            ]
+            raw_tasks = spec.get("frontier_tasks") or []
             arena_tasks = [
                 ArenaTask(
                     task_id=str(t["task_id"]),
@@ -456,52 +387,32 @@ def run_arena_eval(
                 )
                 for t in raw_tasks
             ]
-            fa.register_suite(suite_id, domain, arena_tasks)
-            raw_outcomes = spec.get("frontier_outcomes") or [
-                {
-                    "arm_id": "arm_baseline",
-                    "task_id": arena_tasks[0].task_id,
-                    "passed": True,
-                    "cost_usd": 0.01,
-                    "latency_ms": 120.0,
-                    "model_family": "gemini",
-                    "input_tokens": 100,
-                    "output_tokens": 50,
-                },
-                {
-                    "arm_id": "arm_candidate",
-                    "task_id": arena_tasks[0].task_id,
-                    "passed": True,
-                    "cost_usd": 0.008,
-                    "latency_ms": 95.0,
-                    "model_family": "gemini",
-                    "input_tokens": 100,
-                    "output_tokens": 45,
-                },
-            ]
+            if arena_tasks:
+                fa.register_suite(suite_id, domain, arena_tasks)
+            raw_outcomes = spec.get("frontier_outcomes") or []
             for out in raw_outcomes:
                 fa.record_outcome(
                     TrialOutcome(
                         arm_id=str(out["arm_id"]),
                         suite_id=suite_id,
                         task_id=str(out["task_id"]),
-                        passed=bool(out.get("passed", False)),
-                        cost_usd=float(out.get("cost_usd", 0.0)),
-                        latency_ms=float(out.get("latency_ms", 0.0)),
+                        passed=out["passed"],
+                        cost_usd=float(out["cost_usd"]),
+                        latency_ms=float(out["latency_ms"]),
                         model_family=str(out.get("model_family", "")),
                         input_tokens=int(out.get("input_tokens", 0)),
                         output_tokens=int(out.get("output_tokens", 0)),
                     )
                 )
-            sat = fa.check_saturation(suite_id)
-            lb_report = fa.compute_leaderboard(honesty_tag="unit_verified")
+            sat = fa.check_saturation(suite_id) if arena_tasks else None
+            lb_report = fa.compute_leaderboard(honesty_tag="unit_verified") if raw_outcomes else None
             frontier_result = {
                 "ok": True,
                 "suite_id": suite_id,
                 "saturation": _to_json_safe(sat),
                 "leaderboard": _to_json_safe(lb_report),
             }
-            lbl = OutcomeLabel.SOUND
+            lbl = OutcomeLabel.SOUND if raw_outcomes else OutcomeLabel.UNOBSERVED
         except Exception as exc:
             frontier_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             lbl = OutcomeLabel.UNSOUND
@@ -514,7 +425,8 @@ def run_arena_eval(
                 pipeline_exec_id=execution_id,
                 capability_id="frontier_arena_v2",
                 outcome_label=lbl,
-                effective=(lbl is OutcomeLabel.SOUND),
+                effective=can_credit and lbl is OutcomeLabel.SOUND,
+                provenance={"outcome_count": len(raw_outcomes)} if lbl is OutcomeLabel.SOUND else None,
             )
         )
 
@@ -526,7 +438,7 @@ def run_arena_eval(
             )
 
             headroom = compute_dynamic_headroom()
-            run_swarm_flag = bool(spec.get("run_research_swarm", False))
+            run_swarm_flag = can_credit and spec.get("run_research_swarm") is True
             urls = list(spec.get("urls") or [])
             if run_swarm_flag and urls:
                 swarm_report = run_research_swarm(
@@ -537,13 +449,14 @@ def run_arena_eval(
                     allow_loopback=bool(spec.get("allow_loopback", False)),
                     allow_public_https=bool(spec.get("allow_public_https", True)),
                 )
+                completed = swarm_report["tabs_succeeded"] > 0
                 research_swarm_result = {
-                    "ok": True,
+                    "ok": completed,
                     "mode": "full_run",
                     "headroom": _to_json_safe(headroom),
                     "report": _to_json_safe(swarm_report),
                 }
-                lbl = OutcomeLabel.SOUND
+                lbl = OutcomeLabel.SOUND if completed else OutcomeLabel.UNSOUND
             else:
                 research_swarm_result = {
                     "ok": True,
@@ -551,7 +464,7 @@ def run_arena_eval(
                     "headroom": _to_json_safe(headroom),
                     "note": "Skipped outbound network swarm run (opt in via run_research_swarm=True + urls).",
                 }
-                lbl = OutcomeLabel.SOUND
+                lbl = OutcomeLabel.UNOBSERVED
         except Exception as exc:
             research_swarm_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             lbl = OutcomeLabel.UNSOUND
@@ -564,7 +477,10 @@ def run_arena_eval(
                 pipeline_exec_id=execution_id,
                 capability_id="research_swarm",
                 outcome_label=lbl,
-                effective=(lbl is OutcomeLabel.SOUND),
+                effective=can_credit and lbl is OutcomeLabel.SOUND,
+                provenance={
+                    "tabs_succeeded": research_swarm_result.get("report", {}).get("tabs_succeeded", 0)
+                },
             )
         )
     finally:
@@ -599,9 +515,9 @@ def run_transfer_gate(
     options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run ``downstream_transfer_gate`` on ``target_repo`` with ledger receipts."""
-    _ = options  # reserved for forward-compatible flags
     target_path = Path(target_repo).expanduser().resolve()
     ledger_root = _resolve_repo_root(repo_root) if repo_root is not None else target_path
+    can_credit = work_allowed(ledger_root, options) and target_path.is_dir()
     execution_id = _new_execution_id("transfer_gate")
     organs_invoked = ["downstream_transfer_gate"]
 
@@ -609,7 +525,11 @@ def run_transfer_gate(
         from fractalpus.downstream_transfer_gate import run_downstream_transfer_gate
 
         result = run_downstream_transfer_gate(repo_root=target_path)
-        gate_ok = bool(result.get("ok")) if isinstance(result, dict) else False
+        gate_ok = (
+            result["ok"] is True
+            and result["passed_checks"] > 0
+            and result["passed_checks"] == result["total_checks"]
+        )
         lbl = OutcomeLabel.SOUND if gate_ok else OutcomeLabel.UNSOUND
         transfer_gate_result = _to_json_safe(result)
     except Exception as exc:
@@ -622,8 +542,11 @@ def run_transfer_gate(
         pipeline_exec_id=execution_id,
         capability_id="downstream_transfer_gate",
         outcome_label=lbl,
-        effective=gate_ok,
-        provenance={"target_repo": str(target_path)},
+        effective=can_credit and gate_ok,
+        provenance={
+            "target_repo": str(target_path),
+            "passed_checks": transfer_gate_result.get("passed_checks", 0),
+        },
     )
     return _to_json_safe(
         {
@@ -651,9 +574,10 @@ def run_polyglot_onboard(
 ) -> dict[str, Any]:
     """Run non-interactive ``polyglot_onboard`` (preview by default) with ledger receipts."""
     opts = dict(options or {})
-    apply_flag = bool(opts.get("apply", False))
     target_path = Path(target_repo).expanduser().resolve()
     ledger_root = _resolve_repo_root(repo_root) if repo_root is not None else target_path
+    can_credit = work_allowed(ledger_root, opts)
+    apply_flag = can_credit and opts.get("apply") is True
     execution_id = _new_execution_id("polyglot_onboard")
     organs_invoked = ["polyglot_onboard"]
 
@@ -668,6 +592,8 @@ def run_polyglot_onboard(
             validate_cold_health,
         )
 
+        if not target_path.is_dir():
+            raise FileNotFoundError("Onboarding requires an existing target directory")
         stacks = detect_polyglot_stacks(target_path)
         brownfield = detect_brownfield_repo(target_path)
         preview = preview_onboarding(target_path)
@@ -681,6 +607,8 @@ def run_polyglot_onboard(
                 target_path,
                 ensure_gitignore=bool(opts.get("ensure_gitignore", True)),
             )
+            if not applied_path.is_file():
+                raise FileNotFoundError("Onboarding did not write a configuration")
             applied_config_path = str(applied_path)
 
         onboard_result = {
@@ -704,8 +632,11 @@ def run_polyglot_onboard(
         pipeline_exec_id=execution_id,
         capability_id="polyglot_onboard",
         outcome_label=lbl,
-        effective=(lbl is OutcomeLabel.SOUND),
-        provenance={"target_repo": str(target_path), "apply": apply_flag},
+        effective=can_credit and bool(onboard_result.get("applied_config_path")),
+        provenance={
+            "target_repo": str(target_path),
+            "applied_config_path": onboard_result.get("applied_config_path"),
+        },
     )
     return _to_json_safe(
         {
@@ -732,7 +663,8 @@ def run_release_intelligence(
     """Run unified non-destructive release-state/readiness intelligence pipeline."""
     spec = dict(release_spec or {})
     resolved_root = _resolve_repo_root(repo_root)
-    ops_dir = Path(spec.get("ops_dir") or (resolved_root / ".ops")).expanduser().resolve()
+    can_credit = work_allowed(resolved_root, spec) and bool(spec)
+    ops_dir = _work_dir(resolved_root, spec.get("ops_dir") or ".ops")
     execution_id = _new_execution_id("release_intel")
     organs_invoked: list[str] = []
     ledger_events: list[dict[str, Any]] = []
@@ -782,7 +714,8 @@ def run_release_intelligence(
             pipeline_exec_id=execution_id,
             capability_id="release_train",
             outcome_label=lbl,
-            effective=(lbl is OutcomeLabel.SOUND),
+            effective=can_credit and release_train_result.get("parsed_commits_count", 0) > 0,
+            provenance={"commit_count": release_train_result.get("parsed_commits_count")},
         )
     )
 
@@ -819,7 +752,8 @@ def run_release_intelligence(
             pipeline_exec_id=execution_id,
             capability_id="train_autopilot",
             outcome_label=lbl,
-            effective=(lbl is OutcomeLabel.SOUND),
+            effective=can_credit and train_autopilot_result.get("pr_count", 0) > 0,
+            provenance={"pr_count": train_autopilot_result.get("pr_count")},
         )
     )
 
@@ -872,7 +806,15 @@ def run_release_intelligence(
             pipeline_exec_id=execution_id,
             capability_id="train_state",
             outcome_label=lbl,
-            effective=(lbl is OutcomeLabel.SOUND),
+            effective=can_credit and (
+                train_state_result.get("lock_exercise") == {"acquired": True, "released": True}
+                or bool(train_state_result.get("lock_status", {}).get("payload"))
+            ),
+            provenance={
+                "scope": train_state_result.get("scope"),
+                "lock_exercise": train_state_result.get("lock_exercise"),
+                "held": train_state_result.get("lock_status", {}).get("held"),
+            },
         )
     )
 
@@ -896,7 +838,7 @@ def run_release_intelligence(
             issues = list(offline_cache.get("issues") or [])
             source = "offline_cache"
 
-        if bool(spec.get("live_gh", False)) and not milestones:
+        if can_credit and spec.get("live_gh") is True and not milestones:
             try:
                 milestones = list_milestones(repo_slug, state=str(spec.get("milestone_state", "open")))
                 source = "live_gh"
@@ -912,7 +854,7 @@ def run_release_intelligence(
                 issues=issues,
             )
 
-        has_data = source in ("offline_cache", "live_gh")
+        has_data = bool(milestones or issues)
         roadmap_sync_result = {
             "ok": True,
             "repo": repo_slug,
@@ -935,7 +877,8 @@ def run_release_intelligence(
             pipeline_exec_id=execution_id,
             capability_id="roadmap_sync",
             outcome_label=lbl,
-            effective=(lbl is OutcomeLabel.SOUND),
+            effective=can_credit and bool(roadmap_sync_result.get("roadmap_markdown")),
+            provenance={"source": roadmap_sync_result.get("source")},
         )
     )
 
@@ -961,18 +904,21 @@ def run_release_intelligence(
 
 
 def run_live_probes_pipeline(
-    probe_spec: dict[str, Any] | None = None,
+    probe_spec: dict[str, Any] | list[str] | None = None,
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run bounded ``live_probes`` and ``self_host_dogfood`` checks with ledger receipts."""
-    spec = dict(probe_spec or {})
+    spec = {"probe_ids": probe_spec} if isinstance(probe_spec, list) else dict(probe_spec or {})
     resolved_root = _resolve_repo_root(repo_root)
+    can_credit = work_allowed(resolved_root, spec)
+    verified_count = 0
     execution_id = _new_execution_id("live_probes")
     organs_invoked: list[str] = []
     ledger_events: list[dict[str, Any]] = []
     organ_labels: list[OutcomeLabel] = []
 
     # 5a. live_probes
+    probe_ids = spec.get("probe_ids")
     try:
         from fractalpus.live_probes import (
             PROBE_SPECS,
@@ -981,16 +927,16 @@ def run_live_probes_pipeline(
             run_live_probes,
         )
 
-        probe_ids = spec.get("probe_ids")
         report = run_live_probes(
             repo_root=resolved_root,
             include_network=bool(spec.get("include_network", False)),
-            skip_live=bool(spec.get("skip_live", False)),
+            skip_live=not can_credit or bool(spec.get("skip_live", False)),
             probe_ids=list(probe_ids) if probe_ids is not None else None,
             global_budget_ms=int(spec.get("global_budget_ms", 1950)),
         )
         summary = report.get("summary", {}) if isinstance(report, dict) else {}
         failed_count = int(summary.get("FAILED", 0)) + int(summary.get("TIMED_OUT", 0))
+        verified_count = int(summary.get("LIVE_VERIFIED", 0)) + int(summary.get("UNIT_VERIFIED", 0))
         live_probes_result = {
             "ok": failed_count == 0,
             "report": _to_json_safe(report),
@@ -999,7 +945,7 @@ def run_live_probes_pipeline(
         }
         if failed_count > 0:
             lbl = OutcomeLabel.UNSOUND
-        elif bool(spec.get("skip_live", False)):
+        elif verified_count == 0 or spec.get("skip_live"):
             lbl = OutcomeLabel.UNOBSERVED
         else:
             lbl = OutcomeLabel.SOUND
@@ -1015,7 +961,8 @@ def run_live_probes_pipeline(
             pipeline_exec_id=execution_id,
             capability_id="live_probes",
             outcome_label=lbl,
-            effective=(lbl is OutcomeLabel.SOUND),
+            effective=can_credit and verified_count > 0,
+            provenance={"verified_count": verified_count},
         )
     )
 
@@ -1029,15 +976,18 @@ def run_live_probes_pipeline(
             verify_downstream_onboarding_defaults,
         )
 
-        if spec.get("ops_dir"):
-            dogfood_ops_dir = Path(spec["ops_dir"]).expanduser().resolve()
+        if spec.get("ops_dir") and can_credit:
+            dogfood_ops_dir = _work_dir(resolved_root, spec["ops_dir"])
             dogfood_ops_dir.mkdir(parents=True, exist_ok=True)
         else:
             tmp_ctx = tempfile.TemporaryDirectory(prefix="fractalpus-dogfood-")
             dogfood_ops_dir = Path(tmp_ctx.name)
 
-        live_mode = bool(spec.get("live_mode", False))
-        if bool(spec.get("lightweight", False)):
+        live_mode = can_credit and verified_count > 0 and spec.get("live_mode") is True
+        if not can_credit or probe_ids == []:
+            self_host_dogfood_result = {"ok": True, "mode": "skipped"}
+            lbl = OutcomeLabel.UNOBSERVED
+        elif bool(spec.get("lightweight", False)):
             seeded = seed_causal_graveyard(dogfood_ops_dir)
             recalled = query_graveyard_for_brief(
                 globs=list(spec.get("globs") or ["fractalpus/**"]),
@@ -1092,7 +1042,11 @@ def run_live_probes_pipeline(
             pipeline_exec_id=execution_id,
             capability_id="self_host_dogfood",
             outcome_label=lbl,
-            effective=(lbl is OutcomeLabel.SOUND),
+            effective=can_credit and verified_count > 0 and self_host_dogfood_result.get("ok") is True,
+            provenance={
+                "mode": self_host_dogfood_result.get("mode"),
+                "verified_count": verified_count,
+            },
         )
     )
 

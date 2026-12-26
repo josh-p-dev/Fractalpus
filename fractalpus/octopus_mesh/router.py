@@ -27,9 +27,11 @@ from fractalpus.octopus_mesh.eval_release_pipeline import (
 from fractalpus.octopus_mesh.ledger import (
     emit_organ_receipt,
     summarize_mesh_ledger,
+    work_allowed,
 )
 from fractalpus.octopus_mesh.neural_routing import (
     decide_quorum,
+    has_routing_input,
     route_task_neural,
 )
 from fractalpus.octopus_mesh.wire_mesh import (
@@ -160,14 +162,20 @@ def route_task(
     t0 = time.perf_counter()
     resolved_root = _resolve_root(repo_root)
     task = dict(task_spec)
+    eligible = has_routing_input(task) and work_allowed(resolved_root or Path.cwd(), task)
     result = dict(route_task_neural(task, repo_root=resolved_root))
 
     organs_invoked: list[str] = list(result.get("organs_invoked") or [])
     ledger_events: list[dict[str, Any]] = list(result.get("ledger_events") or [])
     ok = bool(result.get("ok", False))
+    topology_receipt = next(
+        (receipt.get("effective_event_id") for receipt in ledger_events
+         if receipt.get("capability_id") == "topology_ledger"),
+        None,
+    )
 
     wire_propagation: dict[str, Any] | None = None
-    if task.get("propagate_wire"):
+    if eligible and ok and task.get("propagate_wire"):
         wire_spec = _build_wire_propagation_spec(task, result)
         wire_propagation = dispatch_wire_frame(wire_spec, repo_root=resolved_root)
         ok = ok and bool(wire_propagation.get("ok", False))
@@ -190,7 +198,8 @@ def route_task(
             resolved_root,
             capability_id="octopus_mesh.router",
             execution_id=router_exec_id,
-            effective=ok,
+            effective=eligible and ok and bool(topology_receipt),
+            evidence={"topology_event_id": topology_receipt},
             outcome_label=outcome_label,
             latency_ms=latency_ms,
             detail={
@@ -272,7 +281,7 @@ def release_intelligence(
 
 
 def live_probes(
-    probe_spec: dict[str, Any] | None = None,
+    probe_spec: dict[str, Any] | list[str] | None = None,
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run bounded ``live_probes`` and ``self_host_dogfood`` checks with ledger receipts."""
@@ -401,7 +410,7 @@ class OctopusMeshRouter:
 
     def live_probes(
         self,
-        probe_spec: dict[str, Any] | None = None,
+        probe_spec: dict[str, Any] | list[str] | None = None,
         repo_root: str | Path | None = None,
     ) -> dict[str, Any]:
         return live_probes(probe_spec, repo_root=self._effective_root(repo_root))

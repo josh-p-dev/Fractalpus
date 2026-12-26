@@ -1,0 +1,240 @@
+/// Zero-mock unit tests for `architect` VoI scout allocator.
+namespace architect
+
+priv fn voi_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn voi_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    voi_abs_f64(a - b) <= tol
+}
+
+priv fn default_cfg() -> VoiConfig {
+    VoiConfig {
+        budget_tokens: 0u64,
+        cost_per_1k_tokens: 0.05,
+        sensitivity: 0.85,
+        specificity: 0.85,
+        neighbor_coupling: 0.3,
+    }
+}
+
+test "shannon entropy exact values, boundaries, and symmetry" {
+    assert voi_approx_eq(voi_shannon_entropy(0.5), 1.0, 0.000001)
+    assert voi_approx_eq(voi_shannon_entropy(0.0), 0.0, 0.0000001)
+    assert voi_approx_eq(voi_shannon_entropy(1.0), 0.0, 0.0000001)
+    assert voi_approx_eq(voi_shannon_entropy(-0.2), 0.0, 0.0000001)
+    assert voi_approx_eq(voi_shannon_entropy(1.2), 0.0, 0.0000001)
+    let h_lo: f64 = voi_shannon_entropy(0.25)
+    let h_hi: f64 = voi_shannon_entropy(0.75)
+    assert voi_approx_eq(h_lo, 0.8112781244591328, 0.000001)
+    assert voi_approx_eq(h_lo, h_hi, 0.000001)
+}
+
+test "eig and evsi match python allocator analytical parity" {
+    assert voi_approx_eq(voi_expected_information_gain(0.5, 0.85, 0.85), 0.3901596952835995, 0.000001)
+    assert voi_approx_eq(voi_expected_information_gain(0.3, 0.9, 0.8), 0.330452124259886, 0.000001)
+    assert voi_approx_eq(voi_expected_information_gain(0.0, 0.85, 0.85), 0.0, 0.0000001)
+    assert voi_approx_eq(voi_expected_information_gain(1.0, 0.85, 0.85), 0.0, 0.0000001)
+
+    assert voi_approx_eq(voi_evsi(0.5, 2.0, 0.85, 0.85), 0.7, 0.000001)
+    assert voi_approx_eq(voi_evsi(0.3, 5.0, 0.9, 0.8), 0.65, 0.000001)
+    assert voi_approx_eq(voi_evsi(0.5, 0.0, 0.85, 0.85), 0.0, 0.0000001)
+    assert voi_approx_eq(voi_evsi(1.0, 10.0, 0.85, 0.85), 0.0, 0.0000001)
+}
+
+test "100-file synthetic corpus cuts tokens >= 90pct with 100pct recall" {
+    let targets: Vec<VoiTarget> = Vec.with_capacity<VoiTarget>(100u64)
+
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let id: str = "hot_${i}.blood"
+        targets.push(VoiTarget {
+            target_id: id.clone(),
+            path_or_topic: id,
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 4.0,
+            estimated_tokens: 1000u64,
+            observations: 0u64,
+            neighbors: [],
+        })
+        i = i + 1u64
+    }
+
+    let j: u64 = 0u64
+    while j < 95u64 {
+        let id: str = "boilerplate_${j}.blood"
+        targets.push(VoiTarget {
+            target_id: id.clone(),
+            path_or_topic: id,
+            alpha: 0.08,
+            beta: 1.92,
+            impact_weight: 0.5,
+            estimated_tokens: 1000u64,
+            observations: 0u64,
+            neighbors: [],
+        })
+        j = j + 1u64
+    }
+
+    let decision = voi_select_batch(targets, default_cfg())
+    assert decision.total_corpus_tokens == 100000u64
+    assert decision.selected.len() == 5u64
+    assert decision.skipped_count == 95u64
+    assert decision.selected_tokens == 5000u64
+    assert decision.token_reduction_pct >= 90.0
+    assert decision.stopped_reason == "marginal_voi_below_cost"
+
+    let recall_hits: u64 = 0u64
+    let k: u64 = 0u64
+    while k < decision.selected.len() {
+        if decision.selected.get_view(k) is .Some(rv) {
+            if rv.target_id.starts_with("hot_") {
+                recall_hits = recall_hits + 1u64
+            }
+        }
+        k = k + 1u64
+    }
+    assert recall_hits == 5u64
+}
+
+test "posterior update and correlated neighbor propagation both directions" {
+    let nbs: Vec<str> = ["nb_mod"]
+    let targets: Vec<VoiTarget> = [
+        VoiTarget {
+            target_id: "obs_mod",
+            path_or_topic: "obs_mod",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 2.0,
+            estimated_tokens: 500u64,
+            observations: 0u64,
+            neighbors: nbs,
+        },
+        VoiTarget {
+            target_id: "nb_mod",
+            path_or_topic: "nb_mod",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 2.0,
+            estimated_tokens: 500u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+        VoiTarget {
+            target_id: "iso_mod",
+            path_or_topic: "iso_mod",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 2.0,
+            estimated_tokens: 500u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+    ]
+
+    voi_update_posterior(mut targets, "obs_mod", true, 0.35)
+    assert voi_approx_eq(targets[0].alpha, 2.0, 0.000001)
+    assert voi_approx_eq(targets[0].beta, 1.0, 0.000001)
+    assert targets[0].observations == 1u64
+    assert voi_approx_eq(targets[1].alpha, 1.35, 0.000001)
+    assert voi_approx_eq(targets[1].beta, 1.0, 0.000001)
+    assert voi_approx_eq(targets[2].alpha, 1.0, 0.000001)
+    assert voi_approx_eq(targets[2].beta, 1.0, 0.000001)
+
+    voi_update_posterior(mut targets, "obs_mod", false, 0.4)
+    assert voi_approx_eq(targets[0].alpha, 2.0, 0.000001)
+    assert voi_approx_eq(targets[0].beta, 2.0, 0.000001)
+    assert targets[0].observations == 2u64
+    assert voi_approx_eq(targets[1].alpha, 1.35, 0.000001)
+    assert voi_approx_eq(targets[1].beta, 1.4, 0.000001)
+    assert voi_approx_eq(targets[2].alpha, 1.0, 0.000001)
+    assert voi_approx_eq(targets[2].beta, 1.0, 0.000001)
+}
+
+test "stopping criterion respects budget and empty corpus" {
+    let empty: Vec<VoiTarget> = []
+    let d_empty = voi_select_batch(empty, default_cfg())
+    assert d_empty.stopped_reason == "empty_corpus"
+    assert d_empty.selected.len() == 0u64
+
+    let targets: Vec<VoiTarget> = [
+        VoiTarget {
+            target_id: "a",
+            path_or_topic: "a",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 5.0,
+            estimated_tokens: 1000u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+        VoiTarget {
+            target_id: "b",
+            path_or_topic: "b",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 4.0,
+            estimated_tokens: 1000u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+        VoiTarget {
+            target_id: "c",
+            path_or_topic: "c",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 3.0,
+            estimated_tokens: 1000u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+    ]
+
+    let cfg_budget = VoiConfig {
+        budget_tokens: 2000u64,
+        cost_per_1k_tokens: 0.01,
+        sensitivity: 0.85,
+        specificity: 0.85,
+        neighbor_coupling: 0.3,
+    }
+    let d_budget = voi_select_batch(targets, cfg_budget)
+    assert d_budget.selected.len() == 2u64
+    assert d_budget.selected_tokens == 2000u64
+    assert d_budget.stopped_reason == "budget_exhausted"
+    assert d_budget.selected[0].target_id == "a"
+    assert d_budget.selected[1].target_id == "b"
+}
+
+test "decision json emits valid json with all required keys" {
+    let targets: Vec<VoiTarget> = [
+        VoiTarget {
+            target_id: "core/router.blood",
+            path_or_topic: "core/router.blood",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 3.5,
+            estimated_tokens: 800u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+    ]
+    let d = voi_select_batch(targets, default_cfg())
+    let raw: str = voi_decision_to_json(d)
+    assert raw.contains("\"schema_version\"")
+    assert raw.contains("\"selected\"")
+    assert raw.contains("\"skipped_count\"")
+    assert raw.contains("\"selected_tokens\"")
+    assert raw.contains("\"total_corpus_tokens\"")
+    assert raw.contains("\"token_reduction_pct\"")
+    assert raw.contains("\"total_expected_evsi\"")
+    assert raw.contains("\"stopped_reason\"")
+
+    let parsed: VoiAllocationDecision = std.json.decode<VoiAllocationDecision>(raw)?
+    assert parsed.schema_version == "voi.v1"
+    assert parsed.selected.len() == 1u64
+    assert parsed.selected_tokens == 800u64
+    assert parsed.total_corpus_tokens == 800u64
+    assert parsed.stopped_reason == "all_targets_selected"
+}

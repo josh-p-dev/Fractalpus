@@ -18,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 ORACLE_RSI_DIR = REPO_ROOT / "fractalpus-native" / "oracle_rsi"
+BLOOD_CALLS: list[dict[str, Any]] = []
 DEFAULT_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
 
 BRIDGE_MAIN_BLOOD = """\
@@ -31,7 +32,7 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_bridge(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run_bridge(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     if args.len() < 2u64 {
         std.sys.Stdio.eprintln("usage: bridge <sha256|canon|verify> <in_file>")
         return 2u8
@@ -58,6 +59,8 @@ priv fn run_bridge(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         let out = try {
             canonical_json(content)?
         } catch {
+            std.sys.IoError { .. } => return 3u8,
+            NotFound { .. } => return 3u8,
             std.json.Bad { .. } => {
                 std.sys.Stdio.eprintln("json_bad")
                 return 3u8
@@ -74,7 +77,7 @@ priv fn run_bridge(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     2u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let args = std.os.args()
     run_bridge(args)
 }
@@ -97,7 +100,9 @@ def _discover_blood_bin() -> Path | None:
     return None
 
 
-def _copy_oracle_rsi_package(dest_dir: Path, blood_bin: Path, *, exclude_main: bool = False) -> None:
+def _copy_oracle_rsi_package(
+    dest_dir: Path, blood_bin: Path, tmp_db: Path, *, exclude_main: bool = False
+) -> None:
     dest_dir.mkdir(parents=True, exist_ok=True)
     for blood_file in sorted(ORACLE_RSI_DIR.glob("*.blood")):
         if exclude_main and blood_file.name == "main.blood":
@@ -110,13 +115,20 @@ def _copy_oracle_rsi_package(dest_dir: Path, blood_bin: Path, *, exclude_main: b
     if lock_src.is_file():
         shutil.copy2(lock_src, dest_dir / "package.lock")
     else:
-        res = subprocess.run(
-            [str(blood_bin), "pkg", "lock", "--offline"],
-            cwd=str(dest_dir),
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        # Blood 0.0.23 rejects --db for storeless pkg commands. Keep the same
+        # isolated BLOOD_DB on that retry and propagate all other lock failures.
+        for flags in (["--db", str(tmp_db)], []):
+            res = subprocess.run(
+                [str(blood_bin), *flags, "pkg", "lock", "--offline"],
+                env={**os.environ, "BLOOD_DB": str(tmp_db)},
+                cwd=str(dest_dir),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            BLOOD_CALLS.append({"cmd": res.args, "returncode": res.returncode})
+            if res.returncode != 2 or "because it does not open a store" not in res.stderr:
+                break
         if res.returncode != 0:
             pytest.fail(
                 f"blood pkg lock --offline failed (rc={res.returncode}):\n"
@@ -216,7 +228,7 @@ def _make_valid_capsule_dict() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def test_package_blood_declares_verify_and_caps_without_random() -> None:
+def test_package_blood_declares_verify_and_random_capability() -> None:
     pkg_path = ORACLE_RSI_DIR / "package.blood"
     assert pkg_path.is_file(), f"Missing {pkg_path}"
     text = pkg_path.read_text(encoding="utf-8")
@@ -245,6 +257,7 @@ def test_secure_map_used_in_sha256_capsule() -> None:
     path = ORACLE_RSI_DIR / "sha256_capsule.blood"
     assert path.is_file(), f"Missing {path}"
     content = path.read_text(encoding="utf-8")
+    assert "Random.Fixed" not in content
     assert "std.SecureMap" in content, "sha256_capsule.blood must use std.SecureMap"
 
 
@@ -271,7 +284,7 @@ def test_oracle_rsi_blood_check_lint_and_tests(tmp_path: Path) -> None:
 
     pkg_dir = tmp_path / "oracle_rsi"
     tmp_db = tmp_path / "blood_cache.db"
-    _copy_oracle_rsi_package(pkg_dir, blood_bin, exclude_main=True)
+    _copy_oracle_rsi_package(pkg_dir, blood_bin, tmp_db, exclude_main=True)
 
     try:
         check_res = subprocess.run(
@@ -366,7 +379,7 @@ def oracle_rsi_bridge_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     cache_db = build_root / "blood_cache.db"
     out_bin = build_root / ("oracle_rsi_bridge.exe" if sys.platform == "win32" else "oracle_rsi_bridge")
 
-    _copy_oracle_rsi_package(pkg_dir, blood_bin, exclude_main=True)
+    _copy_oracle_rsi_package(pkg_dir, blood_bin, cache_db, exclude_main=True)
     pkg_path = pkg_dir / "package.blood"
     pkg_text = pkg_path.read_text(encoding="utf-8")
     if "entry:" not in pkg_text:
@@ -479,7 +492,7 @@ def test_parity_verify_capsule_accept_sig_mutation_and_tamper_reject(
     assert res_raw["ok"] is True
     assert res_raw["status"] == "ACCEPTED"
     assert res_raw["capsule_digest_valid"] is True
-    assert res_raw["merkle_valid"] is True
+    assert res_raw["merkle_valid"] is False
     assert res_raw["computed_capsule_id"] == cap["capsule_id"]
     assert res_raw["expected_capsule_id"] == cap["capsule_id"]
     assert res_raw["reject_reason"] == ""
@@ -579,6 +592,18 @@ def test_parity_verify_rfc6962_merkle_tree_all_leaves_payload_and_tamper(
     assert receipt_payload["ok"] is True, f"leaf_payload failed: {receipt_payload}"
     assert receipt_payload["capsule_digest_valid"] is True
     assert receipt_payload["merkle_valid"] is True
+
+    # Retain a genuine hash and path, then change one byte of the claimed leaf.
+    mixed = json.loads(json.dumps(wrapper_payload))
+    mixed["merkle_proof"]["leaf_hash"] = target_proof.leaf_hash
+    mixed["merkle_proof"]["leaf_payload"]["payload"]["kind"] = "attestatioN"
+    rejected = json.loads(
+        _run_bridge(oracle_rsi_bridge_binary, "verify", json.dumps(mixed), tmp_path, "mixed_leaf")
+    )
+    assert rejected["ok"] is False
+    assert rejected["capsule_digest_valid"] is True
+    assert rejected["merkle_valid"] is False
+    assert rejected["reject_reason"] == "ambiguous_merkle_leaf"
 
     # 1-byte tampered sibling -> REJECTED (capsule_digest_valid == True, merkle_valid == False)
     bad_siblings = [[side, h] for side, h in target_proof.siblings]

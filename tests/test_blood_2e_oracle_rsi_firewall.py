@@ -36,7 +36,12 @@ from fractalpus.arena_v2.eval_firewall import (
     _detect_mock_tautology,
     _detect_test_skipper,
 )
-from fractalpus.rsi.immutable_rails import IMMUTABLE_RAIL_EXIT_CODE
+from fractalpus.rsi.immutable_rails import (
+    IMMUTABLE_EXACT_FILES,
+    IMMUTABLE_RAIL_EXIT_CODE,
+    ImmutableRailViolation,
+    check_diff_immutable,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _NATIVE_PKG_DIR = _REPO_ROOT / "fractalpus-native" / "oracle_rsi"
@@ -1096,6 +1101,53 @@ def test_python_oracle_firewall_helpers_and_evaluate(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 4. Live Blood vs Python differential parity
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("target", "headers"),
+    [
+        *((path, "") for path in IMMUTABLE_EXACT_FILES),
+        (r".\HOOKS\.\FRACTAL_TOPOLOGY_GUARD.PY", ""),
+        ("hooks//pre_tool_use_dispatcher.py#handler", ""),
+        (".github/workflows/new.yaml", ""),
+        ("src/secrets.py", ""),
+        (".env.local", ""),
+        ("src/tokens/rotate.py", ""),
+        ("src/auth.py", ""),
+        ("my_credentials.txt", ""),
+        ("src/safety_rails/test.py", ""),
+        ("src/custom_safety_rails.json", ""),
+        ("../src/main.py", ""),
+        ("src/main.py", "diff --git a/hooks/guard_universal_safety.py b/src/main.py\n"),
+        ("src/main.py", '--- "\n'),
+        ("src/main.py", r'--- "a/\150ooks/guard_universal_safety.py"' + "\n"),
+        ("src/main.py", "+++ b\\hooks\\fractal_topology_guard.py\t2026-10-10\n"),
+        ("src/main.py", "rename to fractalpus/rsi/loop.py\n"),
+        ("src/main.py", "copy from AGENTS.md\n"),
+    ],
+)
+def test_immutable_rail_paths(
+    blood_oracle_driver_exe: Path, target: str, headers: str
+) -> None:
+    """A neutral edit must be blocked by the path alone, including hidden header targets."""
+    diff = headers + "@@ -1 +1 @@\n+pass\n"
+    with pytest.raises(ImmutableRailViolation) as caught:
+        check_diff_immutable(target, diff)
+    assert caught.value.violation_code == "NC-RAIL-01"
+    payload = json.dumps({"target_path": target, "diff_text": diff})
+    out = _run_blood_driver(blood_oracle_driver_exe, payload)
+    assert out["verdict"] == "BLOCK"
+    assert out["exit_code"] == caught.value.exit_code == 3
+    assert "immutable_rail_tampering" in {f["rule_id"] for f in out["findings"]}
+
+
+def test_immutable_rail_path_boundaries(blood_oracle_driver_exe: Path) -> None:
+    target = "hooks/guard_universal_safety.py.example"
+    diff = "--- /dev/null\n+++ b/docs/AGENTS.md\n@@ -0,0 +1 @@\n+pass\n"
+    check_diff_immutable(target, diff)
+    payload = json.dumps({"target_path": target, "diff_text": diff})
+    out = _run_blood_driver(blood_oracle_driver_exe, payload)
+    assert (out["verdict"], out["exit_code"]) == ("ALLOW", 0)
 
 
 def test_blood_2e_oracle_rsi_firewall_parity(

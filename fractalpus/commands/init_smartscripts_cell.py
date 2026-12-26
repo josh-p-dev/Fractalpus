@@ -18,6 +18,7 @@ from fractalpus.commands.cli_cells._shared import (
 )
 
 _NO_SMARTSCRIPTS_HELP = "Skip Default-ON universal + stack SmartScript seeding."
+_DAY0_BUDGET_SECONDS = 3.0
 
 
 def _format_stacks(summary: dict[str, Any]) -> str:
@@ -115,6 +116,20 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
                 f"[SmartScripts] seeded {total} universal+stack script(s) "
                 f"(universal={univ_len}, stacks={stacks_str})"
             )
+        try:
+            from fractalpus.octopus_bootstrap import awaken_repo_day0
+
+            day0_result = awaken_repo_day0(repo_dir, budget_seconds=_DAY0_BUDGET_SECONDS)
+        except Exception as exc:
+            print(f"[WARN] Day-0 awakening skipped: {exc}", file=sys.stderr)
+        else:
+            stacks = ", ".join(
+                str(s.get("stack_id", "")) for s in day0_result.detected_stacks if s.get("stack_id")
+            ) or "none"
+            print(
+                f"[Day-0] awakened in {day0_result.elapsed_seconds:.2f}s "
+                f"(stacks={stacks}, report={day0_result.awakening_report_path})"
+            )
     return int(rc)
 
 
@@ -123,7 +138,7 @@ def cmd_upgrade_with_smartscripts(
     *,
     base_handler: Callable[[argparse.Namespace], int] | None = None,
 ) -> int:
-    """Run ``fractalpus upgrade`` and seed Default-ON SmartScripts unless skipped."""
+    """Run ``fractalpus upgrade``, seed Default-ON SmartScripts, then run Day-0 awakening."""
     handler = base_handler or upgrade_cmd.cmd_upgrade
     if (
         getattr(args, "dry_run", False)
@@ -134,7 +149,7 @@ def cmd_upgrade_with_smartscripts(
 
     if getattr(args, "json", False):
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), upgrade_cmd.defer_day0_awakening():
             rc = int(handler(args))
         raw_out = buf.getvalue()
         if rc != 0:
@@ -151,10 +166,12 @@ def cmd_upgrade_with_smartscripts(
 
         seed_summary = _seed_repos_for_upgrade(args, payload=payload)
         payload["smartscripts_seed"] = seed_summary
+        payload["day0_awakening"] = upgrade_cmd._run_day0_awakening(args=args, payload=payload)
         print(json.dumps(payload, indent=2))
         return rc
 
-    rc = int(handler(args))
+    with upgrade_cmd.defer_day0_awakening():
+        rc = int(handler(args))
     if rc == 0:
         seed_summary = _seed_repos_for_upgrade(args, payload=None)
         if getattr(args, "all_repos", False):
@@ -171,6 +188,8 @@ def cmd_upgrade_with_smartscripts(
         else:
             warning = seed_summary.get("warning") or "seeding failed"
             print(f"  smartscripts  : [warn] {warning}")
+        day0_info = upgrade_cmd._run_day0_awakening(args=args, payload=None)
+        print(upgrade_cmd._format_day0_line(day0_info))
     return rc
 
 

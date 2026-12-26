@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.4] - 2026-12-25
+
+Patch release **Fractalpus v3.9.4** (append-only immutable SemVer release landing 4 merged PRs since `v3.9.3`: `octopus_bootstrap` Day-0 awakening wiring, `Octopus-4` neural routing & `!FWP3` wire/arena mesh, `R49-3` autonomic quality/proof/immune reflexes, and Blood 2E `oracle_rsi` P0 fixes).
+
+### Added, Changed & Fixed
+- **Day-0 Awakening Wiring (`#2480`):** Wired `octopus_bootstrap` Day-0 awakening into `init` & `upgrade` (+ `defer_day0_awakening()` `ContextVar` ordering fix; `organ_activation_audit` `10/10`, `50/50` subpackages wired).
+- **`Octopus-4` Neural Routing, Wire & Arena Mesh (`#2409` / `#2470`):** Added `fractalpus/octopus_mesh/` (`neural_routing`, `!FWP3` `wire_mesh`, `router`, `eval_release_pipeline`, `ledger`), Living MCP `octopus_mesh_tools`, and `jev_triage_reflex`/`live_probes` wiring.
+- **Autonomic Quality, Proof-Carrying & Immune Reflexes (`#2408` / `#2460`):** Added `fractalpus/octopus_reflexes/` (`fast_reflex`, `proof_reflex`, `immune_reflex`, `runner`, `ledger`, `paths`), Living MCP `octopus_quality_tools`, `hooks/guards/octopus_quality_reflex_guard.py`, and `oss_shield`/`anti_theater_guard` hardening.
+- **Blood 2E `oracle_rsi` P0 Fixes (`#2381` / `#2472`):** Cured Pass-1 Astra P0 rail, `Random.Live`, e-value-mean, and Merkle capsule defects across `fractalpus-native/oracle_rsi/`.
+
+## [3.9.3] - 2026-12-25
+
+Patch release **Fractalpus v3.9.3** (append-only immutable SemVer release landing 10 merged PRs since `v3.9.2`: Blood native crates & auto-compiler, Octopus Self-Tooling runtime, dynamic sharded CoS pool, Day-0 awakening, SmartScript primitive cells, and `<90s` release/codex polish).
+
+### Added, Changed & Fixed
+- **Native Blood Crates & Dynamic Auto-Compiler (`#2458`, `#2459`, `#2462`, `#2464`):** Native Blood `oracle_rsi` (`NativeParetoOracle`, `EvalFirewall`, `ProofCarryingCapsule` & `pkg/verify`, `#2381` / `#2458`), native Blood `octopus_brain` crate with compile-time effect fencing (`#2411` / `#2459`), native Blood `wire_mesh` crate (`!FWP3` codec, quorum, Rev-48 router, `<0.5ms` `capability_ledger`, `#2413` / `#2462`), and dynamic native Blood auto-compiler & live dogfood bench runner (`#2449` / `#2464`).
+- **Autonomous Runtime & Day-0 Awakening (`#2451`, `#2453`):** Downstream Day-0 Zero-Friction Awakening (`Stop`/`SessionEnd` hook, `plugin.json` Living MCP & day0 bootstrap, `#2410` / `#2451`) and Octopus Self-Tooling & Evolutionary Brain Runtime (6 organs + shadow promote gate + Living MCP tools, `#2453`).
+- **SmartScripts, Sharded CoS Pool & Release Polish (`#2447`, `#2450`, `#2452`, `#2465`):** Default-ON stack-aware SmartScript packs, live capability ledger & `fleet_ops` CLI parity (`#2353` / `#2447`), dynamic sharded CoS pool (`fractalpus ship-sharded`), atomic PR leases, heartbeat grace & Windows breakaway (`#2358` / `#2450`), shattered `_primitives.py` into `primitive_cells` with `<2ms` `PreToolUse` anti-adhoc interceptor (`#2355` / `#2452`), and `<90s` `release.yml` `cul_bin` reuse, `codex 0.180` compat & `fractalpus astra-pool` (`#2448` / `#2465`).
+
 ## [3.9.2] - 2026-12-26
 
 Patch release **Fractalpus v3.9.2** (append-only immutable SemVer release landing 17 merged PRs since `v3.9.1`: Blood Wave 1, Frontier Mega-Tracks M1–M6, first 3 Blood Wave 2 native crates, and Rev-47 Living MCP/Memory heavy-lifting).

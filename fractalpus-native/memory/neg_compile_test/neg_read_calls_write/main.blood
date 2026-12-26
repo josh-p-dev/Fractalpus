@@ -1,0 +1,26 @@
+namespace neg_read_calls_write
+
+pub service MemoryRead {
+    fn read(key: str) -> str
+}
+
+pub service MemoryWrite {
+    fn write_atomic(key: str, payload: str) -> bool
+}
+
+layer MemoryRead.Stub: MemoryRead {
+    fn read(key: str) -> str {
+        ""
+    }
+}
+
+fn read_only_calls_write() -> bool needs { MemoryRead } {
+    MemoryWrite.write_atomic("k", "v")
+}
+
+pub fn main() -> u8 {
+    provide { MemoryRead.Stub } {
+        let _ = read_only_calls_write()
+    }
+    0
+}

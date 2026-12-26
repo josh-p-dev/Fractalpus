@@ -119,7 +119,7 @@ Files stamped by `fractalpus init`:
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `84` top-level `fractalpus` CLI commands · `5` PCP levels × `9` core PCP roles · `18` bundled skills · `65` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `84` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `19` bundled skills · `66` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v3.9.1` from `CHANGELOG.md`):**
 >   - **Dogfood Self-Heal & Live Crucible Hardening (`PR #2291` / `#2283`, `2f569d5`):** Waiting-parent Heartbeat fix, mid-session urgent inbox drain, and live Crucible fixes.
 >   - **Flagship Docs Elegance & 0-Drift Parity (`PR #2304` / `#2286`, `#2287`, `#2288`, `697b725`):** Flagship `README.md`, refreshed `docs/AGENT-SETUP.md`, onboarding interview, architecture/roadmap docs…
@@ -345,18 +345,18 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 - **`L0`, `L1`, and `L2`** do NOT spawn native `/swarm` workers for product code edits; under strict mode, **L2 only** delegates downward to Top-Level Mode A **L3** (`level:L3`) through `fractalpus bus launch-one`.
 - **Only `L3`** spawns native `/swarm` atomic subagents (`l3-impl`, `l3-test`, `l3-docs`, and read-only `l3-verifier`/`l3-skeptic`) and records `l3_subagents_count >= 1` in `DONE.json`. **`L4+` is hard-blocked.**
 
-### DRY 5×9 (45-Pair) Native PCP Engine
+### DRY 5×10 (50-Pair) Native PCP Engine
 
-`scripts/pcp_engine.py` compiles **5 PCP levels** (`pcp/levels/*.md`) × **9 PCP roles** (`pcp/roles/*.md`) *(expanded from the historical 5×8 / 40-pair `v1.4.0` baseline)*:
+`scripts/pcp_engine.py` compiles **5 PCP levels** (`pcp/levels/*.md`) × **10 PCP roles** (`pcp/roles/*.md`) *(expanded from the historical 5×8 / 40-pair `v1.4.0` baseline)*:
 
 - **5 PCP Levels:** `l0`, `l1`, `l2`, `l3`, `worker`
-- **9 PCP Roles:** `architect`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`
+- **10 PCP Roles:** `architect`, `blood_worker`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`
 
-### 18 Bundled Skills (`skills/*/SKILL.md`)
+### 19 Bundled Skills (`skills/*/SKILL.md`)
 
 - **Core Orchestration & Tiers:** `init-org`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `pcp`, `shift-handoff`, `rsi-loop`
-- **Computer Use & Adversarial QA:** `cul`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`
+- **Computer Use, Native & Adversarial QA:** `cul`, `blood`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`
 
 ### RSI Ethos
 

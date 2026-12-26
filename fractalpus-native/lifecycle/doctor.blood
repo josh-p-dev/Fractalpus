@@ -183,48 +183,112 @@ priv fn doc_collect_strings_recursive(v: std.json.Value, mut out: Vec<str>) {
     }
 }
 
-priv fn doc_extract_banned_list(cfg: std.SecureMap<str, std.json.Value>, mut out: Vec<str>) {
+priv fn doc_default_child_only_banned_models() -> Vec<str> {
+    [
+        "carbon",
+        "neon-xhigh",
+    ]
+}
+
+priv fn doc_extract_banned_lists(
+    cfg: std.SecureMap<str, std.json.Value>,
+    mut universal_out: Vec<str>,
+    mut child_only_out: Vec<str>,
+    mut allow_out: Vec<str>,
+) {
     let v_opt = cfg.get_view_str("banned_models")
     let .Some(v) = v_opt else { return }
     if v.is_array() {
-        doc_collect_strings_recursive(v, mut out)
+        doc_collect_strings_recursive(v, mut universal_out)
         return
     }
     if v.is_object() {
         if v.get_view("universal_substrings") is .Some(u) {
-            doc_collect_strings_recursive(u, mut out)
+            doc_collect_strings_recursive(u, mut universal_out)
+        }
+        if v.get_view("child_only_substrings") is .Some(c) {
+            doc_collect_strings_recursive(c, mut child_only_out)
+        }
+        if v.get_view("allow_overrides") is .Some(a) {
+            doc_collect_strings_recursive(a, mut allow_out)
         }
     }
 }
 
+priv fn doc_vec_contains_lower(items: Vec<str>, target_low: str) -> bool {
+    let n = items.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if doc_ascii_lower(items[i].clone()) == target_low {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
 priv fn doc_check_models_in_map(
     cfg: std.SecureMap<str, std.json.Value>,
-    banned: Vec<str>,
+    universal_banned: Vec<str>,
+    child_only_banned: Vec<str>,
+    allow_overrides: Vec<str>,
     label: str,
     mut hits: Vec<str>,
 ) {
     let models_opt = cfg.get_view_str("models")
     let .Some(models_val) = models_opt else { return }
-    let model_strs: Vec<str> = []
-    doc_collect_strings_recursive(models_val, mut model_strs)
-    let mlen = model_strs.len()
-    let blen = banned.len()
-    loop (i: u64 = 0) {
-        if i >= mlen {
-            break
-        }
-        let mval = doc_ascii_lower(model_strs[i].clone())
-        loop (j: u64 = 0) {
-            if j >= blen {
-                break
+    match models_val {
+        .Object { keys, values } => {
+            let klen = keys.len()
+            let ulen = universal_banned.len()
+            let clen = child_only_banned.len()
+            loop (i: u64 = 0) {
+                if i >= klen {
+                    break
+                }
+                let tier_key = doc_ascii_lower(keys.get(i).trim())
+                let v = values.get(i)
+                if tier_key == "peer_sniper_effort"
+                    || tier_key == "peer_sniper_enabled"
+                    || tier_key == "aliases"
+                    || tier_key == "role_overrides"
+                    || tier_key.starts_with("allowed_")
+                {
+                    continue(i + 1)
+                }
+                if v.as_str_view() is .Some(sv) {
+                    let mval = doc_ascii_lower(sv.trim())
+                    if !mval.is_empty() && !doc_vec_contains_lower(allow_overrides, mval) {
+                        loop (j: u64 = 0) {
+                            if j >= ulen {
+                                break
+                            }
+                            let bsub = doc_ascii_lower(universal_banned[j].clone())
+                            if !bsub.is_empty() && mval.contains(bsub) {
+                                hits.push("$label:$tier_key=$mval($bsub)")
+                            }
+                            continue(j + 1)
+                        }
+                        if tier_key != "l0" {
+                            loop (j: u64 = 0) {
+                                if j >= clen {
+                                    break
+                                }
+                                let csub = doc_ascii_lower(child_only_banned[j].clone())
+                                if !csub.is_empty() && mval.contains(csub) {
+                                    hits.push("$label:$tier_key=$mval($csub)")
+                                }
+                                continue(j + 1)
+                            }
+                        }
+                    }
+                }
+                continue(i + 1)
             }
-            let bsub = doc_ascii_lower(banned[j].clone())
-            if !bsub.is_empty() && mval.contains(bsub) {
-                hits.push("$label:$mval($bsub)")
-            }
-            continue(j + 1)
         }
-        continue(i + 1)
+        _ => {}
     }
 }
 
@@ -255,15 +319,19 @@ priv fn doc_is_value_null(v: std.json.Value) -> bool {
 // --- Check 1: config_banned_models ---
 
 priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
-    let ops_cfg_path = std.path.join(std.path.join(repo_root, ".ops"), "fractalpus.json")
+    let ops_dir = std.path.join(repo_root, ".ops")
+    let ops_cfg_path = std.path.join(ops_dir, "fractalpus.json")
+    let local_cfg_path = std.path.join(ops_dir, "fractalpus.local.json")
     let root_cfg_path = std.path.join(repo_root, "fractalpus.config.json")
 
     let ops_raw = doc_read_text_opt(ops_cfg_path)
+    let local_raw = doc_read_text_opt(local_cfg_path)
     let root_raw = doc_read_text_opt(root_cfg_path)
 
-    let has_ops = match ops_raw { .Some(_) => true, .None => false }
-    let has_root = match root_raw { .Some(_) => true, .None => false }
-    if !has_ops && !has_root {
+    let has_ops = ops_raw.is_some()
+    let has_local = local_raw.is_some()
+    let has_root = root_raw.is_some()
+    if !has_ops && !has_local && !has_root {
         return doc_make_check(
             "config_banned_models",
             "warn",
@@ -272,15 +340,17 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
         )
     }
 
-    let banned: Vec<str> = doc_default_banned_models()
+    let universal_banned: Vec<str> = doc_default_banned_models()
+    let child_only_banned: Vec<str> = doc_default_child_only_banned_models()
+    let allow_overrides: Vec<str> = []
     let parsed_count: u64 = 0u64
     let hits: Vec<str> = []
 
     if root_raw is .Some(rtxt) {
         if doc_parse_json_map(rtxt) is .Some(rmap) {
             parsed_count = parsed_count + 1u64
-            doc_extract_banned_list(rmap, mut banned)
-            doc_check_models_in_map(rmap, banned, "fractalpus.config.json", mut hits)
+            doc_extract_banned_lists(rmap, mut universal_banned, mut child_only_banned, mut allow_overrides)
+            doc_check_models_in_map(rmap, universal_banned, child_only_banned, allow_overrides, "fractalpus.config.json", mut hits)
         } else {
             return doc_make_check(
                 "config_banned_models",
@@ -294,13 +364,28 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
     if ops_raw is .Some(otxt) {
         if doc_parse_json_map(otxt) is .Some(omap) {
             parsed_count = parsed_count + 1u64
-            doc_extract_banned_list(omap, mut banned)
-            doc_check_models_in_map(omap, banned, ".ops/fractalpus.json", mut hits)
+            doc_extract_banned_lists(omap, mut universal_banned, mut child_only_banned, mut allow_overrides)
+            doc_check_models_in_map(omap, universal_banned, child_only_banned, allow_overrides, ".ops/fractalpus.json", mut hits)
         } else {
             return doc_make_check(
                 "config_banned_models",
                 "fail",
                 "malformed .ops/fractalpus.json",
+                false,
+            )
+        }
+    }
+
+    if local_raw is .Some(ltxt) {
+        if doc_parse_json_map(ltxt) is .Some(lmap) {
+            parsed_count = parsed_count + 1u64
+            doc_extract_banned_lists(lmap, mut universal_banned, mut child_only_banned, mut allow_overrides)
+            doc_check_models_in_map(lmap, universal_banned, child_only_banned, allow_overrides, ".ops/fractalpus.local.json", mut hits)
+        } else {
+            return doc_make_check(
+                "config_banned_models",
+                "fail",
+                "malformed .ops/fractalpus.local.json",
                 false,
             )
         }
@@ -616,11 +701,27 @@ priv fn doc_check_mission_authority(repo_root: str) -> DoctorCheck needs { std.s
         }
     }
 
+    if superseded {
+        return doc_make_check(
+            "mission_authority",
+            "fail",
+            "mission is superseded (superseded_by is non-null)",
+            false,
+        )
+    }
+    if status == "initialized" {
+        return doc_make_check(
+            "mission_authority",
+            "warn",
+            "pending Day-0 mission (status='initialized'); set status='active' and scope_repo to activate",
+            false,
+        )
+    }
     if status != "active" {
         return doc_make_check(
             "mission_authority",
             "fail",
-            "mission status is '$status' (expected 'active')",
+            "mission status is '$status' (expected 'active' or 'initialized')",
             false,
         )
     }
@@ -629,14 +730,6 @@ priv fn doc_check_mission_authority(repo_root: str) -> DoctorCheck needs { std.s
             "mission_authority",
             "fail",
             "mission missing non-empty scope_repo",
-            false,
-        )
-    }
-    if superseded {
-        return doc_make_check(
-            "mission_authority",
-            "fail",
-            "mission is superseded (superseded_by is non-null)",
             false,
         )
     }

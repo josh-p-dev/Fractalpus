@@ -296,27 +296,41 @@ function Get-HookDecision {
     } catch {
         return $result
     }
-    if ($null -eq $obj) {
+    if ($null -eq $obj -or -not ($obj -is [pscustomobject])) {
         return $result
     }
     $result.ValidJson = $true
 
     $propNames = @($obj.PSObject.Properties | ForEach-Object { $_.Name })
-    $decision = $null
+    $decisions = New-Object 'System.Collections.Generic.List[string]'
     if ($propNames -contains 'decision' -and $null -ne $obj.decision) {
-        $decision = [string]$obj.decision
-    } elseif ($propNames -contains 'permissionDecision' -and $null -ne $obj.permissionDecision) {
-        $decision = [string]$obj.permissionDecision
-    } elseif ($propNames -contains 'hookSpecificOutput' -and $null -ne $obj.hookSpecificOutput) {
+        if (-not ($obj.decision -is [string])) { return $result }
+        $decisions.Add($obj.decision.Trim().ToLowerInvariant())
+    }
+    if ($propNames -contains 'permissionDecision' -and $null -ne $obj.permissionDecision) {
+        if (-not ($obj.permissionDecision -is [string])) { return $result }
+        $decisions.Add($obj.permissionDecision.Trim().ToLowerInvariant())
+    }
+    if ($propNames -contains 'hookSpecificOutput' -and ($obj.hookSpecificOutput -is [pscustomobject])) {
         $nestedProps = @($obj.hookSpecificOutput.PSObject.Properties | ForEach-Object { $_.Name })
         if ($nestedProps -contains 'permissionDecision' -and $null -ne $obj.hookSpecificOutput.permissionDecision) {
-            $decision = [string]$obj.hookSpecificOutput.permissionDecision
+            if (-not ($obj.hookSpecificOutput.permissionDecision -is [string])) { return $result }
+            $decisions.Add($obj.hookSpecificOutput.permissionDecision.Trim().ToLowerInvariant())
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($decision)) {
+    if ($decisions.Count -gt 0) {
+        $first = $decisions[0]
+        if ([string]::IsNullOrWhiteSpace($first)) {
+            return $result
+        }
+        foreach ($d in $decisions) {
+            if ($d -ne $first) {
+                return $result
+            }
+        }
         $result.HasDecision = $true
-        $result.Decision = $decision.Trim().ToLowerInvariant()
+        $result.Decision = $first
         if ($result.Decision -eq 'deny' -or $result.Decision -eq 'block') {
             $result.IsDeny = $true
         }
@@ -340,7 +354,7 @@ function Invoke-SafetyCanary {
 function Test-PreActivationCanary {
     param([Parameter(Mandatory = $true)][string]$StagedBinary)
 
-    # Layer 1: self-test --json must exit 0 and emit JSON with ok=true.
+    # Layer 1: self-test --json must exit 0 and emit a JSON object with top-level boolean ok=true.
     $selfTest = Invoke-ProcessCaptured -FilePath $StagedBinary -Arguments @('self-test', '--json')
     if ($selfTest.ExitCode -ne 0) {
         throw ("Pre-activation canary failed: 'self-test --json' exited with code {0}. StdErr: {1}" -f $selfTest.ExitCode, $selfTest.StdErr.Trim())
@@ -351,8 +365,9 @@ function Test-PreActivationCanary {
     } catch {
         throw ("Pre-activation canary failed: 'self-test --json' did not emit valid JSON. StdOut: {0}" -f $selfTest.StdOut.Trim())
     }
-    if ($null -eq $selfTestObj -or $selfTestObj.ok -ne $true) {
-        throw ("Pre-activation canary failed: 'self-test --json' did not report ok=true. StdOut: {0}" -f $selfTest.StdOut.Trim())
+    $hasTopOk = ($null -ne $selfTestObj) -and ($selfTestObj -is [pscustomobject]) -and (@($selfTestObj.PSObject.Properties | ForEach-Object { $_.Name }) -contains 'ok')
+    if (-not $hasTopOk -or -not ($selfTestObj.ok -is [bool]) -or $selfTestObj.ok -ne $true) {
+        throw ("Pre-activation canary failed: 'self-test --json' did not report top-level boolean ok=true. StdOut: {0}" -f $selfTest.StdOut.Trim())
     }
 
     # Layer 2: Benign payload must exit 0 and emit an explicit structured allow decision.
@@ -707,7 +722,7 @@ function Restore-FromSnapshot {
                     $rollbackErrors.Add("Failed to restore plugin directory '$TargetPluginDir': $($_.Exception.Message)")
                 }
             }
-        } elseif (Test-Path -LiteralPath $TargetPluginDir) {
+        } elseif (Test-Path -LiteralPath $TargetPluginDir -PathType Container) {
             try {
                 Remove-Item -LiteralPath $TargetPluginDir -Recurse -Force
             } catch {
@@ -847,10 +862,16 @@ if ($DryRun) {
 $installRootExisted = Test-Path -LiteralPath $installRoot
 $stagingRoot = Join-Path $installRoot '.staging'
 $stagingDir = Join-Path $stagingRoot ("$PID-" + [guid]::NewGuid().ToString('N'))
-$lockPath = Join-Path $installRoot '.install.lock'
+$lockPath = Join-Path $resolvedInstallDir '.fractalpus-install.lock'
 $installLock = $null
 
 try {
+    if (Test-Path -LiteralPath $resolvedInstallDir -PathType Leaf) {
+        throw ("Refusing to install: destination bin path exists and is a regular file: '{0}'." -f $resolvedInstallDir)
+    }
+    if (($null -ne $pluginAsset) -and (Test-Path -LiteralPath $resolvedPluginDir -PathType Leaf)) {
+        throw ("Refusing to sync plugin assets: destination exists and is a regular file: '{0}'." -f $resolvedPluginDir)
+    }
     [void](New-Item -ItemType Directory -Path $stagingDir -Force)
 
     # Download and SHA-256 verify binary asset.
@@ -877,7 +898,10 @@ try {
         $pluginSourceRoot = Find-PluginSourceRoot -ExtractedDir $extractDir
     }
 
-    # Acquire exclusive installation lock through snapshot, swap, verification, and rollback.
+    # Acquire shared exclusive installation lock (same path as native upgrade.blood) through snapshot, swap, verification, and rollback.
+    if (-not (Test-Path -LiteralPath $resolvedInstallDir)) {
+        [void](New-Item -ItemType Directory -Path $resolvedInstallDir -Force)
+    }
     try {
         $installLock = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
     } catch {
@@ -926,6 +950,9 @@ try {
         $aliasSwapped = $true
 
         if ($null -ne $pluginSourceRoot) {
+            if (Test-Path -LiteralPath $resolvedPluginDir -PathType Leaf) {
+                throw ("Refusing to sync plugin assets: destination exists and is a regular file: '{0}'." -f $resolvedPluginDir)
+            }
             $pluginSwapped = $true
             Sync-PluginAssets -SourceRoot $pluginSourceRoot -TargetPluginDir $resolvedPluginDir
         }

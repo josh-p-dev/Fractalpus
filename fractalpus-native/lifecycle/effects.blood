@@ -287,6 +287,28 @@ pub fn detect_os_name() -> str {
     }
 }
 
+/// Returns `"windows"`, `"macos"`, or `"linux"` using `uname -s` on POSIX so macOS selects `shasum`.
+pub fn detect_os_name_live() -> str needs { std.sys.Process } {
+    match std.path.host_flavor() {
+        .Windows => "windows",
+        .Posix => {
+            let args_s: Vec<str> = ["-s"]
+            try {
+                let out_s = std.sys.Process.run(eff_make_cmd("uname", move args_s))?
+                let low = eff_to_lower_ascii(out_s.stdout.trim())
+                if low == "darwin" || low == "macos" {
+                    "macos"
+                } else {
+                    "linux"
+                }
+            } catch {
+                std.sys.Nonzero { .. } => "linux",
+                std.sys.IoError { .. } => "linux",
+            }
+        },
+    }
+}
+
 /// Validates and maps `(os_name, arch)` strictly to one of the 3 canonical unversioned
 /// release assets. Rejects all unsupported OS/CPU combinations fail-closed.
 pub fn canonical_platform_target(os_name: str, arch: str) -> PlatformTarget fails { LifecycleError } {
@@ -462,26 +484,111 @@ pub enum HooksWiringStatus {
     Malformed,
 }
 
+priv fn eff_strip_wrapping_quotes(tok: str) -> str {
+    let n = tok.len()
+    if n >= 2u64 {
+        let first = tok.byte(0)
+        let last = tok.byte(n - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return tok[1..n - 1u64].clone()
+        }
+    }
+    tok.clone()
+}
+
+priv fn eff_path_basename_lower(raw_exe: str) -> str {
+    let clean = eff_strip_wrapping_quotes(raw_exe.trim())
+    let norm = normalize_slashes(clean)
+    let n = norm.len()
+    let last_slash: u64 = 0u64
+    let found = false
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if norm.byte(i) == '/' {
+            last_slash = i
+            found = true
+        }
+        continue(i + 1u64)
+    }
+    let base = if found && last_slash + 1u64 < n {
+        norm[last_slash + 1u64..].clone()
+    } else {
+        norm
+    }
+    eff_to_lower_ascii(base)
+}
+
+priv fn eff_split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && eff_is_ws_byte(s.byte(i)) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        let quote: u8 = 0u8
+        if s.byte(i) == '"' || s.byte(i) == '\'' {
+            quote = s.byte(i)
+            i = i + 1u64
+            while i < n && s.byte(i) != quote {
+                i = i + 1u64
+            }
+            if i < n {
+                i = i + 1u64
+            }
+        } else {
+            while i < n && !eff_is_ws_byte(s.byte(i)) {
+                i = i + 1u64
+            }
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
 priv fn eff_is_valid_hook_route(cmd: str) -> bool {
-    let low = eff_to_lower_ascii(cmd.trim())
-    if low.is_empty() {
+    let tokens = eff_split_ws_tokens(cmd.trim())
+    let n = tokens.len()
+    if n < 2u64 {
         return false
     }
-    eff_str_contains(low, "fractalpus hooks pre-tool-use")
-        || eff_str_contains(low, "fractalpus hooks post-tool-use")
-        || eff_str_contains(low, "fractalpus hooks pre-invocation")
-        || eff_str_contains(low, "fractalpus hooks safety")
-        || eff_str_contains(low, "fractalpus-native hooks pre-tool-use")
-        || eff_str_contains(low, "fractalpus-native hooks post-tool-use")
-        || eff_str_contains(low, "fractalpus-native hooks pre-invocation")
-        || eff_str_contains(low, "fractalpus-native hooks safety")
-        || eff_str_contains(low, "fractalpus hook-pre")
-        || eff_str_contains(low, "fractalpus hook-post")
-        || eff_str_contains(low, "fractalpus-native hook-pre")
-        || eff_str_contains(low, "fractalpus-native hook-post")
-        || eff_str_contains(low, "pre_tool_use_dispatcher")
-        || eff_str_contains(low, "post_tool_use_dispatcher")
-        || eff_str_contains(low, "pre_invocation_dispatcher")
+    let exe = eff_path_basename_lower(tokens[0].clone())
+    if exe == "fractalpus" || exe == "fractalpus.exe" || exe == "fractalpus-native" || exe == "fractalpus-native.exe" {
+        let sub = eff_to_lower_ascii(eff_strip_wrapping_quotes(tokens[1].clone()))
+        if sub == "hook-pre" || sub == "hook-post" || sub == "hook-pre-invocation" {
+            return true
+        }
+        if sub == "hooks" && n >= 3u64 {
+            let route = eff_to_lower_ascii(eff_strip_wrapping_quotes(tokens[2].clone()))
+            return route == "pre-tool-use"
+                || route == "post-tool-use"
+                || route == "pre-invocation"
+                || route == "safety"
+        }
+        return false
+    }
+    if exe == "python" || exe == "python3" || exe == "python.exe" || exe == "python3.exe" || exe == "py" || exe == "py.exe" {
+        loop (i: u64 = 1u64) {
+            if i >= n {
+                break
+            }
+            let arg = eff_path_basename_lower(tokens[i].clone())
+            if arg == "pre_tool_use_dispatcher.py"
+                || arg == "post_tool_use_dispatcher.py"
+                || arg == "pre_invocation_dispatcher.py"
+            {
+                return true
+            }
+            continue(i + 1u64)
+        }
+    }
+    false
 }
 
 priv fn eff_entry_is_disabled(v: std.json.Value) -> bool {
@@ -857,7 +964,7 @@ pub service AuditedCrypto {
 
 pub layer AuditedCrypto.Live: AuditedCrypto needs { std.sys.Process } {
     fn sha256_file(path: str) -> str fails { LifecycleError } {
-        let os_name: str = detect_os_name()
+        let os_name: str = detect_os_name_live()
         let cmd: std.sys.Command = if os_name == "windows" {
             let args: Vec<str> = Vec.with_capacity(3u64)
             args.push("-hashfile")

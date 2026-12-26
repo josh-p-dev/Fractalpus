@@ -781,3 +781,88 @@ test "vitals_rejects_disabled_hooks_and_reports_disk_probe_error" {
         }
     }
 }
+
+// ============================================================================
+// 14. Fresh init -> doctor passes (pending mission), strict passes once active
+// ============================================================================
+
+test "init_to_doctor_transition_and_child_model_override_guard" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, DiskSpace.Fixed(6_000_000_000u64) } {
+        std.sys.Fs.make_dir_all("fresh")?
+        let init_rep = run_init(InitOptions { repo_root: "fresh", json_out: false })?
+        assert init_rep.ok
+
+        // Fresh init must NOT fail doctor outside --strict (pending initialized mission is warn, not fail).
+        let doc_fresh = run_doctor(DoctorOptions {
+            repo_root: "fresh",
+            fix: false,
+            strict: false,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert doc_fresh.ok
+        let .Some(mchk) = t_find_check(doc_fresh.checks, "mission_authority") else {
+            assert false
+            return
+        }
+        assert mchk.status == "warn"
+
+        // Activating mission + fixing hooks passes doctor --strict!
+        t_write_text(
+            "fresh/.ops/MISSION.json",
+            "{\"schema_version\":\"1.0\",\"status\":\"active\",\"scope_repo\":\"josh-p-dev/Fractalpus\",\"superseded_by\":null}\n",
+        )?
+        let doc_active = run_doctor(DoctorOptions {
+            repo_root: "fresh",
+            fix: true,
+            strict: true,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert doc_active.ok
+
+        // Child-only banned model override in .ops/fractalpus.local.json must fail doctor!
+        t_write_text(
+            "fresh/.ops/fractalpus.local.json",
+            "{\"models\":{\"l0\":\"gemini-4-carbon-high\",\"l1\":\"gemini-4-carbon-high\"}}\n",
+        )?
+        let doc_banned = run_doctor(DoctorOptions {
+            repo_root: "fresh",
+            fix: false,
+            strict: false,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert !doc_banned.ok
+        let .Some(bchk) = t_find_check(doc_banned.checks, "config_banned_models") else {
+            assert false
+            return
+        }
+        assert bchk.status == "fail"
+        assert bchk.detail.contains("l1=gemini-4-carbon-high")
+    }
+}
+
+// ============================================================================
+// 15. Hook executable validation and version normalization
+// ============================================================================
+
+test "hook_validator_rejects_echo_and_normalizes_versions" {
+    provide { std.sys.Random.Fixed } {
+        let fake_echo = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"echo fractalpus hooks pre-tool-use\"}]}}"
+        assert validate_hooks_json_wiring(fake_echo) == HooksWiringStatus.Unwired
+
+        let real_cmd = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"fractalpus-native hooks pre-tool-use\"}]}}"
+        assert validate_hooks_json_wiring(real_cmd) == HooksWiringStatus.Wired
+    }
+
+    // Version normalization equates CLI version banner and v-prefixed release tag.
+    assert normalize_version_token("fractalpus-native 0.2.0 (blood-native)") == "0.2.0"
+    assert normalize_version_token("v0.2.0") == "0.2.0"
+}

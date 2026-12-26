@@ -628,18 +628,28 @@ priv fn run_upgrade_activation_locked(
             }
         }
     }
-    apply_posix_mode(plan.live_bin, 493u16)?
-
-    // Update or create fractalpus[.exe] alias pointing to canonical fractalpus-native[.exe].
-    let alias_err: Option<LifecycleError> = try {
-        update_binary_alias(plan)?
+    // Route EVERY post-swap failure (chmod, alias sync, post-swap doctor) through verified rollback.
+    let chmod_err: Option<LifecycleError> = try {
+        apply_posix_mode(plan.live_bin, 493u16)?
         .None
     } catch {
         e => .Some(e),
     }
 
+    // Update or create fractalpus[.exe] alias pointing to canonical fractalpus-native[.exe].
+    let alias_err: Option<LifecycleError> = if chmod_err.is_some() {
+        .None
+    } else {
+        try {
+            update_binary_alias(plan)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+    }
+
     // Step 12: Post-swap verification (Layer 3) with verified rollback on failure.
-    let doctor_ok = if alias_err.is_some() {
+    let doctor_ok = if chmod_err.is_some() || alias_err.is_some() {
         false
     } else {
         try {
@@ -741,6 +751,35 @@ priv fn run_upgrade_activation_locked(
     }
 }
 
+/// Extracts a normalized semver token (without leading `v`/`V`) from either a release tag
+/// (`"v0.2.0"`) or a `--version` banner (`"fractalpus-native 0.2.0 (blood-native)"`).
+pub fn normalize_version_token(raw: str) -> str {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let parts = trimmed.split(" ")
+    for part in parts {
+        let p = trim_ascii_ws(part)
+        if p.is_empty() {
+            continue
+        }
+        let cand = if p.len() > 1u64 && (p.byte(0) == 'v' || p.byte(0) == 'V') {
+            p[1..].clone()
+        } else {
+            p.clone()
+        }
+        if !cand.is_empty() && cand.byte(0) >= '0' && cand.byte(0) <= '9' && cand.contains(".") {
+            return cand
+        }
+    }
+    if trimmed.len() > 1u64 && (trimmed.byte(0) == 'v' || trimmed.byte(0) == 'V') {
+        trimmed[1..].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
 pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, PlatformProvider, ExternalHttps, AuditedCrypto, CanaryRunner } fails { LifecycleError } {
     // Step 1: Detect canonical host platform target (strictly 3 published unversioned assets).
     let target = PlatformProvider.target()?
@@ -776,7 +815,10 @@ pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Env, s
 
     // Step 5: Check-only mode (zero disk mutation).
     if opts.check_only {
-        let check_msg = if current_version == target_tag {
+        let norm_cur = normalize_version_token(current_version)
+        let norm_tgt = normalize_version_token(target_tag)
+        let up_to_date = !norm_cur.is_empty() && norm_cur == norm_tgt
+        let check_msg = if up_to_date {
             "Already up to date at ${target_tag}"
         } else {
             "Update available: ${current_version} -> ${target_tag} (${asset_name})"
@@ -906,8 +948,9 @@ pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Env, s
         }
     }
 
-    // Acquire exclusive installation lock through snapshot, swap, verification, and rollback.
-    let lock_path = join_path(install_root, ".upgrade.lock")
+    // Acquire shared exclusive installation lock (same path as install.sh / install.ps1) through snapshot, swap, verification, and rollback.
+    ensure_dir_upgrade(install_root)?
+    let lock_path = join_path(install_root, ".fractalpus-install.lock")
     let lock = try {
         std.sys.Fs.lock_path(lock_path, .Exclusive)?
     } catch {

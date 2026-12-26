@@ -333,16 +333,203 @@ verify_sha256_file() {
     rm -f "$verify_file"
 }
 
+parse_json_canary() {
+    # Strict single-document JSON parser in POSIX awk (zero Python).
+    # Mode "self-test": outputs "OK" iff input is a single JSON object with top-level boolean "ok": true.
+    # Mode "decision": outputs lowercase decision ("allow"|"deny"|"block") iff input is a single JSON
+    #   object with consistent string decision in top-level "decision", "permissionDecision", or
+    #   depth-2 "hookSpecificOutput"."permissionDecision"; rejects noise, malformed JSON, and conflicts.
+    local mode="$1"
+    local input="$2"
+    printf '%s' "$input" | awk -v mode="$mode" '
+        BEGIN { RS = "\0"; ORS = "" }
+        {
+            s = $0
+            n = length(s)
+            i = 1
+            while (i <= n && substr(s, i, 1) ~ /[ \t\r\n]/) i++
+            if (i > n || substr(s, i, 1) != "{") { print "INVALID"; exit 0 }
+
+            depth = 0
+            in_str = 0
+            esc = 0
+            tok = ""
+            # Track stack of container types ("{" or "[") and pending key at each depth
+            expect_key[1] = 1
+            seen_colon[1] = 0
+            cur_key[1] = ""
+            ok_found = 0
+            ok_val = ""
+            dec_count = 0
+            dec_val = ""
+            dec_conflict = 0
+            done = 0
+
+            while (i <= n) {
+                ch = substr(s, i, 1)
+                if (done) {
+                    if (ch !~ /[ \t\r\n]/) { print "INVALID"; exit 0 }
+                    i++
+                    continue
+                }
+                if (ch ~ /[ \t\r\n]/) { i++; continue }
+
+                if (ch == "{") {
+                    depth++
+                    ctype[depth] = "{"
+                    expect_key[depth] = 1
+                    seen_colon[depth] = 0
+                    cur_key[depth] = ""
+                    i++
+                    continue
+                }
+                if (ch == "}") {
+                    if (depth < 1 || ctype[depth] != "{") { print "INVALID"; exit 0 }
+                    depth--
+                    if (depth == 0) {
+                        done = 1
+                    } else if (ctype[depth] == "{") {
+                        seen_colon[depth] = 0
+                        expect_key[depth] = 0
+                    }
+                    i++
+                    continue
+                }
+                if (ch == "[") {
+                    depth++
+                    ctype[depth] = "["
+                    i++
+                    continue
+                }
+                if (ch == "]") {
+                    if (depth < 1 || ctype[depth] != "[") { print "INVALID"; exit 0 }
+                    depth--
+                    if (depth > 0 && ctype[depth] == "{") {
+                        seen_colon[depth] = 0
+                        expect_key[depth] = 0
+                    }
+                    i++
+                    continue
+                }
+                if (ch == ":") {
+                    if (depth < 1 || ctype[depth] != "{" || seen_colon[depth]) { print "INVALID"; exit 0 }
+                    seen_colon[depth] = 1
+                    expect_key[depth] = 0
+                    i++
+                    continue
+                }
+                if (ch == ",") {
+                    if (depth < 1) { print "INVALID"; exit 0 }
+                    if (ctype[depth] == "{") {
+                        expect_key[depth] = 1
+                        seen_colon[depth] = 0
+                        cur_key[depth] = ""
+                    }
+                    i++
+                    continue
+                }
+                if (ch == "\"") {
+                    i++
+                    val = ""
+                    closed = 0
+                    while (i <= n) {
+                        c = substr(s, i, 1)
+                        if (c == "\\") {
+                            i++
+                            if (i > n) { print "INVALID"; exit 0 }
+                            val = val substr(s, i, 1)
+                            i++
+                            continue
+                        }
+                        if (c == "\"") {
+                            closed = 1
+                            i++
+                            break
+                        }
+                        val = val c
+                        i++
+                    }
+                    if (!closed) { print "INVALID"; exit 0 }
+
+                    if (depth >= 1 && ctype[depth] == "{") {
+                        if (expect_key[depth]) {
+                            cur_key[depth] = val
+                            expect_key[depth] = 0
+                        } else if (seen_colon[depth]) {
+                            k = cur_key[depth]
+                            if (mode == "self-test" && depth == 1 && k == "ok") {
+                                # String "true" is NOT boolean true
+                                ok_found = 1
+                                ok_val = "NONBOOL"
+                            } else if (mode == "decision") {
+                                is_target = (depth == 1 && (k == "decision" || k == "permissionDecision")) || (depth == 2 && cur_key[1] == "hookSpecificOutput" && k == "permissionDecision")
+                                if (is_target) {
+                                    lv = tolower(val)
+                                    gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", lv)
+                                    if (dec_count == 0) {
+                                        dec_val = lv
+                                    } else if (dec_val != lv) {
+                                        dec_conflict = 1
+                                    }
+                                    dec_count++
+                                }
+                            }
+                            seen_colon[depth] = 0
+                        } else {
+                            print "INVALID"; exit 0
+                        }
+                    }
+                    continue
+                }
+                # Unquoted primitive (true, false, null, number)
+                start = i
+                while (i <= n && substr(s, i, 1) !~ /[ \t\r\n,\}\]:]/) i++
+                prim = substr(s, start, i - start)
+                if (prim !~ /^(true|false|null|-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?)$/) {
+                    print "INVALID"; exit 0
+                }
+                if (depth >= 1 && ctype[depth] == "{") {
+                    if (!seen_colon[depth]) { print "INVALID"; exit 0 }
+                    k = cur_key[depth]
+                    if (mode == "self-test" && depth == 1 && k == "ok") {
+                        ok_found = 1
+                        ok_val = (prim == "true") ? "TRUE" : "FALSE"
+                    } else if (mode == "decision") {
+                        is_target = (depth == 1 && (k == "decision" || k == "permissionDecision")) || (depth == 2 && cur_key[1] == "hookSpecificOutput" && k == "permissionDecision")
+                        if (is_target) {
+                            dec_conflict = 1
+                        }
+                    }
+                    seen_colon[depth] = 0
+                }
+            }
+
+            if (!done || depth != 0) { print "INVALID"; exit 0 }
+            if (mode == "self-test") {
+                print (ok_found && ok_val == "TRUE") ? "OK" : "FAIL"
+            } else {
+                if (dec_conflict || dec_count == 0) {
+                    print "INVALID"
+                } else {
+                    print dec_val
+                }
+            }
+        }
+    '
+}
+
+is_self_test_ok_json() {
+    [ "$(parse_json_canary "self-test" "$1")" = "OK" ]
+}
+
 is_deny_json() {
-    printf '%s' "$1" | grep -Eq '"(decision|permissionDecision)"[[:space:]]*:[[:space:]]*"(deny|block)"'
+    local dec
+    dec="$(parse_json_canary "decision" "$1")"
+    [ "$dec" = "deny" ] || [ "$dec" = "block" ]
 }
 
 is_allow_json() {
-    printf '%s' "$1" | grep -Eq '"(decision|permissionDecision)"[[:space:]]*:[[:space:]]*"allow"'
-}
-
-is_valid_decision_json() {
-    is_deny_json "$1" || is_allow_json "$1"
+    [ "$(parse_json_canary "decision" "$1")" = "allow" ]
 }
 
 run_canary() {
@@ -352,11 +539,11 @@ run_canary() {
 
     chmod +x "$bin" || die "Failed to mark staged binary executable: ${bin}"
 
-    # Step 1: self-test --json must exit 0 and emit JSON with ok=true
+    # Step 1: self-test --json must exit 0 and emit a single JSON object with top-level boolean ok=true
     self_test_out="$("$bin" self-test --json)" \
         || die "Pre-activation canary failed: 'self-test --json' exited non-zero."
-    if ! printf '%s' "$self_test_out" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; then
-        die "Pre-activation canary failed: 'self-test --json' did not report ok=true."
+    if ! is_self_test_ok_json "$self_test_out"; then
+        die "Pre-activation canary failed: 'self-test --json' did not report top-level boolean ok=true."
     fi
 
     # Step 2: benign safety hook probe on production route 'hooks safety'
@@ -370,7 +557,7 @@ run_canary() {
     if [ "$benign_rc" -ne 0 ]; then
         die "Pre-activation canary failed: benign 'hooks safety' exited with code ${benign_rc}."
     fi
-    if ! is_allow_json "$benign_out" || is_deny_json "$benign_out"; then
+    if ! is_allow_json "$benign_out"; then
         die "Pre-activation canary failed: benign 'hooks safety' did not return explicit allow JSON."
     fi
 
@@ -562,34 +749,61 @@ restore_from_prev() {
             ;;
     esac
 
-    if [ "$HAD_PREV_PLUGIN" -eq 1 ] && [ -d "${PREV_DIR}/plugin" ]; then
-        rm -rf "$PLUGIN_DIR"
-        mkdir -p "$(dirname "$PLUGIN_DIR")"
-        cp -Rp "${PREV_DIR}/plugin" "$PLUGIN_DIR"
-    elif [ "$HAD_PREV_PLUGIN" -eq 0 ]; then
-        rm -rf "$PLUGIN_DIR"
+    if [ "${PLUGIN_MUTATED:-0}" -eq 1 ]; then
+        if [ "$HAD_PREV_PLUGIN" -eq 1 ] && [ -d "${PREV_DIR}/plugin" ]; then
+            rm -rf "$PLUGIN_DIR"
+            mkdir -p "$(dirname "$PLUGIN_DIR")"
+            cp -Rp "${PREV_DIR}/plugin" "$PLUGIN_DIR"
+        elif [ "$HAD_PREV_PLUGIN" -eq 0 ] && [ -d "$PLUGIN_DIR" ] && [ ! -L "$PLUGIN_DIR" ]; then
+            rm -rf "$PLUGIN_DIR"
+        fi
     fi
 }
 
 acquire_install_lock() {
-    local install_root="$1"
-    LOCK_DIR="${install_root}/.install.lock.d"
-    mkdir -p "$install_root"
+    local lock_root="$1"
+    mkdir -p "$lock_root"
+    LOCK_FILE="${lock_root}/.fractalpus-install.lock"
+    LOCK_DIR="${lock_root}/.fractalpus-install.lock.d"
+    LOCK_MODE=""
+    LOCK_TOKEN="$$-$(date +%s 2>/dev/null || echo 0)-${RANDOM:-0}"
+
+    # Shared OS-backed flock lock (same path & flock protocol as native upgrade.blood).
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$LOCK_FILE" || die "Failed to open exclusive lock file at ${LOCK_FILE}."
+        if flock -n 9; then
+            LOCK_MODE="flock"
+            LOCK_HELD=1
+            return 0
+        fi
+        exec 9>&- || true
+        die "Another Fractalpus installation/upgrade holds the exclusive lock at ${LOCK_FILE}."
+    fi
+
+    # Fallback (macOS without flock): atomic mkdir with serialized rename-based stale reclamation
+    # and owner-token verification on release.
     if mkdir "$LOCK_DIR" 2>/dev/null; then
         printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+        printf '%s\n' "$LOCK_TOKEN" > "${LOCK_DIR}/token"
+        LOCK_MODE="mkdir"
         LOCK_HELD=1
         return 0
     fi
-    # Check for stale lock from a dead PID
+
     if [ -f "${LOCK_DIR}/pid" ]; then
         local holder_pid
         holder_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
         if [ -n "$holder_pid" ] && ! kill -0 "$holder_pid" 2>/dev/null; then
-            rm -rf "$LOCK_DIR"
-            if mkdir "$LOCK_DIR" 2>/dev/null; then
-                printf '%s\n' "$$" > "${LOCK_DIR}/pid"
-                LOCK_HELD=1
-                return 0
+            local reclaim_dir="${LOCK_DIR}.reclaim.$$.${RANDOM:-0}"
+            if mv "$LOCK_DIR" "$reclaim_dir" 2>/dev/null; then
+                rm -rf "$reclaim_dir"
+                if mkdir "$LOCK_DIR" 2>/dev/null; then
+                    printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+                    printf '%s\n' "$LOCK_TOKEN" > "${LOCK_DIR}/token"
+                    LOCK_MODE="mkdir"
+                    LOCK_HELD=1
+                    return 0
+                fi
             fi
         fi
     fi
@@ -597,8 +811,16 @@ acquire_install_lock() {
 }
 
 release_install_lock() {
-    if [ "${LOCK_HELD:-0}" -eq 1 ] && [ -n "${LOCK_DIR:-}" ] && [ -d "$LOCK_DIR" ]; then
-        rm -rf "$LOCK_DIR"
+    if [ "${LOCK_HELD:-0}" -eq 1 ]; then
+        if [ "${LOCK_MODE:-}" = "flock" ]; then
+            exec 9>&- 2>/dev/null || true
+        elif [ "${LOCK_MODE:-}" = "mkdir" ] && [ -n "${LOCK_DIR:-}" ] && [ -d "$LOCK_DIR" ]; then
+            local current_token
+            current_token="$(cat "${LOCK_DIR}/token" 2>/dev/null || true)"
+            if [ "$current_token" = "${LOCK_TOKEN:-}" ]; then
+                rm -rf "$LOCK_DIR"
+            fi
+        fi
         LOCK_HELD=0
     fi
 }
@@ -781,13 +1003,22 @@ main() {
     run_canary "$staged_bin"
     log "Pre-activation canary passed."
 
-    # Acquire exclusive installation lock through snapshot, swap, verification, and rollback
-    acquire_install_lock "$install_root"
+    # Validate destination path types before acquiring lock or mutating anything
+    if [ -e "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR" ]; then
+        die "Refusing to install: destination bin path exists and is not a directory: ${INSTALL_DIR}"
+    fi
+    if [ -n "$staged_plugin" ] && { [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; } && [ ! -d "$PLUGIN_DIR" ]; then
+        die "Refusing to sync plugin assets: destination exists and is not a directory: ${PLUGIN_DIR}"
+    fi
+
+    # Acquire shared exclusive installation lock (same path as native upgrade.blood)
+    acquire_install_lock "$INSTALL_DIR"
 
     # Snapshot previous known-good state
     snapshot_prev_known_good
 
     # Atomic swap + symlink + plugin sync + post-swap verification (rollback armed)
+    PLUGIN_MUTATED=0
     ROLLBACK_ARMED=1
     mkdir -p "$INSTALL_DIR"
     mv -f "$staged_bin" "$native_bin" \
@@ -796,6 +1027,7 @@ main() {
         || die "Failed to create symlink ${alias_bin} -> fractalpus-native."
 
     if [ -n "$staged_plugin" ]; then
+        PLUGIN_MUTATED=1
         sync_plugin_assets "$staged_plugin"
         log "Synced plugin assets into ${PLUGIN_DIR}."
     fi

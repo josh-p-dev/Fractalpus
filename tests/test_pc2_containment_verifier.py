@@ -38,6 +38,7 @@ from fractalpus.proof_verifier import (
     verify_release_pc2_containment,
 )
 from fractalpus.rsi.policy_mutator import PolicySurface, compute_evolve_block_hash
+from fractalpus.specialization.policy import load_banned_models_from_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -252,6 +253,7 @@ def test_pc2_certify_and_verify_all_four_subject_kinds_under_50ms(tmp_path: Path
     assert policy_wall_ms < PC2_DEFAULT_MAX_LATENCY_MS
 
     # 4) Aggregated release certificate + Contract 2/3 capsule leaf + NSVIF context
+    tier_models = load_banned_models_from_config(is_child=False)["tier_models"]
     nsvif_context = {
         "file_ownership": {
             "worker_a": ["fractalpus/proof_verifier.py"],
@@ -261,7 +263,7 @@ def test_pc2_certify_and_verify_all_four_subject_kinds_under_50ms(tmp_path: Path
             "fractalpus/proof_verifier.py",
             "tests/test_pc2_containment_verifier.py",
         ],
-        "models": ["gemini-4-neon-high"],
+        "models": [tier_models["l1"]],
         "budget": 25.0,
     }
     release_cert = issue_pc2_containment_certificate(
@@ -289,6 +291,9 @@ def test_pc2_certify_and_verify_all_four_subject_kinds_under_50ms(tmp_path: Path
     assert capsule_leaf["subject_kind"] == "release"
     assert capsule_leaf["verified"] is True
     assert capsule_leaf["exit_code"] == 0
+    assert "obligations" in capsule_leaf
+    assert "observed_effects" in capsule_leaf
+    assert "violations" in capsule_leaf
     assert capsule_leaf["obligations_count"] == len(release_cert.obligations)
     assert capsule_leaf["violations_count"] == 0
 
@@ -492,12 +497,10 @@ def test_pc2_adversarial_escape_suite_fail_closed(case_name: str, payload: str) 
 
 def test_nsvif_dynamic_banned_models() -> None:
     checker = NSVIFConstraintChecker()
+    tier_models = load_banned_models_from_config(is_child=False)["tier_models"]
 
-    allowed_models = [
-        "gemini-4-neon-high",
-        "gemini-4-neon-xhigh",
-        "gemini-helium-medium",
-    ]
+    allowed_models = sorted(set(tier_models.values()))
+    assert len(allowed_models) > 0
     for model_name in allowed_models:
         report = checker.check({"models": [model_name], "budget": 10.0})
         assert report.passed is True, f"Expected allowed model {model_name!r} to pass"

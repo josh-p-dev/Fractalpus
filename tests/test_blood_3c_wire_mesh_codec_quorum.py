@@ -663,7 +663,8 @@ def wire_mesh_parity_exe(tmp_path_factory: pytest.TempPathFactory) -> Iterator[P
         pytest.skip("Blood compiler binary not available on this host")
 
     harness_dir = tmp_path_factory.mktemp("blood_3c_parity_harness")
-    tmp_db = resolve_isolated_db_path(harness_dir)
+    db_dir = tmp_path_factory.mktemp("blood_3c_parity_db")
+    tmp_db = resolve_isolated_db_path(db_dir)
     shutil.copy2(WIRE_MESH_DIR / "fwp3_codec.blood", harness_dir / "fwp3_codec.blood")
     shutil.copy2(
         WIRE_MESH_DIR / "quorum_policy.blood", harness_dir / "quorum_policy.blood"

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -78,6 +79,9 @@ def _build_real_bus_parser() -> argparse.ArgumentParser:
 
 def _build_real_board_parser() -> argparse.ArgumentParser:
     """Build the real argparse parser for `fractalpus board`."""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
     from scripts import gh_board
 
     return gh_board._build_parser(prog="fractalpus board")
@@ -101,19 +105,20 @@ def _make_boundary_runner(
 ) -> Any:
     """Capture external gh/bus/board/git-pull boundary invocations without touching the network."""
 
-    def _fake_run_cmd(
+    def _fake_subprocess_run(
         argv: list[str],
-        *,
-        cwd: Path,
-        timeout_s: float = 60.0,
-    ) -> tuple[int, str, str]:
-        del cwd, timeout_s
+        **kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        del kwargs
         cmd = [str(a) for a in argv]
         captured_argv.append(cmd)
 
+        def _done(rc: int, stdout: str, stderr: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args=cmd, returncode=rc, stdout=stdout, stderr=stderr)
+
         # gh pr view ...
         if cmd[:3] == ["gh", "pr", "view"]:
-            return (
+            return _done(
                 0,
                 json.dumps(
                     {
@@ -131,34 +136,34 @@ def _make_boundary_runner(
             )
         # gh pr merge ...
         if cmd[:3] == ["gh", "pr", "merge"]:
-            return 0, "merged\n", ""
+            return _done(0, "merged\n", "")
         # gh issue comment ...
         if cmd[:3] == ["gh", "issue", "comment"]:
-            return 0, "commented\n", ""
+            return _done(0, "commented\n", "")
         # gh issue create ...
         if cmd[:3] == ["gh", "issue", "create"]:
             idx = sum(1 for c in captured_argv if c[:3] == ["gh", "issue", "create"])
-            return 0, f"https://github.com/org/repo/issues/{100 + idx}\n", ""
+            return _done(0, f"https://github.com/org/repo/issues/{100 + idx}\n", "")
         # gh run view ...
         if cmd[:3] == ["gh", "run", "view"]:
-            return 0, "Error: connection reset by peer (timed out)\n", ""
+            return _done(0, "Error: connection reset by peer (timed out)\n", "")
         # gh run rerun ...
         if cmd[:3] == ["gh", "run", "rerun"]:
-            return 0, "rerun queued\n", ""
+            return _done(0, "rerun queued\n", "")
         # git pull / checkout / rev-parse / worktree / diff
         if cmd[:2] == ["git", "rev-parse"]:
-            return 0, f"{head_sha}\n", ""
+            return _done(0, f"{head_sha}\n", "")
         if cmd[:2] == ["git", "checkout"]:
-            return 0, "Switched to branch 'main'\n", ""
+            return _done(0, "Switched to branch 'main'\n", "")
         if cmd[:2] == ["git", "pull"]:
-            return 0, "Already up to date.\n", ""
+            return _done(0, "Already up to date.\n", "")
         if cmd[:3] == ["git", "worktree", "remove"]:
-            return 0, "", ""
+            return _done(0, "", "")
         if cmd[:2] == ["git", "diff"]:
-            return 0, "", ""
+            return _done(0, "", "")
         # python -m fractalpus board audit --json
         if "board" in cmd and "audit" in cmd:
-            return (
+            return _done(
                 0,
                 json.dumps(
                     {
@@ -173,9 +178,9 @@ def _make_boundary_runner(
                 "",
             )
         # python -m fractalpus board link / bus retire / bus rebind / pre-pr scripts
-        return 0, "ok\n", ""
+        return _done(0, "ok\n", "")
 
-    return _fake_run_cmd
+    return _fake_subprocess_run
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +198,7 @@ def test_bus_retire_and_rebind_emitted_argv_parse_with_real_org_bus_parsers(
     board_parser = _build_real_board_parser()
 
     captured: list[list[str]] = []
-    monkeypatch.setattr(fleet_ops, "_run_cmd", _make_boundary_runner(captured, head_sha=sha))
+    monkeypatch.setattr(fleet_ops.subprocess, "run", _make_boundary_runner(captured, head_sha=sha))
 
     # DONE.json for retire-and-prune
     done_path = repo / "DONE.json"
@@ -396,7 +401,7 @@ def test_all_six_fleet_smartscripts_execute_via_runtime_with_savings_and_ledger(
     )
 
     captured: list[list[str]] = []
-    monkeypatch.setattr(fleet_ops, "_run_cmd", _make_boundary_runner(captured, head_sha=sha))
+    monkeypatch.setattr(fleet_ops.subprocess, "run", _make_boundary_runner(captured, head_sha=sha))
 
     runtime = SmartScriptRuntime(store_dir=store_dir, ledger_path=ledger_path)
 

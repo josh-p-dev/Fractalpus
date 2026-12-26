@@ -1,4 +1,4 @@
-"""Module entry point for the repository's scripts/anti_theater_guard.py."""
+"""Module entry point for the same anti-theater guard used by CI."""
 
 from ._paths import load_plugin_script
 

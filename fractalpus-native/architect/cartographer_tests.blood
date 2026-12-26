@@ -777,7 +777,16 @@ test "rejects adversarial paths cli flag spoofing and broken pipe" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.BrokenPipe } {
         let root = "/bp_repo"
         write_file_in(root, "main.blood", "namespace bp_demo\npub fn main() -> u8 { 0u8 }\n")?
-        assert run_cli_args(["cartograph", root, "--json"]) == 1u8
+        assert run_cli_args(["cartograph", root.clone(), "--json"]) == 1u8
+
+        // Combined contract: `--out` commits atomically before stdout write; broken stdout returns exit 1
+        // while the replaced `--out` artifact already contains valid tablet JSON.
+        let out_path = "/bp_out/tablet.json"
+        write_file_in("/bp_out", "tablet.json", "{\"sentinel\":\"old\"}")?
+        assert run_cli_args(["cartograph", root, "--json", "--out", out_path.clone()]) == 1u8
+        let written = std.sys.Fs.read_text(out_path)?
+        assert written.contains("\"schema_version\":\"c5.arrival_tablet.v2\"")
+        assert !written.contains("\"sentinel\":\"old\"")
     }
 }
 
@@ -1069,10 +1078,40 @@ test "relative imports resolve against importing directory before global basenam
                 assert tab.hot_hubs[i].import_fan_in == 0u64
             }
         }
+
+        // Extensionless relative import from root `./util` must NOT bleed into `nested/util.ts`!
+        let extless_root = "/rel_extless_repo"
+        write_file_in(extless_root, "main.ts", "import { rootU } from './util';\nexport function go() { return rootU(); }\n")?
+        write_file_in(extless_root, "util.ts", "export function rootU() { return 1; }\n")?
+        write_file_in("/rel_extless_repo/nested", "util.ts", "export function nestedU() { return 2; }\n")?
+        let etab = cartograph_directory(extless_root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        for i in 0u64..etab.hot_hubs.len() {
+            if etab.hot_hubs[i].path == "util.ts" {
+                assert etab.hot_hubs[i].import_fan_in == 1u64
+            } else if etab.hot_hubs[i].path == "nested/util.ts" {
+                assert etab.hot_hubs[i].import_fan_in == 0u64
+            }
+        }
+
+        // Python relative imports (`from .util import run`, `from . import helper`) preserve dot semantics!
+        let py_rel = "/py_rel_repo"
+        write_file_in(py_rel, "util.py", "def root_run():\n    return 1\n")?
+        write_file_in(py_rel, "helper.py", "def root_help():\n    return 1\n")?
+        write_file_in("/py_rel_repo/pkg", "util.py", "def pkg_run():\n    return 2\n")?
+        write_file_in("/py_rel_repo/pkg", "helper.py", "def pkg_help():\n    return 2\n")?
+        write_file_in("/py_rel_repo/pkg", "main.py", "from .util import pkg_run\nfrom . import helper\ndef main():\n    return pkg_run()\n")?
+        let ptab = cartograph_directory(py_rel, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        for i in 0u64..ptab.hot_hubs.len() {
+            if ptab.hot_hubs[i].path == "pkg/util.py" || ptab.hot_hubs[i].path == "pkg/helper.py" {
+                assert ptab.hot_hubs[i].import_fan_in == 1u64
+            } else if ptab.hot_hubs[i].path == "util.py" || ptab.hot_hubs[i].path == "helper.py" {
+                assert ptab.hot_hubs[i].import_fan_in == 0u64
+            }
+        }
     }
 }
 
-test "malformed empty and non-object package json flags incomplete scan" {
+test "malformed empty non-object and binary package json flags incomplete scan and bun/make rules work" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         write_file_in("/bad_pkg_json", "package.json", "{not valid json")?
         write_file_in("/bad_pkg_json", "index.js", "export function ok() { return 1; }\n")?
@@ -1089,5 +1128,39 @@ test "malformed empty and non-object package json flags incomplete scan" {
         write_file_in("/array_pkg_json", "index.js", "export function ok() { return 1; }\n")?
         let t3 = cartograph_directory("/array_pkg_json", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
         assert t3.incomplete_scan
+
+        // Binary package.json containing NUL byte must flag incomplete_scan = true!
+        std.sys.Fs.make_dir_all("/bin_pkg_json")?
+        let bin_pkg = std.bytes.Bytes.new()
+        bin_pkg.push_str("{\"scripts\":")
+        bin_pkg.push_byte(0u8)
+        bin_pkg.push_str("{\"test\":\"vitest\"}}")
+        std.sys.Fs.write_atomic("/bin_pkg_json/package.json", bin_pkg.view_of())?
+        write_file_in("/bin_pkg_json", "index.js", "export function ok() { return 1; }\n")?
+        let t4 = cartograph_directory("/bin_pkg_json", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert t4.incomplete_scan
+        assert t4.test_commands.is_empty()
+
+        // Bun project with scripts.test emits `bun run test` (NOT `bun test`)!
+        write_file_in("/bun_pkg_repo", "bun.lock", "# lock\n")?
+        write_file_in("/bun_pkg_repo", "package.json", "{\"scripts\":{\"test\":\"vitest run\"}}")?
+        write_file_in("/bun_pkg_repo", "index.ts", "export function ok() { return 1; }\n")?
+        let tb = cartograph_directory("/bun_pkg_repo", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert cart_test_has_cmd(tb.test_commands, ".", ["bun", "run", "test"])
+        assert !cart_test_has_cmd(tb.test_commands, ".", ["bun", "test"])
+
+        // Makefile assignments (`:=`, `::=`, `:::=`) must NOT produce targets; real `build:` / `check::` do!
+        write_file_in("/make_assign_repo", "Makefile", "test:=unit\ncheck::=strict\nbuild:::=release\n")?
+        write_file_in("/make_assign_repo", "main.py", "def ok():\n    return 1\n")?
+        let tm1 = cartograph_directory("/make_assign_repo", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert tm1.test_commands.is_empty()
+        assert tm1.build_commands.is_empty()
+
+        write_file_in("/make_target_repo", "Makefile", "test:=unit\ncheck::\n\tpytest\nbuild: dep\n\techo ok\n")?
+        write_file_in("/make_target_repo", "main.py", "def ok():\n    return 1\n")?
+        let tm2 = cartograph_directory("/make_target_repo", DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert !cart_test_has_cmd(tm2.test_commands, ".", ["make", "test"])
+        assert cart_test_has_cmd(tm2.test_commands, ".", ["make", "check"])
+        assert cart_test_has_cmd(tm2.build_commands, ".", ["make", "build"])
     }
 }

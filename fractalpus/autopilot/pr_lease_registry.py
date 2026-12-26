@@ -1,0 +1,1093 @@
+"""Atomic cross-process PR lease registry and serialized main-merge lock.
+
+Pure Python 3.10+ stdlib implementation with zero import-time side effects.
+Provides cross-process + cross-thread exclusive PR claims, TTL-based renewal
+and stale-lease reclamation, legacy pipe-delimited `.claim` compatibility,
+and a self-healing serialized main-merge lock.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import random
+import re
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Iterator, Mapping
+import uuid
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+PR_LEASE_SCHEMA_VERSION = "pr_lease.v1"
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+
+_ISO_FRAC_RE = re.compile(r"(\.\d+)(?=(?:[Zz]|[+-]\d{2}:?\d{2})?$)")
+_PR_CLAIM_FILE_RE = re.compile(r"^pr_(\d+)\.claim$")
+
+
+def _get_thread_lock(lock_path: Path) -> threading.Lock:
+    key = str(lock_path.resolve())
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _utc_iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_timestamp(raw: str) -> float:
+    text = raw.strip()
+    if not text:
+        raise ValueError("Empty timestamp")
+
+    def _norm_frac(match: re.Match[str]) -> str:
+        digits = match.group(1)[1:]
+        if len(digits) > 6:
+            digits = digits[:6]
+        else:
+            digits = digits.ljust(6, "0")
+        return f".{digits}"
+
+    normalized = _ISO_FRAC_RE.sub(_norm_frac, text)
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _validate_pr_number(pr_number: int) -> int:
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+        raise ValueError(f"pr_number must be a positive int, got {pr_number!r}")
+    return pr_number
+
+
+def _extract_ops_runtime_dir(config: Any) -> str | None:
+    if not isinstance(config, Mapping):
+        return None
+    paths = config.get("paths")
+    if not isinstance(paths, Mapping):
+        return None
+    val = paths.get("ops_runtime_dir")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
+def resolve_default_leases_dir(repo_root: Path | str | None = None) -> Path:
+    """Resolve the default PR leases directory.
+
+    Precedence:
+    1. ``FRACTALPUS_OPS_DIR`` environment variable (if non-empty) -> ``<val>/cos_pr_leases``.
+    2. ``paths.ops_runtime_dir`` from ``<repo_root>/.ops/fractalpus.json`` or
+       ``fractalpus.config_loader.load_config`` (fail-open) -> ``<ops_runtime_dir>/cos_pr_leases``.
+    3. Fallback to ``<repo_root>/.ops/cos_pr_leases`` (``Path.cwd()`` if ``repo_root`` is None).
+    """
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        return Path(env_ops).expanduser() / "cos_pr_leases"
+
+    root = Path(repo_root).expanduser() if repo_root is not None else Path.cwd()
+
+    # Check <repo_root>/.ops/fractalpus.json directly first.
+    ops_cfg_path = root / ".ops" / "fractalpus.json"
+    if ops_cfg_path.is_file():
+        try:
+            raw = json.loads(ops_cfg_path.read_text(encoding="utf-8"))
+            ops_dir = _extract_ops_runtime_dir(raw)
+            if ops_dir:
+                p = Path(ops_dir).expanduser()
+                if not p.is_absolute():
+                    p = root / p
+                return p / "cos_pr_leases"
+        except Exception:
+            pass
+
+    # Fail-open check via fractalpus.config_loader.load_config (covers fractalpus.config.json).
+    try:
+        from fractalpus import config_loader  # type: ignore[import-not-found]
+
+        load_fn = getattr(config_loader, "load_config", None)
+        if callable(load_fn):
+            try:
+                cfg = load_fn(root)
+            except TypeError:
+                cfg = load_fn()
+            ops_dir = _extract_ops_runtime_dir(cfg)
+            if ops_dir:
+                p = Path(ops_dir).expanduser()
+                if not p.is_absolute():
+                    p = root / p
+                return p / "cos_pr_leases"
+    except Exception:
+        pass
+
+    return root / ".ops" / "cos_pr_leases"
+
+
+@dataclass
+class PRLease:
+    schema_version: str
+    pr_number: int
+    shard_id: str
+    conversation_id: str
+    lease_token: str
+    acquired_at: float
+    acquired_utc: str
+    expires_at: float
+    expires_utc: str
+    ttl_sec: float
+    renew_count: int = 0
+    action: str = "review_and_merge"
+    pid: int = 0
+    metadata: dict[str, Any] = field(default_factory=dict)
+    legacy_format: bool = False
+
+    def is_expired(self, now: float | None = None) -> bool:
+        current = time.time() if now is None else float(now)
+        return current >= self.expires_at
+
+    def remaining_sec(self, now: float | None = None) -> float:
+        current = time.time() if now is None else float(now)
+        return max(0.0, self.expires_at - current)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "pr_number": self.pr_number,
+            "shard_id": self.shard_id,
+            "conversation_id": self.conversation_id,
+            "lease_token": self.lease_token,
+            "acquired_at": self.acquired_at,
+            "acquired_utc": self.acquired_utc,
+            "expires_at": self.expires_at,
+            "expires_utc": self.expires_utc,
+            "ttl_sec": self.ttl_sec,
+            "renew_count": self.renew_count,
+            "action": self.action,
+            "pid": self.pid,
+            "metadata": dict(self.metadata),
+            "legacy_format": self.legacy_format,
+        }
+
+    def _to_storage_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "pr_number": self.pr_number,
+            "shard_id": self.shard_id,
+            "conversation_id": self.conversation_id,
+            "lease_token": self.lease_token,
+            "acquired_at": self.acquired_at,
+            "acquired_utc": self.acquired_utc,
+            "expires_at": self.expires_at,
+            "expires_utc": self.expires_utc,
+            "ttl_sec": self.ttl_sec,
+            "renew_count": self.renew_count,
+            "action": self.action,
+            "pid": self.pid,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PRLease:
+        acquired_at = float(data["acquired_at"])
+        ttl_sec = float(data.get("ttl_sec", 300.0))
+        expires_at = float(data.get("expires_at", acquired_at + ttl_sec))
+        acquired_utc = str(data.get("acquired_utc") or _utc_iso(acquired_at))
+        expires_utc = str(data.get("expires_utc") or _utc_iso(expires_at))
+        raw_meta = data.get("metadata")
+        metadata = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+        return cls(
+            schema_version=str(data.get("schema_version") or PR_LEASE_SCHEMA_VERSION),
+            pr_number=int(data["pr_number"]),
+            shard_id=str(data["shard_id"]),
+            conversation_id=str(data.get("conversation_id") or ""),
+            lease_token=str(data["lease_token"]),
+            acquired_at=acquired_at,
+            acquired_utc=acquired_utc,
+            expires_at=expires_at,
+            expires_utc=expires_utc,
+            ttl_sec=ttl_sec,
+            renew_count=int(data.get("renew_count", 0)),
+            action=str(data.get("action") or "review_and_merge"),
+            pid=int(data.get("pid", 0)),
+            metadata=metadata,
+            legacy_format=bool(data.get("legacy_format", False)),
+        )
+
+
+@dataclass
+class LeaseClaimResult:
+    acquired: bool
+    pr_number: int
+    shard_id: str
+    reason: str
+    lease: PRLease | None = None
+    holder: PRLease | None = None
+    reclaimed_stale: bool = False
+    lease_token: str = ""
+    claim_path: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "acquired": self.acquired,
+            "pr_number": self.pr_number,
+            "shard_id": self.shard_id,
+            "reason": self.reason,
+            "lease": self.lease.to_dict() if self.lease is not None else None,
+            "holder": self.holder.to_dict() if self.holder is not None else None,
+            "reclaimed_stale": self.reclaimed_stale,
+            "lease_token": self.lease_token,
+            "claim_path": self.claim_path,
+        }
+
+
+@dataclass
+class MainMergeLockReceipt:
+    acquired: bool
+    shard_id: str
+    pr_number: int | None
+    lock_token: str
+    acquired_at: float
+    acquired_utc: str
+    expires_at: float
+    expires_utc: str
+    reclaimed_stale: bool
+    wait_sec: float
+    lock_path: str
+    pid: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "acquired": self.acquired,
+            "shard_id": self.shard_id,
+            "pr_number": self.pr_number,
+            "lock_token": self.lock_token,
+            "acquired_at": self.acquired_at,
+            "acquired_utc": self.acquired_utc,
+            "expires_at": self.expires_at,
+            "expires_utc": self.expires_utc,
+            "reclaimed_stale": self.reclaimed_stale,
+            "wait_sec": self.wait_sec,
+            "lock_path": self.lock_path,
+            "pid": self.pid,
+        }
+
+
+def parse_legacy_claim_text(
+    text: str,
+    pr_number: int,
+    *,
+    default_ttl_sec: float = 300.0,
+) -> PRLease | None:
+    """Parse legacy pipe-delimited claim text into a PRLease.
+
+    Expected format: ``<conversation_id>|<shard_id>|<iso8601_timestamp>``
+    (supports Windows 7-digit fractional seconds and timezone offsets or ``Z``).
+    """
+    stripped = text.strip()
+    if not stripped:
+        return None
+    first_line = stripped.splitlines()[0].strip()
+    parts = first_line.split("|")
+    if len(parts) < 3:
+        return None
+    conversation_id = parts[0].strip()
+    shard_id = parts[1].strip()
+    ts_raw = parts[2].strip()
+    if not conversation_id or not shard_id or not ts_raw:
+        return None
+    try:
+        acquired_at = _parse_iso_timestamp(ts_raw)
+    except ValueError:
+        return None
+
+    ttl = float(default_ttl_sec)
+    expires_at = acquired_at + ttl
+    return PRLease(
+        schema_version=PR_LEASE_SCHEMA_VERSION,
+        pr_number=int(pr_number),
+        shard_id=shard_id,
+        conversation_id=conversation_id,
+        lease_token=f"legacy:{conversation_id}",
+        acquired_at=acquired_at,
+        acquired_utc=_utc_iso(acquired_at),
+        expires_at=expires_at,
+        expires_utc=_utc_iso(expires_at),
+        ttl_sec=ttl,
+        renew_count=0,
+        action="review_and_merge",
+        pid=0,
+        metadata={},
+        legacy_format=True,
+    )
+
+
+def _atomic_create_new(target: Path, payload_bytes: bytes) -> None:
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(str(target), flags, 0o600)
+    try:
+        view = memoryview(payload_bytes)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_replace(target: Path, payload_bytes: bytes) -> None:
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(payload_bytes)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+
+        # Brief retry loop for Windows PermissionError when an unlocked reader
+        # transiently holds a handle to target.
+        for attempt in range(20):
+            try:
+                os.replace(tmp_path, str(target))
+                tmp_path = None
+                return
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.005 + random.uniform(0.0, 0.01))
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _safe_unlink(target: Path) -> bool:
+    for attempt in range(20):
+        try:
+            os.unlink(str(target))
+            return True
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.005 + random.uniform(0.0, 0.01))
+    return False
+
+
+@contextmanager
+def _exclusive_sidecar_lock(lock_path: Path, timeout_sec: float) -> Iterator[None]:
+    """Acquire both a process-local threading.Lock and an OS-level file lock."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    tlock = _get_thread_lock(lock_path)
+
+    acquired_thread = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if tlock.acquire(timeout=max(0.0, min(0.05, remaining))):
+            acquired_thread = True
+            break
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for thread lock on {lock_path}")
+
+    fd: int | None = None
+    os_locked = False
+    try:
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(str(lock_path), flags, 0o600)
+
+        if os.name == "nt":
+            if os.fstat(fd).st_size == 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"0")
+
+        while True:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os_locked = True
+                break
+            except (OSError, BlockingIOError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for OS lock on {lock_path}")
+                time.sleep(0.005 + random.uniform(0.0, 0.015))
+
+        yield
+    finally:
+        if os_locked and fd is not None:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if acquired_thread:
+            tlock.release()
+
+
+class PRLeaseRegistry:
+    """Filesystem-backed atomic PR lease registry and main-merge lock."""
+
+    def __init__(
+        self,
+        leases_dir: Path | str | None = None,
+        *,
+        repo_root: Path | str | None = None,
+        default_ttl_sec: float = 300.0,
+        lock_timeout_sec: float = 5.0,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        if leases_dir is not None:
+            self.leases_dir = Path(leases_dir).expanduser()
+        else:
+            self.leases_dir = resolve_default_leases_dir(repo_root=repo_root)
+        self.default_ttl_sec = float(default_ttl_sec)
+        self.lock_timeout_sec = float(lock_timeout_sec)
+        self._clock = clock
+
+    def claim_path(self, pr_number: int) -> Path:
+        num = _validate_pr_number(pr_number)
+        return self.leases_dir / f"pr_{num}.claim"
+
+    def _sidecar_lock_path(self, pr_number: int) -> Path:
+        num = _validate_pr_number(pr_number)
+        return self.leases_dir / f".pr_{num}.claim.lock"
+
+    def _read_claim_file(self, path: Path, pr_number: int) -> PRLease | None:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None
+
+        stripped = text.strip()
+        if not stripped:
+            return None
+
+        if stripped.startswith("{"):
+            try:
+                data = json.loads(stripped)
+                if isinstance(data, Mapping):
+                    return PRLease.from_dict(data)
+            except (ValueError, KeyError, TypeError):
+                return None
+
+        return parse_legacy_claim_text(
+            stripped,
+            pr_number,
+            default_ttl_sec=self.default_ttl_sec,
+        )
+
+    def _serialize_lease(self, lease: PRLease) -> bytes:
+        return (json.dumps(lease._to_storage_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    def claim_pr(
+        self,
+        pr_number: int,
+        shard_id: str,
+        *,
+        conversation_id: str = "",
+        ttl_sec: float | None = None,
+        action: str = "review_and_merge",
+        metadata: dict[str, Any] | None = None,
+        allow_same_owner_reenter: bool = False,
+    ) -> LeaseClaimResult:
+        num = _validate_pr_number(pr_number)
+        if not shard_id or not shard_id.strip():
+            raise ValueError("shard_id must be a non-empty string")
+        ttl = self.default_ttl_sec if ttl_sec is None else float(ttl_sec)
+        if ttl <= 0:
+            raise ValueError(f"ttl_sec must be positive, got {ttl!r}")
+
+        self.leases_dir.mkdir(parents=True, exist_ok=True)
+        target = self.claim_path(num)
+        lock_path = self._sidecar_lock_path(num)
+
+        with _exclusive_sidecar_lock(lock_path, self.lock_timeout_sec):
+            now = float(self._clock())
+            existing = self._read_claim_file(target, num) if target.exists() else None
+
+            if existing is not None and not existing.is_expired(now):
+                if existing.shard_id == shard_id and allow_same_owner_reenter:
+                    updated = PRLease(
+                        schema_version=PR_LEASE_SCHEMA_VERSION,
+                        pr_number=num,
+                        shard_id=shard_id,
+                        conversation_id=conversation_id or existing.conversation_id,
+                        lease_token=existing.lease_token,
+                        acquired_at=existing.acquired_at,
+                        acquired_utc=existing.acquired_utc,
+                        expires_at=now + ttl,
+                        expires_utc=_utc_iso(now + ttl),
+                        ttl_sec=ttl,
+                        renew_count=existing.renew_count + 1,
+                        action=action,
+                        pid=os.getpid(),
+                        metadata=dict(metadata) if metadata is not None else dict(existing.metadata),
+                        legacy_format=False,
+                    )
+                    _atomic_replace(target, self._serialize_lease(updated))
+                    return LeaseClaimResult(
+                        acquired=True,
+                        pr_number=num,
+                        shard_id=shard_id,
+                        reason="reentered",
+                        lease=updated,
+                        holder=updated,
+                        reclaimed_stale=False,
+                        lease_token=updated.lease_token,
+                        claim_path=str(target),
+                    )
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=shard_id,
+                    reason="lease_held",
+                    lease=None,
+                    holder=existing,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
+
+            reclaimed_stale = existing is not None or target.exists()
+            new_lease = PRLease(
+                schema_version=PR_LEASE_SCHEMA_VERSION,
+                pr_number=num,
+                shard_id=shard_id,
+                conversation_id=conversation_id,
+                lease_token=uuid.uuid4().hex,
+                acquired_at=now,
+                acquired_utc=_utc_iso(now),
+                expires_at=now + ttl,
+                expires_utc=_utc_iso(now + ttl),
+                ttl_sec=ttl,
+                renew_count=0,
+                action=action,
+                pid=os.getpid(),
+                metadata=dict(metadata) if metadata is not None else {},
+                legacy_format=False,
+            )
+            payload = self._serialize_lease(new_lease)
+
+            if not reclaimed_stale:
+                try:
+                    _atomic_create_new(target, payload)
+                except FileExistsError:
+                    # Race with an external non-locking writer; re-check once.
+                    raced = self._read_claim_file(target, num)
+                    if raced is not None and not raced.is_expired(now):
+                        return LeaseClaimResult(
+                            acquired=False,
+                            pr_number=num,
+                            shard_id=shard_id,
+                            reason="lease_held",
+                            lease=None,
+                            holder=raced,
+                            reclaimed_stale=False,
+                            lease_token="",
+                            claim_path=str(target),
+                        )
+                    reclaimed_stale = True
+                    _atomic_replace(target, payload)
+            else:
+                _atomic_replace(target, payload)
+
+            return LeaseClaimResult(
+                acquired=True,
+                pr_number=num,
+                shard_id=shard_id,
+                reason="reclaimed_stale" if reclaimed_stale else "acquired",
+                lease=new_lease,
+                holder=new_lease,
+                reclaimed_stale=reclaimed_stale,
+                lease_token=new_lease.lease_token,
+                claim_path=str(target),
+            )
+
+    def renew_lease(
+        self,
+        pr_number: int,
+        shard_id: str,
+        *,
+        lease_token: str = "",
+        ttl_sec: float | None = None,
+    ) -> LeaseClaimResult:
+        num = _validate_pr_number(pr_number)
+        ttl = self.default_ttl_sec if ttl_sec is None else float(ttl_sec)
+        if ttl <= 0:
+            raise ValueError(f"ttl_sec must be positive, got {ttl!r}")
+
+        target = self.claim_path(num)
+        lock_path = self._sidecar_lock_path(num)
+
+        with _exclusive_sidecar_lock(lock_path, self.lock_timeout_sec):
+            now = float(self._clock())
+            existing = self._read_claim_file(target, num) if target.exists() else None
+            if existing is None:
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=shard_id,
+                    reason="not_found",
+                    lease=None,
+                    holder=None,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
+            if existing.is_expired(now):
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=shard_id,
+                    reason="lease_expired",
+                    lease=None,
+                    holder=existing,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
+            if existing.shard_id != shard_id:
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=shard_id,
+                    reason="owner_mismatch",
+                    lease=None,
+                    holder=existing,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
+            if lease_token and existing.lease_token != lease_token:
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=shard_id,
+                    reason="token_mismatch",
+                    lease=None,
+                    holder=existing,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
+
+            renewed = PRLease(
+                schema_version=PR_LEASE_SCHEMA_VERSION,
+                pr_number=num,
+                shard_id=existing.shard_id,
+                conversation_id=existing.conversation_id,
+                lease_token=existing.lease_token,
+                acquired_at=existing.acquired_at,
+                acquired_utc=existing.acquired_utc,
+                expires_at=now + ttl,
+                expires_utc=_utc_iso(now + ttl),
+                ttl_sec=ttl,
+                renew_count=existing.renew_count + 1,
+                action=existing.action,
+                pid=os.getpid(),
+                metadata=dict(existing.metadata),
+                legacy_format=False,
+            )
+            _atomic_replace(target, self._serialize_lease(renewed))
+            return LeaseClaimResult(
+                acquired=True,
+                pr_number=num,
+                shard_id=shard_id,
+                reason="renewed",
+                lease=renewed,
+                holder=renewed,
+                reclaimed_stale=False,
+                lease_token=renewed.lease_token,
+                claim_path=str(target),
+            )
+
+    def release_lease(
+        self,
+        pr_number: int,
+        shard_id: str,
+        *,
+        lease_token: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        num = _validate_pr_number(pr_number)
+        target = self.claim_path(num)
+        lock_path = self._sidecar_lock_path(num)
+
+        with _exclusive_sidecar_lock(lock_path, self.lock_timeout_sec):
+            existing = self._read_claim_file(target, num) if target.exists() else None
+            if existing is None:
+                if force and target.exists():
+                    _safe_unlink(target)
+                    return {
+                        "released": True,
+                        "pr_number": num,
+                        "shard_id": shard_id,
+                        "reason": "force_released",
+                        "holder": None,
+                    }
+                return {
+                    "released": False,
+                    "pr_number": num,
+                    "shard_id": shard_id,
+                    "reason": "not_found",
+                    "holder": None,
+                }
+
+            if not force:
+                if existing.shard_id != shard_id:
+                    return {
+                        "released": False,
+                        "pr_number": num,
+                        "shard_id": shard_id,
+                        "reason": "owner_mismatch",
+                        "holder": existing.to_dict(),
+                    }
+                if lease_token and existing.lease_token != lease_token:
+                    return {
+                        "released": False,
+                        "pr_number": num,
+                        "shard_id": shard_id,
+                        "reason": "token_mismatch",
+                        "holder": existing.to_dict(),
+                    }
+
+            _safe_unlink(target)
+            return {
+                "released": True,
+                "pr_number": num,
+                "shard_id": shard_id,
+                "reason": "force_released" if force else "released",
+                "holder": existing.to_dict(),
+            }
+
+    def inspect_lease(self, pr_number: int) -> PRLease | None:
+        num = _validate_pr_number(pr_number)
+        target = self.claim_path(num)
+        if not target.exists():
+            return None
+        return self._read_claim_file(target, num)
+
+    def list_leases(self, *, include_expired: bool = False) -> list[PRLease]:
+        if not self.leases_dir.is_dir():
+            return []
+        now = float(self._clock())
+        leases: list[PRLease] = []
+        for entry in sorted(self.leases_dir.iterdir(), key=lambda p: p.name):
+            match = _PR_CLAIM_FILE_RE.match(entry.name)
+            if not match or not entry.is_file():
+                continue
+            pr_num = int(match.group(1))
+            lease = self._read_claim_file(entry, pr_num)
+            if lease is None:
+                continue
+            if not include_expired and lease.is_expired(now):
+                continue
+            leases.append(lease)
+        leases.sort(key=lambda item: item.pr_number)
+        return leases
+
+    def reap_expired_leases(self) -> list[dict[str, Any]]:
+        if not self.leases_dir.is_dir():
+            return []
+        reaped: list[dict[str, Any]] = []
+        candidates: list[tuple[int, Path]] = []
+        for entry in sorted(self.leases_dir.iterdir(), key=lambda p: p.name):
+            match = _PR_CLAIM_FILE_RE.match(entry.name)
+            if match and entry.is_file():
+                candidates.append((int(match.group(1)), entry))
+
+        for pr_num, target in candidates:
+            lock_path = self._sidecar_lock_path(pr_num)
+            with _exclusive_sidecar_lock(lock_path, self.lock_timeout_sec):
+                now = float(self._clock())
+                existing = self._read_claim_file(target, pr_num) if target.exists() else None
+                if existing is None or not existing.is_expired(now):
+                    continue
+                if _safe_unlink(target):
+                    reaped.append(
+                        {
+                            "pr_number": pr_num,
+                            "shard_id": existing.shard_id,
+                            "lease_token": existing.lease_token,
+                            "expired_at": existing.expires_at,
+                            "expired_utc": existing.expires_utc,
+                        }
+                    )
+        return reaped
+
+    @contextmanager
+    def main_merge_lock(
+        self,
+        shard_id: str,
+        *,
+        pr_number: int | None = None,
+        timeout_sec: float = 30.0,
+        lease_ttl_sec: float = 30.0,
+    ) -> Iterator[MainMergeLockReceipt]:
+        if not shard_id or not shard_id.strip():
+            raise ValueError("shard_id must be a non-empty string")
+        if pr_number is not None:
+            _validate_pr_number(pr_number)
+        ttl = float(lease_ttl_sec)
+        if ttl <= 0:
+            raise ValueError(f"lease_ttl_sec must be positive, got {ttl!r}")
+
+        self.leases_dir.mkdir(parents=True, exist_ok=True)
+        guard_path = self.leases_dir / ".main_merge.guard.lock"
+        meta_path = self.leases_dir / ".main_merge.lock.meta"
+
+        start_mono = time.monotonic()
+        deadline = start_mono + max(0.0, float(timeout_sec))
+        lock_token = uuid.uuid4().hex
+        receipt: MainMergeLockReceipt | None = None
+
+        while True:
+            remaining = deadline - time.monotonic()
+            guard_timeout = max(0.05, min(self.lock_timeout_sec, max(0.05, remaining)))
+            with _exclusive_sidecar_lock(guard_path, guard_timeout):
+                now = float(self._clock())
+                existing_meta: dict[str, Any] | None = None
+                if meta_path.exists():
+                    try:
+                        parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict):
+                            existing_meta = parsed
+                    except Exception:
+                        existing_meta = None
+
+                stale = False
+                can_acquire = False
+                if not meta_path.exists():
+                    can_acquire = True
+                elif existing_meta is None:
+                    stale = True
+                    can_acquire = True
+                else:
+                    exp = float(existing_meta.get("expires_at", 0.0))
+                    if now >= exp:
+                        stale = True
+                        can_acquire = True
+
+                if can_acquire:
+                    expires_at = now + ttl
+                    meta_payload = {
+                        "shard_id": shard_id,
+                        "pr_number": pr_number,
+                        "lock_token": lock_token,
+                        "acquired_at": now,
+                        "acquired_utc": _utc_iso(now),
+                        "expires_at": expires_at,
+                        "expires_utc": _utc_iso(expires_at),
+                        "pid": os.getpid(),
+                    }
+                    _atomic_replace(
+                        meta_path,
+                        (json.dumps(meta_payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                    )
+                    receipt = MainMergeLockReceipt(
+                        acquired=True,
+                        shard_id=shard_id,
+                        pr_number=pr_number,
+                        lock_token=lock_token,
+                        acquired_at=now,
+                        acquired_utc=_utc_iso(now),
+                        expires_at=expires_at,
+                        expires_utc=_utc_iso(expires_at),
+                        reclaimed_stale=stale,
+                        wait_sec=max(0.0, time.monotonic() - start_mono),
+                        lock_path=str(meta_path),
+                        pid=os.getpid(),
+                    )
+                    break
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out after {timeout_sec}s waiting for main_merge_lock ({meta_path})"
+                )
+            time.sleep(0.01 + random.uniform(0.0, 0.02))
+
+        try:
+            yield receipt
+        finally:
+            try:
+                with _exclusive_sidecar_lock(guard_path, self.lock_timeout_sec):
+                    if meta_path.exists():
+                        try:
+                            current = json.loads(meta_path.read_text(encoding="utf-8"))
+                        except Exception:
+                            current = None
+                        if isinstance(current, dict) and current.get("lock_token") == lock_token:
+                            _safe_unlink(meta_path)
+            except Exception:
+                pass
+
+
+def claim_pr(
+    pr_number: int,
+    shard_id: str,
+    *,
+    leases_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    conversation_id: str = "",
+    ttl_sec: float | None = None,
+    action: str = "review_and_merge",
+    metadata: dict[str, Any] | None = None,
+    allow_same_owner_reenter: bool = False,
+) -> LeaseClaimResult:
+    registry = PRLeaseRegistry(leases_dir=leases_dir, repo_root=repo_root)
+    return registry.claim_pr(
+        pr_number,
+        shard_id,
+        conversation_id=conversation_id,
+        ttl_sec=ttl_sec,
+        action=action,
+        metadata=metadata,
+        allow_same_owner_reenter=allow_same_owner_reenter,
+    )
+
+
+def renew_lease(
+    pr_number: int,
+    shard_id: str,
+    *,
+    lease_token: str = "",
+    ttl_sec: float | None = None,
+    leases_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> LeaseClaimResult:
+    registry = PRLeaseRegistry(leases_dir=leases_dir, repo_root=repo_root)
+    return registry.renew_lease(
+        pr_number,
+        shard_id,
+        lease_token=lease_token,
+        ttl_sec=ttl_sec,
+    )
+
+
+def release_lease(
+    pr_number: int,
+    shard_id: str,
+    *,
+    lease_token: str = "",
+    force: bool = False,
+    leases_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    registry = PRLeaseRegistry(leases_dir=leases_dir, repo_root=repo_root)
+    return registry.release_lease(
+        pr_number,
+        shard_id,
+        lease_token=lease_token,
+        force=force,
+    )
+
+
+def inspect_lease(
+    pr_number: int,
+    *,
+    leases_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> PRLease | None:
+    registry = PRLeaseRegistry(leases_dir=leases_dir, repo_root=repo_root)
+    return registry.inspect_lease(pr_number)
+
+
+def list_leases(
+    *,
+    include_expired: bool = False,
+    leases_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> list[PRLease]:
+    registry = PRLeaseRegistry(leases_dir=leases_dir, repo_root=repo_root)
+    return registry.list_leases(include_expired=include_expired)
+
+
+def reap_expired_leases(
+    *,
+    leases_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    registry = PRLeaseRegistry(leases_dir=leases_dir, repo_root=repo_root)
+    return registry.reap_expired_leases()
+
+
+@contextmanager
+def main_merge_lock(
+    shard_id: str,
+    *,
+    pr_number: int | None = None,
+    timeout_sec: float = 30.0,
+    lease_ttl_sec: float = 30.0,
+    leases_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> Iterator[MainMergeLockReceipt]:
+    registry = PRLeaseRegistry(leases_dir=leases_dir, repo_root=repo_root)
+    with registry.main_merge_lock(
+        shard_id,
+        pr_number=pr_number,
+        timeout_sec=timeout_sec,
+        lease_ttl_sec=lease_ttl_sec,
+    ) as receipt:
+        yield receipt
+
+
+__all__ = [
+    "PR_LEASE_SCHEMA_VERSION",
+    "PRLease",
+    "LeaseClaimResult",
+    "MainMergeLockReceipt",
+    "PRLeaseRegistry",
+    "resolve_default_leases_dir",
+    "parse_legacy_claim_text",
+    "claim_pr",
+    "renew_lease",
+    "release_lease",
+    "inspect_lease",
+    "list_leases",
+    "reap_expired_leases",
+    "main_merge_lock",
+]

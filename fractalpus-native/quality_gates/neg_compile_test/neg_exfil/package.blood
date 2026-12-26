@@ -1,0 +1,6 @@
+Package {
+    name: "neg_exfil"
+    version: "0.1.0"
+    entry: "neg_exfil.main"
+    caps: []
+}

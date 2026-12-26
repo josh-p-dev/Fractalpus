@@ -101,6 +101,7 @@ class StepFailureContext:
     stderr: str = ""
     error_message: str = ""
     postcondition_violations: list[str] = field(default_factory=list)
+    jit_root: Path | None = None
 
 
 @dataclass
@@ -1220,6 +1221,8 @@ class SelfHealingEngine:
                     outputs=aggregate_outputs,
                     error_message=msg,
                 )
+            if failure_ctx.jit_root is not None:
+                context["jit_root"] = failure_ctx.jit_root
             step_res = runtime.execute_step(step, resolved_params, context)
             step_tokens = int(step_res.get("tokens_used", 0)) if isinstance(step_res, dict) else 0
             total_tokens += step_tokens

@@ -107,13 +107,12 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _resolve_repo_root(store_dir: Path, repo_root: Path | str | None = None) -> Path:
-    """Resolve repo root for `.ops/rsi/events.jsonl` without escaping sandboxes."""
+    """Locate the repository from the store layout, before following store symlinks."""
     if repo_root is not None:
         return Path(repo_root)
-    resolved = store_dir.resolve()
-    if resolved.name == "smartscripts" and resolved.parent.name == ".ops":
-        return resolved.parent.parent
-    return resolved.parent
+    if store_dir.name == "smartscripts" and store_dir.parent.name == ".ops":
+        return store_dir.parent.parent.resolve()
+    return store_dir.resolve().parent
 
 
 def _append_rsi_deopt_event(
@@ -697,6 +696,19 @@ class SmartScriptRuntime:
     ) -> dict[str, Any]:
         """Execute a single ``SmartScriptStep`` safely with bounded retries."""
         ok, reason = validate_step_safety(step)
+        if ok and step.step_kind == "shell":
+            argv = resolved_params.get("argv")
+            if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+                ok, reason = False, "shell step requires non-empty list of string argv"
+            elif (jit_root := context.get("jit_root")) is not None:
+                from .autonomic_jit_distiller import jit_argv_rejection_reason
+
+                # Rendered values and filesystem links can change since compilation.
+                rejection = jit_argv_rejection_reason(argv, jit_root)
+                if rejection:
+                    ok, reason = False, rejection
+                else:
+                    resolved_params = {**resolved_params, "cwd": str(jit_root)}
         if not ok:
             return {
                 "step_index": step.step_index,
@@ -712,29 +724,6 @@ class SmartScriptRuntime:
                 "attempts": 0,
                 "error_message": f"unsafe step: {reason}",
             }
-
-        if step.step_kind == "shell":
-            argv = resolved_params.get("argv")
-            if (
-                not isinstance(argv, list)
-                or len(argv) == 0
-                or not all(isinstance(arg, str) for arg in argv)
-            ):
-                msg = "shell step requires non-empty list of string argv"
-                return {
-                    "step_index": step.step_index,
-                    "step_kind": step.step_kind,
-                    "action": step.action,
-                    "exit_code": 1,
-                    "stdout": "",
-                    "stderr": msg,
-                    "outputs": {},
-                    "latency_ms": 0.0,
-                    "tokens_used": 0,
-                    "succeeded": False,
-                    "attempts": 0,
-                    "error_message": f"unsafe step: {msg}",
-                }
 
         max_retries = max(0, int(step.retry_max))
         backoff_s = max(0.0, float(step.retry_backoff_s))
@@ -786,6 +775,7 @@ class SmartScriptRuntime:
                     cwd=cwd,
                     env=env,
                 )
+                context["shell_started"] = True
                 stdout = proc.stdout or ""
                 stderr = proc.stderr or ""
                 exit_code = int(proc.returncode)
@@ -794,6 +784,7 @@ class SmartScriptRuntime:
                 if not succeeded:
                     error_message = f"exit_code {exit_code} != expected {step.expected_exit_code}"
             except subprocess.TimeoutExpired as exc:
+                context["shell_started"] = True
                 stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
                 stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
                 exit_code = 124
@@ -1262,8 +1253,7 @@ class SmartScriptRuntime:
         exec_id = execution_id or uuid.uuid4().hex
         target_ledger = Path(ledger_path) if ledger_path is not None else self.ledger_path
 
-        invoked_event_id: str | None = None
-        if not dry_run:
+        def record_invocation() -> str:
             invoke_kwargs: dict[str, Any] = {
                 "capability_id": skill_id,
                 "state": "invoked",
@@ -1274,7 +1264,24 @@ class SmartScriptRuntime:
             if provenance is not None:
                 invoke_kwargs["provenance"] = provenance
             invoked_ev = emit_capability_ledger_event(target_ledger, **invoke_kwargs)
-            invoked_event_id = invoked_ev.get("event_id")
+            return invoked_ev["event_id"]
+
+        def record_execution() -> str:
+            event = emit_capability_ledger_event(
+                target_ledger,
+                capability_id=manifest.skill_id,
+                state="executed",
+                kind="smartscript",
+                detail={"version": manifest.version},
+                execution_id=exec_id,
+                parent_event_id=invoked_event_id,
+                provenance=effective_provenance,
+            )
+            return event["event_id"]
+
+        # Ordinary skills count preflight attempts. JIT requires a live step.
+        is_jit = skill_id.lower().startswith("jit-")
+        invoked_event_id = None if dry_run or is_jit else record_invocation()
 
         # 1. Load manifest & script
         try:
@@ -1317,7 +1324,7 @@ class SmartScriptRuntime:
 
         # 1c. Enforce NC-RSI-2: reject PROVENANCE_SYNTHETIC for live execution
         effective_provenance = provenance or manifest.provenance
-        if require_live_provenance and (
+        if (require_live_provenance or is_jit) and (
             manifest.provenance == PROVENANCE_SYNTHETIC
             or provenance == PROVENANCE_SYNTHETIC
         ):
@@ -1467,6 +1474,7 @@ class SmartScriptRuntime:
             return self._record_receipt(dry_receipt)
 
         # 6. Execute steps in order
+        jit_root = _resolve_repo_root(self.store.store_dir, repo_root).resolve() if is_jit else None
         step_outputs: list[dict[str, Any]] = []
         aggregate_outputs: dict[str, Any] = {}
         total_tokens = 0
@@ -1477,6 +1485,8 @@ class SmartScriptRuntime:
                 "outputs": aggregate_outputs,
                 "steps": step_outputs,
             }
+            if is_jit:
+                context["jit_root"] = jit_root
             if step.when is not None:
                 when_ok, _ = _evaluate_condition(step.when, context)
                 if not when_ok:
@@ -1512,13 +1522,16 @@ class SmartScriptRuntime:
             rendered_step = copy.deepcopy(step)
             rendered_step.params = resolved_params
             result = self.execute_step(rendered_step, resolved_params, context)
+            # A failed spawn consumes a retry without starting a process.
+            if is_jit and invoked_event_id is None and context.get("shell_started"):
+                invoked_event_id = record_invocation()
             step_outputs.append(result)
             total_tokens += int(result.get("tokens_used", 0))
             if isinstance(result.get("outputs"), dict):
                 aggregate_outputs.update(result["outputs"])
 
             if not result.get("succeeded") and not step.optional:
-                if auto_heal and self.healer is not None:
+                if auto_heal and self.healer is not None and (not is_jit or context.get("shell_started")):
                     from fractalpus.smartscripts.healer import StepFailureContext
 
                     failure_ctx = StepFailureContext(
@@ -1534,6 +1547,7 @@ class SmartScriptRuntime:
                         stderr=str(result.get("stderr", "")),
                         error_message=str(result.get("error_message", "")),
                         postcondition_violations=[],
+                        jit_root=jit_root,
                     )
                     heal_result = self.healer.heal_and_resume(
                         self, manifest, failure_ctx, effective_inputs
@@ -1563,7 +1577,13 @@ class SmartScriptRuntime:
                             tokens_used=total_tokens,
                             baseline_tokens_saved=max(0, baseline_tokens - total_tokens),
                         )
-                        return self._record_receipt(healed_receipt)
+                        return self._record_receipt(
+                            healed_receipt,
+                            execution_id=exec_id,
+                            parent_event_id=record_execution(),
+                            provenance=effective_provenance,
+                            ledger_path=target_ledger,
+                        )
                     heal_reason = (
                         getattr(heal_result, "error_message", "")
                         or getattr(heal_result, "repair_reason", "")
@@ -1637,20 +1657,19 @@ class SmartScriptRuntime:
                     ),
                 )
 
-        executed_event_id: str | None = None
-        if not dry_run:
-            exec_kwargs: dict[str, Any] = {
-                "capability_id": manifest.skill_id,
-                "state": "executed",
-                "kind": "smartscript",
-                "detail": {"version": manifest.version},
-                "execution_id": exec_id,
-                "parent_event_id": invoked_event_id,
-            }
-            if provenance is not None:
-                exec_kwargs["provenance"] = provenance
-            exec_ev = emit_capability_ledger_event(target_ledger, **exec_kwargs)
-            executed_event_id = exec_ev.get("event_id")
+        if is_jit and invoked_event_id is None:
+            return self._make_failure_receipt(
+                skill_id=manifest.skill_id,
+                version=manifest.version,
+                workflow_name=manifest.workflow_name,
+                fallback_reason="no_steps_executed",
+                t_start=t_start,
+                step_outputs=step_outputs,
+                execution_id=exec_id,
+                ledger_path=target_ledger,
+            )
+
+        executed_event_id = record_execution()
 
         # 7. Check postconditions
         post_ctx: dict[str, Any] = {
@@ -1682,6 +1701,7 @@ class SmartScriptRuntime:
                     stderr="; ".join(violations),
                     error_message="postcondition_failed",
                     postcondition_violations=violations,
+                    jit_root=jit_root,
                 )
                 heal_result = self.healer.heal_and_resume(
                     self, manifest, failure_ctx, effective_inputs

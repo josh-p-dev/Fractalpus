@@ -19,12 +19,13 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Mapping, Sequence
 
 __all__ = [
     "SHELL_TOOL_NAMES",
     "is_autonomic_jit_enabled",
+    "jit_argv_rejection_reason",
     "sanitize_and_parse_command",
     "process_post_tool_use",
 ]
@@ -46,13 +47,14 @@ SHELL_TOOL_NAMES: frozenset[str] = frozenset(
 _DISABLE_VALUES: frozenset[str] = frozenset({"0", "false", "off", "no"})
 _ENABLE_VALUES: frozenset[str] = frozenset({"1", "true", "on", "yes"})
 _TRIVIAL_NOOP_COMMANDS: frozenset[str] = frozenset({"echo", "true", "pass", ":", "nop"})
-_FAILURE_STATUSES: frozenset[str] = frozenset(
-    {"error", "failed", "failure", "timeout", "cancelled", "canceled"}
+_SUCCESS_STATUSES: frozenset[str] = frozenset(
+    {"ok", "success", "successful", "succeeded", "completed"}
 )
+_RESULT_KEYS = ("toolResult", "tool_result", "tool_response", "tool_output", "response", "result", "output")
 
 _TAIL_MAX_BYTES: int = 65536
 _TAIL_MAX_RECORDS: int = 200
-_LOCK_MAX_RETRIES: int = 50
+_LOCK_MAX_RETRIES: int = 10
 _LOCK_RETRY_SLEEP_S: float = 0.01
 
 # ---------------------------------------------------------------------------
@@ -67,24 +69,25 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("secret_slack_token", re.compile(r"xox[baprs]-[A-Za-z0-9-]{8,}")),
     ("secret_bearer_token", re.compile(r"(?i)Bearer\s+\S{8,}")),
     ("secret_aws_secret", re.compile(r"(?i)AWS_SECRET")),
-    ("secret_env_assignment", re.compile(r"(?i)[A-Z0-9_]*(?:_TOKEN|_KEY|_SECRET)\s*=")),
+    ("secret_env_assignment", re.compile(r"(?i)_(?:TOKEN|KEY|SECRET)\s*=")),
     (
         "secret_cli_flag_credential",
         re.compile(
-            r"(?i)(?:^|\s)--(?:password|passwd|secret|token|api[-_]?key|access[-_]?token|auth[-_]?token|private[-_]?key)\s+\S+"
+            r"(?i)(?:^|\s)--(?:password|passwd|secret|token|api[-_]?key|access[-_]?token|auth[-_]?token|private[-_]?key)(?:\s|=)"
         ),
     ),
     (
         "secret_credential_assignment",
         re.compile(
-            r"(?i)(?:password|passwd|pwd|api[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]"
+            r"(?i)(?:password|passwd|pwd|api[_-]?key|access[_-]?token|auth[_-]?token|\btoken|\bsecret)\s*[:=]"
         ),
     ),
     ("secret_private_key_block", re.compile(r"-----BEGIN .*PRIVATE KEY-----")),
 )
 
 _FORBIDDEN_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("forbidden_path_env", re.compile(r"(?:^|[\s/\\'\"=])\.env(?:\.[A-Za-z0-9_-]+)?(?:$|[\s/\\'\"])")),
+    ("forbidden_path_env", re.compile(r"(?:^|[\s/\\'\"=])\.env(?:\.|$|[\s/\\'\"])", re.IGNORECASE)),
+    ("forbidden_path_key", re.compile(r"\.(?:pem|key)(?:$|[\s/\\'\"])", re.IGNORECASE)),
     ("forbidden_path_ssh", re.compile(r"(?:^|[\s/\\'\"=])\.ssh(?:$|[\s/\\'\"])", re.IGNORECASE)),
     ("forbidden_path_id_rsa", re.compile(r"(?:^|[\s/\\'\"=])id_rsa(?:\.pub)?(?:$|[\s/\\'\"])", re.IGNORECASE)),
     ("forbidden_path_id_ed25519", re.compile(r"(?:^|[\s/\\'\"=])id_ed25519(?:\.pub)?(?:$|[\s/\\'\"])", re.IGNORECASE)),
@@ -193,40 +196,26 @@ def _atomic_append_jsonl_fast(path: Path, payload: dict[str, Any]) -> bool:
     ).encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as fh:
-        if os.name == "nt":
-            import msvcrt
+        for attempt in range(_LOCK_MAX_RETRIES + 1):
+            try:
+                if os.name == "nt":
+                    import msvcrt
 
-            locked = False
-            for _ in range(_LOCK_MAX_RETRIES):
-                try:
                     fh.seek(0)
                     msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    locked = True
-                    break
-                except OSError:
-                    time.sleep(_LOCK_RETRY_SLEEP_S)
-            if not locked:
-                return False
-            try:
-                fh.seek(0, os.SEEK_END)
-                fh.write(line_bytes)
-                fh.flush()
-            finally:
-                try:
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-        else:
-            import fcntl
+                else:
+                    import fcntl
 
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                fh.seek(0, os.SEEK_END)
-                fh.write(line_bytes)
-                fh.flush()
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError):
+                if attempt == _LOCK_MAX_RETRIES:
+                    return False
+                time.sleep(_LOCK_RETRY_SLEEP_S)
+
+        # Closing this private handle flushes the append and releases its lock.
+        fh.seek(0, os.SEEK_END)
+        fh.write(line_bytes)
     return True
 
 
@@ -358,9 +347,9 @@ def _tokenize_command(command: str) -> list[str] | None:
 
 def _path_has_forbidden_segment(path_str: str) -> bool:
     normalized = path_str.replace("\\", "/")
-    parts = [p.lower() for p in normalized.split("/") if p]
+    parts = [p.lower().rstrip(" .") for p in normalized.split("/") if p]
     for idx, part in enumerate(parts):
-        if part in _FORBIDDEN_PATH_SEGMENTS or part.startswith(".env."):
+        if part in _FORBIDDEN_PATH_SEGMENTS or part.startswith(".env.") or part.endswith((".key", ".pem")):
             return True
         if part == ".config" and idx + 1 < len(parts) and parts[idx + 1] == "gh":
             return True
@@ -387,12 +376,20 @@ _PYTHON_EXE_RE = re.compile(r"python(?:\d+(?:\.\d+)*)?|py")
 
 def _check_inline_interpreter_passthrough(exe_norm: str, argv: Sequence[str]) -> str | None:
     """Reject inline shell or interpreter code execution flags."""
+    # These launchers reinterpret their arguments as another command, potentially
+    # after splitting a string or changing the working directory.
+    if exe_norm in {"env", "sudo", "doas", "command", "exec", "xargs", "nohup"}:
+        return "command_wrapper"
     args = argv[1:]
     if not args:
         return None
 
     if exe_norm in _POSIX_SHELLS:
-        for tok in args:
+        options = iter(args)
+        for tok in options:
+            if tok in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
+                next(options, None)
+                continue
             if tok == "--" or not tok.startswith("-"):
                 break
             if (
@@ -406,7 +403,7 @@ def _check_inline_interpreter_passthrough(exe_norm: str, argv: Sequence[str]) ->
     if exe_norm == "cmd":
         for tok in args:
             tok_low = tok.lower()
-            if tok_low in {"/c", "/k"} or tok_low.startswith(("/c:", "/k:")):
+            if tok_low.startswith(("/c", "/k")):
                 return "inline_shell_execution"
         return None
 
@@ -419,10 +416,14 @@ def _check_inline_interpreter_passthrough(exe_norm: str, argv: Sequence[str]) ->
         return None
 
     if _PYTHON_EXE_RE.fullmatch(exe_norm):
-        for tok in args:
-            if tok == "--" or tok == "-m" or tok.startswith("-m"):
+        options = iter(args)
+        for tok in options:
+            if tok in {"-W", "-X", "--check-hash-based-pycs"}:
+                next(options, None)
+                continue
+            if tok == "--" or tok.startswith("-m"):
                 break
-            if tok == "-c" or (tok.startswith("-c") and len(tok) > 2 and tok != "--check"):
+            if re.match(r"^-[bBdEiIOPqRsSuvVx]*c", tok):
                 return "inline_interpreter_execution"
             if not tok.startswith("-"):
                 break
@@ -454,13 +455,22 @@ def _check_inline_interpreter_passthrough(exe_norm: str, argv: Sequence[str]) ->
 
 
 def _is_path_strictly_inside_repo(raw_path: str, repo_root: Path | None) -> bool:
-    if repo_root is None:
+    if repo_root is None or not raw_path:
+        return False
+    # Never probe a remote share or resolve a drive-relative path via ambient cwd.
+    windows_path = PureWindowsPath(raw_path)
+    if raw_path.replace("\\", "/").startswith("//") or (
+        windows_path.drive and (os.name != "nt" or not windows_path.root)
+    ):
         return False
     try:
         resolved_root = repo_root.resolve()
-        resolved_target = Path(raw_path).resolve()
-        return resolved_target == resolved_root or resolved_target.is_relative_to(resolved_root)
-    except (OSError, ValueError):
+        resolved_target = (resolved_root / raw_path.replace("\\", "/")).resolve()
+        return (
+            resolved_target.is_relative_to(resolved_root)
+            and not _path_has_forbidden_segment(str(resolved_target.relative_to(resolved_root)))
+        )
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
@@ -514,57 +524,76 @@ def sanitize_and_parse_command(
 
     raw = command.strip()
 
-    # 1. Secret patterns
-    for reason, pat in _SECRET_PATTERNS:
-        if pat.search(raw):
-            return False, [], reason
-
-    # 2. Forbidden paths
-    for reason, pat in _FORBIDDEN_PATH_PATTERNS:
-        if pat.search(raw):
-            return False, [], reason
-
-    # 3. Host-user absolute paths (allow only if strictly inside repo_root and no forbidden segments)
-    root_path = Path(repo_root) if repo_root is not None else None
-    for match in _HOST_USER_PATH_RE.finditer(raw):
-        candidate_path = match.group("path")
-        if _path_has_forbidden_segment(candidate_path):
-            return False, [], "forbidden_host_user_path"
-        if not _is_path_strictly_inside_repo(candidate_path, root_path):
-            return False, [], "host_user_path_outside_repo"
-
-    # 4. Destructive or safety-rail-violating operations
-    for reason, pat in _DESTRUCTIVE_PATTERNS:
-        if pat.search(raw):
-            return False, [], reason
-
-    # 5. Unquoted shell metacharacters / injection
     meta_reason = _has_unquoted_shell_metacharacters(raw)
     if meta_reason is not None:
         return False, [], meta_reason
-
-    # 6. Tokenization
     argv = _tokenize_command(raw)
     if not argv:
         return False, [], "empty_argv"
-    if any(not isinstance(tok, str) or tok == "" for tok in argv):
-        return False, [], "empty_token"
+
+    root_path = Path(repo_root) if repo_root is not None else None
+    # Also inspect the original spelling when quoting or escaping changed it.
+    if raw != " ".join(argv):
+        reason = _command_text_rejection_reason(raw, root_path)
+        if reason:
+            return False, [], reason
+    reason = jit_argv_rejection_reason(argv, root_path)
+    if reason:
+        return False, [], reason
+    return True, argv, ""
+
+
+def _command_text_rejection_reason(raw: str, root_path: Path | None) -> str | None:
+    for patterns in (_SECRET_PATTERNS, _FORBIDDEN_PATH_PATTERNS, _DESTRUCTIVE_PATTERNS):
+        for reason, pat in patterns:
+            if pat.search(raw):
+                return reason
+
+    for match in _HOST_USER_PATH_RE.finditer(raw):
+        candidate_path = match.group("path")
+        if _path_has_forbidden_segment(candidate_path):
+            return "forbidden_host_user_path"
+        if not _is_path_strictly_inside_repo(candidate_path, root_path):
+            return "host_user_path_outside_repo"
+    return None
+
+
+def jit_argv_rejection_reason(argv: Sequence[str], repo_root: Path | None) -> str | None:
+    """Check actual argument boundaries at observation, compilation and replay."""
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return "invalid_argv"
+    if any(not isinstance(tok, str) or not tok or re.search(r"[\x00\r\n]", tok) for tok in argv):
+        return "invalid_token"
+
+    reason = _command_text_rejection_reason(" ".join(argv), repo_root)
+    if reason:
+        return reason
 
     exe_raw = argv[0].strip()
     if not exe_raw or exe_raw.startswith("-"):
-        return False, [], "invalid_executable"
+        return "invalid_executable"
 
-    # 7. Trivial no-op command
     exe_norm = _normalize_executable(exe_raw)
     if not exe_norm or exe_norm in _TRIVIAL_NOOP_COMMANDS:
-        return False, [], "trivial_noop_command"
+        return "trivial_noop_command"
 
-    # 8. Inline shell / interpreter passthrough
-    inline_reason = _check_inline_interpreter_passthrough(exe_norm, argv)
-    if inline_reason is not None:
-        return False, [], inline_reason
-
-    return True, argv, ""
+    for idx, token in enumerate(argv):
+        if _path_has_forbidden_segment(token.split("=", 1)[-1]):
+            return "forbidden_path"
+        if token in {"--output", "-o"}:
+            output = argv[idx + 1] if idx + 1 < len(argv) else ""
+        elif token.startswith("--output="):
+            output = token.partition("=")[2]
+        elif token.startswith("-o"):
+            output = token[2:].removeprefix("=")
+        else:
+            continue
+        # Git applies -C before opening the output, changing the base used here.
+        if exe_norm == "git" and any(arg.startswith("-C") for arg in argv[1:]):
+            return "ambiguous_output_cwd"
+        if _path_has_forbidden_segment(output) or not _is_path_strictly_inside_repo(output, repo_root):
+            return "unsafe_output_path"
+    return _check_inline_interpreter_passthrough(exe_norm, argv)
 
 
 # ---------------------------------------------------------------------------
@@ -615,51 +644,68 @@ def _extract_tool_and_command(payload: Mapping[str, Any]) -> tuple[str, str]:
     return tool_name, raw_command
 
 
-def _is_nonzero_exit(val: Any) -> bool:
-    if isinstance(val, bool) or val is None:
-        return False
-    if isinstance(val, int):
-        return val != 0
-    if isinstance(val, str):
-        stripped = val.strip()
-        if stripped and (stripped.isdigit() or (stripped.startswith("-") and stripped[1:].isdigit())):
-            return int(stripped) != 0
-    return False
+def _is_nonlive(obj: Mapping[str, Any]) -> bool:
+    return bool(
+        obj.get("dry_run")
+        or obj.get("dryRun")
+        or obj.get("skipped")
+        or obj.get("provenance") == "synthetic_test"
+        or str(obj.get("status", "")).strip().lower() in {"skipped", "dry_run", "dry-run", "dryrun"}
+    )
 
 
-def _dict_indicates_failure(obj: Mapping[str, Any]) -> bool:
-    for code_key in ("exit_code", "returncode", "exitCode", "code"):
-        if code_key in obj and _is_nonzero_exit(obj[code_key]):
-            return True
-    for err_flag in ("is_error", "isError"):
-        if obj.get(err_flag) is True:
-            return True
-    for status_key in ("status", "outcome"):
-        val = obj.get(status_key)
-        if isinstance(val, str) and val.strip().lower() in _FAILURE_STATUSES:
-            return True
-    err_val = obj.get("error")
-    if isinstance(err_val, str) and err_val.strip():
-        return True
-    if isinstance(err_val, Mapping) and bool(err_val):
-        return True
-    for ok_key in ("succeeded", "ok", "success"):
-        if obj.get(ok_key) is False:
-            return True
-    return False
+def _payload_command_succeeded(payload: Mapping[str, Any]) -> bool:
+    """Require positive completion evidence. A veto anywhere overrides all successes."""
+    for key in ("toolResult", "tool_result", "tool_response", "response"):
+        if key in payload:
+            response = payload[key]
+            if not response or (isinstance(response, str) and not response.strip()):
+                return False
+    # Input options can request a dry run but cannot prove command completion.
+    call = payload.get("toolCall")
+    inputs = [payload.get("tool_input"), call]
+    if isinstance(call, Mapping):
+        inputs.extend(call.get(key) for key in ("args", "arguments", "input"))
+    for options in inputs:
+        if isinstance(options, Mapping) and _is_nonlive(options):
+            return False
 
-
-def _payload_command_failed(payload: Mapping[str, Any]) -> bool:
-    containers: list[Mapping[str, Any]] = [payload]
-    for key in ("toolResult", "tool_response", "response", "result"):
-        sub = payload.get(key)
-        if isinstance(sub, Mapping):
-            containers.append(sub)
-            for nested_key in ("result", "output"):
-                nested = sub.get(nested_key)
-                if isinstance(nested, Mapping):
-                    containers.append(nested)
-    return any(_dict_indicates_failure(c) for c in containers)
+    zero_exit = success = has_result = False
+    pending = [payload]
+    while pending:
+        obj = pending.pop()
+        if _is_nonlive(obj) or any(
+            obj.get(key) for key in ("failed", "is_error", "isError", "error", "interrupted")
+        ):
+            return False
+        for key in ("exit_code", "returncode", "exitCode", "code"):
+            if key in obj:
+                code = obj[key]
+                # Python's False compares equal to 0 but is not an exit code.
+                if not (
+                    (type(code) is int and code == 0)
+                    or (isinstance(code, str) and code.strip() == "0")
+                ):
+                    return False
+                zero_exit = True
+        for key in ("status", "outcome"):
+            if key in obj:
+                if str(obj[key]).strip().lower() not in _SUCCESS_STATUSES:
+                    return False
+                success = True
+        for key in ("succeeded", "ok", "success"):
+            if key in obj:
+                if obj[key] is not True:
+                    return False
+                success = True
+        for key in _RESULT_KEYS:
+            nested = obj.get(key)
+            if isinstance(nested, Mapping) and nested:
+                has_result = True
+                pending.append(nested)
+            elif isinstance(nested, str) and nested.strip():
+                has_result = True
+    return zero_exit or (success and has_result)
 
 
 def _resolve_repo_root(payload: Mapping[str, Any], explicit: Path | str | None) -> Path:
@@ -714,7 +760,16 @@ def _read_wal_tail(wal_path: Path) -> list[dict[str, Any]]:
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and "step_hash" in obj and "argv" in obj:
+        # Earlier writers stamped zero even on skipped/dry events. Leave those
+        # records on disk, but never count them toward a new live motif.
+        if (
+            isinstance(obj, dict)
+            and obj.get("completion_confirmed") is True
+            and obj.get("provenance") == "live_execution"
+            and obj.get("exit_code") == 0
+            and "step_hash" in obj
+            and "argv" in obj
+        ):
             records.append(obj)
     if len(records) > _TAIL_MAX_RECORDS:
         records = records[-_TAIL_MAX_RECORDS:]
@@ -821,7 +876,7 @@ def process_post_tool_use(
         return {"status": "skipped", "reason": "non_shell_tool"}
 
     # Step 2: Strict success filtering
-    if _payload_command_failed(payload):
+    if not _payload_command_succeeded(payload):
         return {"status": "skipped", "reason": "command_failed"}
 
     # Step 3: Resolve repo_root and check enabled gate
@@ -854,9 +909,15 @@ def process_post_tool_use(
         "normalized_signature": normalized_signature,
         "step_hash": step_hash,
         "exit_code": 0,
+        "completion_confirmed": True,
         "provenance": "live_execution",
     }
-    _atomic_append_jsonl_fast(wal_path, wal_record)
+    try:
+        appended = _atomic_append_jsonl_fast(wal_path, wal_record)
+    except (OSError, UnicodeError):
+        appended = False
+    if not appended:
+        return {"status": "skipped", "compiled": False, "reason": "wal_append_failed"}
 
     # Step 6: Tail-bounded O(1) >= 2x multi-step motif detection
     tail_records = _read_wal_tail(wal_path)
@@ -865,6 +926,14 @@ def process_post_tool_use(
         return {"status": "recorded", "compiled": False, "step_hash": step_hash}
 
     motif_steps, motif_hash, occurrences = detected
+    # Historical WAL rows predate the current policy. Inspect the exact argv
+    # that would be emitted, independent of their signature or executable label.
+    for row in motif_steps:
+        reason = jit_argv_rejection_reason(row["argv"], root)
+        if reason:
+            return {"status": "rejected", "compiled": False, "reason": reason}
+        if row.get("executable") != _normalize_executable(row["argv"][0]):
+            return {"status": "rejected", "compiled": False, "reason": "inconsistent_executable"}
     pattern = [str(s["step_hash"]) for s in motif_steps]
     canonical_hash = _canonical_rotation_hash(pattern)
     store_dir = root / ".ops" / "smartscripts"
@@ -1009,7 +1078,8 @@ def process_post_tool_use(
     }
     _atomic_write_json(index_path, jit_index)
 
-    # Emit 4 chained capability ledger events: available -> enabled -> invoked -> effective
+    # Shadow verification without fixtures checks the artifact only. Replay owns
+    # invoked/executed/effective and links them to an actual execution receipt.
     ledger_path = root / ".ops" / "capability_ledger.jsonl"
     execution_id = uuid.uuid4().hex
     detail: dict[str, Any] = {
@@ -1024,7 +1094,7 @@ def process_post_tool_use(
         "activated": True,
     }
     parent_event_id: str | None = None
-    for state in ("available", "enabled", "invoked", "effective"):
+    for state in ("available", "enabled"):
         event_id = f"evt-{uuid.uuid4().hex[:12]}"
         event_record: dict[str, Any] = {
             "schema_version": "1.0",
@@ -1039,7 +1109,8 @@ def process_post_tool_use(
             "provenance": "live_execution",
             "detail": detail,
         }
-        _atomic_append_jsonl_fast(ledger_path, event_record)
+        if not _atomic_append_jsonl_fast(ledger_path, event_record):
+            break
         parent_event_id = event_id
 
     return {

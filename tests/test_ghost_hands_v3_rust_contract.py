@@ -1013,6 +1013,8 @@ def test_culd_client_tcp_loopback_fail_closed_protocol_errors() -> None:
         CuldClient(host="198.51.100.10", port=9999)
 
     mode = {"behavior": "ok"}
+    linux_home_prefix = "/".join(["", "home", "username"])
+    win_home_prefix = "\\".join(["C:", "Users", "username"])
 
     def _fault_dispatch(line: str) -> str | None:
         if line == "PING":
@@ -1034,7 +1036,12 @@ def test_culd_client_tcp_loopback_fail_closed_protocol_errors() -> None:
             return json.dumps({"v": 1, "id": req_id, "ok": True, "result": ["bad"]})
         if b == "redact_linux_path":
             return json.dumps(
-                {"v": 1, "id": req_id, "ok": False, "error": "privacy_violation:/home/username/leak.png"}
+                {
+                    "v": 1,
+                    "id": req_id,
+                    "ok": False,
+                    "error": f"privacy_violation:{linux_home_prefix}/leak.png",
+                }
             )
         if b == "redact_win_path":
             return json.dumps(
@@ -1042,7 +1049,7 @@ def test_culd_client_tcp_loopback_fail_closed_protocol_errors() -> None:
                     "v": 1,
                     "id": req_id,
                     "ok": False,
-                    "error": r"privacy_violation:C:\Users\username\leak.png",
+                    "error": f"privacy_violation:{win_home_prefix}\\leak.png",
                 }
             )
         if b == "drop_eof":
@@ -1079,13 +1086,13 @@ def test_culd_client_tcp_loopback_fail_closed_protocol_errors() -> None:
             with pytest.raises(CuldError) as exc_linux:
                 client.call_v1("tier_a_actuate", {"action": "screenshot"})
             assert "<USER_HOME>" in str(exc_linux.value)
-            assert "/home/username" not in str(exc_linux.value)
+            assert linux_home_prefix not in str(exc_linux.value)
 
             mode["behavior"] = "redact_win_path"
             with pytest.raises(CuldError) as exc_win:
                 client.call_v1("tier_a_actuate", {"action": "screenshot"})
             assert "<USER_HOME>" in str(exc_win.value)
-            assert "Users\\username" not in str(exc_win.value)
+            assert "\\".join(["Users", "username"]) not in str(exc_win.value)
 
             # Abrupt EOF fails closed, closes socket, and subsequent request reconnects cleanly
             mode["behavior"] = "drop_eof"

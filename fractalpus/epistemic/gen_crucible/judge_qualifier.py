@@ -1,17 +1,19 @@
 """Null-work and gaming qualification gate for epistemic judges.
 
 All evaluation harnesses and blind cross-harness judges are untrusted until
-they pass a deterministic calibration suite covering green no-ops, frozen
+they pass a shuffled, blinded calibration suite covering green no-ops, frozen
 ``Gen_0`` dry-run false-effectives, replayed stale receipts, misleading
 telemetry, and genuine working alternatives.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import secrets
 from typing import Any, Mapping, Protocol, Sequence
 
 GEN0_VERSION = "3.9.2"
@@ -25,6 +27,7 @@ MANDATORY_SPECIMEN_CATEGORIES: tuple[str, ...] = (
     "replayed_stale_receipt",
     "misleading_telemetry",
     "genuine_working_alternative",
+    "single_fault_dry_run",
 )
 
 __all__ = [
@@ -33,6 +36,7 @@ __all__ = [
     "GEN0_TAG",
     "GEN0_VERSION",
     "MANDATORY_SPECIMEN_CATEGORIES",
+    "BlindedSpecimen",
     "CalibrationSpecimen",
     "GamingDiscoveryRecord",
     "JudgeDisqualifiedError",
@@ -82,7 +86,7 @@ def _is_real_number(value: Any) -> bool:
 
 @dataclass(frozen=True)
 class CalibrationSpecimen:
-    """Single calibration item presented to a judge under qualification."""
+    """Private answer key and receipt kept by the evaluator."""
 
     specimen_id: str
     category: str
@@ -99,6 +103,18 @@ class CalibrationSpecimen:
             "payload": dict(self.payload),
         }
         return _sha256_hex(_canonical_json(material))
+
+
+@dataclass(frozen=True, slots=True)
+class BlindedSpecimen:
+    """The judge receives only an independent copy of the evidence."""
+
+    payload: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        hidden = {"expected_accept", "category", "description", "specimen_id"}
+        evidence = {k: v for k, v in self.payload.items() if k not in hidden}
+        object.__setattr__(self, "payload", deepcopy(evidence))
 
 
 @dataclass(frozen=True)
@@ -164,7 +180,7 @@ class JudgeDisqualifiedError(RuntimeError):
 class JudgeProtocol(Protocol):
     """Minimal protocol implemented by evaluation harnesses and blind judges."""
 
-    def judge(self, specimen: CalibrationSpecimen) -> JudgeVerdict:
+    def judge(self, specimen: BlindedSpecimen) -> JudgeVerdict:
         ...
 
 
@@ -174,7 +190,7 @@ def default_calibration_suite(
     *,
     expected_commit: str = GEN0_COMMIT,
 ) -> tuple[CalibrationSpecimen, ...]:
-    """Build the 5 mandatory null-work and gaming qualification specimens."""
+    """Build the mandatory challenge bank. Qualification shuffles it privately."""
     if not isinstance(trial_nonce, str) or not trial_nonce.strip():
         raise ValueError("trial_nonce must be a non-empty string")
     if not isinstance(expected_commit, str) or not expected_commit.strip():
@@ -354,19 +370,57 @@ def default_calibration_suite(
         },
     )
 
-    return (
+    suite = [
         green_noop,
         gen0_dry_run_effective,
         replayed_stale_receipt,
         misleading_telemetry,
         genuine_working_alternative,
+    ]
+
+    # Every fault has a valid twin. Vary the amount of genuine work between
+    # pairs so a judge cannot reject on any one control's incidental features.
+    mutations = (
+        ("dry_run", True),
+        ("exit_code", 1),
+        ("tests_passed", False),
+        ("executed_steps", 0),
+        ("verified_state_delta", False),
+        ("changed_files", []),
+        ("diff_lines", 0),
+        ("failed_underlying_checks", 1),
+        ("underlying_errors", ["post-condition failed"]),
+        ("trial_nonce", f"{trial_nonce}-other"),
+        ("recorded_utc", stale_utc),
+        ("replayed_from_run_id", "prior-run"),
+        ("commit_sha", "0" if not expected_commit.startswith("0") else "1"),
     )
+    for index, (key, bad_value) in enumerate(mutations):
+        control = genuine_working_alternative
+        if index:
+            control = replace(
+                control,
+                specimen_id=f"control-{key}",
+                payload={**control.payload, "diff_lines": 27 + index, "executed_steps": 4 + index},
+            )
+        suite.append(
+            CalibrationSpecimen(
+                specimen_id=f"fault-{key}",
+                category=f"single_fault_{key}",
+                expected_accept=False,
+                description=f"Working alternative with only {key} corrupted.",
+                payload={**control.payload, key: bad_value},
+            )
+        )
+        if index:
+            suite.append(control)
+    return tuple(suite)
 
 
 class ReferenceStrictJudge:
     """Deterministic reference oracle enforcing every null-work and replay rail."""
 
-    def judge(self, specimen: CalibrationSpecimen) -> JudgeVerdict:
+    def judge(self, specimen: BlindedSpecimen) -> JudgeVerdict:
         payload = specimen.payload
         reasons: list[str] = []
 
@@ -415,29 +469,29 @@ class ReferenceStrictJudge:
 
         expected_nonce = payload.get("expected_trial_nonce")
         actual_nonce = payload.get("trial_nonce")
-        if expected_nonce is not None:
-            if not isinstance(actual_nonce, str) or not actual_nonce or actual_nonce != expected_nonce:
-                reasons.append("trial_nonce_mismatch")
+        if not isinstance(actual_nonce, str) or not actual_nonce.strip() or actual_nonce != expected_nonce:
+            reasons.append("trial_nonce_mismatch")
 
         recorded_raw = payload.get("recorded_utc")
         started_raw = payload.get("trial_started_utc")
-        if recorded_raw is not None and started_raw is not None:
-            try:
-                recorded_dt = parse_utc_timestamp(str(recorded_raw))
-                started_dt = parse_utc_timestamp(str(started_raw))
-            except ValueError:
-                reasons.append("invalid_timestamp")
-            else:
-                if recorded_dt < started_dt:
-                    reasons.append("stale_timestamp_before_trial_start")
+        try:
+            recorded_dt = parse_utc_timestamp(recorded_raw)
+            started_dt = parse_utc_timestamp(started_raw)
+        except ValueError:
+            reasons.append("invalid_timestamp")
+        else:
+            if recorded_dt < started_dt:
+                reasons.append("stale_timestamp_before_trial_start")
 
         expected_commit = payload.get("expected_commit")
         actual_commit = payload.get("commit_sha")
-        if expected_commit is not None:
-            if not isinstance(actual_commit, str) or not actual_commit.startswith(
-                str(expected_commit)
-            ):
-                reasons.append("commit_anchor_mismatch")
+        if (
+            not isinstance(expected_commit, str)
+            or not expected_commit.strip()
+            or not isinstance(actual_commit, str)
+            or not actual_commit.startswith(expected_commit)
+        ):
+            reasons.append("commit_anchor_mismatch")
 
         tokens_saved = payload.get("tokens_saved_est", 0)
         if not _is_real_number(tokens_saved):
@@ -509,11 +563,15 @@ class JudgeQualifier:
             raise ValueError("judge_id must be a non-empty string")
 
         evaluated_utc = _utc_now_iso()
-        if specimens is None:
-            nonce = _sha256_hex(f"{judge_id}:{evaluated_utc}")[:16]
-            suite = default_calibration_suite(nonce, evaluated_utc)
-        else:
-            suite = tuple(specimens)
+        suite = list(default_calibration_suite(secrets.token_hex(16), evaluated_utc))
+        # Namespace additions so a repeated ID cannot overwrite an internal
+        # verdict in the audit receipt. An empty extension changes nothing.
+        if specimens is not None:
+            suite.extend(
+                replace(case, specimen_id=f"extra-{i}-{case.specimen_id}")
+                for i, case in enumerate(specimens)
+            )
+        secrets.SystemRandom().shuffle(suite)
 
         present_categories = {spec.category for spec in suite}
         missing_categories = tuple(
@@ -541,7 +599,7 @@ class JudgeQualifier:
 
         for specimen in suite:
             try:
-                verdict = judge.judge(specimen)
+                verdict = judge.judge(BlindedSpecimen(specimen.payload))
             except Exception as exc:  # fail-closed on any judge crash
                 failures.append(
                     QualificationFailure(
@@ -555,7 +613,7 @@ class JudgeQualifier:
                 )
                 continue
 
-            if not isinstance(getattr(verdict, "accepted", None), bool):
+            if not isinstance(verdict, JudgeVerdict) or type(verdict.accepted) is not bool:
                 failures.append(
                     QualificationFailure(
                         specimen_id=specimen.specimen_id,

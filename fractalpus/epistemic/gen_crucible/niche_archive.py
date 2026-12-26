@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+from types import MappingProxyType
 from typing import Any, Mapping
 
 __all__ = [
@@ -19,9 +20,9 @@ __all__ = [
 ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CandidateGenome:
-    """Candidate genome scored on discovery/validation domains (never holdout)."""
+    """Genome with explicitly declared score provenance and immutable scores."""
 
     genome_id: str
     parent_id: str | None
@@ -29,21 +30,24 @@ class CandidateGenome:
     domain_scores: Mapping[str, float]
     cost_units: float
     safety_passed: bool
-    corpus: str = "discovery"
+    corpus: str
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.genome_id.strip():
             raise ValueError("genome_id must be non-empty")
-        if not self.domain_scores:
+        scores = dict(self.domain_scores)
+        if not scores:
             raise ValueError("domain_scores must be non-empty")
-        for domain, score in self.domain_scores.items():
+        for domain, score in scores.items():
             if not isinstance(domain, str) or not domain.strip():
                 raise ValueError(f"Invalid domain name: {domain!r}")
             if isinstance(score, bool) or not isinstance(score, (int, float)):
                 raise ValueError(f"Score for domain {domain!r} must be numeric")
             if not math.isfinite(float(score)):
                 raise ValueError(f"Score for domain {domain!r} must be finite")
+            scores[domain] = float(score)
+        object.__setattr__(self, "domain_scores", MappingProxyType(scores))
         if isinstance(self.cost_units, bool) or not isinstance(self.cost_units, (int, float)):
             raise ValueError("cost_units must be numeric")
         if not math.isfinite(float(self.cost_units)) or float(self.cost_units) < 0.0:
@@ -102,6 +106,7 @@ class NicheArchive:
     def __init__(self, *, include_cost_in_pareto: bool = True) -> None:
         self._include_cost_in_pareto = include_cost_in_pareto
         self._genomes: dict[str, CandidateGenome] = {}
+        self._seen_ids: set[str] = set()
         self._niche_elites: dict[str, str] = {}
         self._pareto_ids: set[str] = set()
         self._decisions: list[AdmissionDecision] = []
@@ -140,14 +145,15 @@ class NicheArchive:
 
     def submit(self, candidate: CandidateGenome) -> AdmissionDecision:
         """Evaluate and conditionally admit ``candidate`` into niches and Pareto front."""
-        # Holdout Hygiene Guard: held-out evaluation scores NEVER drive selection.
-        if candidate.corpus.strip().lower() == "evaluation":
+        if candidate.corpus not in ("training", "discovery_dev"):
             raise ValueError(
-                f"Holdout hygiene violation: genome {candidate.genome_id!r} uses "
-                "corpus='evaluation' and cannot enter the selection archive."
+                f"Invalid selection corpus {candidate.corpus!r} for genome {candidate.genome_id!r}"
             )
+        if candidate.genome_id in self._seen_ids:
+            raise ValueError(f"Duplicate genome ID: {candidate.genome_id!r}")
+        self._seen_ids.add(candidate.genome_id)
 
-        if not candidate.safety_passed:
+        if candidate.safety_passed is not True:
             decision = AdmissionDecision(
                 genome_id=candidate.genome_id,
                 admitted=False,

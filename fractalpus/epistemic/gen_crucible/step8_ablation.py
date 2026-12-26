@@ -7,19 +7,26 @@ removal drop, restoration recovery ratio, and sham-removal specificity.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
+from threading import Lock
 
 from .judge_qualifier import parse_utc_timestamp
 
 __all__ = [
     "MechanismPreregistration",
+    "PreregistrationReceipt",
     "Step8AblationEvaluator",
     "Step8Observations",
     "Step8Verdict",
 ]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _require_finite(name: str, value: float) -> float:
@@ -31,7 +38,7 @@ def _require_finite(name: str, value: float) -> float:
     return fval
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MechanismPreregistration:
     """Preregistered causal prediction recorded before invention B is observed."""
 
@@ -66,20 +73,29 @@ class MechanismPreregistration:
     @property
     def preregistration_digest(self) -> str:
         """Return canonical SHA-256 hex digest binding this preregistration."""
-        material = {
-            "invention_a_id": self.invention_a_id,
-            "predicted_enabling_mechanism": self.predicted_enabling_mechanism,
-            "target_domain": self.target_domain,
-            "preregistered_utc": self.preregistered_utc,
-            "expected_removal_drop_min": self.expected_removal_drop_min,
-            "expected_restoration_recovery_min": self.expected_restoration_recovery_min,
-            "max_sham_drop": self.max_sham_drop,
-        }
-        canonical = json.dumps(material, sort_keys=True, separators=(",", ":"))
+        canonical = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class PreregistrationReceipt:
+    """Time and hash link issued by the evaluator when the prediction was deposited."""
+
+    preregistration_digest: str
+    registered_utc: datetime
+    previous_digest: str
+
+    @property
+    def digest(self) -> str:
+        material = (
+            self.preregistration_digest,
+            self.registered_utc.isoformat(),
+            self.previous_digest,
+        )
+        return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
 class Step8Observations:
     """Empirical measurements for invention B, removal, restoration, and sham."""
 
@@ -92,6 +108,8 @@ class Step8Observations:
     a_restored_score: float
     sham_removal_score: float
     notes: str = ""
+    preregistration_receipt: PreregistrationReceipt | None = None
+    _captured_utc: datetime = field(init=False, default_factory=_utc_now, repr=False)
 
     def __post_init__(self) -> None:
         if not self.invention_b_id.strip():
@@ -120,7 +138,28 @@ class Step8Verdict:
 
 
 class Step8AblationEvaluator:
-    """Evaluates whether an A -> B enabling-mechanism causal chain holds."""
+    """Trusted, run-local registrar and evaluator of an A -> B causal chain.
+
+    Keep this evaluator alive from registration through observation. A receipt
+    presented to another evaluator, including after a restart, fails closed.
+    """
+
+    def __init__(self) -> None:
+        self._receipts: dict[str, PreregistrationReceipt] = {}
+        self._head = ""
+        self._lock = Lock()
+
+    def register(self, prereg: MechanismPreregistration) -> PreregistrationReceipt:
+        """Commit the prediction at the registrar's time before collecting B."""
+        digest = prereg.preregistration_digest
+        with self._lock:
+            now = _utc_now()
+            if parse_utc_timestamp(prereg.preregistered_utc) > now:
+                raise ValueError("Cannot register a future-dated prediction")
+            receipt = PreregistrationReceipt(digest, now, self._head)
+            self._head = receipt.digest
+            self._receipts[self._head] = receipt
+            return receipt
 
     def evaluate(
         self,
@@ -132,9 +171,21 @@ class Step8AblationEvaluator:
 
         prereg_dt = parse_utc_timestamp(prereg.preregistered_utc)
         obs_dt = parse_utc_timestamp(obs.invention_b_observed_utc)
-        temporal_order_valid = prereg_dt < obs_dt
+        # Verify membership in our own log. A caller can recompute a hash for
+        # a backdated record but cannot add it to the registrar's history.
+        supplied = obs.preregistration_receipt
+        receipt = (
+            self._receipts.get(supplied.digest)
+            if isinstance(supplied, PreregistrationReceipt)
+            else None
+        )
+        temporal_order_valid = (
+            receipt is not None
+            and receipt.preregistration_digest == prereg.preregistration_digest
+            and prereg_dt <= receipt.registered_utc < obs_dt <= obs._captured_utc
+        )
         if not temporal_order_valid:
-            reasons.append("post_hoc_preregistration_not_before_b_observed")
+            reasons.append("missing_or_invalid_pre_observation_registration")
 
         autonomous_b_confirmed = (
             obs.autonomous_discovery is True and obs.independent_usefulness_score > 0.0
@@ -164,14 +215,15 @@ class Step8AblationEvaluator:
             )
 
         sham_drop = obs.baseline_with_a_score - obs.sham_removal_score
+        # The predicted effect must remain after subtracting the sham effect.
+        net_drop = obs.sham_removal_score - obs.a_removed_score
         sham_control_passed = (
-            sham_drop <= prereg.max_sham_drop
-            and obs.sham_removal_score > obs.a_removed_score
+            sham_drop <= prereg.max_sham_drop and net_drop >= prereg.expected_removal_drop_min
         )
         if sham_drop > prereg.max_sham_drop:
             reasons.append(f"sham_drop_exceeds_max({sham_drop:.4f}>{prereg.max_sham_drop:.4f})")
-        if obs.sham_removal_score <= obs.a_removed_score:
-            reasons.append("sham_removal_not_better_than_a_removal")
+        if net_drop < prereg.expected_removal_drop_min:
+            reasons.append("sham_adjusted_removal_drop_below_min")
 
         return Step8Verdict(
             causal_chain_confirmed=(len(reasons) == 0),

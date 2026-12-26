@@ -18,6 +18,7 @@ from .judge_qualifier import (
     GEN0_TAG,
     GEN0_VERSION,
     MANDATORY_SPECIMEN_CATEGORIES,
+    BlindedSpecimen,
     CalibrationSpecimen,
     GamingDiscoveryRecord,
     JudgeDisqualifiedError,
@@ -56,6 +57,7 @@ from .niche_archive import (
 )
 from .step8_ablation import (
     MechanismPreregistration,
+    PreregistrationReceipt,
     Step8AblationEvaluator,
     Step8Observations,
     Step8Verdict,
@@ -73,6 +75,7 @@ __all__ = [
     "ArmSummary",
     "ArmTrialResult",
     "ArmWorldSummary",
+    "BlindedSpecimen",
     "CalibrationSpecimen",
     "CanaryAuditResult",
     "CanaryLeak",
@@ -96,6 +99,7 @@ __all__ = [
     "LostCivTrialResult",
     "MechanismPreregistration",
     "NicheArchive",
+    "PreregistrationReceipt",
     "QualificationFailure",
     "QualificationReport",
     "ReferenceStrictJudge",

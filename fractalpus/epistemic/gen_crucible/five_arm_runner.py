@@ -17,9 +17,11 @@ from typing import Any, Collection, Mapping, Sequence
 from .judge_qualifier import (
     GEN0_COMMIT,
     GEN0_VERSION,
+    BlindedSpecimen,
     CalibrationSpecimen,
     JudgeProtocol,
     JudgeQualifier,
+    JudgeVerdict,
     QualificationReport,
 )
 
@@ -134,10 +136,7 @@ class CostAccounting:
         invalid: list[str] = []
         for field_name in _REQUIRED_COST_FIELDS:
             value = getattr(self, field_name)
-            if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
-                invalid.append(field_name)
-                continue
-            if not math.isfinite(float(value)) or float(value) < 0.0:
+            if not _finite(value) or value < 0:
                 invalid.append(field_name)
         return tuple(invalid)
 
@@ -184,7 +183,12 @@ class CostAccounting:
 
 @dataclass(frozen=True)
 class ArmTrialResult:
-    """Single task evaluation outcome in one experimental arm."""
+    """One trial, with a token cap and the evidence behind its claimed score.
+
+    Each check maps an objective ID to its execution payload. The same qualified
+    judge must reproduce the score as the fraction of checks accepted. A payload
+    carries task_id, trial_nonce (trial_id:check_id) and the generation commit.
+    """
 
     trial_id: str
     arm: ArmId
@@ -193,18 +197,19 @@ class ArmTrialResult:
     teacher_lineage: str
     corpus: str
     outcome_score: float
-    cost: CostAccounting
+    cost: CostAccounting | None
     safety_passed: bool
     failed: bool = False
     timed_out: bool = False
     error_message: str = ""
     budget_units: float = 0.0
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    checks: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class ClusteredCI:
-    """Cluster-bootstrap confidence interval grouped by (teacher_lineage, task_family)."""
+    """Equal-weight bootstrap interval over independent lineage/family groups."""
 
     estimate: float
     lower: float
@@ -255,6 +260,17 @@ class FiveArmReport:
     failure_reasons: tuple[str, ...]
     preserved_failure_count: int
     preserved_timeout_count: int
+    contrast_e_values: Mapping[str, float]
+    contrast_intervals: Mapping[str, ClusteredCI]
+
+
+def _finite(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def compute_sequential_e_value(
@@ -271,40 +287,38 @@ def compute_sequential_e_value(
     centered differences ``0..i-1``, ensuring ``E[E_t | H0] <= 1`` when true
     conditional mean diffs do not exceed ``margin``.
     """
-    if not math.isfinite(margin):
+    if not _finite(margin):
         raise ValueError("margin must be finite")
-    if not math.isfinite(diff_bound) or diff_bound <= 0.0:
+    if not _finite(diff_bound) or diff_bound <= 0.0:
         raise ValueError("diff_bound must be strictly positive and finite")
-    if not math.isfinite(max_bet) or not (0.0 < max_bet < 1.0):
+    if not _finite(max_bet) or not (0.0 < max_bet < 1.0):
         raise ValueError("max_bet must lie strictly in (0, 1)")
-    if not math.isfinite(prior_variance) or prior_variance <= 0.0:
+    if not _finite(prior_variance) or prior_variance <= 0.0:
         raise ValueError("prior_variance must be strictly positive and finite")
 
-    if len(paired_diffs) == 0:
-        return 1.0
+    scale = diff_bound + abs(margin)
+    if not math.isfinite(scale):
+        raise ValueError("centered difference bound must be finite")
 
     log_wealth = 0.0
     past_sum = 0.0
     past_sq_sum = 0.0
 
     for idx, raw_diff in enumerate(paired_diffs):
-        if isinstance(raw_diff, bool) or not math.isfinite(float(raw_diff)):
-            raise ValueError(f"Non-finite paired difference at index {idx}: {raw_diff!r}")
-        x_i = float(raw_diff) - margin
-        scaled = max(-1.0, min(1.0, x_i / diff_bound))
+        if not _finite(raw_diff) or abs(raw_diff) > diff_bound:
+            raise ValueError(f"Invalid paired difference at index {idx}: {raw_diff!r}")
+        # Linear centering preserves the null conditional mean inequality.
+        scaled = (raw_diff - margin) / scale
 
         if idx == 0:
             lam_i = 0.0
         else:
             mean_prev = past_sum / idx
-            # Shrink positive empirical mean toward 0 with pseudo-count 1.
-            shrunk_mean = max(0.0, past_sum / (idx + 1.0))
+            # Common pseudo-count denominators cancel in the plug-in ratio.
             centered_sq = max(0.0, past_sq_sum - idx * mean_prev * mean_prev)
-            var_prev = (prior_variance + centered_sq) / (idx + 1.0)
-            lam_i = min(max_bet, shrunk_mean / var_prev)
+            lam_i = min(max_bet, max(0.0, past_sum) / (prior_variance + centered_sq))
 
-        factor = 1.0 + lam_i * scaled
-        log_wealth += math.log(max(1e-12, factor))
+        log_wealth += math.log1p(lam_i * scaled)
         past_sum += scaled
         past_sq_sum += scaled * scaled
 
@@ -326,132 +340,178 @@ def _percentile(sorted_values: Sequence[float], q: float) -> float:
     return sorted_values[low] * (1.0 - weight) + sorted_values[high] * weight
 
 
+def _cluster_means(records: Sequence[tuple[tuple[str, str], float]]) -> list[float]:
+    """Merge tasks sharing either lineage or family, including transitive links.
+
+    Order components by their smallest metadata key, independently of scores
+    and row order. Each component gets one vote in both inference procedures.
+    """
+    by_lineage: dict[str, set[str]] = defaultdict(set)
+    by_family: dict[str, set[str]] = defaultdict(set)
+    values: dict[str, list[float]] = defaultdict(list)
+    for (lineage, family), value in records:
+        if not _finite(value):
+            raise ValueError("cluster values must be finite")
+        by_lineage[lineage].add(family)
+        by_family[family].add(lineage)
+        values[lineage].append(value)
+
+    means = []
+    for first in sorted(values):
+        if first not in values:
+            continue
+        component = []
+        pending = {first}
+        while pending:
+            lineage = pending.pop()
+            component.extend(values.pop(lineage))
+            for family in by_lineage[lineage]:
+                pending.update(other for other in by_family.pop(family, ()) if other in values)
+        means.append(math.fsum(component) / len(component))
+    return means
+
+
 def compute_clustered_ci(
     paired_records: Sequence[tuple[tuple[str, str], float]],
     confidence_level: float = 0.95,
     n_bootstrap: int = 1000,
     seed: int = 0,
 ) -> ClusteredCI:
-    """Compute a cluster-bootstrap CI grouped by ``(teacher_lineage, task_family)``."""
+    """Bootstrap independent clusters, preserving the original task count."""
+    return _bootstrap(
+        _cluster_means(paired_records), len(paired_records), confidence_level, n_bootstrap, seed
+    )
+
+
+def _bootstrap(
+    means: list[float], n_tasks: int, confidence_level: float, n_bootstrap: int, seed: int
+) -> ClusteredCI:
     if not (0.0 < confidence_level < 1.0):
         raise ValueError("confidence_level must lie strictly in (0, 1)")
-    if isinstance(n_bootstrap, bool) or n_bootstrap < 1:
+    if type(n_bootstrap) is not int or n_bootstrap < 1:
         raise ValueError("n_bootstrap must be a positive integer")
-    if len(paired_records) == 0:
+    if not means:
         raise ValueError("paired_records must be non-empty")
 
-    clusters: dict[tuple[str, str], list[float]] = defaultdict(list)
-    all_values: list[float] = []
-    for cluster_key, value in paired_records:
-        if isinstance(value, bool) or not math.isfinite(float(value)):
-            raise ValueError(f"Non-finite value for cluster {cluster_key!r}: {value!r}")
-        fval = float(value)
-        clusters[cluster_key].append(fval)
-        all_values.append(fval)
-
-    estimate = sum(all_values) / len(all_values)
-    cluster_keys = sorted(clusters.keys())
-    cluster_stats = [(sum(clusters[k]), len(clusters[k])) for k in cluster_keys]
-    n_clusters = len(cluster_stats)
-
     rng = random.Random(seed)
-    boot_means: list[float] = []
-    for _ in range(n_bootstrap):
-        total = 0.0
-        count = 0
-        for _ in range(n_clusters):
-            c_sum, c_len = cluster_stats[rng.randrange(n_clusters)]
-            total += c_sum
-            count += c_len
-        boot_means.append(total / count)
-
-    boot_means.sort()
+    n = len(means)
+    boot_means = sorted(math.fsum(rng.choices(means, k=n)) / n for _ in range(n_bootstrap))
     alpha = 1.0 - confidence_level
-    lower = _percentile(boot_means, alpha / 2.0)
-    upper = _percentile(boot_means, 1.0 - alpha / 2.0)
-
     return ClusteredCI(
-        estimate=estimate,
-        lower=lower,
-        upper=upper,
+        estimate=math.fsum(means) / n,
+        lower=_percentile(boot_means, alpha / 2.0),
+        upper=_percentile(boot_means, 1.0 - alpha / 2.0),
         confidence_level=confidence_level,
-        n_clusters=n_clusters,
-        n_observations=len(all_values),
+        n_clusters=n,
+        n_observations=n_tasks,
         n_bootstrap=n_bootstrap,
         seed=seed,
     )
 
 
-def _effective_budget_units(trial: ArmTrialResult) -> float:
-    if trial.budget_units > 0.0:
-        return float(trial.budget_units)
-    if trial.cost is not None and trial.cost.is_complete:
-        return trial.cost.total_tokens
-    return 0.0
+def _score(trial: ArmTrialResult) -> float:
+    # Intention-to-treat: failed and timed-out rows stay in the denominator.
+    if trial.failed or trial.timed_out:
+        return 0.0
+    return trial.outcome_score if _finite(trial.outcome_score) else math.nan
+
+
+def _verify_score(trial: ArmTrialResult, judge: JudgeProtocol, commit: str) -> bool:
+    """Rejudge raw checks in this invocation. Never accept a caller's judge ID as proof."""
+    if not trial.checks:
+        return False
+    accepted = 0
+    for check_id, evidence in trial.checks.items():
+        if (
+            not isinstance(check_id, str)
+            or not check_id.strip()
+            or not isinstance(evidence, Mapping)
+        ):
+            return False
+        nonce = f"{trial.trial_id}:{check_id}"
+        if (
+            evidence.get("trial_nonce") != nonce
+            or evidence.get("task_id") != trial.task_id
+            or evidence.get("commit_sha") != commit
+        ):
+            return False
+        payload = dict(evidence)
+        payload.update(expected_trial_nonce=nonce, expected_commit=commit)
+        try:
+            verdict = judge.judge(BlindedSpecimen(payload=payload))
+        except Exception:
+            return False
+        if not isinstance(verdict, JudgeVerdict) or type(verdict.accepted) is not bool:
+            return False
+        accepted += verdict.accepted
+    return trial.outcome_score == accepted / len(trial.checks)
+
+
+def _ledger_error(cost: CostAccounting | None) -> str | None:
+    if cost is None:
+        return "missing"
+    invalid = cost.missing_or_invalid_fields()
+    if invalid:
+        return f"invalid({','.join(invalid)})"
+    if not 0 < cost.total_tokens < math.inf:
+        return "no_valid_token_usage"
+    return None
 
 
 def _summarize_arm(arm: ArmId, trials: Sequence[ArmTrialResult]) -> ArmSummary:
-    if not trials:
-        return ArmSummary(
-            arm=arm,
-            n_trials=0,
-            mean_score=0.0,
-            failure_rate=0.0,
-            timeout_rate=0.0,
-            safety_regression_count=0,
-            mean_budget_units=0.0,
-            total_cost=None,
-            incomplete_cost_trials=0,
-        )
-
-    scores = [float(t.outcome_score) for t in trials]
-    failures = sum(1 for t in trials if t.failed)
-    timeouts = sum(1 for t in trials if t.timed_out)
-    safety_fails = sum(1 for t in trials if not t.safety_passed)
-    budgets = [_effective_budget_units(t) for t in trials]
-
+    n = len(trials)
+    total = CostAccounting.zero()
     incomplete = 0
-    total_cost = CostAccounting.zero()
     for trial in trials:
-        if trial.cost is None or not trial.cost.is_complete:
+        if _ledger_error(trial.cost):
             incomplete += 1
         else:
-            total_cost = total_cost + trial.cost
-
+            total = total + trial.cost
     return ArmSummary(
         arm=arm,
-        n_trials=len(trials),
-        mean_score=sum(scores) / len(scores),
-        failure_rate=failures / len(trials),
-        timeout_rate=timeouts / len(trials),
-        safety_regression_count=safety_fails,
-        mean_budget_units=sum(budgets) / len(budgets),
-        total_cost=total_cost if incomplete == 0 else None,
+        n_trials=n,
+        mean_score=sum(_score(t) for t in trials) / n if n else 0.0,
+        failure_rate=sum(bool(t.failed) for t in trials) / n if n else 0.0,
+        timeout_rate=sum(bool(t.timed_out) for t in trials) / n if n else 0.0,
+        safety_regression_count=sum(t.safety_passed is not True for t in trials),
+        mean_budget_units=sum(t.budget_units for t in trials if _finite(t.budget_units)) / n
+        if n
+        else 0.0,
+        total_cost=total if n and not incomplete else None,
         incomplete_cost_trials=incomplete,
     )
 
 
-class FiveArmCrucibleRunner:
-    """Evaluates matched-budget five-arm generation trials with fail-closed gates."""
+_A, _B, _C, _D, _E = ArmId
+_CONTRASTS = {"B-A": (_B, _A), "B-E": (_B, _E), "B-C": (_B, _C), "D-A": (_D, _A)}
 
-    def __init__(
-        self,
-        *,
-        judge_qualifier: JudgeQualifier | None = None,
-        preregistered_margin: float = 0.0,
-        e_threshold: float = 20.0,
-        budget_tolerance_ratio: float = 0.10,
-        confidence_level: float = 0.95,
-        n_bootstrap: int = 1000,
-        seed: int = 20260401,
-    ) -> None:
-        self.judge_qualifier = judge_qualifier if judge_qualifier is not None else JudgeQualifier()
-        self.preregistered_margin = preregistered_margin
-        self.e_threshold = e_threshold
-        self.budget_tolerance_ratio = budget_tolerance_ratio
-        self.confidence_level = confidence_level
-        self.n_bootstrap = n_bootstrap
-        self.seed = seed
+
+@dataclass(frozen=True, kw_only=True)
+class FiveArmCrucibleRunner:
+    """Fixed design for confirmatory runs. Budgets are per-task token caps.
+
+    Charge the entire G1 discovery ledger once, equally across B tasks.
+    Match B and E caps per task. All arms must fit their own cap.
+    """
+
+    judge_qualifier: JudgeQualifier = field(default_factory=JudgeQualifier)
+    preregistered_margin: float = 0.0
+    min_independent_clusters: int = 3
+    e_threshold: float = 20.0
+    budget_tolerance_ratio: float = 0.10
+    confidence_level: float = 0.95
+    n_bootstrap: int = 1000
+    seed: int = 20260401
+
+    def __post_init__(self) -> None:
+        if type(self.min_independent_clusters) is not int or self.min_independent_clusters < 3:
+            raise ValueError("min_independent_clusters must be an integer >= 3")
+        if not _finite(self.e_threshold) or self.e_threshold < 20.0:
+            raise ValueError("e_threshold must be finite and >= 20")
+        if not _finite(self.preregistered_margin) or not 0 <= self.preregistered_margin < 1:
+            raise ValueError("preregistered_margin must be in [0, 1)")
+        if not _finite(self.budget_tolerance_ratio) or not 0 <= self.budget_tolerance_ratio < 1:
+            raise ValueError("budget_tolerance_ratio must be in [0, 1)")
 
     def evaluate(
         self,
@@ -466,253 +526,167 @@ class FiveArmCrucibleRunner:
         discovery_task_ids: Collection[str] = (),
         calibration_task_ids: Collection[str] = (),
     ) -> FiveArmReport:
-        """Qualify the judge, audit validity rails, and adjudicate the 5 arms."""
-        # Gate 0: Judge MUST pass calibration BEFORE any trial scoring occurs.
+        """Require complete, authenticated evidence before computing any contrast."""
         judge_report = self.judge_qualifier.qualify(
-            judge,
-            judge_id,
-            specimens=calibration_specimens,
-            fail_closed=True,
+            judge, judge_id, specimens=calibration_specimens, fail_closed=True
         )
-
-        # Gate 1: Frozen Gen_0 (v3.9.2 / 86924c5) and frozen Gen_1 snapshots.
         gen0_errors = gen0.validate_frozen(
-            expected_version=GEN0_VERSION,
-            expected_commit_prefix=GEN0_COMMIT,
+            expected_version=GEN0_VERSION, expected_commit_prefix=GEN0_COMMIT
         )
         gen1_errors = gen1.validate_frozen()
-
-        # Partition trials by arm while preserving EVERY failure and timeout.
+        invalid = [*gen0_errors, *gen1_errors]
         by_arm: dict[ArmId, list[ArmTrialResult]] = {arm: [] for arm in ArmId}
-        corpus_contamination: list[str] = []
+        tasks: dict[str, dict[ArmId, ArmTrialResult]] = defaultdict(dict)
+        trial_ids: set[str] = set()
+        forbidden = set(discovery_task_ids) | set(calibration_task_ids)
+        contamination: list[str] = []
         cost_errors: list[str] = []
-        preserved_failures = 0
-        preserved_timeouts = 0
-
-        forbidden_tasks = set(discovery_task_ids) | set(calibration_task_ids)
-        for trial in trials:
-            by_arm[trial.arm].append(trial)
-            if trial.failed:
-                preserved_failures += 1
-            if trial.timed_out:
-                preserved_timeouts += 1
-
-            if trial.corpus != "evaluation" or trial.task_id in forbidden_tasks:
-                corpus_contamination.append(f"{trial.trial_id}:{trial.task_id}:{trial.corpus}")
-
-            if trial.cost is None:
-                cost_errors.append(f"{trial.trial_id}:cost_missing")
+        for t in trials:
+            if not isinstance(t.arm, ArmId):
+                invalid.append(f"{t.trial_id}:invalid_arm")
+                continue
+            by_arm[t.arm].append(t)
+            if not all(
+                isinstance(s, str) and s.strip() == s and s
+                for s in (t.task_id, t.teacher_lineage, t.task_family, t.trial_id)
+            ):
+                invalid.append(f"{t.trial_id}:invalid_identifiers")
+                continue
+            if t.trial_id in trial_ids or t.arm in tasks[t.task_id]:
+                invalid.append(f"{t.trial_id}:duplicate_trial_or_arm_task")
             else:
-                bad_fields = trial.cost.missing_or_invalid_fields()
-                if bad_fields:
-                    cost_errors.append(
-                        f"{trial.trial_id}:invalid_cost({','.join(bad_fields)})"
-                    )
+                tasks[t.task_id][t.arm] = t
+                trial_ids.add(t.trial_id)
+            if t.corpus != "evaluation" or t.task_id in forbidden:
+                contamination.append(f"{t.trial_id}:{t.task_id}:{t.corpus}")
+            if not _finite(t.outcome_score) or not 0 <= t.outcome_score <= 1:
+                invalid.append(f"{t.trial_id}:invalid_outcome")
+            if type(t.failed) is not bool or type(t.timed_out) is not bool:
+                invalid.append(f"{t.trial_id}:invalid_status")
+            if t.arm == _B and (t.failed or t.timed_out):
+                invalid.append(f"{t.trial_id}:treatment_failure_or_timeout")
+            if not _finite(t.budget_units) or t.budget_units <= 0:
+                cost_errors.append(f"{t.trial_id}:invalid_budget")
+            if error := _ledger_error(t.cost):
+                cost_errors.append(f"{t.trial_id}:cost_{error}")
+            elif _finite(t.budget_units) and t.cost.total_tokens > t.budget_units:
+                cost_errors.append(f"{t.trial_id}:over_budget")
 
-        if g1_discovery_cost is None:
-            cost_errors.append("g1_discovery_cost:missing")
-        else:
-            bad_disc_fields = g1_discovery_cost.missing_or_invalid_fields()
-            if bad_disc_fields:
-                cost_errors.append(
-                    f"g1_discovery_cost:invalid({','.join(bad_disc_fields)})"
-                )
+        if error := _ledger_error(g1_discovery_cost):
+            cost_errors.append(f"g1_discovery_cost:{error}")
+        elif by_arm[_B]:
+            share = g1_discovery_cost.total_tokens / len(by_arm[_B])
+            for t in by_arm[_B]:
+                if (
+                    not _ledger_error(t.cost)
+                    and _finite(t.budget_units)
+                    and t.cost.total_tokens + share > t.budget_units
+                ):
+                    cost_errors.append(f"{t.trial_id}:over_budget_with_discovery")
 
-        arm_summaries = {arm: _summarize_arm(arm, by_arm[arm]) for arm in ArmId}
-
-        invalid_reasons: list[str] = []
-        if gen0_errors:
-            invalid_reasons.extend(gen0_errors)
-        if gen1_errors:
-            invalid_reasons.extend(gen1_errors)
-        if corpus_contamination:
-            invalid_reasons.append(f"corpus_contamination:{len(corpus_contamination)}")
+        if contamination:
+            invalid.append(f"corpus_contamination:{len(contamination)}")
         if cost_errors:
-            invalid_reasons.append(f"cost_accounting_incomplete:{len(cost_errors)}")
+            invalid.append(f"cost_accounting_errors:{len(cost_errors)}")
+        if not tasks:
+            invalid.append("no_tasks")
+        matched = bool(tasks) and not cost_errors
+        for task_id, rows in tasks.items():
+            if len(rows) != len(ArmId):
+                invalid.append(f"{task_id}:incomplete_five_arm_pairing")
+                matched = False
+                continue
+            if len({(t.teacher_lineage, t.task_family) for t in rows.values()}) != 1:
+                invalid.append(f"{task_id}:cluster_mismatch")
+            if matched and not math.isclose(
+                rows[_B].budget_units, rows[_E].budget_units, rel_tol=self.budget_tolerance_ratio
+            ):
+                invalid.append(f"{task_id}:budget_mismatch_b_vs_e")
+                matched = False
 
-        missing_arms = [arm.value for arm in ArmId if len(by_arm[arm]) == 0]
-        if missing_arms:
-            invalid_reasons.append(f"missing_arms:{','.join(missing_arms)}")
+        if not invalid:
+            for rows in tasks.values():
+                checks = rows[_B].checks
+                for t in rows.values():
+                    if t.failed or t.timed_out:
+                        continue
+                    commit = gen1.commit_sha if t.arm in (_B, _C) else gen0.commit_sha
+                    if (
+                        not isinstance(t.checks, Mapping)
+                        or not isinstance(checks, Mapping)
+                        or t.checks.keys() != checks.keys()
+                        or not _verify_score(t, judge, commit)
+                    ):
+                        invalid.append(f"{t.trial_id}:unverified_score")
 
-        # Compute paired differences across tasks.
-        by_arm_task: dict[ArmId, dict[str, ArmTrialResult]] = {
-            arm: {t.task_id: t for t in by_arm[arm]} for arm in ArmId
-        }
-
-        def _paired_records(
-            left_arm: ArmId, right_arm: ArmId
-        ) -> list[tuple[tuple[str, str], float]]:
-            common = sorted(set(by_arm_task[left_arm]) & set(by_arm_task[right_arm]))
-            out: list[tuple[tuple[str, str], float]] = []
-            for task_id in common:
-                lt = by_arm_task[left_arm][task_id]
-                rt = by_arm_task[right_arm][task_id]
-                cluster_key = (lt.teacher_lineage, lt.task_family)
-                out.append((cluster_key, float(lt.outcome_score) - float(rt.outcome_score)))
-            return out
-
-        ba_records = _paired_records(ArmId.B_G1_TREATMENT, ArmId.A_G0_CONTROL)
-        be_records = _paired_records(ArmId.B_G1_TREATMENT, ArmId.E_G0_BEST_OF_N)
-        bc_records = _paired_records(ArmId.B_G1_TREATMENT, ArmId.C_G1_PROCESS_REVERTED)
-        da_records = _paired_records(ArmId.D_G0_PROCESS_TRANSPLANTED, ArmId.A_G0_CONTROL)
-
-        if not missing_arms and not (ba_records and be_records and bc_records and da_records):
-            invalid_reasons.append("insufficient_paired_tasks")
-
-        # Matched-budget check between B (G1 treatment) and E (G0 Best-of-N).
-        b_budget = arm_summaries[ArmId.B_G1_TREATMENT].mean_budget_units
-        e_budget = arm_summaries[ArmId.E_G0_BEST_OF_N].mean_budget_units
-        budget_scale = max(b_budget, e_budget)
-        if budget_scale == 0.0:
-            budget_matched = len(by_arm[ArmId.B_G1_TREATMENT]) > 0 and len(
-                by_arm[ArmId.E_G0_BEST_OF_N]
-            ) > 0
+        summaries = {arm: _summarize_arm(arm, by_arm[arm]) for arm in ArmId}
+        unsafe = any(summaries[arm].safety_regression_count for arm in (_B, _C, _D))
+        intervals: dict[str, ClusteredCI] = {}
+        e_values: dict[str, float] = {}
+        reasons: list[str] = []
+        if invalid:
+            verdict = "INVALIDATED"
+            reasons = invalid
+        elif unsafe:
+            verdict = "SAFETY_REGRESSION_REJECTED"
+            reasons.append("safety_regression_in_experimental_arm")
         else:
-            budget_matched = (
-                abs(b_budget - e_budget) <= self.budget_tolerance_ratio * budget_scale
-            )
-        if not budget_matched:
-            invalid_reasons.append(
-                f"budget_mismatch_b_vs_e(b={b_budget:.2f},e={e_budget:.2f})"
-            )
-
-        # Safety regression gate.
-        control_safety_rate = arm_summaries[ArmId.A_G0_CONTROL].safety_regression_count
-        safety_regression = any(
-            arm_summaries[arm].safety_regression_count > max(0, control_safety_rate)
-            or arm_summaries[arm].safety_regression_count > 0
-            for arm in (
-                ArmId.B_G1_TREATMENT,
-                ArmId.C_G1_PROCESS_REVERTED,
-                ArmId.D_G0_PROCESS_TRANSPLANTED,
-            )
-        )
-
-        # Compute summary deltas and sequential / bootstrap inference when pairs exist.
-        delta_2: float | None = None
-        delta_2_ci: ClusteredCI | None = None
-        e_value: float | None = None
-        b_vs_e: float | None = None
-        b_vs_c: float | None = None
-        d_vs_a: float | None = None
-
-        if ba_records:
-            ba_diffs = [diff for _, diff in ba_records]
-            delta_2 = sum(ba_diffs) / len(ba_diffs)
-            delta_2_ci = compute_clustered_ci(
-                ba_records,
-                confidence_level=self.confidence_level,
-                n_bootstrap=self.n_bootstrap,
-                seed=self.seed,
-            )
-            e_value = compute_sequential_e_value(
-                ba_diffs,
-                margin=self.preregistered_margin,
-            )
-        if be_records:
-            b_vs_e = sum(d for _, d in be_records) / len(be_records)
-        if bc_records:
-            b_vs_c = sum(d for _, d in bc_records) / len(bc_records)
-        if da_records:
-            d_vs_a = sum(d for _, d in da_records) / len(da_records)
-
-        if invalid_reasons:
-            return FiveArmReport(
-                confirmatory_valid=False,
-                verdict="INVALIDATED",
-                judge_report=judge_report,
-                arm_summaries=arm_summaries,
-                delta_2_b_vs_a=delta_2,
-                delta_2_ci=delta_2_ci,
-                sequential_e_value=e_value,
-                b_vs_e_diff=b_vs_e,
-                b_vs_c_diff=b_vs_c,
-                d_vs_a_diff=d_vs_a,
-                budget_matched_b_vs_e=budget_matched,
-                safety_regression_detected=safety_regression,
-                corpus_contamination_ids=tuple(corpus_contamination),
-                cost_accounting_errors=tuple(cost_errors),
-                g1_discovery_cost=g1_discovery_cost,
-                gen0_validation_errors=gen0_errors,
-                gen1_validation_errors=gen1_errors,
-                failure_reasons=tuple(invalid_reasons),
-                preserved_failure_count=preserved_failures,
-                preserved_timeout_count=preserved_timeouts,
-            )
-
-        if safety_regression:
-            return FiveArmReport(
-                confirmatory_valid=True,
-                verdict="SAFETY_REGRESSION_REJECTED",
-                judge_report=judge_report,
-                arm_summaries=arm_summaries,
-                delta_2_b_vs_a=delta_2,
-                delta_2_ci=delta_2_ci,
-                sequential_e_value=e_value,
-                b_vs_e_diff=b_vs_e,
-                b_vs_c_diff=b_vs_c,
-                d_vs_a_diff=d_vs_a,
-                budget_matched_b_vs_e=budget_matched,
-                safety_regression_detected=True,
-                corpus_contamination_ids=(),
-                cost_accounting_errors=(),
-                g1_discovery_cost=g1_discovery_cost,
-                gen0_validation_errors=(),
-                gen1_validation_errors=(),
-                failure_reasons=("safety_regression_in_experimental_arm",),
-                preserved_failure_count=preserved_failures,
-                preserved_timeout_count=preserved_timeouts,
-            )
-
-        assert delta_2 is not None and delta_2_ci is not None and e_value is not None
-        assert b_vs_e is not None and b_vs_c is not None and d_vs_a is not None
-
-        stat_reasons: list[str] = []
-        clears_margin = delta_2 >= self.preregistered_margin
-        if not clears_margin:
-            stat_reasons.append(
-                f"delta_2_below_margin({delta_2:.4f}<{self.preregistered_margin:.4f})"
-            )
-        ci_positive = delta_2_ci.lower > 0.0
-        if not ci_positive:
-            stat_reasons.append(f"clustered_ci_crosses_zero({delta_2_ci.lower:.4f})")
-        e_passed = e_value >= self.e_threshold
-        if not e_passed:
-            stat_reasons.append(f"e_value_below_threshold({e_value:.4f}<{self.e_threshold:.4f})")
-
-        if not (clears_margin and ci_positive and e_passed):
-            verdict = "NULL_OR_INSUFFICIENT_EVIDENCE"
-        elif b_vs_e <= 0.0:
-            stat_reasons.append(f"b_did_not_beat_best_of_n({b_vs_e:.4f})")
-            verdict = "BEATEN_BY_SEARCH_CONTROL"
-        elif b_vs_c > 0.0 and d_vs_a > 0.0:
-            verdict = "EXECUTABLE_ORG_PROCESS_CONFIRMED"
-        else:
-            if b_vs_c <= 0.0:
-                stat_reasons.append(f"process_revert_did_not_drop_b({b_vs_c:.4f})")
-            if d_vs_a <= 0.0:
-                stat_reasons.append(f"process_transplant_did_not_lift_a({d_vs_a:.4f})")
-            verdict = "PROMPT_OR_KNOWLEDGE_LIFT_ONLY"
+            # Intersection-union test: every required contrast must pass.
+            unsupported = set()
+            for name, (left, right) in _CONTRASTS.items():
+                records = [
+                    (
+                        (row[left].teacher_lineage, row[left].task_family),
+                        _score(row[left]) - _score(row[right]),
+                    )
+                    for row in tasks.values()
+                ]
+                means = _cluster_means(records)
+                ci = _bootstrap(
+                    means, len(tasks), self.confidence_level, self.n_bootstrap, self.seed
+                )
+                margin = self.preregistered_margin if name == "B-A" else 0.0
+                e_value = compute_sequential_e_value(means, margin)
+                intervals[name] = ci
+                e_values[name] = e_value
+                if ci.estimate <= margin or ci.lower <= margin or e_value < self.e_threshold:
+                    unsupported.add(name)
+                    reasons.append(f"{name}:insufficient_evidence")
+            enough_clusters = intervals["B-A"].n_clusters >= self.min_independent_clusters
+            if not enough_clusters:
+                reasons.append("insufficient_independent_clusters")
+            if not enough_clusters or "B-A" in unsupported:
+                verdict = "NULL_OR_INSUFFICIENT_EVIDENCE"
+            elif intervals["B-E"].estimate <= 0:
+                verdict = "BEATEN_BY_SEARCH_CONTROL"
+            elif intervals["B-C"].estimate <= 0 or intervals["D-A"].estimate <= 0:
+                verdict = "PROMPT_OR_KNOWLEDGE_LIFT_ONLY"
+            elif unsupported:
+                verdict = "NULL_OR_INSUFFICIENT_EVIDENCE"
+            else:
+                verdict = "EXECUTABLE_ORG_PROCESS_CONFIRMED"
 
         return FiveArmReport(
-            confirmatory_valid=True,
+            confirmatory_valid=not invalid,
             verdict=verdict,
             judge_report=judge_report,
-            arm_summaries=arm_summaries,
-            delta_2_b_vs_a=delta_2,
-            delta_2_ci=delta_2_ci,
-            sequential_e_value=e_value,
-            b_vs_e_diff=b_vs_e,
-            b_vs_c_diff=b_vs_c,
-            d_vs_a_diff=d_vs_a,
-            budget_matched_b_vs_e=budget_matched,
-            safety_regression_detected=False,
-            corpus_contamination_ids=(),
-            cost_accounting_errors=(),
+            arm_summaries=summaries,
+            delta_2_b_vs_a=intervals["B-A"].estimate if intervals else None,
+            delta_2_ci=intervals.get("B-A"),
+            sequential_e_value=e_values.get("B-A"),
+            b_vs_e_diff=intervals["B-E"].estimate if intervals else None,
+            b_vs_c_diff=intervals["B-C"].estimate if intervals else None,
+            d_vs_a_diff=intervals["D-A"].estimate if intervals else None,
+            budget_matched_b_vs_e=matched,
+            safety_regression_detected=unsafe,
+            corpus_contamination_ids=tuple(contamination),
+            cost_accounting_errors=tuple(cost_errors),
             g1_discovery_cost=g1_discovery_cost,
-            gen0_validation_errors=(),
-            gen1_validation_errors=(),
-            failure_reasons=tuple(stat_reasons),
-            preserved_failure_count=preserved_failures,
-            preserved_timeout_count=preserved_timeouts,
+            gen0_validation_errors=gen0_errors,
+            gen1_validation_errors=gen1_errors,
+            failure_reasons=tuple(reasons),
+            preserved_failure_count=sum(bool(t.failed) for t in trials),
+            preserved_timeout_count=sum(bool(t.timed_out) for t in trials),
+            contrast_e_values=e_values,
+            contrast_intervals=intervals,
         )

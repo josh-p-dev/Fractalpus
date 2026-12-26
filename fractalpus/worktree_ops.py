@@ -23,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 try:
     from fractalpus import disk_guard as _disk_guard
 except Exception:
@@ -94,6 +96,7 @@ def _run_git(
             encoding="utf-8",
             errors="replace",
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except OSError as exc:
         return subprocess.CompletedProcess(cmd, returncode=127, stdout="", stderr=str(exc))

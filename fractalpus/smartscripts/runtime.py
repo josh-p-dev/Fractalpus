@@ -58,6 +58,7 @@ from fractalpus.smartscripts.recorder import (
     atomic_append_jsonl,
     emit_capability_ledger_event,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 if TYPE_CHECKING:
     from fractalpus.smartscripts.healer import SelfHealingEngine
@@ -846,6 +847,7 @@ class SmartScriptRuntime:
                     timeout=step.timeout_s,
                     cwd=cwd,
                     env=env,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 context["shell_started"] = True
                 stdout = proc.stdout or ""

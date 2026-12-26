@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.vitals.common import (
     FRACTALPUS_PKG_DIR,
     _ADVISORY_SEVERITY,
@@ -846,6 +847,7 @@ def check_registry_worktree_hygiene(
                 text=True,
                 timeout=_GIT_TIMEOUT_SECONDS,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode != 0:
                 git_skipped = True

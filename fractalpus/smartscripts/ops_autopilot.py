@@ -19,6 +19,8 @@ import sys
 import time
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 __all__ = [
     "VALID_MODES",
     "DEFAULT_LATENCY_BUDGET_MS",
@@ -56,6 +58,7 @@ def _default_runner(
             errors="replace",
             shell=False,
             timeout=timeout,
+            **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except FileNotFoundError as exc:

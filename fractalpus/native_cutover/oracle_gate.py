@@ -38,6 +38,7 @@ from fractalpus.arena.native_pareto_oracle import (
     verify_native_pareto_verdict,
 )
 from fractalpus.native_cutover.manifest import build_domain_argv
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = (
     "SCHEMA_VERSION",
@@ -204,6 +205,7 @@ def _ops_config_candidates(repo_root: Path) -> list[Path]:
             errors="replace",
             timeout=5,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0 and proc.stdout.strip():
             common_raw = Path(proc.stdout.strip())
@@ -295,6 +297,7 @@ def _prune_and_remove_db(
             errors="replace",
             timeout=30,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         pass
@@ -361,6 +364,7 @@ def compile_native_target(
             errors="replace",
             timeout=timeout_s,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             raise RuntimeError(
@@ -1399,6 +1403,7 @@ def inspect_autopilot_formal_proofs(
                     errors="replace",
                     timeout=180,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
                 passed_match = re.search(r"\bpassed=(\d+)\b", combined)

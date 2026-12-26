@@ -35,6 +35,7 @@ from fractalpus.native_cutover.oracle_gate import (
     DEFAULT_E_VALUE_THRESHOLD,
     OracleCutoverGate,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _OPT_OUT_TRUTHY = frozenset({"1", "true", "yes", "on"})
 _BENIGN_HOOK_CANARY_PAYLOAD = b'{"tool_name":"Read","tool_input":{"file_path":"README.md"}}\n'
@@ -214,6 +215,7 @@ class NativeHotPathDispatcher:
                     timeout=timeout_s,
                     check=False,
                     cwd=str(self.repo_root),
+                    **windows_silent_subprocess_kwargs(),
                 )
             except subprocess.TimeoutExpired:
                 return False, "hook_canary_timeout"
@@ -522,6 +524,7 @@ class NativeHotPathDispatcher:
                     timeout=effective_timeout,
                     check=False,
                     cwd=str(self.repo_root),
+                    **windows_silent_subprocess_kwargs(),
                 )
             except subprocess.TimeoutExpired:
                 res = self._run_fallback(

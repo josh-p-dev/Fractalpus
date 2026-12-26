@@ -25,6 +25,8 @@ import tempfile
 import time
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCHEMA_VERSION = "1.0"
 COMMAND_NAME = "fractalpus doctor"
 DEFAULT_UPGRADE_LOCK_NAME = "fractalpus-upgrade.lock"
@@ -1661,6 +1663,7 @@ def _check_worktree_stale_merged(repo_root: Path, ctx: dict[str, Any]) -> dict[s
             text=True,
             timeout=5,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             entries = [line for line in proc.stdout.splitlines() if line.startswith("worktree ")]
@@ -2114,6 +2117,7 @@ def _check_config_local_gitignored(repo_root: Path, ctx: dict[str, Any]) -> dict
                 text=True,
                 timeout=3,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
                 covered = True

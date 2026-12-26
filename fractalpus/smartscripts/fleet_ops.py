@@ -50,6 +50,7 @@ from fractalpus.smartscripts.runtime import (
     SmartScriptRuntime,
     SmartScriptStore,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "FLEET_OPS_SCHEMA_VERSION",
@@ -170,6 +171,7 @@ def _run_cmd(
         }
         if any("anti_theater_guard.py" in str(a) for a in argv):
             run_kwargs["env"] = {**os.environ, "PYTHONPATH": ""}
+        run_kwargs.update(windows_silent_subprocess_kwargs(creationflags=int(run_kwargs.pop("creationflags", 0) or 0)))
         proc = subprocess.run(argv, **run_kwargs)
         return int(proc.returncode), proc.stdout, proc.stderr
     except FileNotFoundError as exc:

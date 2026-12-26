@@ -30,7 +30,27 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
+
+try:
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+except ImportError:
+    def windows_silent_subprocess_kwargs(
+        creationflags: int = 0, *, platform: str | None = None
+    ) -> dict[str, Any]:
+        target_platform = platform if platform is not None else sys.platform
+        if target_platform == "win32":
+            detached = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+            no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            flags = (int(creationflags) & ~detached) | no_window
+            kwargs: dict[str, Any] = {"creationflags": flags}
+            if hasattr(subprocess, "STARTUPINFO"):
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
+                si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+                kwargs["startupinfo"] = si
+            return kwargs
+        return {"creationflags": int(creationflags)} if creationflags else {}
 
 _THIS_DIR = Path(__file__).resolve().parent
 _DEFAULT_POLICY_ROOT = _THIS_DIR.parent
@@ -270,6 +290,7 @@ def _collect_git_diff(
                 text=True,
                 timeout=5,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -471,6 +492,7 @@ def _post_astra_gh_receipt(
             text=True,
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return res.returncode == 0
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
@@ -594,6 +616,7 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
                 capture_output=True,
                 timeout=10,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         except Exception:
             try:
@@ -1001,7 +1024,11 @@ def main(argv_in: Sequence[str] | None = None) -> int:
 
     popen_kwargs: dict[str, object] = {}
     if os.name == "nt":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        popen_kwargs.update(
+            windows_silent_subprocess_kwargs(
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
+            )
+        )
     else:
         popen_kwargs["start_new_session"] = True
 

@@ -8,6 +8,8 @@ import subprocess
 import sys
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 
 def _resolve_scripts_dir() -> pathlib.Path:
     """Resolve the repository or wheel-bundled ``scripts/`` directory."""
@@ -169,6 +171,7 @@ def run_gh(args: list[str], stdin_text: str | None = None) -> str:
         capture_output=True,
         text=True,
         encoding="utf-8",
+        **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(

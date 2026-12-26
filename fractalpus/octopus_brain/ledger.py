@@ -1,0 +1,256 @@
+"""Append-only capability ledger for Fractalpus octopus brain organs.
+
+Pure Python 3.10+ stdlib implementation with cross-platform file locking
+(``msvcrt.locking`` on Windows, ``fcntl.flock`` on POSIX).
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+ORGAN_CAPABILITY_IDS: tuple[str, ...] = (
+    "cognitive_profiler",
+    "library_compressor",
+    "invention_synthesizer",
+    "map_elites",
+    "evolution",
+    "autophagy",
+)
+
+VALID_ORGAN_STATES: tuple[str, ...] = (
+    "available",
+    "enabled",
+    "invoked",
+    "effective",
+)
+
+_LEDGER_REL_PATH = Path(".ops") / "capability_ledger.jsonl"
+_LOCK_RETRY_ATTEMPTS = 200
+_LOCK_RETRY_SLEEP_S = 0.01
+
+
+def _ledger_path(repo_root: Path | str) -> Path:
+    return Path(repo_root) / _LEDGER_REL_PATH
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+@contextmanager
+def _exclusive_file_lock(fh: Any) -> Iterator[None]:
+    """Acquire and release an exclusive advisory lock on an open file object."""
+    fd = fh.fileno()
+    if os.name == "nt":
+        locked = False
+        try:
+            for attempt in range(_LOCK_RETRY_ATTEMPTS):
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if attempt == _LOCK_RETRY_ATTEMPTS - 1:
+                        raise
+                    time.sleep(_LOCK_RETRY_SLEEP_S)
+            yield
+        finally:
+            if locked:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def emit_organ_event(
+    repo_root: Path | str,
+    *,
+    capability_id: str,
+    state: str,
+    kind: str = "organ",
+    tokens_saved_est: int = 0,
+    ms_saved: float = 0.0,
+    detail: dict[str, Any] | None = None,
+    execution_id: str = "",
+    parent_event_id: str | None = None,
+    provenance: str = "live",
+) -> dict[str, Any]:
+    """Atomically append a single-line JSONL organ event to the capability ledger."""
+    if state not in VALID_ORGAN_STATES:
+        raise ValueError(
+            f"Invalid organ state {state!r}; expected one of {VALID_ORGAN_STATES}"
+        )
+
+    merged_detail: dict[str, Any] = copy.deepcopy(dict(detail)) if detail is not None else {}
+    merged_detail["tokens_saved_est"] = int(tokens_saved_est)
+    merged_detail["ms_saved"] = float(ms_saved)
+
+    record: dict[str, Any] = {
+        "schema_version": "1.0",
+        "timestamp_utc": _utc_now_iso(),
+        "event_id": uuid.uuid4().hex,
+        "execution_id": str(execution_id),
+        "parent_event_id": str(parent_event_id) if parent_event_id is not None else None,
+        "capability_id": str(capability_id),
+        "kind": str(kind),
+        "state": str(state),
+        "provenance": str(provenance),
+        "detail": merged_detail,
+    }
+
+    payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
+
+    path = _ledger_path(repo_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Open in r+b / a+b without truncation so we can lock byte 0 and append atomically.
+    with open(path, "a+b") as fh:
+        with _exclusive_file_lock(fh):
+            fh.seek(0, os.SEEK_END)
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+
+    return record
+
+
+def read_ledger_events(
+    repo_root: Path | str,
+    *,
+    capability_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Safely read ledger events from ``<repo_root>/.ops/capability_ledger.jsonl``.
+
+    Returns an empty list if the file does not exist and skips blank or malformed lines.
+    """
+    path = _ledger_path(repo_root)
+    if not path.is_file():
+        return []
+
+    filter_id = str(capability_id) if capability_id is not None else None
+    events: list[dict[str, Any]] = []
+
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if filter_id is not None and obj.get("capability_id") != filter_id:
+            continue
+        events.append(obj)
+
+    return events
+
+
+def summarize_organ_ledger(repo_root: Path | str) -> dict[str, dict[str, Any]]:
+    """Aggregate all capability ledger events grouped by ``capability_id``."""
+    events = read_ledger_events(repo_root)
+    grouped: dict[str, dict[str, Any]] = {}
+    exec_ids_by_cap: dict[str, set[str]] = {}
+    event_count_by_cap: dict[str, int] = {}
+
+    for ev in events:
+        cap_id = ev.get("capability_id")
+        if not isinstance(cap_id, str) or not cap_id:
+            continue
+
+        if cap_id not in grouped:
+            grouped[cap_id] = {
+                "available": 0,
+                "enabled": 0,
+                "invoked": 0,
+                "effective": 0,
+                "tokens_saved_est": 0,
+                "ms_saved": 0.0,
+                "observation_waves": 0,
+                "first_ts": "",
+                "last_ts": "",
+            }
+            exec_ids_by_cap[cap_id] = set()
+            event_count_by_cap[cap_id] = 0
+
+        entry = grouped[cap_id]
+        event_count_by_cap[cap_id] += 1
+
+        state = ev.get("state")
+        if state in VALID_ORGAN_STATES:
+            entry[state] += 1
+
+        detail = ev.get("detail")
+        if isinstance(detail, dict):
+            raw_tokens = detail.get("tokens_saved_est", 0)
+            if isinstance(raw_tokens, (int, float)) and not isinstance(raw_tokens, bool):
+                entry["tokens_saved_est"] += int(raw_tokens)
+            raw_ms = detail.get("ms_saved", 0.0)
+            if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool):
+                entry["ms_saved"] += float(raw_ms)
+
+        exec_id = ev.get("execution_id")
+        if isinstance(exec_id, str) and exec_id:
+            exec_ids_by_cap[cap_id].add(exec_id)
+
+        ts = ev.get("timestamp_utc")
+        if isinstance(ts, str) and ts:
+            if not entry["first_ts"] or ts < entry["first_ts"]:
+                entry["first_ts"] = ts
+            if not entry["last_ts"] or ts > entry["last_ts"]:
+                entry["last_ts"] = ts
+
+    for cap_id, entry in grouped.items():
+        distinct_exec_ids = exec_ids_by_cap[cap_id]
+        if distinct_exec_ids:
+            entry["observation_waves"] = len(distinct_exec_ids)
+        elif event_count_by_cap[cap_id] > 0:
+            entry["observation_waves"] = 1
+        else:
+            entry["observation_waves"] = 0
+
+    return grouped
+
+
+__all__ = [
+    "ORGAN_CAPABILITY_IDS",
+    "VALID_ORGAN_STATES",
+    "emit_organ_event",
+    "read_ledger_events",
+    "summarize_organ_ledger",
+]

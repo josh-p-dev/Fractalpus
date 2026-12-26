@@ -1,0 +1,217 @@
+// Quarantined OS-native micro-FFI foundation (`sys_ffi`).
+//
+// Exposes three typed, effect-swappable OS-native services so all other
+// Fractalpus Blood crates stay 100% `std.Unsafe`-free:
+//   1. `DetachedProcess` (`spawn_breakaway`)
+//   2. `DiskSpace` (`free_bytes`)
+//   3. `AuditedCrypto` (`sha256_file`, `sha256_bytes`)
+
+@derive(Eq, Show)
+pub enum SysFfiError {
+    NullByte,
+    InvalidInput(str),
+    OsError { op: str, code: i64 },
+}
+
+pub extern service RawSys {
+    fn spawn_breakaway(
+        prog: [u8],
+        args_packed: [u8],
+        argc: u32,
+        cwd: [u8],
+        mut out_pid: [u32],
+        mut out_err: [i64],
+    ) -> i32 = "fp_sys_spawn_breakaway"
+
+    fn disk_free_bytes(
+        path: [u8],
+        mut out_bytes: [u64],
+        mut out_err: [i64],
+    ) -> i32 = "fp_sys_disk_free_bytes"
+
+    fn sha256_bytes(
+        data: [u8],
+        mut out_hex: [u8],
+        mut out_err: [i64],
+    ) -> i32 = "fp_sys_sha256_bytes"
+
+    fn sha256_file(
+        path: [u8],
+        mut out_hex: [u8],
+        mut out_err: [i64],
+    ) -> i32 = "fp_sys_sha256_file"
+}
+
+pub service DetachedProcess {
+    fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { SysFfiError }
+}
+
+pub service DiskSpace {
+    fn free_bytes(path: str) -> u64 fails { SysFfiError }
+}
+
+pub service AuditedCrypto {
+    fn sha256_file(path: str) -> str fails { SysFfiError }
+    fn sha256_bytes(data: [u8]) -> str fails { SysFfiError }
+}
+
+priv fn contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_non_empty_no_nul(s: str, label: str) -> () fails { SysFfiError } {
+    if s.is_empty() {
+        fail SysFfiError.InvalidInput("$label must not be empty")
+    }
+    if contains_nul(s) {
+        fail SysFfiError.NullByte
+    }
+}
+
+priv fn validate_optional_no_nul(s: str) -> () fails { SysFfiError } {
+    if contains_nul(s) {
+        fail SysFfiError.NullByte
+    }
+}
+
+priv fn pack_args(args: [str]) -> Vec<u8> fails { SysFfiError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..args.len() {
+        let a = args[i]
+        if contains_nul(a) {
+            fail SysFfiError.NullByte
+        }
+        out.push_str(a)
+        out.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hex_buf_to_str(buf: [u8], op: str) -> str fails { SysFfiError } {
+    std.text.from_utf8_slice(buf) catch {
+        std.Malformed { .. } => fail SysFfiError.InvalidInput("$op returned non-UTF8 hex")
+    }
+}
+
+/// Live OS-backed detached process launcher.
+pub layer DetachedProcess.Live: DetachedProcess needs { RawSys } {
+    fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { SysFfiError } {
+        validate_non_empty_no_nul(program, "program")?
+        validate_optional_no_nul(cwd)?
+        let packed = pack_args(args)?
+        let prog_bytes = std.bytes.of_str(program)
+        let cwd_bytes = std.bytes.of_str(cwd)
+        let out_pid: Vec<u32> = Vec.filled(1, 0)
+        let out_err: Vec<i64> = Vec.filled(1, 0)
+        let rc = RawSys.spawn_breakaway(
+            prog_bytes,
+            packed,
+            args.len().to_u32(),
+            cwd_bytes,
+            mut out_pid,
+            mut out_err,
+        )
+        if rc != 0 {
+            fail SysFfiError.OsError { op: "spawn_breakaway", code: out_err[0] }
+        }
+        out_pid[0]
+    }
+}
+
+/// Deterministic VM/unit-test handler for `DetachedProcess`.
+pub layer DetachedProcess.Stub(next_pid: u32): DetachedProcess {
+    fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 fails { SysFfiError } {
+        validate_non_empty_no_nul(program, "program")?
+        validate_optional_no_nul(cwd)?
+        let _ = pack_args(args)?
+        if next_pid == 0 {
+            fail SysFfiError.InvalidInput("stub pid must be > 0")
+        }
+        next_pid
+    }
+}
+
+/// Live OS-backed disk free-space query.
+pub layer DiskSpace.Live: DiskSpace needs { RawSys } {
+    fn free_bytes(path: str) -> u64 fails { SysFfiError } {
+        validate_non_empty_no_nul(path, "path")?
+        let path_bytes = std.bytes.of_str(path)
+        let out_bytes: Vec<u64> = Vec.filled(1, 0)
+        let out_err: Vec<i64> = Vec.filled(1, 0)
+        let rc = RawSys.disk_free_bytes(path_bytes, mut out_bytes, mut out_err)
+        if rc != 0 {
+            fail SysFfiError.OsError { op: "disk_free_bytes", code: out_err[0] }
+        }
+        out_bytes[0]
+    }
+}
+
+/// Deterministic VM/unit-test handler for `DiskSpace`.
+pub layer DiskSpace.Fixed(bytes: u64): DiskSpace {
+    fn free_bytes(path: str) -> u64 fails { SysFfiError } {
+        validate_non_empty_no_nul(path, "path")?
+        bytes
+    }
+}
+
+/// Live OS-audited SHA-256 handler (BCrypt on Windows, CommonCrypto on macOS, FIPS 180-4 C on Linux).
+pub layer AuditedCrypto.Live: AuditedCrypto needs { RawSys } {
+    fn sha256_bytes(data: [u8]) -> str fails { SysFfiError } {
+        let out_hex: Vec<u8> = Vec.filled(64, 0)
+        let out_err: Vec<i64> = Vec.filled(1, 0)
+        let rc = RawSys.sha256_bytes(data, mut out_hex, mut out_err)
+        if rc != 0 {
+            fail SysFfiError.OsError { op: "sha256_bytes", code: out_err[0] }
+        }
+        hex_buf_to_str(out_hex, "sha256_bytes")?
+    }
+
+    fn sha256_file(path: str) -> str fails { SysFfiError } {
+        validate_non_empty_no_nul(path, "path")?
+        let path_bytes = std.bytes.of_str(path)
+        let out_hex: Vec<u8> = Vec.filled(64, 0)
+        let out_err: Vec<i64> = Vec.filled(1, 0)
+        let rc = RawSys.sha256_file(path_bytes, mut out_hex, mut out_err)
+        if rc != 0 {
+            fail SysFfiError.OsError { op: "sha256_file", code: out_err[0] }
+        }
+        hex_buf_to_str(out_hex, "sha256_file")?
+    }
+}
+
+/// Deterministic VM/unit-test handler for `AuditedCrypto`.
+pub layer AuditedCrypto.Stub(digest: str): AuditedCrypto {
+    fn sha256_bytes(_data: [u8]) -> str fails { SysFfiError } {
+        digest.clone()
+    }
+
+    fn sha256_file(path: str) -> str fails { SysFfiError } {
+        validate_non_empty_no_nul(path, "path")?
+        digest.clone()
+    }
+}
+
+/// Convenience helper for callers that need `DetachedProcess`.
+pub fn spawn_breakaway(program: str, args: [str], cwd: str) -> u32 needs { DetachedProcess } fails { SysFfiError } {
+    DetachedProcess.spawn_breakaway(program, args, cwd)?
+}
+
+/// Convenience helper for callers that need `DiskSpace`.
+pub fn free_bytes(path: str) -> u64 needs { DiskSpace } fails { SysFfiError } {
+    DiskSpace.free_bytes(path)?
+}
+
+/// Convenience helper for callers that need `AuditedCrypto`.
+pub fn sha256_bytes(data: [u8]) -> str needs { AuditedCrypto } fails { SysFfiError } {
+    AuditedCrypto.sha256_bytes(data)?
+}
+
+/// Convenience helper for callers that need `AuditedCrypto`.
+pub fn sha256_file(path: str) -> str needs { AuditedCrypto } fails { SysFfiError } {
+    AuditedCrypto.sha256_file(path)?
+}

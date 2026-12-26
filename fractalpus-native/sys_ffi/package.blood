@@ -1,0 +1,24 @@
+Package {
+    name: "sys_ffi"
+    version: "0.1.0"
+    caps: [.Fs, .Process]
+    test_caps: [.Env, .Fs, .Process]
+    ffi: Ffi {
+        symbols: [
+            "fp_sys_spawn_breakaway",
+            "fp_sys_disk_free_bytes",
+            "fp_sys_sha256_bytes",
+            "fp_sys_sha256_file",
+        ]
+        windows: Link {
+            c_sources: ["c/sys_win32.c"]
+            libs: ["bcrypt", "kernel32"]
+        }
+        macos: Link {
+            c_sources: ["c/sys_posix.c"]
+        }
+        linux: Link {
+            c_sources: ["c/sys_posix.c"]
+        }
+    }
+}

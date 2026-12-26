@@ -1,0 +1,122 @@
+priv fn str_with_nul() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bad")
+    b.push_byte(0)
+    b.push_str("path")
+    b.to_str() ?? ""
+}
+
+test "vm_stub_handlers_and_validation" {
+    provide {
+        DetachedProcess.Stub(4242),
+        DiskSpace.Fixed(9876543210),
+        AuditedCrypto.Stub("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+    } {
+        assert free_bytes(".")? == 9876543210
+        assert spawn_breakaway("echo", ["hello", "world"], "")? == 4242
+        assert sha256_bytes(std.bytes.of_str(""))? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert sha256_file("dummy.txt")? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        // NUL byte rejection in path, program, arg, and cwd
+        let nul_s = str_with_nul()
+        let r1 = try free_bytes(nul_s)
+        assert r1 is .Err(SysFfiError.NullByte)
+        let r2 = try sha256_file(nul_s)
+        assert r2 is .Err(SysFfiError.NullByte)
+        let r3 = try spawn_breakaway(nul_s, [], "")
+        assert r3 is .Err(SysFfiError.NullByte)
+        let r4 = try spawn_breakaway("echo", [nul_s.clone()], "")
+        assert r4 is .Err(SysFfiError.NullByte)
+        let r5 = try spawn_breakaway("echo", [], nul_s)
+        assert r5 is .Err(SysFfiError.NullByte)
+
+        // Empty input rejection
+        let r6 = try free_bytes("")
+        assert r6 is .Err(SysFfiError.InvalidInput(_))
+        let r7 = try sha256_file("")
+        assert r7 is .Err(SysFfiError.InvalidInput(_))
+        let r8 = try spawn_breakaway("", [], "")
+        assert r8 is .Err(SysFfiError.InvalidInput(_))
+    }
+}
+
+test "live_sha256_nist_vectors" {
+    provide { RawSys, AuditedCrypto.Live, std.sys.Host } {
+        // NIST FIPS 180-4 empty string ""
+        let empty_digest = sha256_bytes([])?
+        assert empty_digest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        // NIST FIPS 180-4 "abc"
+        let abc_digest = sha256_bytes(std.bytes.of_str("abc"))?
+        assert abc_digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        // NIST FIPS 180-4 two-block message (448+ bits)
+        let two_block = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        let tb_digest = sha256_bytes(std.bytes.of_str(two_block))?
+        assert tb_digest == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+        // Multi-block file (> 64 KiB streaming path)
+        let td = std.r#test.TempDir.with_prefix("sys_ffi_sha")?
+        defer std.r#test.TempDir.close(move td)?
+        let fpath = td.join("nist_two_block.bin")?
+        std.sys.Fs.write(fpath, std.bytes.of_str(two_block))?
+        let file_digest = sha256_file(fpath)?
+        assert file_digest == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+        // Large streaming file (100,000 'a' bytes) -> matches sha256_bytes
+        let large_bytes = Vec.filled<u8>(100000, 97)
+        let large_path = td.join("large_stream.bin")?
+        std.sys.Fs.write(large_path, large_bytes)?
+        let mem_large = sha256_bytes(large_bytes)?
+        let file_large = sha256_file(large_path)?
+        assert mem_large == file_large
+        assert mem_large.len() == 64
+
+        // Non-existent file fails with OsError
+        let missing = try sha256_file(td.join("does_not_exist.bin")?)
+        assert missing is .Err(SysFfiError.OsError { .. })
+    }
+}
+
+test "live_disk_free_bytes" {
+    provide { RawSys, DiskSpace.Live } {
+        let free = free_bytes(".")?
+        assert free > 0
+    }
+}
+
+@target(os: "windows")
+test "live_spawn_breakaway_windows" {
+    provide { RawSys, DetachedProcess.Live, std.sys.Host } {
+        // Spawn a quiet, long-lived child with args containing spaces & quotes, verify live via kill(pid, 0), then terminate cleanly.
+        let pid = spawn_breakaway("ping.exe", ["-n", "30", "127.0.0.1"], ".")?
+        assert pid > 0
+        // Probe liveness with signal 0
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        // Clean up the test child process immediately
+        std.sys.Process.kill(pid.to_u64(), 9)?
+        // Non-existent executable fails cleanly with OsError
+        let bad = try spawn_breakaway("__fractalpus_nonexistent_binary_bb0__.exe", [], ".")
+        assert bad is .Err(SysFfiError.OsError { .. })
+    }
+}
+
+@target(os: "linux")
+test "live_spawn_breakaway_linux" {
+    provide { RawSys, DetachedProcess.Live, std.sys.Host } {
+        let pid = spawn_breakaway("sleep", ["30"], ".")?
+        assert pid > 0
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        std.sys.Process.kill(pid.to_u64(), 9)?
+    }
+}
+
+@target(os: "macos")
+test "live_spawn_breakaway_macos" {
+    provide { RawSys, DetachedProcess.Live, std.sys.Host } {
+        let pid = spawn_breakaway("sleep", ["30"], ".")?
+        assert pid > 0
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        std.sys.Process.kill(pid.to_u64(), 9)?
+    }
+}

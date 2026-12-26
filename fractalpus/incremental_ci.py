@@ -13,12 +13,28 @@ import os
 import subprocess
 import sys
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 SCAN_DIRS = ("fractalpus", "scripts", "hooks", "tests")
-SKIP_TOP_DIRS = frozenset({".git", "__pycache__", "dist", "build", ".ops"})
+SKIP_TOP_DIRS = frozenset({
+    ".git",
+    "__pycache__",
+    "dist",
+    "build",
+    ".ops",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    "htmlcov",
+})
 
 FAIL_CLOSED_FILES = (
     "pyproject.toml",
@@ -90,8 +106,8 @@ _KNOWN_CLI_SUBCOMMANDS = frozenset({
     "shift",
 })
 
-# In-memory cache keyed by (resolved_repo_root, graph_hash) to avoid polluting temp repos.
-_GRAPH_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+# In-memory cache keyed by (resolved_repo_root, graph_hash, extra_scan_dirs) to avoid polluting temp repos.
+_GRAPH_CACHE: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
 
 
 def normalize_repo_path(path_str: str) -> str:
@@ -198,9 +214,43 @@ def _is_core_entrypoint(rel_path: str) -> bool:
     )
 
 
-def _iter_py_files(repo_root: Path) -> list[str]:
+def _normalize_extra_scan_dirs(extra_scan_dirs: Sequence[str]) -> tuple[str, ...]:
+    cleaned: set[str] = set()
+    for raw in extra_scan_dirs:
+        norm = normalize_repo_path(str(raw)).rstrip("/")
+        if not norm:
+            continue
+        top = norm.split("/", 1)[0]
+        if not top or top in SKIP_TOP_DIRS or top.startswith(".") or top in SCAN_DIRS:
+            continue
+        cleaned.add(top)
+    return tuple(sorted(cleaned))
+
+
+def _derive_extra_scan_dirs(repo_root: Path, changed_files: Sequence[str]) -> tuple[str, ...]:
+    extras: set[str] = set()
+    for raw in changed_files:
+        norm = normalize_repo_path(raw)
+        if "/" not in norm:
+            continue
+        top = norm.split("/", 1)[0]
+        if not top or top in SCAN_DIRS or top in SKIP_TOP_DIRS or top.startswith("."):
+            continue
+        if (repo_root / top).is_dir():
+            extras.add(top)
+    return tuple(sorted(extras))
+
+
+def _iter_py_files(repo_root: Path, *, extra_scan_dirs: Sequence[str] = ()) -> list[str]:
     rel_paths: set[str] = set()
-    for scan_dir in SCAN_DIRS:
+    scan_dirs: list[str] = list(SCAN_DIRS)
+    if (repo_root / "src").is_dir() and "src" not in scan_dirs:
+        scan_dirs.append("src")
+    for extra in _normalize_extra_scan_dirs(extra_scan_dirs):
+        if extra not in scan_dirs:
+            scan_dirs.append(extra)
+
+    for scan_dir in scan_dirs:
         base = repo_root / scan_dir
         if not base.is_dir():
             continue
@@ -230,6 +280,21 @@ def _module_lookup(rel_paths: list[str]) -> dict[str, str]:
             mod = rel[: -len(".py")].replace("/", ".")
             if mod:
                 lookup[mod] = rel
+    # Register stripped src-layout module names (e.g. src/calc.py -> calc)
+    # via setdefault so top-level modules win on collision.
+    for rel in rel_paths:
+        if not rel.startswith("src/"):
+            continue
+        if rel == "src/__init__.py":
+            continue
+        if rel.endswith("/__init__.py"):
+            stripped_mod = rel[len("src/") : -len("/__init__.py")].replace("/", ".")
+        elif rel.endswith(".py"):
+            stripped_mod = rel[len("src/") : -len(".py")].replace("/", ".")
+        else:
+            continue
+        if stripped_mod:
+            lookup.setdefault(stripped_mod, rel)
     return lookup
 
 
@@ -348,8 +413,17 @@ def _extract_string_literals(node: ast.AST) -> list[str]:
     return out
 
 
-def _compute_graph_hash(repo_root: Path, rel_paths: list[str]) -> str:
+def _compute_graph_hash(
+    repo_root: Path,
+    rel_paths: list[str],
+    *,
+    extra_scan_dirs: Sequence[str] = (),
+) -> str:
     h = hashlib.sha256()
+    norm_extra = _normalize_extra_scan_dirs(extra_scan_dirs)
+    src_present = (repo_root / "src").is_dir()
+    h.update(f"__src_present__:{int(src_present)}\n".encode("utf-8"))
+    h.update(f"__extra_scan_dirs__:{','.join(norm_extra)}\n".encode("utf-8"))
     for rel in sorted(rel_paths):
         full = repo_root / rel
         try:
@@ -360,22 +434,30 @@ def _compute_graph_hash(repo_root: Path, rel_paths: list[str]) -> str:
     return f"sha256:{h.hexdigest()}"
 
 
-def _make_cache_key(graph_hash: str) -> str:
+def _make_cache_key(graph_hash: str, extra_scan_dirs: Sequence[str] = ()) -> str:
     digest = graph_hash[7:19] if graph_hash.startswith("sha256:") else graph_hash[:12]
-    return f"ast-graph-v2-py{sys.version_info.major}{sys.version_info.minor}-{digest}"
+    norm_extra = _normalize_extra_scan_dirs(extra_scan_dirs)
+    extra_tag = (
+        hashlib.sha256(",".join(norm_extra).encode("utf-8")).hexdigest()[:8]
+        if norm_extra
+        else "default"
+    )
+    return f"ast-graph-v2-py{sys.version_info.major}{sys.version_info.minor}-{extra_tag}-{digest}"
 
 
 def _analyze_repo_graph(
     repo_root: Path,
     *,
     use_cache: bool = True,
+    extra_scan_dirs: Sequence[str] = (),
 ) -> dict[str, Any]:
-    rel_paths = _iter_py_files(repo_root)
+    norm_extra = _normalize_extra_scan_dirs(extra_scan_dirs)
+    rel_paths = _iter_py_files(repo_root, extra_scan_dirs=norm_extra)
     rel_set = set(rel_paths)
     lookup = _module_lookup(rel_paths)
-    graph_hash = _compute_graph_hash(repo_root, rel_paths)
-    cache_key = _make_cache_key(graph_hash)
-    cache_id = (str(repo_root.resolve()), graph_hash)
+    graph_hash = _compute_graph_hash(repo_root, rel_paths, extra_scan_dirs=norm_extra)
+    cache_key = _make_cache_key(graph_hash, extra_scan_dirs=norm_extra)
+    cache_id = (str(repo_root.resolve()), graph_hash, norm_extra)
 
     if use_cache and cache_id in _GRAPH_CACHE:
         cached = dict(_GRAPH_CACHE[cache_id])
@@ -560,9 +642,13 @@ def _analyze_repo_graph(
     return result
 
 
-def build_import_graph(repo_root: Path) -> dict[str, set[str]]:
+def build_import_graph(
+    repo_root: Path,
+    *,
+    extra_scan_dirs: Sequence[str] = (),
+) -> dict[str, set[str]]:
     """Build a mapping of ``rel_path -> set_of_imported_rel_paths`` across SCAN_DIRS."""
-    return _analyze_repo_graph(repo_root)["graph"]
+    return _analyze_repo_graph(repo_root, extra_scan_dirs=extra_scan_dirs)["graph"]
 
 
 def _discover_all_tests(repo_root: Path) -> list[str]:
@@ -715,6 +801,7 @@ def select_affected_tests(
     max_tests: int | None = None,
     max_pct: int | None = None,
     use_cache: bool = True,
+    extra_scan_dirs: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Select affected test files for ``changed_files`` with fail-closed v2.0 receipts."""
     norm_changed = sorted({normalize_repo_path(f) for f in changed_files if normalize_repo_path(f)})
@@ -787,7 +874,13 @@ def select_affected_tests(
         )
 
     # 7. Analyze 3-extractor graph + cache metadata
-    analysis = _analyze_repo_graph(repo_root, use_cache=use_cache)
+    derived_extras = _derive_extra_scan_dirs(repo_root, norm_changed)
+    effective_extras = _normalize_extra_scan_dirs((*derived_extras, *extra_scan_dirs))
+    analysis = _analyze_repo_graph(
+        repo_root,
+        use_cache=use_cache,
+        extra_scan_dirs=effective_extras,
+    )
     graph: dict[str, set[str]] = analysis["graph"]
     edge_reasons: dict[tuple[str, str], str] = analysis["edge_reasons"]
     parse_errors: dict[str, str] = analysis["parse_errors"]

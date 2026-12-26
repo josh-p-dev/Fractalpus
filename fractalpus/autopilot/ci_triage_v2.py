@@ -1,18 +1,22 @@
 """Auto-CI-Triage Sniper v2: deterministic + optional Jev failure triage & dispatch.
 
 Polls open PRs with failing status checks, downloads the failing job log
-snippet via ``gh run view``, classifies the failure family, deduplicates by
-``(pr_number, head_sha)``, and dispatches a focused 1-hop ``ci-triage-sniper``
-on the PR's existing worktree.
+snippet via ``gh run view``, classifies the failure family and granular
+deterministic category, writes a bounded sniper brief, routes fail-open
+Comms v2 alerts to ``@cos`` and ``#ci-heal``, deduplicates by
+``(pr_number, head_sha)``, tracks Mean-Time-To-Green (MTTG), and dispatches
+a focused 1-hop ``ci-triage-sniper`` on the PR's existing worktree.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -25,8 +29,39 @@ FAILURE_FAMILIES: tuple[str, ...] = (
     "infra_flake",
 )
 
+DETERMINISTIC_CI_CATEGORIES: tuple[str, ...] = (
+    "lint",
+    "type",
+    "import",
+    "test_regression",
+    "merge_conflict",
+    "missing_env",
+    "infra_flake",
+)
+
+_FAILING_CHECK_STATES: frozenset[str] = frozenset({"FAILURE", "ERROR", "TIMED_OUT"})
+_GREEN_CHECK_STATES: frozenset[str] = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
+_COMMS_ALERT_TARGETS: tuple[str, ...] = ("@cos", "#ci-heal")
+
 _RUN_JOB_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
 _RUN_ONLY_RE = re.compile(r"/actions/runs/(\d+)")
+_TS_ERROR_RE = re.compile(r"\berror ts\d+\b")
+_TSC_TOKEN_RE = re.compile(r"\btsc\b")
+_TYPE_INCOMPAT_ARG_RE = re.compile(r"argument .* has incompatible type")
+_LINT_CODE_RE = re.compile(r"\b[efw]\d{3}\b")
+_URL_RE = re.compile(r"https?://\S+")
+
+_SUSPECT_EXT = r"(?:py|ts|tsx|js|jsx|rs|go|toml|json|yml|yaml|md)"
+_PYTEST_PATH_RE = re.compile(
+    rf"\b(?:FAILED|ERROR)\s+([A-Za-z0-9_./\\-]+\.{_SUSPECT_EXT})(?:::|$|\s)"
+)
+_TRACEBACK_FILE_RE = re.compile(rf'File\s+["\']([^"\']+\.{_SUSPECT_EXT})["\']')
+_DIAG_PATH_RE = re.compile(
+    rf"(?m)(?:^|\s)([A-Za-z0-9_./\\-]+\.{_SUSPECT_EXT})(?::\d+(?::\d+)?|\(\d+,\d+\)):"
+)
+_GENERIC_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_./\\:-])((?:[A-Za-z0-9_.-]+[/\\])*[A-Za-z0-9_.-]+\.{_SUSPECT_EXT})(?![A-Za-z0-9_./-])"
+)
 
 
 def _now_ts() -> float:
@@ -53,10 +88,201 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
     tmp.replace(path)
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
 def _append_jsonl(path: Path, event: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(event, sort_keys=True) + "\n")
+
+
+def _coerce_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            parsed = int(raw)
+        except ValueError:
+            return None
+        return parsed if parsed >= 1 else None
+    return None
+
+
+def _read_sniper_max_files_from_json(path: Path) -> int | None:
+    data = _read_json(path, {})
+    if not isinstance(data, dict):
+        return None
+    topology = data.get("topology")
+    if not isinstance(topology, dict):
+        return None
+    return _coerce_positive_int(topology.get("sniper_max_files"))
+
+
+def resolve_sniper_max_files(
+    repo_root: Path | str | None = None,
+    default: int = 20,
+) -> int:
+    """Resolve ``topology.sniper_max_files`` dynamically from config, falling back to ``default``."""
+    fallback = _coerce_positive_int(default) or 20
+    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+
+    local_ops_cfg = root / ".ops" / "fractalpus.json"
+    repo_default_cfg = root / "fractalpus.config.json"
+
+    # Respect a repo-local fractalpus.config.json when .ops/fractalpus.json is absent
+    # (e.g. isolated test workspaces), otherwise prefer merged config_loader precedence.
+    if not local_ops_cfg.is_file() and repo_default_cfg.is_file():
+        local_val = _read_sniper_max_files_from_json(repo_default_cfg)
+        if local_val is not None:
+            return local_val
+
+    for module_name in ("fractalpus.config_loader", "scripts.config_loader"):
+        try:
+            mod = __import__(module_name, fromlist=["load_config"])
+            load_cfg = getattr(mod, "load_config", None)
+            if callable(load_cfg):
+                cfg = load_cfg(root)
+                if isinstance(cfg, dict):
+                    topology = cfg.get("topology")
+                    if isinstance(topology, dict):
+                        val = _coerce_positive_int(topology.get("sniper_max_files"))
+                        if val is not None:
+                            return val
+        except Exception:
+            continue
+
+    for candidate in (local_ops_cfg, repo_default_cfg):
+        val = _read_sniper_max_files_from_json(candidate)
+        if val is not None:
+            return val
+
+    return fallback
+
+
+def _normalize_suspect_path(raw: str) -> str:
+    cleaned = raw.strip().strip("\"'").rstrip(":,);]")
+    cleaned = cleaned.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned or "://" in cleaned:
+        return ""
+    return cleaned
+
+
+def extract_suspect_files(log_text: str, *, max_files: int) -> tuple[list[str], int]:
+    """Extract deduplicated suspect file paths from CI failure logs, bounded by ``max_files``."""
+    text = log_text or ""
+    if not text:
+        return [], 0
+
+    candidates: list[tuple[int, str]] = []
+    for pattern in (_TRACEBACK_FILE_RE, _PYTEST_PATH_RE, _DIAG_PATH_RE):
+        for match in pattern.finditer(text):
+            norm = _normalize_suspect_path(match.group(1))
+            if norm:
+                candidates.append((match.start(1), norm))
+
+    url_masked = _URL_RE.sub(lambda m: " " * (m.end() - m.start()), text)
+    for match in _GENERIC_PATH_RE.finditer(url_masked):
+        norm = _normalize_suspect_path(match.group(1))
+        if norm:
+            candidates.append((match.start(1), norm))
+
+    candidates.sort(key=lambda item: item[0])
+    unique_files: list[str] = []
+    seen: set[str] = set()
+    for _, path_str in candidates:
+        if path_str not in seen:
+            seen.add(path_str)
+            unique_files.append(path_str)
+
+    limit = max(0, int(max_files))
+    bounded = unique_files[:limit]
+    truncated_count = max(0, len(unique_files) - limit)
+    return bounded, truncated_count
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 4)
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = math.floor(rank)
+    hi = math.ceil(rank)
+    if lo == hi:
+        return round(sorted_vals[lo], 4)
+    frac = rank - lo
+    return round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac, 4)
+
+
+def _summarize_durations(durations: list[float]) -> dict[str, Any]:
+    if not durations:
+        return {
+            "resolved_count": 0,
+            "mean_time_to_green_sec": None,
+            "p50_sec": None,
+            "p95_sec": None,
+        }
+    ordered = sorted(durations)
+    mean_val = round(sum(ordered) / len(ordered), 4)
+    return {
+        "resolved_count": len(ordered),
+        "mean_time_to_green_sec": mean_val,
+        "p50_sec": _percentile(ordered, 50.0),
+        "p95_sec": _percentile(ordered, 95.0),
+    }
+
+
+def compute_mttg_metrics(
+    mttg_history: Sequence[dict[str, Any]],
+    open_incidents: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compute Mean-Time-To-Green (MTTG) summary metrics overall and by category."""
+    all_durations: list[float] = []
+    by_cat_durations: dict[str, list[float]] = {}
+
+    for entry in mttg_history:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_ttg = entry.get("time_to_green_sec")
+        if isinstance(raw_ttg, bool) or not isinstance(raw_ttg, (int, float)):
+            continue
+        ttg = float(raw_ttg)
+        if not math.isfinite(ttg):
+            continue
+        ttg = max(0.0, ttg)
+        all_durations.append(ttg)
+        category = str(entry.get("deterministic_category") or "test_regression")
+        by_cat_durations.setdefault(category, []).append(ttg)
+
+    overall = _summarize_durations(all_durations)
+    by_category = {
+        cat: _summarize_durations(vals)
+        for cat, vals in sorted(by_cat_durations.items())
+    }
+    return {
+        "resolved_count": overall["resolved_count"],
+        "open_incidents_count": len(open_incidents),
+        "mean_time_to_green_sec": overall["mean_time_to_green_sec"],
+        "p50_sec": overall["p50_sec"],
+        "p95_sec": overall["p95_sec"],
+        "by_category": by_category,
+    }
+
+
+def _check_status_token(check: Mapping[str, Any]) -> str:
+    return str(check.get("conclusion") or check.get("state") or check.get("status") or "").upper()
 
 
 def extract_run_and_job_ids(details_url: str) -> tuple[str | None, str | None]:
@@ -76,12 +302,16 @@ def classify_failure(
     check_name: str = "",
     use_jev: bool = True,
 ) -> dict[str, Any]:
-    """Classify a CI failure log into one of the 5 canonical failure families.
+    """Classify a CI failure log into canonical failure family and deterministic category.
 
     Runs deterministic pattern matching first, with optional hosted Jev
     verification via ``fractalpus.jev_adapter`` when ``JEV_API_KEY`` is set.
     """
     haystack = f"{check_name}\n{log_text}".lower()
+
+    has_typecheck_marker = any(
+        tok in haystack for tok in ("mypy", "pyright", "type check", "typecheck")
+    ) or bool(_TSC_TOKEN_RE.search(haystack)) or bool(_TYPE_INCOMPAT_ARG_RE.search(haystack))
 
     if any(
         tok in haystack
@@ -92,6 +322,7 @@ def classify_failure(
             "automatic merge failed",
         )
     ):
+        deterministic_category = "merge_conflict"
         family = "merge_conflict"
         directive = "Rebase or merge origin/main into the PR branch and resolve all conflict markers."
     elif any(
@@ -105,23 +336,55 @@ def classify_failure(
             "missing required env",
         )
     ):
+        deterministic_category = "missing_env"
         family = "missing_env_unkeyed_ci"
         directive = "Ensure tests/code gracefully skip or fall back when optional secrets are absent in unkeyed CI."
     elif any(
         tok in haystack
         for tok in (
+            "importerror",
+            "modulenotfounderror",
+            "cannot import name",
+            "circular import",
+            "no module named",
+        )
+    ):
+        deterministic_category = "import"
+        family = "isolated_test_failure"
+        directive = "Fix the broken import path, missing dependency, or circular import and re-run affected tests."
+    elif (
+        any(
+            tok in haystack
+            for tok in (
+                "mypy",
+                "pyright",
+                "error: incompatible types",
+                "incompatible return value type",
+            )
+        )
+        or bool(_TSC_TOKEN_RE.search(haystack))
+        or bool(_TS_ERROR_RE.search(haystack))
+        or ("typeerror" in haystack and has_typecheck_marker)
+    ):
+        deterministic_category = "type"
+        family = "static_lint_or_guard"
+        directive = "Fix the reported static type-check error and re-verify with the type checker locally."
+    elif any(
+        tok in haystack
+        for tok in (
             "ruff",
             "flake8",
-            "mypy",
+            "black",
+            "formatting check failed",
             "anti_theater_guard",
             "check_public_hygiene",
             "lint",
-            "formatting check failed",
             "syntaxerror",
         )
-    ):
+    ) or bool(_LINT_CODE_RE.search(haystack)):
+        deterministic_category = "lint"
         family = "static_lint_or_guard"
-        directive = "Fix the reported lint, type, hygiene, or anti-theater guard violation and re-verify locally."
+        directive = "Fix the reported lint, formatting, hygiene, or anti-theater guard violation and re-verify locally."
     elif any(
         tok in haystack
         for tok in (
@@ -134,9 +397,11 @@ def classify_failure(
             "tls handshake timeout",
         )
     ):
+        deterministic_category = "infra_flake"
         family = "infra_flake"
         directive = "Confirm transient CI runner/network flake; rerun failed job if no code regression exists."
     else:
+        deterministic_category = "test_regression"
         family = "isolated_test_failure"
         directive = "Reproduce the failing pytest/test case locally, fix the root cause, and push a clean commit."
 
@@ -149,6 +414,7 @@ def classify_failure(
                 "task": "ci_failure_classification",
                 "check_name": check_name,
                 "deterministic_family": family,
+                "deterministic_category": deterministic_category,
                 "log_tail": log_text[-1500:],
             }
             questions = [
@@ -177,6 +443,7 @@ def classify_failure(
 
     return {
         "family": family,
+        "deterministic_category": deterministic_category,
         "directive": directive,
         "used_jev": used_jev,
     }
@@ -194,6 +461,7 @@ class CITriageSniperV2:
     use_jev: bool = True
     log_tail_chars: int = 3500
     subprocess_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None
+    comms_emitter: Callable[..., dict[str, Any]] | None = None
     clock: Callable[[], float] = _now_ts
 
     def __post_init__(self) -> None:
@@ -284,16 +552,134 @@ class CITriageSniperV2:
         except Exception:
             pass
 
+    def _brief_paths(self, pr_number: Any, head_sha: str) -> tuple[Path, Path]:
+        safe_sha = re.sub(r"[^A-Za-z0-9_.-]+", "", head_sha[:12]) or "unknown"
+        brief_dir = self.repo_root / ".ops" / "autopilot" / "ci_triage_briefs"
+        stem = f"pr_{pr_number}_{safe_sha}"
+        return brief_dir / f"{stem}.md", brief_dir / f"{stem}.json"
+
+    def _write_sniper_brief(
+        self,
+        *,
+        brief_md_path: Path,
+        brief_json_path: Path,
+        payload: dict[str, Any],
+    ) -> None:
+        _write_json_atomic(brief_json_path, payload)
+        suspect_files: list[str] = payload["suspect_files"]
+        truncated = int(payload["truncated_suspect_files_count"])
+        suspect_lines = [f"- `{path_item}`" for path_item in suspect_files] or ["- *(none detected)*"]
+        if truncated > 0:
+            suspect_lines.append(
+                f"- *(+{truncated} additional suspect file(s) omitted; sniper_max_files={payload['sniper_max_files']})*"
+            )
+        md_lines = [
+            f"# CI Triage Sniper Brief — PR #{payload['pr_number']} (`{payload['head_sha'][:12]}`)",
+            "",
+            f"- **Branch:** `{payload['branch']}`",
+            f"- **Check:** `{payload['check_name']}`",
+            f"- **Family:** `{payload['family']}`",
+            f"- **Deterministic Category:** `{payload['deterministic_category']}`",
+            f"- **Worktree:** `{payload['worktree'] or 'unknown'}`",
+            f"- **Created At:** `{payload['created_at']}`",
+            f"- **Sniper File Budget (`sniper_max_files`):** `{payload['sniper_max_files']}`",
+            "",
+            "## Directive",
+            payload["directive"],
+            "",
+            "## Bounded Suspect Files",
+            *suspect_lines,
+            "",
+            "## Log Excerpt",
+            "```text",
+            payload["log_excerpt"],
+            "```",
+            "",
+        ]
+        _write_text_atomic(brief_md_path, "\n".join(md_lines))
+
+    def _emit_comms_alerts(
+        self,
+        *,
+        pr_number: Any,
+        head_sha: str,
+        branch: str,
+        check_name: str,
+        family: str,
+        deterministic_category: str,
+        brief_path: str,
+        suspect_files: list[str],
+        sniper_max_files: int,
+    ) -> list[dict[str, Any]]:
+        emitter = self.comms_emitter
+        if emitter is None:
+            try:
+                from fractalpus.comms.router import send_comms_message
+
+                emitter = send_comms_message
+            except Exception as exc:
+                return [
+                    {
+                        "ok": False,
+                        "to": target,
+                        "error": f"comms_router_unavailable: {exc}",
+                    }
+                    for target in _COMMS_ALERT_TARGETS
+                ]
+
+        ops_dir = self.repo_root / ".ops"
+        comms_payload = {
+            "event_type": "CI_HEAL_SNIPER",
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "deterministic_category": deterministic_category,
+            "family": family,
+            "brief_path": brief_path,
+            "suspect_files": suspect_files,
+            "sniper_max_files": sniper_max_files,
+        }
+        message = (
+            f"CI triage sniper dispatched for PR #{pr_number} ({branch} @ {head_sha[:12]}): "
+            f"check='{check_name}' category={deterministic_category} family={family} "
+            f"brief={brief_path}"
+        )
+        receipts: list[dict[str, Any]] = []
+        for target in _COMMS_ALERT_TARGETS:
+            try:
+                raw = emitter(
+                    target,
+                    kind="BLOCKED",
+                    message=message,
+                    payload=comms_payload,
+                    sender_role="ci_triage_v2",
+                    idempotency_key=f"ci-heal:{pr_number}:{head_sha}:{target}",
+                    ops_dir=ops_dir,
+                )
+                if isinstance(raw, dict):
+                    receipt = {"to": target, **raw}
+                else:
+                    receipt = {"to": target, "ok": bool(raw)}
+            except Exception as exc:
+                receipt = {"to": target, "ok": False, "error": str(exc)}
+            receipts.append(receipt)
+        return receipts
+
     def run_once(self) -> dict[str, Any]:
-        """Scan open PRs once and dispatch at most 1 triage sniper per (pr_number, head_sha)."""
+        """Scan open PRs once, dispatch <=1 sniper per (pr_number, head_sha), and update MTTG."""
         assert self.state_path is not None
         assert self.subprocess_runner is not None
 
         now = self.clock()
-        state: dict[str, Any] = _read_json(self.state_path, {"dispatched": {}})
+        state: dict[str, Any] = _read_json(
+            self.state_path,
+            {"dispatched": {}, "open_incidents": {}, "mttg_history": []},
+        )
         dispatched: dict[str, Any] = state.setdefault("dispatched", {})
+        open_incidents: dict[str, Any] = state.setdefault("open_incidents", {})
+        mttg_history: list[dict[str, Any]] = state.setdefault("mttg_history", [])
         prs = self._fetch_open_prs()
         actions: list[dict[str, Any]] = []
+        open_pr_map: dict[str, dict[str, Any]] = {}
 
         for pr in prs:
             pr_number = pr.get("number")
@@ -303,22 +689,45 @@ class CITriageSniperV2:
             if not pr_number or not head_sha or not isinstance(checks, list):
                 continue
 
+            pr_key = str(pr_number)
+            open_pr_map[pr_key] = {
+                "pr_number": pr_number,
+                "head_sha": head_sha,
+                "checks": checks,
+            }
+
             failing_checks = [
                 c
                 for c in checks
-                if isinstance(c, dict)
-                and str(c.get("conclusion") or c.get("state") or "").upper()
-                in {"FAILURE", "ERROR", "TIMED_OUT"}
+                if isinstance(c, dict) and _check_status_token(c) in _FAILING_CHECK_STATES
             ]
             if not failing_checks:
                 continue
 
-            dedupe_key = f"{pr_number}:{head_sha}"
-            if dedupe_key in dispatched:
-                continue
-
             first_fail = failing_checks[0]
             check_name = str(first_fail.get("name") or first_fail.get("context") or "ci-check")
+            dedupe_key = f"{pr_number}:{head_sha}"
+
+            if dedupe_key in dispatched:
+                if pr_key not in open_incidents:
+                    details_url = str(first_fail.get("detailsUrl") or first_fail.get("targetUrl") or "")
+                    run_id, job_id = extract_run_and_job_ids(details_url)
+                    log_snippet = self._fetch_failed_log(run_id, job_id)
+                    classification = classify_failure(
+                        log_snippet,
+                        check_name=check_name,
+                        use_jev=self.use_jev,
+                    )
+                    open_incidents[pr_key] = {
+                        "pr_number": pr_number,
+                        "first_failed_ts": now,
+                        "first_head_sha": head_sha,
+                        "deterministic_category": classification["deterministic_category"],
+                        "family": classification["family"],
+                        "check_name": check_name,
+                    }
+                continue
+
             details_url = str(first_fail.get("detailsUrl") or first_fail.get("targetUrl") or "")
             run_id, job_id = extract_run_and_job_ids(details_url)
             log_snippet = self._fetch_failed_log(run_id, job_id)
@@ -327,13 +736,49 @@ class CITriageSniperV2:
                 check_name=check_name,
                 use_jev=self.use_jev,
             )
-            worktree = self._find_worktree_for_branch(branch)
+            if pr_key not in open_incidents:
+                open_incidents[pr_key] = {
+                    "pr_number": pr_number,
+                    "first_failed_ts": now,
+                    "first_head_sha": head_sha,
+                    "deterministic_category": classification["deterministic_category"],
+                    "family": classification["family"],
+                    "check_name": check_name,
+                }
 
+            worktree = self._find_worktree_for_branch(branch)
+            sniper_max_files = resolve_sniper_max_files(self.repo_root)
+            suspect_files, truncated_count = extract_suspect_files(
+                log_snippet,
+                max_files=sniper_max_files,
+            )
+            brief_md_path, brief_json_path = self._brief_paths(pr_number, head_sha)
+            log_excerpt = log_snippet[-1500:]
+            brief_payload = {
+                "pr_number": pr_number,
+                "head_sha": head_sha,
+                "branch": branch,
+                "check_name": check_name,
+                "family": classification["family"],
+                "deterministic_category": classification["deterministic_category"],
+                "directive": classification["directive"],
+                "sniper_max_files": sniper_max_files,
+                "suspect_files": suspect_files,
+                "truncated_suspect_files_count": truncated_count,
+                "worktree": worktree,
+                "log_excerpt": log_excerpt,
+                "created_at": _utc_iso(now),
+            }
+
+            suspect_summary = ", ".join(suspect_files) if suspect_files else "none detected"
             prompt = (
                 f"[CI-TRIAGE-SNIPER] PR #{pr_number} ({branch} @ {head_sha[:12]}) "
-                f"failed check '{check_name}' [{classification['family']}].\n"
+                f"failed check '{check_name}' "
+                f"[{classification['family']} / {classification['deterministic_category']}].\n"
                 f"Directive: {classification['directive']}\n"
-                f"Failure trace:\n{log_snippet[-1500:]}"
+                f"Brief: {brief_md_path}\n"
+                f"Suspect files (<= {sniper_max_files}): {suspect_summary}\n"
+                f"Failure trace:\n{log_excerpt}"
             )
             cmd = [
                 "fractalpus",
@@ -348,13 +793,34 @@ class CITriageSniperV2:
                 cmd.extend(["--worktree", worktree])
 
             rc = 0
+            comms_receipts: list[dict[str, Any]] = []
             if not self.dry_run:
+                self._write_sniper_brief(
+                    brief_md_path=brief_md_path,
+                    brief_json_path=brief_json_path,
+                    payload=brief_payload,
+                )
                 rc = self.subprocess_runner(cmd).returncode
+                comms_receipts = self._emit_comms_alerts(
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    branch=branch,
+                    check_name=check_name,
+                    family=classification["family"],
+                    deterministic_category=classification["deterministic_category"],
+                    brief_path=str(brief_md_path),
+                    suspect_files=suspect_files,
+                    sniper_max_files=sniper_max_files,
+                )
                 dispatched[dedupe_key] = {
                     "pr_number": pr_number,
                     "head_sha": head_sha,
                     "family": classification["family"],
+                    "deterministic_category": classification["deterministic_category"],
                     "check_name": check_name,
+                    "brief_path": str(brief_md_path),
+                    "suspect_files": suspect_files,
+                    "sniper_max_files": sniper_max_files,
                     "dispatched_at": _utc_iso(now),
                     "returncode": rc,
                 }
@@ -366,6 +832,10 @@ class CITriageSniperV2:
                         "branch": branch,
                         "check_name": check_name,
                         "family": classification["family"],
+                        "deterministic_category": classification["deterministic_category"],
+                        "brief_path": str(brief_md_path),
+                        "suspect_files": suspect_files,
+                        "sniper_max_files": sniper_max_files,
                         "used_jev": bool(classification["used_jev"]),
                         "returncode": rc,
                     }
@@ -379,6 +849,13 @@ class CITriageSniperV2:
                 "worktree": worktree,
                 "check_name": check_name,
                 "family": classification["family"],
+                "deterministic_category": classification["deterministic_category"],
+                "suspect_files": suspect_files,
+                "sniper_max_files": sniper_max_files,
+                "truncated_suspect_files_count": truncated_count,
+                "brief_path": str(brief_md_path),
+                "brief_json_path": str(brief_json_path),
+                "comms_receipts": comms_receipts,
                 "used_jev": classification["used_jev"],
                 "dry_run": self.dry_run,
                 "returncode": rc,
@@ -386,7 +863,49 @@ class CITriageSniperV2:
             self._emit(event)
             actions.append(event)
 
+        # Resolve tracked open incidents when PRs merge/close or become fully green.
+        for pr_key, incident in list(open_incidents.items()):
+            resolution: str | None = None
+            resolved_head_sha = str(incident.get("first_head_sha") or "")
+            if pr_key not in open_pr_map:
+                resolution = "closed_or_merged"
+            else:
+                pr_info = open_pr_map[pr_key]
+                dict_checks = [c for c in pr_info["checks"] if isinstance(c, dict)]
+                if dict_checks and all(
+                    _check_status_token(c) in _GREEN_CHECK_STATES for c in dict_checks
+                ):
+                    resolution = "checks_green"
+                    resolved_head_sha = str(pr_info["head_sha"])
+
+            if resolution is not None:
+                first_failed_ts = float(incident.get("first_failed_ts", now))
+                ttg = max(0.0, float(now) - first_failed_ts)
+                resolved_entry = {
+                    "pr_number": incident.get("pr_number"),
+                    "first_head_sha": incident.get("first_head_sha", ""),
+                    "resolved_head_sha": resolved_head_sha,
+                    "deterministic_category": incident.get("deterministic_category", "test_regression"),
+                    "family": incident.get("family", "isolated_test_failure"),
+                    "first_failed_ts": first_failed_ts,
+                    "resolved_ts": now,
+                    "time_to_green_sec": round(ttg, 4),
+                    "resolution": resolution,
+                }
+                mttg_history.append(resolved_entry)
+                del open_incidents[pr_key]
+                self._emit(
+                    {
+                        "action": "mttg_resolved",
+                        **resolved_entry,
+                        "dry_run": self.dry_run,
+                    }
+                )
+
+        mttg_metrics = compute_mttg_metrics(mttg_history, open_incidents)
+
         if not self.dry_run:
+            state["mttg_metrics"] = mttg_metrics
             state["updated_at"] = _utc_iso(now)
             _write_json_atomic(self.state_path, state)
 
@@ -395,6 +914,7 @@ class CITriageSniperV2:
             "scanned_prs": len(prs),
             "actions": actions,
             "dry_run": self.dry_run,
+            "mttg_metrics": mttg_metrics,
         }
 
     def run_daemon(self, *, max_iterations: int | None = None) -> list[dict[str, Any]]:

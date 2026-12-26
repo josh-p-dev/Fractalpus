@@ -92,9 +92,64 @@ def _run_blood(blood_bin: Path, args: list[str], cwd: Path) -> subprocess.Comple
 # ---------------------------------------------------------------------------
 
 
+def _strip_comments(source: str) -> str:
+    """Strip `//...` and `/*...*/` comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    in_str = False
+    escaped = False
+    in_line = False
+    in_block = False
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if in_line:
+            if ch == "\n":
+                in_line = False
+                out.append("\n")
+            i += 1
+            continue
+        if in_block:
+            if ch == "*" and nxt == "/":
+                in_block = False
+                i += 2
+                continue
+            if ch == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block = True
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def test_octopus_brain_static_hazard_audit() -> None:
     assert PKG_MANIFEST.is_file(), f"Missing manifest: {PKG_MANIFEST}"
-    manifest_text = PKG_MANIFEST.read_text(encoding="utf-8")
+    manifest_text = _strip_comments(PKG_MANIFEST.read_text(encoding="utf-8"))
     assert ".Net" not in manifest_text, "package.blood must NOT declare .Net capability"
 
     blood_files = sorted(PKG_DIR.glob("*.blood"))
@@ -104,7 +159,7 @@ def test_octopus_brain_static_hazard_audit() -> None:
     crypto_re = re.compile(r"\bstd\.crypto\.([A-Za-z0-9_]+)")
 
     for path in blood_files:
-        text = path.read_text(encoding="utf-8")
+        text = _strip_comments(path.read_text(encoding="utf-8"))
         assert "std.Unsafe" not in text, f"Forbidden std.Unsafe in {path.name}"
 
         bad_collections = unseeded_re.findall(text)
@@ -214,8 +269,11 @@ def test_python_reference_constants_and_parity_invariants() -> None:
     )
     pat, subst_a, subst_b = compressor.anti_unify(a, b)
     assert pat.op == "ADD"
-    assert set(subst_a.keys()) == {"_hole_0", "_hole_1"}
-    assert set(subst_b.keys()) == {"_hole_0", "_hole_1"}
+    assert len(subst_a) == 2
+    assert len(subst_b) == 2
+    for hole_name in ("_hole_0", "_hole_1"):
+        assert hole_name in subst_a
+        assert hole_name in subst_b
 
     # eval_ast parity: arithmetic, boolean, IF, modulo-by-zero, max_steps
     expr = ASTNode(

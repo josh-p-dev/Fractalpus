@@ -139,10 +139,15 @@ def _strip_line_comments(text: str) -> str:
 
 
 def test_octopus_brain_no_committed_package_manifest() -> None:
-    """`fractalpus-native/octopus_brain/` must NOT contain a committed `package.blood`."""
-    assert not (BRAIN_DIR / "package.blood").exists(), (
-        "package.blood must not be committed under fractalpus-native/octopus_brain/"
+    """`fractalpus-native/octopus_brain/package.blood` must exist with safe caps and zero `.Net`."""
+    manifest_path = BRAIN_DIR / "package.blood"
+    assert manifest_path.is_file(), (
+        "Expected integrated package manifest at fractalpus-native/octopus_brain/package.blood"
     )
+    manifest = _strip_line_comments(manifest_path.read_text(encoding="utf-8"))
+    for required_cap in (".Env", ".Fs", ".Stdio"):
+        assert required_cap in manifest, f"package.blood missing expected cap {required_cap}"
+    assert ".Net" not in manifest, "package.blood must NOT declare .Net capability"
 
 
 def test_octopus_brain_namespaces_and_isolation() -> None:

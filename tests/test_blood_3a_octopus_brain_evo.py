@@ -804,7 +804,9 @@ def test_blood_vs_python_map_elites_parity(
         ",".join(str(c) for c in coord): entry
         for coord, entry in py_archive.cells.items()
     }
-    assert set(blood_by_key.keys()) == set(py_by_key.keys())
+    assert len(blood_by_key) == len(py_by_key)
+    for k in blood_by_key:
+        assert k in py_by_key
     for cell_key, py_entry in py_by_key.items():
         b_item = blood_by_key[cell_key]
         assert b_item["candidate_id"] == py_entry.candidate_id

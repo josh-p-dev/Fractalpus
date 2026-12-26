@@ -298,3 +298,118 @@ test "cli autophagy-loo end-to-end health help errors" {
         }
     }
 }
+
+test "autophagy_loo explicit empty path on row 1 stays safety protected" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"exp_empty_then_benign\",\"kind\":\"organ\",\"path\":\"\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"exp_empty_then_benign\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/widget.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"deletion_count\":0")
+        assert out.contains("\"protected_count\":1")
+        assert out.contains("\"action\":\"PROTECT_SAFETY_INVARIANT\"")
+        assert out.contains("\"delete_allowed\":false")
+    }
+}
+
+test "autophagy_loo omitted path on row 1 adopts benign row 2 path" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"omit_then_benign\",\"kind\":\"organ\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"omit_then_benign\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/widget.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"deletion_count\":1")
+        assert out.contains("\"protected_count\":0")
+        assert out.contains("\"action\":\"DELETE\"")
+        assert out.contains("\"delete_allowed\":true")
+        assert out.contains("\"path\":\"fractalpus/experimental/widget.py\"")
+    }
+}
+
+test "autophagy_loo normalized path segments are safety protected" {
+    assert ap_loo_is_safety_critical_path("./kernel")
+    assert ap_loo_is_safety_critical_path("foo/kernel")
+    assert ap_loo_is_safety_critical_path("../hooks")
+    assert ap_loo_is_safety_critical_path("foo/bar/../kernel")
+    assert ap_loo_is_safety_critical_path("fractalpus-native\\kernel")
+
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"norm_dot_kernel\",\"path\":\"./kernel\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"norm_foo_kernel\",\"path\":\"foo/kernel\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"norm_dotdot_hooks\",\"path\":\"../hooks\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"norm_rel_kernel\",\"path\":\"foo/bar/../kernel\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"norm_win_kernel\",\"path\":\"fractalpus-native\\\\kernel\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"deletion_count\":0")
+        assert out.contains("\"protected_count\":5")
+        assert out.contains("\"action\":\"PROTECT_SAFETY_INVARIANT\"")
+        assert out.contains("\"delete_allowed\":false")
+    }
+}
+
+test "autophagy_loo rejects f64 overflow in mdl_delta" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"ovf_mdl\",\"path\":\"fractalpus/experimental/ovf_mdl.py\",\"effective\":0,\"tokens\":10000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 1e308, 3u64)?
+        assert out.contains("\"ok\":false")
+        assert !out.contains("\"ok\":true")
+        assert out.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
+    }
+}
+
+test "autophagy_loo rejects f64 overflow in net_saved_ms" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"ovf_ms\",\"path\":\"fractalpus/experimental/ovf_ms.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":1e308,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"ovf_ms\",\"path\":\"fractalpus/experimental/ovf_ms.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":1e308,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
+        assert out.contains("\"ok\":false")
+        assert !out.contains("\"ok\":true")
+        assert out.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
+    }
+}
+
+test "cli autophagy-loo lambda-tokens edge cases and runtime overflow" {
+    provide { std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let r_ovf_arg = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "1e309"], "")?
+            assert r_ovf_arg.code == 2u8
+            assert r_ovf_arg.stdout.is_empty()
+
+            let r_pinf = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "+inf"], "")?
+            assert r_pinf.code == 2u8
+            assert r_pinf.stdout.is_empty()
+
+            let r_ninf = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "-inf"], "")?
+            assert r_ninf.code == 2u8
+            assert r_ninf.stdout.is_empty()
+
+            let r_nan = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "nan"], "")?
+            assert r_nan.code == 2u8
+            assert r_nan.stdout.is_empty()
+
+            let sample_ok: str = "{\"organ_id\":\"neg_zero_cli\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/widget.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0}\n"
+            let r_neg_zero = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "-0.0", "--min-waves", "3"], sample_ok)?
+            assert r_neg_zero.code == 0u8
+            assert r_neg_zero.stderr.is_empty()
+            assert r_neg_zero.stdout.contains("\"ok\":true")
+            assert r_neg_zero.stdout.contains("\"lambda_tokens\":0")
+            assert !r_neg_zero.stdout.contains("\"lambda_tokens\":-0")
+
+            let sample_ovf: str = "{\"organ_id\":\"cli_ovf\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/cli_ovf.py\",\"invoked\":1,\"effective\":0,\"tokens\":10000,\"wave_count\":5,\"loo_loss_delta\":0.0}\n"
+            let r_rt_ovf = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "1e308", "--min-waves", "3"], sample_ovf)?
+            assert r_rt_ovf.code == 1u8
+            assert r_rt_ovf.stdout.contains("\"ok\":false")
+        }
+    }
+}

@@ -1183,7 +1183,7 @@ priv fn cli_parse_nonneg_finite_f64(s: str) -> Option<f64> needs {} {
     if !std.f64.is_finite(v) || v < 0.0 {
         return .None
     }
-    .Some(v)
+    .Some(if v == 0.0 { 0.0 } else { v })
 }
 
 priv fn cli_cmd_autophagy_loo(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
@@ -1236,6 +1236,9 @@ priv fn cli_cmd_autophagy_loo(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Ran
     let lines: Vec<str> = cli_split_lines(raw)
     let out: str = ap_loo_score_ledger_jsonl(lines.view_of(), lambda_tokens, min_waves)?
     cli_write_line(out)
+    if out.contains("\"ok\":false") {
+        return 1u8
+    }
     0u8
 }
 

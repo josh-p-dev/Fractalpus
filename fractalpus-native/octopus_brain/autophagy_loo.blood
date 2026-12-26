@@ -194,6 +194,45 @@ priv fn ap_loo_wave_key(organ_id: str, wave_id: str) -> str needs {} {
 // Safety-Critical Path Protection (Fail-Closed)
 // ---------------------------------------------------------------------------
 
+priv fn ap_loo_has_protected_segment(norm: str) -> bool needs {} {
+    let segs: Vec<str> = Vec.new()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i: u64 in 0u64..norm.len() {
+        let b: u8 = norm.byte(i)
+        if b == 47u8 {
+            if cur.len() > 0u64 {
+                let seg: str = cur.to_str() ?? ""
+                cur = std.bytes.Bytes.new()
+                if seg == ".." {
+                    if !segs.is_empty() {
+                        let _ = segs.pop() ?? ""
+                    }
+                } else if seg != "." && !seg.is_empty() {
+                    segs.push(move seg)
+                }
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 {
+        let seg: str = cur.to_str() ?? ""
+        if seg == ".." {
+            if !segs.is_empty() {
+                let _ = segs.pop() ?? ""
+            }
+        } else if seg != "." && !seg.is_empty() {
+            segs.push(move seg)
+        }
+    }
+    for j: u64 in 0u64..segs.len() {
+        if segs[j] == "kernel" || segs[j] == "hooks" {
+            return true
+        }
+    }
+    false
+}
+
 /// Returns true if the path is empty/whitespace (fail-closed), matches
 /// `ap_is_immutable_rail`, or matches any safety-critical kernel/hook/governance path.
 pub fn ap_loo_is_safety_critical_path(path: str) -> bool needs {} {
@@ -206,10 +245,7 @@ pub fn ap_loo_is_safety_critical_path(path: str) -> bool needs {} {
     }
     let lower: str = ap_loo_ascii_lower(trimmed)
     let norm: str = lower.replace("\\", "/")
-    if norm == "kernel" || norm == "hooks" {
-        return true
-    }
-    if norm.starts_with("kernel/") || norm.starts_with("hooks/") {
+    if ap_loo_has_protected_segment(norm) {
         return true
     }
     norm.contains("fractalpus-native/kernel")
@@ -235,6 +271,7 @@ priv struct ApLooParsedRow {
     organ_id: str,
     kind: str,
     state: str,
+    has_path: bool,
     path: str,
     wave_id: str,
     has_tokens: bool,
@@ -663,11 +700,14 @@ priv fn ap_loo_parse_fields(
                 let .Some(v) = ap_loo_scan_str(mut sc) else {
                     return false
                 }
+                row.has_path = true
                 let tr: str = v.trim()
                 if !tr.is_empty() {
                     if row.path.is_empty() || (!ap_loo_is_safety_critical_path(row.path) && ap_loo_is_safety_critical_path(tr)) {
                         row.path = tr.clone()
                     }
+                } else {
+                    row.safety_critical = true
                 }
             }
         } else if key == "execution_id" || key == "wave_id" {
@@ -841,6 +881,7 @@ priv fn ap_loo_parse_line(trimmed: str) -> Option<ApLooParsedRow> needs {} {
         organ_id: "",
         kind: "",
         state: "",
+        has_path: false,
         path: "",
         wave_id: "",
         has_tokens: false,
@@ -1025,6 +1066,8 @@ pub fn ap_loo_score_ledger_jsonl(
         let saved_ms_inc: f64 = if rec.has_saved_ms { rec.saved_ms } else { 0.0 }
         let tokens_saved_inc: i64 = if rec.has_tokens_saved { rec.tokens_saved } else { 0i64 }
 
+        let explicit_empty_path: bool = rec.has_path && rec.path.trim().is_empty()
+
         match organs.index_of_str_opt(rec.organ_id) {
             .None => {
                 let key_copy: str = rec.organ_id.clone()
@@ -1044,7 +1087,7 @@ pub fn ap_loo_score_ledger_jsonl(
                     loo_loss_delta: if rec.has_loo_loss_delta { ap_loo_norm_f64(rec.loo_loss_delta) } else { 0.0 },
                     has_loss_when_present: rec.has_loss_when_present,
                     loss_when_present: if rec.has_loss_when_present { ap_loo_norm_f64(rec.loss_when_present) } else { 0.0 },
-                    safety_critical: rec.safety_critical,
+                    safety_critical: rec.safety_critical || explicit_empty_path,
                 }
                 organs.insert(move key_copy, move org)
                 organ_keys.push(rec.organ_id.clone())
@@ -1060,7 +1103,7 @@ pub fn ap_loo_score_ledger_jsonl(
                 if cur_path.trim().is_empty() || (!cur_prot && new_prot) {
                     vals[oidx].path = rec.path.clone()
                 }
-                if rec.safety_critical {
+                if rec.safety_critical || explicit_empty_path {
                     vals[oidx].safety_critical = true
                 }
                 if rec.tokens > vals[oidx].tokens {
@@ -1072,9 +1115,10 @@ pub fn ap_loo_score_ledger_jsonl(
                 vals[oidx].distinct_waves = ap_loo_sat_add_u64(vals[oidx].distinct_waves, new_wave_inc)
                 vals[oidx].max_explicit_wave_count = ap_loo_max_u64(vals[oidx].max_explicit_wave_count, rec.wave_count)
                 let next_ms: f64 = vals[oidx].net_saved_ms + saved_ms_inc
-                if std.f64.is_finite(next_ms) {
-                    vals[oidx].net_saved_ms = ap_loo_norm_f64(next_ms)
+                if !std.f64.is_finite(next_ms) {
+                    return ap_loo_error_json("non-finite overflow accumulating net_saved_ms")
                 }
+                vals[oidx].net_saved_ms = ap_loo_norm_f64(next_ms)
                 vals[oidx].net_tokens_saved = ap_loo_sat_add_i64(vals[oidx].net_tokens_saved, tokens_saved_inc)
                 if rec.has_loo_loss_delta {
                     vals[oidx].loo_loss_delta = ap_loo_norm_f64(rec.loo_loss_delta)
@@ -1110,15 +1154,22 @@ pub fn ap_loo_score_ledger_jsonl(
                 let st: view ApLooOrgan = vals_ro[idx]
                 let loss_present: f64 = if st.has_loss_when_present { st.loss_when_present } else { 0.0 }
                 let loo_delta: f64 = if st.has_loo_loss_delta { st.loo_loss_delta } else { 0.0 }
-                let mdl_delta_raw: f64 = loo_delta - lam * st.tokens.to_f64()
-                let mdl_delta: f64 = if std.f64.is_finite(mdl_delta_raw) {
-                    ap_loo_norm_f64(mdl_delta_raw)
-                } else {
-                    0.0
+                let token_penalty: f64 = lam * st.tokens.to_f64()
+                if !std.f64.is_finite(token_penalty) {
+                    return ap_loo_error_json("non-finite overflow computing MDL metrics")
                 }
+                let mdl_delta_raw: f64 = loo_delta - token_penalty
+                if !std.f64.is_finite(mdl_delta_raw) {
+                    return ap_loo_error_json("non-finite overflow computing MDL metrics")
+                }
+                let mdl_delta: f64 = ap_loo_norm_f64(mdl_delta_raw)
                 let waves_obs: u64 = ap_loo_max_u64(st.distinct_waves, st.max_explicit_wave_count)
 
-                baseline_loss = ap_loo_norm_f64(baseline_loss + loss_present)
+                let next_baseline_loss: f64 = baseline_loss + loss_present
+                if !std.f64.is_finite(next_baseline_loss) {
+                    return ap_loo_error_json("non-finite overflow computing MDL metrics")
+                }
+                baseline_loss = ap_loo_norm_f64(next_baseline_loss)
                 baseline_tokens = ap_loo_sat_add_u64(baseline_tokens, st.tokens)
 
                 let is_prot: bool = st.safety_critical || ap_loo_is_safety_critical_path(st.path)
@@ -1142,7 +1193,11 @@ pub fn ap_loo_score_ledger_jsonl(
                     } else {
                         "negative_savings_negative_mdl_delta"
                     }
-                    deleted_loss_delta_sum = ap_loo_norm_f64(deleted_loss_delta_sum + loo_delta)
+                    let next_deleted_loss: f64 = deleted_loss_delta_sum + loo_delta
+                    if !std.f64.is_finite(next_deleted_loss) {
+                        return ap_loo_error_json("non-finite overflow computing MDL metrics")
+                    }
+                    deleted_loss_delta_sum = ap_loo_norm_f64(next_deleted_loss)
                     total_tokens_reclaimed = ap_loo_sat_add_u64(total_tokens_reclaimed, st.tokens)
                 } else if st.genuine_effective > 0u64 {
                     action = "KEEP_EFFECTIVE"
@@ -1185,15 +1240,42 @@ pub fn ap_loo_score_ledger_jsonl(
     }
 
     // All four arrays are already sorted by organ_id because organ_keys.sort() ran above.
-    let baseline_mdl: f64 = ap_loo_norm_f64(baseline_loss + lam * baseline_tokens.to_f64())
-    let pruned_loss: f64 = ap_loo_norm_f64(baseline_loss + deleted_loss_delta_sum)
+    let baseline_token_penalty: f64 = lam * baseline_tokens.to_f64()
+    if !std.f64.is_finite(baseline_token_penalty) {
+        return ap_loo_error_json("non-finite overflow computing MDL metrics")
+    }
+    let baseline_mdl_raw: f64 = baseline_loss + baseline_token_penalty
+    if !std.f64.is_finite(baseline_mdl_raw) {
+        return ap_loo_error_json("non-finite overflow computing MDL metrics")
+    }
+    let baseline_mdl: f64 = ap_loo_norm_f64(baseline_mdl_raw)
+
+    let pruned_loss_raw: f64 = baseline_loss + deleted_loss_delta_sum
+    if !std.f64.is_finite(pruned_loss_raw) {
+        return ap_loo_error_json("non-finite overflow computing MDL metrics")
+    }
+    let pruned_loss: f64 = ap_loo_norm_f64(pruned_loss_raw)
+
     let pruned_tokens: u64 = if baseline_tokens >= total_tokens_reclaimed {
         baseline_tokens - total_tokens_reclaimed
     } else {
         0u64
     }
-    let pruned_mdl: f64 = ap_loo_norm_f64(pruned_loss + lam * pruned_tokens.to_f64())
-    let net_mdl_reduction: f64 = ap_loo_norm_f64(baseline_mdl - pruned_mdl)
+    let pruned_token_penalty: f64 = lam * pruned_tokens.to_f64()
+    if !std.f64.is_finite(pruned_token_penalty) {
+        return ap_loo_error_json("non-finite overflow computing MDL metrics")
+    }
+    let pruned_mdl_raw: f64 = pruned_loss + pruned_token_penalty
+    if !std.f64.is_finite(pruned_mdl_raw) {
+        return ap_loo_error_json("non-finite overflow computing MDL metrics")
+    }
+    let pruned_mdl: f64 = ap_loo_norm_f64(pruned_mdl_raw)
+
+    let net_mdl_reduction_raw: f64 = baseline_mdl - pruned_mdl
+    if !std.f64.is_finite(net_mdl_reduction_raw) {
+        return ap_loo_error_json("non-finite overflow computing MDL metrics")
+    }
+    let net_mdl_reduction: f64 = ap_loo_norm_f64(net_mdl_reduction_raw)
 
     // Serialize top-level JSON with exact alphabetical key order.
     let out: str = "{"

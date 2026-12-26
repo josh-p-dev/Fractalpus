@@ -1280,5 +1280,61 @@ test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, 
         let r_va = evaluate_counterfactual_json(ok_va)
         assert cf_contains(r_va, "\"ok\":true")
         assert cf_contains(r_va, "\"effective_accepted\":1")
+
+        // Pass-4 P1 #4: estimated_benefit / projected_benefit subtrees never conceal observed losses.
+        let est_conceal = evaluate_savings_json("[{\"estimated_benefit\":{\"saved_ms\":250}},{\"saved_ms\":-50}]")
+        assert !est_conceal.net_positive
+        assert cf_approx_eq(est_conceal.net_saved_ms, -50.0, 1e-9)
+        assert est_conceal.reject_reason == "negative_net_savings_ms"
+
+        let est_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"savings\":[{\"estimated_benefit\":{\"saved_ms\":250}},{\"saved_ms\":-50}]}"
+        let r_est = evaluate_counterfactual_json(est_payload)
+        assert cf_contains(r_est, "\"ok\":false")
+        assert cf_contains(r_est, "\"reject_reason\":\"negative_net_savings_ms\"")
+
+        // Pass-4 P1 #5: detail.execution_mode:"dry_run" is rejected as non_live_provenance while system1 is accepted.
+        let dry_mode_ev = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"kind\":\"smartscript\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"detail\":{\"execution_mode\":\"dry_run\",\"findings\":2}}]}"
+        let r_dm = evaluate_counterfactual_json(dry_mode_ev)
+        assert cf_contains(r_dm, "\"ok\":false")
+        assert cf_contains(r_dm, "\"reject_reason\":\"non_live_provenance\"")
+
+        let dry_jsonl_rep_opt = audit_capability_ledger_jsonl("{\"kind\":\"smartscript\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"detail\":{\"execution_mode\":\"dry_run\",\"findings\":2}}\n")
+        assert dry_jsonl_rep_opt.is_some()
+        if dry_jsonl_rep_opt is .Some(dry_rep) {
+            assert dry_rep.effective_accepted == 0u64
+            assert dry_rep.fake_effective_rejected == 1u64
+            assert dry_rep.audit_error == "non_live_provenance"
+        }
+
+        let sys1_mode_ev = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"kind\":\"smartscript\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"detail\":{\"execution_mode\":\"system1\",\"findings\":2}}]}"
+        let r_s1 = evaluate_counterfactual_json(sys1_mode_ev)
+        assert cf_contains(r_s1, "\"ok\":true")
+        assert cf_contains(r_s1, "\"effective_accepted\":1")
+
+        // Pass-4 P2 #7: Contradictory numeric effectiveness counts across root and detail fail closed.
+        let cross_num_conflict = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"effective\":1,\"detail\":{\"effective_count\":2},\"findings\":2}]}"
+        let r_cnc_det = evaluate_counterfactual_json(cross_num_conflict)
+        assert cf_contains(r_cnc_det, "\"ok\":false")
+        assert cf_contains(r_cnc_det, "\"reject_reason\":\"conflicting_effective_claim\"")
+
+        let cross_num_ok = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"effective\":2,\"detail\":{\"effective_count\":2},\"findings\":2}]}"
+        let r_cn_ok = evaluate_counterfactual_json(cross_num_ok)
+        assert cf_contains(r_cn_ok, "\"ok\":true")
+        assert cf_contains(r_cn_ok, "\"effective_accepted\":1")
     }
+
+    // Pass-4 P1 #6: Operator-adjacent inline block comment (return x/*note*/+1;) normalizes to return x+1; (null/comment diff).
+    let c_op_adj_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,1 +1,1 @@\n-return x+1;\n+return x${bo}note${bc}+1;\n"
+    assert is_null_or_comment_diff(c_op_adj_block)
+
+    // Token-gluing guard: a+/*note*/+b stays distinct from a++b, and int/*note*/x; normalizes to int x;.
+    let c_ident_glue = "--- a/fast.c\n+++ b/fast.c\n@@ -1,1 +1,1 @@\n-int x;\n+int${bo}note${bc}x;\n"
+    assert is_null_or_comment_diff(c_ident_glue)
+
+    let c_op_glue = "--- a/fast.c\n+++ b/fast.c\n@@ -1,1 +1,1 @@\n-return a++b;\n+return a+${bo}note${bc}+b;\n"
+    assert !is_null_or_comment_diff(c_op_glue)
+
+    // Pass-4 P2 #8: Block-comment state resets per hunk so an unclosed opener in hunk 1 never masks an executable change in hunk 2.
+    let c_disjoint_hunks = "--- a/fast.c\n+++ b/fast.c\n@@ -1,3 +1,3 @@\n ${bo}\n- * old header\n+ * new header\n@@ -50,2 +50,2 @@\n-return 1;\n+return 2;\n"
+    assert !is_null_or_comment_diff(c_disjoint_hunks)
 }

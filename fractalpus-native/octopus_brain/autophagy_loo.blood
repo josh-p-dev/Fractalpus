@@ -372,6 +372,8 @@ priv struct ApLooParsedRow {
 @derive(Copy)
 priv struct ApLooExecSeen {
     counted_invoked: bool,
+    counted_effective: bool,
+    effective_val: u64,
     has_saved_ms: bool,
     saved_ms: f64,
     has_tokens_saved: bool,
@@ -798,6 +800,10 @@ priv fn ap_loo_normalize_organ_id(raw: str) -> str needs {} {
     tr
 }
 
+priv fn ap_loo_is_live_provenance(prov_lower: str) -> bool needs {} {
+    prov_lower == "live_execution" || prov_lower == "live"
+}
+
 priv fn ap_loo_is_non_live_execution_mode(mode_lower: str) -> bool needs {} {
     mode_lower == "dry_run"
         || mode_lower == "dry-run"
@@ -820,6 +826,7 @@ priv fn ap_loo_parse_fields(
     mut sc: ApLooScanner,
     mut row: ApLooParsedRow,
     depth: u64,
+    in_provenance: bool,
 ) -> bool needs {} {
     if depth > AP_LOO_MAX_JSON_DEPTH {
         return false
@@ -846,7 +853,7 @@ priv fn ap_loo_parse_fields(
                 if ap_loo_scan_str(mut sc).is_none() {
                     return false
                 }
-            } else if !ap_loo_parse_fields(mut sc, mut row, depth + 1u64) {
+            } else if !ap_loo_parse_fields(mut sc, mut row, depth + 1u64, false) {
                 return false
             }
         } else if key == "organ_id" || key == "capability_id" || key == "organ" {
@@ -1245,7 +1252,7 @@ priv fn ap_loo_parse_fields(
                     row.is_non_live = true
                 }
             }
-        } else if key == "provenance_source" || key == "source" {
+        } else if key == "provenance_source" {
             if ap_loo_scan_match_lit(mut sc, "null") {
                 // ignore null
             } else {
@@ -1253,7 +1260,23 @@ priv fn ap_loo_parse_fields(
                     return false
                 }
                 let tr: str = ap_loo_ascii_lower(v.trim())
-                if !tr.is_empty() && tr != "live_execution" {
+                if !tr.is_empty() && !ap_loo_is_live_provenance(tr) {
+                    row.is_non_live = true
+                }
+            }
+        } else if key == "source" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_scan_str(mut sc) else {
+                    return false
+                }
+                let tr: str = ap_loo_ascii_lower(v.trim())
+                if in_provenance {
+                    if !tr.is_empty() && !ap_loo_is_live_provenance(tr) {
+                        row.is_non_live = true
+                    }
+                } else if ap_loo_is_non_live_execution_mode(tr) {
                     row.is_non_live = true
                 }
             }
@@ -1265,10 +1288,10 @@ priv fn ap_loo_parse_fields(
                     return false
                 }
                 let tr: str = ap_loo_ascii_lower(v.trim())
-                if !tr.is_empty() && tr != "live_execution" {
+                if !tr.is_empty() && !ap_loo_is_live_provenance(tr) {
                     row.is_non_live = true
                 }
-            } else if !ap_loo_parse_fields(mut sc, mut row, depth + 1u64) {
+            } else if !ap_loo_parse_fields(mut sc, mut row, depth + 1u64, true) {
                 return false
             }
         } else if key == "execution_mode" {
@@ -1347,7 +1370,7 @@ priv fn ap_loo_parse_line(trimmed: str) -> ApLooParsedRow needs {} {
         return row
     }
     let sc: ApLooScanner = ap_loo_scan_new(trimmed)
-    if !ap_loo_parse_fields(mut sc, mut row, 0u64) {
+    if !ap_loo_parse_fields(mut sc, mut row, 0u64, false) {
         if row.error_msg.is_empty() {
             row.error_msg = "malformed ledger line: invalid JSON, numeric value, or nesting depth"
         }
@@ -1463,6 +1486,7 @@ pub fn ap_loo_score_ledger_jsonl(
     let kind_keys: Vec<str> = Vec.new()
     let waves_seen: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
     let execs_seen: std.SecureMap<str, ApLooExecSeen> = std.SecureMap.new<str, ApLooExecSeen>()?
+    let receipt_to_exec: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
     let exec_to_wave: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
 
     let total_events: u64 = 0u64
@@ -1470,8 +1494,8 @@ pub fn ap_loo_score_ledger_jsonl(
     let malformed_events: u64 = 0u64
     let total_fake_effective_rejected: u64 = 0u64
 
-    // Pass 1: parse all lines and resolve per-execution wave identity across lifecycle rows
-    // before aggregating waves (prevents (e1, omitted) + (e1, w1) from counting as 2 waves).
+    // Pass 1a: parse all lines and link (organ_id, receipt_id) -> execution_id aliases before
+    // wave resolution or lifecycle deduplication (prevents mixed receipt/execution rows from double-counting).
     let parsed_rows: Vec<ApLooParsedRow> = Vec.new()
     for i: u64 in 0u64..lines.len() {
         let trimmed: str = lines[i].trim()
@@ -1486,14 +1510,40 @@ pub fn ap_loo_score_ledger_jsonl(
         }
         valid_events = ap_loo_sat_add_u64(valid_events, 1u64)
 
+        if !rec.is_non_live && !rec.receipt_id.is_empty() && !rec.execution_id.is_empty() {
+            let rk: str = ap_loo_wave_key(rec.organ_id, rec.receipt_id)
+            match receipt_to_exec.get_view_str(rk) {
+                .None => {
+                    receipt_to_exec.insert(move rk, rec.execution_id.clone())
+                },
+                .Some(existing_exec) => {
+                    if existing_exec != rec.execution_id {
+                        return ap_loo_error_json("conflicting execution_id for same receipt_id")
+                    }
+                },
+            }
+        }
+        parsed_rows.push(move rec)
+    }
+
+    // Pass 1b: resolve per-execution wave identity across lifecycle rows using canonical dedup_id.
+    for i: u64 in 0u64..parsed_rows.len() {
+        let rec: view ApLooParsedRow = parsed_rows[i]
+        if rec.is_non_live || rec.wave_id.is_empty() {
+            continue
+        }
         let dedup_id: str = if !rec.execution_id.is_empty() {
-            rec.execution_id.clone()
+            "exec:${rec.execution_id}"
         } else if !rec.receipt_id.is_empty() {
-            "receipt:${rec.receipt_id}"
+            let rk: str = ap_loo_wave_key(rec.organ_id, rec.receipt_id)
+            match receipt_to_exec.get_view_str(rk) {
+                .Some(mapped_exec) => "exec:${mapped_exec}",
+                .None => "receipt:${rec.receipt_id}",
+            }
         } else {
             ""
         }
-        if !rec.is_non_live && !dedup_id.is_empty() && !rec.wave_id.is_empty() {
+        if !dedup_id.is_empty() {
             let ek: str = ap_loo_wave_key(rec.organ_id, dedup_id)
             match exec_to_wave.get_view_str(ek) {
                 .None => {
@@ -1506,7 +1556,6 @@ pub fn ap_loo_score_ledger_jsonl(
                 },
             }
         }
-        parsed_rows.push(move rec)
     }
 
     // Pass 2: aggregate kinds, deduplicated lifecycle executions, resolved waves, and LOO+MDL state.
@@ -1581,13 +1630,17 @@ pub fn ap_loo_score_ledger_jsonl(
             continue
         }
 
-        // Deduplicate lifecycle events (invoked/executed/effective) sharing (organ_id, execution_id or receipt_id).
+        // Deduplicate lifecycle events (invoked/executed/effective) sharing canonical (organ_id, execution_id/receipt_id).
         let saved_ms_inc: f64 = if rec.has_saved_ms { rec.saved_ms } else { 0.0 }
         let tokens_saved_inc: i64 = if rec.has_tokens_saved { rec.tokens_saved } else { 0i64 }
         let dedup_id: str = if !rec.execution_id.is_empty() {
-            rec.execution_id.clone()
+            "exec:${rec.execution_id}"
         } else if !rec.receipt_id.is_empty() {
-            "receipt:${rec.receipt_id}"
+            let rk: str = ap_loo_wave_key(rec.organ_id, rec.receipt_id)
+            match receipt_to_exec.get_view_str(rk) {
+                .Some(mapped_exec) => "exec:${mapped_exec}",
+                .None => "receipt:${rec.receipt_id}",
+            }
         } else {
             ""
         }
@@ -1596,8 +1649,11 @@ pub fn ap_loo_score_ledger_jsonl(
             match execs_seen.index_of_str_opt(ek) {
                 .None => {
                     let counted_inv: bool = !rec.has_invoked && invoked_inc > 0u64
+                    let counted_eff: bool = genuine_eff_inc > 0u64
                     let es: ApLooExecSeen = ApLooExecSeen {
                         counted_invoked: counted_inv,
+                        counted_effective: counted_eff,
+                        effective_val: genuine_eff_inc,
                         has_saved_ms: rec.has_saved_ms,
                         saved_ms: saved_ms_inc,
                         has_tokens_saved: rec.has_tokens_saved,
@@ -1612,6 +1668,16 @@ pub fn ap_loo_score_ledger_jsonl(
                             invoked_inc = 0u64
                         } else {
                             evals[eidx].counted_invoked = true
+                        }
+                    }
+                    if genuine_eff_inc > 0u64 {
+                        if !evals[eidx].counted_effective {
+                            evals[eidx].counted_effective = true
+                            evals[eidx].effective_val = genuine_eff_inc
+                        } else if evals[eidx].effective_val == genuine_eff_inc {
+                            genuine_eff_inc = 0u64
+                        } else {
+                            return ap_loo_error_json("conflicting effective count for same execution_id")
                         }
                     }
                     if rec.has_saved_ms {
@@ -1646,14 +1712,15 @@ pub fn ap_loo_score_ledger_jsonl(
             }
         }
 
-        // Track distinct wave ID per organ using Pass-1 resolved (organ_id, execution_id/receipt_id) -> wave_id mapping.
+        // Track distinct wave ID per organ using Pass-1b resolved (organ_id, execution_id/receipt_id) -> wave_id mapping.
+        // Never substitute bare execution_id for missing wave_id (actual wave evidence is required).
         let effective_wave_id: str = if !rec.wave_id.is_empty() {
             rec.wave_id.clone()
         } else if !dedup_id.is_empty() {
             let ek_w: str = ap_loo_wave_key(rec.organ_id, dedup_id)
             match exec_to_wave.get_view_str(ek_w) {
                 .Some(mw) => mw.to_owned(),
-                .None => if !rec.execution_id.is_empty() { rec.execution_id.clone() } else { "" },
+                .None => "",
             }
         } else {
             ""

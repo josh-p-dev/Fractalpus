@@ -951,5 +951,71 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         assert r_pv.contains("\"ok\":true")
         assert r_pv.contains("\"genuine_effective\":1")
         assert r_pv.contains("\"fake_effective_rejected\":0")
+
+        // Shift-Left Pass-4 P1 #1: Production Python ledger provenance:"live" + detail.source:"module.function" is LIVE (KEEP_EFFECTIVE, never DELETE).
+        let prod_live_rows: [str] = [
+            "{\"capability_id\":\"cycle_org\",\"kind\":\"organ\",\"state\":\"effective\",\"provenance\":\"live\",\"path\":\"fractalpus/experimental/cyc.py\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"source\":\"fractalpus.octopus_brain.cycle\",\"findings\":1}}",
+            "{\"capability_id\":\"cycle_org\",\"kind\":\"organ\",\"state\":\"executed\",\"provenance\":\"live_execution\",\"path\":\"fractalpus/experimental/cyc.py\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_pl = ap_loo_score_ledger_jsonl(prod_live_rows, 0.001, 3u64)?
+        assert r_pl.contains("\"ok\":true")
+        assert r_pl.contains("\"genuine_effective\":1")
+        assert r_pl.contains("\"fake_effective_rejected\":0")
+        assert r_pl.contains("\"action\":\"KEEP_EFFECTIVE\"")
+        assert r_pl.contains("\"deletion_count\":0")
+
+        // provenance.source:"synthetic" and detail.source:"dry_run" are still excluded as non-live.
+        let non_live_src: [str] = [
+            "{\"organ_id\":\"nl_prov\",\"path\":\"fractalpus/experimental/nl.py\",\"state\":\"effective\",\"provenance\":{\"source\":\"synthetic\"},\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"nl_det\",\"path\":\"fractalpus/experimental/nld.py\",\"state\":\"effective\",\"detail\":{\"source\":\"dry_run\"},\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
+        ]
+        let r_nls = ap_loo_score_ledger_jsonl(non_live_src, 0.001, 3u64)?
+        assert r_nls.contains("\"ok\":true")
+        assert r_nls.contains("\"fake_effective_rejected\":2")
+
+        // Shift-Left Pass-4 P1 #2: Three bare execution_ids without wave_id/wave_count NEVER satisfy the 3-wave deletion gate.
+        let three_execs_no_wave: [str] = [
+            "{\"organ_id\":\"no_wave_org\",\"path\":\"fractalpus/experimental/nw.py\",\"state\":\"invoked\",\"execution_id\":\"uuid-1\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"no_wave_org\",\"path\":\"fractalpus/experimental/nw.py\",\"state\":\"invoked\",\"execution_id\":\"uuid-2\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"no_wave_org\",\"path\":\"fractalpus/experimental/nw.py\",\"state\":\"invoked\",\"execution_id\":\"uuid-3\",\"tokens\":2000,\"loo_loss_delta\":0.0}"
+        ]
+        let r_nw = ap_loo_score_ledger_jsonl(three_execs_no_wave, 0.001, 3u64)?
+        assert r_nw.contains("\"ok\":true")
+        assert r_nw.contains("\"waves_observed\":0")
+        assert r_nw.contains("\"action\":\"OBSERVE_MORE\"")
+        assert r_nw.contains("\"deletion_count\":0")
+
+        // Shift-Left Pass-4 P1 #3: Mixed receipt_id-only and receipt_id+execution_id rows link aliases (-5 + 8 = +3 ms -> KEEP_EFFECTIVE, never DELETE).
+        let mixed_alias_rows: [str] = [
+            "{\"organ_id\":\"alias_org\",\"path\":\"fractalpus/experimental/al.py\",\"state\":\"invoked\",\"receipt_id\":\"r1\",\"saved_ms\":-5.0,\"tokens\":2000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"alias_org\",\"path\":\"fractalpus/experimental/al.py\",\"state\":\"effective\",\"receipt_id\":\"r1\",\"execution_id\":\"e1\",\"saved_ms\":-5.0,\"tokens\":2000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"alias_org\",\"path\":\"fractalpus/experimental/al.py\",\"state\":\"executed\",\"execution_id\":\"e2\",\"saved_ms\":8.0,\"tokens\":2000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
+        ]
+        let r_ma = ap_loo_score_ledger_jsonl(mixed_alias_rows, 0.001, 3u64)?
+        assert r_ma.contains("\"ok\":true")
+        assert r_ma.contains("\"invoked\":2")
+        assert r_ma.contains("\"genuine_effective\":1")
+        assert r_ma.contains("\"net_saved_ms\":3")
+        assert r_ma.contains("\"action\":\"KEEP_EFFECTIVE\"")
+        assert r_ma.contains("\"deletion_count\":0")
+
+        // Conflicting execution_ids for the same receipt_id fail closed.
+        let alias_conflict: [str] = [
+            "{\"organ_id\":\"ac_org\",\"path\":\"fractalpus/experimental/ac.py\",\"state\":\"invoked\",\"receipt_id\":\"r1\",\"execution_id\":\"e1\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"ac_org\",\"path\":\"fractalpus/experimental/ac.py\",\"state\":\"executed\",\"receipt_id\":\"r1\",\"execution_id\":\"e2\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
+        ]
+        let r_ac = ap_loo_score_ledger_jsonl(alias_conflict, 0.001, 3u64)?
+        assert r_ac.contains("\"ok\":false")
+        assert r_ac.contains("conflicting execution_id for same receipt_id")
+
+        // Shift-Left Pass-4 P2 #9: Replaying an effective lifecycle event for the same execution_id deduplicates genuine_effective (1, not 2).
+        let replay_eff_rows: [str] = [
+            "{\"organ_id\":\"rep_org\",\"path\":\"fractalpus/experimental/rep.py\",\"state\":\"effective\",\"execution_id\":\"e-dup\",\"findings\":1,\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"rep_org\",\"path\":\"fractalpus/experimental/rep.py\",\"state\":\"effective\",\"execution_id\":\"e-dup\",\"findings\":1,\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
+        ]
+        let r_rep = ap_loo_score_ledger_jsonl(replay_eff_rows, 0.001, 3u64)?
+        assert r_rep.contains("\"ok\":true")
+        assert r_rep.contains("\"invoked\":1")
+        assert r_rep.contains("\"genuine_effective\":1")
     }
 }

@@ -18,6 +18,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1077,12 +1078,9 @@ def _detect_consumer_test_checks(
     has_xdist_fn: Callable[[], bool],
 ) -> list[tuple[str, list[str]]]:
     """Build language/stack-appropriate test checks for Fractalpus or polyglot consumer repos."""
-    if skip_pytest:
-        return []
-
     test_checks: list[tuple[str, list[str]]] = []
 
-    if resolved_targets:
+    if not skip_pytest and resolved_targets:
         if has_xdist_fn() and len(resolved_targets) > 1:
             pytest_cmd = [
                 sys.executable,
@@ -1110,7 +1108,7 @@ def _detect_consumer_test_checks(
                 *resolved_targets,
             ]
         test_checks.append(("pytest", pytest_cmd))
-    elif _has_python_tests(root) and (
+    elif not skip_pytest and _has_python_tests(root) and (
         importlib.util.find_spec("pytest") is not None or shutil.which("pytest") is not None
     ):
         test_checks.append(
@@ -1130,23 +1128,19 @@ def _detect_consumer_test_checks(
 
     pkg_json = root / "package.json"
     if pkg_json.is_file():
-        npm_bin = shutil.which("npm")
-        if npm_bin:
-            try:
-                pkg_data = json.loads(pkg_json.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
-                pkg_data = {}
-            scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
-            test_script = scripts.get("test") if isinstance(scripts, dict) else None
-            if (
-                isinstance(test_script, str)
-                and test_script.strip()
-                and "no test specified" not in test_script.lower()
-            ):
-                low_script = test_script.strip().lower()
-                is_pure_node = low_script.startswith(("node ", "node\t"))
-                if (root / "node_modules").is_dir() or is_pure_node:
-                    test_checks.append(("npm_test", [npm_bin, "test"]))
+        try:
+            pkg_data = json.loads(pkg_json.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            pkg_data = {}
+        scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
+        test_script = scripts.get("test") if isinstance(scripts, dict) else None
+        if isinstance(test_script, str) and test_script.strip() and not re.fullmatch(
+            r"""echo\s+["']?(?:error:\s*)?no test specified["']?(?:\s*&&\s*exit\s+1)?""",
+            test_script.strip(),
+            re.IGNORECASE,
+        ):
+            # A declared test is required even without local dependencies or npm.
+            test_checks.append(("npm_test", [shutil.which("npm") or "npm", "test"]))
 
     if (root / "Cargo.toml").is_file():
         cargo_bin = shutil.which("cargo")

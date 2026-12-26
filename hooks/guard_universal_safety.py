@@ -200,6 +200,7 @@ _SAFE_CMD_BASENAMES = frozenset({
 _READONLY_GIT_SUBCOMMANDS = frozenset({"diff", "grep", "log", "show", "status", "ls-files", "rev-parse"})
 _FILE_TOOL_NAMES = frozenset({
     "read_file",
+    "view_file",
     "edit_file",
     "write_file",
     "write_to_file",
@@ -224,6 +225,7 @@ _FILE_PATH_KEYS = frozenset({
     "Path",
     "TargetFile",
     "AbsolutePath",
+    "absolute_path",
     "file_path",
     "path",
     "filePath",

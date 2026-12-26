@@ -6,12 +6,12 @@ import pathlib
 import re
 from typing import Any
 
+from fractalpus import config_loader
 from fractalpus.bus import register_bus_command, resolve_org_bus
 from fractalpus.bus.reap_orphans import (
     _card_cid,
     _card_level,
     _card_title,
-    _conv_matches_workspace,
     _load_cards,
     _normalize_ws_path,
     _resolve_shifts_dirs_list,
@@ -36,15 +36,39 @@ _BUS_TAG_MARKERS = frozenset({
 })
 _LEVEL_TAG_RE = re.compile(r"^(?:level:)?(l[0-3])$", re.IGNORECASE)
 _LEVEL_TITLE_RE = re.compile(r"\[(?:SHIFT-ENDED\]\s*\[)?(L[0-3])\b", re.IGNORECASE)
-_BUS_TITLE_MARKERS = (
-    "## Level Contract",
-    "[Sniper]",
-    "[SHIFT-ENDED]",
-    "[L0]",
-    "[L1]",
-    "[L2]",
-    "[L3]",
-)
+
+
+def _matches_project(
+    conv: dict[str, Any], target_ws: str, project_id: str, *, has_card: bool
+) -> bool:
+    """A local card can fill missing metadata, but never override a conflict."""
+    matched = has_card
+    for source in (conv, conv.get("metadata"), conv.get("annotations"), conv.get("state")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("projectId", "project_id"):
+            value = str(source.get(key) or "").strip()
+            if value:
+                if value != project_id:
+                    return False
+                matched = True
+        paths = [source.get(k) for k in (
+            "workspaceRoot", "workspace_root", "workspace", "workspaceUri", "workspace_uri",
+            "repoRoot", "repo_root", "cwd",
+        )]
+        for key in ("workspaces", "workspaceUris", "workspace_uris", "workspaceRoots", "workspace_roots"):
+            if isinstance(source.get(key), list):
+                paths.extend(source[key])
+        for path in paths:
+            values = [path.get(k) for k in (
+                "root", "path", "uri", "workspaceRoot", "workspace_root", "workspaceUri", "workspace_uri",
+            )] if isinstance(path, dict) else [path]
+            for value in values:
+                if isinstance(value, str) and value.strip():
+                    if _normalize_ws_path(value) != target_ws:
+                        return False
+                    matched = True
+    return matched
 
 
 def _extract_conv_id(conv: dict[str, Any]) -> str:
@@ -71,8 +95,14 @@ def _extract_conv_fields(conv: dict[str, Any]) -> dict[str, Any]:
     tags = [str(t) for t in raw_tags if isinstance(t, str) and t.strip()] if isinstance(raw_tags, list) else []
     pinned = bool(ann.get("pinned")) if "pinned" in ann else bool(conv.get("pinned"))
     archived = bool(ann.get("archived")) if "archived" in ann else bool(conv.get("archived"))
-    raw_run = str(state.get("runState") or conv.get("runState") or "UNKNOWN")
-    run_state = raw_run.replace("RUN_STATE_", "").strip().upper() or "UNKNOWN"
+    # A stale IDLE summary must not override a RUNNING signal.
+    states = [
+        str(source[key]).strip().upper().removeprefix("RUN_STATE_")
+        for source in (state, conv, meta)
+        for key in ("runState", "run_state")
+        if source.get(key)
+    ]
+    run_state = "RUNNING" if "RUNNING" in states else (states[0] if states else "UNKNOWN")
     return {
         "title": title,
         "tags": tags,
@@ -88,10 +118,7 @@ def _is_bus_conversation(fields: dict[str, Any], card: dict[str, Any] | None) ->
     tags_lower = {t.strip().lower() for t in fields.get("tags") or []}
     if tags_lower & _BUS_TAG_MARKERS:
         return True
-    if any(_LEVEL_TAG_RE.match(t) for t in tags_lower):
-        return True
-    title = str(fields.get("title") or "")
-    return any(marker in title for marker in _BUS_TITLE_MARKERS)
+    return any(_LEVEL_TAG_RE.match(t) for t in tags_lower)
 
 
 def _infer_bus_level(fields: dict[str, Any], card: dict[str, Any] | None) -> str:
@@ -163,6 +190,7 @@ def tidy_bus_sidebar(
     dry_run: bool = False,
     unpin_non_l0: bool = True,
     archive_done: bool = True,
+    include_running_unpin: bool = False,
     org_bus_mod: Any = None,
 ) -> dict[str, Any]:
     """Unpin non-L0 bus chats and archive completed bus chats strictly within this project."""
@@ -170,10 +198,9 @@ def tidy_bus_sidebar(
     effective_repo_path = pathlib.Path(repo_root).resolve() if str(repo_root or "").strip() else pathlib.Path.cwd().resolve()
     effective_repo = str(effective_repo_path)
     target_ws_norm = _normalize_ws_path(effective_repo)
-    target_project_name = effective_repo_path.name
-
-    resolver = getattr(_supervisor_lifecycle, "_resolve_auto_pin_levels", None)
-    auto_pin_levels = resolver(cwd=effective_repo_path) if callable(resolver) else ("l0",)
+    cfg = config_loader.load_config(effective_repo_path)
+    project_id = str(cfg.get("antigravity_project_id") or cfg.get("project_id") or "").strip() or effective_repo_path.name
+    auto_pin_levels = _supervisor_lifecycle._resolve_auto_pin_levels(cfg=cfg)
     dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=effective_repo)
     cards = _load_cards(org_bus, shifts_dir=shifts_dir, repo_root=effective_repo)
     cards_by_cid: dict[str, dict[str, Any]] = {}
@@ -225,12 +252,7 @@ def tidy_bus_sidebar(
         card = cards_by_cid.get(cid)
         fields = _extract_conv_fields(conv)
 
-        # Strict project isolation: must either have a shift card in this repo
-        # OR explicitly match this repo's workspace metadata.
-        in_this_project = card is not None or _conv_matches_workspace(
-            conv, target_ws_norm, target_project_name
-        )
-        if not in_this_project:
+        if not _matches_project(conv, target_ws_norm, project_id, has_card=card is not None):
             skipped_other_project.append(cid)
             continue
 
@@ -243,15 +265,14 @@ def tidy_bus_sidebar(
 
         level = _infer_bus_level(fields, card)
         run_state = fields["run_state"]
-        is_completed = _is_completed_bus_conversation(card, fields)
+        if run_state == "RUNNING" and not (include_running_unpin and unpin_non_l0):
+            skipped_running.append(cid)
+            if unpin_non_l0 and fields["pinned"] and level in auto_pin_levels:
+                skipped_protected.append(cid)
+            continue
 
         # 1. Archive completed bus conversations (NEVER archive RUNNING).
-        if archive_done and is_completed:
-            if run_state == "RUNNING":
-                if cid not in skipped_running:
-                    skipped_running.append(cid)
-                continue
-
+        if archive_done and run_state != "RUNNING" and _is_completed_bus_conversation(card, fields):
             record = {
                 "conversation_id": cid,
                 "level": level.upper() if level else "",
@@ -336,6 +357,7 @@ def tidy_bus_sidebar(
         "skipped_running": skipped_running,
         "skipped_protected": skipped_protected,
         "skipped_other_project": skipped_other_project,
+        "skipped": [{"conversation_id": cid, "reason": "foreign_project"} for cid in skipped_other_project],
         "cards_stamped": cards_stamped,
         "errors": errors,
     }
@@ -352,6 +374,7 @@ def _cmd_tidy(args: Any) -> int:
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
         dry_run=bool(getattr(args, "dry_run", False)),
         unpin_non_l0=flag_unpin,
+        include_running_unpin=bool(getattr(args, "include_running_unpin", False)),
         archive_done=flag_archive,
     )
     print(json.dumps(result, indent=2))
@@ -374,6 +397,11 @@ def register_tidy_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
         "--unpin-non-l0",
         action="store_true",
         help="Unpin active pinned bus conversations whose level is not in topology.auto_pin_levels",
+    )
+    p.add_argument(
+        "--include-running-unpin",
+        action="store_true",
+        help="Allow eligible RUNNING bus conversations to be unpinned, never archived",
     )
     p.add_argument(
         "--archive-done",

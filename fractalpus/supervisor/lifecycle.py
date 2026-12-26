@@ -1637,7 +1637,7 @@ def _run_lifecycle_action(
                 retire_errors.append({"conversation_id": explicit_old_cid, "error": str(exc)})
 
     if action == "rotate-shift" and clean_new_cid and not dry_run:
-        should_pin = _should_auto_pin_level(role_level)
+        should_pin = _should_auto_pin_level(role_level, cfg=cfg)
         if call_cs_fn is not None:
             try:
                 _apply_conversation_pin(

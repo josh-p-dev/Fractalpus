@@ -9,6 +9,7 @@ Pure-stdlib, zero-side-effect-on-import guard cell that:
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import sys
@@ -38,18 +39,21 @@ _SECRET_RULES = (
     ("SEC-PRIVKEY", "-----BEGIN ", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
 )
 _REDIRECT_RE = re.compile(r""">[>|&]?\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|<>()'"]+))""")
-_ENV_TEMPLATES = {".env.example", ".env.template", ".env.sample", ".env.dist"}
+# Mirror guard_universal_safety._FALLBACK_FORBIDDEN_PATTERNS in standalone mode.
 _FORBIDDEN_NAMES = {
     ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials.json", "secrets.json",
+    "application_default_credentials.json",
 }
 
 
 def _forbidden_path(path: str) -> bool:
     # Check external targets lexically, including Windows stream aliases.
-    basename = PureWindowsPath(path).name.lower().rstrip(" .")
+    target = PureWindowsPath(ntpath.normpath(path))
+    basename = target.name.lower().rstrip(" .")
     return any(
         name in _FORBIDDEN_NAMES
-        or (name.startswith(".env.") and name not in _ENV_TEMPLATES)
+        or (name == "credentials" and target.parent.name.lower().rstrip(" .") == ".aws")
+        or name.startswith(".env.")
         or name.endswith((".pem", ".key", ".p12", ".pfx"))
         for name in (basename, basename.partition(":")[0].rstrip(" ."))
     )
@@ -503,6 +507,8 @@ def _evaluate(payload: dict[str, Any], t0: float) -> dict[str, Any]:
                 pre_tool_use=True,
             )
         except ValueError as exc:
+            if not str(exc).startswith("Path escapes repository root: "):
+                raise
             oss_blocked, oss_reasons = _scan_oss_shield_fallback(
                 file_contents, diff_text, command
             )
@@ -605,6 +611,8 @@ def report_post_edit_advisories(
             pre_tool_use=False,
         )
     except ValueError as exc:
+        if not str(exc).startswith("Path escapes repository root: "):
+            raise
         print(f"[post_tool_use] fast_reflex_path_fallback: {exc}", file=sys.stderr)
         return
     for message in (*result.advisories, *result.ledger_warnings):

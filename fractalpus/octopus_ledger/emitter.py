@@ -29,28 +29,17 @@ _WRITE_LOCK = threading.Lock()
 _IS_WINDOWS = os.name == "nt"
 
 if _IS_WINDOWS:
-    import atexit
     import ctypes
     from ctypes import wintypes
 
     _FILE_APPEND_DATA = 0x0004
     _FILE_SHARE_ALL = 0x0001 | 0x0002 | 0x0004  # READ | WRITE | DELETE
+    _OPEN_EXISTING = 3
     _OPEN_ALWAYS = 4
     _FILE_ATTRIBUTE_NORMAL = 0x80
     _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
     _ERROR_FILE_NOT_FOUND = 2
     _ERROR_PATH_NOT_FOUND = 3
-    _FILE_STANDARD_INFO_CLASS = 1
-
-    class _FILE_STANDARD_INFO(ctypes.Structure):
-        _fields_ = [
-            ("AllocationSize", ctypes.c_int64),
-            ("EndOfFile", ctypes.c_int64),
-            ("NumberOfLinks", wintypes.DWORD),
-            ("DeletePending", ctypes.c_ubyte),
-            ("Directory", ctypes.c_ubyte),
-        ]
-
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _CreateFileW = _kernel32.CreateFileW
     _CreateFileW.argtypes = [
@@ -78,116 +67,51 @@ if _IS_WINDOWS:
     _CloseHandle.argtypes = [wintypes.HANDLE]
     _CloseHandle.restype = wintypes.BOOL
 
-    _GetFileInfoEx = _kernel32.GetFileInformationByHandleEx
-    _GetFileInfoEx.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_int,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-    ]
-    _GetFileInfoEx.restype = wintypes.BOOL
-
-    _WIN32_HANDLE_CACHE: dict[str, int] = {}
-    _WIN32_WRITTEN = wintypes.DWORD(0)
-    _WIN32_WRITTEN_PTR = ctypes.byref(_WIN32_WRITTEN)
-    _WIN32_STD_INFO = _FILE_STANDARD_INFO()
-    _WIN32_STD_INFO_PTR = ctypes.byref(_WIN32_STD_INFO)
-    _WIN32_STD_INFO_SIZE = ctypes.sizeof(_WIN32_STD_INFO)
-
-    def _close_win32_handles() -> None:
-        with _WRITE_LOCK:
-            for handle in list(_WIN32_HANDLE_CACHE.values()):
-                try:
-                    _CloseHandle(handle)
-                except Exception:
-                    pass
-            _WIN32_HANDLE_CACHE.clear()
-
-    atexit.register(_close_win32_handles)
-
 
 def _win32_open_append_handle(path_str: str) -> int | None:
-    handle = _CreateFileW(
-        path_str,
-        _FILE_APPEND_DATA,
-        _FILE_SHARE_ALL,
-        None,
-        _OPEN_ALWAYS,
-        _FILE_ATTRIBUTE_NORMAL,
-        None,
-    )
-    if handle == _INVALID_HANDLE_VALUE:
-        err = ctypes.get_last_error()
-        if err in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+    # Avoid creation checks on the hot path. If the file disappeared during
+    # rotation, OPEN_ALWAYS also handles a concurrent creator safely.
+    for disposition in (_OPEN_EXISTING, _OPEN_ALWAYS):
+        handle = _CreateFileW(
+            path_str,
+            _FILE_APPEND_DATA,
+            _FILE_SHARE_ALL,
+            None,
+            disposition,
+            _FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        if handle != _INVALID_HANDLE_VALUE:
+            return handle
+        error = ctypes.get_last_error()
+        if disposition == _OPEN_ALWAYS or error not in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+            break
+        if error == _ERROR_PATH_NOT_FOUND:
             parent = os.path.dirname(path_str)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            handle = _CreateFileW(
-                path_str,
-                _FILE_APPEND_DATA,
-                _FILE_SHARE_ALL,
-                None,
-                _OPEN_ALWAYS,
-                _FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
-        if handle == _INVALID_HANDLE_VALUE:
-            return None
-    return handle
+    return None
 
 
 def _win32_atomic_append(path_str: str, payload: bytes) -> bool:
-    """Atomically append bytes on Windows using cached FILE_APPEND_DATA handles.
-
-    MSVCRT emulates O_APPEND as seek-to-end + write, which loses lines under
-    concurrent multi-process writes. Opening with FILE_APPEND_DATA alone makes
-    the NTFS kernel perform an atomic end-of-file append in a single WriteFile.
-    Caller must hold _WRITE_LOCK.
-    """
-    cache_key = os.path.normcase(os.path.abspath(path_str))
-    handle = _WIN32_HANDLE_CACHE.get(cache_key)
-    if handle is not None:
-        if (
-            not _GetFileInfoEx(
-                handle,
-                _FILE_STANDARD_INFO_CLASS,
-                _WIN32_STD_INFO_PTR,
-                _WIN32_STD_INFO_SIZE,
-            )
-            or _WIN32_STD_INFO.DeletePending
-            or _WIN32_STD_INFO.NumberOfLinks == 0
-        ):
-            _CloseHandle(handle)
-            _WIN32_HANDLE_CACHE.pop(cache_key, None)
-            handle = None
-
-    if handle is None:
-        handle = _win32_open_append_handle(path_str)
-        if handle is None:
-            return False
-        _WIN32_HANDLE_CACHE[cache_key] = handle
-
-    payload_len = len(payload)
-    ok = _WriteFile(handle, payload, payload_len, _WIN32_WRITTEN_PTR, None)
-    if ok and _WIN32_WRITTEN.value == payload_len:
-        return True
-
-    # Handle may have become stale; close, reopen once, and retry.
-    _CloseHandle(handle)
-    _WIN32_HANDLE_CACHE.pop(cache_key, None)
+    """Use one FILE_APPEND_DATA write. A short write may already have committed a prefix."""
     handle = _win32_open_append_handle(path_str)
     if handle is None:
         return False
-    _WIN32_HANDLE_CACHE[cache_key] = handle
-    ok = _WriteFile(handle, payload, payload_len, _WIN32_WRITTEN_PTR, None)
-    return bool(ok) and _WIN32_WRITTEN.value == payload_len
+    try:
+        written = wintypes.DWORD()
+        ok = _WriteFile(handle, payload, len(payload), ctypes.byref(written), None)
+        return bool(ok) and written.value == len(payload)
+    finally:
+        _CloseHandle(handle)
+
 
 _SECRET_KEY_RE = re.compile(
-    r"token|secret|password|api_key|authorization|bearer|credential|cookie|private_key",
+    r"token|secret|password|api[\s_-]*key|authorization|bearer|credential|cookie|private[\s_-]*key",
     re.IGNORECASE,
 )
 _SECRET_VALUE_RE = re.compile(
-    r"ghp_|github_pat_|sk-|AIza|AKIA|Bearer ",
+    r"ghp_|github_pat_|(?<![a-z0-9])sk-|AIza|AKIA|bearer\s+", re.IGNORECASE
 )
 
 _REDACTED = "[REDACTED]"
@@ -199,25 +123,33 @@ def _utc_now_iso() -> str:
 
 
 def _redact_value(value: Any) -> Any:
-    """Recursively redact secrets in dicts, lists, tuples, and strings."""
-    if isinstance(value, str):
-        if _SECRET_VALUE_RE.search(value):
-            return _REDACTED
-        return value
+    """Scrub the serialized representation, including bytes and other non-JSON types."""
     if isinstance(value, dict):
-        scrubbed: dict[str, Any] = {}
-        for k, v in value.items():
-            key_str = str(k)
-            if _SECRET_KEY_RE.search(key_str):
-                scrubbed[key_str] = _REDACTED
-            else:
-                scrubbed[key_str] = _redact_value(v)
-        return scrubbed
-    if isinstance(value, list):
+        return scrub_event(value)
+    if isinstance(value, (list, tuple)):
         return [_redact_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_value(item) for item in value)
-    return value
+    if value is None or isinstance(value, (int, float)):
+        return value
+    text = str(value)
+    return _REDACTED if _SECRET_VALUE_RE.search(text) else text
+
+
+def scrub_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Apply the same redaction to new and historical ledger fields without mutating input."""
+    clean: dict[str, Any] = {}
+    for key, value in event.items():
+        name = str(key)
+        if _SECRET_VALUE_RE.search(name):
+            clean[_REDACTED] = _REDACTED
+        elif name == "tokens_saved_est" and (
+            isinstance(value, (int, float)) or (isinstance(value, str) and value.isdecimal())
+        ):
+            clean[name] = value
+        elif _SECRET_KEY_RE.search(name):
+            clean[name] = _REDACTED
+        else:
+            clean[name] = _redact_value(value)
+    return clean
 
 
 def _build_record(
@@ -233,26 +165,28 @@ def _build_record(
     kind: str,
     ts_utc: str,
 ) -> dict[str, Any]:
-    scrubbed_detail = _redact_value(detail) if isinstance(detail, dict) else (
-        {"value": _redact_value(detail)} if detail is not None else {}
-    )
+    if detail is None:
+        detail = {}
+    elif not isinstance(detail, dict):
+        detail = {"value": detail}
+    organ_id = _redact_value(organ_id)
     return {
         "schema_version": SCHEMA_VERSION,
         "event_id": uuid.uuid4().hex,
-        "execution_id": execution_id,
+        "execution_id": _redact_value(execution_id),
         "capability_id": organ_id,
         "organ_id": organ_id,
-        "kind": kind,
+        "kind": _redact_value(kind),
         "event_type": event_type,
         "state": event_type,
-        "phase": phase,
+        "phase": _redact_value(phase),
         "ts_utc": ts_utc,
         "timestamp_utc": ts_utc,
         "provenance": "live_execution",
         "latency_ms": float(latency_ms),
         "tokens_saved_est": int(tokens_saved_est),
         "cost_usd_saved": float(cost_usd_saved),
-        "detail": scrubbed_detail,
+        "detail": scrub_event(detail),
     }
 
 
@@ -279,14 +213,14 @@ def resolve_ledger_path(
 
 
 def _atomic_append_records(path: Path, records: list[dict[str, Any]]) -> bool:
-    """Atomically append one or more JSONL records in a single os.write call.
+    """Append one or more JSONL records in a single native write.
 
     Returns True on success, False on any IO/permission/OS error (fail-open).
     """
     try:
         payload = (
             "".join(
-                json.dumps(record, separators=(",", ":"), default=str) + "\n"
+                json.dumps(record, separators=(",", ":")) + "\n"
                 for record in records
             )
         ).encode("utf-8")
@@ -302,12 +236,9 @@ def _atomic_append_records(path: Path, records: list[dict[str, Any]]) -> bool:
                     os.makedirs(parent, exist_ok=True)
                 fd = os.open(path_str, _APPEND_FLAGS, 0o644)
             try:
-                os.write(fd, payload)
+                return os.write(fd, payload) == len(payload)
             finally:
                 os.close(fd)
-        return True
-    except OSError:
-        return False
     except Exception:
         return False
 
@@ -331,23 +262,18 @@ def emit_organ_event(
     Fail-open on IO/permission/OS errors: returns None without raising.
     """
     _validate_event_type(event_type)
-    exec_id = execution_id if execution_id is not None else uuid.uuid4().hex
-    record = _build_record(
-        organ_id=organ_id,
+    return record_organ_activation(
+        organ_id,
         event_type=event_type,
         phase=phase,
         latency_ms=latency_ms,
         tokens_saved_est=tokens_saved_est,
         cost_usd_saved=cost_usd_saved,
         detail=detail,
-        execution_id=exec_id,
+        ops_dir=ops_dir,
+        execution_id=execution_id,
         kind=kind,
-        ts_utc=_utc_now_iso(),
     )
-    path = resolve_ledger_path(ops_dir=ops_dir)
-    if not _atomic_append_records(path, [record]):
-        return None
-    return record
 
 
 def record_organ_activation(
@@ -372,75 +298,41 @@ def record_organ_activation(
     and an ``effective`` record sharing the same execution_id in a single atomic
     write and returns the ``effective`` record.
     """
-    if event_type is not None:
-        return emit_organ_event(
-            organ_id,
-            event_type,
-            phase=phase,
-            latency_ms=latency_ms,
-            tokens_saved_est=tokens_saved_est,
-            cost_usd_saved=cost_usd_saved,
-            detail=detail,
-            ops_dir=ops_dir,
-            execution_id=execution_id,
-            kind=kind,
-        )
-
-    exec_id = execution_id if execution_id is not None else uuid.uuid4().hex
-    ts_utc = _utc_now_iso()
-    path = resolve_ledger_path(ops_dir=ops_dir)
-
-    if invoked and effective:
-        invoked_record = _build_record(
-            organ_id=organ_id,
-            event_type="invoked",
-            phase=phase,
-            latency_ms=0.0,
-            tokens_saved_est=0,
-            cost_usd_saved=0.0,
-            detail=detail,
-            execution_id=exec_id,
-            kind=kind,
-            ts_utc=ts_utc,
-        )
-        effective_record = _build_record(
-            organ_id=organ_id,
-            event_type="effective",
-            phase=phase,
-            latency_ms=latency_ms,
-            tokens_saved_est=tokens_saved_est,
-            cost_usd_saved=cost_usd_saved,
-            detail=detail,
-            execution_id=exec_id,
-            kind=kind,
-            ts_utc=ts_utc,
-        )
-        if not _atomic_append_records(path, [invoked_record, effective_record]):
-            return None
-        return effective_record
-
-    if effective:
-        target_type = "effective"
-    elif invoked:
-        target_type = "invoked"
+    paired = event_type is None and invoked and effective
+    if event_type is None:
+        event_type = "effective" if effective else "invoked" if invoked else "available"
     else:
-        target_type = "available"
+        _validate_event_type(event_type)
 
-    record = _build_record(
-        organ_id=organ_id,
-        event_type=target_type,
-        phase=phase,
-        latency_ms=latency_ms,
-        tokens_saved_est=tokens_saved_est,
-        cost_usd_saved=cost_usd_saved,
-        detail=detail,
-        execution_id=exec_id,
-        kind=kind,
-        ts_utc=ts_utc,
-    )
-    if not _atomic_append_records(path, [record]):
+    try:
+        path = resolve_ledger_path(ops_dir=ops_dir)
+        record = _build_record(
+            organ_id=organ_id,
+            event_type=event_type,
+            phase=phase,
+            latency_ms=latency_ms,
+            tokens_saved_est=tokens_saved_est,
+            cost_usd_saved=cost_usd_saved,
+            detail=detail,
+            execution_id=execution_id if execution_id is not None else uuid.uuid4().hex,
+            kind=kind,
+            ts_utc=_utc_now_iso(),
+        )
+        records = [record]
+        if paired:
+            invoked_record = dict(
+                record,
+                event_id=uuid.uuid4().hex,
+                event_type="invoked",
+                state="invoked",
+                latency_ms=0.0,
+                tokens_saved_est=0,
+                cost_usd_saved=0.0,
+            )
+            records.insert(0, invoked_record)
+        return record if _atomic_append_records(path, records) else None
+    except OSError:
         return None
-    return record
 
 
 class OrganInstrumentationSpan:
@@ -670,7 +562,7 @@ def read_ledger_events(
                 except (ValueError, TypeError):
                     continue
                 if isinstance(raw, dict):
-                    events.append(_normalize_event(raw))
+                    events.append(scrub_event(_normalize_event(raw)))
     except OSError:
         return []
     return events

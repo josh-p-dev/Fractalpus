@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
@@ -154,10 +155,20 @@ def cmd_octopus_census(args: argparse.Namespace) -> int:
     )
 
     ops_dir = getattr(args, "ops_dir", None)
-    repo_root = getattr(args, "repo_root", None)
+    repo_root = getattr(args, "repo_root", None) or Path(__file__).resolve().parents[2]
+    if ops_dir is None:
+        ops_dir = Path(repo_root) / ".ops"
     top_n = int(getattr(args, "top_n", 10))
     autophagy_min_waves = int(getattr(args, "autophagy_min_waves", 3))
     status_filter = getattr(args, "status", None)
+
+    report = run_organ_census(
+        repo_root=repo_root,
+        ops_dir=ops_dir,
+        autophagy_min_waves=autophagy_min_waves,
+        top_n=top_n,
+        status_filter=status_filter,
+    )
 
     if getattr(args, "record", False):
         from fractalpus.octopus_ledger.emitter import record_organ_activation
@@ -170,14 +181,6 @@ def cmd_octopus_census(args: argparse.Namespace) -> int:
             ops_dir=ops_dir,
             kind="cli_cell",
         )
-
-    report = run_organ_census(
-        repo_root=repo_root,
-        ops_dir=ops_dir,
-        autophagy_min_waves=autophagy_min_waves,
-        top_n=top_n,
-        status_filter=status_filter,
-    )
 
     raw_banner = report.get("digest_banner") or format_census_digest(
         report, max_len=200

@@ -7,7 +7,7 @@ Covers:
    - zero import-time mutation of ``_TOOL_REGISTRY``
    - ``initialize``, ``tools/list``, ``tools/call`` for ``octopus_organ_census`` (full & compact)
    - ``tools/call`` for ``octopus_ledger_report`` (``organ_id``, ``kind``, ``limit``)
-   - fail-closed path traversal / Hard Privacy Rail rejection on ``ops_dir="../.env"``
+   - traversal, credential paths, link escapes, and historical event sanitization
 4. End-to-end ``available -> enabled -> invoked -> effective`` rollup across
    ``record_organ_activation`` -> ``run_organ_census`` -> MCP tools.
 """
@@ -254,17 +254,21 @@ def test_cli_cmd_octopus_census_strict_report_exit_codes(
     assert rc_pass == 0
 
 
+@pytest.mark.parametrize("custom_ops", [False, True])
 def test_cli_cmd_octopus_census_record_writes_activation_event(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    custom_ops: bool,
 ) -> None:
     pytest.importorskip("fractalpus.octopus_ledger.census")
     emitter = pytest.importorskip("fractalpus.octopus_ledger.emitter")
 
     repo = _make_temp_repo(tmp_path, "record_repo")
-    ops_dir = repo / ".ops"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(tmp_path / "unrelated"))
+    ops_dir = repo / ("custom" if custom_ops else ".ops")
     ledger_path = ops_dir / emitter.LEDGER_FILENAME
-    assert not ledger_path.exists()
+    assert emitter.emit_organ_event("seed", "invoked", ops_dir=ops_dir)
 
     specs = discover_commands(reload=True)
     spec = specs["octopus-census"]
@@ -281,20 +285,34 @@ def test_cli_cmd_octopus_census_record_writes_activation_event(
             "--json",
             "--repo-root",
             str(repo),
-            "--ops-dir",
-            str(ops_dir),
+            *(["--ops-dir", str(ops_dir)] if custom_ops else []),
         ]
     )
     rc = args.func(args)
-    capsys.readouterr()
+    report = json.loads(capsys.readouterr().out)
     assert rc == 0
-    assert ledger_path.is_file()
+    assert report["ledger_summary"]["total_events"] == 1
+    assert report["ledger_only_capabilities"][0]["capability_id"] == "seed"
+    assert not (tmp_path / "unrelated").exists()
 
-    events = emitter.read_ledger_events(ops_dir=ops_dir)
+    events = emitter.read_ledger_events(ledger_path=ledger_path)
     census_events = [e for e in events if e.get("organ_id") == "octopus_census"]
     assert any(e.get("event_type") == "invoked" for e in census_events)
     assert any(e.get("event_type") == "effective" for e in census_events)
     assert all(e.get("kind") == "cli_cell" for e in census_events)
+
+
+def test_failed_census_never_records_effectiveness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fractalpus.commands.octopus_census_cell import cmd_octopus_census
+    from fractalpus.octopus_ledger import census, read_ledger_events
+
+    def fail(**kwargs: Any) -> None:
+        raise OSError("census interrupted")
+
+    monkeypatch.setattr(census, "run_organ_census", fail)
+    with pytest.raises(OSError, match="census interrupted"):
+        cmd_octopus_census(argparse.Namespace(ops_dir=tmp_path, record=True))
+    assert all(e["event_type"] != "effective" for e in read_ledger_events(tmp_path))
 
 
 # ---------------------------------------------------------------------------
@@ -442,19 +460,25 @@ def test_mcp_server_jsonrpc_census_and_report_roundtrip(
     assert report_payload["recent_events"][0]["organ_id"] == "fractalpus.alpha_organ"
 
 
+@pytest.mark.parametrize(
+    ("ops_dir", "error"),
+    [("../outside", "Path traversal"), (".env", "Hard Privacy Rail")],
+)
 def test_mcp_path_traversal_and_privacy_rail_fail_closed(
     tmp_path: Path,
     registered_octopus_tools: list[str],
+    ops_dir: str,
+    error: str,
 ) -> None:
     _ = registered_octopus_tools
     repo = _make_temp_repo(tmp_path, "sec_repo")
     server = MCPServer(repo_root=repo)
 
     for tool_name in ("octopus_organ_census", "octopus_ledger_report"):
-        with pytest.raises(MCPToolError):
+        with pytest.raises(MCPToolError, match=error):
             octopus_ledger_tools.call_octopus_ledger_tool(
                 tool_name,
-                {"ops_dir": "../.env"},
+                {"ops_dir": ops_dir},
                 repo_root=repo,
             )
 
@@ -465,12 +489,95 @@ def test_mcp_path_traversal_and_privacy_rail_fail_closed(
                 "method": "tools/call",
                 "params": {
                     "name": tool_name,
-                    "arguments": {"ops_dir": "../.env"},
+                    "arguments": {"ops_dir": ops_dir},
                 },
             }
         )
         assert resp is not None
         assert resp.get("error") is not None or resp["result"].get("isError") is True
+
+
+def _link_ledger_fixture(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Unprivileged Windows can still redirect either path component via a junction.
+        import _winapi
+
+        if target.is_file():
+            target.unlink()
+            target.mkdir()
+        _winapi.CreateJunction(str(target), str(link))
+    assert link.resolve() == target.resolve()
+
+
+@pytest.mark.parametrize("tool_name", ["octopus_organ_census", "octopus_ledger_report"])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("link_at", ["directory", "ledger", "credential_alias"])
+def test_mcp_handlers_reject_unsafe_ledger_links(
+    tmp_path: Path, tool_name: str, explicit: bool, link_at: str,
+) -> None:
+    repo = _make_temp_repo(tmp_path)
+    ops = repo / ("custom" if explicit else ".ops")
+    args = {"ops_dir": ops.name} if explicit else {}
+    if link_at == "directory":
+        if ops.exists():
+            ops.rmdir()
+        target = tmp_path / "outside"
+        target.mkdir()
+        _link_ledger_fixture(ops, target)
+        # The final file resolves back inside. Only the directory check can reject this.
+        safe = repo / "safe.jsonl"
+        safe.write_text("{}\n", encoding="utf-8")
+        _link_ledger_fixture(target / "capability_ledger.jsonl", safe)
+        assert (ops / "capability_ledger.jsonl").resolve() == safe.resolve()
+    else:
+        ops.mkdir(exist_ok=True)
+        link = ops / "capability_ledger.jsonl"
+        target = repo / ".env" if link_at == "credential_alias" else tmp_path / "outside.jsonl"
+        target.write_text('{"organ_id":"outside"}\n', encoding="utf-8")
+        _link_ledger_fixture(link, target)
+
+    # Exercise each handler directly so pre-validation in the dispatcher can't mask a bug.
+    spec = octopus_ledger_tools.get_octopus_ledger_tool(tool_name)
+    assert spec is not None
+    error = "Hard Privacy Rail" if link_at == "credential_alias" else "Path traversal"
+    with pytest.raises(MCPToolError, match=error):
+        spec.handler(args, repo)
+
+
+def test_mcp_report_scrubs_historical_events_and_rollups(
+    tmp_path: Path, registered_octopus_tools: list[str],
+) -> None:
+    repo = _make_temp_repo(tmp_path)
+    ledger = repo / ".ops" / "capability_ledger.jsonl"
+    old = {
+        "organ_id": "legacy",
+        "event_type": "invoked",
+        "kind": "bearer old-kind",
+        "detail": {"apiKey": "old-key", "nested": ["b'ghp_old'", "useful"]},
+        "tokens_saved_est": 17,
+    }
+    ledger.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    response = MCPServer(repo_root=repo).handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {"name": "octopus_ledger_report", "arguments": {}},
+        }
+    )
+    assert response is not None
+    report = _decode_tool_response(response)
+    for secret in ("old-kind", "old-key", "ghp_old"):
+        assert secret not in json.dumps(response)
+    (event,) = report["recent_events"]
+    assert event["detail"] == {"apiKey": "[REDACTED]", "nested": ["[REDACTED]", "useful"]}
+    assert report["summary"]["by_organ"]["legacy"]["kind"] == "[REDACTED]"
+    assert report["summary"]["totals"]["tokens_saved_est"] == 17
+    assert json.loads(ledger.read_text(encoding="utf-8")) == old
 
 
 # ---------------------------------------------------------------------------

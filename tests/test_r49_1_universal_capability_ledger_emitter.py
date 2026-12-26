@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import fractalpus.octopus_ledger as ol
+from fractalpus.octopus_ledger import emitter
 from fractalpus.octopus_ledger.emitter import (
     LEDGER_FILENAME,
     SCHEMA_VERSION,
@@ -117,7 +119,7 @@ def test_concurrent_multiprocess_jsonl_writes(tmp_path: Path) -> None:
     assert len(seen_pairs) == expected_total
 
 
-def test_emit_overhead_p95_under_2ms(tmp_path: Path) -> None:
+def test_emit_overhead_p95_under_1ms(tmp_path: Path) -> None:
     ops_dir = tmp_path / "ops_bench"
 
     # Warm up filesystem & module caches.
@@ -151,12 +153,95 @@ def test_emit_overhead_p95_under_2ms(tmp_path: Path) -> None:
 
     samples_ms.sort()
     median_ms = samples_ms[len(samples_ms) // 2]
-    p95_idx = int(len(samples_ms) * 0.95) - 1
-    p95_ms = samples_ms[max(0, p95_idx)]
-    assert p95_ms < 2.0, (
-        f"emit_organ_event p95={p95_ms:.3f}ms exceeded 2.0ms "
-        f"(median={median_ms:.3f}ms max={samples_ms[-1]:.3f}ms)"
-    )
+    p95_ms = samples_ms[math.ceil(len(samples_ms) * 0.95) - 1]
+    stats = f"p95={p95_ms:.3f}ms median={median_ms:.3f}ms max={samples_ms[-1]:.3f}ms"
+    print(stats)
+    written = read_ledger_events(ops_dir)
+    assert [e["detail"]["i"] for e in written if e["event_type"] == "effective"] == list(range(iterations))
+    assert p95_ms < 1.0, stats
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Win32 handles")
+def test_win32_rotation_and_handle_lifetime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    opened, closed = [], []
+    native_open = emitter._win32_open_append_handle
+    native_close = emitter._CloseHandle
+
+    def track_open(path):
+        handle = native_open(path)
+        opened.append(handle)
+        return handle
+
+    def track_close(handle):
+        result = native_close(handle)
+        if result:
+            closed.append(handle)
+        return result
+
+    monkeypatch.setattr(emitter, "_win32_open_append_handle", track_open)
+    monkeypatch.setattr(emitter, "_CloseHandle", track_close)
+    active = tmp_path / LEDGER_FILENAME
+    rotated = tmp_path / "old.jsonl"
+    assert emit_organ_event("before", "invoked", ops_dir=tmp_path)
+    active.rename(rotated)
+    assert emit_organ_event("after", "invoked", ops_dir=tmp_path)
+    assert [e["organ_id"] for e in read_ledger_events(ledger_path=rotated)] == ["before"]
+    assert [e["organ_id"] for e in read_ledger_events(tmp_path)] == ["after"]
+    distinct_paths = 16
+    for i in range(distinct_paths):
+        assert emit_organ_event("distinct", "invoked", ops_dir=tmp_path / str(i))
+        assert opened == closed
+    assert len(opened) == distinct_paths + 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Win32 WriteFile")
+@pytest.mark.parametrize("raise_error", [False, True])
+def test_win32_failed_append_closes_without_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raise_error: bool
+) -> None:
+    native_write, native_close = emitter._WriteFile, emitter._CloseHandle
+    attempted, closed = [], []
+
+    def fail_write(handle, payload, size, written, overlapped):
+        attempted.append(handle)
+        if raise_error:
+            raise OSError("write failed")
+        # A retry would append the full record after the truncated prefix.
+        count = 2 if len(attempted) == 1 else size
+        return native_write(handle, payload, count, written, overlapped)
+
+    def track_close(handle):
+        result = native_close(handle)
+        if result:
+            closed.append(handle)
+        return result
+
+    monkeypatch.setattr(emitter, "_WriteFile", fail_write)
+    monkeypatch.setattr(emitter, "_CloseHandle", track_close)
+    assert record_organ_activation("short", effective=True, ops_dir=tmp_path) is None
+    assert len(attempted) == 1
+    assert closed == attempted
+    assert (tmp_path / LEDGER_FILENAME).read_bytes() == (b"" if raise_error else b'{"')
+
+
+def test_posix_short_write_fails_without_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    native_write = os.write
+    monkeypatch.setattr(emitter, "_IS_WINDOWS", False)
+    monkeypatch.setattr(os, "write", lambda fd, data: native_write(fd, data[:2]))
+    assert emit_organ_event("short", "invoked", ops_dir=tmp_path) is None
+    assert (tmp_path / LEDGER_FILENAME).read_bytes() == b'{"'
+
+
+def test_missing_cwd_fails_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing():
+        raise OSError("working directory removed")
+
+    with monkeypatch.context() as patch:
+        patch.delenv("FRACTALPUS_OPS_DIR", raising=False)
+        patch.setattr(Path, "cwd", staticmethod(missing))
+        assert emit_organ_event("gone", "invoked") is None
+        assert record_organ_activation("gone") is None
+        assert record_organ_activation("gone", effective=True) is None
 
 
 def test_lifecycle_rollup_smartscript_compat_and_filters(tmp_path: Path) -> None:
@@ -366,6 +451,30 @@ def test_instrument_organ_sync_async_context_and_errors(tmp_path: Path) -> None:
 
     assert [e["event_type"] for e in by_organ["inst.sync_boom"]] == ["invoked"]
     assert by_organ["inst.sync_boom"][0]["detail"]["error_type"] == "ValueError"
+
+
+def test_redact_serialized_secrets_before_return_and_append(tmp_path: Path) -> None:
+    detail = {
+        "apiKey": "private-a",
+        "apikey": "private-b",
+        "API_KEY": "private-c",
+        "privateKey": "private-d",
+        "nested": ["bearer private-e", b"ghp_private-f", "GhP_private-g", Path("GITHUB_PAT_private-h")],
+        "count": 7,
+    }
+    rec = record_organ_activation(
+        "task-runner", effective=True, detail=detail, phase="BEARER private-i", tokens_saved_est=39, ops_dir=tmp_path
+    )
+    assert rec is not None
+    raw = (tmp_path / LEDGER_FILENAME).read_text(encoding="utf-8")
+    assert "private-" not in raw
+    assert "private-" not in str(rec)
+    assert rec["organ_id"] == "task-runner"
+    assert rec["detail"]["nested"] == ["[REDACTED]"] * 4
+    assert rec["detail"]["count"] == 7
+    assert detail["apiKey"] == "private-a"
+    assert json.loads(raw.splitlines()[-1]) == rec
+    assert summarize_ledger(tmp_path)["totals"]["tokens_saved_est"] == 39
 
 
 def test_secret_scrubbing_and_fail_open_unwritable_path(tmp_path: Path) -> None:

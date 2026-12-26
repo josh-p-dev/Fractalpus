@@ -17,10 +17,11 @@ from __future__ import annotations
 import ast
 from collections import defaultdict, deque
 from datetime import datetime, timezone
-import json
 from pathlib import Path
 import re
 from typing import Any
+
+from .emitter import read_ledger_events, resolve_ledger_path
 
 try:
     import tomllib  # Python 3.11+
@@ -152,27 +153,41 @@ def _discover_native_crates(repo_root: Path) -> list[dict[str, str]]:
 
 
 def _is_entrypoint_root(rel_path: str) -> bool:
-    """Return True if ``rel_path`` is a live entrypoint root."""
-    if rel_path.startswith("hooks/") and rel_path.endswith(".py"):
-        return True
-    prefix_roots = (
-        "fractalpus/bus/",
-        "fractalpus/mcp_server/",
-        "fractalpus/commands/",
-        "fractalpus/smartscripts/",
-        "fractalpus/octopus_ledger/",
+    """Seed only executable hooks, package entrypoints and known launchers."""
+    return (
+        (rel_path.startswith("hooks/") and rel_path.endswith(".py"))
+        or (rel_path.startswith("fractalpus/") and rel_path.endswith("/__main__.py"))
+        or rel_path in {
+            "fractalpus/cli.py",
+            "fractalpus/bus/__init__.py",
+            "fractalpus/mcp_server/server.py",
+            "fractalpus/autopilot/__init__.py",
+            "scripts/fractalpus_cli.py",
+            "scripts/org_bus.py",
+        }
     )
-    if any(rel_path.startswith(prefix) for prefix in prefix_roots):
-        return True
-    if rel_path == "fractalpus/__main__.py":
-        return True
-    if rel_path.startswith("fractalpus/") and rel_path.count("/") == 1:
-        filename = rel_path.split("/", 1)[1]
+
+
+def _declares_cell(tree: ast.Module, package: str) -> bool:
+    """Recognize the registries' dynamic imports without executing repo code."""
+    if package == "fractalpus.commands":
+        spec, constructor, decorator = "COMMAND_SPEC", "CommandSpec", "register_command"
+    elif package == "fractalpus.bus":
+        spec, constructor, decorator = "BUS_COMMAND_SPEC", "BusCommandSpec", "register_bus_command"
+    else:
+        return False
+    for node in tree.body:
         if (
-            filename.startswith("cli")
-            or filename.startswith("autopilot")
-            or filename.startswith("init")
-            or filename.startswith("octopus_")
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == spec for t in node.targets)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == constructor
+        ):
+            return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+            isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == decorator
+            for d in node.decorator_list
         ):
             return True
     return False
@@ -278,7 +293,7 @@ def _build_import_graph(
     scan_dirs = (repo_root / "fractalpus", repo_root / "hooks", repo_root / "scripts")
     all_nodes = set(known_py_organs)
 
-    parsed_files: list[tuple[str, str, ast.AST]] = []
+    parsed_files: list[tuple[str, str, ast.Module]] = []
     for scan_dir in scan_dirs:
         if not scan_dir.is_dir():
             continue
@@ -295,16 +310,18 @@ def _build_import_graph(
                 continue
             sources[module_id] = source_text
             all_nodes.add(module_id)
-            if _is_entrypoint_root(rel_path):
-                entrypoint_roots.add(module_id)
             try:
                 tree = ast.parse(source_text, filename=rel_path)
             except SyntaxError:
                 continue
+            if _is_entrypoint_root(rel_path):
+                entrypoint_roots.add(module_id)
             parsed_files.append((rel_path, module_id, tree))
 
     for rel_path, module_id, tree in parsed_files:
         package = _module_package(rel_path, module_id)
+        if not Path(rel_path).name.startswith("_") and _declares_cell(tree, package):
+            graph[package].add(module_id)
         targets = _extract_import_edges(tree, package=package, known_modules=all_nodes)
         targets.discard(module_id)
         if targets:
@@ -389,43 +406,6 @@ def _find_crate_references(crate_name: str, corpus: dict[str, str]) -> list[str]
         if pattern.search(text):
             refs.append(source_id)
     return sorted(refs)
-
-
-def _read_jsonl_fallback(ledger_path: Path) -> list[dict[str, Any]]:
-    """Self-contained fail-open JSONL ledger reader."""
-    if not ledger_path.is_file():
-        return []
-    events: list[dict[str, Any]] = []
-    try:
-        raw_lines = ledger_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except OSError:
-        return []
-    for line in raw_lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            item = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(item, dict):
-            events.append(item)
-    return events
-
-
-def _load_ledger_events(ledger_path: Path) -> list[dict[str, Any]]:
-    """Read ledger events via ``emitter.read_ledger_events`` when available, else fallback."""
-    if not ledger_path.is_file():
-        return []
-    try:
-        from fractalpus.octopus_ledger.emitter import read_ledger_events  # type: ignore[import-not-found]
-
-        loaded = read_ledger_events(ledger_path=ledger_path)
-        if isinstance(loaded, list):
-            return [ev for ev in loaded if isinstance(ev, dict)]
-    except Exception:
-        pass
-    return _read_jsonl_fallback(ledger_path)
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -620,7 +600,7 @@ def run_organ_census(
     resolved_ledger = (
         Path(ledger_path)
         if ledger_path is not None
-        else (Path(ops_dir) if ops_dir is not None else root / ".ops") / "capability_ledger.jsonl"
+        else resolve_ledger_path(ops_dir=ops_dir, repo_root=root)
     )
 
     py_organs = _discover_python_organs(root)
@@ -639,7 +619,7 @@ def run_organ_census(
     }
     ledger_only_stats: dict[str, dict[str, Any]] = {}
 
-    events = _load_ledger_events(resolved_ledger)
+    events = read_ledger_events(ledger_path=resolved_ledger)
     ledger_total_events = 0
     ledger_effective_events = 0
     ledger_invoked_events = 0

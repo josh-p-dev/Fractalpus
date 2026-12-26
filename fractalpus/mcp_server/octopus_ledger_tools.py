@@ -70,14 +70,17 @@ def _resolve_repo_root(repo_root: str | Path | None) -> Path:
     return validate_safe_repo_path(repo_root, resolved, allow_none=False)
 
 
-def _resolve_ops_dir(args: dict[str, Any], repo_root: Path) -> Path:
-    """Resolve and validate ``ops_dir`` with fail-closed path-traversal & Hard Privacy Rail guards."""
+def _resolve_ledger_path(args: dict[str, Any], repo_root: Path) -> Path:
+    """Validate both the directory and the file, including their link targets."""
+    from fractalpus.octopus_ledger.emitter import LEDGER_FILENAME
+
     raw_ops_dir = args.get("ops_dir")
-    if raw_ops_dir is not None:
-        if not isinstance(raw_ops_dir, str):
-            raise MCPToolError("Field 'ops_dir' must be a string when provided.")
-        return validate_safe_repo_path(raw_ops_dir, repo_root, allow_none=False)
-    return (repo_root / ".ops").resolve()
+    if raw_ops_dir is None:
+        raw_ops_dir = ".ops"
+    if not isinstance(raw_ops_dir, str):
+        raise MCPToolError("Field 'ops_dir' must be a string when provided.")
+    ops_dir = validate_safe_repo_path(raw_ops_dir, repo_root, allow_none=False)
+    return validate_safe_repo_path(ops_dir / LEDGER_FILENAME, repo_root, allow_none=False)
 
 
 def _validate_optional_str(args: dict[str, Any], field_name: str) -> str | None:
@@ -127,7 +130,7 @@ def _handle_octopus_organ_census(
     _reject_unknown_args(args, _CENSUS_ALLOWED_ARGS, "octopus_organ_census")
 
     root = _resolve_repo_root(repo_root)
-    ops_dir = _resolve_ops_dir(args, root)
+    ledger_path = _resolve_ledger_path(args, root)
     top_n = _validate_int(args, "top_n", default=10, min_value=1)
     autophagy_min_waves = _validate_int(args, "autophagy_min_waves", default=3, min_value=1)
     status_filter = _validate_enum(args, "status_filter", ORGAN_STATUSES)
@@ -144,7 +147,7 @@ def _handle_octopus_organ_census(
     try:
         report = run_organ_census(
             repo_root=root,
-            ops_dir=ops_dir,
+            ledger_path=ledger_path,
             autophagy_min_waves=autophagy_min_waves,
             top_n=top_n,
             status_filter=status_filter,
@@ -176,7 +179,7 @@ def _handle_octopus_ledger_report(
     _reject_unknown_args(args, _REPORT_ALLOWED_ARGS, "octopus_ledger_report")
 
     root = _resolve_repo_root(repo_root)
-    ops_dir = _resolve_ops_dir(args, root)
+    ledger_path = _resolve_ledger_path(args, root)
     organ_id = _validate_optional_str(args, "organ_id")
     kind = _validate_optional_str(args, "kind")
     limit = _validate_int(args, "limit", default=20, min_value=0)
@@ -188,13 +191,13 @@ def _handle_octopus_ledger_report(
 
     try:
         summary = summarize_ledger(
-            ops_dir=ops_dir,
+            ledger_path=ledger_path,
             organ_id=organ_id,
             kind=kind,
         )
         recent_events: list[dict[str, Any]] = []
         if limit > 0:
-            events = read_ledger_events(ops_dir=ops_dir)
+            events = read_ledger_events(ledger_path=ledger_path)
             if organ_id is not None:
                 events = [e for e in events if e.get("organ_id") == organ_id]
             if kind is not None:
@@ -332,17 +335,7 @@ def call_octopus_ledger_tool(
     args: dict[str, Any] = dict(arguments or {})
     root = _resolve_repo_root(repo_root)
 
-    if "ops_dir" in args and args["ops_dir"] is not None:
-        if not isinstance(args["ops_dir"], str):
-            raise MCPToolError("Field 'ops_dir' must be a string when provided.")
-        validate_safe_repo_path(args["ops_dir"], root, allow_none=False)
-
-    if name == "octopus_organ_census":
-        result = _handle_octopus_organ_census(args, root)
-    elif name == "octopus_ledger_report":
-        result = _handle_octopus_ledger_report(args, root)
-    else:
-        raise MCPToolError(f"Unknown octopus ledger MCP tool: '{name}'.")
+    result = spec.handler(args, root)
 
     safe_result = _json_safe(result)
     json.dumps(safe_result)

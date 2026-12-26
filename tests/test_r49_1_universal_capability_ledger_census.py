@@ -45,6 +45,11 @@ def test_real_repo_census() -> None:
     for organ in organs:
         assert organ["status"] in ORGAN_STATUSES
 
+    # The CLI and bus dynamically load these cells from their respective registries.
+    by_id = {organ["organ_id"]: organ for organ in organs}
+    assert "scripts.fractalpus_cli" in by_id["fractalpus.commands.octopus_census_cell"]["reachable_from"]
+    assert "fractalpus.bus" in by_id["fractalpus.bus.send"]["reachable_from"]
+
     banner = report["digest_banner"]
     assert isinstance(banner, str)
     assert len(banner) <= 200
@@ -184,6 +189,10 @@ def test_status_filter_and_relative_dynamic_imports(tmp_path: Path) -> None:
         'import importlib\nimportlib.import_module("fractalpus.dyn_mod")\n',
     )
     _write(
+        tmp_path / "fractalpus" / "cli.py",
+        "from .commands import entry\n",
+    )
+    _write(
         tmp_path / "fractalpus" / "commands" / "__init__.py",
         "",
     )
@@ -208,6 +217,7 @@ def test_status_filter_and_relative_dynamic_imports(tmp_path: Path) -> None:
     full_by_id = {organ["organ_id"]: organ for organ in full["organs"]}
 
     assert full_by_id["fractalpus.commands.sub"]["wired"] is True
+    assert full_by_id["fractalpus.commands.sub"]["reachable_from"] == ["fractalpus.cli"]
     assert full_by_id["fractalpus.commands.sub"]["status"] == "WIRED_IDLE"
     assert full_by_id["fractalpus.dyn_mod"]["wired"] is True
     assert full_by_id["fractalpus.dyn_mod"]["status"] == "WIRED_IDLE"
@@ -222,3 +232,33 @@ def test_status_filter_and_relative_dynamic_imports(tmp_path: Path) -> None:
     assert "fractalpus.dead_mod" in filtered_ids
     assert "fractalpus.commands.sub" not in filtered_ids
     assert "fractalpus.dyn_mod" not in filtered_ids
+
+    _write(tmp_path / "fractalpus" / "commands" / "entry.py", "")
+    without_import = run_organ_census(tmp_path, status_filter="UNWIRED")
+    assert "fractalpus.commands.sub" in {row["organ_id"] for row in without_import["organs"]}
+
+
+def test_entrypoints_do_not_wire_unregistered_siblings(tmp_path: Path) -> None:
+    package = tmp_path / "fractalpus"
+    _write(package / "mcp_server" / "server.py", "from . import registered\n")
+    _write(package / "mcp_server" / "registered.py", "")
+    _write(package / "autopilot" / "__init__.py", "from . import supervisor\n")
+    _write(package / "autopilot" / "supervisor.py", "")
+    _write(package / "bus" / "__init__.py", "from . import send\n")
+    _write(package / "bus" / "send.py", "")
+    siblings = ("mcp_server", "commands", "octopus_ledger", "smartscripts", "bus", "autopilot")
+    for folder in siblings:
+        _write(package / folder / "orphan.py", "UNREGISTERED = True\n")
+    _write(package / "octopus_orphan.py", "")
+
+    rows = {row["organ_id"]: row for row in run_organ_census(tmp_path)["organs"]}
+    assert rows["fractalpus.mcp_server.registered"]["reachable_from"] == [
+        "fractalpus.mcp_server.server"
+    ]
+    assert rows["fractalpus.autopilot.supervisor"]["reachable_from"] == ["fractalpus.autopilot"]
+    assert rows["fractalpus.bus.send"]["reachable_from"] == ["fractalpus.bus"]
+    orphans = {f"fractalpus.{folder}.orphan" for folder in siblings}
+    orphans.add("fractalpus.octopus_orphan")
+    for module_id in orphans:
+        assert rows[module_id]["status"] == "UNWIRED", module_id
+        assert rows[module_id]["reachable_from"] == [], module_id

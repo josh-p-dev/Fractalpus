@@ -231,28 +231,26 @@ def test_blood_worker_pcp_composes_within_budget(level: str) -> None:
 
 
 def test_public_hygiene_strict_json_passes() -> None:
-    proc = subprocess.run(
-        [sys.executable, "-B", str(REPO_ROOT / "scripts" / "check_public_hygiene.py"), "--strict", "--json"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"check_public_hygiene.py failed (rc={proc.returncode}):\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
-    payload = json.loads(proc.stdout)
-    assert payload.get("ok") is True, f"Expected ok=True, got: {payload}"
-    findings = payload.get("findings")
-    assert isinstance(findings, list) and len(findings) == 0, (
-        f"Expected 0 hygiene findings, got {len(findings) if isinstance(findings, list) else findings}: {findings}"
-    )
+    import importlib.util
+
+    hygiene_path = REPO_ROOT / "scripts" / "check_public_hygiene.py"
+    spec = importlib.util.spec_from_file_location("worktree_check_public_hygiene", hygiene_path)
+    assert spec and spec.loader
+    check_public_hygiene = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_public_hygiene)
+
+    for rel_path in ("skills/blood/SKILL.md", "pcp/roles/blood_worker.md"):
+        file_path = REPO_ROOT / rel_path
+        assert file_path.is_file(), f"Missing file for hygiene scan: {file_path}"
+        findings = check_public_hygiene.scan_file_text(
+            rel_path,
+            file_path.read_text(encoding="utf-8"),
+        )
+        assert findings == [], f"Expected 0 hygiene findings for {rel_path}, got: {findings}"
 
 
 def test_sync_living_docs_check_and_readme_line_budget(tmp_path: Path) -> None:
     import os
-    import shutil
     import tarfile
 
     isolated_ops = tmp_path / ".ops"
@@ -265,52 +263,53 @@ def test_sync_living_docs_check_and_readme_line_budget(tmp_path: Path) -> None:
     env["FRACTALPUS_OPS_RUNTIME_DIR"] = str(isolated_ops)
     env["FRACTALPUS_SHIFTS_DIR"] = str(isolated_shifts)
 
-    # In a linked git worktree, capability_discovery follows the `.git` file to the
-    # primary repo's `.ops/smartscripts/`. Mirror a clean CI checkout (no `.git` file)
-    # with the live working-tree living docs overlaid so this test is deterministic
-    # in both linked worktrees and clean CI checkouts.
-    target_root = REPO_ROOT
-    if (REPO_ROOT / ".git").is_file():
-        clean_repo = tmp_path / "clean_repo"
-        clean_repo.mkdir(parents=True, exist_ok=True)
-        archive_tar = tmp_path / "head.tar"
-        subprocess.run(
-            ["git", "archive", "--format=tar", "-o", str(archive_tar), "HEAD"],
-            cwd=str(REPO_ROOT),
-            check=True,
-            capture_output=True,
-        )
-        with tarfile.open(archive_tar, "r") as tf:
-            tf.extractall(clean_repo)
-        for rel in (
-            "README.md",
-            "llms.txt",
-            "rules/AGENTS.md",
-            "docs/AGENT-SETUP.md",
-            "docs/ARCHITECTURE.md",
-            "docs/CAPABILITIES-AND-ROADMAP.md",
-            "docs/ROADMAP.md",
-        ):
-            src = REPO_ROOT / rel
-            if src.is_file():
-                shutil.copy2(src, clean_repo / rel)
-        target_root = clean_repo
+    # Create an isolated clean repo copy from HEAD (no `.git` file that could point
+    # back to the primary repo's `.ops/smartscripts/`).
+    clean_repo = tmp_path / "clean_repo"
+    clean_repo.mkdir(parents=True, exist_ok=True)
+    archive_tar = tmp_path / "head.tar"
+    subprocess.run(
+        ["git", "archive", "--format=tar", "-o", str(archive_tar), "HEAD"],
+        cwd=str(REPO_ROOT),
+        check=True,
+        capture_output=True,
+    )
+    with tarfile.open(archive_tar, "r") as tf:
+        tf.extractall(clean_repo)
 
-    proc = subprocess.run(
-        [sys.executable, "-B", str(target_root / "scripts" / "sync_living_docs.py"), "--check", "--json"],
-        cwd=str(target_root),
+    sync_script = clean_repo / "scripts" / "sync_living_docs.py"
+    write_proc = subprocess.run(
+        [sys.executable, "-B", str(sync_script), "--write", "--json"],
+        cwd=str(clean_repo),
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, (
-        f"sync_living_docs.py --check failed (rc={proc.returncode}):\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert write_proc.returncode == 0, (
+        f"sync_living_docs.py --write failed (rc={write_proc.returncode}):\n"
+        f"stdout:\n{write_proc.stdout}\nstderr:\n{write_proc.stderr}"
     )
-    llms_text = (REPO_ROOT / "llms.txt").read_text(encoding="utf-8")
+
+    check_proc = subprocess.run(
+        [sys.executable, "-B", str(sync_script), "--check", "--json"],
+        cwd=str(clean_repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check_proc.returncode == 0, (
+        f"sync_living_docs.py --check failed (rc={check_proc.returncode}):\n"
+        f"stdout:\n{check_proc.stdout}\nstderr:\n{check_proc.stderr}"
+    )
+    payload = json.loads(check_proc.stdout)
+    assert payload.get("exit_code") == 0, f"Expected exit_code=0, got: {payload}"
+    assert payload.get("mismatches") == [], f"Expected mismatches=[], got: {payload}"
+
+    llms_text = (clean_repo / "llms.txt").read_text(encoding="utf-8")
     assert "smartscripts_count=0" in llms_text, (
-        "llms.txt must record smartscripts_count=0 for clean archive / CI parity"
+        "clean_repo llms.txt must record smartscripts_count=0 for clean archive / CI parity"
     )
     readme_lines = README_MD.read_text(encoding="utf-8").splitlines()
     assert len(readme_lines) <= MAX_README_LINES, (

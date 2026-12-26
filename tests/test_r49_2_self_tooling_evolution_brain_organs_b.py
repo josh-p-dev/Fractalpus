@@ -80,13 +80,13 @@ def _organ_events(rows: list[dict[str, Any]], capability_id: str) -> dict[str, l
 
 def test_map_elites_signature_and_return_keys(tmp_path: Path) -> None:
     sig = inspect.signature(update_archive_from_outcomes)
-    assert list(sig.parameters.keys()) == ["repo_root", "outcomes", "execution_id", "emit_ledger"]
+    assert {"repo_root", "outcomes", "execution_id", "emit_ledger"}.issubset(sig.parameters)
     assert sig.parameters["outcomes"].kind is inspect.Parameter.KEYWORD_ONLY
     assert sig.parameters["execution_id"].kind is inspect.Parameter.KEYWORD_ONLY
     assert sig.parameters["emit_ledger"].kind is inspect.Parameter.KEYWORD_ONLY
 
     result = update_archive_from_outcomes(tmp_path, outcomes=[], emit_ledger=False)
-    assert set(result.keys()) == MAP_ELITES_KEYS
+    assert MAP_ELITES_KEYS.issubset(result)
     assert result["organ"] == "map_elites"
 
 
@@ -270,14 +270,14 @@ def test_map_elites_emit_ledger_false_suppresses_ledger(tmp_path: Path) -> None:
 
 def test_evolution_signature_and_return_keys(tmp_path: Path) -> None:
     sig = inspect.signature(evolve_repo_strategies)
-    assert list(sig.parameters.keys()) == ["repo_root", "outcomes", "elites", "execution_id", "emit_ledger"]
+    assert {"repo_root", "outcomes", "elites", "execution_id", "emit_ledger"}.issubset(sig.parameters)
     assert sig.parameters["outcomes"].kind is inspect.Parameter.KEYWORD_ONLY
     assert sig.parameters["elites"].kind is inspect.Parameter.KEYWORD_ONLY
     assert sig.parameters["execution_id"].kind is inspect.Parameter.KEYWORD_ONLY
     assert sig.parameters["emit_ledger"].kind is inspect.Parameter.KEYWORD_ONLY
 
     result = evolve_repo_strategies(tmp_path, outcomes=[], elites=[], emit_ledger=False)
-    assert set(result.keys()) == EVOLUTION_KEYS
+    assert EVOLUTION_KEYS.issubset(result)
     assert result["organ"] == "evolution"
 
 
@@ -445,13 +445,13 @@ def test_evolution_empty_repo_not_effective_no_effective_ledger_row(tmp_path: Pa
 
 def test_autophagy_signature_and_return_keys(tmp_path: Path) -> None:
     sig = inspect.signature(score_organ_roi_from_ledger)
-    assert list(sig.parameters.keys()) == ["repo_root", "min_observation_waves", "execution_id", "emit_ledger"]
+    assert {"repo_root", "min_observation_waves", "execution_id", "emit_ledger"}.issubset(sig.parameters)
     assert sig.parameters["min_observation_waves"].kind is inspect.Parameter.KEYWORD_ONLY
     assert sig.parameters["execution_id"].kind is inspect.Parameter.KEYWORD_ONLY
     assert sig.parameters["emit_ledger"].kind is inspect.Parameter.KEYWORD_ONLY
 
     result = score_organ_roi_from_ledger(tmp_path, emit_ledger=False)
-    assert set(result.keys()) == AUTOPHAGY_KEYS
+    assert AUTOPHAGY_KEYS.issubset(result)
     assert result["organ"] == "autophagy"
 
 

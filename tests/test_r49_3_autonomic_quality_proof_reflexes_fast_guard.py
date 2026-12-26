@@ -168,6 +168,54 @@ def test_oss_shield_blocks_synthetic_secrets_and_forbidden_paths(tmp_path: Path)
         assert res.block_reasons
 
 
+@pytest.mark.parametrize(
+    ("name", "content", "rule"),
+    [
+        ("DONE.json", '{"done": true}', None),
+        (".env", "plain", "SEC-PATH"),
+        ("id_rsa", "plain", "SEC-PATH"),
+        ("cert.pem", "plain", "SEC-PATH"),
+        ("server.key", "plain", "SEC-PATH"),
+        ("credentials.json", "{}", "SEC-PATH"),
+        ("note.txt", "plain\n" * 20000 + _fake_github_token(), "SEC-GHP"),
+    ],
+    ids=["done", "env", "rsa", "pem", "key", "credentials", "secret-at-end"],
+)
+def test_imported_guard_scans_cross_drive_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, content: str, rule: str | None,
+) -> None:
+    # Keep real receipt writes off the host's D: drive.
+    def emit_in_tmp(_target, **kwargs):
+        return emit_organ_receipt(tmp_path / "ledger.jsonl", **kwargs)
+
+    monkeypatch.setattr("fractalpus.octopus_reflexes.fast_reflex.emit_organ_receipt", emit_in_tmp)
+    result = octopus_quality_reflex_guard.evaluate_pre_tool_use({
+        "repo_root": r"D:\Fractalpus",
+        "tool_name": "write_file",
+        "tool_input": {"Path": rf"C:\Temp\artifact\{name}", "Content": content},
+    })
+    assert result["decision"] == ("block" if rule else "allow"), result["reason"]
+    shield = result["reflex"]["oss_shield"]
+    assert shield["blocked"] is bool(rule)
+    if rule:
+        assert rule in {hit["rule_id"] for hit in shield["findings"]}
+
+
+def test_external_targets_are_never_disk_inputs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    target = tmp_path / "external.txt"
+    target.write_text(_fake_github_token(), encoding="utf-8")
+    result = run_fast_edit_reflex(
+        repo_root=repo, changed_files=[target], pre_tool_use=True, ledger_path="ledger.jsonl",
+    )
+    assert result.passed and not result.oss_shield["files_checked"]
+    with pytest.raises(ValueError, match="escapes repository root"):
+        run_fast_edit_reflex(repo_root=repo, changed_files=[target], ledger_path="ledger.jsonl")
+    with pytest.raises(ValueError, match="escapes repository root"):
+        run_fast_edit_reflex(repo_root=repo, pre_tool_use=True, ledger_path=target)
+
+
 def test_elegance_gate_emits_non_blocking_advisory_on_bloat(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

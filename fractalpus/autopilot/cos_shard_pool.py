@@ -17,6 +17,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass, field
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -39,6 +40,8 @@ from fractalpus.comms.directory import (
 )
 from fractalpus.comms.router import send_comms_message
 from fractalpus.smartscripts.fleet_ops import get_fleet_callable_registry, get_fleet_spec, run_fleet_script
+
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 __all__ = [
     "ShardDescriptor",
@@ -169,6 +172,7 @@ def _default_merge_runner(
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(cmd),
+        creationflags=_NO_WINDOW_FLAGS,
         cwd=str(cwd),
         capture_output=True,
         text=True,

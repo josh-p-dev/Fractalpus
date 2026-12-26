@@ -146,13 +146,25 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         print("error: scripts/migrations.py is unavailable", file=sys.stderr)
         return 1
 
+    plugin_report = refresh_fn(
+        plugin_root=plugin_root,
+        plugins_dir=plugins_dir,
+        mode=effective_mode,
+        dry_run=bool(args.dry_run),
+    )
+    # Keep migrations and lockfiles at the previous version on failed activation.
+    if plugin_report.get("status") == "error":
+        msg = f"plugin refresh failed: {plugin_report['reason']}"
+        if args.json:
+            print(json.dumps({
+                "ok": False, "changed": False, "error": msg, "plugin_refresh": plugin_report,
+                "dry_run": bool(args.dry_run), "all_repos": bool(getattr(args, "all_repos", False)),
+            }, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+
     if getattr(args, "all_repos", False):
-        plugin_report = refresh_fn(
-            plugin_root=plugin_root,
-            plugins_dir=plugins_dir,
-            mode=effective_mode,
-            dry_run=bool(args.dry_run),
-        )
         list_fn = getattr(migrations_mod, "list_fleet_repos", None)
         if not callable(list_fn):
             msg = "fleet registry helpers unavailable in scripts/migrations.py"
@@ -229,7 +241,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 "unchanged": unchanged_count, "missing": missing_count, "errors": error_count,
             },
         }
-        has_all_error = error_count > 0 or plugin_report.get("status") == "error"
+        has_all_error = error_count > 0
         if args.json:
             print(json.dumps(payload_all, indent=2))
             return 1 if has_all_error else 0
@@ -270,12 +282,6 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         except OSError:
             cfg_orig_bytes = None
 
-    plugin_report = refresh_fn(
-        plugin_root=plugin_root,
-        plugins_dir=plugins_dir,
-        mode=effective_mode,
-        dry_run=bool(args.dry_run),
-    )
     mig_report = migrations_mod.run_repo_upgrade(
         repo_dir=repo_dir,
         plugin_root=plugin_root,
@@ -320,8 +326,6 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     actions.extend(mig_report.get("actions") or [])
 
     warnings: list[str] = []
-    if plugin_report.get("status") == "error":
-        warnings.append(f"plugin refresh failed: {plugin_report['reason']}")
     if lockfile_error is not None:
         warnings.append(f"lockfile update failed (rolled back config): {lockfile_error}")
     warnings.extend(mig_report.get("warnings") or [])
@@ -350,11 +354,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     if lockfile_error is not None:
         payload["error"] = f"lockfile update failed: {lockfile_error}"
 
-    has_error = (
-        plugin_report.get("status") == "error"
-        or lockfile_error is not None
-        or mig_has_err_fn(mig_report)
-    )
+    has_error = lockfile_error is not None or mig_has_err_fn(mig_report)
 
     if args.json:
         print(json.dumps(payload, indent=2))

@@ -7,12 +7,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fnmatch
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
+
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -286,6 +289,7 @@ def _default_runner(
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(cmd),
+        creationflags=_NO_WINDOW_FLAGS,
         cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,

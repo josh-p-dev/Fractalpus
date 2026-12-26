@@ -25,6 +25,8 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     psutil = None
 
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
 ACTIVE_SUBPROCESS_NAMES: frozenset[str] = frozenset(
     {"pytest", "cargo", "gh", "git", "python", "python3", "node", "npm", "ruff"}
 )
@@ -427,6 +429,7 @@ def _count_active_worktrees(repo_root: Path) -> int:
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+            creationflags=_NO_WINDOW_FLAGS,
             capture_output=True,
             text=True,
             timeout=5,
@@ -654,6 +657,7 @@ class HeartbeatSupervisorDaemon:
     def _default_run_cmd(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             cmd,
+            creationflags=_NO_WINDOW_FLAGS,
             cwd=str(self.repo_root),
             capture_output=True,
             text=True,

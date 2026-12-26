@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from fractalpus import oss_shield
@@ -124,14 +124,14 @@ class FastReflexResult:
 
 def _is_forbidden_path(rel_path: str) -> bool:
     """Classify edit paths and literal shell redirection destinations."""
-    name = PurePosixPath(rel_path.replace("\\", "/")).name.lower()
-    if not name:
-        return False
-    if name in _FORBIDDEN_EXACT_NAMES:
-        return True
-    if name == ".env" or (name.startswith(".env.") and name not in _FORBIDDEN_ENV_TEMPLATES):
-        return True
-    return name.endswith(_FORBIDDEN_SUFFIXES)
+    # Windows ignores trailing dots/spaces and permits named streams.
+    basename = PureWindowsPath(rel_path).name.lower().rstrip(" .")
+    return any(
+        name in _FORBIDDEN_EXACT_NAMES or name == ".env"
+        or (name.startswith(".env.") and name not in _FORBIDDEN_ENV_TEMPLATES)
+        or name.endswith(_FORBIDDEN_SUFFIXES)
+        for name in (basename, basename.partition(":")[0].rstrip(" ."))
+    )
 
 
 def _extract_added_lines(diff_text: str) -> list[tuple[str, int, str]]:
@@ -424,25 +424,35 @@ def run_fast_edit_reflex(
     # Resolve all inputs before reading any of them. Check both ends of an
     # in-repo link so neither an alias nor its target can hide a forbidden name.
     supplied = file_contents or {}
-    targets = {
-        raw: repo_path(root, raw)
-        for raw in dict.fromkeys([*(changed_files or ()), *supplied, *diff_paths(diff_text or "")])
-    }
-    paths = dict.fromkeys(path.relative_to(root).as_posix() for path in targets.values())
-    for raw in targets:
+    labels: dict[str | Path, str] = {}
+    targets: dict[str, Path] = {}
+    for raw in dict.fromkeys([*(changed_files or ()), *supplied, *diff_paths(diff_text or "")]):
+        if pre_tool_use:
+            # External absolute names are scan labels only. Never resolve them
+            # or add them to disk targets, even on a different host OS.
+            candidate = Path(str(raw).replace("\\", "/"))
+            absolute = candidate.is_absolute() or PureWindowsPath(raw).is_absolute()
+            if absolute and not candidate.is_relative_to(root):
+                labels[raw] = str(raw)
+                continue
+        target = repo_path(root, raw)
+        rel = target.relative_to(root).as_posix()
+        labels[raw] = rel
+        targets[rel] = target
+    paths = dict.fromkeys(labels.values())
+    for raw in labels:
         if _is_forbidden_path(str(raw)):
             paths[str(raw)] = None
     contents: dict[str, str] = {}
     for raw, text in supplied.items():
-        rel = targets[raw].relative_to(root).as_posix()
+        rel = labels[raw]
         if rel in contents:
             raise ValueError(f"Conflicting file contents for {rel}")
         contents[rel] = text
 
     disk_targets: list[Path] = []
     if not pre_tool_use:
-        for target in targets.values():
-            rel = target.relative_to(root).as_posix()
+        for rel, target in targets.items():
             if rel not in contents and target.is_file() and not _is_forbidden_path(rel):
                 contents[rel] = target.read_text(encoding="utf-8", errors="replace")
                 disk_targets.append(target)

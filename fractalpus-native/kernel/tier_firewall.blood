@@ -1,0 +1,435 @@
+/// Ghost Hands Tier-A / Tier-B Firewall, Linear Confirmation Tokens, and Untrusted Content Fencing.
+/// Frozen Public API (`plan.md` §3.3).
+namespace fractalpus.kernel;
+
+@derive(Copy, Eq, Show)
+pub enum ActionTier {
+    TierA,
+    TierB,
+    Blocked,
+}
+
+@derive(Eq, Show)
+pub struct TierVerdict {
+    pub tier: ActionTier,
+    pub allowed_tier_a: bool,
+    pub requires_human_confirm: bool,
+    pub rule_id: str,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct TierBRequest {
+    pub action: str,
+    pub target: str,
+    pub surface: str,
+    pub reason: str,
+    pub desktop_tier: str,
+    pub capture_path: str,
+    pub human_approved: bool,
+    pub ttl_ms: u64,
+    pub challenge_type: str,
+}
+
+pub linear struct TierBToken {
+    pub token: str,
+    pub scope_hash: str,
+    pub expires_at_ms: u64,
+    pub request_id: str,
+    pub action: str,
+    pub target: str,
+    pub approved_by: str,
+    pub issued_at_ms: u64,
+}
+
+@derive(Eq, Show)
+pub struct TierARequest {
+    pub op: str,
+    pub surface: str,
+    pub desktop_tier: str,
+    pub target: str,
+    pub params_json: str,
+    pub capture_path: str,
+    pub kill_switch: bool,
+}
+
+@derive(Eq, Show)
+pub struct ActuationOutcome {
+    pub ok: bool,
+    pub op: str,
+    pub response_json: str,
+    pub audit_rule: str,
+}
+
+pub service TierA_Actuate {
+    fn actuate(req: TierARequest) -> ActuationOutcome fails { PolicyDenied, PrivacyViolation, TransportError, ProtocolError };
+}
+
+pub service TierB_Confirm {
+    fn authorize(req: TierBRequest) -> TierBToken fails { HumanDenied, PrivacyViolation };
+}
+
+/// Consumes a linear `TierBToken` exactly once and returns its bearer token string.
+pub fn consume_tier_b_token(move token: TierBToken) -> str {
+    let TierBToken { token: tok, .. } = move token;
+    tok
+}
+
+priv fn fw_contains_str(hay: str, needle: str) -> bool {
+    std.text.find_sub_in(hay, 0, hay.len(), needle) is .Some(_)
+}
+
+priv fn fw_starts_with_str(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    s[0..prefix.len()] == prefix
+}
+
+priv fn fw_has_nul_byte(s: str) -> bool {
+    let b: [u8] = s;
+    let i: u64 = 0;
+    while i < b.len() {
+        if b[i] == 0 { return true }
+        i += 1;
+    }
+    false
+}
+
+priv fn fw_replace_all(s: str, needle: str, replacement: str) -> str {
+    if needle.len() == 0 || s.len() == 0 { return s.clone() }
+    let out: str = "";
+    let pos: u64 = 0;
+    while pos <= s.len() {
+        match std.text.find_sub_in(s, pos, s.len(), needle) {
+            .Some(hit) => {
+                if hit > pos {
+                    out.push(s[pos..hit]);
+                }
+                out.push(replacement);
+                pos = hit + needle.len();
+            }
+            .None => {
+                if pos < s.len() {
+                    out.push(s[pos..s.len()]);
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn fw_normalize_path_lower(path: str) -> str {
+    let lowered: str = std.text.lower(path);
+    fw_replace_all(lowered, "\\", "/")
+}
+
+priv fn fw_is_absolute_normalized_path(norm: str) -> bool {
+    if norm.len() == 0 { return false }
+    let b: [u8] = norm;
+    if b[0] == '/' { return true }
+    if norm.len() >= 3 && std.text.is_ascii_alpha(b[0]) && b[1] == ':' && b[2] == '/' {
+        return true
+    }
+    false
+}
+
+priv fn fw_is_anti_bot_text(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let lo: str = std.text.lower(text);
+    fw_contains_str(lo, "captcha")
+        || fw_contains_str(lo, "turnstile")
+        || fw_contains_str(lo, "recaptcha")
+        || fw_contains_str(lo, "hcaptcha")
+        || fw_contains_str(lo, "mfa")
+        || fw_contains_str(lo, "login")
+        || fw_contains_str(lo, "auth_wall")
+}
+
+priv fn fw_is_forbidden_capture_path(capture_path: str) -> bool {
+    if capture_path.len() == 0 { return false }
+    if fw_has_nul_byte(capture_path) { return true }
+    if fw_starts_with_str(capture_path, "\\\\") || fw_starts_with_str(capture_path, "//") {
+        return true
+    }
+    let norm: str = fw_normalize_path_lower(capture_path);
+    if fw_contains_str(norm, "..") { return true }
+    if fw_contains_str(norm, ".env")
+        || fw_contains_str(norm, ".ssh")
+        || fw_contains_str(norm, "id_rsa")
+        || fw_contains_str(norm, "id_ed25519")
+        || fw_contains_str(norm, ".git")
+    {
+        return true
+    }
+    if !fw_is_absolute_normalized_path(norm) { return true }
+    if fw_contains_str(norm, "/repo/")
+        || fw_starts_with_str(norm, "d:/fractalpus/")
+        || norm == "d:/fractalpus"
+        || fw_starts_with_str(norm, "c:/repo/")
+        || norm == "c:/repo"
+    {
+        return true
+    }
+    false
+}
+
+priv fn fw_is_financial_text(text: str) -> bool {
+    let lo: str = std.text.lower(text);
+    fw_contains_str(lo, "payment")
+        || fw_contains_str(lo, "checkout")
+        || fw_contains_str(lo, "stripe")
+        || fw_contains_str(lo, "paypal")
+        || fw_contains_str(lo, "wire")
+        || fw_contains_str(lo, "transfer")
+        || fw_contains_str(lo, "purchase")
+        || fw_contains_str(lo, "billing")
+        || lo == "pay"
+        || fw_contains_str(lo, "pay_")
+        || fw_contains_str(lo, "_pay")
+}
+
+priv fn fw_is_external_comms_text(text: str) -> bool {
+    let lo: str = std.text.lower(text);
+    fw_contains_str(lo, "send_email")
+        || fw_contains_str(lo, "tweet")
+        || fw_contains_str(lo, "slack_post")
+        || fw_contains_str(lo, "discord_send")
+        || fw_contains_str(lo, "publish_post")
+        || fw_contains_str(lo, "external_post")
+}
+
+priv fn fw_is_destructive_text(text: str) -> bool {
+    let lo: str = std.text.lower(text);
+    fw_contains_str(lo, "delete_prod")
+        || fw_contains_str(lo, "drop_table")
+        || fw_contains_str(lo, "force_push")
+        || fw_contains_str(lo, "wipe")
+        || fw_contains_str(lo, "delete_repo")
+        || fw_contains_str(lo, "destroy")
+}
+
+priv fn fw_is_safe_tier_a_op(op_lower: str) -> bool {
+    op_lower == "ping"
+        || op_lower == "status"
+        || op_lower == "snapshot"
+        || op_lower == "upsert_surface"
+        || op_lower == "router_status"
+        || op_lower == "route_action"
+        || op_lower == "desktop_capabilities"
+        || op_lower == "desktop_create"
+        || op_lower == "desktop_spawn"
+        || op_lower == "desktop_windows"
+        || op_lower == "desktop_capture"
+        || op_lower == "desktop_uia_probe"
+        || op_lower == "input_dispatch"
+        || op_lower == "desktop_close"
+        || op_lower == "tier_contract_info"
+        || op_lower == "tier_a_actuate"
+        || op_lower == "perception_batch_diff"
+        || op_lower == "axtree_delta"
+        || op_lower == "read"
+        || op_lower == "navigate"
+        || op_lower == "perceive"
+        || op_lower == "click"
+        || op_lower == "type"
+        || op_lower == "scroll"
+        || op_lower == "inspect"
+        || op_lower == "hover"
+        || op_lower == "wait"
+}
+
+/// Pure Ghost Hands Tier-A / Tier-B / Blocked policy classifier (`needs {}`).
+pub fn classify_ghost_hands_tier(
+    action: str,
+    target: str,
+    _surface: str,
+    _desktop_tier: str,
+    kill_switch: bool,
+    capture_path: str,
+) -> TierVerdict needs {} {
+    if kill_switch {
+        return TierVerdict {
+            tier: ActionTier.Blocked,
+            allowed_tier_a: false,
+            requires_human_confirm: false,
+            rule_id: "kill_switch_engaged",
+            reason: "Global kill switch is engaged; all actuation is blocked.",
+        }
+    }
+    if fw_is_anti_bot_text(action) || fw_is_anti_bot_text(target) {
+        return TierVerdict {
+            tier: ActionTier.Blocked,
+            allowed_tier_a: false,
+            requires_human_confirm: false,
+            rule_id: "anti_bot_bypass_forbidden",
+            reason: "CAPTCHA, MFA, login, and anti-bot challenge bypasses are strictly forbidden.",
+        }
+    }
+    if fw_is_forbidden_capture_path(capture_path) {
+        return TierVerdict {
+            tier: ActionTier.Blocked,
+            allowed_tier_a: false,
+            requires_human_confirm: false,
+            rule_id: "privacy_violation",
+            reason: "Capture path violates the Hard Privacy Rail.",
+        }
+    }
+    if fw_is_financial_text(action) || fw_is_financial_text(target) {
+        return TierVerdict {
+            tier: ActionTier.TierB,
+            allowed_tier_a: false,
+            requires_human_confirm: true,
+            rule_id: "financial_tier_b",
+            reason: "Financial or payment action requires explicit Tier-B human confirmation.",
+        }
+    }
+    if fw_is_external_comms_text(action) || fw_is_external_comms_text(target) {
+        return TierVerdict {
+            tier: ActionTier.TierB,
+            allowed_tier_a: false,
+            requires_human_confirm: true,
+            rule_id: "external_comms_tier_b",
+            reason: "External post or outbound message requires explicit Tier-B human confirmation.",
+        }
+    }
+    if fw_is_destructive_text(action) || fw_is_destructive_text(target) {
+        return TierVerdict {
+            tier: ActionTier.TierB,
+            allowed_tier_a: false,
+            requires_human_confirm: true,
+            rule_id: "destructive_tier_b",
+            reason: "Destructive production operation requires explicit Tier-B human confirmation.",
+        }
+    }
+    let action_lo: str = std.text.lower(action);
+    if fw_is_safe_tier_a_op(action_lo) {
+        return TierVerdict {
+            tier: ActionTier.TierA,
+            allowed_tier_a: true,
+            requires_human_confirm: false,
+            rule_id: "tier_a_autonomous",
+            reason: "Action is cleared for autonomous Tier-A Ghost Hands execution.",
+        }
+    }
+    TierVerdict {
+        tier: ActionTier.TierB,
+        allowed_tier_a: false,
+        requires_human_confirm: true,
+        rule_id: "unknown_action_tier_b",
+        reason: "Unknown action fails closed to Tier-B human confirmation.",
+    }
+}
+
+/// Pure untrusted web content fencer (`needs {}`).
+/// Neutralizes embedded fence tags and wraps payload with source attribution.
+pub fn fence_untrusted_web_content(payload: str, source_url: str) -> str needs {} {
+    let s1: str = fw_replace_all(payload, "[UNTRUSTED_WEB_CONTENT]", "[REDACTED_UNTRUSTED_OPEN]");
+    let s2: str = fw_replace_all(s1, "[/UNTRUSTED_WEB_CONTENT]", "[REDACTED_UNTRUSTED_CLOSE]");
+    let s3: str = fw_replace_all(s2, "[UNTRUSTED_WEB_CONTENT", "[REDACTED_UNTRUSTED_OPEN");
+    let safe_url: str = fw_replace_all(source_url, "\"", "'");
+    let out: str = "[UNTRUSTED_WEB_CONTENT source=\"";
+    out.push(safe_url);
+    out.push("\"]\n");
+    out.push(s3);
+    out.push("\n[/UNTRUSTED_WEB_CONTENT]");
+    out
+}
+
+/// Autonomous Tier-A workflow. Intentionally omits `TierB_Confirm` from `needs`.
+pub fn run_tier_a_workflow(req: TierARequest) -> ActuationOutcome
+    needs { TierA_Actuate, PolicyAudit }
+    fails { PolicyDenied, PrivacyViolation, TransportError, ProtocolError }
+{
+    let verdict: TierVerdict = classify_ghost_hands_tier(
+        req.op,
+        req.target,
+        req.surface,
+        req.desktop_tier,
+        req.kill_switch,
+        req.capture_path,
+    );
+    PolicyAudit.record_decision(
+        verdict.rule_id,
+        req.op,
+        verdict.allowed_tier_a,
+        verdict.reason,
+    );
+    if verdict.rule_id == "privacy_violation" {
+        fail PrivacyViolation {
+            path: req.capture_path.clone(),
+            reason: verdict.reason.clone(),
+        }
+    }
+    if !verdict.allowed_tier_a {
+        fail PolicyDenied {
+            rule_id: verdict.rule_id.clone(),
+            reason: verdict.reason.clone(),
+        }
+    }
+    TierA_Actuate.actuate(req)?
+}
+
+/// Tier-B gated workflow requiring explicit linear `TierBToken` authorization and consumption.
+pub fn run_tier_b_gated_workflow(tier_b_req: TierBRequest, act_req: TierARequest) -> ActuationOutcome
+    needs { TierA_Actuate, TierB_Confirm, PolicyAudit }
+    fails { HumanDenied, PolicyDenied, PrivacyViolation, TransportError, ProtocolError }
+{
+    let tok: TierBToken = TierB_Confirm.authorize(tier_b_req)?;
+    let consumed_token: str = consume_tier_b_token(move tok);
+    let audit_reason: str = "Tier-B linear token consumed: ";
+    audit_reason.push(consumed_token);
+    PolicyAudit.record_decision(
+        "tier_b_authorized",
+        act_req.op,
+        true,
+        audit_reason,
+    );
+    TierA_Actuate.actuate(act_req)?
+}
+
+/// Default fail-closed `TierB_Confirm` layer that denies all Tier-B requests.
+pub layer TierB_Confirm.DenyAll: TierB_Confirm {
+    fn authorize(req: TierBRequest) -> TierBToken fails { HumanDenied, PrivacyViolation } {
+        fail HumanDenied {
+            action: req.action.clone(),
+            reason: "TierB_Confirm.DenyAll rejects all Tier-B authorization requests.",
+        }
+    }
+}
+
+/// Checked `TierB_Confirm` layer that enforces human approval, anti-bot rails, and privacy rails.
+pub layer TierB_Confirm.ApproveChecked: TierB_Confirm {
+    fn authorize(req: TierBRequest) -> TierBToken fails { HumanDenied, PrivacyViolation } {
+        if fw_is_forbidden_capture_path(req.capture_path) {
+            fail PrivacyViolation {
+                path: req.capture_path.clone(),
+                reason: "Capture path violates the Hard Privacy Rail.",
+            }
+        }
+        if !req.human_approved {
+            fail HumanDenied {
+                action: req.action.clone(),
+                reason: "Tier-B request was not explicitly approved by a human.",
+            }
+        }
+        if fw_is_anti_bot_text(req.action)
+            || fw_is_anti_bot_text(req.target)
+            || fw_is_anti_bot_text(req.challenge_type)
+        {
+            fail HumanDenied {
+                action: req.action.clone(),
+                reason: "CAPTCHA, MFA, login, and anti-bot challenge bypasses cannot be approved.",
+            }
+        }
+        TierBToken {
+            token: "tb1_approved_checked",
+            scope_hash: "sha256:checked",
+            expires_at_ms: req.ttl_ms,
+            request_id: "req_checked",
+            action: req.action.clone(),
+            target: req.target.clone(),
+            approved_by: "human_verified",
+            issued_at_ms: 0,
+        }
+    }
+}

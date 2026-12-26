@@ -1,0 +1,6 @@
+Package {
+    name: "fractalpus_kernel"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Clock, .Fs]
+}

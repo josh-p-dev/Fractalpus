@@ -49,16 +49,70 @@ def _is_card_inactive(data: dict[str, Any]) -> bool:
 
 
 def _is_standing_by_or_cos(card: dict[str, Any]) -> bool:
-    """Return True if a shift card is a standing-by coordinator or chief_of_staff."""
+    """Return True if a shift card is a standing-by/waiting coordinator or chief_of_staff."""
     role = str(card.get("role") or "").strip().lower()
     if role in {"chief_of_staff", "cos"}:
         return True
     if bool(card.get("standing_by")):
         return True
     status = str(card.get("status") or "").strip().lower()
-    if status in {"standing_by", "standby"}:
+    if status in {
+        "waiting_for_children",
+        "waiting_on_active_child",
+        "standing_by",
+        "standby",
+    }:
         return True
     return False
+
+
+def resolve_default_shifts_dir(repo_dir: Path | str) -> Path:
+    """Resolve default shifts_dir from Fractalpus config, falling back to repo/sibling heuristics.
+
+    Precedence:
+    1. ``paths.shifts_dir`` from ``load_config(repo_dir)`` (if non-empty).
+    2. ``<paths.ops_runtime_dir>/shifts`` from ``load_config(repo_dir)`` (if non-empty).
+    3. Populated ``<repo_dir>/.ops/shifts`` (directory exists and contains ``*.json``).
+    4. Sibling ``<repo_dir.parent>/<repo_dir.name>-ops/shifts`` (if directory exists).
+    5. ``<repo_dir>/.ops/shifts``.
+    """
+    repo_path = Path(repo_dir).expanduser().resolve()
+    cfg: dict[str, Any] = {}
+    try:
+        from fractalpus.config_loader import load_config as _load_config
+
+        loaded = _load_config(repo_path)
+        if isinstance(loaded, dict):
+            cfg = loaded
+    except Exception:
+        try:
+            from scripts.config_loader import load_config as _load_config
+
+            loaded = _load_config(repo_path)
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except Exception:
+            cfg = {}
+
+    paths_cfg = cfg.get("paths")
+    if isinstance(paths_cfg, dict):
+        raw_shifts = paths_cfg.get("shifts_dir")
+        if isinstance(raw_shifts, str) and raw_shifts.strip():
+            p = Path(raw_shifts.strip()).expanduser()
+            return p if p.is_absolute() else (repo_path / p).resolve()
+        raw_ops = paths_cfg.get("ops_runtime_dir")
+        if isinstance(raw_ops, str) and raw_ops.strip():
+            p = Path(raw_ops.strip()).expanduser()
+            base = p if p.is_absolute() else (repo_path / p).resolve()
+            return base / "shifts"
+
+    repo_shifts = repo_path / ".ops" / "shifts"
+    if repo_shifts.is_dir() and any(repo_shifts.glob("*.json")):
+        return repo_shifts
+    ext_shifts = repo_path.parent / f"{repo_path.name}-ops" / "shifts"
+    if ext_shifts.is_dir():
+        return ext_shifts
+    return repo_shifts
 IDLE_STATE_VALUES: frozenset[str] = frozenset({"IDLE", "RUN_STATE_IDLE"})
 CANCELLATION_MARKERS: tuple[tuple[str, str], ...] = (
     ("PLANNER_RESPONSE: CANCELED", "planner_response_canceled"),
@@ -431,7 +485,7 @@ class HeartbeatSupervisorDaemon:
     """Autonomic 120s-nudge / 240s-rescue+archive supervisor for active shift lanes."""
 
     repo_root: Path = field(default_factory=lambda: Path.cwd().resolve())
-    shifts_dir: Path = field(default_factory=lambda: Path("D:/Fractalpus-ops/shifts"))
+    shifts_dir: Path | str | None = None
     brain_dir: Path = field(
         default_factory=lambda: Path.home() / ".gemini" / "antigravity" / "brain"
     )
@@ -450,9 +504,12 @@ class HeartbeatSupervisorDaemon:
     clock: Callable[[], float] = _now_ts
 
     def __post_init__(self) -> None:
-        self.repo_root = Path(self.repo_root).resolve()
-        self.shifts_dir = Path(self.shifts_dir)
-        self.brain_dir = Path(self.brain_dir)
+        self.repo_root = Path(self.repo_root).expanduser().resolve()
+        if self.shifts_dir is None:
+            self.shifts_dir = resolve_default_shifts_dir(self.repo_root)
+        else:
+            self.shifts_dir = Path(self.shifts_dir).expanduser()
+        self.brain_dir = Path(self.brain_dir).expanduser()
         if self.state_path is None:
             self.state_path = self.repo_root / ".ops" / "autopilot" / "heartbeat_state.json"
         else:
@@ -557,6 +614,90 @@ class HeartbeatSupervisorDaemon:
         record = {"ts": _utc_iso(self.clock()), **event}
         _append_jsonl(self.events_path, record)  # type: ignore[arg-type]
 
+    def _resolve_manifest_path(self, raw_path: str | Path, card: dict[str, Any]) -> Path | None:
+        p = Path(str(raw_path)).expanduser()
+        if p.is_absolute():
+            return p if p.is_file() else None
+        card_path_raw = card.get("_card_path")
+        candidates: list[Path] = []
+        if card_path_raw:
+            candidates.append((Path(str(card_path_raw)).parent / p).resolve())
+        candidates.append((self.repo_root / p).resolve())
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return None
+
+    def _normalize_manifest_entries(self, raw: Any) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        if isinstance(raw, list):
+            items = raw
+        elif isinstance(raw, dict):
+            extracted: list[Any] | None = None
+            for key in ("children", "child_cids", "launched_children", "lanes", "entries"):
+                val = raw.get(key)
+                if isinstance(val, list):
+                    extracted = val
+                    break
+            if extracted is not None:
+                items = extracted
+            else:
+                items = []
+                for k, v in raw.items():
+                    if isinstance(v, dict):
+                        entry = dict(v)
+                        entry.setdefault("cid", str(k))
+                        items.append(entry)
+        else:
+            return entries
+
+        for item in items:
+            if isinstance(item, str):
+                cid = item.strip()
+                if cid:
+                    entries.append({"cid": cid})
+            elif isinstance(item, dict):
+                cid = str(item.get("cid") or item.get("conversation_id") or "").strip()
+                if cid:
+                    entry = dict(item)
+                    entry["cid"] = cid
+                    entries.append(entry)
+        return entries
+
+    def _extract_manifest_children(self, card: dict[str, Any]) -> list[dict[str, Any]]:
+        """Extract child entries from manifest files and inline child fields (fail-open)."""
+        entries: list[dict[str, Any]] = []
+        for key in ("child_manifest", "child_manifest_path", "manifest_path"):
+            raw = card.get(key)
+            if isinstance(raw, (str, Path)) and str(raw).strip():
+                resolved = self._resolve_manifest_path(raw, card)
+                if resolved is not None:
+                    data = _read_json(resolved, None)
+                    if data is not None:
+                        entries.extend(self._normalize_manifest_entries(data))
+            elif isinstance(raw, (list, dict)):
+                entries.extend(self._normalize_manifest_entries(raw))
+
+        for key in ("children", "child_cids", "launched_children"):
+            raw = card.get(key)
+            if raw is not None:
+                entries.extend(self._normalize_manifest_entries(raw))
+        return entries
+
+    def _is_entry_completed_or_inactive(self, entry: dict[str, Any]) -> bool:
+        if _is_card_inactive(entry):
+            return True
+        ds = entry.get("done_sentinel")
+        if ds and Path(str(ds)).is_file():
+            return True
+        od = entry.get("output_dir")
+        if od and (Path(str(od)) / "DONE.json").is_file():
+            return True
+        wt = entry.get("worktree") or entry.get("worktree_path")
+        if wt and (Path(str(wt)) / "DONE.json").is_file():
+            return True
+        return False
+
     def _record_merkle(self, payload: dict[str, Any]) -> None:
         """Lazy, fail-open Merkle provenance recording for supervisor actions."""
         try:
@@ -599,7 +740,9 @@ class HeartbeatSupervisorDaemon:
                 card.get("parent_cid") or card.get("parent_conversation_id") or ""
             ).strip()
             if parent_cid and parent_cid != cid:
-                children_by_parent.setdefault(parent_cid, []).append(cid)
+                children_by_parent.setdefault(parent_cid, [])
+                if cid not in children_by_parent[parent_cid]:
+                    children_by_parent[parent_cid].append(cid)
             worktree = card.get("worktree") or card.get("worktree_path")
             transcript_path = self._resolve_transcript_path(cid, card)
             age, source_path = self._transcript_silence_age(cid, Path(card["_card_path"]), card)
@@ -611,6 +754,66 @@ class HeartbeatSupervisorDaemon:
                 "source_path": source_path,
                 "signal": signal,
             }
+
+        # Wire child_manifest and inline children edges, synthesizing active child_meta as needed.
+        manifest_queue: list[dict[str, Any]] = list(cards)
+        processed_manifest_cids: set[str] = set()
+        while manifest_queue:
+            parent_card = manifest_queue.pop(0)
+            p_cid = str(parent_card.get("cid") or "").strip()
+            if not p_cid or p_cid in processed_manifest_cids:
+                continue
+            processed_manifest_cids.add(p_cid)
+            for child_entry in self._extract_manifest_children(parent_card):
+                c_cid = child_entry["cid"]
+                if not c_cid or c_cid == p_cid:
+                    continue
+                children_by_parent.setdefault(p_cid, [])
+                if c_cid not in children_by_parent[p_cid]:
+                    children_by_parent[p_cid].append(c_cid)
+                if c_cid in card_meta:
+                    continue
+                if self._is_entry_completed_or_inactive(child_entry):
+                    continue
+                # Try to load referenced shift card if present.
+                loaded_child: dict[str, Any] = {}
+                child_card_path: Path | None = None
+                raw_cp = child_entry.get("card_path") or child_entry.get("shift_card")
+                if raw_cp:
+                    resolved_cp = self._resolve_manifest_path(raw_cp, parent_card)
+                    if resolved_cp is not None:
+                        child_card_path = resolved_cp
+                        data = _read_json(resolved_cp, None)
+                        if isinstance(data, dict):
+                            loaded_child = data
+                elif (self.shifts_dir / f"{c_cid}.json").is_file():
+                    child_card_path = self.shifts_dir / f"{c_cid}.json"
+                    data = _read_json(child_card_path, None)
+                    if isinstance(data, dict):
+                        loaded_child = data
+
+                merged_child = {**loaded_child, **child_entry, "cid": c_cid}
+                if child_card_path is not None:
+                    merged_child["_card_path"] = str(child_card_path)
+                if self._is_entry_completed_or_inactive(merged_child):
+                    continue
+
+                c_worktree = merged_child.get("worktree") or merged_child.get("worktree_path")
+                c_transcript = self._resolve_transcript_path(c_cid, merged_child)
+                c_age, c_source = self._transcript_silence_age(
+                    c_cid,
+                    child_card_path if child_card_path is not None else Path(""),
+                    merged_child,
+                )
+                c_signal = _inspect_lane_transcript(merged_child, c_transcript)
+                card_meta[c_cid] = {
+                    "card": merged_child,
+                    "worktree": c_worktree,
+                    "age": c_age,
+                    "source_path": c_source,
+                    "signal": c_signal,
+                }
+                manifest_queue.append(merged_child)
 
         def _is_descendant_live(target_cid: str) -> bool:
             meta = card_meta.get(target_cid)

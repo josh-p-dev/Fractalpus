@@ -115,6 +115,40 @@ has_active_background_task = _bus_io_has_active_background_task or _fallback_has
 INACTIVE_ENTRY_STATUSES: frozenset[str] = frozenset({"completed", "retired", "closed", "failed"})
 
 
+WAITING_PARENT_STATUSES: frozenset[str] = frozenset({
+    "waiting_for_children",
+    "waiting_on_active_child",
+    "standing_by",
+    "standby",
+})
+
+
+STANDBY_PARENT_ROLES: frozenset[str] = frozenset({
+    "chief_of_staff",
+    "cos",
+})
+
+
+def _import_config_loader() -> Any:
+    """Import `fractalpus.config_loader`, falling back to top-level `config_loader`."""
+    try:
+        from fractalpus import config_loader  # type: ignore
+
+        return config_loader
+    except ImportError:
+        import config_loader  # type: ignore
+
+        return config_loader
+
+
+def _resolve_path_against(raw_path: str, base_dir: pathlib.Path | None) -> pathlib.Path:
+    """Resolve `raw_path`, anchoring relative paths to `base_dir` when provided."""
+    p = pathlib.Path(raw_path)
+    if not p.is_absolute() and base_dir is not None:
+        p = base_dir / p
+    return p.resolve()
+
+
 TERMINAL_SHIFT_STATUSES: frozenset[str] = (
     INACTIVE_ENTRY_STATUSES | frozenset({"done"}) | _BUS_IO_TERMINAL_SHIFT_STATUSES
 )
@@ -828,6 +862,31 @@ def is_retired_entry(entry: dict[str, Any] | None, card: dict[str, Any] | None =
         if isinstance(src.get("annotations"), dict):
             ann_title = str(src["annotations"].get("title") or "").strip()
             if "[SHIFT-ENDED]" in ann_title.upper():
+                return True
+    return False
+
+
+def is_waiting_parent_entry(entry: dict[str, Any] | None, card: dict[str, Any] | None = None) -> bool:
+    """Return True if a non-retired entry/card is an intentional waiting or standing-by parent."""
+    if is_retired_entry(entry, card):
+        return False
+    for src in (entry, card):
+        if not isinstance(src, dict):
+            continue
+        status = str(src.get("status") or "").strip().lower()
+        if status in TERMINAL_SHIFT_STATUSES:
+            return False
+    for src in (entry, card):
+        if not isinstance(src, dict):
+            continue
+        status = str(src.get("status") or "").strip().lower()
+        if status in WAITING_PARENT_STATUSES:
+            return True
+        if bool(src.get("standing_by")):
+            return True
+        for role_key in ("role", "pcp_role", "composable_role"):
+            role_val = str(src.get(role_key) or "").strip().lower()
+            if role_val in STANDBY_PARENT_ROLES:
                 return True
     return False
 

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sys
+import time
 import urllib.error
 from pathlib import Path
 from typing import Any, Callable
@@ -111,13 +112,28 @@ def _maybe_auto_install_native_binary(
         installer = NativeBinaryInstaller()
         try:
             existing_path, vr = installer.resolve_verified_binary("native", version=version)
-        except Exception:
+        except Exception as exc:
+            if _is_checksum_mismatch(str(exc), exc=exc):
+                return {
+                    "native_binaries_refresh": "blocked_checksum_mismatch",
+                    "native_binaries_tag": target_tag,
+                    "native_binaries_warning": str(exc),
+                }
             existing_path, vr = None, None
         if existing_path is not None and vr is not None and getattr(vr, "verified", False):
             return {
                 "native_binaries_refresh": "already_installed",
                 "native_binaries_tag": target_tag,
                 "native_binaries_path": str(existing_path),
+            }
+        if vr is not None and (
+            getattr(vr, "tampered", False)
+            or _is_checksum_mismatch(str(getattr(vr, "reason", "") or ""))
+        ):
+            return {
+                "native_binaries_refresh": "blocked_checksum_mismatch",
+                "native_binaries_tag": target_tag,
+                "native_binaries_warning": str(getattr(vr, "reason", "") or "checksum mismatch"),
             }
 
         if not allow_network:
@@ -256,6 +272,8 @@ def _seed_repos_for_upgrade(
 
 def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
     """Run ``fractalpus init`` and seed Default-ON SmartScripts unless disabled."""
+    day0_deadline = time.monotonic() + _DAY0_BUDGET_SECONDS
+    setattr(args, "_day0_deadline", day0_deadline)
     base_init = _cli_attr("cmd_init", init_cell.cmd_init)
     rc = int(base_init(args))
     if rc == 0:
@@ -315,7 +333,8 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
         try:
             from fractalpus.octopus_bootstrap import awaken_repo_day0
 
-            day0_result = awaken_repo_day0(repo_dir, budget_seconds=_DAY0_BUDGET_SECONDS)
+            remaining_budget = max(0.25, day0_deadline - time.monotonic())
+            day0_result = awaken_repo_day0(repo_dir, budget_seconds=remaining_budget)
         except Exception as exc:
             print(f"[WARN] Day-0 awakening skipped: {exc}", file=sys.stderr)
         else:

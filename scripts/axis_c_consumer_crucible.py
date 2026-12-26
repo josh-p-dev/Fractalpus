@@ -1580,6 +1580,70 @@ def run_axis_c_crucible(
             }
             if rc_ss != 0:
                 g4_errors.append(f"smartscript_run_failed:{runnable_skill}:rc={rc_ss}")
+            else:
+                # Built-in unmeasured seed scripts honestly report tokens_saved_est=0.
+                # Also verify a real measured-baseline consumer SmartScript end-to-end
+                # using the measured CLI output token baseline from this live run.
+                measured_tokens = max(1, len((out_ss or "").encode("utf-8")) // 4)
+                measured_skill_id = "consumer-measured-check"
+                seed_code = (
+                    "import hashlib, json, sys\n"
+                    "from pathlib import Path\n"
+                    "from fractalpus.smartscripts.compiler import SmartScriptManifest, SmartScriptStep\n"
+                    "sdir = Path(sys.argv[1]) / sys.argv[2]\n"
+                    "sdir.mkdir(parents=True, exist_ok=True)\n"
+                    "src = 'def run(inputs):\\n    return {\"ok\": True}\\n'\n"
+                    "(sdir / 'v1_script.py').write_text(src, encoding='utf-8', newline='\\n')\n"
+                    "m = SmartScriptManifest(\n"
+                    "    skill_id=sys.argv[2],\n"
+                    "    workflow_name='Consumer Measured Check',\n"
+                    "    version=1,\n"
+                    "    steps=[SmartScriptStep(step_index=0, step_kind='shell', modality='cli', "
+                    "action='verify_app', params={'argv': [sys.executable, '-B', '-c', "
+                    "'from src.app import add, subtract; assert add(2,3)==5 and subtract(5,2)==3; print(\"consumer_ok\")']}, "
+                    "avg_tokens_used=int(sys.argv[3]))],\n"
+                    "    provenance='live_execution',\n"
+                    "    enabled=True,\n"
+                    "    script_filename='v1_script.py',\n"
+                    "    script_sha256=hashlib.sha256(src.encode('utf-8')).hexdigest(),\n"
+                    ")\n"
+                    "m.manifest_sha256 = m.compute_sha256()\n"
+                    "m.save(sdir / 'v1.manifest.json')\n"
+                    "(sdir / 'active.json').write_text(json.dumps({'skill_id': sys.argv[2], 'active_version': 1, "
+                    "'versions': [1], 'health_state': 'healthy', 'consecutive_failures': 0}), encoding='utf-8')\n"
+                )
+                rc_mk, out_mk, err_mk = _run_subprocess(
+                    [str(venv_python), "-B", "-c", seed_code, str(ss_dir), measured_skill_id, str(measured_tokens)],
+                    cwd=consumer_repo,
+                    env=run_env,
+                    timeout_s=timeout_s,
+                )
+                if rc_mk != 0:
+                    g4_errors.append(f"measured_skill_seed_failed:rc={rc_mk}:{_excerpt(err_mk or out_mk)}")
+                else:
+                    rc_ms, out_ms, err_ms = _run_subprocess(
+                        [
+                            str(venv_fp),
+                            "smartscripts",
+                            "run",
+                            measured_skill_id,
+                            "--store-dir",
+                            str(ss_dir),
+                            "--sandbox",
+                            str(consumer_repo),
+                            "--json",
+                        ],
+                        cwd=consumer_repo,
+                        env=run_env,
+                        timeout_s=timeout_s,
+                    )
+                    ss_task["measured_skill"] = {
+                        "skill_id": measured_skill_id,
+                        "measured_baseline_tokens": measured_tokens,
+                        "returncode": rc_ms,
+                    }
+                    if rc_ms != 0:
+                        g4_errors.append(f"measured_skill_run_failed:rc={rc_ms}:{_excerpt(err_ms or out_ms)}")
 
         # Task 3: consolidation pass + honest native Blood binary probe
         rc_sleep, out_sleep, err_sleep = _run_subprocess(

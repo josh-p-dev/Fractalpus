@@ -1060,10 +1060,16 @@ class SmartScriptRuntime:
         self.receipt_log_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_append_jsonl(self.receipt_log_path, receipt.to_dict())
         if is_live_effective:
+            executed_steps = sum(
+                1 for entry in receipt.step_outputs
+                if isinstance(entry, dict) and not entry.get("skipped")
+            )
             detail: dict[str, Any] = {
                 "receipt_id": receipt.receipt_id,
                 "execution_mode": receipt.execution_mode,
                 "version": receipt.version,
+                "effective": 1,
+                "executed_steps": executed_steps,
                 "tokens_saved_est": receipt.tokens_saved_est,
             }
             kwargs: dict[str, Any] = {
@@ -1432,6 +1438,10 @@ class SmartScriptRuntime:
                 provenance=effective_provenance,
             )
             return event["event_id"]
+
+        # Normalize typed dry_run=True input before any ledger invocation accounting.
+        if not dry_run and isinstance(inputs, dict) and inputs.get("dry_run") is True:
+            dry_run = True
 
         # Ordinary skills count preflight attempts. JIT requires a live step.
         is_jit = skill_id.lower().startswith("jit-")

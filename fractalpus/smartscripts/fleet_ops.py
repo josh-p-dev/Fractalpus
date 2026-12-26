@@ -1074,17 +1074,29 @@ def _has_python_tests(root: Path) -> bool:
 
 
 def _resolve_external_pytest_bin(root: Path) -> str | None:
-    """Locate a ``pytest`` executable in the consumer repo's virtualenv or on ``PATH``."""
+    """Locate a platform-native ``pytest`` executable in the consumer repo's virtualenv or on ``PATH``."""
+    abs_root = root.resolve()
+    rel_candidates = (
+        (
+            Path("Scripts") / "pytest.exe",
+            Path("Scripts") / "pytest.cmd",
+            Path("Scripts") / "pytest.bat",
+        )
+        if os.name == "nt"
+        else (Path("bin") / "pytest",)
+    )
     for venv_name in (".venv", "venv"):
-        for rel in (
-            Path(venv_name) / "Scripts" / "pytest.exe",
-            Path(venv_name) / "Scripts" / "pytest",
-            Path(venv_name) / "bin" / "pytest",
-        ):
-            cand = root / rel
-            if cand.is_file():
+        for rel in rel_candidates:
+            cand = (abs_root / venv_name / rel).resolve()
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
                 return str(cand)
-    return shutil.which("pytest")
+    found = shutil.which("pytest")
+    if not found:
+        return None
+    resolved = Path(found).resolve()
+    if resolved.is_file() and (os.name == "nt" or os.access(resolved, os.X_OK)):
+        return str(resolved)
+    return None
 
 
 def _build_pytest_command(
@@ -1092,8 +1104,8 @@ def _build_pytest_command(
     resolved_targets: list[str],
     *,
     has_xdist_fn: Callable[[], bool],
-) -> list[str] | None:
-    """Build a portable pytest invocation that works even when Fractalpus runs in an isolated venv."""
+) -> list[str]:
+    """Build a portable pytest invocation that fails closed when no runner is available."""
     if importlib.util.find_spec("pytest") is not None:
         if resolved_targets and has_xdist_fn() and len(resolved_targets) > 1:
             return [
@@ -1131,18 +1143,19 @@ def _build_pytest_command(
             *resolved_targets,
         ]
 
-    if resolved_targets:
-        return [
-            sys.executable,
-            "-B",
-            "-m",
-            "pytest",
-            "-p",
-            "no:cacheprovider",
-            "-q",
-            *resolved_targets,
-        ]
-    return None
+    # Fail closed: when Python tests exist but no pytest runner is installed,
+    # invoke sys.executable -m pytest so verification fails honestly instead of
+    # silently skipping tests and reporting all_passed=True.
+    return [
+        sys.executable,
+        "-B",
+        "-m",
+        "pytest",
+        "-p",
+        "no:cacheprovider",
+        "-q",
+        *resolved_targets,
+    ]
 
 
 def _detect_consumer_test_checks(
@@ -1161,8 +1174,7 @@ def _detect_consumer_test_checks(
             resolved_targets,
             has_xdist_fn=has_xdist_fn,
         )
-        if pytest_cmd is not None:
-            test_checks.append(("pytest", pytest_cmd))
+        test_checks.append(("pytest", pytest_cmd))
 
     pkg_json = root / "package.json"
     if pkg_json.is_file():
@@ -1303,10 +1315,13 @@ def _fleet_pre_pr_checks(
     def _execute_check(name: str, cmd: list[str]) -> tuple[str, list[str], int, str, str, float]:
         t0 = time.monotonic()
         if name == "pytest" and cmd and cmd[0] != sys.executable:
-            existing_pp = os.environ.get("PYTHONPATH", "")
-            parts = [str(root)] + ([existing_pp] if existing_pp else [])
-            check_env = {**os.environ, "PYTHONPATH": os.pathsep.join(parts)}
-            rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=120.0, env=check_env)
+            abs_root = root.resolve()
+            check_env = {
+                **os.environ,
+                "PYTHONPATH": str(abs_root),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            rc, out, err_txt = _run_cmd(cmd, cwd=abs_root, timeout_s=120.0, env=check_env)
         else:
             rc, out, err_txt = _run_cmd(cmd, cwd=root, timeout_s=120.0)
         elapsed = round(time.monotonic() - t0, 3)
@@ -1796,7 +1811,6 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                         "base_ref": "{{base_ref}}",
                         "dry_run": "{{dry_run}}",
                     },
-                    avg_tokens_used=250,
                 ),
             ),
             postconditions=(
@@ -2122,8 +2136,9 @@ def run_fleet_script(
                     f"repo_root {effective_inputs['repo_root']!r} conflicts with sandbox {str(resolved_sandbox)!r}"
                 )
         effective_inputs["repo_root"] = str(resolved_sandbox)
-    if "dry_run" not in effective_inputs or dry_run:
-        effective_inputs["dry_run"] = bool(dry_run)
+    effective_dry_run = bool(dry_run) or (effective_inputs.get("dry_run") is True)
+    if effective_dry_run or "dry_run" not in effective_inputs:
+        effective_inputs["dry_run"] = effective_dry_run
 
     healer = (
         SelfHealingEngine(
@@ -2143,5 +2158,5 @@ def run_fleet_script(
         effective_inputs,
         version=version,
         auto_heal=auto_heal,
-        dry_run=bool(effective_inputs.get("dry_run", dry_run)),
+        dry_run=effective_dry_run,
     )

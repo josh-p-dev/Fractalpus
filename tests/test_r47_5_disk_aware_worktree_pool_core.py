@@ -8,7 +8,6 @@ import ctypes
 import json
 from pathlib import Path
 import subprocess
-import sys
 import types
 from typing import Any
 
@@ -106,6 +105,29 @@ def _read_ledger_entries(repo_dir: Path) -> list[dict[str, Any]]:
 
 
 class TestVolumeDiscoveryAndSpillover:
+    @pytest.mark.parametrize("bad_root", ["C:pool", "c:", r"D:..\pool"])
+    def test_drive_relative_pool_rejected_even_without_volume_discovery(self, bad_root: str) -> None:
+        with pytest.raises(ValueError, match="drive-relative"):
+            select_best_volume("D:/repo", volumes=[], env={POOL_ROOT_OVERRIDE_ENV: bad_root})
+        with pytest.raises(ValueError, match="drive-relative"):
+            select_best_volume("D:/repo", volumes=[], env={}, default_pool_root=bad_root)
+        with pytest.raises(ValueError, match="drive-relative"):
+            build_pool_paths("D:/repo", selected_base=bad_root, env={})
+
+    @pytest.mark.parametrize("key", ["CARGO_TARGET_DIR", "BLOOD_CACHE_DIR"])
+    def test_drive_relative_cache_override_rejected(self, key: str) -> None:
+        with pytest.raises(ValueError, match="drive-relative"):
+            build_pool_paths("D:/repo", selected_base="C:/pool", env={key: "C:cache"})
+
+    def test_drive_relative_discovery_root_rejected_before_probe(self) -> None:
+        with pytest.raises(ValueError, match="drive-relative"):
+            discover_local_volumes(platform_name="unknown", extra_roots=["C:pool"])
+
+    def test_drive_relative_writable_base_rejected_on_healthy_volume(self) -> None:
+        volume = _make_volume("C:/", free_gb=100, writable_base="C:pool")
+        with pytest.raises(ValueError, match="drive-relative"):
+            select_best_volume("C:/repo", volumes=[volume], env={}, platform_name="win32")
+
     def test_windows_low_primary_spills_to_secondary(self) -> None:
         vols = [
             _make_volume("D:\\", free_gb=12.8, total_gb=256.0, device_id="win-d"),
@@ -476,87 +498,49 @@ class TestRealGitWorktreePoolLifecycle:
         assert res["removed_worktrees"] == []
         assert len(res["skipped_worktrees"]) >= 1
 
-    def test_conditional_blood_cache_prune_invoked_only_when_used_or_db_exists(
+    def test_worker_db_cleanup_requires_successful_removal_and_preserves_peers(
         self, tmp_path: Path
     ) -> None:
         from fractalpus.bus import worktree_pool
 
         repo = _init_temp_repo(tmp_path / "blood-repo")
-        ops_dir = repo / ".ops"
-        blood_cache = tmp_path / "blood-cache"
-        unused_db = blood_cache / "workers" / "slot-unused" / "blood.db"
-        used_db = blood_cache / "workers" / "slot-used" / "blood.db"
-        unused_wt = tmp_path / "wt-unused"
-        used_wt = tmp_path / "wt-used"
-        _git(repo, "worktree", "add", "-b", "feat/unused", str(unused_wt), "HEAD")
-        _git(repo, "worktree", "add", "-b", "feat/used", str(used_wt), "HEAD")
-
-        # Case A: Blood unused and no blood.db on disk -> blood cache prune NOT called
-        worktree_pool.register_pool_worktree(
-            repo,
-            slot="slot-unused",
-            conversation_id="cid-unused",
-            worktree_path=unused_wt,
-            branch="feat/unused",
-            blood_cache_dir=str(blood_cache),
-            blood_db_path=str(unused_db),
-            blood_used=False,
-            ops_dir=ops_dir,
-        )
-        calls_unused: list[list[str]] = []
-
-        def _runner_unused(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
-            calls_unused.append(list(cmd))
-            if "worktree" in cmd and "remove" in cmd:
-                cp = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                return (cp.returncode, cp.stdout, cp.stderr)
-            if "worktree" in cmd and "prune" in cmd:
-                cp = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                return (cp.returncode, cp.stdout, cp.stderr)
-            return (0, "", "")
-
-        res_unused = worktree_pool.cleanup_retired_lanes(
-            repo,
-            retired_cids=["cid-unused"],
-            ops_dir=ops_dir,
-            run_cmd=_runner_unused,
-        )
-        assert res_unused["blood_cache_pruned"] is False
-        assert "unused" in res_unused["blood_prune_reason"].lower()
-        assert not any("blood" in c[0].lower() and "cache" in c and "prune" in c for c in calls_unused)
-
-        # Case B: blood.db exists on disk (and blood_used=True) -> db removed & blood cache prune called
-        used_db.parent.mkdir(parents=True, exist_ok=True)
-        used_db.write_bytes(b"sqlite-placeholder")
-        worktree_pool.register_pool_worktree(
+        pool_base = tmp_path / "pool"
+        pool_base.mkdir()
+        prov = worktree_pool.provision_ephemeral_worktree(
             repo,
             slot="slot-used",
-            conversation_id="cid-used",
-            worktree_path=used_wt,
             branch="feat/used",
-            blood_cache_dir=str(blood_cache),
-            blood_db_path=str(used_db),
-            blood_used=True,
-            ops_dir=ops_dir,
+            conversation_id="cid-used",
+            env={POOL_ROOT_OVERRIDE_ENV: str(pool_base)},
         )
-        calls_used: list[list[str]] = []
+        wt = Path(prov["worktree_path"])
+        db = Path(prov["plan"]["blood_db_path"])
+        peer_db = db.parent.parent / "cid-peer" / "blood.db"
+        for path in (db, peer_db):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"preserve")
+        _git(repo, "worktree", "lock", str(wt))
 
-        def _runner_used(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
-            calls_used.append(list(cmd))
-            if "worktree" in cmd and ("remove" in cmd or "prune" in cmd):
-                cp = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                return (cp.returncode, cp.stdout, cp.stderr)
-            return (0, "pruned", "")
+        def run_git_only(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            assert cmd[0] == "git" and "prune" not in cmd
+            return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
-        res_used = worktree_pool.cleanup_retired_lanes(
-            repo,
-            retired_cids=["cid-used"],
-            ops_dir=ops_dir,
-            run_cmd=_runner_used,
+        refused = worktree_pool.cleanup_retired_lanes(
+            repo, retired_cids=["cid-used"], run_cmd=run_git_only,
         )
-        assert res_used["blood_cache_pruned"] is True
-        assert not used_db.exists()
-        assert any("blood" in c[0].lower() and "cache" in c and "prune" in c for c in calls_used)
+        assert not refused["removed_worktrees"]
+        assert not refused["blood_cache_pruned"]
+        assert wt.is_dir()
+        assert db.read_bytes() == b"preserve"
+
+        _git(repo, "worktree", "unlock", str(wt))
+        retired = worktree_pool.cleanup_retired_lanes(
+            repo, retired_cids=["cid-used"], run_cmd=run_git_only,
+        )
+        assert retired["blood_cache_pruned"]
+        assert not wt.exists()
+        assert not db.exists()
+        assert peer_db.read_bytes() == b"preserve"
 
 
 # ---------------------------------------------------------------------------

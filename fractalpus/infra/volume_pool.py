@@ -116,16 +116,21 @@ def _bytes_to_gb(num_bytes: int) -> float:
     return round(num_bytes / _BYTES_PER_GB, 3)
 
 
+def _checked_path(value: str | Path) -> str:
+    """Reject drive-relative input before normalization can turn C:pool into C:/pool."""
+    cleaned = str(value).strip()
+    windows_path = PureWindowsPath(cleaned)
+    if windows_path.drive and not windows_path.is_absolute():
+        raise ValueError(f"drive-relative path is unsafe for pool placement: {cleaned!r}")
+    return cleaned
+
+
 def _normalize_root(path_str: str, is_windows: bool) -> str:
-    cleaned = str(path_str).strip()
+    cleaned = _checked_path(path_str)
     if is_windows or _WINDOWS_DRIVE_RE.match(cleaned):
         p = cleaned.replace("/", "\\")
-        if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
-            drive = p[:2].upper()
-            rest = p[2:]
-            if not rest or rest == "\\":
-                return drive + "\\"
-            return drive + "\\" + rest.strip("\\")
+        if _WINDOWS_DRIVE_RE.match(p):
+            return p[:2].upper() + "\\" + p[2:].strip("\\")
         return p.rstrip("\\") or p
     if cleaned == "/":
         return "/"
@@ -427,12 +432,19 @@ def select_best_volume(
     effective_env = env if env is not None else os.environ
     is_windows = _is_windows_platform(platform_name)
     effective_headroom_gb = _resolve_headroom_gb(headroom_gb, effective_env)
+    override_raw = _checked_path(effective_env.get(POOL_ROOT_OVERRIDE_ENV, ""))
+    repo_root = _checked_path(repo_root)
+    if default_pool_root is not None:
+        default_pool_root = _checked_path(default_pool_root)
 
     vol_list = (
         list(volumes)
         if volumes is not None
         else discover_local_volumes(platform_name=platform_name, env=effective_env)
     )
+    for vol in vol_list:
+        _checked_path(vol.root)
+        _checked_path(vol.writable_base)
     sorted_vols = sorted(vol_list, key=lambda v: v.free_bytes, reverse=True)
     vol_dicts = [v.to_dict() for v in sorted_vols]
 
@@ -440,7 +452,6 @@ def select_best_volume(
     repo_volume_str = repo_vol.root if repo_vol is not None else ""
     repo_free_gb = repo_vol.free_gb if repo_vol is not None else None
 
-    override_raw = effective_env.get(POOL_ROOT_OVERRIDE_ENV, "").strip()
     if override_raw:
         override_vol = _find_best_matching_volume(override_raw, sorted_vols, is_windows=is_windows)
         spilled_over = bool(
@@ -579,10 +590,10 @@ def build_pool_paths(
 ) -> dict[str, Any]:
     """Compute portable repo-slugged worktree and isolated cache paths under ``selected_base``."""
     effective_env = env if env is not None else os.environ
-    base_str = str(selected_base).strip()
+    base_str = _checked_path(selected_base)
     is_windows_style = bool(_WINDOWS_DRIVE_RE.match(base_str)) or ("\\" in base_str and "/" not in base_str)
 
-    repo_str = str(repo_root)
+    repo_str = _checked_path(repo_root)
     repo_name = (
         PureWindowsPath(repo_str).name
         if _WINDOWS_DRIVE_RE.match(repo_str) or ("\\" in repo_str and "/" not in repo_str)
@@ -598,7 +609,7 @@ def build_pool_paths(
         worktree_root, safe_worker_id, is_windows_style=is_windows_style
     )
 
-    cargo_override = effective_env.get("CARGO_TARGET_DIR", "").strip()
+    cargo_override = _checked_path(effective_env.get("CARGO_TARGET_DIR", ""))
     shared_cargo_target_dir = (
         cargo_override
         if cargo_override
@@ -607,7 +618,7 @@ def build_pool_paths(
         )
     )
 
-    blood_override = effective_env.get("BLOOD_CACHE_DIR", "").strip()
+    blood_override = _checked_path(effective_env.get("BLOOD_CACHE_DIR", ""))
     blood_cache_dir = (
         blood_override
         if blood_override
@@ -628,6 +639,9 @@ def build_pool_paths(
         "CARGO_TARGET_DIR": shared_cargo_target_dir,
         "BLOOD_CACHE_DIR": blood_cache_dir,
         "FRACTALPUS_BLOOD_DB": blood_db_path,
+        "FRACTALPUS_BLOOD_DB_ROOT": _join_pool_path(
+            blood_cache_dir, "workers", safe_worker_id, is_windows_style=blood_is_win
+        ),
         "FRACTALPUS_WORKTREE_ROOT": worktree_root,
     }
 

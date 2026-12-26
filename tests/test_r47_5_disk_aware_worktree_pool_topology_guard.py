@@ -13,9 +13,9 @@ Covers:
 5. Multi-drive spillover ops coordinator-edit exemption (even when
    .ops/fractalpus.json overrides allowed_coordinator_edit_globs to [".ops/**"]),
    plus security rails blocking workspace source files, decoys, traversals,
-   and unsafe FRACTALPUS_OPS_DIR / FRACTALPUS_SPILLOVER_OPS_DIR values.
+   and unsafe FRACTALPUS_OPS_RUNTIME_DIR / FRACTALPUS_SHIFTS_DIR values.
 6. Zero-eager-import subprocess check with PYTHONPATH="".
-7. Isolated-mode (`python -I -B`) subprocess checks for Mode A L3 non-central
+7. Isolated-mode (`python -I -S -B`) subprocess checks for Mode A L3 non-central
    card resolution, spillover ops exemptions, and zero `fractalpus` imports.
 """
 
@@ -42,6 +42,7 @@ _STRIPPED_ENV_KEYS = (
     "FRACTALPUS_OUTPUT_DIR",
     "FRACTALPUS_PCP_CARD",
     "FRACTALPUS_REPO_ROOT",
+    "FRACTALPUS_OPS_RUNTIME_DIR",
     "FRACTALPUS_OPS_DIR",
     "FRACTALPUS_SPILLOVER_OPS_DIR",
 )
@@ -53,6 +54,7 @@ def _clean_env(
 ) -> dict[str, str]:
     """Build a clean subprocess environment with PYTHONPATH="" and isolated hints."""
     env = os.environ.copy()
+    env["TMP"] = env["TEMP"] = env["TMPDIR"] = str(tmp_path)
     env["PYTHONPATH"] = ""
     for key in _STRIPPED_ENV_KEYS:
         env.pop(key, None)
@@ -73,13 +75,13 @@ def _run_guard(
     *,
     env_overrides: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
-    """Execute `python -B hooks/fractal_topology_guard.py` with PYTHONPATH=""."""
+    """Execute `python -I -S -B hooks/fractal_topology_guard.py` with PYTHONPATH=""."""
     proc = subprocess.run(
-        [sys.executable, "-B", str(GUARD_SCRIPT)],
+        [sys.executable, "-I", "-S", "-B", str(GUARD_SCRIPT)],
         input=json.dumps(payload),
         text=True,
         capture_output=True,
-        cwd=str(REPO_ROOT),
+        cwd=str(tmp_path),
         env=_clean_env(tmp_path, env_overrides),
         timeout=30,
         check=False,
@@ -513,13 +515,13 @@ def test_card_hints_spoofed_l3_missing_or_mismatched_fails_closed(tmp_path: Path
         "/mnt/fast/myrepo-ops-fast/manifests/m.json",
     ],
 )
-def test_spillover_ops_allowed_even_when_repo_overrides_globs(
+def test_unconfigured_ops_names_do_not_grant_access(
     tmp_path: Path,
     level: str,
     tool_name: str,
     target_path: str,
 ) -> None:
-    """L0/L1 edits to spillover ops paths are allowed even when .ops/fractalpus.json sets ['.ops/**']."""
+    """A directory name alone never grants coordinator access."""
     ws_root = _make_primary_repo(tmp_path, override_globs=[".ops/**"])
     payload = {
         "cwd": str(ws_root),
@@ -530,17 +532,34 @@ def test_spillover_ops_allowed_even_when_repo_overrides_globs(
         },
     }
     res = _run_guard(payload, tmp_path)
-    assert res == {"decision": "allow"}, res
+    assert res["decision"] == "deny", res
 
 
+@pytest.mark.parametrize("level", ["L0", "L1", "L2"])
+def test_external_ops_library_decoy_denied(tmp_path: Path, level: str) -> None:
+    ws_root = _make_primary_repo(tmp_path)
+    payload = {
+        "cwd": str(ws_root),
+        "level": level,
+        "toolCall": {
+            "name": "write_file",
+            "args": {"Path": "C:/otherRepo/src/fractalpus-ops-library/main.py"},
+        },
+    }
+    res = _run_guard(payload, tmp_path)
+    assert res["decision"] == "deny", res
+
+
+@pytest.mark.parametrize("env_key", ["FRACTALPUS_OPS_RUNTIME_DIR", "FRACTALPUS_SHIFTS_DIR"])
 @pytest.mark.parametrize("level", ["L0", "L1"])
 @pytest.mark.parametrize("tool_name", ["write_file", "edit_file"])
 def test_spillover_ops_env_configured_dir_allowed(
+    env_key: str,
     tmp_path: Path,
     level: str,
     tool_name: str,
 ) -> None:
-    """L0/L1 edits inside FRACTALPUS_SPILLOVER_OPS_DIR are allowed even with ['.ops/**'] override."""
+    """L0/L1 edits inside configured runtime directories are allowed even with ['.ops/**'] override."""
     ws_root = _make_primary_repo(tmp_path, override_globs=[".ops/**"])
     spillover_dir = tmp_path / "custom_spillover_dir"
     spillover_dir.mkdir(parents=True, exist_ok=True)
@@ -557,7 +576,7 @@ def test_spillover_ops_env_configured_dir_allowed(
     res = _run_guard(
         payload,
         tmp_path,
-        env_overrides={"FRACTALPUS_SPILLOVER_OPS_DIR": str(spillover_dir)},
+        env_overrides={env_key: str(spillover_dir)},
     )
     assert res == {"decision": "allow"}, res
 
@@ -611,14 +630,14 @@ def test_spillover_exemption_blocks_traversal_into_workspace(tmp_path: Path, lev
     assert _is_blocked(res), res
 
 
-@pytest.mark.parametrize("env_key", ["FRACTALPUS_OPS_DIR", "FRACTALPUS_SPILLOVER_OPS_DIR"])
+@pytest.mark.parametrize("env_key", ["FRACTALPUS_OPS_RUNTIME_DIR", "FRACTALPUS_SHIFTS_DIR"])
 @pytest.mark.parametrize("bad_target", ["ws_root", "ancestor", "ws_src"])
 def test_unsafe_ops_dir_env_does_not_exempt_workspace_source(
     tmp_path: Path,
     env_key: str,
     bad_target: str,
 ) -> None:
-    """FRACTALPUS_OPS_DIR / FRACTALPUS_SPILLOVER_OPS_DIR pointing to ws_root, ancestor, or ws_root/src cannot exempt workspace source."""
+    """FRACTALPUS_OPS_RUNTIME_DIR / FRACTALPUS_SHIFTS_DIR pointing to ws_root, ancestor, or ws_root/src cannot exempt workspace source."""
     ws_root = _make_primary_repo(tmp_path, override_globs=[".ops/**"])
     src_dir = ws_root / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
@@ -651,20 +670,33 @@ def test_unsafe_ops_dir_env_does_not_exempt_workspace_source(
 
 def test_zero_eager_imports_with_empty_pythonpath(tmp_path: Path) -> None:
     """Importing hooks.fractal_topology_guard with PYTHONPATH="" must not eagerly import heavy modules."""
-    code = (
-        "import json, sys; "
-        "before = set(sys.modules); "
-        "import hooks.fractal_topology_guard; "
-        "added = set(sys.modules) - before; "
-        "forbidden = ['config_loader', 'pcp_engine', 'ast', 'subprocess', 'self_test', 'fractalpus']; "
-        "loaded = sorted(m for m in added if any(m == f or m.startswith(f + '.') or m.endswith('.' + f) for f in forbidden)); "
-        "print(json.dumps(loaded))"
-    )
+    # dataclasses -> inspect -> ast is a stdlib dependency on CPython 3.13.
+    # Detect eager imports from hook code even when a module is already cached.
+    code = """
+import builtins, json, runpy, sys
+original_import = builtins.__import__
+loaded = set()
+forbidden = {"config_loader", "pcp_engine", "ast", "subprocess", "self_test", "fractalpus"}
+def record_import(name, globals=None, locals=None, fromlist=(), level=0):
+    caller = (globals or {}).get("__name__", "")
+    if caller == "<run_path>" or caller.startswith("hooks."):
+        if forbidden.intersection(name.split(".")) or forbidden.intersection(fromlist or ()):
+            loaded.add(name)
+    return original_import(name, globals, locals, fromlist, level)
+before = set(sys.modules)
+builtins.__import__ = record_import
+runpy.run_path(sys.argv[1])
+builtins.__import__ = original_import
+for name in set(sys.modules) - before:
+    if (forbidden - {"ast"}).intersection(name.split(".")):
+        loaded.add(name)
+print(json.dumps(sorted(loaded)))
+"""
     proc = subprocess.run(
-        [sys.executable, "-B", "-c", code],
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(GUARD_SCRIPT)],
         text=True,
         capture_output=True,
-        cwd=str(REPO_ROOT),
+        cwd=str(tmp_path),
         env=_clean_env(tmp_path),
         timeout=30,
         check=False,
@@ -675,37 +707,12 @@ def test_zero_eager_imports_with_empty_pythonpath(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Isolated-mode (`python -I -B`) contract checks (no repo on sys.path)
+# 7. Isolated-mode (`python -I -S -B`) contract checks (no repo on sys.path)
 # ---------------------------------------------------------------------------
 
 
-def _run_guard_isolated(
-    payload: dict[str, Any],
-    tmp_path: Path,
-    *,
-    env_overrides: dict[str, str | None] | None = None,
-) -> dict[str, Any]:
-    """Execute `python -I -B hooks/fractal_topology_guard.py` from `tmp_path`."""
-    proc = subprocess.run(
-        [sys.executable, "-I", "-B", str(GUARD_SCRIPT)],
-        input=json.dumps(payload),
-        text=True,
-        capture_output=True,
-        cwd=str(tmp_path),
-        env=_clean_env(tmp_path, env_overrides),
-        timeout=30,
-        check=False,
-    )
-    assert proc.returncode == 0, f"isolated guard exited {proc.returncode}: stderr={proc.stderr!r}"
-    stdout = proc.stdout.strip()
-    assert stdout, f"empty stdout from isolated guard: stderr={proc.stderr!r}"
-    data = json.loads(stdout)
-    assert isinstance(data, dict), f"expected dict response, got {type(data)}"
-    return data
-
-
 def test_isolated_mode_l3_non_central_and_coordinator_block(tmp_path: Path) -> None:
-    """Under `python -I -B` (zero PYTHONPATH, cwd outside repo), L3 resolves and L1 blocks."""
+    """Under `python -I -S -B` (zero PYTHONPATH, cwd outside repo), L3 resolves and L1 blocks."""
     primary_repo = _make_primary_repo(tmp_path)
     external_dir = tmp_path / "ext_isolated"
 
@@ -729,14 +736,14 @@ def test_isolated_mode_l3_non_central_and_coordinator_block(tmp_path: Path) -> N
         },
     )
 
-    res_l3 = _run_guard_isolated(
+    res_l3 = _run_guard(
         _research_subagent_payload(cwd=primary_repo, conversation_id=l3_cid),
         tmp_path,
         env_overrides={"FRACTALPUS_CARD_HINTS_PATH": str(hints_file)},
     )
     assert res_l3 == {"decision": "allow"}, res_l3
 
-    res_l1 = _run_guard_isolated(
+    res_l1 = _run_guard(
         _research_subagent_payload(cwd=primary_repo, conversation_id=l1_cid),
         tmp_path,
         env_overrides={"FRACTALPUS_CARD_HINTS_PATH": str(hints_file)},
@@ -745,23 +752,23 @@ def test_isolated_mode_l3_non_central_and_coordinator_block(tmp_path: Path) -> N
 
 
 def test_isolated_mode_spillover_ops_exemption_and_source_block(tmp_path: Path) -> None:
-    """Under `python -I -B`, spillover ops paths are allowed and workspace source is blocked."""
+    """Under `python -I -S -B`, spillover ops paths are allowed and workspace source is blocked."""
     ws_root = _make_primary_repo(tmp_path, override_globs=[".ops/**"])
 
-    res_allow = _run_guard_isolated(
+    res_allow = _run_guard(
         {
             "cwd": str(ws_root),
             "level": "L0",
             "toolCall": {
                 "name": "write_file",
-                "args": {"Path": "C:/Fractalpus-ops-fast/cos_pr_leases/pr_2345.claim"},
+                "args": {"Path": str(ws_root / ".ops" / "cos_pr_leases" / "pr_2345.claim")},
             },
         },
         tmp_path,
     )
     assert res_allow == {"decision": "allow"}, res_allow
 
-    res_block = _run_guard_isolated(
+    res_block = _run_guard(
         {
             "cwd": str(ws_root),
             "level": "L1",

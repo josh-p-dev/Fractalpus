@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from ._context import _extract_caller_id, _get_config_loader, _get_pcp_engine
-from ._paths import _resolve_spillover_ops_globs
 
 
 _DEFAULT_TOPOLOGY: dict[str, Any] = {

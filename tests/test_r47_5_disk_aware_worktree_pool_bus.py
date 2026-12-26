@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -17,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from fractalpus.bus import worktree_pool  # noqa: E402
 import org_bus  # noqa: E402
 from fractalpus.bus import launch as launch_mod  # noqa: E402
 from fractalpus.bus import retire as retire_mod  # noqa: E402
@@ -24,6 +27,8 @@ from fractalpus.bus import retire as retire_mod  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FRACTALPUS_CARD_HINTS_PATH", str(tmp_path / "hints.json"))
     monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "no_user_cfg.json"))
     monkeypatch.delenv("FRACTALPUS_DISABLE_WORKTREE_POOL", raising=False)
     monkeypatch.delenv("FRACTALPUS_SKIP_AUTO_REAP", raising=False)
@@ -41,6 +46,10 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "FRACTALPUS_MODEL_WORKER",
         "FRACTALPUS_BANNED_MODELS",
         "PLUGIN_ROOT",
+        "FRACTALPUS_WORKTREE_POOL_ROOT",
+        "FRACTALPUS_BLOOD_DB",
+        "BLOOD_CACHE_DIR",
+        "CARGO_TARGET_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -57,49 +66,12 @@ def _write_repo_config(repo: Path, data: dict[str, Any] | None = None) -> Path:
     return cfg_path
 
 
-def _install_fake_worktree_pool(
+def _capture_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    plan_override: dict[str, Any] | None = None,
-    cleanup_return: dict[str, Any] | None = None,
     cleanup_raises: BaseException | None = None,
 ) -> dict[str, Any]:
-    state: dict[str, Any] = {"resolve_calls": [], "cleanup_calls": []}
-
-    mod = types.ModuleType("fractalpus.bus.worktree_pool")
-
-    def resolve_worktree_pool_plan(
-        repo_root: str | Path,
-        *,
-        slot: str = "default",
-        worker_id: str = "",
-        execution_id: str = "",
-    ) -> dict[str, Any]:
-        state["resolve_calls"].append(
-            {
-                "repo_root": str(repo_root),
-                "slot": slot,
-                "worker_id": worker_id,
-                "execution_id": execution_id,
-            }
-        )
-        if plan_override is not None:
-            return dict(plan_override)
-        return {
-            "repo_volume": "D:\\",
-            "selected_volume": "E:\\",
-            "spilled_over": True,
-            "worktree_root": "E:\\wt_pool",
-            "worktree_path": f"E:\\wt_pool\\{slot}",
-            "shared_cargo_target_dir": "E:\\wt_pool\\cargo_target",
-            "blood_cache_dir": f"E:\\wt_pool\\blood\\{slot}",
-            "blood_db_path": f"E:\\wt_pool\\blood\\{slot}\\blood.sqlite",
-            "env_vars": {
-                "CARGO_TARGET_DIR": "E:\\wt_pool\\cargo_target",
-                "BLOOD_CACHE_DIR": f"E:\\wt_pool\\blood\\{slot}",
-                "BLOOD_DB_PATH": f"E:\\wt_pool\\blood\\{slot}\\blood.sqlite",
-            },
-        }
+    state: dict[str, Any] = {"cleanup_calls": []}
 
     def cleanup_retired_lanes(
         repo_root: str | Path,
@@ -122,11 +94,9 @@ def _install_fake_worktree_pool(
         )
         if cleanup_raises is not None:
             raise cleanup_raises
-        return cleanup_return or {"ok": True, "removed": len(retired_cids)}
+        return {"ok": True, "removed": len(retired_cids)}
 
-    mod.resolve_worktree_pool_plan = resolve_worktree_pool_plan  # type: ignore[attr-defined]
-    mod.cleanup_retired_lanes = cleanup_retired_lanes  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fractalpus.bus.worktree_pool", mod)
+    monkeypatch.setattr(worktree_pool, "cleanup_retired_lanes", cleanup_retired_lanes)
     return state
 
 
@@ -240,83 +210,168 @@ def _read_capability_ledger(repo: Path) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def test_launch_one_wires_worktree_pool_into_brief_registry_card_and_stderr(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True,
+    ).stdout
+
+
+@pytest.fixture
+def pool_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     repo = tmp_path / "repo"
     _write_repo_config(repo)
-    pool_state = _install_fake_worktree_pool(monkeypatch)
-    _install_fake_card_hints(monkeypatch)
-    _install_fake_disk_guard(monkeypatch, {}, default_status="ok")
-    prompts: list[str] = []
-    monkeypatch.setattr(org_bus, "call_cs", _make_fake_call_cs(captured_prompts=prompts))
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Pool Test")
+    _git(repo, "config", "user.email", "pool@example.invalid")
+    (repo / "probe.py").write_text(
+        """import json, os
+from pathlib import Path
 
-    brief = tmp_path / "brief.md"
-    brief.write_text("# Task\nBuild feature.\n", encoding="utf-8")
-    out_dir = tmp_path / "out_one"
-    shifts_dir = tmp_path / "shifts"
-    registry = tmp_path / "registry.json"
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "org_bus.py",
-            "launch-one",
-            "--slot",
-            "l2_pool",
-            "--title",
-            "L2 Pool Test",
-            "--level",
-            "L2",
-            "--role",
-            "builder",
-            "--brief-file",
-            str(brief),
-            "--output-dir",
-            str(out_dir),
-            "--registry-json",
-            str(registry),
-            "--repo-root",
-            str(repo),
-            "--shifts-dir",
-            str(shifts_dir),
-            "--no-gh-issue",
-            "--no-jev",
-            "--no-auto-overlay",
-        ],
+cargo = Path(os.environ["CARGO_TARGET_DIR"])
+db = Path(os.environ["FRACTALPUS_BLOOD_DB"])
+assert Path(os.environ["FRACTALPUS_BLOOD_DB_ROOT"]) == db.parent
+cache = Path(os.environ["BLOOD_CACHE_DIR"])
+cargo.mkdir(parents=True, exist_ok=True)
+db.parent.mkdir(parents=True, exist_ok=True)
+(cargo / "artifact").write_bytes(b"build")
+db.write_bytes(b"worker")
+print(json.dumps([str(Path.cwd()), str(cargo), str(cache), str(db)]))
+""",
+        encoding="utf-8",
     )
-    rc = org_bus.main()
-    captured = capsys.readouterr()
-    assert rc == 0
-    assert pool_state["resolve_calls"], "expected resolve_worktree_pool_plan to be called"
-    assert "[worktree-pool]" in captured.err
-    assert "E:\\" in captured.err
+    _git(repo, "add", "probe.py")
+    _git(repo, "commit", "-m", "seed worker probe")
+    pool = tmp_path / "worker's pool"
+    pool.mkdir()
+    monkeypatch.setenv("FRACTALPUS_WORKTREE_POOL_ROOT", str(pool))
+    return repo
 
-    # Rendered brief contains pool metadata
-    assert len(prompts) == 1
-    assert "CARGO_TARGET_DIR" in prompts[0]
-    assert "E:\\wt_pool\\cargo_target" in prompts[0]
-    assert "BLOOD_CACHE_DIR" in prompts[0]
-    assert "E:\\wt_pool\\blood\\l2_pool" in prompts[0]
-    assert "blood_db_path" in prompts[0]
-    assert "E:\\" in prompts[0]
 
-    # Registry record contains worktree_pool metadata
-    reg_data = json.loads(registry.read_text(encoding="utf-8"))
-    rec = reg_data["conversations"][0]
-    assert rec["worktree_pool"]["selected_volume"] == "E:\\"
-    assert rec["worktree_pool"]["spilled_over"] is True
-    assert rec["worktree_pool"]["shared_cargo_target_dir"] == "E:\\wt_pool\\cargo_target"
-    assert rec["worktree_pool"]["blood_cache_dir"] == "E:\\wt_pool\\blood\\l2_pool"
-    assert rec["worktree_pool"]["blood_db_path"] == "E:\\wt_pool\\blood\\l2_pool\\blood.sqlite"
+@pytest.mark.parametrize("command", ["launch-one", "launch"])
+def test_real_git_launch_worker_and_retire(
+    pool_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str,
+) -> None:
+    repo = pool_repo
+    cid = "00000000-0000-4000-8000-000000000235"
+    ambient = tmp_path / "coordinator"
+    for key in ("CARGO_TARGET_DIR", "BLOOD_CACHE_DIR", "FRACTALPUS_BLOOD_DB"):
+        monkeypatch.setenv(key, str(ambient))
+    shifts = repo / ".ops" / "shifts"
+    brief = tmp_path / "brief.md"
+    brief.write_text("Run the tracked worker probe.", encoding="utf-8")
+    out = tmp_path / "out"
+    registry = tmp_path / "manifest.json"
+    shared = ["--repo-root", str(repo), "--shifts-dir", str(shifts), "--no-jev"]
+    argv = ["org_bus.py", command, *shared, "--no-gh-issue", "--no-auto-overlay"]
+    lane = dict(slot="worker", title="Pool probe", level="L3", role="builder",
+                brief_file=str(brief), output_dir=str(out))
+    if command == "launch-one":
+        argv.extend(["--registry-json", str(registry)])
+        for key, value in lane.items():
+            argv.extend(["--" + key.replace("_", "-"), value])
+    else:
+        registry.write_text(json.dumps({"project_id": "proj-r47-5b", "conversations": [lane]}),
+                            encoding="utf-8")
+        argv.extend(["--manifest", str(registry)])
 
-    # Persisted pcp_card.json contains worktree_pool metadata
-    card = json.loads((out_dir / "pcp_card.json").read_text(encoding="utf-8"))
-    assert card["worktree_pool"]["selected_volume"] == "E:\\"
-    assert card["worktree_pool"]["blood_cache_dir"] == "E:\\wt_pool\\blood\\l2_pool"
+    # Stub only the remote transport. Execute the dispatched bootstrap in a fresh
+    # shell before returning a CID, so late provisioning or stale cwd fails here.
+    observed: list[Path] = []
+
+    def transport(method: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if method == "UpdateConversation":
+            return {"ok": True}
+        if method == "GetConversation":
+            return {"conversation": {"id": cid}}
+        assert method == "CreateConversation"
+        prompt = payload["prompt"][0]["text"]
+        shell = "powershell" if os.name == "nt" else "bash"
+        bootstrap = next(
+            block for block in prompt.split("```" + shell + "\n")[1:]
+            if "CARGO_TARGET_DIR" in block.split("```")[0]
+        ).split("```")[0]
+        if os.name == "nt":
+            run = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                   "$ErrorActionPreference='Stop'\n" + bootstrap + '\n& $env:PROBE_PYTHON -I -S -B probe.py']
+        else:
+            run = ["bash", "-ec", bootstrap + '\n"$PROBE_PYTHON" -I -S -B probe.py']
+        result = subprocess.run(run, cwd=repo, env={**os.environ, "PROBE_PYTHON": sys.executable},
+                                check=True, capture_output=True, text=True)
+        observed.extend(map(Path, json.loads(result.stdout)))
+        return {"conversation": {"id": cid, "model": payload["model"]}}
+
+    monkeypatch.setattr(org_bus, "call_cs", transport)
+    monkeypatch.setattr(sys, "argv", argv)
+    assert org_bus.main() == 0
+    worktree, cargo, cache, db = observed
+    pool = tmp_path / "worker's pool"
+    assert not ambient.exists()
+    assert os.environ["CARGO_TARGET_DIR"] == os.environ["BLOOD_CACHE_DIR"] == str(ambient)
+    assert worktree.parent == pool / "repo-worktrees"
+    assert _git(worktree, "rev-parse", "HEAD") == _git(repo, "rev-parse", "HEAD")
+    assert cargo.is_relative_to(pool) and (cargo / "artifact").read_bytes() == b"build"
+    assert cache.is_relative_to(pool) and db.is_relative_to(cache / "workers")
+    assert db.read_bytes() == b"worker"
+    card = json.loads((out / "pcp_card.json").read_text(encoding="utf-8"))
+    assert Path(card["workspace_root"]) == worktree
+    lane_record = json.loads(registry.read_text(encoding="utf-8"))["conversations"][0]
+    assert card["worktree_pool"] == lane_record["worktree_pool"]
+    env = card["worktree_pool"]["env_vars"]
+    assert [Path(env[k]) for k in ("CARGO_TARGET_DIR", "BLOOD_CACHE_DIR", "FRACTALPUS_BLOOD_DB")] == [
+        cargo, cache, db,
+    ]
+    sibling = cache / "workers" / "other" / "blood.db"
+    sibling.parent.mkdir()
+    sibling.write_bytes(b"other")
+    monkeypatch.setattr(sys, "argv", ["org_bus.py", "retire", *shared, "--cid", cid])
+    assert org_bus.main() == 0
+    assert not worktree.exists()
+    assert _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert not db.exists()
+    assert sibling.read_bytes() == b"other"
+    assert (cargo / "artifact").read_bytes() == b"build"
+
+
+@pytest.mark.parametrize("attack", ["slot", "unregistered", "worktree_link", "cache_link"])
+def test_cleanup_refuses_unowned_or_redirected_targets(pool_repo: Path, tmp_path: Path, attack: str) -> None:
+    repo = pool_repo
+    provision = worktree_pool.provision_ephemeral_worktree(
+        repo, slot="reused", branch="test/live", conversation_id="live",
+    )
+    wt = Path(provision["worktree_path"])
+    db = Path(provision["plan"]["blood_db_path"])
+    db.parent.mkdir(parents=True, exist_ok=True)
+    db.write_bytes(b"live")
+    foreign = tmp_path / "foreign"
+    _git(repo, "worktree", "add", "-b", "test/foreign", str(foreign))
+    cid = "retired"
+    cards = []
+    slots = []
+    if attack == "slot":
+        slots = ["reused"]
+    elif attack == "unregistered":
+        cards = [{
+            "conversation_id": cid,
+            "worktree_path": str(foreign), "blood_cache_dir": str(db.parents[2]), "blood_db_path": str(db),
+        }]
+    else:
+        cid = "live"
+        link = wt if attack == "worktree_link" else db.parent
+        link.rename(tmp_path / "saved")
+        if attack == "cache_link":
+            (foreign / db.name).write_bytes(b"external")
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(foreign)], check=True)
+        else:
+            link.symlink_to(foreign, target_is_directory=True)
+        assert link.resolve() == foreign.resolve()
+    before = _git(repo, "worktree", "list", "--porcelain")
+    result = worktree_pool.cleanup_retired_lanes(repo, retired_cids=[cid], slots=slots, cards=cards)
+    assert result["removed_worktrees"] == []
+    assert _git(repo, "worktree", "list", "--porcelain") == before
+    assert (foreign / "probe.py").is_file()
+    assert (wt / "probe.py").is_file()
+    assert db.read_bytes() == (b"external" if attack == "cache_link" else b"live")
 
 
 @pytest.mark.parametrize("disable_mode", ["flag", "env"])
@@ -328,7 +383,7 @@ def test_launch_one_respects_no_worktree_pool_flag_and_env(
 ) -> None:
     repo = tmp_path / "repo"
     _write_repo_config(repo)
-    pool_state = _install_fake_worktree_pool(monkeypatch)
+    monkeypatch.setenv("FRACTALPUS_WORKTREE_POOL_ROOT", str(tmp_path / "pool"))
     _install_fake_disk_guard(monkeypatch, {}, default_status="ok")
     prompts: list[str] = []
     monkeypatch.setattr(org_bus, "call_cs", _make_fake_call_cs(captured_prompts=prompts))
@@ -373,87 +428,21 @@ def test_launch_one_respects_no_worktree_pool_flag_and_env(
     rc = org_bus.main()
     captured = capsys.readouterr()
     assert rc == 0
-    assert pool_state["resolve_calls"] == []
+    assert not (repo / ".ops" / "worktree_pool_registry.json").exists()
     assert "[worktree-pool]" not in captured.err
     assert "CARGO_TARGET_DIR" not in prompts[0]
     reg_data = json.loads(registry.read_text(encoding="utf-8"))
     assert "worktree_pool" not in reg_data["conversations"][0]
 
 
-def test_cmd_launch_wires_worktree_pool_and_respects_disable_flag(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_cmd_launch_respects_disable_flag(
+    pool_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    repo = tmp_path / "repo"
-    _write_repo_config(repo)
-    pool_state = _install_fake_worktree_pool(monkeypatch)
-    _install_fake_card_hints(monkeypatch)
-    _install_fake_disk_guard(monkeypatch, {}, default_status="ok")
-    prompts: list[str] = []
-    monkeypatch.setattr(org_bus, "call_cs", _make_fake_call_cs(captured_prompts=prompts))
-
+    repo = pool_repo
+    shifts_dir = repo / ".ops" / "shifts"
     brief = tmp_path / "brief.md"
-    brief.write_text("# Lane Brief\n", encoding="utf-8")
-    out_dir = tmp_path / "lane_out"
-    shifts_dir = tmp_path / "shifts"
-    manifest_path = tmp_path / "manifest.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "project_id": "proj-r47-5b",
-                "conversations": [
-                    {
-                        "slot": "lane_a",
-                        "title": "Lane A",
-                        "level": "L2",
-                        "role": "builder",
-                        "brief_file": str(brief),
-                        "output_dir": str(out_dir),
-                        "no_gh_issue": True,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "org_bus.py",
-            "launch",
-            "--manifest",
-            str(manifest_path),
-            "--repo-root",
-            str(repo),
-            "--shifts-dir",
-            str(shifts_dir),
-            "--no-gh-issue",
-            "--no-jev",
-            "--no-auto-overlay",
-        ],
-    )
-    rc = org_bus.main()
-    captured = capsys.readouterr()
-    assert rc == 0
-    assert pool_state["resolve_calls"]
-    assert "[worktree-pool]" in captured.err
-    assert "E:\\wt_pool\\cargo_target" in prompts[0]
-    assert "BLOOD_CACHE_DIR" in prompts[0]
-
-    updated_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    lane_rec = updated_manifest["conversations"][0]
-    assert lane_rec["worktree_pool"]["selected_volume"] == "E:\\"
-    assert lane_rec["worktree_pool"]["spilled_over"] is True
-
-    card = json.loads((out_dir / "pcp_card.json").read_text(encoding="utf-8"))
-    assert card["worktree_pool"]["selected_volume"] == "E:\\"
-    assert card["worktree_pool"]["blood_db_path"] == "E:\\wt_pool\\blood\\lane_a\\blood.sqlite"
-
-    # Now verify --no-worktree-pool skips pool resolution on cmd_launch
-    pool_state["resolve_calls"].clear()
+    brief.write_text("No pool", encoding="utf-8")
+    monkeypatch.setattr(org_bus, "call_cs", _make_fake_call_cs())
     manifest_disabled = tmp_path / "manifest_disabled.json"
     out_dir_2 = tmp_path / "lane_out_2"
     manifest_disabled.write_text(
@@ -496,7 +485,7 @@ def test_cmd_launch_wires_worktree_pool_and_respects_disable_flag(
     rc2 = org_bus.main()
     captured2 = capsys.readouterr()
     assert rc2 == 0
-    assert pool_state["resolve_calls"] == []
+    assert not (repo / ".ops" / "worktree_pool_registry.json").exists()
     assert "[worktree-pool]" not in captured2.err
     lane_b = json.loads(manifest_disabled.read_text(encoding="utf-8"))["conversations"][0]
     assert "worktree_pool" not in lane_b
@@ -507,7 +496,7 @@ def test_cmd_launch_wires_worktree_pool_and_respects_disable_flag(
 # ---------------------------------------------------------------------------
 
 
-def test_disk_guard_allows_spillover_to_distinct_ok_volume(
+def test_disk_guard_does_not_trust_an_unprovisioned_plan_on_distinct_ok_volume(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -525,10 +514,21 @@ def test_disk_guard_allows_spillover_to_distinct_ok_volume(
         org_bus_mod=org_bus,
     )
     captured = capsys.readouterr()
-    assert ok is True
-    assert report is not None
-    assert "[worktree-pool] SPILLOVER WARNING:" in captured.err
-    assert "E:\\" in captured.err
+    assert ok is False
+    assert report is not None and report["status"] == "block"
+    assert "disk_space_below_block_threshold" in captured.err
+
+
+@pytest.mark.parametrize("destination", ["worktree_path", "shared_cargo_target_dir", "blood_db_path"])
+def test_disk_guard_checks_actual_destinations_even_when_source_is_healthy(
+    monkeypatch: pytest.MonkeyPatch, destination: str,
+) -> None:
+    _install_fake_disk_guard(monkeypatch, {"E:": "block"})
+    monkeypatch.setattr(org_bus, "_disk_root_dedup_key", lambda p: str(p)[:2])
+    ok, report = launch_mod._enforce_prelaunch_disk_guard(
+        ["D:/repo"], worktree_pool_plan={destination: "E:/pool/worker"}, org_bus_mod=org_bus,
+    )
+    assert not ok and report["checked_path"] == str(Path("E:/pool/worker"))
 
 
 def test_disk_guard_fails_closed_when_all_volumes_blocked(
@@ -581,7 +581,6 @@ def test_launch_one_exits_2_when_disk_guard_blocks_all_volumes(
     repo = tmp_path / "repo"
     _write_repo_config(repo)
     _install_fake_disk_guard(monkeypatch, {}, default_status="block")
-    _install_fake_worktree_pool(monkeypatch)
     brief = tmp_path / "brief.md"
     brief.write_text("# Blocked\n", encoding="utf-8")
 
@@ -611,13 +610,12 @@ def test_launch_one_exits_2_when_disk_guard_blocks_all_volumes(
 
 
 def test_cmd_launch_runs_architect_cones_and_records_capability_ledger(
+    pool_repo: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    repo = tmp_path / "repo"
-    _write_repo_config(repo)
-    _install_fake_worktree_pool(monkeypatch)
+    repo = pool_repo
     _install_fake_card_hints(monkeypatch)
     _install_fake_disk_guard(monkeypatch, {}, default_status="ok")
     monkeypatch.setattr(org_bus, "call_cs", _make_fake_call_cs())
@@ -737,7 +735,6 @@ def test_launch_one_no_central_index_registers_hint_without_primary_shift_file(
 ) -> None:
     repo = tmp_path / "repo"
     _write_repo_config(repo)
-    _install_fake_worktree_pool(monkeypatch)
     hints_state = _install_fake_card_hints(monkeypatch)
     _install_fake_disk_guard(monkeypatch, {}, default_status="ok")
     monkeypatch.setattr(org_bus, "call_cs", _make_fake_call_cs())
@@ -792,7 +789,6 @@ def test_launch_no_central_index_registers_hint_without_primary_shift_file(
 ) -> None:
     repo = tmp_path / "repo"
     _write_repo_config(repo)
-    _install_fake_worktree_pool(monkeypatch)
     hints_state = _install_fake_card_hints(monkeypatch)
     _install_fake_disk_guard(monkeypatch, {}, default_status="ok")
     monkeypatch.setattr(org_bus, "call_cs", _make_fake_call_cs())
@@ -934,7 +930,7 @@ def test_cmd_retire_invokes_worktree_cleanup_and_hint_prune_all_modes(
     cid = "11111111-1111-4111-8111-111111111111"
     _seed_shift_card(shifts_dir, cid, "slot_retire", completed=True)
 
-    pool_state = _install_fake_worktree_pool(monkeypatch)
+    pool_state = _capture_cleanup(monkeypatch)
     hints_state = _install_fake_card_hints(monkeypatch)
 
     monkeypatch.setattr(
@@ -973,8 +969,8 @@ def test_cmd_retire_invokes_worktree_cleanup_and_hint_prune_all_modes(
 
     assert len(pool_state["cleanup_calls"]) == 1
     assert cid in pool_state["cleanup_calls"][0]["retired_cids"]
-    if mode == "slot":
-        assert pool_state["cleanup_calls"][0]["slots"] == ["slot_retire"]
+    assert pool_state["cleanup_calls"][0]["slots"] == []
+    assert pool_state["cleanup_calls"][0]["cards"] == []
     assert len(hints_state["prune_calls"]) == 1
     assert hints_state["prune_calls"][0] == [cid]
 
@@ -991,7 +987,7 @@ def test_cmd_retire_skips_cleanup_on_dry_run_and_no_worktree_cleanup(
     cid = "22222222-2222-4222-8222-222222222222"
     _seed_shift_card(shifts_dir, cid, "slot_skip", completed=True)
 
-    pool_state = _install_fake_worktree_pool(monkeypatch)
+    pool_state = _capture_cleanup(monkeypatch)
     hints_state = _install_fake_card_hints(monkeypatch)
 
     monkeypatch.setattr(
@@ -1035,7 +1031,7 @@ def test_cmd_retire_fail_open_when_cleanup_and_hint_prune_raise(
     cid = "33333333-3333-4333-8333-333333333333"
     _seed_shift_card(shifts_dir, cid, "slot_failopen", completed=True)
 
-    _install_fake_worktree_pool(monkeypatch, cleanup_raises=RuntimeError("boom cleanup"))
+    _capture_cleanup(monkeypatch, cleanup_raises=RuntimeError("boom cleanup"))
     _install_fake_card_hints(monkeypatch, prune_raises=RuntimeError("boom prune"))
 
     from fractalpus.bus_cells import _deps as bus_deps

@@ -14,6 +14,8 @@ from typing import Any
 import uuid
 
 from fractalpus.bus import register_bus_command
+from fractalpus.bus_io import file_lock
+from fractalpus.storage_io import atomic_write_json
 from fractalpus.infra.card_hints import (
     CARD_HINTS_PATH_ENV,
     lookup_card_hint,
@@ -27,6 +29,7 @@ from fractalpus.infra.volume_pool import (
     SCHEMA_VERSION,
     SPILLOVER_HEADROOM_ENV,
     VolumeInfo,
+    _checked_path,
     build_pool_paths,
     discover_local_volumes,
     select_best_volume,
@@ -40,6 +43,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "SPILLOVER_HEADROOM_ENV",
     "VolumeInfo",
+    "bind_pool_conversation",
     "cleanup_retired_lanes",
     "discover_local_volumes",
     "format_pool_brief_section",
@@ -63,77 +67,27 @@ def _utc_now_iso() -> str:
 
 def _resolve_ops_dir(repo_root: str | Path, ops_dir: str | Path | None = None) -> Path:
     if ops_dir is not None and str(ops_dir).strip():
-        return Path(ops_dir).expanduser().resolve()
-    return Path(repo_root).expanduser().resolve() / ".ops"
+        return Path(_checked_path(ops_dir)).expanduser().resolve()
+    return Path(_checked_path(repo_root)).expanduser().resolve() / ".ops"
 
 
 def _registry_path(repo_root: str | Path, ops_dir: str | Path | None = None) -> Path:
     return _resolve_ops_dir(repo_root, ops_dir) / REGISTRY_FILENAME
 
 
-def _norm_path(path: str | Path) -> str:
-    return os.path.normcase(os.path.normpath(str(Path(path).expanduser().resolve())))
-
-
-def _is_path_strictly_under(target: Path, parent: Path) -> bool:
-    try:
-        target_res = target.expanduser().resolve()
-        parent_res = parent.expanduser().resolve()
-    except OSError:
-        return False
-    if _norm_path(target_res) == _norm_path(parent_res):
-        return False
-    try:
-        target_res.relative_to(parent_res)
-        return True
-    except ValueError:
-        return False
-
-
 def _read_registry(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {"schema_version": SCHEMA_VERSION, "entries": []}
+    # An unreadable registry is not an empty registry. Preserve all ownership on error.
     try:
-        raw = path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except (OSError, ValueError, TypeError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {"schema_version": SCHEMA_VERSION, "entries": []}
-    if not isinstance(data, dict):
-        return {"schema_version": SCHEMA_VERSION, "entries": []}
-    entries = data.get("entries")
-    if not isinstance(entries, list):
-        entries = []
-    return {
-        "schema_version": str(data.get("schema_version") or SCHEMA_VERSION),
-        "entries": [dict(item) for item in entries if isinstance(item, Mapping)],
-    }
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = handle.name
-            json.dump(payload, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("entries"), list)
+        or not all(isinstance(item, dict) for item in data["entries"])
+    ):
+        raise ValueError(f"Malformed pool registry: {path}")
+    return data
 
 
 def _run_command(
@@ -236,7 +190,7 @@ def resolve_worktree_pool_plan(
     execution_id: str = "",
 ) -> dict[str, Any]:
     """Select the best volume and compute portable worktree/cache paths for a lane."""
-    resolved_root = str(Path(repo_root).expanduser().resolve())
+    resolved_root = str(Path(_checked_path(repo_root)).expanduser().resolve())
     effective_slot = str(slot or "default")
     effective_worker_id = str(worker_id or effective_slot or "default")
     effective_exec_id = str(execution_id or f"wtp-plan-{uuid.uuid4().hex[:12]}")
@@ -281,6 +235,32 @@ def resolve_worktree_pool_plan(
     return plan
 
 
+def _pool_paths(repo: Path, base: str, worker_id: str) -> dict[str, Any]:
+    """Rebuild paths from the provisioned base, never from a card or ambient cache."""
+    if not worker_id or not Path(base).is_absolute():
+        raise ValueError("Missing worker identity or absolute pool base")
+    paths = build_pool_paths(repo, selected_base=base, worker_id=worker_id, env={})
+    for key in (
+        "worktree_root",
+        "worktree_path",
+        "shared_cargo_target_dir",
+        "blood_cache_dir",
+        "blood_db_path",
+    ):
+        path = Path(paths[key])
+        if path.resolve() != path or path.is_symlink():
+            raise ValueError(f"Redirected pool path: {path}")
+    wt = Path(paths["worktree_path"])
+    if wt.parent != Path(paths["worktree_root"]) or repo == wt or repo.is_relative_to(wt):
+        raise ValueError(f"Unsafe worktree path: {wt}")
+    return paths
+
+
+def _directory_id(path: Path) -> list[int]:
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino]
+
+
 def register_pool_worktree(
     repo_root: str | Path,
     *,
@@ -293,19 +273,23 @@ def register_pool_worktree(
     blood_cache_dir: str = "",
     blood_db_path: str = "",
     blood_used: bool = False,
+    pool_base: str = "",
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Atomically register an ephemeral pool worktree in ``<ops_dir>/worktree_pool_registry.json``."""
     reg_path = _registry_path(repo_root, ops_dir)
-    registry = _read_registry(reg_path)
-    entries: list[dict[str, Any]] = registry["entries"]
-
-    wt_str = str(Path(worktree_path).expanduser().resolve())
-    wt_norm = _norm_path(wt_str)
+    if not conversation_id.strip():
+        raise ValueError("A pool registration requires a conversation ID")
+    wt = Path(_checked_path(worktree_path)).expanduser()
+    if not wt.is_absolute() or wt.resolve(strict=True) != wt:
+        raise ValueError(f"Untrusted worktree path: {wt}")
     entry: dict[str, Any] = {
         "slot": str(slot),
         "conversation_id": str(conversation_id),
-        "worktree_path": wt_str,
+        "worktree_path": str(wt),
+        "directory_id": _directory_id(wt),
+        "worker_id": conversation_id,
+        "pool_base": pool_base,
         "branch": str(branch),
         "volume": str(volume),
         "cargo_target_dir": str(cargo_target_dir),
@@ -315,20 +299,41 @@ def register_pool_worktree(
         "updated_utc": _utc_now_iso(),
     }
 
-    updated = False
-    for idx, existing in enumerate(entries):
-        existing_wt = str(existing.get("worktree_path") or "").strip()
-        if existing_wt and _norm_path(existing_wt) == wt_norm:
-            entries[idx] = entry
-            updated = True
-            break
-    if not updated:
-        entries.append(entry)
-
-    registry["schema_version"] = SCHEMA_VERSION
-    registry["entries"] = entries
-    _atomic_write_json(reg_path, registry)
+    with file_lock(reg_path, stale_s=-1):
+        registry = _read_registry(reg_path)
+        for existing in registry["entries"]:
+            if (
+                Path(existing.get("worktree_path", "")) == wt
+                or existing.get("conversation_id") == conversation_id
+            ):
+                raise ValueError(f"Pool registration already exists for {conversation_id} or {wt}")
+        registry["entries"].append(entry)
+        atomic_write_json(reg_path, registry)
     return entry
+
+
+def bind_pool_conversation(
+    repo_root: str | Path,
+    launch_id: str,
+    conversation_id: str,
+    *,
+    ops_dir: str | Path | None = None,
+) -> None:
+    """Replace a provisional launch owner exactly once, retaining its worker paths."""
+    reg_path = _registry_path(repo_root, ops_dir)
+    with file_lock(reg_path, stale_s=-1):
+        registry = _read_registry(reg_path)
+        entries = registry["entries"]
+        matches = [e for e in entries if e.get("conversation_id") == e.get("worker_id") == launch_id]
+        if (
+            not launch_id
+            or not conversation_id.strip()
+            or len(matches) != 1
+            or any(e.get("conversation_id") == conversation_id for e in entries)
+        ):
+            raise ValueError("Missing or conflicting worktree owner")
+        matches[0].update(conversation_id=conversation_id, updated_utc=_utc_now_iso())
+        atomic_write_json(reg_path, registry)
 
 
 def provision_ephemeral_worktree(
@@ -342,22 +347,49 @@ def provision_ephemeral_worktree(
     headroom_gb: float | None = None,
     env: Mapping[str, str] | None = None,
     ops_dir: str | Path | None = None,
+    plan: Mapping[str, Any] | None = None,
     run_cmd: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve a pool plan, create the ephemeral git worktree, and register it."""
-    resolved_root = Path(repo_root).expanduser().resolve()
-    plan = resolve_worktree_pool_plan(
-        resolved_root,
-        slot=slot,
-        worker_id=conversation_id or slot,
-        headroom_gb=headroom_gb,
-        volumes=volumes,
-        env=env,
-        record_telemetry=True,
+    resolved_root = Path(_checked_path(repo_root)).expanduser().resolve()
+    if not conversation_id.strip():
+        raise ValueError("Provisioning requires a conversation or provisional launch ID")
+    plan = (
+        dict(plan)
+        if plan is not None
+        else resolve_worktree_pool_plan(
+            resolved_root,
+            slot=slot,
+            worker_id=conversation_id,
+            headroom_gb=headroom_gb,
+            volumes=volumes,
+            env=env,
+            record_telemetry=True,
+        )
     )
 
-    wt_path = Path(str(plan["worktree_path"]))
-    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    base = str(plan["selected_writable_base"])
+    expected = _pool_paths(resolved_root, base, conversation_id)
+    if (
+        plan.get("worker_id") != conversation_id
+        or plan.get("repo_root") != str(resolved_root)
+        or any(plan.get(key) != value for key, value in expected.items())
+    ):
+        raise ValueError("Worktree or cache destinations do not match this worker's pool")
+    wt_path = Path(expected["worktree_path"])
+    for target in (wt_path, Path(expected["blood_db_path"])):
+        if os.path.lexists(target):
+            raise FileExistsError(target)
+    for directory in (
+        wt_path.parent,
+        Path(expected["shared_cargo_target_dir"]),
+        Path(expected["blood_db_path"]).parent,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+        if directory.resolve(strict=True) != directory:
+            raise ValueError(f"Redirected pool directory: {directory}")
+        with tempfile.NamedTemporaryFile(dir=directory):
+            pass
 
     rc, out, err = _run_command(
         [
@@ -381,6 +413,7 @@ def provision_ephemeral_worktree(
         resolved_root,
         slot=slot,
         conversation_id=conversation_id,
+        pool_base=base,
         worktree_path=wt_path,
         branch=branch,
         volume=str(plan.get("selected_volume") or ""),
@@ -400,71 +433,15 @@ def provision_ephemeral_worktree(
     }
 
 
-def _collect_cleanup_targets(
-    entries: Sequence[Mapping[str, Any]],
-    *,
-    retired_cids: set[str],
-    slots: set[str],
-    cards: Sequence[Mapping[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Partition registry entries (plus card-supplied targets) into matched vs remaining."""
-    card_cids: set[str] = set()
-    card_slots: set[str] = set()
-    card_wt_norms: set[str] = set()
-
-    for card in cards:
-        if not isinstance(card, Mapping):
-            continue
-        cid = str(card.get("conversation_id") or "").strip()
-        if cid:
-            card_cids.add(cid)
-        card_slot = str(card.get("slot") or "").strip()
-        if card_slot:
-            card_slots.add(card_slot)
-        wt_raw = str(card.get("worktree_path") or "").strip()
-        if wt_raw:
-            card_wt_norms.add(_norm_path(wt_raw))
-
-    target_cids = retired_cids | card_cids
-    target_slots = slots | card_slots
-
-    matched: list[dict[str, Any]] = []
-    remaining: list[dict[str, Any]] = []
-    seen_norms: set[str] = set()
-
-    for raw_entry in entries:
-        entry = dict(raw_entry)
-        cid = str(entry.get("conversation_id") or "").strip()
-        entry_slot = str(entry.get("slot") or "").strip()
-        wt_raw = str(entry.get("worktree_path") or "").strip()
-        wt_norm = _norm_path(wt_raw) if wt_raw else ""
-
-        is_match = bool(
-            (cid and cid in target_cids)
-            or (entry_slot and entry_slot in target_slots)
-            or (wt_norm and wt_norm in card_wt_norms)
-        )
-        if is_match:
-            matched.append(entry)
-            if wt_norm:
-                seen_norms.add(wt_norm)
-        else:
-            remaining.append(entry)
-
-    # Include any card-supplied worktrees not yet tracked in the registry.
-    for card in cards:
-        if not isinstance(card, Mapping):
-            continue
-        wt_raw = str(card.get("worktree_path") or "").strip()
-        if not wt_raw:
-            continue
-        wt_norm = _norm_path(wt_raw)
-        if wt_norm in seen_norms:
-            continue
-        seen_norms.add(wt_norm)
-        matched.append(dict(card))
-
-    return matched, remaining
+def _owned_paths(repo: Path, entry: Mapping[str, Any]) -> tuple[Path, Path]:
+    paths = _pool_paths(repo, entry.get("pool_base", ""), entry.get("worker_id", ""))
+    for key in ("worktree_path", "blood_cache_dir", "blood_db_path"):
+        if entry.get(key) != paths[key]:
+            raise ValueError(f"Registered {key} does not match worker")
+    wt = Path(paths["worktree_path"])
+    if wt.resolve(strict=True) != wt or _directory_id(wt) != entry.get("directory_id"):
+        raise ValueError("Worktree directory changed since registration")
+    return wt, Path(paths["blood_db_path"])
 
 
 def cleanup_retired_lanes(
@@ -478,167 +455,88 @@ def cleanup_retired_lanes(
     run_cmd: Callable[..., Any] | None = None,
     record_telemetry: bool = True,
 ) -> dict[str, Any]:
-    """Safely remove clean retired ephemeral worktrees and prune isolated Blood caches."""
-    resolved_root = Path(repo_root).expanduser().resolve()
-    main_norm = _norm_path(resolved_root)
+    """Only explicit retiring IDs authorize cleanup. Slots and cards are descriptive."""
+    resolved_root = Path(_checked_path(repo_root)).expanduser().resolve()
     reg_path = _registry_path(resolved_root, ops_dir)
-    registry = _read_registry(reg_path)
-
-    cid_set = {str(cid).strip() for cid in retired_cids if str(cid).strip()}
-    slot_set = {str(s).strip() for s in slots if str(s).strip()}
-
-    matched, remaining = _collect_cleanup_targets(
-        registry["entries"],
-        retired_cids=cid_set,
-        slots=slot_set,
-        cards=cards,
-    )
-
+    cid_set = {cid.strip() for cid in retired_cids if cid and cid.strip()}
     removed_worktrees: list[str] = []
     skipped_worktrees: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    pruned = False
     blood_cache_pruned = False
     blood_prune_reason = "blood_unused"
-    should_prune_blood = False
-    kept_after_failure: list[dict[str, Any]] = []
 
-    for entry in matched:
-        wt_raw = str(entry.get("worktree_path") or "").strip()
-        blood_used = bool(entry.get("blood_used"))
-        blood_cache_dir_raw = str(entry.get("blood_cache_dir") or "").strip()
-        blood_db_raw = str(entry.get("blood_db_path") or "").strip()
-
-        # Check and safely remove isolated worker Blood DB (only under <blood_cache_dir>/workers/).
-        worker_db_existed = False
-        if blood_db_raw and blood_cache_dir_raw:
-            blood_db_path = Path(blood_db_raw)
-            workers_root = Path(blood_cache_dir_raw) / "workers"
-            if blood_db_path.exists() and _is_path_strictly_under(blood_db_path, workers_root):
-                worker_db_existed = True
-                if not dry_run:
-                    try:
-                        if blood_db_path.is_file() or blood_db_path.is_symlink():
-                            blood_db_path.unlink()
-                    except OSError as exc:
-                        errors.append(
-                            {
-                                "action": "unlink_blood_db",
-                                "path": str(blood_db_path),
-                                "error": str(exc),
-                            }
+    if cid_set and reg_path.is_file():
+        with file_lock(reg_path, stale_s=-1):
+            registry = _read_registry(reg_path)
+            entries = registry["entries"]
+            for entry in list(entries):
+                cid = entry.get("conversation_id")
+                if not cid or cid not in cid_set:
+                    continue
+                raw = str(entry.get("worktree_path", ""))
+                try:
+                    if any(
+                        other is not entry and (
+                            other.get("conversation_id") == cid
+                            or Path(other.get("worktree_path", "")) == Path(raw)
+                            or other.get("blood_db_path") == entry.get("blood_db_path")
                         )
-        if blood_used or worker_db_existed:
-            should_prune_blood = True
+                        for other in entries
+                    ):
+                        raise ValueError("Ambiguous worktree owner")
+                    wt, db = _owned_paths(resolved_root, entry)
+                    rc, out, err = _run_command(
+                        ["git", "-C", str(wt), "status", "--porcelain", "--untracked-files=all"],
+                        run_cmd=run_cmd,
+                    )
+                    if rc or out.strip():
+                        reason = "status_check_failed" if rc else "dirty_worktree"
+                        skipped_worktrees.append({"path": raw, "reason": reason, "stderr": err})
+                        continue
+                    if dry_run:
+                        removed_worktrees.append(raw)
+                        continue
 
-        if not wt_raw:
-            continue
-
-        wt_path = Path(wt_raw).expanduser().resolve()
-        wt_norm = _norm_path(wt_path)
-
-        # Hard safety rail: never remove the main repository root.
-        if wt_norm == main_norm:
-            skipped_worktrees.append({"path": str(wt_path), "reason": "main_repo_root"})
-            kept_after_failure.append(entry)
-            continue
-
-        if not wt_path.exists():
-            skipped_worktrees.append({"path": str(wt_path), "reason": "missing_path"})
-            continue
-
-        # Refuse to remove dirty worktrees.
-        s_rc, s_out, s_err = _run_command(
-            ["git", "-C", str(wt_path), "status", "--porcelain"],
-            run_cmd=run_cmd,
-        )
-        if s_rc != 0:
-            skipped_worktrees.append(
-                {
-                    "path": str(wt_path),
-                    "reason": "status_check_failed",
-                    "stderr": (s_err or s_out).strip(),
-                }
-            )
-            kept_after_failure.append(entry)
-            continue
-        if s_out.strip():
-            skipped_worktrees.append({"path": str(wt_path), "reason": "dirty_worktree"})
-            kept_after_failure.append(entry)
-            continue
-
-        if dry_run:
-            removed_worktrees.append(str(wt_path))
-            continue
-
-        # Strictly `git worktree remove` without `--force` (never shutil.rmtree / rm -rf).
-        r_rc, r_out, r_err = _run_command(
-            ["git", "-C", str(resolved_root), "worktree", "remove", str(wt_path)],
-            run_cmd=run_cmd,
-        )
-        if r_rc == 0:
-            removed_worktrees.append(str(wt_path))
-        else:
-            errors.append(
-                {
-                    "action": "worktree_remove",
-                    "path": str(wt_path),
-                    "returncode": r_rc,
-                    "stderr": (r_err or r_out).strip(),
-                }
-            )
-            skipped_worktrees.append({"path": str(wt_path), "reason": "worktree_remove_failed"})
-            kept_after_failure.append(entry)
-
-    if not dry_run:
-        p_rc, p_out, p_err = _run_command(
-            ["git", "-C", str(resolved_root), "worktree", "prune"],
-            run_cmd=run_cmd,
-        )
-        pruned = p_rc == 0
-        if p_rc != 0:
-            errors.append(
-                {
-                    "action": "worktree_prune",
-                    "returncode": p_rc,
-                    "stderr": (p_err or p_out).strip(),
-                }
-            )
-
-    if should_prune_blood:
-        if dry_run:
-            blood_prune_reason = "dry_run"
-        else:
-            try:
-                b_rc, b_out, b_err = _run_command(
-                    ["blood", "cache", "prune"],
-                    run_cmd=run_cmd,
-                )
-                if b_rc == 0:
-                    blood_cache_pruned = True
-                    blood_prune_reason = "pruned"
-                else:
-                    blood_prune_reason = f"blood_prune_failed_rc_{b_rc}"
+                    # Status may have taken time. Recheck the pinned directory before removal.
+                    _owned_paths(resolved_root, entry)
+                    rc, out, err = _run_command(
+                        ["git", "-C", str(resolved_root), "worktree", "remove", str(wt)],
+                        run_cmd=run_cmd,
+                    )
+                except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                    skipped_worktrees.append(
+                        {"path": raw, "reason": "unsafe_or_missing_path", "error": str(exc)}
+                    )
+                    continue
+                if rc:
                     errors.append(
                         {
-                            "action": "blood_cache_prune",
-                            "returncode": b_rc,
-                            "stderr": (b_err or b_out).strip(),
+                            "action": "worktree_remove",
+                            "path": raw,
+                            "returncode": rc,
+                            "stderr": (err or out).strip(),
                         }
                     )
-            except FileNotFoundError:
-                # Fail-open if `blood` CLI is not installed.
-                blood_prune_reason = "blood_cli_missing"
-            except OSError as exc:
-                blood_prune_reason = "blood_cli_error"
-                errors.append({"action": "blood_cache_prune", "error": str(exc)})
+                    skipped_worktrees.append({"path": raw, "reason": "worktree_remove_failed"})
+                    continue
 
-    if not dry_run and reg_path.is_file():
-        updated_entries = remaining + kept_after_failure
-        registry["schema_version"] = SCHEMA_VERSION
-        registry["entries"] = updated_entries
-        _atomic_write_json(reg_path, registry)
+                removed_worktrees.append(raw)
+                entries.remove(entry)
+                # Git removes its own registration. Never prune other worktrees or caches.
+                try:
+                    if db.is_file():
+                        if db.resolve(strict=True) != db or db.is_symlink():
+                            raise ValueError("Redirected worker database")
+                        db.unlink()
+                        blood_cache_pruned = True
+                        blood_prune_reason = "worker_db_removed"
+                except (OSError, RuntimeError, ValueError) as exc:
+                    errors.append({"action": "unlink_blood_db", "path": str(db), "error": str(exc)})
 
+            if removed_worktrees and not dry_run:
+                atomic_write_json(reg_path, registry)
+
+    pruned = bool(removed_worktrees) and not dry_run
     if record_telemetry and (removed_worktrees or blood_cache_pruned):
         _emit_capability_telemetry(
             resolved_root,
@@ -667,7 +565,7 @@ def cleanup_retired_lanes(
 
 
 def _cmd_plan(args: argparse.Namespace) -> int:
-    repo_root = Path(args.repo_root).expanduser().resolve() if args.repo_root else Path.cwd().resolve()
+    repo_root = Path(_checked_path(args.repo_root)).expanduser().resolve() if args.repo_root else Path.cwd().resolve()
     plan = resolve_worktree_pool_plan(
         repo_root,
         slot=args.slot or "default",
@@ -684,7 +582,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    repo_root = Path(args.repo_root).expanduser().resolve() if args.repo_root else Path.cwd().resolve()
+    repo_root = Path(_checked_path(args.repo_root)).expanduser().resolve() if args.repo_root else Path.cwd().resolve()
     reg_path = _registry_path(repo_root, args.ops_dir or None)
     registry = _read_registry(reg_path)
     payload = {
@@ -710,7 +608,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_cleanup(args: argparse.Namespace) -> int:
-    repo_root = Path(args.repo_root).expanduser().resolve() if args.repo_root else Path.cwd().resolve()
+    repo_root = Path(_checked_path(args.repo_root)).expanduser().resolve() if args.repo_root else Path.cwd().resolve()
     result = cleanup_retired_lanes(
         repo_root,
         retired_cids=args.cid or (),
@@ -771,8 +669,8 @@ def register_worktree_pool_command(subparsers, org_bus_mod=None):
     p_cleanup = actions.add_parser("cleanup", allow_abbrev=False)
     p_cleanup.add_argument("--repo-root", default="")
     p_cleanup.add_argument("--ops-dir", default="")
-    p_cleanup.add_argument("--cid", action="append", default=[])
-    p_cleanup.add_argument("--slot", action="append", default=[])
+    p_cleanup.add_argument("--cid", action="append", default=[], help="Registered conversation to retire")
+    p_cleanup.add_argument("--slot", action="append", default=[], help="Descriptive only, never selects a target")
     p_cleanup.add_argument("--dry-run", action="store_true")
     p_cleanup.add_argument("--json", action="store_true")
     p_cleanup.add_argument("--no-telemetry", action="store_true")

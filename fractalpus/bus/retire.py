@@ -627,14 +627,9 @@ def _run_post_retire_hooks(
     settled_ids: list[str] = []
     seen_res_ids: set[str] = set()
     shift_records: list[dict[str, Any]] = []
-    retired_cards_list: list[dict[str, Any]] = []
     try:
         for cid in cids:
             card = ob._resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
-            if isinstance(card, dict):
-                card_entry = dict(card)
-                card_entry.setdefault("conversation_id", cid)
-                retired_cards_list.append(card_entry)
             res_id = str(card.get("budget_reservation_id") or "").strip()
             if not res_id and len(cids) == 1 and explicit_res_id:
                 res_id = explicit_res_id
@@ -761,13 +756,11 @@ def _run_post_retire_hooks(
         result["auto_evolve_ran"] = auto_evolve_ran
         result["speciation_ran"] = speciation_ran
 
-    if not dry_run and not bool(ctx.get("skip_worktree_cleanup", False)) and (cids or slot):
+    if not dry_run and not bool(ctx.get("skip_worktree_cleanup", False)) and cids:
         try:
             cleanup_report = _cleanup_retired_worktree_pool(
                 repo_root=repo_root,
                 retired_cids=cids,
-                slots=([slot] if slot else ()),
-                cards=retired_cards_list,
                 ops_dir=target_ops,
                 dry_run=dry_run,
             )

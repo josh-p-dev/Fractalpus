@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import hashlib
+import importlib
 import importlib.util
 from pathlib import Path
 import sys
@@ -22,23 +24,9 @@ def _module_is_under(module: ModuleType, root_dir: Path) -> bool:
     return any(cand == resolved_root or resolved_root in cand.parents for cand in candidates)
 
 
-def _evict_stale_fractalpus(pkg_dir: Path) -> None:
-    root_mod = sys.modules.get("fractalpus")
-    if root_mod is None:
-        return
-    arena_mod = sys.modules.get("fractalpus.arena")
-    root_ok = _module_is_under(root_mod, pkg_dir)
-    arena_ok = arena_mod is None or _module_is_under(arena_mod, pkg_dir / "arena")
-    if root_ok and arena_ok:
-        return
-    stale = [name for name in list(sys.modules) if name == "fractalpus" or name.startswith("fractalpus.")]
-    for name in stale:
-        sys.modules.pop(name, None)
-
-
 def _ensure_package(pkg_name: str, pkg_dir: Path) -> ModuleType:
     existing = sys.modules.get(pkg_name)
-    if existing is not None and _module_is_under(existing, pkg_dir):
+    if existing is not None:
         return existing
     init_py = pkg_dir / "__init__.py"
     if not init_py.is_file():
@@ -51,40 +39,64 @@ def _ensure_package(pkg_name: str, pkg_dir: Path) -> ModuleType:
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load package {pkg_name} from {init_py}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[pkg_name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(pkg_name, None)
-        raise
-    return module
+    if pkg_name not in sys.modules:
+        sys.modules[pkg_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if sys.modules.get(pkg_name) is module:
+                sys.modules.pop(pkg_name, None)
+            raise
+    return sys.modules[pkg_name]
+
+
+def _load_isolated_arena_module(mod_name: str, arena_dir: Path, target: Path) -> ModuleType:
+    digest = hashlib.sha1(str(arena_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+    synth_pkg = f"_fractalpus_local_arena_{digest}"
+    synth_full = f"{synth_pkg}.{mod_name}"
+    cached = sys.modules.get(synth_full)
+    if cached is not None:
+        return cached
+    if synth_pkg not in sys.modules:
+        pkg = ModuleType(synth_pkg)
+        pkg.__path__ = [str(arena_dir)]
+        pkg.__package__ = synth_pkg
+        sys.modules.setdefault(synth_pkg, pkg)
+    spec = importlib.util.spec_from_file_location(synth_full, target)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load module {synth_full} from {target}")
+    module = importlib.util.module_from_spec(spec)
+    if synth_full not in sys.modules:
+        sys.modules[synth_full] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if sys.modules.get(synth_full) is module:
+                sys.modules.pop(synth_full, None)
+            raise
+    return sys.modules[synth_full]
 
 
 def _load_arena_module(mod_name: str, repo_root: Path | None = None) -> ModuleType:
-    root = repo_root if repo_root is not None else Path(__file__).resolve().parent.parent
     full_name = f"fractalpus.arena.{mod_name}"
+    if repo_root is None and "fractalpus" in sys.modules:
+        return importlib.import_module(full_name)
+    root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parent.parent
     pkg_dir = root / "fractalpus"
     arena_dir = pkg_dir / "arena"
     target = arena_dir / f"{mod_name}.py"
-    _evict_stale_fractalpus(pkg_dir)
-    _ensure_package("fractalpus", pkg_dir)
-    arena_pkg = _ensure_package("fractalpus.arena", arena_dir)
 
-    existing = sys.modules.get(full_name)
-    if existing is not None and _module_is_under(existing, arena_dir):
-        return existing
-    spec = importlib.util.spec_from_file_location(full_name, target)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load module {full_name} from {target}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[full_name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(full_name, None)
-        raise
-    setattr(arena_pkg, mod_name, module)
-    return module
+    existing_root = sys.modules.get("fractalpus")
+    if existing_root is not None:
+        if _module_is_under(existing_root, pkg_dir):
+            return importlib.import_module(full_name)
+        return _load_isolated_arena_module(mod_name, arena_dir, target)
+
+    root_pkg = _ensure_package("fractalpus", pkg_dir)
+    arena_pkg = _ensure_package("fractalpus.arena", arena_dir)
+    if not hasattr(root_pkg, "arena"):
+        setattr(root_pkg, "arena", arena_pkg)
+    return importlib.import_module(full_name)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

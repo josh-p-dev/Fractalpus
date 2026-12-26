@@ -20,15 +20,10 @@ from typing import Any
 
 
 def _ensure_local_fractalpus_package(repo_root: Path) -> None:
-    """Load the checkout's ``fractalpus`` package without mutating ``sys.path``."""
+    """Load the checkout's ``fractalpus`` package when not already loaded."""
+    if "fractalpus" in sys.modules:
+        return
     local_fp = (repo_root / "fractalpus").resolve()
-    existing = sys.modules.get("fractalpus")
-    if existing is not None:
-        existing_file = getattr(existing, "__file__", None)
-        if existing_file is not None and Path(existing_file).resolve().is_relative_to(local_fp):
-            return
-        for key in [k for k in list(sys.modules) if k == "fractalpus" or k.startswith("fractalpus.")]:
-            sys.modules.pop(key, None)
     init_path = local_fp / "__init__.py"
     if not init_path.is_file():
         return
@@ -40,12 +35,14 @@ def _ensure_local_fractalpus_package(repo_root: Path) -> None:
     if spec is None or spec.loader is None:
         return
     module = importlib.util.module_from_spec(spec)
-    sys.modules["fractalpus"] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception:
-        sys.modules.pop("fractalpus", None)
-        raise
+    if "fractalpus" not in sys.modules:
+        sys.modules["fractalpus"] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if sys.modules.get("fractalpus") is module:
+                sys.modules.pop("fractalpus", None)
+            raise
 
 
 _ensure_local_fractalpus_package(Path(__file__).resolve().parent.parent)

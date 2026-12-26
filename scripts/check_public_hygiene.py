@@ -408,6 +408,62 @@ _EXCLUDED_REPO_DIRS: frozenset[str] = frozenset({
 })
 
 
+def _is_hard_privacy_rail_path(rel_path: str) -> bool:
+    """Return True if path violates the Hard Privacy Rail (.ops/captures/**, *.cul-capture.*, DevToolsActivePort, browser-profile/)."""
+    norm = rel_path.replace("\\", "/")
+    parts = [p.lower() for p in norm.split("/") if p]
+    if not parts:
+        return False
+    for idx in range(len(parts) - 1):
+        if parts[idx] == ".ops" and parts[idx + 1] == "captures":
+            return True
+    if ".cul-capture." in parts[-1]:
+        return True
+    if any(part == "devtoolsactiveport" for part in parts):
+        return True
+    if any(part == "browser-profile" or part.startswith("browser-profile-") for part in parts[:-1]):
+        return True
+    if parts[-1] == "browser-profile":
+        return True
+    return False
+
+
+def _is_fractalpus_self_repo(repo_root: Path) -> bool:
+    """Return True when repo_root is the Fractalpus self-repo rather than a downstream repo.
+
+    Priority:
+    1. Explicit boolean in `.ops/fractalpus.json` (`repo_profile.pre_pr_verify.is_fractalpus_self`,
+       `repo_profile.is_fractalpus_self`, or top-level `is_fractalpus_self`).
+    2. Presence of Fractalpus self-repo markers (`plugin.json` + `fractalpus.config.schema.json`,
+       or `fractalpus/__init__.py` alongside `plugin.json` or `fractalpus.config.schema.json`).
+    """
+    ops_cfg_path = repo_root / ".ops" / "fractalpus.json"
+    if ops_cfg_path.is_file():
+        try:
+            ops_cfg = json.loads(ops_cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            ops_cfg = None
+        if isinstance(ops_cfg, dict):
+            rp = ops_cfg.get("repo_profile")
+            if isinstance(rp, dict):
+                pre_pr = rp.get("pre_pr_verify")
+                if isinstance(pre_pr, dict) and isinstance(pre_pr.get("is_fractalpus_self"), bool):
+                    return pre_pr["is_fractalpus_self"]
+                if isinstance(rp.get("is_fractalpus_self"), bool):
+                    return rp["is_fractalpus_self"]
+            if isinstance(ops_cfg.get("is_fractalpus_self"), bool):
+                return ops_cfg["is_fractalpus_self"]
+
+    has_plugin = (repo_root / "plugin.json").is_file()
+    has_schema = (repo_root / "fractalpus.config.schema.json").is_file()
+    has_pkg = (repo_root / "fractalpus" / "__init__.py").is_file()
+    if has_plugin and has_schema:
+        return True
+    if has_pkg and (has_plugin or has_schema):
+        return True
+    return False
+
+
 def _is_excluded_repo_path(rel_path: str) -> bool:
     """Return True if repo-relative POSIX path is inside an excluded directory."""
     parts = rel_path.split("/")
@@ -437,7 +493,10 @@ def _discover_repo_files(repo_root: Path) -> list[str]:
                 for entry in raw.split(b"\x00")
                 if entry
             ]
-            return sorted(p for p in paths if not _is_excluded_repo_path(p))
+            return sorted(
+                p for p in paths
+                if not _is_excluded_repo_path(p) or _is_hard_privacy_rail_path(p)
+            )
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -454,7 +513,16 @@ def _discover_repo_files(repo_root: Path) -> list[str]:
                 continue
             rel = file_path.relative_to(repo_root).as_posix()
             discovered.append(rel)
-    return sorted(discovered)
+    captures_dir = repo_root / ".ops" / "captures"
+    if captures_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(captures_dir):
+            dirnames[:] = sorted(dirnames)
+            base = Path(dirpath)
+            for name in sorted(filenames):
+                file_path = base / name
+                if file_path.is_file():
+                    discovered.append(file_path.relative_to(repo_root).as_posix())
+    return sorted(set(discovered))
 
 
 def _looks_like_decoded_text(text: str) -> bool:
@@ -1714,24 +1782,42 @@ def _load_and_validate_media_allowlist(
 def check_media_privacy_gate(
     repo_root: Path,
     discovered_files: list[str] | None = None,
+    *,
+    downstream: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Enforce raw capture filename blocking and approved media allowlist invariants."""
+    """Enforce raw capture & Hard Privacy Rail blocking and (on self-repo) media allowlist invariants."""
     root = Path(repo_root).resolve()
+    is_downstream = bool(downstream) if downstream is not None else (not _is_fractalpus_self_repo(root))
     raw_files = _discover_repo_files(root) if discovered_files is None else discovered_files
     norm_files = sorted({p.replace("\\", "/") for p in raw_files})
     findings: list[dict[str, Any]] = []
 
-    # 1. Raw capture filename blocking is always enforced (even in non-git temp dirs).
+    # 1. Raw capture filenames and Hard Privacy Rail paths are ALWAYS enforced (self & downstream).
     for norm_path in norm_files:
-        if _has_forbidden_capture_name(norm_path) and not _is_capture_fixture_exempt(norm_path):
+        if _is_capture_fixture_exempt(norm_path):
+            continue
+        if _has_forbidden_capture_name(norm_path):
             findings.append(_privacy_media_finding(
                 "forbidden_capture_filename",
                 norm_path,
                 f"Forbidden raw capture filename '{norm_path}' outside tests/fixtures/** or tests/test_*.py.",
                 match=norm_path,
             ))
+        elif _is_hard_privacy_rail_path(norm_path):
+            findings.append(_privacy_media_finding(
+                "forbidden_privacy_rail_artifact",
+                norm_path,
+                (
+                    f"Forbidden Hard Privacy Rail artifact '{norm_path}' "
+                    "(.ops/captures/**, *.cul-capture.*, DevToolsActivePort, or browser-profile/)."
+                ),
+                match=norm_path,
+            ))
 
-    # 2. Allowlist enforcement applies in git repos or whenever an allowlist file exists.
+    # 2. Fractalpus-self media allowlist enforcement is skipped for downstream repos.
+    if is_downstream:
+        return findings
+
     allowlist_path = root / _MEDIA_ALLOWLIST_REL_PATH
     allowlist_active = (root / ".git").exists() or allowlist_path.is_file()
     if not allowlist_active:
@@ -1798,19 +1884,26 @@ def scan_jev_honesty_text(rel_path: str, text: str) -> list[dict[str, Any]]:
     return findings
 
 
-def scan_repo(repo_root: Path, *, strict: bool = False) -> dict[str, Any]:
-    """Run tracked-file hygiene scanning, version/schema parity, and doc-sync checks on repo_root."""
+def scan_repo(
+    repo_root: Path,
+    *,
+    strict: bool = False,
+    downstream: bool | None = None,
+) -> dict[str, Any]:
+    """Run tracked-file hygiene scanning, plus Fractalpus-self parity & doc-sync checks when applicable."""
     root = Path(repo_root).resolve()
+    is_downstream = bool(downstream) if downstream is not None else (not _is_fractalpus_self_repo(root))
     strict_doc_parity = _is_strict_doc_parity(strict)
     findings: list[dict[str, Any]] = []
     files_scanned = 0
     denylist_patterns = _load_private_denylist()
     discovered_files = _discover_repo_files(root)
 
-    findings.extend(check_media_privacy_gate(root, discovered_files))
+    findings.extend(check_media_privacy_gate(root, discovered_files, downstream=is_downstream))
 
     for rel_path in discovered_files:
-        findings.extend(_check_web_cockpit_ui_bloat(rel_path))
+        if not is_downstream:
+            findings.extend(_check_web_cockpit_ui_bloat(rel_path))
         findings.extend(_scan_filename_for_denylist(rel_path, denylist_patterns))
         if _is_known_binary_path(rel_path):
             continue
@@ -1827,18 +1920,18 @@ def scan_repo(repo_root: Path, *, strict: bool = False) -> dict[str, Any]:
 
     findings.extend(_scan_staged_diff_for_denylist(root, denylist_patterns))
 
-    parity_summary, parity_findings = _evaluate_parity(root)
-    findings.extend(parity_findings)
-
-    version = parity_summary.get("pyproject_version") or parity_summary.get("plugin_version")
-    if _has_doc_sync_surface(root):
-        doc_sync_summary, doc_sync_findings = _evaluate_doc_sync(
-            root,
-            version,
-            strict_doc_parity=strict_doc_parity,
-        )
-        findings.extend(doc_sync_findings)
-    else:
+    if is_downstream:
+        parity_summary = {
+            "checked": False,
+            "plugin_version": None,
+            "pyproject_version": None,
+            "schema_version": None,
+            "config_schema_version": None,
+            "presets_checked": [],
+            "version_match": True,
+            "schema_version_match": True,
+            "ok": True,
+        }
         doc_sync_summary = {
             "checked": False,
             "ok": True,
@@ -1847,14 +1940,39 @@ def scan_repo(repo_root: Path, *, strict: bool = False) -> dict[str, Any]:
             "emergent_roles": [],
             "pcp_levels": [],
             "skills": [],
-            "version": version,
+            "version": None,
             "docs_checked": [],
         }
+    else:
+        parity_summary, parity_findings = _evaluate_parity(root)
+        findings.extend(parity_findings)
+
+        version = parity_summary.get("pyproject_version") or parity_summary.get("plugin_version")
+        if _has_doc_sync_surface(root):
+            doc_sync_summary, doc_sync_findings = _evaluate_doc_sync(
+                root,
+                version,
+                strict_doc_parity=strict_doc_parity,
+            )
+            findings.extend(doc_sync_findings)
+        else:
+            doc_sync_summary = {
+                "checked": False,
+                "ok": True,
+                "cli_commands": [],
+                "pcp_roles": [],
+                "emergent_roles": [],
+                "pcp_levels": [],
+                "skills": [],
+                "version": version,
+                "docs_checked": [],
+            }
 
     blocking_findings = [f for f in findings if f.get("severity") != "warning"]
     return {
         "ok": len(blocking_findings) == 0,
         "repo": str(root),
+        "downstream": is_downstream,
         "files_scanned": files_scanned,
         "findings": findings,
         "parity": parity_summary,
@@ -1978,6 +2096,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail closed on additive doc_missing_cli_command findings (also enabled on tag refs or FRACTALPUS_STRICT_DOC_PARITY=1).",
     )
+    parser.add_argument(
+        "--downstream",
+        action="store_true",
+        help="Run downstream-repo mode: enforce fail-closed secret/PII/privacy checks while skipping Fractalpus-self parity, doc-sync, cockpit UI, and media allowlist checks.",
+    )
     return parser
 
 
@@ -1994,7 +2117,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: repository path does not exist or is not a directory: {repo_root}", file=sys.stderr)
         return 2
 
-    report = scan_repo(repo_root, strict=args.strict)
+    report = scan_repo(
+        repo_root,
+        strict=args.strict,
+        downstream=True if args.downstream else None,
+    )
     if args.json:
         if args.summary:
             _emit_summary(_build_summary_payload(report))

@@ -610,6 +610,221 @@ def _is_valid_launch_one_rotation_args(args: list[tuple[str, str]]) -> bool:
     return has_valid_handoff_flag or bool(brief_files)
 
 
+_GIT_ADD_FORBIDDEN_FLAGS = frozenset({
+    "-A",
+    "--all",
+    "--no-ignore-removal",
+    "-u",
+    "--update",
+    "-p",
+    "--patch",
+    "-i",
+    "--interactive",
+    "-e",
+    "--edit",
+    "-f",
+    "--force",
+})
+_GIT_ADD_FORBIDDEN_SHORT_CHARS = frozenset({"A", "u", "p", "i", "e", "f"})
+_GIT_ADD_WILDCARD_PATHSPECS = frozenset({".", "./", ".\\", "..", "../", "..\\", "/", ":/", "*"})
+
+_GIT_COMMIT_FORBIDDEN_FLAGS = frozenset({
+    "--no-verify",
+    "-n",
+    "--amend",
+    "-a",
+    "--all",
+    "-p",
+    "--patch",
+    "--interactive",
+    "--allow-empty-message",
+    "--fixup",
+    "--squash",
+    "-c",
+    "-C",
+    "--reedit-message",
+    "--reuse-message",
+})
+_GIT_COMMIT_FORBIDDEN_SHORT_CHARS = frozenset({"n", "a", "p", "i", "c", "C"})
+_GIT_COMMIT_SAFE_BOOL_FLAGS = frozenset({
+    "--only",
+    "-o",
+    "--signoff",
+    "-s",
+    "--no-edit",
+    "--allow-empty",
+    "--quiet",
+    "-q",
+    "--verbose",
+    "-v",
+    "--no-gpg-sign",
+    "-S",
+    "--gpg-sign",
+})
+
+
+def _is_safe_explicit_pathspec(pathspec: str) -> bool:
+    """Return True when pathspec is an explicit non-wildcard file/dir path (blocks `.`, `*`, `:(top)`)."""
+    cleaned = pathspec.strip()
+    if not cleaned:
+        return False
+    if cleaned in _GIT_ADD_WILDCARD_PATHSPECS:
+        return False
+    if cleaned.startswith(":"):
+        return False
+    if any(ch in cleaned for ch in ("*", "?", "[")):
+        return False
+    norm_slashes = cleaned.replace("\\", "/").rstrip("/")
+    if norm_slashes in ("", ".", ".."):
+        return False
+    return True
+
+
+def _is_allowed_closeout_git_segment(tokens: list[str]) -> bool:
+    """Allow safe atomic closeout `git add <explicit paths>` and `git commit -m <msg>` on RED."""
+    if not tokens:
+        return False
+    exe = _basename_lower(_shell_split.strip_shell_quotes(tokens[0]))
+    if exe not in ("git", "git.exe"):
+        return False
+
+    idx = 1
+    n = len(tokens)
+    # Allow only read-safe / worktree-scoping global git flags before the subcommand.
+    while idx < n:
+        raw = tokens[idx]
+        unq = _shell_split.strip_shell_quotes(raw)
+        low = unq.lower()
+        if raw.startswith(('"', "'")):
+            return False
+        if low in ("--no-pager", "--no-optional-locks"):
+            idx += 1
+            continue
+        if unq == "-C":
+            if idx + 1 >= n:
+                return False
+            c_dir = _shell_split.strip_shell_quotes(tokens[idx + 1]).strip()
+            if not c_dir or c_dir.startswith("-"):
+                return False
+            idx += 2
+            continue
+        if unq.startswith("-"):
+            return False
+        break
+
+    if idx >= n:
+        return False
+    subcmd = _shell_split.strip_shell_quotes(tokens[idx]).lower()
+    args = tokens[idx + 1 :]
+
+    if subcmd == "add":
+        has_pathspec = False
+        after_double_dash = False
+        for raw in args:
+            unq = _shell_split.strip_shell_quotes(raw)
+            if not after_double_dash and raw == "--":
+                after_double_dash = True
+                continue
+            if not after_double_dash and not raw.startswith(('"', "'")) and unq.startswith("-"):
+                flag_head = unq.split("=", 1)[0]
+                if flag_head in _GIT_ADD_FORBIDDEN_FLAGS or flag_head.lower() in _GIT_ADD_FORBIDDEN_FLAGS:
+                    return False
+                if unq.startswith("--"):
+                    # Reject unknown long flags that could alter staging semantics.
+                    if flag_head not in ("--verbose", "--dry-run", "--intent-to-add"):
+                        return False
+                else:
+                    short_chars = unq[1:]
+                    if not short_chars or any(ch in _GIT_ADD_FORBIDDEN_SHORT_CHARS for ch in short_chars):
+                        return False
+                    if any(ch not in ("v", "n", "N") for ch in short_chars):
+                        return False
+                continue
+            if not _is_safe_explicit_pathspec(unq):
+                return False
+            has_pathspec = True
+        return has_pathspec
+
+    if subcmd == "commit":
+        has_message = False
+        after_double_dash = False
+        j = 0
+        m = len(args)
+        while j < m:
+            raw = args[j]
+            unq = _shell_split.strip_shell_quotes(raw)
+            if not after_double_dash and raw == "--":
+                after_double_dash = True
+                j += 1
+                continue
+            if not after_double_dash and not raw.startswith(('"', "'")) and unq.startswith("-"):
+                flag_head = unq.split("=", 1)[0]
+                if flag_head in _GIT_COMMIT_FORBIDDEN_FLAGS or flag_head.lower() in _GIT_COMMIT_FORBIDDEN_FLAGS:
+                    return False
+                if flag_head in ("--message", "-m", "--file", "-F"):
+                    if "=" in unq:
+                        val = unq.split("=", 1)[1].strip()
+                        if not val:
+                            return False
+                        has_message = True
+                        j += 1
+                        continue
+                    if j + 1 >= m:
+                        return False
+                    val = _shell_split.strip_shell_quotes(args[j + 1]).strip()
+                    if not val:
+                        return False
+                    has_message = True
+                    j += 2
+                    continue
+                if unq.startswith("-m") and len(unq) > 2:
+                    has_message = True
+                    j += 1
+                    continue
+                if unq.startswith("-F") and len(unq) > 2:
+                    has_message = True
+                    j += 1
+                    continue
+                if flag_head in _GIT_COMMIT_SAFE_BOOL_FLAGS:
+                    j += 1
+                    continue
+                if unq.startswith("--"):
+                    return False
+                # Short-option cluster (e.g. -sm or -am or -nm): inspect chars up to -m/-F.
+                short_body = unq[1:]
+                if not short_body:
+                    return False
+                k = 0
+                while k < len(short_body):
+                    ch = short_body[k]
+                    if ch in _GIT_COMMIT_FORBIDDEN_SHORT_CHARS:
+                        return False
+                    if ch in ("m", "F"):
+                        if k + 1 < len(short_body):
+                            has_message = True
+                            break
+                        if j + 1 >= m:
+                            return False
+                        val = _shell_split.strip_shell_quotes(args[j + 1]).strip()
+                        if not val:
+                            return False
+                        has_message = True
+                        j += 1
+                        break
+                    if ch not in ("o", "s", "q", "v", "S"):
+                        return False
+                    k += 1
+                j += 1
+                continue
+            # Explicit pathspec on `git commit -m "..." -- src/a.py`
+            if not _is_safe_explicit_pathspec(unq):
+                return False
+            j += 1
+        return has_message
+
+    return False
+
+
 def _is_allowed_command_segment(segment: str) -> bool:
     """Validate a single command segment against safe inspection/rotation allowlist."""
     seg = segment.strip()
@@ -625,6 +840,10 @@ def _is_allowed_command_segment(segment: str) -> bool:
             token.replace('"', "").replace("'", "").lower().startswith(("--out", "--ext-diff"))
             for token in tokens
         )
+
+    # 1b. Safe atomic closeout git commands (explicit `git add` & safe `git commit`)
+    if _is_allowed_closeout_git_segment(tokens):
+        return True
 
     # 2. sync_github_board_status.py
     idx = _python_target_index(tokens)

@@ -1,10 +1,8 @@
 """Supervisor cell: cards."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 from typing import Callable
-from typing import Iterable
 import argparse
 import json
 import os
@@ -93,13 +91,26 @@ def _resolve_all_shifts_dirs_for_manifest(
     repo_root: str = "",
     resolve_shifts_dir_fn: Callable[..., pathlib.Path | None] | None = None,
 ) -> list[pathlib.Path]:
-    """Return deduplicated shift directories: configured `shifts_dir` plus `<repo_root>/.ops/shifts`."""
+    """Return deduplicated shift directories: explicit `shifts_dir`, configured `shifts_dir`, plus `<repo_root>/.ops/shifts`."""
     rshifts = resolve_shifts_dir_fn or _resolve_shifts_dir_for_manifest
     candidates: list[pathlib.Path] = []
-    primary = rshifts(manifest, shifts_dir=shifts_dir, repo_root=repo_root)
+    repo_root_hint = str(repo_root or _safe_dict(manifest).get("repo_root") or "").strip()
+    ws_hint = pathlib.Path(repo_root_hint) if repo_root_hint else None
+    raw_shifts_dir = str(shifts_dir or _safe_dict(manifest).get("shifts_dir") or "").strip()
+    if raw_shifts_dir:
+        candidates.append(_resolve_path_against(raw_shifts_dir, ws_hint))
+    primary: pathlib.Path | None = None
+    try:
+        primary = rshifts(manifest, shifts_dir=shifts_dir, repo_root=repo_root)
+    except TypeError:
+        try:
+            primary = rshifts(ws_root=ws_hint, explicit_shifts_dir=shifts_dir or None)
+        except Exception:
+            primary = None
+    except Exception:
+        primary = None
     if primary is not None:
         candidates.append(primary)
-    repo_root_hint = str(repo_root or _safe_dict(manifest).get("repo_root") or "").strip()
     if repo_root_hint:
         ws_shifts = pathlib.Path(repo_root_hint) / ".ops" / "shifts"
         try:
@@ -340,13 +351,14 @@ def _discover_card_paths_for_cid(
                 card = _read_json_dict_quiet(cp)
                 if card is None:
                     continue
-                if str(card.get("conversation_id") or "").strip() == clean_cid:
+                rec_cid = str(card.get("conversation_id") or card.get("cid") or "").strip()
+                if rec_cid == clean_cid:
                     _enqueue(cp)
 
     for entry in _safe_list(manifest.get("conversations")):
         if not isinstance(entry, dict):
             continue
-        if str(entry.get("conversation_id") or "").strip() != clean_cid:
+        if str(entry.get("conversation_id") or entry.get("cid") or "").strip() != clean_cid:
             continue
         for sdir in (all_shifts_dirs or [None]):
             for cand, _ in _collect_deduped_card_paths(entry, clean_cid, sdir):
@@ -363,7 +375,7 @@ def _discover_card_paths_for_cid(
         card = _read_json_dict_quiet(cp)
         if card is None:
             continue
-        card_cid = str(card.get("conversation_id") or "").strip()
+        card_cid = str(card.get("conversation_id") or card.get("cid") or "").strip()
         if card_cid and card_cid != clean_cid:
             continue
         _enqueue_derived_from_record(card)
@@ -400,6 +412,41 @@ def _stamp_retired_shift_cards(
         manifest_path=manifest_path,
         resolve_shifts_dir_fn=resolve_shifts_dir_fn,
     )
+
+    # Always guarantee canonical `<shifts_dir>/<cid>.json` and `<repo_root>/.ops/shifts/<cid>.json`
+    # are stamped whenever they exist on disk (prevents status vs bus status split-brain).
+    seen_keys = {_norm_dedup_path_key(cp) for cp, _ in card_pairs}
+    direct_candidates: list[pathlib.Path] = []
+    raw_sdir = str(shifts_dir or "").strip()
+    raw_repo = str(repo_root or "").strip()
+    if raw_sdir:
+        direct_candidates.append(pathlib.Path(raw_sdir) / f"{clean_cid}.json")
+    if raw_repo:
+        direct_candidates.append(pathlib.Path(raw_repo) / ".ops" / "shifts" / f"{clean_cid}.json")
+    elif not raw_sdir and str(manifest_path or "").strip():
+        mp = pathlib.Path(str(manifest_path)).resolve()
+        for parent in mp.parents:
+            ops_shifts_cand = parent / ".ops" / "shifts" / f"{clean_cid}.json"
+            if ops_shifts_cand.is_file():
+                direct_candidates.append(ops_shifts_cand)
+                break
+    for cand in direct_candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            resolved = cand
+        key = _norm_dedup_path_key(resolved)
+        if key in seen_keys or not resolved.is_file():
+            continue
+        card = _read_json_dict_quiet(resolved)
+        if card is None:
+            continue
+        card_cid = str(card.get("conversation_id") or card.get("cid") or "").strip()
+        if card_cid and card_cid != clean_cid:
+            continue
+        seen_keys.add(key)
+        card_pairs.append((resolved, card))
+
     updated_paths: list[str] = []
     for cp, card in card_pairs:
         with _card_file_lock(cp):
@@ -500,6 +547,152 @@ def cmd_prune_cards(args: argparse.Namespace, **deps: Any) -> int:
     return 0
 
 
+def _extract_predecessor_cids(card: dict[str, Any]) -> set[str]:
+    """Extract predecessor conversation IDs declared on a rotated shift card."""
+    preds: set[str] = set()
+    for key in ("previous_shift_cid", "previous_cid", "rotated_from_cid"):
+        val = str(card.get(key) or "").strip()
+        if val:
+            preds.add(val)
+    prev_list = card.get("previous_cids")
+    if isinstance(prev_list, list):
+        for item in prev_list:
+            val = str(item or "").strip()
+            if val:
+                preds.add(val)
+    return preds
+
+
+def _lookup_successor_cid(
+    cid: str,
+    all_shifts_dirs: list[pathlib.Path],
+) -> str:
+    """Return immediate `successor_cid` from `<shifts_dir>/<cid>.json` if present."""
+    for sdir in all_shifts_dirs:
+        if sdir is None or not sdir.is_dir():
+            continue
+        card = _read_json_dict_quiet(sdir / f"{cid}.json")
+        if card is None:
+            continue
+        for key in ("successor_cid", "new_cid", "new_conversation_id"):
+            succ = str(card.get(key) or "").strip()
+            if succ and succ != cid:
+                return succ
+    return ""
+
+
+def _is_successor_of_cid(
+    candidate_cid: str,
+    origin_cid: str,
+    candidate_card: dict[str, Any],
+    all_shifts_dirs: list[pathlib.Path],
+    *,
+    max_hops: int = 16,
+) -> bool:
+    """Return True when `candidate_cid` is a verified shift-rotation successor of `origin_cid`."""
+    if not candidate_cid or not origin_cid or candidate_cid == origin_cid:
+        return False
+    # 1. Direct predecessor link on candidate card.
+    if origin_cid in _extract_predecessor_cids(candidate_card):
+        return True
+    # 2. Forward chain via `<shifts_dir>/<cur>.json` `successor_cid`.
+    cur = origin_cid
+    visited: set[str] = {origin_cid}
+    for _ in range(max_hops):
+        nxt = _lookup_successor_cid(cur, all_shifts_dirs)
+        if not nxt or nxt in visited:
+            break
+        if nxt == candidate_cid:
+            return True
+        visited.add(nxt)
+        cur = nxt
+    # 3. Backward chain via predecessor fields on intermediate `<shifts_dir>/<prev>.json`.
+    queue: list[str] = sorted(_extract_predecessor_cids(candidate_card))
+    seen_back: set[str] = {candidate_cid}
+    hops = 0
+    while queue and hops < max_hops:
+        prev = queue.pop(0)
+        if prev in seen_back:
+            continue
+        seen_back.add(prev)
+        hops += 1
+        if prev == origin_cid:
+            return True
+        for sdir in all_shifts_dirs:
+            if sdir is None or not sdir.is_dir():
+                continue
+            pcard = _read_json_dict_quiet(sdir / f"{prev}.json")
+            if pcard is not None:
+                for older in _extract_predecessor_cids(pcard):
+                    if older not in seen_back:
+                        queue.append(older)
+    return False
+
+
+def _resolve_rotated_successor_cid(
+    entry: dict[str, Any],
+    origin_cid: str,
+    all_shifts_dirs: list[pathlib.Path],
+    *,
+    max_hops: int = 16,
+) -> tuple[str, set[str]]:
+    """Follow verified shift-rotation chains from `origin_cid` to the latest successor CID.
+
+    Returns `(effective_cid, superseded_predecessor_cids)`.
+    """
+    effective_cid = origin_cid
+    superseded: set[str] = set()
+    visited: set[str] = {origin_cid}
+
+    # Check inline successor_cid on manifest entry first.
+    for key in ("successor_cid", "new_cid", "new_conversation_id"):
+        inline_succ = str(entry.get(key) or "").strip()
+        if inline_succ and inline_succ not in visited:
+            superseded.add(effective_cid)
+            effective_cid = inline_succ
+            visited.add(effective_cid)
+            break
+
+    for _ in range(max_hops):
+        advanced = False
+        # Step A: follow `<shifts_dir>/<effective_cid>.json` successor_cid pointer.
+        nxt = _lookup_successor_cid(effective_cid, all_shifts_dirs)
+        if nxt and nxt not in visited:
+            superseded.add(effective_cid)
+            effective_cid = nxt
+            visited.add(effective_cid)
+            advanced = True
+            continue
+        # Step B: inspect shared output_dir / pcp_card_path card for in-place Shift 2 overwrite.
+        shared_paths: list[pathlib.Path] = []
+        if _is_nonempty_str(entry.get("pcp_card_path")):
+            shared_paths.append(pathlib.Path(str(entry["pcp_card_path"])))
+        if _is_nonempty_str(entry.get("output_dir")):
+            shared_paths.append(pathlib.Path(str(entry["output_dir"])) / "pcp_card.json")
+        for sp in shared_paths:
+            if not sp.is_file():
+                continue
+            scard = _read_json_dict_quiet(sp)
+            if scard is None:
+                continue
+            scid = str(scard.get("conversation_id") or "").strip()
+            if (
+                scid
+                and scid != effective_cid
+                and scid not in visited
+                and _is_successor_of_cid(scid, effective_cid, scard, all_shifts_dirs)
+            ):
+                superseded.add(effective_cid)
+                effective_cid = scid
+                visited.add(effective_cid)
+                advanced = True
+                break
+        if not advanced:
+            break
+
+    return effective_cid, superseded
+
+
 def rebind_children(
     *,
     manifest_path: str | pathlib.Path = "",
@@ -523,14 +716,11 @@ def rebind_children(
     atomic_write_json_fn: Callable[[pathlib.Path, Any], None] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Atomically rebind active child conversations and shift cards to a new parent CID."""
-    import sys
-
     rshifts = resolve_shifts_dir_fn or _resolve_shifts_dir_for_manifest
     retired_fn = is_retired_card_fn or is_retired_entry
     done_fn = check_done_fn or _default_check_done_minimal
     state_fn = get_conv_state_fn or (lambda _cid: "UNKNOWN")
     write_json = atomic_write_json_fn or _atomic_write_json
-    _ = sys
 
     clean_new_parent = str(new_parent_cid or "").strip()
     if not clean_new_parent:
@@ -631,10 +821,13 @@ def rebind_children(
 
     for entry in targets:
         e_slot = str(entry.get("slot") or "").strip()
-        cid = str(entry.get("conversation_id") or "").strip()
-        if not cid:
+        raw_cid = str(entry.get("conversation_id") or "").strip()
+        if not raw_cid:
             skipped.append({"slot": e_slot, "conversation_id": "", "reason": "unlaunched"})
             continue
+
+        cid, superseded_cids = _resolve_rotated_successor_cid(entry, raw_cid, all_shifts_dirs)
+        rotated_from_cid = raw_cid if cid != raw_cid else ""
 
         if cid == clean_new_parent:
             skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "self_loop"})
@@ -649,7 +842,7 @@ def rebind_children(
             continue
 
         e_status = str(entry.get("status") or "").strip().lower()
-        if e_status in TERMINAL_SHIFT_STATUSES or retired_fn(entry):
+        if not rotated_from_cid and (e_status in TERMINAL_SHIFT_STATUSES or retired_fn(entry)):
             skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "inactive_status"})
             continue
 
@@ -685,6 +878,9 @@ def rebind_children(
                 continue
             card_cid = str(card.get("conversation_id") or "").strip()
             if card_cid and card_cid != cid:
+                if card_cid in superseded_cids:
+                    # Superseded Shift 1 index card after following successor chain to live Shift 2.
+                    continue
                 entry_warnings.append(
                     f"Skipping shift card with mismatched conversation_id ({card_cid!r} != {cid!r}): {cp}"
                 )
@@ -718,6 +914,9 @@ def rebind_children(
 
         # Preserve linked card metadata on surviving entries for --out-manifest.
         surv_entry = dict(entry)
+        if rotated_from_cid:
+            surv_entry["conversation_id"] = cid
+            surv_entry.setdefault("previous_shift_cid", rotated_from_cid)
         for _, c_rec in card_records:
             for k in ("pcp_card_path", "pcp_card_indices", "output_dir", "done_sentinel", "deliverable_path", "requested_model", "effective_model_arg", "pcp_level", "pcp_role"):
                 if k not in surv_entry and k in c_rec and c_rec[k] is not None:
@@ -725,7 +924,7 @@ def rebind_children(
 
         entry_old_parent = str(entry.get("parent_conversation_id") or "").strip()
         entry_effective_old = entry_old_parent or old_manifest_parent or clean_from_parent
-        entry_needs_update = entry_old_parent != clean_new_parent
+        entry_needs_update = entry_old_parent != clean_new_parent or bool(rotated_from_cid)
         cards_to_update = [
             (cp, card)
             for cp, card in card_records
@@ -744,6 +943,8 @@ def rebind_children(
                 "cards_updated": [str(cp) for cp, _ in cards_to_update],
                 "notified": False,
             }
+            if rotated_from_cid:
+                rec["previous_shift_cid"] = rotated_from_cid
             rebound.append(rec)
             surv_entry["parent_conversation_id"] = clean_new_parent
             surviving_entries.append(surv_entry)
@@ -752,7 +953,10 @@ def rebind_children(
             continue
 
         if entry_needs_update:
-            if entry_old_parent:
+            if rotated_from_cid:
+                entry["previous_shift_cid"] = rotated_from_cid
+                entry["conversation_id"] = cid
+            if entry_old_parent and entry_old_parent != clean_new_parent:
                 entry["previous_parent_conversation_id"] = entry_old_parent
             elif entry_effective_old and entry_effective_old != clean_new_parent:
                 entry["previous_parent_conversation_id"] = entry_effective_old
@@ -789,6 +993,8 @@ def rebind_children(
             "cards_updated": updated_cards,
             "notified": False,
         }
+        if rotated_from_cid:
+            rec["previous_shift_cid"] = rotated_from_cid
         rebound.append(rec)
         if not no_notify:
             pending_notifications.append((rec, cid, entry_effective_old, e_slot))
@@ -873,8 +1079,6 @@ def rebind_children(
 
 
 def cmd_rebind(args: argparse.Namespace, **deps: Any) -> int:
-    import sys
-
     to_parent = (
         str(getattr(args, "to_parent", "") or "").strip()
         or str(getattr(args, "parent_cid", "") or "").strip()

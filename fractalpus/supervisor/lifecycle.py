@@ -712,6 +712,12 @@ def retire_conversation_tree(
 ) -> dict[str, Any]:
     """Retire `root_cid` (unpin + archive by default) and optionally its descendant subtree."""
     ts = now_utc or _utc_now_iso()
+    effective_repo_root = str(repo_root or "").strip()
+    if not effective_repo_root and isinstance(manifest, dict):
+        effective_repo_root = str(manifest.get("repo_root") or "").strip()
+    effective_shifts_dir = str(shifts_dir or "").strip()
+    if not effective_shifts_dir and isinstance(manifest, dict):
+        effective_shifts_dir = str(manifest.get("shifts_dir") or "").strip()
     excluded_set = {str(x or "").strip() for x in (exclude_cids or ()) if str(x or "").strip()}
     if str(root_cid or "").strip() in excluded_set:
         excluded_res: dict[str, Any] = {
@@ -730,14 +736,14 @@ def retire_conversation_tree(
 
     if not force and (bool(str(drain_custodian_cid or "").strip()) or drain_if_busy):
         liveness_fn = check_child_liveness_fn or check_child_liveness
-        sdir_arg: pathlib.Path | None = pathlib.Path(shifts_dir) if shifts_dir else None
+        sdir_arg: pathlib.Path | None = pathlib.Path(effective_shifts_dir) if effective_shifts_dir else None
         liveness = liveness_fn(root_cid, sdir_arg)
         if isinstance(liveness, dict) and liveness.get("busy"):
             cards_updated = _stamp_retired_shift_cards(
                 root_cid,
                 archived=False,
-                shifts_dir=shifts_dir,
-                repo_root=repo_root,
+                shifts_dir=effective_shifts_dir,
+                repo_root=effective_repo_root,
                 manifest_path=manifest_path,
                 now_utc=ts,
                 retired_by=retired_by,
@@ -891,8 +897,8 @@ def retire_conversation_tree(
                 _stamp_retired_shift_cards(
                     desc_cid,
                     archived=bool(archive),
-                    shifts_dir=shifts_dir,
-                    repo_root=repo_root,
+                    shifts_dir=effective_shifts_dir or (str(resolved_sdir) if resolved_sdir else ""),
+                    repo_root=effective_repo_root,
                     manifest_path=manifest_path,
                     now_utc=ts,
                     retired_by=retired_by,
@@ -908,8 +914,8 @@ def retire_conversation_tree(
             d_cards = _stamp_retired_shift_cards(
                 desc_cid,
                 archived=bool(d_rec["archived"]),
-                shifts_dir=shifts_dir,
-                repo_root=repo_root,
+                shifts_dir=effective_shifts_dir or (str(resolved_sdir) if resolved_sdir else ""),
+                repo_root=effective_repo_root,
                 manifest_path=manifest_path,
                 now_utc=ts,
                 retired_by=retired_by,
@@ -945,8 +951,8 @@ def retire_conversation_tree(
     cards_updated = _stamp_retired_shift_cards(
         root_cid,
         archived=bool(root_rec["archived"]),
-        shifts_dir=shifts_dir,
-        repo_root=repo_root,
+        shifts_dir=effective_shifts_dir,
+        repo_root=effective_repo_root,
         manifest_path=manifest_path,
         now_utc=ts,
         retired_by=retired_by,

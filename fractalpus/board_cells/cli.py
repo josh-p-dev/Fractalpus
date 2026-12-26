@@ -51,7 +51,11 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_boot.add_argument("-R", "--repo", default="")
     p_boot.set_defaults(func=cmd_bootstrap)
 
-    p_create = sub.add_parser("create", help="Create Epic or Ticket and optionally link as native sub-issue")
+    p_create = sub.add_parser(
+        "create",
+        aliases=["create-issue"],
+        help="Create Epic or Ticket and optionally link as native sub-issue",
+    )
     p_create.add_argument("-R", "--repo", default="")
     p_create.add_argument("--title", default="")
     p_create.add_argument("--title-file", default="")

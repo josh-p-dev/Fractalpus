@@ -39,6 +39,67 @@ from fractalpus.stack_profiler import profile_repo as _profile_stack_repo
 
 PRIORITY = 20
 
+_OPS_GITIGNORE_ENTRIES: tuple[str, ...] = (
+    # Runtime directories (v3.5-v3.9+)
+    "shifts/",
+    "worktrees/",
+    "captures/",
+    "bus_inbox/",
+    "tool_spools/",
+    "leases/",
+    "pre_pr_receipts/",
+    "comms_push_receipts/",
+    "routing/",
+    "runtime/",
+    "specialization/",
+    "cache/",
+    "capsules/",
+    "memory_rollups/",
+    "pheromones/",
+    # Runtime state & cache files
+    "worktree_pool_registry.json",
+    "budget_ledger.db",
+    "memory_rollup.json",
+    "ghost_hands_probe.json",
+    "federation_onboarding_state.json",
+    "board_audit_cache.json",
+    "day0_awakening.json",
+    "fleet_registry.json",
+    # Local / lock / database / streaming log patterns
+    "*.local.json",
+    "*.jsonl",
+    "*.lock",
+    "*.db",
+    "*.db-shm",
+    "*.db-wal",
+)
+
+
+def _sync_ops_gitignore(ops_dir: Path) -> bool:
+    """Idempotently create or append missing runtime ignore entries in ``.ops/.gitignore``."""
+    ops_gitignore = ops_dir / ".gitignore"
+    if not ops_gitignore.is_file():
+        content = (
+            "# Fractalpus runtime artifacts (auto-managed by fractalpus init)\n"
+            + "\n".join(_OPS_GITIGNORE_ENTRIES)
+            + "\n"
+        )
+        _atomic_write_text(ops_gitignore, content)
+        return True
+
+    existing_text = ops_gitignore.read_text(encoding="utf-8")
+    existing_lines = {
+        ln.strip()
+        for ln in existing_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    }
+    missing = [entry for entry in _OPS_GITIGNORE_ENTRIES if entry not in existing_lines]
+    if not missing:
+        return False
+    prefix = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
+    _atomic_write_text(ops_gitignore, existing_text + prefix + "\n".join(missing) + "\n")
+    return True
+
 
 def _render_stack_pcp_md(
     project_name: str,
@@ -508,6 +569,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     if gi_additions:
         prefix = "" if (not existing_gi or existing_gi.endswith("\n")) else "\n"
         _atomic_write_text(gitignore_path, existing_gi + prefix + "\n".join(gi_additions) + "\n")
+
+    # 1d. Always ensure .ops/.gitignore covers Fractalpus runtime directories & state files
+    _sync_ops_gitignore(ops_dir)
 
     models = _get_models_dict(cfg)
     now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")

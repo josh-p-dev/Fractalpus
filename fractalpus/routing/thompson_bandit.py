@@ -829,6 +829,7 @@ class ContextualThompsonBandit:
         best_gear = frontier[0]
         best_utility = -1.0
         best_sampled_p = 0.0
+        sampled_by_gear: dict[str, tuple[float, float]] = {}
 
         for gear in frontier:
             post = posteriors[gear]
@@ -840,6 +841,7 @@ class ContextualThompsonBandit:
                 + self.utility_floor
             )
             utility = p_hat / denom
+            sampled_by_gear[gear] = (p_hat, utility)
             if utility > best_utility:
                 best_utility = utility
                 best_gear = gear
@@ -888,6 +890,17 @@ class ContextualThompsonBandit:
 
         best_post = posteriors[best_gear]
         best_est_cost, best_est_lat = self._est_cost_latency(best_post)
+        if shifted_for_uncertainty:
+            if best_gear in sampled_by_gear:
+                best_sampled_p, best_utility = sampled_by_gear[best_gear]
+            else:
+                p_hat = rng.betavariate(best_post.alpha, best_post.beta)
+                utility = p_hat / (
+                    cost_w * max(best_est_cost, self.cost_floor)
+                    + lat_w * max(best_est_lat, self.latency_floor)
+                    + self.utility_floor
+                )
+                best_sampled_p, best_utility = p_hat, utility
         return BanditSelection(
             context_key=ctx.as_str(),
             selected_gear=best_gear,

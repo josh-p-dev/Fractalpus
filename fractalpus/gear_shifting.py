@@ -70,7 +70,15 @@ def resolve_gear_with_bandit(
             active_bandit = ContextualThompsonBandit()
 
     if routing_ledger_path is not None:
-        active_bandit.ingest_routing_ledger(routing_ledger_path)
+        same_ledger = False
+        if bandit is None and ops_dir is not None:
+            ops_ledger = Path(ops_dir) / "routing_ledger.jsonl"
+            try:
+                same_ledger = Path(routing_ledger_path).resolve() == ops_ledger.resolve()
+            except OSError:
+                same_ledger = Path(routing_ledger_path) == ops_ledger
+        if not same_ledger:
+            active_bandit.ingest_routing_ledger(routing_ledger_path)
 
     min_gear = str(resolved.get("min_gear") or "eco")
     max_gear = str(resolved.get("max_gear") or "overdrive")

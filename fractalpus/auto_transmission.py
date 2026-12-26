@@ -187,6 +187,34 @@ def _compute_speculative_fork_k(epistemic_uncertainty: float | None) -> int:
     return 3
 
 
+def _extract_assessed_uncertainty(result: Any) -> float | None:
+    """Extract and clamp epistemic uncertainty from any Contract B result shape."""
+    if result is None or isinstance(result, bool):
+        return None
+    if isinstance(result, (int, float)):
+        return _clamp_unit_float(result)
+    if isinstance(result, Mapping):
+        raw = result.get("epistemic_uncertainty")
+        if raw is None:
+            raw = result.get("uncertainty")
+        return _clamp_unit_float(raw)
+    raw = getattr(result, "epistemic_uncertainty", None)
+    if raw is None:
+        raw = getattr(result, "uncertainty", None)
+    clamped = _clamp_unit_float(raw)
+    if clamped is not None:
+        return clamped
+    to_dict_fn = getattr(result, "to_dict", None)
+    if callable(to_dict_fn):
+        as_dict = to_dict_fn()
+        if isinstance(as_dict, Mapping):
+            raw_d = as_dict.get("epistemic_uncertainty")
+            if raw_d is None:
+                raw_d = as_dict.get("uncertainty")
+            return _clamp_unit_float(raw_d)
+    return None
+
+
 def _derive_epistemic_uncertainty(
     epistemic_uncertainty: float | None,
     calibration_outcomes_path: str | Path | None,
@@ -209,18 +237,42 @@ def _derive_epistemic_uncertainty(
         from fractalpus.calibration import brier_tracker
 
         load_fn = getattr(brier_tracker, "load_outcomes", None)
-        assess_fn = getattr(brier_tracker, "assess_epistemic_uncertainty", None)
-        if not callable(load_fn) or not callable(assess_fn):
+        if not callable(load_fn):
             return None
-        outcomes = load_fn(outcomes_file)
-        result = assess_fn(outcomes=outcomes)
-        if isinstance(result, Mapping):
-            raw = result.get("epistemic_uncertainty", result.get("uncertainty"))
-        elif isinstance(result, (int, float)) and not isinstance(result, bool):
-            raw = result
+        outcomes_raw = load_fn(outcomes_file)
+        if (
+            isinstance(outcomes_raw, tuple)
+            and len(outcomes_raw) == 2
+            and isinstance(outcomes_raw[0], (list, tuple))
+        ):
+            outcomes = outcomes_raw[0]
         else:
-            raw = getattr(result, "epistemic_uncertainty", getattr(result, "uncertainty", None))
-        return _clamp_unit_float(raw)
+            outcomes = outcomes_raw
+        if not outcomes:
+            return None
+
+        assess_fn = getattr(brier_tracker, "assess_epistemic_uncertainty", None)
+        if callable(assess_fn):
+            assessed = assess_fn(outcomes=outcomes)
+            clamped = _extract_assessed_uncertainty(assessed)
+            if clamped is not None:
+                return clamped
+
+        compute_fn = getattr(brier_tracker, "compute_colmad_weights", None)
+        if callable(compute_fn):
+            weights_summary = compute_fn(outcomes)
+            reports = weights_summary.get("reports", {}) if isinstance(weights_summary, Mapping) else {}
+            briers = [
+                float(rep["brier_score"])
+                for rep in reports.values()
+                if isinstance(rep, Mapping)
+                and not isinstance(rep.get("brier_score"), bool)
+                and isinstance(rep.get("brier_score"), (int, float))
+                and math.isfinite(float(rep["brier_score"]))
+            ]
+            if briers:
+                return _clamp_unit_float(sum(briers) / len(briers))
+        return None
     except Exception:
         return None
 

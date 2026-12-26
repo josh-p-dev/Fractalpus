@@ -15,7 +15,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 from fractalpus.routing_economy import DiscountedLinUCB
 
@@ -686,6 +686,34 @@ def _clamp_unit_float(value: Any) -> float | None:
     return max(0.0, min(1.0, fval))
 
 
+def _extract_assessed_uncertainty(result: Any) -> float | None:
+    """Extract and clamp epistemic uncertainty from any Contract B result shape."""
+    if result is None or isinstance(result, bool):
+        return None
+    if isinstance(result, (int, float)):
+        return _clamp_unit_float(result)
+    if isinstance(result, Mapping):
+        raw = result.get("epistemic_uncertainty")
+        if raw is None:
+            raw = result.get("uncertainty")
+        return _clamp_unit_float(raw)
+    raw = getattr(result, "epistemic_uncertainty", None)
+    if raw is None:
+        raw = getattr(result, "uncertainty", None)
+    clamped = _clamp_unit_float(raw)
+    if clamped is not None:
+        return clamped
+    to_dict_fn = getattr(result, "to_dict", None)
+    if callable(to_dict_fn):
+        as_dict = to_dict_fn()
+        if isinstance(as_dict, Mapping):
+            raw_d = as_dict.get("epistemic_uncertainty")
+            if raw_d is None:
+                raw_d = as_dict.get("uncertainty")
+            return _clamp_unit_float(raw_d)
+    return None
+
+
 def _derive_epistemic_uncertainty(
     task: dict[str, Any],
     eff_ops_dir: Path | None,
@@ -702,25 +730,42 @@ def _derive_epistemic_uncertainty(
     try:
         from fractalpus.calibration import brier_tracker as _bt
 
-        assess_fn = getattr(_bt, "assess_epistemic_uncertainty", None)
-        outcomes_raw = _bt.load_outcomes(outcomes_path)
-        outcomes = outcomes_raw[0] if isinstance(outcomes_raw, tuple) else outcomes_raw
+        load_fn = getattr(_bt, "load_outcomes", None)
+        if not callable(load_fn):
+            return None
+        outcomes_raw = load_fn(outcomes_path)
+        if (
+            isinstance(outcomes_raw, tuple)
+            and len(outcomes_raw) == 2
+            and isinstance(outcomes_raw[0], (list, tuple))
+        ):
+            outcomes = outcomes_raw[0]
+        else:
+            outcomes = outcomes_raw
         if not outcomes:
             return None
+
+        assess_fn = getattr(_bt, "assess_epistemic_uncertainty", None)
         if callable(assess_fn):
             assessed = assess_fn(outcomes=outcomes)
-            clamped = _clamp_unit_float(assessed)
+            clamped = _extract_assessed_uncertainty(assessed)
             if clamped is not None:
                 return clamped
-        weights_summary = _bt.compute_colmad_weights(outcomes)
-        reports = weights_summary.get("reports", {}) if isinstance(weights_summary, dict) else {}
-        briers = [
-            float(rep["brier_score"])
-            for rep in reports.values()
-            if isinstance(rep, dict) and isinstance(rep.get("brier_score"), (int, float))
-        ]
-        if briers:
-            return _clamp_unit_float(sum(briers) / len(briers))
+
+        compute_fn = getattr(_bt, "compute_colmad_weights", None)
+        if callable(compute_fn):
+            weights_summary = compute_fn(outcomes)
+            reports = weights_summary.get("reports", {}) if isinstance(weights_summary, Mapping) else {}
+            briers = [
+                float(rep["brier_score"])
+                for rep in reports.values()
+                if isinstance(rep, Mapping)
+                and not isinstance(rep.get("brier_score"), bool)
+                and isinstance(rep.get("brier_score"), (int, float))
+                and math.isfinite(float(rep["brier_score"]))
+            ]
+            if briers:
+                return _clamp_unit_float(sum(briers) / len(briers))
     except Exception:
         return None
     return None

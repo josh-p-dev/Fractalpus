@@ -463,3 +463,355 @@ def test_epistemic_compute_router_end_to_end_receipts(tmp_path: Path) -> None:
     assert 1 <= large_res["speculative_fork_k"] <= 3
     assert large_res["should_fork"] is True
     assert large_res["receipt_kind"] == "deterministic_offline_parity"
+
+
+def _make_calibration_outcome(
+    persona: str,
+    predicted_prob: float,
+    actual_defect: bool,
+    verdict: str,
+) -> Any:
+    from fractalpus.calibration import brier_tracker as bt
+
+    return bt.CalibrationOutcome(
+        persona=persona,
+        predicted_prob=predicted_prob,
+        actual_defect=actual_defect,
+        verdict=verdict,
+        timestamp_utc="2026-12-25T17:00:00Z",
+    )
+
+
+def test_brier_tracker_tuple_and_assessment_object_shapes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.calibration import brier_tracker as bt
+
+    cfg = _load_cfg()
+    cfg["gear_state"] = {
+        **cfg.get("gear_state", {}),
+        "auto_transmission": True,
+        "default": "eco",
+        "min_gear": "eco",
+        "max_gear": "overdrive",
+    }
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    outcomes_file = ops_dir / "calibration_outcomes.jsonl"
+    outcomes_file.write_text("{}\n", encoding="utf-8")
+
+    sample_valid = [
+        _make_calibration_outcome("@skeptic", 0.9, True, "block"),
+        _make_calibration_outcome("@skeptic", 0.1, False, "pass"),
+    ]
+    quarantined = [{"line": 2, "error": "ValueError: malformed", "raw": "{bad"}]
+    monkeypatch.setattr(bt, "load_outcomes", lambda _path: (sample_valid, quarantined))
+
+    class _AttrOnlyAssessment:
+        def __init__(self, uncertainty: float) -> None:
+            self.uncertainty = uncertainty
+
+    class _ToDictOnlyAssessment:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def to_dict(self) -> dict[str, Any]:
+            return dict(self._payload)
+
+    # Case 1: .uncertainty attribute object (clamped if > 1.0)
+    monkeypatch.setattr(
+        bt,
+        "assess_epistemic_uncertainty",
+        lambda *, outcomes: _AttrOnlyAssessment(0.72),
+        raising=False,
+    )
+    tx_low = at.select_transmission_gear_and_model(
+        level="worker",
+        role="worker",
+        title="docs typo",
+        brief_text="small readme fix",
+        owned_globs=["docs/README.md"],
+        cfg=cfg,
+        cwd=tmp_path,
+        ops_dir=ops_dir,
+        use_jev=False,
+        use_bandit=True,
+        epistemic_uncertainty=0.10,
+        emit_ledger=False,
+    )
+    tx_attr = at.select_transmission_gear_and_model(
+        level="worker",
+        role="worker",
+        title="docs typo",
+        brief_text="small readme fix",
+        owned_globs=["docs/README.md"],
+        cfg=cfg,
+        cwd=tmp_path,
+        ops_dir=ops_dir,
+        use_jev=False,
+        use_bandit=True,
+        emit_ledger=False,
+    )
+    route_attr = route_epistemic_compute(
+        {
+            "level": "worker",
+            "role": "worker",
+            "title": "docs typo",
+            "brief_text": "small readme fix",
+            "owned_globs": ["docs/README.md"],
+        },
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        cfg=cfg,
+        use_jev=False,
+    )
+    gear_order = list(gs.get_gear_order(cfg))
+    assert tx_attr.epistemic_uncertainty == pytest.approx(0.72)
+    assert tx_attr.speculative_fork_k == 3
+    assert gear_order.index(tx_attr.selected_gear) > gear_order.index(tx_low.selected_gear)
+    assert route_attr["epistemic_uncertainty"] == pytest.approx(0.72)
+    assert route_attr["speculative_fork_k"] == 3
+    assert route_attr["should_fork"] is True
+
+    # Case 2: .to_dict()-only object returning epistemic_uncertainty
+    monkeypatch.setattr(
+        bt,
+        "assess_epistemic_uncertainty",
+        lambda *, outcomes: _ToDictOnlyAssessment({"epistemic_uncertainty": 0.52}),
+        raising=False,
+    )
+    tx_dict = at.select_transmission_gear_and_model(
+        level="worker",
+        role="worker",
+        title="docs typo",
+        brief_text="small readme fix",
+        owned_globs=["docs/README.md"],
+        cfg=cfg,
+        cwd=tmp_path,
+        ops_dir=ops_dir,
+        use_jev=False,
+        use_bandit=True,
+        emit_ledger=False,
+    )
+    route_dict = route_epistemic_compute(
+        {
+            "level": "worker",
+            "role": "worker",
+            "title": "docs typo",
+            "brief_text": "small readme fix",
+            "owned_globs": ["docs/README.md"],
+        },
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        cfg=cfg,
+        use_jev=False,
+    )
+    assert tx_dict.epistemic_uncertainty == pytest.approx(0.52)
+    assert tx_dict.speculative_fork_k == 2
+    assert route_dict["epistemic_uncertainty"] == pytest.approx(0.52)
+    assert route_dict["speculative_fork_k"] == 2
+
+    # Case 3: out-of-range .uncertainty is clamped to 1.0
+    monkeypatch.setattr(
+        bt,
+        "assess_epistemic_uncertainty",
+        lambda *, outcomes: _AttrOnlyAssessment(1.45),
+        raising=False,
+    )
+    tx_clamped = at.select_transmission_gear_and_model(
+        level="worker",
+        role="worker",
+        title="docs typo",
+        brief_text="small readme fix",
+        owned_globs=["docs/README.md"],
+        cfg=cfg,
+        cwd=tmp_path,
+        ops_dir=ops_dir,
+        use_jev=False,
+        use_bandit=True,
+        emit_ledger=False,
+    )
+    assert tx_clamped.epistemic_uncertainty == pytest.approx(1.0)
+    assert tx_clamped.speculative_fork_k == 3
+
+    # Case 4: empty valid slice in (valid, quarantined) 2-tuple yields None
+    monkeypatch.setattr(bt, "load_outcomes", lambda _path: ([], quarantined))
+    tx_empty = at.select_transmission_gear_and_model(
+        level="worker",
+        role="worker",
+        title="docs typo",
+        brief_text="small readme fix",
+        owned_globs=["docs/README.md"],
+        cfg=cfg,
+        cwd=tmp_path,
+        ops_dir=ops_dir,
+        use_jev=False,
+        use_bandit=True,
+        emit_ledger=False,
+    )
+    assert tx_empty.epistemic_uncertainty is None
+    assert tx_empty.speculative_fork_k == 1
+
+
+def test_brier_tracker_fallback_to_colmad_brier_average(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.calibration import brier_tracker as bt
+
+    cfg = _load_cfg()
+    cfg["gear_state"] = {
+        **cfg.get("gear_state", {}),
+        "auto_transmission": True,
+        "default": "eco",
+        "min_gear": "eco",
+        "max_gear": "overdrive",
+    }
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    outcomes_file = ops_dir / "calibration_outcomes.jsonl"
+
+    records = [
+        _make_calibration_outcome("alpha_judge", 0.9, False, "block"),
+        _make_calibration_outcome("alpha_judge", 0.1, True, "pass"),
+        _make_calibration_outcome("beta_judge", 0.8, False, "block"),
+        _make_calibration_outcome("beta_judge", 0.2, True, "pass"),
+    ]
+    for rec in records:
+        bt.append_outcome(rec, outcomes_file)
+
+    expected_reports = bt.compute_colmad_weights(records)["reports"]
+    briers = [float(rep["brier_score"]) for rep in expected_reports.values()]
+    expected_avg = sum(briers) / len(briers)
+    assert expected_avg >= 0.65
+
+    # Subcase A: assess_epistemic_uncertainty absent
+    monkeypatch.delattr(bt, "assess_epistemic_uncertainty", raising=False)
+    tx_absent = at.select_transmission_gear_and_model(
+        level="worker",
+        role="worker",
+        title="docs typo",
+        brief_text="small readme fix",
+        owned_globs=["docs/README.md"],
+        cfg=cfg,
+        cwd=tmp_path,
+        ops_dir=ops_dir,
+        use_jev=False,
+        use_bandit=True,
+        emit_ledger=False,
+    )
+    route_absent = route_epistemic_compute(
+        {
+            "level": "worker",
+            "role": "worker",
+            "title": "docs typo",
+            "brief_text": "small readme fix",
+            "owned_globs": ["docs/README.md"],
+        },
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        cfg=cfg,
+        use_jev=False,
+    )
+    assert tx_absent.epistemic_uncertainty == pytest.approx(expected_avg)
+    assert tx_absent.speculative_fork_k == 3
+    assert route_absent["epistemic_uncertainty"] == pytest.approx(expected_avg)
+    assert route_absent["speculative_fork_k"] == 3
+
+    # Subcase B: assess_epistemic_uncertainty returns None
+    monkeypatch.setattr(
+        bt,
+        "assess_epistemic_uncertainty",
+        lambda *, outcomes: None,
+        raising=False,
+    )
+    tx_none = at.select_transmission_gear_and_model(
+        level="worker",
+        role="worker",
+        title="docs typo",
+        brief_text="small readme fix",
+        owned_globs=["docs/README.md"],
+        cfg=cfg,
+        cwd=tmp_path,
+        ops_dir=ops_dir,
+        use_jev=False,
+        use_bandit=True,
+        emit_ledger=False,
+    )
+    assert tx_none.epistemic_uncertainty == pytest.approx(expected_avg)
+    assert tx_none.speculative_fork_k == 3
+
+
+def test_resolve_gear_with_bandit_dedup_and_shifted_sample_consistency(
+    tmp_path: Path,
+) -> None:
+    cfg = _load_cfg()
+    cfg["gear_state"] = {
+        **cfg.get("gear_state", {}),
+        "auto_transmission": True,
+        "default": "eco",
+        "min_gear": "eco",
+        "max_gear": "overdrive",
+    }
+    ops_dir = tmp_path / ".ops"
+    ledger_path = ops_dir / "routing_ledger.jsonl"
+    sample_model = _sample_child_model(cfg, "worker")
+
+    for _ in range(5):
+        at.record_routing_outcome(
+            ledger_path,
+            gear="eco",
+            level="worker",
+            role="worker",
+            passed=True,
+            selected_model=sample_model,
+            actual_usd=0.002,
+            latency_ms=300.0,
+            complexity_bucket="medium",
+        )
+
+    res_both = gs.resolve_gear_with_bandit(
+        cfg,
+        level="worker",
+        role="worker",
+        complexity_bucket="medium",
+        ops_dir=ops_dir,
+        routing_ledger_path=ledger_path,
+        seed=7,
+    )
+    res_ops_only = gs.resolve_gear_with_bandit(
+        cfg,
+        level="worker",
+        role="worker",
+        complexity_bucket="medium",
+        ops_dir=ops_dir,
+        seed=7,
+    )
+    assert res_both["bandit"]["observations"] == 5
+    assert res_both["bandit"]["observations"] == res_ops_only["bandit"]["observations"]
+
+    bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
+    assert bandit.routing_ledger_samples == 5
+    cost_w = 1.0
+    lat_w = 0.01
+    shifted = bandit.select(
+        level="worker",
+        role="worker",
+        complexity_bucket="medium",
+        epistemic_uncertainty=0.85,
+        min_gear="eco",
+        max_gear="overdrive",
+        seed=7,
+        cost_weight=cost_w,
+        latency_weight=lat_w,
+        gear_order=gs.get_gear_order(cfg),
+        cfg=cfg,
+    )
+    assert shifted.shifted_for_uncertainty is True
+    expected_denom = (
+        cost_w * max(shifted.est_cost_usd, bandit.cost_floor)
+        + lat_w * max(shifted.est_latency_s, bandit.latency_floor)
+        + bandit.utility_floor
+    )
+    assert shifted.sampled_utility == pytest.approx(shifted.sampled_pass_prob / expected_denom)

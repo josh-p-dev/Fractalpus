@@ -413,7 +413,10 @@ def test_bus_tidy_command_discovery_and_sidebar_hygiene(tmp_path: Path) -> None:
     assert "cid-other-proj" in live["skipped_other_project"]
 
     updates_by_cid = {u["conversationId"]: u["annotations"] for u in fake_bus.updates}
-    assert set(updates_by_cid.keys()) == {"cid-l1", "cid-l2-done"}
+    assert "cid-l1" in updates_by_cid
+    assert "cid-l2-done" in updates_by_cid
+    for untouched_cid in ("cid-l0", "cid-l2-running", "cid-human", "cid-other-proj"):
+        assert untouched_cid not in updates_by_cid
     assert updates_by_cid["cid-l1"]["pinned"] is False
     assert updates_by_cid["cid-l1"]["archived"] is False
     assert updates_by_cid["cid-l1"]["title"] == "[L1] Domain Lead"

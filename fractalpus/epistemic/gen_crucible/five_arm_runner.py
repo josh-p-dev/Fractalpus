@@ -33,6 +33,19 @@ _REQUIRED_COST_FIELDS: tuple[str, ...] = (
     "wall_clock_seconds",
 )
 
+__all__ = [
+    "ArmId",
+    "ArmSummary",
+    "ArmTrialResult",
+    "ClusteredCI",
+    "CostAccounting",
+    "FiveArmCrucibleRunner",
+    "FiveArmReport",
+    "GenerationSnapshot",
+    "compute_clustered_ci",
+    "compute_sequential_e_value",
+]
+
 
 class ArmId(str, Enum):
     """Matched-budget experimental arms isolating executable org process lift."""

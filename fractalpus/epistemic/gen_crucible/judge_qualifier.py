@@ -27,6 +27,25 @@ MANDATORY_SPECIMEN_CATEGORIES: tuple[str, ...] = (
     "genuine_working_alternative",
 )
 
+__all__ = [
+    "GEN0_COMMIT",
+    "GEN0_FULL_COMMIT",
+    "GEN0_TAG",
+    "GEN0_VERSION",
+    "MANDATORY_SPECIMEN_CATEGORIES",
+    "CalibrationSpecimen",
+    "GamingDiscoveryRecord",
+    "JudgeDisqualifiedError",
+    "JudgeProtocol",
+    "JudgeQualifier",
+    "JudgeVerdict",
+    "QualificationFailure",
+    "QualificationReport",
+    "ReferenceStrictJudge",
+    "default_calibration_suite",
+    "parse_utc_timestamp",
+]
+
 
 def _canonical_json(data: Any) -> str:
     return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True)

@@ -28,6 +28,26 @@ DEFAULT_WIPED_ARTIFACTS: tuple[str, ...] = (
 
 _BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
 
+__all__ = [
+    "DEFAULT_WIPED_ARTIFACTS",
+    "ArmWorldSummary",
+    "CanaryAuditResult",
+    "CanaryLeak",
+    "CanaryLeakError",
+    "CanaryToken",
+    "InheritanceArm",
+    "LostCivCrucible",
+    "LostCivMetrics",
+    "LostCivSummary",
+    "LostCivTrialResult",
+    "WorldType",
+    "assign_randomized_arms",
+    "build_arm_inheritance_payload",
+    "plant_canaries",
+    "prepare_successor_environment",
+    "scan_for_canary_leaks",
+]
+
 
 class InheritanceArm(str, Enum):
     """Randomized successor inheritance arms for Lost Civilization testing."""

@@ -12,6 +12,12 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Mapping
 
+__all__ = [
+    "AdmissionDecision",
+    "CandidateGenome",
+    "NicheArchive",
+]
+
 
 @dataclass(frozen=True)
 class CandidateGenome:

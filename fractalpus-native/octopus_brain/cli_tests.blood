@@ -10,6 +10,7 @@ priv struct CliCaptureResult {
 
 priv fn run_cli_captured(args: Vec<str>, stdin_text: str) -> CliCaptureResult needs {
     std.sys.Fs,
+    std.sys.Random,
     std.sys.Stdio,
     std.sys.Stdio.CaptureControl,
 } fails { std.Malformed } {
@@ -24,8 +25,34 @@ priv fn run_cli_captured(args: Vec<str>, stdin_text: str) -> CliCaptureResult ne
     CliCaptureResult { code: code, stdout: move out, stderr: move err }
 }
 
+priv layer EntropyUnavailable: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let _requested = n
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+test "entropy errors stop map construction and default mutation without a result" {
+    provide { EntropyUnavailable, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let archive = run_cli_captured(["map-elites", "--seed", "42"], "{}")?
+        assert archive.code == 1
+        assert archive.stdout.is_empty()
+        assert archive.stderr.contains("OS entropy unavailable")
+
+        let mutation = run_cli_captured(["map-elites", "--mutate"], "{}")?
+        assert mutation.code == 1
+        assert mutation.stdout.is_empty()
+        assert mutation.stderr.contains("OS entropy unavailable")
+
+        // An explicit replay seed is sufficient for mutation alone.
+        let replay = run_cli_captured(["map-elites", "--mutate", "--seed", "0"], "{}")?
+        assert replay.code == 0
+        assert !replay.stdout.is_empty()
+    }
+}
+
 test "cli --version, -V, version" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed } {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             let r1 = run_cli_captured(["--version"], "")?
             assert r1.code == 0u8
@@ -44,7 +71,7 @@ test "cli --version, -V, version" {
 }
 
 test "cli health returns valid JSON receipt without .Net" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed } {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             let r = run_cli_captured(["health"], "")?
             assert r.code == 0u8
@@ -64,7 +91,7 @@ test "cli health returns valid JSON receipt without .Net" {
 }
 
 test "cli --help, -h, help, and empty args" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed } {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             let r0 = run_cli_captured([], "")?
             assert r0.code == 0u8
@@ -90,7 +117,7 @@ test "cli --help, -h, help, and empty args" {
 }
 
 test "cli compress AST JSONL and trajectory motifs via stdin" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed } {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             let input: str = "{\"op\":\"SUB\",\"args\":[{\"op\":\"ADD\",\"args\":[{\"op\":\"MUL\",\"args\":[{\"op\":\"VAR\",\"args\":[\"x\"]},{\"op\":\"CONST\",\"args\":[2]}]},{\"op\":\"CONST\",\"args\":[1]}]},{\"op\":\"CONST\",\"args\":[3]}]}\n{\"op\":\"MOD\",\"args\":[{\"op\":\"ADD\",\"args\":[{\"op\":\"MUL\",\"args\":[{\"op\":\"VAR\",\"args\":[\"y\"]},{\"op\":\"CONST\",\"args\":[2]}]},{\"op\":\"CONST\",\"args\":[5]}]},{\"op\":\"CONST\",\"args\":[7]}]}\nread_file\nsearch_text\nread_file\nsearch_text\n"
             let r = run_cli_captured(["compress", "-", "--max-primitives", "4", "--max-arity", "4", "--min-count", "2"], input)?
@@ -106,7 +133,7 @@ test "cli compress AST JSONL and trajectory motifs via stdin" {
 }
 
 test "cli synthesize classify, eval Tier-A AST, and synthesize from examples" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed } {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             // Classify Tier-B tool
             let r_cls_b = run_cli_captured(["synthesize"], "{\"tool_name\":\"curl_fetch\",\"target_hint\":\"https://example.com\"}")?
@@ -137,7 +164,7 @@ test "cli synthesize classify, eval Tier-A AST, and synthesize from examples" {
 }
 
 test "cli map-elites via file path in MemFs" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed } {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             let p: str = "/me_input.jsonl"
             let data: str = "{\"candidate_id\":\"c1\",\"fitness\":0.8,\"speed\":0.2,\"cost\":0.3,\"simplicity\":0.7,\"generality\":0.5,\"generation\":1}\n{\"candidate_id\":\"c2\",\"fitness\":0.9,\"speed\":0.9,\"cost\":0.1,\"simplicity\":0.6,\"generality\":0.4,\"generation\":2}\n"
@@ -156,7 +183,7 @@ test "cli map-elites via file path in MemFs" {
 }
 
 test "cli profile via stdin with exact microdollar budget" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed } {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             let data: str = "{\"signature\":\"sig_ok\",\"guard_result\":\"pass\",\"cost_microusd\":100000}\n{\"signature\":\"sig_ok\",\"guard_result\":\"pass\",\"cost_microusd\":150000}\n"
             let r = run_cli_captured(["profile", "--budget", "500000"], data)?
@@ -172,7 +199,7 @@ test "cli profile via stdin with exact microdollar budget" {
 }
 
 test "cli autophagy via file path protects immutable rails" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed } {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             let p: str = "/ap_input.jsonl"
             let data: str = "{\"organ_id\":\"safety_guard\",\"path\":\"fractalpus/hooks/guard_universal_safety.py\",\"available\":1,\"enabled\":1,\"invoked\":10,\"effective\":0,\"cost_microusd\":0,\"latency_ms\":5,\"wave_count\":5,\"age_days\":30}\n{\"organ_id\":\"old_bloat\",\"path\":\"fractalpus/experimental/bloat.py\",\"available\":1,\"enabled\":1,\"invoked\":10,\"effective\":0,\"cost_microusd\":100,\"latency_ms\":5,\"wave_count\":5,\"age_days\":30}\n"
@@ -189,7 +216,7 @@ test "cli autophagy via file path protects immutable rails" {
 }
 
 test "cli error handling for unknown command, missing file, and bad flag values" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Fixed } {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             let r_unk = run_cli_captured(["no-such-cmd"], "")?
             assert r_unk.code == 2u8

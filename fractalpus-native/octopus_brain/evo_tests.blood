@@ -89,7 +89,7 @@ test "3d convenience helper maps generality to 0.5" {
 }
 
 test "insert displacement and exact 1e-12 tie break" {
-    let archive: MapElitesArchive = archive_new(4, 4, 4, 4, 42)
+    let archive: MapElitesArchive = provide { std.sys.Random.Fixed } { archive_new(4, 4, 4, 4, 42)? }
 
     let r1: InsertOutcome = archive_insert(mut archive, me_test_entry("cand-1", 0.70, 0.1, 0.1, 0.1, 0.1, 0))
     assert r1.accepted
@@ -137,7 +137,7 @@ test "insert displacement and exact 1e-12 tie break" {
 }
 
 test "coverage qd score and best elite" {
-    let archive: MapElitesArchive = archive_new(2, 2, 2, 2, 7)
+    let archive: MapElitesArchive = provide { std.sys.Random.Fixed } { archive_new(2, 2, 2, 2, 7)? }
     assert archive_filled_cells(archive) == 0
     assert archive_total_cells(archive) == 16
     assert me_approx_eq(archive_coverage(archive), 0.0, 1e-12)
@@ -158,23 +158,23 @@ test "coverage qd score and best elite" {
     assert me_approx_eq(best.fitness, 0.90, 1e-12)
 
     // Zero bins safely clamped to 1
-    let tiny: MapElitesArchive = archive_new(0, 0, 0, 0, 1)
+    let tiny: MapElitesArchive = provide { std.sys.Random.Fixed } { archive_new(0, 0, 0, 0, 1)? }
     assert archive_total_cells(tiny) == 1
 }
 
 test "parent selection determinism and statistical bias" {
-    let empty: MapElitesArchive = archive_new(4, 4, 4, 4, 1)
+    let empty: MapElitesArchive = provide { std.sys.Random.Fixed } { archive_new(4, 4, 4, 4, 1)? }
     assert archive_select_parent(mut empty, "uniform", 99).is_none()
 
-    let archive: MapElitesArchive = archive_new(4, 4, 4, 4, 7)
+    let archive: MapElitesArchive = provide { std.sys.Random.Fixed } { archive_new(4, 4, 4, 4, 7)? }
     let _ = archive_insert(mut archive, me_test_entry("dense-0", 0.20, 0.05, 0.05, 0.05, 0.05, 0))
     let _ = archive_insert(mut archive, me_test_entry("dense-1", 0.25, 0.30, 0.05, 0.05, 0.05, 0))
     let _ = archive_insert(mut archive, me_test_entry("dense-2", 0.30, 0.05, 0.30, 0.05, 0.05, 0))
     let _ = archive_insert(mut archive, me_test_entry("sparse-hi", 0.98, 0.95, 0.95, 0.95, 0.95, 0))
 
     // Uniform determinism with identical seed on fresh archives
-    let a1: MapElitesArchive = archive_new(4, 4, 4, 4, 7)
-    let a2: MapElitesArchive = archive_new(4, 4, 4, 4, 7)
+    let a1: MapElitesArchive = provide { std.sys.Random.Fixed } { archive_new(4, 4, 4, 4, 7)? }
+    let a2: MapElitesArchive = provide { std.sys.Random.Fixed } { archive_new(4, 4, 4, 4, 7)? }
     let _ = archive_insert(mut a1, me_test_entry("x", 0.5, 0.1, 0.1, 0.1, 0.1, 0))
     let _ = archive_insert(mut a1, me_test_entry("y", 0.5, 0.9, 0.9, 0.9, 0.9, 0))
     let _ = archive_insert(mut a2, me_test_entry("x", 0.5, 0.1, 0.1, 0.1, 0.1, 0))
@@ -205,7 +205,7 @@ test "parent selection determinism and statistical bias" {
     assert hi_count > low_count * 2
 
     // Curiosity / novelty favors isolated sparse niche
-    let ca: MapElitesArchive = archive_new(4, 4, 4, 4, 11)
+    let ca: MapElitesArchive = provide { std.sys.Random.Fixed } { archive_new(4, 4, 4, 4, 11)? }
     let _ = archive_insert(mut ca, me_test_entry("a", 0.5, 0.05, 0.05, 0.05, 0.05, 0))
     let _ = archive_insert(mut ca, me_test_entry("b", 0.5, 0.30, 0.05, 0.05, 0.05, 0))
     let _ = archive_insert(mut ca, me_test_entry("c", 0.5, 0.05, 0.30, 0.05, 0.05, 0))
@@ -243,7 +243,7 @@ test "deterministic bounded descriptor mutation" {
 }
 
 test "secure map handles many keys and overwrites" {
-    let archive: MapElitesArchive = archive_new(4, 4, 4, 4, 99)
+    let archive: MapElitesArchive = provide { std.sys.Random.Fixed } { archive_new(4, 4, 4, 4, 99)? }
     for i in 0..64 {
         let cid: str = "c-"
         std.text.push_u64(mut cid, i)
@@ -267,7 +267,7 @@ test "export json and cli batch runner" {
         "",
         "{\"candidate_id\":\"bad-nan\",\"fitness\":\"oops\",\"speed\":0.5,\"cost\":0.5,\"simplicity\":0.5,\"generality\":0.5}",
     ]
-    let out: str = me_cli_run_batch(lines.view_of(), 3, "elite", 42)
+    let out: str = provide { std.sys.Random.Fixed } { me_cli_run_batch(lines.view_of(), 3, "elite", 42)? }
     assert out.contains("\"accepted_count\":2")
     assert out.contains("\"parse_errors\":1")
     assert out.contains("\"filled_cells\":2")

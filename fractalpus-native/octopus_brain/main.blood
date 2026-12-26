@@ -4,12 +4,12 @@
 /// (NOT the binary name, per Blood v0.0.23 semantics).
 ///
 /// Safety invariants:
-/// - Capabilities: `[.Env, .Fs, .Stdio]` (NO `.Net`)
+/// - Capabilities: `[.Env, .Fs, .Random, .Stdio]` (NO `.Net`)
 /// - Zero unsafe operations, zero unseeded maps
 namespace fractalpus_octopus_brain;
 
 priv const CLI_VERSION_STR: str = "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)"
-priv const CLI_HEALTH_JSON: str = "{\"crate\":\"fractalpus_octopus_brain\",\"blood_version\":\"0.0.23\",\"caps\":[\".Env\",\".Fs\",\".Stdio\"],\"zero_unsafe\":true,\"secure_map\":true,\"modules\":[\"library_compressor\",\"invention_synthesizer\",\"map_elites\",\"cognitive_profiler\",\"autophagy\"]}"
+priv const CLI_HEALTH_JSON: str = "{\"crate\":\"fractalpus_octopus_brain\",\"blood_version\":\"0.0.23\",\"caps\":[\".Env\",\".Fs\",\".Random\",\".Stdio\"],\"zero_unsafe\":true,\"secure_map\":true,\"modules\":[\"library_compressor\",\"invention_synthesizer\",\"map_elites\",\"cognitive_profiler\",\"autophagy\"]}"
 
 priv const CLI_DEFAULT_MAX_PRIMITIVES: u64 = 8u64
 priv const CLI_DEFAULT_MAX_ARITY: u64 = 4u64
@@ -17,7 +17,6 @@ priv const CLI_DEFAULT_MIN_COUNT: u64 = 2u64
 priv const CLI_DEFAULT_MAX_MOTIFS: u64 = 16u64
 priv const CLI_DEFAULT_ME_BINS: u64 = 4u64
 priv const CLI_DEFAULT_ME_STRATEGY: str = "curiosity"
-priv const CLI_DEFAULT_ME_SEED: u64 = 42u64
 priv const CLI_DEFAULT_BUDGET_MICROUSD: u64 = 1_000_000u64
 
 // ---------------------------------------------------------------------------
@@ -455,6 +454,50 @@ priv fn jscan_parse_expr(mut sc: CliJsonScanner, depth: u64) -> Option<ExprNode>
     })
 }
 
+priv fn jscan_parse_eval_value(mut sc: CliJsonScanner) -> Option<EvalValue> needs {} {
+    if jscan_match_lit(mut sc, "true") {
+        return .Some(EvalValue.Bool(true))
+    }
+    if jscan_match_lit(mut sc, "false") {
+        return .Some(EvalValue.Bool(false))
+    }
+    let .Some(n) = jscan_parse_i64(mut sc) else { return .None }
+    .Some(EvalValue.Int(n))
+}
+
+priv fn jscan_bind_var(mut sc: CliJsonScanner, mut env: EvalEnv, key: str) -> bool needs {} {
+    let .Some(value) = jscan_parse_eval_value(mut sc) else { return false }
+    if key == "x" && env.x.is_none() {
+        env.x = .Some(value)
+    } else if key == "y" && env.y.is_none() {
+        env.y = .Some(value)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn jscan_parse_env(mut sc: CliJsonScanner, mut env: EvalEnv) -> bool needs {} {
+    if !jscan_consume_byte(mut sc, 123u8) {
+        return false
+    }
+    if jscan_consume_byte(mut sc, 125u8) {
+        return true
+    }
+    loop {
+        let .Some(key) = jscan_parse_str(mut sc) else { return false }
+        if !jscan_consume_byte(mut sc, 58u8) || !jscan_bind_var(mut sc, mut env, key) {
+            return false
+        }
+        if jscan_consume_byte(mut sc, 125u8) {
+            return true
+        }
+        if !jscan_consume_byte(mut sc, 44u8) {
+            return false
+        }
+    }
+}
+
 priv fn jscan_parse_examples_array(mut sc: CliJsonScanner) -> Option<Vec<TraceExample>> needs {} {
     if !jscan_consume_byte(mut sc, 91u8) {
         return .None
@@ -468,8 +511,7 @@ priv fn jscan_parse_examples_array(mut sc: CliJsonScanner) -> Option<Vec<TraceEx
         if !jscan_consume_byte(mut sc, 123u8) {
             return .None
         }
-        let ex_x: i64 = 0i64
-        let ex_y: i64 = 0i64
+        let env = EvalEnv { x: .None, y: .None }
         let ex_val: EvalValue = EvalValue.Int(0i64)
         let has_expected: bool = false
         jscan_skip_ws(mut sc)
@@ -483,31 +525,18 @@ priv fn jscan_parse_examples_array(mut sc: CliJsonScanner) -> Option<Vec<TraceEx
             if !jscan_consume_byte(mut sc, 58u8) {
                 return .None
             }
-            if key == "x" {
-                let .Some(xv) = jscan_parse_i64(mut sc) else {
+            if key == "x" || key == "y" {
+                if !jscan_bind_var(mut sc, mut env, key) {
                     return .None
                 }
-                ex_x = xv
-            } else if key == "y" {
-                let .Some(yv) = jscan_parse_i64(mut sc) else {
+            } else if key == "env" {
+                if !jscan_parse_env(mut sc, mut env) {
                     return .None
                 }
-                ex_y = yv
             } else if key == "expected" {
-                jscan_skip_ws(mut sc)
-                if jscan_match_lit(mut sc, "true") {
-                    ex_val = EvalValue.Bool(true)
-                    has_expected = true
-                } else if jscan_match_lit(mut sc, "false") {
-                    ex_val = EvalValue.Bool(false)
-                    has_expected = true
-                } else {
-                    let .Some(ev) = jscan_parse_i64(mut sc) else {
-                        return .None
-                    }
-                    ex_val = EvalValue.Int(ev)
-                    has_expected = true
-                }
+                let .Some(ev) = jscan_parse_eval_value(mut sc) else { return .None }
+                ex_val = ev
+                has_expected = true
             } else {
                 if !jscan_skip_value(mut sc, 1u64) {
                     return .None
@@ -524,7 +553,7 @@ priv fn jscan_parse_examples_array(mut sc: CliJsonScanner) -> Option<Vec<TraceEx
         if !has_expected {
             return .None
         }
-        out.push(TraceExample { x: ex_x, y: ex_y, expected: ex_val })
+        out.push(TraceExample { env: env, expected: ex_val })
         jscan_skip_ws(mut sc)
         if jscan_consume_byte(mut sc, 93u8) {
             return .Some(out)
@@ -540,14 +569,14 @@ priv fn jscan_parse_examples_array(mut sc: CliJsonScanner) -> Option<Vec<TraceEx
 // ---------------------------------------------------------------------------
 
 priv fn cli_help_text() -> str needs {} {
-    "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)\n\nUsage:\n  fractalpus-octopus-brain <command> [options]\n\nCommands:\n  --version, -V, version                              Print version string\n  health                                              Print JSON health receipt\n  compress [path] [--max-primitives N] [--max-arity N] [--min-count N]\n                                                      Compress AST JSONL & extract trajectory motifs\n  synthesize [path]                                   Classify tool tier, eval Tier-A AST, or synthesize from examples\n  map-elites [path] [--bins N] [--strategy S] [--seed K]\n                                                      Run 4D MAP-Elites batch archive\n  profile [path] [--budget N]                         Profile JSONL traces with exact u64 microdollar budget\n  autophagy [path] [--min-waves N] [--min-days N]     Score organ telemetry ledger for ROI & immutable rails\n  --help, -h, help                                    Print this help message\n"
+    "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)\n\nUsage:\n  fractalpus-octopus-brain <command> [options]\n\nCommands:\n  --version, -V, version                              Print version string\n  health                                              Print JSON health receipt\n  compress [path] [--max-primitives N] [--max-arity N] [--min-count N]\n                                                      Compress AST JSONL & extract trajectory motifs\n  synthesize [path]                                   Classify tool tier, eval Tier-A AST, or synthesize from examples\n  map-elites [path] [--bins N] [--strategy S] [--seed K] [--get-cell i,j,k,l]\n                                                      Run 4D MAP-Elites batch archive\n  profile [path] [--budget N]                         Profile JSONL traces with exact u64 microdollar budget\n  autophagy [path] [--min-waves N] [--min-days N]     Score organ telemetry ledger for ROI & immutable rails\n  --help, -h, help                                    Print this help message\n"
 }
 
 // ---------------------------------------------------------------------------
 // Subcommand Implementations
 // ---------------------------------------------------------------------------
 
-priv fn cli_cmd_compress(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cli_cmd_compress(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let path: str = ""
     let max_primitives: u64 = CLI_DEFAULT_MAX_PRIMITIVES
     let max_arity: u64 = CLI_DEFAULT_MAX_ARITY
@@ -638,22 +667,16 @@ priv fn cli_cmd_compress(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         }
     }
 
-    let report: CompressionReport = compress_corpus(programs, source_ids, max_primitives, max_arity)
+    let report: CompressionReport = compress_corpus(programs, source_ids, max_primitives, max_arity)?
     if emit_primitive_json {
-        let sample_prim = CompressedPrimitive {
-            primitive_id: if report.primitive_ids.is_empty() { "prim_none" } else { report.primitive_ids[0u64].clone() },
-            name: "compressed_motif",
-            arity: 0u64,
-            body: expr_const_int(0i64),
-            depth_saved: report.total_depth_saved,
-            compression_utility_x100: report.compression_ratio_x100,
-            source_capsule_ids: Vec.new(),
-            certificate_digest_placeholder: "external-sha256-required",
+        if report.primitives.is_empty() {
+            cli_write_err("compress: no primitive extracted")
+            return 1u8
         }
-        cli_write_line(primitive_to_json(sample_prim))
+        cli_write_line(primitive_to_json(report.primitives[0u64]))
         return 0u8
     }
-    let motifs: Vec<TrajectoryMotif> = extract_trajectory_motifs(motif_lines, min_count, CLI_DEFAULT_MAX_MOTIFS)
+    let motifs: Vec<TrajectoryMotif> = extract_trajectory_motifs(motif_lines, min_count, CLI_DEFAULT_MAX_MOTIFS)?
 
     let out: str = "{\"schema_version\":\"fractalpus.octopus_brain.compress.v1\",\"input_lines\":"
     std.text.push_u64(mut out, lines.len())
@@ -750,6 +773,7 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     let slug: str = "cli_candidate"
     let has_examples: bool = false
     let examples: Vec<TraceExample> = Vec.new()
+    let env = EvalEnv { x: .None, y: .None }
     let has_ast_wrapper: bool = false
     let ast_node: ExprNode = expr_const_int(0i64)
     let has_op: bool = false
@@ -791,6 +815,16 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
                 }
                 examples = move exs
                 has_examples = true
+            } else if key == "env" {
+                if !jscan_parse_env(mut sc, mut env) {
+                    cli_write_err("synthesize: invalid env")
+                    return 1u8
+                }
+            } else if key == "x" || key == "y" {
+                if !jscan_bind_var(mut sc, mut env, key) {
+                    cli_write_err("synthesize: invalid binding for '$key'")
+                    return 1u8
+                }
             } else if key == "ast" {
                 let .Some(node) = jscan_parse_expr(mut sc, 0u64) else {
                     cli_write_err("synthesize: invalid ast object")
@@ -822,13 +856,15 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     }
 
     if mode_tool {
-        let tier: ToolTier = classify_tool_tier(tool_name, target_hint)
+        let decision = classify_tool(tool_name, target_hint)
         let out: str = "{\"schema_version\":\"fractalpus.octopus_brain.synthesize.v1\",\"mode\":\"classify\",\"tool_name\":"
         cli_push_json_str(mut out, tool_name)
         out.push(",\"target_hint\":")
         cli_push_json_str(mut out, target_hint)
         out.push(",\"tier\":")
-        cli_push_json_str(mut out, cli_tier_str(tier))
+        cli_push_json_str(mut out, cli_tier_str(decision.tier))
+        out.push(",\"allowed\":")
+        out.push(if decision.allowed { "true" } else { "false" })
         out.push("}")
         cli_write_line(out)
         return 0u8
@@ -866,8 +902,7 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     }
 
     let eval_json_opt: Option<str> = try {
-        validate_ast(target_ast)?
-        let res: EvalResult = run_tier_a_candidate(target_ast)?
+        let res: EvalResult = run_tier_a_candidate(target_ast, env)?
         let out: str = "{\"schema_version\":\"fractalpus.octopus_brain.synthesize.v1\",\"mode\":\"eval\",\"valid\":true,\"tier\":\"TierA_PureLocal\",\"ast\":"
         out.push(ast_to_canonical_json(target_ast))
         out.push(",\"value\":")
@@ -890,11 +925,11 @@ priv fn cli_cmd_synthesize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     0u8
 }
 
-priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let path: str = ""
     let bins: u64 = CLI_DEFAULT_ME_BINS
     let strategy: str = CLI_DEFAULT_ME_STRATEGY
-    let seed: u64 = CLI_DEFAULT_ME_SEED
+    let seed_override: Option<u64> = .None
     let probe_cell: str = ""
     let describe_3d: bool = false
     let mutate_desc: bool = false
@@ -930,7 +965,7 @@ priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
                 cli_write_err("map-elites: invalid u64 for --seed")
                 return 2u8
             }
-            seed = v
+            seed_override = .Some(v)
             i += 2u64
         } else if a == "--get-cell" {
             if i + 1u64 >= n {
@@ -989,6 +1024,14 @@ priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
         return 0u8
     }
 
+    // The public replay seed never supplies key material to the archive maps.
+    let seed: u64 = match seed_override {
+        .Some(v) => v,
+        .None => try { std.rand.below(std.u64.MAX)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        },
+    }
+
     if mutate_desc {
         let .Some(rawm) = cli_read_input_text(path) else {
             cli_write_err("map-elites: failed to read input file '$path'")
@@ -1020,29 +1063,21 @@ priv fn cli_cmd_map_elites(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
         return 0u8
     }
 
-    if !probe_cell.is_empty() {
-        let empty_arch: MapElitesArchive = archive_new(bins, bins, bins, bins, seed)
-        let cell_opt: Option<EliteEntry> = archive_get_cell(empty_arch, probe_cell)
-        let out: str = "{\"schema_version\":\"fractalpus.map_elites.cell.v1\",\"cell_key\":"
-        cli_push_json_str(mut out, probe_cell)
-        out.push(",\"occupied\":")
-        out.push(if cell_opt.is_some() { "true" } else { "false" })
-        out.push("}")
-        cli_write_line(out)
-        return 0u8
-    }
-
     let .Some(raw) = cli_read_input_text(path) else {
         cli_write_err("map-elites: failed to read input file '$path'")
         return 1u8
     }
     let lines: Vec<str> = cli_split_lines(raw)
-    let out: str = me_cli_run_batch(lines.view_of(), bins, strategy, seed)
+    let out: str = if probe_cell.is_empty() {
+        me_cli_run_batch(lines.view_of(), bins, strategy, seed)?
+    } else {
+        me_cli_run_query(lines.view_of(), bins, strategy, seed, probe_cell)?
+    }
     cli_write_line(out)
     0u8
 }
 
-priv fn cli_cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cli_cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let path: str = ""
     let budget: u64 = CLI_DEFAULT_BUDGET_MICROUSD
 
@@ -1078,12 +1113,12 @@ priv fn cli_cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         return 1u8
     }
     let lines: Vec<str> = cli_split_lines(raw)
-    let out: str = cp_profile_jsonl(lines.view_of(), budget)
+    let out: str = cp_profile_jsonl(lines.view_of(), budget)?
     cli_write_line(out)
     0u8
 }
 
-priv fn cli_cmd_autophagy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cli_cmd_autophagy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let path: str = ""
     let min_waves: u64 = ap_default_min_waves()
     let min_days: u64 = ap_default_min_days()
@@ -1131,7 +1166,7 @@ priv fn cli_cmd_autophagy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio }
         return 1u8
     }
     let lines: Vec<str> = cli_split_lines(raw)
-    let out: str = ap_score_ledger_jsonl(lines.view_of(), min_waves, min_days)
+    let out: str = ap_score_ledger_jsonl(lines.view_of(), min_waves, min_days)?
     cli_write_line(out)
     0u8
 }
@@ -1140,7 +1175,16 @@ priv fn cli_cmd_autophagy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio }
 // Public CLI Dispatcher & Main Entrypoint
 // ---------------------------------------------------------------------------
 
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    try { cli_dispatch(args)? } catch {
+        std.sys.IoError { .. } => {
+            cli_write_err("octopus-brain: OS entropy unavailable")
+            1u8
+        },
+    }
+}
+
+priv fn cli_dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     if args.is_empty() {
         cli_write_line(cli_help_text())
         return 0u8
@@ -1159,11 +1203,11 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             cli_write_line(cli_help_text())
             0u8
         },
-        "compress" => cli_cmd_compress(args),
+        "compress" => cli_cmd_compress(args)?,
         "synthesize" => cli_cmd_synthesize(args),
-        "map-elites" => cli_cmd_map_elites(args),
-        "profile" => cli_cmd_profile(args),
-        "autophagy" => cli_cmd_autophagy(args),
+        "map-elites" => cli_cmd_map_elites(args)?,
+        "profile" => cli_cmd_profile(args)?,
+        "autophagy" => cli_cmd_autophagy(args)?,
         _ => {
             cli_write_err("fractalpus-octopus-brain: unknown command '$cmd' (run --help for usage)")
             2u8

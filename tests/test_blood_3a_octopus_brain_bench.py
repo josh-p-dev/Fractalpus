@@ -5,7 +5,7 @@ Real pytest suite (ZERO TDD_THEATER, zero skips when blood.exe / binary exists):
      crate (`*.blood` + `package.blood`):
        - 0 `std.Unsafe`
        - 0 unseeded `std.Map`, `std.Set`, `std.OrderedMap` (only `std.SecureMap`)
-       - 0 unaudited `std.crypto.*` (only `std.crypto.SipKey` permitted)
+       - 0 production `Random.Fixed` or manual `std.crypto.*` key construction
        - 0 `.Net` capability in `package.blood`
   2. Python fallback integrity check confirming all 5 Python modules remain
      intact and importable.
@@ -19,28 +19,27 @@ Real pytest suite (ZERO TDD_THEATER, zero skips when blood.exe / binary exists):
        - invalid command / missing file non-zero exit checks
        - `map-elites` (paired parity vs `fractalpus.map_elites.archive`)
        - `profile` (paired parity vs `fractalpus.cognitive_profiler` SSOT constants & budget logic)
-       - `autophagy` (paired parity vs `fractalpus.consolidation.autophagy` & `immutable_rails`)
+       - `autophagy` (Python ledger reference using the TTL constants and immutable rails)
        - `compress` (paired parity vs `fractalpus.library_compressor`)
        - `synthesize` (classify, eval, synth modes; parity vs `fractalpus.invention_synthesizer`)
-  5. Measures wall-clock median latency (warmup + repeated runs) for compiled
-     Blood vs Python across the 5 workloads, prints a Markdown table, and
+  5. Measures end-to-end CLI latency for both implementations on the same
+     files (including process start, imports and JSON I/O), prints a Markdown table, and
      writes a JSON summary when `OCTOPUS_BRAIN_BENCH_OUT` is set.
 """
 from __future__ import annotations
 
+from collections import defaultdict
 import importlib
 import json
-import math
 import os
 from pathlib import Path
 import re
 import shutil
 import statistics
 import subprocess
+import sys
 import time
-from typing import Any, Callable
-
-import pytest
+from typing import Any
 
 from fractalpus.cognitive_profiler import (
     DEMOTION_MAX_BAILOUT_RATE,
@@ -48,6 +47,7 @@ from fractalpus.cognitive_profiler import (
     PROMOTION_MAX_RESIDUAL_SLOTS,
     PROMOTION_MIN_COUNT,
     PROMOTION_MIN_PASS_RATE,
+    summarize_traces,
 )
 from fractalpus.consolidation.autophagy import (
     DEFAULT_AUTOPHAGY_TTL_DAYS,
@@ -57,6 +57,8 @@ from fractalpus.invention_synthesizer import (
     ASTNode,
     MAX_AST_DEPTH,
     MAX_EVAL_STEPS,
+    ast_from_dict,
+    ast_to_dict,
     eval_ast,
 )
 from fractalpus.library_compressor import (
@@ -69,6 +71,9 @@ from fractalpus.map_elites.archive import (
     MapElitesArchive,
 )
 from fractalpus.rsi.immutable_rails import ImmutableRailViolation, check_path_immutable
+
+if __name__ != "__main__":
+    import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_DIR = REPO_ROOT / "fractalpus-native" / "octopus_brain"
@@ -208,22 +213,6 @@ def _run_bin(
         timeout=timeout,
         check=False,
     )
-
-
-def _bench_median_ms(
-    fn: Callable[[], Any],
-    *,
-    warmup: int = 2,
-    repeats: int = 7,
-) -> float:
-    for _ in range(warmup):
-        fn()
-    samples_ms: list[float] = []
-    for _ in range(repeats):
-        t0 = time.perf_counter()
-        fn()
-        samples_ms.append((time.perf_counter() - t0) * 1000.0)
-    return float(statistics.median(samples_ms))
 
 
 # ---------------------------------------------------------------------------
@@ -436,10 +425,241 @@ def _build_compress_asts() -> list[ASTNode]:
     ]
 
 
-def _ast_to_json_obj(node: ASTNode) -> dict[str, Any]:
-    if node.op in ("CONST", "VAR"):
-        return {"op": node.op, "args": [node.args[0]]}
-    return {"op": node.op, "args": [_ast_to_json_obj(a) for a in node.args]}
+# ---------------------------------------------------------------------------
+# Reference CLI used by the timed subprocess. Keep pytest out of its startup.
+# ---------------------------------------------------------------------------
+
+
+def _archive_reference(rows: list[dict], bins: int) -> dict:
+    archive = MapElitesArchive(bins=(bins,) * 4)
+    for row in rows:
+        archive.insert(
+            EliteEntry(
+                candidate_id=row["candidate_id"],
+                payload_ref=row["payload_ref"],
+                fitness=row["fitness"],
+                descriptor=BehavioralDescriptor.from_dict(row),
+                parent_id=row["parent_id"] or None,
+                generation=row["generation"],
+                mutation_operator=row["mutation_operator"],
+            )
+        )
+    metrics = archive.coverage_metrics()
+    cells = []
+    for coord, entry in sorted(archive.cells.items()):
+        cells.append(
+            {
+                "cell_key": ",".join(map(str, coord)),
+                "candidate_id": entry.candidate_id,
+                "payload_ref": entry.payload_ref,
+                "fitness": entry.fitness,
+                "descriptor": entry.descriptor.to_dict(),
+                "parent_id": entry.parent_id,
+                "generation": entry.generation,
+                "mutation_operator": entry.mutation_operator,
+                "visit_count": 0,  # batch insertion only, no parent selection
+            }
+        )
+    return {
+        "bins": list(archive.bins),
+        "total_insertions": metrics.total_insertions,
+        "total_displacements": metrics.total_displacements,
+        "total_cells": metrics.total_cells,
+        "filled_cells": metrics.filled_cells,
+        "coverage_ratio": metrics.coverage_ratio,
+        "qd_score": metrics.qd_score,
+        "max_fitness": metrics.max_fitness,
+        "best_candidate_id": archive.top_elites(limit=1)[0].candidate_id,
+        "cells": cells,
+    }
+
+
+def _profile_reference(rows: list[dict], budget: int) -> dict:
+    # Adapt the CLI's compact pass/bailout records to summarize_traces.
+    grouped = defaultdict(list)
+    all_events = []
+    clusters = {}
+    for row in rows:
+        event = {
+            **row,
+            "tier": "T2",
+            "outcome_verified": row["guard_result"] == "pass",
+            "binding_classification": {"residual_llm_slots": row["residual_slots"]},
+        }
+        grouped[row["signature"]].append(event)
+        all_events.append(dict(event, signature="overall"))
+        fields = ("signature", "guard_result", "failure_class")
+        key = "|".join(row[field] for field in fields)
+        cluster = clusters.setdefault(
+            key,
+            {
+                "key": key,
+                "count": 0,
+                **{k: row[k] for k in (*fields, "dimension")},
+            },
+        )
+        cluster["count"] += 1
+
+    def summarize(events: list[dict]) -> dict:
+        summary = next(iter(summarize_traces(events).values()))
+        reflex = any(e["is_reflex"] for e in events)
+        if summary.tier2_demotion_triggered and len(events) >= DEMOTION_WINDOW_SIZE:
+            rec = "quarantine_reflex" if reflex else "demote_to_t1"
+        elif summary.tier2_promotion_eligible:
+            rec = "promote_to_t2"
+        else:
+            rec = "hold_inconclusive"
+        window = min(DEMOTION_WINDOW_SIZE, summary.tier2_call_count)
+        return {
+            "total_count": summary.total_count,
+            "pass_count": summary.verified_count,
+            "bailout_count": sum(e["guard_result"] == "bailout" for e in events),
+            "residual_slots": summary.max_residual_llm_slots,
+            "window_total": window,
+            "window_bailouts": round(summary.rolling_20_bailout_rate * window),
+            "is_reflex": reflex,
+            "cost_microusd": sum(e["cost_microusd"] for e in events),
+            "recommendation": rec,
+        }
+
+    signatures = [
+        {"signature": sig, **summarize(grouped[sig])} for sig in sorted(grouped)
+    ]
+    overall = summarize(all_events)
+    spent = overall["cost_microusd"]
+    return {
+        "total_lines": len(rows),
+        "valid_lines": len(rows),
+        "malformed_lines": 0,
+        "budget_microusd": budget,
+        "spent_microusd": spent,
+        "remaining_microusd": max(0, budget - spent),
+        "budget_exceeded": spent > budget,
+        "overall_recommendation": overall["recommendation"],
+        "clusters": sorted(clusters.values(), key=lambda c: (-c["count"], c["key"])),
+        "signatures": signatures,
+    }
+
+
+def _ledger_reference(rows: list[dict], min_waves: int, min_days: int) -> dict:
+    """Score the complete valid ledger. Python has no single CLI for this schema."""
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["organ_id"]].append(row)
+    organs = []
+    for oid, events in sorted(grouped.items()):
+        totals = {
+            k: sum(e[k] for e in events)
+            for k in (
+                "available",
+                "enabled",
+                "invoked",
+                "effective",
+                "cost_microusd",
+                "latency_ms",
+            )
+        }
+        waves = max(e["wave_count"] for e in events)
+        age = max(e["age_days"] for e in events)
+        path = events[0]["path"]
+        immutable = False
+        for event in events:
+            try:
+                check_path_immutable(event["path"])
+            except ImmutableRailViolation:
+                immutable = True
+                path = event["path"]
+                break
+        effective = totals["effective"]
+        if immutable:
+            verdict = "keep_immutable_rail"
+        elif waves < min_waves or age < min_days:
+            verdict = "observe_more"
+        elif not effective:
+            verdict = "flag_zero_effect_bloat"
+        elif (
+            totals["invoked"]
+            and totals["cost_microusd"] / effective > 1_000_000
+            or totals["latency_ms"] / effective > 10_000
+        ):
+            verdict = "flag_negative_roi"
+        else:
+            verdict = "keep_effective"
+        organs.append(
+            {
+                "organ_id": oid,
+                "path": path,
+                **totals,
+                "wave_count": waves,
+                "age_days": age,
+                "immutable_rail": immutable,
+                "verdict": verdict,
+                "compostable": verdict
+                in ("flag_zero_effect_bloat", "flag_negative_roi"),
+            }
+        )
+    return {
+        "total_lines": len(rows),
+        "valid_lines": len(rows),
+        "malformed_lines": 0,
+        "min_waves": min_waves,
+        "min_days": min_days,
+        "organs": organs,
+    }
+
+
+def _compress_reference(rows: list[dict], max_primitives: int, max_arity: int) -> dict:
+    programs = [ast_from_dict(row) for row in rows]
+    compressor = LibraryCompressor(
+        min_utility=1.0, max_primitives=max_primitives, max_arity=max_arity
+    )
+    primitives, report = compressor.compress_corpus(
+        programs, source_ids=[f"line_{i}" for i in range(len(programs))]
+    )
+
+    def depth(node: ASTNode) -> int:
+        return 1 + max(
+            (depth(x) for x in node.args if isinstance(x, ASTNode)), default=0
+        )
+
+    # The Python report's ratio uses a size proxy. Normalize both to measured depth.
+    total = sum(map(depth, programs))
+    return {
+        "corpus_size": report.corpus_size,
+        "extracted_primitives": len(primitives),
+        "original_max_depth": report.original_max_depth,
+        "effective_max_depth": report.effective_max_depth,
+        "total_depth_saved": report.total_depth_saved,
+        "compression_ratio_x100": 100 * total // (total - report.total_depth_saved),
+    }
+
+
+def _python_reference(command: str, path: str, *args: str) -> dict:
+    rows = [
+        json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()
+    ]
+    options = dict(zip(args[::2], args[1::2], strict=True))
+    if command == "map-elites":
+        return _archive_reference(rows, int(options["--bins"]))
+    if command == "profile":
+        return _profile_reference(rows, int(options["--budget"]))
+    if command == "autophagy":
+        return _ledger_reference(
+            rows, int(options["--min-waves"]), int(options["--min-days"])
+        )
+    if command == "compress":
+        return _compress_reference(
+            rows, int(options["--max-primitives"]), int(options["--max-arity"])
+        )
+    if command == "synthesize":
+        expr = ast_from_dict(rows[0])
+        return {"ast": ast_to_dict(expr), "value": eval_ast(expr, {})}
+    raise ValueError(command)
+
+
+if __name__ == "__main__":
+    print(json.dumps(_python_reference(*sys.argv[1:])))
+    raise SystemExit(0)
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +668,7 @@ def _ast_to_json_obj(node: ASTNode) -> dict[str, Any]:
 
 
 @pytest.fixture(scope="module")
-def octopus_brain_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def octopus_brain_bin(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest) -> Path:
     """Resolve a fresh compiled `octopus_brain.exe` release binary."""
     env_bin = os.environ.get("OCTOPUS_BRAIN_BIN", "").strip()
     if env_bin:
@@ -456,16 +676,26 @@ def octopus_brain_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
         if _is_binary_fresh(cand, PKG_DIR):
             return cand
 
-    if _is_binary_fresh(PREBUILT_BIN_DEFAULT, PKG_DIR):
-        return PREBUILT_BIN_DEFAULT
-
     blood_bin = _find_blood_bin()
     if blood_bin is None:
+        if _is_binary_fresh(PREBUILT_BIN_DEFAULT, PKG_DIR):
+            return PREBUILT_BIN_DEFAULT
         pytest.skip("blood/blood.exe not found and no fresh prebuilt octopus_brain binary exists")
 
     out_dir = tmp_path_factory.mktemp("octopus_brain_release")
     out_exe = out_dir / ("octopus_brain.exe" if os.name == "nt" else "octopus_brain")
-    db_dir = out_dir / "blood_db_bench"
+    db_dir = Path(os.environ.get("BLOOD_DB") or out_dir / "blood_db_bench")
+
+    def prune_cache() -> None:
+        subprocess.run(
+            [str(blood_bin), "cache", "prune", "--db", str(db_dir)],
+            cwd=PKG_DIR,
+            timeout=120,
+            check=True,
+        )
+
+    # Register before build so compiler failures also clean up their cache.
+    request.addfinalizer(prune_cache)
     proc = subprocess.run(
         [
             str(blood_bin),
@@ -517,11 +747,14 @@ def test_octopus_brain_crate_safety_audit() -> None:
             f"Unseeded std collection(s) {bad_collections} in {path.name}"
         )
 
+        test_source = path.name.endswith("_tests.blood")
+        if not test_source:
+            assert "Random.Fixed" not in code, f"Fixed production entropy in {path.name}"
         crypto_syms = crypto_re.findall(code)
-        unaudited = [sym for sym in crypto_syms if sym != "SipKey"]
+        unaudited = [sym for sym in crypto_syms if not (test_source and sym == "SipKey")]
         assert not unaudited, (
             f"Unaudited std.crypto symbol(s) {unaudited} in {path.name}; "
-            "only std.crypto.SipKey is permitted"
+            "production SecureMaps must use fresh OS entropy"
         )
 
 
@@ -585,235 +818,224 @@ def test_cli_version_help_health_and_errors(octopus_brain_bin: Path, tmp_path: P
     assert missing_file.returncode != 0
 
 
+def test_map_elites_get_cell_replays_batch(octopus_brain_bin: Path, tmp_path: Path) -> None:
+    rows = _build_map_elites_workload(5)
+    path = tmp_path / "elites.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    args = ["map-elites", str(path), "--bins", "4", "--seed", "7"]
+    batch = _run_bin(octopus_brain_bin, args)
+    assert batch.returncode == 0, batch.stderr
+    cells = {cell["cell_key"]: cell for cell in json.loads(batch.stdout)["archive"]["cells"]}
+    assert cells["0,0,0,0"]["candidate_id"] == "clamp-low"
+    assert cells["2,1,3,2"]["candidate_id"] == "mid-hi"
+    for key in ("0,0,0,0", "2,1,3,2", "1,1,1,1"):
+        lookup = _run_bin(octopus_brain_bin, [*args, "--get-cell", key])
+        assert lookup.returncode == 0, lookup.stderr
+        assert json.loads(lookup.stdout) == {
+            "schema_version": "fractalpus.map_elites.cell.v1",
+            "cell_key": key,
+            "occupied": key in cells,
+            "entry": cells.get(key),
+        }
+
+
 # ---------------------------------------------------------------------------
 # 3. Paired Semantic Parity + Wall-Clock Benchmark Suite
 # ---------------------------------------------------------------------------
 
 
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows),
+        encoding="utf-8",
+    )
+
+
+def test_compression_primitive_and_depth(
+    octopus_brain_bin: Path, tmp_path: Path
+) -> None:
+    corpus = tmp_path / "corpus.jsonl"
+    args = ["compress", str(corpus), "--max-primitives", "8", "--max-arity", "4"]
+    _write_jsonl(corpus, [{"op": "CONST", "args": [17]}])
+    missing = _run_bin(octopus_brain_bin, [*args, "--primitive-json"])
+    assert missing.returncode == 1
+    assert "no primitive extracted" in missing.stderr
+    assert not missing.stdout.strip()
+
+    # A binary call with one argument is still depth two, even after extraction.
+    shallow = [
+        ASTNode("ADD", (ASTNode("VAR", ("x",)), ASTNode("CONST", (n,)))) for n in (1, 2)
+    ]
+    _write_jsonl(corpus, list(map(ast_to_dict, shallow)))
+    result = _run_bin(octopus_brain_bin, args)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["extracted_primitives"] == 1
+    assert report["original_max_depth"] == report["effective_max_depth"] == 2
+    assert report["total_depth_saved"] == 0
+    assert report["compression_ratio_x100"] == 100
+
+    # A real, repeated MUL becomes a nullary call, but the other branch
+    # remains just as deep. Neither receipt may claim a depth reduction.
+    shared = ASTNode("MUL", (ASTNode("CONST", (2,)), ASTNode("CONST", (3,))))
+    balanced = [
+        ASTNode("ADD", (shared, ASTNode(op, (ASTNode("CONST", (4,)), ASTNode("CONST", (5,))))))
+        for op in ("SUB", "MOD")
+    ]
+    _write_jsonl(corpus, list(map(ast_to_dict, balanced)))
+    one = ["compress", str(corpus), "--max-primitives", "1"]
+    summary = _run_bin(octopus_brain_bin, one)
+    primitive = _run_bin(octopus_brain_bin, [*one, "--primitive-json"])
+    assert summary.returncode == primitive.returncode == 0
+    report = json.loads(summary.stdout)
+    assert report["original_max_depth"] == report["effective_max_depth"] == 3
+    assert report["total_depth_saved"] == 0
+    assert report["compression_ratio_x100"] == 100
+    extracted = json.loads(primitive.stdout)
+    assert extracted["body"] == ast_to_dict(shared)
+    assert extracted["depth_saved"] == 0
+
+    programs = _build_compress_asts()
+    _write_jsonl(corpus, list(map(ast_to_dict, programs)))
+    compressor = LibraryCompressor(min_utility=1.0, max_primitives=8, max_arity=4)
+    primitives, _ = compressor.compress_corpus(
+        programs, source_ids=["line_0", "line_1", "line_2"]
+    )
+    result = _run_bin(octopus_brain_bin, args)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    result = _run_bin(octopus_brain_bin, [*args, "--primitive-json"])
+    assert result.returncode == 0, result.stderr
+    actual = json.loads(result.stdout)
+    expected = primitives[0]
+    assert actual["primitive_id"] == report["primitive_ids"][0]
+    assert actual["body"] == ast_to_dict(expected.body)
+    assert actual["arity"] == expected.arity
+    assert actual["source_capsule_ids"] == list(expected.source_capsule_ids)
+    assert actual["compression_utility_x100"] == int(expected.compression_utility * 100)
+    assert actual["depth_saved"] == 1
+
+
 def test_paired_parity_and_benchmark(octopus_brain_bin: Path, tmp_path: Path) -> None:
-    bench_rows: list[dict[str, Any]] = []
+    bench_rows = []
 
-    # --- 1. map-elites ---
-    me_batch = _build_map_elites_workload(40)
-    me_lines = [json.dumps(r, separators=(",", ":")) for r in me_batch]
-    me_file = tmp_path / "map_elites.jsonl"
-    me_file.write_text("\n".join(me_lines) + "\n", encoding="utf-8")
-
-    def _run_me_py() -> MapElitesArchive:
-        arc = MapElitesArchive(bins=(4, 4, 4, 4))
-        for item in me_batch:
-            parent = item["parent_id"] if item["parent_id"] else None
-            arc.insert(
-                EliteEntry(
-                    candidate_id=item["candidate_id"],
-                    payload_ref=item["payload_ref"],
-                    fitness=item["fitness"],
-                    descriptor=BehavioralDescriptor(
-                        speed=item["speed"],
-                        cost=item["cost"],
-                        simplicity=item["simplicity"],
-                        generality=item["generality"],
-                    ),
-                    parent_id=parent,
-                    generation=item["generation"],
-                    mutation_operator=item["mutation_operator"],
+    def benchmark(name: str, command: str, rows: list[dict], *options: str) -> dict:
+        path = tmp_path / f"{command}.jsonl"
+        _write_jsonl(path, rows)
+        args = [command, str(path), *options]
+        runners = {
+            "blood": [str(octopus_brain_bin)],
+            "python": [sys.executable, "-B", str(Path(__file__).resolve())],
+        }
+        timings = {"blood": [], "python": []}
+        outputs = {}
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(REPO_ROOT), *sys.path))}
+        for iteration in range(4):  # warmup followed by three paired samples
+            for label, runner in runners.items():
+                start = time.perf_counter()
+                proc = subprocess.run(
+                    [*runner, *args],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                    check=False,
                 )
-            )
-        return arc
-
-    def _run_me_blood() -> dict[str, Any]:
-        proc = _run_bin(
-            octopus_brain_bin,
-            ["map-elites", str(me_file), "--bins", "4", "--strategy", "curiosity", "--seed", "42"],
-        )
-        assert proc.returncode == 0, f"map-elites failed: {proc.stderr}"
-        return json.loads(proc.stdout)
-
-    py_arc = _run_me_py()
-    py_metrics = py_arc.coverage_metrics()
-    py_best = py_arc.top_elites(limit=1)[0]
-    blood_me = _run_me_blood()
-    b_arc = blood_me["archive"]
-
-    assert blood_me["schema_version"] == "fractalpus.map_elites.batch.v1"
-    assert blood_me["parse_errors"] == 0
-    assert b_arc["filled_cells"] == py_metrics.filled_cells
-    assert b_arc["total_cells"] == py_metrics.total_cells
-    assert math.isclose(float(b_arc["qd_score"]), py_metrics.qd_score, rel_tol=1e-9, abs_tol=1e-11)
-    assert math.isclose(
-        float(b_arc["coverage_ratio"]), py_metrics.coverage_ratio, rel_tol=1e-9, abs_tol=1e-12
-    )
-    assert b_arc["best_candidate_id"] == py_best.candidate_id == "clamp-high"
-
-    me_py_ms = _bench_median_ms(_run_me_py)
-    me_blood_ms = _bench_median_ms(_run_me_blood)
-    bench_rows.append(
-        {
-            "workload": "map-elites (40 items, 4^4 grid)",
-            "blood_ms": me_blood_ms,
-            "python_ms": me_py_ms,
-            "speedup_x": me_py_ms / me_blood_ms if me_blood_ms > 0 else 0.0,
-            "parity": "exact",
-        }
-    )
-
-    # --- 2. profile ---
-    prof_rows = _build_profile_workload()
-    prof_file = tmp_path / "profile.jsonl"
-    prof_file.write_text(
-        "\n".join(json.dumps(r, separators=(",", ":")) for r in prof_rows) + "\n",
-        encoding="utf-8",
-    )
-    budget_microusd = 100_000
-
-    def _run_prof_py() -> dict[str, Any]:
-        spent = sum(int(r["cost_microusd"]) for r in prof_rows)
-        by_sig: dict[str, dict[str, int]] = {}
-        for r in prof_rows:
-            s = by_sig.setdefault(r["signature"], {"total": 0, "pass": 0, "bail": 0})
-            s["total"] += 1
-            if r["guard_result"] == "pass":
-                s["pass"] += 1
+                assert proc.returncode == 0, f"{label} {command}: {proc.stderr}"
+                outputs[label] = json.loads(proc.stdout)
+                elapsed = (time.perf_counter() - start) * 1000
+                if iteration:
+                    timings[label].append(elapsed)
+            blood, expected = outputs["blood"], outputs["python"]
+            actual = blood
+            if command == "map-elites":
+                assert blood["schema_version"] == "fractalpus.map_elites.batch.v1"
+                assert blood["parse_errors"] == 0
+                assert blood["selected_parent_id"] is None
+                assert blood["accepted_count"] == expected["total_displacements"]
+                assert (
+                    blood["rejected_count"]
+                    == len(rows) - expected["total_displacements"]
+                )
+                actual = blood["archive"]
+                expected["qd_score"] = pytest.approx(
+                    expected["qd_score"], abs=1e-11, rel=1e-9
+                )
+            if command in ("autophagy", "profile"):
+                assert actual == expected
             else:
-                s["bail"] += 1
-        return {
-            "spent_microusd": spent,
-            "remaining_microusd": max(0, budget_microusd - spent),
-            "budget_exceeded": spent > budget_microusd,
-            "by_sig": by_sig,
-        }
+                assert {k: actual[k] for k in expected} == expected
 
-    def _run_prof_blood() -> dict[str, Any]:
-        proc = _run_bin(
-            octopus_brain_bin,
-            ["profile", str(prof_file), "--budget", str(budget_microusd)],
+        blood_ms = statistics.median(timings["blood"])
+        py_ms = statistics.median(timings["python"])
+        bench_rows.append(
+            {
+                "workload": name,
+                "blood_ms": blood_ms,
+                "python_ms": py_ms,
+                "speedup_x": py_ms / blood_ms,
+                "parity": ", ".join(expected),
+            }
         )
-        assert proc.returncode == 0, f"profile failed: {proc.stderr}"
-        return json.loads(proc.stdout)
+        return blood
 
-    py_prof = _run_prof_py()
-    blood_prof = _run_prof_blood()
-    assert blood_prof["total_lines"] == len(prof_rows)
-    assert blood_prof["valid_lines"] == len(prof_rows)
-    assert blood_prof["malformed_lines"] == 0
-    assert blood_prof["spent_microusd"] == py_prof["spent_microusd"]
-    assert blood_prof["remaining_microusd"] == py_prof["remaining_microusd"]
-    assert blood_prof["budget_exceeded"] == py_prof["budget_exceeded"]
-    sig_map = {s["signature"]: s for s in blood_prof["signatures"]}
-    assert sig_map["sig_alpha"]["total_count"] == 6
-    assert sig_map["sig_alpha"]["pass_count"] == 6
-    assert sig_map["sig_beta"]["total_count"] == 20
-    assert sig_map["sig_beta"]["bailout_count"] == 4
+    # Disable parent sampling for both batch insertion workloads.
+    archive = benchmark(
+        "map-elites (40 items, 4^4 grid)",
+        "map-elites",
+        _build_map_elites_workload(40),
+        "--bins",
+        "4",
+        "--strategy",
+        "",
+        "--seed",
+        "42",
+    )
+    assert archive["archive"]["best_candidate_id"] == "clamp-high"
 
-    prof_py_ms = _bench_median_ms(_run_prof_py)
-    prof_blood_ms = _bench_median_ms(_run_prof_blood)
-    bench_rows.append(
-        {
-            "workload": "profile (26 JSONL traces)",
-            "blood_ms": prof_blood_ms,
-            "python_ms": prof_py_ms,
-            "speedup_x": prof_py_ms / prof_blood_ms if prof_blood_ms > 0 else 0.0,
-            "parity": "exact",
-        }
+    benchmark(
+        "profile (26 JSONL traces)",
+        "profile",
+        _build_profile_workload(),
+        "--budget",
+        "100000",
     )
 
-    # --- 3. autophagy ---
-    auto_rows = _build_autophagy_workload()
-    auto_file = tmp_path / "autophagy.jsonl"
-    auto_file.write_text(
-        "\n".join(json.dumps(r, separators=(",", ":")) for r in auto_rows) + "\n",
-        encoding="utf-8",
+    ledger = _build_autophagy_workload()
+    # Split across records so a per-line scorer cannot pass the aggregate check.
+    ledger.append({**ledger[1], "effective": 0, "invoked": 2, "cost_microusd": 500})
+    scored = benchmark(
+        "autophagy (6 records, 5 organs)",
+        "autophagy",
+        ledger,
+        "--min-waves",
+        str(DEFAULT_AUTOPHAGY_TTL_WAVES),
+        "--min-days",
+        str(DEFAULT_AUTOPHAGY_TTL_DAYS),
     )
+    assert {o["organ_id"]: o["verdict"] for o in scored["organs"]} == {
+        "safety_guard": "keep_immutable_rail",
+        "effective_organ": "keep_effective",
+        "bloat_organ": "flag_zero_effect_bloat",
+        "young_organ": "observe_more",
+        "neg_roi_organ": "flag_negative_roi",
+    }
 
-    def _run_auto_py() -> dict[str, bool]:
-        verdicts: dict[str, bool] = {}
-        for r in auto_rows:
-            try:
-                check_path_immutable(r["path"])
-                verdicts[r["organ_id"]] = False
-            except ImmutableRailViolation:
-                verdicts[r["organ_id"]] = True
-        return verdicts
-
-    def _run_auto_blood() -> dict[str, Any]:
-        proc = _run_bin(
-            octopus_brain_bin,
-            ["autophagy", str(auto_file), "--min-waves", "3", "--min-days", "14"],
-        )
-        assert proc.returncode == 0, f"autophagy failed: {proc.stderr}"
-        return json.loads(proc.stdout)
-
-    py_imm = _run_auto_py()
-    blood_auto = _run_auto_blood()
-    assert blood_auto["valid_lines"] == len(auto_rows)
-    assert blood_auto["malformed_lines"] == 0
-    organs = {o["organ_id"]: o for o in blood_auto["organs"]}
-    assert organs["safety_guard"]["immutable_rail"] is py_imm["safety_guard"] is True
-    assert organs["safety_guard"]["verdict"] == "keep_immutable_rail"
-    assert organs["safety_guard"]["compostable"] is False
-    assert organs["effective_organ"]["verdict"] == "keep_effective"
-    assert organs["bloat_organ"]["verdict"] == "flag_zero_effect_bloat"
-    assert organs["bloat_organ"]["compostable"] is True
-    assert organs["young_organ"]["verdict"] == "observe_more"
-    assert organs["neg_roi_organ"]["verdict"] == "flag_negative_roi"
-
-    auto_py_ms = _bench_median_ms(_run_auto_py)
-    auto_blood_ms = _bench_median_ms(_run_auto_blood)
-    bench_rows.append(
-        {
-            "workload": "autophagy (5 organs + rail check)",
-            "blood_ms": auto_blood_ms,
-            "python_ms": auto_py_ms,
-            "speedup_x": auto_py_ms / auto_blood_ms if auto_blood_ms > 0 else 0.0,
-            "parity": "exact",
-        }
+    compressed = benchmark(
+        "compress (3 ASTs, full corpus)",
+        "compress",
+        list(map(ast_to_dict, _build_compress_asts())),
+        "--max-primitives",
+        "8",
+        "--max-arity",
+        "4",
     )
-
-    # --- 4. compress ---
-    asts = _build_compress_asts()
-    comp_file = tmp_path / "compress.jsonl"
-    comp_file.write_text(
-        "\n".join(json.dumps(_ast_to_json_obj(a), separators=(",", ":")) for a in asts) + "\n",
-        encoding="utf-8",
+    assert compressed["schema_version"] == "fractalpus.octopus_brain.compress.v1"
+    assert (
+        len(set(compressed["primitive_ids"])) == compressed["extracted_primitives"] == 2
     )
-
-    def _run_comp_py() -> tuple[ASTNode, dict[str, ASTNode], dict[str, ASTNode]]:
-        compressor = LibraryCompressor(min_utility=1.0, max_primitives=8, max_arity=4)
-        return compressor.anti_unify(asts[0], asts[1])
-
-    def _run_comp_blood() -> dict[str, Any]:
-        proc = _run_bin(
-            octopus_brain_bin,
-            ["compress", str(comp_file), "--max-primitives", "8", "--max-arity", "4"],
-        )
-        assert proc.returncode == 0, f"compress failed: {proc.stderr}"
-        return json.loads(proc.stdout)
-
-    py_pat, py_sa, py_sb = _run_comp_py()
-    assert py_pat.op == "ADD"
-    assert len(py_sa) == 2
-    assert len(py_sb) == 2
-    for hole_name in ("_hole_0", "_hole_1"):
-        assert hole_name in py_sa
-        assert hole_name in py_sb
-
-    blood_comp = _run_comp_blood()
-    assert blood_comp["schema_version"] == "fractalpus.octopus_brain.compress.v1"
-    assert blood_comp["corpus_size"] == len(asts)
-    assert blood_comp["extracted_primitives"] >= 1
-    assert blood_comp["total_depth_saved"] >= 1
-
-    comp_py_ms = _bench_median_ms(_run_comp_py)
-    comp_blood_ms = _bench_median_ms(_run_comp_blood)
-    bench_rows.append(
-        {
-            "workload": "compress (3 ASTs, anti-unify)",
-            "blood_ms": comp_blood_ms,
-            "python_ms": comp_py_ms,
-            "speedup_x": comp_py_ms / comp_blood_ms if comp_blood_ms > 0 else 0.0,
-            "parity": "semantic",
-        }
-    )
+    assert compressed["total_depth_saved"] == 3
 
     # --- 5. synthesize (classify + eval + synth) ---
     synth_eval_ast = ASTNode(
@@ -830,9 +1052,6 @@ def test_paired_parity_and_benchmark(octopus_brain_bin: Path, tmp_path: Path) ->
             ASTNode("CONST", (0,)),
         ),
     )
-    eval_file = tmp_path / "synth_eval.json"
-    eval_file.write_text(json.dumps(_ast_to_json_obj(synth_eval_ast)), encoding="utf-8")
-
     classify_b_file = tmp_path / "synth_classify_b.json"
     classify_b_file.write_text(
         json.dumps({"tool_name": "stripe_charge", "target_hint": "payment_checkout"}),
@@ -854,26 +1073,22 @@ def test_paired_parity_and_benchmark(octopus_brain_bin: Path, tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    def _run_synth_py() -> Any:
-        return eval_ast(synth_eval_ast, {})
-
-    def _run_synth_blood() -> dict[str, Any]:
-        proc = _run_bin(octopus_brain_bin, ["synthesize", str(eval_file)])
-        assert proc.returncode == 0, f"synthesize eval failed: {proc.stderr}"
-        return json.loads(proc.stdout)
-
-    py_val = _run_synth_py()
-    blood_eval = _run_synth_blood()
+    blood_eval = benchmark(
+        "synthesize (IF/GT/MUL/ADD eval)", "synthesize", [ast_to_dict(synth_eval_ast)]
+    )
     assert blood_eval["mode"] == "eval"
     assert blood_eval["valid"] is True
-    assert blood_eval["value"] == py_val == 13
-    assert blood_eval["steps_used"] <= MAX_EVAL_STEPS
+    assert blood_eval["value"] == 13
+    assert 0 < blood_eval["steps_used"] <= MAX_EVAL_STEPS
 
     classify_b_proc = _run_bin(octopus_brain_bin, ["synthesize", str(classify_b_file)])
-    assert classify_b_proc.returncode == 0, f"synthesize classify failed: {classify_b_proc.stderr}"
+    assert classify_b_proc.returncode == 0, (
+        f"synthesize classify failed: {classify_b_proc.stderr}"
+    )
     classify_b_out = json.loads(classify_b_proc.stdout)
     assert classify_b_out["mode"] == "classify"
     assert classify_b_out["tier"] == "TierB_RequireHumanApproval"
+    assert classify_b_out["allowed"] is False
 
     synth_proc = _run_bin(octopus_brain_bin, ["synthesize", str(synth_examples_file)])
     assert synth_proc.returncode == 0, f"synthesize synth failed: {synth_proc.stderr}"
@@ -882,22 +1097,10 @@ def test_paired_parity_and_benchmark(octopus_brain_bin: Path, tmp_path: Path) ->
     assert synth_out["verified"] is True
     assert synth_out["tier"] == "TierA_PureLocal"
 
-    synth_py_ms = _bench_median_ms(_run_synth_py)
-    synth_blood_ms = _bench_median_ms(_run_synth_blood)
-    bench_rows.append(
-        {
-            "workload": "synthesize (IF/GT/MUL/ADD eval)",
-            "blood_ms": synth_blood_ms,
-            "python_ms": synth_py_ms,
-            "speedup_x": synth_py_ms / synth_blood_ms if synth_blood_ms > 0 else 0.0,
-            "parity": "exact",
-        }
-    )
-
     # Print structured Markdown benchmark table
     lines = [
         "",
-        "| Workload | Blood CLI (median ms) | Python in-proc (median ms) | Ratio (Py/Blood) | Parity |",
+        "| Workload | Blood CLI (median ms) | Python CLI (median ms) | Ratio (Py/Blood) | Parity |",
         "|---|---:|---:|---:|---|",
     ]
     for row in bench_rows:
@@ -916,7 +1119,7 @@ def test_paired_parity_and_benchmark(octopus_brain_bin: Path, tmp_path: Path) ->
                 {
                     "schema_version": "fractalpus.octopus_brain.bench.v1",
                     "binary": str(octopus_brain_bin),
-                    "note": "Blood timings include full subprocess spawn + JSON parse; Python timings are in-process.",
+                    "note": "Both include subprocess startup, imports, file I/O and JSON parsing. Parity lists compared fields.",
                     "results": bench_rows,
                 },
                 indent=2,

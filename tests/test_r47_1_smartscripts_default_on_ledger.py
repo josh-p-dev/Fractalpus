@@ -142,31 +142,50 @@ def test_record_seed_lifecycle_events_idempotency_and_states(tmp_path: Path) -> 
         {"skill_id": "zeta-retired", "version": 1, "health_state": "retired"},
     ]
 
+    expected_pairs = {
+        ("alpha-str", "available"),
+        ("alpha-str", "enabled"),
+        ("beta-enabled", "available"),
+        ("beta-enabled", "enabled"),
+        ("gamma-disabled", "available"),
+        ("delta-degraded", "available"),
+        ("epsilon-quarantined", "available"),
+        ("zeta-retired", "available"),
+    }
+    expected_available = {sid for sid, state in expected_pairs if state == "available"}
+    expected_enabled = {sid for sid, state in expected_pairs if state == "enabled"}
+    total_candidates = sum(
+        2 if isinstance(entry, str) else (
+            2
+            if entry.get("enabled", True)
+            and entry.get("health_state") not in {"degraded", "quarantined", "retired"}
+            else 1
+        )
+        for entry in seeded
+    )
+
     first = record_seed_lifecycle_events(repo, seeded, ledger_path=ledger_path)
-    # Expected emitted:
-    # - alpha-str (available, enabled) = 2
-    # - beta-enabled (available, enabled) = 2
-    # - gamma-disabled (available) = 1
-    # - delta-degraded (available) = 1
-    # - epsilon-quarantined (available) = 1
-    # - zeta-retired (available) = 1
-    # Total emitted = 8; skipped_existing = 4 (2 for dup alpha-str + 2 for dup beta-enabled)
-    assert first["skills_processed"] == 8
-    assert first["emitted"] == 8
-    assert first["skipped_existing"] == 4
+    assert first["skills_processed"] == len(seeded)
+    assert first["emitted"] == len(expected_pairs)
+    assert first["skipped_existing"] == total_candidates - len(expected_pairs)
 
     rows_after_first = _read_jsonl(ledger_path)
-    assert len(rows_after_first) == 8
+    assert len(rows_after_first) == len(expected_pairs)
+    actual_pairs = {
+        (row.get("capability_id") or row.get("skill_id"), row.get("state"))
+        for row in rows_after_first
+    }
+    assert actual_pairs == expected_pairs
 
-    # Repeat call must emit zero new rows and skip all 12 candidate state checks
+    # Repeat call must emit zero new rows and skip all candidate state checks
     second = record_seed_lifecycle_events(repo, seeded, ledger_path=ledger_path)
     assert second["emitted"] == 0
-    assert second["skipped_existing"] == 12
-    assert len(_read_jsonl(ledger_path)) == 8
+    assert second["skipped_existing"] == total_candidates
+    assert len(_read_jsonl(ledger_path)) == len(rows_after_first)
 
     summary = summarize_capability_ledger(repo, ledger_path=ledger_path)
-    assert summary["counts"]["available"] == 6
-    assert summary["counts"]["enabled"] == 2
+    assert summary["counts"]["available"] == len(expected_available)
+    assert summary["counts"]["enabled"] == len(expected_enabled)
     assert summary["counts"]["available"] > 0
     assert summary["counts"]["enabled"] > 0
 

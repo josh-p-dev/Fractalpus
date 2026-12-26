@@ -1,0 +1,1138 @@
+/// Polyglot Day-0 Structural Cartographer -> <= 4KB C5 Arrival Tablet.
+/// Reuses `scan_directory(...)` from `scanner.blood` (no duplicate source crawler),
+/// uses `std.SecureMap` for all external-key maps (HashDoS-safe), zero `std.Unsafe`,
+/// and enforces strict UTF-8-safe, valid-JSON `<= max_bytes` budgets.
+namespace architect
+
+pub const C5_TABLET_SCHEMA_VERSION: str = "c5.arrival_tablet.v1"
+pub const DEFAULT_MAX_TABLET_BYTES: u64 = 4096u64
+priv const CART_ALL_FILES_TOP_N: u64 = 1000000u64
+priv const CART_MAX_MANIFEST_BYTES: u64 = 131072u64
+priv const CART_MAX_SUBDIRS_INSPECT: u64 = 32u64
+priv const CART_MAX_ENTRYPOINTS: u64 = 10u64
+priv const CART_MAX_SYMBOLS_PER_ENTRY: u64 = 6u64
+priv const CART_MAX_HOT_HUBS: u64 = 10u64
+priv const CART_MAX_CLUSTERS: u64 = 12u64
+
+pub struct EntrypointSummary {
+    pub path: str,
+    pub language: str,
+    pub lines: u64,
+    pub symbols: Vec<str>,
+}
+
+pub struct HotHub {
+    pub path: str,
+    pub language: str,
+    pub lines: u64,
+    pub import_fan_in: u64,
+    pub contention_score: f64,
+    pub is_dispatch_hub: bool,
+}
+
+pub struct ModuleCluster {
+    pub name: str,
+    pub file_count: u64,
+    pub total_lines: u64,
+    pub primary_language: str,
+    pub cross_edges: u64,
+}
+
+pub struct C5ArrivalTablet {
+    pub schema_version: str,
+    pub repo_root: str,
+    pub elapsed_ms: f64,
+    pub files_scanned: u64,
+    pub swarm_parallelism_score: u64,
+    pub parallelism_band: str,
+    pub amdahl_serial_fraction_est: f64,
+    pub stacks: Vec<str>,
+    pub build_commands: Vec<str>,
+    pub test_commands: Vec<str>,
+    pub recommended_verify_cmd: str,
+    pub entrypoints: Vec<EntrypointSummary>,
+    pub hot_hubs: Vec<HotHub>,
+    pub module_clusters: Vec<ModuleCluster>,
+    pub test_roots: Vec<str>,
+    pub safety_landmarks: Vec<str>,
+    pub truncated: bool,
+    pub byte_budget: u64,
+}
+
+priv struct ManifestDiscovery {
+    stacks: Vec<str>,
+    build_commands: Vec<str>,
+    test_commands: Vec<str>,
+    test_roots: Vec<str>,
+    safety_landmarks: Vec<str>,
+}
+
+priv struct EntryCandidate {
+    priority: u64,
+    def_count: u64,
+    lines: u64,
+    summary: EntrypointSummary,
+}
+
+priv struct ClusterAccum {
+    file_count: u64,
+    total_lines: u64,
+    cross_edges: u64,
+    lang_counts: Vec<LangCount>,
+}
+
+// ============================================================================
+// Path safety validation (rejects `..`, NUL bytes, and Win32 ADS `:`)
+// ============================================================================
+
+pub fn validate_safe_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0u64 {
+        return false
+    }
+    // Check for NUL bytes and illegal colons (Win32 Alternate Data Streams).
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == 0u8 {
+            return false
+        }
+        if b == 58u8 {
+            // Only permit a Windows drive prefix like `C:\` or `D:/` at index 1.
+            let is_drive_colon = i == 1u64
+                && is_ascii_alpha(path.byte(0u64))
+                && (n == 2u64 || path.byte(2u64) == 47u8 || path.byte(2u64) == 92u8)
+            if !is_drive_colon {
+                return false
+            }
+        }
+    }
+
+    // Reject any `..` path traversal segment (splitting on `/` or `\`).
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_sep = if i == n {
+            true
+        } else {
+            let b = path.byte(i)
+            b == 47u8 || b == 92u8
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == 46u8
+                && path.byte(seg_start + 1u64) == 46u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// ============================================================================
+// UTF-8 safe string truncation and small helpers
+// ============================================================================
+
+priv fn cart_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let v: view str = s[0u64..cut]
+    v.to_owned()
+}
+
+priv fn cart_read_text_bounded(path: str) -> str needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(path, CART_MAX_MANIFEST_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn cart_cluster_key(rel_posix: str) -> str {
+    match find_byte_from(rel_posix, 47u8, 0u64) {
+        .None => ".",
+        .Some(first_slash) => {
+            let seg0 = slice_str(rel_posix, 0u64, first_slash)
+            if seg0 == "src"
+                || seg0 == "pkg"
+                || seg0 == "packages"
+                || seg0 == "crates"
+                || seg0 == "lib"
+                || seg0 == "apps"
+                || seg0 == "services"
+                || seg0 == "internal"
+                || seg0 == "cmd" {
+                match find_byte_from(rel_posix, 47u8, first_slash + 1u64) {
+                    .Some(second_slash) => slice_str(rel_posix, 0u64, second_slash),
+                    .None => seg0,
+                }
+            } else {
+                seg0
+            }
+        },
+    }
+}
+
+priv fn cart_is_extra_test_dir(name: str) -> bool {
+    let low = ascii_lower(name)
+    is_test_dir(low) || low == "spec" || low == "specs" || low == "e2e" || low == "integration"
+}
+
+priv fn cart_is_lockfile(name: str) -> bool {
+    name == "Cargo.lock"
+        || name == "package-lock.json"
+        || name == "pnpm-lock.yaml"
+        || name == "yarn.lock"
+        || name == "bun.lock"
+        || name == "bun.lockb"
+        || name == "poetry.lock"
+        || name == "uv.lock"
+        || name == "go.sum"
+        || name == "package.lock"
+}
+
+priv fn cart_is_safety_landmark(name: str) -> bool {
+    name == "AGENTS.md"
+        || name == "CLAUDE.md"
+        || name == "SECURITY.md"
+        || name == "CODEOWNERS"
+        || name == ".pre-commit-config.yaml"
+        || name == "blood-lint.json"
+        || name == "rust-toolchain.toml"
+        || name == ".gitlab-ci.yml"
+        || name == "Dockerfile"
+        || name == "docker-compose.yml"
+        || name == ".env.example"
+}
+
+priv fn cart_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn cart_detect_node_pm(root: str) -> str needs { std.sys.Fs } {
+    if cart_path_exists(std.path.join(root, "pnpm-lock.yaml")) {
+        "pnpm"
+    } else if cart_path_exists(std.path.join(root, "yarn.lock")) {
+        "yarn"
+    } else if cart_path_exists(std.path.join(root, "bun.lock"))
+        || cart_path_exists(std.path.join(root, "bun.lockb")) {
+        "bun"
+    } else {
+        "npm"
+    }
+}
+
+priv fn cart_inspect_package_json(
+    full_path: str,
+    pm: str,
+    mut build_cmds: Vec<str>,
+    mut seen_build: std.SecureMap<str, bool>,
+    mut test_cmds: Vec<str>,
+    mut seen_test: std.SecureMap<str, bool>,
+) needs { std.sys.Fs } {
+    let text = cart_read_text_bounded(full_path)
+    if text.is_empty() {
+        return
+    }
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    let scripts = std.json.Value.get_view(parsed, "scripts")
+    match scripts {
+        .Some(s_val) => {
+            if std.json.Value.get_view(s_val, "test") is .Some(_) {
+                let cmd = if pm == "npm" { "npm test" } else { "$pm test" }
+                push_unique_str(mut test_cmds, mut seen_test, cmd)
+            }
+            if std.json.Value.get_view(s_val, "build") is .Some(_) {
+                let cmd = if pm == "npm" { "npm run build" } else { "$pm run build" }
+                push_unique_str(mut build_cmds, mut seen_build, cmd)
+            }
+            if std.json.Value.get_view(s_val, "lint") is .Some(_) {
+                let cmd = if pm == "npm" { "npm run lint" } else { "$pm run lint" }
+                push_unique_str(mut test_cmds, mut seen_test, cmd)
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn cart_inspect_makefile(
+    full_path: str,
+    mut build_cmds: Vec<str>,
+    mut seen_build: std.SecureMap<str, bool>,
+    mut test_cmds: Vec<str>,
+    mut seen_test: std.SecureMap<str, bool>,
+) needs { std.sys.Fs } {
+    let text = cart_read_text_bounded(full_path)
+    if text.is_empty() {
+        return
+    }
+    let lines = split_lines_vec(text)
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line.starts_with("test:") {
+            push_unique_str(mut test_cmds, mut seen_test, "make test")
+        } else if line.starts_with("check:") {
+            push_unique_str(mut test_cmds, mut seen_test, "make check")
+        } else if line.starts_with("build:") {
+            push_unique_str(mut build_cmds, mut seen_build, "make build")
+        }
+    }
+}
+
+priv fn cart_inspect_pyproject(
+    full_path: str,
+    mut build_cmds: Vec<str>,
+    mut seen_build: std.SecureMap<str, bool>,
+    mut test_cmds: Vec<str>,
+    mut seen_test: std.SecureMap<str, bool>,
+) needs { std.sys.Fs } {
+    let text = cart_read_text_bounded(full_path)
+    if text.contains("pytest") {
+        push_unique_str(mut test_cmds, mut seen_test, "pytest")
+    } else {
+        push_unique_str(mut test_cmds, mut seen_test, "python -m pytest")
+    }
+    if text.contains("ruff") {
+        push_unique_str(mut build_cmds, mut seen_build, "ruff check .")
+    }
+}
+
+priv fn cart_handle_manifest_file(
+    root: str,
+    rel_name: str,
+    base_name: str,
+    abs_path: str,
+    mut stacks: Vec<str>,
+    mut seen_stacks: std.SecureMap<str, bool>,
+    mut build_cmds: Vec<str>,
+    mut seen_build: std.SecureMap<str, bool>,
+    mut test_cmds: Vec<str>,
+    mut seen_test: std.SecureMap<str, bool>,
+    mut landmarks: Vec<str>,
+    mut seen_landmarks: std.SecureMap<str, bool>,
+) needs { std.sys.Fs } {
+    if base_name == "pyproject.toml" {
+        push_unique_str(mut stacks, mut seen_stacks, "python")
+        cart_inspect_pyproject(abs_path, mut build_cmds, mut seen_build, mut test_cmds, mut seen_test)
+    } else if base_name == "setup.py" || base_name == "requirements.txt" {
+        push_unique_str(mut stacks, mut seen_stacks, "python")
+        push_unique_str(mut test_cmds, mut seen_test, "pytest")
+    } else if base_name == "Cargo.toml" {
+        push_unique_str(mut stacks, mut seen_stacks, "rust")
+        push_unique_str(mut build_cmds, mut seen_build, "cargo check")
+        push_unique_str(mut test_cmds, mut seen_test, "cargo test")
+    } else if base_name == "package.json" {
+        let has_ts = cart_path_exists(std.path.join(root, "tsconfig.json"))
+        if has_ts {
+            push_unique_str(mut stacks, mut seen_stacks, "typescript")
+        } else {
+            push_unique_str(mut stacks, mut seen_stacks, "node")
+        }
+        let pm = cart_detect_node_pm(root)
+        let before_t = test_cmds.len()
+        cart_inspect_package_json(abs_path, pm, mut build_cmds, mut seen_build, mut test_cmds, mut seen_test)
+        if test_cmds.len() == before_t {
+            let fallback = if pm == "npm" { "npm test" } else { "$pm test" }
+            push_unique_str(mut test_cmds, mut seen_test, fallback)
+        }
+    } else if base_name == "tsconfig.json" {
+        push_unique_str(mut stacks, mut seen_stacks, "typescript")
+    } else if base_name == "go.mod" {
+        push_unique_str(mut stacks, mut seen_stacks, "go")
+        push_unique_str(mut build_cmds, mut seen_build, "go build ./...")
+        push_unique_str(mut test_cmds, mut seen_test, "go test ./...")
+    } else if base_name == "workspace.blood" || base_name == "package.blood" {
+        push_unique_str(mut stacks, mut seen_stacks, "blood")
+        push_unique_str(mut build_cmds, mut seen_build, "blood check")
+        push_unique_str(mut test_cmds, mut seen_test, "blood test")
+    } else if base_name == "CMakeLists.txt" {
+        push_unique_str(mut stacks, mut seen_stacks, "c_cpp")
+        push_unique_str(mut build_cmds, mut seen_build, "cmake -B build && cmake --build build")
+        push_unique_str(mut test_cmds, mut seen_test, "ctest --test-dir build")
+    } else if base_name == "Makefile" {
+        push_unique_str(mut stacks, mut seen_stacks, "make")
+        cart_inspect_makefile(abs_path, mut build_cmds, mut seen_build, mut test_cmds, mut seen_test)
+    } else if base_name == "project.godot" {
+        push_unique_str(mut stacks, mut seen_stacks, "godot")
+        push_unique_str(mut build_cmds, mut seen_build, "godot --headless --quit")
+    }
+
+    if cart_is_lockfile(base_name) || cart_is_safety_landmark(base_name) {
+        push_unique_str(mut landmarks, mut seen_landmarks, rel_name)
+    }
+}
+
+priv fn cart_discover_manifests(root: str) -> ManifestDiscovery needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let stacks: Vec<str> = []
+    let seen_stacks = std.SecureMap.new<str, bool>()?
+    let build_cmds: Vec<str> = []
+    let seen_build = std.SecureMap.new<str, bool>()?
+    let test_cmds: Vec<str> = []
+    let seen_test = std.SecureMap.new<str, bool>()?
+    let test_roots: Vec<str> = []
+    let seen_test_roots = std.SecureMap.new<str, bool>()?
+    let landmarks: Vec<str> = []
+    let seen_landmarks = std.SecureMap.new<str, bool>()?
+
+    let root_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(root)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    root_entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        a.name.cmp(b.name)
+    })
+
+    let child_dirs: Vec<str> = []
+    let root_has_test_file = false
+
+    for i in 0u64..root_entries.len() {
+        let entry: view std.sys.DirEntry = root_entries[i]
+        let name = entry.name.clone()
+        let abs_child = std.path.join(root, name)
+        if entry.kind is .File {
+            cart_handle_manifest_file(
+                root,
+                name,
+                name,
+                abs_child,
+                mut stacks,
+                mut seen_stacks,
+                mut build_cmds,
+                mut seen_build,
+                mut test_cmds,
+                mut seen_test,
+                mut landmarks,
+                mut seen_landmarks,
+            )
+            if is_test_file(name) {
+                root_has_test_file = true
+            }
+        } else if entry.kind is .Dir {
+            if name == ".github" {
+                let wf_dir = std.path.join(abs_child, "workflows")
+                let wf_entries: Vec<std.sys.DirEntry> = try {
+                    std.sys.Fs.list(wf_dir)?
+                } catch {
+                    std.sys.IoError { .. } => [],
+                }
+                wf_entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+                    a.name.cmp(b.name)
+                })
+                let wf_added: u64 = 0u64
+                for wi in 0u64..wf_entries.len() {
+                    if wf_added >= 4u64 { break }
+                    let wn = wf_entries[wi].name.clone()
+                    if wn.ends_with(".yml") || wn.ends_with(".yaml") {
+                        push_unique_str(mut landmarks, mut seen_landmarks, ".github/workflows/$wn")
+                        wf_added = wf_added + 1u64
+                    }
+                }
+            } else if name == ".ops" {
+                if cart_path_exists(std.path.join(abs_child, "fractalpus.json")) {
+                    push_unique_str(mut landmarks, mut seen_landmarks, ".ops/fractalpus.json")
+                }
+                if cart_path_exists(std.path.join(abs_child, "MISSION.json")) {
+                    push_unique_str(mut landmarks, mut seen_landmarks, ".ops/MISSION.json")
+                }
+            } else if !is_skip_dir(name) {
+                if cart_is_extra_test_dir(name) {
+                    push_unique_str(mut test_roots, mut seen_test_roots, name)
+                } else if child_dirs.len() < CART_MAX_SUBDIRS_INSPECT {
+                    child_dirs.push(name)
+                }
+            }
+        }
+    }
+
+    // 1-level shallow inspection of child directories for monorepo manifests & nested test roots.
+    for ci in 0u64..child_dirs.len() {
+        let dir_name = child_dirs[ci].clone()
+        let sub_abs = std.path.join(root, dir_name)
+        let sub_entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(sub_abs)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        sub_entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+            a.name.cmp(b.name)
+        })
+        let sub_has_inline_tests = false
+        for si in 0u64..sub_entries.len() {
+            let se: view std.sys.DirEntry = sub_entries[si]
+            let sname = se.name.clone()
+            let srel = "$dir_name/$sname"
+            let sabs = std.path.join(sub_abs, sname)
+            if se.kind is .File {
+                cart_handle_manifest_file(
+                    sub_abs,
+                    srel,
+                    sname,
+                    sabs,
+                    mut stacks,
+                    mut seen_stacks,
+                    mut build_cmds,
+                    mut seen_build,
+                    mut test_cmds,
+                    mut seen_test,
+                    mut landmarks,
+                    mut seen_landmarks,
+                )
+                if is_test_file(sname) {
+                    sub_has_inline_tests = true
+                }
+            } else if se.kind is .Dir && cart_is_extra_test_dir(sname) {
+                push_unique_str(mut test_roots, mut seen_test_roots, srel)
+            }
+        }
+        if sub_has_inline_tests {
+            push_unique_str(mut test_roots, mut seen_test_roots, dir_name)
+        }
+    }
+
+    if root_has_test_file {
+        push_unique_str(mut test_roots, mut seen_test_roots, ".")
+    }
+
+    ManifestDiscovery {
+        stacks,
+        build_commands: build_cmds,
+        test_commands: test_cmds,
+        test_roots,
+        safety_landmarks: landmarks,
+    }
+}
+
+// ============================================================================
+// Entrypoints, Hot Hubs, and Module Clusters (from ScanReport)
+// ============================================================================
+
+priv fn cart_entrypoint_priority(rec: FileScanRecord) -> u64 {
+    let base = ascii_lower(posix_basename(rec.path))
+    if base == "main.blood"
+        || base == "main.rs"
+        || base == "main.py"
+        || base == "main.go"
+        || base == "main.ts"
+        || base == "main.js"
+        || base == "__main__.py"
+        || base == "cli.py"
+        || base == "cli.ts"
+        || base == "cli.rs"
+        || base == "server.go"
+        || base == "server.ts"
+        || base == "server.py"
+        || base == "app.py"
+        || base == "app.ts" {
+        return 3u64
+    }
+    if base == "lib.rs"
+        || base == "mod.rs"
+        || base == "index.ts"
+        || base == "index.js"
+        || base == "__init__.py"
+        || rec.path.starts_with("cmd/")
+        || rec.path.starts_with("bin/") {
+        return 2u64
+    }
+    for i in 0u64..rec.symbols.len() {
+        let sn = rec.symbols[i].name
+        if sn == "main" || sn == "run_cli" || sn == "serve" {
+            return 2u64
+        }
+    }
+    0u64
+}
+
+priv fn cart_build_entrypoints(records: Vec<FileScanRecord>) -> Vec<EntrypointSummary> {
+    let candidates: Vec<EntryCandidate> = []
+    for i in 0u64..records.len() {
+        let rec: view FileScanRecord = records[i]
+        let prio = cart_entrypoint_priority(rec.clone())
+        if prio == 0u64 {
+            continue
+        }
+        let syms: Vec<str> = []
+        let lim = if rec.symbols.len() < CART_MAX_SYMBOLS_PER_ENTRY {
+            rec.symbols.len()
+        } else {
+            CART_MAX_SYMBOLS_PER_ENTRY
+        }
+        for si in 0u64..lim {
+            syms.push("${rec.symbols[si].kind} ${rec.symbols[si].name}")
+        }
+        candidates.push(EntryCandidate {
+            priority: prio,
+            def_count: rec.definition_count,
+            lines: rec.lines,
+            summary: EntrypointSummary {
+                path: rec.path.clone(),
+                language: rec.language.clone(),
+                lines: rec.lines,
+                symbols: syms,
+            },
+        })
+    }
+
+    // Fallback: if no classic entrypoint filename matched, surface top files by definitions/LOC.
+    if candidates.is_empty() {
+        let lim = if records.len() < 5u64 { records.len() } else { 5u64 }
+        for i in 0u64..lim {
+            let rec: view FileScanRecord = records[i]
+            let syms: Vec<str> = []
+            let slim = if rec.symbols.len() < CART_MAX_SYMBOLS_PER_ENTRY {
+                rec.symbols.len()
+            } else {
+                CART_MAX_SYMBOLS_PER_ENTRY
+            }
+            for si in 0u64..slim {
+                syms.push("${rec.symbols[si].kind} ${rec.symbols[si].name}")
+            }
+            candidates.push(EntryCandidate {
+                priority: 1u64,
+                def_count: rec.definition_count,
+                lines: rec.lines,
+                summary: EntrypointSummary {
+                    path: rec.path.clone(),
+                    language: rec.language.clone(),
+                    lines: rec.lines,
+                    symbols: syms,
+                },
+            })
+        }
+    }
+
+    candidates.sort_by(|a: EntryCandidate, b: EntryCandidate| -> std.Ordering {
+        if a.priority > b.priority {
+            .Less
+        } else if a.priority < b.priority {
+            .Greater
+        } else if a.def_count > b.def_count {
+            .Less
+        } else if a.def_count < b.def_count {
+            .Greater
+        } else {
+            a.summary.path.cmp(b.summary.path)
+        }
+    })
+
+    let out: Vec<EntrypointSummary> = []
+    let out_lim = if candidates.len() < CART_MAX_ENTRYPOINTS {
+        candidates.len()
+    } else {
+        CART_MAX_ENTRYPOINTS
+    }
+    for i in 0u64..out_lim {
+        out.push(candidates[i].summary.clone())
+    }
+    out
+}
+
+priv fn cart_build_hot_hubs(records: Vec<FileScanRecord>) -> Vec<HotHub> {
+    let out: Vec<HotHub> = []
+    let lim = if records.len() < CART_MAX_HOT_HUBS {
+        records.len()
+    } else {
+        CART_MAX_HOT_HUBS
+    }
+    for i in 0u64..lim {
+        let rec: view FileScanRecord = records[i]
+        out.push(HotHub {
+            path: rec.path.clone(),
+            language: rec.language.clone(),
+            lines: rec.lines,
+            import_fan_in: rec.import_fan_in,
+            contention_score: rec.contention_score,
+            is_dispatch_hub: rec.is_dispatch_hub,
+        })
+    }
+    out
+}
+
+priv fn cart_inc_lang(mut langs: Vec<LangCount>, lang: str) {
+    for i in 0u64..langs.len() {
+        if langs[i].language == lang {
+            langs[i].count = langs[i].count + 1u64
+            return
+        }
+    }
+    langs.push(LangCount { language: lang.clone(), count: 1u64 })
+}
+
+priv fn cart_primary_lang(langs: Vec<LangCount>) -> str {
+    let best_lang: str = ""
+    let best_count: u64 = 0u64
+    for i in 0u64..langs.len() {
+        if langs[i].count > best_count
+            || (langs[i].count == best_count && !best_lang.is_empty() && langs[i].language < best_lang) {
+            best_count = langs[i].count
+            best_lang = langs[i].language.clone()
+        }
+    }
+    best_lang
+}
+
+priv fn cart_build_clusters(records: Vec<FileScanRecord>) -> Vec<ModuleCluster> needs { std.sys.Random } fails { std.sys.IoError } {
+    let accums = std.SecureMap.new<str, ClusterAccum>()?
+    for i in 0u64..records.len() {
+        let rec: view FileScanRecord = records[i]
+        let key = cart_cluster_key(rec.path)
+        let cross: u64 = 0u64
+        for ei in 0u64..rec.coupling_edges.len() {
+            let target_key = cart_cluster_key(rec.coupling_edges[ei])
+            if target_key != key {
+                cross = cross + 1u64
+            }
+        }
+        let cur = match accums.get_cloned_str(key) {
+            .Some(existing) => existing,
+            .None => ClusterAccum {
+                file_count: 0u64,
+                total_lines: 0u64,
+                cross_edges: 0u64,
+                lang_counts: [],
+            },
+        }
+        cur.file_count = cur.file_count + 1u64
+        cur.total_lines = cur.total_lines + rec.lines
+        cur.cross_edges = cur.cross_edges + cross
+        cart_inc_lang(mut cur.lang_counts, rec.language)
+        accums.insert(key, cur)
+    }
+
+    let keys = accums.keys()
+    let clusters: Vec<ModuleCluster> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i].clone()
+        match accums.get_cloned_str(k) {
+            .Some(acc) => {
+                clusters.push(ModuleCluster {
+                    name: k,
+                    file_count: acc.file_count,
+                    total_lines: acc.total_lines,
+                    primary_language: cart_primary_lang(acc.lang_counts),
+                    cross_edges: acc.cross_edges,
+                })
+            },
+            .None => (),
+        }
+    }
+
+    clusters.sort_by(|a: ModuleCluster, b: ModuleCluster| -> std.Ordering {
+        if a.file_count > b.file_count {
+            .Less
+        } else if a.file_count < b.file_count {
+            .Greater
+        } else if a.total_lines > b.total_lines {
+            .Less
+        } else if a.total_lines < b.total_lines {
+            .Greater
+        } else {
+            a.name.cmp(b.name)
+        }
+    })
+
+    if clusters.len() > CART_MAX_CLUSTERS {
+        clusters.truncate(CART_MAX_CLUSTERS)
+    }
+    clusters
+}
+
+// ============================================================================
+// Public Cartographer Entrypoint
+// ============================================================================
+
+pub fn cartograph_directory(
+    root: str,
+    max_bytes: u64,
+) -> C5ArrivalTablet needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let report = scan_directory(root, CART_ALL_FILES_TOP_N, true)?
+    let disc = cart_discover_manifests(root)?
+
+    let seen_stacks = std.SecureMap.new<str, bool>()?
+    let stacks: Vec<str> = []
+    for i in 0u64..disc.stacks.len() {
+        push_unique_str(mut stacks, mut seen_stacks, disc.stacks[i])
+    }
+    for i in 0u64..report.languages.len() {
+        push_unique_str(mut stacks, mut seen_stacks, report.languages[i].language)
+    }
+
+    let recommended = if !disc.test_commands.is_empty() {
+        disc.test_commands[0u64].clone()
+    } else if !disc.build_commands.is_empty() {
+        disc.build_commands[0u64].clone()
+    } else {
+        "fractalpus-architect scan ."
+    }
+
+    let entrypoints = cart_build_entrypoints(report.top_locks)
+    let hot_hubs = cart_build_hot_hubs(report.top_locks)
+    let module_clusters = cart_build_clusters(report.top_locks)?
+
+    C5ArrivalTablet {
+        schema_version: C5_TABLET_SCHEMA_VERSION,
+        repo_root: root.clone(),
+        elapsed_ms: report.elapsed_ms,
+        files_scanned: report.files_scanned,
+        swarm_parallelism_score: report.swarm_parallelism_score,
+        parallelism_band: report.parallelism_band,
+        amdahl_serial_fraction_est: report.amdahl_serial_fraction_est,
+        stacks,
+        build_commands: disc.build_commands,
+        test_commands: disc.test_commands,
+        recommended_verify_cmd: recommended,
+        entrypoints,
+        hot_hubs,
+        module_clusters,
+        test_roots: disc.test_roots,
+        safety_landmarks: disc.safety_landmarks,
+        truncated: false,
+        byte_budget: max_bytes,
+    }
+}
+
+// ============================================================================
+// Deterministic Priority-Ordered Truncation & Encoding (JSON + Markdown)
+// ============================================================================
+
+priv fn cart_push_str_array(mut out: std.bytes.Bytes, key: str, items: Vec<str>) {
+    out.push_byte(44u8)
+    std.json.push_str(mut out, key)
+    out.push_str(":[")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn cart_encode_tablet_json(t: C5ArrivalTablet) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(123u8)
+    push_json_key_str(mut out, true, "schema_version", t.schema_version)
+    push_json_key_str(mut out, false, "repo_root", t.repo_root)
+    push_json_key_f64(mut out, false, "elapsed_ms", t.elapsed_ms)
+    push_json_key_u64(mut out, false, "files_scanned", t.files_scanned)
+    push_json_key_u64(mut out, false, "swarm_parallelism_score", t.swarm_parallelism_score)
+    push_json_key_str(mut out, false, "parallelism_band", t.parallelism_band)
+    push_json_key_f64(mut out, false, "amdahl_serial_fraction_est", t.amdahl_serial_fraction_est)
+    cart_push_str_array(mut out, "stacks", t.stacks)
+    cart_push_str_array(mut out, "build_commands", t.build_commands)
+    cart_push_str_array(mut out, "test_commands", t.test_commands)
+    push_json_key_str(mut out, false, "recommended_verify_cmd", t.recommended_verify_cmd)
+
+    out.push_str(",\"entrypoints\":[")
+    for i in 0u64..t.entrypoints.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let ep: view EntrypointSummary = t.entrypoints[i]
+        out.push_byte(123u8)
+        push_json_key_str(mut out, true, "path", ep.path)
+        push_json_key_str(mut out, false, "language", ep.language)
+        push_json_key_u64(mut out, false, "lines", ep.lines)
+        cart_push_str_array(mut out, "symbols", ep.symbols)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+
+    out.push_str(",\"hot_hubs\":[")
+    for i in 0u64..t.hot_hubs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let hub: view HotHub = t.hot_hubs[i]
+        out.push_byte(123u8)
+        push_json_key_str(mut out, true, "path", hub.path)
+        push_json_key_str(mut out, false, "language", hub.language)
+        push_json_key_u64(mut out, false, "lines", hub.lines)
+        push_json_key_u64(mut out, false, "import_fan_in", hub.import_fan_in)
+        push_json_key_f64(mut out, false, "contention_score", hub.contention_score)
+        push_json_key_bool(mut out, false, "is_dispatch_hub", hub.is_dispatch_hub)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+
+    out.push_str(",\"module_clusters\":[")
+    for i in 0u64..t.module_clusters.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let cl: view ModuleCluster = t.module_clusters[i]
+        out.push_byte(123u8)
+        push_json_key_str(mut out, true, "name", cl.name)
+        push_json_key_u64(mut out, false, "file_count", cl.file_count)
+        push_json_key_u64(mut out, false, "total_lines", cl.total_lines)
+        push_json_key_str(mut out, false, "primary_language", cl.primary_language)
+        push_json_key_u64(mut out, false, "cross_edges", cl.cross_edges)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+
+    cart_push_str_array(mut out, "test_roots", t.test_roots)
+    cart_push_str_array(mut out, "safety_landmarks", t.safety_landmarks)
+    push_json_key_bool(mut out, false, "truncated", t.truncated)
+    push_json_key_u64(mut out, false, "byte_budget", t.byte_budget)
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+priv fn cart_trim_step(mut t: C5ArrivalTablet, step: u64) -> bool {
+    // Deterministic priority-ordered trimming: lowest-priority metadata trimmed first.
+    if step == 0u64 {
+        for ep in mut t.entrypoints {
+            if ep.symbols.len() > 3u64 {
+                ep.symbols.truncate(3u64)
+            }
+        }
+        return true
+    }
+    if step == 1u64 {
+        for ep in mut t.entrypoints {
+            if ep.symbols.len() > 1u64 {
+                ep.symbols.truncate(1u64)
+            }
+        }
+        return true
+    }
+    if step == 2u64 {
+        if t.safety_landmarks.len() > 4u64 { t.safety_landmarks.truncate(4u64) }
+        return true
+    }
+    if step == 3u64 {
+        if t.module_clusters.len() > 6u64 { t.module_clusters.truncate(6u64) }
+        return true
+    }
+    if step == 4u64 {
+        for ep in mut t.entrypoints {
+            ep.symbols.truncate(0u64)
+        }
+        return true
+    }
+    if step == 5u64 {
+        if t.entrypoints.len() > 5u64 { t.entrypoints.truncate(5u64) }
+        return true
+    }
+    if step == 6u64 {
+        if t.hot_hubs.len() > 5u64 { t.hot_hubs.truncate(5u64) }
+        return true
+    }
+    if step == 7u64 {
+        t.safety_landmarks.truncate(0u64)
+        return true
+    }
+    if step == 8u64 {
+        if t.module_clusters.len() > 3u64 { t.module_clusters.truncate(3u64) }
+        return true
+    }
+    if step == 9u64 {
+        if t.entrypoints.len() > 2u64 { t.entrypoints.truncate(2u64) }
+        if t.hot_hubs.len() > 3u64 { t.hot_hubs.truncate(3u64) }
+        return true
+    }
+    if step == 10u64 {
+        t.module_clusters.truncate(0u64)
+        return true
+    }
+    if step == 11u64 {
+        t.entrypoints.truncate(0u64)
+        if t.hot_hubs.len() > 1u64 { t.hot_hubs.truncate(1u64) }
+        return true
+    }
+    if step == 12u64 {
+        t.hot_hubs.truncate(0u64)
+        if t.test_roots.len() > 2u64 { t.test_roots.truncate(2u64) }
+        if t.build_commands.len() > 1u64 { t.build_commands.truncate(1u64) }
+        if t.test_commands.len() > 1u64 { t.test_commands.truncate(1u64) }
+        return true
+    }
+    if step == 13u64 {
+        t.test_roots.truncate(0u64)
+        t.build_commands.truncate(0u64)
+        t.test_commands.truncate(0u64)
+        if t.stacks.len() > 2u64 { t.stacks.truncate(2u64) }
+        return true
+    }
+    if step == 14u64 {
+        t.stacks.truncate(0u64)
+        t.repo_root = cart_truncate_utf8(t.repo_root, 64u64)
+        t.recommended_verify_cmd = cart_truncate_utf8(t.recommended_verify_cmd, 48u64)
+        return true
+    }
+    if step == 15u64 {
+        t.repo_root = cart_truncate_utf8(t.repo_root, 16u64)
+        t.recommended_verify_cmd = ""
+        return true
+    }
+    false
+}
+
+pub fn render_tablet_json(tablet: C5ArrivalTablet, max_bytes: u64) -> str {
+    let t = tablet.clone()
+    t.byte_budget = max_bytes
+    let encoded = cart_encode_tablet_json(t)
+    if encoded.len() <= max_bytes {
+        return encoded
+    }
+
+    t.truncated = true
+    let step: u64 = 0u64
+    while cart_trim_step(mut t, step) {
+        let candidate = cart_encode_tablet_json(t)
+        if candidate.len() <= max_bytes {
+            return candidate
+        }
+        step = step + 1u64
+    }
+
+    let minimal = "{\"schema_version\":\"c5.arrival_tablet.v1\",\"truncated\":true}"
+    if minimal.len() <= max_bytes {
+        return minimal
+    }
+    let tiny = "{\"truncated\":true}"
+    if tiny.len() <= max_bytes {
+        return tiny
+    }
+    if max_bytes >= 2u64 {
+        "{}"
+    } else {
+        ""
+    }
+}
+
+priv fn cart_join_comma(items: Vec<str>) -> str {
+    if items.is_empty() {
+        return "none"
+    }
+    std.text.join(items, ", ")
+}
+
+priv fn cart_encode_tablet_md(t: C5ArrivalTablet) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("# C5 Arrival Tablet: ")
+    out.push_str(t.repo_root)
+    out.push_str("\n- Summary: files=")
+    out.push_u64(t.files_scanned)
+    out.push_str(" | parallelism=")
+    out.push_u64(t.swarm_parallelism_score)
+    out.push_str("/100 (")
+    out.push_str(t.parallelism_band)
+    out.push_str(") | serial=")
+    out.push_str(std.json.encode(t.amdahl_serial_fraction_est))
+    out.push_str(" | stacks=")
+    out.push_str(cart_join_comma(t.stacks))
+    out.push_str("\n- Verify: `")
+    out.push_str(t.recommended_verify_cmd)
+    out.push_byte(96u8)
+    if !t.build_commands.is_empty() {
+        out.push_str(" | build: ")
+        out.push_str(cart_join_comma(t.build_commands))
+    }
+    if !t.test_commands.is_empty() {
+        out.push_str(" | test: ")
+        out.push_str(cart_join_comma(t.test_commands))
+    }
+
+    if !t.entrypoints.is_empty() {
+        out.push_str("\n## Entrypoints")
+        for i in 0u64..t.entrypoints.len() {
+            let ep: view EntrypointSummary = t.entrypoints[i]
+            out.push_str("\n- `")
+            out.push_str(ep.path)
+            out.push_str("` (")
+            out.push_str(ep.language)
+            out.push_str(", ")
+            out.push_u64(ep.lines)
+            out.push_str("L)")
+            if !ep.symbols.is_empty() {
+                out.push_str(": ")
+                out.push_str(std.text.join(ep.symbols, ", "))
+            }
+        }
+    }
+
+    if !t.hot_hubs.is_empty() {
+        out.push_str("\n## Hot Hubs")
+        for i in 0u64..t.hot_hubs.len() {
+            let hub: view HotHub = t.hot_hubs[i]
+            out.push_str("\n- `")
+            out.push_str(hub.path)
+            out.push_str("` (fan_in=")
+            out.push_u64(hub.import_fan_in)
+            out.push_str(", score=")
+            out.push_str(std.json.encode(hub.contention_score))
+            if hub.is_dispatch_hub {
+                out.push_str(", dispatch_hub")
+            }
+            out.push_byte(41u8)
+        }
+    }
+
+    if !t.module_clusters.is_empty() {
+        out.push_str("\n## Module Clusters")
+        for i in 0u64..t.module_clusters.len() {
+            let cl: view ModuleCluster = t.module_clusters[i]
+            out.push_str("\n- `")
+            out.push_str(cl.name)
+            out.push_str("`: ")
+            out.push_u64(cl.file_count)
+            out.push_str(" files, ")
+            out.push_u64(cl.total_lines)
+            out.push_str("L (")
+            out.push_str(cl.primary_language)
+            out.push_str(", xedges=")
+            out.push_u64(cl.cross_edges)
+            out.push_byte(41u8)
+        }
+    }
+
+    if !t.test_roots.is_empty() {
+        out.push_str("\n## Tests\n- ")
+        out.push_str(cart_join_comma(t.test_roots))
+    }
+
+    if !t.safety_landmarks.is_empty() {
+        out.push_str("\n## Landmarks\n- ")
+        out.push_str(cart_join_comma(t.safety_landmarks))
+    }
+
+    if t.truncated {
+        out.push_str("\n_[truncated to budget]_")
+    }
+
+    out.to_str() ?? ""
+}
+
+pub fn render_tablet_markdown(tablet: C5ArrivalTablet, max_bytes: u64) -> str {
+    let t = tablet.clone()
+    t.byte_budget = max_bytes
+    let rendered = cart_encode_tablet_md(t)
+    if rendered.len() <= max_bytes {
+        return rendered
+    }
+
+    t.truncated = true
+    let step: u64 = 0u64
+    while cart_trim_step(mut t, step) {
+        let candidate = cart_encode_tablet_md(t)
+        if candidate.len() <= max_bytes {
+            return candidate
+        }
+        step = step + 1u64
+    }
+
+    let final_md = cart_encode_tablet_md(t)
+    if final_md.len() <= max_bytes {
+        return final_md
+    }
+    let suffix = "\n...[truncated]"
+    if max_bytes <= suffix.len() {
+        return cart_truncate_utf8(final_md, max_bytes)
+    }
+    let prefix = cart_truncate_utf8(final_md, max_bytes - suffix.len())
+    "$prefix$suffix"
+}

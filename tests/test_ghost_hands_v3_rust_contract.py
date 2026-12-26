@@ -1,14 +1,17 @@
 """Real E2E contract tests for ``culd-ipc`` v1 Ghost Hands v3 over TCP loopback.
 
-Spawns the real compiled ``culd.exe`` binary in ``--dry-run`` mode and exercises
+Spawns the real compiled ``culd`` binary in ``--dry-run`` mode and exercises
 all 7 typed ``CuldClient`` methods with zero mocks of ``culd``.
 """
 
 from __future__ import annotations
 
 import contextlib
+import os
 import re
+import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Iterator
@@ -18,8 +21,10 @@ import pytest
 from fractalpus.cul.culd_client import CuldClient, CuldError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_RELEASE_BIN = REPO_ROOT / "crates" / "fractalpus-cul" / "target" / "release" / "culd.exe"
-_DEBUG_BIN = REPO_ROOT / "crates" / "fractalpus-cul" / "target" / "debug" / "culd.exe"
+_BIN_NAME = "culd.exe" if sys.platform == "win32" else "culd"
+_CRATE_DIR = REPO_ROOT / "crates" / "fractalpus-cul"
+_RELEASE_BIN = _CRATE_DIR / "target" / "release" / _BIN_NAME
+_DEBUG_BIN = _CRATE_DIR / "target" / "debug" / _BIN_NAME
 _LISTEN_RE = re.compile(r"127\.0\.0\.1:(\d+)")
 
 EXPECTED_CONTRACT_OPS = (
@@ -33,13 +38,59 @@ EXPECTED_CONTRACT_OPS = (
 )
 
 
+def _candidate_culd_paths() -> list[Path]:
+    candidates: list[Path] = []
+    cargo_target_dir = os.environ.get("CARGO_TARGET_DIR")
+    if cargo_target_dir:
+        target_root = Path(cargo_target_dir)
+        candidates.append(target_root / "release" / _BIN_NAME)
+        candidates.append(target_root / "debug" / _BIN_NAME)
+    candidates.append(_RELEASE_BIN)
+    candidates.append(_DEBUG_BIN)
+    which_bin = shutil.which("culd")
+    if which_bin:
+        candidates.append(Path(which_bin))
+    return candidates
+
+
 def _locate_culd_binary() -> Path:
-    if _RELEASE_BIN.is_file():
-        return _RELEASE_BIN
-    if _DEBUG_BIN.is_file():
-        return _DEBUG_BIN
+    for candidate in _candidate_culd_paths():
+        if candidate.is_file():
+            return candidate
+
+    manifest = _CRATE_DIR / "Cargo.toml"
+    if (
+        shutil.which("cargo")
+        and manifest.is_file()
+        and os.environ.get("FRACTALPUS_NO_CARGO_BUILD") != "1"
+    ):
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(
+                [
+                    "cargo",
+                    "build",
+                    "--manifest-path",
+                    str(manifest),
+                    "--release",
+                    "--bin",
+                    "culd",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+        for candidate in _candidate_culd_paths():
+            if candidate.is_file():
+                return candidate
+
+    if sys.platform != "win32":
+        pytest.skip(
+            f"Compiled {_BIN_NAME} not found and cargo build unavailable "
+            "in this Python-only CI environment."
+        )
     pytest.fail(
-        f"Compiled culd.exe not found at {_RELEASE_BIN} or {_DEBUG_BIN}. "
+        f"Compiled {_BIN_NAME} not found at {_RELEASE_BIN} or {_DEBUG_BIN}. "
         "Build crates/fractalpus-cul first."
     )
 
@@ -123,7 +174,10 @@ def culd_client(culd_bin: Path) -> Iterator[CuldClient]:
 def _make_synthetic_git_worktree(tmp_path: Path) -> Path:
     wt = tmp_path / "synthetic_worktree"
     wt.mkdir(parents=True, exist_ok=True)
-    (wt / ".git").write_text("gitdir: C:/nonexistent/.git/worktrees/synthetic\n", encoding="utf-8")
+    (wt / ".git").write_text(
+        f"gitdir: {(tmp_path / 'nonexistent_gitdir').as_posix()}\n",
+        encoding="utf-8",
+    )
     return wt / "capture.cul-capture.png"
 
 

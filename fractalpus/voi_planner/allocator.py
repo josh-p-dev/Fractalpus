@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any, Callable, Sequence
 
 from fractalpus.budget.ledger import (
@@ -38,6 +39,8 @@ _SKIP_DIRS: frozenset[str] = frozenset(
         ".ops",
         "dist",
         "build",
+        ".godot",
+        ".blood",
     }
 )
 
@@ -55,8 +58,103 @@ _TEXT_EXTENSIONS: frozenset[str] = frozenset(
         ".jsx",
         ".rs",
         ".go",
+        ".gd",
+        ".tscn",
+        ".tres",
+        ".godot",
+        ".blood",
     }
 )
+
+_POLYGLOT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".rs",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".go",
+        ".gd",
+        ".tscn",
+        ".tres",
+        ".godot",
+        ".blood",
+    }
+)
+
+_EPIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "into",
+        "over",
+        "under",
+        "all",
+        "not",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+        "had",
+        "can",
+        "will",
+        "should",
+        "must",
+        "add",
+        "use",
+        "fix",
+        "update",
+    }
+)
+
+_POLYGLOT_FUNC_RE = re.compile(r"\b(?:func|fn|function|def)\s+[A-Za-z_]\w*")
+_POLYGLOT_ARROW_RE = re.compile(r"=>")
+_POLYGLOT_DECL_TYPE_RE = re.compile(
+    r"\b(?:class_name|class|struct|enum|trait|impl|interface|type|service|effect|handler|signal)\b"
+)
+_POLYGLOT_SECTION_RE = re.compile(r"^\s*\[(?:node|sub_resource)\b")
+_POLYGLOT_BRANCH_RE = re.compile(
+    r"\b(?:elif|else\s+if|if|match|switch|for|while|loop|try|catch|perform|handle|with)\b"
+)
+_POLYGLOT_BOOL_OP_RE = re.compile(r"&&|\|\|")
+
+_GODOT_LOAD_RE = re.compile(r"""\b(?:preload|load)\s*\(\s*["'](res://[^"']+)["']""")
+_GODOT_EXTENDS_PATH_RE = re.compile(r"""^\s*extends\s+["'](res://[^"']+)["']""")
+_GODOT_EXTENDS_NAME_RE = re.compile(r"""^\s*extends\s+([A-Za-z_][A-Za-z0-9_.]*)""")
+_GODOT_EXT_RESOURCE_RE = re.compile(
+    r"""^\s*\[ext_resource\b[^\]]*\bpath\s*=\s*["'](res://[^"']+)["']"""
+)
+_GODOT_CLASS_NAME_RE = re.compile(r"""^\s*class_name\s+([A-Za-z_][A-Za-z0-9_]*)""")
+
+_BLOOD_RUST_IMPORT_RE = re.compile(
+    r"""^\s*(?:pub(?:\([^)]*\))?\s+)?(?:use|mod|import)\s+([^;{\n]+)"""
+)
+_BLOOD_EFFECT_CLAUSE_RE = re.compile(
+    r"""\b(?:needs|fails)\s+([A-Za-z_][A-Za-z0-9_.,:\s]*)"""
+)
+_BLOOD_DECL_RE = re.compile(
+    r"""^\s*(?:pub\s+)?(?:module|effect|service)\s+([A-Za-z_][A-Za-z0-9_.:]*)"""
+)
+_BLOOD_RUST_SKIP_TOKENS: frozenset[str] = frozenset(
+    {"as", "pub", "self", "super", "crate", "use", "mod", "import", "mut", "dyn"}
+)
+
+_TS_JS_IMPORT_RE = re.compile(
+    r"""\b(?:import|export)\s+(?:[^'"\n]*?\s+from\s+)?["']([^"']+)["']"""
+)
+_TS_JS_REQUIRE_RE = re.compile(r"""\brequire\s*\(\s*["']([^"']+)["']\s*\)""")
+
+_GO_IMPORT_SINGLE_RE = re.compile(
+    r"""^\s*import\s+(?:[A-Za-z_]\w*\s+)?["']([^"']+)["']"""
+)
+_GO_IMPORT_GROUP_RE = re.compile(r"""\bimport\s*\((.*?)\)""", re.DOTALL)
+_GO_QUOTED_PATH_RE = re.compile(r"""["']([^"']+)["']""")
 
 _BRANCH_NODES = (
     ast.If,
@@ -410,13 +508,207 @@ def _analyze_python_source(source: str) -> tuple[int, set[str], float]:
     return complexity, imports, undoc_ratio
 
 
+def _add_path_refs(imports: set[str], raw_path: str) -> None:
+    """Normalize a resource/module path and add relative, no-ext, and stem refs."""
+    cleaned = raw_path.strip().replace("\\", "/")
+    if cleaned.startswith("res://"):
+        cleaned = cleaned[len("res://") :]
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    while cleaned.startswith("../"):
+        cleaned = cleaned[3:]
+    cleaned = cleaned.strip("/")
+    if not cleaned:
+        return
+    imports.add(cleaned)
+    no_ext = Path(cleaned).with_suffix("").as_posix()
+    if no_ext and no_ext != ".":
+        imports.add(no_ext)
+    stem = Path(cleaned).stem
+    if stem:
+        imports.add(stem)
+
+
+def _is_comment_line(stripped: str) -> bool:
+    return (
+        stripped.startswith("#")
+        or stripped.startswith("//")
+        or stripped.startswith("/*")
+        or stripped.startswith("*")
+        or stripped.startswith("///")
+        or stripped.startswith("##")
+    )
+
+
+def _analyze_polyglot_source(suffix: str, source: str) -> tuple[int, set[str], float]:
+    """Return (estimated_complexity, cross_file_refs, undocumented_ratio)."""
+    ext = suffix.lower()
+    complexity = 0
+    imports: set[str] = set()
+    defs_total = 0
+    defs_undoc = 0
+
+    lines = source.splitlines()
+    prev_was_comment = False
+
+    if ext == ".go":
+        for group_match in _GO_IMPORT_GROUP_RE.finditer(source):
+            for path_match in _GO_QUOTED_PATH_RE.finditer(group_match.group(1)):
+                pkg = path_match.group(1).strip()
+                if pkg:
+                    imports.add(pkg)
+                    last_seg = pkg.rstrip("/").split("/")[-1]
+                    if last_seg:
+                        imports.add(last_seg)
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            prev_was_comment = False
+            continue
+        if _is_comment_line(stripped):
+            prev_was_comment = True
+            continue
+
+        # Declarations and complexity
+        func_hits = len(_POLYGLOT_FUNC_RE.findall(stripped))
+        arrow_hits = len(_POLYGLOT_ARROW_RE.findall(stripped))
+        decl_type_hits = len(_POLYGLOT_DECL_TYPE_RE.findall(stripped))
+        section_hits = 1 if _POLYGLOT_SECTION_RE.match(stripped) else 0
+        branch_hits = len(_POLYGLOT_BRANCH_RE.findall(stripped))
+        bool_hits = len(_POLYGLOT_BOOL_OP_RE.findall(stripped))
+
+        complexity += (
+            func_hits
+            + arrow_hits
+            + decl_type_hits
+            + section_hits
+            + branch_hits
+            + bool_hits
+        )
+
+        # Count declarations for documentation ratio
+        if func_hits > 0 or decl_type_hits > 0:
+            # Skip bare `type` references when not at statement start if needed
+            is_decl = func_hits > 0 or bool(
+                re.match(
+                    r"^(?:pub(?:\([^)]*\))?\s+|export\s+|default\s+|abstract\s+|async\s+)*"
+                    r"(?:class_name|class|struct|enum|trait|impl|interface|type|service|effect|handler|signal)\b",
+                    stripped,
+                )
+            )
+            if is_decl:
+                defs_total += 1
+                if not prev_was_comment:
+                    defs_undoc += 1
+
+        # Language-specific cross-file reference extraction
+        if ext in {".gd", ".tscn", ".tres", ".godot"}:
+            for m in _GODOT_LOAD_RE.finditer(stripped):
+                _add_path_refs(imports, m.group(1))
+            m_ext_res = _GODOT_EXT_RESOURCE_RE.match(stripped)
+            if m_ext_res:
+                _add_path_refs(imports, m_ext_res.group(1))
+            m_ext_path = _GODOT_EXTENDS_PATH_RE.match(stripped)
+            if m_ext_path:
+                _add_path_refs(imports, m_ext_path.group(1))
+            else:
+                m_ext_name = _GODOT_EXTENDS_NAME_RE.match(stripped)
+                if m_ext_name:
+                    ref_name = m_ext_name.group(1).strip()
+                    if ref_name:
+                        imports.add(ref_name)
+                        imports.add(ref_name.split(".")[-1])
+
+        elif ext in {".blood", ".rs"}:
+            m_imp = _BLOOD_RUST_IMPORT_RE.match(stripped)
+            if m_imp:
+                expr = m_imp.group(1).strip()
+                # Also strip inline comment
+                expr = expr.split("//", 1)[0].split("#", 1)[0].strip()
+                for part in re.split(r"[\s,]+", expr):
+                    cleaned = part.strip("(){}*")
+                    if not cleaned or cleaned in _BLOOD_RUST_SKIP_TOKENS:
+                        continue
+                    imports.add(cleaned)
+                    for seg in re.split(r"::|/|\.", cleaned):
+                        if seg and seg not in _BLOOD_RUST_SKIP_TOKENS:
+                            imports.add(seg)
+            for m_eff in _BLOOD_EFFECT_CLAUSE_RE.finditer(stripped):
+                clause = m_eff.group(1).split("{", 1)[0].split(";", 1)[0]
+                for seg in re.split(r"[\s,:]+", clause):
+                    if seg and seg not in _BLOOD_RUST_SKIP_TOKENS:
+                        imports.add(seg)
+
+        elif ext in {".ts", ".tsx", ".js", ".jsx"}:
+            for m_ts in _TS_JS_IMPORT_RE.finditer(stripped):
+                _add_path_refs(imports, m_ts.group(1))
+            for m_req in _TS_JS_REQUIRE_RE.finditer(stripped):
+                _add_path_refs(imports, m_req.group(1))
+
+        elif ext == ".go":
+            m_go = _GO_IMPORT_SINGLE_RE.match(stripped)
+            if m_go:
+                pkg = m_go.group(1).strip()
+                if pkg:
+                    imports.add(pkg)
+                    last_seg = pkg.rstrip("/").split("/")[-1]
+                    if last_seg:
+                        imports.add(last_seg)
+
+        prev_was_comment = False
+
+    undoc_ratio = (defs_undoc / defs_total) if defs_total > 0 else 0.0
+    return complexity, imports, undoc_ratio
+
+
+def _extract_declared_symbols(suffix: str, source: str) -> set[str]:
+    """Extract GDScript class_name and Blood module/effect/service symbols."""
+    ext = suffix.lower()
+    symbols: set[str] = set()
+    if ext == ".gd":
+        for line in source.splitlines():
+            m = _GODOT_CLASS_NAME_RE.match(line)
+            if m:
+                symbols.add(m.group(1))
+    elif ext == ".blood":
+        for line in source.splitlines():
+            m = _BLOOD_DECL_RE.match(line)
+            if m:
+                full = m.group(1).strip()
+                if full:
+                    symbols.add(full)
+                    for seg in re.split(r"::|\.", full):
+                        if seg:
+                            symbols.add(seg)
+    return symbols
+
+
+def _tokenize_epic_keywords(epic_description: str) -> frozenset[str]:
+    """Tokenize meaningful lowercase keywords (len >= 3, excluding stopwords)."""
+    if not epic_description or not epic_description.strip():
+        return frozenset()
+    tokens = re.findall(r"[a-z0-9]+", epic_description.lower())
+    return frozenset(t for t in tokens if len(t) >= 3 and t not in _EPIC_STOPWORDS)
+
+
+def _index_symbol(stem_to_ids: dict[str, list[str]], key: str, rel: str) -> None:
+    if not key:
+        return
+    bucket = stem_to_ids.setdefault(key, [])
+    if rel not in bucket:
+        bucket.append(rel)
+
+
 def scan_repo_targets(
     repo_root: str | Path,
     paths: Sequence[str | Path] | None = None,
+    epic_description: str = "",
 ) -> list[ScoutTarget]:
-    """Scan a repository and build calibrated ScoutTarget priors using stdlib ast."""
+    """Scan a repository and build calibrated ScoutTarget priors using stdlib ast & polyglot analyzers."""
     root = Path(repo_root).resolve()
     discovered: list[Path] = []
+    epic_keywords = _tokenize_epic_keywords(epic_description)
 
     if paths:
         for raw in paths:
@@ -458,15 +750,22 @@ def scan_repo_targets(
         except OSError:
             continue
 
+        ext = fpath.suffix.lower()
         est_tokens, accounting_method = count_tokens_exact(text)
         est_seconds = max(0.5, est_tokens / 400.0)
         complexity = 0
         imports: set[str] = set()
         undoc_ratio = 0.0
-        tags: list[str] = [fpath.suffix.lstrip(".") or "text"]
+        tags: list[str] = [ext.lstrip(".") or "text"]
 
-        if fpath.suffix.lower() == ".py":
+        if ext == ".py":
             complexity, imports, undoc_ratio = _analyze_python_source(text)
+            if complexity >= 10:
+                tags.append("high_complexity")
+            if undoc_ratio >= 0.5:
+                tags.append("undocumented")
+        elif ext in _POLYGLOT_EXTENSIONS:
+            complexity, imports, undoc_ratio = _analyze_polyglot_source(ext, text)
             if complexity >= 10:
                 tags.append("high_complexity")
             if undoc_ratio >= 0.5:
@@ -474,6 +773,8 @@ def scan_repo_targets(
 
         file_meta[rel] = {
             "path": rel,
+            "stem": fpath.stem,
+            "text": text,
             "est_tokens": est_tokens,
             "est_seconds": est_seconds,
             "token_accounting_method": accounting_method,
@@ -482,12 +783,24 @@ def scan_repo_targets(
             "undoc_ratio": undoc_ratio,
             "tags": tuple(tags),
         }
+
         stem = fpath.stem
         if stem and stem != "__init__":
-            stem_to_ids.setdefault(stem, []).append(rel)
-        module_dotted = rel[:-3].replace("/", ".") if rel.endswith(".py") else ""
-        if module_dotted:
-            stem_to_ids.setdefault(module_dotted, []).append(rel)
+            _index_symbol(stem_to_ids, stem, rel)
+
+        # Index relative POSIX paths (with and without extension) for polyglot cross-file refs
+        _index_symbol(stem_to_ids, rel, rel)
+        rel_no_ext = Path(rel).with_suffix("").as_posix()
+        if rel_no_ext and rel_no_ext != ".":
+            _index_symbol(stem_to_ids, rel_no_ext, rel)
+
+        if ext == ".py":
+            module_dotted = rel[:-3].replace("/", ".") if rel.endswith(".py") else ""
+            if module_dotted:
+                _index_symbol(stem_to_ids, module_dotted, rel)
+        elif ext in {".gd", ".blood"}:
+            for sym in _extract_declared_symbols(ext, text):
+                _index_symbol(stem_to_ids, sym, rel)
 
     # Compute fan_in, fan_out, and undirected coupling neighbors from imports
     fan_in_map: dict[str, int] = {tid: 0 for tid in file_meta}
@@ -495,13 +808,16 @@ def scan_repo_targets(
     neighbors_map: dict[str, set[str]] = {tid: set() for tid in file_meta}
 
     for tid, meta in file_meta.items():
+        matched_targets: set[str] = set()
         for imp in meta["imports"]:
             for target_match in stem_to_ids.get(imp, ()):
                 if target_match != tid:
-                    fan_in_map[target_match] += 1
-                    fan_out_map[tid].add(target_match)
-                    neighbors_map[tid].add(target_match)
-                    neighbors_map[target_match].add(tid)
+                    matched_targets.add(target_match)
+        for target_match in matched_targets:
+            fan_in_map[target_match] += 1
+            fan_out_map[tid].add(target_match)
+            neighbors_map[tid].add(target_match)
+            neighbors_map[target_match].add(tid)
 
     # 2-hop undirected reachability combined with normalized fan-in hub centrality in [0.0, 1.0]
     node_count = len(file_meta)
@@ -543,6 +859,23 @@ def scan_repo_targets(
         tags = list(meta["tags"])
         if fi >= 2:
             tags.append("high_fan_in")
+
+        if epic_keywords:
+            path_tokens = set(
+                re.findall(
+                    r"[a-z0-9]+",
+                    f"{tid} {meta['stem']} {' '.join(tags)}".lower(),
+                )
+            )
+            body_tokens = set(re.findall(r"[a-z0-9]+", str(meta["text"]).lower()))
+            path_hits = len(epic_keywords & path_tokens)
+            body_hits = len((epic_keywords - path_tokens) & body_tokens)
+            effective_overlap = path_hits + 0.35 * min(body_hits, 4)
+            if effective_overlap > 0.0:
+                impact_weight *= 1.0 + min(2.0, 0.35 * effective_overlap)
+                if prior_prob < 0.50:
+                    pull = min(0.75, 0.25 * effective_overlap)
+                    prior_prob = prior_prob + (0.50 - prior_prob) * pull
 
         targets.append(
             ScoutTarget(

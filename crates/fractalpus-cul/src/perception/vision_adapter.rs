@@ -1699,7 +1699,7 @@ fn is_in_open_quote_on_line(input: &str, pos: usize, q: u8) -> bool {
                 k += 1;
                 continue;
             }
-            if !open && k > line_start && bytes[k - 1].is_ascii_alphanumeric() {
+            if q == b'"' && !open && k > line_start && bytes[k - 1].is_ascii_digit() {
                 k += 1;
                 continue;
             }
@@ -3607,7 +3607,7 @@ mod tests {
              token=pre[REDACTED author=Bob password=\"{api_key_with_specials} Q9vd02LpXr\" \
              {{\"token\": pre:{api_key_with_specials}:Q9vd02LpXs, \"secret\": {api_key_with_specials}.Q9vd02LpXt}} \
              {{\"api_key\":\"Q9vd02LpXd\",\"authorization\":\"Q9vd02LpXe\",\"token\":\"Q9vd02LpXf\"}} \
-             jev_test%2Fsecret%2Bval%3D999 {synthetic_win_path}\nAuthorization: Bearer Q9vd02LpXg\nfoo Authorization%3ABearer%20Q9vd02LpXh\nAuthorization\n:Q9vd02LpXk\nHTTP_AUTHORIZATION: Basic Q9vd02LpXn\nProxy-Authorization: Digest username=\"alice\", response=\"Q9vd02LpXb1\"\nauthor=Ivan\nProxy-Authorization: Negotiate Q9vd02LpXb2\n24\" monitor X-API-Key: token=\"sk-1234567890ab.Q9vd02LpXb5\" author=Jack X-API-Key: Bearer \"sk-1234567890ab.Q9vd02LpXb6\" author=Kate\n\"Proxy-Authorization: Negotiate Q9vd02LpXb7\\\nauthor=Liam\n\"Proxy-Authorization: Digest response=Q9vd02LpXb8\\\rauthor=Mona\nX-API-Key: \"sk-1234567890ab.Q9vd02LpXb9\\\nauthor=Noah"
+             jev_test%2Fsecret%2Bval%3D999 {synthetic_win_path}\nAuthorization: Bearer Q9vd02LpXg\nfoo Authorization%3ABearer%20Q9vd02LpXh\nAuthorization\n:Q9vd02LpXk\nHTTP_AUTHORIZATION: Basic Q9vd02LpXn\nProxy-Authorization: Digest username=\"alice\", response=\"Q9vd02LpXb1\"\nauthor=Ivan\nProxy-Authorization: Negotiate Q9vd02LpXb2\n24\" monitor X-API-Key: token=\"sk-1234567890ab.Q9vd02LpXb5\" author=Jack X-API-Key: Bearer \"sk-1234567890ab.Q9vd02LpXb6\" author=Kate f\"{{name}}\" X-API-Key: token=\"sk-1234567890ab.Q9vd02LpXc1\" author=Omar\n\"Proxy-Authorization: Negotiate Q9vd02LpXb7\\\nauthor=Liam\n\"Proxy-Authorization: Digest response=Q9vd02LpXb8\\\rauthor=Mona\nX-API-Key: \"sk-1234567890ab.Q9vd02LpXb9\\\nauthor=Noah \"note\"\nEND"
         );
         let (res, receipt) = client.evaluate_with_receipt(&query);
         server.join().unwrap();
@@ -3696,6 +3696,7 @@ mod tests {
             "Q9vd02LpXb7",
             "Q9vd02LpXb8",
             "Q9vd02LpXb9",
+            "Q9vd02LpXc1",
             "sk-1234567890ab",
             "jev_test%2Fsecret%2Bval%3D999",
             api_key_with_specials,
@@ -3715,11 +3716,15 @@ mod tests {
         assert!(sent_prompt.contains(r#""Proxy-Authorization: [REDACTED]", "author": "Heidi""#));
         assert!(sent_prompt.contains("author=Ivan"));
         assert!(sent_prompt.contains(
-            r#"24" monitor X-API-Key: [REDACTED] author=Jack X-API-Key: [REDACTED] author=Kate"#
+            r#"24" monitor X-API-Key: [REDACTED] author=Jack X-API-Key: [REDACTED] author=Kate f"{name}" X-API-Key: [REDACTED] author=Omar"#
         ));
         assert!(sent_prompt.contains("author=Liam"));
         assert!(sent_prompt.contains("author=Mona"));
-        assert!(sent_prompt.contains("author=Noah"));
+        assert!(sent_prompt.contains(r#"author=Noah "note""#));
+        assert!(
+            sent_prompt.ends_with("END"),
+            "HTTP sent_prompt unexpectedly truncated: `{sent_prompt}`"
+        );
         assert!(sent_prompt.contains(r#"{"author":"Alice"}"#));
         assert!(sent_prompt.contains("authKey=[REDACTED]"));
         assert!(sent_prompt.contains(r#"{"authKey":"[REDACTED]"}"#));
@@ -4880,21 +4885,22 @@ mod tests {
             "IPC padded/proxy-scheme abstention_reason unexpectedly truncated: `{pps_reason}`"
         );
 
-        // Pass-6 closure P1 #1: Preceding inch mark (`24"`) must not flip quote parity and
-        // suppress genuine quoted credential assignments inside colon headers.
-        let inch_mark_json = r#"{"found":false,"abstention_reason":"24\" monitor X-API-Key: token=\"sk-1234567890ab.Q9vd02LpXb5\" author=Jack X-API-Key: Bearer \"sk-1234567890ab.Q9vd02LpXb6\" author=Kate END"}"#;
+        // Pass-6 closure P1 #1: Preceding inch mark (`24"`) must not flip quote parity, while
+        // prefixed string literals (`f"{name}"`) still open and close normally so genuine quoted
+        // credential assignments inside colon headers are always redacted.
+        let inch_mark_json = r#"{"found":false,"abstention_reason":"24\" monitor X-API-Key: token=\"sk-1234567890ab.Q9vd02LpXb5\" author=Jack X-API-Key: Bearer \"sk-1234567890ab.Q9vd02LpXb6\" author=Kate f\"{name}\" X-API-Key: token=\"sk-1234567890ab.Q9vd02LpXc1\" author=Omar END"}"#;
         let inch_mark =
             parse_bridge_json_result_with_secrets(&query, inch_mark_json, &[ipc_api_key]);
         assert_eq!(inch_mark.status, VisionQueryStatus::Abstained);
         let inch_reason = inch_mark.abstention_reason.unwrap();
-        for forbidden in ["Q9vd02LpXb5", "Q9vd02LpXb6", "sk-1234567890ab"] {
+        for forbidden in ["Q9vd02LpXb5", "Q9vd02LpXb6", "Q9vd02LpXc1", "sk-1234567890ab"] {
             assert!(
                 !inch_reason.contains(forbidden),
                 "IPC inch-mark abstention_reason leaked forbidden token: {forbidden} in `{inch_reason}`"
             );
         }
         assert!(inch_reason.contains(
-            r#"24" monitor X-API-Key: [REDACTED] author=Jack X-API-Key: [REDACTED] author=Kate"#
+            r#"24" monitor X-API-Key: [REDACTED] author=Jack X-API-Key: [REDACTED] author=Kate f"{name}" X-API-Key: [REDACTED] author=Omar"#
         ));
         assert!(
             inch_reason.ends_with("END"),
@@ -4903,7 +4909,7 @@ mod tests {
 
         // Pass-6 closure P2 #1: Trailing backslash immediately before LF or standalone CR must
         // not escape the line boundary into adjacent benign fields in either scanner.
-        let trailing_bs_json = r#"{"found":false,"abstention_reason":"\"Proxy-Authorization: Negotiate Q9vd02LpXb7\\\nauthor=Liam\n\"Proxy-Authorization: Digest response=Q9vd02LpXb8\\\rauthor=Mona\nX-API-Key: \"sk-1234567890ab.Q9vd02LpXb9\\\nauthor=Noah\nEND"}"#;
+        let trailing_bs_json = r#"{"found":false,"abstention_reason":"\"Proxy-Authorization: Negotiate Q9vd02LpXb7\\\nauthor=Liam\n\"Proxy-Authorization: Digest response=Q9vd02LpXb8\\\rauthor=Mona\nX-API-Key: \"sk-1234567890ab.Q9vd02LpXb9\\\nauthor=Noah \"note\"\nEND"}"#;
         let trailing_bs =
             parse_bridge_json_result_with_secrets(&query, trailing_bs_json, &[ipc_api_key]);
         assert_eq!(trailing_bs.status, VisionQueryStatus::Abstained);
@@ -4916,7 +4922,7 @@ mod tests {
         }
         assert!(bs_reason.contains("author=Liam"));
         assert!(bs_reason.contains("author=Mona"));
-        assert!(bs_reason.contains("author=Noah"));
+        assert!(bs_reason.contains(r#"author=Noah "note""#));
         assert!(
             bs_reason.ends_with("END"),
             "IPC trailing-backslash abstention_reason unexpectedly truncated: `{bs_reason}`"

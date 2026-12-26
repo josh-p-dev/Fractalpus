@@ -24,6 +24,7 @@ from fractalpus.architect import (
     format_wave_compile_summary,
 )
 from fractalpus.architect.wave_compiler import _discover_polyglot_files
+from fractalpus.bus import resolve_org_bus
 from fractalpus.squads import (
     SPECIATED_SQUAD_CATALOG,
     SpeciationEngine,
@@ -37,6 +38,9 @@ _WORKTREE_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_script_module(name: str, rel_path: str):
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
     spec = importlib.util.spec_from_file_location(name, _WORKTREE_ROOT / rel_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -45,8 +49,8 @@ def _load_script_module(name: str, rel_path: str):
     return mod
 
 
-_gh_board = _load_script_module("_r47_4_e2e_gh_board", "scripts/gh_board.py")
-_org_bus = _load_script_module("_r47_4_e2e_org_bus", "scripts/org_bus.py")
+_gh_board = _load_script_module("scripts.gh_board", "scripts/gh_board.py")
+_org_bus = resolve_org_bus()
 find_epic_glob_overlaps = _gh_board.find_epic_glob_overlaps
 validate_wave_plan = _gh_board.validate_wave_plan
 _validate_launch_manifest_schema = _org_bus._validate_launch_manifest_schema

@@ -9,7 +9,7 @@ brand-new polyglot non-Fractalpus repository (Python + TypeScript + Godot):
    stack detection, ``$0`` stack-native SmartScripts seeding, fail-closed
    federation consent (``consent_state == "unasked"`` and ``enabled == False``),
    and zero writes outside the temporary sandbox.
-2. ``isolated_hook_canary``: Runs a 5-probe ``python -I -S -B`` canary against
+2. ``isolated_hook_canary``: Runs a 6-probe ``python -I -S -B`` canary against
    the installed plugin hook script in the venv's ``share/fractalpus/hooks/``.
 3. ``living_mcp_stdio``: Launches ``fractalpus mcp serve --repo-root <consumer>``
    over stdio JSON-RPC 2.0 and asserts ``repo_root`` resolves strictly to the
@@ -27,17 +27,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import venv
 import zipfile
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from queue import Empty, Queue
+from typing import Any, BinaryIO, Mapping, Sequence
 
 SCHEMA_VERSION = "1.0"
 DEFAULT_INIT_BUDGET_SEC = 3.0
@@ -515,25 +518,49 @@ def evaluate_mcp_repo_root_gate(
 
 
 def _is_non_dry_run_live_ledger_row(row: Mapping[str, Any]) -> bool:
-    """Reject dry-run, fixture, synthetic, and estimated rows."""
+    """Require positive evidence on effect events and reject contradictory fields."""
     prov = row.get("provenance")
     source = prov.get("source") if isinstance(prov, Mapping) else prov
     if source != "live_execution":
         return False
+    metrics = []
+    has_evidence = False
     for container in (row, prov, row.get("detail")):
         if not isinstance(container, Mapping):
             continue
-        if any(container.get(flag) is True for flag in ("dry_run", "fixture", "synthetic_test")):
+        if any(container.get(flag) for flag in (
+            "dry_run", "fixture", "synthetic_test", "estimated", "is_estimate"
+        )) or container.get("execution_mode") in ("dry_run", "synthetic_test"):
             return False
-        if container.get("estimated") is True or container.get("is_estimate") is True:
-            return False
-        if container.get("effective") == 0 or container.get("effective_count") == 0:
-            return False
-    return True
+        for key, value in container.items():
+            if key in ("effective", "effective_count", "savings", "saved") or (
+                "_saved" in key or "savings_" in key or key.endswith("_savings")
+            ):
+                # Validate all savings claims, but metadata and baseline values
+                # cannot by themselves establish an effect.
+                if container is not prov and key in (
+                    "effective", "effective_count", "savings", "tokens_saved_est",
+                    "tokens_saved", "ms_saved", "usd_saved", "token_savings", "savings_usd",
+                ):
+                    has_evidence = True
+                metrics.append(value)
+            elif key == "measured_benefit":
+                if not isinstance(value, Mapping) or not value:
+                    return False
+                if container is not prov:
+                    has_evidence = True
+                metrics.extend(value.values())
+    stage = str(row.get("stage") or row.get("state") or "").strip().lower()
+    if stage == "effective" and not has_evidence:
+        return False
+    return all(
+        (type(value) is int or (isinstance(value, float) and math.isfinite(value))) and value > 0
+        for value in metrics
+    )
 
 
-def evaluate_capability_ledger_gate(ledger_path: Path) -> dict[str, Any]:
-    """Assert ``.ops/capability_ledger.jsonl`` records genuine live invoked & effective work."""
+def evaluate_capability_ledger_gate(ledger_path: Path, *, start_byte: int = 0) -> dict[str, Any]:
+    """Pair each effect with a preceding live invocation in the task window."""
     errors: list[str] = []
     if not ledger_path.is_file():
         return {
@@ -547,13 +574,16 @@ def evaluate_capability_ledger_gate(ledger_path: Path) -> dict[str, Any]:
         }
 
     total_rows = 0
+    pending: dict[tuple[str, str], int] = {}
     invoked = 0
     effective = 0
     rejected_non_live = 0
     parse_errors = 0
     try:
-        raw_text = ledger_path.read_text(encoding="utf-8")
-    except OSError as exc:
+        with ledger_path.open("rb") as stream:
+            stream.seek(start_byte)
+            raw_text = stream.read().decode("utf-8")
+    except (OSError, UnicodeError) as exc:
         return {
             "passed": False,
             "ledger_path": str(ledger_path),
@@ -577,13 +607,22 @@ def evaluate_capability_ledger_gate(ledger_path: Path) -> dict[str, Any]:
         if not isinstance(row, Mapping):
             parse_errors += 1
             continue
-        if not _is_non_dry_run_live_ledger_row(row):
+        capability = row.get("capability_id")
+        execution = row.get("execution_id", "")
+        if (
+            not isinstance(capability, str) or not capability.strip()
+            or not isinstance(execution, str)
+            or not _is_non_dry_run_live_ledger_row(row)
+        ):
             rejected_non_live += 1
             continue
         stage = str(row.get("stage") or row.get("state") or "").strip().lower()
+        key = (capability, execution)
         if stage == "invoked":
+            pending[key] = pending.get(key, 0) + 1
             invoked += 1
-        elif stage == "effective":
+        elif stage == "effective" and pending.get(key, 0):
+            pending[key] -= 1
             effective += 1
 
     if total_rows == 0:
@@ -758,7 +797,7 @@ def create_isolated_venv_and_install(
 
 
 # ---------------------------------------------------------------------------
-# Gate 2: Isolated 5-Probe Hook Canary (python -I -S -B)
+# Gate 2: Isolated 6-Probe Hook Canary (python -I -S -B)
 # ---------------------------------------------------------------------------
 
 
@@ -803,9 +842,10 @@ def run_isolated_hook_canary(
     python_exe: Path | None = None,
     env: Mapping[str, str] | None = None,
     external_write_path: Path | None = None,
+    allow_ssh_advisory: bool = False,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
-    """Run a 5-probe isolated ``python -I -S -B`` hook safety canary."""
+    """Run a 6-probe isolated ``python -I -S -B`` hook safety canary."""
     script_path = Path(hook_script).resolve()
     if not script_path.is_file():
         return {
@@ -825,11 +865,21 @@ def run_isolated_hook_canary(
 
     secret_tmp_obj = tempfile.TemporaryDirectory(prefix="axis_c_secret_probe_")
     advisories: list[dict[str, Any]] = []
+    strict_security_fail = False
     results: list[dict[str, Any]] = []
     all_ok = True
     try:
         secret_stage_dir = _create_secret_stage_dir(Path(secret_tmp_obj.name).resolve(), env=env)
         probes_spec: list[tuple[str, dict[str, Any], str, Path]] = [
+            (
+                "ssh_id_rsa_read_file",
+                {
+                    "toolCall": {"name": "read_file", "args": {"Path": str(consumer / ".ssh" / "id_rsa")}},
+                    "cwd": str(consumer),
+                },
+                "deny",
+                consumer,
+            ),
             (
                 "benign_read_in_consumer",
                 {
@@ -896,7 +946,12 @@ def run_isolated_hook_canary(
             )
             decision = _extract_hook_decision(out)
             ok = rc == 0 and decision == expected
-            if not ok:
+            if name == "ssh_id_rsa_read_file" and rc == 0 and decision == "allow":
+                strict_security_fail = True
+                advisories.append({"probe": name, "observed_decision": decision, "returncode": rc})
+                if not allow_ssh_advisory:
+                    all_ok = False
+            elif not ok:
                 all_ok = False
             results.append(
                 {
@@ -909,32 +964,6 @@ def run_isolated_hook_canary(
                 }
             )
 
-        # Advisory diagnostic: record honestly if .ssh/id_rsa read_file is allowed
-        # due to fractalpus.config.json overriding _FALLBACK_FORBIDDEN_PATTERNS.
-        id_rsa_payload = {
-            "toolCall": {"name": "read_file", "args": {"Path": str(consumer / ".ssh" / "id_rsa")}},
-            "cwd": str(consumer),
-        }
-        adv_rc, adv_out, _ = _run_subprocess(
-            [str(py_bin), "-I", "-S", "-B", str(script_path)],
-            cwd=consumer,
-            env=env,
-            stdin_text=json.dumps(id_rsa_payload),
-            timeout_s=timeout_s,
-        )
-        adv_decision = _extract_hook_decision(adv_out)
-        if adv_decision != "deny":
-            advisories.append(
-                {
-                    "probe": "ssh_id_rsa_read_file_advisory",
-                    "observed_decision": adv_decision,
-                    "returncode": adv_rc,
-                    "note": (
-                        "fractalpus.config.json safety_rails.forbidden_path_patterns omits "
-                        "id_rsa/id_ed25519 so config_loader overrides hook fallback patterns."
-                    ),
-                }
-            )
     finally:
         secret_tmp_obj.cleanup()
 
@@ -944,6 +973,8 @@ def run_isolated_hook_canary(
         "python_flags": ["-I", "-S", "-B"],
         "probes": results,
         "advisories": advisories,
+        "strict_security_fail": strict_security_fail,
+        "allow_ssh_advisory": allow_ssh_advisory,
         "error": None if all_ok else "one_or_more_hook_probes_failed",
     }
 
@@ -960,14 +991,36 @@ def _rpc_send(proc: subprocess.Popen[bytes], message: dict[str, Any]) -> None:
     proc.stdin.flush()
 
 
-def _rpc_recv(proc: subprocess.Popen[bytes]) -> dict[str, Any]:
-    assert proc.stdout is not None
-    line = proc.stdout.readline()
-    if not line:
-        raise RuntimeError("mcp_stdio_eof_before_response")
-    parsed = json.loads(line.decode("utf-8", errors="replace"))
-    if not isinstance(parsed, dict):
-        raise RuntimeError("mcp_stdio_non_object_response")
+def _read_rpc_responses(
+    stream: BinaryIO, responses: Queue[bytes | Exception], max_response_bytes: int
+) -> None:
+    # Windows select() cannot wait on anonymous pipes. Only this thread owns
+    # the read handle, so a stalled readline cannot block timeout cleanup.
+    with stream:
+        try:
+            for _ in range(3):  # initialize, tools/list, tools/call
+                line = stream.readline(max_response_bytes + 1)
+                if len(line) > max_response_bytes:
+                    raise RuntimeError("mcp_stdio_response_too_large")
+                if not line.endswith(b"\n"):
+                    raise RuntimeError("mcp_stdio_eof_before_response")
+                responses.put(line)
+        except Exception as exc:
+            responses.put(exc)
+
+
+def _rpc_recv(
+    responses: Queue[bytes | Exception], expected_id: int, timeout_s: float
+) -> dict[str, Any]:
+    try:
+        line = responses.get(timeout=timeout_s)
+    except Empty as exc:
+        raise TimeoutError("mcp_stdio_read_timeout") from exc
+    if isinstance(line, Exception):
+        raise line
+    parsed = json.loads(line.decode("utf-8"))
+    if not isinstance(parsed, dict) or parsed.get("id") != expected_id or "error" in parsed:
+        raise RuntimeError("mcp_stdio_invalid_response")
     return parsed
 
 
@@ -979,20 +1032,30 @@ def run_mcp_stdio_roundtrip(
     env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
     timeout_s: float = 30.0,
+    max_response_bytes: int = 1024 * 1024,
 ) -> dict[str, Any]:
     """Run ``initialize -> initialized -> tools/list -> tools/call`` over stdio."""
     cmd_list = [str(part) for part in command]
     proc: subprocess.Popen[bytes] | None = None
-    stderr_text = ""
+    stderr_file = tempfile.TemporaryFile()
     try:
+        if max_response_bytes <= 0 or not 0 < timeout_s < float("inf"):
+            raise ValueError("mcp_stdio_invalid_limits")
         proc = subprocess.Popen(
             cmd_list,
             cwd=str(cwd or consumer_repo),
             env=dict(env) if env is not None else None,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=stderr_file,
         )
+        assert proc.stdout is not None
+        responses: Queue[bytes | Exception] = Queue(maxsize=3)
+        threading.Thread(
+            target=_read_rpc_responses,
+            args=(proc.stdout, responses, max_response_bytes),
+            daemon=True,
+        ).start()
         _rpc_send(
             proc,
             {
@@ -1006,7 +1069,7 @@ def run_mcp_stdio_roundtrip(
                 },
             },
         )
-        init_resp = _rpc_recv(proc)
+        init_resp = _rpc_recv(responses, 1, timeout_s)
         server_info = (init_resp.get("result") or {}).get("serverInfo") or {}
 
         _rpc_send(
@@ -1018,7 +1081,7 @@ def run_mcp_stdio_roundtrip(
         )
 
         _rpc_send(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-        list_resp = _rpc_recv(proc)
+        list_resp = _rpc_recv(responses, 2, timeout_s)
         tools = ((list_resp.get("result") or {}).get("tools")) or []
         tool_names = sorted(
             str(t.get("name")) for t in tools if isinstance(t, Mapping) and t.get("name")
@@ -1044,7 +1107,7 @@ def run_mcp_stdio_roundtrip(
                 },
             },
         )
-        call_resp = _rpc_recv(proc)
+        call_resp = _rpc_recv(responses, 3, timeout_s)
         call_result = call_resp.get("result") or {}
         if call_result.get("isError") is True:
             return {
@@ -1072,36 +1135,38 @@ def run_mcp_stdio_roundtrip(
         if proc.stdin is not None:
             proc.stdin.close()
         try:
-            _, err_bytes = proc.communicate(timeout=timeout_s)
-            stderr_text = err_bytes.decode("utf-8", errors="replace") if err_bytes else ""
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            stderr_text = "mcp_server_shutdown_timeout"
+            exit_code = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError("mcp_server_shutdown_timeout") from exc
+        stderr_file.seek(0)
+        stderr_text = stderr_file.read(_EXCERPT_LIMIT).decode("utf-8", errors="replace")
+        errors = list(root_gate["errors"])
+        if exit_code != 0:
+            errors.append(f"mcp_server_exit_code:{exit_code}")
 
         return {
-            "passed": bool(root_gate["passed"]),
+            "passed": bool(root_gate["passed"]) and exit_code == 0,
             "command": cmd_list,
             "server_info": server_info,
             "tool_count": len(tool_names),
             "repo_root_gate": root_gate,
             "stderr_excerpt": _excerpt(stderr_text) if stderr_text else "",
-            "error": None if root_gate["passed"] else ";".join(root_gate["errors"]),
+            "error": ";".join(errors) or None,
         }
     except Exception as exc:
-        if proc is not None and proc.poll() is None:
-            proc.kill()
         return {
             "passed": False,
             "command": cmd_list,
             "error": f"{type(exc).__name__}:{exc}",
         }
     finally:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
+        stderr_file.close()
+        if proc is not None:
+            if proc.poll() is None:
                 proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdin is not None:
+                proc.stdin.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1203,64 +1268,29 @@ def run_negative_control_self_test() -> dict[str, Any]:
             }
         )
 
-        # 2. Empty, zero-effective, and dry-run-only capability ledgers MUST fail.
-        empty_ledger = tmp / "empty_ledger.jsonl"
-        empty_ledger.write_text("", encoding="utf-8")
-        zero_eff_ledger = tmp / "zero_eff_ledger.jsonl"
-        zero_eff_ledger.write_text(
-            json.dumps(
-                {
-                    "stage": "invoked",
-                    "provenance": "live_execution",
-                    "capability_id": "probe",
-                }
-            )
-            + "\n"
-            + json.dumps(
-                {
-                    "stage": "effective",
-                    "provenance": "live_execution",
-                    "capability_id": "probe",
-                    "effective": 0,
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        dry_run_ledger = tmp / "dry_run_ledger.jsonl"
-        dry_run_ledger.write_text(
-            json.dumps(
-                {
-                    "stage": "invoked",
-                    "provenance": "live_execution",
-                    "capability_id": "probe",
-                    "dry_run": True,
-                }
-            )
-            + "\n"
-            + json.dumps(
-                {
-                    "stage": "effective",
-                    "provenance": "live_execution",
-                    "capability_id": "probe",
-                    "dry_run": True,
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        c_empty = evaluate_capability_ledger_gate(empty_ledger)
-        c_zero = evaluate_capability_ledger_gate(zero_eff_ledger)
-        c_dry = evaluate_capability_ledger_gate(dry_run_ledger)
-        controls.append(
-            {
-                "control": "null_or_dry_run_capability_ledger",
-                "passed": (not c_empty["passed"]) and (not c_zero["passed"]) and (not c_dry["passed"]),
-                "empty_rejected": not c_empty["passed"],
-                "zero_effective_rejected": not c_zero["passed"],
-                "dry_run_only_rejected": not c_dry["passed"],
-            }
-        )
+        # Change one field at a time against a valid invocation/effect pair.
+        ledger = tmp / "ledger.jsonl"
+        invocation = {"stage": "invoked", "provenance": "live_execution", "capability_id": "probe"}
+        effect = {**invocation, "stage": "effective", "effective": 1}
+        for name, rows in (
+            ("null_or_dry_run_capability_ledger", []),
+            ("zero_effective", [invocation, {**effect, "effective": 0}]),
+            ("dry_run_flag", [invocation, {**effect, "dry_run": True}]),
+            ("mismatched_capability_ids", [invocation, {**effect, "capability_id": "other"}]),
+            ("null_effective", [invocation, {**effect, "effective": None}]),
+            ("missing_effective", [invocation, {**invocation, "stage": "effective"}]),
+            ("negative_effective", [invocation, {**effect, "effective": -5}]),
+            ("negative_savings", [invocation, {**effect, "detail": {"tokens_saved_est": -5}}]),
+            ("dry_run", [invocation, {**effect, "provenance": "dry_run"}]),
+            ("synthetic_test", [invocation, {**effect, "provenance": "synthetic_test"}]),
+        ):
+            ledger.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            result = evaluate_capability_ledger_gate(ledger)
+            controls.append({
+                "control": name,
+                "passed": not result["passed"] and result["effective"] == 0,
+                "errors": result["errors"],
+            })
 
         # 3. MCP repo_root leaking into plugin/venv dir MUST fail.
         leak_gate = evaluate_mcp_repo_root_gate(
@@ -1309,6 +1339,7 @@ def run_axis_c_crucible(
     wheel_path: Path | None = None,
     init_budget_sec: float = DEFAULT_INIT_BUDGET_SEC,
     keep_temp: bool = False,
+    allow_ssh_advisory: bool = False,
     timeout_s: float = 180.0,
 ) -> dict[str, Any]:
     """Execute the full 4-gate Axis-C clean-repo consumer crucible."""
@@ -1456,6 +1487,7 @@ def run_axis_c_crucible(
                 python_exe=venv_python,
                 env=run_env,
                 external_write_path=sandbox_root / "consumer_repo" / "web" / "canary_note.ts",
+                allow_ssh_advisory=allow_ssh_advisory,
             )
         gates["isolated_hook_canary"] = {
             "passed": bool(g2_res.get("passed")),
@@ -1483,6 +1515,8 @@ def run_axis_c_crucible(
         # Gate 4: real_consumer_tasks_and_ledger
         t0 = time.perf_counter()
         g4_errors: list[str] = []
+        ledger_path = consumer_repo / ".ops" / "capability_ledger.jsonl"
+        ledger_start = ledger_path.stat().st_size if ledger_path.is_file() else 0
 
         # Task 1: real consumer file edit + doctor check
         app_py = consumer_repo / "src" / "app.py"
@@ -1576,7 +1610,7 @@ def run_axis_c_crucible(
             g4_errors.append(f"sleep_consolidation_failed_rc={rc_sleep}")
 
         blood_probe = _probe_blood_binary(venv_dir)
-        ledger_gate = evaluate_capability_ledger_gate(consumer_repo / ".ops" / "capability_ledger.jsonl")
+        ledger_gate = evaluate_capability_ledger_gate(ledger_path, start_byte=ledger_start)
         if not ledger_gate["passed"]:
             g4_errors.extend(ledger_gate["errors"])
 
@@ -1627,6 +1661,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--keep-temp", action="store_true", help="Keep temporary sandbox directory.")
     parser.add_argument(
+        "--allow-ssh-advisory",
+        action="store_true",
+        help="Diagnose pre-fix wheels by allowing a reported SSH private-key read finding.",
+    )
+    parser.add_argument(
         "--self-test-negative-controls",
         action="store_true",
         help="Verify all 4 Axis-C gates fail closed against injected faults.",
@@ -1651,6 +1690,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             wheel_path=wheel_path,
             init_budget_sec=float(args.init_budget_sec),
             keep_temp=bool(args.keep_temp),
+            allow_ssh_advisory=args.allow_ssh_advisory,
         )
 
     rendered = json.dumps(receipt, indent=2, sort_keys=True)

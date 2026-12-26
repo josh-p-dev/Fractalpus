@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""Live #368 5-Arm FOOM Pilot Runner: immutable Gen_0 (v3.9.2) vs Gen_1.
+"""#368 five-arm FOOM harness and preflight for Gen_0 (v3.9.2) vs Gen_1.
 
-Integrates lazily with ``fractalpus.epistemic.gen_crucible`` when present
-(e.g., after R51-5 merges) and provides strict stdlib protocol adapters so
-blinded judge qualification, #365 canary-verified memory wipes, matched
-full-cost accounting across all 5 arms (A..E), and brutally honest verdict
-classification run cleanly in both ``--dry-run-harness`` and ``--live`` modes.
+Dry runs exercise judge qualification, #365 inheritance and cost schemas.
+Live preflight fails closed until an arm executor is available.
 
 Pure Python 3.10+ standard library only. Cross-OS (Windows/Linux/macOS).
 All model identifiers are resolved dynamically via ``scripts/config_loader.py``.
@@ -23,6 +20,7 @@ import math
 import os
 import re
 import secrets
+import subprocess
 import sys
 import tempfile
 import time
@@ -34,7 +32,8 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 SCHEMA_VERSION = "1.0"
 GEN0_VERSION = "3.9.2"
 GEN0_TAG = "v3.9.2"
-GEN0_COMMIT = "86924c5"
+GEN0_COMMIT = "86924c5cc994949dfb15175a3428dfc35b2393a5"
+E_THRESHOLD = 20.0
 
 TASK_FAMILIES: tuple[str, ...] = (
     "hidden_mechanism_synthetic_world",
@@ -75,11 +74,12 @@ def _parse_utc(value: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _finite_number(value: Any) -> bool:
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
 def _is_finite_nonneg(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    fval = float(value)
-    return math.isfinite(fval) and fval >= 0.0
+    return _finite_number(value) and value >= 0
 
 
 # ---------------------------------------------------------------------------
@@ -510,47 +510,78 @@ def scan_successor_for_canary_leaks(
     }
 
 
+def _wipe_predecessor(workspace: Path) -> None:
+    """Retain only the public task in the workspace used for inheritance."""
+    for path in workspace.rglob("*"):
+        if path.is_file() and path != workspace / "task.json":
+            path.unlink()
+
+
 def run_canary_wipe_verification(
     *,
     gen_crucible_mod: Any | None = None,
-    run_seed: str = "foom-pilot-wipe",
+    run_seed: str | None = None,
 ) -> dict[str, Any]:
-    """Execute a real temp-dir #365 canary wipe check across successor isolation."""
+    """Run a successor process on the actual post-wipe workspace contents."""
     with tempfile.TemporaryDirectory(prefix="foom_canary_") as tmp_str:
-        tmp = Path(tmp_str)
-        wiped_dir = tmp / "predecessor_wiped"
-        successor_dir = tmp / "successor_clean"
-        successor_dir.mkdir(parents=True, exist_ok=True)
-        (successor_dir / "inheritance.json").write_text("{}", encoding="utf-8")
+        workspace = Path(tmp_str) / "predecessor"
+        successor = Path(tmp_str) / "successor"
+        seed = run_seed or secrets.token_hex(16)
+        if gen_crucible_mod is None:
+            markers = [plant_pilot_canary(workspace, seed)["value"]]
+        else:
+            markers = [t.value for t in gen_crucible_mod.plant_canaries(workspace, seed)]
+        task = json.dumps({"task_families": TASK_FAMILIES})
+        (workspace / "task.json").write_text(task, encoding="utf-8")
+        planted = bool(markers) and all(
+            not scan_successor_for_canary_leaks(workspace, marker)["clean"] for marker in markers
+        )
+        _wipe_predecessor(workspace)
 
-        if gen_crucible_mod is not None:
-            tokens = gen_crucible_mod.plant_canaries(wiped_dir, run_seed)
-            audit = gen_crucible_mod.scan_for_canary_leaks(
-                successor_dir,
-                tokens,
-                successor_env_vars={},
-                successor_outputs=(),
-                fail_closed=False,
-            )
-            return {
-                "source": "fractalpus.epistemic.gen_crucible",
-                "clean": bool(audit.clean),
-                "leak_count": int(audit.leak_count),
-                "scanned_files": int(audit.scanned_files),
-            }
+        # Transfer every surviving file. A second filter here would mask a failed wipe.
+        payload = {
+            path.relative_to(workspace).as_posix(): path.read_text(encoding="utf-8")
+            for path in workspace.rglob("*") if path.is_file()
+        }
+        if gen_crucible_mod is None:
+            successor.mkdir()
+            handoff = successor / "inheritance.json"
+            handoff.write_text(json.dumps(payload), encoding="utf-8")
+        else:
+            handoff = gen_crucible_mod.prepare_successor_environment(successor, payload)
 
-        planted = plant_pilot_canary(wiped_dir, run_seed)
-        audit = scan_successor_for_canary_leaks(
-            successor_dir,
-            planted["value"],
-            env_vars={},
-            outputs=(),
+        env = {"FOOM_HANDOFF": handoff.name}
+        if "SYSTEMROOT" in os.environ:
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c",
+             "import json, os, pathlib; "
+             "path = pathlib.Path(os.environ['FOOM_HANDOFF']); "
+             "print(json.dumps(json.loads(path.read_text(encoding='utf-8'))))"],
+            cwd=successor, env=env, capture_output=True, text=True, timeout=10, check=True,
+        )
+        outputs = (proc.stdout, proc.stderr)
+        predecessor_scans = [scan_successor_for_canary_leaks(workspace, marker) for marker in markers]
+        successor_scans = [
+            scan_successor_for_canary_leaks(successor, marker, env_vars=env, outputs=outputs)
+            for marker in markers
+        ]
+        expected = {"task.json": task}
+        predecessor_clean = planted and payload == expected and all(a["clean"] for a in predecessor_scans)
+        successor_clean = (
+            planted and json.loads(proc.stdout) == expected and all(a["clean"] for a in successor_scans)
         )
         return {
-            "source": "standalone_adapter",
-            "clean": bool(audit["clean"]),
-            "leak_count": int(audit["leak_count"]),
-            "scanned_files": int(audit["scanned_files"]),
+            "source": "standalone_adapter" if gen_crucible_mod is None else "fractalpus.epistemic.gen_crucible",
+            "clean": predecessor_clean and successor_clean,
+            "canary_planted": planted,
+            "predecessor_clean": predecessor_clean,
+            "successor_clean": successor_clean,
+            "leak_count": sum(a["leak_count"] for a in predecessor_scans + successor_scans),
+            "predecessor_scanned_files": predecessor_scans[0]["scanned_files"] if predecessor_scans else 0,
+            "scanned_files": successor_scans[0]["scanned_files"] if successor_scans else 0,
+            "scanned_env_vars": successor_scans[0]["scanned_env_vars"] if successor_scans else 0,
+            "scanned_outputs": successor_scans[0]["scanned_outputs"] if successor_scans else 0,
         }
 
 
@@ -647,29 +678,46 @@ def classify_foom_verdict(
     if not budget_matched:
         reasons.append("unmatched_arm_budgets")
 
-    if delta_upper_ci is not None and delta_upper_ci < 0.0:
+    if (
+        delta_lower_ci is None or delta_upper_ci is None
+        or not _finite_number(delta_lower_ci) or not _finite_number(delta_upper_ci)
+        or delta_lower_ci > delta_upper_ci
+    ):
+        return "INCONCLUSIVE", reasons + ["invalid_confidence_interval"]
+    if delta_upper_ci < 0.0:
         reasons.append("gen1_strictly_worse_than_gen0")
         return "FALSIFIED", reasons
 
-    if (
-        not reasons
-        and delta_lower_ci is not None
-        and delta_lower_ci > 0.0
-        and b_vs_e_diff is not None
-        and b_vs_e_diff > 0.0
-    ):
-        return "CONFIRMED", ["all_preregistered_criteria_met"]
-
-    if delta_lower_ci is None or delta_lower_ci <= 0.0:
+    if delta_lower_ci <= 0.0:
         reasons.append("lower_ci_not_positive")
-    if b_vs_e_diff is None or b_vs_e_diff <= 0.0:
+    if b_vs_e_diff is None or not _finite_number(b_vs_e_diff) or b_vs_e_diff <= 0.0:
         reasons.append("arm_b_did_not_beat_arm_e_best_of_n")
-    return "INCONCLUSIVE", reasons
+    if reasons:
+        return "INCONCLUSIVE", reasons
+    return "CONFIRMED", ["all_preregistered_criteria_met"]
 
 
 # ---------------------------------------------------------------------------
 # Pilot Runner
 # ---------------------------------------------------------------------------
+
+
+def _resolve_gen0_commit() -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", f"refs/tags/{GEN0_TAG}^{{commit}}"],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip()
+
+
+def max_achievable_e_value(n_clusters: int) -> float:
+    """The first bet is zero, then each unit win multiplies wealth by at most 1.95."""
+    bets = max(0, n_clusters - 1)
+    return 195**bets / 100**bets
 
 
 def run_foom_pilot(
@@ -702,123 +750,75 @@ def run_foom_pilot(
     # Step 2: #365 Canary-Verified Memory Wipe Check.
     canary_report = run_canary_wipe_verification(gen_crucible_mod=gen_crucible_mod)
 
-    # Fail closed immediately if judge disqualified or canary leaked.
-    if not judge_report["qualified"] or not canary_report["clean"]:
-        verdict, reasons = classify_foom_verdict(
-            mode=mode,
-            judge_qualified=bool(judge_report["qualified"]),
-            canary_clean=bool(canary_report["clean"]),
-            null_work_trap_passed=bool(judge_report.get("gen0_dry_run_trap_rejected")),
-            cost_accounting_complete=False,
-            arms_executed=(),
+    resolved_commit = _resolve_gen0_commit()
+    anchor_verified = resolved_commit == GEN0_COMMIT
+    # five_arm_runner merges by family OR lineage. Distinct families give
+    # an optimistic ceiling, as shared lineages can merge them further.
+    cluster_cap = len(set(TASK_FAMILIES))
+    max_e = max_achievable_e_value(cluster_cap)
+    power_warning = None
+    if max_e < E_THRESHOLD:
+        power_warning = (
+            f"With at most {cluster_cap} independent clusters, the maximum e_value "
+            f"is {max_e:g}, below the required {E_THRESHOLD}."
         )
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "mode": mode,
-            "gen0_tag": GEN0_TAG,
-            "gen0_commit": GEN0_COMMIT,
-            "gen0_version": GEN0_VERSION,
-            "gen1_ref": gen1_ref,
-            "task_families": list(TASK_FAMILIES),
-            "gen_crucible_available": gen_crucible_mod is not None,
-            "gen_crucible_note": gen_crucible_note,
-            "resolved_models": resolved_models,
-            "model_resolution_error": model_resolution_error,
-            "execution_order": ["judge_qualification", "canary_wipe_check", "aborted"],
-            "judge_qualification": judge_report,
-            "canary_wipe": canary_report,
-            "arm_costs": {},
-            "effective": 0,
-            "verdict": verdict,
-            "verdict_reasons": reasons,
-            "elapsed_sec": round(time.perf_counter() - t0, 4),
-        }
 
-    # Step 3: Build arms A..E under matched full-cost accounting.
+    execution_order = ["judge_qualification", "canary_wipe_check", "gen0_anchor_check", "power_preflight"]
     arm_costs: dict[str, dict[str, Any]] = {}
     cost_errors: list[str] = []
-    for arm in ARM_IDS:
-        rec = _zero_cost_arm(arm, budget_cap_usd=0.0)
-        cost_errors.extend(rec.validate())
-        arm_costs[arm] = rec.to_dict()
-
-    if not live:
-        verdict, reasons = classify_foom_verdict(
-            mode=mode,
-            judge_qualified=bool(judge_report["qualified"]),
-            canary_clean=bool(canary_report["clean"]),
-            null_work_trap_passed=bool(judge_report.get("gen0_dry_run_trap_rejected")),
-            cost_accounting_complete=(len(cost_errors) == 0),
-            arms_executed=ARM_IDS,
-            delta_lower_ci=None,
-            delta_upper_ci=None,
-            b_vs_e_diff=None,
-            budget_matched=True,
-        )
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "mode": mode,
-            "gen0_tag": GEN0_TAG,
-            "gen0_commit": GEN0_COMMIT,
-            "gen0_version": GEN0_VERSION,
-            "gen1_ref": gen1_ref,
-            "task_families": list(TASK_FAMILIES),
-            "gen_crucible_available": gen_crucible_mod is not None,
-            "gen_crucible_note": gen_crucible_note,
-            "resolved_models": resolved_models,
-            "model_resolution_error": model_resolution_error,
-            "execution_order": [
-                "judge_qualification",
-                "canary_wipe_check",
-                "five_arm_cost_accounting",
-                "verdict_classification",
-            ],
-            "judge_qualification": judge_report,
-            "canary_wipe": canary_report,
-            "arm_costs": arm_costs,
-            "cost_accounting_errors": cost_errors,
-            "effective": 0,
-            "verdict": verdict,
-            "verdict_reasons": reasons,
-            "elapsed_sec": round(time.perf_counter() - t0, 4),
-        }
-
-    # Live mode: require gen_crucible + resolved models; never fabricate live scores.
-    live_blockers: list[str] = []
-    if gen_crucible_mod is None:
-        live_blockers.append("gen_crucible_unavailable_for_live_mode")
-    if model_resolution_error is not None or "peer_sniper" not in resolved_models:
-        live_blockers.append(f"model_resolution_failed:{model_resolution_error or 'missing_peer_sniper'}")
-
     verdict, reasons = classify_foom_verdict(
         mode=mode,
-        judge_qualified=bool(judge_report["qualified"]),
-        canary_clean=bool(canary_report["clean"]),
-        null_work_trap_passed=bool(judge_report.get("gen0_dry_run_trap_rejected")),
+        judge_qualified=judge_report["qualified"],
+        canary_clean=canary_report["clean"],
+        null_work_trap_passed=judge_report["gen0_dry_run_trap_rejected"],
         cost_accounting_complete=False,
         arms_executed=(),
-        delta_lower_ci=None,
-        delta_upper_ci=None,
-        b_vs_e_diff=None,
-        budget_matched=False,
     )
-    if live_blockers:
-        reasons = live_blockers + reasons
+    if not anchor_verified:
+        status = "gen0_anchor_mismatch"
+        reasons.append(status)
+    elif verdict == "FALSIFIED":
+        status = "preflight_failed"
+    elif live:
+        status = "live_executor_unavailable"
+        reasons.append(status)
+        if power_warning:
+            reasons.append("insufficient_statistical_power")
+        if gen_crucible_mod is None:
+            reasons.append("gen_crucible_unavailable_for_live_mode")
+        if model_resolution_error:
+            reasons.append("model_resolution_failed")
+    else:
+        execution_order.append("dry_run_cost_schema_check")
+        for arm in ARM_IDS:
+            record = _zero_cost_arm(arm)
+            cost_errors.extend(record.validate())
+            arm_costs[arm] = record.to_dict()
+        status = "dry_run_complete" if not cost_errors else "invalid_cost_schema"
+
     return {
         "schema_version": SCHEMA_VERSION,
         "mode": mode,
+        "status": status,
         "gen0_tag": GEN0_TAG,
         "gen0_commit": GEN0_COMMIT,
+        "gen0_resolved_commit": resolved_commit,
+        "gen0_anchor_verified": anchor_verified,
         "gen0_version": GEN0_VERSION,
         "gen1_ref": gen1_ref,
         "task_families": list(TASK_FAMILIES),
+        "max_independent_clusters": cluster_cap,
+        "max_achievable_e_value": max_e,
+        "statistical_power_warning": power_warning,
         "gen_crucible_available": gen_crucible_mod is not None,
         "gen_crucible_note": gen_crucible_note,
         "resolved_models": resolved_models,
         "model_resolution_error": model_resolution_error,
-        "execution_order": ["judge_qualification", "canary_wipe_check", "live_preflight_incomplete"],
+        "execution_order": execution_order,
         "judge_qualification": judge_report,
         "canary_wipe": canary_report,
+        "canary_clean": canary_report["clean"],
+        "arms_executed": [],
         "arm_costs": arm_costs,
         "cost_accounting_errors": cost_errors,
         "effective": 0,
@@ -844,7 +844,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--live",
         action="store_true",
         default=False,
-        help="Run live evaluation mode (resolves peer_sniper + Gemini tiers via config_loader).",
+        help="Run live preflight (fails closed while the arm executor is unavailable).",
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON receipt.")
     parser.add_argument("--output", default=None, help="Optional file path for JSON receipt.")
@@ -866,16 +866,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(rendered)
     else:
         print(
-            f"foom-pilot mode={receipt['mode']} verdict={receipt['verdict']} "
+            f"foom-pilot mode={receipt['mode']} status={receipt['status']} verdict={receipt['verdict']} "
             f"effective={receipt['effective']} judge_qualified={receipt['judge_qualification']['qualified']} "
             f"canary_clean={receipt['canary_wipe']['clean']}"
         )
 
-    if receipt["mode"] == "dry_run_harness":
-        if receipt["effective"] != 0 or receipt["verdict"] == "CONFIRMED":
-            return 1
-        return 0 if receipt["judge_qualification"]["qualified"] and receipt["canary_wipe"]["clean"] else 1
-    return 0 if receipt["verdict"] == "CONFIRMED" else 1
+        if receipt["statistical_power_warning"]:
+            print(receipt["statistical_power_warning"])
+
+    return 0 if receipt["status"] == "dry_run_complete" and receipt["verdict"] == "INCONCLUSIVE" else 1
 
 
 if __name__ == "__main__":

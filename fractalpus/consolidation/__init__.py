@@ -25,6 +25,7 @@ _SYMBOL_TO_SUBMODULE: dict[str, str] = {
     "partition_disjoint_lanes": "sleep_engine",
     "generate_next_wave_plan": "sleep_engine",
     "run_sleep_consolidation": "sleep_engine",
+    "run_post_wave_consolidation": "sleep_engine",
     # Reflex Harvester
     "DEFAULT_SCAR_TTL_DAYS": "reflex_harvester",
     "DEFAULT_SCAR_TTL_WAVES": "reflex_harvester",
@@ -70,6 +71,8 @@ _SYMBOL_TO_SUBMODULE: dict[str, str] = {
     "emit_graveyard_antibodies": "autophagy",
     "build_entropy_reaper_pr_plan": "autophagy",
     "run_autophagy_sweep": "autophagy",
+    "BORAX_SHELFWARE_TAG": "autophagy",
+    "detect_borax_shelfware_organs": "autophagy",
 }
 
 __all__ = [

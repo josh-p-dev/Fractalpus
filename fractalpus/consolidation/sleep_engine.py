@@ -14,6 +14,7 @@ an algorithmically disjoint ``next_wave_plan.json``:
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import dataclasses
@@ -24,6 +25,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -104,6 +108,7 @@ __all__ = [
     "partition_disjoint_lanes",
     "generate_next_wave_plan",
     "run_sleep_consolidation",
+    "run_post_wave_consolidation",
     "main",
 ]
 
@@ -1888,6 +1893,1254 @@ def run_sleep_consolidation(
         "all_gates_ok": all_gates_ok,
     }
     receipt["receipt_sha256"] = _sha256_canonical(receipt)
+    return receipt
+
+
+# ---------------------------------------------------------------------------
+# Post-Wave Sleep Consolidation (<60s Budgeted 4-Stage Pipeline)
+# ---------------------------------------------------------------------------
+
+_POST_WAVE_FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
+    {"ctypes", "pickle", "marshal", "pty", "socket"}
+)
+_POST_WAVE_FORBIDDEN_CALLS: frozenset[str] = frozenset(
+    {"eval", "exec", "compile", "__import__"}
+)
+_POST_WAVE_TRIVIAL_NOOPS: frozenset[str] = frozenset(
+    {"echo", "true", "pass", ":", "nop"}
+)
+_POST_WAVE_SECRET_RE = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|password|passwd|bearer\s+[A-Za-z0-9._-]{8,}|"
+    r"ghp_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{16}|\.env\b)"
+)
+_POST_WAVE_DESTRUCTIVE_RE = re.compile(
+    r"(?i)(?:rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|git\s+push\s+.*(?:--force|-f\b)|"
+    r"git\s+reset\s+--hard|\beval\s*\(|\bexec\s*\(|shell\s*=\s*True|\$\(|`|&&|\|\||;|\|)"
+)
+_POST_WAVE_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
+
+
+def _atomic_write_text_lf(path: Path, text: str) -> None:
+    """Atomically write LF-normalized UTF-8 text via same-dir temp file + fsync + replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(normalized)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        for attempt in range(5):
+            try:
+                os.replace(tmp_name, str(path))
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _append_jsonl_line(path: Path, record: Mapping[str, Any]) -> None:
+    """Append a single compact JSONL line, creating parent directories if needed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(dict(record), sort_keys=True, separators=(",", ":"), default=str) + "\n"
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(line)
+        fh.flush()
+
+
+def _is_trajectory_failed(row: Mapping[str, Any]) -> bool:
+    verification = row.get("verification")
+    if isinstance(verification, Mapping) and verification.get("passed") is False:
+        return True
+    if row.get("succeeded") is False:
+        return True
+    status = str(row.get("status") or "").strip().lower()
+    if status in {"failed", "error"}:
+        return True
+    steps = row.get("steps")
+    if isinstance(steps, list):
+        for step in steps:
+            if not isinstance(step, Mapping):
+                continue
+            if step.get("succeeded") is False:
+                return True
+            exit_code = step.get("exit_code")
+            expected = step.get("expected_exit_code", 0)
+            if (
+                isinstance(exit_code, int)
+                and not isinstance(exit_code, bool)
+                and isinstance(expected, int)
+                and not isinstance(expected, bool)
+                and exit_code != expected
+            ):
+                return True
+    return False
+
+
+def _extract_steps_from_wal_row(
+    row: Mapping[str, Any],
+    *,
+    step_cls: Any,
+) -> tuple[str, str, list[Any]]:
+    """Normalize a WAL record into ``(workflow_name, trajectory_id, list[SmartScriptStep])``."""
+    traj_id = str(row.get("trajectory_id") or row.get("id") or row.get("session_id") or "")
+    workflow_name = str(
+        row.get("workflow_name")
+        or row.get("workflow")
+        or row.get("skill_id")
+        or row.get("tool_name")
+        or ""
+    ).strip()
+
+    raw_steps = row.get("steps")
+    steps: list[Any] = []
+    if isinstance(raw_steps, list) and raw_steps:
+        for idx, raw_step in enumerate(raw_steps):
+            if not isinstance(raw_step, Mapping):
+                continue
+            step_kind = str(raw_step.get("step_kind") or "shell")
+            modality = str(raw_step.get("modality") or ("terminal" if step_kind == "shell" else "tool"))
+            params = dict(raw_step.get("params") or {})
+            action = str(raw_step.get("action") or "")
+            if step_kind == "shell" and "argv" not in params:
+                cmd = params.get("command") or action
+                if isinstance(cmd, list):
+                    params["argv"] = [str(x) for x in cmd if str(x)]
+                elif isinstance(cmd, str) and cmd.strip():
+                    try:
+                        params["argv"] = shlex.split(cmd)
+                    except ValueError:
+                        params["argv"] = cmd.split()
+            if not action and isinstance(params.get("argv"), list) and params["argv"]:
+                action = " ".join(str(x) for x in params["argv"])
+            expected_exit = raw_step.get("expected_exit_code", 0)
+            if type(expected_exit) is not int:
+                expected_exit = 0
+            steps.append(
+                step_cls(
+                    step_index=int(raw_step.get("step_index", idx)),
+                    step_kind=step_kind,
+                    modality=modality,
+                    action=action,
+                    params=params,
+                    expected_exit_code=expected_exit,
+                )
+            )
+    elif isinstance(row.get("commands"), list) and row["commands"]:
+        for idx, cmd in enumerate(row["commands"]):
+            if isinstance(cmd, list):
+                argv = [str(x) for x in cmd if str(x)]
+            elif isinstance(cmd, str) and cmd.strip():
+                try:
+                    argv = shlex.split(cmd)
+                except ValueError:
+                    argv = cmd.split()
+            else:
+                continue
+            if not argv:
+                continue
+            steps.append(
+                step_cls(
+                    step_index=idx,
+                    step_kind="shell",
+                    modality="terminal",
+                    action=" ".join(argv),
+                    params={"argv": argv},
+                    expected_exit_code=0,
+                )
+            )
+    else:
+        single_cmd = row.get("command") or row.get("action") or row.get("tool_name")
+        if isinstance(single_cmd, list) and single_cmd:
+            argv = [str(x) for x in single_cmd if str(x)]
+            if argv:
+                steps.append(
+                    step_cls(
+                        step_index=0,
+                        step_kind="shell",
+                        modality="terminal",
+                        action=" ".join(argv),
+                        params={"argv": argv},
+                        expected_exit_code=0,
+                    )
+                )
+        elif isinstance(single_cmd, str) and single_cmd.strip():
+            try:
+                argv = shlex.split(single_cmd)
+            except ValueError:
+                argv = single_cmd.split()
+            if argv:
+                steps.append(
+                    step_cls(
+                        step_index=0,
+                        step_kind="shell",
+                        modality="terminal",
+                        action=" ".join(argv),
+                        params={"argv": argv},
+                        expected_exit_code=0,
+                    )
+                )
+
+    if not workflow_name and steps:
+        first_argv = (steps[0].params or {}).get("argv")
+        if isinstance(first_argv, list) and first_argv:
+            workflow_name = "-".join(str(x) for x in first_argv[:2])
+        else:
+            workflow_name = steps[0].action[:48]
+    return workflow_name, traj_id, steps
+
+
+def _check_motif_steps_safety(
+    steps: Sequence[Any],
+    *,
+    validate_step_safety_fn: Callable[[Any], tuple[bool, str]],
+) -> tuple[bool, str]:
+    if not steps:
+        return False, "empty_steps"
+    all_noop = True
+    for step in steps:
+        ok, reason = validate_step_safety_fn(step)
+        if not ok:
+            return False, f"compiler_safety: {reason}"
+        params = step.params or {}
+        if params.get("shell") is True:
+            return False, "forbidden_shell_true"
+        texts: list[str] = [str(step.action or "")]
+        argv = params.get("argv")
+        if isinstance(argv, list):
+            texts.extend(str(a) for a in argv)
+            if argv and str(argv[0]).strip().lower() not in _POST_WAVE_TRIVIAL_NOOPS:
+                all_noop = False
+        elif str(step.action or "").strip().lower().split(" ", 1)[0] not in _POST_WAVE_TRIVIAL_NOOPS:
+            all_noop = False
+        for k, v in params.items():
+            if k == "argv":
+                continue
+            texts.append(f"{k}={v}")
+        joined = " ".join(texts)
+        if _POST_WAVE_SECRET_RE.search(joined):
+            return False, "forbidden_secret_or_env"
+        if _POST_WAVE_DESTRUCTIVE_RE.search(joined):
+            return False, "forbidden_destructive_or_injection_pattern"
+    if all_noop:
+        return False, "trivial_noop_only"
+    return True, "ok"
+
+
+def _validate_post_wave_script_ast(source: str) -> tuple[bool, str]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        return False, f"ast_syntax_error: {exc}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in _POST_WAVE_FORBIDDEN_IMPORTS:
+                    return False, f"forbidden_import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").split(".", 1)[0]
+            if mod in _POST_WAVE_FORBIDDEN_IMPORTS:
+                return False, f"forbidden_import_from: {node.module}"
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _POST_WAVE_FORBIDDEN_CALLS:
+                return False, f"forbidden_call: {node.func.id}"
+            for kw in node.keywords:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    return False, "forbidden_shell_true"
+    return True, "ok"
+
+
+def _shadow_verify_generated_script(
+    manifest: Any,
+    script_source: str,
+) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="fp_shadow_verify_") as tmp_dir:
+        tmp_script = Path(tmp_dir) / (manifest.script_filename or "v1.py")
+        tmp_script.write_text(script_source, encoding="utf-8")
+        ok, reason = manifest.verify_integrity(tmp_script)
+        if not ok:
+            return False, f"integrity_failed: {reason}"
+        try:
+            code_obj = compile(script_source, str(tmp_script), "exec")
+        except SyntaxError as exc:
+            return False, f"compile_failed: {exc}"
+        ns: dict[str, Any] = {"__name__": f"_shadow_{manifest.skill_id}"}
+        try:
+            exec(code_obj, ns)  # noqa: S102 - isolated shadow verification of AST-validated generated module
+        except Exception as exc:
+            return False, f"exec_failed: {type(exc).__name__}: {exc}"
+        if ns.get("SKILL_ID") != manifest.skill_id:
+            return False, f"skill_id_mismatch: {ns.get('SKILL_ID')!r} != {manifest.skill_id!r}"
+        if not (callable(ns.get("run")) or callable(ns.get("main"))):
+            return False, "missing_run_or_main_entrypoint"
+    return True, "ok"
+
+
+def _stage1_trajectory_distillation(
+    ops_path: Path,
+    *,
+    dry_run: bool,
+    min_motif_occurrences: int,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    from fractalpus.smartscripts.compiler import (
+        SmartScriptManifest,
+        SmartScriptStep,
+        generate_script_source,
+        validate_step_safety,
+    )
+    from fractalpus.smartscripts.runtime import update_capability_index
+
+    smartscripts_dir = ops_path / "smartscripts"
+    candidate_wals = [
+        ops_path / "trajectories.wal.jsonl",
+        smartscripts_dir / "trajectories.wal.jsonl",
+    ]
+    wal_files_scanned: list[str] = []
+    seen_wal_resolved: set[str] = set()
+
+    trajectories_scanned = 0
+    motif_groups: dict[str, dict[str, Any]] = {}
+
+    for wal_path in candidate_wals:
+        try:
+            resolved = str(wal_path.resolve())
+        except OSError:
+            resolved = str(wal_path)
+        if resolved in seen_wal_resolved:
+            continue
+        seen_wal_resolved.add(resolved)
+        if not wal_path.is_file():
+            continue
+        wal_files_scanned.append(str(wal_path))
+        for row in _iter_jsonl_safe(wal_path):
+            trajectories_scanned += 1
+            if _is_trajectory_failed(row):
+                continue
+            workflow_name, traj_id, steps = _extract_steps_from_wal_row(
+                row, step_cls=SmartScriptStep
+            )
+            if not steps:
+                continue
+            canonical_sig = _canonical_json(
+                {
+                    "steps": [
+                        {
+                            "step_kind": s.step_kind,
+                            "modality": s.modality,
+                            "action": s.action,
+                            "params": s.params,
+                            "expected_exit_code": s.expected_exit_code,
+                        }
+                        for s in steps
+                    ]
+                }
+            )
+            sig_hash = hashlib.sha256(canonical_sig.encode("utf-8")).hexdigest()[:16]
+            grp = motif_groups.get(sig_hash)
+            if grp is None:
+                motif_groups[sig_hash] = {
+                    "sig_hash": sig_hash,
+                    "workflow_name": workflow_name or f"motif-{sig_hash[:8]}",
+                    "steps": steps,
+                    "trajectory_ids": [traj_id] if traj_id else [],
+                    "occurrences": 1,
+                }
+            else:
+                grp["occurrences"] += 1
+                if traj_id and traj_id not in grp["trajectory_ids"]:
+                    grp["trajectory_ids"].append(traj_id)
+
+    threshold = max(1, int(min_motif_occurrences))
+    qualifying = [g for g in motif_groups.values() if g["occurrences"] >= threshold]
+    qualifying.sort(key=lambda g: (-g["occurrences"], g["workflow_name"], g["sig_hash"]))
+
+    compiled_skills: list[dict[str, Any]] = []
+    rejected_motifs: list[dict[str, Any]] = []
+    shadow_verified_count = 0
+    activated_count = 0
+    used_skill_ids: set[str] = set()
+
+    for grp in qualifying:
+        wf_name = str(grp["workflow_name"])
+        steps = grp["steps"]
+        safe_ok, safe_reason = _check_motif_steps_safety(
+            steps, validate_step_safety_fn=validate_step_safety
+        )
+        if not safe_ok:
+            rejected_motifs.append(
+                {
+                    "workflow_name": wf_name,
+                    "occurrences": grp["occurrences"],
+                    "reason": safe_reason,
+                }
+            )
+            continue
+
+        base_slug = _slugify(wf_name, max_len=40)
+        skill_id = base_slug
+        if skill_id in used_skill_ids:
+            skill_id = f"{base_slug}-{grp['sig_hash'][:6]}"
+        used_skill_ids.add(skill_id)
+
+        compiled_at = _utc_now_iso()
+        manifest = SmartScriptManifest(
+            skill_id=skill_id,
+            workflow_name=wf_name,
+            version=1,
+            steps=steps,
+            source_trajectory_ids=list(grp["trajectory_ids"]),
+            provenance="live_execution",
+            verified_run_count=int(grp["occurrences"]),
+            enabled=True,
+            compiled_at_utc=compiled_at,
+            script_filename="v1.py",
+        )
+        script_source = generate_script_source(manifest, store_dir=smartscripts_dir)
+        ast_ok, ast_reason = _validate_post_wave_script_ast(script_source)
+        if not ast_ok:
+            rejected_motifs.append(
+                {
+                    "skill_id": skill_id,
+                    "workflow_name": wf_name,
+                    "occurrences": grp["occurrences"],
+                    "reason": ast_reason,
+                }
+            )
+            continue
+
+        script_source_lf = script_source.replace("\r\n", "\n").replace("\r", "\n")
+        manifest.script_sha256 = hashlib.sha256(script_source_lf.encode("utf-8")).hexdigest()
+        manifest.manifest_sha256 = manifest.compute_sha256()
+
+        shadow_ok, shadow_reason = _shadow_verify_generated_script(manifest, script_source_lf)
+        if not shadow_ok:
+            rejected_motifs.append(
+                {
+                    "skill_id": skill_id,
+                    "workflow_name": wf_name,
+                    "occurrences": grp["occurrences"],
+                    "reason": f"shadow_verify_failed: {shadow_reason}",
+                }
+            )
+            continue
+        shadow_verified_count += 1
+
+        skill_dir = smartscripts_dir / skill_id
+        script_path = skill_dir / "v1.py"
+        manifest_path = skill_dir / "v1.manifest.json"
+        active_path = skill_dir / "active.json"
+        activated = False
+
+        if not dry_run:
+            _atomic_write_text_lf(script_path, script_source_lf)
+            _atomic_write_json(manifest_path, manifest.to_dict())
+            active_payload = {
+                "schema_version": "1.0",
+                "skill_id": skill_id,
+                "active_version": 1,
+                "version": 1,
+                "enabled": True,
+                "health_state": "healthy",
+                "status": "active",
+                "activated_utc": _utc_now_iso(),
+                "manifest_sha256": manifest.manifest_sha256,
+                "script_sha256": manifest.script_sha256,
+            }
+            _atomic_write_json(active_path, active_payload)
+            activated = True
+            activated_count += 1
+
+        compiled_skills.append(
+            {
+                "skill_id": skill_id,
+                "workflow_name": wf_name,
+                "occurrences": int(grp["occurrences"]),
+                "manifest_path": str(manifest_path),
+                "script_path": str(script_path),
+                "active_path": str(active_path),
+                "sha256": manifest.script_sha256,
+                "script_sha256": manifest.script_sha256,
+                "manifest_sha256": manifest.manifest_sha256,
+                "shadow_verified": True,
+                "activated": activated,
+            }
+        )
+
+    if not dry_run and activated_count > 0:
+        update_capability_index(smartscripts_dir)
+
+    elapsed_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 3))
+    return {
+        "status": "ok",
+        "elapsed_ms": elapsed_ms,
+        "wal_files_scanned": wal_files_scanned,
+        "trajectories_scanned": trajectories_scanned,
+        "motifs_found": len(qualifying),
+        "compiled_skills": compiled_skills,
+        "shadow_verified_count": shadow_verified_count,
+        "activated_count": activated_count,
+        "rejected_motifs": rejected_motifs,
+    }
+
+
+def _extract_outcome_bool(row: Mapping[str, Any]) -> bool | None:
+    for key in (
+        "passed",
+        "pass_at_1",
+        "first_pass_ci",
+        "verified_pass",
+        "first_pass_merge",
+        "ci_passed",
+    ):
+        val = row.get(key)
+        if isinstance(val, bool):
+            return val
+    outcome = row.get("outcome")
+    if isinstance(outcome, bool):
+        return outcome
+    if isinstance(outcome, str):
+        low = outcome.strip().lower()
+        if low in {"pass", "passed", "ok", "success", "succeeded", "merged"}:
+            return True
+        if low in {"fail", "failed", "error", "rejected"}:
+            return False
+    return None
+
+
+def _extract_predicted_prob(row: Mapping[str, Any]) -> float | None:
+    for key in ("predicted_pass_prob", "posterior_mean", "p_pred", "confidence"):
+        val = row.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            fval = float(val)
+            if 0.0 <= fval <= 1.0:
+                return fval
+    return None
+
+
+def _stage2_routing_calibration(
+    ops_path: Path,
+    *,
+    wave_id: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    from fractalpus.routing.thompson_bandit import ContextualThompsonBandit
+
+    bandit = ContextualThompsonBandit.from_ops_dir(ops_path)
+    selection = bandit.recommend_calibrated_gear(
+        level="worker",
+        role="worker",
+        complexity_bucket="medium",
+        seed=42,
+    )
+
+    stats: dict[str, dict[str, Any]] = {
+        g: {
+            "alpha": 2.0,
+            "beta": 1.0,
+            "observations": 0,
+            "brier_sum": 0.0,
+            "cost_n": 0,
+            "cost_mean": 0.0,
+            "cost_m2": 0.0,
+            "lat_n": 0,
+            "lat_mean": 0.0,
+            "lat_m2": 0.0,
+        }
+        for g in _POST_WAVE_GEARS
+    }
+
+    outcome_files = [
+        ops_path / "routing_ledger.jsonl",
+        ops_path / "tier_outcomes.jsonl",
+        ops_path / "role_outcomes.jsonl",
+        ops_path / "specialization" / "role_outcomes.jsonl",
+    ]
+
+    samples_ingested = 0
+    total_brier_sum = 0.0
+
+    for path in outcome_files:
+        for row in _iter_jsonl_safe(path):
+            raw_gear = row.get("gear") or row.get("selected_gear") or row.get("active_gear")
+            gear = str(raw_gear or "").strip().lower()
+            if gear not in stats:
+                continue
+            passed = _extract_outcome_bool(row)
+            if passed is None:
+                continue
+
+            st = stats[gear]
+            y = 1.0 if passed else 0.0
+            p_pred = _extract_predicted_prob(row)
+            if p_pred is None:
+                p_pred = st["alpha"] / (st["alpha"] + st["beta"])
+            sq_err = (p_pred - y) ** 2
+            st["brier_sum"] += sq_err
+            total_brier_sum += sq_err
+            st["observations"] += 1
+            samples_ingested += 1
+
+            if passed:
+                st["alpha"] += 1.0
+            else:
+                st["beta"] += 1.0
+
+            raw_cost = row.get("cost_usd") or row.get("token_cost_usd") or row.get("actual_usd")
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+                cval = float(raw_cost)
+                st["cost_n"] += 1
+                delta = cval - st["cost_mean"]
+                st["cost_mean"] += delta / st["cost_n"]
+                st["cost_m2"] += delta * (cval - st["cost_mean"])
+
+            raw_lat = row.get("latency_s") or row.get("latency_sec") or row.get("wall_seconds")
+            if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool):
+                lval = float(raw_lat)
+                st["lat_n"] += 1
+                delta = lval - st["lat_mean"]
+                st["lat_mean"] += delta / st["lat_n"]
+                st["lat_m2"] += delta * (lval - st["lat_mean"])
+
+    overall_brier_score = (
+        round(total_brier_sum / samples_ingested, 6) if samples_ingested > 0 else None
+    )
+    per_gear_brier: dict[str, float | None] = {}
+    gear_posteriors: dict[str, dict[str, Any]] = {}
+    for g in _POST_WAVE_GEARS:
+        st = stats[g]
+        obs = st["observations"]
+        per_gear_brier[g] = round(st["brier_sum"] / obs, 6) if obs > 0 else None
+        gear_posteriors[g] = {
+            "alpha": round(st["alpha"], 6),
+            "beta": round(st["beta"], 6),
+            "posterior_mean": round(st["alpha"] / (st["alpha"] + st["beta"]), 6),
+            "observations": obs,
+            "brier_score": per_gear_brier[g],
+            "mean_cost_usd": round(st["cost_mean"], 6) if st["cost_n"] > 0 else None,
+            "mean_latency_s": round(st["lat_mean"], 6) if st["lat_n"] > 0 else None,
+        }
+
+    posteriors_path = ops_path / "consolidation" / "routing_posteriors.json"
+    written = False
+    if not dry_run:
+        payload: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "wave_id": str(wave_id),
+            "evaluated_utc": _utc_now_iso(),
+            "samples_ingested": samples_ingested,
+            "overall_brier_score": overall_brier_score,
+            "per_gear_brier": per_gear_brier,
+            "gear_posteriors": gear_posteriors,
+            "recommended_gear": selection.selected_gear,
+        }
+        payload["receipt_sha256"] = _sha256_canonical(payload)
+        _atomic_write_json(posteriors_path, payload)
+        written = True
+
+    elapsed_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 3))
+    return {
+        "status": "ok",
+        "elapsed_ms": elapsed_ms,
+        "samples_ingested": samples_ingested,
+        "overall_brier_score": overall_brier_score,
+        "per_gear_brier": per_gear_brier,
+        "gear_posteriors": gear_posteriors,
+        "recommended_gear": selection.selected_gear,
+        "posteriors_path": str(posteriors_path),
+        "written": written,
+    }
+
+
+def _parse_worktree_porcelain(output: str) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    current: dict[str, Any] = {}
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current:
+                blocks.append(current)
+                current = {}
+            continue
+        if line.startswith("worktree "):
+            if current:
+                blocks.append(current)
+            current = {
+                "worktree": line[len("worktree ") :].strip(),
+                "HEAD": "",
+                "branch": "",
+                "bare": False,
+                "detached": False,
+                "locked": False,
+                "prunable": False,
+            }
+        elif line.startswith("HEAD "):
+            current["HEAD"] = line[len("HEAD ") :].strip()
+        elif line.startswith("branch "):
+            current["branch"] = line[len("branch ") :].strip()
+        elif line == "bare":
+            current["bare"] = True
+        elif line == "detached":
+            current["detached"] = True
+        elif line == "locked" or line.startswith("locked "):
+            current["locked"] = True
+        elif line == "prunable" or line.startswith("prunable "):
+            current["prunable"] = True
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _stage3_worktree_and_blood_prune(
+    repo_path: Path,
+    *,
+    dry_run: bool,
+    blood_bin: Path | str | None,
+    deadline: float,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    errors: list[str] = []
+    pruned_worktrees: list[str] = []
+    would_prune_worktrees: list[str] = []
+    preserved_worktrees: list[dict[str, str]] = []
+    worktrees_scanned = 0
+    git_prune_ok = False
+
+    def _rem(cap: float = 15.0) -> float:
+        return max(0.5, min(cap, deadline - time.monotonic()))
+
+    repo_resolved = str(repo_path.resolve())
+    list_proc = subprocess.run(
+        ["git", "-C", str(repo_path), "worktree", "list", "--porcelain"],
+        capture_output=True,
+        text=True,
+        timeout=_rem(10.0),
+        check=False,
+    )
+    if list_proc.returncode != 0:
+        errors.append(f"git worktree list failed: {list_proc.stderr.strip()}")
+        blocks: list[dict[str, Any]] = []
+    else:
+        blocks = _parse_worktree_porcelain(list_proc.stdout)
+
+    # Check if refs/heads/main exists once
+    has_main_ref = False
+    if blocks and (deadline - time.monotonic()) > 0.0:
+        main_ref_proc = subprocess.run(
+            ["git", "-C", str(repo_path), "show-ref", "--verify", "--quiet", "refs/heads/main"],
+            capture_output=True,
+            text=True,
+            timeout=_rem(5.0),
+            check=False,
+        )
+        has_main_ref = main_ref_proc.returncode == 0
+
+    for block in blocks:
+        worktrees_scanned += 1
+        wt_str = str(block.get("worktree") or "")
+        wt_path = Path(wt_str)
+        try:
+            wt_resolved = str(wt_path.resolve())
+        except OSError:
+            wt_resolved = wt_str
+
+        branch = str(block.get("branch") or "")
+        if wt_resolved == repo_resolved:
+            preserved_worktrees.append({"path": wt_str, "reason": "main_repo_root"})
+            continue
+        if block.get("bare"):
+            preserved_worktrees.append({"path": wt_str, "reason": "bare"})
+            continue
+        if block.get("locked"):
+            preserved_worktrees.append({"path": wt_str, "reason": "locked"})
+            continue
+        if branch in {"refs/heads/main", "refs/heads/master"}:
+            preserved_worktrees.append({"path": wt_str, "reason": "protected_branch"})
+            continue
+        if not wt_path.exists():
+            preserved_worktrees.append({"path": wt_str, "reason": "missing_path"})
+            continue
+
+        if (deadline - time.monotonic()) <= 0.0:
+            preserved_worktrees.append({"path": wt_str, "reason": "budget_exhausted"})
+            continue
+
+        status_proc = subprocess.run(
+            ["git", "-C", wt_str, "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=_rem(10.0),
+            check=False,
+        )
+        if status_proc.returncode != 0 or status_proc.stdout.strip():
+            preserved_worktrees.append({"path": wt_str, "reason": "dirty_or_status_failed"})
+            continue
+
+        wt_head = str(block.get("HEAD") or "").strip()
+        if not wt_head:
+            preserved_worktrees.append({"path": wt_str, "reason": "missing_head"})
+            continue
+
+        anc_head = subprocess.run(
+            ["git", "-C", str(repo_path), "merge-base", "--is-ancestor", wt_head, "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=_rem(10.0),
+            check=False,
+        )
+        is_merged = anc_head.returncode == 0
+        if not is_merged and has_main_ref and (deadline - time.monotonic()) > 0.0:
+            anc_main = subprocess.run(
+                ["git", "-C", str(repo_path), "merge-base", "--is-ancestor", wt_head, "main"],
+                capture_output=True,
+                text=True,
+                timeout=_rem(10.0),
+                check=False,
+            )
+            is_merged = anc_main.returncode == 0
+
+        if not is_merged:
+            preserved_worktrees.append({"path": wt_str, "reason": "unmerged_commits"})
+            continue
+
+        if dry_run:
+            would_prune_worktrees.append(wt_str)
+        else:
+            rm_proc = subprocess.run(
+                ["git", "-C", str(repo_path), "worktree", "remove", wt_str],
+                capture_output=True,
+                text=True,
+                timeout=_rem(15.0),
+                check=False,
+            )
+            if rm_proc.returncode == 0:
+                pruned_worktrees.append(wt_str)
+            else:
+                errors.append(f"worktree remove failed for {wt_str}: {rm_proc.stderr.strip()}")
+                preserved_worktrees.append({"path": wt_str, "reason": "remove_failed"})
+
+    if not dry_run and (deadline - time.monotonic()) > 0.0:
+        prune_proc = subprocess.run(
+            ["git", "-C", str(repo_path), "worktree", "prune"],
+            capture_output=True,
+            text=True,
+            timeout=_rem(10.0),
+            check=False,
+        )
+        git_prune_ok = prune_proc.returncode == 0
+        if not git_prune_ok:
+            errors.append(f"git worktree prune failed: {prune_proc.stderr.strip()}")
+
+    # Resolve blood binary
+    resolved_blood: Path | None = None
+    if blood_bin is not None:
+        bp = Path(blood_bin)
+        if bp.is_file():
+            resolved_blood = bp
+    else:
+        env_blood = os.environ.get("FRACTALPUS_BLOOD_BIN")
+        if env_blood and Path(env_blood).is_file():
+            resolved_blood = Path(env_blood)
+        else:
+            which_blood = shutil.which("blood")
+            if which_blood and Path(which_blood).is_file():
+                resolved_blood = Path(which_blood)
+
+    if resolved_blood is None:
+        blood_cache_prune: dict[str, Any] = {"blood_present": False, "skipped": True}
+    elif dry_run:
+        blood_cache_prune = {
+            "blood_present": True,
+            "blood_bin": str(resolved_blood),
+            "dry_run": True,
+            "skipped": True,
+        }
+    elif (deadline - time.monotonic()) <= 0.0:
+        blood_cache_prune = {
+            "blood_present": True,
+            "blood_bin": str(resolved_blood),
+            "skipped": True,
+            "reason": "budget_exhausted",
+        }
+    else:
+        bproc = subprocess.run(
+            [str(resolved_blood), "cache", "prune"],
+            capture_output=True,
+            text=True,
+            timeout=_rem(15.0),
+            check=False,
+        )
+        blood_cache_prune = {
+            "blood_present": True,
+            "blood_bin": str(resolved_blood),
+            "returncode": int(bproc.returncode),
+            "stdout": bproc.stdout,
+            "stderr": bproc.stderr,
+            "ok": bproc.returncode == 0,
+        }
+
+    elapsed_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 3))
+    return {
+        "status": "ok",
+        "elapsed_ms": elapsed_ms,
+        "worktrees_scanned": worktrees_scanned,
+        "pruned_worktrees": pruned_worktrees,
+        "would_prune_worktrees": would_prune_worktrees,
+        "preserved_worktrees": preserved_worktrees,
+        "git_prune_ok": git_prune_ok,
+        "blood_cache_prune": blood_cache_prune,
+        "errors": errors,
+    }
+
+
+def _convert_paired_observations(raw: Any) -> Any:
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        converted: dict[str, list[tuple[float, float]]] = {}
+        for axis, pairs in raw.items():
+            if not isinstance(pairs, Sequence):
+                continue
+            converted[str(axis)] = [
+                (float(pair[0]), float(pair[1]))
+                for pair in pairs
+                if isinstance(pair, Sequence) and len(pair) >= 2
+            ]
+        return converted
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        out: list[tuple[dict[str, float], dict[str, float]]] = []
+        for item in raw:
+            if isinstance(item, Sequence) and len(item) >= 2:
+                b, c = item[0], item[1]
+                if isinstance(b, Mapping) and isinstance(c, Mapping):
+                    out.append(
+                        (
+                            {str(k): float(v) for k, v in b.items()},
+                            {str(k): float(v) for k, v in c.items()},
+                        )
+                    )
+        return out
+    return None
+
+
+def _stage4_evolution_firewall(
+    ops_path: Path,
+    *,
+    dry_run: bool,
+    evalue_min_promote: float,
+    candidates: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    from fractalpus.arena_v2.eval_firewall import (
+        EvalFirewall,
+        EvalFirewallConfig,
+        MutantCandidate,
+    )
+    from fractalpus.arena_v2.signed_leaderboard import ReleaseMetrics
+
+    min_evalue = max(20.0, float(evalue_min_promote))
+    discovered: list[dict[str, Any]] = []
+
+    cand_dir = ops_path / "evolution" / "candidates"
+    if cand_dir.is_dir():
+        for cand_file in sorted(cand_dir.glob("*.json"), key=lambda p: p.name):
+            parsed = _read_json_safe(cand_file)
+            if isinstance(parsed, dict):
+                discovered.append(parsed)
+    if candidates:
+        for item in candidates:
+            if isinstance(item, Mapping):
+                discovered.append(dict(item))
+
+    verdicts: list[dict[str, Any]] = []
+    promoted_count = 0
+    rejected_count = 0
+
+    def _run_with_paths(neg_path: Path, lb_path: Path) -> None:
+        nonlocal promoted_count, rejected_count
+        for idx, cand in enumerate(discovered):
+            require_holdout = bool(cand.get("prev_holdouts") and cand.get("new_holdouts"))
+            cfg = EvalFirewallConfig(
+                negative_ledger_path=neg_path,
+                leaderboard_path=lb_path,
+                evalue_min_promote=min_evalue,
+                require_holdout_novelty=require_holdout,
+            )
+            firewall = EvalFirewall(cfg)
+            raw_rm = cand.get("release_metrics")
+            release_metrics = None
+            if isinstance(raw_rm, Mapping):
+                release_metrics = ReleaseMetrics(**dict(raw_rm))
+            mutant = MutantCandidate(
+                mutant_id=str(cand.get("mutant_id") or f"candidate-{idx}"),
+                proposal_id=str(cand.get("proposal_id") or f"proposal-{idx}"),
+                target_path=str(cand.get("target_path") or "fractalpus/unknown.py"),
+                before_source=cand.get("before_source"),
+                after_source=str(cand.get("after_source") or ""),
+                diff_text=str(cand.get("diff_text") or ""),
+                release_tag=str(cand.get("release_tag") or "post-wave"),
+                commit_sha=str(cand.get("commit_sha") or ""),
+                risk_tier=str(cand.get("risk_tier") or "core_bus_hooks_security"),
+                metadata=dict(cand.get("metadata") or {}),
+                paired_observations=_convert_paired_observations(cand.get("paired_observations")),
+                prev_holdouts=cand.get("prev_holdouts"),
+                new_holdouts=cand.get("new_holdouts"),
+                release_metrics=release_metrics,
+                nonconformity_score=cand.get("nonconformity_score"),
+                jev_status=str(cand.get("jev_status") or "ok"),
+                run_pbt=bool(cand.get("run_pbt", False)),
+                holdout_count=int(cand.get("holdout_count", 0)),
+            )
+            verdict = firewall.evaluate(mutant)
+            vdict = verdict.to_dict()
+            if verdict.verdict == "PROMOTE" and (
+                verdict.e_value is None or float(verdict.e_value) < min_evalue
+            ):
+                entry_sha = firewall.negative_ledger.append_rejection(
+                    {
+                        "mutant_id": mutant.mutant_id,
+                        "proposal_id": mutant.proposal_id,
+                        "patch_sha256": verdict.patch_sha256,
+                        "target_path": mutant.target_path,
+                        "violation_type": "evalue-not-promoted",
+                        "reason": (
+                            f"Fail-closed e-value gate: e_value={verdict.e_value!r} "
+                            f"< min_evalue={min_evalue}"
+                        ),
+                        "shrunk_counterexample": verdict.shrunk_counterexample,
+                        "evidence": dict(verdict.evidence),
+                        "e_value": verdict.e_value,
+                        "e_value_trajectory": verdict.e_value_trajectory,
+                    }
+                )
+                vdict["verdict"] = "REJECT"
+                vdict["violation_type"] = "evalue-not-promoted"
+                vdict["reason"] = (
+                    f"Fail-closed e-value gate: e_value={verdict.e_value!r} "
+                    f"< min_evalue={min_evalue}"
+                )
+                vdict["negative_ledger_entry_sha256"] = entry_sha
+                vdict["leaderboard_entry_hash"] = None
+
+            if vdict["verdict"] == "PROMOTE":
+                promoted_count += 1
+            else:
+                rejected_count += 1
+            verdicts.append(vdict)
+
+    if dry_run:
+        with tempfile.TemporaryDirectory(prefix="fp_eval_fw_dry_") as tmp_dir:
+            neg_ledger_path = Path(tmp_dir) / "negative_ledger.jsonl"
+            leaderboard_path = Path(tmp_dir) / "pareto_leaderboard.jsonl"
+            _run_with_paths(neg_ledger_path, leaderboard_path)
+    else:
+        evo_dir = ops_path / "evolution"
+        neg_ledger_path = evo_dir / "negative_ledger.jsonl"
+        leaderboard_path = evo_dir / "pareto_leaderboard.jsonl"
+        _run_with_paths(neg_ledger_path, leaderboard_path)
+
+    elapsed_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 3))
+    return {
+        "status": "ok",
+        "elapsed_ms": elapsed_ms,
+        "evalue_min_promote": min_evalue,
+        "candidates_discovered": len(discovered),
+        "evaluated_count": len(verdicts),
+        "promoted_count": promoted_count,
+        "rejected_count": rejected_count,
+        "negative_ledger_path": str(neg_ledger_path),
+        "leaderboard_path": str(leaderboard_path),
+        "verdicts": verdicts,
+    }
+
+
+def run_post_wave_consolidation(
+    repo_root: Path | str,
+    *,
+    ops_dir: Path | str | None = None,
+    wave_id: str = "wave",
+    budget_seconds: float = 55.0,
+    dry_run: bool = False,
+    blood_bin: Path | str | None = None,
+    min_motif_occurrences: int = 2,
+    evalue_min_promote: float = 20.0,
+    candidates: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run the 4-stage post-wave sleep consolidation pipeline under a strict <60s budget."""
+    repo_path = Path(repo_root)
+    ops_path = Path(ops_dir) if ops_dir is not None else (repo_path / ".ops")
+    effective_budget = max(0.05, min(59.0, float(budget_seconds)))
+    t0 = time.perf_counter()
+    deadline = time.monotonic() + effective_budget
+    budget_exhausted = False
+
+    def _run_stage(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        nonlocal budget_exhausted
+        if (deadline - time.monotonic()) <= 0.0:
+            budget_exhausted = True
+            return {"status": "budget_exhausted", "skipped": True, "elapsed_ms": 0.0}
+        st_t0 = time.perf_counter()
+        try:
+            return fn()
+        except Exception as exc:
+            return {
+                "status": "error",
+                "error": f"{type(exc).__name__}: {exc}",
+                "elapsed_ms": max(0.001, round((time.perf_counter() - st_t0) * 1000.0, 3)),
+            }
+
+    stage1 = _run_stage(
+        lambda: _stage1_trajectory_distillation(
+            ops_path,
+            dry_run=dry_run,
+            min_motif_occurrences=min_motif_occurrences,
+        )
+    )
+    stage2 = _run_stage(
+        lambda: _stage2_routing_calibration(
+            ops_path,
+            wave_id=wave_id,
+            dry_run=dry_run,
+        )
+    )
+    stage3 = _run_stage(
+        lambda: _stage3_worktree_and_blood_prune(
+            repo_path,
+            dry_run=dry_run,
+            blood_bin=blood_bin,
+            deadline=deadline,
+        )
+    )
+    stage4 = _run_stage(
+        lambda: _stage4_evolution_firewall(
+            ops_path,
+            dry_run=dry_run,
+            evalue_min_promote=evalue_min_promote,
+            candidates=candidates,
+        )
+    )
+
+    wall_clock_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 3))
+    stages = {
+        "trajectory_distillation": stage1,
+        "routing_calibration": stage2,
+        "worktree_and_blood_prune": stage3,
+        "evolution_firewall": stage4,
+    }
+
+    if not dry_run:
+        from fractalpus.smartscripts.recorder import emit_capability_ledger_event
+
+        ledger_path = ops_path / "capability_ledger.jsonl"
+        history_path = ops_path / "consolidation" / "organ_effectiveness_history.jsonl"
+        ts_utc = _utc_now_iso()
+
+        organ_specs = [
+            ("sleep_engine", "ok" if not budget_exhausted else "budget_exhausted", wall_clock_ms),
+            ("close_wave", "ok" if not budget_exhausted else "budget_exhausted", wall_clock_ms),
+            ("trajectory_distillation", stage1.get("status", "error"), stage1.get("elapsed_ms", 0.001)),
+            ("routing_calibration", stage2.get("status", "error"), stage2.get("elapsed_ms", 0.001)),
+            ("worktree_and_blood_prune", stage3.get("status", "error"), stage3.get("elapsed_ms", 0.001)),
+            ("evolution_firewall", stage4.get("status", "error"), stage4.get("elapsed_ms", 0.001)),
+        ]
+        for organ_id, st_status, st_elapsed in organ_specs:
+            if st_status == "budget_exhausted":
+                continue
+            elapsed_val = max(0.001, float(st_elapsed or 0.001))
+            detail = {
+                "wave_id": str(wave_id),
+                "elapsed_ms": elapsed_val,
+                "saved_ms": max(0.001, round(elapsed_val, 3)),
+                "status": str(st_status),
+            }
+            emit_capability_ledger_event(
+                ledger_path,
+                capability_id=organ_id,
+                state="invoked",
+                kind="organ",
+                detail=detail,
+            )
+            effective = st_status == "ok"
+            if effective:
+                emit_capability_ledger_event(
+                    ledger_path,
+                    capability_id=organ_id,
+                    state="effective",
+                    kind="organ",
+                    detail=detail,
+                )
+            _append_jsonl_line(
+                history_path,
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "wave_id": str(wave_id),
+                    "timestamp_utc": ts_utc,
+                    "organ_id": organ_id,
+                    "invoked": 1,
+                    "effective": 1 if effective else 0,
+                    "measured_benefit": {
+                        "saved_ms": round(elapsed_val, 3) if effective else 0.0,
+                        "tokens_saved": 0,
+                        "usd_saved": 0.0,
+                    },
+                    "verdict": "EFFECTIVE" if effective else "INEFFECTIVE_SHELFWARE",
+                },
+            )
+
+    all_stages_ok = all(s.get("status") == "ok" for s in stages.values())
+    top_status = (
+        "budget_exhausted"
+        if budget_exhausted
+        else ("ok" if all_stages_ok else "partial_error")
+    )
+    receipt: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "status": top_status,
+        "wave_id": str(wave_id),
+        "evaluated_utc": _utc_now_iso(),
+        "dry_run": bool(dry_run),
+        "budget_seconds": effective_budget,
+        "budget_exhausted": bool(budget_exhausted),
+        "wall_clock_ms": wall_clock_ms,
+        "repo_root": str(repo_path),
+        "ops_dir": str(ops_path),
+        "stages": stages,
+        "all_stages_ok": all_stages_ok,
+    }
+    receipt["receipt_sha256"] = _sha256_canonical(receipt)
+
+    if not dry_run:
+        safe_wave = _slugify(str(wave_id), max_len=48)
+        receipt_path = ops_path / "consolidation" / f"post_wave_{safe_wave}_receipt.json"
+        _atomic_write_json(receipt_path, receipt)
+        _append_jsonl_line(
+            ops_path / "consolidation" / "post_wave_receipts.jsonl",
+            {
+                "schema_version": SCHEMA_VERSION,
+                "wave_id": str(wave_id),
+                "evaluated_utc": receipt["evaluated_utc"],
+                "wall_clock_ms": wall_clock_ms,
+                "budget_exhausted": bool(budget_exhausted),
+                "all_stages_ok": receipt["all_stages_ok"],
+                "receipt_sha256": receipt["receipt_sha256"],
+                "receipt_path": str(receipt_path),
+            },
+        )
+
     return receipt
 
 

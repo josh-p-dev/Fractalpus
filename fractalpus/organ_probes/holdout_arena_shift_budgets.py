@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 from . import register_organ_probe
@@ -167,12 +168,33 @@ def _check_shift_budgets(cfg: dict[str, Any], label: str) -> list[str]:
     return violations
 
 
+def dogfood_holdout_arena_shift_budgets(
+    sandbox_root: Path,
+    package_root: Path,
+    active_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Run real zero-mock holdout_gate + singularity_arena dogfood check."""
+    t0 = time.perf_counter()
+    smoke_ok, smoke_msg, smoke_ev = _run_holdout_arena_runtime_smoke()
+    measured_ms = float(smoke_ev.get("elapsed_ms", 0.0) or 0.0)
+    if measured_ms <= 0.0:
+        measured_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    elapsed_ms = max(0.01, measured_ms)
+    return {
+        "ok": smoke_ok,
+        "detail": smoke_msg,
+        "elapsed_ms": elapsed_ms,
+        "evidence": dict(smoke_ev),
+    }
+
+
 @register_organ_probe(
     id="holdout_arena_shift_budgets",
     name="Holdout Arena & Shift Budgets",
     required=True,
     optional_until_merged=False,
     order=90,
+    dogfood_fn=dogfood_holdout_arena_shift_budgets,
 )
 def audit_holdout_arena_shift_budgets(ctx: OrganProbeContext) -> dict[str, Any]:
     spec = ctx.spec

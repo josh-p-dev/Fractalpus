@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import inspect
+import json
+import re
 import sys
+import time
+from pathlib import Path
 from typing import Any
 
 from . import register_organ_probe
@@ -13,6 +17,7 @@ from ._common import (
     _DISABLED_MODES,
     _L1_DEMOTING_OVERRIDE_ROLES,
     _L2_DEMOTING_OVERRIDE_ROLES,
+    _code_root,
     _ensure_import_path,
     _is_low_tier_model,
     _is_nonempty_file,
@@ -20,6 +25,120 @@ from ._common import (
     _make_level,
     _rollup_organ,
 )
+
+_ROUTING_RECEIPT_RE = re.compile(r"(?:routing_ledger|gear_state|jev_receipts)")
+
+
+def _extract_eco_tier_models(active_cfg: dict[str, Any]) -> set[str]:
+    """Derive eco-gear model slugs from active_cfg (or shipped config SSOT) without hardcoded literals."""
+    def _collect_from_cfg(cfg: dict[str, Any]) -> set[str]:
+        found: set[str] = set()
+        gears = cfg.get("gears") if isinstance(cfg.get("gears"), dict) else {}
+        eco = gears.get("eco") if isinstance(gears.get("eco"), dict) else {}
+        eco_models_block = eco.get("models") if isinstance(eco.get("models"), dict) else {}
+
+        def _collect(obj: Any) -> None:
+            if isinstance(obj, str):
+                val = obj.strip().lower()
+                if val and "-" in val:
+                    found.add(val)
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    _collect(v)
+            elif isinstance(obj, (list, tuple, set)):
+                for v in obj:
+                    _collect(v)
+
+        _collect(eco_models_block)
+        models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+        worker_slug = models.get("worker")
+        if isinstance(worker_slug, str) and worker_slug.strip():
+            found.add(worker_slug.strip().lower())
+        return found
+
+    eco_models = _collect_from_cfg(active_cfg)
+    if not eco_models:
+        shipped_path = _code_root() / "fractalpus.config.json"
+        if shipped_path.is_file():
+            try:
+                shipped_cfg = json.loads(shipped_path.read_text(encoding="utf-8"))
+                if isinstance(shipped_cfg, dict):
+                    eco_models = _collect_from_cfg(shipped_cfg)
+            except (OSError, json.JSONDecodeError):
+                pass
+    return eco_models
+
+
+def _is_valid_eco_model(model: str, active_cfg: dict[str, Any]) -> bool:
+    model_low = model.strip().lower()
+    if not model_low:
+        return False
+    eco_models = _extract_eco_tier_models(active_cfg)
+    if model_low in eco_models:
+        return True
+    for slug in eco_models:
+        prefix = slug.rsplit("-", 1)[0] + "-" if "-" in slug else slug
+        if prefix and model_low.startswith(prefix):
+            return True
+    return False
+
+
+def dogfood_auto_transmission(
+    sandbox_root: Path, package_root: Path, active_cfg: dict[str, Any]
+) -> dict[str, Any]:
+    """Zero-mock dogfood: route L1 chief_of_staff and L2 builder through select_transmission_gear_and_model."""
+    t0 = time.perf_counter()
+    added_pkg = _ensure_import_path(package_root)
+    try:
+        from ..auto_transmission import select_transmission_gear_and_model
+
+        dec_l1 = select_transmission_gear_and_model(
+            level="l1",
+            role="chief_of_staff",
+            cfg=active_cfg,
+            cwd=sandbox_root,
+            use_jev=False,
+            emit_ledger=False,
+        )
+        dec_l2 = select_transmission_gear_and_model(
+            level="l2",
+            role="builder",
+            cfg=active_cfg,
+            cwd=sandbox_root,
+            use_jev=False,
+            emit_ledger=False,
+        )
+        m1 = str(getattr(dec_l1, "selected_model", "") or "").strip()
+        g1 = str(getattr(dec_l1, "gear", "") or "").strip().lower()
+        m2 = str(getattr(dec_l2, "selected_model", "") or "").strip()
+        g2 = str(getattr(dec_l2, "gear", "") or "").strip().lower()
+        ok = bool(m1 and g1 and m2 and g2)
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        evidence: dict[str, Any] = {
+            "routed": {"L1:chief_of_staff": m1, "L2:builder": m2},
+            "gears": {"L1:chief_of_staff": g1, "L2:builder": g2},
+        }
+        return {
+            "ok": ok,
+            "detail": (
+                f"Auto-transmission routed L1:chief_of_staff={m1} ({g1}), L2:builder={m2} ({g2}) in {elapsed_ms}ms."
+                if ok
+                else "Auto-transmission returned empty model or gear."
+            ),
+            "elapsed_ms": elapsed_ms,
+            "evidence": evidence,
+        }
+    except Exception as exc:  # noqa: BLE001
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        return {
+            "ok": False,
+            "detail": f"Auto-transmission dogfood raised {type(exc).__name__}: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "evidence": {"error": str(exc)},
+        }
+    finally:
+        if added_pkg and str(package_root) in sys.path:
+            sys.path.remove(str(package_root))
 
 
 def _inspect_auto_transmission_cfg(
@@ -65,6 +184,7 @@ def _inspect_auto_transmission_cfg(
     required=True,
     optional_until_merged=False,
     order=10,
+    dogfood_fn=dogfood_auto_transmission,
 )
 def audit_auto_transmission(ctx: OrganProbeContext) -> dict[str, Any]:
     spec = ctx.spec
@@ -179,7 +299,7 @@ def audit_auto_transmission(ctx: OrganProbeContext) -> dict[str, Any]:
                         gear_state = active_cfg.get("gear_state") if isinstance(active_cfg.get("gear_state"), dict) else {}
                         is_eco_helium = (
                             str(gear_state.get("default") or "").strip().lower() == "eco"
-                            and model.lower().startswith("gemini-helium-")
+                            and _is_valid_eco_model(model, active_cfg)
                         )
                         if not is_eco_helium:
                             demoted.append(f"{lvl}:{role}->{model}")
@@ -201,7 +321,7 @@ def audit_auto_transmission(ctx: OrganProbeContext) -> dict[str, Any]:
                     routed[f"{lvl}:{role}"] = model
                     routed_gears[f"{lvl}:{role}"] = gear_name
                     if lvl == "L1" and _is_low_tier_model(model):
-                        is_eco_helium = gear_name == "eco" and model.lower().startswith("gemini-helium-")
+                        is_eco_helium = gear_name == "eco" and _is_valid_eco_model(model, active_cfg)
                         if not is_eco_helium:
                             demoted.append(f"{lvl}:{role}->{model}")
                 routing_source = "fractalpus.auto_transmission.select_transmission_gear_and_model"
@@ -253,12 +373,15 @@ def audit_auto_transmission(ctx: OrganProbeContext) -> dict[str, Any]:
 
     # L4: Live receipts check.
     ops = repo_root / ".ops"
-    receipt_candidates = (
-        ops / "routing_ledger.jsonl",
-        ops / "gear_state.json",
-        ops / "jev_receipts.jsonl",
+    found = (
+        sorted(
+            p.name
+            for p in ops.glob("*.json*")
+            if _ROUTING_RECEIPT_RE.search(p.name) and _is_nonempty_file(p)
+        )
+        if ops.is_dir()
+        else []
     )
-    found = [p.name for p in receipt_candidates if _is_nonempty_file(p)]
     if found:
         l4 = _make_level("pass", f"Found routing receipt(s): {', '.join(found)}.", {"files": found})
     else:

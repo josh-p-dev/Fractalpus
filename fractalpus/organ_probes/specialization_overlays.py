@@ -82,12 +82,91 @@ def _find_bus_cells_dir(repo_root: Path, package_root: Path, bus_path: Path | No
     return local_cells if local_cells.is_dir() else None
 
 
+def dogfood_specialization_overlays(
+    sandbox_root: Path,
+    package_root: Path,
+    active_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Dogfood specialization_selector archetypes, task family inference, and bus_cells wiring."""
+    del active_cfg
+    t0 = time.perf_counter()
+    try:
+        from fractalpus.specialization_selector import (
+            infer_task_family,
+            list_builtin_archetypes,
+        )
+    except Exception as exc:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        return {
+            "ok": False,
+            "detail": f"Failed to import fractalpus.specialization_selector: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "evidence": {"error": str(exc)},
+        }
+
+    try:
+        archetypes = list_builtin_archetypes()
+        family = infer_task_family("fix python test failure")
+        bus_path = _find_repo_file(sandbox_root, package_root, "scripts/org_bus.py")
+        bus_cells_dir = _find_bus_cells_dir(sandbox_root, package_root, bus_path)
+
+        referenced_files: list[str] = []
+        if bus_path is not None:
+            try:
+                if "specialization_selector" in bus_path.read_text(encoding="utf-8", errors="replace"):
+                    referenced_files.append("scripts/org_bus.py")
+            except OSError:
+                pass
+        if bus_cells_dir is not None:
+            for cell_path in sorted(bus_cells_dir.glob("*.py")):
+                try:
+                    if "specialization_selector" in cell_path.read_text(encoding="utf-8", errors="replace"):
+                        referenced_files.append(f"fractalpus/bus_cells/{cell_path.name}")
+                except OSError:
+                    pass
+
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        ok = (
+            len(archetypes) >= 1
+            and isinstance(family, str)
+            and bool(family)
+            and bool(referenced_files)
+        )
+        evidence: dict[str, Any] = {
+            "builtin_archetypes_count": len(archetypes),
+            "inferred_task_family": family,
+            "bus_cells_wired": bool(referenced_files),
+            "referenced_files": referenced_files,
+        }
+        detail = (
+            f"specialization_overlays dogfood passed ({len(archetypes)} archetypes, "
+            f"family={family!r}, wired={len(referenced_files)} file(s) in {elapsed_ms}ms)."
+            if ok
+            else "specialization_overlays dogfood assertions failed."
+        )
+        return {
+            "ok": ok,
+            "detail": detail,
+            "elapsed_ms": elapsed_ms,
+            "evidence": evidence,
+        }
+    except Exception as exc:
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+        return {
+            "ok": False,
+            "detail": f"specialization_overlays dogfood raised {type(exc).__name__}: {exc}",
+            "elapsed_ms": elapsed_ms,
+            "evidence": {"error": str(exc)},
+        }
+
+
 @register_organ_probe(
     id="specialization_overlays",
     name="Emergent Specialization Overlays & Cracked Squads",
     required=True,
     optional_until_merged=False,
     order=40,
+    dogfood_fn=dogfood_specialization_overlays,
 )
 def audit_specialization_overlays(ctx: OrganProbeContext) -> dict[str, Any]:
     spec = ctx.spec

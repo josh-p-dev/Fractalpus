@@ -17,6 +17,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -27,6 +28,7 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
+from fractalpus.effective_work import is_live_event, observed_savings
 from fractalpus.rsi.immutable_rails import (
     ImmutableRailViolation,
     assert_mutation_allowed,
@@ -34,11 +36,13 @@ from fractalpus.rsi.immutable_rails import (
 )
 
 __all__ = [
+    "BORAX_SHELFWARE_TAG",
     "DEFAULT_AUTOPHAGY_TTL_DAYS",
     "DEFAULT_AUTOPHAGY_TTL_WAVES",
     "DEFAULT_REPORT_RELPATH",
     "SCHEMA_VERSION",
     "build_entropy_reaper_pr_plan",
+    "detect_borax_shelfware_organs",
     "detect_cement_tests",
     "detect_stagnant_overlays_and_organs",
     "emit_graveyard_antibodies",
@@ -48,9 +52,26 @@ __all__ = [
 ]
 
 SCHEMA_VERSION = "1.0"
+BORAX_SHELFWARE_TAG = "BORAX_SHELFWARE_CANDIDATE"
 DEFAULT_AUTOPHAGY_TTL_DAYS = 14
 DEFAULT_AUTOPHAGY_TTL_WAVES = 3
 DEFAULT_REPORT_RELPATH = Path(".ops/consolidation/autophagy_report.json")
+
+_SLEEP_OUTCOMES = (
+    "skills_activated",
+    "samples_ingested",
+    "worktrees_pruned",
+    "candidates_evaluated",
+)
+_EFFECTIVENESS_ROW_KEYS: frozenset[str] = frozenset(
+    {
+        "effective",
+        "effective_count",
+        "invoked",
+        "invoked_count",
+        "measured_benefit",
+    }
+)
 
 _COMMIT_SENTINEL = "__AUTOPHAGY_COMMIT__"
 _GIT_TIMEOUT_SECONDS = 60
@@ -966,11 +987,31 @@ def _extract_finding_lists(
     return cement_list, drift_list
 
 
+def _extract_borax_shelfware_list(
+    findings: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    raw_shelfware = findings.get("borax_shelfware")
+    if isinstance(raw_shelfware, Mapping):
+        return list(
+            raw_shelfware.get("borax_shelfware_organs")
+            or raw_shelfware.get("shelfware_organs")
+            or []
+        )
+    if isinstance(raw_shelfware, list):
+        return list(raw_shelfware)
+    if isinstance(findings.get("borax_shelfware_organs"), list):
+        return list(findings.get("borax_shelfware_organs") or [])
+    if isinstance(findings.get("shelfware_organs"), list):
+        return list(findings.get("shelfware_organs") or [])
+    return []
+
+
 def _compute_entropy_score(
     cement_list: Sequence[Mapping[str, Any]],
     drift_list: Sequence[Mapping[str, Any]],
+    borax_shelfware_list: Sequence[Mapping[str, Any]] = (),
 ) -> float:
-    score = len(cement_list) * 1.0
+    score = len(cement_list) * 1.0 + len(borax_shelfware_list) * 1.0
     for item in drift_list:
         if item.get("kind") == "filename_tuple":
             score += 0.5
@@ -1060,6 +1101,8 @@ def emit_graveyard_antibodies(
     ops_path = Path(ops_dir)
     graveyard_path = ops_path / "graveyard.jsonl"
     cement_list, drift_list = _extract_finding_lists(findings)
+    shelfware_list = _extract_borax_shelfware_list(findings)
+    discovered_probes = _discover_core_organ_probes() if shelfware_list else {}
 
     existing_ids: set[str] = set()
     existing_fps: set[str] = set()
@@ -1143,6 +1186,41 @@ def emit_graveyard_antibodies(
             )
         )
 
+    for item in shelfware_list:
+        organ_id = str(item.get("organ_id") or item.get("id") or "").strip()
+        if not organ_id:
+            continue
+        fp = hashlib.sha256(f"borax_shelfware|{organ_id}".encode("utf-8")).hexdigest()
+        zero_waves = int(item.get("consecutive_zero_effective_waves", 0))
+        probe_path = _normalize_relpath(
+            item.get("path") or _resolve_organ_probe_path(organ_id, discovered_probes)
+        )
+        candidates.append(
+            _build_scar_record(
+                kind="borax_shelfware",
+                fingerprint=fp,
+                severity="P1",
+                title=f"Borax shelfware organ: {organ_id}",
+                symptom=(
+                    f"Organ '{organ_id}' recorded 0 effective outcomes across "
+                    f"{zero_waves} consecutive waves"
+                ),
+                symptom_pattern=organ_id,
+                advice=(
+                    f"Compost or wire organ '{organ_id}' so it delivers measurable verified benefit."
+                ),
+                do_instead=(
+                    f"Retire shelfware organ '{organ_id}' via borax_compost or record verified benefit."
+                ),
+                file_line=f"{probe_path}:1",
+                globs=[probe_path],
+                tags=["autophagy", "borax_shelfware", BORAX_SHELFWARE_TAG],
+                ttl_days=ttl_days,
+                ttl_waves=ttl_waves,
+                now_dt=now_dt,
+            )
+        )
+
     to_append: list[dict[str, Any]] = []
     deduped_count = 0
     seen_ids = set(existing_ids)
@@ -1200,7 +1278,9 @@ def build_entropy_reaper_pr_plan(
     root = Path(repo_root)
     audit_ops = None if dry_run else (Path(ops_dir) if ops_dir is not None else root / ".ops")
     cement_list, drift_list = _extract_finding_lists(findings)
-    entropy_score = _compute_entropy_score(cement_list, drift_list)
+    shelfware_list = _extract_borax_shelfware_list(findings)
+    discovered_probes = _discover_core_organ_probes() if shelfware_list else {}
+    entropy_score = _compute_entropy_score(cement_list, drift_list, shelfware_list)
     threshold_crossed = entropy_score >= entropy_threshold
 
     today_tag = _utc_now().strftime("%Y%m%d")
@@ -1228,6 +1308,25 @@ def build_entropy_reaper_pr_plan(
                         "reason": str(rc.get("reason") or "duplicate literal drift"),
                     }
                 )
+    for item in shelfware_list:
+        organ_id = str(item.get("organ_id") or item.get("id") or "").strip()
+        if not organ_id:
+            continue
+        path = _normalize_relpath(
+            item.get("path") or _resolve_organ_probe_path(organ_id, discovered_probes)
+        )
+        raw_candidates.append(
+            {
+                "path": path,
+                "kind": "borax_shelfware",
+                "classification": BORAX_SHELFWARE_TAG,
+                "organ_id": organ_id,
+                "reason": str(
+                    item.get("reason") or "zero effective outcomes across consecutive waves"
+                ),
+                "recommended_action": str(item.get("recommended_action") or "borax_compost"),
+            }
+        )
 
     safe_candidates: list[dict[str, Any]] = []
     rejected_candidates: list[dict[str, Any]] = []
@@ -1495,10 +1594,347 @@ def _make_stagnant_candidate(
     }
 
 
+def _is_positive_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and (isinstance(value, int) or math.isfinite(value))
+        and value > 0
+    )
+
+
+def _coerce_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float) and math.isfinite(value):
+        return max(0, int(value))
+    return None
+
+
+def _has_observed_benefit(rec: Mapping[str, Any]) -> bool:
+    if observed_savings(rec):
+        return True
+    for container in (rec, rec.get("detail")):
+        if isinstance(container, Mapping):
+            measured = container.get("measured_benefit")
+            if isinstance(measured, Mapping) and any(
+                _is_positive_finite_number(measured.get(k)) for k in _SLEEP_OUTCOMES
+            ):
+                return True
+    return False
+
+
+def _discover_core_organ_probes() -> dict[str, dict[str, Any]]:
+    """Dynamically discover required core organ probes without hardcoding IDs."""
+    try:
+        from fractalpus.organ_probes import get_organ_probe_registry
+    except ImportError:
+        return {}
+    try:
+        records = get_organ_probe_registry()
+    except Exception:  # noqa: BLE001
+        return {}
+    discovered: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        oid = str(rec.get("id") or "").strip()
+        if not oid:
+            continue
+        if not bool(rec.get("required", True)):
+            continue
+        if bool(rec.get("optional_until_merged", False)):
+            continue
+        discovered[oid] = dict(rec)
+    return discovered
+
+
+def _resolve_organ_probe_path(
+    organ_id: str,
+    discovered_probes: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    if discovered_probes and organ_id in discovered_probes:
+        mod_name = str(discovered_probes[organ_id].get("module_name") or "").strip()
+        if mod_name:
+            if mod_name.startswith("fractalpus."):
+                return mod_name.replace(".", "/") + ".py"
+            return f"fractalpus/organ_probes/{mod_name}.py"
+    return f"fractalpus/organ_probes/{organ_id}.py"
+
+
+def _extract_wave_id_from_record(rec: Mapping[str, Any]) -> str:
+    for container in (rec, rec.get("detail"), rec.get("provenance")):
+        if not isinstance(container, Mapping):
+            continue
+        for key in ("wave_id", "release_tag", "release"):
+            val = container.get(key)
+            if val is not None:
+                text = str(val).strip()
+                if text:
+                    return text
+    return ""
+
+
+def _record_wave(
+    wave_times: dict[str, datetime | None],
+    wave_id: str,
+    rec: Mapping[str, Any],
+) -> None:
+    # A replay of an old wave must not move it to the end of the timeline.
+    first = wave_times.setdefault(wave_id, None)
+    raw = rec.get("timestamp_utc") or rec.get("timestamp") or rec.get("ts_utc")
+    if not isinstance(raw, str):
+        return
+    try:
+        stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    if first is None or stamp < first:
+        wave_times[wave_id] = stamp
+
+
+def _chronological_waves(wave_times: dict[str, datetime | None]) -> list[str]:
+    # Legacy rows lack timestamps. Keep their natural sequence (wave-9 before
+    # wave-10) and order the timestamped slots by actual time across sources.
+    def natural_key(wave: str) -> list[tuple[int, str]]:
+        return [
+            (len(p.lstrip("0")), p.lstrip("0")) if p.isdecimal() else (0, p)
+            for p in re.split(r"(\d+)", wave)
+        ]
+
+    waves = sorted(wave_times, key=natural_key)
+    timed = [(stamp, w) for w in waves if (stamp := wave_times[w]) is not None]
+    timed.sort(key=lambda item: item[0])
+    ordered = iter(w for _, w in timed)
+    return [next(ordered) if wave_times[w] is not None else w for w in waves]
+
+
+def _add_organ_wave_counts(
+    per_organ_waves: dict[str, dict[str, list[int]]],
+    organ_id: str,
+    wave_id: str,
+    invoked_delta: int,
+    effective_delta: int,
+) -> None:
+    organ_bucket = per_organ_waves.setdefault(organ_id, {})
+    counts = organ_bucket.setdefault(wave_id, [0, 0])
+    counts[0] += max(0, int(invoked_delta))
+    counts[1] += max(0, int(effective_delta))
+
+
+def _scan_effectiveness_rows(
+    path: Path,
+    *,
+    require_effectiveness_fields: bool,
+    wave_times: dict[str, datetime | None],
+    per_organ_waves: dict[str, dict[str, list[int]]],
+) -> bool:
+    if not path.is_file():
+        return False
+    for rec in _read_jsonl_records(path):
+        if require_effectiveness_fields and not any(k in rec for k in _EFFECTIVENESS_ROW_KEYS):
+            continue
+        wave_id = str(
+            rec.get("wave_id") or rec.get("release_tag") or rec.get("release") or ""
+        ).strip()
+        organ_id = str(
+            rec.get("organ_id")
+            or rec.get("id")
+            or rec.get("capability_id")
+            or rec.get("name")
+            or ""
+        ).strip()
+        if not wave_id or not organ_id:
+            continue
+        invoked_val = _coerce_nonneg_int(
+            rec.get("invoked") if "invoked" in rec else rec.get("invoked_count")
+        )
+        effective_val = _coerce_nonneg_int(
+            rec.get("effective") if "effective" in rec else rec.get("effective_count")
+        )
+        invoked = invoked_val if invoked_val is not None else 0
+        effective = effective_val if effective_val is not None else 0
+        # Older wave summaries have counts alone. If a measurement was
+        # supplied, it must show a real outcome, not execution time.
+        if "measured_benefit" in rec and not _has_observed_benefit(rec):
+            effective = 0
+        _record_wave(wave_times, wave_id, rec)
+        _add_organ_wave_counts(per_organ_waves, organ_id, wave_id, invoked, effective)
+    return True
+
+
+def _scan_capability_ledger_rows(
+    path: Path,
+    *,
+    wave_times: dict[str, datetime | None],
+    per_organ_waves: dict[str, dict[str, list[int]]],
+) -> bool:
+    if not path.is_file():
+        return False
+    for rec in _read_jsonl_records(path):
+        live = is_live_event(rec)
+        provenance = rec.get("provenance")
+        if isinstance(provenance, Mapping):
+            provenance = provenance.get("source")
+        if provenance and not live:
+            continue
+        wave_id = _extract_wave_id_from_record(rec)
+        organ_id = str(
+            rec.get("organ_id") or rec.get("capability_id") or rec.get("id") or ""
+        ).strip().removeprefix("organ:").strip()
+        if not wave_id or not organ_id:
+            continue
+
+        state = str(rec.get("state") or rec.get("stage") or "").strip().lower()
+        explicit_invoked = _coerce_nonneg_int(
+            rec.get("invoked") if "invoked" in rec else rec.get("invoked_count")
+        )
+        detail = rec.get("detail")
+        counts = [
+            count
+            for source in (rec, detail)
+            if isinstance(source, Mapping)
+            for key in ("effective", "effective_count")
+            if (count := _coerce_nonneg_int(source.get(key))) is not None
+        ]
+
+        invoked_delta = 0
+        if explicit_invoked is not None:
+            invoked_delta = explicit_invoked
+        elif state == "invoked":
+            invoked_delta = 1
+
+        effective_delta = 0
+        if live and rec.get("state") == "effective" and _has_observed_benefit(rec):
+            effective_delta = min(counts, default=1)
+
+        _record_wave(wave_times, wave_id, rec)
+        _add_organ_wave_counts(per_organ_waves, organ_id, wave_id, invoked_delta, effective_delta)
+    return True
+
+
+def detect_borax_shelfware_organs(
+    ops_dir: Path | str,
+    *,
+    min_zero_effective_waves: int = 2,
+    organ_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Detect Borax shelfware organs with 0 effective outcomes across consecutive waves."""
+    ops_path = Path(ops_dir)
+    threshold = max(1, int(min_zero_effective_waves))
+    wave_times: dict[str, datetime | None] = {}
+    per_organ_waves: dict[str, dict[str, list[int]]] = {}
+    sources_scanned: list[str] = []
+    warnings: list[str] = []
+
+    eff_history = ops_path / "consolidation" / "organ_effectiveness_history.jsonl"
+    if _scan_effectiveness_rows(
+        eff_history,
+        require_effectiveness_fields=False,
+        wave_times=wave_times,
+        per_organ_waves=per_organ_waves,
+    ):
+        sources_scanned.append(str(eff_history))
+
+    rel_history = ops_path / "consolidation" / "organ_release_history.jsonl"
+    if _scan_effectiveness_rows(
+        rel_history,
+        require_effectiveness_fields=True,
+        wave_times=wave_times,
+        per_organ_waves=per_organ_waves,
+    ):
+        sources_scanned.append(str(rel_history))
+
+    cap_ledger = ops_path / "capability_ledger.jsonl"
+    if _scan_capability_ledger_rows(
+        cap_ledger,
+        wave_times=wave_times,
+        per_organ_waves=per_organ_waves,
+    ):
+        sources_scanned.append(str(cap_ledger))
+
+    global_waves = _chronological_waves(wave_times)
+    discovered_core: dict[str, dict[str, Any]] = {}
+    evaluated_organs: list[str] = []
+    if organ_ids is not None:
+        seen_ids: set[str] = set()
+        for raw_oid in organ_ids:
+            oid = str(raw_oid).strip()
+            if oid and oid not in seen_ids:
+                seen_ids.add(oid)
+                evaluated_organs.append(oid)
+    else:
+        discovered_core = _discover_core_organ_probes()
+        eval_set: set[str] = set(per_organ_waves.keys())
+        if len(global_waves) >= threshold:
+            eval_set.update(discovered_core.keys())
+        evaluated_organs = sorted(eval_set)
+
+    flagged: list[dict[str, Any]] = []
+    if len(global_waves) >= threshold:
+        for organ_id in evaluated_organs:
+            organ_bucket = per_organ_waves.get(organ_id, {})
+            if organ_ids is not None or organ_id in discovered_core:
+                organ_waves = list(global_waves)
+            else:
+                organ_waves = [w for w in global_waves if w in organ_bucket]
+
+            timeline = [
+                (w, organ_bucket.get(w, [0, 0])[0], organ_bucket.get(w, [0, 0])[1])
+                for w in organ_waves
+            ]
+            count = 0
+            for _w, _inv, eff in reversed(timeline):
+                if eff > 0:
+                    break
+                count += 1
+
+            if count >= threshold:
+                total_invoked = sum(inv for _w, inv, _eff in timeline)
+                total_effective = sum(eff for _w, _inv, eff in timeline)
+                flagged.append(
+                    {
+                        "classification": BORAX_SHELFWARE_TAG,
+                        "organ_id": organ_id,
+                        "id": organ_id,
+                        "kind": "organ",
+                        "consecutive_zero_effective_waves": count,
+                        "min_zero_effective_waves": threshold,
+                        "total_invoked": total_invoked,
+                        "total_effective": total_effective,
+                        "waves_observed": organ_waves,
+                        "compost_candidate": True,
+                        "recommended_state": "RETIRED",
+                        "recommended_action": "borax_compost",
+                        "reason": f"effective_zero_for_{count}_consecutive_waves",
+                    }
+                )
+
+    flagged.sort(key=lambda item: item["organ_id"])
+    return {
+        "classification": BORAX_SHELFWARE_TAG,
+        "min_zero_effective_waves": threshold,
+        "waves_observed": global_waves,
+        "organs_inspected": len(evaluated_organs),
+        "borax_shelfware_count": len(flagged),
+        "shelfware_count": len(flagged),
+        "borax_shelfware_organs": flagged,
+        "shelfware_organs": flagged,
+        "compost_ids": [item["organ_id"] for item in flagged],
+        "sources_scanned": sources_scanned,
+        "warnings": warnings,
+    }
+
+
 def detect_stagnant_overlays_and_organs(
     ops_dir: Path | str,
     *,
     max_non_dominating_releases: int = 2,
+    min_zero_effective_waves: int = 2,
 ) -> dict[str, Any]:
     """Detect active/qualified overlays and organs stagnant across consecutive releases."""
     ops_path = Path(ops_dir)
@@ -1533,6 +1969,23 @@ def detect_stagnant_overlays_and_organs(
         if count >= threshold:
             candidates.append(_make_stagnant_candidate(item_id, entry["kind"], state, count, threshold))
 
+    shelfware = detect_borax_shelfware_organs(
+        ops_path,
+        min_zero_effective_waves=min_zero_effective_waves,
+    )
+    by_id: dict[str, dict[str, Any]] = {item["id"]: item for item in candidates}
+    for sw in shelfware["borax_shelfware_organs"]:
+        oid = sw["organ_id"]
+        if oid in by_id:
+            by_id[oid]["classification"] = BORAX_SHELFWARE_TAG
+            by_id[oid]["recommended_action"] = "borax_compost"
+            by_id[oid]["consecutive_zero_effective_waves"] = sw["consecutive_zero_effective_waves"]
+        else:
+            merged = dict(sw)
+            merged["current_state"] = "ACTIVE"
+            candidates.append(merged)
+            by_id[oid] = merged
+
     candidates.sort(key=lambda item: (item["kind"], item["id"]))
     return {
         "max_non_dominating_releases": threshold,
@@ -1540,6 +1993,8 @@ def detect_stagnant_overlays_and_organs(
         "organs_inspected": len(organs),
         "stagnant_count": len(candidates),
         "stagnant_candidates": candidates,
+        "borax_shelfware_count": shelfware["borax_shelfware_count"],
+        "borax_shelfware_organs": shelfware["borax_shelfware_organs"],
         "compost_ids": [item["id"] for item in candidates],
     }
 
@@ -1562,6 +2017,7 @@ def run_autophagy_sweep(
     ttl_days: int = DEFAULT_AUTOPHAGY_TTL_DAYS,
     ttl_waves: int = DEFAULT_AUTOPHAGY_TTL_WAVES,
     max_non_dominating_releases: int = 2,
+    min_zero_effective_waves: int = 2,
 ) -> dict[str, Any]:
     """Run a full Layer 4 Sleep Autophagy sweep and return a sealed receipt."""
     start = time.perf_counter()
@@ -1577,14 +2033,24 @@ def run_autophagy_sweep(
         min_commits=min_commits,
     )
     drift = scan_ssot_literal_drift(root, min_files=min_literal_files)
+    shelfware_report = detect_borax_shelfware_organs(
+        resolved_ops,
+        min_zero_effective_waves=min_zero_effective_waves,
+    )
     stagnant = detect_stagnant_overlays_and_organs(
         resolved_ops,
         max_non_dominating_releases=max_non_dominating_releases,
+        min_zero_effective_waves=min_zero_effective_waves,
     )
-    findings = {"cement_tests": cement, "ssot_drift": drift}
+    findings = {
+        "cement_tests": cement,
+        "ssot_drift": drift,
+        "borax_shelfware": shelfware_report,
+    }
     entropy_score = _compute_entropy_score(
         cement.get("cement_tests") or [],
         drift.get("literal_drifts") or [],
+        shelfware_report.get("borax_shelfware_organs") or [],
     )
 
     if emit_graveyard:
@@ -1626,6 +2092,7 @@ def run_autophagy_sweep(
         "entropy_score": entropy_score,
         "cement_tests": cement,
         "ssot_drift": drift,
+        "borax_shelfware": shelfware_report,
         "stagnant_overlays_and_organs": stagnant,
         "graveyard": graveyard,
         "entropy_reaper_pr": pr_plan,
@@ -1661,6 +2128,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-commits", type=int, default=3)
     parser.add_argument("--min-literal-files", type=int, default=2)
     parser.add_argument("--entropy-threshold", type=float, default=1.0)
+    parser.add_argument("--min-zero-effective-waves", type=int, default=2)
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--dry-run", dest="dry_run", action="store_true", default=True)
     mode_group.add_argument("--apply", dest="dry_run", action="store_false")
@@ -1696,6 +2164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report_path=args.report_path,
             propose_pr=args.propose_pr,
             auto_merge_safe=args.auto_merge_safe,
+            min_zero_effective_waves=args.min_zero_effective_waves,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"autophagy error: {exc}", file=sys.stderr)

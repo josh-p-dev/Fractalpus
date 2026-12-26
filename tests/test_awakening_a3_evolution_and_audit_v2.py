@@ -37,6 +37,10 @@ from fractalpus.evolution.gepa_dgm_daemon import (
 from fractalpus.merkle_provenance.ledger import MerkleProvenanceLedger
 from fractalpus.organ_activation_audit import run_organ_activation_audit
 from fractalpus.rsi._io import read_jsonl_safe, utc_now_iso
+from fractalpus.smartscripts.recorder import (
+    PROVENANCE_LIVE,
+    emit_capability_ledger_event,
+)
 from fractalpus.vitals.pareto_radar import (
     compute_pareto_radar,
     format_session_banner,
@@ -206,6 +210,28 @@ def test_organ_audit_strict_passes_when_all_subpackages_wired_into_runtime(
     _write_text(
         tmp_path / "fractalpus" / "bus_cells" / "entry_cell.py",
         "from fractalpus.beta_organ import Y\n",
+    )
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    emit_capability_ledger_event(
+        ledger_path,
+        capability_id="organ:subpackage_wiring_coverage",
+        state="invoked",
+        kind="organ",
+        detail={"organ_id": "subpackage_wiring_coverage"},
+        provenance=PROVENANCE_LIVE,
+    )
+    emit_capability_ledger_event(
+        ledger_path,
+        capability_id="organ:subpackage_wiring_coverage",
+        state="effective",
+        kind="organ",
+        detail={
+            "organ_id": "subpackage_wiring_coverage",
+            "saved_ms": 12.5,
+            "tokens_saved": 100,
+            "usd_saved": 0.01,
+        },
+        provenance=PROVENANCE_LIVE,
     )
 
     report = run_organ_activation_audit(

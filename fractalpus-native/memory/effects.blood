@@ -1,0 +1,254 @@
+/// Effects, errors, and live/in-memory layers for the Fractalpus native memory package.
+namespace memory
+
+/// Maximum bytes accepted for a single JSON-Lines RPC response (1 MiB).
+priv const MAX_RESPONSE_BYTES: u64 = 1048576
+
+/// Connect timeout for live loopback RPC connections.
+priv const CONNECT_TIMEOUT_SECS: i64 = 5
+
+/// Structured error returned by memory validation, parsing, IO, and RPC operations.
+@derive(Eq, Show)
+pub enum MemoryError {
+    InvalidInterval { detail: str },
+    InvalidBudget { detail: str },
+    InvalidHops { detail: str },
+    PprNotConverged { detail: str },
+    InvalidAddress { detail: str },
+    InvalidOp { op: str },
+    InvalidParams { detail: str },
+    MalformedJson { detail: str },
+    IoFailed { detail: str },
+    RpcFailed { detail: str },
+    RequestIdMismatch { expected: str, actual: str },
+    NegativeStrength { detail: str },
+}
+
+/// Abstract read capability for memory storage files.
+pub service MemoryRead {
+    fn read_text(path: str) -> str fails { MemoryError };
+    fn file_exists(path: str) -> bool;
+}
+
+/// Abstract write and loopback RPC capability for memory storage.
+pub service MemoryWrite {
+    fn write_atomic(path: str, content: str) -> () fails { MemoryError };
+    fn rpc_roundtrip(addr: str, request_line: str) -> str fails { MemoryError };
+}
+
+/// In-memory file entry for zero-mock testing of `MemoryRead`.
+pub struct MemFile {
+    pub path: str,
+    pub content: str,
+}
+
+/// Parses a strict TCP port in `1..=65535` from ASCII decimal digits (no sign or leading zero).
+priv fn parse_port_nonzero(s: str) -> u16 fails { MemoryError } {
+    let n: u64 = s.len()
+    if n == 0 || n > 5 {
+        fail MemoryError.InvalidAddress { detail: "port must be in 1..=65535" }
+    }
+    let b0: u8 = s.byte(0)
+    if b0 < '1' || b0 > '9' {
+        fail MemoryError.InvalidAddress { detail: "port must be in 1..=65535 with no leading zero" }
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            fail MemoryError.InvalidAddress { detail: "port contains non-digit character" }
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    if acc == 0 || acc > 65535 {
+        fail MemoryError.InvalidAddress { detail: "port must be in 1..=65535" }
+    }
+    acc.to_u16()
+}
+
+/// Parses and validates a loopback TCP endpoint (`127.0.0.1:<port>`, `localhost:<port>`,
+/// or `[::1]:<port>` with port `1..=65535`). Refuses non-loopback hosts and port `0`.
+pub fn parse_loopback_addr(addr: str) -> std.sys.SocketAddr fails { MemoryError } {
+    let trimmed: str = addr.trim()
+    if trimmed.is_empty() {
+        fail MemoryError.InvalidAddress { detail: "address is empty" }
+    }
+    if trimmed.starts_with("localhost:") {
+        let port_part: view str = trimmed[10..trimmed.len()]
+        let port: u16 = parse_port_nonzero(port_part)?
+        return std.sys.SocketAddr.localhost(port)
+    }
+    let sock_addr: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => {
+            fail MemoryError.InvalidAddress { detail: "invalid loopback address: $trimmed" }
+        },
+    }
+    match sock_addr {
+        .V4 { ip, port } => {
+            if ip != std.sys.Ipv4Addr.LOCALHOST {
+                fail MemoryError.InvalidAddress { detail: "non-loopback IPv4 host refused" }
+            }
+            if port == 0u16 {
+                fail MemoryError.InvalidAddress { detail: "port 0 refused" }
+            }
+            sock_addr
+        },
+        .V6 { ip, port, scope_id } => {
+            if ip != std.sys.Ipv6Addr.LOCALHOST || scope_id != 0u32 {
+                fail MemoryError.InvalidAddress { detail: "non-loopback IPv6 host refused" }
+            }
+            if port == 0u16 {
+                fail MemoryError.InvalidAddress { detail: "port 0 refused" }
+            }
+            sock_addr
+        },
+    }
+}
+
+/// Finds the byte offset of the first `'\n'` in `bs[from..to]`, or `.None` if absent.
+priv fn find_newline(bs: [u8], from: u64, to: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < to {
+        if bs[i] == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Live filesystem implementation of `MemoryRead`.
+pub layer MemoryRead.Live: MemoryRead needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { MemoryError } {
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                fail MemoryError.IoFailed { detail: "read_text failed ($kind): $ep" }
+            },
+            std.Malformed { at } => {
+                fail MemoryError.IoFailed { detail: "invalid UTF-8 in $path at byte $at" }
+            },
+        }
+    }
+
+    fn file_exists(path: str) -> bool {
+        (try std.sys.Fs.exists(path)).ok() ?? false
+    }
+}
+
+/// Live filesystem + loopback TCP implementation of `MemoryWrite`.
+pub layer MemoryWrite.Live: MemoryWrite needs { std.sys.Fs, std.sys.Net } {
+    fn write_atomic(path: str, content: str) -> () fails { MemoryError } {
+        if (try std.path.parent(path)) is .Ok(parent) {
+            if !parent.is_empty() {
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        fail MemoryError.IoFailed { detail: "make_dir_all failed ($kind): $ep" }
+                    },
+                }
+            }
+        }
+        try {
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                fail MemoryError.IoFailed { detail: "write_atomic failed ($kind): $ep" }
+            },
+        }
+    }
+
+    fn rpc_roundtrip(addr: str, request_line: str) -> str fails { MemoryError } {
+        let sock_addr: std.sys.SocketAddr = parse_loopback_addr(addr)?
+        let timeout: std.os.Timespec = std.os.Timespec { sec: CONNECT_TIMEOUT_SECS, nsec: 0 }
+        let fd: std.os.Fd = try {
+            std.sys.Net.connect(sock_addr, .Some(timeout))?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                fail MemoryError.RpcFailed { detail: "connect failed ($kind): $path" }
+            },
+        }
+        defer { let _ = try std.sys.Net.close(move fd) }
+        try {
+            std.sys.Net.send(fd, request_line)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                fail MemoryError.RpcFailed { detail: "send failed ($kind)" }
+            },
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+        let line_end: u64 = loop {
+            let prev_len: u64 = buf.len()
+            if prev_len >= MAX_RESPONSE_BYTES {
+                fail MemoryError.RpcFailed { detail: "response exceeded 1 MiB limit" }
+            }
+            let remaining: u64 = MAX_RESPONSE_BYTES - prev_len
+            let got: u64 = try {
+                std.sys.Net.recv_upto(fd, mut buf, remaining)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail MemoryError.RpcFailed { detail: "recv failed ($kind)" }
+                },
+            }
+            if got == 0 {
+                break buf.len()
+            }
+            let cur_len: u64 = buf.len()
+            if find_newline(buf.view_of(), prev_len, cur_len) is .Some(nl_idx) {
+                break nl_idx
+            }
+        }
+        if line_end == 0 {
+            fail MemoryError.RpcFailed { detail: "empty response from memory daemon" }
+        }
+        let raw_view: [u8] = buf.view_of()
+        let trim_end: u64 = if line_end > 0 && raw_view[line_end - 1] == '\r' {
+            line_end - 1
+        } else {
+            line_end
+        }
+        try {
+            std.text.from_utf8_slice(raw_view[0..trim_end])?
+        } catch {
+            std.Malformed { at } => {
+                fail MemoryError.RpcFailed { detail: "invalid UTF-8 response at byte $at" }
+            },
+        }
+    }
+}
+
+/// Zero-mock in-memory implementation of `MemoryRead`.
+pub layer MemoryRead.InMemory(files: Vec<MemFile>): MemoryRead {
+    fn read_text(path: str) -> str fails { MemoryError } {
+        for f in files {
+            if f.path == path {
+                return f.content.clone()
+            }
+        }
+        fail MemoryError.IoFailed { detail: "file not found in MemoryRead.InMemory: $path" }
+    }
+
+    fn file_exists(path: str) -> bool {
+        for f in files {
+            if f.path == path {
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// Zero-mock static RPC implementation of `MemoryWrite` where `write_atomic` is a no-op.
+pub layer MemoryWrite.StaticRpc(response: str): MemoryWrite {
+    fn write_atomic(_path: str, _content: str) -> () fails { MemoryError } {
+        ()
+    }
+
+    fn rpc_roundtrip(_addr: str, _request_line: str) -> str fails { MemoryError } {
+        response.clone()
+    }
+}

@@ -1,0 +1,524 @@
+/// HippoRAG-2 Personalized PageRank (PPR) recall and budgeted prompt injection.
+namespace memory
+
+/// Hard upper bound for rendered memory injection blocks.
+pub const DEFAULT_INJECTION_BUDGET_CHARS: u64 = 799u64
+
+/// Weight assigned to provenance edges (`record <-> parent_record`).
+priv const PROVENANCE_EDGE_WEIGHT: f64 = 1.5
+
+/// Multiplicative boost applied to records matching an `owned_globs` cone.
+priv const CONE_BOOST_FACTOR: f64 = 1.5
+
+/// Sentinel hop distance for unreachable records during BFS.
+priv const UNREACHED_HOP: u64 = 1000000000u64
+
+/// Options controlling bi-temporal filtering, PPR diffusion, and glob-cone boosting.
+pub struct PprOptions {
+    pub as_of: Option<f64>,
+    pub tx_as_of: Option<f64>,
+    pub now_ts: Option<f64>,
+    pub hops: u64,
+    pub top_k: u64,
+    pub owned_globs: Vec<str>,
+    pub damping: f64 = 0.85,
+    pub max_iter: u64 = 100u64,
+    pub tol: f64 = 0.000001,
+}
+
+/// Ranked PPR recall result for a single active bi-temporal record.
+pub struct PprResult {
+    pub record: BiTemporalRecord,
+    pub score: f64,
+    pub hop_distance: u64,
+    pub matched_entities: Vec<str>,
+}
+
+/// Creates an empty `std.SecureMap<str, u64>` seeded from `std.sys.Random`.
+priv fn new_str_u64_map() -> std.SecureMap<str, u64> needs { std.sys.Random } fails { MemoryError } {
+    try {
+        std.SecureMap.new<str, u64>()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail MemoryError.IoFailed { detail: "SecureMap random seed failed ($kind)" }
+        },
+    }
+}
+
+/// Lowercases ASCII letters in `s` without allocating when unnecessary.
+priv fn ppr_lower_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            return to_ascii_lower(s)
+        }
+    }
+    s.clone()
+}
+
+/// Returns `true` if the byte is ASCII whitespace.
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// Collapses runs of ASCII whitespace into single spaces and trims ends.
+priv fn collapse_whitespace(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_ws: bool = false
+    let emitted: bool = false
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if is_ws_byte(b) {
+            if emitted {
+                in_ws = true
+            }
+        } else {
+            if in_ws {
+                out.push_byte(32u8)
+                in_ws = false
+            }
+            out.push_byte(b)
+            emitted = true
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? s.trim()
+}
+
+/// Undirected edge used to build contiguous adjacency rows.
+@derive(Copy)
+priv struct PprEdge {
+    u: u64,
+    v: u64,
+    weight: f64,
+}
+
+/// Returns `true` if a record is active under bi-temporal bounds and FadeMem pheromone expiry.
+priv fn is_eligible_record(rec: BiTemporalRecord, opts: PprOptions) -> bool {
+    if !is_record_active(rec, opts.as_of, opts.tx_as_of) {
+        return false
+    }
+    if rec.capsule_kind == "pheromone" {
+        if opts.now_ts is .Some(now) {
+            let eff: f64 = effective_strength(
+                rec.strength,
+                rec.created_at,
+                rec.ttl_seconds,
+                rec.access_count,
+                rec.superseded_by.is_some(),
+                now,
+                DEFAULT_DECAY_LAMBDA,
+                DEFAULT_REINFORCE_ALPHA,
+            )
+            if eff <= 0.0 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` if any glob in `owned_globs` matches the record's scope, tags, or entities.
+priv fn record_matches_globs(rec: BiTemporalRecord, owned_globs: Vec<str>) -> bool {
+    if owned_globs.is_empty() {
+        return false
+    }
+    for g in owned_globs {
+        if !rec.scope.is_empty() && glob_matches(g, rec.scope) {
+            return true
+        }
+        for t in rec.tags {
+            if glob_matches(g, t) {
+                return true
+            }
+        }
+        for e in rec.entities {
+            if glob_matches(g, e) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Runs HippoRAG-2 Personalized PageRank recall over bi-temporal records.
+///
+/// Uses integer node IDs mapped via `std.SecureMap<str, u64>` (HashDoS-safe) and flat
+/// adjacency arrays for power iteration and hop traversal.
+pub fn ppr_recall(
+    records: Vec<BiTemporalRecord>,
+    query: str,
+    opts: PprOptions,
+) -> Vec<PprResult> needs { std.sys.Random } fails { MemoryError } {
+    if opts.hops < 1u64 {
+        fail MemoryError.InvalidHops { detail: "hops must be >= 1" }
+    }
+    if opts.top_k == 0u64 || records.is_empty() {
+        return []
+    }
+
+    // 1. Filter active records and deduplicate by record_id (HashDoS-safe SecureMap).
+    let rec_map: std.SecureMap<str, u64> = new_str_u64_map()?
+    // Retain indices so discarded candidates never need to own a copy of the record.
+    let active: Vec<u64> = []
+    for i in 0u64..records.len() {
+        if is_eligible_record(records[i], opts) {
+            match std.SecureMap.get_cloned_str(rec_map, records[i].record_id) {
+                .Some(existing_idx) => {
+                    active[existing_idx] = i
+                },
+                .None => {
+                    let idx: u64 = active.len()
+                    std.SecureMap.insert(mut rec_map, records[i].record_id.clone(), idx)
+                    active.push(i)
+                },
+            }
+        }
+    }
+    let n_rec: u64 = active.len()
+    if n_rec == 0u64 {
+        return []
+    }
+
+    // 2. Build seed entity set from query + owned_globs path tokens.
+    let seed_map: std.SecureMap<str, u64> = new_str_u64_map()?
+    let seed_list: Vec<str> = []
+    let q_ents: Vec<str> = extract_entities(query, [])
+    for e in q_ents {
+        let low: str = ppr_lower_ascii(e.trim())
+        if !low.is_empty() && !std.SecureMap.contains_str(seed_map, low) {
+            let idx: u64 = seed_list.len()
+            let key: str = low.clone()
+            std.SecureMap.insert(mut seed_map, move key, idx)
+            seed_list.push(move low)
+        }
+    }
+    for g in opts.owned_globs {
+        let g_ents: Vec<str> = extract_entities(g, [])
+        for e in g_ents {
+            let low: str = ppr_lower_ascii(e.trim())
+            if !low.is_empty() && !std.SecureMap.contains_str(seed_map, low) {
+                let idx: u64 = seed_list.len()
+                let key: str = low.clone()
+                std.SecureMap.insert(mut seed_map, move key, idx)
+                seed_list.push(move low)
+            }
+        }
+    }
+    if seed_list.is_empty() {
+        return []
+    }
+
+    // 3. Assign integer entity node IDs and compute document frequency per entity.
+    let ent_map: std.SecureMap<str, u64> = new_str_u64_map()?
+    let ent_df: Vec<u64> = []
+    let rec_ent_ids: Vec<Vec<u64>> = []
+    let ent_names: Vec<str> = []
+    // An entity's last document index deduplicates mentions without a map per record.
+    let last_record: Vec<u64> = []
+
+    for r_idx in 0u64..n_rec {
+        let src = active[r_idx]
+        let local_ids: Vec<u64> = []
+        let source_ents: Vec<str> = if records[src].entities.is_empty() {
+            extract_entities(records[src].summary, records[src].tags)
+        } else {
+            records[src].entities.clone()
+        }
+
+        for raw_ent in source_ents {
+            let low: str = ppr_lower_ascii(raw_ent.trim())
+            if low.is_empty() {
+                continue
+            }
+            let e_local: u64 = match std.SecureMap.get_cloned_str(ent_map, low) {
+                .Some(id) => id,
+                .None => {
+                    let id: u64 = ent_df.len()
+                    let key: str = low.clone()
+                    std.SecureMap.insert(mut ent_map, move key, id)
+                    ent_df.push(0u64)
+                    ent_names.push(move low)
+                    last_record.push(n_rec)
+                    id
+                },
+            }
+            if last_record[e_local] == r_idx {
+                continue
+            }
+            last_record[e_local] = r_idx
+            ent_df[e_local] = ent_df[e_local] + 1u64
+            local_ids.push(e_local)
+        }
+        rec_ent_ids.push(move local_ids)
+    }
+
+    let n_ent: u64 = ent_df.len()
+    let n_nodes: u64 = n_rec + n_ent
+    let n_f: f64 = n_rec.to_f64()
+
+    // 4. Compute IDF weights: ln((N + 1) / (df + 1)) + 1.0.
+    let ent_idf: Vec<f64> = []
+    for e_local in 0u64..n_ent {
+        let df_f: f64 = ent_df[e_local].to_f64()
+        let w: f64 = std.f64.ln((n_f + 1.0) / (df_f + 1.0)) + 1.0
+        ent_idf.push(w)
+    }
+
+    // 5. Gather entity and provenance edges, preserving parallel edges and weights.
+    let edges: Vec<PprEdge> = []
+    for r_idx in 0u64..n_rec {
+        for e_local in rec_ent_ids[r_idx] {
+            edges.push(PprEdge { u: r_idx, v: n_rec + e_local, weight: ent_idf[e_local] })
+        }
+    }
+    for r_idx in 0u64..n_rec {
+        for pid in records[active[r_idx]].parent_record_ids {
+            if std.SecureMap.get_cloned_str(rec_map, pid) is .Some(p_idx) {
+                if p_idx != r_idx {
+                    edges.push(PprEdge { u: r_idx, v: p_idx, weight: PROVENANCE_EDGE_WEIGHT })
+                }
+            }
+        }
+    }
+
+    // Prefix sums give each node a contiguous slice of the directed adjacency array.
+    let offsets = Vec.filled<u64>(n_nodes + 1u64, 0u64)
+    let out_weight = Vec.filled<f64>(n_nodes, 0.0)
+    for edge in edges {
+        offsets[edge.u + 1u64] = offsets[edge.u + 1u64] + 1u64
+        offsets[edge.v + 1u64] = offsets[edge.v + 1u64] + 1u64
+        out_weight[edge.u] = out_weight[edge.u] + edge.weight
+        out_weight[edge.v] = out_weight[edge.v] + edge.weight
+    }
+    for u in 0u64..n_nodes {
+        offsets[u + 1u64] = offsets[u + 1u64] + offsets[u]
+    }
+    // Fill backwards to retain newest-edge-first traversal within each row.
+    let cursor = offsets.clone()
+    let neighbors = Vec.filled<u64>(offsets[n_nodes], 0u64)
+    let weights = Vec.filled<f64>(offsets[n_nodes], 0.0)
+    for edge in edges {
+        let left = cursor[edge.u + 1u64] - 1u64
+        let right = cursor[edge.v + 1u64] - 1u64
+        cursor[edge.u + 1u64] = left
+        cursor[edge.v + 1u64] = right
+        neighbors[left] = edge.v
+        weights[left] = edge.weight
+        neighbors[right] = edge.u
+        weights[right] = edge.weight
+    }
+
+    // 6. Initialize personalization vector from matched seed entities.
+    let pers = Vec.filled<f64>(n_nodes, 0.0)
+    let seed_ent_nodes: Vec<u64> = []
+    let ent_visited = Vec.filled<bool>(n_ent, false)
+    let pers_sum: f64 = 0.0
+    for s_ent in seed_list {
+        if std.SecureMap.get_cloned_str(ent_map, s_ent) is .Some(e_local) {
+            let e_node: u64 = n_rec + e_local
+            let w: f64 = ent_idf[e_local]
+            pers[e_node] = pers[e_node] + w
+            pers_sum += w
+            if !ent_visited[e_local] {
+                ent_visited[e_local] = true
+                seed_ent_nodes.push(e_node)
+            }
+        }
+    }
+    if pers_sum <= 0.0 {
+        return []
+    }
+    for i in 0u64..n_nodes {
+        pers[i] = pers[i] / pers_sum
+    }
+
+    // 7. Power iteration. Every seed has an incident edge and edges are undirected,
+    // so isolated nodes can never receive mass.
+    let damping: f64 = opts.damping
+    let p: Vec<f64> = pers.clone()
+    let max_iter: u64 = opts.max_iter
+    let tol: f64 = opts.tol
+    let converged: bool = false
+    let next_p: Vec<f64> = pers.clone()
+
+    let teleport = 1.0 - damping
+    for _iter in 0u64..max_iter {
+        for i in 0u64..n_nodes {
+            next_p[i] = teleport * pers[i]
+        }
+        for u in 0u64..n_nodes {
+            if out_weight[u] > 0.0 {
+                let share = damping * p[u] / out_weight[u]
+                for idx in offsets[u]..offsets[u + 1u64] {
+                    let v = neighbors[idx]
+                    next_p[v] = next_p[v] + share * weights[idx]
+                }
+            }
+        }
+        let l1_diff: f64 = 0.0
+        for i in 0u64..n_nodes {
+            l1_diff += std.f64.abs(next_p[i] - p[i])
+            p[i] = next_p[i]
+        }
+        if l1_diff < tol {
+            converged = true
+            break
+        }
+    }
+    if !converged {
+        fail MemoryError.PprNotConverged {
+            detail: "PPR did not reach L1 tolerance $tol in $max_iter iterations",
+        }
+    }
+
+    // 8. Compute logical BFS hop distance up to opts.hops.
+    //    Seed entity -> record = hop 1; record -> parent/entity-sibling record = hop 2, etc.
+    let rec_hop = Vec.filled<u64>(n_rec, UNREACHED_HOP)
+    let frontier_rec: Vec<u64> = []
+    for e_node in seed_ent_nodes {
+        for idx in offsets[e_node]..offsets[e_node + 1u64] {
+            let v = neighbors[idx]
+            if v < n_rec && rec_hop[v] == UNREACHED_HOP {
+                rec_hop[v] = 1u64
+                frontier_rec.push(v)
+            }
+        }
+    }
+
+    let hop: u64 = 2u64
+    while hop <= opts.hops && !frontier_rec.is_empty() {
+        let next_rec: Vec<u64> = []
+        let next_ents: Vec<u64> = []
+        for r_idx in frontier_rec {
+            for idx in offsets[r_idx]..offsets[r_idx + 1u64] {
+                let v = neighbors[idx]
+                if v < n_rec {
+                    if rec_hop[v] == UNREACHED_HOP {
+                        rec_hop[v] = hop
+                        next_rec.push(v)
+                    }
+                } else {
+                    let e_local: u64 = v - n_rec
+                    if !ent_visited[e_local] {
+                        ent_visited[e_local] = true
+                        next_ents.push(v)
+                    }
+                }
+            }
+        }
+        for e_node in next_ents {
+            for idx in offsets[e_node]..offsets[e_node + 1u64] {
+                let v = neighbors[idx]
+                if v < n_rec && rec_hop[v] == UNREACHED_HOP {
+                    rec_hop[v] = hop
+                    next_rec.push(v)
+                }
+            }
+        }
+        frontier_rec = move next_rec
+        hop += 1u64
+    }
+
+    // 9. Rank indices first, materializing full records and matched names only for top-k.
+    let ranked: Vec<u64> = []
+    for r_idx in 0u64..n_rec {
+        if rec_hop[r_idx] <= opts.hops && p[r_idx] > 0.0 {
+            if record_matches_globs(records[active[r_idx]], opts.owned_globs) {
+                p[r_idx] = p[r_idx] * CONE_BOOST_FACTOR
+            }
+            ranked.push(r_idx)
+        }
+    }
+
+    ranked.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if p[a] > p[b] {
+            std.Ordering.Less
+        } else if p[a] < p[b] {
+            std.Ordering.Greater
+        } else if rec_hop[a] < rec_hop[b] {
+            std.Ordering.Less
+        } else if rec_hop[a] > rec_hop[b] {
+            std.Ordering.Greater
+        } else {
+            records[active[a]].record_id.cmp(records[active[b]].record_id)
+        }
+    })
+
+    if ranked.len() > opts.top_k {
+        ranked.truncate(opts.top_k)
+    }
+    let results: Vec<PprResult> = []
+    for r_idx in ranked {
+        let matched: Vec<str> = []
+        for e_local in rec_ent_ids[r_idx] {
+            if pers[n_rec + e_local] > 0.0 {
+                matched.push(ent_names[e_local].clone())
+            }
+        }
+        results.push(PprResult {
+            record: records[active[r_idx]].clone(),
+            score: p[r_idx],
+            hop_distance: rec_hop[r_idx],
+            matched_entities: move matched,
+        })
+    }
+    results
+}
+
+/// Renders ranked PPR results into a bounded injection block using
+/// `[<capsule_kind>:<record_id>] <summary>` lines, never exceeding `budget_chars`.
+///
+/// Enforces `1 <= budget_chars <= DEFAULT_INJECTION_BUDGET_CHARS (799)`.
+pub fn render_budgeted_injection(
+    results: Vec<PprResult>,
+    budget_chars: u64,
+) -> str fails { MemoryError } {
+    if budget_chars < 1u64 || budget_chars > DEFAULT_INJECTION_BUDGET_CHARS {
+        fail MemoryError.InvalidBudget {
+            detail: "budget_chars must be in 1..=$DEFAULT_INJECTION_BUDGET_CHARS",
+        }
+    }
+    let out: str = ""
+    for item in results {
+        let cur_len: u64 = out.len()
+        if cur_len >= budget_chars {
+            break
+        }
+        let sep_len: u64 = if cur_len > 0u64 { 1u64 } else { 0u64 }
+        if cur_len + sep_len >= budget_chars {
+            break
+        }
+        let remaining: u64 = budget_chars - cur_len - sep_len
+
+        let line: str = "["
+        line.push(item.record.capsule_kind)
+        line.push(":")
+        line.push(item.record.record_id)
+        line.push("] ")
+        line.push(collapse_whitespace(item.record.summary))
+
+        let line_len: u64 = line.len()
+        if line_len <= remaining {
+            if sep_len > 0u64 {
+                out.push("\n")
+            }
+            out.push(line)
+        } else if remaining >= 3u64 {
+            if sep_len > 0u64 {
+                out.push("\n")
+            }
+            let keep: u64 = remaining - 3u64
+            if keep > 0u64 {
+                let prefix: view str = line[0u64..keep]
+                out.push(prefix)
+            }
+            out.push("...")
+            break
+        } else {
+            break
+        }
+    }
+    out
+}

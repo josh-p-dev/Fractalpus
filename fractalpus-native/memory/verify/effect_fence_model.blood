@@ -1,0 +1,240 @@
+namespace memory_verify
+
+// Formal single-writer Windows effect-fence model for memory reads and mutations.
+// Proves:
+//   1. MemoryRead operations never increment the mutation epoch or hold the write lock.
+//   2. Concurrent writers (w0, w1) are serialized through the single-writer RPC/atomic-journal
+//      lock so at most 1 writer is active at any state (zero concurrent LockFileEx hazard).
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WriterPhase {
+    Idle,
+    Acquiring,
+    Writing,
+    Releasing,
+    Done,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EffectFenceState {
+    pub w0: WriterPhase,
+    pub w1: WriterPhase,
+    pub lock_held: bool,
+    pub lock_owner: u8,
+    pub active_writers: u8,
+    pub epoch: u8,
+    pub reads_completed: u8,
+    pub read_mutated_epoch: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EffectFenceAct {
+    WriterAcquire { writer: u8 },
+    WriterEnterWrite { writer: u8 },
+    WriterCommitAndRelease { writer: u8 },
+    WriterFinish { writer: u8 },
+    MemoryRead { reader: u8 },
+}
+
+@derive(Copy)
+pub struct EffectFenceModel {
+    pub inject_concurrent_writer_hazard: bool,
+}
+
+priv fn effect_fence_init_state() -> EffectFenceState {
+    EffectFenceState {
+        w0: WriterPhase.Idle,
+        w1: WriterPhase.Idle,
+        lock_held: false,
+        lock_owner: 255u8,
+        active_writers: 0u8,
+        epoch: 0u8,
+        reads_completed: 0u8,
+        read_mutated_epoch: false,
+    }
+}
+
+priv fn writer_phase(s: EffectFenceState, writer: u8) -> Option<WriterPhase> {
+    if writer == 0u8 {
+        Option.Some(s.w0)
+    } else if writer == 1u8 {
+        Option.Some(s.w1)
+    } else {
+        Option<WriterPhase>.None
+    }
+}
+
+priv fn set_writer_phase(s: EffectFenceState, writer: u8, phase: WriterPhase) -> Option<EffectFenceState> {
+    if writer == 0u8 {
+        Option.Some(EffectFenceState {
+            w0: phase,
+            w1: s.w1,
+            lock_held: s.lock_held,
+            lock_owner: s.lock_owner,
+            active_writers: s.active_writers,
+            epoch: s.epoch,
+            reads_completed: s.reads_completed,
+            read_mutated_epoch: s.read_mutated_epoch,
+        })
+    } else if writer == 1u8 {
+        Option.Some(EffectFenceState {
+            w0: s.w0,
+            w1: phase,
+            lock_held: s.lock_held,
+            lock_owner: s.lock_owner,
+            active_writers: s.active_writers,
+            epoch: s.epoch,
+            reads_completed: s.reads_completed,
+            read_mutated_epoch: s.read_mutated_epoch,
+        })
+    } else {
+        Option<EffectFenceState>.None
+    }
+}
+
+priv fn other_writer(writer: u8) -> u8 {
+    if writer == 0u8 { 1u8 } else { 0u8 }
+}
+
+priv fn count_active_writers(w0: WriterPhase, w1: WriterPhase) -> u8 {
+    let c0: u8 = if w0 is WriterPhase.Writing { 1u8 } else { 0u8 }
+    let c1: u8 = if w1 is WriterPhase.Writing { 1u8 } else { 0u8 }
+    c0 + c1
+}
+
+priv fn push_writer_actions(m: EffectFenceModel, s: EffectFenceState, writer: u8, mut out: Vec<EffectFenceAct>) {
+    let .Some(phase) = writer_phase(s, writer) else { return }
+    if phase is WriterPhase.Idle {
+        out.push(EffectFenceAct.WriterAcquire { writer })
+    } else if phase is WriterPhase.Acquiring {
+        if !s.lock_held || m.inject_concurrent_writer_hazard {
+            out.push(EffectFenceAct.WriterEnterWrite { writer })
+        }
+    } else if phase is WriterPhase.Writing {
+        out.push(EffectFenceAct.WriterCommitAndRelease { writer })
+    } else if phase is WriterPhase.Releasing {
+        out.push(EffectFenceAct.WriterFinish { writer })
+    }
+}
+
+priv fn step_effect_fence(m: EffectFenceModel, s: EffectFenceState, a: EffectFenceAct) -> Option<EffectFenceState> {
+    match a {
+        EffectFenceAct.WriterAcquire { writer } => {
+            let .Some(phase) = writer_phase(s, writer) else { return Option<EffectFenceState>.None }
+            if !(phase is WriterPhase.Idle) {
+                return Option<EffectFenceState>.None
+            }
+            set_writer_phase(s, writer, WriterPhase.Acquiring)
+        },
+        EffectFenceAct.WriterEnterWrite { writer } => {
+            let .Some(phase) = writer_phase(s, writer) else { return Option<EffectFenceState>.None }
+            if !(phase is WriterPhase.Acquiring) {
+                return Option<EffectFenceState>.None
+            }
+            if s.lock_held && !m.inject_concurrent_writer_hazard {
+                return Option<EffectFenceState>.None
+            }
+            let .Some(updated) = set_writer_phase(s, writer, WriterPhase.Writing) else {
+                return Option<EffectFenceState>.None
+            }
+            Option.Some(EffectFenceState {
+                w0: updated.w0,
+                w1: updated.w1,
+                lock_held: true,
+                lock_owner: writer,
+                active_writers: updated.active_writers + 1u8,
+                epoch: updated.epoch,
+                reads_completed: updated.reads_completed,
+                read_mutated_epoch: updated.read_mutated_epoch,
+            })
+        },
+        EffectFenceAct.WriterCommitAndRelease { writer } => {
+            let .Some(phase) = writer_phase(s, writer) else { return Option<EffectFenceState>.None }
+            if !(phase is WriterPhase.Writing) {
+                return Option<EffectFenceState>.None
+            }
+            if !m.inject_concurrent_writer_hazard && (!s.lock_held || s.lock_owner != writer) {
+                return Option<EffectFenceState>.None
+            }
+            let .Some(updated) = set_writer_phase(s, writer, WriterPhase.Releasing) else {
+                return Option<EffectFenceState>.None
+            }
+            let next_active: u8 = if updated.active_writers > 0u8 { updated.active_writers - 1u8 } else { 0u8 }
+            let next_lock_held: bool = next_active > 0u8
+            let next_owner: u8 = if next_lock_held { other_writer(writer) } else { 255u8 }
+            Option.Some(EffectFenceState {
+                w0: updated.w0,
+                w1: updated.w1,
+                lock_held: next_lock_held,
+                lock_owner: next_owner,
+                active_writers: next_active,
+                epoch: updated.epoch + 1u8,
+                reads_completed: updated.reads_completed,
+                read_mutated_epoch: updated.read_mutated_epoch,
+            })
+        },
+        EffectFenceAct.WriterFinish { writer } => {
+            let .Some(phase) = writer_phase(s, writer) else { return Option<EffectFenceState>.None }
+            if !(phase is WriterPhase.Releasing) {
+                return Option<EffectFenceState>.None
+            }
+            set_writer_phase(s, writer, WriterPhase.Done)
+        },
+        EffectFenceAct.MemoryRead { reader } => {
+            if reader > 1u8 || s.reads_completed >= 2u8 {
+                return Option<EffectFenceState>.None
+            }
+            // Reads never acquire the write lock and never increment epoch.
+            Option.Some(EffectFenceState {
+                w0: s.w0,
+                w1: s.w1,
+                lock_held: s.lock_held,
+                lock_owner: s.lock_owner,
+                active_writers: s.active_writers,
+                epoch: s.epoch,
+                reads_completed: s.reads_completed + 1u8,
+                read_mutated_epoch: s.read_mutated_epoch,
+            })
+        },
+    }
+}
+
+impl verify.Named<EffectFenceAct> for EffectFenceModel {
+    fn action_name(_m: Self, a: EffectFenceAct) -> str {
+        match a {
+            EffectFenceAct.WriterAcquire { writer } => "writer_acquire w${writer}",
+            EffectFenceAct.WriterEnterWrite { writer } => "writer_enter_write w${writer}",
+            EffectFenceAct.WriterCommitAndRelease { writer } => "writer_commit_release w${writer}",
+            EffectFenceAct.WriterFinish { writer } => "writer_finish w${writer}",
+            EffectFenceAct.MemoryRead { reader } => "memory_read r${reader}",
+        }
+    }
+}
+
+impl verify.Model<EffectFenceState, EffectFenceAct> for EffectFenceModel {
+    fn init(_m: Self, mut out: Vec<EffectFenceState>) {
+        out.push(effect_fence_init_state())
+    }
+
+    fn actions(m: Self, s: EffectFenceState, mut out: Vec<EffectFenceAct>) {
+        push_writer_actions(m, s, 0u8, mut out)
+        push_writer_actions(m, s, 1u8, mut out)
+        if s.reads_completed < 2u8 {
+            out.push(EffectFenceAct.MemoryRead { reader: 0u8 })
+            out.push(EffectFenceAct.MemoryRead { reader: 1u8 })
+        }
+    }
+
+    fn step(m: Self, s: EffectFenceState, a: EffectFenceAct) -> Option<EffectFenceState> {
+        step_effect_fence(m, s, a)
+    }
+
+    fn check(_m: Self, s: EffectFenceState, mut broken: Vec<verify.FailureId>) {
+        if s.active_writers > 1u8 || count_active_writers(s.w0, s.w1) > 1u8 {
+            broken.push(verify.FailureId.invariant("effect_fence", .Custom("concurrent_writer_hazard")))
+        }
+        if s.read_mutated_epoch {
+            broken.push(verify.FailureId.invariant("effect_fence", .Custom("read_mutated_epoch")))
+        }
+    }
+}

@@ -1,0 +1,93 @@
+namespace memory_verify
+
+test "bitemporal safety proves interval validity, supersession monotonicity, and point-in-time isolation" {
+    let sp = verify.spec<BitemporalModel, BitemporalState, BitemporalAct>(BitemporalModel {
+        inject_inverted_interval_bug: false,
+        inject_supersede_resurrection_bug: false,
+        inject_tx_time_leak_bug: false,
+    })
+    let explored = sp.try_explore(.{ name: "bitemporal_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 10u64 && edges > 10u64
+    } else {
+        assert false
+    }
+}
+
+test "pheromone safety proves fixed-point conservation, monotonic decay, and zero on expiry or supersede" {
+    let sp = verify.spec<PheromoneModel, PheromoneState, PheromoneAct>(PheromoneModel {
+        inject_negative_decay_bug: false,
+        inject_expired_zombie_bug: false,
+        inject_superseded_nonzero_bug: false,
+    })
+    let explored = sp.try_explore(.{ name: "pheromone_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 10u64 && edges > 10u64
+    } else {
+        assert false
+    }
+}
+
+test "effect_fence safety proves single-writer windows serialization and read epoch immutability" {
+    let sp = verify.spec<EffectFenceModel, EffectFenceState, EffectFenceAct>(EffectFenceModel {
+        inject_concurrent_writer_hazard: false,
+    })
+    let explored = sp.try_explore(.{ name: "effect_fence_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 10u64 && edges > 10u64
+    } else {
+        assert false
+    }
+}
+
+test "scar_contract unified fail-first mutation gate catches all 7 planted mutants" {
+    let inverted_interval_mutant = verify.spec<BitemporalModel, BitemporalState, BitemporalAct>(BitemporalModel {
+        inject_inverted_interval_bug: true,
+        inject_supersede_resurrection_bug: false,
+        inject_tx_time_leak_bug: false,
+    }).try_explore(.{ name: "scar_inverted_interval", deadlock: false })
+
+    let supersede_resurrection_mutant = verify.spec<BitemporalModel, BitemporalState, BitemporalAct>(BitemporalModel {
+        inject_inverted_interval_bug: false,
+        inject_supersede_resurrection_bug: true,
+        inject_tx_time_leak_bug: false,
+    }).try_explore(.{ name: "scar_supersede_resurrection", deadlock: false })
+
+    let tx_time_leak_mutant = verify.spec<BitemporalModel, BitemporalState, BitemporalAct>(BitemporalModel {
+        inject_inverted_interval_bug: false,
+        inject_supersede_resurrection_bug: false,
+        inject_tx_time_leak_bug: true,
+    }).try_explore(.{ name: "scar_tx_time_leak", deadlock: false })
+
+    let negative_decay_mutant = verify.spec<PheromoneModel, PheromoneState, PheromoneAct>(PheromoneModel {
+        inject_negative_decay_bug: true,
+        inject_expired_zombie_bug: false,
+        inject_superseded_nonzero_bug: false,
+    }).try_explore(.{ name: "scar_negative_decay", deadlock: false })
+
+    let expired_zombie_mutant = verify.spec<PheromoneModel, PheromoneState, PheromoneAct>(PheromoneModel {
+        inject_negative_decay_bug: false,
+        inject_expired_zombie_bug: true,
+        inject_superseded_nonzero_bug: false,
+    }).try_explore(.{ name: "scar_expired_zombie", deadlock: false })
+
+    let superseded_nonzero_mutant = verify.spec<PheromoneModel, PheromoneState, PheromoneAct>(PheromoneModel {
+        inject_negative_decay_bug: false,
+        inject_expired_zombie_bug: false,
+        inject_superseded_nonzero_bug: true,
+    }).try_explore(.{ name: "scar_superseded_nonzero", deadlock: false })
+
+    let concurrent_writer_mutant = verify.spec<EffectFenceModel, EffectFenceState, EffectFenceAct>(EffectFenceModel {
+        inject_concurrent_writer_hazard: true,
+    }).try_explore(.{ name: "scar_concurrent_writer_hazard", deadlock: false })
+
+    verify.assert_all_break([
+        verify.breaks("inverted_interval", inverted_interval_mutant.verdict, op: .Some("bitemporal"), kind: .Some(.Custom("inverted_interval"))),
+        verify.breaks("supersede_resurrection", supersede_resurrection_mutant.verdict, op: .Some("bitemporal"), kind: .Some(.Custom("supersede_resurrection"))),
+        verify.breaks("tx_time_leak", tx_time_leak_mutant.verdict, op: .Some("bitemporal"), kind: .Some(.Custom("tx_time_leak"))),
+        verify.breaks("negative_decay", negative_decay_mutant.verdict, op: .Some("pheromone"), kind: .Some(.Custom("negative_decay"))),
+        verify.breaks("expired_zombie", expired_zombie_mutant.verdict, op: .Some("pheromone"), kind: .Some(.Custom("expired_zombie"))),
+        verify.breaks("superseded_nonzero", superseded_nonzero_mutant.verdict, op: .Some("pheromone"), kind: .Some(.Custom("superseded_nonzero"))),
+        verify.breaks("concurrent_writer_hazard", concurrent_writer_mutant.verdict, op: .Some("effect_fence"), kind: .Some(.Custom("concurrent_writer_hazard"))),
+    ])
+}

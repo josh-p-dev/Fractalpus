@@ -218,7 +218,7 @@ test "cartograph handles python ts go blood cpp godot scoped cmds and exclusions
         write_file_in(cpp_unconf, "CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\nproject(demo)\nenable_testing()\nadd_test(NAME smoke COMMAND demo)\n")?
         write_file_in("/cpp_unconfigured_tests/src", "main.cpp", "int main() { return 0; }\n")?
         let cu = cartograph_directory(cpp_unconf, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
-        assert cart_test_has_cmd(cu.test_commands, ".", ["ctest", "--test-dir", "build"])
+        assert cart_test_has_cmd(cu.test_commands, ".", ["ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"])
         assert cu.test_commands[0u64].confidence == "low"
         match cu.recommended_verify_cmd {
             .Some(rec) => {
@@ -229,15 +229,30 @@ test "cartograph handles python ts go blood cpp godot scoped cmds and exclusions
             .None => assert false,
         }
 
-        // CMake with enable_testing() AND existing build/ dir -> high-confidence ctest recommended
+        // Empty build/ directory MUST NOT promote ctest (prevents false-green zero-test verification!)
         std.sys.Fs.make_dir_all("/cpp_unconfigured_tests/build")?
+        let ce = cartograph_directory(cpp_unconf, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert cart_test_has_cmd(ce.test_commands, ".", ["ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"])
+        assert ce.test_commands[0u64].confidence == "low"
+        match ce.recommended_verify_cmd {
+            .Some(rec) => {
+                assert rec.argv.len() >= 2u64
+                assert rec.argv[0u64] == "cmake"
+                assert rec.argv[1u64] == "-S"
+            },
+            .None => assert false,
+        }
+
+        // Configured build/ directory with generated CTestTestfile.cmake -> high-confidence ctest recommended
+        write_file_in("/cpp_unconfigured_tests/build", "CTestTestfile.cmake", "add_test(smoke \"demo\")\n")?
         let cc = cartograph_directory(cpp_unconf, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
-        assert cart_test_has_cmd(cc.test_commands, ".", ["ctest", "--test-dir", "build"])
+        assert cart_test_has_cmd(cc.test_commands, ".", ["ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"])
         assert cc.test_commands[0u64].confidence == "high"
         match cc.recommended_verify_cmd {
             .Some(rec) => {
-                assert rec.argv.len() >= 1u64
+                assert rec.argv.len() == 5u64
                 assert rec.argv[0u64] == "ctest"
+                assert rec.argv[4u64] == "--no-tests=error"
             },
             .None => assert false,
         }
@@ -1032,8 +1047,8 @@ test "exact 64x512KiB aggregate budget fits cleanly and 65th file flags incomple
         assert fit_tab.files_scanned == 64u64
         assert !fit_tab.incomplete_scan
 
-        // Adding a 65th file crosses CART_MAX_TOTAL_INPUT_BYTES (32 MiB) -> incomplete_scan = true!
-        write_file_in(root, "mod_64.py", "def extra():\n    return 2\n")?
+        // Adding a 65th file sorted strictly after mod_0..mod_63 crosses CART_MAX_TOTAL_INPUT_BYTES (32 MiB) at exact exhaustion!
+        write_file_in(root, "zz_extra.py", "def extra():\n    return 2\n")?
         let over_tab = cartograph_directory(root, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
         assert over_tab.files_scanned == 64u64
         assert over_tab.incomplete_scan
@@ -1162,5 +1177,70 @@ test "malformed empty non-object and binary package json flags incomplete scan a
         assert !cart_test_has_cmd(tm2.test_commands, ".", ["make", "test"])
         assert cart_test_has_cmd(tm2.test_commands, ".", ["make", "check"])
         assert cart_test_has_cmd(tm2.build_commands, ".", ["make", "build"])
+    }
+}
+
+test "python submodule and dynamic imports cross language isolation and literal md code spans" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // (a) Python `from pkg import worker`, multiline `from pkg import (...)`, and `importlib.import_module(...)`
+        let py_dyn = "/py_dyn_submod_repo"
+        write_file_in("/py_dyn_submod_repo/pkg", "worker.py", "def work():\n    return 1\n")?
+        write_file_in("/py_dyn_submod_repo/pkg", "helper.py", "def assist():\n    return 2\n")?
+        write_file_in("/py_dyn_submod_repo/pkg", "dyn_plugin.py", "def load():\n    return 3\n")?
+        write_file_in("/py_dyn_submod_repo/other", "symbol_only.py", "def unrelated():\n    return 4\n")?
+        write_file_in(
+            py_dyn,
+            "main.py",
+            "import importlib\nfrom pkg import worker, symbol_only\nfrom pkg import (\n    helper,\n)\ndef boot():\n    return importlib.import_module(\"pkg.dyn_plugin\")\n",
+        )?
+        let pt = cartograph_directory(py_dyn, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        match cart_test_find_hub(pt.hot_hubs, "pkg/worker.py") {
+            .Some(h) => assert h.import_fan_in == 1u64,
+            .None => assert false,
+        }
+        match cart_test_find_hub(pt.hot_hubs, "pkg/helper.py") {
+            .Some(h) => assert h.import_fan_in == 1u64,
+            .None => assert false,
+        }
+        match cart_test_find_hub(pt.hot_hubs, "pkg/dyn_plugin.py") {
+            .Some(h) => assert h.import_fan_in == 1u64,
+            .None => assert false,
+        }
+        for i in 0u64..pt.hot_hubs.len() {
+            if pt.hot_hubs[i].path == "other/symbol_only.py" {
+                assert pt.hot_hubs[i].import_fan_in == 0u64
+            }
+        }
+
+        // (b) Cross-language isolation & deterministic extension precedence:
+        // TS `./util` MUST credit ONLY `util.ts` (NOT `util.py`, NOT `util.js`).
+        let xlang = "/xlang_prec_repo"
+        write_file_in(xlang, "main.ts", "import { run } from './util';\nexport function go() { return run(); }\n")?
+        write_file_in(xlang, "util.ts", "export function run() { return 1; }\n")?
+        write_file_in(xlang, "util.js", "export function run() { return 2; }\n")?
+        write_file_in(xlang, "util.py", "def run():\n    return 3\n")?
+        let xt = cartograph_directory(xlang, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        match cart_test_find_hub(xt.hot_hubs, "util.ts") {
+            .Some(h) => assert h.import_fan_in == 1u64,
+            .None => assert false,
+        }
+        for i in 0u64..xt.hot_hubs.len() {
+            if xt.hot_hubs[i].path == "util.js" || xt.hot_hubs[i].path == "util.py" {
+                assert xt.hot_hubs[i].import_fan_in == 0u64
+            }
+        }
+
+        // (c) Literal Markdown inline code spans preserve bracketed paths (`app[1]`) matching JSON!
+        let md_lit = "/md_literal_code_span"
+        write_file_in("/md_literal_code_span/app[1]", "Cargo.toml", "[package]\nname = \"app1\"\n")?
+        write_file_in("/md_literal_code_span/app[1]/src", "main.rs", "pub fn main() {}\n")?
+        let mt = cartograph_directory(md_lit, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        let mj = render_tablet_json(mt, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        let mm = render_tablet_markdown(mt, DEFAULT_MAX_TABLET_BYTES) catch { _ => { assert false; return } }
+        assert mj.contains("\"cwd\":\"app[1]\"")
+        assert mj.contains("\"path\":\"app[1]/src/main.rs\"")
+        assert mm.contains("(cwd: `app[1]`, confidence: high)")
+        assert mm.contains("- `app[1]/src/main.rs`")
+        assert !mm.contains("app\\[1\\]")
     }
 }

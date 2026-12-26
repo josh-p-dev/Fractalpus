@@ -1,9 +1,13 @@
 /// Polyglot Day-0 Structural Cartographer -> <= 4KB C5 Arrival Tablet.
-/// Reuses `scanner.blood` per-language analyzers & Amdahl scoring under strict
-/// memory/traversal bounds, enforces sensitive-path exclusion + redaction,
-/// sanitizes all repo-derived strings before Markdown/JSON sizing, uses
-/// `std.SecureMap` for all external-key maps (HashDoS-safe), zero `std.Unsafe`,
-/// and guarantees strict UTF-8-safe, valid-JSON `<= 4096`-byte budgets.
+/// Reuses `scanner.blood` per-language analyzers & Amdahl scoring under bounded
+/// traversal, file-read, graph, and output budgets (`<= 2048` dirs, `<= 4096`
+/// retained entries per dir via top-K heap, `<= 4096` files, `<= 512 KiB/file`,
+/// `<= 32 MiB` total read bytes, `<= 4096`-byte UTF-8-safe valid-JSON tablet).
+/// Note: Blood v0.0.23 `std.sys.Fs.list` has no streaming `readdir` cursor, so
+/// each single directory listing is transiently materialized before top-K `4096`
+/// truncation. Enforces sensitive-path exclusion + redaction, sanitizes all
+/// repo-derived strings before Markdown/JSON sizing, uses `std.SecureMap` for
+/// external-key maps (HashDoS-safe), and uses zero `std.Unsafe`.
 namespace architect
 
 pub const C5_TABLET_SCHEMA_VERSION: str = "c5.arrival_tablet.v2"
@@ -465,6 +469,53 @@ priv fn cart_escape_md(s: str) -> str {
     out.to_str() ?? ""
 }
 
+priv fn cart_format_code_span_md(s: str) -> str {
+    let clean = cart_sanitize_control(s)
+    let n = clean.len()
+    let max_ticks: u64 = 0u64
+    let cur_ticks: u64 = 0u64
+    for i in 0u64..n {
+        if clean.byte(i) == 96u8 {
+            cur_ticks = cur_ticks + 1u64
+            if cur_ticks > max_ticks {
+                max_ticks = cur_ticks
+            }
+        } else {
+            cur_ticks = 0u64
+        }
+    }
+    let fence_len = max_ticks + 1u64
+    let needs_pad = if n == 0u64 {
+        false
+    } else {
+        let first = clean.byte(0u64)
+        let last = clean.byte(n - 1u64)
+        let all_spaces = for i in 0u64..n {
+            if clean.byte(i) != 32u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        first == 96u8 || last == 96u8 || (!all_spaces && first == 32u8 && last == 32u8)
+    }
+    let out = std.bytes.Bytes.with_capacity(n + fence_len * 2u64 + 2u64)
+    for _ in 0u64..fence_len {
+        out.push_byte(96u8)
+    }
+    if needs_pad {
+        out.push_byte(32u8)
+    }
+    out.push_str(clean)
+    if needs_pad {
+        out.push_byte(32u8)
+    }
+    for _ in 0u64..fence_len {
+        out.push_byte(96u8)
+    }
+    out.to_str() ?? "``"
+}
+
 priv fn cart_portable_root_label(root: str) -> str {
     let normalized = replace_byte(root, 92u8, 47u8)
     let end = normalized.len()
@@ -727,38 +778,126 @@ priv struct CartModuleIndexes {
     global: std.SecureMap<str, Vec<str>>,
 }
 
+priv fn cart_lang_family(lang: str) -> str {
+    if lang == "typescript" || lang == "javascript" {
+        return "js_ts"
+    }
+    lang.clone()
+}
+
+priv fn cart_ext_precedence(src_lang: str, tgt_path: str) -> u64 {
+    let (_, ext) = split_ext_posix(posix_basename(tgt_path))
+    if src_lang == "typescript" {
+        if ext == ".ts" { return 0u64 }
+        if ext == ".tsx" { return 1u64 }
+        if ext == ".mts" { return 2u64 }
+        if ext == ".cts" { return 3u64 }
+        if ext == ".js" { return 4u64 }
+        if ext == ".jsx" { return 5u64 }
+        if ext == ".mjs" { return 6u64 }
+        if ext == ".cjs" { return 7u64 }
+        return 99u64
+    }
+    if src_lang == "javascript" {
+        if ext == ".js" { return 0u64 }
+        if ext == ".jsx" { return 1u64 }
+        if ext == ".mjs" { return 2u64 }
+        if ext == ".cjs" { return 3u64 }
+        if ext == ".ts" { return 4u64 }
+        if ext == ".tsx" { return 5u64 }
+        if ext == ".mts" { return 6u64 }
+        if ext == ".cts" { return 7u64 }
+        return 99u64
+    }
+    if src_lang == "c_cpp" {
+        if ext == ".hpp" { return 0u64 }
+        if ext == ".hh" { return 1u64 }
+        if ext == ".hxx" { return 2u64 }
+        if ext == ".h" { return 3u64 }
+        if ext == ".cpp" { return 4u64 }
+        if ext == ".cc" { return 5u64 }
+        if ext == ".cxx" { return 6u64 }
+        if ext == ".c" { return 7u64 }
+        return 99u64
+    }
+    if src_lang == "python" {
+        if ext == ".py" { return 0u64 }
+        if ext == ".pyi" { return 1u64 }
+        return 99u64
+    }
+    0u64
+}
+
+priv fn cart_dedup_candidates_by_ext(
+    src: str,
+    src_lang: str,
+    candidates: Vec<str>,
+) -> Vec<str> {
+    let best_stems: Vec<str> = []
+    let best_paths: Vec<str> = []
+    for i in 0u64..candidates.len() {
+        let cand = candidates[i].clone()
+        if cand == src {
+            continue
+        }
+        let dir = posix_dirname(cand)
+        let (stem, _) = split_ext_posix(posix_basename(cand))
+        let stem_key = if dir.is_empty() { stem } else { "$dir/$stem" }
+        let cand_prec = cart_ext_precedence(src_lang, cand)
+        let found = false
+        for j in 0u64..best_stems.len() {
+            if best_stems[j] == stem_key {
+                found = true
+                let prev = best_paths[j].clone()
+                let prev_prec = cart_ext_precedence(src_lang, prev)
+                if cand_prec < prev_prec || (cand_prec == prev_prec && cand < prev) {
+                    best_paths[j] = cand.clone()
+                }
+                break
+            }
+        }
+        if !found {
+            best_stems.push(stem_key)
+            best_paths.push(cand)
+        }
+    }
+    best_paths
+}
+
 priv fn cart_build_bounded_module_index(
-    rel_paths: Vec<str>,
+    records: Vec<FileScanRecord>,
     mut incomplete: bool,
 ) -> CartModuleIndexes needs { std.sys.Random } fails { std.sys.IoError } {
     let exact = std.SecureMap.new<str, Vec<str>>()?
     let global = std.SecureMap.new<str, Vec<str>>()?
-    for i in 0u64..rel_paths.len() {
-        let rel = rel_paths[i].clone()
+    for i in 0u64..records.len() {
+        let rel = records[i].path.clone()
+        let fam = cart_lang_family(records[i].language)
         let base = posix_basename(rel)
         let (stem, _) = split_ext_posix(base)
         let dir = posix_dirname(rel)
         let no_ext = if dir.is_empty() { stem.clone() } else { "$dir/$stem" }
 
-        // Exact path-qualified keys ONLY (used by relative import resolution)
-        cart_index_add_bounded(mut exact, rel, rel, mut incomplete)
-        cart_index_add_bounded(mut exact, no_ext, rel, mut incomplete)
+        // Exact path-qualified keys ONLY (scoped by compatible language family)
+        cart_index_add_bounded(mut exact, "$fam|$rel", rel, mut incomplete)
+        cart_index_add_bounded(mut exact, "$fam|$no_ext", rel, mut incomplete)
 
-        // Global alias keys (dotted, coloned, bare stem, package index aliases)
+        // Global alias keys (dotted, coloned, bare stem, package index aliases; language-scoped)
         let dotted = replace_byte(no_ext, 47u8, 46u8)
-        cart_index_add_bounded(mut global, dotted, rel, mut incomplete)
+        cart_index_add_bounded(mut global, "$fam|$dotted", rel, mut incomplete)
         let coloned = replace_byte(no_ext, 47u8, 58u8)
-        cart_index_add_bounded(mut global, coloned, rel, mut incomplete)
+        cart_index_add_bounded(mut global, "$fam|$coloned", rel, mut incomplete)
 
         if !stem.is_empty() && stem != "__init__" && stem != "mod" && stem != "index" && stem != "lib" && stem != "main" {
-            cart_index_add_bounded(mut global, stem, rel, mut incomplete)
+            cart_index_add_bounded(mut global, "$fam|$stem", rel, mut incomplete)
         }
         if !dir.is_empty() && (stem == "__init__" || stem == "mod" || stem == "index") {
-            cart_index_add_bounded(mut exact, dir, rel, mut incomplete)
-            cart_index_add_bounded(mut global, replace_byte(dir, 47u8, 46u8), rel, mut incomplete)
+            cart_index_add_bounded(mut exact, "$fam|$dir", rel, mut incomplete)
+            let dir_dotted = replace_byte(dir, 47u8, 46u8)
+            cart_index_add_bounded(mut global, "$fam|$dir_dotted", rel, mut incomplete)
             let parent_base = posix_basename(dir)
             if !parent_base.is_empty() {
-                cart_index_add_bounded(mut global, parent_base, rel, mut incomplete)
+                cart_index_add_bounded(mut global, "$fam|$parent_base", rel, mut incomplete)
             }
         }
     }
@@ -778,7 +917,7 @@ priv fn cart_py_first_token(s: str) -> str {
     let end: u64 = 0u64
     while end < n {
         let b = t.byte(end)
-        if b == 32u8 || b == 9u8 || b == 40u8 || b == 41u8 || b == 44u8 {
+        if b == 32u8 || b == 9u8 || b == 40u8 || b == 41u8 || b == 44u8 || b == 92u8 || b == 59u8 {
             break
         }
         end = end + 1u64
@@ -786,37 +925,105 @@ priv fn cart_py_first_token(s: str) -> str {
     slice_str(t, 0u64, end)
 }
 
+priv fn cart_add_py_from_items(
+    mut imports: Vec<str>,
+    mut seen: std.SecureMap<str, bool>,
+    mod_part: str,
+    is_dots_only: bool,
+    fragment: str,
+) {
+    let clean_after = fragment.replace("(", " ").replace(")", " ")
+    let items = clean_after.split(",")
+    for j in 0u64..items.len() {
+        let tok = cart_py_first_token(items[j])
+        if !tok.is_empty() && tok != "*" && is_py_identifier(tok) {
+            if is_dots_only {
+                push_unique_str(mut imports, mut seen, "$mod_part$tok")
+            } else {
+                push_unique_str(mut imports, mut seen, "$mod_part.$tok")
+            }
+        }
+    }
+}
+
+priv fn cart_add_py_dynamic_marker(
+    mut imports: Vec<str>,
+    mut seen: std.SecureMap<str, bool>,
+    line: str,
+    marker: str,
+) {
+    let pos: u64 = 0u64
+    while pos < line.len() {
+        match find_substr_from(line, marker, pos) {
+            .Some(m) => {
+                let boundary_ok = m == 0u64 || !is_py_ident_char(line.byte(m - 1u64))
+                if boundary_ok {
+                    let p = skip_ws(line, m + marker.len())
+                    if p < line.len() && line.byte(p) == 40u8 {
+                        let qp = skip_ws(line, p + 1u64)
+                        match extract_quoted_at(line, qp) {
+                            .Some(raw_mod) => {
+                                let mod_name = strip_ws(raw_mod)
+                                if !mod_name.is_empty() {
+                                    push_unique_str(mut imports, mut seen, mod_name)
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+                pos = m + marker.len()
+            },
+            .None => break,
+        }
+    }
+}
+
 priv fn cart_extract_python_imports(lines: Vec<str>) -> Vec<str> needs { std.sys.Random } fails { std.sys.IoError } {
     let imports: Vec<str> = []
     let seen = std.SecureMap.new<str, bool>()?
+    let in_from_import = false
+    let from_mod_part = ""
+    let from_dots_only = false
+
     for i in 0u64..lines.len() {
         let stripped = cart_strip_py_comment(lines[i])
         if stripped.is_empty() { continue }
+
+        cart_add_py_dynamic_marker(mut imports, mut seen, stripped, "importlib.import_module")
+        cart_add_py_dynamic_marker(mut imports, mut seen, stripped, "__import__")
+
+        if in_from_import {
+            cart_add_py_from_items(mut imports, mut seen, from_mod_part, from_dots_only, stripped)
+            if find_byte_from(stripped, 41u8, 0u64) is .Some(_) {
+                in_from_import = false
+                from_mod_part = ""
+                from_dots_only = false
+            }
+            continue
+        }
+
         if stripped.starts_with("from ") {
             match find_substr_from(stripped, " import ", 5u64) {
                 .Some(imp_pos) => {
                     let mod_part = strip_ws(slice_str(stripped, 5u64, imp_pos))
                     let after = strip_ws(slice_str(stripped, imp_pos + 8u64, stripped.len()))
-                    if mod_part.starts_with(".") {
+                    if !mod_part.is_empty() {
                         let dots: u64 = 0u64
                         while dots < mod_part.len() && mod_part.byte(dots) == 46u8 {
                             dots = dots + 1u64
                         }
-                        if dots == mod_part.len() {
-                            // `from . import util, helper` -> `.util`, `.helper`
-                            let clean_after = after.replace("(", "").replace(")", "")
-                            let items = clean_after.split(",")
-                            for j in 0u64..items.len() {
-                                let tok = cart_py_first_token(items[j])
-                                if !tok.is_empty() && tok != "*" {
-                                    push_unique_str(mut imports, mut seen, "$mod_part$tok")
-                                }
-                            }
-                        } else {
+                        let is_dots_only = dots > 0u64 && dots == mod_part.len()
+                        if !is_dots_only {
                             push_unique_str(mut imports, mut seen, mod_part)
                         }
-                    } else if !mod_part.is_empty() {
-                        push_unique_str(mut imports, mut seen, mod_part)
+                        cart_add_py_from_items(mut imports, mut seen, mod_part, is_dots_only, after)
+                        if find_byte_from(after, 40u8, 0u64) is .Some(_)
+                            && find_byte_from(after, 41u8, 0u64) is .None {
+                            in_from_import = true
+                            from_mod_part = mod_part
+                            from_dots_only = is_dots_only
+                        }
                     }
                 },
                 .None => (),
@@ -1049,7 +1256,6 @@ priv fn cart_bounded_scan(
 
     let lang_counts = std.SecureMap.new<str, u64>()?
     let files_imports = std.SecureMap.new<str, Vec<str>>()?
-    let rel_paths: Vec<str> = []
     let records: Vec<FileScanRecord> = []
 
     for i in 0u64..source_files.len() {
@@ -1094,7 +1300,6 @@ priv fn cart_bounded_scan(
 
         let rel = sf.rel_posix.clone()
         let lang = sf.language.clone()
-        rel_paths.push(rel.clone())
 
         let prev_cnt = lang_counts.get_cloned_str(lang) ?? 0u64
         lang_counts.insert(lang.clone(), prev_cnt + 1u64)
@@ -1152,12 +1357,14 @@ priv fn cart_bounded_scan(
         }
     }
 
-    let module_index = cart_build_bounded_module_index(rel_paths, mut incomplete)?
+    let module_index = cart_build_bounded_module_index(records, mut incomplete)?
     let fan_in_map = std.SecureMap.new<str, u64>()?
     let total_edges_retained: u64 = 0u64
 
     for i in 0u64..records.len() {
         let src = records[i].path.clone()
+        let src_lang = records[i].language.clone()
+        let fam = cart_lang_family(src_lang)
         let raw_imports = files_imports.get_cloned_str(src) ?? []
         let target_set = std.SecureMap.new<str, bool>()?
         let file_edge_count: u64 = 0u64
@@ -1170,18 +1377,18 @@ priv fn cart_bounded_scan(
             let imp = raw_imports[j].clone()
             let imp_norm = replace_byte(strip_ws(imp), 92u8, 47u8)
             let is_path_rel = imp_norm.starts_with("./") || imp_norm.starts_with("../")
-            let candidates: Vec<str> = match cart_resolve_relative_import(src, imp) {
+            let raw_candidates: Vec<str> = match cart_resolve_relative_import(src, imp) {
                 .Some(rel_target) => {
                     if rel_target.is_empty() {
                         []
                     } else {
-                        match module_index.exact.get_cloned_str(rel_target) {
+                        match module_index.exact.get_cloned_str("$fam|$rel_target") {
                             .Some(c) => c,
                             .None => {
                                 if !is_path_rel {
                                     let parent_mod = posix_dirname(rel_target)
                                     if !parent_mod.is_empty() {
-                                        module_index.exact.get_cloned_str(parent_mod) ?? []
+                                        module_index.exact.get_cloned_str("$fam|$parent_mod") ?? []
                                     } else {
                                         []
                                     }
@@ -1202,18 +1409,18 @@ priv fn cart_bounded_scan(
                         cleaned = slice_str(cleaned, 7u64, cleaned.len())
                     }
 
-                    let direct: Option<Vec<str>> = match module_index.exact.get_cloned_str(cleaned) {
+                    let direct: Option<Vec<str>> = match module_index.exact.get_cloned_str("$fam|$cleaned") {
                         .Some(c) => .Some(c),
-                        .None => module_index.global.get_cloned_str(cleaned),
+                        .None => module_index.global.get_cloned_str("$fam|$cleaned"),
                     }
                     match direct {
                         .Some(c) => c,
                         .None => {
                             let mod_head = cart_first_colon_segment(cleaned)
                             let head_opt: Option<Vec<str>> = if mod_head.len() >= 2u64 {
-                                match module_index.exact.get_cloned_str(mod_head) {
+                                match module_index.exact.get_cloned_str("$fam|$mod_head") {
                                     .Some(c) => .Some(c),
-                                    .None => module_index.global.get_cloned_str(mod_head),
+                                    .None => module_index.global.get_cloned_str("$fam|$mod_head"),
                                 }
                             } else {
                                 .None
@@ -1221,14 +1428,18 @@ priv fn cart_bounded_scan(
                             match head_opt {
                                 .Some(mc) => mc,
                                 .None => {
-                                    let tail = last_mod_segment(cleaned)
-                                    if tail.len() >= 4u64 {
-                                        match module_index.exact.get_cloned_str(tail) {
-                                            .Some(c) => c,
-                                            .None => module_index.global.get_cloned_str(tail) ?? [],
-                                        }
-                                    } else {
+                                    if src_lang == "python" && cleaned.contains(".") {
                                         []
+                                    } else {
+                                        let tail = last_mod_segment(cleaned)
+                                        if tail.len() >= 4u64 {
+                                            match module_index.exact.get_cloned_str("$fam|$tail") {
+                                                .Some(c) => c,
+                                                .None => module_index.global.get_cloned_str("$fam|$tail") ?? [],
+                                            }
+                                        } else {
+                                            []
+                                        }
                                     }
                                 },
                             }
@@ -1237,6 +1448,7 @@ priv fn cart_bounded_scan(
                 },
             }
 
+            let candidates = cart_dedup_candidates_by_ext(src, src_lang, raw_candidates)
             for k in 0u64..candidates.len() {
                 if file_edge_count >= CART_MAX_EDGES_PER_FILE || total_edges_retained >= CART_MAX_TOTAL_EDGES {
                     incomplete = true
@@ -1715,7 +1927,24 @@ priv fn cart_inspect_pyproject(
     }
 }
 
+priv fn cart_cmake_build_has_ctest(
+    dir_abs: str,
+    dir_entries: Vec<std.sys.DirEntry>,
+    mut incomplete: bool,
+) -> bool needs { std.sys.Fs } {
+    if !cart_entries_has_dir(dir_entries, "build") {
+        return false
+    }
+    let build_dir = std.path.join(dir_abs, "build")
+    let build_entries = match cart_list_bounded(build_dir, mut incomplete) {
+        .Some(e) => e,
+        .None => return false,
+    }
+    cart_entries_has_file(build_entries, "CTestTestfile.cmake")
+}
+
 priv fn cart_handle_manifest_file(
+    dir_abs: str,
     dir_entries: Vec<std.sys.DirEntry>,
     subdir: str,
     rel_name: str,
@@ -1780,8 +2009,16 @@ priv fn cart_handle_manifest_file(
                     false
                 }
                 if declares_tests {
-                    let conf = if cart_entries_has_dir(dir_entries, "build") { "high" } else { "low" }
-                    cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["ctest", "--test-dir", "build"], conf))
+                    let conf = if cart_cmake_build_has_ctest(dir_abs, dir_entries, mut incomplete) {
+                        "high"
+                    } else {
+                        "low"
+                    }
+                    cart_push_unique_cmd(
+                        mut test_cmds,
+                        mut seen_test,
+                        cart_make_cmd(subdir, ["ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"], conf),
+                    )
                 }
             },
             .None => (),
@@ -1826,6 +2063,7 @@ priv fn cart_discover_manifests(
         if entry.kind is .File {
             if cart_is_sensitive_name(name) { continue }
             cart_handle_manifest_file(
+                root,
                 root_entries,
                 "",
                 name,
@@ -1915,6 +2153,7 @@ priv fn cart_discover_manifests(
             if se.kind is .File {
                 if cart_is_sensitive_name(sname) { continue }
                 cart_handle_manifest_file(
+                    sub_abs,
                     sub_entries,
                     dir_name,
                     srel,
@@ -2554,12 +2793,13 @@ priv fn cart_join_md_escaped(items: Vec<str>) -> str {
 priv fn cart_format_cmd_md(cmd: view CommandSpec) -> str {
     let parts: Vec<str> = []
     for i in 0u64..cmd.argv.len() {
-        parts.push(cart_escape_md(cmd.argv[i]))
+        parts.push(cart_sanitize_control(cmd.argv[i]))
     }
     let joined = std.text.join(parts, " ")
-    let cwd_esc = cart_escape_md(cmd.cwd)
+    let cmd_span = cart_format_code_span_md(joined)
+    let cwd_span = cart_format_code_span_md(cmd.cwd)
     let conf_esc = cart_escape_md(cmd.confidence)
-    "`$joined` (cwd: `$cwd_esc`, confidence: $conf_esc)"
+    "$cmd_span (cwd: $cwd_span, confidence: $conf_esc)"
 }
 
 priv fn cart_join_cmds_md(cmds: Vec<CommandSpec>) -> str {
@@ -2618,9 +2858,9 @@ priv fn cart_encode_tablet_md(t: C5ArrivalTablet) -> str {
         }
         for i in 0u64..t.entrypoints.len() {
             let ep: view EntrypointSummary = t.entrypoints[i]
-            out.push_str("\n- `")
-            out.push_str(cart_escape_md(ep.path))
-            out.push_str("` (")
+            out.push_str("\n- ")
+            out.push_str(cart_format_code_span_md(ep.path))
+            out.push_str(" (")
             out.push_str(cart_escape_md(ep.language))
             out.push_str(", ")
             out.push_u64(ep.lines)
@@ -2636,9 +2876,9 @@ priv fn cart_encode_tablet_md(t: C5ArrivalTablet) -> str {
         out.push_str("\n## Hot Hubs")
         for i in 0u64..t.hot_hubs.len() {
             let hub: view HotHub = t.hot_hubs[i]
-            out.push_str("\n- `")
-            out.push_str(cart_escape_md(hub.path))
-            out.push_str("` (fan_in=")
+            out.push_str("\n- ")
+            out.push_str(cart_format_code_span_md(hub.path))
+            out.push_str(" (fan_in=")
             out.push_u64(hub.import_fan_in)
             out.push_str(", score=")
             out.push_str(std.json.encode(hub.contention_score))
@@ -2653,9 +2893,9 @@ priv fn cart_encode_tablet_md(t: C5ArrivalTablet) -> str {
         out.push_str("\n## Module Clusters")
         for i in 0u64..t.module_clusters.len() {
             let cl: view ModuleCluster = t.module_clusters[i]
-            out.push_str("\n- `")
-            out.push_str(cart_escape_md(cl.name))
-            out.push_str("`: ")
+            out.push_str("\n- ")
+            out.push_str(cart_format_code_span_md(cl.name))
+            out.push_str(": ")
             out.push_u64(cl.file_count)
             out.push_str(" files, ")
             out.push_u64(cl.total_lines)

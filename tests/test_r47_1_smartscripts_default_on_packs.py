@@ -304,14 +304,15 @@ def test_human_upgrade_all_repos_seeds_every_registered_directory(
 
 
 def test_upgrade_legacy_repo_list_deduplicates_paths_and_skips_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     repo = _init_git_repo(tmp_path / "registered")
     ignored = _init_git_repo(tmp_path / "missing")
     entries = [str(repo), {"repo": str(repo)}, {"path": str(ignored), "status": "missing"}]
-    migrations = SimpleNamespace(list_fleet_repos=lambda: entries)
-    monkeypatch.setattr(init_smartscripts_cell, "_try_load_migrations_module", lambda: migrations)
-    summary = init_smartscripts_cell._seed_repos_for_upgrade(SimpleNamespace(all_repos=True))
+    summary = init_smartscripts_cell._seed_repos_for_upgrade(
+        SimpleNamespace(all_repos=True),
+        payload={"repos": entries},
+    )
     assert summary["total_repos_seeded"] == 1
     assert (repo / ".ops" / "smartscripts" / "ci-unblock" / "active.json").is_file()
     assert not (ignored / ".ops").exists()

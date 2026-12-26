@@ -3,23 +3,32 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
+from fractalpus.merkle_provenance import (
+    InclusionProof,
+    compute_merkle_root,
+    hash_leaf,
+    verify_inclusion_proof,
+)
 from fractalpus.specialization.firewall import _check_overlay_boundary_firewall
 from fractalpus.specialization.policy import load_banned_models_from_config
 from fractalpus.topology_ledger import canonical_json_sha256
 
 from .packager import find_privacy_leaks
 from .schema import (
+    CARTRIDGE_MERKLE_SECTIONS,
     CARTRIDGE_SCHEMA_VERSION,
     CartridgeV1,
     CartridgeVerificationResult,
     CartridgeVerificationViolation,
 )
 
-__all__ = ["verify_cartridge"]
+__all__ = ["verify_cartridge", "replay_ast_witnesses"]
 
 _REQUIRED_KEYS: tuple[str, ...] = (
     "schema_version",
@@ -163,12 +172,370 @@ def _extract_item_text(record: Mapping[str, Any], keys: tuple[str, ...]) -> str:
     return "\n".join(parts)
 
 
+_AST_UNARY_OPS: frozenset[str] = frozenset(
+    {"neg", "abs", "sin", "cos", "tanh", "exp", "sqrt", "not"}
+)
+_AST_BINARY_OPS: frozenset[str] = frozenset(
+    {
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "mod",
+        "min",
+        "max",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+        "and",
+        "or",
+    }
+)
+
+
+class _AstReplayError(Exception):
+    """Fail-closed error raised inside the bounded pure-Python AST witness sandbox."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
+def _eval_ast_node(
+    node: Any,
+    inputs: Mapping[str, Any],
+    state: dict[str, Any],
+) -> float | bool:
+    state["steps"] += 1
+    if state["steps"] > state["max_steps"]:
+        raise _AstReplayError(
+            "witness_step_budget_exceeded",
+            f"AST replay exceeded step budget ({state['max_steps']} steps)",
+        )
+    if (time.perf_counter() - state["t0"]) * 1000.0 > state["max_budget_ms"]:
+        raise _AstReplayError(
+            "witness_timeout",
+            f"AST replay exceeded wall-clock budget ({state['max_budget_ms']:.2f}ms)",
+        )
+
+    if not isinstance(node, Mapping):
+        raise _AstReplayError(
+            "witness_invalid_ast_node",
+            f"AST node must be a mapping, got {type(node).__name__}",
+        )
+
+    op = str(node.get("op", "")).strip()
+    if op == "const":
+        val = node.get("value")
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise _AstReplayError("witness_non_finite", "Non-finite constant in AST witness")
+            return fval
+        raise _AstReplayError(
+            "witness_invalid_const",
+            f"Unsupported const value type: {type(val).__name__}",
+        )
+
+    if op == "var":
+        name = node.get("name")
+        if not isinstance(name, str) or not name:
+            raise _AstReplayError("witness_invalid_var", "Variable name must be a non-empty string")
+        if name not in inputs:
+            raise _AstReplayError("witness_unbound_var", f"Unbound variable {name!r} in AST witness")
+        val = inputs[name]
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise _AstReplayError("witness_non_finite", f"Non-finite input {name!r}")
+            return fval
+        raise _AstReplayError(
+            "witness_invalid_input_type",
+            f"Unsupported input type for {name!r}: {type(val).__name__}",
+        )
+
+    if op in _AST_UNARY_OPS:
+        operand_node = (
+            node["arg"]
+            if "arg" in node
+            else (node["operand"] if "operand" in node else node.get("x"))
+        )
+        val = _eval_ast_node(operand_node, inputs, state)
+        if op == "not":
+            return not bool(val)
+        x = float(val)
+        try:
+            if op == "neg":
+                res = -x
+            elif op == "abs":
+                res = abs(x)
+            elif op == "sin":
+                res = math.sin(x)
+            elif op == "cos":
+                res = math.cos(x)
+            elif op == "tanh":
+                res = math.tanh(x)
+            elif op == "exp":
+                res = math.exp(x)
+            elif op == "sqrt":
+                if x < 0.0:
+                    raise _AstReplayError("witness_domain_error", "sqrt of negative value")
+                res = math.sqrt(x)
+            else:
+                raise _AstReplayError("witness_forbidden_op", f"Unsupported unary op {op!r}")
+        except OverflowError as exc:
+            raise _AstReplayError("witness_non_finite", f"Overflow in {op}: {exc}") from exc
+        if not math.isfinite(res):
+            raise _AstReplayError("witness_non_finite", f"Non-finite result from {op}")
+        return res
+
+    if op in _AST_BINARY_OPS:
+        if "left" in node and "right" in node:
+            left_node, right_node = node["left"], node["right"]
+        elif "a" in node and "b" in node:
+            left_node, right_node = node["a"], node["b"]
+        elif isinstance(node.get("args"), (list, tuple)) and len(node["args"]) == 2:
+            left_node, right_node = node["args"][0], node["args"][1]
+        else:
+            raise _AstReplayError("witness_invalid_ast_node", f"Binary op {op!r} missing operands")
+
+        lv = _eval_ast_node(left_node, inputs, state)
+        rv = _eval_ast_node(right_node, inputs, state)
+
+        if op == "and":
+            return bool(lv) and bool(rv)
+        if op == "or":
+            return bool(lv) or bool(rv)
+
+        lf = float(lv)
+        rf = float(rv)
+        if op == "eq":
+            return lf == rf
+        if op == "ne":
+            return lf != rf
+        if op == "lt":
+            return lf < rf
+        if op == "le":
+            return lf <= rf
+        if op == "gt":
+            return lf > rf
+        if op == "ge":
+            return lf >= rf
+
+        try:
+            if op == "add":
+                res = lf + rf
+            elif op == "sub":
+                res = lf - rf
+            elif op == "mul":
+                res = lf * rf
+            elif op == "div":
+                if rf == 0.0:
+                    raise _AstReplayError("witness_div_by_zero", "Division by zero in AST witness")
+                res = lf / rf
+            elif op == "mod":
+                if rf == 0.0:
+                    raise _AstReplayError("witness_div_by_zero", "Modulo by zero in AST witness")
+                res = lf % rf
+            elif op == "min":
+                res = min(lf, rf)
+            elif op == "max":
+                res = max(lf, rf)
+            else:
+                raise _AstReplayError("witness_forbidden_op", f"Unsupported binary op {op!r}")
+        except OverflowError as exc:
+            raise _AstReplayError("witness_non_finite", f"Overflow in {op}: {exc}") from exc
+        if not math.isfinite(res):
+            raise _AstReplayError("witness_non_finite", f"Non-finite result from {op}")
+        return res
+
+    if op == "if":
+        cond_node = node["cond"] if "cond" in node else node.get("test")
+        then_node = node.get("then")
+        else_node = node.get("else")
+        if cond_node is None or then_node is None or else_node is None:
+            raise _AstReplayError("witness_invalid_ast_node", "Ternary 'if' requires cond/then/else")
+        cond_val = _eval_ast_node(cond_node, inputs, state)
+        return _eval_ast_node(then_node if bool(cond_val) else else_node, inputs, state)
+
+    raise _AstReplayError("witness_forbidden_op", f"Forbidden or unknown AST op {op!r}")
+
+
+def replay_ast_witnesses(
+    witnesses: Sequence[Mapping[str, Any]],
+    *,
+    max_steps: int = 250,
+    max_budget_ms: float = 50.0,
+) -> tuple[bool, list[CartridgeVerificationViolation]]:
+    """Replay bounded pure-Python AST witnesses fail-closed with zero eval/exec/I/O."""
+    step_limit = max(1, min(int(max_steps), 250))
+    budget_ms = max(0.1, min(float(max_budget_ms), 50.0))
+    t0 = time.perf_counter()
+    violations: list[CartridgeVerificationViolation] = []
+
+    if not isinstance(witnesses, (list, tuple)):
+        violations.append(
+            CartridgeVerificationViolation(
+                code="invalid_field_type",
+                path="$.ast_witnesses",
+                detail=f"Expected list/tuple for 'ast_witnesses', got {type(witnesses).__name__}",
+            )
+        )
+        return False, violations
+
+    for idx, witness in enumerate(witnesses):
+        wpath = f"$.ast_witnesses[{idx}]"
+        if not isinstance(witness, Mapping):
+            violations.append(
+                CartridgeVerificationViolation(
+                    code="invalid_item_type",
+                    path=wpath,
+                    detail=f"Expected mapping in ast_witnesses, got {type(witness).__name__}",
+                )
+            )
+            continue
+
+        ast_root = witness.get("ast")
+        if not isinstance(ast_root, Mapping):
+            violations.append(
+                CartridgeVerificationViolation(
+                    code="witness_invalid_ast_node",
+                    path=f"{wpath}.ast",
+                    detail="Witness missing valid 'ast' mapping",
+                )
+            )
+            continue
+
+        raw_tol = witness.get("tolerance", 1e-6)
+        if isinstance(raw_tol, bool) or not isinstance(raw_tol, (int, float)) or float(raw_tol) < 0.0:
+            violations.append(
+                CartridgeVerificationViolation(
+                    code="witness_invalid_tolerance",
+                    path=f"{wpath}.tolerance",
+                    detail=f"Invalid witness tolerance: {raw_tol!r}",
+                )
+            )
+            continue
+        tolerance = float(raw_tol)
+
+        vectors: list[tuple[str, Mapping[str, Any], Any]] = []
+        if "inputs" in witness and "expected" in witness:
+            if not isinstance(witness["inputs"], Mapping):
+                violations.append(
+                    CartridgeVerificationViolation(
+                        code="witness_invalid_inputs",
+                        path=f"{wpath}.inputs",
+                        detail="Witness 'inputs' must be a mapping",
+                    )
+                )
+                continue
+            vectors.append((wpath, witness["inputs"], witness["expected"]))
+
+        golden = witness.get("golden_vectors")
+        if golden is not None:
+            if not isinstance(golden, (list, tuple)):
+                violations.append(
+                    CartridgeVerificationViolation(
+                        code="witness_invalid_golden_vectors",
+                        path=f"{wpath}.golden_vectors",
+                        detail="Witness 'golden_vectors' must be a list/tuple",
+                    )
+                )
+                continue
+            for gidx, vec in enumerate(golden):
+                gpath = f"{wpath}.golden_vectors[{gidx}]"
+                if not isinstance(vec, Mapping) or not isinstance(vec.get("inputs"), Mapping) or "expected" not in vec:
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="witness_invalid_golden_vectors",
+                            path=gpath,
+                            detail="Each golden vector must be a mapping with 'inputs' and 'expected'",
+                        )
+                    )
+                    continue
+                vectors.append((gpath, vec["inputs"], vec["expected"]))
+
+        if not vectors:
+            violations.append(
+                CartridgeVerificationViolation(
+                    code="witness_missing_vectors",
+                    path=wpath,
+                    detail="Witness must define ('inputs', 'expected') and/or 'golden_vectors'",
+                )
+            )
+            continue
+
+        for vpath, vec_inputs, expected in vectors:
+            if isinstance(expected, bool):
+                expected_f = 1.0 if expected else 0.0
+            elif isinstance(expected, (int, float)) and math.isfinite(float(expected)):
+                expected_f = float(expected)
+            else:
+                violations.append(
+                    CartridgeVerificationViolation(
+                        code="witness_invalid_expected",
+                        path=f"{vpath}.expected",
+                        detail=f"Expected value must be a finite number or bool, got {expected!r}",
+                    )
+                )
+                continue
+
+            state: dict[str, Any] = {
+                "steps": 0,
+                "max_steps": step_limit,
+                "t0": t0,
+                "max_budget_ms": budget_ms,
+            }
+            try:
+                actual = _eval_ast_node(ast_root, vec_inputs, state)
+                actual_f = 1.0 if actual is True else (0.0 if actual is False else float(actual))
+                if not math.isfinite(actual_f):
+                    raise _AstReplayError("witness_non_finite", "Non-finite replay result")
+                if abs(actual_f - expected_f) > tolerance:
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="witness_value_mismatch",
+                            path=vpath,
+                            detail=(
+                                f"AST witness replay mismatch: actual={actual_f!r}, "
+                                f"expected={expected_f!r}, tolerance={tolerance!r}"
+                            ),
+                        )
+                    )
+            except _AstReplayError as exc:
+                violations.append(
+                    CartridgeVerificationViolation(
+                        code=exc.code,
+                        path=vpath,
+                        detail=exc.detail,
+                    )
+                )
+
+    return len(violations) == 0, violations
+
+
 def verify_cartridge(
     bundle_or_path: Path | str | Mapping[str, Any] | CartridgeV1,
     *,
     config: Mapping[str, Any] | None = None,
+    keyring: Any = None,
+    require_signature: bool = False,
+    require_merkle_proof: bool = False,
+    max_verification_ms: float | None = None,
+    max_replay_steps: int = 250,
+    trusted_key_ids: Sequence[str] | None = None,
+    revoked_key_ids: Sequence[str] | None = None,
 ) -> CartridgeVerificationResult:
     """Verify a portable domain cartridge fail-closed across all security & integrity checks."""
+    t0 = time.perf_counter()
     violations: list[CartridgeVerificationViolation] = []
     checked_counts: dict[str, int] = {
         "overlays": 0,
@@ -176,6 +543,9 @@ def verify_cartridge(
         "smartscripts": 0,
         "invariant_probes": 0,
     }
+
+    def _elapsed_ms() -> float:
+        return (time.perf_counter() - t0) * 1000.0
 
     raw: dict[str, Any]
     if isinstance(bundle_or_path, CartridgeV1):
@@ -318,9 +688,9 @@ def verify_cartridge(
                         )
                     )
 
-    # 2. Cryptographic integrity
+    # 2. Cryptographic integrity (signature is detached and excluded from bundle_sha256)
     actual_sha = raw.get("bundle_sha256") if isinstance(raw.get("bundle_sha256"), str) else ""
-    payload = {k: v for k, v in raw.items() if k != "bundle_sha256"}
+    payload = {k: v for k, v in raw.items() if k not in ("bundle_sha256", "signature")}
     try:
         expected_sha = canonical_json_sha256(payload)
     except (TypeError, ValueError) as exc:
@@ -353,8 +723,10 @@ def verify_cartridge(
             )
         )
 
-    # 3. Privacy leak scan
-    for leak in find_privacy_leaks(raw):
+    # 3. Privacy leak scan (Hard Privacy Rail)
+    privacy_leaks = find_privacy_leaks(raw)
+    privacy_clean = len(privacy_leaks) == 0
+    for leak in privacy_leaks:
         violations.append(
             CartridgeVerificationViolation(
                 code=str(leak.get("code") or "privacy_leak"),
@@ -362,6 +734,263 @@ def verify_cartridge(
                 detail=str(leak.get("detail") or "Privacy leak detected"),
             )
         )
+
+    # 3b. Fail-closed detached signature check
+    signature_valid: bool | None = None
+    raw_sig = raw.get("signature")
+    if raw_sig is not None or require_signature:
+        sig_ok = True
+        if not isinstance(raw_sig, Mapping):
+            sig_ok = False
+            violations.append(
+                CartridgeVerificationViolation(
+                    code="signature_missing_or_invalid",
+                    path="$.signature",
+                    detail="Detached signature is missing or not a mapping",
+                )
+            )
+        else:
+            alg = raw_sig.get("algorithm")
+            kid = raw_sig.get("key_id")
+            sig_hex = raw_sig.get("sig_hex")
+            if (
+                not isinstance(alg, str)
+                or not alg.strip()
+                or not isinstance(kid, str)
+                or not kid.strip()
+                or not isinstance(sig_hex, str)
+                or not sig_hex.strip()
+                or len(sig_hex.strip()) % 2 != 0
+            ):
+                sig_ok = False
+                violations.append(
+                    CartridgeVerificationViolation(
+                        code="signature_malformed",
+                        path="$.signature",
+                        detail="Signature must contain non-empty algorithm, key_id, and even-length hex sig_hex",
+                    )
+                )
+            else:
+                try:
+                    bytes.fromhex(sig_hex.strip())
+                except ValueError:
+                    sig_ok = False
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="signature_malformed",
+                            path="$.signature.sig_hex",
+                            detail="Signature sig_hex is not valid hexadecimal",
+                        )
+                    )
+
+            if sig_ok:
+                kid_str = str(kid).strip()
+                revoked_set = {str(k) for k in (revoked_key_ids or ())}
+                trusted_set = {str(k) for k in (trusted_key_ids or ())}
+                if kid_str in revoked_set:
+                    sig_ok = False
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="signature_key_revoked",
+                            path="$.signature.key_id",
+                            detail=f"Signing key {kid_str!r} is revoked",
+                        )
+                    )
+                if trusted_set and kid_str not in trusted_set:
+                    sig_ok = False
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="signature_key_untrusted",
+                            path="$.signature.key_id",
+                            detail=f"Signing key {kid_str!r} is not in trusted_key_ids",
+                        )
+                    )
+                if keyring is None:
+                    sig_ok = False
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="signature_keyring_missing",
+                            path="$.signature",
+                            detail="Keyring is required to verify detached cartridge signature",
+                        )
+                    )
+                elif sig_ok:
+                    signing_obj = {
+                        **payload,
+                        "bundle_sha256": actual_sha,
+                        "merkle_root": str(raw.get("merkle_root") or ""),
+                    }
+                    signing_bytes = json.dumps(
+                        signing_obj,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=True,
+                    ).encode("utf-8")
+                    try:
+                        verified = bool(
+                            keyring.verify(
+                                str(alg).strip(),
+                                kid_str,
+                                signing_bytes,
+                                str(sig_hex).strip(),
+                            )
+                        )
+                    except Exception as exc:
+                        verified = False
+                        violations.append(
+                            CartridgeVerificationViolation(
+                                code="signature_verification_error",
+                                path="$.signature",
+                                detail=f"Signature verifier raised error: {exc}",
+                            )
+                        )
+                    if not verified:
+                        sig_ok = False
+                        violations.append(
+                            CartridgeVerificationViolation(
+                                code="signature_invalid",
+                                path="$.signature",
+                                detail=f"Signature verification failed for key_id={kid_str!r}",
+                            )
+                        )
+        signature_valid = sig_ok
+
+    # 3c. Fail-closed RFC 6962 Merkle inclusion proof check
+    merkle_valid: bool | None = None
+    declared_root = raw.get("merkle_root")
+    raw_proofs = raw.get("merkle_proofs")
+    if declared_root or raw_proofs or require_merkle_proof:
+        m_ok = True
+        leaf_hashes: list[str] = []
+        for section in CARTRIDGE_MERKLE_SECTIONS:
+            sec_items = raw.get(section)
+            if isinstance(sec_items, (list, tuple)):
+                items_list = [dict(item) if isinstance(item, Mapping) else item for item in sec_items]
+            else:
+                items_list = []
+            leaf_hashes.append(hash_leaf({"section": section, "items": items_list}))
+        expected_root = compute_merkle_root(leaf_hashes)
+
+        if not isinstance(declared_root, str) or not declared_root:
+            m_ok = False
+            violations.append(
+                CartridgeVerificationViolation(
+                    code="merkle_root_missing",
+                    path="$.merkle_root",
+                    detail="merkle_root is required when Merkle proofs are present or required",
+                )
+            )
+        elif declared_root != expected_root:
+            m_ok = False
+            violations.append(
+                CartridgeVerificationViolation(
+                    code="merkle_root_mismatch",
+                    path="$.merkle_root",
+                    detail=f"merkle_root mismatch: declared {declared_root!r}, computed {expected_root!r}",
+                )
+            )
+
+        if not isinstance(raw_proofs, (list, tuple)) or len(raw_proofs) != len(CARTRIDGE_MERKLE_SECTIONS):
+            m_ok = False
+            violations.append(
+                CartridgeVerificationViolation(
+                    code="merkle_proofs_invalid",
+                    path="$.merkle_proofs",
+                    detail=(
+                        f"Expected {len(CARTRIDGE_MERKLE_SECTIONS)} Merkle inclusion proofs "
+                        f"(one per section)"
+                    ),
+                )
+            )
+        else:
+            seen_sections: set[str] = set()
+            for pidx, raw_proof in enumerate(raw_proofs):
+                ppath = f"$.merkle_proofs[{pidx}]"
+                if not isinstance(raw_proof, Mapping):
+                    m_ok = False
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="merkle_proof_invalid",
+                            path=ppath,
+                            detail="Merkle proof entry must be a mapping",
+                        )
+                    )
+                    continue
+                sec_name = str(raw_proof.get("section", ""))
+                if sec_name not in CARTRIDGE_MERKLE_SECTIONS or sec_name in seen_sections:
+                    m_ok = False
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="merkle_proof_invalid_section",
+                            path=f"{ppath}.section",
+                            detail=f"Invalid or duplicate Merkle proof section {sec_name!r}",
+                        )
+                    )
+                    continue
+                seen_sections.add(sec_name)
+                sec_idx = CARTRIDGE_MERKLE_SECTIONS.index(sec_name)
+                try:
+                    proof_obj = InclusionProof.from_dict(raw_proof)
+                except Exception as exc:
+                    m_ok = False
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="merkle_proof_malformed",
+                            path=ppath,
+                            detail=f"Failed to parse InclusionProof: {exc}",
+                        )
+                    )
+                    continue
+                if proof_obj.leaf_hash != leaf_hashes[sec_idx]:
+                    m_ok = False
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="merkle_leaf_mismatch",
+                            path=f"{ppath}.leaf_hash",
+                            detail=f"Leaf hash mismatch for section {sec_name!r}",
+                        )
+                    )
+                if proof_obj.merkle_root != expected_root:
+                    m_ok = False
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="merkle_root_mismatch",
+                            path=f"{ppath}.merkle_root",
+                            detail=f"Proof merkle_root mismatch for section {sec_name!r}",
+                        )
+                    )
+                verdict = verify_inclusion_proof(proof_obj)
+                if not verdict.valid:
+                    m_ok = False
+                    reason = getattr(verdict, "reason", None) or str(verdict)
+                    violations.append(
+                        CartridgeVerificationViolation(
+                            code="merkle_proof_invalid",
+                            path=ppath,
+                            detail=(
+                                f"RFC 6962 inclusion proof failed for section {sec_name!r}: "
+                                f"{reason}"
+                            ),
+                        )
+                    )
+        merkle_valid = m_ok
+
+    # 3d. Bounded pure-Python AST witness replay
+    witness_replay_ok: bool | None = None
+    raw_witnesses = raw.get("ast_witnesses")
+    if raw_witnesses:
+        replay_budget_ms = (
+            min(50.0, float(max_verification_ms))
+            if max_verification_ms is not None
+            else 50.0
+        )
+        w_ok, w_violations = replay_ast_witnesses(
+            raw_witnesses,
+            max_steps=max_replay_steps,
+            max_budget_ms=replay_budget_ms,
+        )
+        witness_replay_ok = w_ok
+        violations.extend(w_violations)
 
     # 4. Banned model reference check (config-driven SSOT, zero hardcoded lists)
     policy = load_banned_models_from_config(config=config, is_child=True)
@@ -538,10 +1167,28 @@ def verify_cartridge(
                         )
                     )
 
+    latency_ms = _elapsed_ms()
+    if max_verification_ms is not None and latency_ms > float(max_verification_ms):
+        violations.append(
+            CartridgeVerificationViolation(
+                code="verification_latency_exceeded",
+                path="$",
+                detail=(
+                    f"Verification took {latency_ms:.3f}ms, exceeding "
+                    f"max_verification_ms={float(max_verification_ms):.3f}ms"
+                ),
+            )
+        )
+
     return CartridgeVerificationResult(
         ok=len(violations) == 0,
         bundle_sha256=actual_sha,
         expected_sha256=expected_sha,
         violations=tuple(violations),
         checked_counts=checked_counts,
+        latency_ms=latency_ms,
+        signature_valid=signature_valid,
+        merkle_valid=merkle_valid,
+        witness_replay_ok=witness_replay_ok,
+        privacy_clean=privacy_clean,
     )

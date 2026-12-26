@@ -74,6 +74,7 @@ _SOURCE_EXTENSIONS: frozenset[str] = frozenset(
         ".h",
         ".cs",
         ".zig",
+        ".blood",
         ".ex",
         ".exs",
     }
@@ -139,6 +140,14 @@ def _build_onboarding_readiness(
             "discovered_rule_files": list(discovered_rule_files),
             "oversized_rule_files": oversized_paths,
             "hint": exorcise_hint,
+        },
+        "proof_carrying_verification": {
+            "enabled": True,
+            "latency_budget_ms": 50.0,
+            "zero_trust_gate": "fractalpus.federated_tablets.verify_downstream_activation_gate",
+            "cartridge_verifier": "python -B -m fractalpus.cartridges verify",
+            "dual_mode_native_blood_sha256": True,
+            "hard_privacy_rail": True,
         },
     }
 
@@ -280,6 +289,14 @@ class StackProfileReport:
             f"(fallback: `{at['fallback']}`) — {at['roi_note']}"
         )
         lines.append(f"- **MCP Server:** `{mcp['command']}` — {mcp['hint']}")
+        pcv = readiness.get("proof_carrying_verification")
+        if isinstance(pcv, dict):
+            lines.append(
+                f"- **Proof-Carrying Verification:** enabled={pcv['enabled']} "
+                f"(<{pcv['latency_budget_ms']:.0f}ms zero-trust gate `{pcv['zero_trust_gate']}`, "
+                f"dual-mode native Blood SHA-256={pcv['dual_mode_native_blood_sha256']}, "
+                f"cartridge verifier=`{pcv['cartridge_verifier']}`)"
+            )
         if exo.get("suggested") and exo.get("hint"):
             lines.append(f"- **Brownfield `/exorcise`:** {exo['hint']}")
         lines.append("")

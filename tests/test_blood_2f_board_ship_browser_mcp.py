@@ -284,7 +284,7 @@ def test_auth_and_cookie_headers_stripped_case_insensitively(
         "accept": "text/html",
         "accept-language": "en-US",
     }
-    for forbidden in (
+    forbidden_headers = {
         "authorization",
         "cookie",
         "x-api-key",
@@ -294,13 +294,14 @@ def test_auth_and_cookie_headers_stripped_case_insensitively(
         "x-csrf-token",
         "x-session-id",
         "x-xsrf-token",
-    ):
+    }
+    for forbidden in forbidden_headers:
         assert forbidden not in sent_lower
 
     data = json.loads(proc.stdout.strip())
     assert data["decision"] == "ALLOW"
     stripped_lower = {h.lower() for h in data.get("stripped_headers", [])}
-    assert len(stripped_lower) == 9
+    assert stripped_lower == forbidden_headers
 
 
 @pytest.mark.parametrize(

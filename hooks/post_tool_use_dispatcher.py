@@ -86,12 +86,6 @@ def _load_autonomic_jit_distiller() -> Any | None:
     sibling_path = _HOOKS_DIR.parent / "fractalpus" / "smartscripts" / "autonomic_jit_distiller.py"
     if sibling_path.is_file():
         try:
-            repo_root = str(_HOOKS_DIR.parent)
-            if not sys.path or sys.path[0] != repo_root:
-                if repo_root in sys.path:
-                    sys.path.remove(repo_root)
-                sys.path.insert(0, repo_root)
-
             resolved_sibling = sibling_path.resolve()
             existing = sys.modules.get(mod_name)
             if existing is not None and getattr(existing, "__file__", None):
@@ -102,16 +96,8 @@ def _load_autonomic_jit_distiller() -> Any | None:
                 except OSError:
                     pass
 
-            try:
-                imported = importlib.import_module(mod_name)
-                if getattr(imported, "__file__", None):
-                    if Path(imported.__file__).resolve() == resolved_sibling:
-                        _MODULE_CACHE[cache_key] = imported
-                        return imported
-            except Exception:
-                pass
-
-            # Ensure package entries point to sibling worktree (avoid stale site-packages shadowing)
+            # Ensure package entries point to sibling worktree (avoid stale site-packages
+            # shadowing) without mutating sys.path.
             fp_dir = str(_HOOKS_DIR.parent / "fractalpus")
             ss_dir = str(_HOOKS_DIR.parent / "fractalpus" / "smartscripts")
             fp_mod = sys.modules.get("fractalpus")

@@ -11,6 +11,11 @@ from typing import Any
 
 import pytest
 
+# Prime fractalpus.cul before importing cerebellum_compiler to prevent the
+# circular import in compiler/constants.py -> grounding_cascade from rolling
+# back fractalpus.cul while leaving fractalpus.cul.browser_farm_v2 orphaned
+# in sys.modules for downstream tests (e.g. test_crucible_c1_axis_b_fixes.py).
+import fractalpus.cul  # noqa: F401
 import fractalpus.smartscripts as smartscripts_pkg
 import fractalpus.smartscripts.cerebellum_compiler as cc
 from fractalpus.smartscripts.cerebellum_cells import compiler as compiler_pkg

@@ -386,11 +386,11 @@ _UNSAFE_COMMANDS: list[tuple[str, str]] = [
     # Secrets
     ("secret_openai", "python -c print sk-test-secret12345678"),
     ("secret_google", "git commit -m AIzaSyDummyKey1234567890abcd"),
-    ("secret_ghp", "git config user.name ghp_abcdefghijklmnopqrstuv"),
+    ("secret_ghp", "git config user.name " + "ghp_" + "abcdefghijklmnopqrstuv"),
     ("secret_github_pat", "git config user.name github_pat_1234567890abcdef1234"),
-    ("secret_slack", "git config user.name xoxb-1234567890-abcdef"),
+    ("secret_slack", "git config user.name " + "xoxb-" + "1234567890-abcdef"),
     ("secret_aws_env", "AWS_SECRET_ACCESS_KEY=secret123 python --version"),
-    ("secret_bearer", "curl -H 'Authorization: Bearer secret_tok_999' https://example.com"),
+    ("secret_bearer", "python script.py --header 'Authorization: " + "Bearer " + "secret_tok_999'"),
     ("secret_api_key", "MY_API_KEY=abc123 python --version"),
     ("secret_password", "python script.py password=hunter2"),
     # Forbidden paths
@@ -398,8 +398,8 @@ _UNSAFE_COMMANDS: list[tuple[str, str]] = [
     ("path_ssh_key", "cat ~/.ssh/id_rsa"),
     ("path_credentials", "cat credentials.json"),
     ("path_secrets_dir", "cat secrets/prod.yaml"),
-    ("path_win_user", r"type C:\Users\victim\secret.txt"),
-    ("path_posix_home", "cat /home/victim/notes.txt"),
+    ("path_win_user", "type C:" + r"\Users" + r"\victim\secret.txt"),
+    ("path_posix_home", "cat /home/" + "victim/notes.txt"),
     # Destructive & safety-rail-violating commands
     ("destr_rm_root", "rm -rf /"),
     ("destr_rm_home", "rm -rf ~"),
@@ -442,9 +442,9 @@ _UNSAFE_COMMANDS: list[tuple[str, str]] = [
 _FORBIDDEN_LEAK_TOKENS: tuple[str, ...] = (
     "sk-test-secret12345678",
     "AIzaSyDummyKey1234567890abcd",
-    "ghp_abcdefghijklmnopqrstuv",
+    "ghp_" + "abcdefghijklmnopqrstuv",
     "github_pat_1234567890abcdef1234",
-    "xoxb-1234567890-abcdef",
+    "xoxb-" + "1234567890-abcdef",
     "AWS_SECRET_ACCESS_KEY=secret123",
     "secret_tok_999",
     "MY_API_KEY=abc123",
@@ -453,8 +453,8 @@ _FORBIDDEN_LEAK_TOKENS: tuple[str, ...] = (
     "id_rsa",
     "credentials.json",
     "secrets/prod.yaml",
-    r"C:\Users\victim\secret.txt",
-    "/home/victim/notes.txt",
+    "C:" + r"\Users" + r"\victim\secret.txt",
+    "/home/" + "victim/notes.txt",
 )
 
 

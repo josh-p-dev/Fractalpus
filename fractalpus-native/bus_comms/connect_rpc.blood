@@ -28,6 +28,7 @@ pub enum ConnectRpcError {
     CircuitOpen { method: str, cooldown_remaining_s: u64 },
     MalformedResponse { detail: str },
     BannedModelReturned { conversation_id: str, returned_model: str, requested_model: str, archived: bool },
+    AnnotationFailed { conversation_id: str, detail: str },
 }
 
 pub struct ConnectRpcConfig {
@@ -141,6 +142,12 @@ priv fn redact_rpc_error(err: ConnectRpcError, csrf_token: str) -> ConnectRpcErr
                 archived,
             }
         },
+        ConnectRpcError.AnnotationFailed { conversation_id, detail } => {
+            ConnectRpcError.AnnotationFailed {
+                conversation_id: move conversation_id,
+                detail: redact_csrf(detail, csrf_token),
+            }
+        },
     }
 }
 
@@ -153,6 +160,7 @@ priv fn format_rpc_error(err: ConnectRpcError, csrf_token: str) -> str {
         ConnectRpcError.CircuitOpen { method, cooldown_remaining_s } => "CircuitOpen on $method (cooldown ${cooldown_remaining_s}s)",
         ConnectRpcError.MalformedResponse { detail } => "MalformedResponse: $detail",
         ConnectRpcError.BannedModelReturned { conversation_id, returned_model, requested_model, archived } => "BannedModelReturned cid=$conversation_id returned=$returned_model requested=$requested_model archived=$archived",
+        ConnectRpcError.AnnotationFailed { conversation_id, detail } => "AnnotationFailed cid=$conversation_id: $detail",
     }
     redact_csrf(raw, csrf_token)
 }
@@ -173,16 +181,41 @@ priv fn join_path(dir: str, name: str) -> str {
     out
 }
 
+priv fn parent_dir_of(path: str) -> Option<str> {
+    let t = path.trim()
+    let end = t.len()
+    while end > 0u64 {
+        let b = t.byte(end - 1u64)
+        if b == 47u8 || b == 92u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        let b = t.byte(i)
+        if b == 47u8 || b == 92u8 {
+            if i == 0u64 {
+                return .Some("/")
+            }
+            let p: view str = t[0u64..i]
+            return .Some(p.to_owned())
+        }
+    }
+    .None
+}
+
 priv fn now_epoch_secs() -> i64 needs { std.sys.Clock } {
-    let raw: i64 = std.sys.Clock.now().to_i64()
-    if raw <= 0 {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 {
         return 0
     }
-    // `std.sys.Clock.now()` returns nanoseconds since Unix epoch.
-    if raw >= 1000000000000 {
-        return raw / 1000000000
-    }
-    raw
+    ns / 1_000_000_000
 }
 
 priv fn is_valid_method_name(method: str) -> bool {
@@ -332,12 +365,12 @@ priv fn has_crlf(s: str) -> bool {
     false
 }
 
-priv fn find_bytes_crlf_crlf(bs: [u8]) -> Option<u64> {
+priv fn find_bytes_crlf_crlf_from(bs: [u8], from: u64) -> Option<u64> {
     let n = bs.len()
-    if n < 4u64 {
+    if from + 4u64 > n {
         return .None
     }
-    let i: u64 = 0u64
+    let i = from
     let limit = n - 3u64
     while i < limit {
         if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
@@ -364,7 +397,42 @@ priv fn find_str_crlf(s: str, from: u64) -> Option<u64> {
     .None
 }
 
-priv fn contains_token_ci(header_val: str, target_lower: str) -> bool {
+priv fn validate_transfer_encoding_header(header_val: str, already_chunked: bool) -> bool fails { ConnectRpcError } {
+    let lower = to_ascii_lower(header_val)
+    let n = lower.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let is_chunked = already_chunked
+    let saw_token = false
+    while i <= n {
+        let at_sep = (i == n) || (lower.byte(i) == 44u8)
+        if at_sep {
+            let part: view str = lower[start..i]
+            let tok = part.trim()
+            if !tok.is_empty() {
+                saw_token = true
+                if is_chunked {
+                    fail ConnectRpcError.MalformedResponse { detail: "unsupported Transfer-Encoding after chunked: $tok" }
+                }
+                if tok == "chunked" {
+                    is_chunked = true
+                } else if tok == "identity" {
+                    ()
+                } else {
+                    fail ConnectRpcError.MalformedResponse { detail: "unsupported Transfer-Encoding: $tok" }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if !saw_token {
+        fail ConnectRpcError.MalformedResponse { detail: "empty Transfer-Encoding header" }
+    }
+    is_chunked
+}
+
+priv fn validate_content_encoding_header(header_val: str) fails { ConnectRpcError } {
     let lower = to_ascii_lower(header_val)
     let n = lower.len()
     let start: u64 = 0u64
@@ -373,14 +441,14 @@ priv fn contains_token_ci(header_val: str, target_lower: str) -> bool {
         let at_sep = (i == n) || (lower.byte(i) == 44u8)
         if at_sep {
             let part: view str = lower[start..i]
-            if part.trim() == target_lower {
-                return true
+            let tok = part.trim()
+            if !tok.is_empty() && tok != "identity" {
+                fail ConnectRpcError.MalformedResponse { detail: "unsupported Content-Encoding: $tok" }
             }
             start = i + 1u64
         }
         i += 1u64
     }
-    false
 }
 
 priv fn json_esc(s: str) -> str {
@@ -539,28 +607,16 @@ pub fn decode_chunked_body(raw: str) -> str fails { ConnectRpcError } {
     decode_chunked_body_bytes(std.bytes.of_str(raw).view_of())?
 }
 
-pub fn parse_http_response(raw_bytes: [u8]) -> ConnectRpcResponse fails { ConnectRpcError } {
-    let .Some(hdr_end) = find_bytes_crlf_crlf(raw_bytes) else {
-        fail ConnectRpcError.MalformedResponse { detail: "missing HTTP header terminator CRLFCRLF" }
-    }
-    if hdr_end > MAX_HEADER_BYTES {
-        fail ConnectRpcError.MalformedResponse { detail: "HTTP headers exceeded 64 KiB limit" }
-    }
-    let header_text = try {
-        std.text.from_utf8_slice(raw_bytes[0u64..hdr_end])?
-    } catch {
-        std.Malformed { at } => {
-            fail ConnectRpcError.MalformedResponse { detail: "invalid UTF-8 in HTTP headers at byte $at" }
-        },
-    }
+@derive(Copy)
+priv struct ParsedHttpHead {
+    status_code: u16,
+    content_length: Option<u64>,
+    is_chunked: bool,
+    retry_after_s: Option<u64>,
+    body_start: u64,
+}
 
-    let body_start = hdr_end + 4u64
-    let raw_body_len = raw_bytes.len() - body_start
-    if raw_body_len > MAX_BODY_BYTES {
-        fail ConnectRpcError.MalformedResponse { detail: "HTTP body exceeded 4 MiB limit" }
-    }
-
-    // Parse status line.
+priv fn parse_status_code_from_header(header_text: str) -> u16 fails { ConnectRpcError } {
     let status_end = find_str_crlf(header_text, 0u64) ?? header_text.len()
     let status_line: view str = header_text[0u64..status_end]
     let valid_proto = status_line.starts_with("HTTP/1.1 ") || status_line.starts_with("HTTP/1.0 ")
@@ -579,49 +635,178 @@ pub fn parse_http_response(raw_bytes: [u8]) -> ConnectRpcResponse fails { Connec
     if status_code < 100u16 || status_code > 599u16 {
         fail ConnectRpcError.MalformedResponse { detail: "HTTP status code out of range" }
     }
+    status_code
+}
 
-    // Parse headers case-insensitively.
-    let content_length: Option<u64> = .None
-    let is_chunked = false
-    let retry_after_s: Option<u64> = .None
+priv fn parse_final_http_head(raw_bytes: [u8]) -> Option<ParsedHttpHead> fails { ConnectRpcError } {
+    let offset: u64 = 0u64
+    let interim_count: u64 = 0u64
+    loop {
+        let .Some(hdr_end) = find_bytes_crlf_crlf_from(raw_bytes, offset) else {
+            if raw_bytes.len() - offset > MAX_HEADER_BYTES {
+                fail ConnectRpcError.MalformedResponse { detail: "HTTP headers exceeded 64 KiB limit" }
+            }
+            return .None
+        }
+        if hdr_end - offset > MAX_HEADER_BYTES || hdr_end > MAX_HEADER_BYTES {
+            fail ConnectRpcError.MalformedResponse { detail: "HTTP headers exceeded 64 KiB limit" }
+        }
+        let header_text = try {
+            std.text.from_utf8_slice(raw_bytes[offset..hdr_end])?
+        } catch {
+            std.Malformed { at } => {
+                fail ConnectRpcError.MalformedResponse { detail: "invalid UTF-8 in HTTP headers at byte $at" }
+            },
+        }
+        let status_code = parse_status_code_from_header(header_text)?
+        if status_code >= 100u16 && status_code <= 199u16 {
+            interim_count += 1u64
+            if interim_count > 16u64 {
+                fail ConnectRpcError.MalformedResponse { detail: "too many 1xx interim HTTP responses" }
+            }
+            offset = hdr_end + 4u64
+            continue
+        }
 
-    let pos = if status_end < header_text.len() { status_end + 2u64 } else { header_text.len() }
-    let hlen = header_text.len()
-    while pos < hlen {
-        let next_end = find_str_crlf(header_text, pos) ?? hlen
-        let line: view str = header_text[pos..next_end]
-        if (try line.find(":")) is .Ok(colon_idx) {
-            let name_raw: view str = line[0u64..colon_idx]
-            let val_raw: view str = line[(colon_idx + 1u64)..line.len()]
-            let name_lower = to_ascii_lower(name_raw.trim())
-            let val_trim = val_raw.trim()
-            if name_lower == "content-length" {
-                let .Some(cl) = parse_u64_decimal_strict(val_trim) else {
-                    fail ConnectRpcError.MalformedResponse { detail: "invalid Content-Length header" }
-                }
-                if cl > MAX_BODY_BYTES {
-                    fail ConnectRpcError.MalformedResponse { detail: "Content-Length exceeded 4 MiB limit" }
-                }
-                if content_length is .Some(prev_cl) {
-                    if prev_cl != cl {
-                        fail ConnectRpcError.MalformedResponse { detail: "conflicting duplicate Content-Length headers" }
+        let status_end = find_str_crlf(header_text, 0u64) ?? header_text.len()
+        let content_length: Option<u64> = .None
+        let is_chunked = false
+        let retry_after_s: Option<u64> = .None
+
+        let pos = if status_end < header_text.len() { status_end + 2u64 } else { header_text.len() }
+        let hlen = header_text.len()
+        while pos < hlen {
+            let next_end = find_str_crlf(header_text, pos) ?? hlen
+            let line: view str = header_text[pos..next_end]
+            if (try line.find(":")) is .Ok(colon_idx) {
+                let name_raw: view str = line[0u64..colon_idx]
+                let val_raw: view str = line[(colon_idx + 1u64)..line.len()]
+                let name_lower = to_ascii_lower(name_raw.trim())
+                let val_trim = val_raw.trim()
+                if name_lower == "content-length" {
+                    let .Some(cl) = parse_u64_decimal_strict(val_trim) else {
+                        fail ConnectRpcError.MalformedResponse { detail: "invalid Content-Length header" }
                     }
+                    if cl > MAX_BODY_BYTES {
+                        fail ConnectRpcError.MalformedResponse { detail: "Content-Length exceeded 4 MiB limit" }
+                    }
+                    if content_length is .Some(prev_cl) {
+                        if prev_cl != cl {
+                            fail ConnectRpcError.MalformedResponse { detail: "conflicting duplicate Content-Length headers" }
+                        }
+                    }
+                    content_length = .Some(cl)
+                } else if name_lower == "transfer-encoding" {
+                    is_chunked = validate_transfer_encoding_header(val_trim, is_chunked)?
+                } else if name_lower == "content-encoding" {
+                    validate_content_encoding_header(val_trim)?
+                } else if name_lower == "retry-after" {
+                    retry_after_s = parse_u64_decimal_strict(val_trim)
                 }
-                content_length = .Some(cl)
-            } else if name_lower == "transfer-encoding" {
-                if contains_token_ci(val_trim, "chunked") {
-                    is_chunked = true
+            }
+            pos = if next_end < hlen { next_end + 2u64 } else { hlen }
+        }
+
+        return .Some(ParsedHttpHead {
+            status_code,
+            content_length,
+            is_chunked,
+            retry_after_s,
+            body_start: hdr_end + 4u64,
+        })
+    }
+}
+
+priv fn is_chunked_body_complete(raw_bytes: [u8]) -> bool fails { ConnectRpcError } {
+    let n = raw_bytes.len()
+    let pos: u64 = 0u64
+    let decoded_len: u64 = 0u64
+    loop {
+        let .Some(line_end) = find_bytes_crlf_from(raw_bytes, pos) else {
+            return false
+        }
+        let size_line = try {
+            std.text.from_utf8_slice(raw_bytes[pos..line_end])?
+        } catch {
+            std.Malformed { .. } => {
+                fail ConnectRpcError.MalformedResponse { detail: "invalid UTF-8 in chunk size line" }
+            },
+        }
+        let hex_part: view str = match try size_line.find(";") {
+            .Ok(semi) => size_line[0u64..semi],
+            .Err(_) => size_line,
+        }
+        let .Some(chunk_len) = parse_hex_u64(hex_part.trim()) else {
+            fail ConnectRpcError.MalformedResponse { detail: "invalid chunk size hex" }
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            if pos + 2u64 > n {
+                return false
+            }
+            if raw_bytes[pos] == 13u8 && raw_bytes[pos + 1u64] == 10u8 {
+                return true
+            }
+            loop {
+                let .Some(tr_end) = find_bytes_crlf_from(raw_bytes, pos) else {
+                    return false
                 }
-            } else if name_lower == "retry-after" {
-                retry_after_s = parse_u64_decimal_strict(val_trim)
+                if tr_end == pos {
+                    return true
+                }
+                pos = tr_end + 2u64
             }
         }
-        pos = if next_end < hlen { next_end + 2u64 } else { hlen }
+        if chunk_len > MAX_BODY_BYTES || decoded_len > MAX_BODY_BYTES - chunk_len {
+            fail ConnectRpcError.MalformedResponse { detail: "chunked body exceeded 4 MiB limit" }
+        }
+        decoded_len += chunk_len
+        if pos > n || chunk_len + 2u64 > n - pos {
+            return false
+        }
+        let crlf_pos = pos + chunk_len
+        if raw_bytes[crlf_pos] != 13u8 || raw_bytes[crlf_pos + 1u64] != 10u8 {
+            fail ConnectRpcError.MalformedResponse { detail: "missing CRLF after chunk payload" }
+        }
+        pos = crlf_pos + 2u64
+    }
+}
+
+priv fn is_http_response_complete(raw_bytes: [u8]) -> bool fails { ConnectRpcError } {
+    let .Some(head) = parse_final_http_head(raw_bytes)? else {
+        return false
+    }
+    if head.status_code == 204u16 || head.status_code == 304u16 {
+        return true
+    }
+    let body_bytes = raw_bytes[head.body_start..raw_bytes.len()]
+    if body_bytes.len() > MAX_BODY_BYTES {
+        fail ConnectRpcError.MalformedResponse { detail: "HTTP body exceeded 4 MiB limit" }
+    }
+    if head.is_chunked {
+        return is_chunked_body_complete(body_bytes)?
+    }
+    if head.content_length is .Some(cl) {
+        return body_bytes.len() >= cl
+    }
+    false
+}
+
+pub fn parse_http_response(raw_bytes: [u8]) -> ConnectRpcResponse fails { ConnectRpcError } {
+    let .Some(head) = parse_final_http_head(raw_bytes)? else {
+        fail ConnectRpcError.MalformedResponse { detail: "missing HTTP header terminator CRLFCRLF" }
+    }
+    let body_start = head.body_start
+    let raw_body_len = raw_bytes.len() - body_start
+    if raw_body_len > MAX_BODY_BYTES {
+        fail ConnectRpcError.MalformedResponse { detail: "HTTP body exceeded 4 MiB limit" }
     }
 
-    let final_body = if is_chunked {
+    let final_body = if head.status_code == 204u16 || head.status_code == 304u16 {
+        ""
+    } else if head.is_chunked {
         decode_chunked_body_bytes(raw_bytes[body_start..raw_bytes.len()])?
-    } else if content_length is .Some(cl) {
+    } else if head.content_length is .Some(cl) {
         if raw_body_len < cl {
             fail ConnectRpcError.MalformedResponse { detail: "HTTP body shorter than Content-Length" }
         }
@@ -643,10 +828,10 @@ pub fn parse_http_response(raw_bytes: [u8]) -> ConnectRpcResponse fails { Connec
     }
 
     ConnectRpcResponse {
-        status_code,
+        status_code: head.status_code,
         body: move final_body,
-        retry_after_s,
-        chunked: is_chunked,
+        retry_after_s: head.retry_after_s,
+        chunked: head.is_chunked,
     }
 }
 
@@ -704,6 +889,20 @@ pub layer ConnectRpcTransport.Live: ConnectRpcTransport needs { std.sys.Net, std
             },
         }
 
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                fail ConnectRpcError.TransportError { detail: "set_nonblocking failed ($kind)" }
+            },
+        }
+
+        let start_ns: u64 = std.sys.Clock.now()
+        let timeout_ns: u64 = timeout_s.to_u64() * 1_000_000_000u64
+        let deadline_ns: u64 = start_ns.saturating_add(timeout_ns)
+        let backoff_ns: u64 = 1_000_000u64
+        let max_backoff_ns: u64 = 25_000_000u64
+
         let max_total = MAX_HEADER_BYTES + MAX_BODY_BYTES
         let rx = std.bytes.Bytes.with_capacity(4096u64)
         loop {
@@ -711,21 +910,47 @@ pub layer ConnectRpcTransport.Live: ConnectRpcTransport needs { std.sys.Net, std
             if cur_len >= max_total {
                 fail ConnectRpcError.TransportError { detail: "HTTP response exceeded maximum size limit" }
             }
+            if std.sys.Clock.now() >= deadline_ns {
+                fail ConnectRpcError.TransportError { detail: "HTTP receive timed out after ${timeout_s}s" }
+            }
             let remaining = max_total - cur_len
             let want = if remaining < 16384u64 { remaining } else { 16384u64 }
-            let got: u64 = try {
-                std.sys.Net.recv_upto(fd, mut rx, want)?
-            } catch {
-                std.sys.IoError { kind, .. } => {
-                    fail ConnectRpcError.TransportError { detail: "recv failed ($kind)" }
+            let recv_res = try std.sys.Net.recv_upto(fd, mut rx, want)
+            match recv_res {
+                .Ok(got) => {
+                    if got == 0u64 {
+                        break
+                    }
+                    backoff_ns = 1_000_000u64
+                    let done = try {
+                        is_http_response_complete(rx.view_of())?
+                    } catch {
+                        err => {
+                            fail redact_rpc_error(err, cfg.csrf_token)
+                        },
+                    }
+                    if done {
+                        break
+                    }
                 },
-            }
-            if got == 0u64 {
-                break
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind == std.sys.IoKind.WouldBlock {
+                        let now_ns = std.sys.Clock.now()
+                        if now_ns >= deadline_ns {
+                            fail ConnectRpcError.TransportError { detail: "HTTP receive timed out after ${timeout_s}s" }
+                        }
+                        let rem_ns = deadline_ns - now_ns
+                        let sleep_ns = if backoff_ns < rem_ns { backoff_ns } else { rem_ns }
+                        std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns.to_i64() })
+                        let doubled = backoff_ns * 2u64
+                        backoff_ns = if doubled < max_backoff_ns { doubled } else { max_backoff_ns }
+                    } else {
+                        fail ConnectRpcError.TransportError { detail: "recv failed ($kind)" }
+                    }
+                },
             }
         }
 
-        let _ = std.sys.Clock.now()
         let parsed = try {
             parse_http_response(rx.view_of())?
         } catch {
@@ -747,6 +972,74 @@ priv struct BackpressureState {
     cooldown_until_epoch: i64,
     consecutive_failures: i64,
     circuit_state: str,
+    generation: i64,
+    updated_utc: str,
+}
+
+priv fn json_get_opt_ceil_i64(
+    obj: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    key: str,
+) -> Option<i64> {
+    let .Some(v) = obj.get_view_str(key) else {
+        return .None
+    }
+    match v {
+        bus_comms.envelope.JsonVal.Int(n) => .Some(n),
+        bus_comms.envelope.JsonVal.Float(f) => {
+            if !std.f64.is_finite(f) {
+                return .None
+            }
+            let c = std.f64.ceil(f)
+            if c < -9223372036854775808.0 || c >= 9223372036854775808.0 {
+                return .None
+            }
+            .Some(c.to_i64())
+        },
+        _ => .None,
+    }
+}
+
+priv fn acquire_backpressure_lock(
+    ops_dir: str,
+) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { ConnectRpcError } {
+    try {
+        std.sys.Fs.make_dir_all(ops_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            fail ConnectRpcError.TransportError { detail: "make_dir_all failed ($kind): $path" }
+        },
+    }
+    let lock_path = join_path(ops_dir, BACKPRESSURE_LOCK_FILE)
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = start_ns.saturating_add(5_000_000_000u64)
+    let backoff_ns: u64 = 1_000_000u64
+    let max_backoff_ns: u64 = 50_000_000u64
+    let attempt: u64 = 0u64
+    let max_attempts: u64 = 100u64
+
+    loop {
+        let try_res = try std.sys.Fs.try_lock_path(lock_path, .Exclusive)
+        match try_res {
+            .Ok(.Some(lk)) => {
+                return lk
+            },
+            .Ok(.None) => {
+                attempt += 1u64
+                let now_ns = std.sys.Clock.now()
+                if attempt >= max_attempts || now_ns >= deadline_ns {
+                    fail ConnectRpcError.TransportError { detail: "timed out acquiring backpressure lock: $lock_path" }
+                }
+                let rem_ns = deadline_ns - now_ns
+                let sleep_ns = if backoff_ns < rem_ns { backoff_ns } else { rem_ns }
+                std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns.to_i64() })
+                let doubled = backoff_ns * 2u64
+                backoff_ns = if doubled < max_backoff_ns { doubled } else { max_backoff_ns }
+            },
+            .Err(std.sys.IoError { kind, path }) => {
+                fail ConnectRpcError.TransportError { detail: "backpressure lock failed ($kind): $path" }
+            },
+        }
+    }
 }
 
 priv fn read_backpressure_state(ops_dir: str) -> Option<BackpressureState> needs { std.sys.Fs, std.sys.Random } {
@@ -770,9 +1063,11 @@ priv fn read_backpressure_state(ops_dir: str) -> Option<BackpressureState> needs
     match val {
         bus_comms.envelope.JsonVal.Obj(m) => {
             let status_code = bus_comms.envelope.json_get_opt_i64(m, "status_code") ?? 0
-            let retry_after_s = bus_comms.envelope.json_get_opt_i64(m, "retry_after_s") ?? 0
-            let cooldown_until_epoch = bus_comms.envelope.json_get_opt_i64(m, "cooldown_until_epoch") ?? 0
+            let retry_after_s = json_get_opt_ceil_i64(m, "retry_after_s") ?? 0
+            let cooldown_until_epoch = json_get_opt_ceil_i64(m, "cooldown_until_epoch") ?? 0
             let consecutive_failures = bus_comms.envelope.json_get_opt_i64(m, "consecutive_failures") ?? 0
+            let generation = bus_comms.envelope.json_get_opt_i64(m, "generation") ?? 0
+            let updated_utc = bus_comms.envelope.json_get_str(m, "updated_utc")
             let circuit_state = bus_comms.envelope.json_get_str(m, "circuit_state")
             let cs = if circuit_state.is_empty() { "closed" } else { move circuit_state }
             .Some(BackpressureState {
@@ -781,6 +1076,8 @@ priv fn read_backpressure_state(ops_dir: str) -> Option<BackpressureState> needs
                 cooldown_until_epoch,
                 consecutive_failures,
                 circuit_state: move cs,
+                generation,
+                updated_utc: move updated_utc,
             })
         },
         _ => .None,
@@ -800,6 +1097,10 @@ priv fn write_backpressure_state(ops_dir: str, st: BackpressureState) needs { st
     out.push_i64(st.consecutive_failures)
     out.push_str(",\"circuit_state\":")
     out.push_str(json_esc(st.circuit_state))
+    out.push_str(",\"generation\":")
+    out.push_i64(st.generation)
+    out.push_str(",\"updated_utc\":")
+    out.push_str(json_esc(st.updated_utc))
     out.push_str("}\n")
     try {
         std.sys.Fs.write_atomic(path, out.view_of())?
@@ -832,25 +1133,16 @@ pub fn record_backpressure(
     if ops_dir.trim().is_empty() {
         return 0u64
     }
-    try {
-        std.sys.Fs.make_dir_all(ops_dir)?
-    } catch {
-        std.sys.IoError { kind, path } => {
-            fail ConnectRpcError.TransportError { detail: "make_dir_all failed ($kind): $path" }
-        },
-    }
-    let lock_path = join_path(ops_dir, BACKPRESSURE_LOCK_FILE)
-    let lock_opt: Option<std.sys.Fs.Lock> = (try std.sys.Fs.try_lock_path(lock_path, .Exclusive)).ok() ?? .None
-    defer {
-        match move lock_opt {
-            .Some(lk) => { std.sys.Fs.Lock.release(move lk) },
-            .None => (),
-        }
-    }
+    let lk = acquire_backpressure_lock(ops_dir)?
+    defer { std.sys.Fs.Lock.release(move lk) }
 
     let prev = read_backpressure_state(ops_dir)
     let prev_failures: i64 = match prev {
         .Some(st) => if st.consecutive_failures > 0 { st.consecutive_failures } else { 0 },
+        .None => 0,
+    }
+    let prev_gen: i64 = match prev {
+        .Some(st) => if st.generation > 0 { st.generation } else { 0 },
         .None => 0,
     }
     let default_cd: u64 = if status_code == 402u16 {
@@ -865,12 +1157,15 @@ pub fn record_backpressure(
         .None => default_cd,
     }
     let now_s = now_epoch_secs()
+    let next_gen = prev_gen + 1
     let next_st = BackpressureState {
         status_code: status_code.to_i64(),
         retry_after_s: cooldown.to_i64(),
         cooldown_until_epoch: now_s + cooldown.to_i64(),
         consecutive_failures: prev_failures + 1,
         circuit_state: "open",
+        generation: next_gen,
+        updated_utc: "epoch:${now_s}:gen:${next_gen}",
     }
     write_backpressure_state(ops_dir, next_st)?
     cooldown
@@ -887,40 +1182,212 @@ priv fn record_backpressure_best_effort(
     }
 }
 
-priv fn reset_backpressure_if_dirty(ops_dir: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+priv fn reset_backpressure_if_unchanged(
+    ops_dir: str,
+    pre_snap: Option<BackpressureState>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if ops_dir.trim().is_empty() {
         return false
     }
-    let .Some(st) = read_backpressure_state(ops_dir) else {
+    let .Some(prev) = pre_snap else {
+        // Nothing was dirty before our request; if something exists now, a concurrent writer created it.
         return false
     }
-    if st.consecutive_failures == 0 && to_ascii_lower(st.circuit_state) == "closed" && st.cooldown_until_epoch == 0 {
+    if prev.consecutive_failures == 0 && to_ascii_lower(prev.circuit_state) == "closed" && prev.cooldown_until_epoch == 0 {
         return false
     }
-    if (try std.sys.Fs.make_dir_all(ops_dir)).is_err() {
+    let lk_res = try acquire_backpressure_lock(ops_dir)
+    let lk = match lk_res {
+        .Ok(l) => l,
+        .Err(_) => {
+            return false
+        },
+    }
+    defer { std.sys.Fs.Lock.release(move lk) }
+
+    let .Some(cur) = read_backpressure_state(ops_dir) else {
         return false
     }
-    let lock_path = join_path(ops_dir, BACKPRESSURE_LOCK_FILE)
-    let lock_opt: Option<std.sys.Fs.Lock> = (try std.sys.Fs.try_lock_path(lock_path, .Exclusive)).ok() ?? .None
-    defer {
-        match move lock_opt {
-            .Some(lk) => { std.sys.Fs.Lock.release(move lk) },
-            .None => (),
-        }
+    if cur.consecutive_failures == 0 && to_ascii_lower(cur.circuit_state) == "closed" && cur.cooldown_until_epoch == 0 {
+        return false
     }
+    let now_s = now_epoch_secs()
+    if cur.cooldown_until_epoch > now_s {
+        // Cooldown is still active; never clear it.
+        return false
+    }
+    if cur.generation != prev.generation
+        || cur.cooldown_until_epoch != prev.cooldown_until_epoch
+        || cur.updated_utc != prev.updated_utc
+        || cur.consecutive_failures != prev.consecutive_failures
+    {
+        // A concurrent writer updated backpressure while our request was in flight.
+        return false
+    }
+    let next_gen = cur.generation + 1
     let clean = BackpressureState {
         status_code: 200,
         retry_after_s: 0,
         cooldown_until_epoch: 0,
         consecutive_failures: 0,
         circuit_state: "closed",
+        generation: next_gen,
+        updated_utc: "epoch:${now_s}:gen:${next_gen}",
     }
     (try write_backpressure_state(ops_dir, clean)).is_ok()
 }
 
 // ============================================================================
-// 6. Bucket-A Banned-Model Verification
+// 6. Bucket-A Banned-Model & Configured Tier Allowlist Verification
 // ============================================================================
+
+priv struct ModelPolicy {
+    allowed_l0_models: Vec<str>,
+    allowed_child_models: Vec<str>,
+    universal_substrings: Vec<str>,
+    child_only_substrings: Vec<str>,
+    unban_substrings: Vec<str>,
+    child_only_unban_substrings: Vec<str>,
+    allow_overrides: Vec<str>,
+}
+
+priv fn default_model_policy() -> ModelPolicy {
+    ModelPolicy {
+        allowed_l0_models: [
+            "gemini-4-neon-xhigh",
+            "gemini-neon-xhigh",
+            "gemini-4-neon-high",
+            "gemini-neon-high",
+            "gemini-4-carbon-high",
+            "gemini-carbon-high",
+        ],
+        allowed_child_models: [
+            "gemini-4-neon-high",
+            "gemini-neon-high",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-helium-high",
+            "gemini-helium-medium",
+            "gemini-helium-low",
+        ],
+        universal_substrings: [
+            "flash_lite",
+            "flash-lite",
+            "claude",
+            "anthropic",
+            "opus",
+            "sonnet",
+            "haiku",
+            "hydrogen",
+        ],
+        child_only_substrings: [
+            "carbon",
+            "neon-xhigh",
+        ],
+        unban_substrings: [],
+        child_only_unban_substrings: [],
+        allow_overrides: [
+            "gemini-4-neon-high",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-helium-high",
+            "gemini-helium-medium",
+            "gemini-helium-low",
+        ],
+    }
+}
+
+priv fn vec_contains_ci(xs: Vec<str>, target_lower: str) -> bool {
+    for item in xs {
+        if to_ascii_lower(item.trim()) == target_lower {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_policy_json_file(
+    mut policy: ModelPolicy,
+    path: str,
+) needs { std.sys.Fs, std.sys.Random } {
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists {
+        return
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else {
+        return
+    }
+    let parsed_opt: Option<bus_comms.envelope.JsonVal> = try bus_comms.envelope.parse_json(raw.trim())
+    let .Some(val) = parsed_opt else {
+        return
+    }
+    if val is bus_comms.envelope.JsonVal.Obj(top) {
+        if json_get_obj_opt(top, "models") is .Some(models_obj) {
+            if models_obj.get_view_str("allowed_l0_models") is .Some(bus_comms.envelope.JsonVal.Arr(_)) {
+                policy.allowed_l0_models = bus_comms.envelope.json_get_str_list(models_obj, "allowed_l0_models")
+            }
+            if models_obj.get_view_str("allowed_child_models") is .Some(bus_comms.envelope.JsonVal.Arr(_)) {
+                policy.allowed_child_models = bus_comms.envelope.json_get_str_list(models_obj, "allowed_child_models")
+            }
+        }
+        if json_get_obj_opt(top, "banned_models") is .Some(bm_obj) {
+            if bm_obj.get_view_str("universal_substrings") is .Some(bus_comms.envelope.JsonVal.Arr(_)) {
+                policy.universal_substrings = bus_comms.envelope.json_get_str_list(bm_obj, "universal_substrings")
+            }
+            if bm_obj.get_view_str("child_only_substrings") is .Some(bus_comms.envelope.JsonVal.Arr(_)) {
+                policy.child_only_substrings = bus_comms.envelope.json_get_str_list(bm_obj, "child_only_substrings")
+            }
+            if bm_obj.get_view_str("unban_substrings") is .Some(bus_comms.envelope.JsonVal.Arr(_)) {
+                policy.unban_substrings = bus_comms.envelope.json_get_str_list(bm_obj, "unban_substrings")
+            }
+            if bm_obj.get_view_str("child_only_unban_substrings") is .Some(bus_comms.envelope.JsonVal.Arr(_)) {
+                policy.child_only_unban_substrings = bus_comms.envelope.json_get_str_list(bm_obj, "child_only_unban_substrings")
+            }
+            if bm_obj.get_view_str("allow_overrides") is .Some(bus_comms.envelope.JsonVal.Arr(_)) {
+                policy.allow_overrides = bus_comms.envelope.json_get_str_list(bm_obj, "allow_overrides")
+            }
+        }
+    }
+}
+
+priv fn load_model_policy(ops_dir: str) -> ModelPolicy needs { std.sys.Fs, std.sys.Random } {
+    let policy = default_model_policy()
+    let trimmed = ops_dir.trim()
+    if !trimmed.is_empty() {
+        if parent_dir_of(trimmed) is .Some(repo_root) {
+            apply_policy_json_file(mut policy, join_path(repo_root, "fractalpus.config.json"))
+        }
+        apply_policy_json_file(mut policy, join_path(trimmed, "fractalpus.json"))
+    }
+    policy
+}
+
+priv fn is_banned_under_policy(policy: ModelPolicy, model_lower: str, allow_l0: bool) -> bool {
+    if model_lower.is_empty() {
+        return false
+    }
+    let has_override = vec_contains_ci(policy.allow_overrides, model_lower)
+    for sub in policy.universal_substrings {
+        let sub_lower = to_ascii_lower(sub.trim())
+        if !sub_lower.is_empty() && !vec_contains_ci(policy.unban_substrings, sub_lower) {
+            if model_lower.contains(sub_lower) && !has_override {
+                return true
+            }
+        }
+    }
+    if !allow_l0 {
+        for sub in policy.child_only_substrings {
+            let sub_lower = to_ascii_lower(sub.trim())
+            if !sub_lower.is_empty() && !vec_contains_ci(policy.child_only_unban_substrings, sub_lower) {
+                if model_lower.contains(sub_lower) && !has_override {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
 
 pub fn is_banned_model(model: str, allow_l0: bool) -> bool {
     let lower = to_ascii_lower(model.trim())
@@ -946,8 +1413,27 @@ pub fn is_banned_model(model: str, allow_l0: bool) -> bool {
     false
 }
 
+pub fn is_allowed_model(
+    ops_dir: str,
+    model: str,
+    allow_l0: bool,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let lower = to_ascii_lower(model.trim())
+    if lower.is_empty() {
+        return false
+    }
+    let policy = load_model_policy(ops_dir)
+    if is_banned_under_policy(policy, lower, allow_l0) {
+        return false
+    }
+    if allow_l0 {
+        return vec_contains_ci(policy.allowed_l0_models, lower)
+    }
+    vec_contains_ci(policy.allowed_child_models, lower)
+}
+
 // ============================================================================
-// 7. Core RPC Dispatcher & All 5 ConversationService RPCs
+// 7. Core RPC Dispatcher & ConversationService RPCs
 // ============================================================================
 
 pub fn call_cs(
@@ -958,11 +1444,18 @@ pub fn call_cs(
     if !is_valid_method_name(method) {
         fail ConnectRpcError.MalformedResponse { detail: "invalid ConnectRPC method name" }
     }
-    let rem = check_backpressure_secs(cfg.ops_dir)
-    if rem > 0u64 {
-        fail ConnectRpcError.CircuitOpen {
-            method: method.clone(),
-            cooldown_remaining_s: rem,
+    let pre_bp_snap: Option<BackpressureState> = if cfg.ops_dir.trim().is_empty() {
+        .None
+    } else {
+        read_backpressure_state(cfg.ops_dir)
+    }
+    if pre_bp_snap is .Some(st) {
+        let now_s = now_epoch_secs()
+        if st.cooldown_until_epoch > now_s {
+            fail ConnectRpcError.CircuitOpen {
+                method: method.clone(),
+                cooldown_remaining_s: (st.cooldown_until_epoch - now_s).to_u64(),
+            }
         }
     }
 
@@ -991,7 +1484,6 @@ pub fn call_cs(
 
     let status = resp.status_code
     if status >= 200u16 && status < 300u16 {
-        let _ = reset_backpressure_if_dirty(cfg.ops_dir)
         let trimmed = resp.body.trim()
         let json_src = if trimmed.is_empty() { "{}" } else { move trimmed }
         let parsed = try {
@@ -1004,6 +1496,9 @@ pub fn call_cs(
                 fail ConnectRpcError.MalformedResponse { detail: "invalid JSON response at byte $at" }
             },
         }
+        // Only reset backpressure AFTER 2xx JSON validation succeeds, under lock,
+        // and only if the cooldown expired and no concurrent writer advanced state.
+        let _ = reset_backpressure_if_unchanged(cfg.ops_dir, pre_bp_snap)
         return parsed
     }
 
@@ -1039,14 +1534,14 @@ pub fn update_annotations(
         payload.push_str(json_esc(ann.title))
     }
     payload.push_str("}}")
-    call_cs(cfg, "UpdateConversationAnnotations", payload.to_str() ?? "{}")?
+    call_cs(cfg, "UpdateConversation", payload.to_str() ?? "{}")?
 }
 
 pub fn create_conversation_verified(
     cfg: ConnectRpcConfig,
     req: CreateConvRequest,
 ) -> CreateConvResult needs { ConnectRpcTransport, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConnectRpcError } {
-    if is_banned_model(req.model, req.allow_l0) {
+    if !is_allowed_model(cfg.ops_dir, req.model, req.allow_l0) {
         fail ConnectRpcError.BannedModelReturned {
             conversation_id: "",
             returned_model: req.model.clone(),
@@ -1107,7 +1602,7 @@ pub fn create_conversation_verified(
         returned_model = move rm
     }
 
-    if !returned_model.is_empty() && is_banned_model(returned_model, req.allow_l0) {
+    if !returned_model.is_empty() && !is_allowed_model(cfg.ops_dir, returned_model, req.allow_l0) {
         let archived = false
         if !conversation_id.is_empty() {
             let arch_res = try update_annotations(
@@ -1129,11 +1624,17 @@ pub fn create_conversation_verified(
         fail ConnectRpcError.MalformedResponse { detail: "CreateConversation response missing conversation id" }
     }
 
-    let _ = update_annotations(
+    let ann_res = try update_annotations(
         cfg,
         conversation_id,
         ConversationAnnotations { pinned: req.pinned, archived: false, title: req.title.clone() },
-    )?
+    )
+    if ann_res is .Err(ann_err) {
+        fail ConnectRpcError.AnnotationFailed {
+            conversation_id: move conversation_id,
+            detail: format_rpc_error(ann_err, cfg.csrf_token),
+        }
+    }
 
     let final_model = if returned_model.is_empty() {
         req.model.clone()
@@ -1193,6 +1694,66 @@ pub fn delete_cascade_trajectory(
     call_cs(cfg, "DeleteCascadeTrajectory", payload.to_str() ?? "{}")?
 }
 
+pub fn list_conversations_raw(
+    cfg: ConnectRpcConfig,
+) -> Vec<bus_comms.envelope.JsonVal> needs { ConnectRpcTransport, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConnectRpcError } {
+    let val = call_cs(cfg, "ListConversations", "{}")?
+    let out: Vec<bus_comms.envelope.JsonVal> = []
+    match val {
+        bus_comms.envelope.JsonVal.Obj(top) => {
+            let arr = bus_comms.envelope.json_get_arr(top, "conversations")
+            if arr.is_empty() {
+                arr = bus_comms.envelope.json_get_arr(top, "items")
+            }
+            if arr.is_empty() {
+                arr = bus_comms.envelope.json_get_arr(top, "trajectories")
+            }
+            if !arr.is_empty() {
+                for item in arr {
+                    out.push(item.clone())
+                }
+                return out
+            }
+            if json_get_obj_opt(top, "trajectorySummaries") is .Some(summaries) {
+                let keys = summaries.keys()
+                for k in keys {
+                    if summaries.get_view_str(k) is .Some(entry_val) {
+                        if entry_val is bus_comms.envelope.JsonVal.Obj(entry_obj) {
+                            let cloned = entry_obj.clone()
+                            let has_cid = !json_get_first_nonempty_str(cloned, "conversationId", "conversation_id").is_empty()
+                                || !bus_comms.envelope.json_get_str(cloned, "id").is_empty()
+                            if !has_cid {
+                                cloned.insert("conversationId", bus_comms.envelope.JsonVal.Str(k.clone()))
+                            }
+                            out.push(bus_comms.envelope.JsonVal.Obj(move cloned))
+                        } else {
+                            out.push(entry_val.to_owned())
+                        }
+                    }
+                }
+            }
+        },
+        bus_comms.envelope.JsonVal.Arr(arr) => {
+            for item in arr {
+                out.push(item.clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn get_conversation_raw(
+    cfg: ConnectRpcConfig,
+    conversation_id: str,
+) -> bus_comms.envelope.JsonVal needs { ConnectRpcTransport, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConnectRpcError } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("{\"conversationId\":")
+    payload.push_str(json_esc(conversation_id))
+    payload.push_str("}")
+    call_cs(cfg, "GetConversation", payload.to_str() ?? "{}")?
+}
+
 priv fn parse_trajectory_entry(
     fallback_id: str,
     obj: std.SecureMap<str, bus_comms.envelope.JsonVal>,
@@ -1246,7 +1807,7 @@ priv fn parse_trajectory_entry(
 pub fn get_all_cascade_trajectories(
     cfg: ConnectRpcConfig,
 ) -> Vec<TrajectoryInfo> needs { ConnectRpcTransport, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConnectRpcError } {
-    let val = call_cs(cfg, "GetAllCascadeTrajectories", "{}")?
+    let val = call_cs(cfg, "ListConversations", "{}")?
     let out: Vec<TrajectoryInfo> = []
     match val {
         bus_comms.envelope.JsonVal.Obj(top) => {
@@ -1261,9 +1822,12 @@ pub fn get_all_cascade_trajectories(
                 }
                 return out
             }
-            let arr = bus_comms.envelope.json_get_arr(top, "trajectories")
+            let arr = bus_comms.envelope.json_get_arr(top, "conversations")
             if arr.is_empty() {
-                arr = bus_comms.envelope.json_get_arr(top, "conversations")
+                arr = bus_comms.envelope.json_get_arr(top, "items")
+            }
+            if arr.is_empty() {
+                arr = bus_comms.envelope.json_get_arr(top, "trajectories")
             }
             for item in arr {
                 if item is bus_comms.envelope.JsonVal.Obj(entry_obj) {
@@ -1396,10 +1960,57 @@ priv layer MockRpcBannedCreate: ConnectRpcTransport {
                 chunked: false,
             }
         }
-        if method == "UpdateConversationAnnotations" && payload_json.contains("\"archived\":true") && payload_json.contains("cid-bad-1") {
+        if method == "UpdateConversation" && payload_json.contains("\"archived\":true") && payload_json.contains("cid-bad-1") {
             return ConnectRpcResponse {
                 status_code: 200u16,
                 body: "{\"archived\":true}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        fail ConnectRpcError.MalformedResponse { detail: "unexpected method $method" }
+    }
+}
+
+priv layer MockRpcMysteryReturnedCreate: ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        if method == "CreateConversation" {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"conversation\":{\"id\":\"cid-mystery-1\",\"model\":\"mystery-model-9000\"}}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        if method == "UpdateConversation" && payload_json.contains("\"archived\":true") && payload_json.contains("cid-mystery-1") {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"archived\":true}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        fail ConnectRpcError.MalformedResponse { detail: "unexpected method $method" }
+    }
+}
+
+priv layer MockRpcAnnotFailCreate: ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        let _ = payload_json
+        if method == "CreateConversation" {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"conversation\":{\"id\":\"cid-keep-me-1\",\"model\":\"gemini-helium-medium\"}}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        if method == "UpdateConversation" {
+            return ConnectRpcResponse {
+                status_code: 500u16,
+                body: "annotation write failed",
                 retry_after_s: .None,
                 chunked: false,
             }
@@ -1419,7 +2030,7 @@ priv layer MockRpcValidCreate: ConnectRpcTransport {
                 chunked: false,
             }
         }
-        if method == "UpdateConversationAnnotations" && payload_json.contains("\"pinned\":true") && payload_json.contains("\"archived\":false") && payload_json.contains("cid-ok-1") {
+        if method == "UpdateConversation" && payload_json.contains("\"pinned\":true") && payload_json.contains("\"archived\":false") && payload_json.contains("cid-ok-1") {
             return ConnectRpcResponse {
                 status_code: 200u16,
                 body: "{\"ok\":true}",
@@ -1525,12 +2136,33 @@ test "parse_http_response parses Content-Length, case-insensitive headers, Retry
     assert r1.retry_after_s == .Some(42u64)
     assert !r1.chunked
 
-    let raw_ch = "HTTP/1.0 200 OK\r\ntRaNsFeR-eNcOdInG: gzip, ChUnKeD\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n"
+    let raw_ch = "HTTP/1.0 200 OK\r\ntRaNsFeR-eNcOdInG: identity, ChUnKeD\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n"
     let r2 = parse_http_response(std.bytes.of_str(raw_ch).view_of())?
     assert r2.status_code == 200u16
     assert r2.body == "{\"a\":1}"
     assert r2.retry_after_s == .None
     assert r2.chunked
+
+    // Unsupported Transfer-Encoding and Content-Encoding MUST be rejected (P1 #4).
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: deflate, chunked\r\n\r\n0\r\n\r\n").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: br, chunked\r\n\r\n0\r\n\r\n").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n{}").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}").view_of())).is_err()
+    assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\n{}").view_of())).is_err()
+
+    // 1xx interim responses MUST be skipped so final status/headers are preserved (P1 #3).
+    let raw_103_429 = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nRetry-After: 19\r\nContent-Length: 15\r\n\r\n{\"err\":\"limit\"}"
+    let r_429 = parse_http_response(std.bytes.of_str(raw_103_429).view_of())?
+    assert r_429.status_code == 429u16
+    assert r_429.retry_after_s == .Some(19u64)
+    assert r_429.body == "{\"err\":\"limit\"}"
+
+    // 204 No Content has empty body.
+    let r_204 = parse_http_response(std.bytes.of_str("HTTP/1.1 204 No Content\r\n\r\n").view_of())?
+    assert r_204.status_code == 204u16
+    assert r_204.body == ""
 
     assert (try parse_http_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2").view_of())).is_err()
     assert (try parse_http_response(std.bytes.of_str("NOTHTTP/1.1 200 OK\r\n\r\n").view_of())).is_err()
@@ -1849,5 +2481,289 @@ test "ConnectRpcTransport.Live round-trips real loopback TCP JSON and chunked re
         }
         assert resp2_chunked
         assert resp2_body == "{\"ok\":true}"
+
+        // Third request: 103 Early Hints followed by 429 on a keep-alive server (does NOT close socket).
+        // Verifies 1xx skipping + Content-Length early termination without hanging for EOF (P1 #3).
+        let keepalive_429_ok = false
+        scope {
+            let srv3 = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                loop {
+                    let n = std.sys.Net.recv_upto(conn, mut rx, 4096)?
+                    if n == 0u64 {
+                        break
+                    }
+                    let txt = rx.to_str() ?? ""
+                    if txt.contains("\r\n\r\n") {
+                        break
+                    }
+                }
+                let reply = "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nRetry-After: 17\r\nContent-Length: 15\r\nConnection: keep-alive\r\n\r\n{\"err\":\"limit\"}"
+                std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())?
+                // Keep socket open until client closes it (proves client did not wait for EOF).
+                let drain = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv_upto(conn, mut drain, 64)
+            }
+            let r3 = try {
+                provide { ConnectRpcTransport.Live } {
+                    ConnectRpcTransport.post_rpc(cfg, "ListConversations", "{}")?
+                }
+            }
+            let _ = std.tasks.Task.join(move srv3)
+            let parsed3 = r3?
+            keepalive_429_ok = parsed3.status_code == 429u16
+                && parsed3.retry_after_s == .Some(17u64)
+                && parsed3.body == "{\"err\":\"limit\"}"
+        }
+        assert keepalive_429_ok
+
+        // Fourth request: silent stalled server triggers receive deadline timeout (P1 #3).
+        let timeout_cfg = ConnectRpcConfig {
+            ls_address: addr.clone(),
+            csrf_token: "live-csrf-123",
+            ops_dir: "",
+            timeout_secs: 1,
+        }
+        let timed_out = false
+        scope {
+            let srv4 = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                // Accept and intentionally send nothing until client times out and closes fd.
+                let drain = std.bytes.Bytes.new()
+                loop {
+                    let n = (try std.sys.Net.recv_upto(conn, mut drain, 4096)).ok() ?? 0u64
+                    if n == 0u64 {
+                        break
+                    }
+                }
+            }
+            let r4 = provide { ConnectRpcTransport.Live } {
+                try ConnectRpcTransport.post_rpc(timeout_cfg, "ListConversations", "{}")
+            }
+            timed_out = match r4 {
+                .Err(ConnectRpcError.TransportError { detail }) => detail.contains("timed out"),
+                _ => false,
+            }
+            let _ = std.tasks.Task.join(move srv4)
+        }
+        assert timed_out
+    }
+}
+
+priv layer MockRpcWriteConcurrent429Then200(ops_dir: str): ConnectRpcTransport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        let _ = method
+        let _ = payload_json
+        // Simulate a concurrent writer recording a 429 while our 200 request is in flight.
+        let _ = record_backpressure(ops_dir, 429u16, .Some(30u64))?
+        ConnectRpcResponse {
+            status_code: 200u16,
+            body: "{\"ok\":true}",
+            retry_after_s: .None,
+            chunked: false,
+        }
+    }
+}
+
+test "P1 #5 fractional float cooldowns round up and reject non-finite values" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/tmp/bp_float"
+        std.sys.Fs.make_dir_all(ops)?
+        // Sub-second cooldown (0.25s) MUST round up to 1s, never truncate to 0!
+        std.sys.Fs.write_atomic(
+            join_path(ops, BACKPRESSURE_FILE),
+            std.bytes.of_str("{\"status_code\":429,\"retry_after_s\":15.5,\"cooldown_until_epoch\":0.25,\"updated_utc\":\"2026-12-26T00:00:00Z\"}\n").view_of(),
+        )?
+        assert check_backpressure_secs(ops) == 1u64
+        let st = read_backpressure_state(ops)
+        let float_ok = match st {
+            .Some(s) => s.retry_after_s == 16 && s.cooldown_until_epoch == 1,
+            .None => false,
+        }
+        assert float_ok
+    }
+}
+
+test "P1 #6 late 200 never erases concurrent 429, malformed 200 never resets, and lock contention fails safely" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/tmp/bp_race"
+        let cfg = make_test_cfg(ops)
+        std.sys.Fs.make_dir_all(ops)?
+        // Seed an expired dirty state before request so pre_bp_snap is dirty.
+        std.sys.Fs.write_atomic(
+            join_path(ops, BACKPRESSURE_FILE),
+            std.bytes.of_str("{\"status_code\":500,\"retry_after_s\":1,\"cooldown_until_epoch\":0,\"consecutive_failures\":1,\"circuit_state\":\"open\",\"generation\":1,\"updated_utc\":\"t0\"}\n").view_of(),
+        )?
+
+        // In-flight concurrent 429 advances generation & cooldown; late 200 MUST NOT clear it!
+        let _ = provide { MockRpcWriteConcurrent429Then200(ops) } {
+            call_cs(cfg, "ListConversations", "{}")?
+        }
+        assert check_backpressure_secs(ops) >= 25u64
+        let st_race = read_backpressure_state(ops)
+        let preserved = match st_race {
+            .Some(s) => s.status_code == 429 && s.circuit_state == "open" && s.generation == 2,
+            .None => false,
+        }
+        assert preserved
+
+        // Malformed 200 JSON MUST NOT reset backpressure!
+        let ops_bad = "/tmp/bp_badjson"
+        let cfg_bad = make_test_cfg(ops_bad)
+        std.sys.Fs.make_dir_all(ops_bad)?
+        std.sys.Fs.write_atomic(
+            join_path(ops_bad, BACKPRESSURE_FILE),
+            std.bytes.of_str("{\"status_code\":500,\"retry_after_s\":1,\"cooldown_until_epoch\":0,\"consecutive_failures\":3,\"circuit_state\":\"open\",\"generation\":1,\"updated_utc\":\"t0\"}\n").view_of(),
+        )?
+        let bad_res = provide { MockRpcOkJson("not-json{{{") } {
+            try call_cs(cfg_bad, "ListConversations", "{}")
+        }
+        assert bad_res.is_err()
+        let st_bad = read_backpressure_state(ops_bad)
+        let still_dirty = match st_bad {
+            .Some(s) => s.consecutive_failures == 3 && s.circuit_state == "open",
+            .None => false,
+        }
+        assert still_dirty
+
+        // Held exclusive lock causes record_backpressure to fail safely instead of racing unlocked.
+        let ops_lk = "/tmp/bp_locked"
+        std.sys.Fs.make_dir_all(ops_lk)?
+        let held_opt = std.sys.Fs.try_lock_path(join_path(ops_lk, BACKPRESSURE_LOCK_FILE), .Exclusive)?
+        assert held_opt.is_some()
+        defer {
+            match move held_opt {
+                .Some(lk) => std.sys.Fs.Lock.release(move lk),
+                .None => (),
+            }
+        }
+        let contended = try record_backpressure(ops_lk, 429u16, .Some(10u64))
+        assert contended.is_err()
+    }
+}
+
+test "P1 #7 established RPC methods, list_conversations_raw, get_conversation_raw, and AnnotationFailed CID preservation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = make_test_cfg("/tmp/p1_7_test")
+
+        // Annotation failure preserves created conversation_id via AnnotationFailed.
+        let ann_fail = provide { MockRpcAnnotFailCreate } {
+            try create_conversation_verified(cfg, CreateConvRequest {
+                project_id: "p1",
+                title: "t",
+                model: "gemini-helium-medium",
+                tags: [],
+                prompt_text: "hi",
+                allow_l0: false,
+                pinned: true,
+            })
+        }
+        let cid_preserved = match ann_fail {
+            .Err(ConnectRpcError.AnnotationFailed { conversation_id, detail }) => {
+                conversation_id == "cid-keep-me-1" && detail.contains("500")
+            },
+            _ => false,
+        }
+        assert cid_preserved
+
+        // list_conversations_raw handles items, conversations, and trajectorySummaries.
+        let cfg_list = make_test_cfg("/tmp/p1_7_list")
+        let raw_items = provide {
+            MockRpcOkJson("{\"items\":[{\"conversationId\":\"c-item-1\",\"title\":\"Item1\"}]}")
+        } {
+            list_conversations_raw(cfg_list)?
+        }
+        assert raw_items.len() == 1u64
+
+        let raw_map = provide {
+            MockRpcOkJson("{\"trajectorySummaries\":{\"c-map-1\":{\"title\":\"Map1\"}}}")
+        } {
+            list_conversations_raw(cfg_list)?
+        }
+        assert raw_map.len() == 1u64
+        let map_has_cid = match raw_map[0u64] {
+            bus_comms.envelope.JsonVal.Obj(m) => bus_comms.envelope.json_get_str(m, "conversationId") == "c-map-1",
+            _ => false,
+        }
+        assert map_has_cid
+
+        // get_conversation_raw calls GetConversation.
+        let got_conv = provide {
+            MockRpcOkJson("{\"conversation\":{\"id\":\"c-get-1\"}}")
+        } {
+            get_conversation_raw(cfg_list, "c-get-1")?
+        }
+        let got_ok = match got_conv {
+            bus_comms.envelope.JsonVal.Obj(m) => json_get_obj_opt(m, "conversation").is_some(),
+            _ => false,
+        }
+        assert got_ok
+    }
+}
+
+test "P1 #8 configured tier allowlists reject arbitrary non-allowlisted models before and after creation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ops = "/tmp/repo/.ops"
+        let cfg = make_test_cfg(ops)
+
+        // Default allowlists reject arbitrary non-allowlisted models.
+        assert !is_allowed_model(ops, "mystery-model-9000", false)
+        assert !is_allowed_model(ops, "mystery-model-9000", true)
+        assert is_allowed_model(ops, "gemini-helium-medium", false)
+        assert !is_allowed_model(ops, "gemini-4-neon-xhigh", false)
+        assert is_allowed_model(ops, "gemini-4-neon-xhigh", true)
+
+        // Pre-create rejects mystery-model-9000 before any RPC.
+        let pre_mystery = provide { MockRpcPanicIfCalled } {
+            try create_conversation_verified(cfg, CreateConvRequest {
+                project_id: "p1",
+                title: "t",
+                model: "mystery-model-9000",
+                tags: [],
+                prompt_text: "hi",
+                allow_l0: false,
+                pinned: false,
+            })
+        }
+        let pre_rejected = match pre_mystery {
+            .Err(ConnectRpcError.BannedModelReturned { conversation_id, returned_model, archived, .. }) => {
+                conversation_id.is_empty() && returned_model == "mystery-model-9000" && !archived
+            },
+            _ => false,
+        }
+        assert pre_rejected
+
+        // Post-create auto-archives mystery-model-9000 returned by server.
+        let post_mystery = provide { MockRpcMysteryReturnedCreate } {
+            try create_conversation_verified(cfg, CreateConvRequest {
+                project_id: "p1",
+                title: "t",
+                model: "gemini-helium-medium",
+                tags: [],
+                prompt_text: "hi",
+                allow_l0: false,
+                pinned: false,
+            })
+        }
+        let post_rejected = match post_mystery {
+            .Err(ConnectRpcError.BannedModelReturned { conversation_id, returned_model, archived, .. }) => {
+                conversation_id == "cid-mystery-1" && returned_model == "mystery-model-9000" && archived
+            },
+            _ => false,
+        }
+        assert post_rejected
+
+        // Config override in <ops_dir>/fractalpus.json takes precedence.
+        std.sys.Fs.make_dir_all(ops)?
+        std.sys.Fs.write_atomic(
+            join_path(ops, "fractalpus.json"),
+            std.bytes.of_str("{\"models\":{\"allowed_child_models\":[\"custom-allowed-v1\"]}}\n").view_of(),
+        )?
+        assert is_allowed_model(ops, "custom-allowed-v1", false)
+        assert !is_allowed_model(ops, "gemini-helium-medium", false)
     }
 }

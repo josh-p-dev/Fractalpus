@@ -934,14 +934,26 @@ pub fn run_cli_full(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
         run_cli(args)
     } else if cmd == "bus" {
         if args.len() < 2u64 {
-            write_err("usage: fractalpus bus <launch|launch-one|launch-sniper|rebind|retire|send|tidy|validate|close-wave>")
+            write_err("usage: fractalpus bus <launch|launch-one|launch-sniper|rebind|retire|send|tidy|validate|close-wave|jev|astra|status|shifts|envelope|directory|inbox|coalesce|route|ledger>")
             return 2u8
         }
         let tail: Vec<str> = Vec.with_capacity(args.len() - 1u64)
         for i in 1u64..args.len() {
             tail.push(args[i].clone())
         }
-        bus_comms.lifecycle.cmd_bus_lifecycle(tail)
+        let sub = tail[0u64]
+        if sub == "bus" {
+            write_err("unknown bus subcommand: bus")
+            2u8
+        } else if is_lifecycle_verb(sub) {
+            bus_comms.lifecycle.cmd_bus_lifecycle(tail)
+        } else if sub == "jev" {
+            bus_comms.jev.cmd_jev(tail)
+        } else if sub == "astra" {
+            bus_comms.astra.cmd_astra(tail)
+        } else {
+            run_cli(tail)
+        }
     } else if is_lifecycle_verb(cmd) {
         bus_comms.lifecycle.cmd_bus_lifecycle(args)
     } else if cmd == "jev" {

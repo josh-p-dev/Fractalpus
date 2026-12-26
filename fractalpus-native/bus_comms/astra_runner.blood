@@ -33,6 +33,7 @@ pub enum AstraError {
     InvalidEffort { effort: str },
     InvalidReviewSelectors { count: u64, detail: str },
     InvalidArgs { detail: str },
+    InvalidInput { detail: str },
     IoFailure { detail: str },
     ProcessFailure { detail: str },
     Timeout { timeout_secs: u64 },
@@ -47,6 +48,7 @@ pub fn astra_error_code(e: AstraError) -> str {
         AstraError.InvalidEffort { effort: _ } => "invalid_effort",
         AstraError.InvalidReviewSelectors { count: _, detail: _ } => "invalid_review_selectors",
         AstraError.InvalidArgs { detail: _ } => "invalid_args",
+        AstraError.InvalidInput { detail: _ } => "invalid_input",
         AstraError.IoFailure { detail: _ } => "io_failure",
         AstraError.ProcessFailure { detail: _ } => "process_failure",
         AstraError.Timeout { timeout_secs: _ } => "timeout",
@@ -62,6 +64,7 @@ pub fn astra_error_msg(e: AstraError) -> str {
         AstraError.InvalidEffort { effort } => "Unsupported effort `$effort`; expected low, medium, high, xhigh, or max",
         AstraError.InvalidReviewSelectors { count, detail } => "Invalid review selectors (count=$count): $detail",
         AstraError.InvalidArgs { detail } => "Invalid arguments: $detail",
+        AstraError.InvalidInput { detail } => "Invalid input: $detail",
         AstraError.IoFailure { detail } => "I/O failure: $detail",
         AstraError.ProcessFailure { detail } => "Process failure: $detail",
         AstraError.Timeout { timeout_secs } => "timeout after ${timeout_secs}s",
@@ -224,17 +227,24 @@ priv fn split_path_env(path_env: str, is_windows: bool) -> Vec<str> {
 }
 
 priv fn is_windows_env() -> bool needs { std.sys.Env } {
-    if std.sys.Env.var("OS") is .Some(os_name) {
-        if to_ascii_lower(os_name).contains("windows") {
-            return true
-        }
+    let _ = std.sys.Env.var("OS")
+    std.os.windows()
+}
+
+priv fn resolve_abs_path(base_dir: str, p: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let trimmed = p.trim()
+    let candidate = if trimmed.is_empty() || trimmed == "." {
+        base_dir.clone()
+    } else if std.path.is_abs_in(flavor, trimmed) {
+        trimmed
+    } else {
+        std.path.join_in(flavor, base_dir, trimmed)
     }
-    if std.sys.Env.var("PATH") is .Some(p) {
-        if p.contains(";") {
-            return true
-        }
+    match try std.path.resolve(candidate) {
+        .Ok(canon) => canon,
+        .Err(_) => std.path.normalize_in(flavor, candidate),
     }
-    std.sys.Env.var("LOCALAPPDATA").is_some()
 }
 
 // ============================================================================
@@ -296,30 +306,32 @@ pub fn discover_codex_exe_with(
         }
     }
 
-    // 4. %LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe (pick highest/newest version dir).
-    if local_appdata is .Some(lad) {
-        let lad_trim = lad.trim()
-        if !lad_trim.is_empty() {
-            let bin_root = join_path_sep(
-                join_path_sep(join_path_sep(lad_trim, "OpenAI", sep), "Codex", sep),
-                "bin",
-                sep,
-            )
-            if (try std.sys.Fs.list(bin_root)) is .Ok(entries) {
-                let best_name: str = ""
-                let best_path: str = ""
-                for entry in entries {
-                    let sub_dir = join_path_sep(bin_root, entry.name, sep)
-                    let cand = join_path_sep(sub_dir, "codex.exe", sep)
-                    if is_regular_or_existing_file(cand) {
-                        if best_path.is_empty() || compare_version_names(entry.name, best_name) > 0i32 {
-                            best_name = entry.name.clone()
-                            best_path = cand
+    // 4. %LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe (Windows only; pick highest/newest version dir).
+    if is_windows {
+        if local_appdata is .Some(lad) {
+            let lad_trim = lad.trim()
+            if !lad_trim.is_empty() {
+                let bin_root = join_path_sep(
+                    join_path_sep(join_path_sep(lad_trim, "OpenAI", sep), "Codex", sep),
+                    "bin",
+                    sep,
+                )
+                if (try std.sys.Fs.list(bin_root)) is .Ok(entries) {
+                    let best_name: str = ""
+                    let best_path: str = ""
+                    for entry in entries {
+                        let sub_dir = join_path_sep(bin_root, entry.name, sep)
+                        let cand = join_path_sep(sub_dir, "codex.exe", sep)
+                        if is_regular_or_existing_file(cand) {
+                            if best_path.is_empty() || compare_version_names(entry.name, best_name) > 0i32 {
+                                best_name = entry.name.clone()
+                                best_path = cand
+                            }
                         }
                     }
-                }
-                if !best_path.is_empty() {
-                    return best_path
+                    if !best_path.is_empty() {
+                        return best_path
+                    }
                 }
             }
         }
@@ -372,16 +384,565 @@ priv fn load_policy_json_obj(policy_root: str) -> Option<std.SecureMap<str, bus_
 }
 
 // ============================================================================
-// 5. Bucket-A Forbidden-Pattern Preflight (no pkg/regex dependency)
+// 5. Bucket-A Forbidden-Pattern Preflight (Policy-Compatible Regex + Glob Engine)
 // ============================================================================
+
+priv struct ReCharClass {
+    negated: bool,
+    lits: Vec<u8>,
+    ranges: Vec<(u8, u8)>,
+    match_ws: bool,
+    match_digit: bool,
+    match_word: bool,
+}
+
+priv enum ReNode {
+    Empty,
+    Lit { ch: u8 },
+    AnyChar,
+    AnchorStart,
+    AnchorEnd,
+    Class { cls: ReCharClass },
+    Seq { items: Vec<u64> },
+    Alt { branches: Vec<u64> },
+    Repeat { child: u64, min: u64, max: Option<u64> },
+    Lookahead { child: u64 },
+}
+
+priv struct CompiledRe {
+    nodes: Vec<ReNode>,
+    root: u64,
+}
+
+priv struct ReParser {
+    pat: str,
+    pos: u64,
+    nodes: Vec<ReNode>,
+}
+
+priv fn re_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn re_is_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn re_class_matches(cls: ReCharClass, b: u8) -> bool {
+    let hit: bool = false
+    if cls.match_ws && re_is_ws(b) {
+        hit = true
+    } else if cls.match_digit && is_ascii_digit(b) {
+        hit = true
+    } else if cls.match_word && re_is_word(b) {
+        hit = true
+    } else {
+        for lit in cls.lits {
+            if lit == b {
+                hit = true
+                break
+            }
+        }
+        if !hit {
+            for r in cls.ranges {
+                let (lo, hi) = r
+                if b >= lo && b <= hi {
+                    hit = true
+                    break
+                }
+            }
+        }
+    }
+    if cls.negated { !hit } else { hit }
+}
+
+priv fn re_push(mut p: ReParser, move node: ReNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn re_parse_escape_byte(b: u8) -> u8 {
+    if b == 110u8 {
+        10u8
+    } else if b == 114u8 {
+        13u8
+    } else if b == 116u8 {
+        9u8
+    } else {
+        b
+    }
+}
+
+priv fn re_parse_class(mut p: ReParser) -> Option<u64> {
+    // Caller already consumed '['
+    let n = p.pat.len()
+    let negated: bool = false
+    if p.pos < n && p.pat.byte(p.pos) == 94u8 {
+        negated = true
+        p.pos += 1u64
+    }
+    let lits: Vec<u8> = []
+    let ranges: Vec<(u8, u8)> = []
+    let match_ws: bool = false
+    let match_digit: bool = false
+    let match_word: bool = false
+    let first: bool = true
+
+    while p.pos < n {
+        let b = p.pat.byte(p.pos)
+        if b == 93u8 && !first {
+            p.pos += 1u64
+            let cls = ReCharClass {
+                negated: negated,
+                lits: move lits,
+                ranges: move ranges,
+                match_ws: match_ws,
+                match_digit: match_digit,
+                match_word: match_word,
+            }
+            return .Some(re_push(mut p, ReNode.Class { cls: move cls }))
+        }
+        first = false
+        if b == 92u8 && p.pos + 1u64 < n {
+            let nxt = p.pat.byte(p.pos + 1u64)
+            p.pos += 2u64
+            if nxt == 115u8 {
+                match_ws = true
+            } else if nxt == 100u8 {
+                match_digit = true
+            } else if nxt == 119u8 {
+                match_word = true
+            } else {
+                let ch = re_parse_escape_byte(nxt)
+                if p.pos + 1u64 < n && p.pat.byte(p.pos) == 45u8 && p.pat.byte(p.pos + 1u64) != 93u8 {
+                    p.pos += 1u64
+                    let hi = if p.pat.byte(p.pos) == 92u8 && p.pos + 1u64 < n {
+                        let e = re_parse_escape_byte(p.pat.byte(p.pos + 1u64))
+                        p.pos += 2u64
+                        e
+                    } else {
+                        let e = p.pat.byte(p.pos)
+                        p.pos += 1u64
+                        e
+                    }
+                    ranges.push((ch, hi))
+                } else {
+                    lits.push(ch)
+                }
+            }
+        } else {
+            p.pos += 1u64
+            if p.pos + 1u64 < n && p.pat.byte(p.pos) == 45u8 && p.pat.byte(p.pos + 1u64) != 93u8 {
+                p.pos += 1u64
+                let hi = if p.pat.byte(p.pos) == 92u8 && p.pos + 1u64 < n {
+                    let e = re_parse_escape_byte(p.pat.byte(p.pos + 1u64))
+                    p.pos += 2u64
+                    e
+                } else {
+                    let e = p.pat.byte(p.pos)
+                    p.pos += 1u64
+                    e
+                }
+                ranges.push((b, hi))
+            } else {
+                lits.push(b)
+            }
+        }
+    }
+    .None
+}
+
+priv fn re_parse_atom(mut p: ReParser) -> Option<u64> {
+    let n = p.pat.len()
+    if p.pos >= n {
+        return .None
+    }
+    let b = p.pat.byte(p.pos)
+    let atom: u64 = if b == 94u8 {
+        p.pos += 1u64
+        re_push(mut p, ReNode.AnchorStart)
+    } else if b == 36u8 {
+        p.pos += 1u64
+        re_push(mut p, ReNode.AnchorEnd)
+    } else if b == 46u8 {
+        p.pos += 1u64
+        re_push(mut p, ReNode.AnyChar)
+    } else if b == 42u8 {
+        // Standalone leading '*' (glob-style, e.g. `*.key`): treat as `.*`.
+        p.pos += 1u64
+        let any_id = re_push(mut p, ReNode.AnyChar)
+        return .Some(re_push(mut p, ReNode.Repeat { child: any_id, min: 0u64, max: .None }))
+    } else if b == 91u8 {
+        p.pos += 1u64
+        let .Some(cid) = re_parse_class(mut p) else { return .None }
+        cid
+    } else if b == 40u8 {
+        p.pos += 1u64
+        let is_lookahead: bool = false
+        if p.pos + 1u64 < n && p.pat.byte(p.pos) == 63u8 {
+            let tag = p.pat.byte(p.pos + 1u64)
+            if tag == 58u8 {
+                // (?:...)
+                p.pos += 2u64
+            } else if tag == 61u8 {
+                // (?=...)
+                p.pos += 2u64
+                is_lookahead = true
+            } else {
+                return .None
+            }
+        }
+        let .Some(inner) = re_parse_alt(mut p) else { return .None }
+        if p.pos >= n || p.pat.byte(p.pos) != 41u8 {
+            return .None
+        }
+        p.pos += 1u64
+        if is_lookahead {
+            re_push(mut p, ReNode.Lookahead { child: inner })
+        } else {
+            inner
+        }
+    } else if b == 92u8 {
+        if p.pos + 1u64 >= n {
+            return .None
+        }
+        let nxt = p.pat.byte(p.pos + 1u64)
+        p.pos += 2u64
+        if nxt == 115u8 || nxt == 83u8 {
+            let cls = ReCharClass {
+                negated: nxt == 83u8,
+                lits: [],
+                ranges: [],
+                match_ws: true,
+                match_digit: false,
+                match_word: false,
+            }
+            re_push(mut p, ReNode.Class { cls: move cls })
+        } else if nxt == 100u8 || nxt == 68u8 {
+            let cls = ReCharClass {
+                negated: nxt == 68u8,
+                lits: [],
+                ranges: [],
+                match_ws: false,
+                match_digit: true,
+                match_word: false,
+            }
+            re_push(mut p, ReNode.Class { cls: move cls })
+        } else if nxt == 119u8 || nxt == 87u8 {
+            let cls = ReCharClass {
+                negated: nxt == 87u8,
+                lits: [],
+                ranges: [],
+                match_ws: false,
+                match_digit: false,
+                match_word: true,
+            }
+            re_push(mut p, ReNode.Class { cls: move cls })
+        } else {
+            re_push(mut p, ReNode.Lit { ch: re_parse_escape_byte(nxt) })
+        }
+    } else {
+        p.pos += 1u64
+        re_push(mut p, ReNode.Lit { ch: b })
+    }
+
+    // Optional quantifier (*, +, ?, with optional lazy '?').
+    if p.pos < n {
+        let q = p.pat.byte(p.pos)
+        if q == 42u8 {
+            p.pos += 1u64
+            if p.pos < n && p.pat.byte(p.pos) == 63u8 {
+                p.pos += 1u64
+            }
+            return .Some(re_push(mut p, ReNode.Repeat { child: atom, min: 0u64, max: .None }))
+        } else if q == 43u8 {
+            p.pos += 1u64
+            if p.pos < n && p.pat.byte(p.pos) == 63u8 {
+                p.pos += 1u64
+            }
+            return .Some(re_push(mut p, ReNode.Repeat { child: atom, min: 1u64, max: .None }))
+        } else if q == 63u8 {
+            p.pos += 1u64
+            if p.pos < n && p.pat.byte(p.pos) == 63u8 {
+                p.pos += 1u64
+            }
+            return .Some(re_push(mut p, ReNode.Repeat { child: atom, min: 0u64, max: .Some(1u64) }))
+        }
+    }
+    .Some(atom)
+}
+
+priv fn re_parse_seq(mut p: ReParser) -> Option<u64> {
+    let items: Vec<u64> = []
+    let n = p.pat.len()
+    while p.pos < n {
+        let b = p.pat.byte(p.pos)
+        if b == 41u8 || b == 124u8 {
+            break
+        }
+        let .Some(atom) = re_parse_atom(mut p) else { return .None }
+        items.push(atom)
+    }
+    if items.is_empty() {
+        return .Some(re_push(mut p, ReNode.Empty))
+    }
+    if items.len() == 1u64 {
+        return .Some(items[0u64])
+    }
+    .Some(re_push(mut p, ReNode.Seq { items: move items }))
+}
+
+priv fn re_parse_alt(mut p: ReParser) -> Option<u64> {
+    let branches: Vec<u64> = []
+    let .Some(first) = re_parse_seq(mut p) else { return .None }
+    branches.push(first)
+    while p.pos < p.pat.len() && p.pat.byte(p.pos) == 124u8 {
+        p.pos += 1u64
+        let .Some(next) = re_parse_seq(mut p) else { return .None }
+        branches.push(next)
+    }
+    if branches.len() == 1u64 {
+        return .Some(branches[0u64])
+    }
+    .Some(re_push(mut p, ReNode.Alt { branches: move branches }))
+}
+
+priv fn re_compile(pat: str) -> Option<CompiledRe> {
+    let p = ReParser { pat: pat.clone(), pos: 0u64, nodes: [] }
+    let .Some(root) = re_parse_alt(mut p) else { return .None }
+    if p.pos != p.pat.len() {
+        return .None
+    }
+    .Some(CompiledRe { nodes: move p.nodes, root: root })
+}
+
+priv fn re_match_single_end(re: CompiledRe, text: str, pos: u64, node_id: u64, mut steps: u64) -> Option<u64> {
+    if steps >= 50000u64 {
+        return .None
+    }
+    steps += 1u64
+    let n = text.len()
+    match re.nodes[node_id] {
+        ReNode.Empty => .Some(pos),
+        ReNode.Lit { ch } => {
+            if pos < n && text.byte(pos) == ch {
+                .Some(pos + 1u64)
+            } else {
+                .None
+            }
+        },
+        ReNode.AnyChar => {
+            if pos < n && text.byte(pos) != 10u8 {
+                .Some(pos + 1u64)
+            } else {
+                .None
+            }
+        },
+        ReNode.AnchorStart => if pos == 0u64 { .Some(pos) } else { .None },
+        ReNode.AnchorEnd => if pos == n { .Some(pos) } else { .None },
+        ReNode.Class { cls } => {
+            if pos < n && re_class_matches(cls, text.byte(pos)) {
+                .Some(pos + 1u64)
+            } else {
+                .None
+            }
+        },
+        ReNode.Seq { items } => {
+            let cur = pos
+            for it in items {
+                let .Some(nxt) = re_match_single_end(re, text, cur, it, mut steps) else {
+                    return .None
+                }
+                cur = nxt
+            }
+            .Some(cur)
+        },
+        ReNode.Alt { branches } => {
+            for br in branches {
+                if re_match_single_end(re, text, pos, br, mut steps) is .Some(nxt) {
+                    return .Some(nxt)
+                }
+            }
+            .None
+        },
+        ReNode.Lookahead { child } => {
+            let empty_cont: Vec<u64> = []
+            if re_match_node(re, text, pos, child, empty_cont, 0u64, mut steps) {
+                .Some(pos)
+            } else {
+                .None
+            }
+        },
+        ReNode.Repeat { child: _, min: _, max: _ } => .None,
+    }
+}
+
+priv fn re_run_cont(re: CompiledRe, text: str, pos: u64, cont: Vec<u64>, cont_idx: u64, mut steps: u64) -> bool {
+    if cont_idx >= cont.len() {
+        return true
+    }
+    re_match_node(re, text, pos, cont[cont_idx], cont, cont_idx + 1u64, mut steps)
+}
+
+priv fn re_match_repeat(
+    re: CompiledRe,
+    text: str,
+    pos: u64,
+    child: u64,
+    min: u64,
+    max: Option<u64>,
+    count: u64,
+    cont: Vec<u64>,
+    cont_idx: u64,
+    mut steps: u64,
+) -> bool {
+    if steps >= 50000u64 {
+        return false
+    }
+    steps += 1u64
+    let can_more = match max {
+        .Some(m) => count < m,
+        .None => true,
+    }
+    if can_more {
+        if re_match_single_end(re, text, pos, child, mut steps) is .Some(nxt) {
+            if nxt > pos {
+                if re_match_repeat(re, text, nxt, child, min, max, count + 1u64, cont, cont_idx, mut steps) {
+                    return true
+                }
+            }
+        }
+    }
+    if count >= min {
+        return re_run_cont(re, text, pos, cont, cont_idx, mut steps)
+    }
+    false
+}
+
+priv fn re_match_node(
+    re: CompiledRe,
+    text: str,
+    pos: u64,
+    node_id: u64,
+    cont: Vec<u64>,
+    cont_idx: u64,
+    mut steps: u64,
+) -> bool {
+    if steps >= 50000u64 {
+        return false
+    }
+    steps += 1u64
+    let n = text.len()
+    match re.nodes[node_id] {
+        ReNode.Empty => re_run_cont(re, text, pos, cont, cont_idx, mut steps),
+        ReNode.Lit { ch } => {
+            if pos < n && text.byte(pos) == ch {
+                re_run_cont(re, text, pos + 1u64, cont, cont_idx, mut steps)
+            } else {
+                false
+            }
+        },
+        ReNode.AnyChar => {
+            if pos < n && text.byte(pos) != 10u8 {
+                re_run_cont(re, text, pos + 1u64, cont, cont_idx, mut steps)
+            } else {
+                false
+            }
+        },
+        ReNode.AnchorStart => {
+            if pos == 0u64 {
+                re_run_cont(re, text, pos, cont, cont_idx, mut steps)
+            } else {
+                false
+            }
+        },
+        ReNode.AnchorEnd => {
+            if pos == n {
+                re_run_cont(re, text, pos, cont, cont_idx, mut steps)
+            } else {
+                false
+            }
+        },
+        ReNode.Class { cls } => {
+            if pos < n && re_class_matches(cls, text.byte(pos)) {
+                re_run_cont(re, text, pos + 1u64, cont, cont_idx, mut steps)
+            } else {
+                false
+            }
+        },
+        ReNode.Seq { items } => {
+            if items.is_empty() {
+                return re_run_cont(re, text, pos, cont, cont_idx, mut steps)
+            }
+            let next_cont: Vec<u64> = []
+            let i: u64 = 1u64
+            while i < items.len() {
+                next_cont.push(items[i])
+                i += 1u64
+            }
+            let j = cont_idx
+            while j < cont.len() {
+                next_cont.push(cont[j])
+                j += 1u64
+            }
+            re_match_node(re, text, pos, items[0u64], next_cont, 0u64, mut steps)
+        },
+        ReNode.Alt { branches } => {
+            for br in branches {
+                if re_match_node(re, text, pos, br, cont, cont_idx, mut steps) {
+                    return true
+                }
+            }
+            false
+        },
+        ReNode.Repeat { child, min, max } => {
+            re_match_repeat(re, text, pos, child, min, max, 0u64, cont, cont_idx, mut steps)
+        },
+        ReNode.Lookahead { child } => {
+            let empty_cont: Vec<u64> = []
+            if re_match_node(re, text, pos, child, empty_cont, 0u64, mut steps) {
+                re_run_cont(re, text, pos, cont, cont_idx, mut steps)
+            } else {
+                false
+            }
+        },
+    }
+}
+
+priv fn re_search(re: CompiledRe, text: str) -> bool {
+    let n = text.len()
+    let empty_cont: Vec<u64> = []
+    let start: u64 = 0u64
+    while start <= n {
+        let steps: u64 = 0u64
+        if re_match_node(re, text, start, re.root, empty_cont, 0u64, mut steps) {
+            return true
+        }
+        start += 1u64
+    }
+    false
+}
+
+priv fn has_regex_meta(pat: str) -> bool {
+    for i in 0u64..pat.len() {
+        let b = pat.byte(i)
+        if b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 124u8
+            || b == 92u8 || b == 94u8 || b == 36u8 || b == 43u8 || b == 63u8 || b == 42u8
+        {
+            return true
+        }
+    }
+    false
+}
 
 pub fn builtin_forbidden_patterns() -> Vec<str> {
     [
-        ".env",
-        "id_rsa",
-        "id_ed25519",
-        "credentials.json",
-        ".aws/credentials",
+        "(?:^|[\\\\/])\\.env(?:\\.|$)",
+        "(?:^|[\\\\/\\s'\"=])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?=$|[\\s'\";|&(){}])",
+        "(?:^|[\\\\/\\s'\"=])[^\\\\/\\s'\"=]+\\.(?:pem|key|p12|pfx)(?=$|[\\s'\";|&(){}])",
+        "(?:^|[\\\\/\\s'\"=])\\.aws[\\\\/]credentials(?=$|[\\s'\";|&(){}])",
+        "(?:^|[\\\\/\\s'\"=])(?:application_default_credentials|credentials)\\.json(?=$|[\\s'\";|&(){}])",
         ".ssh/",
         "BEGIN PRIVATE KEY",
         "ghp_",
@@ -426,13 +987,6 @@ pub fn load_forbidden_patterns(policy_root: str) -> Vec<str> needs { std.sys.Fs,
     out
 }
 
-/// Safe literal + separator-normalized matcher for config patterns without
-/// pulling in `pkg/regex` (since `bus_comms/package.blood` has no external deps).
-///
-/// Transformations applied to the pattern only:
-///   - Strips leading `^` and trailing `$` anchors.
-///   - Unescapes trivial regex escapes: `\\` -> `\`, `\.` -> `.`, `\/` -> `/`.
-///   - Normalizes path separators `\` -> `/` on both pattern and target.
 priv fn simplify_config_pattern(pat: str) -> str {
     let raw = pat.clone()
     if raw.starts_with("^") {
@@ -471,6 +1025,24 @@ priv fn pattern_matches_target(target: str, pattern: str) -> bool {
     }
     let lc_target = to_ascii_lower(target)
     let lc_pat = to_ascii_lower(pattern)
+    if has_regex_meta(lc_pat) {
+        if re_compile(lc_pat) is .Some(re) {
+            if re_search(re, lc_target) {
+                return true
+            }
+            let norm_target = normalize_sep(lc_target)
+            if norm_target != lc_target && re_search(re, norm_target) {
+                return true
+            }
+            if lc_target.contains("/") || lc_target.contains("\\") {
+                let (_, base) = path_parent_and_name(lc_target)
+                if !base.is_empty() && re_search(re, base) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
     if lc_target.contains(lc_pat) {
         return true
     }
@@ -1032,6 +1604,7 @@ priv struct AstraCliArgs {
     review_uncommitted: bool,
     review_title: Option<str>,
     images: Vec<str>,
+    extra_files: Vec<str>,
     timeout_secs: u64,
     ephemeral: bool,
     no_worktree: bool,
@@ -1054,6 +1627,7 @@ priv fn parse_astra_args(args: Vec<str>) -> AstraCliArgs fails { AstraError } {
     let review_uncommitted: bool = false
     let review_title: Option<str> = .None
     let images: Vec<str> = []
+    let extra_files: Vec<str> = []
     let timeout_secs: u64 = DEFAULT_TIMEOUT_SECS
     let ephemeral: bool = false
     let no_worktree: bool = false
@@ -1089,8 +1663,11 @@ priv fn parse_astra_args(args: Vec<str>) -> AstraCliArgs fails { AstraError } {
         } else if a == "--prompt-file" && i + 1u64 < n {
             prompt_file = .Some(args[i + 1u64].clone())
             i += 2u64
-        } else if (a == "--output" || a == "-o") && i + 1u64 < n {
+        } else if (a == "--output" || a == "--out" || a == "-o") && i + 1u64 < n {
             output = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if (a == "--file" || a == "--context-file") && i + 1u64 < n {
+            extra_files.push(args[i + 1u64].clone())
             i += 2u64
         } else if a == "--codex-exe" && i + 1u64 < n {
             codex_exe = .Some(args[i + 1u64].clone())
@@ -1152,6 +1729,7 @@ priv fn parse_astra_args(args: Vec<str>) -> AstraCliArgs fails { AstraError } {
         review_uncommitted: review_uncommitted,
         review_title: move review_title,
         images: move images,
+        extra_files: move extra_files,
         timeout_secs: timeout_secs,
         ephemeral: ephemeral,
         no_worktree: no_worktree,
@@ -1194,13 +1772,62 @@ pub fn run_astra_with_runner(
     args: Vec<str>,
 ) -> PortableAstraReceipt needs { CodexRunner, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { AstraError } {
     let parsed = parse_astra_args(args)?
-    let policy_root = parsed.cwd.clone()
-    let sep = if parsed.cwd.contains("\\") { "\\" } else { "/" }
+
+    // Resolve process cwd and all user-supplied paths to canonical absolute paths ONCE up front
+    // so parent and spawned child never double-join relative --cwd or disagree on --out / -o.
+    let flavor = std.path.host_flavor()
+    let process_cwd = (try std.path.resolve(".")).ok() ?? "."
+    let abs_cwd = resolve_abs_path(process_cwd, parsed.cwd)
+    let policy_root = abs_cwd.clone()
     let eff_ops_dir = if parsed.ops_dir.trim().is_empty() {
-        join_path_sep(parsed.cwd, ".ops", sep)
+        std.path.join_in(flavor, abs_cwd, ".ops")
     } else {
-        parsed.ops_dir.clone()
+        resolve_abs_path(process_cwd, parsed.ops_dir)
     }
+    let abs_prompt_file: Option<str> = match parsed.prompt_file {
+        .Some(pf) => .Some(resolve_abs_path(process_cwd, pf)),
+        .None => .None,
+    }
+    let abs_output: Option<str> = match parsed.output {
+        .Some(op) => .Some(resolve_abs_path(process_cwd, op)),
+        .None => .None,
+    }
+    let abs_images: Vec<str> = []
+    for img in parsed.images {
+        abs_images.push(resolve_abs_path(process_cwd, img))
+    }
+
+    // Bucket-A forbidden-pattern preflight on ALL user-supplied paths BEFORE reading or opening
+    // any files (--prompt-file, --out, --image, --file, --context-file, --cwd, --ops-dir).
+    let check_paths: Vec<str> = [parsed.cwd.clone(), abs_cwd.clone()]
+    for img in parsed.images {
+        check_paths.push(img.clone())
+    }
+    for aimg in abs_images {
+        check_paths.push(aimg.clone())
+    }
+    for ef in parsed.extra_files {
+        check_paths.push(ef.clone())
+        check_paths.push(resolve_abs_path(process_cwd, ef))
+    }
+    if parsed.prompt_file is .Some(pf) {
+        check_paths.push(pf.clone())
+    }
+    if abs_prompt_file is .Some(apf) {
+        check_paths.push(apf.clone())
+    }
+    if parsed.output is .Some(op) {
+        check_paths.push(op.clone())
+    }
+    if abs_output is .Some(aop) {
+        check_paths.push(aop.clone())
+    }
+    if !parsed.ops_dir.trim().is_empty() {
+        check_paths.push(parsed.ops_dir.clone())
+        check_paths.push(eff_ops_dir.clone())
+    }
+    let patterns = load_forbidden_patterns(policy_root)
+    validate_forbidden("", check_paths, patterns)?
 
     let model_policy = load_model_policy(policy_root)
     let eff_model = if parsed.model.trim().is_empty() {
@@ -1209,8 +1836,8 @@ pub fn run_astra_with_runner(
         parsed.model.clone()
     }
 
-    // Load prompt from --prompt or --prompt-file.
-    let prompt_text: str = match parsed.prompt_file {
+    // Load prompt from --prompt or --prompt-file (after forbidden-path preflight).
+    let prompt_text: str = match abs_prompt_file {
         .Some(pf) => {
             std.sys.Fs.read_text(pf) catch {
                 _ => fail AstraError.IoFailure { detail: "failed to read --prompt-file: $pf" },
@@ -1219,26 +1846,35 @@ pub fn run_astra_with_runner(
         .None => parsed.prompt ?? "",
     }
 
-    // Bucket-A forbidden-pattern preflight BEFORE discovering/spawning codex.
-    let check_paths: Vec<str> = [parsed.cwd.clone()]
-    for img in parsed.images {
-        check_paths.push(img.clone())
+    // Audit/challenger mode: generate structured diff prompt from --base / --uncommitted
+    // when no explicit prompt is provided, and fail closed on empty prompt/stdin.
+    if parsed.mode == "audit" || parsed.mode == "challenger" {
+        if prompt_text.trim().is_empty() {
+            if parsed.review_base is .Some(base_ref) {
+                let b_trim = base_ref.trim()
+                if b_trim.is_empty() {
+                    fail AstraError.InvalidInput { detail: "--base value must be non-empty" }
+                }
+                prompt_text = "Review the git diff `${b_trim}...HEAD` for correctness, edge cases, state transitions, contract adherence, error handling, and test coverage. Run `git diff ${b_trim}...HEAD` first and cite exact file:line evidence."
+            } else if parsed.review_uncommitted {
+                prompt_text = "Review the uncommitted git diff (`git diff HEAD` and `git status -s`) for correctness, edge cases, state transitions, contract adherence, error handling, and test coverage. Cite exact file:line evidence."
+            } else {
+                fail AstraError.InvalidInput {
+                    detail: "--mode ${parsed.mode} requires a non-empty prompt (use --prompt, --prompt-file, or pass --base / --uncommitted)",
+                }
+            }
+        }
     }
-    if parsed.prompt_file is .Some(pf) {
-        check_paths.push(pf.clone())
-    }
-    if parsed.output is .Some(op) {
-        check_paths.push(op.clone())
-    }
-    let patterns = load_forbidden_patterns(policy_root)
-    validate_forbidden(prompt_text, check_paths, patterns)?
+
+    // Bucket-A forbidden-pattern preflight on prompt text BEFORE discovering/spawning codex.
+    validate_forbidden(prompt_text, [], patterns)?
 
     // Codex executable auto-discovery.
     let codex_exe = discover_codex_exe(parsed.codex_exe)?
 
-    // Stage -o output to a sibling temp path (only promoted on exit_code == 0 & non-empty).
+    // Stage -o output to an absolute sibling temp path (only promoted on exit_code == 0 & non-empty).
     let staged_out: Option<str> = .None
-    if parsed.output is .Some(target_out) {
+    if abs_output is .Some(target_out) {
         let nonce = (try bus_comms.envelope.random_hex_32()).ok() ?? "staged"
         let sib = sibling_temp_output_path(target_out, nonce)
         staged_out = .Some(sib)
@@ -1247,11 +1883,11 @@ pub fn run_astra_with_runner(
     let argv = build_codex_argv(CodexArgvRequest {
         codex_exe: codex_exe.clone(),
         mode: parsed.mode.clone(),
-        cwd: parsed.cwd.clone(),
+        cwd: abs_cwd.clone(),
         model: eff_model.clone(),
         effort: parsed.effort.clone(),
-        output_path: if parsed.dry_run { parsed.output.clone() } else { staged_out.clone() },
-        images: parsed.images,
+        output_path: if parsed.dry_run { abs_output.clone() } else { staged_out.clone() },
+        images: abs_images,
         ephemeral: parsed.ephemeral,
         no_worktree: parsed.no_worktree,
         policy_root: policy_root,
@@ -1269,11 +1905,11 @@ pub fn run_astra_with_runner(
             model: eff_model,
             effort: parsed.effort,
             codex_exe: codex_exe,
-            cwd: parsed.cwd,
+            cwd: abs_cwd,
             exit_code: 0i32,
             elapsed_ms: 0u64,
             session_id: .None,
-            output_path: parsed.output,
+            output_path: abs_output,
             output_bytes: 0u64,
             argv: argv,
             error: .None,
@@ -1284,8 +1920,18 @@ pub fn run_astra_with_runner(
         return receipt
     }
 
+    // Ensure output parent directory exists before spawning child with absolute -o <staged_out>.
+    if abs_output is .Some(target_out) {
+        let out_parent = path_dirname(target_out)
+        if !out_parent.is_empty() && out_parent != "." {
+            std.sys.Fs.make_dir_all(out_parent) catch {
+                ioe => fail AstraError.IoFailure { detail: "failed to create output dir: ${ioe.path}" },
+            }
+        }
+    }
+
     // Live execution via CodexRunner effect (clean up staged -o temp on error).
-    let outcome = CodexRunner.run_codex(codex_exe, argv, parsed.cwd, prompt_text, parsed.timeout_secs) catch {
+    let outcome = CodexRunner.run_codex(codex_exe, argv, abs_cwd, prompt_text, parsed.timeout_secs) catch {
         err => {
             if staged_out is .Some(staged) {
                 let _ = remove_file_quiet(staged)
@@ -1299,7 +1945,7 @@ pub fn run_astra_with_runner(
     let out_bytes: u64 = 0u64
     let final_exit = outcome.exit_code
     let final_err = outcome.error.clone()
-    match (staged_out, parsed.output) {
+    match (staged_out, abs_output) {
         (.Some(staged), .Some(target)) => {
             if final_exit == 0i32 {
                 let promoted = promote_staged_output(staged, target, final_exit)
@@ -1327,11 +1973,11 @@ pub fn run_astra_with_runner(
         model: eff_model,
         effort: parsed.effort,
         codex_exe: codex_exe,
-        cwd: parsed.cwd,
+        cwd: abs_cwd,
         exit_code: final_exit,
         elapsed_ms: outcome.elapsed_ms,
         session_id: sid,
-        output_path: parsed.output,
+        output_path: abs_output,
         output_bytes: out_bytes,
         argv: argv,
         error: final_err,
@@ -1364,43 +2010,8 @@ pub fn cmd_astra(
 }
 
 // ============================================================================
-// 11. Inline Unit Tests (Zero-Mock Effect Layers & TempDir)
+// 11. Inline Unit & Real Subprocess Tests (ZERO TDD_THEATER)
 // ============================================================================
-
-priv layer FakeCodexOk: CodexRunner needs { std.sys.Fs } {
-    fn run_codex(
-        exe: str,
-        argv: Vec<str>,
-        cwd: str,
-        stdin_prompt: str,
-        timeout_secs: u64,
-    ) -> CodexExecOutcome fails { AstraError } {
-        let _ = exe
-        let _ = cwd
-        let _ = stdin_prompt
-        let _ = timeout_secs
-        let i: u64 = 0u64
-        while i + 1u64 < argv.len() {
-            if argv[i] == "-o" {
-                let target = argv[i + 1u64]
-                let b = std.bytes.Bytes.new()
-                b.push_str("# Astra Report\nVERDICT: PASS\n")
-                std.sys.Fs.write_atomic(target, b.view_of()) catch {
-                    ioe => fail AstraError.IoFailure { detail: ioe.path },
-                }
-            }
-            i += 1u64
-        }
-        CodexExecOutcome {
-            exit_code: 0i32,
-            stdout: "session id: 0195f1aa-2233-4455-8899-aabbccddeeff\ndone\n",
-            stderr: "",
-            timed_out: false,
-            elapsed_ms: 42u64,
-            error: .None,
-        }
-    }
-}
 
 priv layer FakeCodexPanicIfCalled: CodexRunner {
     fn run_codex(
@@ -1415,42 +2026,7 @@ priv layer FakeCodexPanicIfCalled: CodexRunner {
         let _ = cwd
         let _ = stdin_prompt
         let _ = timeout_secs
-        fail AstraError.ProcessFailure { detail: "CodexRunner must not be invoked during --dry-run" }
-    }
-}
-
-priv layer FakeCodexFail: CodexRunner needs { std.sys.Fs } {
-    fn run_codex(
-        exe: str,
-        argv: Vec<str>,
-        cwd: str,
-        stdin_prompt: str,
-        timeout_secs: u64,
-    ) -> CodexExecOutcome fails { AstraError } {
-        let _ = exe
-        let _ = cwd
-        let _ = stdin_prompt
-        let _ = timeout_secs
-        let i: u64 = 0u64
-        while i + 1u64 < argv.len() {
-            if argv[i] == "-o" {
-                let target = argv[i + 1u64]
-                let b = std.bytes.Bytes.new()
-                b.push_str("partial corrupt output")
-                std.sys.Fs.write_atomic(target, b.view_of()) catch {
-                    ioe => fail AstraError.IoFailure { detail: ioe.path },
-                }
-            }
-            i += 1u64
-        }
-        CodexExecOutcome {
-            exit_code: 2i32,
-            stdout: "",
-            stderr: "boom\nsession id: deadbeef-0000-1111-2222-333344445555\n",
-            timed_out: false,
-            elapsed_ms: 17u64,
-            error: .Some("nonzero"),
-        }
+        fail AstraError.ProcessFailure { detail: "CodexRunner must not be invoked during --dry-run or preflight failure" }
     }
 }
 
@@ -1464,17 +2040,157 @@ priv fn write_dummy_file(path: str, content: str) needs { std.sys.Fs } fails { s
     std.sys.Fs.write_atomic(path, b.view_of())?
 }
 
+priv fn find_windows_clang() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_CC") is .Some(cc) {
+        let t = cc.trim()
+        if !t.is_empty() && path_exists_quiet(t) {
+            return t
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(p_env) {
+        let dirs = split_path_env(p_env, true)
+        for d in dirs {
+            let cand = join_path_sep(d, "clang.exe", "\\")
+            if path_exists_quiet(cand) {
+                return cand
+            }
+        }
+    }
+    let known: Vec<str> = [
+        "C:\\Program Files\\LLVM\\bin\\clang.exe",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\Llvm\\x64\\bin\\clang.exe",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin\\clang.exe",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Tools\\Llvm\\x64\\bin\\clang.exe",
+    ]
+    for k in known {
+        if path_exists_quiet(k) {
+            return k.clone()
+        }
+    }
+    "clang"
+}
+
+/// Creates a REAL executable subprocess fixture on disk (compiled native `.exe`
+/// via `$BLOOD_CC`/`clang` on Windows for direct `CreateProcessW`, or `chmod +x`
+/// POSIX `sh` script on Linux/macOS) that receives actual argv and stdin from
+/// `CodexRunner.Live`, inspects `-C` and `-o`, writes real observed values to
+/// the exact `-o` staged path, emits a real `session id:` line, and exits with
+/// `exit_code`.
+priv fn create_codex_subprocess_fixture(
+    dir: str,
+    name_base: str,
+    exit_code: i32,
+    session_id: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let is_win = std.os.windows()
+    let sep = if is_win { "\\" } else { "/" }
+    if is_win {
+        let src_path = join_path_sep(dir, "${name_base}.c", sep)
+        let exe_path = join_path_sep(dir, "${name_base}.exe", sep)
+        let body = std.bytes.Bytes.new()
+        body.push_str("#include <stdio.h>\n")
+        body.push_str("#include <string.h>\n")
+        body.push_str("#include <direct.h>\n")
+        body.push_str("int main(int argc, char **argv) {\n")
+        body.push_str("    const char *out_path = NULL;\n")
+        body.push_str("    const char *cwd_arg = \"\";\n")
+        body.push_str("    for (int i = 1; i + 1 < argc; i++) {\n")
+        body.push_str("        if (strcmp(argv[i], \"-o\") == 0) out_path = argv[i + 1];\n")
+        body.push_str("        if (strcmp(argv[i], \"-C\") == 0) cwd_arg = argv[i + 1];\n")
+        body.push_str("    }\n")
+        body.push_str("    char buf[4096];\n")
+        body.push_str("    size_t n = fread(buf, 1, sizeof(buf) - 1, stdin);\n")
+        body.push_str("    buf[n] = '\\0';\n")
+        body.push_str("    char cur[1024];\n")
+        body.push_str("    if (!_getcwd(cur, sizeof(cur))) cur[0] = '\\0';\n")
+        body.push_str("    if (out_path && out_path[0]) {\n")
+        body.push_str("        FILE *f = fopen(out_path, \"wb\");\n")
+        body.push_str("        if (f) {\n")
+        if exit_code == 0i32 {
+            body.push_str("            fprintf(f, \"# Real Subprocess Astra Report\\nCWD=%s\\nARG_C=%s\\nARG_O=%s\\nSTDIN=%s\\n\", cur, cwd_arg, out_path, buf);\n")
+        } else {
+            body.push_str("            fprintf(f, \"partial corrupt output\\n\");\n")
+        }
+        body.push_str("            fclose(f);\n")
+        body.push_str("        }\n")
+        body.push_str("    }\n")
+        if exit_code == 0i32 {
+            body.push_str("    fprintf(stdout, \"session id: ${session_id}\\n\");\n")
+            body.push_str("    return 0;\n")
+        } else {
+            body.push_str("    fprintf(stderr, \"session id: ${session_id}\\n\");\n")
+            body.push_str("    return ${exit_code};\n")
+        }
+        body.push_str("}\n")
+        write_dummy_file(src_path, body.to_str() ?? "")?
+        let cc = find_windows_clang()
+        let cc_cmd = std.sys.command(cc)
+        std.sys.arg(mut cc_cmd, src_path)
+        std.sys.arg(mut cc_cmd, "-o")
+        std.sys.arg(mut cc_cmd, exe_path)
+        let _ = std.sys.Process.run(cc_cmd)?
+        return exe_path
+    }
+
+    let script_path = join_path_sep(dir, name_base, sep)
+    let body = std.bytes.Bytes.new()
+    if exit_code == 0i32 {
+        body.push_str("#!/bin/sh\n")
+        body.push_str("OUT_PATH=\"\"\n")
+        body.push_str("CWD_ARG=\"\"\n")
+        body.push_str("PREV=\"\"\n")
+        body.push_str("for a in \"$$@\"; do\n")
+        body.push_str("  if [ \"$$PREV\" = \"-o\" ]; then OUT_PATH=\"$$a\"; fi\n")
+        body.push_str("  if [ \"$$PREV\" = \"-C\" ]; then CWD_ARG=\"$$a\"; fi\n")
+        body.push_str("  PREV=\"$$a\"\n")
+        body.push_str("done\n")
+        body.push_str("STDIN_DATA=$$(cat)\n")
+        body.push_str("if [ -n \"$$OUT_PATH\" ]; then\n")
+        body.push_str("  {\n")
+        body.push_str("    printf '# Real Subprocess Astra Report\\n'\n")
+        body.push_str("    printf 'CWD=%s\\n' \"$$PWD\"\n")
+        body.push_str("    printf 'ARG_C=%s\\n' \"$$CWD_ARG\"\n")
+        body.push_str("    printf 'ARG_O=%s\\n' \"$$OUT_PATH\"\n")
+        body.push_str("    printf 'STDIN=%s\\n' \"$$STDIN_DATA\"\n")
+        body.push_str("  } > \"$$OUT_PATH\"\n")
+        body.push_str("fi\n")
+        body.push_str("printf 'session id: ${session_id}\\n'\n")
+        body.push_str("exit 0\n")
+    } else {
+        body.push_str("#!/bin/sh\n")
+        body.push_str("OUT_PATH=\"\"\n")
+        body.push_str("PREV=\"\"\n")
+        body.push_str("for a in \"$$@\"; do\n")
+        body.push_str("  if [ \"$$PREV\" = \"-o\" ]; then OUT_PATH=\"$$a\"; fi\n")
+        body.push_str("  PREV=\"$$a\"\n")
+        body.push_str("done\n")
+        body.push_str("if [ -n \"$$OUT_PATH\" ]; then\n")
+        body.push_str("  printf 'partial corrupt output\\n' > \"$$OUT_PATH\"\n")
+        body.push_str("fi\n")
+        body.push_str("printf 'session id: ${session_id}\\n' >&2\n")
+        body.push_str("exit ${exit_code}\n")
+    }
+    write_dummy_file(script_path, body.to_str() ?? "")?
+    let chmod_cmd = std.sys.command("chmod")
+    std.sys.arg(mut chmod_cmd, "+x")
+    std.sys.arg(mut chmod_cmd, script_path)
+    let _ = std.sys.Process.run(chmod_cmd)?
+    script_path
+}
+
 test "discover_codex_exe_precedence" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("astra-disc-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
-        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let host_is_win = std.os.windows()
+        let sep = if host_is_win { "\\" } else { "/" }
+        let bin_name = if host_is_win { "codex.exe" } else { "codex" }
 
-        let exp_bin = join_path_sep(root, "explicit_codex.exe", sep)
-        let env_bin = join_path_sep(root, "env_codex.exe", sep)
+        let exp_bin = join_path_sep(root, if host_is_win { "explicit_codex.exe" } else { "explicit_codex" }, sep)
+        let env_bin = join_path_sep(root, if host_is_win { "env_codex.exe" } else { "env_codex" }, sep)
         let path_dir = join_path_sep(root, "path_bin", sep)
-        let path_bin = join_path_sep(path_dir, "codex.exe", sep)
+        let path_bin = join_path_sep(path_dir, bin_name, sep)
         let lad = join_path_sep(root, "localappdata", sep)
         let old_ver = join_path_sep(join_path_sep(join_path_sep(join_path_sep(lad, "OpenAI", sep), "Codex", sep), "bin", sep), "0.10.0", sep)
         let new_ver = join_path_sep(join_path_sep(join_path_sep(join_path_sep(lad, "OpenAI", sep), "Codex", sep), "bin", sep), "0.20.0", sep)
@@ -1487,69 +2203,120 @@ test "discover_codex_exe_precedence" {
         write_dummy_file(old_bin, "old")?
         write_dummy_file(new_bin, "new")?
 
+        // Pure version comparison check (runs on all OSes).
+        assert(compare_version_names("0.20.0", "0.10.0") > 0i32)
+        assert(compare_version_names("1.2.3", "1.2.10") < 0i32)
+
         // 1. Explicit missing fails closed.
-        let missing = join_path_sep(root, "missing_codex.exe", sep)
-        let r_missing = try discover_codex_exe_with(.Some(missing), .Some(env_bin.clone()), .Some(path_dir.clone()), .Some(lad.clone()), true)
+        let missing = join_path_sep(root, "missing_codex", sep)
+        let r_missing = try discover_codex_exe_with(.Some(missing), .Some(env_bin.clone()), .Some(path_dir.clone()), .Some(lad.clone()), host_is_win)
         assert(r_missing.is_err())
 
         // 2. Explicit present wins over everything.
-        let r_exp = discover_codex_exe_with(.Some(exp_bin.clone()), .Some(env_bin.clone()), .Some(path_dir.clone()), .Some(lad.clone()), true)?
+        let r_exp = discover_codex_exe_with(.Some(exp_bin.clone()), .Some(env_bin.clone()), .Some(path_dir.clone()), .Some(lad.clone()), host_is_win)?
         assert(r_exp == exp_bin)
 
         // 3. CODEX_CLI_PATH wins over PATH & LOCALAPPDATA.
-        let r_env = discover_codex_exe_with(.None, .Some(env_bin.clone()), .Some(path_dir.clone()), .Some(lad.clone()), true)?
+        let r_env = discover_codex_exe_with(.None, .Some(env_bin.clone()), .Some(path_dir.clone()), .Some(lad.clone()), host_is_win)?
         assert(r_env == env_bin)
 
         // 4. PATH wins over LOCALAPPDATA.
-        let r_path = discover_codex_exe_with(.None, .None, .Some(path_dir.clone()), .Some(lad.clone()), true)?
+        let r_path = discover_codex_exe_with(.None, .None, .Some(path_dir.clone()), .Some(lad.clone()), host_is_win)?
         assert(r_path == path_bin)
 
-        // 5. LOCALAPPDATA picks highest version directory (0.20.0 > 0.10.0).
-        let r_lad = discover_codex_exe_with(.None, .None, .None, .Some(lad), true)?
-        assert(r_lad == new_bin)
+        // 5. LOCALAPPDATA is probed ONLY when is_windows == true.
+        let r_lad_posix = try discover_codex_exe_with(.None, .None, .None, .Some(lad.clone()), false)
+        assert(r_lad_posix.is_err())
+
+        if host_is_win {
+            let r_lad = discover_codex_exe_with(.None, .None, .None, .Some(lad), true)?
+            assert(r_lad == new_bin)
+        }
     }
 }
 
-test "validate_forbidden_builtin_and_config" {
-    provide { std.sys.Host } {
+test "validate_forbidden_policy_regex_and_preread" {
+    provide { std.sys.Host, FakeCodexPanicIfCalled } {
         let td = std.r#test.TempDir.with_prefix("astra-forb-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
         let sep = if root.contains("\\") { "\\" } else { "/" }
         let cfg_path = join_path_sep(join_path_sep(root, ".ops", sep), "fractalpus.json", sep)
+        // Use the exact 5 regex patterns from fractalpus.config.json plus custom patterns.
         write_dummy_file(
             cfg_path,
-            "{\"safety_rails\":{\"forbidden_path_patterns\":[\"secret_vault\",\"^private\\\\.key$\"]}}",
+            "{\"safety_rails\":{\"forbidden_path_patterns\":[\"(?:^|[\\\\\\\\/])\\\\.env(?:\\\\.|$)\",\"(?:^|[\\\\\\\\/\\\\s'\\\"=])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?=$|[\\\\s'\\\";|&(){}])\",\"(?:^|[\\\\\\\\/\\\\s'\\\"=])[^\\\\\\\\/\\\\s'\\\"=]+\\\\.(?:pem|key|p12|pfx)(?=$|[\\\\s'\\\";|&(){}])\",\"(?:^|[\\\\\\\\/\\\\s'\\\"=])\\\\.aws[\\\\\\\\/]credentials(?=$|[\\\\s'\\\";|&(){}])\",\"(?:^|[\\\\\\\\/\\\\s'\\\"=])(?:application_default_credentials|credentials)\\\\.json(?=$|[\\\\s'\\\";|&(){}])\",\"secret_vault\",\"^private\\\\.key$\"]}}",
         )?
 
         let patterns = load_forbidden_patterns(root)
-        assert(patterns.contains(".env"))
         assert(patterns.contains("secret_vault"))
 
-        // Clean prompt & path pass.
-        validate_forbidden("Review AGENTS.md cleanly.", [root.clone()], patterns)?
+        // Clean prompt & paths pass (no false positives on substrings like key_utils or environment).
+        validate_forbidden("Review AGENTS.md and key_utils.blood cleanly.", [root.clone(), "src/key_utils.blood", "docs/environment.md"], patterns)?
 
-        // Built-in pattern in prompt fails.
-        let r1 = try validate_forbidden("cat .aws/credentials", [root.clone()], patterns)
-        assert(r1.is_err())
+        // Policy regexes block every required secret/credential path.
+        let blocked_paths: Vec<str> = [
+            "report.key",
+            "certs/server.pem",
+            ".env.local",
+            ".env",
+            ".aws/credentials",
+            "id_ed25519",
+            "/home/user/.ssh/id_rsa",
+            "credentials.json",
+            "gcp/application_default_credentials.json",
+            "keystore/client.p12",
+            "win/cert.pfx",
+            "C:\\work\\private.key",
+            "C:\\repo\\.ENV",
+            "C:\\repo\\.SSH\\ID_RSA",
+        ]
+        for bp in blocked_paths {
+            let res = try validate_forbidden("clean prompt", [bp.clone()], patterns)
+            assert(res.is_err())
+        }
 
-        // Built-in pattern in path fails.
-        let r2 = try validate_forbidden("clean prompt", ["/home/user/.ssh/id_rsa"], patterns)
-        assert(r2.is_err())
+        // Prompt text matching forbidden patterns is also blocked.
+        let r_prompt1 = try validate_forbidden("cat .aws/credentials", [root.clone()], patterns)
+        assert(r_prompt1.is_err())
+        let r_prompt2 = try validate_forbidden("inspect secret_vault/token", [root.clone()], patterns)
+        assert(r_prompt2.is_err())
+        let r_prompt3 = try validate_forbidden("open report.key please", [root.clone()], patterns)
+        assert(r_prompt3.is_err())
 
-        // Config pattern in prompt fails.
-        let r3 = try validate_forbidden("inspect secret_vault/token", [root.clone()], patterns)
-        assert(r3.is_err())
+        // Pre-read enforcement: forbidden --prompt-file MUST fail with ForbiddenPatternMatched
+        // BEFORE attempting to read the file (even when the file does not exist on disk).
+        let fake_exe = join_path_sep(root, "fake_codex", sep)
+        write_dummy_file(fake_exe, "bin")?
+        let nonexistent_key = join_path_sep(root, "report.key", sep)
+        let r_preread = try run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--codex-exe", fake_exe.clone(),
+            "--prompt-file", nonexistent_key,
+        ])
+        let blocked_before_read = match r_preread {
+            .Err(AstraError.ForbiddenPatternMatched { .. }) => true,
+            _ => false,
+        }
+        assert(blocked_before_read)
 
-        // Escaped config pattern matches normalized path.
-        let r4 = try validate_forbidden("clean", ["C:\\work\\private.key"], patterns)
-        assert(r4.is_err())
-
-        // Case-insensitive Windows path matching (uppercase .ENV and .SSH\ID_RSA).
-        let r5 = try validate_forbidden("clean", ["C:\\repo\\.ENV"], patterns)
-        assert(r5.is_err())
-        let r6 = try validate_forbidden("clean", ["C:\\repo\\.SSH\\ID_RSA"], patterns)
-        assert(r6.is_err())
+        // Forbidden --out path MUST also fail with ForbiddenPatternMatched before spawning.
+        let forbidden_out = join_path_sep(root, "certs/server.pem", sep)
+        let r_out = try run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--codex-exe", fake_exe,
+            "--out", forbidden_out,
+            "--prompt", "Review code",
+        ])
+        let blocked_out = match r_out {
+            .Err(AstraError.ForbiddenPatternMatched { .. }) => true,
+            _ => false,
+        }
+        assert(blocked_out)
     }
 }
 
@@ -1779,16 +2546,129 @@ test "honest_capability_ledger_and_dry_run" {
     }
 }
 
-test "live_runner_flow_ok_and_failure" {
-    provide { std.sys.Host, FakeCodexOk } {
-        let td = std.r#test.TempDir.with_prefix("astra-ok-")?
+test "audit_mode_base_uncommitted_prompt_and_fail_closed_empty" {
+    provide { std.sys.Host, CodexRunner.Live } {
+        let td = std.r#test.TempDir.with_prefix("astra-audit-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let fixture_ok = create_codex_subprocess_fixture(root, "codex_audit_ok", 0i32, "11112222-3333-4444-5555-666677778888")?
+
+        // 1. Audit mode with NO prompt and NO --base/--uncommitted MUST fail closed with InvalidInput.
+        let r_empty = try run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--codex-exe", fixture_ok.clone(),
+        ])
+        let is_invalid_empty = match r_empty {
+            .Err(AstraError.InvalidInput { .. }) => true,
+            _ => false,
+        }
+        assert(is_invalid_empty)
+
+        // 2. Audit mode with whitespace-only --prompt MUST fail closed with InvalidInput.
+        let r_ws = try run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--codex-exe", fixture_ok.clone(),
+            "--prompt", "   \t\n  ",
+        ])
+        let is_invalid_ws = match r_ws {
+            .Err(AstraError.InvalidInput { .. }) => true,
+            _ => false,
+        }
+        assert(is_invalid_ws)
+
+        // 3. Audit mode with --base main generates a real structured diff prompt and sends it via stdin.
+        let out_base = join_path_sep(root, "audit_base.md", sep)
+        let rec_base = run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--codex-exe", fixture_ok.clone(),
+            "--base", "origin/main",
+            "--out", out_base.clone(),
+        ])?
+        assert(rec_base.exit_code == 0i32)
+        let body_base = std.sys.Fs.read_text(out_base)?
+        assert(body_base.contains("origin/main...HEAD"))
+
+        // 4. Audit mode with --uncommitted generates a real structured uncommitted prompt and sends it via stdin.
+        let out_unc = join_path_sep(root, "audit_unc.md", sep)
+        let rec_unc = run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--codex-exe", fixture_ok,
+            "--uncommitted",
+            "--out", out_unc.clone(),
+        ])?
+        assert(rec_unc.exit_code == 0i32)
+        let body_unc = std.sys.Fs.read_text(out_unc)?
+        assert(body_unc.contains("git diff HEAD"))
+    }
+}
+
+test "single_absolute_path_resolution_relative_cwd_and_out" {
+    provide { std.sys.Host, CodexRunner.Live } {
+        let td = std.r#test.TempDir.with_prefix("astra-rel-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let fixture_ok = create_codex_subprocess_fixture(root, "codex_rel_ok", 0i32, "aaaabbbb-cccc-dddd-eeee-ffffffff0000")?
+
+        // Create a relative subdirectory under the current process working directory
+        // using a unique temp name and clean it up via defer.
+        let proc_cwd = std.path.resolve(".")?
+        let flavor = std.path.host_flavor()
+        let nonce = (try bus_comms.envelope.random_hex_32()).ok() ?? "reltest"
+        let rel_base = ".tmp_astra_rel_${nonce}"
+        let rel_sub = ".${sep}${rel_base}${sep}sub"
+        let rel_out = "${rel_base}${sep}out${sep}report.md"
+        let abs_base = std.path.join_in(flavor, proc_cwd, rel_base)
+        let abs_sub = std.path.join_in(flavor, abs_base, "sub")
+        let abs_out_dir = std.path.join_in(flavor, abs_base, "out")
+        let abs_out_file = std.path.join_in(flavor, abs_out_dir, "report.md")
+        std.sys.Fs.make_dir_all(abs_sub)?
+        defer {
+            let _ = remove_file_quiet(abs_out_file)
+            let _ = try std.sys.Fs.remove(abs_out_dir)
+            let _ = try std.sys.Fs.remove(abs_sub)
+            let _ = try std.sys.Fs.remove(abs_base)
+        }
+
+        let rec = run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", rel_sub,
+            "--codex-exe", fixture_ok,
+            "--out", rel_out,
+            "--prompt", "Verify relative cwd and out",
+        ])?
+        assert(rec.exit_code == 0i32)
+        assert(rec.output_bytes > 0u64)
+        assert(std.path.is_abs_in(flavor, rec.cwd))
+        assert(rec.output_path == .Some(abs_out_file.clone()))
+        // Verify child received the exact canonical absolute cwd and absolute staged -o path
+        // (zero double-joining) and parent promoted it to abs_out_file.
+        let promoted_text = std.sys.Fs.read_text(abs_out_file)?
+        assert(promoted_text.contains("# Real Subprocess Astra Report"))
+        assert(promoted_text.contains("ARG_C=${rec.cwd}"))
+        assert(promoted_text.contains("STDIN=Verify relative cwd and out"))
+    }
+}
+
+test "live_subprocess_ok_and_failure" {
+    provide { std.sys.Host, CodexRunner.Live } {
+        let td = std.r#test.TempDir.with_prefix("astra-live-ok-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
         let sep = if root.contains("\\") { "\\" } else { "/" }
         let ops_dir = join_path_sep(root, ".ops", sep)
         std.sys.Fs.make_dir_all(ops_dir)?
-        let fake_exe = join_path_sep(root, "fake_codex.exe", sep)
-        write_dummy_file(fake_exe, "bin")?
+        let fixture_ok = create_codex_subprocess_fixture(root, "codex_live_ok", 0i32, "0195f1aa-2233-4455-8899-aabbccddeeff")?
         let out_file = join_path_sep(root, "report.md", sep)
 
         let ok_receipt = run_astra_with_runner([
@@ -1796,15 +2676,18 @@ test "live_runner_flow_ok_and_failure" {
             "--mode", "audit",
             "--cwd", root.clone(),
             "--ops-dir", ops_dir.clone(),
-            "--codex-exe", fake_exe.clone(),
+            "--codex-exe", fixture_ok,
             "--output", out_file.clone(),
-            "--prompt", "Review code",
+            "--prompt", "Review real subprocess flow",
         ])?
         assert(!ok_receipt.dry_run)
         assert(ok_receipt.exit_code == 0i32)
         assert(ok_receipt.output_bytes > 0u64)
         assert(ok_receipt.session_id == .Some("0195f1aa-2233-4455-8899-aabbccddeeff"))
-        assert(std.sys.Fs.read_text(out_file)?.contains("VERDICT: PASS"))
+        let report_body = std.sys.Fs.read_text(out_file)?
+        assert(report_body.contains("# Real Subprocess Astra Report"))
+        assert(report_body.contains("STDIN=Review real subprocess flow"))
+        assert(report_body.contains("ARG_C=${ok_receipt.cwd}"))
 
         let ledger_path = join_path_sep(ops_dir, "capability_ledger.jsonl", sep)
         let ledger_text = std.sys.Fs.read_text(ledger_path)?
@@ -1812,15 +2695,14 @@ test "live_runner_flow_ok_and_failure" {
         assert(ledger_text.contains("\"effective\":true"))
     }
 
-    provide { std.sys.Host, FakeCodexFail } {
-        let td = std.r#test.TempDir.with_prefix("astra-fail-")?
+    provide { std.sys.Host, CodexRunner.Live } {
+        let td = std.r#test.TempDir.with_prefix("astra-live-fail-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
         let sep = if root.contains("\\") { "\\" } else { "/" }
         let ops_dir = join_path_sep(root, ".ops", sep)
         std.sys.Fs.make_dir_all(ops_dir)?
-        let fake_exe = join_path_sep(root, "fake_codex.exe", sep)
-        write_dummy_file(fake_exe, "bin")?
+        let fixture_fail = create_codex_subprocess_fixture(root, "codex_live_fail", 2i32, "deadbeef-0000-1111-2222-333344445555")?
         let out_file = join_path_sep(root, "report.md", sep)
         write_dummy_file(out_file, "PRESERVED")?
 
@@ -1829,13 +2711,14 @@ test "live_runner_flow_ok_and_failure" {
             "--mode", "audit",
             "--cwd", root.clone(),
             "--ops-dir", ops_dir.clone(),
-            "--codex-exe", fake_exe.clone(),
+            "--codex-exe", fixture_fail,
             "--output", out_file.clone(),
-            "--prompt", "Review code",
+            "--prompt", "Review failing subprocess flow",
         ])?
         assert(fail_receipt.exit_code == 2i32)
         assert(fail_receipt.output_bytes == 0u64)
         assert(fail_receipt.session_id == .Some("deadbeef-0000-1111-2222-333344445555"))
+        // Non-zero exit MUST NOT promote staged partial output; existing target preserved.
         assert(std.sys.Fs.read_text(out_file)? == "PRESERVED")
 
         let ledger_path = join_path_sep(ops_dir, "capability_ledger.jsonl", sep)

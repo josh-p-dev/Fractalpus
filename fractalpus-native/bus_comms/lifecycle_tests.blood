@@ -134,6 +134,48 @@ priv fn serve_sequence(
     captured
 }
 
+priv fn serve_keep_alive_once(
+    listener: std.os.Fd,
+    reply: str,
+) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let req = read_full_http_request(conn)?
+    let bs = std.bytes.of_str(reply)
+    std.sys.Net.send(conn, bs.view_of())?
+    // Keep socket open until the client closes after framing completion.
+    // If the client waits for EOF, this will block instead of returning.
+    let drain = std.bytes.Bytes.with_capacity(64u64)
+    let _ = try std.sys.Net.recv_upto(conn, mut drain, 64u64)
+    req
+}
+
+priv fn serve_one_with_concurrent_429(
+    listener: std.os.Fd,
+    ops_dir: str,
+    reply: str,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let req = read_full_http_request(conn)?
+    let bp_res = try bus_comms.connect_rpc.record_backpressure(ops_dir, 429u16, .Some(45u64))
+    assert bp_res.is_ok()
+    let bs = std.bytes.of_str(reply)
+    std.sys.Net.send(conn, bs.view_of())?
+    req
+}
+
+priv fn now_epoch_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn run_git_fixture(cwd: str, git_args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.args = git_args.clone()
+    cmd.cwd = cwd.clone()
+    let _ = std.sys.Process.run(cmd)?
+}
+
 priv layer MockRpcEnv(addr: str, csrf: str): std.sys.Env {
     fn var(name: str) -> Option<str> {
         if name == "ANTIGRAVITY_LS_ADDRESS" {
@@ -244,7 +286,7 @@ test "tcp connect_rpc CreateConversation success roundtrip verifies path, header
         assert captured[0u64].starts_with("POST /product.v1.ConversationService/CreateConversation HTTP/1.1\r\n")
         assert captured[0u64].contains("Connect-Protocol-Version: 1\r\n")
         assert captured[0u64].contains("x-antigravity-csrf-token: csrf-live-roundtrip-tok\r\n")
-        assert captured[1u64].starts_with("POST /product.v1.ConversationService/UpdateConversationAnnotations HTTP/1.1\r\n")
+        assert captured[1u64].starts_with("POST /product.v1.ConversationService/UpdateConversation HTTP/1.1\r\n")
         assert captured[1u64].contains("\"conversationId\":\"cid-tcp-101\"")
         assert captured[1u64].contains("\"pinned\":false")
         assert captured[1u64].contains("\"archived\":false")
@@ -347,7 +389,7 @@ test "tcp connect_rpc 404 never trips circuit breaker while 429 Retry-After writ
 
         // Subsequent call MUST fail fast with CircuitOpen without connecting to listener.
         let r_open = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
-            try bus_comms.connect_rpc.call_cs(cfg, "GetAllCascadeTrajectories", "{}")
+            try bus_comms.connect_rpc.call_cs(cfg, "ListConversations", "{}")
         }
         let is_circuit_open = match r_open {
             .Err(bus_comms.connect_rpc.ConnectRpcError.CircuitOpen { cooldown_remaining_s, .. }) => cooldown_remaining_s > 0u64,
@@ -415,7 +457,7 @@ test "tcp connect_rpc post-create banned model auto-archives immediately" {
         assert captured.len() == banned_models.len() * 2u64
         for idx in 0u64..banned_models.len() {
             let ann_req = captured[idx * 2u64 + 1u64]
-            assert ann_req.starts_with("POST /product.v1.ConversationService/UpdateConversationAnnotations HTTP/1.1\r\n")
+            assert ann_req.starts_with("POST /product.v1.ConversationService/UpdateConversation HTTP/1.1\r\n")
             assert ann_req.contains("\"pinned\":false")
             assert ann_req.contains("\"archived\":true")
         }
@@ -695,7 +737,7 @@ test "lifecycle retire --archive --no-recursive archives target only and spares 
 
         assert rc == 0u8
         assert captured.len() == 1u64
-        assert captured[0u64].starts_with("POST /product.v1.ConversationService/UpdateConversationAnnotations HTTP/1.1\r\n")
+        assert captured[0u64].starts_with("POST /product.v1.ConversationService/UpdateConversation HTTP/1.1\r\n")
         assert captured[0u64].contains("\"conversationId\":\"cid-parent-1\"")
         assert captured[0u64].contains("\"pinned\":false")
         assert captured[0u64].contains("\"archived\":true")
@@ -707,19 +749,27 @@ test "lifecycle retire --archive --no-recursive archives target only and spares 
     }
 }
 
-test "lifecycle tidy enforces L0-only pinning and archives terminal conversations" {
+test "lifecycle tidy enforces L0-only pinning, preserves human/running chats, and uses ListConversations + UpdateConversation" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-tidy-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
-        std.sys.Fs.make_dir_all(ops_dir)?
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+
+        // Seed bus-owned shift cards for cid-l0, cid-l1, cid-done, and cid-running-bus.
+        // Leave cid-human-chat with NO shift card and NO bus tag to verify foreign human chats are spared!
+        write_text_file(std.path.join(shifts_dir, "cid-l0.json"), "{\"conversation_id\":\"cid-l0\",\"level\":\"L0\",\"status\":\"active\"}")?
+        write_text_file(std.path.join(shifts_dir, "cid-l1.json"), "{\"conversation_id\":\"cid-l1\",\"level\":\"L1\",\"status\":\"active\"}")?
+        write_text_file(std.path.join(shifts_dir, "cid-done.json"), "{\"conversation_id\":\"cid-done\",\"level\":\"L2\",\"status\":\"done\"}")?
+        write_text_file(std.path.join(shifts_dir, "cid-running-bus.json"), "{\"conversation_id\":\"cid-running-bus\",\"level\":\"L2\",\"status\":\"running\"}")?
 
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         let addr = "127.0.0.1:$port"
 
-        let trajs_json = "{\"conversations\":[{\"conversationId\":\"cid-l0\",\"title\":\"L0\",\"level\":\"L0\",\"runState\":\"ACTIVE\",\"pinned\":true,\"archived\":false},{\"conversationId\":\"cid-l1\",\"title\":\"L1\",\"level\":\"L1\",\"runState\":\"ACTIVE\",\"pinned\":true,\"archived\":false},{\"conversationId\":\"cid-done\",\"title\":\"Done\",\"level\":\"L2\",\"runState\":\"DONE\",\"pinned\":true,\"archived\":false}]}"
+        let trajs_json = "{\"conversations\":[{\"conversationId\":\"cid-l0\",\"title\":\"L0\",\"level\":\"L0\",\"runState\":\"IDLE\",\"pinned\":true,\"archived\":false,\"tags\":[\"fractalpus-bus\"]},{\"conversationId\":\"cid-l1\",\"title\":\"L1\",\"level\":\"L1\",\"runState\":\"IDLE\",\"pinned\":true,\"archived\":false,\"tags\":[\"fractalpus-bus\"]},{\"conversationId\":\"cid-done\",\"title\":\"Done\",\"level\":\"L2\",\"runState\":\"DONE\",\"pinned\":true,\"archived\":false,\"tags\":[\"fractalpus-bus\"]},{\"conversationId\":\"cid-running-bus\",\"title\":\"Running\",\"level\":\"L2\",\"runState\":\"RUNNING\",\"pinned\":false,\"archived\":false,\"tags\":[\"fractalpus-bus\"]},{\"conversationId\":\"cid-human-chat\",\"title\":\"Personal Human Chat\",\"level\":\"\",\"runState\":\"DONE\",\"pinned\":true,\"archived\":false,\"tags\":[]}]}"
         let replies: Vec<str> = [
             http_json_reply("200 OK", trajs_json),
             http_json_reply("200 OK", "{\"ok\":true}"),
@@ -736,16 +786,22 @@ test "lifecycle tidy enforces L0-only pinning and archives terminal conversation
                 bus_comms.lifecycle.cmd_bus_lifecycle([
                     "tidy",
                     "--ops-dir", ops_dir.clone(),
+                    "--shifts-dir", shifts_dir.clone(),
                 ])
             }
             captured = std.tasks.Task.join(move srv)?
         }
 
         assert rc == 0u8
-        // 1 GetAllCascadeTrajectories + 2 UpdateConversationAnnotations (L0 stays pinned untouched!)
+        // 1 ListConversations + 2 UpdateConversation (L0, human chat, and running bus chat untouched!)
         assert captured.len() == 3u64
+        assert captured[0u64].starts_with("POST /product.v1.ConversationService/ListConversations HTTP/1.1\r\n")
+        assert captured[1u64].starts_with("POST /product.v1.ConversationService/UpdateConversation HTTP/1.1\r\n")
+        assert captured[2u64].starts_with("POST /product.v1.ConversationService/UpdateConversation HTTP/1.1\r\n")
         let joined_updates = "${captured[1u64]}\n${captured[2u64]}"
         assert !joined_updates.contains("\"cid-l0\"")
+        assert !joined_updates.contains("\"cid-human-chat\"")
+        assert !joined_updates.contains("\"cid-running-bus\"")
         assert joined_updates.contains("\"cid-l1\"")
         assert joined_updates.contains("\"cid-done\"")
         assert joined_updates.contains("\"pinned\":false")
@@ -825,7 +881,7 @@ test "lifecycle send delivers live on 200 and spools to bus_inbox on 404" {
     }
 }
 
-test "lifecycle validate checks DONE.json honesty and close-wave emits receipt" {
+test "lifecycle validate checks DONE.json honesty including running rejection and close-wave propagates git error" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("lc-val-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
@@ -834,39 +890,52 @@ test "lifecycle validate checks DONE.json honesty and close-wave emits receipt" 
         let shifts_dir = std.path.join(ops_dir, "shifts")
         std.sys.Fs.make_dir_all(shifts_dir)?
 
+        let deliv_path = std.path.join(root, "deliverable.md")
+        write_text_file(deliv_path, "# Deliverable\nAll tests verified.\n")?
+        let deliv_json = deliv_path.replace("\\", "/")
+
         let valid_file = std.path.join(root, "DONE_ok.json")
         let false_file = std.path.join(root, "DONE_false.json")
         let placeholder_file = std.path.join(root, "DONE_placeholder.json")
         let missing_flag_file = std.path.join(root, "DONE_missing.json")
+        let running_file = std.path.join(root, "DONE_running.json")
 
-        write_text_file(valid_file, "{\"status\":\"DONE\",\"summary\":\"All tests green\",\"gh_issue_updated\":true}")?
-        write_text_file(false_file, "{\"status\":\"DONE\",\"summary\":\"Finished\",\"gh_issue_updated\":false}")?
+        write_text_file(
+            valid_file,
+            "{\"slot\":\"lane-ok\",\"role\":\"blood_worker\",\"level\":\"L2\",\"model\":\"gemini-helium-medium\",\"conversation_id\":\"cid-done-ok\",\"status\":\"done\",\"summary\":\"All tests green\",\"deliverable_path\":\"$deliv_json\",\"completed_utc\":\"2026-12-26T20:00:00Z\",\"gh_issue_updated\":true}",
+        )?
+        write_text_file(
+            false_file,
+            "{\"slot\":\"lane-f\",\"role\":\"blood_worker\",\"level\":\"L2\",\"model\":\"gemini-helium-medium\",\"conversation_id\":\"cid-done-f\",\"status\":\"done\",\"summary\":\"Finished\",\"deliverable_path\":\"$deliv_json\",\"completed_utc\":\"2026-12-26T20:00:00Z\",\"gh_issue_updated\":false}",
+        )?
         write_text_file(placeholder_file, "{\"status\":\"TODO\",\"summary\":\"tbd\",\"gh_issue_updated\":true}")?
-        write_text_file(missing_flag_file, "{\"status\":\"DONE\",\"summary\":\"Finished\"}")?
+        write_text_file(missing_flag_file, "{\"status\":\"done\",\"summary\":\"Finished\"}")?
+        write_text_file(running_file, "{\"status\":\"running\",\"gh_issue_updated\":true}")?
 
         assert bus_comms.lifecycle.cmd_bus_lifecycle(["validate", "--kind", "done", "--file", valid_file]) == 0u8
         assert bus_comms.lifecycle.cmd_bus_lifecycle(["validate", "--kind", "done", "--file", false_file]) != 0u8
         assert bus_comms.lifecycle.cmd_bus_lifecycle(["validate", "--kind", "done", "--file", placeholder_file]) != 0u8
         assert bus_comms.lifecycle.cmd_bus_lifecycle(["validate", "--kind", "done", "--file", missing_flag_file]) != 0u8
+        assert bus_comms.lifecycle.cmd_bus_lifecycle(["validate", "--kind", "done", "--file", running_file]) != 0u8
 
+        // Direct API check for strict running rejection
+        let running_val = bus_comms.lifecycle.validate_done_json("{\"status\":\"running\",\"gh_issue_updated\":true}", "done")?
+        let running_json = bus_comms.envelope.to_canonical_json(running_val)
+        assert running_json.contains("\"ok\":false")
+
+        // close-wave on a non-git directory MUST propagate Git failure (nonzero exit!)
         write_text_file(
             std.path.join(shifts_dir, "cid-w1.json"),
             "{\"conversation_id\":\"cid-w1\",\"status\":\"retired\",\"level\":\"L2\"}",
         )?
-        let rc_close = bus_comms.lifecycle.cmd_bus_lifecycle([
+        let rc_close_nongit = bus_comms.lifecycle.cmd_bus_lifecycle([
             "close-wave",
-            "--wave", "wave-test-1",
+            "--wave", "wave-nongit-fail",
             "--ops-dir", ops_dir.clone(),
             "--shifts-dir", shifts_dir.clone(),
             "--repo-root", root.clone(),
         ])
-        assert rc_close == 0u8
-
-        let receipt_path = std.path.join(std.path.join(ops_dir, "waves"), "wave-test-1.closeout.json")
-        assert path_exists_quiet(receipt_path)
-        let receipt_raw = std.sys.Fs.read_text(receipt_path)?
-        assert receipt_raw.contains("\"wave\": \"wave-test-1\"") || receipt_raw.contains("\"wave\":\"wave-test-1\"")
-        assert receipt_raw.contains("\"retired_count\": 1") || receipt_raw.contains("\"retired_count\":1")
+        assert rc_close_nongit != 0u8
     }
 }
 
@@ -888,9 +957,9 @@ test "jev build_curl_argv leaks zero secrets, stdin config carries Bearer, recei
         assert argv.contains("-")
 
         let stdin_cfg = bus_comms.jev.build_curl_stdin_config(
-            "https://api.typesafe.ai/v1/ask",
+            "https://api.typesafe.ai/v1/systemone",
             secret,
-            "{\"model\":\"jev-1.16.0\",\"prompt\":\"check\"}",
+            "{\"model\":\"jev-1.16.0\",\"state\":\"triage\",\"questions\":[\"check\"]}",
         )
         assert stdin_cfg.contains("Authorization: Bearer jev_test_secret_token_alpha_99")
 
@@ -906,7 +975,7 @@ test "jev build_curl_argv leaks zero secrets, stdin config carries Bearer, recei
             hosted: true,
             requested_model: bus_comms.jev.DEFAULT_MODEL,
             answered_model: bus_comms.jev.DEFAULT_MODEL,
-            endpoint_url: "https://api.typesafe.ai/v1/ask",
+            endpoint_url: "https://api.typesafe.ai/v1/systemone",
             status: "ok",
             latency_ms: 15u64,
             attempts: 1u64,
@@ -923,7 +992,8 @@ test "jev build_curl_argv leaks zero secrets, stdin config carries Bearer, recei
         assert ledger.contains("\"cost_usd_est\":")
 
         assert bus_comms.jev.cmd_jev(["jev", "status", "--json"]) == 0u8
-        assert bus_comms.jev.cmd_jev(["jev", "ask", "--prompt", "dry run triage", "--dry-run", "--json"]) == 0u8
+        // Defaults to dry-run without explicit --live opt-in
+        assert bus_comms.jev.cmd_jev(["jev", "ask", "--prompt", "default dry run triage", "--json"]) == 0u8
     }
 }
 
@@ -1048,36 +1118,566 @@ test "astra forbidden preflight blocks before spawn, receipt JSON, honest capabi
 }
 
 // ============================================================================
-// 5. CLI Dispatch Tests (`bus_comms.run_cli_full`)
+// 5. Pass-1 Astra Blind-Spot Behavioral Verification (Zero TDD_THEATER)
 // ============================================================================
 
-test "run_cli_full dispatches health, version, jev, astra, validate, and rejects unknown commands" {
+test "disposable git worktree lifecycle: retire --dry-run, real retire, stale-card reuse guard, and close-wave git error propagation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lc-git-wt-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let repo_dir = std.path.join(root, "repo")
+        let non_git_dir = std.path.join(root, "not-a-repo")
+        let ops_dir = std.path.join(repo_dir, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+        std.sys.Fs.make_dir_all(non_git_dir)?
+
+        // Create a real disposable Git repository with an initial commit
+        run_git_fixture(repo_dir, ["init"])?
+        run_git_fixture(repo_dir, ["config", "user.email", "test@fractalpus.local"])?
+        run_git_fixture(repo_dir, ["config", "user.name", "Fractalpus Test"])?
+        write_text_file(std.path.join(repo_dir, "README.md"), "# Disposable Repo\n")?
+        run_git_fixture(repo_dir, ["add", "README.md"])?
+        run_git_fixture(repo_dir, ["commit", "-m", "initial commit"])?
+
+        // Create a real linked Git worktree
+        let wt_dir = std.path.join(root, "wt-slot-1")
+        run_git_fixture(repo_dir, ["worktree", "add", "--detach", "--", wt_dir.clone()])?
+        assert path_exists_quiet(wt_dir)
+
+        let wt_json = wt_dir.replace("\\", "/")
+        let card1 = std.path.join(shifts_dir, "cid-wt-1.json")
+        write_text_file(
+            card1,
+            "{\"conversation_id\":\"cid-wt-1\",\"title\":\"WT Lane 1\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false,\"worktree_path\":\"$wt_json\"}",
+        )?
+
+        // 1. retire --dry-run --cid cid-wt-1 MUST NOT mutate card or remove worktree
+        let rc_dry = bus_comms.lifecycle.cmd_bus_lifecycle([
+            "retire",
+            "--dry-run",
+            "--cid", "cid-wt-1",
+            "--ops-dir", ops_dir.clone(),
+            "--shifts-dir", shifts_dir.clone(),
+            "--repo-root", repo_dir.clone(),
+        ])
+        assert rc_dry == 0u8
+        assert path_exists_quiet(wt_dir)
+        let card1_after_dry = std.sys.Fs.read_text(card1)?
+        assert card1_after_dry.contains("\"active\"")
+        assert !card1_after_dry.contains("\"retired\"")
+
+        // 2. Real retire --cid cid-wt-1 removes worktree cleanly & marks card retired
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = "127.0.0.1:$port"
+
+        let replies1: Vec<str> = [http_json_reply("200 OK", "{\"ok\":true}")]
+        let rc_real: u8 = 255u8
+        scope {
+            let srv = fork {
+                serve_sequence(listener, replies1)?
+            }
+            rc_real = provide { MockRpcEnv(addr, "csrf-wt-retire") } {
+                bus_comms.lifecycle.cmd_bus_lifecycle([
+                    "retire",
+                    "--cid", "cid-wt-1",
+                    "--archive",
+                    "--no-recursive",
+                    "--ops-dir", ops_dir.clone(),
+                    "--shifts-dir", shifts_dir.clone(),
+                    "--repo-root", repo_dir.clone(),
+                ])
+            }
+            let _ = std.tasks.Task.join(move srv)?
+        }
+        assert rc_real == 0u8
+        assert !path_exists_quiet(wt_dir)
+        let card1_after_real = std.sys.Fs.read_text(card1)?
+        assert card1_after_real.contains("retired")
+
+        // 3. Reused worktree guard: stale card pointing at cid-wt-2's reused worktree MUST NOT remove it
+        run_git_fixture(repo_dir, ["worktree", "add", "--detach", "--", wt_dir.clone()])?
+        assert path_exists_quiet(wt_dir)
+        let card2 = std.path.join(shifts_dir, "cid-wt-2.json")
+        write_text_file(
+            card2,
+            "{\"conversation_id\":\"cid-wt-2\",\"title\":\"WT Lane 2 Active\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false,\"worktree_path\":\"$wt_json\"}",
+        )?
+        let card_stale = std.path.join(shifts_dir, "cid-wt-stale.json")
+        write_text_file(
+            card_stale,
+            "{\"conversation_id\":\"cid-wt-stale\",\"title\":\"Stale Card\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false,\"worktree_path\":\"$wt_json\"}",
+        )?
+
+        let replies2: Vec<str> = [http_json_reply("200 OK", "{\"ok\":true}")]
+        let rc_stale: u8 = 255u8
+        scope {
+            let srv = fork {
+                serve_sequence(listener, replies2)?
+            }
+            rc_stale = provide { MockRpcEnv(addr, "csrf-wt-stale") } {
+                bus_comms.lifecycle.cmd_bus_lifecycle([
+                    "retire",
+                    "--cid", "cid-wt-stale",
+                    "--archive",
+                    "--no-recursive",
+                    "--ops-dir", ops_dir.clone(),
+                    "--shifts-dir", shifts_dir.clone(),
+                    "--repo-root", repo_dir.clone(),
+                ])
+            }
+            let _ = std.tasks.Task.join(move srv)?
+        }
+        assert rc_stale == 0u8
+        assert path_exists_quiet(wt_dir)
+
+        // Clean up the reused worktree before TempDir close
+        run_git_fixture(repo_dir, ["worktree", "remove", "--force", "--", wt_dir.clone()])?
+
+        // 4. close-wave on non-git directory propagates Git failure (nonzero exit)
+        let rc_close_err = bus_comms.lifecycle.cmd_bus_lifecycle([
+            "close-wave",
+            "--wave", "wave-err-test",
+            "--ops-dir", ops_dir.clone(),
+            "--shifts-dir", shifts_dir.clone(),
+            "--repo-root", non_git_dir.clone(),
+        ])
+        assert rc_close_err != 0u8
+    }
+}
+
+test "tcp connect_rpc 103->429 interim skip, keep-alive Content-Length & chunked termination, and gzip+chunked rejection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lc-http-framing-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let ops_dir = std.path.join(td.path(), ".ops")
+        std.sys.Fs.make_dir_all(ops_dir)?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = "127.0.0.1:$port"
+
+        // 1. 103 Early Hints followed by 429 Too Many Requests preserves 429 status & cooldown
+        let cfg_bp = make_rpc_cfg(addr, "csrf-103-tok", ops_dir)
+        let interim_then_429 = "HTTP/1.1 103 Early Hints\r\nLink: </preload>; rel=preload\r\n\r\n${http_429_reply(25u64, "{\"error\":\"rate limited after 103\"}")}"
+        let r103_ok = false
+        scope {
+            let srv = fork {
+                serve_sequence(listener, [interim_then_429.clone()])?
+            }
+            let res = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+                try bus_comms.connect_rpc.call_cs(cfg_bp, "CreateConversation", "{}")
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            r103_ok = match res {
+                .Err(bus_comms.connect_rpc.ConnectRpcError.HttpError { status, retry_after_s, .. }) => {
+                    status == 429u16 && retry_after_s == .Some(25u64)
+                },
+                _ => false,
+            }
+        }
+        assert r103_ok
+        assert bus_comms.connect_rpc.check_backpressure_secs(ops_dir) > 0u64
+
+        // 2. Keep-alive Content-Length terminates without waiting for EOF
+        let cfg_plain = make_rpc_cfg(addr, "csrf-ka-tok", "")
+        let ka_cl_reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}"
+        let cl_body = ""
+        scope {
+            let srv = fork {
+                serve_keep_alive_once(listener, ka_cl_reply)?
+            }
+            let res = try {
+                provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+                    bus_comms.connect_rpc.ConnectRpcTransport.post_rpc(cfg_plain, "ListConversations", "{}")?
+                }
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            let ok_res = res?
+            cl_body = ok_res.body
+        }
+        assert cl_body == "{\"ok\":true}"
+
+        // 3. Keep-alive Transfer-Encoding: chunked terminates on 0\r\n\r\n without waiting for EOF
+        let ka_chunked_reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n"
+        let ch_body = ""
+        let ch_flag = false
+        scope {
+            let srv = fork {
+                serve_keep_alive_once(listener, ka_chunked_reply)?
+            }
+            let res = try {
+                provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+                    bus_comms.connect_rpc.ConnectRpcTransport.post_rpc(cfg_plain, "ListConversations", "{}")?
+                }
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            let ok_res = res?
+            ch_body = ok_res.body
+            ch_flag = ok_res.chunked
+        }
+        assert ch_flag
+        assert ch_body == "{\"ok\":true}"
+
+        // 4. Transfer-Encoding: gzip, chunked MUST be rejected with MalformedResponse
+        let gzip_chunked_reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n4\r\ntest\r\n0\r\n\r\n"
+        let rejected_gzip = false
+        scope {
+            let srv = fork {
+                serve_sequence(listener, [gzip_chunked_reply.clone()])?
+            }
+            let res = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+                try bus_comms.connect_rpc.ConnectRpcTransport.post_rpc(cfg_plain, "ListConversations", "{}")
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            rejected_gzip = match res {
+                .Err(bus_comms.connect_rpc.ConnectRpcError.MalformedResponse { .. }) => true,
+                _ => false,
+            }
+        }
+        assert rejected_gzip
+    }
+}
+
+test "tcp connect_rpc AnnotationFailed preserves cid and non-allowlisted model rejected before and after creation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lc-ann-allow-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let ops_dir = std.path.join(td.path(), ".ops")
+        std.sys.Fs.make_dir_all(ops_dir)?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = "127.0.0.1:$port"
+        let cfg = make_rpc_cfg(addr, "csrf-ann-tok", ops_dir)
+
+        // 1. Arbitrary non-allowlisted model rejected BEFORE creation (no TCP traffic)
+        let pre_res = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+            try bus_comms.connect_rpc.create_conversation_verified(
+                cfg,
+                bus_comms.connect_rpc.CreateConvRequest {
+                    project_id: "proj-allow",
+                    title: "Mystery Model Pre",
+                    model: "mystery-model-9000",
+                    tags: ["test"],
+                    prompt_text: "hello",
+                    allow_l0: false,
+                    pinned: false,
+                },
+            )
+        }
+        assert pre_res.is_err()
+
+        // 2. Arbitrary non-allowlisted model returned AFTER creation auto-archives via UpdateConversation
+        let replies_post: Vec<str> = [
+            http_json_reply("200 OK", "{\"conversation\":{\"id\":\"cid-myst-1\",\"model\":\"mystery-model-9000\"}}"),
+            http_json_reply("200 OK", "{\"ok\":true}"),
+        ]
+        let post_archived = false
+        scope {
+            let srv = fork {
+                serve_sequence(listener, replies_post)?
+            }
+            let res = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+                try bus_comms.connect_rpc.create_conversation_verified(
+                    cfg,
+                    bus_comms.connect_rpc.CreateConvRequest {
+                        project_id: "proj-allow",
+                        title: "Mystery Model Post",
+                        model: "gemini-helium-medium",
+                        tags: ["test"],
+                        prompt_text: "hello",
+                        allow_l0: false,
+                        pinned: false,
+                    },
+                )
+            }
+            let captured = std.tasks.Task.join(move srv)?
+            assert captured.len() == 2u64
+            assert captured[1u64].starts_with("POST /product.v1.ConversationService/UpdateConversation HTTP/1.1\r\n")
+            post_archived = is_banned_err_archived(res, "mystery-model-9000")
+        }
+        assert post_archived
+
+        // 3. CreateConversation succeeds (cid-preserved-1) + UpdateConversation HTTP 500 -> AnnotationFailed preserving cid
+        let replies_ann: Vec<str> = [
+            http_json_reply("200 OK", "{\"conversation\":{\"id\":\"cid-preserved-1\",\"model\":\"gemini-helium-medium\"}}"),
+            http_json_reply("500 Internal Server Error", "{\"error\":\"update failed\"}"),
+        ]
+        let preserved_ok = false
+        scope {
+            let srv = fork {
+                serve_sequence(listener, replies_ann)?
+            }
+            let res = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+                try bus_comms.connect_rpc.create_conversation_verified(
+                    cfg,
+                    bus_comms.connect_rpc.CreateConvRequest {
+                        project_id: "proj-ann",
+                        title: "Preserve CID",
+                        model: "gemini-helium-medium",
+                        tags: ["test"],
+                        prompt_text: "hello",
+                        allow_l0: false,
+                        pinned: false,
+                    },
+                )
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            preserved_ok = match res {
+                .Err(bus_comms.connect_rpc.ConnectRpcError.AnnotationFailed { conversation_id, .. }) => {
+                    conversation_id == "cid-preserved-1"
+                },
+                _ => false,
+            }
+        }
+        assert preserved_ok
+    }
+}
+
+test "connect_rpc fractional float cooldown epoch, concurrent 429 preserved on late 200, and malformed 200 preserves backpressure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lc-bp-conc-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let ops_dir = std.path.join(td.path(), ".ops")
+        std.sys.Fs.make_dir_all(ops_dir)?
+
+        // 1. Fractional float cooldown_until_epoch (now + 12.25) rounds up (>= 12s)
+        let now_s = now_epoch_s()
+        let target_whole = now_s + 12
+        let bp_path = std.path.join(ops_dir, "cs_backpressure.json")
+        write_text_file(
+            bp_path,
+            "{\"status_code\":429,\"retry_after_s\":13,\"cooldown_until_epoch\":${target_whole}.25,\"consecutive_failures\":1,\"circuit_state\":\"open\"}\n",
+        )?
+        let rem = bus_comms.connect_rpc.check_backpressure_secs(ops_dir)
+        assert rem >= 12u64
+
+        // Clear cooldown for next sub-test
+        let ops_conc = std.path.join(td.path(), ".ops_conc")
+        std.sys.Fs.make_dir_all(ops_conc)?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = "127.0.0.1:$port"
+
+        // 2. Concurrent 429 written while 200 is in-flight MUST NOT be erased by the late 200
+        let cfg_conc = make_rpc_cfg(addr, "csrf-conc-tok", ops_conc)
+        let late_200_ok = false
+        scope {
+            let srv = fork {
+                serve_one_with_concurrent_429(listener, ops_conc, http_json_reply("200 OK", "{\"ok\":true}"))?
+            }
+            let res = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+                try bus_comms.connect_rpc.call_cs(cfg_conc, "ListConversations", "{}")
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            late_200_ok = res.is_ok()
+        }
+        assert late_200_ok
+        assert bus_comms.connect_rpc.check_backpressure_secs(ops_conc) > 0u64
+
+        // 3. Malformed JSON on 200 MUST NOT reset existing dirty backpressure state
+        let ops_mal = std.path.join(td.path(), ".ops_mal")
+        std.sys.Fs.make_dir_all(ops_mal)?
+        let bp_mal_path = std.path.join(ops_mal, "cs_backpressure.json")
+        write_text_file(
+            bp_mal_path,
+            "{\"status_code\":429,\"retry_after_s\":15,\"cooldown_until_epoch\":0,\"consecutive_failures\":3,\"circuit_state\":\"open\"}\n",
+        )?
+        let cfg_mal = make_rpc_cfg(addr, "csrf-mal-tok", ops_mal)
+        let got_malformed = false
+        scope {
+            let srv = fork {
+                serve_sequence(listener, [http_json_reply("200 OK", "{not-valid-json")])?
+            }
+            let res = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
+                try bus_comms.connect_rpc.call_cs(cfg_mal, "ListConversations", "{}")
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            got_malformed = match res {
+                .Err(bus_comms.connect_rpc.ConnectRpcError.MalformedResponse { .. }) => true,
+                _ => false,
+            }
+        }
+        assert got_malformed
+        let bp_mal_after = std.sys.Fs.read_text(bp_mal_path)?
+        assert bp_mal_after.contains("\"consecutive_failures\":3")
+    }
+}
+
+test "lifecycle shared registry merge, canonical conversations manifest, glob intersection, and sniper 0-target rejection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lc-reg-glob-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let ops_dir = std.path.join(root, ".ops")
+        std.sys.Fs.make_dir_all(ops_dir)?
+
+        // 1. True glob intersection: src/a*.py vs src/*b.py overlap on src/ab.py
+        assert bus_comms.lifecycle.globs_overlap("src/a*.py", "src/*b.py")
+
+        // 2. Canonical `conversations` manifest with root defaults
+        let canonical_manifest = "{\"level\":\"L3\",\"parent_cid\":\"cid-root-parent\",\"epic\":\"2522\",\"project_id\":\"proj-root\",\"conversations\":[{\"slot\":\"conv-1\",\"title\":\"Conv 1\",\"role\":\"builder\",\"model\":\"gemini-helium-medium\",\"owned_globs\":[\"src/a/**\"],\"brief\":\"Task 1\"},{\"slot\":\"conv-2\",\"title\":\"Conv 2\",\"role\":\"verifier\",\"model\":\"gemini-helium-medium\",\"owned_globs\":[\"src/b/**\"],\"brief\":\"Task 2\"}]}"
+        let parsed_lanes = bus_comms.lifecycle.parse_launch_manifest(canonical_manifest, ops_dir, root)?
+        assert parsed_lanes.len() == 2u64
+        assert parsed_lanes[0u64].level == "L3"
+        assert parsed_lanes[0u64].parent_cid == "cid-root-parent"
+        assert parsed_lanes[0u64].epic == "2522"
+        assert parsed_lanes[0u64].project_id == "proj-root"
+        assert parsed_lanes[0u64].role == "builder"
+        assert parsed_lanes[0u64].model == "gemini-helium-medium"
+        assert parsed_lanes[1u64].slot == "conv-2"
+        assert parsed_lanes[1u64].level == "L3"
+
+        // 3. launch-sniper with 0 targets MUST fail closed BEFORE RPC
+        let rc_zero_sniper = provide { MockRpcEnv("127.0.0.1:1", "csrf-unused") } {
+            bus_comms.lifecycle.cmd_bus_lifecycle([
+                "launch-sniper",
+                "--slot", "sniper-zero",
+                "--model", "gemini-helium-medium",
+                "--ops-dir", ops_dir.clone(),
+                "--repo-root", root.clone(),
+            ])
+        }
+        assert rc_zero_sniper != 0u8
+
+        // 4. Two sequential launch-one calls sharing --registry-json preserve BOTH rows
+        let reg_path = std.path.join(ops_dir, "shared_registry.json")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = "127.0.0.1:$port"
+
+        let replies: Vec<str> = [
+            http_json_reply("200 OK", "{\"conversation\":{\"id\":\"cid-reg-1\",\"model\":\"gemini-helium-medium\"}}"),
+            http_json_reply("200 OK", "{\"ok\":true}"),
+            http_json_reply("200 OK", "{\"conversation\":{\"id\":\"cid-reg-2\",\"model\":\"gemini-helium-medium\"}}"),
+            http_json_reply("200 OK", "{\"ok\":true}"),
+        ]
+
+        let rc1: u8 = 255u8
+        let rc2: u8 = 255u8
+        scope {
+            let srv = fork {
+                serve_sequence(listener, replies)?
+            }
+            rc1 = provide { MockRpcEnv(addr, "csrf-reg-tok") } {
+                bus_comms.lifecycle.cmd_bus_lifecycle([
+                    "launch-one",
+                    "--slot", "reg-lane-1",
+                    "--title", "Reg Lane 1",
+                    "--model", "gemini-helium-medium",
+                    "--registry-json", reg_path.clone(),
+                    "--ops-dir", ops_dir.clone(),
+                    "--repo-root", root.clone(),
+                ])
+            }
+            rc2 = provide { MockRpcEnv(addr, "csrf-reg-tok") } {
+                bus_comms.lifecycle.cmd_bus_lifecycle([
+                    "launch-one",
+                    "--slot", "reg-lane-2",
+                    "--title", "Reg Lane 2",
+                    "--model", "gemini-helium-medium",
+                    "--registry-json", reg_path.clone(),
+                    "--ops-dir", ops_dir.clone(),
+                    "--repo-root", root.clone(),
+                ])
+            }
+            let _ = std.tasks.Task.join(move srv)?
+        }
+
+        assert rc1 == 0u8
+        assert rc2 == 0u8
+        let reg_raw = std.sys.Fs.read_text(reg_path)?
+        assert reg_raw.contains("cid-reg-1")
+        assert reg_raw.contains("cid-reg-2")
+        assert reg_raw.contains("reg-lane-1")
+        assert reg_raw.contains("reg-lane-2")
+    }
+}
+
+// ============================================================================
+// 6. Real Unified Dispatch Entrypoint Checks (`bus_comms.run_cli_full_args`)
+// ============================================================================
+
+test "run_cli_full_args dispatches bus lifecycle, jev, astra, validate, retire --dry-run, and rejects unknown commands" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("lc-cli-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
         let ops_dir = std.path.join(root, ".ops")
-        std.sys.Fs.make_dir_all(ops_dir)?
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+
         let fake_exe = std.path.join(root, "fake_codex.exe")
         write_text_file(fake_exe, "bin")?
-        let done_ok = std.path.join(root, "DONE.json")
-        write_text_file(done_ok, "{\"status\":\"DONE\",\"summary\":\"Verified\",\"gh_issue_updated\":true}")?
 
-        assert bus_comms.run_cli_full(["--version"]) == 0u8
-        assert bus_comms.run_cli_full(["health"]) == 0u8
-        assert bus_comms.run_cli_full(["jev", "status", "--json"]) == 0u8
-        assert bus_comms.run_cli_full([
+        let deliv_path = std.path.join(root, "deliverable.md")
+        write_text_file(deliv_path, "# Deliverable\nVerified via run_cli_full_args.\n")?
+        let deliv_json = deliv_path.replace("\\", "/")
+
+        let done_ok = std.path.join(root, "DONE.json")
+        write_text_file(
+            done_ok,
+            "{\"slot\":\"s5\",\"role\":\"blood_worker\",\"level\":\"L2\",\"model\":\"gemini-helium-high\",\"conversation_id\":\"cid-cli-ok\",\"status\":\"done\",\"summary\":\"Verified\",\"deliverable_path\":\"$deliv_json\",\"completed_utc\":\"2026-12-26T20:00:00Z\",\"gh_issue_updated\":true}",
+        )?
+        let done_running = std.path.join(root, "DONE_running.json")
+        write_text_file(done_running, "{\"status\":\"running\",\"gh_issue_updated\":true}")?
+
+        let dry_card = std.path.join(shifts_dir, "cid-full-dry.json")
+        write_text_file(
+            dry_card,
+            "{\"conversation_id\":\"cid-full-dry\",\"title\":\"Dry Card\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false}",
+        )?
+
+        assert bus_comms.run_cli_full_args(["--version"]) == 0u8
+        assert bus_comms.run_cli_full_args(["health"]) == 0u8
+        assert bus_comms.run_cli_full_args(["bus", "jev", "status", "--json"]) == 0u8
+        assert bus_comms.run_cli_full_args(["jev", "ask", "--prompt", "triage", "--json"]) == 0u8
+        assert bus_comms.run_cli_full_args([
+            "bus",
             "astra",
             "--mode", "audit",
             "--cwd", root.clone(),
-            "--ops-dir", ops_dir,
+            "--ops-dir", ops_dir.clone(),
+            "--codex-exe", fake_exe.clone(),
+            "--image", "report.key",
+            "--prompt", "check",
+        ]) != 0u8
+        assert bus_comms.run_cli_full_args([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--ops-dir", ops_dir.clone(),
             "--codex-exe", fake_exe,
             "--prompt", "check",
             "--dry-run",
             "--json",
         ]) == 0u8
-        assert bus_comms.run_cli_full(["validate", "--kind", "done", "--file", done_ok]) == 0u8
-        assert bus_comms.run_cli_full(["bus", "validate"]) != 0u8
-        assert bus_comms.run_cli_full(["definitely-not-a-real-command"]) != 0u8
+        assert bus_comms.run_cli_full_args(["validate", "--kind", "done", "--file", done_ok.clone()]) == 0u8
+        assert bus_comms.run_cli_full_args(["bus", "validate", "--kind", "done", "--file", done_ok]) == 0u8
+        assert bus_comms.run_cli_full_args(["bus", "validate", "--kind", "done", "--file", done_running]) != 0u8
+        assert bus_comms.run_cli_full_args([
+            "bus",
+            "retire",
+            "--dry-run",
+            "--cid", "cid-full-dry",
+            "--ops-dir", ops_dir.clone(),
+            "--shifts-dir", shifts_dir.clone(),
+            "--repo-root", root.clone(),
+        ]) == 0u8
+        assert bus_comms.run_cli_full_args(["bus", "validate"]) != 0u8
+        assert bus_comms.run_cli_full_args(["bus", "bus"]) != 0u8
+        assert bus_comms.run_cli_full_args(["definitely-not-a-real-command"]) != 0u8
+
+        let card_after = std.sys.Fs.read_text(dry_card)?
+        assert card_after.contains("\"active\"")
     }
 }

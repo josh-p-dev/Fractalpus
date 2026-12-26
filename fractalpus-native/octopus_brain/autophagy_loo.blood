@@ -333,6 +333,7 @@ priv struct ApLooParsedRow {
     path: str,
     wave_id: str,
     execution_id: str,
+    receipt_id: str,
     has_tokens: bool,
     tokens: u64,
     has_wave_count: bool,
@@ -395,6 +396,8 @@ priv struct ApLooOrgan {
     loo_loss_delta: f64,
     has_loss_when_present: bool,
     loss_when_present: f64,
+    has_loss_when_removed: bool,
+    loss_when_removed: f64,
     safety_critical: bool,
 }
 
@@ -836,10 +839,10 @@ priv fn ap_loo_parse_fields(
             return false
         }
         ap_loo_scan_skip_ws(mut sc)
-        if key == "detail" {
+        if key == "detail" || key == "measured_benefit" {
             if ap_loo_scan_match_lit(mut sc, "null") {
-                // ignore null detail
-            } else if ap_loo_scan_peek(sc) is .Some(34u8) {
+                // ignore null detail/measured_benefit
+            } else if key == "detail" && ap_loo_scan_peek(sc) is .Some(34u8) {
                 if ap_loo_scan_str(mut sc).is_none() {
                     return false
                 }
@@ -954,6 +957,22 @@ priv fn ap_loo_parse_fields(
                         return false
                     }
                     row.execution_id = tr.clone()
+                }
+            }
+        } else if key == "receipt_id" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_scan_str(mut sc) else {
+                    return false
+                }
+                let tr: str = v.trim()
+                if !tr.is_empty() {
+                    if !row.receipt_id.is_empty() && row.receipt_id != tr {
+                        row.error_msg = "malformed ledger line: conflicting receipt_id"
+                        return false
+                    }
+                    row.receipt_id = tr.clone()
                 }
             }
         } else if key == "tokens" {
@@ -1087,7 +1106,7 @@ priv fn ap_loo_parse_fields(
                 }
                 row.remediations = ap_loo_max_u64(row.remediations, v)
             }
-        } else if key == "prevented_defects" {
+        } else if key == "prevented_defects" || key == "prevented" {
             if ap_loo_scan_match_lit(mut sc, "null") {
                 // ignore null
             } else {
@@ -1096,7 +1115,7 @@ priv fn ap_loo_parse_fields(
                 }
                 row.prevented_defects = ap_loo_max_u64(row.prevented_defects, v)
             }
-        } else if key == "violations_caught" {
+        } else if key == "violations_caught" || key == "violations" {
             if ap_loo_scan_match_lit(mut sc, "null") {
                 // ignore null
             } else {
@@ -1288,6 +1307,7 @@ priv fn ap_loo_parse_line(trimmed: str) -> ApLooParsedRow needs {} {
         path: "",
         wave_id: "",
         execution_id: "",
+        receipt_id: "",
         has_tokens: false,
         tokens: 0u64,
         has_wave_count: false,
@@ -1466,8 +1486,15 @@ pub fn ap_loo_score_ledger_jsonl(
         }
         valid_events = ap_loo_sat_add_u64(valid_events, 1u64)
 
-        if !rec.is_non_live && !rec.execution_id.is_empty() && !rec.wave_id.is_empty() {
-            let ek: str = ap_loo_wave_key(rec.organ_id, rec.execution_id)
+        let dedup_id: str = if !rec.execution_id.is_empty() {
+            rec.execution_id.clone()
+        } else if !rec.receipt_id.is_empty() {
+            "receipt:${rec.receipt_id}"
+        } else {
+            ""
+        }
+        if !rec.is_non_live && !dedup_id.is_empty() && !rec.wave_id.is_empty() {
+            let ek: str = ap_loo_wave_key(rec.organ_id, dedup_id)
             match exec_to_wave.get_view_str(ek) {
                 .None => {
                     exec_to_wave.insert(move ek, rec.wave_id.clone())
@@ -1554,11 +1581,18 @@ pub fn ap_loo_score_ledger_jsonl(
             continue
         }
 
-        // Deduplicate lifecycle events (invoked/executed/effective) sharing (organ_id, execution_id).
+        // Deduplicate lifecycle events (invoked/executed/effective) sharing (organ_id, execution_id or receipt_id).
         let saved_ms_inc: f64 = if rec.has_saved_ms { rec.saved_ms } else { 0.0 }
         let tokens_saved_inc: i64 = if rec.has_tokens_saved { rec.tokens_saved } else { 0i64 }
-        if !rec.execution_id.is_empty() {
-            let ek: str = ap_loo_wave_key(rec.organ_id, rec.execution_id)
+        let dedup_id: str = if !rec.execution_id.is_empty() {
+            rec.execution_id.clone()
+        } else if !rec.receipt_id.is_empty() {
+            "receipt:${rec.receipt_id}"
+        } else {
+            ""
+        }
+        if !dedup_id.is_empty() {
+            let ek: str = ap_loo_wave_key(rec.organ_id, dedup_id)
             match execs_seen.index_of_str_opt(ek) {
                 .None => {
                     let counted_inv: bool = !rec.has_invoked && invoked_inc > 0u64
@@ -1612,14 +1646,14 @@ pub fn ap_loo_score_ledger_jsonl(
             }
         }
 
-        // Track distinct wave ID per organ using Pass-1 resolved (organ_id, execution_id) -> wave_id mapping.
+        // Track distinct wave ID per organ using Pass-1 resolved (organ_id, execution_id/receipt_id) -> wave_id mapping.
         let effective_wave_id: str = if !rec.wave_id.is_empty() {
             rec.wave_id.clone()
-        } else if !rec.execution_id.is_empty() {
-            let ek_w: str = ap_loo_wave_key(rec.organ_id, rec.execution_id)
+        } else if !dedup_id.is_empty() {
+            let ek_w: str = ap_loo_wave_key(rec.organ_id, dedup_id)
             match exec_to_wave.get_view_str(ek_w) {
                 .Some(mw) => mw.to_owned(),
-                .None => rec.execution_id.clone(),
+                .None => if !rec.execution_id.is_empty() { rec.execution_id.clone() } else { "" },
             }
         } else {
             ""
@@ -1660,6 +1694,8 @@ pub fn ap_loo_score_ledger_jsonl(
                     loo_loss_delta: if rec.has_loo_loss_delta { ap_loo_norm_f64(rec.loo_loss_delta) } else { 0.0 },
                     has_loss_when_present: rec.has_loss_when_present,
                     loss_when_present: if rec.has_loss_when_present { ap_loo_norm_f64(rec.loss_when_present) } else { 0.0 },
+                    has_loss_when_removed: rec.has_loss_when_removed,
+                    loss_when_removed: if rec.has_loss_when_removed { ap_loo_norm_f64(rec.loss_when_removed) } else { 0.0 },
                     safety_critical: rec.safety_critical || explicit_empty_path || row_path_prot,
                 }
                 organs.insert(move key_copy, move org)
@@ -1732,6 +1768,14 @@ pub fn ap_loo_score_ledger_jsonl(
                     vals[oidx].loss_when_present = norm_lwp
                     vals[oidx].has_loss_when_present = true
                 }
+                if rec.has_loss_when_removed {
+                    let norm_lwr: f64 = ap_loo_norm_f64(rec.loss_when_removed)
+                    if vals[oidx].has_loss_when_removed && vals[oidx].loss_when_removed != norm_lwr {
+                        return ap_loo_error_json("conflicting loss_when_removed across measurements for organ")
+                    }
+                    vals[oidx].loss_when_removed = norm_lwr
+                    vals[oidx].has_loss_when_removed = true
+                }
             },
         }
     }
@@ -1757,7 +1801,28 @@ pub fn ap_loo_score_ledger_jsonl(
             .Some(idx) => {
                 let st: view ApLooOrgan = vals_ro[idx]
                 let loss_present: f64 = if st.has_loss_when_present { st.loss_when_present } else { 0.0 }
+                let has_loo: bool = st.has_loo_loss_delta
                 let loo_delta: f64 = if st.has_loo_loss_delta { st.loo_loss_delta } else { 0.0 }
+                if st.has_loss_when_present && st.has_loss_when_removed {
+                    let derived: f64 = st.loss_when_removed - st.loss_when_present
+                    if !std.f64.is_finite(derived) {
+                        return ap_loo_error_json("non-finite overflow deriving loo_loss_delta")
+                    }
+                    let norm_derived: f64 = ap_loo_norm_f64(derived)
+                    if has_loo {
+                        let diff: f64 = loo_delta - norm_derived
+                        let abs_diff: f64 = if diff < 0.0 { -diff } else { diff }
+                        if !std.f64.is_finite(diff) || abs_diff > 1e-6 {
+                            return ap_loo_error_json("contradictory explicit and derived loo_loss_delta")
+                        }
+                        if norm_derived > loo_delta {
+                            loo_delta = norm_derived
+                        }
+                    } else {
+                        loo_delta = norm_derived
+                        has_loo = true
+                    }
+                }
                 let token_penalty: f64 = lam * st.tokens.to_f64()
                 if !std.f64.is_finite(token_penalty) {
                     return ap_loo_error_json("non-finite overflow computing MDL metrics")
@@ -1798,7 +1863,7 @@ pub fn ap_loo_score_ledger_jsonl(
                     action = "OBSERVE_MORE"
                     delete_allowed = false
                     reason = "insufficient_wave_evidence"
-                } else if !st.has_loo_loss_delta {
+                } else if !has_loo {
                     action = "OBSERVE_MORE"
                     delete_allowed = false
                     reason = "insufficient_loo_evidence"
@@ -1848,7 +1913,7 @@ pub fn ap_loo_score_ledger_jsonl(
                 }
                 if is_prot {
                     protected.push(move entry)
-                } else if waves_obs < min_waves || !st.has_loo_loss_delta {
+                } else if waves_obs < min_waves || !has_loo {
                     observe_more.push(move entry)
                 } else if delete_allowed {
                     deletions.push(move entry)

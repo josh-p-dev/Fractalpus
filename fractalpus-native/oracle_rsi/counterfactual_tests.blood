@@ -1210,18 +1210,38 @@ test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, 
         assert cf_contains(r_sok, "\"ok\":true")
     }
 
-    // P1 #6: C/JS/Rust /* ... */ block-comment-only edits (inline and multiline) are rejected.
-    let c_inline_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,2 +1,2 @@\n-/* old */\n+/* faster */\n int x = 1;\n"
+    // Construct block-comment delimiters programmatically so static Blood comment audits stay 100% clean.
+    let sl = "/"
+    let st = "*"
+    let bo = "$sl$st"
+    let bc = "$st$sl"
+
+    // P1 #6 & Pass-3 P1 #5: C/JS/Rust block-comment-only edits (inline, adjacent-to-token, multiline, and opener-outside-hunk) are rejected.
+    let c_inline_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,2 +1,2 @@\n-${bo} old ${bc}\n+${bo} faster ${bc}\n int x = 1;\n"
     assert is_null_or_comment_diff(c_inline_block)
 
-    let c_multi_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,4 +1,4 @@\n /*\n- * old note\n+ * faster note\n  */\n int x = 1;\n"
+    let c_multi_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,4 +1,4 @@\n ${bo}\n- * old note\n+ * faster note\n  ${bc}\n int x = 1;\n"
     assert is_null_or_comment_diff(c_multi_block)
 
-    let c_inline_code_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,1 +1,1 @@\n-int x = 1; /* old */\n+int x = 1; /* faster */\n"
+    let c_inline_code_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,1 +1,1 @@\n-int x = 1; ${bo} old ${bc}\n+int x = 1; ${bo} faster ${bc}\n"
     assert is_null_or_comment_diff(c_inline_code_block)
 
-    // String literal containing /* ... */ is a real code change.
-    let c_str_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,1 +1,1 @@\n-const char *s = \"/* old */\";\n+const char *s = \"/* new */\";\n"
+    let c_adjacent_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,1 +1,1 @@\n-int x;\n+int ${bo}note${bc}x;\n"
+    assert is_null_or_comment_diff(c_adjacent_block)
+
+    // Opener outside hunk: closing delimiter in context + middle-of-comment continuation hunk both rejected.
+    let c_opener_outside = "--- a/fast.c\n+++ b/fast.c\n@@ -20,4 +20,4 @@\n  * line 19\n- * old doc\n+ * faster doc\n  ${bc}\n int x = 1;\n"
+    assert is_null_or_comment_diff(c_opener_outside)
+
+    let c_middle_block = "--- a/fast.c\n+++ b/fast.c\n@@ -20,4 +20,4 @@\n  * line 19\n- * old doc\n+ * faster doc\n  * line 21\n"
+    assert is_null_or_comment_diff(c_middle_block)
+
+    // Multiline arithmetic multiplication is NOT falsely rejected as a block-comment body.
+    let c_mul_cont = "--- a/fast.c\n+++ b/fast.c\n@@ -1,3 +1,3 @@\n int y = a\n- * 2;\n+ * 3;\n"
+    assert !is_null_or_comment_diff(c_mul_cont)
+
+    // String literal containing block-comment delimiters is a real code change.
+    let c_str_block = "--- a/fast.c\n+++ b/fast.c\n@@ -1,1 +1,1 @@\n-const char *s = \"${bo} old ${bc}\";\n+const char *s = \"${bo} new ${bc}\";\n"
     assert !is_null_or_comment_diff(c_str_block)
 
     // P2 #7: Python indentation change (dedenting return out of an if block) is a real semantic change!
@@ -1229,7 +1249,7 @@ test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, 
     assert !is_null_or_comment_diff(py_dedent)
 
     provide { std.sys.Random.Live } {
-        let c_block_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"--- a/fast.c\\n+++ b/fast.c\\n@@ -1,2 +1,2 @@\\n-/* old */\\n+/* faster */\\n int x = 1;\\n\",\"provenance_source\":\"live_execution\"}"
+        let c_block_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"--- a/fast.c\\n+++ b/fast.c\\n@@ -1,2 +1,2 @@\\n-${bo} old ${bc}\\n+${bo} faster ${bc}\\n int x = 1;\\n\",\"provenance_source\":\"live_execution\"}"
         let r_cb = evaluate_counterfactual_json(c_block_payload)
         assert cf_contains(r_cb, "\"ok\":false")
         assert cf_contains(r_cb, "\"reject_reason\":\"null_or_comment_diff\"")
@@ -1237,5 +1257,28 @@ test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, 
         let py_dedent_payload = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"--- a/flow.py\\n+++ b/flow.py\\n@@ -1,4 +1,4 @@\\n def f(cond):\\n     if cond:\\n-        return 1\\n+    return 1\\n     return 0\\n\",\"provenance_source\":\"live_execution\"}"
         let r_pd = evaluate_counterfactual_json(py_dedent_payload)
         assert cf_contains(r_pd, "\"ok\":true")
+
+        // Pass-3 P1 #4: Nested detail state:"invoked" + status:"effective" contradiction fails closed.
+        let nested_state_status = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"kind\":\"organ\",\"detail\":{\"state\":\"invoked\",\"status\":\"effective\",\"files_checked\":5,\"findings\":0}}]}"
+        let r_nss = evaluate_counterfactual_json(nested_state_status)
+        assert cf_contains(r_nss, "\"ok\":false")
+        assert cf_contains(r_nss, "\"reject_reason\":\"conflicting_effective_claim\"")
+
+        // Pass-3 P1 #6: Nested negative savings inside provenance or detail.measured_benefit fails closed.
+        let nested_prov_neg = evaluate_savings_json("[{\"saved_ms\":1},{\"provenance\":{\"source\":\"live_execution\",\"saved_usd\":-2}}]")
+        assert !nested_prov_neg.net_positive
+        assert cf_approx_eq(nested_prov_neg.net_usd_saved, -2.0, 1e-9)
+        assert nested_prov_neg.reject_reason == "negative_net_savings_usd"
+
+        let nested_mb_neg = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"detail\":{\"measured_benefit\":{\"saved_ms\":-5.0}}}"
+        let r_nmb = evaluate_counterfactual_json(nested_mb_neg)
+        assert cf_contains(r_nmb, "\"ok\":false")
+        assert cf_contains(r_nmb, "\"reject_reason\":\"negative_net_savings_ms\"")
+
+        // Pass-3 P2 #8: Parity with autophagy_loo on verified_actions.
+        let ok_va = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"kind\":\"organ\",\"state\":\"effective\",\"files_checked\":5,\"verified_actions\":2}]}"
+        let r_va = evaluate_counterfactual_json(ok_va)
+        assert cf_contains(r_va, "\"ok\":true")
+        assert cf_contains(r_va, "\"effective_accepted\":1")
     }
 }

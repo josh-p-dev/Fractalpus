@@ -888,5 +888,68 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         let r_bpc = ap_loo_score_ledger_jsonl(bad_prefix_conflict, 0.001, 3u64)?
         assert r_bpc.contains("\"ok\":false")
         assert r_bpc.contains("contradictory organ_id")
+
+        // Shift-Left Pass-3 P1 #2: detail.measured_benefit preserves +5 saved_ms against -1 -> net +4, KEEP_EFFECTIVE.
+        let measured_ben_rows: [str] = [
+            "{\"capability_id\":\"organ:mb_x\",\"kind\":\"organ\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"path\":\"fractalpus/experimental/mb.py\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"organ_id\":\"mb_x\",\"measured_benefit\":{\"saved_ms\":5.0,\"tokens_saved\":10}}}",
+            "{\"capability_id\":\"organ:mb_x\",\"kind\":\"organ\",\"state\":\"executed\",\"provenance\":\"live_execution\",\"path\":\"fractalpus/experimental/mb.py\",\"tokens\":1000,\"wave_count\":4,\"saved_ms\":-1.0,\"tokens_saved\":-2}"
+        ]
+        let r_mb = ap_loo_score_ledger_jsonl(measured_ben_rows, 0.001, 3u64)?
+        assert r_mb.contains("\"ok\":true")
+        assert r_mb.contains("\"net_saved_ms\":4")
+        assert r_mb.contains("\"net_tokens_saved\":8")
+        assert r_mb.contains("\"action\":\"KEEP_EFFECTIVE\"")
+        assert r_mb.contains("\"deletion_count\":0")
+
+        // Shift-Left Pass-3 P1 #3: Split contradictory loss_when_present/loo_loss_delta + loss_when_removed fails closed in BOTH row orders.
+        let split_loss_a: [str] = [
+            "{\"organ_id\":\"sl_org\",\"path\":\"fractalpus/experimental/sl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_present\":0.0,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"sl_org\",\"path\":\"fractalpus/experimental/sl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_removed\":5.0}"
+        ]
+        let r_sla = ap_loo_score_ledger_jsonl(split_loss_a, 0.001, 3u64)?
+        assert r_sla.contains("\"ok\":false")
+        assert r_sla.contains("contradictory explicit and derived loo_loss_delta")
+        assert !r_sla.contains("\"action\":\"DELETE\"")
+
+        let split_loss_b: [str] = [
+            "{\"organ_id\":\"sl_org\",\"path\":\"fractalpus/experimental/sl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_removed\":5.0}",
+            "{\"organ_id\":\"sl_org\",\"path\":\"fractalpus/experimental/sl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_present\":0.0,\"loo_loss_delta\":0.0}"
+        ]
+        let r_slb = ap_loo_score_ledger_jsonl(split_loss_b, 0.001, 3u64)?
+        assert r_slb.contains("\"ok\":false")
+        assert r_slb.contains("contradictory explicit and derived loo_loss_delta")
+        assert !r_slb.contains("\"action\":\"DELETE\"")
+
+        // Split consistent loss_when_present + loss_when_removed derives +5 delta -> KEEP_MDL_NEUTRAL (never DELETE).
+        let split_consistent: [str] = [
+            "{\"organ_id\":\"sc_org\",\"path\":\"fractalpus/experimental/sc.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_present\":0.0}",
+            "{\"organ_id\":\"sc_org\",\"path\":\"fractalpus/experimental/sc.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_removed\":5.0}"
+        ]
+        let r_sc = ap_loo_score_ledger_jsonl(split_consistent, 0.001, 3u64)?
+        assert r_sc.contains("\"ok\":true")
+        assert r_sc.contains("\"loo_loss_delta\":5")
+        assert r_sc.contains("\"action\":\"KEEP_MDL_NEUTRAL\"")
+        assert r_sc.contains("\"deletion_count\":0")
+
+        // Shift-Left Pass-3 P2 #7: Receipt-only lifecycle events deduplicate savings (10, not 30) and invocations (1, not 3).
+        let receipt_only_rows: [str] = [
+            "{\"capability_id\":\"rcpt_ss\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/rc.py\",\"state\":\"invoked\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"receipt_id\":\"r-99\",\"tokens_saved_est\":10}}",
+            "{\"capability_id\":\"rcpt_ss\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/rc.py\",\"state\":\"executed\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"receipt_id\":\"r-99\",\"tokens_saved_est\":10}}",
+            "{\"capability_id\":\"rcpt_ss\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/rc.py\",\"state\":\"effective\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"receipt_id\":\"r-99\",\"tokens_saved_est\":10}}"
+        ]
+        let r_rcpt = ap_loo_score_ledger_jsonl(receipt_only_rows, 0.001, 3u64)?
+        assert r_rcpt.contains("\"ok\":true")
+        assert r_rcpt.contains("\"invoked\":1")
+        assert r_rcpt.contains("\"genuine_effective\":1")
+        assert r_rcpt.contains("\"net_tokens_saved\":10")
+
+        // Shift-Left Pass-3 P2 #8: Parity with counterfactual_ledger on prevented/violations fields.
+        let parity_pv: [str] = [
+            "{\"organ_id\":\"pv_org\",\"path\":\"fractalpus/experimental/pv.py\",\"state\":\"effective\",\"files_checked\":5,\"prevented\":1,\"tokens\":500,\"wave_count\":4,\"loo_loss_delta\":0.0}"
+        ]
+        let r_pv = ap_loo_score_ledger_jsonl(parity_pv, 0.001, 3u64)?
+        assert r_pv.contains("\"ok\":true")
+        assert r_pv.contains("\"genuine_effective\":1")
+        assert r_pv.contains("\"fake_effective_rejected\":0")
     }
 }

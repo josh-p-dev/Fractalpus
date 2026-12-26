@@ -559,6 +559,54 @@ priv fn eff_split_ws_tokens(s: str) -> Vec<str> {
     out
 }
 
+priv fn eff_is_safe_python_short_flags(tok: str) -> bool {
+    let n = tok.len()
+    if n < 2u64 || tok.byte(0) != '-' {
+        return false
+    }
+    loop (i: u64 = 1u64) {
+        if i >= n {
+            break
+        }
+        let b = tok.byte(i)
+        if b != 'I'
+            && b != 'B'
+            && b != 'S'
+            && b != 'E'
+            && b != 'O'
+            && b != 's'
+            && b != 'q'
+            && b != 'u'
+            && b != 'v'
+        {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+priv fn eff_is_py_launcher_version_flag(tok: str) -> bool {
+    if tok == "-3" {
+        return true
+    }
+    if !tok.starts_with("-3.") || tok.len() <= 3u64 {
+        return false
+    }
+    let n = tok.len()
+    loop (i: u64 = 3u64) {
+        if i >= n {
+            break
+        }
+        let b = tok.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
 priv fn eff_is_valid_hook_route(cmd: str) -> bool {
     let tokens = eff_split_ws_tokens(cmd.trim())
     let n = tokens.len()
@@ -581,27 +629,37 @@ priv fn eff_is_valid_hook_route(cmd: str) -> bool {
         return false
     }
     if exe == "python" || exe == "python3" || exe == "python.exe" || exe == "python3.exe" || exe == "py" || exe == "py.exe" {
-        // Skip only recognized Python interpreter flags and validate the FIRST positional script operand.
+        let is_py_launcher = exe == "py" || exe == "py.exe"
+        // Allowlist ONLY exact script-preserving Python interpreter flags and validate the FIRST positional script operand.
         loop (i: u64 = 1u64) {
             if i >= n {
                 break
             }
             let raw_tok = eff_strip_wrapping_quotes(tokens[i].clone())
             if raw_tok.is_empty() {
-                continue(i + 1u64)
-            }
-            if raw_tok == "-W" || raw_tok == "-X" {
-                continue(i + 2u64)
-            }
-            if raw_tok == "-c" || raw_tok == "-m" || raw_tok == "-" || raw_tok == "--" {
                 return false
             }
             if raw_tok.starts_with("-") {
-                // Reject inline -c... / -m... forms; allow other single-token interpreter flags (-I, -B, -S, -u, -3.11, etc.).
-                if raw_tok.starts_with("-c") || raw_tok.starts_with("-m") {
+                if raw_tok == "-W" || raw_tok == "-X" {
+                    if i + 1u64 >= n {
+                        return false
+                    }
+                    let flag_arg = eff_strip_wrapping_quotes(tokens[i + 1u64].clone())
+                    if flag_arg.is_empty() {
+                        return false
+                    }
+                    continue(i + 2u64)
+                }
+                if raw_tok.starts_with("--") {
                     return false
                 }
-                continue(i + 1u64)
+                if is_py_launcher && eff_is_py_launcher_version_flag(raw_tok) {
+                    continue(i + 1u64)
+                }
+                if eff_is_safe_python_short_flags(raw_tok) {
+                    continue(i + 1u64)
+                }
+                return false
             }
             let script_base = eff_path_basename_lower(raw_tok)
             return script_base == "pre_tool_use_dispatcher.py"
@@ -988,11 +1046,25 @@ priv fn eff_validate_cursor_strict(c: std.json.Cursor, depth: u64) -> bool needs
     }
 }
 
-priv fn eff_validate_single_json_object(trimmed: str) -> bool needs { std.sys.Random } {
-    if trimmed.is_empty() {
+priv fn eff_validate_single_json_object(raw: str) -> bool needs { std.sys.Random } {
+    if raw.is_empty() {
         return false
     }
-    let raw_bytes = std.bytes.of_str(trimmed)
+    // Enforce strict RFC 8259 control/whitespace bytes before Cursor parsing:
+    // bytes < 0x20 other than HTAB (0x09), LF (0x0A), CR (0x0D) — including form-feed 0x0C and NUL 0x00 —
+    // are illegal anywhere in raw JSON text.
+    let raw_bytes = std.bytes.of_str(raw)
+    let blen = raw_bytes.len()
+    loop (bi: u64 = 0u64) {
+        if bi >= blen {
+            break
+        }
+        let b = raw_bytes[bi]
+        if b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+        continue(bi + 1u64)
+    }
     let c = std.json.Cursor.new(raw_bytes.view_of())
     let doc_opt = try {
         c.next_doc()?
@@ -1023,12 +1095,11 @@ priv fn eff_validate_single_json_object(trimmed: str) -> bool needs { std.sys.Ra
 /// Parses structured JSON output from `self-test --json`, requiring a strict single JSON object
 /// with zero duplicate keys and top-level boolean `"ok": true`.
 pub fn parse_self_test_ok_json(stdout: str) -> bool needs { std.sys.Random } {
-    let trimmed = stdout.trim()
-    if !eff_validate_single_json_object(trimmed) {
+    if !eff_validate_single_json_object(stdout) {
         return false
     }
     let m: std.SecureMap<str, std.json.Value> = try {
-        std.json.decode_secure_map<std.json.Value>(trimmed)?
+        std.json.decode_secure_map<std.json.Value>(stdout)?
     } catch {
         std.json.Bad { .. } => return false,
         std.sys.IoError { .. } => return false,
@@ -1046,12 +1117,11 @@ pub fn parse_self_test_ok_json(stdout: str) -> bool needs { std.sys.Random } {
 /// and strict agreement across ALL recognized decision fields (`decision`, `permissionDecision`,
 /// and `hookSpecificOutput.permissionDecision`). Crashes / nonzero exits are NEVER mapped to a denial.
 pub fn parse_hook_decision_json(stdout: str) -> str needs { std.sys.Random } {
-    let trimmed = stdout.trim()
-    if !eff_validate_single_json_object(trimmed) {
+    if !eff_validate_single_json_object(stdout) {
         return ""
     }
     let m: std.SecureMap<str, std.json.Value> = try {
-        std.json.decode_secure_map<std.json.Value>(trimmed)?
+        std.json.decode_secure_map<std.json.Value>(stdout)?
     } catch {
         std.json.Bad { .. } => return "",
         std.sys.IoError { .. } => return "",
@@ -1105,7 +1175,7 @@ pub fn parse_hook_decision_json(stdout: str) -> str needs { std.sys.Random } {
 }
 
 pub fn is_valid_json_object_str(stdout: str) -> bool needs { std.sys.Random } {
-    eff_validate_single_json_object(stdout.trim())
+    eff_validate_single_json_object(stdout)
 }
 
 priv fn run_with_stdin_payload(

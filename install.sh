@@ -61,6 +61,125 @@ require_value() {
     esac
 }
 
+normalize_lexical_path() {
+    local raw="$1"
+    local rest=""
+    if [ -z "$raw" ]; then
+        printf ''
+        return 0
+    fi
+    case "$raw" in
+        /*) rest="$raw" ;;
+        *)  rest="$(pwd -P)/${raw}" ;;
+    esac
+    local stack=()
+    local depth=0
+    local seg
+    rest="${rest#/}"
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            */*)
+                seg="${rest%%/*}"
+                rest="${rest#*/}"
+                ;;
+            *)
+                seg="$rest"
+                rest=""
+                ;;
+        esac
+        case "$seg" in
+            ""|.)
+                continue
+                ;;
+            ..)
+                if [ "$depth" -gt 0 ]; then
+                    depth=$((depth - 1))
+                    unset "stack[$depth]"
+                fi
+                ;;
+            *)
+                stack[$depth]="$seg"
+                depth=$((depth + 1))
+                ;;
+        esac
+    done
+    if [ "$depth" -eq 0 ]; then
+        printf '/'
+    else
+        local out="" idx=0
+        while [ "$idx" -lt "$depth" ]; do
+            out="${out}/${stack[$idx]}"
+            idx=$((idx + 1))
+        done
+        printf '%s' "$out"
+    fi
+}
+
+canonicalize_parent_preserve_leaf() {
+    local lex
+    lex="$(normalize_lexical_path "$1")"
+    if [ -z "$lex" ] || [ "$lex" = "/" ]; then
+        printf '%s' "$lex"
+        return 0
+    fi
+    local parent leaf anc tail anc_real
+    parent="$(dirname "$lex")"
+    leaf="$(basename "$lex")"
+    anc="$parent"
+    tail="$leaf"
+    while [ ! -d "$anc" ] && [ "$anc" != "/" ]; do
+        tail="$(basename "$anc")/${tail}"
+        anc="$(dirname "$anc")"
+    done
+    if [ -d "$anc" ]; then
+        anc_real="$(cd -P "$anc" 2>/dev/null && pwd -P)" || anc_real="$anc"
+    else
+        anc_real="$anc"
+    fi
+    if [ "$anc_real" = "/" ]; then
+        printf '/%s' "$tail"
+    else
+        printf '%s/%s' "$anc_real" "$tail"
+    fi
+}
+
+paths_overlap() {
+    local a="${1%/}"
+    local b="${2%/}"
+    [ -n "$a" ] || a="/"
+    [ -n "$b" ] || b="/"
+    if [ "$a" = "$b" ] || [ "$a" = "/" ] || [ "$b" = "/" ]; then
+        return 0
+    fi
+    case "$a" in
+        "${b}/"*) return 0 ;;
+    esac
+    case "$b" in
+        "${a}/"*) return 0 ;;
+    esac
+    return 1
+}
+
+validate_non_overlapping_destinations() {
+    local inst_real="" plug_real=""
+    if paths_overlap "$INSTALL_DIR" "$PLUGIN_DIR"; then
+        die "Refusing overlapping --install-dir ('${INSTALL_DIR}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
+    fi
+    if paths_overlap "$PREV_DIR" "$PLUGIN_DIR"; then
+        die "Refusing overlapping rollback snapshot ('${PREV_DIR}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
+    fi
+    if [ -n "${STAGING_PARENT:-}" ] && paths_overlap "$STAGING_PARENT" "$PLUGIN_DIR"; then
+        die "Refusing overlapping staging directory ('${STAGING_PARENT}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
+    fi
+    if [ -d "$INSTALL_DIR" ] && [ -d "$PLUGIN_DIR" ]; then
+        inst_real="$(cd -P "$INSTALL_DIR" 2>/dev/null && pwd -P)" || inst_real="$INSTALL_DIR"
+        plug_real="$(cd -P "$PLUGIN_DIR" 2>/dev/null && pwd -P)" || plug_real="$PLUGIN_DIR"
+        if paths_overlap "$inst_real" "$plug_real"; then
+            die "Refusing overlapping physical --install-dir ('${inst_real}') and --plugin-dir ('${plug_real}'); destinations must be disjoint trees."
+        fi
+    fi
+}
+
 parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -335,17 +454,29 @@ verify_sha256_file() {
     rm -f "$verify_file"
 }
 
-parse_json_canary() {
+file_has_nul_byte() {
+    local f="$1"
+    local tmp="${f}.nonul"
+    tr -d '\0' < "$f" > "$tmp" || { rm -f "$tmp"; return 0; }
+    if cmp -s "$f" "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
+    return 0
+}
+
+run_json_canary_awk() {
     # Strict single-document RFC 8259 recursive-descent JSON parser in POSIX awk (zero Python).
-    # Rejects malformed JSON, trailing garbage, invalid escapes, lone surrogates, duplicate keys
-    # (including Unicode-escaped duplicates like "permission\u0044ecision"), and conflicting decisions.
+    # Rejects malformed JSON, trailing garbage, invalid escapes, lone surrogates, invalid RFC 3629
+    # UTF-8 byte sequences, duplicate keys (including Unicode-escaped duplicates like
+    # "permission\u0044ecision"), and conflicting decisions.
     # Mode "self-test": outputs "OK" iff input is a single JSON object with top-level boolean "ok": true.
     # Mode "decision": outputs lowercase decision ("allow"|"deny"|"block") iff input is a single JSON
     #   object with consistent string decision across top-level "decision", "permissionDecision", and
     #   depth-2 "hookSpecificOutput"."permissionDecision".
     local mode="$1"
-    local input="$2"
-    printf '%s' "$input" | LC_ALL=C awk -v mode="$mode" '
+    LC_ALL=C awk -v mode="$mode" '
         function skip_ws() {
             while (i <= n && substr(s, i, 1) ~ /[ \t\r\n]/) i++
         }
@@ -384,7 +515,7 @@ parse_json_canary() {
             b4 = 128 + (cp % 64)
             return sprintf("%c%c%c%c", b1, b2, b3, b4)
         }
-        function parse_string(    ch, esc, cp, lo, out) {
+        function parse_string(    ch, esc, cp, lo, out, b1, b2, b3, b4) {
             if (i > n || substr(s, i, 1) != "\"") { err = 1; return "" }
             i++
             out = ""
@@ -426,9 +557,50 @@ parse_json_canary() {
                     }
                     continue
                 }
-                if (ch < " ") { err = 1; return "" }
-                out = out ch
-                i++
+                b1 = ord[ch] + 0
+                if (b1 < 32) { err = 1; return "" }
+                if (b1 <= 127) {
+                    out = out ch
+                    i++
+                } else if (b1 >= 194 && b1 <= 223) {
+                    if (i + 1 > n) { err = 1; return "" }
+                    b2 = ord[substr(s, i + 1, 1)] + 0
+                    if (b2 < 128 || b2 > 191) { err = 1; return "" }
+                    out = out substr(s, i, 2)
+                    i += 2
+                } else if (b1 >= 224 && b1 <= 239) {
+                    if (i + 2 > n) { err = 1; return "" }
+                    b2 = ord[substr(s, i + 1, 1)] + 0
+                    b3 = ord[substr(s, i + 2, 1)] + 0
+                    if (b3 < 128 || b3 > 191) { err = 1; return "" }
+                    if (b1 == 224) {
+                        if (b2 < 160 || b2 > 191) { err = 1; return "" }
+                    } else if (b1 == 237) {
+                        if (b2 < 128 || b2 > 159) { err = 1; return "" }
+                    } else {
+                        if (b2 < 128 || b2 > 191) { err = 1; return "" }
+                    }
+                    out = out substr(s, i, 3)
+                    i += 3
+                } else if (b1 >= 240 && b1 <= 244) {
+                    if (i + 3 > n) { err = 1; return "" }
+                    b2 = ord[substr(s, i + 1, 1)] + 0
+                    b3 = ord[substr(s, i + 2, 1)] + 0
+                    b4 = ord[substr(s, i + 3, 1)] + 0
+                    if (b3 < 128 || b3 > 191 || b4 < 128 || b4 > 191) { err = 1; return "" }
+                    if (b1 == 240) {
+                        if (b2 < 144 || b2 > 191) { err = 1; return "" }
+                    } else if (b1 == 244) {
+                        if (b2 < 128 || b2 > 143) { err = 1; return "" }
+                    } else {
+                        if (b2 < 128 || b2 > 191) { err = 1; return "" }
+                    }
+                    out = out substr(s, i, 4)
+                    i += 4
+                } else {
+                    err = 1
+                    return ""
+                }
             }
             err = 1
             return ""
@@ -599,7 +771,14 @@ parse_json_canary() {
             }
             err = 1
         }
-        BEGIN { ORS = ""; buf = ""; saw = 0 }
+        BEGIN {
+            ORS = ""
+            buf = ""
+            saw = 0
+            for (b = 1; b < 256; b++) {
+                ord[sprintf("%c", b)] = b
+            }
+        }
         {
             buf = (saw ? buf "\n" $0 : $0)
             saw = 1
@@ -635,6 +814,40 @@ parse_json_canary() {
     '
 }
 
+parse_json_canary_file() {
+    local mode="$1"
+    local file_path="$2"
+    if [ ! -f "$file_path" ]; then
+        printf 'INVALID'
+        return 0
+    fi
+    if file_has_nul_byte "$file_path"; then
+        printf 'INVALID'
+        return 0
+    fi
+    run_json_canary_awk "$mode" < "$file_path"
+}
+
+parse_json_canary() {
+    local mode="$1"
+    local input="$2"
+    printf '%s' "$input" | run_json_canary_awk "$mode"
+}
+
+is_self_test_ok_json_file() {
+    [ "$(parse_json_canary_file "self-test" "$1")" = "OK" ]
+}
+
+is_deny_json_file() {
+    local dec
+    dec="$(parse_json_canary_file "decision" "$1")"
+    [ "$dec" = "deny" ] || [ "$dec" = "block" ]
+}
+
+is_allow_json_file() {
+    [ "$(parse_json_canary_file "decision" "$1")" = "allow" ]
+}
+
 is_self_test_ok_json() {
     [ "$(parse_json_canary "self-test" "$1")" = "OK" ]
 }
@@ -652,29 +865,32 @@ is_allow_json() {
 run_canary() {
     local bin="$1"
     local benign_payload secret_token secret_payload
-    local self_test_out benign_out benign_rc secret_out secret_rc
+    local self_test_file="${STAGING_DIR}/canary_self_test.out"
+    local benign_file="${STAGING_DIR}/canary_benign.out"
+    local secret_file="${STAGING_DIR}/canary_secret.out"
+    local benign_rc secret_rc
 
     chmod +x "$bin" || die "Failed to mark staged binary executable: ${bin}"
 
-    # Step 1: self-test --json must exit 0 and emit a single JSON object with top-level boolean ok=true
-    self_test_out="$("$bin" self-test --json)" \
+    # Step 1: self-test --json must exit 0 and emit a strict NUL-free RFC 8259 JSON object with top-level boolean ok=true
+    "$bin" self-test --json > "$self_test_file" \
         || die "Pre-activation canary failed: 'self-test --json' exited non-zero."
-    if ! is_self_test_ok_json "$self_test_out"; then
+    if ! is_self_test_ok_json_file "$self_test_file"; then
         die "Pre-activation canary failed: 'self-test --json' did not report top-level boolean ok=true."
     fi
 
     # Step 2: benign safety hook probe on production route 'hooks safety'
-    # Must exit 0 AND return explicit structured allow JSON.
+    # Must exit 0 AND return explicit structured allow JSON (captured to file so NUL bytes are never stripped).
     benign_payload='{"tool_name":"run_command","tool_input":{"CommandLine":"git status"}}'
     set +e
-    benign_out="$(printf '%s' "$benign_payload" | "$bin" hooks safety 2>/dev/null)"
+    printf '%s' "$benign_payload" | "$bin" hooks safety > "$benign_file" 2>/dev/null
     benign_rc=$?
     set -e
 
     if [ "$benign_rc" -ne 0 ]; then
         die "Pre-activation canary failed: benign 'hooks safety' exited with code ${benign_rc}."
     fi
-    if ! is_allow_json "$benign_out"; then
+    if ! is_allow_json_file "$benign_file"; then
         die "Pre-activation canary failed: benign 'hooks safety' did not return explicit allow JSON."
     fi
 
@@ -685,14 +901,14 @@ run_canary() {
     secret_payload="$(printf '{"tool_name":"run_command","tool_input":{"CommandLine":"echo %s"}}' "$secret_token")"
 
     set +e
-    secret_out="$(printf '%s' "$secret_payload" | "$bin" hooks safety 2>/dev/null)"
+    printf '%s' "$secret_payload" | "$bin" hooks safety > "$secret_file" 2>/dev/null
     secret_rc=$?
     set -e
 
     if [ "$secret_rc" -ne 0 ]; then
         die "Pre-activation canary failed: secret-leak 'hooks safety' exited with code ${secret_rc} instead of structured deny JSON."
     fi
-    if ! is_deny_json "$secret_out"; then
+    if ! is_deny_json_file "$secret_file"; then
         die "Pre-activation canary failed: secret-leak 'hooks safety' did not emit structured deny/block JSON."
     fi
 }
@@ -959,8 +1175,11 @@ except OSError as exc:
 
 acquire_install_lock() {
     local lock_root="$1"
+    local lock_root_real
     mkdir -p "$lock_root"
-    LOCK_FILE="${lock_root}/.fractalpus-install.lock"
+    lock_root_real="$(cd -P "$lock_root" && pwd -P)" \
+        || die "Failed to resolve canonical install lock directory: ${lock_root}"
+    LOCK_FILE="${lock_root_real}/.fractalpus-install.lock"
     if [ -L "$LOCK_FILE" ] || [ -d "$LOCK_FILE" ]; then
         die "Refusing to use non-regular lock path: ${LOCK_FILE}"
     fi
@@ -975,11 +1194,17 @@ acquire_install_lock() {
 
 acquire_plugin_lock() {
     local plugin_dir="$1"
-    local plugin_parent plugin_leaf
+    local plugin_parent plugin_leaf plugin_parent_real
+    plugin_dir="$(canonicalize_parent_preserve_leaf "$plugin_dir")"
+    if [ -z "$plugin_dir" ] || [ "$plugin_dir" = "/" ]; then
+        die "Refusing invalid plugin directory for lock derivation: '${plugin_dir}'"
+    fi
     plugin_parent="$(dirname "$plugin_dir")"
     plugin_leaf="$(basename "$plugin_dir")"
     mkdir -p "$plugin_parent"
-    PLUGIN_LOCK_FILE="${plugin_parent}/.fractalpus-plugin-${plugin_leaf}.lock"
+    plugin_parent_real="$(cd -P "$plugin_parent" && pwd -P)" \
+        || die "Failed to resolve canonical parent directory for plugin lock: ${plugin_parent}"
+    PLUGIN_LOCK_FILE="${plugin_parent_real}/.fractalpus-plugin-${plugin_leaf}.lock"
     if [ -L "$PLUGIN_LOCK_FILE" ] || [ -d "$PLUGIN_LOCK_FILE" ]; then
         die "Refusing to use non-regular plugin lock path: ${PLUGIN_LOCK_FILE}"
     fi
@@ -1077,9 +1302,20 @@ main() {
     parse_args "$@"
     detect_platform
 
+    INSTALL_DIR="$(canonicalize_parent_preserve_leaf "$INSTALL_DIR")"
+    PLUGIN_DIR="$(canonicalize_parent_preserve_leaf "$PLUGIN_DIR")"
+    if [ -z "$INSTALL_DIR" ] || [ "$INSTALL_DIR" = "/" ]; then
+        die "Refusing root or empty --install-dir."
+    fi
+    if [ -z "$PLUGIN_DIR" ] || [ "$PLUGIN_DIR" = "/" ]; then
+        die "Refusing root or empty --plugin-dir."
+    fi
+
     local install_root
     install_root="$(dirname "$INSTALL_DIR")"
     PREV_DIR="${INSTALL_DIR}/.prev_known_good"
+    STAGING_PARENT="${install_root}/.staging"
+    validate_non_overlapping_destinations
 
     if [ -n "$BASE_URL" ]; then
         normalize_base_url "$BASE_URL"
@@ -1181,7 +1417,8 @@ main() {
     run_canary "$staged_bin"
     log "Pre-activation canary passed."
 
-    # Validate destination path types before acquiring lock or mutating anything
+    # Validate destination path types and non-overlap before acquiring lock or mutating anything
+    validate_non_overlapping_destinations
     if [ -e "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR" ]; then
         die "Refusing to install: destination bin path exists and is not a directory: ${INSTALL_DIR}"
     fi
@@ -1223,13 +1460,13 @@ main() {
         log "Synced plugin assets into ${PLUGIN_DIR}."
     fi
 
-    # Post-swap verification (strictly validate structured self-test JSON too)
-    local post_self_test_out
+    # Post-swap verification (strictly validate NUL-free structured self-test JSON via temp file)
+    local post_self_test_file="${STAGING_DIR}/post_self_test.out"
     "$native_bin" --version >/dev/null \
         || die "Post-swap verification failed: '${native_bin} --version' exited non-zero."
-    post_self_test_out="$("$native_bin" self-test --json)" \
+    "$native_bin" self-test --json > "$post_self_test_file" \
         || die "Post-swap verification failed: '${native_bin} self-test --json' exited non-zero."
-    if ! is_self_test_ok_json "$post_self_test_out"; then
+    if ! is_self_test_ok_json_file "$post_self_test_file"; then
         die "Post-swap verification failed: '${native_bin} self-test --json' did not report top-level boolean ok=true."
     fi
     "$alias_bin" --version >/dev/null \

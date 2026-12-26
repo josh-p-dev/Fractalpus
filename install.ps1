@@ -24,6 +24,43 @@ function Get-NormalizedPath {
     return $full
 }
 
+function Test-PathsOverlap {
+    param(
+        [Parameter(Mandatory = $true)][string]$PathA,
+        [Parameter(Mandatory = $true)][string]$PathB
+    )
+    $a = Get-NormalizedPath -Path $PathA
+    $b = Get-NormalizedPath -Path $PathB
+    if ([string]::Equals($a, $b, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    $sep = [System.IO.Path]::DirectorySeparatorChar
+    $aPrefix = $a.TrimEnd('\', '/') + $sep
+    $bPrefix = $b.TrimEnd('\', '/') + $sep
+    if ($a.StartsWith($bPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or $b.StartsWith($aPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    return $false
+}
+
+function Assert-NonOverlappingDestinations {
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallDirPath,
+        [Parameter(Mandatory = $true)][string]$PluginDirPath,
+        [Parameter(Mandatory = $true)][string]$PrevDirPath,
+        [string]$StagingRootPath = ''
+    )
+    if (Test-PathsOverlap -PathA $InstallDirPath -PathB $PluginDirPath) {
+        throw ("Refusing overlapping InstallDir ('{0}') and PluginDir ('{1}'); destinations must be disjoint trees." -f $InstallDirPath, $PluginDirPath)
+    }
+    if (Test-PathsOverlap -PathA $PrevDirPath -PathB $PluginDirPath) {
+        throw ("Refusing overlapping rollback snapshot ('{0}') and PluginDir ('{1}'); destinations must be disjoint trees." -f $PrevDirPath, $PluginDirPath)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($StagingRootPath) -and (Test-PathsOverlap -PathA $StagingRootPath -PathB $PluginDirPath)) {
+        throw ("Refusing overlapping staging root ('{0}') and PluginDir ('{1}'); destinations must be disjoint trees." -f $StagingRootPath, $PluginDirPath)
+    }
+}
+
 function Get-DefaultInstallDir {
     $localAppData = [Environment]::GetEnvironmentVariable('LOCALAPPDATA')
     if ([string]::IsNullOrWhiteSpace($localAppData)) {
@@ -295,7 +332,7 @@ function ConvertFrom-StrictJson {
         param($S)
         while ($S.Pos -lt $S.Len) {
             $ch = $S.Text[$S.Pos]
-            if ($ch -eq ' ' -or $ch -eq "`t" -or $ch -eq "`r" -or $ch -eq "`n") {
+            if ($ch -ceq ' ' -or $ch -ceq "`t" -or $ch -ceq "`r" -or $ch -ceq "`n") {
                 $S.Pos++
             } else {
                 break
@@ -318,7 +355,7 @@ function ConvertFrom-StrictJson {
 
     function Read-StrictJsonString {
         param($S)
-        if ($S.Pos -ge $S.Len -or $S.Text[$S.Pos] -ne '"') {
+        if ($S.Pos -ge $S.Len -or $S.Text[$S.Pos] -cne '"') {
             throw 'Expected JSON string.'
         }
         $S.Pos++
@@ -326,16 +363,16 @@ function ConvertFrom-StrictJson {
         while ($S.Pos -lt $S.Len) {
             $ch = $S.Text[$S.Pos]
             $S.Pos++
-            if ($ch -eq '"') {
+            if ($ch -ceq '"') {
                 return $sb.ToString()
             }
-            if ($ch -eq '\') {
+            if ($ch -ceq '\') {
                 if ($S.Pos -ge $S.Len) {
                     throw 'Unterminated escape sequence in JSON string.'
                 }
                 $esc = $S.Text[$S.Pos]
                 $S.Pos++
-                switch ($esc) {
+                switch -CaseSensitive ($esc) {
                     '"'  { [void]$sb.Append('"') }
                     '\'  { [void]$sb.Append('\') }
                     '/'  { [void]$sb.Append('/') }
@@ -347,7 +384,7 @@ function ConvertFrom-StrictJson {
                     'u'  {
                         $code = Read-StrictJsonHex4 -S $S
                         if ($code -ge 0xD800 -and $code -le 0xDBFF) {
-                            if (($S.Pos + 2) -gt $S.Len -or $S.Text.Substring($S.Pos, 2) -ne '\u') {
+                            if (($S.Pos + 2) -gt $S.Len -or $S.Text.Substring($S.Pos, 2) -cne '\u') {
                                 throw 'Unpaired high surrogate in JSON string.'
                             }
                             $S.Pos += 2
@@ -369,6 +406,19 @@ function ConvertFrom-StrictJson {
             }
             if ([int]$ch -lt 0x20) {
                 throw 'Unescaped control character in JSON string.'
+            }
+            if ([char]::IsHighSurrogate($ch)) {
+                if ($S.Pos -ge $S.Len -or -not [char]::IsLowSurrogate($S.Text[$S.Pos])) {
+                    throw 'Unpaired high surrogate in JSON string.'
+                }
+                $loCh = $S.Text[$S.Pos]
+                $S.Pos++
+                [void]$sb.Append($ch)
+                [void]$sb.Append($loCh)
+                continue
+            }
+            if ([char]::IsLowSurrogate($ch)) {
+                throw 'Unpaired low surrogate in JSON string.'
             }
             [void]$sb.Append($ch)
         }
@@ -497,25 +547,25 @@ function ConvertFrom-StrictJson {
                 throw ("Unexpected token '{0}' in JSON array." -f $sep)
             }
         }
-        if ($ch -eq '"') {
+        if ($ch -ceq '"') {
             return (Read-StrictJsonString -S $S)
         }
-        if ($ch -eq 't') {
-            if (($S.Pos + 4) -le $S.Len -and $S.Text.Substring($S.Pos, 4) -eq 'true') {
+        if ($ch -ceq 't') {
+            if (($S.Pos + 4) -le $S.Len -and $S.Text.Substring($S.Pos, 4) -ceq 'true') {
                 $S.Pos += 4
                 return $true
             }
             throw 'Invalid JSON literal.'
         }
-        if ($ch -eq 'f') {
-            if (($S.Pos + 5) -le $S.Len -and $S.Text.Substring($S.Pos, 5) -eq 'false') {
+        if ($ch -ceq 'f') {
+            if (($S.Pos + 5) -le $S.Len -and $S.Text.Substring($S.Pos, 5) -ceq 'false') {
                 $S.Pos += 5
                 return $false
             }
             throw 'Invalid JSON literal.'
         }
-        if ($ch -eq 'n') {
-            if (($S.Pos + 4) -le $S.Len -and $S.Text.Substring($S.Pos, 4) -eq 'null') {
+        if ($ch -ceq 'n') {
+            if (($S.Pos + 4) -le $S.Len -and $S.Text.Substring($S.Pos, 4) -ceq 'null') {
                 $S.Pos += 4
                 return $null
             }
@@ -1135,6 +1185,8 @@ $pluginUrl = if ($null -ne $pluginAsset) { Join-BaseUrl -Base $assetBaseUrl -Rel
 $liveBin = Join-Path $resolvedInstallDir 'fractalpus-native.exe'
 $aliasBin = Join-Path $resolvedInstallDir 'fractalpus.exe'
 $prevDir = Join-Path $resolvedInstallDir '.prev_known_good'
+$stagingRoot = Join-Path $installRoot '.staging'
+Assert-NonOverlappingDestinations -InstallDirPath $resolvedInstallDir -PluginDirPath $resolvedPluginDir -PrevDirPath $prevDir -StagingRootPath $stagingRoot
 
 if ($DryRun) {
     Write-Output 'Fractalpus Installer (DryRun)'
@@ -1154,13 +1206,13 @@ if ($DryRun) {
 }
 
 $installRootExisted = Test-Path -LiteralPath $installRoot
-$stagingRoot = Join-Path $installRoot '.staging'
 $stagingDir = Join-Path $stagingRoot ("$PID-" + [guid]::NewGuid().ToString('N'))
 $lockPath = Join-Path $resolvedInstallDir '.fractalpus-install.lock'
 $installLock = $null
 $pluginLock = $null
 
 try {
+    Assert-NonOverlappingDestinations -InstallDirPath $resolvedInstallDir -PluginDirPath $resolvedPluginDir -PrevDirPath $prevDir -StagingRootPath $stagingRoot
     if (Test-Path -LiteralPath $resolvedInstallDir -PathType Leaf) {
         throw ("Refusing to install: destination bin path exists and is a regular file: '{0}'." -f $resolvedInstallDir)
     }

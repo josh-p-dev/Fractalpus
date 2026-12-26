@@ -532,20 +532,286 @@ priv fn doc_is_value_null(v: std.json.Value) -> bool {
 
 // --- Check 1: config_banned_models ---
 
+priv fn doc_normalize_slashes(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+priv fn doc_is_abs_path(p: str) -> bool {
+    let s = doc_normalize_slashes(p)
+    if s.starts_with("/") {
+        return true
+    }
+    if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        let b0 = s.byte(0)
+        return (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    }
+    false
+}
+
+priv fn doc_normalize_path_lexical(raw: str) -> str {
+    let s = doc_normalize_slashes(raw.trim())
+    if s.is_empty() {
+        return ""
+    }
+    let prefix = ""
+    let rest = s.clone()
+    if s.starts_with("/") {
+        prefix = "/"
+        rest = s[1..].clone()
+    } else if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        prefix = s[0..3].clone()
+        rest = s[3..].clone()
+    }
+    let parts = rest.split("/")
+    let stack: Vec<str> = []
+    let plen = parts.len()
+    loop (i: u64 = 0u64) {
+        if i >= plen {
+            break
+        }
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." {
+            continue(i + 1u64)
+        }
+        if seg == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1u64] != ".." {
+                stack = stack.slice(0u64, stack.len() - 1u64)
+            } else if prefix.is_empty() {
+                stack.push("..")
+            }
+            continue(i + 1u64)
+        }
+        stack.push(move seg)
+        continue(i + 1u64)
+    }
+    let joined = doc_join_str_vec(stack, "/")
+    if prefix.is_empty() {
+        if joined.is_empty() { "." } else { joined }
+    } else if joined.is_empty() {
+        prefix
+    } else {
+        "$prefix$joined"
+    }
+}
+
+priv fn doc_path_parent(norm_path: str) -> Option<str> {
+    let p = doc_normalize_path_lexical(norm_path)
+    if p.is_empty() || p == "/" || p == "." {
+        return .None
+    }
+    let n = p.len()
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            break
+        }
+        let idx = i - 1u64
+        if p.byte(idx) == '/' {
+            if idx == 0u64 {
+                return .Some("/")
+            }
+            if idx == 2u64 && p.byte(1) == ':' {
+                return .Some(p[0..3].clone())
+            }
+            return .Some(p[0..idx].clone())
+        }
+        continue(idx)
+    }
+    .None
+}
+
+priv fn doc_path_basename(norm_path: str) -> str {
+    let p = doc_normalize_path_lexical(norm_path)
+    let n = p.len()
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            break
+        }
+        let idx = i - 1u64
+        if p.byte(idx) == '/' {
+            return p[(idx + 1u64)..].clone()
+        }
+        continue(idx)
+    }
+    p
+}
+
+priv fn doc_is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn doc_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Resolves the primary repository root for a linked git worktree, matching
+/// `scripts/config_loader.py:resolve_primary_repo_root` and `fractalpus/doctor.py:1984-2043`.
+/// Returns `.None` for normal repos, submodules, bare repos, self-loops, or non-git dirs.
+priv fn doc_resolve_primary_repo_root(repo_root: str) -> Option<str> needs { std.sys.Fs } {
+    let norm_repo = doc_normalize_path_lexical(repo_root)
+    let dot_git = doc_normalize_path_lexical(std.path.join(norm_repo, ".git"))
+    if !doc_is_file(dot_git) {
+        return .None
+    }
+    let .Some(dot_git_raw) = doc_read_text_opt(dot_git) else { return .None }
+    let dot_git_text = doc_strip_utf8_bom(dot_git_raw)
+    let raw_gitdir = ""
+    let lines = dot_git_text.lines()
+    let llen = lines.len()
+    loop (i: u64 = 0u64) {
+        if i >= llen {
+            break
+        }
+        let trimmed = lines[i].trim()
+        let low = doc_ascii_lower(trimmed)
+        if low.starts_with("gitdir:") {
+            raw_gitdir = trimmed[7..].trim()
+            break
+        }
+        continue(i + 1u64)
+    }
+    if raw_gitdir.is_empty() {
+        return .None
+    }
+    let gitdir_path = if doc_is_abs_path(raw_gitdir) {
+        doc_normalize_path_lexical(raw_gitdir)
+    } else {
+        doc_normalize_path_lexical(std.path.join(norm_repo, doc_normalize_slashes(raw_gitdir)))
+    }
+
+    let common_git_dir = ""
+    let commondir_file = doc_normalize_path_lexical(std.path.join(gitdir_path, "commondir"))
+    if doc_is_file(commondir_file) {
+        if doc_read_text_opt(commondir_file) is .Some(cd_raw) {
+            let cd_text = doc_strip_utf8_bom(cd_raw).trim()
+            if !cd_text.is_empty() {
+                common_git_dir = if doc_is_abs_path(cd_text) {
+                    doc_normalize_path_lexical(cd_text)
+                } else {
+                    doc_normalize_path_lexical(std.path.join(gitdir_path, doc_normalize_slashes(cd_text)))
+                }
+            }
+        }
+    } else {
+        // Fallback when commondir file is absent: recognize standard `<primary>/.git/worktrees/<name>`
+        // layout only (never submodules under `/.git/modules/`).
+        let wt_marker = "/.git/worktrees/"
+        let wt_pos: Option<u64> = try {
+            .Some(gitdir_path.find(wt_marker)?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        if wt_pos is .Some(idx) {
+            common_git_dir = doc_normalize_path_lexical("${gitdir_path[0..idx]}/.git")
+        }
+    }
+
+    if common_git_dir.is_empty() {
+        return .None
+    }
+    if doc_path_basename(common_git_dir) != ".git" {
+        return .None
+    }
+    if !doc_is_dir(common_git_dir) {
+        return .None
+    }
+    let .Some(primary_root) = doc_path_parent(common_git_dir) else { return .None }
+    if primary_root.is_empty() || primary_root == norm_repo {
+        return .None
+    }
+    let primary_dot_git = doc_normalize_path_lexical(std.path.join(primary_root, ".git"))
+    if !doc_is_dir(primary_dot_git) {
+        return .None
+    }
+    .Some(primary_root)
+}
+
+priv struct DocPolicyLayer {
+    label: str,
+    is_override: bool,
+    data: std.SecureMap<str, std.json.Value>,
+}
+
 priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
-    let ops_dir = std.path.join(repo_root, ".ops")
-    let ops_cfg_path = std.path.join(ops_dir, "fractalpus.json")
-    let local_cfg_path = std.path.join(ops_dir, "fractalpus.local.json")
-    let root_cfg_path = std.path.join(repo_root, "fractalpus.config.json")
+    let norm_repo = doc_normalize_path_lexical(repo_root)
+    let primary_root = doc_resolve_primary_repo_root(norm_repo)
 
-    let ops_raw = doc_read_text_opt(ops_cfg_path)
-    let local_raw = doc_read_text_opt(local_cfg_path)
-    let root_raw = doc_read_text_opt(root_cfg_path)
+    let cand_paths: Vec<str> = []
+    let cand_labels: Vec<str> = []
+    let cand_is_override: Vec<bool> = []
 
-    let has_ops = ops_raw.is_some()
-    let has_local = local_raw.is_some()
-    let has_root = root_raw.is_some()
-    if !has_ops && !has_local && !has_root {
+    // Exact candidate discovery and evaluation order matching fractalpus/doctor.py:1984-2043:
+    // 1. <repo_root>/fractalpus.config.json
+    // 2. <primary_root>/.ops/fractalpus.json (if linked worktree & distinct)
+    // 3. <repo_root>/.ops/fractalpus.json
+    // 4. <primary_root>/.ops/fractalpus.local.json (if linked worktree & distinct)
+    // 5. <repo_root>/.ops/fractalpus.local.json
+    cand_paths.push(doc_normalize_path_lexical(std.path.join(norm_repo, "fractalpus.config.json")))
+    cand_labels.push("fractalpus.config.json")
+    cand_is_override.push(false)
+
+    let ops_names: Vec<str> = ["fractalpus.json", "fractalpus.local.json"]
+    let on_len = ops_names.len()
+    loop (oi: u64 = 0u64) {
+        if oi >= on_len {
+            break
+        }
+        let fname = ops_names[oi].clone()
+        let rel_label = ".ops/$fname"
+        let repo_ops_path = doc_normalize_path_lexical(std.path.join(std.path.join(norm_repo, ".ops"), fname))
+        if primary_root is .Some(pr) {
+            let primary_ops_path = doc_normalize_path_lexical(std.path.join(std.path.join(pr, ".ops"), fname))
+            if primary_ops_path != repo_ops_path {
+                cand_paths.push(move primary_ops_path)
+                cand_labels.push(rel_label.clone())
+                cand_is_override.push(true)
+            }
+        }
+        cand_paths.push(move repo_ops_path)
+        cand_labels.push(move rel_label)
+        cand_is_override.push(true)
+        continue(oi + 1u64)
+    }
+
+    let layers: Vec<DocPolicyLayer> = []
+    let clen = cand_paths.len()
+    loop (ci: u64 = 0u64) {
+        if ci >= clen {
+            break
+        }
+        let cpath = cand_paths[ci].clone()
+        let clabel = cand_labels[ci].clone()
+        let is_ov = cand_is_override[ci]
+        if doc_read_text_opt(cpath) is .Some(raw_txt) {
+            if doc_parse_json_map(raw_txt) is .Some(parsed_map) {
+                layers.push(DocPolicyLayer {
+                    label: move clabel,
+                    is_override: is_ov,
+                    data: move parsed_map,
+                })
+            } else {
+                return doc_make_check(
+                    "config_banned_models",
+                    "fail",
+                    "malformed $clabel",
+                    false,
+                )
+            }
+        }
+        continue(ci + 1u64)
+    }
+
+    let parsed_count = layers.len()
+    if parsed_count == 0u64 {
         return doc_make_check(
             "config_banned_models",
             "warn",
@@ -554,54 +820,7 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
         )
     }
 
-    let root_map: Option<std.SecureMap<str, std.json.Value>> = .None
-    let ops_map: Option<std.SecureMap<str, std.json.Value>> = .None
-    let local_map: Option<std.SecureMap<str, std.json.Value>> = .None
-    let parsed_count: u64 = 0u64
-
-    if root_raw is .Some(rtxt) {
-        if doc_parse_json_map(rtxt) is .Some(rmap) {
-            parsed_count = parsed_count + 1u64
-            root_map = .Some(rmap)
-        } else {
-            return doc_make_check(
-                "config_banned_models",
-                "fail",
-                "malformed fractalpus.config.json",
-                false,
-            )
-        }
-    }
-
-    if ops_raw is .Some(otxt) {
-        if doc_parse_json_map(otxt) is .Some(omap) {
-            parsed_count = parsed_count + 1u64
-            ops_map = .Some(omap)
-        } else {
-            return doc_make_check(
-                "config_banned_models",
-                "fail",
-                "malformed .ops/fractalpus.json",
-                false,
-            )
-        }
-    }
-
-    if local_raw is .Some(ltxt) {
-        if doc_parse_json_map(ltxt) is .Some(lmap) {
-            parsed_count = parsed_count + 1u64
-            local_map = .Some(lmap)
-        } else {
-            return doc_make_check(
-                "config_banned_models",
-                "fail",
-                "malformed .ops/fractalpus.local.json",
-                false,
-            )
-        }
-    }
-
-    // Pass 1: Resolve ALL banned_models policy layers first (root -> .ops/fractalpus.json -> .ops/fractalpus.local.json).
+    // Pass 1: Resolve ALL banned_models policy layers first in exact precedence order.
     let policy = try {
         doc_new_default_policy()?
     } catch {
@@ -640,16 +859,15 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
     }
 
     let policy_ok = try {
-        if root_map is .Some(rmap) {
-            doc_apply_banned_models_layer(mut policy, rmap)?
-        }
-        if ops_map is .Some(omap) {
-            doc_apply_banned_models_layer(mut policy, omap)?
-            doc_record_overridden_tiers(omap, mut overridden_tiers)
-        }
-        if local_map is .Some(lmap) {
-            doc_apply_banned_models_layer(mut policy, lmap)?
-            doc_record_overridden_tiers(lmap, mut overridden_tiers)
+        loop (li: u64 = 0u64) {
+            if li >= parsed_count {
+                break
+            }
+            doc_apply_banned_models_layer(mut policy, layers[li].data)?
+            if layers[li].is_override {
+                doc_record_overridden_tiers(layers[li].data, mut overridden_tiers)
+            }
+            continue(li + 1u64)
         }
         true
     } catch {
@@ -666,14 +884,16 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
 
     // Pass 2: Evaluate model tiers against the fully resolved policy.
     let hits: Vec<str> = []
-    if root_map is .Some(rmap) {
-        doc_check_models_in_map(rmap, policy, "fractalpus.config.json", false, overridden_tiers, mut hits)
-    }
-    if ops_map is .Some(omap) {
-        doc_check_models_in_map(omap, policy, ".ops/fractalpus.json", true, empty_skip, mut hits)
-    }
-    if local_map is .Some(lmap) {
-        doc_check_models_in_map(lmap, policy, ".ops/fractalpus.local.json", true, empty_skip, mut hits)
+    loop (li: u64 = 0u64) {
+        if li >= parsed_count {
+            break
+        }
+        if layers[li].is_override {
+            doc_check_models_in_map(layers[li].data, policy, layers[li].label, true, empty_skip, mut hits)
+        } else {
+            doc_check_models_in_map(layers[li].data, policy, layers[li].label, false, overridden_tiers, mut hits)
+        }
+        continue(li + 1u64)
     }
 
     if !hits.is_empty() {

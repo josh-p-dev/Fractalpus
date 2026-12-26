@@ -752,7 +752,10 @@ class SignedParetoLeaderboard:
             candidate_metrics=candidate_metrics,
             critical_checks_ok=critical_checks_ok,
         )
-        strict_holdouts = bool(require_holdout_novelty or require_evalue_promote)
+        # Keep statistical promotion and holdout novelty requirements orthogonal:
+        # deterministic/native callers enforce e-value promotion without synthetic
+        # holdout mutation pairs, while EvalFirewall opts into strict holdouts.
+        strict_holdouts = bool(require_holdout_novelty)
         contamination_novel, overlap_max_jaccard, holdout_err = _check_holdout_novelty(
             prev_holdouts,
             new_holdouts,

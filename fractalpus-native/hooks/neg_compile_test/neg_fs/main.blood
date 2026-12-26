@@ -1,0 +1,13 @@
+namespace neg_fs
+
+pub fn evaluate_pure(path: str) -> bool {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    if evaluate_pure(".") { 0 } else { 1 }
+}

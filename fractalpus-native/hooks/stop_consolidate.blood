@@ -250,23 +250,7 @@ priv fn sc_normalize_command(raw: str) -> str {
 }
 
 priv fn sc_has_shell_metachar(cmd: str) -> bool {
-    let n = cmd.len()
-    loop (i: u64 = 0) {
-        if i >= n {
-            break false
-        }
-        let b = cmd.byte(i)
-        if b == 59 || b == 38 || b == 124 || b == 96 || b == 60 || b == 62 || b == 13 || b == 10 {
-            break true
-        }
-        if b == 36 && i + 1 < n {
-            let b1 = cmd.byte(i + 1)
-            if b1 == 40 || b1 == 123 {
-                break true
-            }
-        }
-        continue(i + 1)
-    }
+    jit_has_compound_shell_syntax(cmd)
 }
 
 priv fn sc_contains_word_ci(hay_lower: str, word_lower: str) -> bool {
@@ -337,8 +321,62 @@ priv fn sc_starts_with_cmd_prefix(cmd_lower: str, prefix: str) -> bool {
     cmd_lower.len() == plen || cmd_lower.byte(plen) == 32
 }
 
+priv fn sc_entry_ineligible_for_tier_a(obj: std.SecureMap<str, std.json.Value>, cmd: str) -> bool {
+    if jit_is_truncated_command(cmd)
+        || jit_is_redacted_or_secret_marker(cmd) {
+        return true
+    }
+    if obj.get_view_str("is_error") is .Some(v) {
+        if v.as_bool() ?? false {
+            return true
+        }
+    }
+    if obj.get_view_str("had_secret") is .Some(v) {
+        if v.as_bool() ?? false {
+            return true
+        }
+    }
+    if obj.get_view_str("ok") is .Some(v) {
+        if v.as_bool() is .Some(ok_val) {
+            if !ok_val {
+                return true
+            }
+        }
+    }
+    let code_keys = ["exit_code", "returncode", "exitCode"]
+    for ck in code_keys {
+        if sc_map_nonzero_exit(obj, ck) is .Some(_) {
+            return true
+        }
+    }
+    let st = ascii_lower(map_get_str(obj, "status").trim())
+    if st == "error" || st == "failed" || st == "failure" || st == "err" || st == "nonzero" {
+        return true
+    }
+    if ascii_lower(map_get_str(obj, "decision").trim()) == "deny" {
+        return true
+    }
+    if obj.get_view_str("error") is .Some(ev) {
+        if ev.as_bool() is .Some(b) {
+            if b {
+                return true
+            }
+        } else if ev.as_str_view() is .Some(sv) {
+            if !sv.trim().is_empty() {
+                return true
+            }
+        } else if ev.is_object() {
+            return true
+        }
+    }
+    false
+}
+
 priv fn sc_is_tier_a_command(cmd: str) -> bool {
-    if cmd.is_empty() || sc_has_shell_metachar(cmd) {
+    if cmd.is_empty()
+        || jit_has_compound_shell_syntax(cmd)
+        || jit_is_truncated_command(cmd)
+        || jit_is_redacted_or_secret_marker(cmd) {
         return false
     }
     let lo = ascii_lower(cmd)
@@ -670,15 +708,18 @@ priv fn sc_record_scar(
     if seen_sigs.contains_str(sig) {
         return false
     }
-    seen_sigs.insert(sig.clone(), true)
     let out = std.bytes.Bytes.with_capacity(96 + redacted_summary.len())
     out.push_byte(123)
     push_json_str_field(mut out, true, "organ", "stop_consolidate")
     push_json_str_field(mut out, false, "signature", sig)
     push_json_str_field(mut out, false, "summary", redacted_summary)
     out.push_byte(125)
-    append_line_to_file(graveyard_path, out.to_str() ?? "{}")
-    true
+    if append_line_to_file(graveyard_path, out.to_str() ?? "{}") {
+        seen_sigs.insert(sig.clone(), true)
+        true
+    } else {
+        false
+    }
 }
 
 priv fn sc_load_consent(cwd: str) -> ScConsentInfo needs { std.sys.Fs, std.sys.Random } {
@@ -780,25 +821,25 @@ pub fn evaluate_stop_consolidate(
     let .Some(cmd_counts) = cmd_counts_opt else {
         let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
         let summary = sc_build_summary_json(counts, consent, false)
-        append_line_to_file(ledger_path, summary)
+        let _ok = append_line_to_file(ledger_path, summary)
         return summary
     }
     let .Some(promos_seen) = promos_seen_opt else {
         let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
         let summary = sc_build_summary_json(counts, consent, false)
-        append_line_to_file(ledger_path, summary)
+        let _ok = append_line_to_file(ledger_path, summary)
         return summary
     }
     let .Some(tier_b_seen) = tier_b_seen_opt else {
         let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
         let summary = sc_build_summary_json(counts, consent, false)
-        append_line_to_file(ledger_path, summary)
+        let _ok = append_line_to_file(ledger_path, summary)
         return summary
     }
     let .Some(scars_seen) = scars_seen_opt else {
         let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
         let summary = sc_build_summary_json(counts, consent, false)
-        append_line_to_file(ledger_path, summary)
+        let _ok = append_line_to_file(ledger_path, summary)
         return summary
     }
 
@@ -818,7 +859,7 @@ pub fn evaluate_stop_consolidate(
             counts.scanned_lines += 1
             if parse_json_opt(wal_lines[i]) is .Some(obj) {
                 let cmd = sc_extract_cmd_from_map(obj)
-                if !cmd.is_empty() {
+                if !cmd.is_empty() && !sc_entry_ineligible_for_tier_a(obj, cmd) {
                     sc_record_command(cmd, mut cmd_counts, mut cmd_order)
                 }
             }
@@ -859,17 +900,19 @@ pub fn evaluate_stop_consolidate(
                             let _mk = fs_make_dir_all(smart_dir)
                             let rec_json = sc_build_smartscript_json(slug, safe_cmd, freq)
                             if fs_write_text(script_path, rec_json) {
-                                append_line_to_file(promo_path, rec_json)
-                                promos_seen.insert(slug, true)
-                                counts.promoted_count += 1
+                                if append_line_to_file(promo_path, rec_json) {
+                                    promos_seen.insert(slug, true)
+                                    counts.promoted_count += 1
+                                }
                             }
                         }
                     } else {
                         if !tier_b_seen.contains_str(slug) {
                             let rec_json = sc_build_tier_b_json(slug, safe_cmd, freq)
-                            append_line_to_file(tier_b_path, rec_json)
-                            tier_b_seen.insert(slug, true)
-                            counts.tier_b_queued_count += 1
+                            if append_line_to_file(tier_b_path, rec_json) {
+                                tier_b_seen.insert(slug, true)
+                                counts.tier_b_queued_count += 1
+                            }
                         }
                     }
                 }
@@ -967,6 +1010,6 @@ pub fn evaluate_stop_consolidate(
         || counts.scars_written_count > 0
     let summary_json = sc_build_summary_json(counts, consent, effective)
     let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
-    append_line_to_file(ledger_path, summary_json)
+    let _ledger_ok = append_line_to_file(ledger_path, summary_json)
     summary_json
 }

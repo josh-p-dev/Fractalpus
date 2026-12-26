@@ -21,8 +21,9 @@ namespace fractalpus_hooks
 //    (e.g. `-fu`, `-uf`, `-vf`), `+refspec`, `refs/heads/main`, `refs/heads/master`,
 //    `HEAD:refs/heads/main`, `HEAD:refs/heads/master`.
 //
-// Effect row of `evaluate_extended_pre_tool` and `resolve_caller_role` is strictly
-// bounded to `needs { std.sys.Fs, std.sys.Random }`.
+// Effect row of `evaluate_extended_pre_tool` is strictly bounded to
+// `needs { std.sys.Fs, std.sys.Clock, std.sys.Random }`, and `resolve_caller_role`
+// to `needs { std.sys.Fs, std.sys.Random }`.
 
 // ============================================================================
 // 0. Internal Types & Byte / String / Path Helpers
@@ -898,11 +899,11 @@ priv fn ge_is_protected_branch_ref(ref_raw: str) -> bool {
         }
     }
     let colon_pos: u64 = loop (i: u64 = 0) {
-        if i >= r.len() { break 0 }
+        if i >= r.len() { break r.len() }
         if r.byte(i) == 58 { break i }
         continue(i + 1)
     }
-    if colon_pos > 0 {
+    if colon_pos < r.len() {
         let dst = ge_slice(r, colon_pos + 1, r.len())
         if dst == "main" || dst == "master" || dst == "refs/heads/main" || dst == "refs/heads/master" {
             return true
@@ -1539,7 +1540,6 @@ priv fn ge_unlock_token_matches(
     tok: std.json.Value,
     norm_target: str,
     norm_cwd: str,
-    has_now: bool,
     now_ts: std.time.Timestamp,
 ) -> bool {
     if !tok.is_object() {
@@ -1600,7 +1600,7 @@ priv fn ge_unlock_token_matches(
     if r1.is_empty() && r2.is_empty() {
         return false
     }
-    // 4. Valid timezone-aware RFC3339 expiry (+ future check when now_utc supplied)
+    // 4. Valid timezone-aware RFC3339 expiry (strictly in the future vs trusted wall clock)
     let exp1 = ge_trim(val_get_str(tok, "expiry"))
     let exp_raw = if !exp1.is_empty() { exp1 } else { ge_trim(val_get_str(tok, "Expiry")) }
     if !ge_is_tz_aware_rfc3339(exp_raw) {
@@ -1615,7 +1615,7 @@ priv fn ge_unlock_token_matches(
     let .Some(exp_ts) = exp_opt else {
         return false
     }
-    if has_now && !(exp_ts > now_ts) {
+    if !(exp_ts > now_ts) {
         return false
     }
     true
@@ -1625,11 +1625,10 @@ priv fn ge_eval_unlock_value(
     v: std.json.Value,
     norm_target: str,
     norm_cwd: str,
-    has_now: bool,
     now_ts: std.time.Timestamp,
 ) -> GeUnlockState {
     if v.is_object() {
-        if ge_unlock_token_matches(v, norm_target, norm_cwd, has_now, now_ts) {
+        if ge_unlock_token_matches(v, norm_target, norm_cwd, now_ts) {
             return GeUnlockState { unlocked: true, saw_corrupt: false }
         }
         return GeUnlockState { unlocked: false, saw_corrupt: false }
@@ -1638,7 +1637,7 @@ priv fn ge_eval_unlock_value(
         loop (i: u64 = 0) {
             if i >= v.len() { break }
             if v.at_view(i) is .Some(item) {
-                if ge_unlock_token_matches(item, norm_target, norm_cwd, has_now, now_ts) {
+                if ge_unlock_token_matches(item, norm_target, norm_cwd, now_ts) {
                     return GeUnlockState { unlocked: true, saw_corrupt: false }
                 }
             }
@@ -1654,35 +1653,14 @@ priv fn ge_target_has_valid_unlock(
     event: HookEvent,
     norm_target: str,
     norm_cwd: str,
-) -> GeUnlockState needs { std.sys.Fs } {
-    let now_raw = ge_trim(map_get_str(root, "now_utc"))
-    let has_now = false
-    let now_ts: std.time.Timestamp = try {
-        if !now_raw.is_empty() && ge_is_tz_aware_rfc3339(now_raw) {
-            let parsed = std.time.parse_rfc3339(now_raw)?
-            has_now = true
-            parsed
-        } else {
-            std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
-        }
-    } catch {
-        std.Malformed { .. } => {
-            has_now = false
-            // Fallback epoch timestamp (unused because has_now == false)
-            try {
-                std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
-            } catch {
-                std.Malformed { .. } => {
-                    return GeUnlockState { unlocked: false, saw_corrupt: true }
-                }
-            }
-        }
-    }
+) -> GeUnlockState needs { std.sys.Fs, std.sys.Clock } {
+    // Always use trusted wall clock; never trust caller-supplied JSON `now_utc`.
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
     let saw_corrupt = false
     let root_keys = ["contractUnlock", "contract_unlock"]
     for rk in root_keys {
         if root.get_view_str(rk) is .Some(rv) {
-            let st = ge_eval_unlock_value(rv, norm_target, norm_cwd, has_now, now_ts)
+            let st = ge_eval_unlock_value(rv, norm_target, norm_cwd, now_ts)
             if st.unlocked {
                 return GeUnlockState { unlocked: true, saw_corrupt: false }
             }
@@ -1702,7 +1680,7 @@ priv fn ge_target_has_valid_unlock(
         if fs_exists(up) {
             if fs_read_text(up) is .Some(raw) {
                 if ge_parse_json_value_opt(raw) is .Some(uv) {
-                    let st = ge_eval_unlock_value(uv, norm_target, norm_cwd, has_now, now_ts)
+                    let st = ge_eval_unlock_value(uv, norm_target, norm_cwd, now_ts)
                     if st.unlocked {
                         return GeUnlockState { unlocked: true, saw_corrupt: false }
                     }
@@ -1757,7 +1735,7 @@ priv fn ge_is_pinned_by_any_manifest(target_raw: str, norm_target: str, cwd: str
 priv fn ge_check_contract_lock(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
-) -> PolicyDecision needs { std.sys.Fs } {
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Clock } {
     let tool = ascii_lower(ge_trim(event.tool_name))
     if !topo_is_direct_edit_tool(tool) || event.file_paths.is_empty() {
         return allow_decision()
@@ -1809,9 +1787,33 @@ priv fn ge_check_pr_verify_gate(
     if !topo_is_shell_tool(tool) || event.command_line.is_empty() {
         return allow_decision()
     }
-    let scrubbed = ascii_lower(ge_scrub_msg_flags(event.command_line))
-    let is_pr_create = ge_contains_word_ci(scrubbed, "gh") && scrubbed.contains("pr create")
-    let is_pr_merge = ge_contains_word_ci(scrubbed, "gh") && scrubbed.contains("pr merge")
+    let scrubbed = ge_scrub_msg_flags(event.command_line)
+    let is_pr_create = false
+    let is_pr_merge = false
+    let segs = ge_split_cmd_segments(scrubbed)
+    for seg in segs {
+        let tk = tokenize_shell_segment(seg)
+        if !tk.ok || tk.tokens.is_empty() {
+            continue
+        }
+        let start = ge_skip_leading_env_and_call_op(tk.tokens)
+        if start < tk.tokens.len() && cmd_basename(tk.tokens[start]) == "gh" {
+            loop (ti: u64 = start + 1) {
+                if ti + 1 >= tk.tokens.len() { break }
+                let t1 = ascii_lower(strip_shell_quotes(tk.tokens[ti]))
+                let t2 = ascii_lower(strip_shell_quotes(tk.tokens[ti + 1]))
+                if t1 == "pr" && t2 == "create" {
+                    is_pr_create = true
+                    break
+                }
+                if t1 == "pr" && t2 == "merge" {
+                    is_pr_merge = true
+                    break
+                }
+                continue(ti + 1)
+            }
+        }
+    }
     if !is_pr_create && !is_pr_merge {
         return allow_decision()
     }
@@ -2608,7 +2610,7 @@ pub fn evaluate_extended_pre_tool(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
     level: str,
-) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     // 1. Bucket-A supplement (NEVER bypassed by CoS or readonly exemptions!)
     let sup = ge_bucket_a_supplement_check(event)
     if !sup.allow {

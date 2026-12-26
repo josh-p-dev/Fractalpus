@@ -293,3 +293,91 @@ test "staleness: banner exact tags" {
         assert evaluate_staleness_banner(rr, er).contains("[SHIFT_ROTATION_TRIGGER]")
     }
 }
+
+// =========================================================================
+// 11. Corrupt staleness state file fails closed (RED) without resetting
+// =========================================================================
+
+test "staleness: corrupt state file fails closed red" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/corrupt_art/scratch")?
+        let state_path = "/corrupt_art/scratch/.fractalpus_shift_state.json"
+        std.sys.write_text(state_path, "{not valid json!!!")?
+
+        let (r, e) = sg_test_parse_event("{\"conversationId\":\"c_bad\",\"artifactDirectoryPath\":\"/corrupt_art\",\"initialNumSteps\":5,\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"src/foo.blood\"}}}")?
+        let dec = evaluate_staleness_pre_tool(r, e, "L1")
+        assert !dec.allow
+        assert dec.rule == "shift_staleness_red_hard_gate"
+        assert dec.reason.contains("shift state corrupt")
+
+        // Corrupt state file is preserved (not reset to GREEN).
+        let after = fs_read_text(state_path) ?? ""
+        assert after == "{not valid json!!!"
+    }
+}
+
+// =========================================================================
+// 12. Empty artifact_dir persists under <cwd>/.ops/shifts/<safe_cid>.staleness.json
+// =========================================================================
+
+test "staleness: empty artifact_dir fallback persists sanitized cid" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let (r1, e1) = sg_test_parse_event("{\"cwd\":\"/fb_ws\",\"conversationId\":\"../../evil/cid:1\",\"level\":\"L1\",\"initialNumSteps\":410}")?
+        let b1 = evaluate_staleness_banner(r1, e1)
+        assert b1.contains("[SHIFT_ROTATION_TRIGGER]")
+
+        let expected_path = "/fb_ws/.ops/shifts/______evil_cid_1.staleness.json"
+        assert fs_exists(expected_path)
+        let saved = fs_read_text(expected_path) ?? ""
+        assert saved.contains("\"zone\":\"red\"")
+        assert saved.contains("\"max_steps\":410")
+
+        // Subsequent call with low steps STILL reads persisted RED from fallback path.
+        let (r2, e2) = sg_test_parse_event("{\"cwd\":\"/fb_ws\",\"conversationId\":\"../../evil/cid:1\",\"level\":\"L1\",\"initialNumSteps\":2}")?
+        assert evaluate_staleness_banner(r2, e2).contains("[SHIFT_ROTATION_TRIGGER]")
+    }
+}
+
+// =========================================================================
+// 13. Conflicting command aliases fail closed (deny)
+// =========================================================================
+
+test "staleness: conflicting command aliases fail closed" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let payload = "{\"cwd\":\"/alias_ws\",\"conversationId\":\"al1\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo safe\",\"command\":\"rm -rf /\"}}"
+        let (r, e) = sg_test_parse_event(payload)?
+        assert e.has_conflicting_command_aliases
+
+        let dec = evaluate_staleness_pre_tool(r, e, "L3")
+        assert !dec.allow
+        assert dec.rule == "conflicting_command_aliases"
+
+        let out = evaluate_pre_tool_payload(payload)
+        assert out.contains("\"decision\":\"deny\"")
+        assert out.contains("conflicting command alias")
+
+        // Matching aliases (ignoring surrounding whitespace) are allowed.
+        let ok_payload = "{\"cwd\":\"/alias_ws\",\"conversationId\":\"al2\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"  echo ok \",\"command\":\"echo ok\"}}"
+        let (_rok, eok) = sg_test_parse_event(ok_payload)?
+        assert !eok.has_conflicting_command_aliases
+    }
+}
+
+// =========================================================================
+// 14. Single allowed post-compaction PreToolUse increments counter by 1, not 2
+// =========================================================================
+
+test "staleness: single post_compact pre_tool_use increments by one" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let payload = "{\"cwd\":\"/inc_ws\",\"artifactDirectoryPath\":\"/inc_art\",\"conversationId\":\"inc1\",\"level\":\"L1\",\"postCompact\":true,\"tool_name\":\"read_file\",\"tool_input\":{\"Path\":\"README.md\"}}"
+        let out = evaluate_pre_tool_payload(payload)
+        assert out.contains("\"decision\":\"allow\"")
+        // L1 threshold is 2 compactions: a single post-compaction call must stay at 1 (not RED).
+        assert !out.contains("[SHIFT_ROTATION_TRIGGER]")
+
+        let state_path = "/inc_art/scratch/.fractalpus_shift_state.json"
+        assert fs_exists(state_path)
+        let saved = fs_read_text(state_path) ?? ""
+        assert saved.contains("\"max_compactions\":1")
+    }
+}

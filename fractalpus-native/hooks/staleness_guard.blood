@@ -579,6 +579,26 @@ priv fn sg_write_state_atomic(state_path: str, json: str) needs { std.sys.Fs } {
     }
 }
 
+priv fn sg_sanitize_cid(raw: str) -> str {
+    if raw.is_empty() {
+        return "default"
+    }
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = raw.byte(i)
+        if is_ascii_alnum(b) || b == 45 || b == 95 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95)
+        }
+        continue(i + 1)
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { "default" } else { s }
+}
+
 priv fn sg_resolve_cid_key(event: HookEvent) -> str {
     let raw: str = if !event.conversation_id.is_empty() {
         event.conversation_id.clone()
@@ -587,8 +607,7 @@ priv fn sg_resolve_cid_key(event: HookEvent) -> str {
     } else {
         "default"
     }
-    let safe = safe_cid(raw)
-    if safe.is_empty() { "default" } else { safe }
+    sg_sanitize_cid(raw)
 }
 
 priv fn sg_update_state_body(
@@ -602,14 +621,33 @@ priv fn sg_update_state_body(
 ) -> SgEvalResult needs { std.sys.Fs, std.sys.Random } {
     let existing_root: Option<std.SecureMap<str, std.json.Value>> = .None
     if fs_exists(state_path) {
-        if fs_read_text(state_path) is .Some(raw_state) {
-            existing_root = parse_json_opt(raw_state)
+        let .Some(raw_state) = fs_read_text(state_path) else {
+            return SgEvalResult {
+                zone: "red",
+                reasons: ["shift state unreadable"],
+                level: eff_level.clone(),
+            }
         }
+        let .Some(parsed_state) = parse_json_opt(raw_state) else {
+            return SgEvalResult {
+                zone: "red",
+                reasons: ["shift state corrupt"],
+                level: eff_level.clone(),
+            }
+        }
+        existing_root = .Some(parsed_state)
     }
 
     let prev = sg_empty_persisted_state()
     if existing_root is .Some(m) {
         if m.get_view_str(cid_key) is .Some(ev) {
+            if !ev.is_object() {
+                return SgEvalResult {
+                    zone: "red",
+                    reasons: ["shift state entry corrupt"],
+                    level: eff_level.clone(),
+                }
+            }
             prev = sg_parse_persisted_entry(ev)
         }
     }
@@ -673,7 +711,19 @@ priv fn sg_eval_with_state(
     let tr_path = sg_find_transcript_path(root, event.artifact_dir)
     let stats = sg_inspect_transcript(tr_path)
 
-    if event.artifact_dir.is_empty() {
+    let cid_key = sg_resolve_cid_key(event)
+    let state_dir: str = ""
+    let state_path: str = ""
+    let lock_path: str = ""
+    if !event.artifact_dir.is_empty() {
+        state_dir = join_path(event.artifact_dir, "scratch")
+        state_path = join_path(state_dir, ".fractalpus_shift_state.json")
+        lock_path = join_path(state_dir, ".fractalpus_shift_state.lock")
+    } else if !event.cwd.is_empty() {
+        state_dir = join_path(event.cwd, ".ops/shifts")
+        state_path = join_path(state_dir, "${cid_key}.staleness.json")
+        lock_path = join_path(state_dir, "${cid_key}.staleness.lock")
+    } else {
         let cur_comp: u64 = if event.post_compact {
             sg_max_u64(stats.compactions, 1)
         } else {
@@ -682,11 +732,7 @@ priv fn sg_eval_with_state(
         return sg_eval_zone_pure(steps, stats.size_bytes, cur_comp, stats, th, eff_level)
     }
 
-    let scratch_dir = join_path(event.artifact_dir, "scratch")
-    let _mk = fs_make_dir_all(scratch_dir)
-    let state_path = join_path(scratch_dir, ".fractalpus_shift_state.json")
-    let lock_path = join_path(scratch_dir, ".fractalpus_shift_state.lock")
-    let cid_key = sg_resolve_cid_key(event)
+    let _mk = fs_make_dir_all(state_dir)
 
     let lock_busy: bool = false
     let lock_fatal: bool = false
@@ -1198,11 +1244,77 @@ priv fn sg_is_tool_allowed_in_red(
 // Public Exported Entrypoints (Stage-2 Wiring Contract)
 // =========================================================================
 
+pub struct StalenessPreToolResult {
+    pub decision: PolicyDecision,
+    pub banner: str,
+}
+
+priv fn sg_format_banner(res: SgEvalResult) -> str {
+    let reason_str = sg_join_reasons(res.reasons)
+    if res.zone == "red" {
+        return "[SHIFT_ROTATION_TRIGGER] RED — SHIFT ROTATION REQUIRED | level=${res.level} | ${reason_str}"
+    }
+    if res.zone == "yellow" {
+        return "[SHIFT_STALENESS_YELLOW] YELLOW — PREPARE SHIFT HANDOFF | level=${res.level} | ${reason_str}"
+    }
+    ""
+}
+
+pub fn evaluate_staleness_pre_tool_with_banner(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    level: str,
+) -> StalenessPreToolResult needs { std.sys.Fs, std.sys.Random } {
+    if event.has_conflicting_command_aliases {
+        return StalenessPreToolResult {
+            decision: deny_decision(
+                "conflicting_command_aliases",
+                "Blocked (fail-closed): conflicting command alias fields in tool input.",
+            ),
+            banner: "",
+        }
+    }
+    let res = sg_eval_with_state(root, event, level)
+    let banner = sg_format_banner(res)
+    if event.tool_name.trim().is_empty() {
+        return StalenessPreToolResult {
+            decision: allow_decision(),
+            banner: banner,
+        }
+    }
+    if res.zone != "red" {
+        return StalenessPreToolResult {
+            decision: allow_decision(),
+            banner: banner,
+        }
+    }
+    if sg_is_tool_allowed_in_red(root, event) {
+        return StalenessPreToolResult {
+            decision: allow_decision(),
+            banner: banner,
+        }
+    }
+    let reason_str = sg_join_reasons(res.reasons)
+    StalenessPreToolResult {
+        decision: deny_decision(
+            "shift_staleness_red_hard_gate",
+            "[SHIFT_ROTATION_TRIGGER] RED — SHIFT ROTATION REQUIRED (level=${res.level}, ${reason_str}). Tool '${event.tool_name}' is blocked at RED staleness; only handoff/read-only/drain operations are allowed.",
+        ),
+        banner: banner,
+    }
+}
+
 pub fn evaluate_staleness_pre_tool(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
     level: str,
 ) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    if event.has_conflicting_command_aliases {
+        return deny_decision(
+            "conflicting_command_aliases",
+            "Blocked (fail-closed): conflicting command alias fields in tool input.",
+        )
+    }
     if event.tool_name.trim().is_empty() {
         return allow_decision()
     }
@@ -1225,12 +1337,5 @@ pub fn evaluate_staleness_banner(
     event: HookEvent,
 ) -> str needs { std.sys.Fs, std.sys.Random } {
     let res = sg_eval_with_state(root, event, event.level_hint)
-    let reason_str = sg_join_reasons(res.reasons)
-    if res.zone == "red" {
-        return "[SHIFT_ROTATION_TRIGGER] RED — SHIFT ROTATION REQUIRED | level=${res.level} | ${reason_str}"
-    }
-    if res.zone == "yellow" {
-        return "[SHIFT_STALENESS_YELLOW] YELLOW — PREPARE SHIFT HANDOFF | level=${res.level} | ${reason_str}"
-    }
-    ""
+    sg_format_banner(res)
 }

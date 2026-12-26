@@ -28,6 +28,22 @@ priv fn ss_redact_and_clamp(raw: str, max_bytes: u64, suffix: str) -> str {
     ss_clamp_utf8(redacted, max_bytes, suffix)
 }
 
+priv fn ss_normalize_slashes(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 92 {
+            out.push_byte(47)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
 priv fn ss_normalize_repo(raw: str) -> str {
     let s = ascii_lower(raw.trim())
     if s.is_empty() {
@@ -42,20 +58,21 @@ priv fn ss_normalize_repo(raw: str) -> str {
     } else {
         s
     }
-    let end1: u64 = loop (j: u64 = after_prefix.len()) {
+    let slashed = ss_normalize_slashes(after_prefix)
+    let end1: u64 = loop (j: u64 = slashed.len()) {
         if j == 0 { break 0 }
-        let b = after_prefix.byte(j - 1)
-        if b == 47 || b == 92 { continue(j - 1) }
+        let b = slashed.byte(j - 1)
+        if b == 47 { continue(j - 1) }
         break j
     }
-    let trimmed_slash: view str = after_prefix[0..end1]
+    let trimmed_slash: view str = slashed[0..end1]
     let clean = trimmed_slash.to_owned()
     if clean.ends_with(".git") && clean.len() > 4 {
         let no_git: view str = clean[0..(clean.len() - 4)]
         let end2: u64 = loop (k: u64 = no_git.len()) {
             if k == 0 { break 0 }
             let b = no_git.byte(k - 1)
-            if b == 47 || b == 92 { continue(k - 1) }
+            if b == 47 { continue(k - 1) }
             break k
         }
         let final_view: view str = no_git[0..end2]
@@ -100,6 +117,7 @@ priv fn ss_extract_federation_consent(cfg_opt: Option<std.SecureMap<str, std.jso
 priv fn ss_validate_mission(
     mission_path: str,
     config_repo: str,
+    workspace_path: str,
 ) -> str needs { std.sys.Fs, std.sys.Random } {
     let .Some(raw) = fs_read_text(mission_path) else {
         return "[MISSION-AUTHORITY-SKIPPED] unreadable MISSION.json"
@@ -120,45 +138,36 @@ priv fn ss_validate_mission(
         return "[MISSION-AUTHORITY-SKIPPED] status is not active"
     }
 
-    // superseded_by MUST be absent, null, or empty trimmed string; non-string fails closed.
+    // superseded_by MUST be absent or explicit JSON null; any other value fails closed.
     if m.get_view_str("superseded_by") is .Some(sup_v) {
-        if ss_is_superseded_value(sup_v) {
+        if !sup_v.is_null() {
             return "[MISSION-AUTHORITY-SKIPPED] superseded"
         }
     }
 
-    // scope_repo (or fallback repo) MUST be a non-empty string.
+    // scope_repo MUST be a non-empty string.
     let raw_scope = ""
     let has_scope_key = false
     if m.get_view_str("scope_repo") is .Some(sc_v) {
-        if !sc_v.is_null() {
-            match sc_v.as_str_view() {
-                .Some(sv) => {
-                    let trimmed = sv.trim()
-                    if !trimmed.is_empty() {
-                        raw_scope = trimmed.clone()
-                        has_scope_key = true
-                    }
-                },
-                .None => {
-                    return "[MISSION-AUTHORITY-SKIPPED] invalid scope_repo type"
-                },
-            }
+        has_scope_key = true
+        if sc_v.is_null() {
+            return "[MISSION-AUTHORITY-SKIPPED] missing scope_repo"
+        }
+        match sc_v.as_str_view() {
+            .Some(sv) => {
+                let trimmed = sv.trim()
+                if trimmed.is_empty() {
+                    return "[MISSION-AUTHORITY-SKIPPED] missing scope_repo"
+                }
+                raw_scope = trimmed.clone()
+            },
+            .None => {
+                return "[MISSION-AUTHORITY-SKIPPED] invalid scope_repo type"
+            },
         }
     }
     if !has_scope_key {
-        if m.get_view_str("repo") is .Some(repo_v) {
-            if !repo_v.is_null() {
-                match repo_v.as_str_view() {
-                    .Some(sv) => {
-                        raw_scope = sv.trim()
-                    },
-                    .None => {
-                        return "[MISSION-AUTHORITY-SKIPPED] invalid repo type"
-                    },
-                }
-            }
-        }
+        return "[MISSION-AUTHORITY-SKIPPED] missing scope_repo"
     }
 
     let canon_scope = ss_normalize_repo(raw_scope)
@@ -166,8 +175,14 @@ priv fn ss_validate_mission(
         return "[MISSION-AUTHORITY-SKIPPED] missing scope_repo"
     }
 
-    if !config_repo.is_empty() && canon_scope != config_repo {
-        return "[MISSION-AUTHORITY-SKIPPED] scope_repo mismatch ($canon_scope != $config_repo)"
+    let canon_workspace = ss_normalize_repo(workspace_path)
+    if config_repo.is_empty() && canon_workspace.is_empty() {
+        return "[MISSION-AUTHORITY-SKIPPED] missing authority target"
+    }
+    let matches_config = !config_repo.is_empty() && canon_scope == config_repo
+    let matches_workspace = !canon_workspace.is_empty() && canon_scope == canon_workspace
+    if !matches_config && !matches_workspace {
+        return "[MISSION-AUTHORITY-SKIPPED] scope_repo mismatch ($canon_scope)"
     }
 
     let title = ss_redact_and_clamp(map_get_str(m, "title").trim(), 160, "...")
@@ -507,8 +522,11 @@ pub fn evaluate_session_start(
     sections.push("[SESSION-START epoch=$epoch_s]")
     sections.push("[FEDERATION-CONSENT] state=$consent_state")
 
+    let mission_ok = true
     if has_mission {
-        sections.push(ss_validate_mission(mission_path, config_repo))
+        let mission_banner = ss_validate_mission(mission_path, config_repo, event.cwd)
+        mission_ok = mission_banner.starts_with("[MISSION-ACTIVE]")
+        sections.push(mission_banner)
     }
 
     sections.push(ss_build_workspace_root_binding(event, true))
@@ -516,7 +534,7 @@ pub fn evaluate_session_start(
     sections.push(ss_build_owned_glob_active_scars(event.cwd, owned_globs))
     sections.push(ss_build_smartscript_vitals(event.cwd))
 
-    if has_current {
+    if has_current && mission_ok {
         if fs_read_text(current_path) is .Some(raw_current) {
             let cleaned_current = strip_utf8_bom(raw_current)
             let clamped = ss_redact_and_clamp(cleaned_current, 4096, "... [truncated]")

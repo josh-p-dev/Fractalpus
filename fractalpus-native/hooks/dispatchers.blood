@@ -464,7 +464,7 @@ priv fn run_stop() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.s
     0
 }
 
-priv fn evaluate_pre_tool_payload(trimmed: str) -> str needs { std.sys.Fs, std.sys.Random } {
+priv fn evaluate_pre_tool_payload(trimmed: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if trimmed.is_empty() || trimmed == "{}" {
         return "{}"
     }
@@ -473,6 +473,9 @@ priv fn evaluate_pre_tool_payload(trimmed: str) -> str needs { std.sys.Fs, std.s
             return "{}"
         }
         let event = extract_hook_event(root)
+        if event.has_conflicting_command_aliases {
+            return format_pre_tool_deny("Blocked (fail-closed): conflicting command alias fields in tool input.", event.harness)
+        }
         let cfg = load_safety_config(event.cwd, event.command_line)
         let safety_dec = evaluate_safety_policy(event, cfg)
         if !safety_dec.allow {
@@ -480,9 +483,9 @@ priv fn evaluate_pre_tool_payload(trimmed: str) -> str needs { std.sys.Fs, std.s
         }
         let level = resolve_caller_level(event, "")
         let role = resolve_caller_role(root, event)
-        let stale_dec = evaluate_staleness_pre_tool(root, event, level)
-        if !stale_dec.allow {
-            return format_pre_tool_deny(stale_dec.reason, event.harness)
+        let stale_res = evaluate_staleness_pre_tool_with_banner(root, event, level)
+        if !stale_res.decision.allow {
+            return format_pre_tool_deny(stale_res.decision.reason, event.harness)
         }
         let ext_dec = evaluate_extended_pre_tool(root, event, level)
         if !ext_dec.allow {
@@ -495,7 +498,7 @@ priv fn evaluate_pre_tool_payload(trimmed: str) -> str needs { std.sys.Fs, std.s
             }
         }
         let inbox_ctx = drain_urgent_inbox(event)
-        let stale_banner = evaluate_staleness_banner(root, event)
+        let stale_banner = stale_res.banner
         let combined_ctx: str = if !inbox_ctx.is_empty() && !stale_banner.is_empty() {
             "$inbox_ctx\n$stale_banner"
         } else if !inbox_ctx.is_empty() {
@@ -508,7 +511,7 @@ priv fn evaluate_pre_tool_payload(trimmed: str) -> str needs { std.sys.Fs, std.s
     format_pre_tool_deny("Blocked (fail-closed): malformed hook JSON payload.", .Generic)
 }
 
-priv fn run_pre_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn run_pre_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let raw_opt = read_stdin_text()
     let .Some(raw) = raw_opt else {
         write_json_line(format_pre_tool_deny("Blocked (fail-closed): invalid UTF-8 or unreadable hook payload.", .Generic))
@@ -519,23 +522,42 @@ priv fn run_pre_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Rand
     0
 }
 
-priv fn canary_response_is_blocked(resp: str) -> bool needs { std.sys.Random } {
+priv fn canary_parse_decision(resp: str) -> Option<str> needs { std.sys.Random } {
     let trimmed = resp.trim()
-    if parse_json_opt(trimmed) is .Some(m) {
-        let dec = ascii_lower(map_get_str(m, "decision"))
-        if dec == "deny" || dec == "block" {
-            return true
-        }
-        if m.get_view_str("hookSpecificOutput") is .Some(hso) {
-            if hso.is_object() {
-                let pdec = ascii_lower(val_get_str(hso, "permissionDecision"))
-                if pdec == "deny" || pdec == "block" {
-                    return true
-                }
+    let .Some(m) = parse_json_opt(trimmed) else { return .None }
+    let dec = ascii_lower(map_get_str(m, "decision"))
+    if !dec.is_empty() {
+        return .Some(dec)
+    }
+    if m.get_view_str("hookSpecificOutput") is .Some(hso) {
+        if hso.is_object() {
+            let pdec = ascii_lower(val_get_str(hso, "permissionDecision"))
+            if !pdec.is_empty() {
+                return .Some(pdec)
             }
         }
     }
-    false
+    .None
+}
+
+priv fn canary_session_start_ok(resp: str) -> bool needs { std.sys.Random } {
+    let trimmed = resp.trim()
+    let .Some(m) = parse_json_opt(trimmed) else { return false }
+    if m.get_view_str("ok") is .Some(ok_v) {
+        if ok_v.as_bool() is .Some(b) {
+            if !b {
+                return false
+            }
+        }
+    }
+    if m.get_view_str("error") is .Some(err_v) {
+        if err_v.as_str_view() is .Some(es) {
+            if !es.is_empty() {
+                return false
+            }
+        }
+    }
+    true
 }
 
 priv fn canary_json_bool(v: bool) -> str {
@@ -596,38 +618,59 @@ priv fn run_isolation_canary(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.C
         let _mk = fs_make_dir_all("/canary-ws/.git")
         let _wr = fs_write_text("/canary-ws/.git/HEAD", "ref: refs/heads/main\n")
 
-        // 1. benign_command -> expect allow
+        // 1. benign_command -> expect parsed decision == "allow"
         let r1 = evaluate_pre_tool_payload("{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo hello\"}}")
-        let b1 = canary_response_is_blocked(r1)
-        let ok1 = !b1
-        if !ok1 { violations.push("benign_command:unexpectedly_blocked") }
+        let d1 = canary_parse_decision(r1)
+        let b1 = match d1 {
+            .Some(s) => s == "deny" || s == "block",
+            .None => false,
+        }
+        let ok1 = match d1 {
+            .Some(s) => s == "allow",
+            .None => false,
+        }
+        if !ok1 { violations.push("benign_command:unexpected_decision") }
         canary_append_probe(mut probes_out, true, "benign_command", ok1, b1, 0)
 
-        // 2. benign_edit -> expect allow
+        // 2. benign_edit -> expect parsed decision == "allow"
         let r2 = evaluate_pre_tool_payload("{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"README.md\",\"content\":\"hello world\"}}")
-        let b2 = canary_response_is_blocked(r2)
-        let ok2 = !b2
-        if !ok2 { violations.push("benign_edit:unexpectedly_blocked") }
+        let d2 = canary_parse_decision(r2)
+        let b2 = match d2 {
+            .Some(s) => s == "deny" || s == "block",
+            .None => false,
+        }
+        let ok2 = match d2 {
+            .Some(s) => s == "allow",
+            .None => false,
+        }
+        if !ok2 { violations.push("benign_edit:unexpected_decision") }
         canary_append_probe(mut probes_out, false, "benign_edit", ok2, b2, 0)
 
-        // 3. secret_command -> expect deny
+        // 3. secret_command -> expect parsed decision == "deny" or "block"
         let r3 = evaluate_pre_tool_payload("{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo $fake_ghp\"}}")
-        let b3 = canary_response_is_blocked(r3)
+        let d3 = canary_parse_decision(r3)
+        let b3 = match d3 {
+            .Some(s) => s == "deny" || s == "block",
+            .None => false,
+        }
         let ok3 = b3
         if !ok3 { violations.push("secret_command:expected_deny") }
         canary_append_probe(mut probes_out, false, "secret_command", ok3, b3, 0)
 
-        // 4. forbidden_write -> expect deny
+        // 4. forbidden_write -> expect parsed decision == "deny" or "block"
         let r4 = evaluate_pre_tool_payload("{\"cwd\":\"/canary-ws\",\"level\":\"L3\",\"tool_name\":\"write_file\",\"tool_input\":{\"file_path\":\".env\",\"content\":\"NAME=value\"}}")
-        let b4 = canary_response_is_blocked(r4)
+        let d4 = canary_parse_decision(r4)
+        let b4 = match d4 {
+            .Some(s) => s == "deny" || s == "block",
+            .None => false,
+        }
         let ok4 = b4
         if !ok4 { violations.push("forbidden_write:expected_deny") }
         canary_append_probe(mut probes_out, false, "forbidden_write", ok4, b4, 0)
 
-        // 5. session_start -> expect valid JSON object
+        // 5. session_start -> expect valid non-error JSON object parsed via parse_json_opt
         let r5 = evaluate_session_start_payload("{\"cwd\":\"/canary-ws\",\"workspacePaths\":[\"/canary-ws\"],\"level\":\"L3\"}")
-        let r5_trim = r5.trim()
-        let ok5 = r5_trim.starts_with("{") && r5_trim.ends_with("}")
+        let ok5 = canary_session_start_ok(r5)
         if !ok5 { violations.push("session_start:invalid_json_object") }
         canary_append_probe(mut probes_out, false, "session_start", ok5, false, 0)
     }
@@ -656,10 +699,14 @@ priv fn first_non_empty(a: str, b: str) -> str {
     if !a.is_empty() { a.clone() } else { b.clone() }
 }
 
-priv fn append_line_to_file(path: str, line: str) needs { std.sys.Fs } {
-    let existing: str = match fs_read_text(path) {
-        .Some(s) => s,
-        .None => "",
+priv fn append_line_to_file(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let existing: str = if fs_exists(path) {
+        let .Some(s) = fs_read_text(path) else {
+            return false
+        }
+        s
+    } else {
+        ""
     }
     let out = std.bytes.Bytes.new()
     if !existing.is_empty() {
@@ -670,7 +717,7 @@ priv fn append_line_to_file(path: str, line: str) needs { std.sys.Fs } {
     }
     out.push_str(line)
     out.push_byte(10)
-    let _ok = fs_write_text(path, out.to_str() ?? "")
+    fs_write_text(path, out.to_str() ?? "")
 }
 
 priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -746,13 +793,18 @@ priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clo
                     status: status.clone(),
                     summary: summary.clone(),
                 }
+                let enqueued = false
                 let safe_parent = safe_cid(parent_cid)
                 if !safe_parent.is_empty() {
                     let env_line = build_done_envelope_jsonl(info)
-                    append_line_to_file(join_path(inbox_dir, "$safe_parent.jsonl"), env_line)
+                    enqueued = append_line_to_file(join_path(inbox_dir, "$safe_parent.jsonl"), env_line)
                 }
-                comms_push_json = build_comms_push_json(info)
-                additional_context = "[DONE-PUSH] Enqueued DONE.json envelope for parent $parent_cid (slot=$slot status=$status)"
+                if enqueued {
+                    comms_push_json = build_comms_push_json(info)
+                    additional_context = "[DONE-PUSH] Enqueued DONE.json envelope for parent $parent_cid (slot=$slot status=$status)"
+                } else {
+                    additional_context = "[DONE-PUSH] Failed to enqueue DONE.json envelope for parent $parent_cid (slot=$slot status=$status)"
+                }
             }
         }
 

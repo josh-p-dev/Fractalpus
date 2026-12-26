@@ -230,3 +230,52 @@ test "stop_consolidate: bounded WAL handles BOM CRLF malformed and oversized tai
         assert !promos.contains("git diff")
     }
 }
+
+// Astra counterexample: two failed git status PostToolUse events -> Stop -> ZERO Tier A promotion
+test "stop_consolidate: failed and secret WAL entries never promote to tier_a" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+
+        let err_root = parse_json_object_secure("{\"exit_code\":1}")?
+        let ev1 = empty_hook_event()
+        ev1.cwd = "/repo"
+        ev1.tool_name = "run_command"
+        ev1.command_line = "git status"
+        ev1.conversation_id = "cid-fail"
+        ev1.has_tool = true
+        assert run_post_tool_jit_wal(err_root, ev1).is_empty()
+        assert run_post_tool_jit_wal(err_root, ev1).is_empty()
+
+        let out_after_fail = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out_after_fail.contains("\"promoted_count\":0")
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+
+        // Secret-bearing, ok:false, truncated, and redacted WAL entries must also never promote.
+        let extra = "{\"command\":\"git diff\",\"had_secret\":true}\n{\"command\":\"git diff\",\"had_secret\":true}\n{\"command\":\"git log\",\"ok\":false}\n{\"command\":\"git log\",\"ok\":false}\n{\"command\":\"blood check...\"}\n{\"command\":\"blood check...\"}\n{\"command\":\"blood test [REDACTED_AWS_KEY]\"}\n{\"command\":\"blood test [REDACTED_AWS_KEY]\"}\n"
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", extra)?
+
+        let out_after_bad = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out_after_bad.contains("\"promoted_count\":0")
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+    }
+}
+
+// P1 #11: Failed scar and Tier B appends yield effective:false and count 0
+test "stop_consolidate: failed graveyard and tier_b appends report zero credit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops/graveyard.jsonl")?
+        std.sys.Fs.make_dir_all("/repo/.ops/octopus_pending_tier_b.jsonl")?
+        std.sys.write_text(
+            "/repo/.ops/trajectory_wal.jsonl",
+            "{\"command\":\"rm -rf build\"}\n{\"command\":\"rm -rf build\"}\n{\"status\":\"error\",\"error\":\"boom\"}\n",
+        )?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"effective\":false")
+        assert out.contains("\"tier_b_queued_count\":0")
+        assert out.contains("\"scars_written_count\":0")
+    }
+}

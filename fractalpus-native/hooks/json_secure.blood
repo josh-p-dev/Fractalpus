@@ -34,6 +34,7 @@ pub struct HookEvent {
     pub subagent_type: str,
     pub args_is_null: bool,
     pub has_tool: bool,
+    pub has_conflicting_command_aliases: bool = false,
 }
 
 pub struct SafetyConfig {
@@ -116,6 +117,7 @@ priv fn empty_hook_event() -> HookEvent {
         subagent_type: "",
         args_is_null: false,
         has_tool: false,
+        has_conflicting_command_aliases: false,
     }
 }
 
@@ -408,15 +410,36 @@ priv fn extract_fields_from_object(
     }
 }
 
-priv fn extract_cmd_from_object(obj: std.json.Value) -> str {
+priv struct ExtractedCommand {
+    cmd: str,
+    conflicting: bool,
+}
+
+priv fn extract_cmd_and_conflict(obj: std.json.Value) -> ExtractedCommand {
     let keys = ["CommandLine", "command", "cmd", "script"]
+    let first_cmd = ""
+    let first_trimmed = ""
+    let conflicting = false
     for k in keys {
         let s = val_get_str(obj, k)
-        if !s.is_empty() {
-            return s
+        let t = s.trim()
+        if !t.is_empty() {
+            if first_trimmed.is_empty() {
+                first_cmd = s
+                first_trimmed = t
+            } else if t != first_trimmed {
+                conflicting = true
+            }
         }
     }
-    ""
+    ExtractedCommand {
+        cmd: first_cmd,
+        conflicting: conflicting,
+    }
+}
+
+priv fn extract_cmd_from_object(obj: std.json.Value) -> str {
+    extract_cmd_and_conflict(obj).cmd
 }
 
 priv fn extract_str_list_from_val(v: std.json.Value) -> Vec<str> {
@@ -489,7 +512,9 @@ priv fn extract_hook_event(root: std.SecureMap<str, std.json.Value>) -> HookEven
                     ev.args_is_null = true
                 } else if args_v.is_object() {
                     found_input = true
-                    ev.command_line = extract_cmd_from_object(args_v)
+                    let ec = extract_cmd_and_conflict(args_v)
+                    ev.command_line = ec.cmd
+                    ev.has_conflicting_command_aliases = ec.conflicting
                     extract_fields_from_object(args_v, mut ev.file_paths, mut ev.write_contents)
                     ev.swarm_action = val_get_str(args_v, "action")
                     ev.subagent_type = val_get_str(args_v, "TypeName")
@@ -508,7 +533,9 @@ priv fn extract_hook_event(root: std.SecureMap<str, std.json.Value>) -> HookEven
                     ev.args_is_null = true
                 } else if iv.is_object() {
                     found_input = true
-                    ev.command_line = extract_cmd_from_object(iv)
+                    let ec = extract_cmd_and_conflict(iv)
+                    ev.command_line = ec.cmd
+                    ev.has_conflicting_command_aliases = ec.conflicting
                     extract_fields_from_object(iv, mut ev.file_paths, mut ev.write_contents)
                     ev.swarm_action = val_get_str(iv, "action")
                     ev.subagent_type = val_get_str(iv, "TypeName")
@@ -526,7 +553,9 @@ priv fn extract_hook_event(root: std.SecureMap<str, std.json.Value>) -> HookEven
                 if args_v.is_null() {
                     ev.args_is_null = true
                 } else if args_v.is_object() {
-                    ev.command_line = extract_cmd_from_object(args_v)
+                    let ec = extract_cmd_and_conflict(args_v)
+                    ev.command_line = ec.cmd
+                    ev.has_conflicting_command_aliases = ec.conflicting
                     extract_fields_from_object(args_v, mut ev.file_paths, mut ev.write_contents)
                     ev.swarm_action = val_get_str(args_v, "action")
                     ev.subagent_type = val_get_str(args_v, "TypeName")

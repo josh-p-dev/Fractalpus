@@ -471,7 +471,7 @@ test "integration: safety antigravity codex malformed custom config and cul kill
 }
 
 test "integration: pre_tool_use L1 edit block ops allowed and urgent inbox drain" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
         std.sys.write_text("/repo/.ops/shifts/cid-l1.json", "{\"level\":\"L1\"}")?
         std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/repo\",\"conversationId\":\"cid-l1\",\"toolCall\":{\"name\":\"replace_file_content\",\"args\":{\"TargetFile\":\"fractalpus/core.py\"}}}")
@@ -481,7 +481,7 @@ test "integration: pre_tool_use L1 edit block ops allowed and urgent inbox drain
         assert out.contains("\"decision\":\"deny\"")
     }
 
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
         std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
         std.sys.write_text("/repo/.ops/shifts/cid-l1.json", "{\"level\":\"L1\"}")?

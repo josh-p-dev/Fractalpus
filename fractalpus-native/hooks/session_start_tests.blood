@@ -164,6 +164,8 @@ test "session_start: mission authority skips inactive superseded malformed and m
         let out_completed = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
         assert out_completed.contains("[MISSION-AUTHORITY-SKIPPED]")
         assert !out_completed.contains("STALE_COMPLETED_MISSION")
+        assert !out_completed.contains("BOARD_OK")
+        assert !out_completed.contains("[CURRENT-BOARD]")
 
         // status: inactive
         std.sys.write_text(
@@ -173,6 +175,8 @@ test "session_start: mission authority skips inactive superseded malformed and m
         let out_inactive = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
         assert out_inactive.contains("[MISSION-AUTHORITY-SKIPPED]")
         assert !out_inactive.contains("STALE_INACTIVE_MISSION")
+        assert !out_inactive.contains("BOARD_OK")
+        assert !out_inactive.contains("[CURRENT-BOARD]")
 
         // superseded_by: non-empty string
         std.sys.write_text(
@@ -182,6 +186,19 @@ test "session_start: mission authority skips inactive superseded malformed and m
         let out_sup_str = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
         assert out_sup_str.contains("[MISSION-AUTHORITY-SKIPPED]")
         assert !out_sup_str.contains("STALE_SUPERSEDED_STR")
+        assert !out_sup_str.contains("BOARD_OK")
+        assert !out_sup_str.contains("[CURRENT-BOARD]")
+
+        // superseded_by: empty string (must be missing or explicit JSON null)
+        std.sys.write_text(
+            "/repo/.ops/MISSION.json",
+            "{\"status\":\"active\",\"superseded_by\":\"\",\"scope_repo\":\"owner/repo\",\"title\":\"STALE_SUPERSEDED_EMPTY\"}",
+        )?
+        let out_sup_empty = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
+        assert out_sup_empty.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert !out_sup_empty.contains("STALE_SUPERSEDED_EMPTY")
+        assert !out_sup_empty.contains("BOARD_OK")
+        assert !out_sup_empty.contains("[CURRENT-BOARD]")
 
         // superseded_by: int (fail closed)
         std.sys.write_text(
@@ -191,6 +208,8 @@ test "session_start: mission authority skips inactive superseded malformed and m
         let out_sup_int = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
         assert out_sup_int.contains("[MISSION-AUTHORITY-SKIPPED]")
         assert !out_sup_int.contains("STALE_SUPERSEDED_INT")
+        assert !out_sup_int.contains("BOARD_OK")
+        assert !out_sup_int.contains("[CURRENT-BOARD]")
 
         // superseded_by: bool (fail closed)
         std.sys.write_text(
@@ -200,6 +219,8 @@ test "session_start: mission authority skips inactive superseded malformed and m
         let out_sup_bool = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
         assert out_sup_bool.contains("[MISSION-AUTHORITY-SKIPPED]")
         assert !out_sup_bool.contains("STALE_SUPERSEDED_BOOL")
+        assert !out_sup_bool.contains("BOARD_OK")
+        assert !out_sup_bool.contains("[CURRENT-BOARD]")
 
         // superseded_by: object (fail closed)
         std.sys.write_text(
@@ -209,6 +230,8 @@ test "session_start: mission authority skips inactive superseded malformed and m
         let out_sup_obj = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
         assert out_sup_obj.contains("[MISSION-AUTHORITY-SKIPPED]")
         assert !out_sup_obj.contains("STALE_SUPERSEDED_OBJ")
+        assert !out_sup_obj.contains("BOARD_OK")
+        assert !out_sup_obj.contains("[CURRENT-BOARD]")
 
         // malformed JSON
         std.sys.write_text(
@@ -218,6 +241,8 @@ test "session_start: mission authority skips inactive superseded malformed and m
         let out_malformed = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
         assert out_malformed.contains("[MISSION-AUTHORITY-SKIPPED]")
         assert !out_malformed.contains("STALE_MALFORMED")
+        assert !out_malformed.contains("BOARD_OK")
+        assert !out_malformed.contains("[CURRENT-BOARD]")
 
         // mismatched scope_repo
         std.sys.write_text(
@@ -227,6 +252,37 @@ test "session_start: mission authority skips inactive superseded malformed and m
         let out_mismatch = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/repo\"}")?)?, "additionalContext")
         assert out_mismatch.contains("[MISSION-AUTHORITY-SKIPPED]")
         assert !out_mismatch.contains("STALE_MISMATCHED_REPO")
+        assert !out_mismatch.contains("BOARD_OK")
+        assert !out_mismatch.contains("[CURRENT-BOARD]")
+    }
+}
+
+test "session_start: mission authority validates workspace scope and gates current_md" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/ws-repo/.ops")?
+        std.sys.write_text("/ws-repo/.ops/CURRENT.md", "WS_BOARD_MARKER\n")?
+
+        // Without config_repo, arbitrary slug MUST fail workspace authority validation and suppress CURRENT.md
+        std.sys.write_text(
+            "/ws-repo/.ops/MISSION.json",
+            "{\"status\":\"active\",\"superseded_by\":null,\"scope_repo\":\"other/repo\",\"title\":\"UNCONFIGURED_SLUG\"}",
+        )?
+        let out_bad_ws = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/ws-repo\"}")?)?, "additionalContext")
+        assert out_bad_ws.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert !out_bad_ws.contains("UNCONFIGURED_SLUG")
+        assert !out_bad_ws.contains("WS_BOARD_MARKER")
+        assert !out_bad_ws.contains("[CURRENT-BOARD]")
+
+        // Without config_repo, matching canonical workspace path + superseded_by: null injects CURRENT.md
+        std.sys.write_text(
+            "/ws-repo/.ops/MISSION.json",
+            "{\"status\":\"active\",\"superseded_by\":null,\"scope_repo\":\"/WS-REPO/\",\"title\":\"VALID_WS_MISSION\"}",
+        )?
+        let out_ok_ws = sst_str_field(sst_parse_json(sst_eval("{\"cwd\":\"/ws-repo\"}")?)?, "additionalContext")
+        assert !out_ok_ws.contains("[MISSION-AUTHORITY-SKIPPED]")
+        assert out_ok_ws.contains("VALID_WS_MISSION")
+        assert out_ok_ws.contains("WS_BOARD_MARKER")
+        assert out_ok_ws.contains("[CURRENT-BOARD]")
     }
 }
 

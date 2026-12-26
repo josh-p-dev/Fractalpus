@@ -50,7 +50,7 @@ priv fn gxt_eval(
     raw_root: str,
     event: HookEvent,
     level: str,
-) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     match gxt_root_or_fail(raw_root) {
         .Some(root) => evaluate_extended_pre_tool(root, event, level),
         .None => deny_decision("gxt_invalid_test_json", "invalid test json fixture"),
@@ -140,7 +140,7 @@ test "guards_extended: cos_ops is_cos_exempt_op allow and deny matrix" {
 }
 
 test "guards_extended: cos_ops evaluate_extended_pre_tool denies source edit" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let ev_edit = make_path_event("edit_file", "src/foo.blood")
         let dec = gxt_eval("{\"role\":\"chief_of_staff\"}", ev_edit, "L1")
         assert !dec.allow
@@ -156,7 +156,7 @@ test "guards_extended: cos_ops evaluate_extended_pre_tool denies source edit" {
 // =========================================================================
 
 test "guards_extended: schedule_guard blocks polling timers and non-daemon crons at L0 L1 L2" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let levels = ["L0", "L1", "L2"]
         let ev = gxt_make_schedule_event()
 
@@ -181,7 +181,7 @@ test "guards_extended: schedule_guard blocks polling timers and non-daemon crons
 }
 
 test "guards_extended: schedule_guard allows standing daemon cron and L3 non-polling timer" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let ev = gxt_make_schedule_event()
         let p_standing = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"CronExpression\":\"0 3 * * *\",\"IsDaemon\":true,\"Prompt\":\"daily memory hygiene\"}}}"
         let levels = ["L0", "L1", "L2"]
@@ -199,7 +199,7 @@ test "guards_extended: schedule_guard allows standing daemon cron and L3 non-pol
 // =========================================================================
 
 test "guards_extended: contract_lock handles flat nested list and corrupt locks" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo_flat/.ops")?
         std.sys.write_text("/repo_flat/.ops/contract_locks.json", "{\"src/api.blood\":\"cid-owner\"}")?
         assert !gxt_eval("{}", gxt_make_cwd_path("/repo_flat", "cid-other", "edit_file", "src/api.blood"), "L3").allow
@@ -222,41 +222,49 @@ test "guards_extended: contract_lock handles flat nested list and corrupt locks"
 }
 
 test "guards_extended: contract_lock sha256 manifest and unlock token validation" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo_sha/.ops")?
         std.sys.write_text("/repo_sha/.ops/contract.sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  src/contract.blood\n")?
         let ev = gxt_make_cwd_path("/repo_sha", "cid-w", "edit_file", "src/contract.blood")
 
         // Denied without unlock token.
-        assert !gxt_eval("{\"now_utc\":\"2026-06-01T00:00:00Z\"}", ev, "L3").allow
+        assert !gxt_eval("{}", ev, "L3").allow
 
-        // Denied with L2 or L3 unlock token.
-        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"level\":\"L2\",\"reason\":\"update\",\"expiry\":\"2026-06-02T00:00:00Z\"}")?
-        assert !gxt_eval("{\"now_utc\":\"2026-06-01T00:00:00Z\"}", ev, "L3").allow
-        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"level\":\"L3\",\"reason\":\"update\",\"expiry\":\"2026-06-02T00:00:00Z\"}")?
-        assert !gxt_eval("{\"now_utc\":\"2026-06-01T00:00:00Z\"}", ev, "L3").allow
+        // Negative cases clone the valid fixture (including matching "path") and mutate ONE field each.
+        // Denied with wrong authority (L2 or L3).
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L2\",\"reason\":\"spec bump\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L3\",\"reason\":\"spec bump\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
 
         // Denied with missing reason.
-        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"level\":\"L1\",\"reason\":\"\",\"expiry\":\"2026-06-02T00:00:00Z\"}")?
-        assert !gxt_eval("{\"now_utc\":\"2026-06-01T00:00:00Z\"}", ev, "L3").allow
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
 
         // Denied with naive (non-UTC/no-Z) expiry.
-        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"level\":\"L1\",\"reason\":\"approved\",\"expiry\":\"2026-06-02T00:00:00\"}")?
-        assert !gxt_eval("{\"now_utc\":\"2026-06-01T00:00:00Z\"}", ev, "L3").allow
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"spec bump\",\"expiry\":\"2099-01-01T00:00:00\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
 
-        // Denied with expired UTC expiry relative to now_utc.
-        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"level\":\"L0\",\"reason\":\"approved\",\"expiry\":\"2026-05-31T23:59:59Z\"}")?
-        assert !gxt_eval("{\"now_utc\":\"2026-06-01T00:00:00Z\"}", ev, "L3").allow
+        // Denied with expired UTC expiry (including missing, malformed, and backdated caller now_utc).
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L0\",\"reason\":\"spec bump\",\"expiry\":\"1969-12-31T23:59:59Z\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
+        assert !gxt_eval("{\"now_utc\":\"not-a-timestamp\"}", ev, "L3").allow
+        assert !gxt_eval("{\"now_utc\":\"1900-01-01T00:00:00Z\"}", ev, "L3").allow
+
+        // Denied when expiry equals trusted clock epoch (strictly greater required).
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L0\",\"reason\":\"spec bump\",\"expiry\":\"1970-01-01T00:00:00Z\"}")?
+        assert !gxt_eval("{}", ev, "L3").allow
+        assert !gxt_eval("{\"now_utc\":\"1900-01-01T00:00:00Z\"}", ev, "L3").allow
 
         // Allowed with valid L0 and L1 unlock token from .ops/contract_unlock.json.
-        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L0\",\"reason\":\"spec bump\",\"expiry\":\"2026-06-02T00:00:00Z\"}")?
-        assert gxt_eval("{\"now_utc\":\"2026-06-01T00:00:00Z\"}", ev, "L3").allow
-        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"spec bump\",\"expiry\":\"2026-06-02T00:00:00Z\"}")?
-        assert gxt_eval("{\"now_utc\":\"2026-06-01T00:00:00Z\"}", ev, "L3").allow
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L0\",\"reason\":\"spec bump\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert gxt_eval("{}", ev, "L3").allow
+        std.sys.write_text("/repo_sha/.ops/contract_unlock.json", "{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"spec bump\",\"expiry\":\"2099-01-01T00:00:00Z\"}")?
+        assert gxt_eval("{}", ev, "L3").allow
 
         // Allowed with valid L1 unlock token from payload contractUnlock.
         std.sys.Fs.remove("/repo_sha/.ops/contract_unlock.json")?
-        let payload_unlock = "{\"now_utc\":\"2026-06-01T00:00:00Z\",\"contractUnlock\":{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"approved\",\"expiry\":\"2026-06-02T00:00:00Z\"}}"
+        let payload_unlock = "{\"contractUnlock\":{\"path\":\"src/contract.blood\",\"level\":\"L1\",\"reason\":\"approved\",\"expiry\":\"2099-01-01T00:00:00Z\"}}"
         assert gxt_eval(payload_unlock, ev, "L3").allow
     }
 }
@@ -266,11 +274,13 @@ test "guards_extended: contract_lock sha256 manifest and unlock token validation
 // =========================================================================
 
 test "guards_extended: pr_verify_gate branch and receipt enforcement" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo_pr/.git")?
         std.sys.Fs.make_dir_all("/repo_pr/.ops")?
         let ev_create = gxt_make_cwd_cmd("/repo_pr", "run_command", "gh pr create --title test")
         let ev_merge = gxt_make_cwd_cmd("/repo_pr", "run_command", "gh pr merge 42")
+        let ev_merge_dbl = gxt_make_cwd_cmd("/repo_pr", "run_command", "gh pr  merge 42")
+        let ev_merge_tab = gxt_make_cwd_cmd("/repo_pr", "run_command", "gh\tpr\tmerge 42")
 
         // Blocks gh pr create on main and master.
         std.sys.write_text("/repo_pr/.git/HEAD", "ref: refs/heads/main\n")?
@@ -290,17 +300,23 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":false}")?
         assert !gxt_eval("{}", ev_create, "L3").allow
 
-        // Blocks gh pr merge when receipt is unverified.
+        // Blocks gh pr merge (including repeated-space and tab variants) when receipt is unverified.
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":false,\"verified\":true}")?
         assert !gxt_eval("{}", ev_merge, "L3").allow
+        assert !gxt_eval("{}", ev_merge_dbl, "L3").allow
+        assert !gxt_eval("{}", ev_merge_tab, "L3").allow
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":false}")?
         assert !gxt_eval("{}", ev_merge, "L3").allow
+        assert !gxt_eval("{}", ev_merge_dbl, "L3").allow
+        assert !gxt_eval("{}", ev_merge_tab, "L3").allow
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"decision\":\"block\"}")?
         assert !gxt_eval("{}", ev_merge, "L3").allow
 
         // Allows gh pr merge when receipt is verified.
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"decision\":\"allow\"}")?
         assert gxt_eval("{}", ev_merge, "L3").allow
+        assert gxt_eval("{}", ev_merge_dbl, "L3").allow
+        assert gxt_eval("{}", ev_merge_tab, "L3").allow
 
         // Blocks gh pr merge when require_merge_receipt: true and receipt is missing.
         std.sys.Fs.remove("/repo_pr/.ops/pr_verify_receipt.json")?
@@ -321,7 +337,7 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
 // =========================================================================
 
 test "guards_extended: smartscript_adhoc_guard zero false positives on read-only probes" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo_ro/.ops/smartscripts")?
         std.sys.write_text("/repo_ro/.ops/smartscripts/active.json", "{\"slug\":\"active-probe\",\"status\":\"active\",\"patterns\":[\"gh pr merge\"]}")?
         let probes = [
@@ -344,7 +360,7 @@ test "guards_extended: smartscript_adhoc_guard zero false positives on read-only
 }
 
 test "guards_extended: smartscript_adhoc_guard skips degraded and intercepts active json" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo_ss/.ops/smartscripts")?
         let target_cmd = "gh pr merge 99 && git pull --ff-only"
 
@@ -375,7 +391,7 @@ test "guards_extended: smartscript_adhoc_guard skips degraded and intercepts act
 }
 
 test "guards_extended: smartscript_adhoc_guard capability_index healthy vs degraded" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo_idx/.ops/smartscripts/merge-closeout")?
         std.sys.write_text("/repo_idx/.ops/smartscripts/capability_index.json", "{\"skills\":[{\"slug\":\"merge-closeout\",\"health_state\":\"healthy\",\"active_version\":\"1\"}]}")?
         std.sys.write_text("/repo_idx/.ops/smartscripts/merge-closeout/active.json", "{\"active_version\":\"1\"}")?
@@ -404,7 +420,7 @@ test "guards_extended: smartscript_adhoc_guard capability_index healthy vs degra
 // =========================================================================
 
 test "guards_extended: l2_delegation subagents swarm and direct edits" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let coord_levels = ["L0", "L1", "L2"]
         let ev_res = gxt_make_subagent_event("research")
         let ev_br = gxt_make_subagent_event("browser")
@@ -441,7 +457,7 @@ test "guards_extended: l2_delegation subagents swarm and direct edits" {
 }
 
 test "guards_extended: l2_delegation L4 ceiling tier skipping and readonly roles" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let all_levels = ["L0", "L1", "L2", "L3"]
         let bad_flags = [
             "fractalpus bus launch-one --level L4",
@@ -486,7 +502,7 @@ test "guards_extended: l2_delegation L4 ceiling tier skipping and readonly roles
 // =========================================================================
 
 test "guards_extended: bucket_a_supplement forbidden files ADS reserved win32 and traversal" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let forbidden_paths = [
             ".env",
             "id_ecdsa",
@@ -514,7 +530,7 @@ test "guards_extended: bucket_a_supplement forbidden files ADS reserved win32 an
 }
 
 test "guards_extended: bucket_a_supplement shell captures git push and inline secrets" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let bad_cmds = [
             "cat x>.env",
             "git add .ops/captures --force",
@@ -524,6 +540,10 @@ test "guards_extended: bucket_a_supplement shell captures git push and inline se
             "git push origin +feat/a",
             "git push origin refs/heads/main",
             "git push origin HEAD:refs/heads/master",
+            "git push origin :refs/heads/main",
+            "git push origin :main",
+            "git push origin :refs/heads/master",
+            "git push origin :master",
         ]
         for bcmd in bad_cmds {
             assert !gxt_eval("{}", make_cmd_event("run_command", bcmd), "L3").allow
@@ -558,7 +578,7 @@ test "guards_extended: bucket_a_supplement shell captures git push and inline se
 // =========================================================================
 
 test "guards_extended: prop schedule_guard random DurationSeconds denied at L0 L1 L2" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let ev = gxt_make_schedule_event()
         let levels = ["L0", "L1", "L2"]
         let denied_count: u64 = 0
@@ -579,7 +599,7 @@ test "guards_extended: prop schedule_guard random DurationSeconds denied at L0 L
 }
 
 test "guards_extended: prop smartscript_adhoc_guard random benign read-only probes allowed" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo_prop_ro/.ops/smartscripts")?
         std.sys.write_text("/repo_prop_ro/.ops/smartscripts/active.json", "{\"slug\":\"merge-only\",\"status\":\"active\",\"patterns\":[\"gh pr merge\"]}")?
         let allowed_count: u64 = 0

@@ -715,6 +715,53 @@ priv fn jw_matches_allowlist_prefix(lo: str) -> bool {
     false
 }
 
+/// Reject ALL compound shell syntax: `&&`, `||`, `;`, `|`, backtick, `$(`, `${`, `>`, `<`, `\n`, `\r`.
+pub fn jit_has_compound_shell_syntax(cmd: str) -> bool {
+    let n = cmd.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        let b = cmd.byte(i)
+        if b == 59 || b == 38 || b == 124 || b == 96 || b == 60 || b == 62 || b == 13 || b == 10 {
+            break true
+        }
+        if b == 36 && i + 1 < n {
+            let b1 = cmd.byte(i + 1)
+            if b1 == 40 || b1 == 123 {
+                break true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+/// Reject truncated commands (trailing `...`, `[truncated]`, `<truncated>`, `(truncated)`).
+pub fn jit_is_truncated_command(cmd: str) -> bool {
+    let lo = ascii_lower(cmd.trim())
+    if lo.is_empty() {
+        return false
+    }
+    lo.ends_with("...")
+        || lo.contains("[truncated]")
+        || lo.contains("<truncated>")
+        || lo.contains("(truncated)")
+}
+
+/// Reject commands or text containing redaction markers.
+pub fn jit_is_redacted_or_secret_marker(text: str) -> bool {
+    let lo = ascii_lower(text)
+    lo.contains("[redacted")
+}
+
+/// Package-internal Tier-A eligibility check reused by Stop consolidation.
+priv fn jit_is_eligible_for_tier_a(
+    is_shell_tool: bool,
+    cmd: str,
+    is_error: bool,
+    had_secret: bool,
+) -> bool {
+    jw_is_tier_a_safe(is_shell_tool, cmd, is_error, had_secret)
+}
+
 /// Fail-closed Tier-A safety check. Returns true ONLY when every single safety law holds.
 priv fn jw_is_tier_a_safe(
     is_shell_tool: bool,
@@ -729,14 +776,12 @@ priv fn jw_is_tier_a_safe(
     if trimmed.is_empty() {
         return false
     }
-    let lo = ascii_lower(trimmed)
-
-    // Shell redirects or pipe-to-shell
-    if lo.contains(">") || lo.contains("| sh") || lo.contains("|sh")
-        || lo.contains("| bash") || lo.contains("|bash")
-        || lo.contains("| iex") || lo.contains("|iex") {
+    if jit_has_compound_shell_syntax(trimmed)
+        || jit_is_truncated_command(trimmed)
+        || jit_is_redacted_or_secret_marker(trimmed) {
         return false
     }
+    let lo = ascii_lower(trimmed)
 
     // Forbidden paths
     let forbidden_paths = [
@@ -1028,6 +1073,90 @@ priv fn jw_build_ledger_queued(
     out.to_str() ?? "{}"
 }
 
+priv fn jw_write_atomic_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let fallback_memfs = false
+    let ok = false
+    try {
+        let data = std.bytes.of_str(text)
+        std.sys.Fs.write_atomic(path, data.view_of())?
+        ok = true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .Invalid => {
+                    fallback_memfs = true
+                }
+                _ => {}
+            }
+        }
+    }
+    if fallback_memfs {
+        return fs_write_text(path, text)
+    }
+    ok
+}
+
+priv fn jw_append_wal_locked_body(wal_path: str, wal_line: str) -> Option<str> needs { std.sys.Fs } {
+    let existing_wal: str = if !fs_exists(wal_path) {
+        ""
+    } else {
+        match fs_read_text(wal_path) {
+            .Some(s) => s,
+            .None => {
+                // Distinguish absent from unreadable: NEVER overwrite an existing unreadable WAL.
+                return .None
+            }
+        }
+    }
+    let trimmed_wal = jw_trim_wal_if_needed(existing_wal)
+    let updated_wal = jw_append_line_raw(trimmed_wal, wal_line)
+    if jw_write_atomic_text(wal_path, updated_wal) {
+        .Some(updated_wal)
+    } else {
+        .None
+    }
+}
+
+priv fn jw_append_wal_locked(wal_path: str, wal_line: str) -> Option<str> needs { std.sys.Fs } {
+    let lock_path = "$wal_path.lock"
+    let fallback_memfs = false
+
+    let lock_attempt: Option<Option<std.sys.Fs.Lock>> = try {
+        let ml = std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
+        .Some(ml)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .Invalid => {
+                    fallback_memfs = true
+                    .None
+                }
+                _ => .None
+            }
+        }
+    }
+
+    match move lock_attempt {
+        .Some(ml) => {
+            match move ml {
+                .Some(lock) => {
+                    let res = jw_append_wal_locked_body(wal_path, wal_line)
+                    std.sys.Fs.Lock.release(move lock)
+                    res
+                }
+                .None => .None,
+            }
+        }
+        .None => {
+            if fallback_memfs {
+                jw_append_wal_locked_body(wal_path, wal_line)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
 /// Exported PostToolUse JIT SmartScript WAL capture and >=2x motif distiller.
 pub fn run_post_tool_jit_wal(
     root: std.SecureMap<str, std.json.Value>,
@@ -1060,11 +1189,6 @@ pub fn run_post_tool_jit_wal(
     let slug = jw_slug_from_motif(motif_key)
 
     let wal_path = join_path(ops_dir, "trajectory_wal.jsonl")
-    let existing_wal: str = match fs_read_text(wal_path) {
-        .Some(s) => s,
-        .None => "",
-    }
-    let trimmed_wal = jw_trim_wal_if_needed(existing_wal)
     let wal_line = jw_build_wal_line(
         ts_ns,
         red_tool.text,
@@ -1076,8 +1200,9 @@ pub fn run_post_tool_jit_wal(
         had_secret,
         red_cid.text,
     )
-    let updated_wal = jw_append_line_raw(trimmed_wal, wal_line)
-    let _wal_ok = fs_write_text(wal_path, updated_wal)
+    let .Some(updated_wal) = jw_append_wal_locked(wal_path, wal_line) else {
+        return ""
+    }
 
     if motif_key.is_empty() {
         return ""
@@ -1099,9 +1224,13 @@ pub fn run_post_tool_jit_wal(
     if jw_is_tier_a_safe(is_shell, red_cmd.text, err_info.is_error, had_secret) {
         let _mk = fs_make_dir_all(smartscripts_dir)
         let ss_json = jw_build_smartscript_json(slug, motif_key, red_cmd.text, count, ts_ns)
-        let _ss_ok = fs_write_text(smartscript_path, ss_json)
+        if !jw_write_atomic_text(smartscript_path, ss_json) {
+            return ""
+        }
         let ledger_line = jw_build_ledger_distilled(slug, motif_key, count, ts_ns)
-        append_line_to_file(ledger_path, ledger_line)
+        if !append_line_to_file(ledger_path, ledger_line) {
+            return ""
+        }
         return "[JIT-SMARTSCRIPT] Distilled '$slug' (${count}x motif)"
     }
 
@@ -1114,8 +1243,9 @@ pub fn run_post_tool_jit_wal(
         err_info.is_error,
         ts_ns,
     )
-    append_line_to_file(candidates_path, cand_line)
-    let ledger_line = jw_build_ledger_queued(slug, motif_key, count, ts_ns)
-    append_line_to_file(ledger_path, ledger_line)
+    if append_line_to_file(candidates_path, cand_line) {
+        let ledger_line = jw_build_ledger_queued(slug, motif_key, count, ts_ns)
+        let _ledger_ok = append_line_to_file(ledger_path, ledger_line)
+    }
     ""
 }

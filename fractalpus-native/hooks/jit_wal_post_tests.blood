@@ -306,3 +306,66 @@ test "jit_wal_post prop: random secrets always redacted before WAL (120 trials)"
     }
     assert verified == 120
 }
+
+// 9. P1 #7: Compound shell syntax & truncated commands rejected from Tier-A promotion
+test "jit_wal_post: compound shell syntax and truncated commands rejected from tier-a" {
+    assert jit_has_compound_shell_syntax("git status && mkdir scratch")
+    assert jit_has_compound_shell_syntax("git status || echo fail")
+    assert jit_has_compound_shell_syntax("git status; whoami")
+    assert jit_has_compound_shell_syntax("git status | cat")
+    assert jit_has_compound_shell_syntax("git status `whoami`")
+    assert jit_has_compound_shell_syntax("git status $(whoami)")
+    assert jit_has_compound_shell_syntax("git status > out.txt")
+    assert jit_has_compound_shell_syntax("git status < in.txt")
+    assert jit_has_compound_shell_syntax("git status\nmkdir scratch")
+    assert jit_has_compound_shell_syntax("git status\rmkdir scratch")
+    assert !jit_has_compound_shell_syntax("git status")
+
+    assert jit_is_truncated_command("git status...")
+    assert jit_is_truncated_command("git status [truncated]")
+    assert jit_is_truncated_command("git status <truncated>")
+    assert jit_is_truncated_command("git status (truncated)")
+    assert !jit_is_truncated_command("git status")
+
+    assert jit_is_redacted_or_secret_marker("git status [REDACTED_AWS_KEY]")
+    assert !jit_is_redacted_or_secret_marker("git status")
+
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let root = jw_test_root("{\"exit_code\":0}")?
+        let bad_cmds = [
+            "git status && mkdir scratch",
+            "git status || echo fail",
+            "git status; whoami",
+            "git status | cat",
+            "git status `whoami`",
+            "git status $(whoami)",
+            "git status > out.txt",
+            "git status < in.txt",
+            "git status\nmkdir scratch",
+            "git status...",
+            "git status [truncated]",
+        ]
+        for c in bad_cmds {
+            assert run_post_tool_jit_wal(root, jw_test_cmd_event("/repo", "run_command", c, "cid-cmp")).is_empty()
+            assert run_post_tool_jit_wal(root, jw_test_cmd_event("/repo", "run_command", c, "cid-cmp")).is_empty()
+        }
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+        let ledger = std.sys.Fs.read_text("/repo/.ops/capability_ledger.jsonl")?
+        assert !ledger.contains("\"effective\":true")
+    }
+}
+
+// 10. P1 #8: Existing unreadable WAL (e.g., directory at wal_path) is NOT overwritten
+test "jit_wal_post: unreadable WAL aborts cleanly without overwriting or fake credit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/trajectory_wal.jsonl")?
+        let root = jw_test_root("{\"exit_code\":0}")?
+        let n1 = run_post_tool_jit_wal(root, jw_test_cmd_event("/repo", "run_command", "git status", "cid-ro"))
+        let n2 = run_post_tool_jit_wal(root, jw_test_cmd_event("/repo", "run_command", "git status", "cid-ro"))
+        assert n1.is_empty()
+        assert n2.is_empty()
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+        assert !std.sys.Fs.exists("/repo/.ops/capability_ledger.jsonl")?
+    }
+}

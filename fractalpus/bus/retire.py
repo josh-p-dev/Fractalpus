@@ -290,21 +290,17 @@ def _extract_verified_outcome_evidence(
     for src in sources:
         raw_non_pr = src.get("verified_non_pr_outcome")
         if raw_non_pr is True:
-            if verifier_verdict in {"PASS", "FAIL"} or str(src.get("receipt_id") or src.get("receipt_sha256") or "").strip():
+            if verifier_verdict in {"PASS", "FAIL"}:
                 verified_non_pr_outcome = True
                 break
         elif isinstance(raw_non_pr, dict):
-            has_receipt = bool(
-                str(raw_non_pr.get("verdict") or raw_non_pr.get("verifier_verdict") or raw_non_pr.get("receipt_id") or raw_non_pr.get("receipt_sha256") or "").strip()
-            )
-            if has_receipt:
+            nv = str(raw_non_pr.get("verdict") or raw_non_pr.get("verifier_verdict") or "").strip().upper()
+            if nv in {"PASS", "FAIL"}:
                 verified_non_pr_outcome = True
                 if not verifier_verdict:
-                    nv = str(raw_non_pr.get("verdict") or raw_non_pr.get("verifier_verdict") or "").strip().upper()
-                    if nv in {"PASS", "FAIL"}:
-                        verifier_verdict = nv
-                        if independent_verifier_passed is None:
-                            independent_verifier_passed = nv == "PASS"
+                    verifier_verdict = nv
+                    if independent_verifier_passed is None:
+                        independent_verifier_passed = nv == "PASS"
                 break
 
     has_explicit_verification = (
@@ -342,6 +338,7 @@ def _extract_verified_outcome_evidence(
     iv_out = bool(independent_verifier_passed is True)
     non_pr_success = (
         verified_non_pr_outcome
+        and (verifier_verdict == "PASS" or independent_verifier_passed is True)
         and ci_passed is not False
         and verifier_verdict != "FAIL"
         and independent_verifier_passed is not False
@@ -401,6 +398,11 @@ def _update_thompson_bandit_on_retire(
         if raw_gear not in BANDIT_GEARS:
             continue
         gear = raw_gear
+        cid_str = str(rec.get("conversation_id") or "").strip()
+        if cid_str and cid_str in bandit.ingested_conversation_ids:
+            # Already ingested once from tier_outcomes.jsonl during from_ops_dir; do not double-count.
+            updates += 1
+            continue
         owned_globs = rec.get("owned_globs")
         repo_stack = infer_repo_stack(owned_globs=owned_globs, cwd=repo_root)
         complexity_bucket = normalize_complexity_bucket(
@@ -418,10 +420,12 @@ def _update_thompson_bandit_on_retire(
             cost_usd=cost_usd,
             latency_s=rec.get("latency_s"),
             source="retire_hook",
-            conversation_id=str(rec.get("conversation_id") or "") or None,
+            conversation_id=cid_str or None,
             budget_reservation_id=str(rec.get("budget_reservation_id") or "") or None,
         )
         bandit.observe(obs)
+        if cid_str:
+            bandit.ingested_conversation_ids.add(cid_str)
         updates += 1
 
     if updates == 0:
@@ -950,7 +954,7 @@ def _run_post_retire_hooks(
             )
             if toe is not None:
                 result["tier_outcomes_emitted"] += 1
-            if ob._record_role_outcome_event(
+            if evidence["outcome_verified"] and ob._record_role_outcome_event(
                 ops_dir=target_ops,
                 conversation_id=cid,
                 role_id=role_val,
@@ -964,7 +968,7 @@ def _run_post_retire_hooks(
                 independent_verifier_passed=evidence["independent_verifier_passed"],
                 token_cost_usd=usd_val,
                 latency_sec=wall_s,
-                outcome_verified=evidence["outcome_verified"],
+                outcome_verified=True,
                 wave_id=resolved_wave_id,
             ):
                 result["role_outcomes_emitted"] += 1

@@ -10,6 +10,7 @@ from typing import Any
 
 from fractalpus.consolidation.autophagy import (
     extract_wave_id,
+    has_canary_verification,
     has_observed_benefit,
     is_prevention_guard,
 )
@@ -21,23 +22,39 @@ _LEDGER_REL_PATH = Path(".ops") / "capability_ledger.jsonl"
 _LIVE_PROVENANCE_SOURCES = frozenset({"live", "live_execution"})
 
 
+_NUMERIC_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "ms_saved": ("ms_saved", "saved_ms"),
+    "saved_ms": ("saved_ms", "ms_saved"),
+    "tokens_saved_est": ("tokens_saved_est", "tokens_saved", "saved_tokens"),
+    "tokens_saved": ("tokens_saved", "saved_tokens", "tokens_saved_est"),
+}
+
+
 def _extract_numeric(record: dict[str, Any], key: str) -> float | None:
-    """Extract a finite non-boolean numeric value from record['detail'] or top-level record."""
+    """Extract a finite non-boolean numeric value from measured_benefit, detail, provenance, or top-level record."""
     detail = record.get("detail")
-    raw: Any = None
-    found = False
-    if isinstance(detail, dict) and key in detail:
-        raw = detail[key]
-        found = raw is not None
-    if not found and key in record:
-        raw = record[key]
-        found = raw is not None
-    if not found or isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return None
-    val = float(raw)
-    if not math.isfinite(val):
-        return None
-    return val
+    prov = record.get("provenance")
+    containers: list[Mapping[str, Any]] = []
+    for base in (detail, prov, record):
+        if isinstance(base, Mapping):
+            mb = base.get("measured_benefit")
+            if isinstance(mb, Mapping):
+                containers.append(mb)
+    for base in (detail, prov, record):
+        if isinstance(base, Mapping):
+            containers.append(base)
+    candidate_keys = _NUMERIC_KEY_ALIASES.get(key, (key,))
+    for container in containers:
+        for cand in candidate_keys:
+            if cand not in container:
+                continue
+            raw = container[cand]
+            if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                continue
+            val = float(raw)
+            if math.isfinite(val):
+                return val
+    return None
 
 
 def _is_non_live_or_synthetic(record: Mapping[str, Any]) -> bool:
@@ -124,10 +141,13 @@ def score_organ_roi_from_ledger(
                     "ms_saved": 0.0,
                     "waves": set(),
                     "is_prevention_guard": False,
+                    "canary_verified": False,
                 },
             )
             if is_prevention_guard(cap_id, record):
                 entry["is_prevention_guard"] = True
+            if has_canary_verification(record):
+                entry["canary_verified"] = True
 
             entry["waves"].add(wave_id)
             all_waves.add(wave_id)
@@ -173,10 +193,11 @@ def score_organ_roi_from_ledger(
             protected_prevention_guards.append(cap_id)
             organ_class = "prevention_guard"
             status = "protected_prevention_guard"
+            canary_ok = bool(stats["canary_verified"])
             note = (
                 f"Prevention guard {cap_id!r} is exempt from 0-effective Borax compost; "
                 f"evaluated on eligible_exposure_count={invoked} and synthetic canary catch "
-                f"(canary_verified={effective_count > 0})."
+                f"(canary_verified={canary_ok})."
             )
             organ_scores[cap_id] = {
                 "organ_class": organ_class,
@@ -184,7 +205,7 @@ def score_organ_roi_from_ledger(
                 "eligible_exposure_count": invoked,
                 "effective": effective_count,
                 "effective_rate": effective_rate,
-                "canary_verified": effective_count > 0,
+                "canary_verified": canary_ok,
                 "compost_candidate": False,
                 "tokens_saved_est": tokens_val,
                 "ms_saved": ms_val,

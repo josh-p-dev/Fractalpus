@@ -573,7 +573,9 @@ def _record_role_outcome_event(
     wave_id: str = "",
 ) -> bool:
     """Fail-open RoleOutcomeEventV1 ingestion into SpecializationStore."""
-    _ = (outcome_verified, wave_id)
+    _ = wave_id
+    if not outcome_verified:
+        return False
     event_cls = _ob_attr("RoleOutcomeEventV1", _FALLBACK_ROLE_OUTCOME_EVENT_V1)
     store_cls = _ob_attr("SpecializationStore", _FALLBACK_SPECIALIZATION_STORE)
     if event_cls is None or store_cls is None:

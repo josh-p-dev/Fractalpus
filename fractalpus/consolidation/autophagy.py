@@ -1673,14 +1673,17 @@ def is_prevention_guard(
 
 
 def has_observed_benefit(rec: Mapping[str, Any]) -> bool:
-    """Return True when a ledger/history row demonstrates concrete positive benefit (never elapsed-only)."""
+    """Return True when a ledger/history row demonstrates concrete positive benefit (never elapsed-only or estimated)."""
     sources = [
         container
         for container in (rec, rec.get("detail"), rec.get("provenance"))
         if isinstance(container, Mapping)
     ]
     if any(
-        src.get("effective") == 0 or src.get("effective_count") == 0
+        src.get("estimated")
+        or src.get("is_estimate")
+        or src.get("effective") == 0
+        or src.get("effective_count") == 0
         for src in sources
     ):
         return False
@@ -1693,6 +1696,8 @@ def has_observed_benefit(rec: Mapping[str, Any]) -> bool:
     ]
     if measured_dicts:
         for measured in measured_dicts:
+            if measured.get("estimated") or measured.get("is_estimate"):
+                continue
             if measured.get("blocked") is True:
                 return True
             if any(
@@ -1701,12 +1706,33 @@ def has_observed_benefit(rec: Mapping[str, Any]) -> bool:
             ):
                 return True
         return False
+    if any(src.get("dogfood") for src in sources):
+        return False
     for src in sources:
         if src.get("blocked") is True:
             return True
         if any(
             _is_positive_finite_number(src.get(k))
             for k in _OBSERVED_BENEFIT_NUMERIC_KEYS
+        ):
+            return True
+    return False
+
+
+def has_canary_verification(rec: Mapping[str, Any]) -> bool:
+    """Return True ONLY when a ledger/history row carries explicit synthetic canary verification."""
+    containers: list[Mapping[str, Any]] = []
+    for base in (rec, rec.get("detail"), rec.get("provenance")):
+        if isinstance(base, Mapping):
+            containers.append(base)
+            mb = base.get("measured_benefit")
+            if isinstance(mb, Mapping):
+                containers.append(mb)
+    for container in containers:
+        if (
+            container.get("canary_verified") is True
+            or container.get("synthetic_canary_passed") is True
+            or container.get("canary_pass") is True
         ):
             return True
     return False
@@ -1828,6 +1854,7 @@ def _scan_effectiveness_rows(
     wave_times: dict[str, datetime | None],
     per_organ_waves: dict[str, dict[str, list[int]]],
     prevention_guards: set[str] | None = None,
+    canary_verified_organs: set[str] | None = None,
 ) -> bool:
     if not path.is_file():
         return False
@@ -1846,6 +1873,8 @@ def _scan_effectiveness_rows(
             continue
         if prevention_guards is not None and is_prevention_guard(organ_id, rec):
             prevention_guards.add(organ_id)
+        if canary_verified_organs is not None and has_canary_verification(rec):
+            canary_verified_organs.add(organ_id)
         invoked_val = _coerce_nonneg_int(
             rec.get("invoked") if "invoked" in rec else rec.get("invoked_count")
         )
@@ -1869,6 +1898,7 @@ def _scan_capability_ledger_rows(
     wave_times: dict[str, datetime | None],
     per_organ_waves: dict[str, dict[str, list[int]]],
     prevention_guards: set[str] | None = None,
+    canary_verified_organs: set[str] | None = None,
 ) -> bool:
     if not path.is_file():
         return False
@@ -1887,6 +1917,8 @@ def _scan_capability_ledger_rows(
             continue
         if prevention_guards is not None and is_prevention_guard(organ_id, rec):
             prevention_guards.add(organ_id)
+        if canary_verified_organs is not None and live and has_canary_verification(rec):
+            canary_verified_organs.add(organ_id)
 
         state = str(rec.get("state") or rec.get("stage") or "").strip().lower()
         explicit_invoked = _coerce_nonneg_int(
@@ -1908,7 +1940,7 @@ def _scan_capability_ledger_rows(
             invoked_delta = 1
 
         effective_delta = 0
-        if live and rec.get("state") == "effective" and _has_observed_benefit(rec):
+        if live and state == "effective" and _has_observed_benefit(rec):
             effective_delta = min(counts, default=1)
 
         _record_wave(wave_times, wave_id, rec)
@@ -1928,6 +1960,7 @@ def detect_borax_shelfware_organs(
     wave_times: dict[str, datetime | None] = {}
     per_organ_waves: dict[str, dict[str, list[int]]] = {}
     prevention_guards_seen: set[str] = set()
+    canary_verified_organs: set[str] = set()
     sources_scanned: list[str] = []
     warnings: list[str] = []
 
@@ -1938,6 +1971,7 @@ def detect_borax_shelfware_organs(
         wave_times=wave_times,
         per_organ_waves=per_organ_waves,
         prevention_guards=prevention_guards_seen,
+        canary_verified_organs=canary_verified_organs,
     ):
         sources_scanned.append(str(eff_history))
 
@@ -1948,6 +1982,7 @@ def detect_borax_shelfware_organs(
         wave_times=wave_times,
         per_organ_waves=per_organ_waves,
         prevention_guards=prevention_guards_seen,
+        canary_verified_organs=canary_verified_organs,
     ):
         sources_scanned.append(str(rel_history))
 
@@ -1957,6 +1992,7 @@ def detect_borax_shelfware_organs(
         wave_times=wave_times,
         per_organ_waves=per_organ_waves,
         prevention_guards=prevention_guards_seen,
+        canary_verified_organs=canary_verified_organs,
     ):
         sources_scanned.append(str(cap_ledger))
 
@@ -2003,7 +2039,7 @@ def detect_borax_shelfware_organs(
                     "compost_candidate": False,
                     "eligible_exposure_count": total_invoked,
                     "total_effective": total_effective,
-                    "canary_verified": total_effective > 0,
+                    "canary_verified": organ_id in canary_verified_organs,
                     "waves_observed": organ_waves,
                     "note": (
                         "Prevention guard is exempt from 0-effective Borax compost; "

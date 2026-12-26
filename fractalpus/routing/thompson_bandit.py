@@ -355,11 +355,58 @@ def _has_nonempty_sha(row: Mapping[str, Any]) -> bool:
 def _has_verified_non_pr_receipt(row: Mapping[str, Any]) -> bool:
     if row.get("verified_non_pr_outcome") is not True:
         return False
-    for key in ("receipt_id", "verifier_verdict", "receipt_sha256"):
+    verdict = str(row.get("verifier_verdict") or "").strip().upper()
+    if verdict in {"PASS", "FAIL"}:
+        return True
+    for key in ("receipt_id", "receipt_sha256"):
         raw = row.get(key)
         if isinstance(raw, str) and raw.strip():
             return True
     return False
+
+
+def _resolve_verified_pass_at_1(
+    row: Mapping[str, Any],
+    *,
+    fallback_keys: Sequence[str] = (
+        "verified_pass",
+        "pass_at_1",
+        "passed",
+        "first_pass_merge",
+        "merged",
+        "first_pass_ci",
+        "ci_passed",
+        "outcome",
+    ),
+) -> bool | None:
+    """Resolve canonical pass_at_1 without reversing verified reward direction."""
+    if row.get("rolled_back") is True:
+        return False
+    raw_reward = row.get("reward_scalar")
+    if raw_reward is not None and not isinstance(raw_reward, bool):
+        try:
+            reward_val = float(raw_reward)
+        except (TypeError, ValueError):
+            reward_val = float("nan")
+        if math.isfinite(reward_val):
+            return reward_val > 0.0
+    if "verified_pass" in row and row["verified_pass"] is not None:
+        parsed = _parse_strict_outcome_bool(row["verified_pass"])
+        if parsed is not None:
+            return parsed
+    verdict = str(row.get("verifier_verdict") or "").strip().upper()
+    if verdict == "PASS" and row.get("verified_non_pr_outcome") is True:
+        return True
+    if verdict == "FAIL":
+        return False
+    for key in fallback_keys:
+        if key in row and row[key] is not None:
+            parsed = _parse_strict_outcome_bool(row[key])
+            if parsed is not None:
+                return parsed
+    if verdict == "PASS":
+        return True
+    return None
 
 
 def _is_verified_outcome_row(row: Mapping[str, Any]) -> bool:
@@ -460,6 +507,7 @@ class ContextualThompsonBandit:
         self._total_observations: int = 0
         self.routing_ledger_samples: int = 0
         self.quarantined_unverified_rows: int = 0
+        self.ingested_conversation_ids: set[str] = set()
 
     def _gear_prior(self, gear: str) -> tuple[float, float]:
         if gear in _DEFAULT_GEAR_PRIORS:
@@ -492,6 +540,10 @@ class ContextualThompsonBandit:
             post = self._get_or_create_posterior(key, gear)
             post.update(pass_at_1=bool(obs.pass_at_1), cost_usd=cost_usd, latency_s=latency_s)
         self._total_observations += 1
+        if obs.conversation_id:
+            cid_norm = str(obs.conversation_id).strip()
+            if cid_norm:
+                self.ingested_conversation_ids.add(cid_norm)
 
     def ingest_routing_ledger(
         self,
@@ -521,24 +573,25 @@ class ContextualThompsonBandit:
                 else {}
             )
 
-            pass_at_1: bool | None = None
-            for outcome_key in (
-                "passed",
-                "pass_at_1",
-                "first_pass_ci",
-                "verified_pass",
-                "outcome",
-            ):
-                if outcome_key in row and row[outcome_key] is not None:
-                    parsed = _parse_strict_outcome_bool(row[outcome_key])
-                    if parsed is not None:
-                        pass_at_1 = parsed
-                        break
+            pass_at_1 = _resolve_verified_pass_at_1(
+                row,
+                fallback_keys=(
+                    "passed",
+                    "pass_at_1",
+                    "first_pass_ci",
+                    "verified_pass",
+                    "outcome",
+                ),
+            )
             if pass_at_1 is None:
                 continue
 
             if require_verified and not _is_verified_outcome_row(row):
                 self.quarantined_unverified_rows += 1
+                continue
+
+            conv_id_raw = str(row.get("conversation_id") or "").strip()
+            if conv_id_raw and conv_id_raw in self.ingested_conversation_ids:
                 continue
 
             gear = (
@@ -642,16 +695,19 @@ class ContextualThompsonBandit:
             if require_verified and not _is_verified_outcome_row(row):
                 self.quarantined_unverified_rows += 1
                 continue
-            conv_id = row.get("conversation_id")
+            conv_id = str(row.get("conversation_id") or "").strip()
             if conv_id:
-                verified_tier_by_conv[str(conv_id)] = row
+                verified_tier_by_conv[conv_id] = row
+                if conv_id in self.ingested_conversation_ids:
+                    continue
             gear = str(row.get("active_gear") or row.get("gear") or "").strip().lower()
             if gear == "unknown" or gear not in self.default_gears:
                 continue
-            first_pass = row.get("first_pass_ci")
-            if first_pass is None:
-                first_pass = row.get("merged")
-            if first_pass is None:
+            pass_at_1 = _resolve_verified_pass_at_1(
+                row,
+                fallback_keys=("verified_pass", "merged", "first_pass_ci"),
+            )
+            if pass_at_1 is None:
                 continue
             res_id = row.get("budget_reservation_id")
             cost_usd = (
@@ -673,11 +729,11 @@ class ContextualThompsonBandit:
                     role=str(row.get("role") or "worker"),
                     complexity_bucket=normalize_complexity_bucket(raw_bucket),
                     repo_stack=str(row.get("repo_stack") or "unknown"),
-                    pass_at_1=bool(first_pass),
+                    pass_at_1=bool(pass_at_1),
                     cost_usd=cost_usd,
                     latency_s=latency_s,
                     source="tier_outcomes",
-                    conversation_id=str(conv_id) if conv_id else None,
+                    conversation_id=conv_id or None,
                     budget_reservation_id=str(res_id) if res_id else None,
                 )
             )
@@ -685,11 +741,13 @@ class ContextualThompsonBandit:
 
         # 2. .ops/specialization/role_outcomes.jsonl
         for row in _read_jsonl(root / "specialization" / "role_outcomes.jsonl"):
-            conv_id = str(row.get("conversation_id") or "")
-            linked = verified_tier_by_conv.get(conv_id) if conv_id else None
-            if require_verified and not _is_verified_outcome_row(row) and linked is None:
+            if require_verified and not _is_verified_outcome_row(row):
                 self.quarantined_unverified_rows += 1
                 continue
+            conv_id = str(row.get("conversation_id") or "").strip()
+            if conv_id and conv_id in self.ingested_conversation_ids:
+                continue
+            linked = verified_tier_by_conv.get(conv_id) if conv_id else None
             gear = str(
                 row.get("active_gear")
                 or row.get("gear")
@@ -698,11 +756,10 @@ class ContextualThompsonBandit:
             ).strip().lower()
             if gear == "unknown" or gear not in self.default_gears:
                 continue
-            pass_val = row.get("first_pass_merge")
-            if pass_val is None:
-                pass_val = row.get("verified_pass")
-            if pass_val is None:
-                pass_val = row.get("ci_passed")
+            pass_val = _resolve_verified_pass_at_1(
+                row,
+                fallback_keys=("verified_pass", "first_pass_merge", "ci_passed"),
+            )
             if pass_val is None:
                 continue
             cost_usd = _safe_float(row.get("token_cost_usd") or row.get("cost_usd"))
@@ -734,16 +791,16 @@ class ContextualThompsonBandit:
             if require_verified and not _is_verified_outcome_row(row):
                 self.quarantined_unverified_rows += 1
                 continue
+            conv_id = str(row.get("conversation_id") or "").strip()
+            if conv_id and conv_id in self.ingested_conversation_ids:
+                continue
             gear = str(row.get("gear") or row.get("active_gear") or "").strip().lower()
             if gear == "unknown" or gear not in self.default_gears:
                 continue
-            pass_val = row.get("pass_at_1")
-            if pass_val is None:
-                pass_val = row.get("first_pass_ci")
-            if pass_val is None:
-                pass_val = row.get("verified_pass")
-            if pass_val is None:
-                pass_val = row.get("ci_passed")
+            pass_val = _resolve_verified_pass_at_1(
+                row,
+                fallback_keys=("verified_pass", "pass_at_1", "first_pass_ci", "ci_passed"),
+            )
             if pass_val is None:
                 continue
             cost_usd = _safe_float(row.get("cost_usd") or row.get("token_cost_usd") or row.get("actual_usd"))
@@ -761,7 +818,7 @@ class ContextualThompsonBandit:
                     cost_usd=cost_usd,
                     latency_s=latency_s,
                     source="role_outcomes",
-                    conversation_id=str(row["conversation_id"]) if row.get("conversation_id") else None,
+                    conversation_id=conv_id or None,
                 )
             )
             ingested += 1

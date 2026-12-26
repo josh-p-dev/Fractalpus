@@ -40,6 +40,8 @@ _WORKTREE_POOL_META_KEYS = (
     "blood_cache_dir",
     "blood_db_path",
     "env_vars",
+    "reused_pool",
+    "saved_ms",
 )
 
 
@@ -345,6 +347,7 @@ def _record_launch_capability_events(
         resolved_wave_id = _resolve_launch_wave_id(root_path, ops_path, wave_id)
         inv_prov = dict(provenance or {})
         inv_prov.setdefault("wave_id", resolved_wave_id)
+        inv_prov.setdefault("source", "live_execution")
         inv_rec = record_capability_event(
             root_path,
             stage="invoked",
@@ -994,11 +997,17 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         safe_parallel = bool(architect_cones_summary.get("safe_for_parallel_dispatch", True))
         reordered = int(architect_cones_summary.get("lanes_reordered", 0) or 0)
         shattered = int(architect_cones_summary.get("lanes_shattered", 0) or 0)
-        cones_effective = bool(direct_overlaps) or (not safe_parallel) or reordered > 0 or shattered > 0
+        mitigated = int(architect_cones_summary.get("collisions_mitigated", 0) or 0)
+        blocked_dispatch = bool(architect_cones_summary.get("dispatch_blocked", False))
+        cones_effective = reordered > 0 or shattered > 0 or mitigated > 0 or blocked_dispatch
         cones_benefit: dict[str, Any] | None = None
         if cones_effective:
             cones_benefit = {
-                "collisions_prevented": max(len(direct_overlaps), 0 if safe_parallel else 1),
+                "collisions_prevented": max(
+                    mitigated,
+                    reordered + shattered,
+                    1 if blocked_dispatch else 0,
+                ),
                 "lanes_reordered": reordered,
                 "lanes_shattered": shattered,
             }

@@ -18,6 +18,8 @@ from fractalpus.bus_cells import manifest_launch_cell, role_routing_cell, routin
 from fractalpus.consolidation.autophagy import (
     detect_borax_shelfware_organs,
     extract_wave_id,
+    has_canary_verification,
+    has_observed_benefit,
     is_prevention_guard,
 )
 from fractalpus.octopus_reflexes.fast_reflex import run_fast_edit_reflex
@@ -100,7 +102,7 @@ def test_unverified_retire_without_rollback_never_fabricates_pass_or_inflates_ba
     )
 
     assert res["tier_outcomes_emitted"] == 1
-    assert res["role_outcomes_emitted"] == 1
+    assert res["role_outcomes_emitted"] == 0
     assert res["thompson_updates"] == 0
     assert res["pareto_bandit_updates"] == 0
 
@@ -117,14 +119,18 @@ def test_unverified_retire_without_rollback_never_fabricates_pass_or_inflates_ba
     assert row["active_gear"] == "high"
     assert row["wall_seconds"] > 0.0
 
+    # Administrative retirement MUST NOT feed or penalize SpecializationStore
     role_rows = _read_jsonl(ops_dir / "specialization" / "role_outcomes.jsonl")
-    assert len(role_rows) == 1
-    rrow = role_rows[0]
-    assert rrow["verified_pass"] is False
-    assert rrow["first_pass_merge"] is False
-    assert rrow["ci_passed"] is False
-    assert rrow["independent_verifier_passed"] is False
-    assert rrow["latency_sec"] > 0.0
+    assert role_rows == []
+    assert (
+        routing_telemetry_cell._record_role_outcome_event(
+            ops_dir=ops_dir,
+            conversation_id=cid,
+            role_id="builder",
+            outcome_verified=False,
+        )
+        is False
+    )
 
     # Thompson bandit posterior MUST NOT increase from unverified retirement
     bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
@@ -195,7 +201,7 @@ def test_verified_success_attribution_and_bandit_update(tmp_path: Path) -> None:
     assert row["wave_id"] == "rev57-wave-2"
 
     bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
-    assert bandit._total_observations >= 1
+    assert bandit._total_observations == 1
     sel = bandit.select(
         level="L2",
         role="builder",
@@ -204,7 +210,9 @@ def test_verified_success_attribution_and_bandit_update(tmp_path: Path) -> None:
         seed=1,
     )
     assert sel.has_empirical_evidence is True
-    assert sel.gear_posteriors["overdrive"]["observations"] >= 1
+    assert sel.gear_posteriors["overdrive"]["observations"] == 1
+    state_payload = json.loads((ops_dir / "routing" / "thompson_state.json").read_text(encoding="utf-8"))
+    assert state_payload["total_bandit_observations"] == 1
 
 
 def test_verified_partial_failure_does_not_cross_copy_booleans(tmp_path: Path) -> None:
@@ -742,3 +750,265 @@ def test_autophagy_exempts_bucket_a_prevention_guard_while_composting_productivi
     assert "oss_shield" in protected
     assert protected["oss_shield"]["status"] == "protected_prevention_guard"
     assert protected["oss_shield"]["compost_candidate"] is False
+
+
+# ---------------------------------------------------------------------------
+# 8. Shift-Left Astra Regression Suite (P1 #1-#7, P2 #8-#9)
+# ---------------------------------------------------------------------------
+
+
+def test_thompson_replay_preserves_verified_reward_direction_and_deduplicates(
+    tmp_path: Path,
+) -> None:
+    # Case A: Rolled-back successful merge -> reward_scalar=0.0 -> replayed as EXACTLY 1 failure
+    ops_rb = tmp_path / "ops_rb"
+    ops_rb.mkdir(parents=True)
+    cid_rb = "dddddddd-1111-4111-8111-111111111111"
+    bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_rb,
+        wave_id="rev57-rb",
+        retired_cids=[cid_rb],
+        context={
+            "active_gear": "high",
+            "level": "L2",
+            "role": "builder",
+            "rollback_budget": True,
+            "pr_number": 3001,
+            "candidate_sha": "aaa1111",
+            "ci_passed": True,
+            "merged": True,
+            "verifier_verdict": "PASS",
+        },
+    )
+    bandit_rb = ContextualThompsonBandit.from_ops_dir(ops_rb)
+    assert bandit_rb._total_observations == 1
+    post_rb = bandit_rb.select(
+        level="L2", role="builder", complexity_bucket="high", repo_stack="unknown", seed=1
+    ).gear_posteriors["high"]
+    assert post_rb["observations"] == 1
+    assert post_rb["beta"] == bandit_rb.prior_beta + 1.0
+    assert post_rb["alpha"] == bandit_rb.prior_alpha
+
+    # Case B: Verified non-PR PASS -> reward_scalar=1.0 -> replayed as EXACTLY 1 success
+    ops_nonpr = tmp_path / "ops_nonpr"
+    ops_nonpr.mkdir(parents=True)
+    cid_nonpr = "dddddddd-2222-4222-8222-222222222222"
+    bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_nonpr,
+        wave_id="rev57-nonpr",
+        retired_cids=[cid_nonpr],
+        context={
+            "active_gear": "overdrive",
+            "level": "L2",
+            "role": "builder",
+            "verified_non_pr_outcome": {"verdict": "PASS", "receipt_id": "rcpt-1"},
+            "merged": False,
+        },
+    )
+    bandit_nonpr = ContextualThompsonBandit.from_ops_dir(ops_nonpr)
+    assert bandit_nonpr._total_observations == 1
+    post_nonpr = bandit_nonpr.select(
+        level="L2", role="builder", complexity_bucket="critical", repo_stack="unknown", seed=1
+    ).gear_posteriors["overdrive"]
+    assert post_nonpr["observations"] == 1
+    assert post_nonpr["alpha"] == bandit_nonpr.prior_alpha + 1.0
+    assert post_nonpr["beta"] == bandit_nonpr.prior_beta
+
+    # Case C: Successful retry (first_pass_ci=False, merged=True, reward_scalar=1.0) -> 1 success
+    ops_retry = tmp_path / "ops_retry"
+    ops_retry.mkdir(parents=True)
+    cid_retry = "dddddddd-3333-4333-8333-333333333333"
+    bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path,
+        ops_dir=ops_retry,
+        wave_id="rev57-retry",
+        retired_cids=[cid_retry],
+        context={
+            "active_gear": "high",
+            "level": "L2",
+            "role": "builder",
+            "pr_number": 3002,
+            "candidate_sha": "bbb2222",
+            "ci_passed": False,
+            "merged": True,
+        },
+    )
+    bandit_retry = ContextualThompsonBandit.from_ops_dir(ops_retry)
+    assert bandit_retry._total_observations == 1
+    post_retry = bandit_retry.select(
+        level="L2", role="builder", complexity_bucket="high", repo_stack="unknown", seed=1
+    ).gear_posteriors["high"]
+    assert post_retry["observations"] == 1
+    assert post_retry["alpha"] == bandit_retry.prior_alpha + 1.0
+
+
+def test_quarantine_cannot_be_bypassed_by_matching_conversation_id(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    cid = "eeeeeeee-1111-4111-8111-111111111111"
+    _write_jsonl(
+        ops_dir / "tier_outcomes.jsonl",
+        [
+            {
+                "conversation_id": cid,
+                "active_gear": "high",
+                "level": "L2",
+                "role": "builder",
+                "outcome_verified": True,
+                "pr_number": 3010,
+                "commit_sha": "dead1111",
+                "merged": False,
+                "first_pass_ci": False,
+                "reward_scalar": 0.0,
+            }
+        ],
+    )
+    _write_jsonl(
+        ops_dir / "specialization" / "role_outcomes.jsonl",
+        [
+            {
+                "conversation_id": cid,
+                "role_id": "builder",
+                "verified_pass": True,
+                "first_pass_merge": True,
+                "ci_passed": True,
+                "outcome_verified": False,
+            }
+        ],
+    )
+
+    bandit = ContextualThompsonBandit.from_ops_dir(ops_dir)
+    assert bandit.quarantined_unverified_rows == 1
+    assert bandit._total_observations == 1
+    post = bandit.select(
+        level="L2", role="builder", complexity_bucket="high", repo_stack="unknown", seed=1
+    ).gear_posteriors["high"]
+    assert post["alpha"] == bandit.prior_alpha
+    assert post["beta"] == bandit.prior_beta + 1.0
+
+
+def test_pending_non_pr_verdict_is_rejected_as_unverified(tmp_path: Path) -> None:
+    ev = bus_retire._extract_verified_outcome_evidence(
+        {},
+        {"verified_non_pr_outcome": {"verdict": "PENDING"}, "merged": False},
+        False,
+    )
+    assert ev["outcome_verified"] is False
+    assert ev["verified_pass"] is False
+    assert ev["reward_scalar"] == 0.0
+
+
+def test_launch_receipts_produce_identical_keep_and_ms_saved_across_both_autophagy_engines(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    ops_dir = repo / ".ops"
+    ops_dir.mkdir(parents=True)
+
+    for wave in ("rev57-launch-w1", "rev57-launch-w2"):
+        assert bus_launch._record_launch_capability_events(
+            repo,
+            capability_id="worktree_pool",
+            execution_id=f"launch:{wave}",
+            provenance={"reused_pool": True, "saved_ms": 120.0},
+            effective=True,
+            wave_id=wave,
+            measured_benefit={"saved_ms": 120.0},
+        )
+
+    rt = score_organ_roi_from_ledger(repo, min_observation_waves=2, emit_ledger=False)
+    assert rt["organ_scores"]["worktree_pool"]["status"] == "keep"
+    assert rt["organ_scores"]["worktree_pool"]["effective"] == 2
+    assert rt["organ_scores"]["worktree_pool"]["ms_saved"] == 240.0
+    assert rt["compost_recommendations"] == []
+
+    cons = detect_borax_shelfware_organs(
+        ops_dir, min_zero_effective_waves=2, organ_ids=["worktree_pool"]
+    )
+    assert cons["compost_ids"] == []
+    assert cons["waves_observed"] == ["rev57-launch-w1", "rev57-launch-w2"]
+
+
+def test_has_observed_benefit_rejects_estimated_and_dogfood_without_measured_benefit() -> None:
+    assert has_observed_benefit({"saved_ms": 150.0, "estimated": True}) is False
+    assert has_observed_benefit({"detail": {"saved_ms": 150.0, "is_estimate": True}}) is False
+    assert has_observed_benefit({"provenance": {"measured_benefit": {"saved_ms": 150.0, "estimated": True}}}) is False
+    assert has_observed_benefit({"detail": {"saved_ms": 150.0, "dogfood": True}}) is False
+    assert has_observed_benefit({"detail": {"dogfood": True, "measured_benefit": {"saved_ms": 150.0}}}) is True
+
+
+def test_worktree_pool_meta_keys_preserve_reused_pool_and_saved_ms() -> None:
+    plan = {
+        "selected_volume": "C:",
+        "spilled_over": True,
+        "worktree_path": "C:/pool/wt1",
+        "reused_pool": True,
+        "saved_ms": 88.5,
+        "extra_ignored": "nope",
+    }
+    meta = bus_launch._extract_worktree_pool_metadata(plan)
+    assert meta is not None
+    assert meta["reused_pool"] is True
+    assert meta["saved_ms"] == 88.5
+    assert "extra_ignored" not in meta
+
+
+def test_prevention_guard_canary_verified_requires_explicit_canary_not_live_catch(
+    tmp_path: Path,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    rows = [
+        {
+            "schema_version": "1.0",
+            "execution_id": "exec-live-catch",
+            "capability_id": "oss_shield",
+            "state": "invoked",
+            "provenance": "live_execution",
+            "detail": {"wave_id": "rev57-c1", "organ_role": "prevention_guard"},
+        },
+        {
+            "schema_version": "1.0",
+            "execution_id": "exec-live-catch",
+            "capability_id": "oss_shield",
+            "state": "effective",
+            "provenance": "live_execution",
+            "detail": {
+                "wave_id": "rev57-c1",
+                "organ_role": "prevention_guard",
+                "measured_benefit": {"blocked": True, "findings_count": 1},
+            },
+        },
+    ]
+    _write_jsonl(ops_dir / "capability_ledger.jsonl", rows)
+    assert has_canary_verification(rows[1]) is False
+
+    rt_live = score_organ_roi_from_ledger(tmp_path, min_observation_waves=1, emit_ledger=False)
+    cons_live = detect_borax_shelfware_organs(ops_dir, min_zero_effective_waves=1, organ_ids=["oss_shield"])
+    assert rt_live["organ_scores"]["oss_shield"]["canary_verified"] is False
+    assert cons_live["protected_prevention_guards"][0]["canary_verified"] is False
+
+    # Now append an explicit synthetic canary verification record
+    rows.append(
+        {
+            "schema_version": "1.0",
+            "execution_id": "exec-canary",
+            "capability_id": "oss_shield",
+            "state": "effective",
+            "provenance": "live_execution",
+            "detail": {
+                "wave_id": "rev57-c2",
+                "organ_role": "prevention_guard",
+                "synthetic_canary_passed": True,
+                "measured_benefit": {"blocked": True, "findings_count": 1},
+            },
+        }
+    )
+    _write_jsonl(ops_dir / "capability_ledger.jsonl", rows)
+    assert has_canary_verification(rows[-1]) is True
+
+    rt_canary = score_organ_roi_from_ledger(tmp_path, min_observation_waves=1, emit_ledger=False)
+    cons_canary = detect_borax_shelfware_organs(ops_dir, min_zero_effective_waves=1, organ_ids=["oss_shield"])
+    assert rt_canary["organ_scores"]["oss_shield"]["canary_verified"] is True
+    assert cons_canary["protected_prevention_guards"][0]["canary_verified"] is True

@@ -171,18 +171,6 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         merged["allowed_coordinator_edit_globs"] = [
             str(g) for g in raw["allowed_coordinator_edit_globs"] if isinstance(g, str) and g.strip()
         ]
-    try:
-        spillover_globs = _resolve_spillover_ops_globs(ws_root, cfg=cfg)
-    except Exception:
-        spillover_globs = []
-    if spillover_globs:
-        existing_globs = list(merged["allowed_coordinator_edit_globs"])
-        seen_globs = set(existing_globs)
-        for g in spillover_globs:
-            if isinstance(g, str) and g.strip() and g not in seen_globs:
-                seen_globs.add(g)
-                existing_globs.append(g)
-        merged["allowed_coordinator_edit_globs"] = existing_globs
     for int_key in (
         "max_parallel_l1",
         "max_parallel_l2_per_l1",

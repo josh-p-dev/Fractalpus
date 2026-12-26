@@ -125,6 +125,20 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Route `PreToolUse` and `PreInvocation` hook payloads through registered guard cells."""
     ws_root = _resolve_workspace_root(payload)
     topo = _load_topology(ws_root)
+    try:
+        from hooks.guards._paths import _resolve_spillover_ops_globs
+
+        spillover_globs = _resolve_spillover_ops_globs(ws_root)
+    except Exception:
+        spillover_globs = []
+    if spillover_globs:
+        existing_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
+        seen_globs = set(existing_globs)
+        for g in spillover_globs:
+            if isinstance(g, str) and g.strip() and g not in seen_globs:
+                seen_globs.add(g)
+                existing_globs.append(g)
+        topo["allowed_coordinator_edit_globs"] = existing_globs
     tool_name, args, harness = _extract_tool_info(payload)
 
     if not topo.get("enforce_topology_hook", True):

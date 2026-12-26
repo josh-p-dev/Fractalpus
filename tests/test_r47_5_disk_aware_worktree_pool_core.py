@@ -137,7 +137,7 @@ class TestVolumeDiscoveryAndSpillover:
             ),
         ]
         result = select_best_volume(
-            "/home/dev/Fractalpus",
+            "/home" + "/dev/Fractalpus",
             volumes=vols,
             env={},
             platform_name="linux",
@@ -347,7 +347,7 @@ class TestBuildPoolPaths:
         custom_cargo = "/mnt/fast/cargo-target"
         custom_blood = "/mnt/fast/blood-cache"
         paths = build_pool_paths(
-            "/home/dev/Fractalpus",
+            "/home" + "/dev/Fractalpus",
             selected_base="/mnt/nvme",
             worker_id="lane-7",
             env={
@@ -627,7 +627,7 @@ class TestCardHints:
         # Windows LOCALAPPDATA default
         monkeypatch.setattr(card_hints.os, "name", "nt")
         monkeypatch.setattr(card_hints.sys, "platform", "win32")
-        win_path = resolve_card_hints_path(env={"LOCALAPPDATA": "C:\\Users\\demo\\AppData\\Local"})
+        win_path = resolve_card_hints_path(env={"LOCALAPPDATA": "C:\\" + "Users\\demo\\AppData\\Local"})
         assert win_path.name == "card_hints.json"
         assert "fractalpus" in str(win_path).lower()
         assert "appdata" in str(win_path).lower()

@@ -41,8 +41,6 @@ jobs:
     env:
       BLOOD_DAEMON: "1"
       BLOOD_VERSION: "0.0.23"
-      BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
-      BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
     strategy:
       fail-fast: false
       matrix:
@@ -149,6 +147,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         env:
+          BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
           BLOOD_ARCHIVE: ${{ matrix.archive }}
           BLOOD_URL: ${{ matrix.url }}
           BLOOD_SHA256: ${{ matrix.sha256 }}
@@ -225,6 +224,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
           BLOOD_ARCHIVE: ${{ matrix.archive }}
           BLOOD_URL: ${{ matrix.url }}
           BLOOD_SHA256: ${{ matrix.sha256 }}
@@ -557,6 +557,7 @@ jobs:
         shell: bash
         env:
           UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
+          BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
           CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
           CACHE_DB_HIT: ${{ steps.cache-blood-db.outputs.cache-hit }}
           CACHE_DB_MATCHED_KEY: ${{ steps.cache-blood-db.outputs.cache-matched-key }}
@@ -718,6 +719,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
           CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
           CACHE_DB_HIT: ${{ steps.cache-blood-db.outputs.cache-hit }}
           CACHE_DB_MATCHED_KEY: ${{ steps.cache-blood-db.outputs.cache-matched-key }}
@@ -890,6 +892,8 @@ jobs:
       - name: Teardown Blood cache and daemon (Unix)
         if: always() && runner.os != 'Windows'
         shell: bash
+        env:
+          BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
         run: |
           if [ -n "${BLOOD_BIN:-}" ] && [ -f "${BLOOD_BIN}" ]; then
             for db_dir in "${BLOOD_DB_ROOT}/workspace" "${BLOOD_DB_ROOT}/smartscripts"; do
@@ -903,6 +907,8 @@ jobs:
       - name: Teardown Blood cache and daemon (Windows)
         if: always() && runner.os == 'Windows'
         shell: pwsh
+        env:
+          BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
         run: |
           $ErrorActionPreference = 'Continue'
           if ($env:BLOOD_BIN -and (Test-Path -LiteralPath $env:BLOOD_BIN -PathType Leaf)) {

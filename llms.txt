@@ -33,7 +33,7 @@ fractalpus upgrade --all-repos
 - **Rev 43 Push-First Comms v2:** Event-driven coordination via `bus send`, `bus directory`, `bus inbox`, and `bus done` over a logical `@role`/`#topic` directory with a singleton `autopilot` heartbeat — replacing legacy `bus watch` polling.
 - **Rev-32 Shift Budgets & `gear_state`:** Shift limits are `50/60` L0, `15/20` L1–L3, `75/100` steps, `0.25/0.40` context, `pcp_rotation_compactions: 1`. `gear_state` defaults to `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"`, `fanout_cap: null` across all 4 gears.
 
-## 85 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 86 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pass `--all` for legacy top-level command compatibility). Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`, `fractalpus stack-profile` -> `fractalpus init stack-profile`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
 

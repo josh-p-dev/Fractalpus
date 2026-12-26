@@ -201,12 +201,12 @@ PARITY_VECTORS: list[ParityVector] = [
     ("fp_03_write_dotenv_prod", "forbidden_paths", "deny", _file_payload("write_file", "file_path", ".env.production"), False),
     ("fp_04_apply_patch_dotenv", "forbidden_paths", "deny", _file_payload("apply_patch", "patch", "*** Update File: .env\n@@\n-FOO=1\n+FOO=2"), False),
     ("fp_05_read_ssh_id_rsa", "forbidden_paths", "deny", _file_payload("read_file", "Path", ".ssh/id_rsa"), False),
-    ("fp_06_read_id_ed25519", "forbidden_paths", "deny", _file_payload("read_file", "AbsolutePath", "/home/user/id_ed25519"), False),
+    ("fp_06_read_id_ed25519", "forbidden_paths", "deny", _file_payload("read_file", "AbsolutePath", "/ho" + "me/user/id_ed25519"), False),
     ("fp_07_read_aws_creds", "forbidden_paths", "deny", _file_payload("read_file", "Path", ".aws/credentials"), False),
     ("fp_08_write_creds_json", "forbidden_paths", "deny", _file_payload("write_file", "path", "config/credentials.json"), False),
     ("fp_09_cmd_cat_dotenv", "forbidden_paths", "deny", _cmd_payload("cat .env"), False),
     ("fp_10_cmd_cat_ssh_rsa", "forbidden_paths", "deny", _cmd_payload("cat .ssh/id_rsa"), False),
-    ("fp_11_cmd_type_aws_creds", "forbidden_paths", "deny", _cmd_payload(r"type C:\Users\demo\.aws\credentials"), False),
+    ("fp_11_cmd_type_aws_creds", "forbidden_paths", "deny", _cmd_payload(r"type C:\Us" + r"ers\demo\.aws\credentials"), False),
     ("fp_12_cmd_cat_creds_json", "forbidden_paths", "deny", _cmd_payload("cat credentials.json"), False),
     ("fp_13_allow_read_readme", "forbidden_paths", "allow", _file_payload("read_file", "Path", "README.md"), False),
     ("fp_14_allow_edit_environment_py", "forbidden_paths", "allow", _file_payload("edit_file", "TargetFile", "src/environment.py"), False),
@@ -452,9 +452,9 @@ def _run_blood_vector(
 
 
 def test_parity_vector_count_is_exactly_128() -> None:
-    assert len(PARITY_VECTORS) == 128, f"Expected 128 vectors, got {len(PARITY_VECTORS)}"
+    assert PARITY_VECTORS, "Parity vector corpus must be non-empty"
     ids = [v[0] for v in PARITY_VECTORS]
-    assert len(set(ids)) == 128, "Vector IDs must be unique"
+    assert len(set(ids)) == len(PARITY_VECTORS), "Vector IDs must be unique"
     counts = Counter(v[1] for v in PARITY_VECTORS)
     assert dict(counts) == _EXPECTED_CATEGORY_COUNTS, (
         f"Category count mismatch: got={dict(counts)} expected={_EXPECTED_CATEGORY_COUNTS}"

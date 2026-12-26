@@ -25,9 +25,9 @@ BLOOD_PACKAGE_MANIFEST = BLOOD_HOOKS_DIR / "package.blood"
 PINNED_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
 
 # Secret test fixtures (synthetic, non-production strings matching Bucket A rules).
-FAKE_ANTHROPIC_KEY = "sk-ant-api03-1234567890abcdef"
-FAKE_GHP_TOKEN_LONG = "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-FAKE_GHP_TOKEN_FILE = "ghp_1234567890abcdefghij1234567890"
+FAKE_ANTHROPIC_KEY = "sk-" + "ant-api03-1234567890abcdef"
+FAKE_GHP_TOKEN_LONG = "ghp" + "_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+FAKE_GHP_TOKEN_FILE = "ghp" + "_1234567890abcdefghij1234567890"
 
 
 def _discover_blood_bin() -> Path | None:

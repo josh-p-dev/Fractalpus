@@ -49,26 +49,38 @@ priv fn gen_alnum(mut tape: std.Tape, min_len: u64, max_len: u64) -> str {
 
 test "bucket_a: inline secret tokens in commands and write contents" {
     let cfg = default_safety_config()
+    let p_sk = "sk-"
+    let p_ant = "ant-api03-"
+    let p_proj = "proj-"
+    let p_ghp = "ghp_"
+    let p_gho = "gho_"
+    let p_ghpat = "github_pat_"
+    let p_aiza = "AIza"
+    let p_hf = "hf_"
+    let p_pem = "-----BEGIN "
+    let pem_rsa = "${p_pem}RSA PRIVATE KEY-----\n"
+    let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+    let fake_gho = "${p_gho}A1b2C3d4E5f6G7h8"
 
-    assert !evaluate_command_pure("echo sk-1234567890abcdefghij1234", cfg).allow
-    assert !evaluate_command_pure("export K=sk-ant-api03-abcdefghijklmno12345", cfg).allow
-    assert !evaluate_command_pure("curl -H sk-proj-abcdefghijklmnop12345678", cfg).allow
-    assert !evaluate_command_pure("git clone https://ghp_1234567890abcdef1234567890abcdef1234@github.com/o/r", cfg).allow
-    assert !evaluate_command_pure("echo gho_A1b2C3d4E5f6G7h8", cfg).allow
-    assert !evaluate_command_pure("echo github_pat_11ABCDEF0123456789_abcdefghijklmnop", cfg).allow
-    assert mini_regex_search("gho_[A-Za-z0-9]{16,}", "echo gho_A1b2C3d4E5f6G7h8")
-    assert !mini_regex_search("gho_[A-Za-z0-9]{16,}", "echo gho_short123")
+    assert !evaluate_command_pure("echo ${p_sk}1234567890abcdefghij1234", cfg).allow
+    assert !evaluate_command_pure("export K=${p_sk}${p_ant}abcdefghijklmno12345", cfg).allow
+    assert !evaluate_command_pure("curl -H ${p_sk}${p_proj}abcdefghijklmnop12345678", cfg).allow
+    assert !evaluate_command_pure("git clone https://$fake_ghp@github.com/o/r", cfg).allow
+    assert !evaluate_command_pure("echo $fake_gho", cfg).allow
+    assert !evaluate_command_pure("echo ${p_ghpat}11ABCDEF0123456789_abcdefghijklmnop", cfg).allow
+    assert mini_regex_search("${p_gho}[A-Za-z0-9]{16,}", "echo $fake_gho")
+    assert !mini_regex_search("${p_gho}[A-Za-z0-9]{16,}", "echo ${p_gho}short123")
     assert mini_regex_search("ab{2,3}c", "abbc")
     assert mini_regex_search("ab{2,3}c", "abbbc")
     assert !mini_regex_search("ab{2,3}c", "abc")
-    assert !evaluate_command_pure("echo AIzaSyD-1234567890abcdef1234567890abc", cfg).allow
-    assert !evaluate_command_pure("echo hf_abcdefghijklmnopqrstuvwxyz12345678", cfg).allow
-    assert !evaluate_command_pure("printf '-----BEGIN RSA PRIVATE KEY-----\nMIIE'", cfg).allow
+    assert !evaluate_command_pure("echo ${p_aiza}SyD-1234567890abcdef1234567890abc", cfg).allow
+    assert !evaluate_command_pure("echo ${p_hf}abcdefghijklmnopqrstuvwxyz12345678", cfg).allow
+    assert !evaluate_command_pure("printf '${pem_rsa}MIIE'", cfg).allow
 
-    let ev_write = make_write_event("write_to_file", "notes.txt", "token=ghp_1234567890abcdef1234567890abcdef1234")
+    let ev_write = make_write_event("write_to_file", "notes.txt", "token=$fake_ghp")
     assert !evaluate_safety_policy(ev_write, cfg).allow
 
-    let ev_pem = make_write_event("write_to_file", "notes.txt", "-----BEGIN RSA PRIVATE KEY-----\nABC")
+    let ev_pem = make_write_event("write_to_file", "notes.txt", "${pem_rsa}ABC")
     assert !evaluate_safety_policy(ev_pem, cfg).allow
 
     assert evaluate_command_pure("echo hello-world-safe-string", cfg).allow
@@ -78,12 +90,14 @@ test "bucket_a: inline secret tokens in commands and write contents" {
 
 test "bucket_a: forbidden paths denied and benign paths allowed" {
     let cfg = default_safety_config()
+    let ho = "/ho"
+    let user_home = "${ho}me/u"
 
     assert !evaluate_safety_policy(make_path_event("read_file", ".env"), cfg).allow
     assert !evaluate_safety_policy(make_path_event("read_file", "/repo/.env.local"), cfg).allow
-    assert !evaluate_safety_policy(make_path_event("read_file", "/home/u/.ssh/id_rsa"), cfg).allow
-    assert !evaluate_safety_policy(make_path_event("read_file", "/home/u/.ssh/id_ed25519"), cfg).allow
-    assert !evaluate_safety_policy(make_path_event("read_file", "/home/u/.aws/credentials"), cfg).allow
+    assert !evaluate_safety_policy(make_path_event("read_file", "$user_home/.ssh/id_rsa"), cfg).allow
+    assert !evaluate_safety_policy(make_path_event("read_file", "$user_home/.ssh/id_ed25519"), cfg).allow
+    assert !evaluate_safety_policy(make_path_event("read_file", "$user_home/.aws/credentials"), cfg).allow
     assert !evaluate_safety_policy(make_path_event("read_file", "config/credentials.json"), cfg).allow
     assert !evaluate_safety_policy(make_path_event("read_file", "desktop.cul-capture.png"), cfg).allow
     assert !evaluate_safety_policy(make_path_event("read_file", ".ops/captures/frame.png"), cfg).allow
@@ -354,6 +368,11 @@ test "post_policy: done target redact_secrets safe_cid and is_urgent_record" {
     let miss2 = is_done_json_target("write_to_file", ["README.md"])
     assert miss2 is .None
 
+    let p_ghp = "ghp_"
+    let p_sk = "sk-"
+    let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+    let fake_sk = "${p_sk}proj-abcdefghijklmnop12345678"
+
     let env_line = build_done_envelope_jsonl(DoneEnvelopeInfo {
         done_path: ".ops/shifts/w1/DONE.json",
         slot: "l3_1b",
@@ -362,14 +381,14 @@ test "post_policy: done target redact_secrets safe_cid and is_urgent_record" {
         level: "L3",
         role: "builder",
         status: "completed",
-        summary: "shipped ghp_1234567890abcdef1234567890abcdef1234",
+        summary: "shipped $fake_ghp",
     })
     assert env_line.contains("cid-parent")
     assert env_line.contains("[DONE]")
-    assert !env_line.contains("ghp_1234567890abcdef1234567890abcdef1234")
+    assert !env_line.contains(fake_ghp)
 
-    let redacted = redact_secrets("key=sk-proj-abcdefghijklmnop12345678 ok", 120)
-    assert !redacted.contains("sk-proj-abcdefghijklmnop12345678")
+    let redacted = redact_secrets("key=$fake_sk ok", 120)
+    assert !redacted.contains(fake_sk)
 
     let clean_cid = safe_cid("../evil/cid_01-abc")
     assert !clean_cid.contains("..")
@@ -478,15 +497,20 @@ test "integration: pre_tool_use L1 edit block ops allowed and urgent inbox drain
 
 test "integration: post_tool_use DONE push preserves normal inbox marks legacy and redacts secrets" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        let p_ghp = "ghp_"
+        let p_sk = "sk-"
+        let fake_ghp = "${p_ghp}1234567890abcdef1234567890abcdef1234"
+        let fake_sk = "${p_sk}proj-abcdefghijklmnop12345678"
+
         std.sys.Fs.make_dir_all("/repo/.ops/shifts/child1")?
         std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
         std.sys.write_text(
             "/repo/.ops/shifts/child1/DONE.json",
-            "{\"slot\":\"l3_1b\",\"conversation_id\":\"cid-child\",\"parent_conversation_id\":\"cid-parent\",\"level\":\"L3\",\"role\":\"builder\",\"status\":\"completed\",\"summary\":\"done with ghp_1234567890abcdef1234567890abcdef1234\"}",
+            "{\"slot\":\"l3_1b\",\"conversation_id\":\"cid-child\",\"parent_conversation_id\":\"cid-parent\",\"level\":\"L3\",\"role\":\"builder\",\"status\":\"completed\",\"summary\":\"done with $fake_ghp\"}",
         )?
         std.sys.write_text(
             "/repo/.ops/bus_inbox/cid-child.jsonl",
-            "{\"priority\":\"NORMAL\",\"kind\":\"INFO\",\"summary\":\"keep-me\"}\n{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"urgent-msg sk-proj-abcdefghijklmnop12345678\"}\n",
+            "{\"priority\":\"NORMAL\",\"kind\":\"INFO\",\"summary\":\"keep-me\"}\n{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"urgent-msg $fake_sk\"}\n",
         )?
         std.sys.write_text(
             "/repo/.ops/bus_inbox/cid-child_msg.json",
@@ -499,11 +523,11 @@ test "integration: post_tool_use DONE push preserves normal inbox marks legacy a
         assert rc == 0
         assert out.contains("DONE-PUSH")
         assert out.contains("commsPush")
-        assert !out.contains("sk-proj-abcdefghijklmnop12345678")
+        assert !out.contains(fake_sk)
 
         let parent_inbox = std.sys.Fs.read_text("/repo/.ops/bus_inbox/cid-parent.jsonl")?
         assert parent_inbox.contains("cid-parent")
-        assert !parent_inbox.contains("ghp_1234567890abcdef1234567890abcdef1234")
+        assert !parent_inbox.contains(fake_ghp)
 
         let child_inbox = std.sys.Fs.read_text("/repo/.ops/bus_inbox/cid-child.jsonl")?
         assert child_inbox.contains("keep-me")

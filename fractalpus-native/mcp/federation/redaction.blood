@@ -1,0 +1,335 @@
+namespace fractalpus_mcp_federation
+
+@derive(Eq, Show)
+pub enum RedactionError {
+    ForbiddenSourcePath { path: str },
+    ForbiddenMetadataKey { key: str },
+    UnredactableSecret { detail: str },
+}
+
+@derive(Eq, Show)
+pub struct RedactionResult {
+    pub text: str,
+    pub redactions_applied: u64,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn normalize_path_lower(path: str) -> str {
+    let n = path.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = path.byte(i)
+        let norm = if b == 92 { 47u8 } else { ascii_lower_byte(b) }
+        out.push_byte(norm)
+        continue(i + 1)
+    }
+    out.to_str() ?? path.clone()
+}
+
+priv fn basename_of(norm: str) -> str {
+    let n = norm.len()
+    let last_slash: u64 = 0
+    let found = false
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if norm.byte(i) == 47 {
+            last_slash = i
+            found = true
+        }
+        continue(i + 1)
+    }
+    if found {
+        let start = last_slash + 1
+        if start < n {
+            let tail: view str = norm[start..]
+            return tail.to_owned()
+        }
+        return ""
+    }
+    norm.clone()
+}
+
+pub fn is_forbidden_path(path: str) -> bool {
+    let norm = normalize_path_lower(path.trim())
+    if norm.is_empty() {
+        return false
+    }
+    let base = basename_of(norm)
+    if base == ".env" || base.starts_with(".env.") || base.ends_with(".env") {
+        return true
+    }
+    if norm.contains("/.ops/captures/") || norm.starts_with(".ops/captures/") || norm == ".ops/captures" || norm.ends_with("/.ops/captures") {
+        return true
+    }
+    if base.ends_with(".cul-capture.png") || base.ends_with(".cul-capture.mp4") {
+        return true
+    }
+    false
+}
+
+priv fn starts_with_at_exact(s: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= nlen {
+            return true
+        }
+        if s.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn starts_with_at_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if pos + nlen > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= nlen {
+            return true
+        }
+        if ascii_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn is_token_delim(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10 || b == 34 || b == 39 || b == 44 || b == 59 || b == 38 || b == 41 || b == 93 || b == 125
+}
+
+priv fn is_path_delim(b: u8) -> bool {
+    is_token_delim(b) || b == 58 || b == 60 || b == 62
+}
+
+priv fn is_token_body_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 95
+        || b == 45
+        || b == 46
+}
+
+priv fn scan_until_token_delim(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n || is_token_delim(s.byte(i)) {
+            return i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn scan_until_path_delim(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n || is_path_delim(s.byte(i)) {
+            return i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn scan_token_body(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n || !is_token_body_byte(s.byte(i)) {
+            return i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn scan_pem_block_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n {
+            return n
+        }
+        if starts_with_at_exact(s, i, "-----END ") {
+            loop (j: u64 = i + 9) {
+                if j >= n {
+                    return n
+                }
+                if starts_with_at_exact(s, j, "-----") {
+                    return j + 5
+                }
+                continue(j + 1)
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 95
+}
+
+priv fn match_sensitive_span(s: str, i: u64) -> Option<u64> {
+    let n = s.len()
+    // PEM private key block
+    if starts_with_at_exact(s, i, "-----BEGIN ") {
+        let j = scan_until_token_delim(s, i + 11)
+        let _ = j
+        // Look ahead on same header for "PRIVATE KEY"
+        let header_end = n
+        loop (k: u64 = i + 11) {
+            if k >= n || s.byte(k) == 10 {
+                header_end = k
+                break
+            }
+            if starts_with_at_exact(s, k, "PRIVATE KEY") {
+                return .Some(scan_pem_block_end(s, k + 11))
+            }
+            continue(k + 1)
+        }
+        let _ = header_end
+    }
+    // Bare "PRIVATE KEY"
+    if starts_with_at_ci(s, i, "private key") {
+        return .Some(i + 11)
+    }
+    // Token prefixes
+    if starts_with_at_exact(s, i, "sk-") {
+        return .Some(scan_token_body(s, i + 3))
+    }
+    if starts_with_at_exact(s, i, "ghp_") {
+        return .Some(scan_token_body(s, i + 4))
+    }
+    if starts_with_at_exact(s, i, "gho_") {
+        return .Some(scan_token_body(s, i + 4))
+    }
+    if starts_with_at_exact(s, i, "AIza") {
+        return .Some(scan_token_body(s, i + 4))
+    }
+    if starts_with_at_exact(s, i, "AKIA") {
+        return .Some(scan_token_body(s, i + 4))
+    }
+    // Authorization Bearer header token
+    if starts_with_at_ci(s, i, "bearer ") {
+        let body_start = i + 7
+        loop (p: u64 = body_start) {
+            if p < n && s.byte(p) == 32 {
+                continue(p + 1)
+            }
+            return .Some(scan_until_token_delim(s, p))
+        }
+    }
+    // Key-value secret patterns
+    if starts_with_at_ci(s, i, "api_key") && (i == 0 || !is_word_byte(s.byte(i - 1))) {
+        return .Some(scan_until_token_delim(s, i + 7))
+    }
+    if starts_with_at_ci(s, i, "apikey") && (i == 0 || !is_word_byte(s.byte(i - 1))) {
+        return .Some(scan_until_token_delim(s, i + 6))
+    }
+    if starts_with_at_ci(s, i, "token=") {
+        return .Some(scan_until_token_delim(s, i + 6))
+    }
+    if starts_with_at_ci(s, i, "secret=") {
+        return .Some(scan_until_token_delim(s, i + 7))
+    }
+    if starts_with_at_ci(s, i, "password=") {
+        return .Some(scan_until_token_delim(s, i + 9))
+    }
+    // Forbidden local capture/env path references
+    if starts_with_at_ci(s, i, ".ops/captures/") || starts_with_at_ci(s, i, ".ops\\captures\\") {
+        return .Some(scan_until_path_delim(s, i + 14))
+    }
+    if starts_with_at_ci(s, i, ".env") {
+        let after = i + 4
+        if after == n || s.byte(after) == 46 || is_path_delim(s.byte(after)) || s.byte(after) == 47 || s.byte(after) == 92 {
+            return .Some(scan_until_path_delim(s, after))
+        }
+    }
+    if starts_with_at_ci(s, i, ".cul-capture.png") {
+        return .Some(i + 16)
+    }
+    if starts_with_at_ci(s, i, ".cul-capture.mp4") {
+        return .Some(i + 16)
+    }
+    .None
+}
+
+pub fn redact_text(input: str) -> RedactionResult {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let count: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        match match_sensitive_span(input, i) {
+            .Some(end_pos) => {
+                out.push_str("[REDACTED]")
+                count = count + 1u64
+                let next_i = if end_pos > i { end_pos } else { i + 1u64 }
+                continue(next_i)
+            },
+            .None => {
+                out.push_byte(input.byte(i))
+                continue(i + 1u64)
+            },
+        }
+    }
+    let text = out.to_str() ?? ""
+    RedactionResult { text: text, redactions_applied: count }
+}
+
+pub fn redact_metadata(meta: std.SecureMap<str, str>) -> (std.SecureMap<str, str>, u64) fails { RedactionError } {
+    let ks = meta.keys_view()
+    let n = ks.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let k = ks[i]
+        if is_forbidden_path(k) {
+            fail RedactionError.ForbiddenMetadataKey { key: k.clone() }
+        }
+        continue(i + 1u64)
+    }
+    let total_redactions: u64 = 0
+    let out = meta.clone()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out.with_value_mut(i, { mut v: str =>
+            let res = redact_text(v)
+            total_redactions = total_redactions + res.redactions_applied
+            v = res.text
+        })
+        continue(i + 1u64)
+    }
+    (out, total_redactions)
+}
+
+pub fn redact_capsule_fields(
+    source_path: str,
+    summary: str,
+    metadata: std.SecureMap<str, str>,
+) -> (str, std.SecureMap<str, str>, u64) fails { RedactionError } {
+    if is_forbidden_path(source_path) {
+        fail RedactionError.ForbiddenSourcePath { path: source_path.clone() }
+    }
+    let sum_res = redact_text(summary)
+    let (red_meta, meta_count) = redact_metadata(metadata)?
+    (sum_res.text, red_meta, sum_res.redactions_applied + meta_count)
+}

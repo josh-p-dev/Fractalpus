@@ -1,0 +1,8 @@
+Package {
+    name: "neg_missing_effect"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "fractalpus_mcp_federation", source: .Path { path: "../../federation" } },
+    ]
+}

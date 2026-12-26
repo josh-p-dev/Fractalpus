@@ -1,0 +1,336 @@
+namespace smartscripts
+
+@derive(Copy, Eq, Show)
+pub struct DeoptPolicy {
+    pub degrade_after: u64,
+    pub max_consecutive_failures: u64,
+    pub rollback_to_previous: bool,
+}
+
+@derive(Eq, Show)
+pub struct ConditionSpec {
+    pub name: str,
+    pub field_path: str,
+    pub operator: str,
+    pub expected: Option<str>,
+}
+
+pub struct StepSpec {
+    pub step_index: u64,
+    pub action: str,
+    pub step_kind: str,
+    pub modality: str,
+    pub expected_exit_code: i64,
+    pub optional: bool,
+    pub params: std.SecureMap<str, str>,
+    pub avg_tokens_used: u64,
+}
+
+pub struct SmartScriptManifest {
+    pub skill_id: str,
+    pub workflow_name: str,
+    pub enabled: bool,
+    pub degraded: bool,
+    pub consecutive_failures: u64,
+    pub deopt_policy: DeoptPolicy,
+    pub input_schema: Vec<InputParam>,
+    pub preconditions: Vec<ConditionSpec>,
+    pub steps: Vec<StepSpec>,
+    pub postconditions: Vec<ConditionSpec>,
+}
+
+@derive(Eq, Show)
+pub enum ManifestError {
+    ParseFailed(str),
+    MissingField(str),
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn val_to_opt_str(v: std.json.Value) -> Option<str> {
+    if v.is_null() {
+        return .None
+    }
+    if v.as_str_view() is .Some(sv) {
+        return .Some(sv.to_owned())
+    }
+    if v.as_bool() is .Some(b) {
+        return .Some(if b { "true" } else { "false" })
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some("${n}")
+    }
+    if v.as_u64() is .Some(u) {
+        return .Some("${u}")
+    }
+    if v.as_f64() is .Some(f) {
+        return .Some("${f}")
+    }
+    .None
+}
+
+priv fn map_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    match v.as_str_view() {
+        .Some(sv) => .Some(sv.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn map_get_bool(m: std.SecureMap<str, std.json.Value>, key: str, fallback: bool) -> bool {
+    let .Some(v) = m.get_view_str(key) else { return fallback }
+    v.as_bool() ?? fallback
+}
+
+priv fn map_get_u64(m: std.SecureMap<str, std.json.Value>, key: str, fallback: u64) -> u64 {
+    let .Some(v) = m.get_view_str(key) else { return fallback }
+    v.as_u64() ?? fallback
+}
+
+priv fn obj_get_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    match v.as_str_view() {
+        .Some(sv) => .Some(sv.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn obj_get_bool(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    v.as_bool() ?? fallback
+}
+
+priv fn obj_get_u64(obj: std.json.Value, key: str, fallback: u64) -> u64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    v.as_u64() ?? fallback
+}
+
+priv fn obj_get_i64(obj: std.json.Value, key: str, fallback: i64) -> i64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    v.as_i64() ?? fallback
+}
+
+priv fn parse_deopt_policy(root: std.SecureMap<str, std.json.Value>) -> DeoptPolicy {
+    let defaults = DeoptPolicy {
+        degrade_after: 1,
+        max_consecutive_failures: 3,
+        rollback_to_previous: true,
+    }
+    let .Some(dp) = root.get_view_str("deopt_policy") else { return defaults }
+    if !dp.is_object() {
+        return defaults
+    }
+    DeoptPolicy {
+        degrade_after: obj_get_u64(dp, "degrade_after", defaults.degrade_after),
+        max_consecutive_failures: obj_get_u64(dp, "max_consecutive_failures", defaults.max_consecutive_failures),
+        rollback_to_previous: obj_get_bool(dp, "rollback_to_previous", defaults.rollback_to_previous),
+    }
+}
+
+priv fn parse_input_schema(root: std.SecureMap<str, std.json.Value>) -> Vec<InputParam> fails { ManifestError } {
+    let out: Vec<InputParam> = []
+    let .Some(arr) = root.get_view_str("input_schema") else { return out }
+    if !arr.is_array() {
+        return out
+    }
+    let n = arr.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if arr.at_view(i) is .Some(item) {
+            if item.is_object() {
+                let .Some(name) = obj_get_str(item, "name") else {
+                    fail .MissingField("input_schema[${i}].name")
+                }
+                let param_type = obj_get_str(item, "param_type") ?? "str"
+                let required = obj_get_bool(item, "required", false)
+                let default_val: Option<str> = match item.get_view("default") {
+                    .Some(dv) => val_to_opt_str(dv),
+                    .None => .None,
+                }
+                let allowed: Vec<str> = []
+                if item.get_view("allowed_values") is .Some(av) {
+                    if av.is_array() {
+                        let alen = av.len()
+                        loop (j: u64 = 0) {
+                            if j >= alen {
+                                break
+                            }
+                            if av.at_view(j) is .Some(a_item) {
+                                if val_to_opt_str(a_item) is .Some(s) {
+                                    allowed.push(move s)
+                                }
+                            }
+                            continue(j + 1)
+                        }
+                    }
+                }
+                out.push(InputParam {
+                    name: name,
+                    param_type: param_type,
+                    required: required,
+                    default_val: default_val,
+                    allowed_values: allowed,
+                })
+            }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn parse_conditions(root: std.SecureMap<str, std.json.Value>, key: str) -> Vec<ConditionSpec> fails { ManifestError } {
+    let out: Vec<ConditionSpec> = []
+    let .Some(arr) = root.get_view_str(key) else { return out }
+    if !arr.is_array() {
+        return out
+    }
+    let n = arr.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if arr.at_view(i) is .Some(item) {
+            if item.is_object() {
+                let .Some(name) = obj_get_str(item, "name") else {
+                    fail .MissingField("${key}[${i}].name")
+                }
+                let .Some(field_path) = obj_get_str(item, "field_path") else {
+                    fail .MissingField("${key}[${i}].field_path")
+                }
+                let .Some(operator) = obj_get_str(item, "operator") else {
+                    fail .MissingField("${key}[${i}].operator")
+                }
+                let expected: Option<str> = match item.get_view("expected") {
+                    .Some(ev) => val_to_opt_str(ev),
+                    .None => .None,
+                }
+                out.push(ConditionSpec {
+                    name: name,
+                    field_path: field_path,
+                    operator: operator,
+                    expected: expected,
+                })
+            }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn parse_step_params(step_obj: std.json.Value) -> std.SecureMap<str, str> needs { std.sys.Random } fails { ManifestError } {
+    let params: std.SecureMap<str, str> = std.SecureMap.new<str, str>() catch {
+        std.sys.IoError { .. } => fail .ParseFailed("failed to initialize step params SecureMap"),
+    }
+    let .Some(p_val) = step_obj.get_view("params") else { return params }
+    match p_val {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0) {
+                if i >= n {
+                    break
+                }
+                let k = keys.get(i).clone()
+                let v = values.get(i)
+                let s_opt = val_to_opt_str(v)
+                let s = s_opt ?? ""
+                params.insert(move k, move s)
+                continue(i + 1)
+            }
+        }
+        _ => {}
+    }
+    params
+}
+
+priv fn parse_steps(root: std.SecureMap<str, std.json.Value>) -> Vec<StepSpec> needs { std.sys.Random } fails { ManifestError } {
+    let out: Vec<StepSpec> = []
+    let .Some(arr) = root.get_view_str("steps") else { return out }
+    if !arr.is_array() {
+        return out
+    }
+    let n = arr.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if arr.at_view(i) is .Some(item) {
+            if item.is_object() {
+                let .Some(action) = obj_get_str(item, "action") else {
+                    fail .MissingField("steps[${i}].action")
+                }
+                let step_index = obj_get_u64(item, "step_index", i)
+                let step_kind = obj_get_str(item, "step_kind") ?? "command"
+                let modality = obj_get_str(item, "modality") ?? "cli"
+                let expected_exit_code = obj_get_i64(item, "expected_exit_code", 0)
+                let optional = obj_get_bool(item, "optional", false)
+                let avg_tokens_used = obj_get_u64(item, "avg_tokens_used", 0)
+                let params = parse_step_params(item)?
+                out.push(StepSpec {
+                    step_index: step_index,
+                    action: action,
+                    step_kind: step_kind,
+                    modality: modality,
+                    expected_exit_code: expected_exit_code,
+                    optional: optional,
+                    params: params,
+                    avg_tokens_used: avg_tokens_used,
+                })
+            }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn parse_manifest_json(json_text: str) -> SmartScriptManifest needs { std.sys.Random } fails { ManifestError } {
+    let no_bom = strip_utf8_bom(json_text)
+    let cleaned = no_bom.trim()
+    let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+        std.json.Bad { .. } => fail .ParseFailed("invalid manifest JSON"),
+        std.sys.IoError { .. } => fail .ParseFailed("failed to initialize SecureMap RNG"),
+    }
+
+    let .Some(skill_id) = map_get_str(root, "skill_id") else {
+        fail .MissingField("skill_id")
+    }
+    if skill_id.is_empty() {
+        fail .MissingField("skill_id")
+    }
+
+    let .Some(workflow_name) = map_get_str(root, "workflow_name") else {
+        fail .MissingField("workflow_name")
+    }
+    if workflow_name.is_empty() {
+        fail .MissingField("workflow_name")
+    }
+
+    let enabled = map_get_bool(root, "enabled", true)
+    let degraded = map_get_bool(root, "degraded", false)
+    let consecutive_failures = map_get_u64(root, "consecutive_failures", 0)
+    let deopt_policy = parse_deopt_policy(root)
+    let input_schema = parse_input_schema(root)?
+    let preconditions = parse_conditions(root, "preconditions")?
+    let steps = parse_steps(root)?
+    let postconditions = parse_conditions(root, "postconditions")?
+
+    SmartScriptManifest {
+        skill_id: skill_id,
+        workflow_name: workflow_name,
+        enabled: enabled,
+        degraded: degraded,
+        consecutive_failures: consecutive_failures,
+        deopt_policy: deopt_policy,
+        input_schema: input_schema,
+        preconditions: preconditions,
+        steps: steps,
+        postconditions: postconditions,
+    }
+}

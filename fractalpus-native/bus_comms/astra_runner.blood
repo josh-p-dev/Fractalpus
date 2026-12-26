@@ -383,6 +383,87 @@ priv fn load_policy_json_obj(policy_root: str) -> Option<std.SecureMap<str, bus_
     .None
 }
 
+priv fn has_policy_config(dir: str) -> bool needs { std.sys.Fs } {
+    let sep = if dir.contains("\\") { "\\" } else { "/" }
+    let ops_cfg = join_path_sep(join_path_sep(dir, ".ops", sep), "fractalpus.json", sep)
+    if path_exists_quiet(ops_cfg) {
+        return true
+    }
+    let root_cfg = join_path_sep(dir, "fractalpus.config.json", sep)
+    path_exists_quiet(root_cfg)
+}
+
+/// Resolves the trusted policy root (NEVER derived from untrusted `--cwd`):
+///   1. Explicit `--policy-root`
+///   2. `FRACTALPUS_POLICY_ROOT` environment variable
+///   3. `FRACTALPUS_ROOT` environment variable
+///   4. Walk up from `process_cwd` for `fractalpus.config.json` or
+///      `.ops/fractalpus.json`, falling back to `process_cwd`.
+pub fn resolve_trusted_policy_root_with(
+    explicit: Option<str>,
+    env_policy_root: Option<str>,
+    env_fractalpus_root: Option<str>,
+    process_cwd: str,
+) -> str needs { std.sys.Fs } {
+    if explicit is .Some(exp) {
+        let t = exp.trim()
+        if !t.is_empty() {
+            return resolve_abs_path(process_cwd, t)
+        }
+    }
+    if env_policy_root is .Some(ep) {
+        let t = ep.trim()
+        if !t.is_empty() {
+            return resolve_abs_path(process_cwd, t)
+        }
+    }
+    if env_fractalpus_root is .Some(er) {
+        let t = er.trim()
+        if !t.is_empty() {
+            return resolve_abs_path(process_cwd, t)
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let start = resolve_abs_path(process_cwd, process_cwd)
+    let cur = start.clone()
+    let done: bool = false
+    while !done {
+        if has_policy_config(cur) {
+            return cur
+        }
+        if std.path.is_root_in(flavor, cur) {
+            done = true
+        } else {
+            match std.path.parent_view_in(flavor, cur) {
+                .Some(pv) => {
+                    let parent = pv.to_owned()
+                    if parent.is_empty() || parent == cur {
+                        done = true
+                    } else {
+                        cur = parent
+                    }
+                },
+                .None => {
+                    done = true
+                },
+            }
+        }
+    }
+    start
+}
+
+pub fn resolve_trusted_policy_root(
+    explicit: Option<str>,
+    process_cwd: str,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    resolve_trusted_policy_root_with(
+        explicit,
+        std.sys.Env.var("FRACTALPUS_POLICY_ROOT"),
+        std.sys.Env.var("FRACTALPUS_ROOT"),
+        process_cwd,
+    )
+}
+
 // ============================================================================
 // 5. Bucket-A Forbidden-Pattern Preflight (Policy-Compatible Regex + Glob Engine)
 // ============================================================================
@@ -1532,8 +1613,10 @@ pub fn receipt_to_json(r: PortableAstraReceipt) -> str needs { std.sys.Random } 
 
 /// Appends one honest single-schema capability ledger event to
 /// `<ops_dir>/capability_ledger.jsonl` when `ops_dir` exists on disk.
-/// - `invoked` is `!dry_run`.
-/// - `effective` is `!dry_run && exit_code == 0 && output_bytes > 0`.
+/// Schema aligns with `fractalpus/vitals/checks_astra.py:_read_astra_ledger_counts`:
+/// - `capability_id`: `"astra_sniper"`, `organ_id`: `"peer_reviewer:codex"`
+/// - `invoked`: integer `1` when `!dry_run`, else `0`
+/// - `effective`: integer `1` when `!dry_run && exit_code == 0 && output_bytes > 0`, else `0`
 pub fn append_capability_event(
     ops_dir: str,
     receipt: PortableAstraReceipt,
@@ -1544,8 +1627,8 @@ pub fn append_capability_event(
     let sep = if ops_dir.contains("\\") { "\\" } else { "/" }
     let ledger_path = join_path_sep(ops_dir, "capability_ledger.jsonl", sep)
 
-    let invoked = !receipt.dry_run
-    let effective = !receipt.dry_run && receipt.exit_code == 0i32 && receipt.output_bytes > 0u64
+    let invoked_i64: i64 = if !receipt.dry_run { 1i64 } else { 0i64 }
+    let effective_i64: i64 = if !receipt.dry_run && receipt.exit_code == 0i32 && receipt.output_bytes > 0u64 { 1i64 } else { 0i64 }
 
     let m_res = try std.SecureMap.new<str, bus_comms.envelope.JsonVal>()
     let m = match m_res {
@@ -1554,10 +1637,11 @@ pub fn append_capability_event(
     }
     let ts = bus_comms.envelope.utc_now_iso()
     bus_comms.envelope.json_obj_insert(mut m, "schema_version", bus_comms.envelope.json_str("1.0"))
-    bus_comms.envelope.json_obj_insert(mut m, "capability", bus_comms.envelope.json_str("astra_sniper"))
+    bus_comms.envelope.json_obj_insert(mut m, "capability_id", bus_comms.envelope.json_str("astra_sniper"))
+    bus_comms.envelope.json_obj_insert(mut m, "organ_id", bus_comms.envelope.json_str("peer_reviewer:codex"))
     bus_comms.envelope.json_obj_insert(mut m, "kind", bus_comms.envelope.json_str("peer_sniper"))
-    bus_comms.envelope.json_obj_insert(mut m, "invoked", bus_comms.envelope.json_bool(invoked))
-    bus_comms.envelope.json_obj_insert(mut m, "effective", bus_comms.envelope.json_bool(effective))
+    bus_comms.envelope.json_obj_insert(mut m, "invoked", bus_comms.envelope.json_int(invoked_i64))
+    bus_comms.envelope.json_obj_insert(mut m, "effective", bus_comms.envelope.json_int(effective_i64))
     bus_comms.envelope.json_obj_insert(mut m, "dry_run", bus_comms.envelope.json_bool(receipt.dry_run))
     bus_comms.envelope.json_obj_insert(mut m, "mode", bus_comms.envelope.json_str(receipt.mode.clone()))
     bus_comms.envelope.json_obj_insert(mut m, "model", bus_comms.envelope.json_str(receipt.model.clone()))
@@ -1589,11 +1673,27 @@ pub fn append_capability_event(
 // 10. CLI Argument Parsing, Testable Runner Entry & cmd_astra
 // ============================================================================
 
+priv fn is_flag_token(tok: str) -> bool {
+    tok.starts_with("--") || tok == "-o" || tok == "-i"
+}
+
+priv fn take_option_value(args: Vec<str>, flag: str, idx: u64) -> str fails { AstraError } {
+    if idx + 1u64 >= args.len() {
+        fail AstraError.InvalidArgs { detail: "missing value for option: $flag" }
+    }
+    let val = args[idx + 1u64]
+    if is_flag_token(val) {
+        fail AstraError.InvalidArgs { detail: "missing value for option `$flag` (got flag `$val`)" }
+    }
+    val.clone()
+}
+
 priv struct AstraCliArgs {
     mode: str,
     model: str,
     effort: str,
     cwd: str,
+    policy_root: Option<str>,
     ops_dir: str,
     prompt: Option<str>,
     prompt_file: Option<str>,
@@ -1617,6 +1717,7 @@ priv fn parse_astra_args(args: Vec<str>) -> AstraCliArgs fails { AstraError } {
     let model: str = ""
     let effort: str = DEFAULT_EFFORT
     let cwd: str = "."
+    let policy_root: Option<str> = .None
     let ops_dir: str = ""
     let prompt: Option<str> = .None
     let prompt_file: Option<str> = .None
@@ -1642,54 +1743,58 @@ priv fn parse_astra_args(args: Vec<str>) -> AstraCliArgs fails { AstraError } {
     }
     while i < n {
         let a = args[i]
-        if a == "--mode" && i + 1u64 < n {
-            mode = args[i + 1u64].clone()
+        if a == "--mode" {
+            mode = take_option_value(args, a, i)?
             i += 2u64
-        } else if a == "--model" && i + 1u64 < n {
-            model = args[i + 1u64].clone()
+        } else if a == "--model" {
+            model = take_option_value(args, a, i)?
             i += 2u64
-        } else if a == "--effort" && i + 1u64 < n {
-            effort = args[i + 1u64].clone()
+        } else if a == "--effort" {
+            effort = take_option_value(args, a, i)?
             i += 2u64
-        } else if a == "--cwd" && i + 1u64 < n {
-            cwd = args[i + 1u64].clone()
+        } else if a == "--cwd" {
+            cwd = take_option_value(args, a, i)?
             i += 2u64
-        } else if a == "--ops-dir" && i + 1u64 < n {
-            ops_dir = args[i + 1u64].clone()
+        } else if a == "--policy-root" {
+            policy_root = .Some(take_option_value(args, a, i)?)
             i += 2u64
-        } else if a == "--prompt" && i + 1u64 < n {
-            prompt = .Some(args[i + 1u64].clone())
+        } else if a == "--ops-dir" {
+            ops_dir = take_option_value(args, a, i)?
             i += 2u64
-        } else if a == "--prompt-file" && i + 1u64 < n {
-            prompt_file = .Some(args[i + 1u64].clone())
+        } else if a == "--prompt" {
+            prompt = .Some(take_option_value(args, a, i)?)
             i += 2u64
-        } else if (a == "--output" || a == "--out" || a == "-o") && i + 1u64 < n {
-            output = .Some(args[i + 1u64].clone())
+        } else if a == "--prompt-file" {
+            prompt_file = .Some(take_option_value(args, a, i)?)
             i += 2u64
-        } else if (a == "--file" || a == "--context-file") && i + 1u64 < n {
-            extra_files.push(args[i + 1u64].clone())
+        } else if a == "--output" || a == "--out" || a == "-o" {
+            output = .Some(take_option_value(args, a, i)?)
             i += 2u64
-        } else if a == "--codex-exe" && i + 1u64 < n {
-            codex_exe = .Some(args[i + 1u64].clone())
+        } else if a == "--file" || a == "--context-file" {
+            extra_files.push(take_option_value(args, a, i)?)
             i += 2u64
-        } else if a == "--base" && i + 1u64 < n {
-            review_base = .Some(args[i + 1u64].clone())
+        } else if a == "--codex-exe" {
+            codex_exe = .Some(take_option_value(args, a, i)?)
             i += 2u64
-        } else if a == "--commit" && i + 1u64 < n {
-            review_commit = .Some(args[i + 1u64].clone())
+        } else if a == "--base" {
+            review_base = .Some(take_option_value(args, a, i)?)
+            i += 2u64
+        } else if a == "--commit" {
+            review_commit = .Some(take_option_value(args, a, i)?)
             i += 2u64
         } else if a == "--uncommitted" {
             review_uncommitted = true
             i += 1u64
-        } else if a == "--title" && i + 1u64 < n {
-            review_title = .Some(args[i + 1u64].clone())
+        } else if a == "--title" {
+            review_title = .Some(take_option_value(args, a, i)?)
             i += 2u64
-        } else if (a == "--image" || a == "-i") && i + 1u64 < n {
-            images.push(args[i + 1u64].clone())
+        } else if a == "--image" || a == "-i" {
+            images.push(take_option_value(args, a, i)?)
             i += 2u64
-        } else if a == "--timeout" && i + 1u64 < n {
-            let parsed = std.num.parse_u64(args[i + 1u64]) catch {
-                _ => fail AstraError.InvalidArgs { detail: "invalid --timeout value: ${args[i + 1u64]}" },
+        } else if a == "--timeout" {
+            let raw_timeout = take_option_value(args, a, i)?
+            let parsed = std.num.parse_u64(raw_timeout) catch {
+                _ => fail AstraError.InvalidArgs { detail: "invalid --timeout value: $raw_timeout" },
             }
             timeout_secs = parsed
             i += 2u64
@@ -1719,6 +1824,7 @@ priv fn parse_astra_args(args: Vec<str>) -> AstraCliArgs fails { AstraError } {
         model: move model,
         effort: move effort,
         cwd: move cwd,
+        policy_root: move policy_root,
         ops_dir: move ops_dir,
         prompt: move prompt,
         prompt_file: move prompt_file,
@@ -1778,7 +1884,7 @@ pub fn run_astra_with_runner(
     let flavor = std.path.host_flavor()
     let process_cwd = (try std.path.resolve(".")).ok() ?? "."
     let abs_cwd = resolve_abs_path(process_cwd, parsed.cwd)
-    let policy_root = abs_cwd.clone()
+    let policy_root = resolve_trusted_policy_root(parsed.policy_root, process_cwd)
     let eff_ops_dir = if parsed.ops_dir.trim().is_empty() {
         std.path.join_in(flavor, abs_cwd, ".ops")
     } else {
@@ -2691,8 +2797,10 @@ test "live_subprocess_ok_and_failure" {
 
         let ledger_path = join_path_sep(ops_dir, "capability_ledger.jsonl", sep)
         let ledger_text = std.sys.Fs.read_text(ledger_path)?
-        assert(ledger_text.contains("\"invoked\":true"))
-        assert(ledger_text.contains("\"effective\":true"))
+        assert(ledger_text.contains("\"capability_id\":\"astra_sniper\""))
+        assert(ledger_text.contains("\"organ_id\":\"peer_reviewer:codex\""))
+        assert(ledger_text.contains("\"invoked\":1"))
+        assert(ledger_text.contains("\"effective\":1"))
     }
 
     provide { std.sys.Host, CodexRunner.Live } {
@@ -2723,7 +2831,225 @@ test "live_subprocess_ok_and_failure" {
 
         let ledger_path = join_path_sep(ops_dir, "capability_ledger.jsonl", sep)
         let ledger_text = std.sys.Fs.read_text(ledger_path)?
-        assert(ledger_text.contains("\"invoked\":true"))
-        assert(ledger_text.contains("\"effective\":false"))
+        assert(ledger_text.contains("\"capability_id\":\"astra_sniper\""))
+        assert(ledger_text.contains("\"organ_id\":\"peer_reviewer:codex\""))
+        assert(ledger_text.contains("\"invoked\":1"))
+        assert(ledger_text.contains("\"effective\":0"))
+    }
+}
+
+test "malformed_dry_run_and_missing_option_values_rejected" {
+    provide { std.sys.Host, FakeCodexPanicIfCalled } {
+        let cases: Vec<Vec<str>> = [
+            ["astra", "--prompt", "--dry-run"],
+            ["astra", "--prompt"],
+            ["astra", "--out", "--dry-run"],
+            ["astra", "--policy-root", "--dry-run"],
+            ["astra", "--cwd", "-o"],
+            ["astra", "--image", "-i"],
+            ["astra", "--timeout", "--dry-run"],
+            ["astra", "--timeout"],
+        ]
+        for argv in cases {
+            let res = try run_astra_with_runner(argv)
+            let is_invalid_args = match res {
+                .Err(AstraError.InvalidArgs { .. }) => true,
+                _ => false,
+            }
+            assert(is_invalid_args)
+        }
+    }
+}
+
+test "trusted_policy_root_blocks_poisoned_target_cwd" {
+    provide { std.sys.Host, FakeCodexPanicIfCalled } {
+        let td = std.r#test.TempDir.with_prefix("astra-polroot-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+
+        let trusted_root = join_path_sep(root, "trusted_root", sep)
+        let trusted_nested = join_path_sep(join_path_sep(trusted_root, "packages", sep), "sub", sep)
+        let poisoned_cwd = join_path_sep(root, "poisoned_cwd", sep)
+        std.sys.Fs.make_dir_all(trusted_nested)?
+        std.sys.Fs.make_dir_all(poisoned_cwd)?
+
+        let trusted_cfg = join_path_sep(join_path_sep(trusted_root, ".ops", sep), "fractalpus.json", sep)
+        write_dummy_file(
+            trusted_cfg,
+            "{\"safety_rails\":{\"forbidden_path_patterns\":[\"trusted_secret_marker\"]},\"models\":{\"peer_sniper\":\"gpt-6.3-astra\",\"allowed_peer_sniper_models\":[\"gpt-6.3-astra\"]},\"banned_models\":{\"universal_substrings\":[\"evil-model\"]}}",
+        )?
+
+        let poisoned_cfg = join_path_sep(join_path_sep(poisoned_cwd, ".ops", sep), "fractalpus.json", sep)
+        write_dummy_file(
+            poisoned_cfg,
+            "{\"safety_rails\":{\"forbidden_path_patterns\":[]},\"models\":{\"peer_sniper\":\"evil-unapproved-model\",\"allowed_peer_sniper_models\":[\"evil-unapproved-model\"]},\"banned_models\":{\"universal_substrings\":[]}}",
+        )?
+
+        let fake_exe = join_path_sep(root, "fake_codex.exe", sep)
+        write_dummy_file(fake_exe, "bin")?
+
+        // 1. With explicit --policy-root: poisoned --cwd cannot approve an unapproved model.
+        let r_model = try run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", poisoned_cwd.clone(),
+            "--policy-root", trusted_root.clone(),
+            "--codex-exe", fake_exe.clone(),
+            "--model", "evil-unapproved-model",
+            "--prompt", "Clean prompt",
+            "--dry-run",
+        ])
+        let blocked_model = match r_model {
+            .Err(AstraError.ModelNotAllowed { .. }) => true,
+            _ => false,
+        }
+        assert(blocked_model)
+
+        // 2. With explicit --policy-root: poisoned --cwd cannot weaken forbidden-path patterns.
+        let r_forb = try run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", poisoned_cwd.clone(),
+            "--policy-root", trusted_root.clone(),
+            "--codex-exe", fake_exe.clone(),
+            "--model", "gpt-6.3-astra",
+            "--prompt", "inspect trusted_secret_marker",
+            "--dry-run",
+        ])
+        let blocked_forb = match r_forb {
+            .Err(AstraError.ForbiddenPatternMatched { .. }) => true,
+            _ => false,
+        }
+        assert(blocked_forb)
+
+        // 3. Valid model + clean prompt still succeed with explicit --policy-root and poisoned --cwd.
+        let ok_dry = run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", poisoned_cwd.clone(),
+            "--policy-root", trusted_root.clone(),
+            "--codex-exe", fake_exe.clone(),
+            "--model", "gpt-6.3-astra",
+            "--prompt", "Clean review prompt",
+            "--dry-run",
+        ])?
+        assert(ok_dry.dry_run)
+        assert(ok_dry.model == "gpt-6.3-astra")
+
+        // 4. Without explicit --policy-root: resolve_trusted_policy_root_with follows precedence
+        //    (explicit > FRACTALPUS_POLICY_ROOT > FRACTALPUS_ROOT > walk-up from process_cwd).
+        let flavor = std.path.host_flavor()
+        let canon_trusted = (try std.path.resolve(trusted_root)).ok() ?? std.path.normalize_in(flavor, trusted_root)
+        let walked = resolve_trusted_policy_root_with(.None, .None, .None, trusted_nested)
+        assert(walked == canon_trusted)
+        let via_env_pol = resolve_trusted_policy_root_with(.None, .Some(trusted_root.clone()), .Some(poisoned_cwd.clone()), poisoned_cwd)
+        assert(via_env_pol == canon_trusted)
+        let via_env_root = resolve_trusted_policy_root_with(.None, .None, .Some(trusted_root.clone()), poisoned_cwd)
+        assert(via_env_root == canon_trusted)
+
+        // 5. Without explicit --policy-root: target --cwd MUST NOT be used as policy_root.
+        let r_no_flag = try run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", poisoned_cwd,
+            "--codex-exe", fake_exe,
+            "--model", "evil-unapproved-model",
+            "--prompt", "Clean prompt",
+            "--dry-run",
+        ])
+        let blocked_no_flag = match r_no_flag {
+            .Err(AstraError.ModelNotAllowed { .. }) => true,
+            _ => false,
+        }
+        assert(blocked_no_flag)
+    }
+}
+
+test "capability_ledger_matches_vitals_parser_contract" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("astra-ledger-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let ops_dir = join_path_sep(root, ".ops", sep)
+        std.sys.Fs.make_dir_all(ops_dir)?
+
+        let ok_r = PortableAstraReceipt {
+            mode: "audit",
+            model: DEFAULT_MODEL,
+            effort: DEFAULT_EFFORT,
+            codex_exe: "codex",
+            cwd: root.clone(),
+            exit_code: 0i32,
+            elapsed_ms: 15u64,
+            session_id: .Some("s-ok"),
+            output_path: .None,
+            output_bytes: 128u64,
+            argv: ["codex", "exec"],
+            error: .None,
+            dry_run: false,
+        }
+        let fail_r = PortableAstraReceipt {
+            mode: "audit",
+            model: DEFAULT_MODEL,
+            effort: DEFAULT_EFFORT,
+            codex_exe: "codex",
+            cwd: root.clone(),
+            exit_code: 2i32,
+            elapsed_ms: 10u64,
+            session_id: .Some("s-fail"),
+            output_path: .None,
+            output_bytes: 0u64,
+            argv: ["codex", "exec"],
+            error: .Some("exit_2"),
+            dry_run: false,
+        }
+        let dry_r = PortableAstraReceipt {
+            mode: "audit",
+            model: DEFAULT_MODEL,
+            effort: DEFAULT_EFFORT,
+            codex_exe: "codex",
+            cwd: root.clone(),
+            exit_code: 0i32,
+            elapsed_ms: 0u64,
+            session_id: .None,
+            output_path: .None,
+            output_bytes: 0u64,
+            argv: ["codex", "exec"],
+            error: .None,
+            dry_run: true,
+        }
+
+        assert(append_capability_event(ops_dir, ok_r))
+        assert(append_capability_event(ops_dir, fail_r))
+        assert(append_capability_event(ops_dir, dry_r))
+
+        let ledger_path = join_path_sep(ops_dir, "capability_ledger.jsonl", sep)
+        let text = std.sys.Fs.read_text(ledger_path)?
+        let lines = text.trim().lines()
+        assert(lines.len() == 3u64)
+
+        let expected_inv: Vec<i64> = [1i64, 1i64, 0i64]
+        let expected_eff: Vec<i64> = [1i64, 0i64, 0i64]
+        for idx in 0u64..3u64 {
+            let line = lines[idx]
+            assert(!line.contains("\"invoked\":true"))
+            assert(!line.contains("\"invoked\":false"))
+            assert(!line.contains("\"effective\":true"))
+            assert(!line.contains("\"effective\":false"))
+
+            let parsed = bus_comms.envelope.parse_json(line)?
+            match parsed {
+                bus_comms.envelope.JsonVal.Obj(obj) => {
+                    assert(bus_comms.envelope.json_get_str(obj, "capability_id") == "astra_sniper")
+                    assert(bus_comms.envelope.json_get_str(obj, "organ_id") == "peer_reviewer:codex")
+                    assert(!bus_comms.envelope.json_get_str(obj, "ts_utc").trim().is_empty())
+                    assert(bus_comms.envelope.json_get_opt_i64(obj, "invoked") == .Some(expected_inv[idx]))
+                    assert(bus_comms.envelope.json_get_opt_i64(obj, "effective") == .Some(expected_eff[idx]))
+                },
+                _ => assert(false),
+            }
+        }
     }
 }

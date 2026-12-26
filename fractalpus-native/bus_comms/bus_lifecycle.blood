@@ -983,15 +983,17 @@ priv fn expand_brace_segment_depth(seg: str, depth: u64) -> Vec<str> {
     out
 }
 
-priv fn expand_brace_segments(segs: Vec<str>) -> Vec<Vec<str>> {
-    let has_brace = false
+priv fn has_brace_segment(segs: Vec<str>) -> bool {
     for seg in segs {
         if gm_contains_byte(seg, 123u8) {
-            has_brace = true
-            break
+            return true
         }
     }
-    if !has_brace {
+    false
+}
+
+priv fn expand_brace_segments(segs: Vec<str>) -> Vec<Vec<str>> {
+    if !has_brace_segment(segs) {
         let copy: Vec<str> = []
         for seg in segs {
             copy.push(seg.clone())
@@ -1083,15 +1085,17 @@ priv fn vec_str_eq(a: [str], b: [str]) -> bool {
     true
 }
 
-priv fn expand_inline_globstar_variants(segs: Vec<str>) -> Vec<Vec<str>> {
-    let has_inline = false
+priv fn has_inline_globstar(segs: Vec<str>) -> bool {
     for seg in segs {
         if seg.contains("**") && seg != "**" {
-            has_inline = true
-            break
+            return true
         }
     }
-    if !has_inline {
+    false
+}
+
+priv fn expand_inline_globstar_variants(segs: Vec<str>) -> Vec<Vec<str>> {
+    if !has_inline_globstar(segs) {
         let copy: Vec<str> = []
         for seg in segs {
             copy.push(seg.clone())
@@ -1709,9 +1713,23 @@ priv fn maybe_create_worktree(lane: LaneSpec) -> str needs { DiskSpace, std.sys.
     wt_path
 }
 
-/// Verifies BOTH directory identity (exists, not main repo root, registered in `git worktree list`)
-/// AND CID ownership (matching `worktree_owner.json` and no other active shift card claiming it)
-/// so a stale retired card can NEVER delete a reused slot's clean checkout.
+priv fn is_registered_secondary_worktree(registered: Vec<str>, wt_norm: str) -> bool needs { std.sys.Fs } {
+    for idx in 1u64..registered.len() {
+        let reg_path = registered[idx].clone()
+        let reg_norm = normalize_drive_key((try std.path.resolve(reg_path)).ok() ?? reg_path)
+        if reg_norm == wt_norm {
+            return true
+        }
+    }
+    false
+}
+
+/// Verifies that a worktree path is safe to remove:
+/// - non-empty, not starting with `-`, exists on disk,
+/// - not the main repository checkout,
+/// - registered as a secondary worktree in `git worktree list --porcelain`,
+/// - matches `expected_cid` in `.ops/worktree_owner.json` when present,
+/// - not owned by any OTHER active (non-terminal) shift card.
 priv fn verify_worktree_removal_identity(
     repo_root: str,
     wt_path: str,
@@ -1734,16 +1752,7 @@ priv fn verify_worktree_removal_identity(
 
     // Must be registered as a secondary worktree in `git worktree list --porcelain`
     let registered = list_registered_worktrees(repo_root)?
-    let found_secondary = false
-    for idx in 0u64..registered.len() {
-        let reg_path = registered[idx].clone()
-        let reg_norm = normalize_drive_key((try std.path.resolve(reg_path)).ok() ?? reg_path)
-        if reg_norm == wt_norm && idx > 0u64 {
-            found_secondary = true
-            break
-        }
-    }
-    if !found_secondary {
+    if !is_registered_secondary_worktree(registered, wt_norm) {
         return false
     }
 
@@ -1787,11 +1796,31 @@ priv fn remove_worktree_verified(
         return false
     }
     let trimmed = wt_path.trim()
+    // P1 #6: Remove ONLY the verified `.ops/worktree_owner.json` marker (and empty `.ops`)
+    // immediately before `git worktree remove` so an untracked ownership marker never blocks removal.
+    let owner_path = worktree_owner_file(trimmed)
+    if path_exists_safe(owner_path) {
+        try {
+            std.sys.Fs.remove(owner_path)?
+        } catch {
+            std.sys.IoError { path: ep, .. } => {
+                fail BusError.IoFailed { detail: "failed to remove worktree_owner.json: $ep" }
+            },
+        }
+        let ops_sub = std.path.join(trimmed, ".ops")
+        if path_exists_safe(ops_sub) {
+            if (try std.sys.Fs.list(ops_sub)) is .Ok(entries) {
+                if entries.is_empty() {
+                    if (try std.sys.Fs.remove(ops_sub)) is .Err(_) {}
+                }
+            }
+        }
+    }
     let rm_args: Vec<str> = ["worktree", "remove", "--", trimmed.clone()]
     // Propagate failure explicitly — do NOT swallow!
     let _ = run_git_argv(repo_root, rm_args)?
     // Only after `git worktree remove` succeeds, prune stale admin metadata best-effort.
-    let _: Option<std.sys.Output> = try run_git_argv(repo_root, ["worktree", "prune"])
+    if (try run_git_argv(repo_root, ["worktree", "prune"])) is .Err(_) {}
     true
 }
 
@@ -1868,9 +1897,49 @@ priv fn load_registry_root_and_rows(
     registry_path: str,
     default_project_id: str,
 ) -> (std.SecureMap<str, bus_comms.envelope.JsonVal>, Vec<bus_comms.envelope.JsonVal>) needs { std.sys.Fs, std.sys.Random } fails { BusError } {
-    let root = match load_json_obj_file(registry_path) {
-        .Some(m) => m,
-        .None => new_secure_obj()?,
+    let exists = try {
+        std.sys.Fs.exists(registry_path)?
+    } catch {
+        std.sys.IoError { path: ep, .. } => {
+            fail BusError.IoFailed { detail: "cannot stat registry file: $ep" }
+        },
+    }
+    if !exists {
+        let root = new_secure_obj()?
+        if !default_project_id.trim().is_empty() {
+            root.insert("project_id", bus_comms.envelope.JsonVal.Str(default_project_id.trim()))
+        }
+        return (root, [])
+    }
+    let raw = try {
+        std.sys.Fs.read_text(registry_path)?
+    } catch {
+        std.sys.IoError { path: ep, .. } => {
+            fail BusError.IoFailed { detail: "cannot read existing registry file: $ep" }
+        },
+        std.Malformed { at } => {
+            fail BusError.InvalidInput { detail: "existing registry file is not valid UTF-8 ($registry_path at byte $at)" }
+        },
+    }
+    if raw.trim().is_empty() {
+        fail BusError.InvalidInput { detail: "existing registry file is empty: $registry_path" }
+    }
+    let parsed = parse_json_bus(raw)?
+    let root = match parsed {
+        bus_comms.envelope.JsonVal.Obj(m) => m,
+        _ => fail BusError.InvalidInput { detail: "existing registry root must be a JSON object: $registry_path" },
+    }
+    if root.contains_str("conversations") {
+        match root.get_view_str("conversations") {
+            .Some(bus_comms.envelope.JsonVal.Arr(_)) => (),
+            _ => fail BusError.InvalidInput { detail: "registry 'conversations' must be a JSON array: $registry_path" },
+        }
+    }
+    if root.contains_str("lanes") {
+        match root.get_view_str("lanes") {
+            .Some(bus_comms.envelope.JsonVal.Arr(_)) => (),
+            _ => fail BusError.InvalidInput { detail: "registry 'lanes' must be a JSON array: $registry_path" },
+        }
     }
     if bus_comms.envelope.json_get_str(root, "project_id").trim().is_empty() && !default_project_id.trim().is_empty() {
         root.insert("project_id", bus_comms.envelope.JsonVal.Str(default_project_id.trim()))
@@ -1897,6 +1966,9 @@ priv fn is_expired_reservation(entry: std.SecureMap<str, bus_comms.envelope.Json
 
 priv fn is_active_registry_row(entry: std.SecureMap<str, bus_comms.envelope.JsonVal>) -> bool {
     let st = to_ascii_lower(bus_comms.envelope.json_get_str(entry, "status").trim())
+    if st == "quarantined_live" {
+        return true
+    }
     if st == "failed_post_create" || st == "failed" || is_terminal_status(st) {
         return false
     }
@@ -2013,11 +2085,12 @@ priv fn release_registry_reservation(
                 kept.push(bus_comms.envelope.JsonVal.Obj(rm.clone()))
             }
         }
-        let _: Option<()> = try write_merged_registry(registry_path, move root, move kept)
+        if (try write_merged_registry(registry_path, move root, move kept)) is .Err(_) {}
     }
 }
 
-/// Replaces the reservation (or merges by cid/slot) with a committed record (`active` or `failed_post_create`).
+/// Replaces an active reservation with a committed record (`active` or `quarantined_live`).
+/// Fails closed if `reservation_token` is empty, expired, or missing from the locked registry.
 priv fn commit_registry_record(
     registry_path: str,
     reservation_token: str,
@@ -2027,19 +2100,23 @@ priv fn commit_registry_record(
     if registry_path.trim().is_empty() {
         return
     }
+    if reservation_token.trim().is_empty() {
+        fail BusError.ValidationFailed { detail: "commit_registry_record requires a non-empty reservation_token" }
+    }
     let lk = acquire_registry_lock(registry_path)?
     defer { std.sys.Fs.Lock.release(move lk) }
 
+    let now_s = now_epoch_secs()
     let (root, existing_rows) = load_registry_root_and_rows(registry_path, project_id)?
-    let new_cid = bus_comms.envelope.json_get_str(entry, "conversation_id").trim()
     let kept: Vec<bus_comms.envelope.JsonVal> = []
     let replaced = false
 
     for rv in existing_rows {
         if rv is bus_comms.envelope.JsonVal.Obj(rm) {
-            let match_tok = !reservation_token.is_empty() && bus_comms.envelope.json_get_str(rm, "reservation_token") == reservation_token
-            let match_cid = !new_cid.is_empty() && bus_comms.envelope.json_get_str(rm, "conversation_id").trim() == new_cid
-            if match_tok || match_cid {
+            if bus_comms.envelope.json_get_str(rm, "reservation_token") == reservation_token {
+                if is_expired_reservation(rm, now_s) {
+                    fail BusError.ValidationFailed { detail: "registry reservation expired before commit: $reservation_token" }
+                }
                 if !replaced {
                     kept.push(bus_comms.envelope.JsonVal.Obj(entry.clone()))
                     replaced = true
@@ -2050,9 +2127,57 @@ priv fn commit_registry_record(
         }
     }
     if !replaced {
-        kept.push(bus_comms.envelope.JsonVal.Obj(entry.clone()))
+        fail BusError.ValidationFailed { detail: "registry reservation token not found or already expired: $reservation_token" }
     }
     write_merged_registry(registry_path, move root, move kept)?
+}
+
+/// Marks matching conversation row(s) in a locked registry as `retired` so slot/glob ownership is released.
+priv fn mark_registry_entry_retired(
+    registry_path: str,
+    cid: str,
+    archived: bool,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BusError } {
+    let reg = registry_path.trim()
+    let target = cid.trim()
+    if reg.is_empty() || target.is_empty() {
+        return
+    }
+    let exists = try {
+        std.sys.Fs.exists(reg)?
+    } catch {
+        std.sys.IoError { path: ep, .. } => {
+            fail BusError.IoFailed { detail: "cannot stat registry during retire: $ep" }
+        },
+    }
+    if !exists {
+        return
+    }
+    let lk = acquire_registry_lock(reg)?
+    defer { std.sys.Fs.Lock.release(move lk) }
+
+    let (root, existing_rows) = load_registry_root_and_rows(reg, "")?
+    let kept: Vec<bus_comms.envelope.JsonVal> = []
+    let changed = false
+    let retired_utc = bus_comms.envelope.utc_now_iso()
+    for rv in existing_rows {
+        if rv is bus_comms.envelope.JsonVal.Obj(rm) {
+            if bus_comms.envelope.json_get_str(rm, "conversation_id").trim() == target {
+                let copy = rm.clone()
+                copy.insert("status", bus_comms.envelope.JsonVal.Str("retired"))
+                copy.insert("archived", bus_comms.envelope.JsonVal.Bool(archived))
+                copy.insert("pinned", bus_comms.envelope.JsonVal.Bool(false))
+                copy.insert("retired_at_utc", bus_comms.envelope.JsonVal.Str(retired_utc.clone()))
+                kept.push(bus_comms.envelope.JsonVal.Obj(move copy))
+                changed = true
+            } else {
+                kept.push(bus_comms.envelope.JsonVal.Obj(rm.clone()))
+            }
+        }
+    }
+    if changed {
+        write_merged_registry(reg, move root, move kept)?
+    }
 }
 
 // ============================================================================
@@ -2128,11 +2253,51 @@ priv fn build_shift_card_map(
     card.insert("workspace_root", bus_comms.envelope.JsonVal.Str(move resolved_ws))
     card.insert("output_dir", bus_comms.envelope.JsonVal.Str(out_dir.clone()))
     card.insert("done_sentinel", bus_comms.envelope.JsonVal.Str(done_sentinel.clone()))
+    if !lane.registry_json.trim().is_empty() {
+        card.insert("registry_json", bus_comms.envelope.JsonVal.Str(lane.registry_json.trim()))
+    }
     card.insert("launched_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
     if !error_detail.trim().is_empty() {
         card.insert("error", bus_comms.envelope.JsonVal.Str(error_detail.clone()))
     }
     card
+}
+
+priv fn quarantine_post_create_lane(
+    shifts_dir: str,
+    lane: LaneSpec,
+    res_token: str,
+    cid: str,
+    actual_model: str,
+    wt_path: str,
+    out_dir: str,
+    done_sentinel: str,
+    status: str,
+    detail: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if cid.trim().is_empty() {
+        return
+    }
+    if (try write_shift_cards(
+        shifts_dir,
+        lane,
+        cid,
+        actual_model,
+        false,
+        wt_path,
+        out_dir,
+        done_sentinel,
+        status,
+        detail,
+    )) is .Err(_) {}
+    if !wt_path.is_empty() {
+        if (try write_worktree_owner_marker(wt_path, cid, lane.slot)) is .Err(_) {}
+    }
+    if !lane.registry_json.trim().is_empty() {
+        if (try build_shift_card_map(lane, cid, actual_model, false, wt_path, out_dir, done_sentinel, status, detail)) is .Ok(qrec) {
+            if (try commit_registry_record(lane.registry_json, res_token, qrec, lane.project_id)) is .Err(_) {}
+        }
+    }
 }
 
 priv fn write_shift_cards(
@@ -2216,32 +2381,44 @@ priv fn launch_single_lane(
     let created = match created_res {
         .Ok(c) => c,
         .Err(bus_comms.connect_rpc.ConnectRpcError.AnnotationFailed { conversation_id, detail }) => {
-            // Quarantine the created conversation_id so it is NEVER orphaned!
+            // Quarantine the created live conversation_id so it is NEVER orphaned and keeps ownership reserved.
             if !conversation_id.trim().is_empty() {
-                let _: Option<str> = try write_shift_cards(
+                quarantine_post_create_lane(
                     shifts_dir,
                     lane,
+                    res_token,
                     conversation_id,
                     lane.model,
-                    false,
                     wt_path,
                     out_dir,
                     done_sentinel,
-                    "failed_post_create",
+                    "quarantined_live",
                     detail,
                 )
-                if !wt_path.is_empty() {
-                    let _: Option<()> = try write_worktree_owner_marker(wt_path, conversation_id, lane.slot)
-                }
-                if !lane.registry_json.trim().is_empty() {
-                    if (try build_shift_card_map(lane, conversation_id, lane.model, false, wt_path, out_dir, done_sentinel, "failed_post_create", detail)) is .Ok(qrec) {
-                        let _: Option<()> = try commit_registry_record(lane.registry_json, res_token, qrec, lane.project_id)
-                    }
-                }
             } else {
                 release_registry_reservation(lane.registry_json, res_token)
             }
             fail BusError.RpcFailed { detail: "AnnotationFailed cid=$conversation_id: $detail" }
+        },
+        .Err(bus_comms.connect_rpc.ConnectRpcError.BannedModelReturned { conversation_id, returned_model, requested_model, archived }) => {
+            if !archived && !conversation_id.trim().is_empty() {
+                let qdetail = "BannedModelReturned (unarchived): returned=$returned_model requested=$requested_model"
+                quarantine_post_create_lane(
+                    shifts_dir,
+                    lane,
+                    res_token,
+                    conversation_id,
+                    returned_model,
+                    wt_path,
+                    out_dir,
+                    done_sentinel,
+                    "quarantined_live",
+                    qdetail,
+                )
+            } else {
+                release_registry_reservation(lane.registry_json, res_token)
+            }
+            fail BusError.RpcFailed { detail: "BannedModelReturned cid=$conversation_id returned=$returned_model requested=$requested_model archived=$archived" }
         },
         .Err(err) => {
             // Pre-create failure: release registry reservation cleanly.
@@ -2251,10 +2428,25 @@ priv fn launch_single_lane(
     }
 
     if !wt_path.is_empty() {
-        write_worktree_owner_marker(wt_path, created.conversation_id, lane.slot)?
+        if (try write_worktree_owner_marker(wt_path, created.conversation_id, lane.slot)) is .Err(err) {
+            let msg = "post-create worktree_owner write failed: ${format_bus_error(err)}"
+            quarantine_post_create_lane(
+                shifts_dir,
+                lane,
+                res_token,
+                created.conversation_id,
+                created.model,
+                wt_path,
+                out_dir,
+                done_sentinel,
+                "quarantined_live",
+                msg,
+            )
+            fail BusError.IoFailed { detail: "post-create failure cid=${created.conversation_id}: $msg" }
+        }
     }
 
-    let card_path = write_shift_cards(
+    let card_path = match try write_shift_cards(
         shifts_dir,
         lane,
         created.conversation_id,
@@ -2265,7 +2457,25 @@ priv fn launch_single_lane(
         done_sentinel,
         "active",
         "",
-    )?
+    ) {
+        .Ok(p) => p,
+        .Err(err) => {
+            let msg = "post-create shift card write failed: ${format_bus_error(err)}"
+            quarantine_post_create_lane(
+                shifts_dir,
+                lane,
+                res_token,
+                created.conversation_id,
+                created.model,
+                wt_path,
+                out_dir,
+                done_sentinel,
+                "quarantined_live",
+                msg,
+            )
+            fail BusError.IoFailed { detail: "post-create failure cid=${created.conversation_id}: $msg" }
+        },
+    }
 
     if !lane.registry_json.trim().is_empty() {
         let reg_entry = build_shift_card_map(
@@ -2356,7 +2566,20 @@ pub fn is_terminal_status(status: str) -> bool {
 
 priv fn is_valid_done_status(status: str) -> bool {
     let s = to_ascii_lower(status.trim())
-    s == "done" || s == "completed" || s == "succeeded" || s == "blocked" || s == "failed"
+    s == "completed"
+        || s == "partial"
+        || s == "completed_partial"
+        || s == "blocked"
+        || s == "blocked_partial"
+        || s == "failed"
+        || s == "cancelled"
+        || s == "done"
+        || s == "handoff_requested"
+}
+
+priv fn is_valid_handoff_trigger_level(level: str) -> bool {
+    let s = to_ascii_lower(level.trim())
+    s == "yellow" || s == "red" || s == "phase_boundary" || s == "emergency_recovery"
 }
 
 priv fn is_placeholder_value(val: str) -> bool {
@@ -2429,6 +2652,7 @@ priv fn validate_done_json_full(
     kind: str,
     expected_cid: str,
     expected_slot: str,
+    expected_level: str,
     strict_mode: bool,
     check_deliverable_file: bool,
 ) -> bus_comms.envelope.JsonVal needs { std.sys.Fs, std.sys.Random } fails { BusError } {
@@ -2443,14 +2667,85 @@ priv fn validate_done_json_full(
     let status = bus_comms.envelope.json_get_str(obj, "status")
 
     if kind_low == "handoff" {
-        if status.trim().is_empty() || is_placeholder_value(status) {
-            errors.push("missing or placeholder \"status\"")
+        let req_handoff_keys: Vec<str> = [
+            "schema_version",
+            "shift_id",
+            "role_level",
+            "conversation_id",
+            "parent_conversation_id",
+            "handoff_utc",
+            "trigger_level",
+            "trigger_reasons",
+            "original_intent_verbatim",
+            "verified_receipts",
+            "active_state",
+            "rejected_paths",
+            "unresolved_tensions",
+            "first_three_moves",
+        ]
+        for hk in req_handoff_keys {
+            if !obj.contains_str(hk) {
+                errors.push("missing_handoff_key:$hk")
+            }
+        }
+        let req_handoff_strs: Vec<str> = [
+            "schema_version",
+            "shift_id",
+            "role_level",
+            "conversation_id",
+            "parent_conversation_id",
+            "original_intent_verbatim",
+        ]
+        for hsk in req_handoff_strs {
+            if obj.contains_str(hsk) {
+                let v = bus_comms.envelope.json_get_str(obj, hsk)
+                if v.trim().is_empty() || is_placeholder_value(v) {
+                    errors.push("invalid_or_empty_string:$hsk")
+                }
+            }
+        }
+        let handoff_utc = bus_comms.envelope.json_get_str(obj, "handoff_utc")
+        if !is_valid_iso_utc(handoff_utc) {
+            errors.push("invalid_handoff_utc")
+        }
+        let trigger_level = bus_comms.envelope.json_get_str(obj, "trigger_level")
+        if !is_valid_handoff_trigger_level(trigger_level) {
+            errors.push("invalid_trigger_level:\"$trigger_level\" (expected yellow|red|phase_boundary|emergency_recovery)")
+        }
+        match obj.get_view_str("trigger_reasons") {
+            .Some(bus_comms.envelope.JsonVal.Arr(arr)) => {
+                if arr.is_empty() {
+                    errors.push("empty_trigger_reasons")
+                }
+            },
+            .Some(_) => errors.push("invalid_type:trigger_reasons_must_be_list"),
+            .None => (),
+        }
+        match obj.get_view_str("unresolved_tensions") {
+            .Some(bus_comms.envelope.JsonVal.Arr(_)) => (),
+            .Some(_) => errors.push("invalid_type:unresolved_tensions_must_be_list"),
+            .None => (),
+        }
+        match obj.get_view_str("first_three_moves") {
+            .Some(bus_comms.envelope.JsonVal.Arr(arr)) => {
+                if arr.len() < 3u64 {
+                    errors.push("first_three_moves_too_short:need_at_least_3")
+                }
+            },
+            .Some(_) => errors.push("invalid_type:first_three_moves_must_be_list"),
+            .None => (),
+        }
+        if !expected_cid.trim().is_empty() {
+            let got_cid = bus_comms.envelope.json_get_str(obj, "conversation_id").trim()
+            if got_cid != expected_cid.trim() {
+                errors.push("conversation_id_mismatch:got=$got_cid,expected=${expected_cid.trim()}")
+            }
         }
     } else {
         if status.trim().is_empty() {
             errors.push("missing or empty \"status\"")
         } else if !is_valid_done_status(status) {
-            errors.push("invalid_done_status: \"$status\" (expected done|completed|succeeded|blocked|failed)")
+            errors.push("invalid_done_status: \"$status\" (expected completed|partial|completed_partial|blocked|blocked_partial|failed|cancelled|done|handoff_requested)")
         }
 
         let schema_ver = bus_comms.envelope.json_get_str(obj, "schema_version").trim()
@@ -2485,6 +2780,12 @@ priv fn validate_done_json_full(
                 errors.push("slot_mismatch:got=$got_slot,expected=${expected_slot.trim()}")
             }
         }
+        if !expected_level.trim().is_empty() {
+            let got_level = bus_comms.envelope.json_get_str(obj, "level").trim()
+            if !got_level.is_empty() && to_ascii_upper(got_level) != to_ascii_upper(expected_level.trim()) {
+                errors.push("level_mismatch:got=$got_level,expected=${expected_level.trim()}")
+            }
+        }
 
         if check_deliverable_file {
             let deliv = bus_comms.envelope.json_get_str(obj, "deliverable_path").trim()
@@ -2517,7 +2818,7 @@ priv fn validate_done_json_full(
             match json_get_bool_opt(obj, "gh_issue_updated") {
                 .Some(b) => {
                     let st_low = to_ascii_lower(status.trim())
-                    if !b && (st_low == "done" || st_low == "completed" || st_low == "succeeded") {
+                    if !b && (st_low == "done" || st_low == "completed") {
                         errors.push("\"gh_issue_updated\" must be true for done receipt")
                     }
                 },
@@ -2541,7 +2842,7 @@ priv fn validate_done_json_full(
 /// deliverable_path, ISO-8601 UTC `completed_utc`, and boolean `gh_issue_updated`).
 pub fn validate_done_json(raw_json: str, kind: str) -> bus_comms.envelope.JsonVal needs { std.sys.Random } fails { BusError } {
     provide { std.sys.Fs.Empty } {
-        validate_done_json_full(raw_json, kind, "", "", false, false)?
+        validate_done_json_full(raw_json, kind, "", "", "", false, false)?
     }
 }
 
@@ -2886,6 +3187,60 @@ priv fn verb_rebind(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                 }
             }
 
+            // P1 #8: Update child directory entries' `parent_cid` so `@parent` routing resolves `new_cid`.
+            let child_cid_set = new_secure_bool_map()?
+            for ccid in child_cids {
+                child_cid_set.insert(ccid.clone(), true)
+            }
+            let updated_dir_children: u64 = 0u64
+            if (try bus_comms.directory.load_directory(eff_ops)) is .Ok(bus_comms.envelope.JsonVal.Obj(dm)) {
+                if (try bus_comms.envelope.json_get_obj(dm, "entries")) is .Ok(entries) {
+                    let rebind_keys: Vec<str> = []
+                    let rebind_cids: Vec<str> = []
+                    let rebind_metas: Vec<bus_comms.directory.EntryMeta> = []
+                    for dk in entries.keys_view() {
+                        if entries.get_view_str(dk) is .Some(bus_comms.envelope.JsonVal.Obj(ev)) {
+                            let ecid = bus_comms.envelope.json_get_str(ev, "conversation_id").trim()
+                            let ep = bus_comms.envelope.json_get_str(ev, "parent_cid").trim()
+                            let is_child = ep == resolved_old_cid || (!ecid.is_empty() && child_cid_set.contains_str(ecid))
+                            if is_child && !ecid.is_empty() {
+                                rebind_keys.push(dk.clone())
+                                rebind_cids.push(ecid.clone())
+                                rebind_metas.push(bus_comms.directory.EntryMeta {
+                                    slot: bus_comms.envelope.json_get_str(ev, "slot"),
+                                    role: bus_comms.envelope.json_get_str(ev, "role"),
+                                    level: bus_comms.envelope.json_get_str(ev, "level"),
+                                    parent_cid: new_cid.clone(),
+                                    owned_globs: bus_comms.envelope.json_get_str_list(ev, "owned_globs"),
+                                    topics: bus_comms.envelope.json_get_str_list(ev, "topics"),
+                                })
+                            }
+                        }
+                    }
+                    for ridx in 0u64..rebind_keys.len() {
+                        let rk = rebind_keys[ridx].clone()
+                        let rcid = rebind_cids[ridx].clone()
+                        let rmeta = rebind_metas[ridx].clone()
+                        let reg_err: Option<str> = try {
+                            let _ = bus_comms.directory.register_entry(rk, rcid, rmeta, eff_ops)?
+                            .None
+                        } catch {
+                            std.sys.IoError { path, .. } => .Some("io error: $path"),
+                            std.Malformed { at } => .Some("malformed at byte $at"),
+                        }
+                        if reg_err is .Some(err_msg) {
+                            errors.push("directory child parent_cid update failed for $rk ($rcid): $err_msg")
+                        } else {
+                            updated_dir_children += 1u64
+                            if !child_cid_set.contains_str(rcid) {
+                                child_cid_set.insert(rcid.clone(), true)
+                                child_cids.push(rcid)
+                            }
+                        }
+                    }
+                }
+            }
+
             let notified: u64 = 0u64
             let spooled: u64 = 0u64
             if notify && !child_cids.is_empty() {
@@ -2923,6 +3278,7 @@ priv fn verb_rebind(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
             out.insert("old_cid", bus_comms.envelope.JsonVal.Str(move resolved_old_cid))
             out.insert("new_cid", bus_comms.envelope.JsonVal.Str(move new_cid))
             out.insert("updated_cards", bus_comms.envelope.JsonVal.Int(updated_cards.to_i64()))
+            out.insert("updated_directory_children", bus_comms.envelope.JsonVal.Int(updated_dir_children.to_i64()))
             out.insert("notified", bus_comms.envelope.JsonVal.Int(notified.to_i64()))
             out.insert("spooled", bus_comms.envelope.JsonVal.Int(spooled.to_i64()))
             out.insert("errors", str_vec_to_json_arr(errors))
@@ -2954,6 +3310,7 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
     let ops_dir: str = ""
     let shifts_dir: str = ""
     let repo_root: str = "."
+    let registry_json: str = ""
 
     let i: u64 = 1u64
     let n = args.len()
@@ -2988,6 +3345,9 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
             i += 2u64
         } else if a == "--repo-root" && i + 1u64 < n {
             repo_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--registry-json" && i + 1u64 < n {
+            registry_json = args[i + 1u64].clone()
             i += 2u64
         } else {
             write_json_err(BusError.InvalidInput { detail: "unknown or incomplete flag in retire: $a" })
@@ -3095,12 +3455,14 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                     let title: str = ""
                     let wt_path: str = ""
                     let card_src: str = ""
+                    let card_registry_json: str = ""
                     for cv in cards {
                         if cv is bus_comms.envelope.JsonVal.Obj(cm) {
                             if bus_comms.envelope.json_get_str(cm, "conversation_id") == cid {
                                 title = bus_comms.envelope.json_get_str(cm, "title")
                                 wt_path = bus_comms.envelope.json_get_str(cm, "worktree_path")
                                 card_src = bus_comms.envelope.json_get_str(cm, "_source_path")
+                                card_registry_json = bus_comms.envelope.json_get_str(cm, "registry_json").trim()
                                 let copy = cm.clone()
                                 copy.insert("status", bus_comms.envelope.JsonVal.Str("retired"))
                                 copy.insert("archived", bus_comms.envelope.JsonVal.Bool(archive))
@@ -3112,6 +3474,20 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                                 }
                                 break
                             }
+                        }
+                    }
+
+                    // P1 #5: Release registry ownership for retired CID (from `--registry-json` and card's `registry_json`).
+                    let reg_targets: Vec<str> = []
+                    if !registry_json.trim().is_empty() {
+                        reg_targets.push(registry_json.trim())
+                    }
+                    if !card_registry_json.is_empty() && card_registry_json != registry_json.trim() {
+                        reg_targets.push(card_registry_json.clone())
+                    }
+                    for rpath in reg_targets {
+                        if (try mark_registry_entry_retired(rpath, cid, archive)) is .Err(err) {
+                            errors.push("registry retire failed for $cid ($rpath): ${format_bus_error(err)}")
                         }
                     }
 
@@ -3336,8 +3712,132 @@ priv struct TidyConvFields {
     pinned: bool,
     archived: bool,
     tags: Vec<str>,
-    project_id: str,
-    workspace_path: str,
+    project_ids: Vec<str>,
+    workspace_paths: Vec<str>,
+}
+
+priv fn collect_run_states_from_obj(
+    src: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    mut out: Vec<str>,
+) {
+    let keys: Vec<str> = ["runState", "run_state"]
+    for k in keys {
+        let raw = bus_comms.envelope.json_get_str(src, k).trim()
+        if !raw.is_empty() {
+            let up = to_ascii_upper(raw)
+            let norm = if up.starts_with("RUN_STATE_") {
+                let tail: view str = up[10u64..up.len()]
+                tail.to_owned()
+            } else {
+                up
+            }
+            if !norm.is_empty() {
+                out.push(move norm)
+            }
+        }
+    }
+}
+
+priv fn collect_project_and_ws_from_obj(
+    src: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    mut project_ids: Vec<str>,
+    mut workspace_paths: Vec<str>,
+) {
+    let pid_keys: Vec<str> = ["projectId", "project_id"]
+    for pk in pid_keys {
+        let v = bus_comms.envelope.json_get_str(src, pk).trim()
+        if !v.is_empty() {
+            project_ids.push(move v)
+        }
+    }
+    let ws_scalar_keys: Vec<str> = [
+        "workspacePath",
+        "workspace_path",
+        "workspaceRoot",
+        "workspace_root",
+        "workspace",
+        "workspaceUri",
+        "workspace_uri",
+        "repoRoot",
+        "repo_root",
+        "cwd",
+    ]
+    let ws_nested_keys: Vec<str> = [
+        "root",
+        "path",
+        "uri",
+        "workspacePath",
+        "workspace_path",
+        "workspaceRoot",
+        "workspace_root",
+        "workspaceUri",
+        "workspace_uri",
+    ]
+    for wk in ws_scalar_keys {
+        match src.get_view_str(wk) {
+            .Some(bus_comms.envelope.JsonVal.Str(s)) => {
+                if !s.trim().is_empty() {
+                    workspace_paths.push(s.trim())
+                }
+            },
+            .Some(bus_comms.envelope.JsonVal.Obj(wm)) => {
+                for nk in ws_nested_keys {
+                    let nv = bus_comms.envelope.json_get_str(wm, nk).trim()
+                    if !nv.is_empty() {
+                        workspace_paths.push(move nv)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    let ws_list_keys: Vec<str> = [
+        "workspaces",
+        "workspaceUris",
+        "workspace_uris",
+        "workspaceRoots",
+        "workspace_roots",
+    ]
+    for lk in ws_list_keys {
+        if src.get_view_str(lk) is .Some(bus_comms.envelope.JsonVal.Arr(arr)) {
+            for item in arr {
+                match item {
+                    bus_comms.envelope.JsonVal.Str(s) => {
+                        if !s.trim().is_empty() {
+                            workspace_paths.push(s.trim())
+                        }
+                    },
+                    bus_comms.envelope.JsonVal.Obj(wm) => {
+                        for nk in ws_nested_keys {
+                            let nv = bus_comms.envelope.json_get_str(wm, nk).trim()
+                            if !nv.is_empty() {
+                                workspace_paths.push(move nv)
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
+priv fn normalize_ws_key(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return ""
+    }
+    if s.starts_with("file:///") {
+        // Windows file URI: `file:///C:/...` -> `C:/...`; Unix: `file:///home/...` -> `/home/...`
+        if s.len() >= 10u64 && is_ascii_alpha_byte(s.byte(8u64)) && s.byte(9u64) == ':' {
+            let tail: view str = s[8u64..s.len()]
+            s = tail.to_owned()
+        } else {
+            let tail: view str = s[7u64..s.len()]
+            s = tail.to_owned()
+        }
+    }
+    normalize_drive_key(s)
 }
 
 priv fn extract_tidy_conv_fields(raw: bus_comms.envelope.JsonVal) -> Option<TidyConvFields> {
@@ -3384,40 +3884,43 @@ priv fn extract_tidy_conv_fields(raw: bus_comms.envelope.JsonVal) -> Option<Tidy
     }
 
     let level = bus_comms.envelope.json_get_str(cm, "level")
-    let rs1 = bus_comms.envelope.json_get_str(cm, "runState")
-    let rs2 = bus_comms.envelope.json_get_str(cm, "run_state")
-    let raw_rs = if !rs1.trim().is_empty() { rs1.trim() } else { rs2.trim() }
-    if raw_rs.is_empty() {
-        if cm.get_view_str("state") is .Some(bus_comms.envelope.JsonVal.Obj(st)) {
-            let s1 = bus_comms.envelope.json_get_str(st, "runState")
-            let s2 = bus_comms.envelope.json_get_str(st, "run_state")
-            raw_rs = if !s1.trim().is_empty() { s1.trim() } else { s2.trim() }
+
+    // P1 #1: Collect ALL non-empty runState/run_state across (state, conv, metadata);
+    // `RUNNING` in ANY source overrides a stale `IDLE` summary (matches tidy.py:98-105).
+    let run_states: Vec<str> = []
+    if cm.get_view_str("state") is .Some(bus_comms.envelope.JsonVal.Obj(st)) {
+        collect_run_states_from_obj(st, mut run_states)
+    }
+    collect_run_states_from_obj(cm, mut run_states)
+    if cm.get_view_str("metadata") is .Some(bus_comms.envelope.JsonVal.Obj(meta)) {
+        collect_run_states_from_obj(meta, mut run_states)
+    }
+    let has_running = false
+    for rs in run_states {
+        if rs == "RUNNING" {
+            has_running = true
         }
     }
-    let rs_upper = to_ascii_upper(raw_rs)
-    let run_state = if rs_upper.starts_with("RUN_STATE_") {
-        let tail: view str = rs_upper[10u64..rs_upper.len()]
-        tail.to_owned()
+    let run_state = if has_running {
+        "RUNNING"
+    } else if !run_states.is_empty() {
+        run_states[0u64].clone()
     } else {
-        rs_upper
+        "UNKNOWN"
     }
 
-    let pid1 = bus_comms.envelope.json_get_str(cm, "projectId")
-    let pid2 = bus_comms.envelope.json_get_str(cm, "project_id")
-    let project_id = if !pid1.trim().is_empty() { pid1.trim() } else { pid2.trim() }
-
-    let ws1 = bus_comms.envelope.json_get_str(cm, "workspacePath")
-    let ws2 = bus_comms.envelope.json_get_str(cm, "workspace_path")
-    let ws3 = bus_comms.envelope.json_get_str(cm, "workspaceRoot")
-    let ws4 = bus_comms.envelope.json_get_str(cm, "workspace_root")
-    let workspace_path = if !ws1.trim().is_empty() {
-        ws1.trim()
-    } else if !ws2.trim().is_empty() {
-        ws2.trim()
-    } else if !ws3.trim().is_empty() {
-        ws3.trim()
-    } else {
-        ws4.trim()
+    // P1 #2: Collect ALL projectId/project_id and workspace paths across (conv, metadata, annotations, state).
+    let project_ids: Vec<str> = []
+    let workspace_paths: Vec<str> = []
+    collect_project_and_ws_from_obj(cm, mut project_ids, mut workspace_paths)
+    if cm.get_view_str("metadata") is .Some(bus_comms.envelope.JsonVal.Obj(meta)) {
+        collect_project_and_ws_from_obj(meta, mut project_ids, mut workspace_paths)
+    }
+    if cm.get_view_str("annotations") is .Some(bus_comms.envelope.JsonVal.Obj(ann)) {
+        collect_project_and_ws_from_obj(ann, mut project_ids, mut workspace_paths)
+    }
+    if cm.get_view_str("state") is .Some(bus_comms.envelope.JsonVal.Obj(st)) {
+        collect_project_and_ws_from_obj(st, mut project_ids, mut workspace_paths)
     }
 
     .Some(TidyConvFields {
@@ -3428,8 +3931,8 @@ priv fn extract_tidy_conv_fields(raw: bus_comms.envelope.JsonVal) -> Option<Tidy
         pinned: pinned,
         archived: archived,
         tags: move tags,
-        project_id: move project_id,
-        workspace_path: move workspace_path,
+        project_ids: move project_ids,
+        workspace_paths: move workspace_paths,
     })
 }
 
@@ -3479,20 +3982,30 @@ priv fn matches_tidy_project(
     target_ws_norm: str,
     has_card: bool,
 ) -> bool {
-    if has_card {
-        return true
-    }
-    if !f.project_id.is_empty() && !target_project_id.is_empty() {
-        if to_ascii_lower(f.project_id) != to_ascii_lower(target_project_id) {
-            return false
+    // P1 #2: A local card can fill missing metadata, but NEVER override a conflicting
+    // project_id or workspace_path; and without a card, explicit ownership evidence is required.
+    let matched = has_card
+    let want_pid = to_ascii_lower(target_project_id.trim())
+    for pid in f.project_ids {
+        let p = to_ascii_lower(pid.trim())
+        if !p.is_empty() && !want_pid.is_empty() {
+            if p != want_pid {
+                return false
+            }
+            matched = true
         }
     }
-    if !f.workspace_path.is_empty() && !target_ws_norm.is_empty() {
-        if normalize_drive_key(f.workspace_path) != target_ws_norm {
-            return false
+    let want_ws = normalize_ws_key(target_ws_norm)
+    for ws in f.workspace_paths {
+        let w = normalize_ws_key(ws)
+        if !w.is_empty() && !want_ws.is_empty() {
+            if w != want_ws {
+                return false
+            }
+            matched = true
         }
     }
-    true
+    matched
 }
 
 priv fn verb_tidy(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
@@ -3758,11 +4271,34 @@ priv fn verb_validate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, 
             return 1u8
         },
     }
+    // P1 #11: Automatic sibling `pcp_card.json` cross-check (`conversation_id`, `slot`, `level`)
+    // whenever `pcp_card.json` exists next to `DONE.json`, even without CLI `--expected-*` flags.
+    let expected_level: str = ""
+    if (try std.path.parent(file_path)) is .Ok(par) {
+        if !par.is_empty() {
+            let sibling_card = std.path.join(par, "pcp_card.json")
+            if load_json_obj_file(sibling_card) is .Some(card_obj) {
+                let card_cid = bus_comms.envelope.json_get_str(card_obj, "conversation_id").trim()
+                let card_slot = bus_comms.envelope.json_get_str(card_obj, "slot").trim()
+                let card_level = bus_comms.envelope.json_get_str(card_obj, "level").trim()
+                if expected_cid.trim().is_empty() && !card_cid.is_empty() {
+                    expected_cid = card_cid
+                }
+                if expected_slot.trim().is_empty() && !card_slot.is_empty() {
+                    expected_slot = card_slot
+                }
+                if !card_level.is_empty() {
+                    expected_level = card_level
+                }
+            }
+        }
+    }
     let res: Result<bus_comms.envelope.JsonVal, BusError> = try validate_done_json_full(
         raw,
         kind,
         expected_cid,
         expected_slot,
+        expected_level,
         strict_mode,
         true,
     )

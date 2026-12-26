@@ -1145,6 +1145,10 @@ pub fn record_backpressure(
         .Some(st) => if st.generation > 0 { st.generation } else { 0 },
         .None => 0,
     }
+    let prev_until: i64 = match prev {
+        .Some(st) => if st.cooldown_until_epoch > 0 { st.cooldown_until_epoch } else { 0 },
+        .None => 0,
+    }
     let default_cd: u64 = if status_code == 402u16 {
         DEFAULT_RETRY_402_S
     } else if status_code == 429u16 {
@@ -1157,18 +1161,25 @@ pub fn record_backpressure(
         .None => default_cd,
     }
     let now_s = now_epoch_secs()
+    let proposed_until = now_s + cooldown.to_i64()
+    let effective_until = if prev_until > proposed_until { prev_until } else { proposed_until }
+    let effective_cooldown: u64 = if effective_until > now_s {
+        (effective_until - now_s).to_u64()
+    } else {
+        cooldown
+    }
     let next_gen = prev_gen + 1
     let next_st = BackpressureState {
         status_code: status_code.to_i64(),
-        retry_after_s: cooldown.to_i64(),
-        cooldown_until_epoch: now_s + cooldown.to_i64(),
+        retry_after_s: effective_cooldown.to_i64(),
+        cooldown_until_epoch: effective_until,
         consecutive_failures: prev_failures + 1,
         circuit_state: "open",
         generation: next_gen,
         updated_utc: "epoch:${now_s}:gen:${next_gen}",
     }
     write_backpressure_state(ops_dir, next_st)?
-    cooldown
+    effective_cooldown
 }
 
 priv fn record_backpressure_best_effort(
@@ -1972,6 +1983,29 @@ priv layer MockRpcBannedCreate: ConnectRpcTransport {
     }
 }
 
+priv layer MockRpcBannedCreateArchiveFails: ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        if method == "CreateConversation" {
+            return ConnectRpcResponse {
+                status_code: 200u16,
+                body: "{\"conversation\":{\"id\":\"cid-unarchived-1\",\"model\":\"claude-opus-4\"}}",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        if method == "UpdateConversation" && payload_json.contains("\"archived\":true") && payload_json.contains("cid-unarchived-1") {
+            return ConnectRpcResponse {
+                status_code: 500u16,
+                body: "archive failed",
+                retry_after_s: .None,
+                chunked: false,
+            }
+        }
+        fail ConnectRpcError.MalformedResponse { detail: "unexpected method $method" }
+    }
+}
+
 priv layer MockRpcMysteryReturnedCreate: ConnectRpcTransport {
     fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
         let _ = cfg
@@ -2569,6 +2603,22 @@ priv layer MockRpcWriteConcurrent429Then200(ops_dir: str): ConnectRpcTransport n
     }
 }
 
+priv layer MockRpcWriteConcurrent429Then500(ops_dir: str): ConnectRpcTransport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        let _ = method
+        let _ = payload_json
+        // Simulate a concurrent writer recording a 120s 429 while our 500 request is in flight.
+        let _ = record_backpressure(ops_dir, 429u16, .Some(120u64))?
+        ConnectRpcResponse {
+            status_code: 500u16,
+            body: "upstream 500",
+            retry_after_s: .None,
+            chunked: false,
+        }
+    }
+}
+
 test "P1 #5 fractional float cooldowns round up and reject non-finite values" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let ops = "/tmp/bp_float"
@@ -2670,6 +2720,30 @@ test "P1 #7 established RPC methods, list_conversations_raw, get_conversation_ra
         }
         assert cid_preserved
 
+        // Failed post-create archival reports archived: false while preserving conversation_id.
+        let cfg_arch_fail = make_test_cfg("/tmp/p1_7_arch_fail")
+        let arch_fail = provide { MockRpcBannedCreateArchiveFails } {
+            try create_conversation_verified(cfg_arch_fail, CreateConvRequest {
+                project_id: "p1",
+                title: "t",
+                model: "gemini-helium-medium",
+                tags: ["bus"],
+                prompt_text: "hi",
+                allow_l0: false,
+                pinned: true,
+            })
+        }
+        let arch_fail_ok = match arch_fail {
+            .Err(ConnectRpcError.BannedModelReturned { conversation_id, returned_model, requested_model, archived }) => {
+                conversation_id == "cid-unarchived-1"
+                    && returned_model == "claude-opus-4"
+                    && requested_model == "gemini-helium-medium"
+                    && !archived
+            },
+            _ => false,
+        }
+        assert arch_fail_ok
+
         // list_conversations_raw handles items, conversations, and trajectorySummaries.
         let cfg_list = make_test_cfg("/tmp/p1_7_list")
         let raw_items = provide {
@@ -2765,5 +2839,62 @@ test "P1 #8 configured tier allowlists reject arbitrary non-allowlisted models b
         )?
         assert is_allowed_model(ops, "custom-allowed-v1", false)
         assert !is_allowed_model(ops, "gemini-helium-medium", false)
+    }
+}
+
+test "P2 #13 late 500 preserves active longer 429 cooldown deadline" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Direct record_backpressure: late 500 (10s default) preserves active 120s 429 deadline.
+        let ops_direct = "/tmp/bp_p2_13_direct"
+        let cd_429 = record_backpressure(ops_direct, 429u16, .Some(120u64))?
+        assert cd_429 == 120u64
+        let st_429 = read_backpressure_state(ops_direct)
+        let until_429: i64 = match st_429 {
+            .Some(s) => s.cooldown_until_epoch,
+            .None => 0,
+        }
+        assert until_429 >= 120
+
+        let cd_500 = record_backpressure(ops_direct, 500u16, .None)?
+        assert cd_500 == 120u64
+        let st_after_500 = read_backpressure_state(ops_direct)
+        let direct_preserved = match st_after_500 {
+            .Some(s) => {
+                s.status_code == 500
+                    && s.cooldown_until_epoch == until_429
+                    && s.retry_after_s == 120
+                    && s.consecutive_failures == 2
+                    && s.generation == 2
+                    && s.circuit_state == "open"
+            },
+            .None => false,
+        }
+        assert direct_preserved
+
+        // 2. Concurrent call_cs: transport records a 120s 429 before returning HTTP 500.
+        let ops_race = "/tmp/bp_p2_13_race"
+        let cfg_race = make_test_cfg(ops_race)
+        let res = provide { MockRpcWriteConcurrent429Then500(ops_race) } {
+            try call_cs(cfg_race, "ListConversations", "{}")
+        }
+        let got_500 = match res {
+            .Err(ConnectRpcError.HttpError { status, .. }) => status == 500u16,
+            _ => false,
+        }
+        assert got_500
+        assert check_backpressure_secs(ops_race) == 120u64
+        let st_race = read_backpressure_state(ops_race)
+        let race_preserved = match st_race {
+            .Some(s) => {
+                s.status_code == 500
+                    && s.cooldown_until_epoch >= 120
+                    && s.retry_after_s == 120
+                    && s.consecutive_failures == 2
+                    && s.generation == 2
+                    && s.circuit_state == "open"
+            },
+            .None => false,
+        }
+        assert race_preserved
     }
 }

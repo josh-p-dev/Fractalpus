@@ -784,7 +784,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         prog="native_hook_shim.py",
         description="Fail-closed Native Blood hook shim with SHA-256 verification.",
     )
-    parser.add_argument("phase", choices=_VALID_PHASES)
+    parser.add_argument("phase", nargs="?", default="pre-tool-use", choices=_VALID_PHASES)
     parser.add_argument("--native-bin", dest="native_bin", default=None)
     parser.add_argument("--sha256sums", dest="sha256sums", default=None)
     parser.add_argument("--repo-root", dest="repo_root", default=None)

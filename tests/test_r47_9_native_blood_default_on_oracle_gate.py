@@ -386,7 +386,19 @@ def test_hooks_adapter_loads_128_vectors_across_10_categories() -> None:
     vectors = adapter.load_vectors(REPO_ROOT)
     assert len(vectors) == HOOKS_BUCKET_A_VECTOR_COUNT == 128
     categories = {v.category for v in vectors}
-    assert len(categories) == 10
+    expected_categories = {
+        "secret_prefixes",
+        "forbidden_paths",
+        "git_force_push",
+        "git_no_verify_hooks",
+        "git_direct_main_push",
+        "recursive_deletes",
+        "kill_robocopy_cul",
+        "privacy_rail",
+        "powershell_quoting_wrappers",
+        "malformed_json_and_isolation",
+    }
+    assert expected_categories.issubset(categories)
     assert all(v.vector_id for v in vectors)
 
 

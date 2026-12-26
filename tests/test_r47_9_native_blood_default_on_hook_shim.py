@@ -354,9 +354,14 @@ def test_rewriter_renders_all_three_modes_from_real_hooks_json() -> None:
             json.dumps(rendered["fractalpus-session-mission"], sort_keys=True) == original_session
         ), f"fractalpus-session-mission must remain untouched in {mode}"
 
+        orig_cmds_by_section = _collect_section_commands(base_config)
+        orig_all_cmds = [cmd for cmds in orig_cmds_by_section.values() for cmd in cmds]
+        assert orig_all_cmds, "Expected non-empty hook commands in base_config"
         cmds_by_section = _collect_section_commands(rendered)
         all_cmds = [cmd for cmds in cmds_by_section.values() for cmd in cmds]
-        assert len(all_cmds) == 17, f"Expected 17 rewritten commands in {mode}, got {len(all_cmds)}"
+        assert len(all_cmds) == len(orig_all_cmds), (
+            f"Expected {len(orig_all_cmds)} rewritten commands in {mode}, got {len(all_cmds)}"
+        )
 
         for section_name, (subcommand, fallback_script) in NATIVE_HOOK_SECTIONS.items():
             for cmd in cmds_by_section[section_name]:

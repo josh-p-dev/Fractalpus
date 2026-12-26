@@ -1,0 +1,511 @@
+/// Native Blood CLI for Fractalpus SmartScripts (`fractalpus-smartscripts`).
+/// Strictly zero `std.Unsafe`, zero `std.Map` (uses `std.SecureMap` for untrusted inputs).
+namespace smartscripts
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "${line}\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"stdout_write_failed\"}"),
+    }
+}
+
+priv fn write_error_json(kind: str, message: str) needs { std.sys.Stdio } {
+    let k_json = std.json.encode(kind)
+    let m_json = std.json.encode(message)
+    write_stdout_line("{\"ok\":false,\"error\":${k_json},\"message\":${m_json}}")
+}
+
+priv fn parse_u64_arg(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn now_ns() -> u64 {
+    std.perf.now_ns()
+}
+
+priv fn now_iso_utc() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let secs = ns / 1_000_000_000
+    "${secs}"
+}
+
+priv fn typed_value_to_json(val: TypedValue) -> str {
+    match val {
+        .Str(s) => std.json.encode(s),
+        .Int(n) => "${n}",
+        .Float(f) => "${f}",
+        .Bool(b) => if b { "true" } else { "false" },
+    }
+}
+
+priv fn inputs_map_to_json(inputs: std.SecureMap<str, TypedValue>) -> str {
+    let out = "{"
+    let keys = inputs.keys()
+    let n = keys.len()
+    let first = true
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let k = keys[i]
+        if inputs.get_view_str(k) is .Some(tv) {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push(std.json.encode(k))
+            out.push(":")
+            out.push(typed_value_to_json(tv))
+        }
+        continue(i + 1)
+    }
+    out.push("}")
+    out
+}
+
+priv fn format_schema_error(err: SchemaError) -> (str, str) {
+    match err {
+        .MissingRequired(m) => ("missing_required", m.clone()),
+        .InvalidFormat(m) => ("invalid_format", m.clone()),
+        .TypeMismatch(m) => ("type_mismatch", m.clone()),
+        .DisallowedValue(m) => ("disallowed_value", m.clone()),
+        .UnknownParam(m) => ("unknown_param", m.clone()),
+    }
+}
+
+priv fn format_manifest_error(err: ManifestError) -> (str, str) {
+    match err {
+        .ParseFailed(m) => ("manifest_parse_failed", m.clone()),
+        .MissingField(m) => ("manifest_missing_field", m.clone()),
+    }
+}
+
+priv fn format_exec_error(err: ExecError) -> (str, str) {
+    match err {
+        .Disabled(m) => ("disabled", m.clone()),
+        .ShellInjection(m) => ("shell_injection", m.clone()),
+        .ForbiddenPath(m) => ("forbidden_path", m.clone()),
+        .PreconditionFailed(m) => ("precondition_failed", m.clone()),
+        .PostconditionFailed(m) => ("postcondition_failed", m.clone()),
+        .StepFailed(m) => ("step_failed", m.clone()),
+        .EffectErr(ee) => match ee {
+            .ProcessFailed(m) => ("process_failed", m.clone()),
+            .FsFailed(m) => ("fs_failed", m.clone()),
+            .LedgerFailed(m) => ("ledger_failed", m.clone()),
+        },
+    }
+}
+
+priv fn load_manifest_file(path: str) -> Result<SmartScriptManifest, (str, str)> needs { std.sys.Fs, std.sys.Random } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(("fs_error", "failed to read manifest file: ${path}")),
+        std.Malformed { .. } => return .Err(("fs_error", "invalid utf-8 in manifest file: ${path}")),
+    }
+    let m = parse_manifest_json(text) catch {
+        e => return .Err(format_manifest_error(e)),
+    }
+    .Ok(m)
+}
+
+priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let manifest_path: str = ""
+    let ledger_path: str = ""
+    let raw_inputs: Vec<str> = Vec.new()
+    let dry_run = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--dry-run" {
+            dry_run = true
+            i += 1
+            continue
+        }
+        if i + 1 < args.len() {
+            let val = args[i + 1]
+            if flag == "--manifest" {
+                manifest_path = val.clone()
+                i += 2
+                continue
+            }
+            if flag == "--input" {
+                raw_inputs.push(val.clone())
+                i += 2
+                continue
+            }
+            if flag == "--ledger" {
+                ledger_path = val.clone()
+                i += 2
+                continue
+            }
+        }
+        write_error_json("invalid_arg", "unknown or incomplete argument: ${flag}")
+        return 2
+    }
+
+    if manifest_path.is_empty() {
+        write_error_json("missing_arg", "missing required --manifest <path>")
+        return 2
+    }
+
+    let manifest = match load_manifest_file(manifest_path) {
+        .Ok(m) => m,
+        .Err((k, msg)) => {
+            write_error_json(k, msg)
+            return 1
+        },
+    }
+
+    let inputs = parse_input_pairs(raw_inputs, manifest.input_schema) catch {
+        e => {
+            let (k, msg) = format_schema_error(e)
+            write_error_json(k, msg)
+            return 1
+        },
+    }
+
+    let inputs_json = inputs_map_to_json(inputs)
+    let skill_id = manifest.skill_id.clone()
+    let t0 = now_ns()
+
+    let res = provide { SmartProcess.Host, SmartFs.Host, SmartLedger.Mem } {
+        execute_manifest(manifest, inputs, dry_run) catch {
+            e => {
+                let (k, msg) = format_exec_error(e)
+                write_error_json(k, msg)
+                return 1
+            },
+        }
+    }
+
+    let t1 = now_ns()
+    let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    let latency_us: u64 = elapsed_ns / 1000u64
+    let latency_ms: u64 = latency_us / 1000u64
+    let effective: u64 = if res.exit_code == 0 { 1u64 } else { 0u64 }
+
+    if !ledger_path.is_empty() {
+        let ts = now_iso_utc()
+        try {
+            record_smartscript_run(
+                ledger_path,
+                "smartscripts",
+                skill_id,
+                latency_ms,
+                res.tokens_saved,
+                res.exit_code,
+                ts,
+            )?
+        } catch {
+            std.sys.IoError { .. } => {
+                write_error_json("ledger_error", "failed to write ledger: ${ledger_path}")
+                return 1
+            },
+            std.Malformed { .. } => {
+                write_error_json("ledger_error", "invalid utf-8 writing ledger: ${ledger_path}")
+                return 1
+            },
+        }
+    }
+
+    let dry_str = if res.dry_run { "true" } else { "false" }
+    let deg_str = if res.degraded_triggered { "true" } else { "false" }
+    let skill_json = std.json.encode(skill_id)
+    write_stdout_line(
+        "{\"ok\":true,\"skill_id\":${skill_json},\"dry_run\":${dry_str},\"exit_code\":${res.exit_code},\"steps_executed\":${res.steps_executed},\"degraded_triggered\":${deg_str},\"inputs\":${inputs_json},\"latency_us\":${latency_us},\"tokens_saved\":${res.tokens_saved},\"invoked\":1,\"executed\":1,\"effective\":${effective}}"
+    )
+    if res.exit_code == 0 { 0 } else { 1 }
+}
+
+priv fn cmd_packs(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 2 {
+        write_error_json("missing_arg", "usage: packs <list|show <id>|stack <python|rust|ts|godot|blood>>")
+        return 2
+    }
+    let sub = args[1]
+
+    if sub == "list" {
+        let ids = smartscripts_packs.list_fleet_pack_ids()
+        let packs: Vec<smartscripts_packs.PackManifest> = Vec.new()
+        let n = ids.len()
+        loop (i: u64 = 0) {
+            if i >= n {
+                break
+            }
+            if smartscripts_packs.get_fleet_pack(ids[i]) is .Some(p) {
+                packs.push(p)
+            }
+            continue(i + 1)
+        }
+        let packs_json = smartscripts_packs.render_pack_list_json(packs)
+        write_stdout_line("{\"ok\":true,\"count\":${packs.len()},\"packs\":${packs_json}}")
+        return 0
+    }
+
+    if sub == "show" {
+        if args.len() < 3 {
+            write_error_json("missing_arg", "usage: packs show <id>")
+            return 2
+        }
+        let id = args[2]
+        let .Some(pack) = smartscripts_packs.get_fleet_pack(id) else {
+            write_error_json("unknown_pack", "unknown fleet pack id: ${id}")
+            return 1
+        }
+        write_stdout_line(smartscripts_packs.render_pack_json(pack))
+        return 0
+    }
+
+    if sub == "stack" {
+        if args.len() < 3 {
+            write_error_json("missing_arg", "usage: packs stack <python|rust|ts|godot|blood>")
+            return 2
+        }
+        let stack = args[2]
+        let packs = smartscripts_packs.get_stack_packs(stack)
+        if packs.is_empty() {
+            write_error_json("unknown_stack", "unknown stack: ${stack}")
+            return 1
+        }
+        write_stdout_line(smartscripts_packs.render_pack_list_json(packs))
+        return 0
+    }
+
+    write_error_json("unknown_subcommand", "unknown packs subcommand: ${sub}")
+    2
+}
+
+priv fn cmd_mine(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let wal_path: str = ""
+    let min_support: u64 = 2u64
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if i + 1 < args.len() {
+            let val = args[i + 1]
+            if flag == "--wal" {
+                wal_path = val.clone()
+                i += 2
+                continue
+            }
+            if flag == "--min-support" {
+                min_support = parse_u64_arg(val, 2u64)
+                i += 2
+                continue
+            }
+        }
+        write_error_json("invalid_arg", "unknown or incomplete argument: ${flag}")
+        return 2
+    }
+
+    if wal_path.is_empty() {
+        write_error_json("missing_arg", "missing required --wal <path>")
+        return 2
+    }
+
+    let report = try {
+        smartscripts_miner.mine_wal_file(wal_path, min_support)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_error_json("mine_error", "failed to read WAL file: ${wal_path}")
+            return 1
+        },
+    }
+    write_stdout_line(smartscripts_miner.format_report_json(report))
+    0
+}
+
+priv fn cmd_ledger(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 || args[1] != "summary" {
+        write_error_json("missing_arg", "usage: ledger summary --path <path>")
+        return 2
+    }
+
+    let ledger_path: str = ""
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i]
+        if i + 1 < args.len() && flag == "--path" {
+            ledger_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        write_error_json("invalid_arg", "unknown or incomplete argument: ${flag}")
+        return 2
+    }
+
+    if ledger_path.is_empty() {
+        write_error_json("missing_arg", "missing required --path <path>")
+        return 2
+    }
+
+    let summary = try {
+        summarize_ledger(ledger_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_error_json("ledger_error", "failed to read ledger: ${ledger_path}")
+            return 1
+        },
+        std.Malformed { .. } => {
+            write_error_json("ledger_error", "invalid utf-8 in ledger: ${ledger_path}")
+            return 1
+        },
+    }
+
+    write_stdout_line(
+        "{\"ok\":true,\"invoked\":${summary.invoked},\"executed\":${summary.executed},\"effective\":${summary.effective},\"total_ms\":${summary.total_ms},\"total_tokens_saved\":${summary.total_tokens_saved},\"skipped_lines\":${summary.skipped_lines}}"
+    )
+    0
+}
+
+priv fn compare_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let manifest_path: str = ""
+    let iters: u64 = 100u64
+    let raw_inputs: Vec<str> = Vec.new()
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if i + 1 < args.len() {
+            let val = args[i + 1]
+            if flag == "--manifest" {
+                manifest_path = val.clone()
+                i += 2
+                continue
+            }
+            if flag == "--iters" {
+                iters = parse_u64_arg(val, 100u64)
+                i += 2
+                continue
+            }
+            if flag == "--input" {
+                raw_inputs.push(val.clone())
+                i += 2
+                continue
+            }
+        }
+        write_error_json("invalid_arg", "unknown or incomplete argument: ${flag}")
+        return 2
+    }
+
+    if manifest_path.is_empty() {
+        write_error_json("missing_arg", "missing required --manifest <path>")
+        return 2
+    }
+    if iters == 0u64 {
+        write_error_json("invalid_arg", "--iters must be >= 1")
+        return 2
+    }
+
+    let manifest = match load_manifest_file(manifest_path) {
+        .Ok(m) => m,
+        .Err((k, msg)) => {
+            write_error_json(k, msg)
+            return 1
+        },
+    }
+
+    let skill_id = manifest.skill_id.clone()
+    let inputs = parse_input_pairs(raw_inputs, manifest.input_schema) catch {
+        e => {
+            let (k, msg) = format_schema_error(e)
+            write_error_json(k, msg)
+            return 1
+        },
+    }
+
+    let samples_ns: Vec<u64> = Vec.new()
+    let total_ns: u64 = 0u64
+
+    provide { SmartProcess.Mem, SmartFs.Mem, SmartLedger.Mem, std.sys.Random.Fixed } {
+        loop (iter: u64 = 0) {
+            if iter >= iters {
+                break
+            }
+            let t0 = now_ns()
+            let _res = execute_manifest(manifest, inputs, true) catch {
+                e => {
+                    let (k, msg) = format_exec_error(e)
+                    write_error_json(k, msg)
+                    return 1
+                },
+            }
+            let t1 = now_ns()
+            let dt: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+            samples_ns.push(dt)
+            total_ns += dt
+            continue(iter + 1)
+        }
+    }
+
+    samples_ns.sort_by(compare_u64)
+    let n = samples_ns.len()
+    let med_idx = n / 2u64
+    let p95_idx = (n * 95u64) / 100u64
+    let p95_clamped = if p95_idx >= n { n - 1u64 } else { p95_idx }
+    let median_us = samples_ns[med_idx] / 1000u64
+    let p95_us = samples_ns[p95_clamped] / 1000u64
+    let mean_us = (total_ns / n) / 1000u64
+    let total_us = total_ns / 1000u64
+    let skill_json = std.json.encode(skill_id)
+
+    write_stdout_line(
+        "{\"ok\":true,\"skill_id\":${skill_json},\"iters\":${iters},\"median_us\":${median_us},\"p95_us\":${p95_us},\"mean_us\":${mean_us},\"total_us\":${total_us}}"
+    )
+    0
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() {
+        write_error_json("missing_command", "usage: fractalpus-smartscripts <run|packs|mine|ledger|bench> [options]")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "run" {
+        return cmd_run(args)
+    }
+    if cmd == "packs" {
+        return cmd_packs(args)
+    }
+    if cmd == "mine" {
+        return cmd_mine(args)
+    }
+    if cmd == "ledger" {
+        return cmd_ledger(args)
+    }
+    if cmd == "bench" {
+        return cmd_bench(args)
+    }
+    write_error_json("unknown_command", "unknown command: ${cmd}")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        let args: Vec<str> = Vec.new()
+        let n = raw_args.len()
+        loop (i: u64 = 0) {
+            if i >= n {
+                break
+            }
+            args.push(raw_args[i].clone())
+            continue(i + 1)
+        }
+        dispatch(args)
+    }
+}

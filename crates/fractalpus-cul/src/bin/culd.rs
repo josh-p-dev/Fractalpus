@@ -264,6 +264,10 @@ fn validate_capture_output_png_path(raw: &str) -> Result<PathBuf, String> {
         return Err("capture_path_outside_allowed_root:relative_blocked".to_string());
     };
 
+    if fractalpus_cul::tier_contract::is_inside_git_repo_or_worktree(&full_candidate) {
+        return Err("privacy_violation:inside_git_repo_or_worktree".to_string());
+    }
+
     // Walk existing ancestors up to (and checking) the target for symlinks/reparse points.
     let mut existing_ancestor = full_candidate.clone();
     let mut missing_suffix: Vec<std::ffi::OsString> = Vec::new();
@@ -296,6 +300,9 @@ fn validate_capture_output_png_path(raw: &str) -> Result<PathBuf, String> {
         resolved.push(part);
     }
 
+    if fractalpus_cul::tier_contract::is_inside_git_repo_or_worktree(&resolved) {
+        return Err("privacy_violation:inside_git_repo_or_worktree".to_string());
+    }
     if !path_is_within_root(&resolved, &canonical_root) {
         return Err("capture_path_outside_allowed_root".to_string());
     }
@@ -1083,6 +1090,9 @@ pub struct DaemonState {
     live_captures: Mutex<HashMap<u64, LiveCaptureEntry>>,
     #[cfg(not(all(windows, feature = "windows_live")))]
     _tile_indexes: Mutex<HashMap<u64, DirtyTileIndex>>,
+    tier_contract: Mutex<fractalpus_cul::tier_contract::TierContractEngine>,
+    batch_dhash: Mutex<fractalpus_cul::perception::fast_path::BatchTileDhashEngine>,
+    axtree_delta: Mutex<fractalpus_cul::perception::fast_path::AxTreeDeltaEngine>,
     pub requests_served: AtomicU64,
     pub shutdown: AtomicBool,
 }
@@ -1150,6 +1160,13 @@ impl DaemonState {
             live_captures: Mutex::new(HashMap::new()),
             #[cfg(not(all(windows, feature = "windows_live")))]
             _tile_indexes: Mutex::new(HashMap::new()),
+            tier_contract: Mutex::new(fractalpus_cul::tier_contract::TierContractEngine::new()),
+            batch_dhash: Mutex::new(
+                fractalpus_cul::perception::fast_path::BatchTileDhashEngine::new(),
+            ),
+            axtree_delta: Mutex::new(
+                fractalpus_cul::perception::fast_path::AxTreeDeltaEngine::new(),
+            ),
             requests_served: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         }
@@ -3015,6 +3032,172 @@ impl DaemonState {
                 Ok(val) => Self::json_ok(&id, val),
                 Err(err) => Self::json_err(&id, &err),
             },
+            "tier_contract_info" => {
+                let engine = self.tier_contract.lock().unwrap_or_else(|p| p.into_inner());
+                Self::json_ok(&id, engine.contract_info())
+            }
+            "tier_a_actuate" => {
+                let ks = self.is_kill_switch_engaged();
+                let mut engine = self.tier_contract.lock().unwrap_or_else(|p| p.into_inner());
+                match engine.tier_a_actuate(params, ks, self.dry_run) {
+                    Ok(v) => Self::json_ok(&id, v),
+                    Err(e) => Self::json_err(&id, &e),
+                }
+            }
+            "tier_b_confirm" => {
+                let ks = self.is_kill_switch_engaged();
+                let mut engine = self.tier_contract.lock().unwrap_or_else(|p| p.into_inner());
+                match engine.tier_b_confirm(params, ks) {
+                    Ok(v) => Self::json_ok(&id, v),
+                    Err(e) => Self::json_err(&id, &e),
+                }
+            }
+            "tier_b_actuate" => {
+                let ks = self.is_kill_switch_engaged();
+                let mut engine = self.tier_contract.lock().unwrap_or_else(|p| p.into_inner());
+                match engine.tier_b_actuate(params, ks, self.dry_run) {
+                    Ok(v) => Self::json_ok(&id, v),
+                    Err(e) => Self::json_err(&id, &e),
+                }
+            }
+            "tier_b_revoke" => {
+                let mut engine = self.tier_contract.lock().unwrap_or_else(|p| p.into_inner());
+                match engine.tier_b_revoke(params) {
+                    Ok(v) => Self::json_ok(&id, v),
+                    Err(e) => Self::json_err(&id, &e),
+                }
+            }
+            "perception_batch_diff" => {
+                let surface_id = match params.get("surface_id").and_then(|v| v.as_u64()) {
+                    Some(v) => v,
+                    None => return Self::json_err(&id, "bad_args:missing_surface_id"),
+                };
+                let tile_size = match params.get("tile_size") {
+                    None | Some(Value::Null) => 64u32,
+                    Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        Some(ts) => ts,
+                        None => return Self::json_err(&id, "bad_args:invalid_tile_size"),
+                    },
+                };
+                let max_hamming = match params.get("max_hamming") {
+                    None | Some(Value::Null) => 4u32,
+                    Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        Some(mh) => mh,
+                        None => return Self::json_err(&id, "bad_args:invalid_max_hamming"),
+                    },
+                };
+
+                let (width, height, pixels): (u32, u32, Vec<u8>) =
+                    if let Some(b64) = params.get("pixels_rgba_b64").and_then(|v| v.as_str()) {
+                        let w = match params
+                            .get("width")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok())
+                        {
+                            Some(v) => v,
+                            None => return Self::json_err(&id, "bad_args:missing_width"),
+                        };
+                        let h = match params
+                            .get("height")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok())
+                        {
+                            Some(v) => v,
+                            None => return Self::json_err(&id, "bad_args:missing_height"),
+                        };
+                        let px = match fractalpus_cul::perception::fast_path::decode_base64(b64) {
+                            Ok(bytes) => bytes,
+                            Err(e) => return Self::json_err(&id, &format!("bad_args:{e}")),
+                        };
+                        (w, h, px)
+                    } else if let Some(hex) = params.get("pixels_hex").and_then(|v| v.as_str()) {
+                        let w = match params
+                            .get("width")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok())
+                        {
+                            Some(v) => v,
+                            None => return Self::json_err(&id, "bad_args:missing_width"),
+                        };
+                        let h = match params
+                            .get("height")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok())
+                        {
+                            Some(v) => v,
+                            None => return Self::json_err(&id, "bad_args:missing_height"),
+                        };
+                        let px = match fractalpus_cul::perception::fast_path::decode_hex(hex) {
+                            Ok(bytes) => bytes,
+                            Err(e) => return Self::json_err(&id, &format!("bad_args:{e}")),
+                        };
+                        (w, h, px)
+                    } else if let Some(_hwnd) = params.get("hwnd").and_then(|v| v.as_u64()) {
+                        if self.dry_run {
+                            return Self::json_err(&id, "dry_run_mode_no_live_capture");
+                        }
+                        #[cfg(all(windows, feature = "windows_live"))]
+                        {
+                            if _hwnd == 0 {
+                                return Self::json_err(&id, "invalid_hwnd");
+                            }
+                            use fractalpus_cul::platform::WinDxgiDuplicationSource;
+                            let mut source = match WinDxgiDuplicationSource::new_for_hwnd(
+                                format!("hwnd:{_hwnd}"),
+                                _hwnd as isize,
+                                1,
+                            ) {
+                                Ok(s) => s,
+                                Err(_) => return Self::json_err(&id, "invalid_hwnd"),
+                            };
+                            let pf = match source.capture_pixels() {
+                                Ok(pf) => pf,
+                                Err(e) => {
+                                    return Self::json_err(&id, &format!("capture_failed:{e}"))
+                                }
+                            };
+                            let mut rgba = pf.bgra_pixels;
+                            for chunk in rgba.chunks_exact_mut(4) {
+                                chunk.swap(0, 2);
+                            }
+                            (pf.frame.width, pf.frame.height, rgba)
+                        }
+                        #[cfg(not(all(windows, feature = "windows_live")))]
+                        {
+                            return Self::json_err(&id, "windows_live_feature_disabled");
+                        }
+                    } else {
+                        return Self::json_err(&id, "bad_args:missing_pixels");
+                    };
+
+                let mut engine = self.batch_dhash.lock().unwrap_or_else(|p| p.into_inner());
+                match engine.diff_frame(surface_id, width, height, &pixels, tile_size, max_hamming)
+                {
+                    Ok(res) => match serde_json::to_value(res) {
+                        Ok(val) => Self::json_ok(&id, val),
+                        Err(e) => Self::json_err(&id, &format!("serialize_failed:{e}")),
+                    },
+                    Err(e) => Self::json_err(&id, &e),
+                }
+            }
+            "axtree_delta" => {
+                let surface_id = match params.get("surface_id").and_then(|v| v.as_u64()) {
+                    Some(v) => v,
+                    None => return Self::json_err(&id, "bad_args:missing_surface_id"),
+                };
+                let nodes = match fractalpus_cul::perception::fast_path::parse_ax_nodes(
+                    params.get("nodes").unwrap_or(&Value::Null),
+                ) {
+                    Ok(n) => n,
+                    Err(e) => return Self::json_err(&id, &format!("bad_args:{e}")),
+                };
+                let mut engine = self.axtree_delta.lock().unwrap_or_else(|p| p.into_inner());
+                let res = engine.diff_nodes(surface_id, nodes);
+                match serde_json::to_value(res) {
+                    Ok(val) => Self::json_ok(&id, val),
+                    Err(e) => Self::json_err(&id, &format!("serialize_failed:{e}")),
+                }
+            }
             "shutdown" => {
                 self.shutdown.store(true, Ordering::Release);
                 let _ = self.cleanup_managed_desktops();
@@ -4730,6 +4913,26 @@ mod tests {
         assert!(validate_capture_output_png_path(&outside.to_string_lossy())
             .unwrap_err()
             .contains("capture_path_outside_allowed_root"));
+
+        // Synthetic `.git/` directory inside allowed root must be rejected
+        let repo_dir = base.join("fake_repo");
+        std::fs::create_dir_all(repo_dir.join(".git")).expect("create fake .git dir");
+        let repo_cap = repo_dir.join("nested").join("cap.png");
+        assert_eq!(
+            validate_capture_output_png_path(&repo_cap.to_string_lossy()).unwrap_err(),
+            "privacy_violation:inside_git_repo_or_worktree"
+        );
+
+        // Synthetic `.git` worktree file inside allowed root must be rejected
+        let wt_dir = base.join("fake_worktree");
+        std::fs::create_dir_all(&wt_dir).expect("create fake worktree dir");
+        std::fs::write(wt_dir.join(".git"), b"gitdir: C:/elsewhere/.git/worktrees/wt\n")
+            .expect("create fake .git file");
+        let wt_cap = wt_dir.join("sub").join("cap.png");
+        assert_eq!(
+            validate_capture_output_png_path(&wt_cap.to_string_lossy()).unwrap_err(),
+            "privacy_violation:inside_git_repo_or_worktree"
+        );
 
         match prev {
             Some(v) => std::env::set_var(CAPTURE_TEST_ROOT_ENV, v),

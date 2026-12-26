@@ -1,0 +1,5 @@
+Package {
+    name: "neg_process"
+    version: "0.1.0"
+    entry: "neg_process.main"
+}

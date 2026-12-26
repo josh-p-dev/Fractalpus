@@ -23,6 +23,10 @@ from fractalpus.cul.element_store import ElementStore
 from fractalpus.cul.errors import BlockedOriginError, KillSwitchError
 from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid, VisionSearchBudget
 from fractalpus.cul.native_bridge import normalize_origin
+from fractalpus.cul.privacy_rail import (
+    PrivatePathViolationError,
+    validate_private_capture_path as _canonical_validate_private_capture_path,
+)
 from fractalpus.cul.trace_validator import serialize_trace_v1
 
 __all__ = [
@@ -47,7 +51,7 @@ CAPTURE_META_SCHEMA_VERSION = "1.0"
 _CAPTURE_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png"})
 
 
-class CaptureContainmentError(ValueError):
+class CaptureContainmentError(PrivatePathViolationError):
     """Raised when a Visual QA capture path violates private containment rules."""
 
 _VALID_VISION_MODES = frozenset({"dom-only", "jev-pyramid"})
@@ -445,43 +449,13 @@ def validate_private_capture_path(
     repo_root: str | Path | None = None,
 ) -> Path:
     """Validate that a capture path stays outside git repos and the legacy tempdir."""
-    if not isinstance(path, (str, Path)):
-        raise CaptureContainmentError(
-            f"Capture path must be a str or Path (got {type(path).__name__})"
-        )
-    if isinstance(path, str) and not path.strip():
-        raise CaptureContainmentError("Capture path must not be empty or whitespace")
+    try:
+        resolved = _canonical_validate_private_capture_path(path, repo_root=repo_root)
+    except PrivatePathViolationError as exc:
+        raise CaptureContainmentError(str(exc)) from exc
 
     raw_path = Path(path).expanduser()
     logical = Path(os.path.abspath(str(raw_path)))
-    resolved = raw_path.resolve(strict=False)
-
-    # Reject if inside any git repository (walking both logical and resolved paths).
-    for candidate in (logical, resolved):
-        for anc in (candidate, *candidate.parents):
-            if (anc / ".git").exists():
-                raise CaptureContainmentError(
-                    f"Capture path must not be inside a git repository: {candidate} (found .git in {anc})"
-                )
-
-    if repo_root is not None:
-        rr_raw = Path(repo_root).expanduser()
-        rr_logical = Path(os.path.abspath(str(rr_raw)))
-        rr_resolved = rr_raw.resolve(strict=False)
-        for candidate in (logical, resolved):
-            for base in (rr_logical, rr_resolved):
-                if _is_same_or_relative(candidate, base):
-                    raise CaptureContainmentError(
-                        f"Capture path must not be inside repo_root ({base}): {candidate}"
-                    )
-
-    pkg_root = _find_package_repo_root()
-    if pkg_root is not None:
-        for candidate in (logical, resolved):
-            if _is_same_or_relative(candidate, pkg_root):
-                raise CaptureContainmentError(
-                    f"Capture path must not be inside package git repository ({pkg_root}): {candidate}"
-                )
 
     legacy_resolved = Path(tempfile.gettempdir()).resolve(strict=False) / "fractalpus_visual_qa"
     legacy_raw = Path(os.path.abspath(tempfile.gettempdir())) / "fractalpus_visual_qa"

@@ -461,10 +461,10 @@ def octopus_brain_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
     blood_bin = _find_blood_bin()
     if blood_bin is None:
-        pytest.fail("blood.exe not found and no fresh prebuilt octopus_brain.exe exists")
+        pytest.skip("blood/blood.exe not found and no fresh prebuilt octopus_brain binary exists")
 
     out_dir = tmp_path_factory.mktemp("octopus_brain_release")
-    out_exe = out_dir / "octopus_brain.exe"
+    out_exe = out_dir / ("octopus_brain.exe" if os.name == "nt" else "octopus_brain")
     db_dir = out_dir / "blood_db_bench"
     proc = subprocess.run(
         [

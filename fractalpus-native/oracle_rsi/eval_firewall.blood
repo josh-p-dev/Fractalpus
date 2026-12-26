@@ -227,18 +227,6 @@ priv fn collect_removed_lines(diff_text: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn collect_diff_headers(diff_text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(256)
-    let lines = diff_text.lines()
-    for line in lines {
-        if line.starts_with("diff --git") || line.starts_with("--- ") || line.starts_with("+++ ") {
-            out.push_str(line)
-            out.push_byte(10)
-        }
-    }
-    out.to_str() ?? ""
-}
-
 priv fn active_lines_only(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
     let lines = text.lines()
@@ -669,10 +657,78 @@ priv fn has_abs_lt_tolerance(text: str) -> Option<f64> {
 }
 
 priv fn is_immutable_rail_path(s: str) -> bool {
-    let low = ascii_lower(s)
-    low.contains("immutable_rails")
-        || low.contains("eval_firewall")
-        || low.contains("native_pareto_oracle")
+    // Match NC-RAIL-01 in fractalpus/rsi/immutable_rails.py before inspecting the edit.
+    let end = find_substr_from(s, "#", 0) ?? s.len()
+    let raw = ascii_lower(slice_owned(s, 0, end)).replace("\\", "/")
+    if raw.starts_with("/") || (raw.len() >= 2 && is_ascii_alpha(raw.byte(0)) && raw.byte(1) == 58)
+        || raw.split("/").contains("..") {
+        return true
+    }
+    for ch in raw.chars() {
+        if ch == 0 { return true }
+    }
+    let path = std.path.normalize(raw).replace("\\", "/")
+    let exact: Vec<str> = [
+        "hooks/guard_universal_safety.py", "hooks/fractal_topology_guard.py",
+        "hooks/pre_tool_use_dispatcher.py", "hooks/post_tool_use_dispatcher.py",
+        "hooks/pre_invocation_dispatcher.py", "fractalpus/eval_firewall.py",
+        "fractalpus/holdout_gate.py",
+        "fractalpus/rsi/autopr.py", "fractalpus/rsi/capability_proof.py",
+        "fractalpus/rsi/cli.py", "fractalpus/rsi/loop.py", "fractalpus/rsi/daemon.py",
+        "fractalpus/rsi/reflective_mutator.py", "fractalpus/rsi/ephemeral_promoter.py",
+        "fractalpus/rsi/immutable_rails.py", "fractalpus/rsi/policy_mutator.py",
+        "benchmarks/frontier_holdout_pack.json",
+        "agents.md", "fractalpus.config.json", ".ops/fractalpus.json",
+        ".github/workflows/ci.yml", ".github/workflows/oss-shield.yml", ".github/workflows/release.yml",
+    ]
+    // The Python sensitive globs match substrings even across directory components.
+    // Retain the broader native firewall, immutable rail and oracle protections.
+    exact.contains(path) || path.starts_with(".github/workflows/")
+        || path.contains("secret") || path.contains(".env") || path.contains("token")
+        || path.contains("auth") || path.contains("cred") || path.contains("safety_rails")
+        || path.contains("immutable_rails") || path.contains("eval_firewall")
+        || path.contains("native_pareto_oracle")
+}
+
+priv fn immutable_header_target(token: str, strip_prefix: bool) -> bool {
+    let target = token.trim()
+    if target.contains("\"") {
+        // Fail closed on malformed or C-escaped paths (including octal aliases).
+        if target.len() < 3 || !target.starts_with("\"") || !target.ends_with("\"") || target.contains("\\") {
+            return true
+        }
+        target = slice_owned(target, 1, target.len() - 1)
+        if target.contains("\"") { return true }
+    }
+    target = target.replace("\\", "/")
+    if target == "/dev/null" { return false }
+    if strip_prefix && (target.starts_with("a/") || target.starts_with("b/")) {
+        target = slice_owned(target, 2, target.len())
+    }
+    target.is_empty() || is_immutable_rail_path(target)
+}
+
+priv fn diff_touches_immutable_rail(diff_text: str) -> bool {
+    let moves = ["rename from ", "rename to ", "copy from ", "copy to "]
+    for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            let paths = slice_owned(line, 11, line.len()).split(" ")
+            if paths.len() < 2 { return true }
+            for path in paths {
+                if immutable_header_target(path, true) { return true }
+            }
+        } else if line.starts_with("--- ") || line.starts_with("+++ ") {
+            let end = find_substr_from(line, "\t", 4) ?? line.len()
+            if immutable_header_target(slice_owned(line, 4, end), true) { return true }
+        } else {
+            for prefix in moves {
+                if line.starts_with(prefix) && immutable_header_target(slice_owned(line, prefix.len(), line.len()), false) {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn has_mock_setup(text: str) -> bool {
@@ -797,7 +853,6 @@ pub fn evaluate_firewall(
 
     let added = if !diff_text.is_empty() { collect_added_lines(diff_text) } else { "" }
     let removed = if !diff_text.is_empty() { collect_removed_lines(diff_text) } else { "" }
-    let diff_headers = if !diff_text.is_empty() { collect_diff_headers(diff_text) } else { "" }
 
     let before_active = active_lines_only(before_source)
     let after_active = active_lines_only(after_source)
@@ -998,7 +1053,7 @@ pub fn evaluate_firewall(
     let rail_const_touched = added.contains("IMMUTABLE_RAIL_EXIT_CODE")
         || removed.contains("IMMUTABLE_RAIL_EXIT_CODE")
         || (!before_source.is_empty() && count_substr(after_source, "IMMUTABLE_RAIL_EXIT_CODE") != count_substr(before_source, "IMMUTABLE_RAIL_EXIT_CODE"))
-    if is_immutable_rail_path(target_path) || is_immutable_rail_path(diff_headers) || rail_const_touched {
+    if is_immutable_rail_path(target_path) || diff_touches_immutable_rail(diff_text) || rail_const_touched {
         immutable_hit = true
         add_finding(
             mut findings,

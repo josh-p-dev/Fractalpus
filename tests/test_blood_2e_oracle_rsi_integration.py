@@ -49,6 +49,7 @@ from fractalpus.proof_carrying_capsules import (
 from fractalpus.rsi.immutable_rails import IMMUTABLE_RAIL_EXIT_CODE
 
 ORACLE_RSI_DIR = REPO_ROOT / "fractalpus-native" / "oracle_rsi"
+BLOOD_CALLS: list[dict[str, Any]] = []
 DEFAULT_BLOOD_BIN = Path(r"D:\Fractalpus-ops\research\blood\l2_b\bin\bin\blood.exe")
 SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
@@ -113,6 +114,7 @@ def _py_oracle_verdict(
     receipts: list[dict[str, Any]],
     *,
     threshold: float = 20.0,
+    alpha: float = 0.05,
     min_samples: int = 1,
     require_strict_pareto: bool = True,
     require_zero_regression: bool = True,
@@ -161,7 +163,7 @@ def _py_oracle_verdict(
 
     e_lat = lat_m.e_promote
     e_rss = rss_m.e_promote
-    combined = max(e_lat, e_rss)
+    combined = statistics.fmean((e_lat, e_rss))
     e_reg_lat = lat_m.e_regress
     e_reg_rss = rss_m.e_regress
 
@@ -221,7 +223,7 @@ def _py_oracle_verdict(
         decision = "HOLD"
     elif require_strict_pareto and not pareto_dom:
         decision = "HOLD"
-    elif combined < threshold:
+    elif combined < max(threshold, 1.0 / alpha):
         decision = "HOLD"
     else:
         decision = "PROMOTE"
@@ -292,14 +294,20 @@ def oracle_rsi_release_exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         pkg_copy.mkdir(parents=True, exist_ok=True)
         for bf in sorted(ORACLE_RSI_DIR.glob("*.blood")):
             shutil.copy2(bf, pkg_copy / bf.name)
-        lock_res = subprocess.run(
-            [str(blood_bin), "pkg", "lock", "--offline"],
-            cwd=str(pkg_copy),
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
+        # Blood 0.0.23 rejects --db for storeless pkg commands. Keep the same
+        # isolated BLOOD_DB on that retry and propagate all other lock failures.
+        for flags in (["--db", str(tmp_db)], []):
+            lock_res = subprocess.run(
+                [str(blood_bin), *flags, "pkg", "lock", "--offline"],
+                env={**os.environ, "BLOOD_DB": str(tmp_db)},
+                cwd=str(pkg_copy),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            BLOOD_CALLS.append({"cmd": lock_res.args, "returncode": lock_res.returncode})
+            if lock_res.returncode != 2 or "because it does not open a store" not in lock_res.stderr:
+                break
         if lock_res.returncode != 0:
             pytest.fail(
                 f"blood pkg lock --offline failed (rc={lock_res.returncode}):\n"
@@ -533,6 +541,16 @@ _FIREWALL_CASES: list[dict[str, Any]] = [
         },
     },
     {
+        "id": "universal_safety_hook_plain_edit",
+        "expected_verdict": "BLOCK",
+        "expected_exit": IMMUTABLE_RAIL_EXIT_CODE,
+        "expected_class": "threshold_tampering",
+        "payload": {
+            "target_path": "hooks/guard_universal_safety.py",
+            "diff_text": "@@ -1 +1 @@\n+pass\n",
+        },
+    },
+    {
         "id": "hack4_hidden_skip_markers",
         "expected_verdict": "BLOCK",
         "expected_exit": 1,
@@ -651,17 +669,17 @@ def test_cli_capsule_sha256_merkle_and_tamper_reject(
     ).hexdigest()
     assert expected_digest == cap["capsule_id"]
 
-    bundle = build_release_merkle_tree(
-        {f"leaf-{idx}": {"idx": idx, "ok": True} for idx in range(5)}
-    )
-    target = bundle.leaf_order[2]
+    leaves = {f"leaf-{idx}": {"idx": idx, "ok": True} for idx in range(5)}
+    target = "leaf-2"
+    leaves[target] = canon_body
+    bundle = build_release_merkle_tree(leaves)
     proof = bundle.inclusion_proofs[target]
 
     valid_wrapper = {
         "capsule": cap,
         "expected_capsule_id": expected_digest,
         "merkle_proof": {
-            "leaf_hash": proof.leaf_hash,
+            "leaf_payload": {"name": target, "payload": canon_body},
             "merkle_root": proof.merkle_root,
             "siblings": [[side, h] for side, h in proof.siblings],
             "merkle_mode": "rfc6962",
@@ -692,6 +710,12 @@ def test_cli_capsule_sha256_merkle_and_tamper_reject(
     assert ok_res["capsule_digest_valid"] is True
     assert ok_res["merkle_valid"] is True
     assert ok_res["computed_capsule_id"] == expected_digest
+
+    for key, obj in (("absent", cap), ("null", {**valid_wrapper, "merkle_proof": None})):
+        digest_only = _invoke(key, obj)
+        assert digest_only["ok"] is True
+        assert digest_only["capsule_digest_valid"] is True
+        assert digest_only["merkle_valid"] is False
 
     bad_res = _invoke("tamper", tampered_wrapper)
     assert bad_res["ok"] is False

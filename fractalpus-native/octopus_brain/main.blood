@@ -9,7 +9,7 @@
 namespace fractalpus_octopus_brain;
 
 priv const CLI_VERSION_STR: str = "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)"
-priv const CLI_HEALTH_JSON: str = "{\"crate\":\"fractalpus_octopus_brain\",\"blood_version\":\"0.0.23\",\"caps\":[\".Env\",\".Fs\",\".Random\",\".Stdio\"],\"zero_unsafe\":true,\"secure_map\":true,\"modules\":[\"library_compressor\",\"invention_synthesizer\",\"map_elites\",\"cognitive_profiler\",\"autophagy\"]}"
+priv const CLI_HEALTH_JSON: str = "{\"crate\":\"fractalpus_octopus_brain\",\"blood_version\":\"0.0.23\",\"caps\":[\".Env\",\".Fs\",\".Random\",\".Stdio\"],\"zero_unsafe\":true,\"secure_map\":true,\"modules\":[\"library_compressor\",\"invention_synthesizer\",\"map_elites\",\"cognitive_profiler\",\"autophagy\",\"autophagy_loo\"]}"
 
 priv const CLI_DEFAULT_MAX_PRIMITIVES: u64 = 8u64
 priv const CLI_DEFAULT_MAX_ARITY: u64 = 4u64
@@ -569,7 +569,7 @@ priv fn jscan_parse_examples_array(mut sc: CliJsonScanner) -> Option<Vec<TraceEx
 // ---------------------------------------------------------------------------
 
 priv fn cli_help_text() -> str needs {} {
-    "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)\n\nUsage:\n  fractalpus-octopus-brain <command> [options]\n\nCommands:\n  --version, -V, version                              Print version string\n  health                                              Print JSON health receipt\n  compress [path] [--max-primitives N] [--max-arity N] [--min-count N]\n                                                      Compress AST JSONL & extract trajectory motifs\n  synthesize [path]                                   Classify tool tier, eval Tier-A AST, or synthesize from examples\n  map-elites [path] [--bins N] [--strategy S] [--seed K] [--get-cell i,j,k,l]\n                                                      Run 4D MAP-Elites batch archive\n  profile [path] [--budget N]                         Profile JSONL traces with exact u64 microdollar budget\n  autophagy [path] [--min-waves N] [--min-days N]     Score organ telemetry ledger for ROI & immutable rails\n  --help, -h, help                                    Print this help message\n"
+    "fractalpus-octopus-brain 0.1.0 (Blood v0.0.23)\n\nUsage:\n  fractalpus-octopus-brain <command> [options]\n\nCommands:\n  --version, -V, version                              Print version string\n  health                                              Print JSON health receipt\n  compress [path] [--max-primitives N] [--max-arity N] [--min-count N]\n                                                      Compress AST JSONL & extract trajectory motifs\n  synthesize [path]                                   Classify tool tier, eval Tier-A AST, or synthesize from examples\n  map-elites [path] [--bins N] [--strategy S] [--seed K] [--get-cell i,j,k,l]\n                                                      Run 4D MAP-Elites batch archive\n  profile [path] [--budget N]                         Profile JSONL traces with exact u64 microdollar budget\n  autophagy [path] [--min-waves N] [--min-days N]     Score organ telemetry ledger for ROI & immutable rails\n  autophagy-loo [path] [--lambda-tokens F] [--min-waves N]\n                                                      Score ledger events with LOO+MDL objective\n  --help, -h, help                                    Print this help message\n"
 }
 
 // ---------------------------------------------------------------------------
@@ -1171,6 +1171,74 @@ priv fn cli_cmd_autophagy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random,
     0u8
 }
 
+priv fn cli_parse_nonneg_finite_f64(s: str) -> Option<f64> needs {} {
+    let val_opt: Option<f64> = try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(v) = val_opt else {
+        return .None
+    }
+    if !std.f64.is_finite(v) || v < 0.0 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn cli_cmd_autophagy_loo(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let path: str = ""
+    let lambda_tokens: f64 = ap_loo_default_lambda_tokens()
+    let min_waves: u64 = ap_loo_default_min_waves()
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--lambda-tokens" {
+            if i + 1u64 >= n {
+                cli_write_err("autophagy-loo: missing value for --lambda-tokens")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_nonneg_finite_f64(args[i + 1u64]) else {
+                cli_write_err("autophagy-loo: invalid --lambda-tokens (must be finite and >= 0)")
+                return 2u8
+            }
+            lambda_tokens = v
+            i += 2u64
+        } else if a == "--min-waves" {
+            if i + 1u64 >= n {
+                cli_write_err("autophagy-loo: missing value for --min-waves")
+                return 2u8
+            }
+            let .Some(v) = cli_parse_u64(args[i + 1u64]) else {
+                cli_write_err("autophagy-loo: invalid u64 for --min-waves")
+                return 2u8
+            }
+            min_waves = v
+            i += 2u64
+        } else if a.starts_with("-") && a != "-" {
+            cli_write_err("autophagy-loo: unknown flag '$a'")
+            return 2u8
+        } else if path.is_empty() {
+            path = a.clone()
+            i += 1u64
+        } else {
+            cli_write_err("autophagy-loo: unexpected extra argument '$a'")
+            return 2u8
+        }
+    }
+
+    let .Some(raw) = cli_read_input_text(path) else {
+        cli_write_err("autophagy-loo: failed to read input file '$path'")
+        return 1u8
+    }
+    let lines: Vec<str> = cli_split_lines(raw)
+    let out: str = ap_loo_score_ledger_jsonl(lines.view_of(), lambda_tokens, min_waves)?
+    cli_write_line(out)
+    0u8
+}
+
 // ---------------------------------------------------------------------------
 // Public CLI Dispatcher & Main Entrypoint
 // ---------------------------------------------------------------------------
@@ -1208,6 +1276,7 @@ priv fn cli_dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.
         "map-elites" => cli_cmd_map_elites(args)?,
         "profile" => cli_cmd_profile(args)?,
         "autophagy" => cli_cmd_autophagy(args)?,
+        "autophagy-loo" => cli_cmd_autophagy_loo(args)?,
         _ => {
             cli_write_err("fractalpus-octopus-brain: unknown command '$cmd' (run --help for usage)")
             2u8

@@ -1,0 +1,1247 @@
+/// Leave-One-Out (LOO) + Minimum Description Length (MDL) Autophagy scorer
+/// for the Fractalpus octopus brain.
+///
+/// Key invariants:
+/// - MDL(S) = loss(S) + lambda_tokens * tokens(S)
+/// - 100% single-schema ledger kind coverage (dropped_kind_events == 0)
+/// - HashDoS-safe std.SecureMap for all JSON/JSONL-keyed maps
+/// - Honest anti-inflation: rejects fake-effective rows and preserves signed negatives
+/// - Fail-closed safety-critical path and sticky flag protection
+/// - Zero std.Unsafe, zero unseeded maps
+namespace fractalpus_octopus_brain;
+
+priv const AP_LOO_SCHEMA_VERSION: str = "fractalpus.octopus_brain.autophagy_loo.v1"
+priv const AP_LOO_MAX_JSON_DEPTH: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Public Defaults
+// ---------------------------------------------------------------------------
+
+/// Default token-cost penalty weight lambda_tokens for the MDL objective.
+pub fn ap_loo_default_lambda_tokens() -> f64 needs {} {
+    0.001
+}
+
+/// Default minimum distinct waves observed before deletion is allowed.
+pub fn ap_loo_default_min_waves() -> u64 needs {} {
+    3u64
+}
+
+// ---------------------------------------------------------------------------
+// Numeric, String, and JSON Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn ap_loo_sat_add_u64(a: u64, b: u64) -> u64 needs {} {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn ap_loo_sat_add_i64(a: i64, b: i64) -> i64 needs {} {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn ap_loo_max_u64(a: u64, b: u64) -> u64 needs {} {
+    if a >= b { a } else { b }
+}
+
+priv fn ap_loo_norm_f64(x: f64) -> f64 needs {} {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+priv fn ap_loo_ascii_lower(s: str) -> str needs {} {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            bytes.push_byte(b + 32u8)
+        } else {
+            bytes.push_byte(b)
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn ap_loo_hex_nibble(v: u8) -> u8 needs {} {
+    if v < 10u8 {
+        48u8 + v
+    } else {
+        87u8 + v
+    }
+}
+
+priv fn ap_loo_escape_json(s: str) -> str needs {} {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(ap_loo_hex_nibble((b >> 4) & 0x0fu8))
+            out.push_byte(ap_loo_hex_nibble(b & 0x0fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn ap_loo_push_json_str(mut out: str, s: str) needs {} {
+    out.push("\"")
+    out.push(ap_loo_escape_json(s))
+    out.push("\"")
+}
+
+priv fn ap_loo_push_kv_str(mut out: str, key: str, val: str, comma: bool) needs {} {
+    if comma {
+        out.push(",")
+    }
+    ap_loo_push_json_str(mut out, key)
+    out.push(":")
+    ap_loo_push_json_str(mut out, val)
+}
+
+priv fn ap_loo_push_kv_u64(mut out: str, key: str, val: u64, comma: bool) needs {} {
+    if comma {
+        out.push(",")
+    }
+    ap_loo_push_json_str(mut out, key)
+    out.push(":")
+    std.text.push_u64(mut out, val)
+}
+
+priv fn ap_loo_push_kv_i64(mut out: str, key: str, val: i64, comma: bool) needs {} {
+    if comma {
+        out.push(",")
+    }
+    ap_loo_push_json_str(mut out, key)
+    out.push(":")
+    std.text.push_i64(mut out, val)
+}
+
+priv fn ap_loo_push_kv_f64(mut out: str, key: str, val: f64, comma: bool) needs {} {
+    if comma {
+        out.push(",")
+    }
+    ap_loo_push_json_str(mut out, key)
+    out.push(":")
+    let safe: f64 = if std.f64.is_finite(val) {
+        ap_loo_norm_f64(val)
+    } else {
+        0.0
+    }
+    std.text.push_f64_shortest(mut out, safe)
+}
+
+priv fn ap_loo_push_kv_bool(mut out: str, key: str, val: bool, comma: bool) needs {} {
+    if comma {
+        out.push(",")
+    }
+    ap_loo_push_json_str(mut out, key)
+    out.push(":")
+    if val {
+        out.push("true")
+    } else {
+        out.push("false")
+    }
+}
+
+priv fn ap_loo_error_json(msg: str) -> str needs {} {
+    let out: str = "{"
+    ap_loo_push_kv_str(mut out, "error", msg, false)
+    ap_loo_push_kv_bool(mut out, "ok", false, true)
+    ap_loo_push_kv_str(mut out, "schema_version", AP_LOO_SCHEMA_VERSION, true)
+    out.push("}")
+    out
+}
+
+priv fn ap_loo_wave_key(organ_id: str, wave_id: str) -> str needs {} {
+    let k: str = ""
+    std.text.push_u64(mut k, organ_id.len())
+    k.push(":")
+    k.push(organ_id)
+    k.push(":")
+    k.push(wave_id)
+    k
+}
+
+// ---------------------------------------------------------------------------
+// Safety-Critical Path Protection (Fail-Closed)
+// ---------------------------------------------------------------------------
+
+/// Returns true if the path is empty/whitespace (fail-closed), matches
+/// `ap_is_immutable_rail`, or matches any safety-critical kernel/hook/governance path.
+pub fn ap_loo_is_safety_critical_path(path: str) -> bool needs {} {
+    let trimmed: str = path.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    if ap_is_immutable_rail(trimmed) {
+        return true
+    }
+    let lower: str = ap_loo_ascii_lower(trimmed)
+    let norm: str = lower.replace("\\", "/")
+    if norm == "kernel" || norm == "hooks" {
+        return true
+    }
+    if norm.starts_with("kernel/") || norm.starts_with("hooks/") {
+        return true
+    }
+    norm.contains("fractalpus-native/kernel")
+        || norm.contains("/kernel/")
+        || norm.contains("fractalpus-native/hooks")
+        || norm.contains("/hooks/")
+        || norm.contains("counterfactual_ledger")
+        || norm.contains("eval_firewall")
+        || norm.contains("guard_universal_safety")
+        || norm.contains("fractal_topology_guard")
+        || norm.contains("immutable_rails")
+        || norm.contains("agents.md")
+        || norm.contains("fractalpus.config.json")
+        || norm.contains(".ops/fractalpus.json")
+        || norm.contains(".github/workflows/")
+}
+
+// ---------------------------------------------------------------------------
+// Internal Types
+// ---------------------------------------------------------------------------
+
+priv struct ApLooParsedRow {
+    organ_id: str,
+    kind: str,
+    state: str,
+    path: str,
+    wave_id: str,
+    has_tokens: bool,
+    tokens: u64,
+    has_wave_count: bool,
+    wave_count: u64,
+    has_invoked: bool,
+    invoked: u64,
+    has_effective: bool,
+    effective: u64,
+    has_saved_ms: bool,
+    saved_ms: f64,
+    has_tokens_saved: bool,
+    tokens_saved: i64,
+    files_checked: u64,
+    findings: u64,
+    verified_actions: u64,
+    has_loo_loss_delta: bool,
+    loo_loss_delta: f64,
+    has_loss_when_present: bool,
+    loss_when_present: f64,
+    has_loss_when_removed: bool,
+    loss_when_removed: f64,
+    safety_critical: bool,
+}
+
+priv struct ApLooOrgan {
+    organ_id: str,
+    kind: str,
+    path: str,
+    tokens: u64,
+    invoked: u64,
+    genuine_effective: u64,
+    fake_effective_rejected: u64,
+    distinct_waves: u64,
+    max_explicit_wave_count: u64,
+    net_saved_ms: f64,
+    net_tokens_saved: i64,
+    has_loo_loss_delta: bool,
+    loo_loss_delta: f64,
+    has_loss_when_present: bool,
+    loss_when_present: f64,
+    safety_critical: bool,
+}
+
+priv struct ApLooEntry {
+    organ_id: str,
+    kind: str,
+    path: str,
+    action: str,
+    delete_allowed: bool,
+    reason: str,
+    tokens: u64,
+    invoked: u64,
+    genuine_effective: u64,
+    fake_effective_rejected: u64,
+    waves_observed: u64,
+    net_saved_ms: f64,
+    net_tokens_saved: i64,
+    loo_loss_delta: f64,
+    mdl_delta: f64,
+}
+
+priv struct ApLooScanner {
+    src: str,
+    pos: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Bounded JSON Scanner for LOO+MDL Ledger Lines
+// ---------------------------------------------------------------------------
+
+priv fn ap_loo_scan_new(src: str) -> ApLooScanner needs {} {
+    ApLooScanner { src: src.clone(), pos: 0u64 }
+}
+
+priv fn ap_loo_scan_skip_ws(mut sc: ApLooScanner) needs {} {
+    while sc.pos < sc.src.len() {
+        let b: u8 = sc.src.byte(sc.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            sc.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ap_loo_scan_peek(sc: ApLooScanner) -> Option<u8> needs {} {
+    if sc.pos < sc.src.len() {
+        .Some(sc.src.byte(sc.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn ap_loo_scan_consume(mut sc: ApLooScanner, expected: u8) -> bool needs {} {
+    ap_loo_scan_skip_ws(mut sc)
+    if sc.pos < sc.src.len() && sc.src.byte(sc.pos) == expected {
+        sc.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn ap_loo_scan_match_lit(mut sc: ApLooScanner, lit: str) -> bool needs {} {
+    ap_loo_scan_skip_ws(mut sc)
+    if sc.pos + lit.len() > sc.src.len() {
+        return false
+    }
+    for i: u64 in 0u64..lit.len() {
+        if sc.src.byte(sc.pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    sc.pos += lit.len()
+    true
+}
+
+priv fn ap_loo_scan_str(mut sc: ApLooScanner) -> Option<str> needs {} {
+    ap_loo_scan_skip_ws(mut sc)
+    if !ap_loo_scan_consume(mut sc, 34u8) {
+        return .None
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while sc.pos < sc.src.len() {
+        let b: u8 = sc.src.byte(sc.pos)
+        sc.pos += 1u64
+        if b == 34u8 {
+            return try {
+                .Some(std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+        }
+        if b == 92u8 {
+            if sc.pos >= sc.src.len() {
+                return .None
+            }
+            let esc: u8 = sc.src.byte(sc.pos)
+            sc.pos += 1u64
+            if esc == 34u8 {
+                buf.push_byte(34u8)
+            } else if esc == 92u8 {
+                buf.push_byte(92u8)
+            } else if esc == 47u8 {
+                buf.push_byte(47u8)
+            } else if esc == 110u8 {
+                buf.push_byte(10u8)
+            } else if esc == 114u8 {
+                buf.push_byte(13u8)
+            } else if esc == 116u8 {
+                buf.push_byte(9u8)
+            } else if esc == 98u8 {
+                buf.push_byte(8u8)
+            } else if esc == 102u8 {
+                buf.push_byte(12u8)
+            } else if esc == 117u8 {
+                if sc.pos + 4u64 > sc.src.len() {
+                    return .None
+                }
+                sc.pos += 4u64
+                buf.push_byte(63u8)
+            } else {
+                return .None
+            }
+        } else if b < 32u8 {
+            return .None
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    .None
+}
+
+priv fn ap_loo_scan_num_token(mut sc: ApLooScanner) -> Option<str> needs {} {
+    ap_loo_scan_skip_ws(mut sc)
+    let start: u64 = sc.pos
+    if sc.pos < sc.src.len() && sc.src.byte(sc.pos) == 45u8 {
+        sc.pos += 1u64
+    }
+    let digits_start: u64 = sc.pos
+    while sc.pos < sc.src.len() {
+        let b: u8 = sc.src.byte(sc.pos)
+        if b >= 48u8 && b <= 57u8 {
+            sc.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if sc.pos == digits_start {
+        sc.pos = start
+        return .None
+    }
+    if sc.pos < sc.src.len() && sc.src.byte(sc.pos) == 46u8 {
+        sc.pos += 1u64
+        let frac_start: u64 = sc.pos
+        while sc.pos < sc.src.len() {
+            let b: u8 = sc.src.byte(sc.pos)
+            if b >= 48u8 && b <= 57u8 {
+                sc.pos += 1u64
+            } else {
+                break
+            }
+        }
+        if sc.pos == frac_start {
+            sc.pos = start
+            return .None
+        }
+    }
+    if sc.pos < sc.src.len() && (sc.src.byte(sc.pos) == 101u8 || sc.src.byte(sc.pos) == 69u8) {
+        sc.pos += 1u64
+        if sc.pos < sc.src.len() && (sc.src.byte(sc.pos) == 43u8 || sc.src.byte(sc.pos) == 45u8) {
+            sc.pos += 1u64
+        }
+        let exp_start: u64 = sc.pos
+        while sc.pos < sc.src.len() {
+            let b: u8 = sc.src.byte(sc.pos)
+            if b >= 48u8 && b <= 57u8 {
+                sc.pos += 1u64
+            } else {
+                break
+            }
+        }
+        if sc.pos == exp_start {
+            sc.pos = start
+            return .None
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i: u64 in start..sc.pos {
+        buf.push_byte(sc.src.byte(i))
+    }
+    try {
+        .Some(std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn ap_loo_parse_f64_strict(mut sc: ApLooScanner) -> Option<f64> needs {} {
+    let .Some(tok) = ap_loo_scan_num_token(mut sc) else {
+        return .None
+    }
+    let val_opt: Option<f64> = try {
+        .Some(std.num.parse_f64(tok)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(v) = val_opt else {
+        return .None
+    }
+    if !std.f64.is_finite(v) {
+        return .None
+    }
+    .Some(ap_loo_norm_f64(v))
+}
+
+priv fn ap_loo_parse_i64_strict(mut sc: ApLooScanner) -> Option<i64> needs {} {
+    let .Some(tok) = ap_loo_scan_num_token(mut sc) else {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_i64(tok)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn ap_loo_parse_u64_strict(mut sc: ApLooScanner) -> Option<u64> needs {} {
+    let .Some(tok) = ap_loo_scan_num_token(mut sc) else {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(tok)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn ap_loo_parse_bool_strict(mut sc: ApLooScanner) -> Option<bool> needs {} {
+    if ap_loo_scan_match_lit(mut sc, "true") {
+        .Some(true)
+    } else if ap_loo_scan_match_lit(mut sc, "false") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn ap_loo_scan_skip_value(mut sc: ApLooScanner, depth: u64) -> bool needs {} {
+    if depth > AP_LOO_MAX_JSON_DEPTH {
+        return false
+    }
+    ap_loo_scan_skip_ws(mut sc)
+    let .Some(b) = ap_loo_scan_peek(sc) else {
+        return false
+    }
+    if b == 34u8 {
+        return ap_loo_scan_str(mut sc).is_some()
+    }
+    if b == 123u8 {
+        sc.pos += 1u64
+        ap_loo_scan_skip_ws(mut sc)
+        if ap_loo_scan_consume(mut sc, 125u8) {
+            return true
+        }
+        loop {
+            if ap_loo_scan_str(mut sc).is_none() {
+                return false
+            }
+            if !ap_loo_scan_consume(mut sc, 58u8) {
+                return false
+            }
+            if !ap_loo_scan_skip_value(mut sc, depth + 1u64) {
+                return false
+            }
+            ap_loo_scan_skip_ws(mut sc)
+            if ap_loo_scan_consume(mut sc, 125u8) {
+                return true
+            }
+            if !ap_loo_scan_consume(mut sc, 44u8) {
+                return false
+            }
+        }
+    }
+    if b == 91u8 {
+        sc.pos += 1u64
+        ap_loo_scan_skip_ws(mut sc)
+        if ap_loo_scan_consume(mut sc, 93u8) {
+            return true
+        }
+        loop {
+            if !ap_loo_scan_skip_value(mut sc, depth + 1u64) {
+                return false
+            }
+            ap_loo_scan_skip_ws(mut sc)
+            if ap_loo_scan_consume(mut sc, 93u8) {
+                return true
+            }
+            if !ap_loo_scan_consume(mut sc, 44u8) {
+                return false
+            }
+        }
+    }
+    if ap_loo_scan_match_lit(mut sc, "true")
+        || ap_loo_scan_match_lit(mut sc, "false")
+        || ap_loo_scan_match_lit(mut sc, "null")
+    {
+        return true
+    }
+    ap_loo_scan_num_token(mut sc).is_some()
+}
+
+priv fn ap_loo_parse_fields(
+    mut sc: ApLooScanner,
+    mut row: ApLooParsedRow,
+    depth: u64,
+) -> bool needs {} {
+    if depth > AP_LOO_MAX_JSON_DEPTH {
+        return false
+    }
+    if !ap_loo_scan_consume(mut sc, 123u8) {
+        return false
+    }
+    ap_loo_scan_skip_ws(mut sc)
+    if ap_loo_scan_consume(mut sc, 125u8) {
+        return true
+    }
+    loop {
+        let .Some(key) = ap_loo_scan_str(mut sc) else {
+            return false
+        }
+        if !ap_loo_scan_consume(mut sc, 58u8) {
+            return false
+        }
+        ap_loo_scan_skip_ws(mut sc)
+        if key == "detail" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null detail
+            } else if !ap_loo_parse_fields(mut sc, mut row, depth + 1u64) {
+                return false
+            }
+        } else if key == "organ_id" || key == "capability_id" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_scan_str(mut sc) else {
+                    return false
+                }
+                let tr: str = v.trim()
+                if !tr.is_empty() && row.organ_id.is_empty() {
+                    row.organ_id = tr.clone()
+                }
+            }
+        } else if key == "kind" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // leave empty -> normalized to "unspecified"
+            } else {
+                let .Some(v) = ap_loo_scan_str(mut sc) else {
+                    return false
+                }
+                let tr: str = v.trim()
+                if !tr.is_empty() && row.kind.is_empty() {
+                    row.kind = tr.clone()
+                }
+            }
+        } else if key == "state" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_scan_str(mut sc) else {
+                    return false
+                }
+                let tr: str = v.trim()
+                if !tr.is_empty() && row.state.is_empty() {
+                    row.state = tr.clone()
+                }
+            }
+        } else if key == "path" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_scan_str(mut sc) else {
+                    return false
+                }
+                let tr: str = v.trim()
+                if !tr.is_empty() {
+                    if row.path.is_empty() || (!ap_loo_is_safety_critical_path(row.path) && ap_loo_is_safety_critical_path(tr)) {
+                        row.path = tr.clone()
+                    }
+                }
+            }
+        } else if key == "execution_id" || key == "wave_id" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_scan_str(mut sc) else {
+                    return false
+                }
+                let tr: str = v.trim()
+                if !tr.is_empty() && row.wave_id.is_empty() {
+                    row.wave_id = tr.clone()
+                }
+            }
+        } else if key == "tokens" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_u64_strict(mut sc) else {
+                    return false
+                }
+                if !row.has_tokens || v > row.tokens {
+                    row.tokens = v
+                    row.has_tokens = true
+                }
+            }
+        } else if key == "wave_count" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_u64_strict(mut sc) else {
+                    return false
+                }
+                if !row.has_wave_count || v > row.wave_count {
+                    row.wave_count = v
+                    row.has_wave_count = true
+                }
+            }
+        } else if key == "invoked" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_u64_strict(mut sc) else {
+                    return false
+                }
+                row.invoked = ap_loo_sat_add_u64(row.invoked, v)
+                row.has_invoked = true
+            }
+        } else if key == "effective" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_u64_strict(mut sc) else {
+                    return false
+                }
+                row.effective = ap_loo_sat_add_u64(row.effective, v)
+                row.has_effective = true
+            }
+        } else if key == "files_checked" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_u64_strict(mut sc) else {
+                    return false
+                }
+                row.files_checked = ap_loo_max_u64(row.files_checked, v)
+            }
+        } else if key == "findings" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_u64_strict(mut sc) else {
+                    return false
+                }
+                row.findings = ap_loo_max_u64(row.findings, v)
+            }
+        } else if key == "verified_actions" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_u64_strict(mut sc) else {
+                    return false
+                }
+                row.verified_actions = ap_loo_max_u64(row.verified_actions, v)
+            }
+        } else if key == "saved_ms" || key == "ms_saved" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_f64_strict(mut sc) else {
+                    return false
+                }
+                if !row.has_saved_ms {
+                    row.saved_ms = v
+                    row.has_saved_ms = true
+                }
+            }
+        } else if key == "tokens_saved" || key == "saved_tokens" || key == "tokens_saved_est" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_i64_strict(mut sc) else {
+                    return false
+                }
+                if !row.has_tokens_saved {
+                    row.tokens_saved = v
+                    row.has_tokens_saved = true
+                }
+            }
+        } else if key == "loo_loss_delta" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_f64_strict(mut sc) else {
+                    return false
+                }
+                row.loo_loss_delta = v
+                row.has_loo_loss_delta = true
+            }
+        } else if key == "loss_when_present" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_f64_strict(mut sc) else {
+                    return false
+                }
+                row.loss_when_present = v
+                row.has_loss_when_present = true
+            }
+        } else if key == "loss_when_removed" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_f64_strict(mut sc) else {
+                    return false
+                }
+                row.loss_when_removed = v
+                row.has_loss_when_removed = true
+            }
+        } else if key == "safety_critical" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_bool_strict(mut sc) else {
+                    return false
+                }
+                if v {
+                    row.safety_critical = true
+                }
+            }
+        } else {
+            if !ap_loo_scan_skip_value(mut sc, depth + 1u64) {
+                return false
+            }
+        }
+        ap_loo_scan_skip_ws(mut sc)
+        if ap_loo_scan_consume(mut sc, 125u8) {
+            return true
+        }
+        if !ap_loo_scan_consume(mut sc, 44u8) {
+            return false
+        }
+    }
+}
+
+priv fn ap_loo_parse_line(trimmed: str) -> Option<ApLooParsedRow> needs {} {
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let row: ApLooParsedRow = ApLooParsedRow {
+        organ_id: "",
+        kind: "",
+        state: "",
+        path: "",
+        wave_id: "",
+        has_tokens: false,
+        tokens: 0u64,
+        has_wave_count: false,
+        wave_count: 0u64,
+        has_invoked: false,
+        invoked: 0u64,
+        has_effective: false,
+        effective: 0u64,
+        has_saved_ms: false,
+        saved_ms: 0.0,
+        has_tokens_saved: false,
+        tokens_saved: 0i64,
+        files_checked: 0u64,
+        findings: 0u64,
+        verified_actions: 0u64,
+        has_loo_loss_delta: false,
+        loo_loss_delta: 0.0,
+        has_loss_when_present: false,
+        loss_when_present: 0.0,
+        has_loss_when_removed: false,
+        loss_when_removed: 0.0,
+        safety_critical: false,
+    }
+    let sc: ApLooScanner = ap_loo_scan_new(trimmed)
+    if !ap_loo_parse_fields(mut sc, mut row, 0u64) {
+        return .None
+    }
+    ap_loo_scan_skip_ws(mut sc)
+    if sc.pos != sc.src.len() {
+        return .None
+    }
+    if row.organ_id.is_empty() {
+        return .None
+    }
+    if row.kind.is_empty() {
+        row.kind = "unspecified"
+    }
+    if !row.has_loo_loss_delta && row.has_loss_when_present && row.has_loss_when_removed {
+        let derived: f64 = row.loss_when_removed - row.loss_when_present
+        if !std.f64.is_finite(derived) {
+            return .None
+        }
+        row.loo_loss_delta = ap_loo_norm_f64(derived)
+        row.has_loo_loss_delta = true
+    }
+    .Some(move row)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic JSON Serialization Helpers
+// ---------------------------------------------------------------------------
+
+priv fn ap_loo_push_entry_array(mut out: str, entries: [ApLooEntry]) needs {} {
+    out.push("[")
+    for i: u64 in 0u64..entries.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let e: view ApLooEntry = entries[i]
+        out.push("{")
+        ap_loo_push_kv_str(mut out, "action", e.action, false)
+        ap_loo_push_kv_bool(mut out, "delete_allowed", e.delete_allowed, true)
+        ap_loo_push_kv_u64(mut out, "fake_effective_rejected", e.fake_effective_rejected, true)
+        ap_loo_push_kv_u64(mut out, "genuine_effective", e.genuine_effective, true)
+        ap_loo_push_kv_u64(mut out, "invoked", e.invoked, true)
+        ap_loo_push_kv_str(mut out, "kind", e.kind, true)
+        ap_loo_push_kv_f64(mut out, "loo_loss_delta", e.loo_loss_delta, true)
+        ap_loo_push_kv_f64(mut out, "mdl_delta", e.mdl_delta, true)
+        ap_loo_push_kv_f64(mut out, "net_saved_ms", e.net_saved_ms, true)
+        ap_loo_push_kv_i64(mut out, "net_tokens_saved", e.net_tokens_saved, true)
+        ap_loo_push_kv_str(mut out, "organ_id", e.organ_id, true)
+        ap_loo_push_kv_str(mut out, "path", e.path, true)
+        ap_loo_push_kv_str(mut out, "reason", e.reason, true)
+        ap_loo_push_kv_u64(mut out, "tokens", e.tokens, true)
+        ap_loo_push_kv_u64(mut out, "waves_observed", e.waves_observed, true)
+        out.push("}")
+    }
+    out.push("]")
+}
+
+// ---------------------------------------------------------------------------
+// Public LOO+MDL Ledger Scorer
+// ---------------------------------------------------------------------------
+
+/// Scores a JSONL slice of capability/organ ledger events using the LOO+MDL
+/// objective `MDL(S) = loss(S) + lambda_tokens * tokens(S)`.
+/// Uses HashDoS-safe `std.SecureMap` for all JSON/JSONL-keyed aggregations.
+pub fn ap_loo_score_ledger_jsonl(
+    lines: [str],
+    lambda_tokens: f64,
+    min_waves: u64,
+) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    if !std.f64.is_finite(lambda_tokens) || lambda_tokens < 0.0 {
+        return ap_loo_error_json("invalid lambda_tokens: must be finite and >= 0")
+    }
+    let lam: f64 = ap_loo_norm_f64(lambda_tokens)
+
+    let organs: std.SecureMap<str, ApLooOrgan> = std.SecureMap.new<str, ApLooOrgan>()?
+    let organ_keys: Vec<str> = Vec.new()
+    let kinds_seen: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    let kind_keys: Vec<str> = Vec.new()
+    let waves_seen: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+
+    let total_events: u64 = 0u64
+    let valid_events: u64 = 0u64
+    let malformed_events: u64 = 0u64
+    let total_fake_effective_rejected: u64 = 0u64
+
+    for i: u64 in 0u64..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        total_events = ap_loo_sat_add_u64(total_events, 1u64)
+
+        let .Some(rec) = ap_loo_parse_line(trimmed) else {
+            malformed_events = ap_loo_sat_add_u64(malformed_events, 1u64)
+            continue
+        }
+        valid_events = ap_loo_sat_add_u64(valid_events, 1u64)
+
+        // Track kind coverage (100% of kinds accepted; dropped_kind_events == 0).
+        match kinds_seen.index_of_str_opt(rec.kind) {
+            .None => {
+                kinds_seen.insert(rec.kind.clone(), 1u64)
+                kind_keys.push(rec.kind.clone())
+            },
+            .Some(kidx) => {
+                let kvals: [u64] = kinds_seen.values_view_mut()
+                kvals[kidx] = ap_loo_sat_add_u64(kvals[kidx], 1u64)
+            },
+        }
+
+        // Compute per-row event increments with honest anti-inflation.
+        let is_fake_eff: bool = rec.files_checked > 0u64
+            && rec.findings == 0u64
+            && rec.verified_actions == 0u64
+
+        let state_lower: str = ap_loo_ascii_lower(rec.state)
+        let invoked_inc: u64 = if rec.has_invoked {
+            rec.invoked
+        } else if state_lower == "invoked" || state_lower == "executed" || state_lower == "effective" {
+            1u64
+        } else {
+            0u64
+        }
+
+        let claimed_eff: u64 = if rec.has_effective {
+            rec.effective
+        } else if state_lower == "effective" {
+            1u64
+        } else {
+            0u64
+        }
+
+        let genuine_eff_inc: u64 = 0u64
+        let fake_eff_inc: u64 = 0u64
+        if claimed_eff > 0u64 {
+            if is_fake_eff {
+                fake_eff_inc = claimed_eff
+                total_fake_effective_rejected = ap_loo_sat_add_u64(total_fake_effective_rejected, fake_eff_inc)
+            } else {
+                genuine_eff_inc = claimed_eff
+            }
+        }
+
+        // Track distinct wave/execution ID per organ.
+        let new_wave_inc: u64 = 0u64
+        if !rec.wave_id.is_empty() {
+            let wk: str = ap_loo_wave_key(rec.organ_id, rec.wave_id)
+            match waves_seen.index_of_str_opt(wk) {
+                .None => {
+                    waves_seen.insert(move wk, 1u64)
+                    new_wave_inc = 1u64
+                },
+                .Some(_) => {},
+            }
+        }
+
+        let saved_ms_inc: f64 = if rec.has_saved_ms { rec.saved_ms } else { 0.0 }
+        let tokens_saved_inc: i64 = if rec.has_tokens_saved { rec.tokens_saved } else { 0i64 }
+
+        match organs.index_of_str_opt(rec.organ_id) {
+            .None => {
+                let key_copy: str = rec.organ_id.clone()
+                let org: ApLooOrgan = ApLooOrgan {
+                    organ_id: rec.organ_id.clone(),
+                    kind: rec.kind.clone(),
+                    path: rec.path.clone(),
+                    tokens: rec.tokens,
+                    invoked: invoked_inc,
+                    genuine_effective: genuine_eff_inc,
+                    fake_effective_rejected: fake_eff_inc,
+                    distinct_waves: new_wave_inc,
+                    max_explicit_wave_count: rec.wave_count,
+                    net_saved_ms: ap_loo_norm_f64(saved_ms_inc),
+                    net_tokens_saved: tokens_saved_inc,
+                    has_loo_loss_delta: rec.has_loo_loss_delta,
+                    loo_loss_delta: if rec.has_loo_loss_delta { ap_loo_norm_f64(rec.loo_loss_delta) } else { 0.0 },
+                    has_loss_when_present: rec.has_loss_when_present,
+                    loss_when_present: if rec.has_loss_when_present { ap_loo_norm_f64(rec.loss_when_present) } else { 0.0 },
+                    safety_critical: rec.safety_critical,
+                }
+                organs.insert(move key_copy, move org)
+                organ_keys.push(rec.organ_id.clone())
+            },
+            .Some(oidx) => {
+                let vals: [ApLooOrgan] = organs.values_view_mut()
+                if vals[oidx].kind == "unspecified" && rec.kind != "unspecified" {
+                    vals[oidx].kind = rec.kind.clone()
+                }
+                let cur_path: str = vals[oidx].path.clone()
+                let cur_prot: bool = !cur_path.trim().is_empty() && ap_loo_is_safety_critical_path(cur_path)
+                let new_prot: bool = !rec.path.trim().is_empty() && ap_loo_is_safety_critical_path(rec.path)
+                if cur_path.trim().is_empty() || (!cur_prot && new_prot) {
+                    vals[oidx].path = rec.path.clone()
+                }
+                if rec.safety_critical {
+                    vals[oidx].safety_critical = true
+                }
+                if rec.tokens > vals[oidx].tokens {
+                    vals[oidx].tokens = rec.tokens
+                }
+                vals[oidx].invoked = ap_loo_sat_add_u64(vals[oidx].invoked, invoked_inc)
+                vals[oidx].genuine_effective = ap_loo_sat_add_u64(vals[oidx].genuine_effective, genuine_eff_inc)
+                vals[oidx].fake_effective_rejected = ap_loo_sat_add_u64(vals[oidx].fake_effective_rejected, fake_eff_inc)
+                vals[oidx].distinct_waves = ap_loo_sat_add_u64(vals[oidx].distinct_waves, new_wave_inc)
+                vals[oidx].max_explicit_wave_count = ap_loo_max_u64(vals[oidx].max_explicit_wave_count, rec.wave_count)
+                let next_ms: f64 = vals[oidx].net_saved_ms + saved_ms_inc
+                if std.f64.is_finite(next_ms) {
+                    vals[oidx].net_saved_ms = ap_loo_norm_f64(next_ms)
+                }
+                vals[oidx].net_tokens_saved = ap_loo_sat_add_i64(vals[oidx].net_tokens_saved, tokens_saved_inc)
+                if rec.has_loo_loss_delta {
+                    vals[oidx].loo_loss_delta = ap_loo_norm_f64(rec.loo_loss_delta)
+                    vals[oidx].has_loo_loss_delta = true
+                }
+                if rec.has_loss_when_present {
+                    vals[oidx].loss_when_present = ap_loo_norm_f64(rec.loss_when_present)
+                    vals[oidx].has_loss_when_present = true
+                }
+            },
+        }
+    }
+
+    organ_keys.sort()
+    kind_keys.sort()
+
+    let deletions: Vec<ApLooEntry> = Vec.new()
+    let kept: Vec<ApLooEntry> = Vec.new()
+    let observe_more: Vec<ApLooEntry> = Vec.new()
+    let protected: Vec<ApLooEntry> = Vec.new()
+
+    let baseline_loss: f64 = 0.0
+    let baseline_tokens: u64 = 0u64
+    let deleted_loss_delta_sum: f64 = 0.0
+    let total_tokens_reclaimed: u64 = 0u64
+
+    let vals_ro: [ApLooOrgan] = organs.values_view()
+    for k: u64 in 0u64..organ_keys.len() {
+        let oid: str = organ_keys[k].clone()
+        match organs.index_of_str_opt(oid) {
+            .None => {},
+            .Some(idx) => {
+                let st: view ApLooOrgan = vals_ro[idx]
+                let loss_present: f64 = if st.has_loss_when_present { st.loss_when_present } else { 0.0 }
+                let loo_delta: f64 = if st.has_loo_loss_delta { st.loo_loss_delta } else { 0.0 }
+                let mdl_delta_raw: f64 = loo_delta - lam * st.tokens.to_f64()
+                let mdl_delta: f64 = if std.f64.is_finite(mdl_delta_raw) {
+                    ap_loo_norm_f64(mdl_delta_raw)
+                } else {
+                    0.0
+                }
+                let waves_obs: u64 = ap_loo_max_u64(st.distinct_waves, st.max_explicit_wave_count)
+
+                baseline_loss = ap_loo_norm_f64(baseline_loss + loss_present)
+                baseline_tokens = ap_loo_sat_add_u64(baseline_tokens, st.tokens)
+
+                let is_prot: bool = st.safety_critical || ap_loo_is_safety_critical_path(st.path)
+                let action: str = ""
+                let delete_allowed: bool = false
+                let reason: str = ""
+
+                if is_prot {
+                    action = "PROTECT_SAFETY_INVARIANT"
+                    delete_allowed = false
+                    reason = "safety_critical_path_or_flag"
+                } else if waves_obs < min_waves {
+                    action = "OBSERVE_MORE"
+                    delete_allowed = false
+                    reason = "insufficient_wave_evidence"
+                } else if (st.genuine_effective == 0u64 || (st.net_saved_ms < 0.0 && st.net_tokens_saved <= 0i64)) && mdl_delta < 0.0 {
+                    action = "DELETE"
+                    delete_allowed = true
+                    reason = if st.genuine_effective == 0u64 {
+                        "zero_effective_negative_mdl_delta"
+                    } else {
+                        "negative_savings_negative_mdl_delta"
+                    }
+                    deleted_loss_delta_sum = ap_loo_norm_f64(deleted_loss_delta_sum + loo_delta)
+                    total_tokens_reclaimed = ap_loo_sat_add_u64(total_tokens_reclaimed, st.tokens)
+                } else if st.genuine_effective > 0u64 {
+                    action = "KEEP_EFFECTIVE"
+                    delete_allowed = false
+                    reason = "effective_organ_kept"
+                } else {
+                    action = "KEEP_MDL_NEUTRAL"
+                    delete_allowed = false
+                    reason = "non_negative_mdl_delta"
+                }
+
+                let entry: ApLooEntry = ApLooEntry {
+                    organ_id: st.organ_id.clone(),
+                    kind: st.kind.clone(),
+                    path: st.path.clone(),
+                    action: action,
+                    delete_allowed: delete_allowed,
+                    reason: reason,
+                    tokens: st.tokens,
+                    invoked: st.invoked,
+                    genuine_effective: st.genuine_effective,
+                    fake_effective_rejected: st.fake_effective_rejected,
+                    waves_observed: waves_obs,
+                    net_saved_ms: st.net_saved_ms,
+                    net_tokens_saved: st.net_tokens_saved,
+                    loo_loss_delta: loo_delta,
+                    mdl_delta: mdl_delta,
+                }
+                if is_prot {
+                    protected.push(move entry)
+                } else if waves_obs < min_waves {
+                    observe_more.push(move entry)
+                } else if delete_allowed {
+                    deletions.push(move entry)
+                } else {
+                    kept.push(move entry)
+                }
+            },
+        }
+    }
+
+    // All four arrays are already sorted by organ_id because organ_keys.sort() ran above.
+    let baseline_mdl: f64 = ap_loo_norm_f64(baseline_loss + lam * baseline_tokens.to_f64())
+    let pruned_loss: f64 = ap_loo_norm_f64(baseline_loss + deleted_loss_delta_sum)
+    let pruned_tokens: u64 = if baseline_tokens >= total_tokens_reclaimed {
+        baseline_tokens - total_tokens_reclaimed
+    } else {
+        0u64
+    }
+    let pruned_mdl: f64 = ap_loo_norm_f64(pruned_loss + lam * pruned_tokens.to_f64())
+    let net_mdl_reduction: f64 = ap_loo_norm_f64(baseline_mdl - pruned_mdl)
+
+    // Serialize top-level JSON with exact alphabetical key order.
+    let out: str = "{"
+    ap_loo_push_kv_f64(mut out, "baseline_loss", baseline_loss, false)
+    ap_loo_push_kv_f64(mut out, "baseline_mdl", baseline_mdl, true)
+    ap_loo_push_kv_u64(mut out, "baseline_tokens", baseline_tokens, true)
+    ap_loo_push_kv_u64(mut out, "deletion_count", deletions.len(), true)
+    out.push(",\"deletions\":")
+    ap_loo_push_entry_array(mut out, deletions.view_of())
+    ap_loo_push_kv_u64(mut out, "dropped_kind_events", 0u64, true)
+    ap_loo_push_kv_u64(mut out, "fake_effective_rejected", total_fake_effective_rejected, true)
+    out.push(",\"kept\":")
+    ap_loo_push_entry_array(mut out, kept.view_of())
+    ap_loo_push_kv_u64(mut out, "kept_count", kept.len(), true)
+
+    out.push(",\"kinds_seen\":{")
+    let kvals_ro: [u64] = kinds_seen.values_view()
+    let wrote_kind: bool = false
+    for kk: u64 in 0u64..kind_keys.len() {
+        let kn: str = kind_keys[kk].clone()
+        match kinds_seen.index_of_str_opt(kn) {
+            .None => {},
+            .Some(kidx) => {
+                ap_loo_push_kv_u64(mut out, kn, kvals_ro[kidx], wrote_kind)
+                wrote_kind = true
+            },
+        }
+    }
+    out.push("}")
+
+    ap_loo_push_kv_f64(mut out, "lambda_tokens", lam, true)
+    ap_loo_push_kv_u64(mut out, "malformed_events", malformed_events, true)
+    ap_loo_push_kv_u64(mut out, "min_waves", min_waves, true)
+    ap_loo_push_kv_f64(mut out, "net_mdl_reduction", net_mdl_reduction, true)
+    out.push(",\"observe_more\":")
+    ap_loo_push_entry_array(mut out, observe_more.view_of())
+    ap_loo_push_kv_u64(mut out, "observe_more_count", observe_more.len(), true)
+    ap_loo_push_kv_bool(mut out, "ok", true, true)
+    out.push(",\"protected\":")
+    ap_loo_push_entry_array(mut out, protected.view_of())
+    ap_loo_push_kv_u64(mut out, "protected_count", protected.len(), true)
+    ap_loo_push_kv_f64(mut out, "pruned_loss", pruned_loss, true)
+    ap_loo_push_kv_f64(mut out, "pruned_mdl", pruned_mdl, true)
+    ap_loo_push_kv_u64(mut out, "pruned_tokens", pruned_tokens, true)
+    ap_loo_push_kv_str(mut out, "schema_version", AP_LOO_SCHEMA_VERSION, true)
+    ap_loo_push_kv_u64(mut out, "total_events", total_events, true)
+    ap_loo_push_kv_u64(mut out, "total_tokens_reclaimed", total_tokens_reclaimed, true)
+    ap_loo_push_kv_u64(mut out, "valid_events", valid_events, true)
+    out.push("}")
+    out
+}

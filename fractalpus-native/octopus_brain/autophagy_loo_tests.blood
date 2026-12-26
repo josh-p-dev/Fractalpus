@@ -1,0 +1,300 @@
+/// Zero-mock tests for the LOO+MDL Autophagy scorer and `autophagy-loo` CLI command.
+/// Uses `std.sys.MemFs`, `std.sys.Stdio.Capture`, and `std.sys.Random.Fixed` only.
+namespace fractalpus_octopus_brain;
+
+priv struct LooTestCliResult {
+    code: u8,
+    stdout: str,
+    stderr: str,
+}
+
+priv fn loo_test_run_cli(args: Vec<str>, stdin_text: str) -> LooTestCliResult needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+} fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    if !stdin_text.is_empty() {
+        std.sys.Stdio.Capture.feed_text(stdin_text)
+    }
+    let code: u8 = run_cli(args.view_of())
+    let out: str = std.sys.Stdio.Capture.stdout_text()?
+    let err: str = std.sys.Stdio.Capture.stderr_text()?
+    LooTestCliResult { code: code, stdout: move out, stderr: move err }
+}
+
+test "autophagy_loo defaults and exact MDL deletion manifest" {
+    assert ap_loo_default_lambda_tokens() == 0.001
+    assert ap_loo_default_min_waves() == 3u64
+
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"shelf_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/shelf_widget.py\",\"invoked\":5,\"effective\":0,\"tokens\":2000,\"loss_when_present\":10.0,\"loss_when_removed\":10.0,\"wave_count\":5}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ""
+            },
+        }
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
+        assert out.contains("\"baseline_loss\":10")
+        assert out.contains("\"baseline_tokens\":2000")
+        assert out.contains("\"baseline_mdl\":12")
+        assert out.contains("\"pruned_loss\":10")
+        assert out.contains("\"pruned_tokens\":0")
+        assert out.contains("\"pruned_mdl\":10")
+        assert out.contains("\"net_mdl_reduction\":2")
+        assert out.contains("\"total_tokens_reclaimed\":2000")
+        assert out.contains("\"deletion_count\":1")
+        assert out.contains("\"organ_id\":\"shelf_widget\"")
+        assert out.contains("\"action\":\"DELETE\"")
+        assert out.contains("\"delete_allowed\":true")
+        assert out.contains("\"mdl_delta\":-2")
+    }
+}
+
+test "autophagy_loo 100 percent ledger kind visibility" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"k_organ\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/w1.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
+            "{\"organ_id\":\"k_smartscript\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/w2.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
+            "{\"organ_id\":\"k_hook\",\"kind\":\"hook\",\"path\":\"fractalpus/experimental/w3.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
+            "{\"organ_id\":\"k_mcp_tool\",\"kind\":\"mcp_tool\",\"path\":\"fractalpus/experimental/w4.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
+            "{\"organ_id\":\"k_skill\",\"kind\":\"skill\",\"path\":\"fractalpus/experimental/w5.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
+            "{\"organ_id\":\"k_blood_crate\",\"kind\":\"blood_crate\",\"path\":\"fractalpus/experimental/w6.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
+            "{\"organ_id\":\"k_probe\",\"kind\":\"probe\",\"path\":\"fractalpus/experimental/w7.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
+            "{\"organ_id\":\"k_reflex\",\"kind\":\"reflex\",\"path\":\"fractalpus/experimental/w8.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
+            "{\"organ_id\":\"k_missing_kind\",\"path\":\"fractalpus/experimental/w9.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
+            "{\"organ_id\":\"k_empty_kind\",\"kind\":\"\",\"path\":\"fractalpus/experimental/w10.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
+            "{\"organ_id\":\"k_custom\",\"kind\":\"custom_neuromod\",\"path\":\"fractalpus/experimental/w11.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ""
+            },
+        }
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"dropped_kind_events\":0")
+        assert out.contains("\"malformed_events\":0")
+        assert out.contains("\"total_events\":11")
+        assert out.contains("\"valid_events\":11")
+        assert out.contains("\"organ\":1")
+        assert out.contains("\"smartscript\":1")
+        assert out.contains("\"hook\":1")
+        assert out.contains("\"mcp_tool\":1")
+        assert out.contains("\"skill\":1")
+        assert out.contains("\"blood_crate\":1")
+        assert out.contains("\"probe\":1")
+        assert out.contains("\"reflex\":1")
+        assert out.contains("\"unspecified\":2")
+        assert out.contains("\"custom_neuromod\":1")
+    }
+}
+
+test "autophagy_loo safety-critical invariant protection" {
+    assert ap_loo_is_safety_critical_path("fractalpus-native\\hooks\\guard.blood")
+    assert ap_loo_is_safety_critical_path("AGENTS.MD")
+    assert ap_loo_is_safety_critical_path("EVAL_FIREWALL.py")
+    assert ap_loo_is_safety_critical_path("fractalpus-native/kernel/lib.blood")
+    assert ap_loo_is_safety_critical_path("fractalpus-native/hooks/dispatchers.blood")
+    assert ap_loo_is_safety_critical_path("counterfactual_ledger.blood")
+    assert ap_loo_is_safety_critical_path("eval_firewall.py")
+    assert ap_loo_is_safety_critical_path("AGENTS.md")
+    assert ap_loo_is_safety_critical_path(".github/workflows/ci.yml")
+    assert ap_loo_is_safety_critical_path("")
+    assert ap_loo_is_safety_critical_path("   ")
+    assert !ap_loo_is_safety_critical_path("fractalpus/experimental/shelf_widget.py")
+
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"p_win_hook\",\"path\":\"fractalpus-native\\\\hooks\\\\guard.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_agents_upper\",\"path\":\"AGENTS.MD\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_eval_upper\",\"path\":\"EVAL_FIREWALL.py\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_kernel\",\"path\":\"fractalpus-native/kernel/lib.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_hooks_disp\",\"path\":\"fractalpus-native/hooks/dispatchers.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_cfl\",\"path\":\"counterfactual_ledger.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_eval\",\"path\":\"eval_firewall.py\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_agents\",\"path\":\"AGENTS.md\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_ci\",\"path\":\".github/workflows/ci.yml\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_empty\",\"path\":\"\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_sticky\",\"path\":\"fractalpus/experimental/shelf_sticky.py\",\"safety_critical\":true,\"effective\":0,\"tokens\":50000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"p_sticky\",\"path\":\"fractalpus/experimental/shelf_sticky.py\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ""
+            },
+        }
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"deletion_count\":0")
+        assert out.contains("\"protected_count\":11")
+        assert out.contains("\"action\":\"PROTECT_SAFETY_INVARIANT\"")
+        assert out.contains("\"delete_allowed\":false")
+        assert out.contains("\"organ_id\":\"p_sticky\"")
+        assert out.contains("\"organ_id\":\"p_win_hook\"")
+        assert out.contains("\"organ_id\":\"p_empty\"")
+    }
+}
+
+test "autophagy_loo rejects fake effective inflation" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"fake_eff_widget\",\"kind\":\"probe\",\"path\":\"fractalpus/experimental/fake_widget.py\",\"files_checked\":42,\"findings\":0,\"state\":\"effective\",\"invoked\":10,\"tokens\":5000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ""
+            },
+        }
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"fake_effective_rejected\":1")
+        assert out.contains("\"genuine_effective\":0")
+        assert out.contains("\"deletion_count\":1")
+        assert out.contains("\"action\":\"DELETE\"")
+        assert out.contains("\"delete_allowed\":true")
+    }
+}
+
+test "autophagy_loo preserves signed negative savings verbatim" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"neg_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/neg_widget.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":4,\"saved_ms\":-9999.0,\"tokens_saved\":-500,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"neg_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/neg_widget.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":4,\"saved_ms\":1.0,\"tokens_saved\":10,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ""
+            },
+        }
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"net_saved_ms\":-9998")
+        assert out.contains("\"net_tokens_saved\":-490")
+        assert out.contains("\"deletion_count\":1")
+    }
+}
+
+test "autophagy_loo retains positive control effective organ" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"good_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/good_widget.py\",\"invoked\":5,\"effective\":5,\"verified_actions\":5,\"tokens\":1000,\"loss_when_present\":1.0,\"loss_when_removed\":6.0,\"loo_loss_delta\":5.0,\"wave_count\":5}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ""
+            },
+        }
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"kept_count\":1")
+        assert out.contains("\"deletion_count\":0")
+        assert out.contains("\"total_tokens_reclaimed\":0")
+        assert out.contains("\"action\":\"KEEP_EFFECTIVE\"")
+        assert out.contains("\"delete_allowed\":false")
+    }
+}
+
+test "autophagy_loo observe-more horizon guard" {
+    provide { std.sys.Random.Fixed } {
+        let lines: [str] = [
+            "{\"organ_id\":\"young_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/young_widget.py\",\"invoked\":2,\"effective\":0,\"tokens\":5000,\"wave_count\":2,\"loo_loss_delta\":0.0}"
+        ]
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                ""
+            },
+        }
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"observe_more_count\":1")
+        assert out.contains("\"deletion_count\":0")
+        assert out.contains("\"action\":\"OBSERVE_MORE\"")
+        assert out.contains("\"delete_allowed\":false")
+    }
+}
+
+test "autophagy_loo fail-closed invalid parameters and malformed lines" {
+    provide { std.sys.Random.Fixed } {
+        let empty: [str] = []
+        let nan_val: f64 = 0.0 / 0.0
+        let inf_val: f64 = 1.0 / 0.0
+        let neg_inf_val: f64 = -1.0 / 0.0
+
+        let r_neg = ap_loo_score_ledger_jsonl(empty, -0.1, 3u64)?
+        assert r_neg.contains("\"ok\":false")
+        assert r_neg.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
+
+        let r_nan = ap_loo_score_ledger_jsonl(empty, nan_val, 3u64)?
+        assert r_nan.contains("\"ok\":false")
+
+        let r_inf = ap_loo_score_ledger_jsonl(empty, inf_val, 3u64)?
+        assert r_inf.contains("\"ok\":false")
+
+        let r_ninf = ap_loo_score_ledger_jsonl(empty, neg_inf_val, 3u64)?
+        assert r_ninf.contains("\"ok\":false")
+
+        let mixed: [str] = [
+            "not-json",
+            "{\"organ_id\":\"trunc\"",
+            "{\"organ_id\":\"bad_nan\",\"path\":\"fractalpus/experimental/b1.py\",\"loo_loss_delta\":\"NaN\",\"effective\":0,\"tokens\":100,\"wave_count\":5}",
+            "{\"organ_id\":\"bad_inf\",\"path\":\"fractalpus/experimental/b2.py\",\"loo_loss_delta\":\"Inf\",\"effective\":0,\"tokens\":100,\"wave_count\":5}",
+            "{\"organ_id\":\"bad_ninf\",\"path\":\"fractalpus/experimental/b3.py\",\"loo_loss_delta\":\"-Inf\",\"effective\":0,\"tokens\":100,\"wave_count\":5}",
+            "{\"organ_id\":\"ok_row\",\"path\":\"fractalpus/experimental/ok_row.py\",\"loo_loss_delta\":0.0,\"effective\":0,\"tokens\":100,\"wave_count\":5}"
+        ]
+        let r_mix = ap_loo_score_ledger_jsonl(mixed, 0.001, 3u64)?
+        assert r_mix.contains("\"ok\":true")
+        assert r_mix.contains("\"total_events\":6")
+        assert r_mix.contains("\"valid_events\":1")
+        assert r_mix.contains("\"malformed_events\":5")
+    }
+}
+
+test "cli autophagy-loo end-to-end health help errors" {
+    provide { std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let r_health = loo_test_run_cli(["health"], "")?
+            assert r_health.code == 0u8
+            assert r_health.stdout.contains("\"autophagy_loo\"")
+
+            let r_help = loo_test_run_cli(["--help"], "")?
+            assert r_help.code == 0u8
+            assert r_help.stdout.contains("autophagy-loo")
+
+            let p: str = "/loo_input.jsonl"
+            let sample: str = "{\"organ_id\":\"cli_shelf\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/cli_shelf.py\",\"invoked\":4,\"effective\":0,\"tokens\":2500,\"wave_count\":5,\"loo_loss_delta\":0.0}\n"
+            std.sys.write_text(p, sample)?
+
+            let r_file = loo_test_run_cli(["autophagy-loo", p, "--lambda-tokens", "0.001", "--min-waves", "3"], "")?
+            assert r_file.code == 0u8
+            assert r_file.stderr.is_empty()
+            assert r_file.stdout.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
+            assert r_file.stdout.contains("\"ok\":true")
+            assert r_file.stdout.contains("\"deletion_count\":1")
+
+            let r_stdin = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"], sample)?
+            assert r_stdin.code == 0u8
+            assert r_stdin.stderr.is_empty()
+            assert r_stdin.stdout.contains("\"ok\":true")
+            assert r_stdin.stdout.contains("\"deletion_count\":1")
+
+            let r_bad_neg = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "-1"], "")?
+            assert r_bad_neg.code == 2u8
+            assert r_bad_neg.stdout.is_empty()
+
+            let r_bad_nan = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "NaN"], "")?
+            assert r_bad_nan.code == 2u8
+            assert r_bad_nan.stdout.is_empty()
+
+            let r_miss = loo_test_run_cli(["autophagy-loo", "/no_such_loo.jsonl"], "")?
+            assert r_miss.code == 1u8
+            assert !r_miss.stderr.is_empty()
+        }
+    }
+}

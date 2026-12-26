@@ -1227,35 +1227,49 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
             _v39x_state(),
             f"3-Layer Anti-Brick Shield (`python -I -S -B` hook isolation canary, atomic A/B plugin staging + watchdog), `{blood_crate_count}`-crate `fractalpus-native/` Blood core (`v0.0.23`), Living MCP Server (`roots/list`), Day-0 Awakening, C5 Arrival Tablets, thread-safe discovery, and global `sys.modules` wipe ban.",
         ),
+    ]
+    known_versions = {(3, 4, 0), (3, 5, 0), (3, 6, 0), (3, 7, 0), (3, 8, 2), (3, 9, 0), (4, 0, 0), (5, 0, 0)}
+    needs_current_row = (
+        ver_tuple not in known_versions
+        and not ((3, 9, 5) <= ver_tuple <= (3, 9, 8))
+        and ver_tuple > (3, 4, 0)
+    )
+    current_row = (
+        f"**`v{ver}`**",
+        "Current Release Baseline",
+        "**Shipped (Current)**",
+        f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills, `{blood_crate_count}` native Blood crates).",
+    )
+    if needs_current_row and ver_tuple < (4, 0, 0):
+        rows.append(current_row)
+    rows.append(
         (
             "**`v4.0.0`**",
             '"FOOM" (Full Octopus Online Moment)',
             _v400_state(),
             f"Unified `{blood_crate_count}`-crate 3-OS `fractalpus-native` static binary with SHA-256 verification and fail-closed Python fallback, Living MCP workspace targeting, Axis-C Clean Consumer Crucible, silent `CREATE_NO_WINDOW` Windows subprocesses, and Real-RSI closed-loop evaluator cure.",
-        ),
+        )
+    )
+    if needs_current_row and (4, 0, 0) < ver_tuple < (5, 0, 0):
+        rows.append(current_row)
+    rows.append(
         (
             "**`v5.0.0`**",
             '"Pure Blood"',
             _v500_state(),
             "100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.",
-        ),
+        )
+    )
+    if needs_current_row and ver_tuple > (5, 0, 0):
+        rows.append(current_row)
+    rows.append(
         (
             "**`v4.x / Future`**",
             "Downstream-Validated Unlocks & Consent-Gated Federation",
             "Planned",
             "Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation.",
-        ),
-    ]
-    known_versions = {(3, 4, 0), (3, 5, 0), (3, 6, 0), (3, 7, 0), (3, 8, 2), (3, 9, 0), (4, 0, 0), (5, 0, 0)}
-    if ver_tuple not in known_versions and not ((3, 9, 5) <= ver_tuple <= (3, 9, 8)) and ver_tuple > (4, 0, 0):
-        rows.append(
-            (
-                f"**`v{ver}`**",
-                "Current Release Baseline",
-                "**Shipped (Current)**",
-                f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills, `{blood_crate_count}` native Blood crates).",
-            )
         )
+    )
 
     lines = [
         "## Milestone Progress",
@@ -1296,7 +1310,8 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         "",
         "## Active Strategic Epics & Offline Provenance",
         "",
-        f"- **Dual-Mode Native Blood Core (`fractalpus-native/`, `{blood_crate_count}` Crates) -> `v5.0.0` Pure Blood:** Pinned Blood `v0.0.23` crates with typed `needs`/`fails` effects, SHA-256 3-OS release binaries, and fail-closed Python fallback (`scripts/dual_mode_dispatch.py`), advancing toward 100% zero-Python single-static-binary execution.",
+        f"- **`v4.0.0` — \"FOOM\" ({_v400_state().replace('**', '')}):** Unified `{blood_crate_count}`-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified via `scripts/dual_mode_dispatch.py`, Pareto verdict gating via `fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py`, fail-closed Python fallback), Living MCP Server (`roots/list`), Axis-C Clean Consumer Crucible, silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield, Sharded CoS Pool, and Real-RSI evaluator cure.",
+        f"- **`v5.0.0` — \"Pure Blood\" ({_v500_state().replace('**', '')}):** 100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.",
         f"- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `topology.sniper_max_files: {sniper_max_files}`.",
         "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, auto-transmission default-ON with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
         "- **Hard Privacy Rail (Project Ghost Hands / `v3.4.0+`):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.",
@@ -1433,14 +1448,14 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         )
     if ver_tuple >= (3, 9, 5):
         lines.append(
-            "| **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/daemon_supervisor.py`) (`UNIT_VERIFIED` / `LIVE_VERIFIED` canary). | *\"Run hook isolation diagnostics and verify plugin staging safety.\"* | `fractalpus doctor --json` |"
+            "| **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/autopilot/daemon_supervisor.py`) (`UNIT_VERIFIED` / `LIVE_VERIFIED` canary). | *\"Run hook isolation diagnostics and verify plugin staging safety.\"* | `python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json` |"
         )
     if ver_tuple >= (3, 9, 3):
         lines.append(
-            "| **Living MCP Server, C5 Arrival Tablets & Day-0 Awakening (`v3.9.3+`)** | Zero-dep local MCP stdio server (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry (`LIVE_VERIFIED`). | *\"Start the Living MCP server, profile this repo, or inspect arrival tablets.\"* | `fractalpus mcp` / `fractalpus init --auto` |"
+            "| **Living MCP Server, C5 Arrival Tablets & Day-0 Awakening (`v3.9.3+`)** | Zero-dep local MCP stdio server (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry (`LIVE_VERIFIED`). | *\"Start the Living MCP server, profile this repo, or inspect arrival tablets.\"* | `fractalpus mcp serve` / `fractalpus init --auto` |"
         )
         lines.append(
-            "| **Sharded CoS Pool & Dual-Engine Cross-Harness Verification** | Sharded multi-LLM Chief-of-Staff pool (`fractalpus ship-sharded`) with atomic PR leases plus strictly opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`; disabled by default) and Honesty-Ladder receipts (`LIVE_VERIFIED` opt-in). | *\"Inspect sharded CoS pool leases or run opt-in cross-harness verification.\"* | `fractalpus ship-sharded status` / `fractalpus peer-review` |"
+            "| **Sharded CoS Pool & Dual-Engine Cross-Harness Verification** | Sharded multi-LLM Chief-of-Staff pool (`fractalpus ship-sharded`) with atomic PR leases plus strictly opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`; disabled by default) and Honesty-Ladder receipts (`LIVE_VERIFIED` opt-in). | *\"Inspect sharded CoS pool leases or run opt-in cross-harness verification.\"* | `fractalpus ship-sharded status` / `fractalpus peer-review run --scope pr` |"
         )
     if ver_tuple >= (3, 6, 0):
         lines.append(
@@ -1599,7 +1614,7 @@ def _render_readme_highlights(facts: dict[str, Any]) -> str:
         "| Pillar | Verified Runtime Capability |",
         "| :--- | :--- |",
         f"| **Unified `{blood_crate_count}`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback, on track to single-static-binary `v5.0.0` Pure Blood. |",
-        "| **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/daemon_supervisor.py`). |",
+        "| **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/autopilot/daemon_supervisor.py`). |",
         "| **Living MCP Server & Day-0 Awakening (`v3.9.3–v3.9.8`)** | Zero-dep local MCP (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry. |",
         "| **Dual-Engine Cross-Harness Verification & Compounding RSI** | Opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`), Rev-43 Push-First Comms v2 (`@role`/`#topic`, zero `bus watch` polling), Sharded Multi-LLM CoS Pool (`fractalpus ship-sharded`), and Honesty-Ladder receipts (including our Blind 3-Mind Self-Audit & active Rev-57/58 Real-RSI evaluator cure). |",
     ]
@@ -1963,11 +1978,6 @@ _LLMS_DYNAMIC_SYNC_SPECS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "## {skill_count} Bundled Skills (`skills/*/SKILL.md`)",
     ),
     (
-        "llms.pcp_matrix_heading",
-        re.compile(r"(?m)^## \d+x\d+ DRY PCP Matrix \(`scripts/pcp_engine\.py`\)$"),
-        "## {level_count}x{role_count} DRY PCP Matrix (`scripts/pcp_engine.py`)",
-    ),
-    (
         "llms.live_scripts_count",
         re.compile(r"- \*\*Live Scripts \(`\d+` `scripts/\*\.py` modules\):\*\*"),
         "- **Live Scripts (`{script_count}` `scripts/*.py` modules):**",
@@ -1989,16 +1999,27 @@ def _check_anti_theater_invariants(
     rel_path: str,
     norm: str,
     facts: dict[str, Any],
+    *,
+    covered_lines: set[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Fail-closed anti-theater checks for stale wheel URLs and live PCP matrix drift."""
+    """Fail-closed anti-theater checks for stale wheel URLs and live PCP matrix drift.
+
+    Skips lines already covered by autogen blocks or ``version_replacements`` so
+    monotonic additive PCP growth stays advisory in default feature-PR parity
+    while still failing closed in ``sync_living_docs.py --check`` and ``--strict``.
+    """
     mismatches: list[dict[str, Any]] = []
     version = str(facts["version"])
     expected_levels = int(facts["level_count"])
     expected_roles = int(facts["role_count"])
+    skip_lines = covered_lines or set()
 
     in_fence = False
+    in_autogen = False
     for line_no, raw_line in enumerate(norm.splitlines(), start=1):
         stripped = raw_line.lstrip()
+        if re.match(r"^<!--\s*FRACTALPUS:AUTOGEN(?::[A-Z0-9_]+)?:START\b", stripped):
+            in_autogen = True
         if stripped.startswith(("```", "~~~")):
             in_fence = not in_fence
             continue
@@ -2019,7 +2040,11 @@ def _check_anti_theater_invariants(
                     )
                 )
 
-        if in_fence:
+        if re.match(r"^<!--\s*FRACTALPUS:AUTOGEN(?::[A-Z0-9_]+)?:END\b", stripped):
+            in_autogen = False
+            continue
+
+        if in_fence or in_autogen or line_no in skip_lines:
             continue
 
         # 2. Dynamic PCP matrix drift (compare claimed LxR against live pcp/levels x pcp/roles).
@@ -2036,13 +2061,25 @@ def _check_anti_theater_invariants(
                 claimed_l = int(pcp_m.group("levels"))
                 claimed_r = int(pcp_m.group("roles"))
                 if (claimed_l, claimed_r) != (expected_levels, expected_roles):
+                    matched_text = pcp_m.group(0)
+                    rel_l_s = pcp_m.start("levels") - pcp_m.start()
+                    rel_l_e = pcp_m.end("levels") - pcp_m.start()
+                    rel_r_s = pcp_m.start("roles") - pcp_m.start()
+                    rel_r_e = pcp_m.end("roles") - pcp_m.start()
+                    expected_text = (
+                        matched_text[:rel_l_s]
+                        + str(expected_levels)
+                        + matched_text[rel_l_e:rel_r_s]
+                        + str(expected_roles)
+                        + matched_text[rel_r_e:]
+                    )
                     mismatches.append(
                         _make_mismatch(
                             rel_path,
-                            "anti_theater.pcp_matrix_drift",
+                            "version_replacement.pcp_matrix_drift",
                             line_no,
-                            pcp_m.group(0)[:160],
-                            f"{expected_levels} × {expected_roles} PCP matrix",
+                            matched_text[:160],
+                            expected_text[:160],
                             (
                                 f"Stale PCP matrix claim ({claimed_l}x{claimed_r}) in {rel_path}; "
                                 f"live pcp/levels x pcp/roles is {expected_levels}x{expected_roles}."
@@ -2069,6 +2106,7 @@ def _apply_doc_rewrites(
         "fractalpus_py_modules_count": facts.get("fractalpus_py_modules_count", 0),
         "blood_crate_count": facts.get("blood_crate_count", 0),
         "level_count": facts["level_count"],
+        "pcp_pair_count": int(facts["level_count"]) * int(facts["role_count"]),
         "gear_default": facts.get("gear_default", "cruise"),
         "pcp_rotation_compactions": facts.get("pcp_rotation_compactions", 1),
     }
@@ -2160,6 +2198,7 @@ def _check_doc_content(
         "fractalpus_py_modules_count": facts.get("fractalpus_py_modules_count", 0),
         "blood_crate_count": facts.get("blood_crate_count", 0),
         "level_count": facts["level_count"],
+        "pcp_pair_count": int(facts["level_count"]) * int(facts["role_count"]),
         "gear_default": facts.get("gear_default", "cruise"),
         "pcp_rotation_compactions": facts.get("pcp_rotation_compactions", 1),
     }
@@ -2232,6 +2271,7 @@ def _check_doc_content(
                     )
 
     # 2. version_replacements
+    replacement_covered_lines: set[int] = set()
     replacements = doc_spec.get("version_replacements")
     if isinstance(replacements, list):
         for rep_spec in replacements:
@@ -2261,6 +2301,7 @@ def _check_doc_content(
                 continue
             for m in found_any:
                 line = _line_number_at(norm, m.start())
+                replacement_covered_lines.add(line)
                 found_txt = m.group(0)
                 if found_txt == expected_rep:
                     matches.append(
@@ -2456,7 +2497,14 @@ def _check_doc_content(
             )
 
     # 6. Dynamic anti-theater checks (stale release wheel URLs & PCP matrix drift)
-    mismatches.extend(_check_anti_theater_invariants(rel_path, norm, facts))
+    mismatches.extend(
+        _check_anti_theater_invariants(
+            rel_path,
+            norm,
+            facts,
+            covered_lines=replacement_covered_lines,
+        )
+    )
 
     return matches, mismatches
 

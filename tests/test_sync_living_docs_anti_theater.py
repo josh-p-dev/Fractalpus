@@ -300,58 +300,26 @@ def test_anti_theater_rejects_stale_v390_headings_anchors_and_wheel_urls(tmp_pat
     assert any(m["label"] == "stale_heading.stale_v390_wins_blurb" for m in hub_drift["mismatches"])
 
 
-def test_anti_theater_rejects_obsolete_v400_federation_and_dynamic_pcp_drift(tmp_path: Path) -> None:
-    sync_mod = _load_script("sync_living_docs")
-    repo = _build_fixture_repo(tmp_path, version="3.9.8")
-    assert sync_mod.sync_living_docs(repo, write=True)["exit_code"] == 0
-
-    # 1. Obsolete "v4.0.0 | Autonomous Multi-Repo Federation" row fails closed.
-    roadmap_path = repo / "docs" / "ROADMAP.md"
-    orig_roadmap = roadmap_path.read_text(encoding="utf-8")
-    roadmap_path.write_text(
-        orig_roadmap + "\n| `v4.0.0` | Autonomous Multi-Repo Federation | Planned |\n",
-        encoding="utf-8",
-    )
-    fed_drift = sync_mod.check_living_docs(repo)
-    assert fed_drift["exit_code"] == 1
-    assert any(
-        m["label"] == "truth_invariant.no_obsolete_v4_federation_placeholder"
-        for m in fed_drift["mismatches"]
-    )
-    roadmap_path.write_text(orig_roadmap, encoding="utf-8")
-
-    # 2. Dynamic PCP matrix drift fails closed (when live is 2x3, stale 5x9 or 2x2 fails,
-    #    while historical "v2.8.0's 5x8" in llms.txt stays allowed).
-    readme_path = repo / "README.md"
-    orig_readme = readme_path.read_text(encoding="utf-8")
-    readme_path.write_text(
-        orig_readme.replace("Compiled `2 × 3` Post-Compaction Prompts", "Compiled `5 × 9` Post-Compaction Prompts"),
-        encoding="utf-8",
-    )
-    pcp_drift = sync_mod.check_living_docs(repo)
-    assert pcp_drift["exit_code"] == 1
-    assert any(
-        m["file"] == "README.md" and m["label"] == "anti_theater.pcp_matrix_drift"
-        for m in pcp_drift["mismatches"]
-    )
-    readme_path.write_text(orig_readme, encoding="utf-8")
-
-    # Adding a 4th role dynamically turns live PCP into 2x4 -> old 2x3 prose fails closed!
-    _write(repo / "pcp" / "roles" / "skeptic.md", "# skeptic\n")
-    dynamic_drift = sync_mod.check_living_docs(repo)
-    assert dynamic_drift["exit_code"] == 1
-    assert any(m["label"] == "anti_theater.pcp_matrix_drift" for m in dynamic_drift["mismatches"])
+def _parse_roadmap_rows(markdown_text: str) -> dict[str, tuple[str, str]]:
+    """Parse milestone table rows into ``{release_token: (codename, state)}``."""
+    rows: dict[str, tuple[str, str]] = {}
+    for line in markdown_text.splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 3 or cells[0].startswith(":---") or cells[0] == "Release":
+            continue
+        release = cells[0].strip("*` ")
+        codename = cells[1].strip("* ")
+        state = cells[2].strip("* ")
+        rows[release] = (codename, state)
+    return rows
 
 
-def test_one_shot_v400_release_bump_simulation_on_isolated_repo_copy(tmp_path: Path) -> None:
-    """Prove @cos-1's `sync_living_docs.py --write --expected-version 4.0.0` succeeds cleanly in 1 shot."""
-    sync_mod = _load_script("sync_living_docs")
-    parity_mod = _load_script("check_release_parity")
-
-    iso = tmp_path / "iso_v400"
+def _copy_isolated_live_repo(tmp_path: Path, name: str) -> Path:
+    """Create a self-contained copy of tracked living-docs inputs in ``tmp_path``."""
+    iso = tmp_path / name
     iso.mkdir()
-
-    # Copy all tracked manifests, living docs, config, scripts, skills, pcp, organ_probes, and native package.blood files.
     copy_files = [
         Path("pyproject.toml"),
         Path("plugin.json"),
@@ -385,12 +353,114 @@ def test_one_shot_v400_release_bump_simulation_on_isolated_repo_copy(tmp_path: P
                 dirs_exist_ok=True,
             )
 
-    # Copy fractalpus-native package.blood manifests so crate discovery matches the live repo.
     for pkg in (REPO_ROOT / "fractalpus-native").rglob("package.blood"):
         rel = pkg.relative_to(REPO_ROOT)
         dst = iso / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(pkg, dst)
+    return iso
+
+
+def test_anti_theater_rejects_obsolete_v400_federation_and_dynamic_pcp_drift(tmp_path: Path) -> None:
+    sync_mod = _load_script("sync_living_docs")
+    repo = _build_fixture_repo(tmp_path, version="3.9.8")
+    assert sync_mod.sync_living_docs(repo, write=True)["exit_code"] == 0
+
+    # 1. Obsolete "v4.0.0 | Autonomous Multi-Repo Federation" row fails closed.
+    roadmap_path = repo / "docs" / "ROADMAP.md"
+    orig_roadmap = roadmap_path.read_text(encoding="utf-8")
+    roadmap_path.write_text(
+        orig_roadmap + "\n| `v4.0.0` | Autonomous Multi-Repo Federation | Planned |\n",
+        encoding="utf-8",
+    )
+    fed_drift = sync_mod.check_living_docs(repo)
+    assert fed_drift["exit_code"] == 1
+    assert any(
+        m["label"] == "truth_invariant.no_obsolete_v4_federation_placeholder"
+        for m in fed_drift["mismatches"]
+    )
+    roadmap_path.write_text(orig_roadmap, encoding="utf-8")
+
+    # 2. Dynamic PCP matrix drift fails closed (when live is 2x3, stale 5x9 fails,
+    #    while historical "v2.8.0's 5x8" in llms.txt stays allowed).
+    readme_path = repo / "README.md"
+    orig_readme = readme_path.read_text(encoding="utf-8")
+    readme_path.write_text(
+        orig_readme.replace("Compiled `2 × 3` Post-Compaction Prompts", "Compiled `5 × 9` Post-Compaction Prompts"),
+        encoding="utf-8",
+    )
+    pcp_drift = sync_mod.check_living_docs(repo)
+    assert pcp_drift["exit_code"] == 1
+    assert any(
+        m["file"] == "README.md" and "pcp_matrix" in m["label"]
+        for m in pcp_drift["mismatches"]
+    )
+    readme_path.write_text(orig_readme, encoding="utf-8")
+
+    # Adding a 4th role dynamically turns live PCP into 2x4 -> sync_living_docs --check fails closed.
+    _write(repo / "pcp" / "roles" / "skeptic.md", "# skeptic\n")
+    dynamic_drift = sync_mod.check_living_docs(repo)
+    assert dynamic_drift["exit_code"] == 1
+    assert any("pcp" in m["label"] for m in dynamic_drift["mismatches"])
+
+
+def test_additive_pcp_role_stays_advisory_in_default_parity_and_heals_strict_after_write(
+    tmp_path: Path,
+) -> None:
+    """Adding a new PCP role must not break feature-PR parity, must fail strict parity, and heal on --write."""
+    sync_mod = _load_script("sync_living_docs")
+    parity_mod = _load_script("check_release_parity")
+    iso = _copy_isolated_live_repo(tmp_path, "iso_additive_role")
+
+    # Start clean on the isolated repo copy.
+    assert sync_mod.sync_living_docs(iso, write=True)["exit_code"] == 0
+    assert parity_mod.check_release_parity(iso, strict=True)["exit_code"] == 0
+
+    # Add a brand-new PCP role (N -> N+1).
+    _write(iso / "pcp" / "roles" / "synthetic_specialist.md", "# Synthetic Specialist\n")
+
+    # 1. Default feature-PR parity mode MUST stay exit 0 (advisory only, zero blocking mismatches).
+    relaxed = parity_mod.check_release_parity(iso, strict=False)
+    assert relaxed["exit_code"] == 0, relaxed["mismatches"]
+    assert relaxed["mismatches"] == []
+    assert relaxed["advisories"], "Expected additive PCP role drift to emit ADVISORY_SYNC_PENDING"
+
+    # 2. Strict release parity mode MUST fail closed before --write.
+    strict_before = parity_mod.check_release_parity(iso, strict=True)
+    assert strict_before["exit_code"] == 1
+    assert strict_before["mismatches"]
+
+    # 3. Single `sync_living_docs --write` MUST synchronize every PCP claim cleanly.
+    healed = sync_mod.sync_living_docs(iso, write=True)
+    assert healed["exit_code"] == 0, healed["mismatches"]
+
+    strict_after = parity_mod.check_release_parity(iso, strict=True)
+    assert strict_after["exit_code"] == 0, strict_after["mismatches"]
+    assert strict_after["advisories"] == []
+
+
+def test_roadmap_milestone_transitions_always_have_exactly_one_current_release(
+    tmp_path: Path,
+) -> None:
+    """Every patch/minor/major transition (including 3.9.9 and 5.0.0) emits exactly one current row."""
+    sync_mod = _load_script("sync_living_docs")
+    repo = _build_fixture_repo(tmp_path, version="3.9.8")
+
+    for target_ver in ("3.6.0", "3.9.8", "3.9.9", "4.0.0", "4.0.1", "5.0.0"):
+        facts = sync_mod.collect_canonical_facts(repo, expected_version=target_ver)
+        roadmap_md = str(facts["roadmap_block"])
+        rows = _parse_roadmap_rows(roadmap_md)
+        current_rows = [rel for rel, (_codename, state) in rows.items() if "Current" in state]
+        assert len(current_rows) == 1, f"Expected 1 current row for v{target_ver}, got {current_rows}"
+        if target_ver == "5.0.0":
+            assert "In Flight" not in roadmap_md
+
+
+def test_one_shot_v400_release_bump_simulation_on_isolated_repo_copy(tmp_path: Path) -> None:
+    """Prove @cos-1's `sync_living_docs.py --write --expected-version 4.0.0` succeeds cleanly in 1 shot."""
+    sync_mod = _load_script("sync_living_docs")
+    parity_mod = _load_script("check_release_parity")
+    iso = _copy_isolated_live_repo(tmp_path, "iso_v400")
 
     # Simulate @cos-1 bumping pyproject.toml, plugin.json, and CHANGELOG.md to 4.0.0,
     # then running `sync_living_docs.py --write --expected-version 4.0.0`.
@@ -428,14 +498,19 @@ def test_one_shot_v400_release_bump_simulation_on_isolated_repo_copy(tmp_path: P
     assert len(readme.splitlines()) <= MAX_FLAGSHIP_README_LINES
 
     roadmap = (iso / "docs" / "ROADMAP.md").read_text(encoding="utf-8")
-    assert '| **`v4.0.0`** | **"FOOM" (Full Octopus Online Moment)** | **Shipped (Current)** |' in roadmap
-    assert '| **`v5.0.0`** | **"Pure Blood"** | In Flight |' in roadmap
+    roadmap_rows = _parse_roadmap_rows(roadmap)
+    assert "Current" in roadmap_rows["v4.0.0"][1]
+    assert roadmap_rows["v5.0.0"][1] == "In Flight"
     assert "Autonomous Multi-Repo Federation" not in roadmap
 
     caps = (iso / "docs" / "CAPABILITIES-AND-ROADMAP.md").read_text(encoding="utf-8")
     assert "releases/download/v4.0.0/fractalpus-4.0.0-py3-none-any.whl" in caps
     assert "releases/download/v3.9.0/" not in caps
     assert "Autonomous Multi-Repo Federation" not in caps
+    assert "`fractalpus mcp serve`" in caps
+    assert "`fractalpus peer-review run --scope pr`" in caps
+    assert "fractalpus/autopilot/daemon_supervisor.py" in caps
+    assert "fractalpus/daemon_supervisor.py" not in caps
 
     parity_res = parity_mod.check_release_parity(iso, expected_version="4.0.0", strict=True)
     assert parity_res["exit_code"] == 0, parity_res["mismatches"]

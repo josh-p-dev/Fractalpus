@@ -46,7 +46,8 @@ flowchart LR
 
 ## Active Strategic Epics & Offline Provenance
 
-- **Dual-Mode Native Blood Core (`fractalpus-native/`, `14` Crates) -> `v5.0.0` Pure Blood:** Pinned Blood `v0.0.23` crates with typed `needs`/`fails` effects, SHA-256 3-OS release binaries, and fail-closed Python fallback (`scripts/dual_mode_dispatch.py`), advancing toward 100% zero-Python single-static-binary execution.
+- **`v4.0.0` — "FOOM" (Active Release):** Unified `14`-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified via `scripts/dual_mode_dispatch.py`, Pareto verdict gating via `fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py`, fail-closed Python fallback), Living MCP Server (`roots/list`), Axis-C Clean Consumer Crucible, silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield, Sharded CoS Pool, and Real-RSI evaluator cure.
+- **`v5.0.0` — "Pure Blood" (In Flight):** 100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.
 - **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `topology.sniper_max_files: 20`.
 - **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, auto-transmission default-ON with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.
 - **Hard Privacy Rail (Project Ghost Hands / `v3.4.0+`):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.
@@ -55,10 +56,8 @@ flowchart LR
 
 ---
 
-## Active Release Scope, Downstream-Validated Unlocks & Authoritative Config Notes
+## Downstream-Validated Unlocks & Authoritative Config Notes
 
-- **`v4.0.0` — "FOOM" (Active Release):** Unified multi-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified, fail-closed Python fallback; crate count synced above), Living MCP Server workspace auto-resolution (`roots/list`), Axis-C Clean Consumer Crucible, silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield (`python -I -S -B` hook isolation canary + atomic A/B plugin rollback + watchdog), Sharded Multi-LLM CoS Pool, and Real-RSI closed-loop evaluator cure.
-- **`v5.0.0` — "Pure Blood" (In Flight):** 100% Zero-Python single static binary, direct `<5ms` native Blood hooks, `<90s` Pure Blood 3-OS CI, Python runtime cremation, plus 24-cluster `#368` Holdout Crucible & `docs/FOOM_RECEIPT.md`.
 - **`v4.x / Future` — Downstream-Validated Unlocks & Consent-Gated Federation:**
   - **Hardware/Build Resource Leases** (`gpu-render` / compiler locks) for contended host accelerators and build toolchains.
   - **Non-Intrusive Child Milestones** for clean wave tracking without noisy board churn.

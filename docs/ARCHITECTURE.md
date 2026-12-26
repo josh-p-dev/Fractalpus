@@ -119,11 +119,13 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 
 ### 3.6 Dual-Mode Native Blood Core (`fractalpus-native/`) & 3-Layer Anti-Brick Shield
 
-- **Unified Native Blood Core (`fractalpus-native/`):** Compiles pinned Blood `v0.0.23` crates with typed `needs`/`fails` effects (`architect`, `autopilot`, `board_ship` [`browser_mcp`, `disjoint`, `lease`], `bus_comms`, `cli`, `hooks`, `kernel`, `mcp`, `memory`, `octopus_brain`, `oracle_rsi`, `quality_gates`, `smartscripts`, `wire_mesh`; count dynamically tracked in Synced Snapshot above). Prebuilt 3-OS binaries (`windows-x86_64`, `macos-arm64`, `linux-x86_64`) are SHA-256 verified via `fractalpus/native_cutover/manifest.py`, gated by `NativeParetoOracle` (`fractalpus/native_cutover/oracle_gate.py`), and routed through fail-closed dual-mode dispatch (`scripts/dual_mode_dispatch.py`) with pure-Python fallback until `v5.0.0` Pure Blood cutover.
+- **Unified Native Blood Core (`fractalpus-native/`):** Compiles pinned Blood `v0.0.23` crates with typed `needs`/`fails` effects (`architect`, `autopilot`, `board_ship` [`browser_mcp`, `disjoint`, `lease`], `bus_comms`, `cli`, `hooks`, `kernel`, `mcp`, `memory`, `octopus_brain`, `oracle_rsi`, `quality_gates`, `smartscripts`, `wire_mesh`; count dynamically tracked in Synced Snapshot above). Prebuilt 3-OS binaries (`windows-x86_64`, `macos-arm64`, `linux-x86_64`) use two distinct verification paths until `v5.0.0` Pure Blood cutover:
+  - **Runtime binary dispatch (`scripts/dual_mode_dispatch.py`):** Verifies binary SHA-256 digests against `fractalpus/native_cutover/manifest.py` before launching native Blood binaries, falling back fail-closed to pure Python on mismatch or unavailability.
+  - **Cutover promotion & Pareto verdict gating (`fractalpus/native_cutover/dispatcher.py` + `fractalpus/native_cutover/oracle_gate.py`):** Enforces `NativeParetoOracle` verdict receipts before activating or promoting native cutover lanes.
 - **3-Layer Anti-Brick Shield (`v3.9.5+`):**
   1. **Layer 1 — Pure-Stdlib Bucket-A Hook Law:** Every lifecycle hook remains strictly pure-stdlib with zero third-party import failures and fail-closed security guards (`hooks/guards/`).
-  2. **Layer 2 — `python -I -S -B` Hook Isolation Canary:** `fractalpus/hook_isolation_canary.py` (`run_hook_isolation_canary`) and `scripts/axis_c_consumer_crucible.py` probe staged hooks in isolated `python -I -S -B` subprocesses before promotion.
-  3. **Layer 3 — Atomic A/B Plugin Staging & Out-of-Band Watchdog:** Plugin syncs stage atomically with backup preservation and auto-rollback via `fractalpus/daemon_supervisor.py` if an isolated canary check fails.
+  2. **Layer 2 — `python -I -S -B` Hook Isolation Canary:** `fractalpus/hook_isolation_canary.py` (`python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json`) and `scripts/axis_c_consumer_crucible.py` probe staged hooks in isolated `python -I -S -B` subprocesses before promotion.
+  3. **Layer 3 — Atomic A/B Plugin Staging & Out-of-Band Watchdog:** Plugin syncs stage atomically with backup preservation and auto-rollback via `fractalpus/autopilot/daemon_supervisor.py` if an isolated canary check fails.
 
 ---
 

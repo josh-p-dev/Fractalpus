@@ -85,6 +85,12 @@
           "pattern": "(?m)^In `v\\d+\\.\\d+\\.\\d+`, Fractalpus provides",
           "replacement": "In `v{version}`, Fractalpus provides",
           "required": false
+        },
+        {
+          "id": "canonical_org_matrix",
+          "pattern": "- \\*\\*Canonical Org Matrix:\\*\\* `\\d+` levels × `\\d+` core roles and `\\d+` bundled skills",
+          "replacement": "- **Canonical Org Matrix:** `{level_count}` levels × `{role_count}` core roles and `{skill_count}` bundled skills",
+          "required": false
         }
       ],
       "autogen_blocks": [
@@ -196,6 +202,30 @@
           "required": false
         },
         {
+          "id": "pcp_engine_heading",
+          "pattern": "(?m)^### DRY \\d+×\\d+ \\(\\d+-Pair\\) Native PCP Engine$",
+          "replacement": "### DRY {level_count}×{role_count} ({pcp_pair_count}-Pair) Native PCP Engine",
+          "required": false
+        },
+        {
+          "id": "pcp_engine_intro",
+          "pattern": "compiles \\*\\*\\d+ PCP levels\\*\\* \\(`pcp/levels/\\*\\.md`\\) × \\*\\*\\d+ PCP roles\\*\\*",
+          "replacement": "compiles **{level_count} PCP levels** (`pcp/levels/*.md`) × **{role_count} PCP roles**",
+          "required": false
+        },
+        {
+          "id": "pcp_roles_bullet_count",
+          "pattern": "(?m)^- \\*\\*\\d+ PCP Roles:\\*\\*",
+          "replacement": "- **{role_count} PCP Roles:**",
+          "required": false
+        },
+        {
+          "id": "bundled_skills_subheading",
+          "pattern": "(?m)^### \\d+ Bundled Skills \\(`skills/\\*/SKILL\\.md`\\)$",
+          "replacement": "### {skill_count} Bundled Skills (`skills/*/SKILL.md`)",
+          "required": false
+        },
+        {
           "id": "control_plane_heading",
           "pattern": "(?m)^### Control Plane & Runtime Config Sections \\(Live in `v\\d+\\.\\d+\\.\\d+`\\)$",
           "replacement": "### Control Plane & Runtime Config Sections (Live in `v{version}`)",
@@ -272,6 +302,30 @@
           "pattern": "(?m)^## Live `v\\d+\\.\\d+\\.\\d+` Capabilities",
           "replacement": "## Live `v{version}` Capabilities",
           "required": false
+        },
+        {
+          "id": "pcp_matrix_intro",
+          "pattern": "`\\d+x\\d+` DRY PCP context recovery",
+          "replacement": "`{level_count}x{role_count}` DRY PCP context recovery",
+          "required": false
+        },
+        {
+          "id": "pcp_matrix_heading",
+          "pattern": "(?m)^## \\d+x\\d+ DRY PCP Matrix \\(`scripts/pcp_engine\\.py`\\)$",
+          "replacement": "## {level_count}x{role_count} DRY PCP Matrix (`scripts/pcp_engine.py`)",
+          "required": false
+        },
+        {
+          "id": "pcp_matrix_evolved",
+          "pattern": "PCP matrix to \\d+x\\d+ \\(\\d+-pair\\)",
+          "replacement": "PCP matrix to {level_count}x{role_count} ({pcp_pair_count}-pair)",
+          "required": false
+        },
+        {
+          "id": "pcp_core_roles_bullet",
+          "pattern": "(?m)^- \\*\\*\\d+ Core Roles \\(`pcp/roles/\\*\\.md`\\):\\*\\*",
+          "replacement": "- **{role_count} Core Roles (`pcp/roles/*.md`):**",
+          "required": false
         }
       ],
       "autogen_blocks": [
@@ -316,6 +370,12 @@
           "id": "latest_live_on_main_heading",
           "pattern": "(?m)^### `v\\d+\\.\\d+\\.\\d+` — Latest, Live on `main`$",
           "replacement": "### `v{version}` — Latest, Live on `main`",
+          "required": false
+        },
+        {
+          "id": "pcp_matrix_prose",
+          "pattern": "Compiled `\\d+ × \\d+` Post-Compaction Prompts",
+          "replacement": "Compiled `{level_count} × {role_count}` Post-Compaction Prompts",
           "required": false
         }
       ],

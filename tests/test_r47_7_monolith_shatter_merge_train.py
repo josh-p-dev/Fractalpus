@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import shutil
@@ -202,33 +203,39 @@ def test_ast_surface_drift_and_risk_real_behavior(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Monkeypatch Forwarding Across Cells
+# 3. Real Config Risk Scoring & Facade Forwarding Across Cells
 # ---------------------------------------------------------------------------
 
 
-def test_monkeypatch_high_risk_globs_forwarded_to_assess_risk(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+@contextmanager
+def _override_facade_attr(target: Any, name: str, replacement: Any):
+    """Temporarily replace an attribute on the facade to verify cell forwarding."""
+    original = getattr(target, name)
+    setattr(target, name, replacement)
+    try:
+        yield
+    finally:
+        setattr(target, name, original)
+
+
+def test_configured_high_risk_globs_loaded_by_assess_risk(tmp_path: Path) -> None:
     _, mt = _ensure_merge_train_imported()
-    observed_roots: list[Path] = []
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"merge_train": {"high_risk_globs": ["custom/**/*.py"]}}),
+        encoding="utf-8",
+    )
 
-    def fake_globs(repo_root: Path) -> list[str]:
-        observed_roots.append(repo_root)
-        return ["custom/**/*.py"]
-
-    monkeypatch.setattr(mt, "_resolve_configured_high_risk_globs", fake_globs)
     score, flagged = mt.assess_risk(
         ["custom/mod/core.py", "scripts/org_bus.py", "docs/guide.md"],
         repo_root=tmp_path,
     )
-    assert observed_roots == [tmp_path]
     assert score == 1
     assert flagged == ["custom/mod/core.py"]
 
 
-def test_monkeypatch_run_git_and_evaluate_subset_forwarded_in_run_merge_train(
-    monkeypatch: pytest.MonkeyPatch,
+def test_facade_run_git_and_evaluate_subset_forwarded_in_run_merge_train(
     tmp_path: Path,
 ) -> None:
     _, mt = _ensure_merge_train_imported()
@@ -261,17 +268,18 @@ def test_monkeypatch_run_git_and_evaluate_subset_forwarded_in_run_merge_train(
             )
         return mt.EvalResult(passed=True)
 
-    monkeypatch.setattr(mt, "_run_git", fake_run_git)
-    monkeypatch.setattr(mt, "_evaluate_subset", fake_evaluate_subset)
-
-    receipt = mt.run_merge_train(
-        branches=["feat/good", "feat/bad"],
-        base="main",
-        test_cmd="",
-        repo_root=tmp_path,
-        worktree_root=tmp_path / "wt",
-        crosscheck=False,
-    )
+    with (
+        _override_facade_attr(mt, "_run_git", fake_run_git),
+        _override_facade_attr(mt, "_evaluate_subset", fake_evaluate_subset),
+    ):
+        receipt = mt.run_merge_train(
+            branches=["feat/good", "feat/bad"],
+            base="main",
+            test_cmd="",
+            repo_root=tmp_path,
+            worktree_root=tmp_path / "wt",
+            crosscheck=False,
+        )
 
     assert any(call[:2] == ["rev-parse", "--show-toplevel"] for call in git_calls)
     assert eval_calls[0] == ["feat/good", "feat/bad"]
@@ -280,8 +288,7 @@ def test_monkeypatch_run_git_and_evaluate_subset_forwarded_in_run_merge_train(
     assert receipt["bisect_steps"] >= 1
 
 
-def test_monkeypatch_load_train_autopilot_forwarded_in_cli(
-    monkeypatch: pytest.MonkeyPatch,
+def test_facade_load_train_autopilot_forwarded_in_cli(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _, mt = _ensure_merge_train_imported()
@@ -293,8 +300,8 @@ def test_monkeypatch_load_train_autopilot_forwarded_in_cli(
             seen.append((pr, repo, output_dir))
             return {"pr": pr, "status": "ok"}
 
-    monkeypatch.setattr(mt, "_load_train_autopilot", lambda: FakeAutopilot)
-    rc = mt.main(["diagnose-pr", "--pr", "42", "--repo", "org/repo"])
+    with _override_facade_attr(mt, "_load_train_autopilot", lambda: FakeAutopilot):
+        rc = mt.main(["diagnose-pr", "--pr", "42", "--repo", "org/repo"])
     captured = capsys.readouterr()
 
     assert rc == 0

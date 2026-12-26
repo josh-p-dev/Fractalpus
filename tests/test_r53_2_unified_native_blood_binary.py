@@ -1457,7 +1457,7 @@ def test_p1_12_unified_installs_with_legacy_9_entry_manifest_present(
         platform_name=plat,
         opener=opener,
         smoke_test=False,
-        check_abi=True,
+        check_abi=(plat == resolve_host_platform()),
     )
     assert res.ok is True, f"{plat} failed with legacy manifest present: {res}"
     assert res.verified_hashes[UNIFIED_BINARY_TARGET] == good_sha

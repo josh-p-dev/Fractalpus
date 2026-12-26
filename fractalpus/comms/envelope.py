@@ -45,6 +45,12 @@ _KV_SECRET_RE = re.compile(
 _SECRET_KEY_RE = re.compile(
     r"(?i)(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)"
 )
+_NUMERIC_TOKEN_TELEMETRY_KEY_RE = re.compile(
+    r"(?i)^(?:llm_tokens_used|[a-z0-9_]*_tokens_used|[a-z0-9_]*_token_count|[a-z0-9_]*_tokens)$"
+)
+_NON_TOKEN_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:secret|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)"
+)
 
 
 def _fallback_redact_secret_text(text: str, max_len: int = 240) -> str:
@@ -84,7 +90,15 @@ def redact_payload(obj: Any, *, max_str_len: int = 2000) -> Any:
         for key, value in obj.items():
             key_str = str(key)
             if _SECRET_KEY_RE.search(key_str):
-                redacted[key] = "[REDACTED]"
+                if (
+                    _NUMERIC_TOKEN_TELEMETRY_KEY_RE.fullmatch(key_str)
+                    and not _NON_TOKEN_SECRET_KEY_RE.search(key_str)
+                    and isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                ):
+                    redacted[key] = value
+                else:
+                    redacted[key] = "[REDACTED]"
             else:
                 redacted[key] = redact_payload(value, max_str_len=max_str_len)
         return redacted

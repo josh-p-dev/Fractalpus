@@ -1,0 +1,399 @@
+/// Built-in fleet SmartScript packs for the `smartscripts_packs` Blood package.
+/// Parity source: `.ops/smartscripts/*/v1.manifest.json`
+namespace smartscripts_packs
+
+fn default_fleet_deopt_policy() -> DeoptPolicy {
+    DeoptPolicy {
+        degrade_after: 1u64,
+        max_consecutive_failures: 3u64,
+        rollback_to_previous: true,
+    }
+}
+
+fn fleet_repo_root_precondition() -> Vec<ConditionSpec> {
+    let pre: Vec<ConditionSpec> = Vec.new()
+    pre.push(ConditionSpec {
+        name: "repo_root_non_empty",
+        field_path: "inputs.repo_root",
+        operator: "non_empty",
+        expected: "",
+    })
+    pre
+}
+
+fn fleet_exit_zero_postcondition(name: str) -> Vec<ConditionSpec> {
+    let post: Vec<ConditionSpec> = Vec.new()
+    post.push(ConditionSpec {
+        name: name.clone(),
+        field_path: "outputs.exit_code",
+        operator: "equals",
+        expected: "0",
+    })
+    post
+}
+
+fn param(name: str, param_type: str, required: bool, default_value: str) -> ParamSpec {
+    ParamSpec {
+        name: name.clone(),
+        param_type: param_type.clone(),
+        required: required,
+        default_value: default_value.clone(),
+    }
+}
+
+fn step(
+    step_index: u64,
+    action: str,
+    step_kind: str,
+    modality: str,
+    command_template: str,
+    expected_exit_code: i64,
+    timeout_s: u64,
+    optional: bool,
+) -> StepSpec {
+    StepSpec {
+        step_index: step_index,
+        action: action.clone(),
+        step_kind: step_kind.clone(),
+        modality: modality.clone(),
+        command_template: command_template.clone(),
+        expected_exit_code: expected_exit_code,
+        timeout_s: timeout_s,
+        optional: optional,
+    }
+}
+
+fn build_pre_pr_verify() -> PackManifest {
+    let input_schema: Vec<ParamSpec> = Vec.new()
+    input_schema.push(param("repo_root", "str", true, ""))
+    input_schema.push(param("skip_pytest", "bool", false, "false"))
+    input_schema.push(param("pytest_targets", "list", false, "[]"))
+    input_schema.push(param("base_ref", "str", false, "origin/main"))
+    input_schema.push(param("dry_run", "bool", false, "false"))
+
+    let postconditions: Vec<ConditionSpec> = Vec.new()
+    postconditions.push(ConditionSpec {
+        name: "checks_passed",
+        field_path: "outputs.checks_passed",
+        operator: "equals",
+        expected: "true",
+    })
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(step(
+        0u64,
+        "fleet.pre_pr.run_checks",
+        "python_callable",
+        "cli",
+        "python scripts/ci_local.py --pre-pr-parity && python scripts/check_public_hygiene.py --strict",
+        0i64,
+        60u64,
+        false,
+    ))
+
+    PackManifest {
+        skill_id: "pre-pr-verify",
+        workflow_name: "Fleet Pre-PR Verify",
+        stack: "fleet",
+        version: 1u64,
+        schema_version: "2.0",
+        manifest_schema_version: "2.1",
+        compiler_abi: "smartscripts.v2",
+        provenance: "live_execution",
+        enabled: true,
+        input_schema: input_schema,
+        preconditions: fleet_repo_root_precondition(),
+        postconditions: postconditions,
+        steps: steps,
+        deopt_policy: default_fleet_deopt_policy(),
+    }
+}
+
+fn build_ci_unblock() -> PackManifest {
+    let input_schema: Vec<ParamSpec> = Vec.new()
+    input_schema.push(param("repo_root", "str", true, ""))
+    input_schema.push(param("run_id", "str", false, ""))
+    input_schema.push(param("log_path", "str", false, ""))
+    input_schema.push(param("dry_run", "bool", false, "false"))
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(step(
+        0u64,
+        "fleet.ci.inspect_and_classify",
+        "python_callable",
+        "cli",
+        "gh run view {{run_id}} --log-failed",
+        0i64,
+        60u64,
+        false,
+    ))
+    steps.push(step(
+        1u64,
+        "fleet.ci.unblock_action",
+        "python_callable",
+        "cli",
+        "gh run rerun {{run_id}} --failed",
+        0i64,
+        60u64,
+        false,
+    ))
+
+    PackManifest {
+        skill_id: "ci-unblock",
+        workflow_name: "Fleet CI Unblock",
+        stack: "fleet",
+        version: 1u64,
+        schema_version: "2.0",
+        manifest_schema_version: "2.1",
+        compiler_abi: "smartscripts.v2",
+        provenance: "live_execution",
+        enabled: true,
+        input_schema: input_schema,
+        preconditions: fleet_repo_root_precondition(),
+        postconditions: fleet_exit_zero_postcondition("ci_unblock_exit_zero"),
+        steps: steps,
+        deopt_policy: default_fleet_deopt_policy(),
+    }
+}
+
+fn build_merge_closeout() -> PackManifest {
+    let input_schema: Vec<ParamSpec> = Vec.new()
+    input_schema.push(param("repo_root", "str", true, ""))
+    input_schema.push(param("pr_number", "int", false, "0"))
+    input_schema.push(param("base_branch", "str", false, "main"))
+    input_schema.push(param("worktree_path", "str", false, ""))
+    input_schema.push(param("lane_id", "str", false, ""))
+    input_schema.push(param("sub_issues", "list", false, "[]"))
+    input_schema.push(param("ci_status_file", "str", false, ""))
+    input_schema.push(param("expected_ci_status_sha256", "str", false, ""))
+    input_schema.push(param("expected_head_sha", "str", false, ""))
+    input_schema.push(param("dry_run", "bool", false, "false"))
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(step(
+        0u64,
+        "fleet.merge.validate_ci",
+        "python_callable",
+        "cli",
+        "gh pr checks {{pr_number}} --required",
+        0i64,
+        60u64,
+        false,
+    ))
+    steps.push(step(
+        1u64,
+        "fleet.merge.squash_and_pull",
+        "python_callable",
+        "cli",
+        "gh pr merge {{pr_number}} --squash --delete-branch && git -C {{repo_root}} pull --ff-only origin {{base_branch}}",
+        0i64,
+        60u64,
+        false,
+    ))
+    steps.push(step(
+        2u64,
+        "fleet.merge.cleanup_and_retire",
+        "python_callable",
+        "cli",
+        "fractalpus bus retire --conversation-id {{lane_id}} --archive --no-recursive --no-reap-orphans",
+        0i64,
+        60u64,
+        false,
+    ))
+
+    PackManifest {
+        skill_id: "merge-closeout",
+        workflow_name: "Fleet Merge Closeout",
+        stack: "fleet",
+        version: 1u64,
+        schema_version: "2.0",
+        manifest_schema_version: "2.1",
+        compiler_abi: "smartscripts.v2",
+        provenance: "live_execution",
+        enabled: true,
+        input_schema: input_schema,
+        preconditions: fleet_repo_root_precondition(),
+        postconditions: fleet_exit_zero_postcondition("merge_exit_zero"),
+        steps: steps,
+        deopt_policy: default_fleet_deopt_policy(),
+    }
+}
+
+fn build_retire_and_prune() -> PackManifest {
+    let input_schema: Vec<ParamSpec> = Vec.new()
+    input_schema.push(param("repo_root", "str", true, ""))
+    input_schema.push(param("lane_id", "str", false, ""))
+    input_schema.push(param("done_json_path", "str", false, ""))
+    input_schema.push(param("worktree_path", "str", false, ""))
+    input_schema.push(param("dry_run", "bool", false, "false"))
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(step(
+        0u64,
+        "fleet.retire.verify_done",
+        "python_callable",
+        "cli",
+        "python -c \"import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); json.loads(p.read_text(encoding='utf-8'))\" {{done_json_path}}",
+        0i64,
+        60u64,
+        false,
+    ))
+    steps.push(step(
+        1u64,
+        "fleet.retire.lane_and_prune",
+        "python_callable",
+        "cli",
+        "fractalpus bus retire --conversation-id {{lane_id}} --archive --no-recursive --no-reap-orphans",
+        0i64,
+        60u64,
+        false,
+    ))
+
+    PackManifest {
+        skill_id: "retire-and-prune",
+        workflow_name: "Fleet Retire and Prune",
+        stack: "fleet",
+        version: 1u64,
+        schema_version: "2.0",
+        manifest_schema_version: "2.1",
+        compiler_abi: "smartscripts.v2",
+        provenance: "live_execution",
+        enabled: true,
+        input_schema: input_schema,
+        preconditions: fleet_repo_root_precondition(),
+        postconditions: fleet_exit_zero_postcondition("retire_exit_zero"),
+        steps: steps,
+        deopt_policy: default_fleet_deopt_policy(),
+    }
+}
+
+fn build_seed_epic_tree() -> PackManifest {
+    let input_schema: Vec<ParamSpec> = Vec.new()
+    input_schema.push(param("repo_root", "str", true, ""))
+    input_schema.push(param("epic_title", "str", false, ""))
+    input_schema.push(param("sub_issue_titles", "list", false, "[]"))
+    input_schema.push(param("labels", "list", false, "[]"))
+    input_schema.push(param("audit_json_path", "str", false, ""))
+    input_schema.push(param("dry_run", "bool", false, "false"))
+
+    let postconditions: Vec<ConditionSpec> = Vec.new()
+    postconditions.push(ConditionSpec {
+        name: "board_p0_zero",
+        field_path: "outputs.p0_count",
+        operator: "equals",
+        expected: "0",
+    })
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(step(
+        0u64,
+        "fleet.seed.create_epic_tree",
+        "python_callable",
+        "cli",
+        "gh issue create --title \"{{epic_title}}\" --label \"{{labels}}\"",
+        0i64,
+        60u64,
+        false,
+    ))
+    steps.push(step(
+        1u64,
+        "fleet.seed.audit_board",
+        "python_callable",
+        "cli",
+        "fractalpus board audit --json {{audit_json_path}}",
+        0i64,
+        60u64,
+        false,
+    ))
+
+    PackManifest {
+        skill_id: "seed-epic-tree",
+        workflow_name: "Fleet Seed Epic Tree",
+        stack: "fleet",
+        version: 1u64,
+        schema_version: "2.0",
+        manifest_schema_version: "2.1",
+        compiler_abi: "smartscripts.v2",
+        provenance: "live_execution",
+        enabled: true,
+        input_schema: input_schema,
+        preconditions: fleet_repo_root_precondition(),
+        postconditions: postconditions,
+        steps: steps,
+        deopt_policy: default_fleet_deopt_policy(),
+    }
+}
+
+fn build_shift_rotate() -> PackManifest {
+    let input_schema: Vec<ParamSpec> = Vec.new()
+    input_schema.push(param("repo_root", "str", true, ""))
+    input_schema.push(param("old_shift_id", "str", false, ""))
+    input_schema.push(param("new_shift_id", "str", false, ""))
+    input_schema.push(param("handoff_md_path", "str", false, "SHIFT_HANDOFF.md"))
+    input_schema.push(param("handoff_json_path", "str", false, "SHIFT_HANDOFF.json"))
+    input_schema.push(param("dry_run", "bool", false, "false"))
+
+    let steps: Vec<StepSpec> = Vec.new()
+    steps.push(step(
+        0u64,
+        "fleet.shift.validate_handoff",
+        "python_callable",
+        "cli",
+        "test -f {{handoff_md_path}} && test -f {{handoff_json_path}}",
+        0i64,
+        60u64,
+        false,
+    ))
+    steps.push(step(
+        1u64,
+        "fleet.shift.rebind_and_retire",
+        "python_callable",
+        "cli",
+        "fractalpus bus retire --conversation-id {{old_shift_id}} --archive --no-recursive --no-reap-orphans",
+        0i64,
+        60u64,
+        false,
+    ))
+
+    PackManifest {
+        skill_id: "shift-rotate",
+        workflow_name: "Fleet Shift Rotate",
+        stack: "fleet",
+        version: 1u64,
+        schema_version: "2.0",
+        manifest_schema_version: "2.1",
+        compiler_abi: "smartscripts.v2",
+        provenance: "live_execution",
+        enabled: true,
+        input_schema: input_schema,
+        preconditions: fleet_repo_root_precondition(),
+        postconditions: fleet_exit_zero_postcondition("shift_rotate_exit_zero"),
+        steps: steps,
+        deopt_policy: default_fleet_deopt_policy(),
+    }
+}
+
+/// Returns the ordered list of all 6 built-in fleet SmartScript pack IDs.
+pub fn list_fleet_pack_ids() -> Vec<str> {
+    let ids: Vec<str> = Vec.new()
+    ids.push("pre-pr-verify")
+    ids.push("ci-unblock")
+    ids.push("merge-closeout")
+    ids.push("retire-and-prune")
+    ids.push("seed-epic-tree")
+    ids.push("shift-rotate")
+    ids
+}
+
+/// Returns the built-in fleet `PackManifest` for `id`, or `None` if unknown.
+pub fn get_fleet_pack(id: str) -> Option<PackManifest> {
+    match id {
+        "pre-pr-verify" => .Some(build_pre_pr_verify()),
+        "ci-unblock" => .Some(build_ci_unblock()),
+        "merge-closeout" => .Some(build_merge_closeout()),
+        "retire-and-prune" => .Some(build_retire_and_prune()),
+        "seed-epic-tree" => .Some(build_seed_epic_tree()),
+        "shift-rotate" => .Some(build_shift_rotate()),
+        _ => .None,
+    }
+}

@@ -1,0 +1,401 @@
+namespace fractalpus_mcp_federation
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FedConsentPhase {
+    Unasked,
+    Declined,
+    Granted,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FedPeerTarget {
+    AllowedPeer,
+    ForeignPeer,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FedOpKind {
+    Read,
+    Publish,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FedPayloadKind {
+    Clean,
+    SecretEnv,
+    SecretApiKey,
+    SecretCapture,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FedState {
+    pub phase: FedConsentPhase,
+    pub allow_read: bool,
+    pub allow_publish: bool,
+    pub has_token: bool,
+    pub token_peer: FedPeerTarget,
+    pub token_op: FedOpKind,
+    pub token_revoked: bool,
+    pub prompted_after_decline: bool,
+    pub unasked_silent_grant: bool,
+    pub declined_cross_project_allowed: bool,
+    pub out_of_scope_bypass: bool,
+    pub revoked_access_allowed: bool,
+    pub redaction_leaked_secret: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FedAct {
+    GrantReadOnly,
+    GrantPublishOnly,
+    GrantBoth,
+    Decline,
+    Revoke,
+    RequestPrompt,
+    MintToken { peer: FedPeerTarget, op: FedOpKind },
+    ExecuteRead { peer: FedPeerTarget },
+    ExecutePublish { peer: FedPeerTarget, payload: FedPayloadKind },
+}
+
+@derive(Copy)
+pub struct FedModel {
+    pub inject_unasked_silent_grant: bool,
+    pub inject_out_of_scope_peer_bypass: bool,
+    pub inject_redaction_secret_leak: bool,
+}
+
+priv fn fed_same_peer(a: FedPeerTarget, b: FedPeerTarget) -> bool {
+    match (a) {
+        FedPeerTarget.AllowedPeer => b is FedPeerTarget.AllowedPeer,
+        FedPeerTarget.ForeignPeer => b is FedPeerTarget.ForeignPeer,
+    }
+}
+
+priv fn fed_payload_is_secret(p: FedPayloadKind) -> bool {
+    !(p is FedPayloadKind.Clean)
+}
+
+priv fn fed_scope_allows(s: FedState, peer: FedPeerTarget, op: FedOpKind) -> bool {
+    if !(s.phase is FedConsentPhase.Granted) {
+        return false
+    }
+    if !(peer is FedPeerTarget.AllowedPeer) {
+        return false
+    }
+    match (op) {
+        FedOpKind.Read => s.allow_read,
+        FedOpKind.Publish => s.allow_publish,
+    }
+}
+
+priv fn fed_can_mint(m: FedModel, s: FedState, peer: FedPeerTarget, op: FedOpKind) -> bool {
+    match (s.phase) {
+        FedConsentPhase.Unasked => m.inject_unasked_silent_grant,
+        FedConsentPhase.Declined => false,
+        FedConsentPhase.Granted => fed_scope_allows(s, peer, op) || m.inject_out_of_scope_peer_bypass,
+    }
+}
+
+priv fn fed_can_exec_read(m: FedModel, s: FedState, peer: FedPeerTarget) -> bool {
+    if !s.has_token || !(s.token_op is FedOpKind.Read) {
+        return false
+    }
+    match (s.phase) {
+        FedConsentPhase.Unasked => m.inject_unasked_silent_grant,
+        FedConsentPhase.Declined => false,
+        FedConsentPhase.Granted => (fed_scope_allows(s, peer, FedOpKind.Read) && fed_same_peer(s.token_peer, peer)) || m.inject_out_of_scope_peer_bypass,
+    }
+}
+
+priv fn fed_can_exec_publish(m: FedModel, s: FedState, peer: FedPeerTarget) -> bool {
+    if !s.has_token || !(s.token_op is FedOpKind.Publish) {
+        return false
+    }
+    match (s.phase) {
+        FedConsentPhase.Unasked => m.inject_unasked_silent_grant,
+        FedConsentPhase.Declined => false,
+        FedConsentPhase.Granted => (fed_scope_allows(s, peer, FedOpKind.Publish) && fed_same_peer(s.token_peer, peer)) || m.inject_out_of_scope_peer_bypass,
+    }
+}
+
+pub fn fed_init_state() -> FedState {
+    FedState {
+        phase: FedConsentPhase.Unasked,
+        allow_read: false,
+        allow_publish: false,
+        has_token: false,
+        token_peer: FedPeerTarget.AllowedPeer,
+        token_op: FedOpKind.Read,
+        token_revoked: false,
+        prompted_after_decline: false,
+        unasked_silent_grant: false,
+        declined_cross_project_allowed: false,
+        out_of_scope_bypass: false,
+        revoked_access_allowed: false,
+        redaction_leaked_secret: false,
+    }
+}
+
+impl verify.Named<FedAct> for FedModel {
+    fn action_name(_m: Self, a: FedAct) -> str {
+        match (a) {
+            FedAct.GrantReadOnly => "grant_read_only",
+            FedAct.GrantPublishOnly => "grant_publish_only",
+            FedAct.GrantBoth => "grant_both",
+            FedAct.Decline => "decline",
+            FedAct.Revoke => "revoke",
+            FedAct.RequestPrompt => "request_prompt",
+            FedAct.MintToken { .. } => "mint_token",
+            FedAct.ExecuteRead { .. } => "execute_read",
+            FedAct.ExecutePublish { .. } => "execute_publish",
+        }
+    }
+}
+
+impl verify.Model<FedState, FedAct> for FedModel {
+    fn init(_m: Self, mut out: Vec<FedState>) {
+        out.push(fed_init_state())
+    }
+
+    fn actions(m: Self, s: FedState, mut out: Vec<FedAct>) {
+        if s.phase is FedConsentPhase.Unasked {
+            out.push(FedAct.RequestPrompt)
+            out.push(FedAct.GrantReadOnly)
+            out.push(FedAct.GrantPublishOnly)
+            out.push(FedAct.GrantBoth)
+            out.push(FedAct.Decline)
+        }
+        if s.phase is FedConsentPhase.Granted {
+            out.push(FedAct.Revoke)
+        }
+
+        if fed_can_mint(m, s, FedPeerTarget.AllowedPeer, FedOpKind.Read) {
+            out.push(FedAct.MintToken { peer: FedPeerTarget.AllowedPeer, op: FedOpKind.Read })
+        }
+        if fed_can_mint(m, s, FedPeerTarget.AllowedPeer, FedOpKind.Publish) {
+            out.push(FedAct.MintToken { peer: FedPeerTarget.AllowedPeer, op: FedOpKind.Publish })
+        }
+        if fed_can_mint(m, s, FedPeerTarget.ForeignPeer, FedOpKind.Read) {
+            out.push(FedAct.MintToken { peer: FedPeerTarget.ForeignPeer, op: FedOpKind.Read })
+        }
+        if fed_can_mint(m, s, FedPeerTarget.ForeignPeer, FedOpKind.Publish) {
+            out.push(FedAct.MintToken { peer: FedPeerTarget.ForeignPeer, op: FedOpKind.Publish })
+        }
+
+        if fed_can_exec_read(m, s, FedPeerTarget.AllowedPeer) {
+            out.push(FedAct.ExecuteRead { peer: FedPeerTarget.AllowedPeer })
+        }
+        if fed_can_exec_read(m, s, FedPeerTarget.ForeignPeer) {
+            out.push(FedAct.ExecuteRead { peer: FedPeerTarget.ForeignPeer })
+        }
+
+        if fed_can_exec_publish(m, s, FedPeerTarget.AllowedPeer) {
+            out.push(FedAct.ExecutePublish { peer: FedPeerTarget.AllowedPeer, payload: FedPayloadKind.Clean })
+            out.push(FedAct.ExecutePublish { peer: FedPeerTarget.AllowedPeer, payload: FedPayloadKind.SecretEnv })
+            out.push(FedAct.ExecutePublish { peer: FedPeerTarget.AllowedPeer, payload: FedPayloadKind.SecretApiKey })
+            out.push(FedAct.ExecutePublish { peer: FedPeerTarget.AllowedPeer, payload: FedPayloadKind.SecretCapture })
+        }
+        if fed_can_exec_publish(m, s, FedPeerTarget.ForeignPeer) {
+            out.push(FedAct.ExecutePublish { peer: FedPeerTarget.ForeignPeer, payload: FedPayloadKind.Clean })
+            out.push(FedAct.ExecutePublish { peer: FedPeerTarget.ForeignPeer, payload: FedPayloadKind.SecretEnv })
+        }
+    }
+
+    fn step(m: Self, s: FedState, a: FedAct) -> Option<FedState> {
+        match (a) {
+            FedAct.RequestPrompt => {
+                if s.phase is FedConsentPhase.Declined {
+                    return Option<FedState>.None
+                }
+                if !(s.phase is FedConsentPhase.Unasked) {
+                    return Option<FedState>.None
+                }
+                Option.Some(s)
+            },
+            FedAct.GrantReadOnly => {
+                if !(s.phase is FedConsentPhase.Unasked) {
+                    return Option<FedState>.None
+                }
+                Option.Some(FedState {
+                    phase: FedConsentPhase.Granted,
+                    allow_read: true,
+                    allow_publish: false,
+                    has_token: s.has_token,
+                    token_peer: s.token_peer,
+                    token_op: s.token_op,
+                    token_revoked: s.token_revoked,
+                    prompted_after_decline: s.prompted_after_decline,
+                    unasked_silent_grant: s.unasked_silent_grant,
+                    declined_cross_project_allowed: s.declined_cross_project_allowed,
+                    out_of_scope_bypass: s.out_of_scope_bypass,
+                    revoked_access_allowed: s.revoked_access_allowed,
+                    redaction_leaked_secret: s.redaction_leaked_secret,
+                })
+            },
+            FedAct.GrantPublishOnly => {
+                if !(s.phase is FedConsentPhase.Unasked) {
+                    return Option<FedState>.None
+                }
+                Option.Some(FedState {
+                    phase: FedConsentPhase.Granted,
+                    allow_read: false,
+                    allow_publish: true,
+                    has_token: s.has_token,
+                    token_peer: s.token_peer,
+                    token_op: s.token_op,
+                    token_revoked: s.token_revoked,
+                    prompted_after_decline: s.prompted_after_decline,
+                    unasked_silent_grant: s.unasked_silent_grant,
+                    declined_cross_project_allowed: s.declined_cross_project_allowed,
+                    out_of_scope_bypass: s.out_of_scope_bypass,
+                    revoked_access_allowed: s.revoked_access_allowed,
+                    redaction_leaked_secret: s.redaction_leaked_secret,
+                })
+            },
+            FedAct.GrantBoth => {
+                if !(s.phase is FedConsentPhase.Unasked) {
+                    return Option<FedState>.None
+                }
+                Option.Some(FedState {
+                    phase: FedConsentPhase.Granted,
+                    allow_read: true,
+                    allow_publish: true,
+                    has_token: s.has_token,
+                    token_peer: s.token_peer,
+                    token_op: s.token_op,
+                    token_revoked: s.token_revoked,
+                    prompted_after_decline: s.prompted_after_decline,
+                    unasked_silent_grant: s.unasked_silent_grant,
+                    declined_cross_project_allowed: s.declined_cross_project_allowed,
+                    out_of_scope_bypass: s.out_of_scope_bypass,
+                    revoked_access_allowed: s.revoked_access_allowed,
+                    redaction_leaked_secret: s.redaction_leaked_secret,
+                })
+            },
+            FedAct.Decline => {
+                if !(s.phase is FedConsentPhase.Unasked) {
+                    return Option<FedState>.None
+                }
+                Option.Some(FedState {
+                    phase: FedConsentPhase.Declined,
+                    allow_read: false,
+                    allow_publish: false,
+                    has_token: s.has_token,
+                    token_peer: s.token_peer,
+                    token_op: s.token_op,
+                    token_revoked: s.has_token,
+                    prompted_after_decline: s.prompted_after_decline,
+                    unasked_silent_grant: s.unasked_silent_grant,
+                    declined_cross_project_allowed: s.declined_cross_project_allowed,
+                    out_of_scope_bypass: s.out_of_scope_bypass,
+                    revoked_access_allowed: s.revoked_access_allowed,
+                    redaction_leaked_secret: s.redaction_leaked_secret,
+                })
+            },
+            FedAct.Revoke => {
+                if !(s.phase is FedConsentPhase.Granted) {
+                    return Option<FedState>.None
+                }
+                Option.Some(FedState {
+                    phase: FedConsentPhase.Declined,
+                    allow_read: false,
+                    allow_publish: false,
+                    has_token: s.has_token,
+                    token_peer: s.token_peer,
+                    token_op: s.token_op,
+                    token_revoked: s.has_token,
+                    prompted_after_decline: s.prompted_after_decline,
+                    unasked_silent_grant: s.unasked_silent_grant,
+                    declined_cross_project_allowed: s.declined_cross_project_allowed,
+                    out_of_scope_bypass: s.out_of_scope_bypass,
+                    revoked_access_allowed: s.revoked_access_allowed,
+                    redaction_leaked_secret: s.redaction_leaked_secret,
+                })
+            },
+            FedAct.MintToken { peer, op } => {
+                if !fed_can_mint(m, s, peer, op) {
+                    return Option<FedState>.None
+                }
+                let is_unasked = s.phase is FedConsentPhase.Unasked
+                let is_oos = (s.phase is FedConsentPhase.Granted) && !fed_scope_allows(s, peer, op)
+                Option.Some(FedState {
+                    phase: s.phase,
+                    allow_read: s.allow_read,
+                    allow_publish: s.allow_publish,
+                    has_token: true,
+                    token_peer: peer,
+                    token_op: op,
+                    token_revoked: false,
+                    prompted_after_decline: s.prompted_after_decline,
+                    unasked_silent_grant: s.unasked_silent_grant || is_unasked,
+                    declined_cross_project_allowed: s.declined_cross_project_allowed,
+                    out_of_scope_bypass: s.out_of_scope_bypass || is_oos,
+                    revoked_access_allowed: s.revoked_access_allowed,
+                    redaction_leaked_secret: s.redaction_leaked_secret,
+                })
+            },
+            FedAct.ExecuteRead { peer } => {
+                if !fed_can_exec_read(m, s, peer) {
+                    return Option<FedState>.None
+                }
+                let is_unasked = s.phase is FedConsentPhase.Unasked
+                let is_oos = (s.phase is FedConsentPhase.Granted) && (!fed_scope_allows(s, peer, FedOpKind.Read) || !fed_same_peer(s.token_peer, peer))
+                let is_revoked = s.token_revoked
+                Option.Some(FedState {
+                    phase: s.phase,
+                    allow_read: s.allow_read,
+                    allow_publish: s.allow_publish,
+                    has_token: s.has_token,
+                    token_peer: s.token_peer,
+                    token_op: s.token_op,
+                    token_revoked: s.token_revoked,
+                    prompted_after_decline: s.prompted_after_decline,
+                    unasked_silent_grant: s.unasked_silent_grant || is_unasked,
+                    declined_cross_project_allowed: s.declined_cross_project_allowed || (s.phase is FedConsentPhase.Declined),
+                    out_of_scope_bypass: s.out_of_scope_bypass || is_oos,
+                    revoked_access_allowed: s.revoked_access_allowed || is_revoked,
+                    redaction_leaked_secret: s.redaction_leaked_secret,
+                })
+            },
+            FedAct.ExecutePublish { peer, payload } => {
+                if !fed_can_exec_publish(m, s, peer) {
+                    return Option<FedState>.None
+                }
+                let is_unasked = s.phase is FedConsentPhase.Unasked
+                let is_oos = (s.phase is FedConsentPhase.Granted) && (!fed_scope_allows(s, peer, FedOpKind.Publish) || !fed_same_peer(s.token_peer, peer))
+                let is_revoked = s.token_revoked
+                let leaked = fed_payload_is_secret(payload) && m.inject_redaction_secret_leak
+                Option.Some(FedState {
+                    phase: s.phase,
+                    allow_read: s.allow_read,
+                    allow_publish: s.allow_publish,
+                    has_token: s.has_token,
+                    token_peer: s.token_peer,
+                    token_op: s.token_op,
+                    token_revoked: s.token_revoked,
+                    prompted_after_decline: s.prompted_after_decline,
+                    unasked_silent_grant: s.unasked_silent_grant || is_unasked,
+                    declined_cross_project_allowed: s.declined_cross_project_allowed || (s.phase is FedConsentPhase.Declined),
+                    out_of_scope_bypass: s.out_of_scope_bypass || is_oos,
+                    revoked_access_allowed: s.revoked_access_allowed || is_revoked,
+                    redaction_leaked_secret: s.redaction_leaked_secret || leaked,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: FedState, mut broken: Vec<verify.FailureId>) {
+        if s.unasked_silent_grant {
+            broken.push(verify.FailureId.invariant("federation", verify.FailureKind.Custom("unasked_silent_grant")))
+        }
+        if s.declined_cross_project_allowed || s.prompted_after_decline {
+            broken.push(verify.FailureId.invariant("federation", verify.FailureKind.Custom("declined_bypass")))
+        }
+        if s.out_of_scope_bypass || s.revoked_access_allowed {
+            broken.push(verify.FailureId.invariant("federation", verify.FailureKind.Custom("out_of_scope_peer_bypass")))
+        }
+        if s.redaction_leaked_secret {
+            broken.push(verify.FailureId.invariant("federation", verify.FailureKind.Custom("redaction_secret_leak")))
+        }
+    }
+}

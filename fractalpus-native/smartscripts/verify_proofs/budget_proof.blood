@@ -1,0 +1,257 @@
+namespace smartscripts_verify
+
+// Formal budget conservation, zero-token JIT execution, degraded-mode gating,
+// retry-bound, and single-count effective-execution model for SmartScripts.
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BudgetState {
+    pub cap_ms: u64,
+    pub spent_ms: u64,
+    pub remaining_ms: u64,
+    pub tokens_used: u64,
+    pub consecutive_failures: u8,
+    pub max_consecutive_failures: u8,
+    pub degraded: bool,
+    pub retries: u8,
+    pub retry_max: u8,
+    pub effective_count: u8,
+    pub executed_while_degraded: bool,
+    pub double_counted_effective: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BudgetAct {
+    ExecuteOk { latency_ms: u64 },
+    ExecuteFail { latency_ms: u64 },
+    RetryOk { latency_ms: u64 },
+    RetryFail { latency_ms: u64 },
+    ResetHeal,
+}
+
+@derive(Copy)
+pub struct SmartScriptBudget {
+    pub inject_budget_leak: bool,
+    pub inject_nonzero_tokens_jit: bool,
+    pub inject_execute_while_degraded: bool,
+    pub inject_unbounded_retries: bool,
+    pub inject_double_count_effective: bool,
+}
+
+pub fn budget_init_state() -> BudgetState {
+    BudgetState {
+        cap_ms: 4u64,
+        spent_ms: 0u64,
+        remaining_ms: 4u64,
+        tokens_used: 0u64,
+        consecutive_failures: 0u8,
+        max_consecutive_failures: 2u8,
+        degraded: false,
+        retries: 0u8,
+        retry_max: 2u8,
+        effective_count: 0u8,
+        executed_while_degraded: false,
+        double_counted_effective: false,
+    }
+}
+
+pub fn clean_budget_model() -> SmartScriptBudget {
+    SmartScriptBudget {
+        inject_budget_leak: false,
+        inject_nonzero_tokens_jit: false,
+        inject_execute_while_degraded: false,
+        inject_unbounded_retries: false,
+        inject_double_count_effective: false,
+    }
+}
+
+priv fn can_spend(s: BudgetState, latency_ms: u64) -> bool {
+    latency_ms > 0u64 && s.remaining_ms >= latency_ms && (s.spent_ms + latency_ms) <= s.cap_ms
+}
+
+priv fn step_budget(m: SmartScriptBudget, s: BudgetState, a: BudgetAct) -> Option<BudgetState> {
+    match a {
+        BudgetAct.ExecuteOk { latency_ms } => {
+            if !can_spend(s, latency_ms) {
+                return Option<BudgetState>.None
+            }
+            if s.degraded && !m.inject_execute_while_degraded {
+                return Option<BudgetState>.None
+            }
+            let next_remaining: u64 = if m.inject_budget_leak { s.remaining_ms } else { s.remaining_ms - latency_ms }
+            let next_tokens: u64 = if m.inject_nonzero_tokens_jit { s.tokens_used + 1u64 } else { s.tokens_used }
+            let next_effective: u8 = if m.inject_double_count_effective { s.effective_count + 2u8 } else { s.effective_count + 1u8 }
+            Option.Some(BudgetState {
+                cap_ms: s.cap_ms,
+                spent_ms: s.spent_ms + latency_ms,
+                remaining_ms: next_remaining,
+                tokens_used: next_tokens,
+                consecutive_failures: 0u8,
+                max_consecutive_failures: s.max_consecutive_failures,
+                degraded: s.degraded,
+                retries: 0u8,
+                retry_max: s.retry_max,
+                effective_count: next_effective,
+                executed_while_degraded: s.executed_while_degraded || s.degraded,
+                double_counted_effective: s.double_counted_effective || m.inject_double_count_effective,
+            })
+        },
+        BudgetAct.ExecuteFail { latency_ms } => {
+            if !can_spend(s, latency_ms) {
+                return Option<BudgetState>.None
+            }
+            if s.degraded && !m.inject_execute_while_degraded {
+                return Option<BudgetState>.None
+            }
+            let next_remaining: u64 = if m.inject_budget_leak { s.remaining_ms } else { s.remaining_ms - latency_ms }
+            let next_failures: u8 = if s.consecutive_failures < s.max_consecutive_failures {
+                s.consecutive_failures + 1u8
+            } else {
+                s.consecutive_failures
+            }
+            let next_degraded: bool = s.degraded || next_failures >= s.max_consecutive_failures
+            Option.Some(BudgetState {
+                cap_ms: s.cap_ms,
+                spent_ms: s.spent_ms + latency_ms,
+                remaining_ms: next_remaining,
+                tokens_used: s.tokens_used,
+                consecutive_failures: next_failures,
+                max_consecutive_failures: s.max_consecutive_failures,
+                degraded: next_degraded,
+                retries: s.retries,
+                retry_max: s.retry_max,
+                effective_count: s.effective_count,
+                executed_while_degraded: s.executed_while_degraded || s.degraded,
+                double_counted_effective: s.double_counted_effective,
+            })
+        },
+        BudgetAct.RetryOk { latency_ms } => {
+            if !can_spend(s, latency_ms) || s.consecutive_failures == 0u8 || s.degraded {
+                return Option<BudgetState>.None
+            }
+            if s.retries >= s.retry_max && !m.inject_unbounded_retries {
+                return Option<BudgetState>.None
+            }
+            let next_remaining: u64 = if m.inject_budget_leak { s.remaining_ms } else { s.remaining_ms - latency_ms }
+            let next_tokens: u64 = if m.inject_nonzero_tokens_jit { s.tokens_used + 1u64 } else { s.tokens_used }
+            let next_effective: u8 = if m.inject_double_count_effective { s.effective_count + 2u8 } else { s.effective_count + 1u8 }
+            Option.Some(BudgetState {
+                cap_ms: s.cap_ms,
+                spent_ms: s.spent_ms + latency_ms,
+                remaining_ms: next_remaining,
+                tokens_used: next_tokens,
+                consecutive_failures: 0u8,
+                max_consecutive_failures: s.max_consecutive_failures,
+                degraded: false,
+                retries: s.retries + 1u8,
+                retry_max: s.retry_max,
+                effective_count: next_effective,
+                executed_while_degraded: s.executed_while_degraded,
+                double_counted_effective: s.double_counted_effective || m.inject_double_count_effective,
+            })
+        },
+        BudgetAct.RetryFail { latency_ms } => {
+            if !can_spend(s, latency_ms) || s.consecutive_failures == 0u8 || s.degraded {
+                return Option<BudgetState>.None
+            }
+            if s.retries >= s.retry_max && !m.inject_unbounded_retries {
+                return Option<BudgetState>.None
+            }
+            let next_remaining: u64 = if m.inject_budget_leak { s.remaining_ms } else { s.remaining_ms - latency_ms }
+            Option.Some(BudgetState {
+                cap_ms: s.cap_ms,
+                spent_ms: s.spent_ms + latency_ms,
+                remaining_ms: next_remaining,
+                tokens_used: s.tokens_used,
+                consecutive_failures: s.consecutive_failures,
+                max_consecutive_failures: s.max_consecutive_failures,
+                degraded: s.degraded,
+                retries: s.retries + 1u8,
+                retry_max: s.retry_max,
+                effective_count: s.effective_count,
+                executed_while_degraded: s.executed_while_degraded,
+                double_counted_effective: s.double_counted_effective,
+            })
+        },
+        BudgetAct.ResetHeal => {
+            if !s.degraded && s.consecutive_failures == 0u8 && s.retries == 0u8 {
+                return Option<BudgetState>.None
+            }
+            Option.Some(BudgetState {
+                cap_ms: s.cap_ms,
+                spent_ms: s.spent_ms,
+                remaining_ms: s.remaining_ms,
+                tokens_used: s.tokens_used,
+                consecutive_failures: 0u8,
+                max_consecutive_failures: s.max_consecutive_failures,
+                degraded: false,
+                retries: 0u8,
+                retry_max: s.retry_max,
+                effective_count: s.effective_count,
+                executed_while_degraded: s.executed_while_degraded,
+                double_counted_effective: s.double_counted_effective,
+            })
+        },
+    }
+}
+
+impl verify.Named<BudgetAct> for SmartScriptBudget {
+    fn action_name(_m: Self, a: BudgetAct) -> str {
+        match a {
+            BudgetAct.ExecuteOk { latency_ms } => "execute_ok ${latency_ms}ms",
+            BudgetAct.ExecuteFail { latency_ms } => "execute_fail ${latency_ms}ms",
+            BudgetAct.RetryOk { latency_ms } => "retry_ok ${latency_ms}ms",
+            BudgetAct.RetryFail { latency_ms } => "retry_fail ${latency_ms}ms",
+            BudgetAct.ResetHeal => "reset_heal",
+        }
+    }
+}
+
+impl verify.Model<BudgetState, BudgetAct> for SmartScriptBudget {
+    fn init(_m: Self, mut out: Vec<BudgetState>) {
+        out.push(budget_init_state())
+    }
+
+    fn actions(m: Self, s: BudgetState, mut out: Vec<BudgetAct>) {
+        if !s.degraded || m.inject_execute_while_degraded {
+            if can_spend(s, 1u64) {
+                out.push(BudgetAct.ExecuteOk { latency_ms: 1u64 })
+                out.push(BudgetAct.ExecuteFail { latency_ms: 1u64 })
+            }
+            if can_spend(s, 2u64) {
+                out.push(BudgetAct.ExecuteOk { latency_ms: 2u64 })
+                out.push(BudgetAct.ExecuteFail { latency_ms: 2u64 })
+            }
+        }
+        if s.consecutive_failures > 0u8 && !s.degraded && (s.retries < s.retry_max || m.inject_unbounded_retries) {
+            if can_spend(s, 1u64) {
+                out.push(BudgetAct.RetryOk { latency_ms: 1u64 })
+                out.push(BudgetAct.RetryFail { latency_ms: 1u64 })
+            }
+        }
+        if s.degraded || s.consecutive_failures > 0u8 || s.retries > 0u8 {
+            out.push(BudgetAct.ResetHeal)
+        }
+    }
+
+    fn step(m: Self, s: BudgetState, a: BudgetAct) -> Option<BudgetState> {
+        step_budget(m, s, a)
+    }
+
+    fn check(_m: Self, s: BudgetState, mut broken: Vec<verify.FailureId>) {
+        if s.spent_ms + s.remaining_ms != s.cap_ms || s.spent_ms > s.cap_ms || s.remaining_ms > s.cap_ms {
+            broken.push(verify.FailureId.invariant("smartscript_budget", .Custom("budget_conservation_violated")))
+        }
+        if s.tokens_used != 0u64 {
+            broken.push(verify.FailureId.invariant("smartscript_budget", .Custom("nonzero_tokens_jit")))
+        }
+        if s.executed_while_degraded {
+            broken.push(verify.FailureId.invariant("smartscript_budget", .Custom("execute_while_degraded")))
+        }
+        if s.retries > s.retry_max {
+            broken.push(verify.FailureId.invariant("smartscript_budget", .Custom("unbounded_retries")))
+        }
+        if s.double_counted_effective {
+            broken.push(verify.FailureId.invariant("smartscript_budget", .Custom("double_count_effective")))
+        }
+    }
+}

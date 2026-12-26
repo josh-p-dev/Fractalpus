@@ -1,0 +1,8 @@
+Package {
+    name: "fractalpus_mcp_federation"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+}

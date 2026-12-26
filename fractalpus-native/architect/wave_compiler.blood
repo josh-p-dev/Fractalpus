@@ -1,0 +1,944 @@
+namespace architect
+
+// ============================================================================
+// Constants & Public Data Types (Wave* prefix prevents namespace collisions)
+// ============================================================================
+
+pub const WAVE_SCHEMA_VERSION: str = "1.0"
+pub const DEFAULT_LOCK_LOC_THRESHOLD: u64 = 1500u64
+pub const DEFAULT_LOCK_FAN_IN_THRESHOLD: u64 = 15u64
+pub const DEFAULT_DISPATCH_HUB_LOC_THRESHOLD: u64 = 800u64
+pub const DEFAULT_STRONG_COUPLING_THRESHOLD: f64 = 2.5f64
+
+@derive(Copy)
+pub struct WaveCompileConfig {
+    pub lock_loc_threshold: u64,
+    pub lock_fan_in_threshold: u64,
+    pub dispatch_hub_loc_threshold: u64,
+    pub strong_coupling_threshold: f64,
+}
+
+pub struct WaveFileInput {
+    pub path: str,
+    pub lines: u64,
+    pub import_fan_in: u64,
+    pub is_dispatch_hub: bool,
+}
+
+pub struct WaveCouplingEdge {
+    pub from_path: str,
+    pub to_path: str,
+    pub weight: f64,
+}
+
+pub struct WaveStranglerSplit {
+    pub target_path: str,
+    pub lines: u64,
+    pub import_fan_in: u64,
+    pub reason: str,
+    pub recommended_command: str,
+}
+
+pub struct WaveLane {
+    pub lane_id: str,
+    pub owned_globs: Vec<str>,
+    pub files: Vec<str>,
+    pub total_lines: u64,
+}
+
+pub struct WaveCompilePlan {
+    pub schema_version: str,
+    pub total_files: u64,
+    pub stage0_strangler_splits: Vec<WaveStranglerSplit>,
+    pub lanes: Vec<WaveLane>,
+    pub lane_count: u64,
+    pub disjoint_verified: bool,
+    pub max_parallelism: u64,
+}
+
+pub fn default_wave_compile_config() -> WaveCompileConfig {
+    WaveCompileConfig {
+        lock_loc_threshold: DEFAULT_LOCK_LOC_THRESHOLD,
+        lock_fan_in_threshold: DEFAULT_LOCK_FAN_IN_THRESHOLD,
+        dispatch_hub_loc_threshold: DEFAULT_DISPATCH_HUB_LOC_THRESHOLD,
+        strong_coupling_threshold: DEFAULT_STRONG_COUPLING_THRESHOLD,
+    }
+}
+
+// ============================================================================
+// Internal String & Path Helpers
+// ============================================================================
+
+priv fn wave_str_starts_with(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if pb.len > sb.len {
+        return false
+    }
+    for i in 0u64..pb.len {
+        if sb[i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wave_str_ends_with(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let xb: [u8] = suffix
+    if xb.len > sb.len {
+        return false
+    }
+    let start = sb.len - xb.len
+    for i in 0u64..xb.len {
+        if sb[start + i] != xb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wave_str_contains_byte(s: str, needle: u8) -> bool {
+    let sb: [u8] = s
+    for i in 0u64..sb.len {
+        if sb[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wave_slice_utf8(s: str, start: u64, end_idx: u64) -> str {
+    let sb: [u8] = s
+    if start >= end_idx || start >= sb.len {
+        return ""
+    }
+    let clamped_end = if end_idx > sb.len { sb.len } else { end_idx }
+    let out = std.bytes.Bytes.with_capacity(clamped_end - start)
+    for i in start..clamped_end {
+        out.push_byte(sb[i])
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn wave_split_on_slash(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let sb: [u8] = s
+    let start: u64 = 0u64
+    for i in 0u64..sb.len {
+        if sb[i] == 47u8 {
+            if i > start {
+                parts.push(wave_slice_utf8(s, start, i))
+            }
+            start = i + 1u64
+        }
+    }
+    if sb.len > start {
+        parts.push(wave_slice_utf8(s, start, sb.len))
+    }
+    move parts
+}
+
+priv fn wave_join_with_slash(parts: Vec<str>) -> str {
+    if parts.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            out.push_byte(47u8)
+        }
+        out.push_str(parts[i])
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Normalizes a relative path to POSIX form, collapsing `.` and `..` and
+/// stripping leading `./`. Rejects empty, absolute, or escaping paths.
+pub fn normalize_wave_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let tb: [u8] = trimmed
+    let slash_buf = std.bytes.Bytes.with_capacity(tb.len)
+    for i in 0u64..tb.len {
+        let ch = tb[i]
+        if ch == 92u8 {
+            slash_buf.push_byte(47u8)
+        } else {
+            slash_buf.push_byte(ch)
+        }
+    }
+    let slash_raw = std.bytes.Bytes.into_vec(move slash_buf)
+    let cleaned = std.text.from_utf8_lossy(slash_raw.view_of())
+    if cleaned.is_empty() {
+        return ""
+    }
+    while wave_str_starts_with(cleaned, "./") {
+        let cl: [u8] = cleaned
+        cleaned = wave_slice_utf8(cleaned, 2u64, cl.len)
+    }
+    if cleaned.is_empty() || wave_str_starts_with(cleaned, "/") {
+        return ""
+    }
+
+    let raw_parts = wave_split_on_slash(cleaned)
+    let stack: Vec<str> = []
+    for part in raw_parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if stack.is_empty() {
+                return ""
+            }
+            let _popped = stack.pop() ?? ""
+            continue
+        }
+        stack.push(part.clone())
+    }
+    if stack.is_empty() {
+        return ""
+    }
+    wave_join_with_slash(stack)
+}
+
+priv fn wave_dirname(rel_path: str) -> str {
+    let sb: [u8] = rel_path
+    let found = false
+    let last_slash: u64 = 0u64
+    for i in 0u64..sb.len {
+        if sb[i] == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if !found || last_slash == 0u64 {
+        return ""
+    }
+    wave_slice_utf8(rel_path, 0u64, last_slash)
+}
+
+priv fn wave_dir_ancestors(rel_path: str) -> Vec<str> {
+    let ancestors: Vec<str> = [""]
+    let parent = wave_dirname(rel_path)
+    if parent.is_empty() {
+        return move ancestors
+    }
+    let parts = wave_split_on_slash(parent)
+    let acc = ""
+    for i in 0u64..parts.len() {
+        if i == 0u64 {
+            acc = parts[i].clone()
+        } else {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str(acc)
+            buf.push_byte(47u8)
+            buf.push_str(parts[i])
+            let raw = std.bytes.Bytes.into_vec(move buf)
+            acc = std.text.from_utf8_lossy(raw.view_of())
+        }
+        ancestors.push(acc.clone())
+    }
+    move ancestors
+}
+
+priv fn wave_sort_dedup_strings(xs: Vec<str>) -> Vec<str> {
+    let copy: Vec<str> = []
+    for item in xs {
+        copy.push(item.clone())
+    }
+    copy.sort()
+    let out: Vec<str> = []
+    for i in 0u64..copy.len() {
+        if i == 0u64 || copy[i] != copy[i - 1u64] {
+            out.push(copy[i].clone())
+        }
+    }
+    move out
+}
+
+priv fn wave_format_u64(n: u64) -> str {
+    if n == 0u64 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let v = n
+    while v > 0u64 {
+        let d = (v % 10u64).to_u8()
+        digits.push(48u8 + d)
+        v = v / 10u64
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push_byte(digits[i])
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn wave_make_lane_id(index: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("lane_")
+    let num = wave_format_u64(index + 1u64)
+    let nb: [u8] = num
+    if nb.len < 3u64 {
+        for _ in 0u64..(3u64 - nb.len) {
+            out.push_byte(48u8)
+        }
+    }
+    out.push_str(num)
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+// ============================================================================
+// Union-Find with Path Compression & Lexicographic Tie-Breaking
+// ============================================================================
+
+priv fn uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let root = x
+    while parent[root] != root {
+        root = parent[root]
+    }
+    let cur = x
+    while parent[cur] != root {
+        let nxt = parent[cur]
+        parent[cur] = root
+        cur = nxt
+    }
+    root
+}
+
+/// Files are sorted lexicographically, so smaller index == smaller path.
+priv fn uf_union(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra == rb {
+        return
+    }
+    if ra < rb {
+        parent[rb] = ra
+    } else {
+        parent[ra] = rb
+    }
+}
+
+// ============================================================================
+// Directory-Ownership Trie Glob Compiler
+// ============================================================================
+
+priv fn trie_emit_dir(
+    directory: str,
+    dir_owner_count: std.SecureMap<str, u64>,
+    direct_files: std.SecureMap<str, Vec<str>>,
+    child_dirs: std.SecureMap<str, Vec<str>>,
+    mut out_globs: Vec<str>,
+) {
+    if !directory.is_empty() {
+        let count_opt = dir_owner_count.get_view_str(directory)
+        if count_opt is .Some(cnt) {
+            if cnt == 1u64 {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(directory)
+                buf.push_str("/**")
+                let raw = std.bytes.Bytes.into_vec(move buf)
+                let glob = std.text.from_utf8_lossy(raw.view_of())
+                out_globs.push(move glob)
+                return
+            }
+        }
+    }
+
+    if direct_files.get_view_str(directory) is .Some(files) {
+        let sorted_files = wave_sort_dedup_strings(files)
+        for f in sorted_files {
+            out_globs.push(f.clone())
+        }
+    }
+
+    if child_dirs.get_view_str(directory) is .Some(children) {
+        let sorted_children = wave_sort_dedup_strings(children)
+        for child in sorted_children {
+            trie_emit_dir(child, dir_owner_count, direct_files, child_dirs, mut out_globs)
+        }
+    }
+}
+
+priv fn compile_disjoint_globs_trie(
+    lane_file_groups: Vec<Vec<str>>,
+) -> Vec<Vec<str>> needs { std.sys.Random } fails { std.sys.IoError } {
+    let dir_owner_count: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    let dir_last_owner: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+
+    let lane_direct_list: Vec<std.SecureMap<str, Vec<str>>> = []
+    let lane_child_list: Vec<std.SecureMap<str, Vec<str>>> = []
+
+    for lane_idx in 0u64..lane_file_groups.len() {
+        let direct_map: std.SecureMap<str, Vec<str>> = std.SecureMap.new<str, Vec<str>>()?
+        let child_map: std.SecureMap<str, Vec<str>> = std.SecureMap.new<str, Vec<str>>()?
+        let group = lane_file_groups[lane_idx]
+
+        for rel in group {
+            let ancestors = wave_dir_ancestors(rel)
+            for anc in ancestors {
+                let already_counted = false
+                if dir_last_owner.get_view_str(anc) is .Some(last_idx) {
+                    if last_idx == lane_idx {
+                        already_counted = true
+                    }
+                }
+                if !already_counted {
+                    let prev_cnt = match dir_owner_count.get_view_str(anc) {
+                        .Some(c) => c + 0u64,
+                        .None => 0u64,
+                    }
+                    dir_owner_count.insert(anc.clone(), prev_cnt + 1u64)
+                    dir_last_owner.insert(anc.clone(), lane_idx)
+                }
+            }
+
+            if ancestors.len() > 1u64 {
+                for i in 0u64..(ancestors.len() - 1u64) {
+                    let par_dir = ancestors[i]
+                    let ch_dir = ancestors[i + 1u64]
+                    let existing_children: Vec<str> = []
+                    if child_map.get_view_str(par_dir) is .Some(xs) {
+                        for xi in 0u64..xs.len() {
+                            existing_children.push(xs[xi].clone())
+                        }
+                    }
+                    existing_children.push(ch_dir.clone())
+                    child_map.insert(par_dir.clone(), move existing_children)
+                }
+            }
+
+            let leaf_dir = ancestors[ancestors.len() - 1u64]
+            let existing_direct: Vec<str> = []
+            if direct_map.get_view_str(leaf_dir) is .Some(xs) {
+                for xi in 0u64..xs.len() {
+                    existing_direct.push(xs[xi].clone())
+                }
+            }
+            existing_direct.push(rel.clone())
+            direct_map.insert(leaf_dir.clone(), move existing_direct)
+        }
+
+        lane_direct_list.push(move direct_map)
+        lane_child_list.push(move child_map)
+    }
+
+    let compiled: Vec<Vec<str>> = []
+    for lane_idx in 0u64..lane_file_groups.len() {
+        let globs: Vec<str> = []
+        trie_emit_dir(
+            "",
+            dir_owner_count,
+            lane_direct_list[lane_idx],
+            lane_child_list[lane_idx],
+            mut globs,
+        )
+        let deduped = wave_sort_dedup_strings(globs)
+        compiled.push(move deduped)
+    }
+    move compiled
+}
+
+// ============================================================================
+// Fail-Closed Pairwise Glob Intersection Prover
+// ============================================================================
+
+priv fn normalize_glob_pattern(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let tb: [u8] = trimmed
+    let buf = std.bytes.Bytes.with_capacity(tb.len)
+    for i in 0u64..tb.len {
+        let ch = tb[i]
+        if ch == 92u8 {
+            buf.push_byte(47u8)
+        } else {
+            buf.push_byte(ch)
+        }
+    }
+    let raw_bytes = std.bytes.Bytes.into_vec(move buf)
+    let s = std.text.from_utf8_lossy(raw_bytes.view_of())
+    while wave_str_starts_with(s, "./") {
+        let sb: [u8] = s
+        s = wave_slice_utf8(s, 2u64, sb.len)
+    }
+    while wave_str_ends_with(s, "/") {
+        let sb: [u8] = s
+        if sb.len == 0u64 {
+            break
+        }
+        s = wave_slice_utf8(s, 0u64, sb.len - 1u64)
+    }
+    s
+}
+
+priv fn path_under_dir(path: str, dir: str) -> bool {
+    if dir.is_empty() {
+        return true
+    }
+    if path == dir {
+        return true
+    }
+    if !wave_str_starts_with(path, dir) {
+        return false
+    }
+    let pb: [u8] = path
+    let db: [u8] = dir
+    pb.len > db.len && pb[db.len] == 47u8
+}
+
+priv fn path_direct_child_of_dir(path: str, dir: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    if dir.is_empty() {
+        return !wave_str_contains_byte(path, 47u8)
+    }
+    if !wave_str_starts_with(path, dir) {
+        return false
+    }
+    let pb: [u8] = path
+    let db: [u8] = dir
+    if pb.len <= db.len + 1u64 || pb[db.len] != 47u8 {
+        return false
+    }
+    let rest = wave_slice_utf8(path, db.len + 1u64, pb.len)
+    !wave_str_contains_byte(rest, 47u8)
+}
+
+/// Returns kind (0 = exact, 1 = dir/**, 2 = dir/*) and prefix.
+priv fn classify_glob_kind(pat: str) -> u64 {
+    if pat == "**" || pat == "/**" || wave_str_ends_with(pat, "/**") {
+        return 1u64
+    }
+    if pat == "*" || pat == "/*" || wave_str_ends_with(pat, "/*") {
+        return 2u64
+    }
+    0u64
+}
+
+priv fn classify_glob_prefix(pat: str, kind: u64) -> str {
+    let pb: [u8] = pat
+    if kind == 1u64 {
+        if pat == "**" || pat == "/**" {
+            return ""
+        }
+        return wave_slice_utf8(pat, 0u64, pb.len - 3u64)
+    }
+    if kind == 2u64 {
+        if pat == "*" || pat == "/*" {
+            return ""
+        }
+        return wave_slice_utf8(pat, 0u64, pb.len - 2u64)
+    }
+    pat.clone()
+}
+
+/// Pairwise glob intersection check handling exact paths, `dir/**`, and `dir/*`.
+pub fn globs_overlap(a: str, b: str) -> bool {
+    let na = normalize_glob_pattern(a)
+    let nb = normalize_glob_pattern(b)
+    if na.is_empty() || nb.is_empty() {
+        return false
+    }
+    let ka = classify_glob_kind(na)
+    let kb = classify_glob_kind(nb)
+    let pa = classify_glob_prefix(na, ka)
+    let pb = classify_glob_prefix(nb, kb)
+
+    // Global ** overlaps everything.
+    if (ka == 1u64 && pa.is_empty()) || (kb == 1u64 && pb.is_empty()) {
+        return true
+    }
+
+    // exact vs exact
+    if ka == 0u64 && kb == 0u64 {
+        return pa == pb
+    }
+    // dir/** vs exact
+    if ka == 1u64 && kb == 0u64 {
+        return path_under_dir(pb, pa)
+    }
+    if ka == 0u64 && kb == 1u64 {
+        return path_under_dir(pa, pb)
+    }
+    // dir/** vs dir/**
+    if ka == 1u64 && kb == 1u64 {
+        return path_under_dir(pa, pb) || path_under_dir(pb, pa)
+    }
+    // dir/* vs exact
+    if ka == 2u64 && kb == 0u64 {
+        return path_direct_child_of_dir(pb, pa)
+    }
+    if ka == 0u64 && kb == 2u64 {
+        return path_direct_child_of_dir(pa, pb)
+    }
+    // dir/* vs dir/*
+    if ka == 2u64 && kb == 2u64 {
+        return pa == pb
+    }
+    // dir/** vs dir/*
+    if ka == 1u64 && kb == 2u64 {
+        return path_under_dir(pb, pa)
+    }
+    if ka == 2u64 && kb == 1u64 {
+        return path_under_dir(pa, pb)
+    }
+    false
+}
+
+/// Fail-closed check verifying that no two distinct lanes have overlapping globs.
+pub fn verify_globs_disjoint(lanes: Vec<WaveLane>) -> bool {
+    let flat_owner: Vec<u64> = []
+    let flat_glob: Vec<str> = []
+    for i in 0u64..lanes.len() {
+        let globs = lanes[i].owned_globs
+        for g in globs {
+            flat_owner.push(i)
+            flat_glob.push(g.clone())
+        }
+    }
+    let n = flat_glob.len()
+    for i in 0u64..n {
+        let owner_a = flat_owner[i]
+        let glob_a = flat_glob[i]
+        for j in (i + 1u64)..n {
+            if owner_a == flat_owner[j] {
+                continue
+            }
+            if globs_overlap(glob_a, flat_glob[j]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Wave Compiler Entry Point
+// ============================================================================
+
+priv fn build_strangler_reason(
+    file: WaveFileInput,
+    cfg: WaveCompileConfig,
+) -> str {
+    if file.lines > cfg.lock_loc_threshold {
+        let out = std.bytes.Bytes.new()
+        out.push_str("monolith LOC exceeds threshold (")
+        out.push_str(wave_format_u64(file.lines))
+        out.push_str(" > ")
+        out.push_str(wave_format_u64(cfg.lock_loc_threshold))
+        out.push_str(")")
+        let raw = std.bytes.Bytes.into_vec(move out)
+        return std.text.from_utf8_lossy(raw.view_of())
+    }
+    if file.import_fan_in >= cfg.lock_fan_in_threshold {
+        let out = std.bytes.Bytes.new()
+        out.push_str("import fan-in exceeds threshold (")
+        out.push_str(wave_format_u64(file.import_fan_in))
+        out.push_str(" >= ")
+        out.push_str(wave_format_u64(cfg.lock_fan_in_threshold))
+        out.push_str(")")
+        let raw = std.bytes.Bytes.into_vec(move out)
+        return std.text.from_utf8_lossy(raw.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("dispatch hub exceeds threshold (")
+    out.push_str(wave_format_u64(file.lines))
+    out.push_str(" > ")
+    out.push_str(wave_format_u64(cfg.dispatch_hub_loc_threshold))
+    out.push_str(")")
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn build_strangler_command(target_path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("fractalpus architect split --target ")
+    out.push_str(target_path)
+    out.push_str(" --strategy strangler-fig")
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn is_stage0_lock(file: WaveFileInput, cfg: WaveCompileConfig) -> bool {
+    if file.lines > cfg.lock_loc_threshold {
+        return true
+    }
+    if file.import_fan_in >= cfg.lock_fan_in_threshold {
+        return true
+    }
+    if file.is_dispatch_hub && file.lines > cfg.dispatch_hub_loc_threshold {
+        return true
+    }
+    false
+}
+
+/// Compiles input files + weighted coupling edges into a provably disjoint
+/// parallel wave plan with Stage-0 Strangler-Fig lock isolation.
+pub fn compile_wave_plan(
+    files: Vec<WaveFileInput>,
+    edges: Vec<WaveCouplingEdge>,
+    cfg: WaveCompileConfig,
+) -> WaveCompilePlan needs { std.sys.Random } fails { std.sys.IoError } {
+    let file_lines_map: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    let lock_map: std.SecureMap<str, WaveStranglerSplit> = std.SecureMap.new<str, WaveStranglerSplit>()?
+    let seen_norm: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    let non_lock_paths: Vec<str> = []
+    let lock_paths: Vec<str> = []
+
+    for f in files {
+        let norm = normalize_wave_path(f.path)
+        if norm.is_empty() {
+            continue
+        }
+        if seen_norm.get_view_str(norm) is .Some(_) {
+            continue
+        }
+        seen_norm.insert(norm.clone(), true)
+        file_lines_map.insert(norm.clone(), f.lines)
+
+        if is_stage0_lock(f, cfg) {
+            let reason = build_strangler_reason(f, cfg)
+            let cmd = build_strangler_command(norm)
+            let split = WaveStranglerSplit {
+                target_path: norm.clone(),
+                lines: f.lines,
+                import_fan_in: f.import_fan_in,
+                reason: move reason,
+                recommended_command: move cmd,
+            }
+            lock_map.insert(norm.clone(), move split)
+            lock_paths.push(move norm)
+        } else {
+            non_lock_paths.push(move norm)
+        }
+    }
+
+    let sorted_lock_paths = wave_sort_dedup_strings(lock_paths)
+    let stage0_splits: Vec<WaveStranglerSplit> = []
+    for lp in sorted_lock_paths {
+        if lock_map.get_view_str(lp) is .Some(sp) {
+            stage0_splits.push(WaveStranglerSplit {
+                target_path: sp.target_path.clone(),
+                lines: sp.lines,
+                import_fan_in: sp.import_fan_in,
+                reason: sp.reason.clone(),
+                recommended_command: sp.recommended_command.clone(),
+            })
+        }
+    }
+
+    let sorted_non_lock = wave_sort_dedup_strings(non_lock_paths)
+    let path_to_idx: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    let parent: Vec<u64> = []
+    for i in 0u64..sorted_non_lock.len() {
+        path_to_idx.insert(sorted_non_lock[i].clone(), i)
+        parent.push(i)
+    }
+
+    for e in edges {
+        if e.weight < cfg.strong_coupling_threshold {
+            continue
+        }
+        let na = normalize_wave_path(e.from_path)
+        let nb = normalize_wave_path(e.to_path)
+        if na.is_empty() || nb.is_empty() || na == nb {
+            continue
+        }
+        let idx_a_opt = path_to_idx.get_view_str(na)
+        let idx_b_opt = path_to_idx.get_view_str(nb)
+        if idx_a_opt is .Some(ia) {
+            if idx_b_opt is .Some(ib) {
+                uf_union(mut parent, ia, ib)
+            }
+        }
+    }
+
+    // Group non-lock files by Union-Find root path (lexicographically ordered).
+    let comp_map: std.SecureMap<str, Vec<str>> = std.SecureMap.new<str, Vec<str>>()?
+    let comp_keys: Vec<str> = []
+    for i in 0u64..sorted_non_lock.len() {
+        let root_idx = uf_find(mut parent, i)
+        let root_key = sorted_non_lock[root_idx]
+        let is_new = match comp_map.get_view_str(root_key) {
+            .Some(_) => false,
+            .None => true,
+        }
+        let members: Vec<str> = []
+        if comp_map.get_view_str(root_key) is .Some(existing) {
+            for xi in 0u64..existing.len() {
+                members.push(existing[xi].clone())
+            }
+        }
+        members.push(sorted_non_lock[i].clone())
+        comp_map.insert(root_key.clone(), move members)
+        if is_new {
+            comp_keys.push(root_key.clone())
+        }
+    }
+
+    let sorted_comp_keys = wave_sort_dedup_strings(comp_keys)
+    let lane_file_groups: Vec<Vec<str>> = []
+    for ck in sorted_comp_keys {
+        if comp_map.get_view_str(ck) is .Some(members) {
+            let sorted_members = wave_sort_dedup_strings(members)
+            lane_file_groups.push(move sorted_members)
+        }
+    }
+
+    let compiled_globs = compile_disjoint_globs_trie(lane_file_groups)?
+    let lanes: Vec<WaveLane> = []
+    for i in 0u64..lane_file_groups.len() {
+        let files_in_lane = lane_file_groups[i].clone()
+        let total_lines: u64 = 0u64
+        for fp in files_in_lane {
+            if file_lines_map.get_view_str(fp) is .Some(ln) {
+                total_lines = total_lines + ln
+            }
+        }
+        lanes.push(WaveLane {
+            lane_id: wave_make_lane_id(i),
+            owned_globs: compiled_globs[i].clone(),
+            files: move files_in_lane,
+            total_lines: total_lines,
+        })
+    }
+
+    let disjoint_ok = verify_globs_disjoint(lanes)
+    let lane_count = lanes.len()
+    let total_files = sorted_lock_paths.len() + sorted_non_lock.len()
+
+    WaveCompilePlan {
+        schema_version: WAVE_SCHEMA_VERSION,
+        total_files: total_files,
+        stage0_strangler_splits: move stage0_splits,
+        lanes: move lanes,
+        lane_count: lane_count,
+        disjoint_verified: disjoint_ok,
+        max_parallelism: lane_count,
+    }
+}
+
+// ============================================================================
+// JSON Serializer
+// ============================================================================
+
+priv fn push_json_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hi = (b >> 4u8) & 15u8
+    let lo = b & 15u8
+    out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+    out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let sb: [u8] = s
+    for i in 0u64..sb.len {
+        let b = sb[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_json_hex_byte(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte(91u8)
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_escaped(mut out, items[i])
+    }
+    out.push_byte(93u8)
+}
+
+pub fn wave_plan_to_json(plan: WaveCompilePlan) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    push_json_escaped(mut out, plan.schema_version)
+
+    out.push_str(",\"total_files\":")
+    out.push_str(wave_format_u64(plan.total_files))
+
+    out.push_str(",\"stage0_strangler_splits\":[")
+    for i in 0u64..plan.stage0_strangler_splits.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let sp = plan.stage0_strangler_splits[i]
+        out.push_str("{\"target_path\":")
+        push_json_escaped(mut out, sp.target_path)
+        out.push_str(",\"lines\":")
+        out.push_str(wave_format_u64(sp.lines))
+        out.push_str(",\"import_fan_in\":")
+        out.push_str(wave_format_u64(sp.import_fan_in))
+        out.push_str(",\"reason\":")
+        push_json_escaped(mut out, sp.reason)
+        out.push_str(",\"recommended_command\":")
+        push_json_escaped(mut out, sp.recommended_command)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+
+    out.push_str(",\"lanes\":[")
+    for i in 0u64..plan.lanes.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let lane = plan.lanes[i]
+        out.push_str("{\"lane_id\":")
+        push_json_escaped(mut out, lane.lane_id)
+        out.push_str(",\"owned_globs\":")
+        push_json_str_array(mut out, lane.owned_globs)
+        out.push_str(",\"files\":")
+        push_json_str_array(mut out, lane.files)
+        out.push_str(",\"total_lines\":")
+        out.push_str(wave_format_u64(lane.total_lines))
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+
+    out.push_str(",\"lane_count\":")
+    out.push_str(wave_format_u64(plan.lane_count))
+
+    out.push_str(",\"disjoint_verified\":")
+    if plan.disjoint_verified {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+
+    out.push_str(",\"max_parallelism\":")
+    out.push_str(wave_format_u64(plan.max_parallelism))
+
+    out.push_byte(125u8)
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}

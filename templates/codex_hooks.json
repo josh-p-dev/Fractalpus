@@ -11,6 +11,11 @@
             "type": "command",
             "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'session_start.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'session_start_consent_and_memory.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "timeout": 5
           }
         ]
       }

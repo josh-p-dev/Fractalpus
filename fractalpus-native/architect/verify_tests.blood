@@ -1,0 +1,85 @@
+namespace architect
+
+test "architect wave compiler proves disjoint cones, lock isolation, coverage, and voi budget" {
+    let clean = ConeVerifyModel {
+        inject_glob_overlap_bug: false,
+        inject_shared_dir_star_bug: false,
+        inject_lock_leak_bug: false,
+        inject_voi_budget_overrun_bug: false,
+    }
+    let sp = verify.spec<ConeVerifyModel, ConeVerifyState, ConeVerifyAct>(clean)
+    let explored = sp.try_explore(.{ name: "architect_disjoint_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 10u64 && edges > 10u64
+    } else {
+        assert false
+    }
+
+    // Concrete step sanity assertions:
+    // Shared directory emits ConcreteFile; exclusive directory emits DirStar; hot lock goes to Stage0Lock.
+    let s0: ConeVerifyState = cone_init_state()
+    let Option.Some(s1) = verify.Model.step(clean, s0, ConeVerifyAct.CompileSharedAlpha) else { assert false; return }
+    assert s1.f0_glob is ConeGlobKind.ConcreteFile
+    assert s1.f0_lane is ConeLane.Lane0
+    assert s1.f0_owners == 1u8
+
+    let Option.Some(s2) = verify.Model.step(clean, s1, ConeVerifyAct.CompileSharedBeta) else { assert false; return }
+    assert s2.f1_glob is ConeGlobKind.ConcreteFile
+    assert s2.f1_lane is ConeLane.Lane1
+    assert s2.f1_owners == 1u8
+
+    let Option.Some(s3) = verify.Model.step(clean, s2, ConeVerifyAct.CompileExclusiveSub) else { assert false; return }
+    assert s3.f2_glob is ConeGlobKind.DirStar
+    assert s3.f2_lane is ConeLane.Lane2
+    assert s3.f2_owners == 1u8
+
+    let Option.Some(s4) = verify.Model.step(clean, s3, ConeVerifyAct.IsolateHotLock) else { assert false; return }
+    assert s4.f3_glob is ConeGlobKind.Stage0Lock
+    assert s4.f3_lane is ConeLane.Stage0
+
+    // VoI scout selection stops when net_voi <= 0 or budget exhausted.
+    assert verify.Model.step(clean, s4, ConeVerifyAct.VoiScout { scout_id: 2u8 }) is Option.None
+    let Option.Some(s5) = verify.Model.step(clean, s4, ConeVerifyAct.VoiScout { scout_id: 0u8 }) else { assert false; return }
+    assert s5.voi_spent == 2u64
+    assert verify.Model.step(clean, s5, ConeVerifyAct.VoiScout { scout_id: 1u8 }) is Option.None
+
+    let Option.Some(s6) = verify.Model.step(clean, s5, ConeVerifyAct.FinalizeWave) else { assert false; return }
+    assert s6.wave_finalized
+}
+
+test "scar_contract architect mutation gate catches all 4 planted mutants" {
+    let glob_overlap_mutant = verify.spec<ConeVerifyModel, ConeVerifyState, ConeVerifyAct>(ConeVerifyModel {
+        inject_glob_overlap_bug: true,
+        inject_shared_dir_star_bug: false,
+        inject_lock_leak_bug: false,
+        inject_voi_budget_overrun_bug: false,
+    }).try_explore(.{ name: "scar_glob_overlap", deadlock: false })
+
+    let shared_dir_star_mutant = verify.spec<ConeVerifyModel, ConeVerifyState, ConeVerifyAct>(ConeVerifyModel {
+        inject_glob_overlap_bug: false,
+        inject_shared_dir_star_bug: true,
+        inject_lock_leak_bug: false,
+        inject_voi_budget_overrun_bug: false,
+    }).try_explore(.{ name: "scar_shared_dir_star", deadlock: false })
+
+    let lock_leak_mutant = verify.spec<ConeVerifyModel, ConeVerifyState, ConeVerifyAct>(ConeVerifyModel {
+        inject_glob_overlap_bug: false,
+        inject_shared_dir_star_bug: false,
+        inject_lock_leak_bug: true,
+        inject_voi_budget_overrun_bug: false,
+    }).try_explore(.{ name: "scar_lock_leak", deadlock: false })
+
+    let voi_overrun_mutant = verify.spec<ConeVerifyModel, ConeVerifyState, ConeVerifyAct>(ConeVerifyModel {
+        inject_glob_overlap_bug: false,
+        inject_shared_dir_star_bug: false,
+        inject_lock_leak_bug: false,
+        inject_voi_budget_overrun_bug: true,
+    }).try_explore(.{ name: "scar_voi_overrun", deadlock: false })
+
+    verify.assert_all_break([
+        verify.breaks("glob_overlap", glob_overlap_mutant.verdict, op: .Some("architect"), kind: .Some(.Custom("disjoint_cones_violated"))),
+        verify.breaks("shared_dir_star", shared_dir_star_mutant.verdict, op: .Some("architect"), kind: .Some(.Custom("disjoint_cones_violated"))),
+        verify.breaks("lock_leak", lock_leak_mutant.verdict, op: .Some("architect"), kind: .Some(.Custom("lock_isolation_violated"))),
+        verify.breaks("voi_budget_overrun", voi_overrun_mutant.verdict, op: .Some("architect"), kind: .Some(.Custom("voi_budget_overrun"))),
+    ])
+}

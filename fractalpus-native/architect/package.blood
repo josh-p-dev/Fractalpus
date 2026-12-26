@@ -1,0 +1,9 @@
+Package {
+    name: "architect"
+    version: "0.1.0"
+    entry: "architect.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+}

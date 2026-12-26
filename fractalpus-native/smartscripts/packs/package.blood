@@ -1,0 +1,5 @@
+Package {
+    name: "smartscripts_packs"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Stdio]
+}

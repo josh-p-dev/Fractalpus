@@ -1,0 +1,102 @@
+/// Core manifest types, JSON rendering helpers, and HashDoS-safe index helper
+/// for the `smartscripts_packs` Blood package.
+namespace smartscripts_packs
+
+@derive(Eq, Show, std.Json)
+pub struct ParamSpec {
+    pub name: str,
+    pub param_type: str,
+    pub required: bool,
+    pub default_value: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StepSpec {
+    pub step_index: u64,
+    pub action: str,
+    pub step_kind: str,
+    pub modality: str,
+    pub command_template: str,
+    pub expected_exit_code: i64,
+    pub timeout_s: u64,
+    pub optional: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConditionSpec {
+    pub name: str,
+    pub field_path: str,
+    pub operator: str,
+    pub expected: str,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DeoptPolicy {
+    pub degrade_after: u64,
+    pub max_consecutive_failures: u64,
+    pub rollback_to_previous: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PackManifest {
+    pub skill_id: str,
+    pub workflow_name: str,
+    pub stack: str,
+    pub version: u64,
+    pub schema_version: str,
+    pub manifest_schema_version: str,
+    pub compiler_abi: str,
+    pub provenance: str,
+    pub enabled: bool,
+    pub input_schema: Vec<ParamSpec>,
+    pub preconditions: Vec<ConditionSpec>,
+    pub postconditions: Vec<ConditionSpec>,
+    pub steps: Vec<StepSpec>,
+    pub deopt_policy: DeoptPolicy,
+}
+
+/// Encodes a single `PackManifest` to JSON using `std.json.encode`.
+pub fn render_pack_json(p: PackManifest) -> str {
+    std.json.encode(p)
+}
+
+/// Encodes a list of `PackManifest` values to a JSON array using `std.json.encode`.
+pub fn render_pack_list_json(packs: Vec<PackManifest>) -> str {
+    std.json.encode(packs)
+}
+
+/// Constructs a HashDoS-resistant `std.SecureMap<str, PackManifest>` seeded from two `u64` words.
+pub fn new_pack_secure_map(seed_lo: u64, seed_hi: u64) -> std.SecureMap<str, PackManifest> {
+    let key_bytes: [u8; 16] = [
+        (seed_lo & 0xffu64).to_u8(),
+        ((seed_lo >> 8) & 0xffu64).to_u8(),
+        ((seed_lo >> 16) & 0xffu64).to_u8(),
+        ((seed_lo >> 24) & 0xffu64).to_u8(),
+        ((seed_lo >> 32) & 0xffu64).to_u8(),
+        ((seed_lo >> 40) & 0xffu64).to_u8(),
+        ((seed_lo >> 48) & 0xffu64).to_u8(),
+        ((seed_lo >> 56) & 0xffu64).to_u8(),
+        (seed_hi & 0xffu64).to_u8(),
+        ((seed_hi >> 8) & 0xffu64).to_u8(),
+        ((seed_hi >> 16) & 0xffu64).to_u8(),
+        ((seed_hi >> 24) & 0xffu64).to_u8(),
+        ((seed_hi >> 32) & 0xffu64).to_u8(),
+        ((seed_hi >> 40) & 0xffu64).to_u8(),
+        ((seed_hi >> 48) & 0xffu64).to_u8(),
+        ((seed_hi >> 56) & 0xffu64).to_u8(),
+    ]
+    std.SecureMap.with_key<str, PackManifest>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+/// Indexes packs by `skill_id` into a HashDoS-resistant `std.SecureMap<str, PackManifest>`.
+pub fn pack_index_map(packs: Vec<PackManifest>) -> std.SecureMap<str, PackManifest> {
+    let idx: std.SecureMap<str, PackManifest> = new_pack_secure_map(
+        0x534d_4152_5453_4301u64,
+        0x5041_434b_535f_4901u64,
+    )
+    for i in 0..packs.len() {
+        let p: PackManifest = packs[i].clone()
+        idx.insert(p.skill_id.clone(), move p)
+    }
+    idx
+}

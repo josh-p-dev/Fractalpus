@@ -709,7 +709,7 @@ def test_envelope_wire_parity_python_to_blood_and_redaction(
     assert round_tripped.idempotency_key == py_dict["idempotency_key"]
 
     # 3. Verify all 10 EnvelopeKind default priorities match between Python and Blood
-    assert len(DEFAULT_PRIORITY_BY_KIND) == 10
+    assert set(DEFAULT_PRIORITY_BY_KIND.keys()) == set(EnvelopeKind)
     for kind_member, expected_prio in DEFAULT_PRIORITY_BY_KIND.items():
         probe = {
             "to": "@l0",

@@ -111,6 +111,34 @@ class BlindDecompReport:
 _TARGET_SPLIT_RE = re.compile(r"[/:\s]+")
 
 
+def _finite_timestamp(value: float) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _lane_error(lanes: Sequence[LaneProposal]) -> str | None:
+    if not lanes:
+        return "empty_lanes"
+    seen: set[str] = set()
+    for lane in lanes:
+        if not isinstance(lane.lane_id, str) or not lane.lane_id.strip():
+            return "invalid_lane_id"
+        if lane.lane_id in seen:
+            return f"duplicate_lane_id:{lane.lane_id}"
+        seen.add(lane.lane_id)
+    return None
+
+
+def _draft_error(sealed_at_s: float, lanes: Sequence[LaneProposal]) -> str | None:
+    if not _finite_timestamp(sealed_at_s):
+        return "invalid_sealed_at_s"
+    return _lane_error(lanes)
+
+
 def _normalize_glob(pattern: str) -> str:
     """Normalize a glob pattern for consistent comparison and hashing."""
     normalized = pattern.strip().replace("\\", "/")
@@ -232,8 +260,11 @@ class BlindDecompProtocol:
         persist_path: str | pathlib.Path | None = None,
     ) -> SealedDraft:
         """Seal an L0 decomposition draft with a deterministic SHA-256 digest."""
-        ts = float(time.time() if sealed_at_s is None else sealed_at_s)
+        ts = time.time() if sealed_at_s is None else sealed_at_s
         lanes_tuple = tuple(lanes)
+        if error := _draft_error(ts, lanes_tuple):
+            raise ValueError(error)
+        ts = float(ts)
         canonical_payload = _build_canonical_payload(draft_id, author, ts, lanes_tuple)
         seal_sha256 = _sha256_hex(canonical_payload)
 
@@ -261,6 +292,8 @@ class BlindDecompProtocol:
 
     def verify_seal_integrity(self, seal: SealedDraft) -> tuple[bool, str]:
         """Verify canonical payload consistency, SHA-256 digest, and persisted file."""
+        if error := _draft_error(seal.sealed_at_s, seal.lanes):
+            return (False, error)
         recomputed_payload = _build_canonical_payload(
             seal.draft_id,
             seal.author,
@@ -304,36 +337,60 @@ class BlindDecompProtocol:
         *,
         expected_minds: Sequence[str] | None = None,
     ) -> tuple[bool, tuple[str, ...]]:
-        """Verify no non-author actor accessed the sealed draft before completion."""
+        """Require three independent submissions and no pre-completion access."""
         reasons: list[str] = []
 
+        if error := _draft_error(seal.sealed_at_s, seal.lanes):
+            return (False, (error,))
         if not submissions:
             reasons.append("no_mind_submissions")
 
+        if any(not isinstance(sub.mind_id, str) or not sub.mind_id.strip() for sub in submissions):
+            return (False, ("invalid_mind_id",))
         counts = Counter(sub.mind_id for sub in submissions)
+        if len(counts) != 3:
+            reasons.append("expected_three_distinct_minds")
+        if seal.author in counts:
+            reasons.append(f"author_participation:{seal.author}")
         for mind_id, count in sorted(counts.items()):
             if count > 1:
                 reasons.append(f"duplicate_mind:{mind_id}")
 
         if expected_minds is not None:
-            submitted_ids = set(counts.keys())
-            for expected in expected_minds:
-                if expected not in submitted_ids:
-                    reasons.append(f"missing_mind:{expected}")
+            if isinstance(expected_minds, str) or any(
+                not isinstance(mind, str) or not mind.strip() for mind in expected_minds
+            ):
+                return (False, ("invalid_expected_minds",))
+            expected_ids = set(expected_minds)
+            if len(expected_minds) != 3 or len(expected_ids) != 3:
+                reasons.append("invalid_expected_minds")
+            for missing in sorted(expected_ids - counts.keys()):
+                reasons.append(f"missing_mind:{missing}")
+            for extra in sorted(counts.keys() - expected_ids):
+                reasons.append(f"unexpected_mind:{extra}")
 
         for sub in submissions:
-            if sub.completed_at_s < sub.started_at_s:
+            if error := _lane_error(sub.lanes):
+                reasons.append(f"{error}:{sub.mind_id}")
+            if (
+                not _finite_timestamp(sub.started_at_s)
+                or not _finite_timestamp(sub.completed_at_s)
+                or sub.completed_at_s < sub.started_at_s
+            ):
                 reasons.append(f"invalid_window:{sub.mind_id}")
-            if sub.started_at_s < seal.sealed_at_s:
+            elif sub.started_at_s < seal.sealed_at_s:
                 reasons.append(f"started_before_seal:{sub.mind_id}")
 
+        if reasons:
+            return (False, tuple(reasons))
+
         completion_by_mind = {sub.mind_id: sub.completed_at_s for sub in submissions}
-        latest_completion = max(
-            (sub.completed_at_s for sub in submissions),
-            default=math.inf,
-        )
+        latest_completion = max(completion_by_mind.values())
 
         for event in access_log:
+            if not _finite_timestamp(event.timestamp_s):
+                reasons.append(f"invalid_access_timestamp:{event.actor}")
+                continue
             if event.actor == seal.author:
                 continue
             if not _target_matches_seal(event.target, seal):
@@ -352,6 +409,16 @@ class BlindDecompProtocol:
         submissions: Sequence[MindSubmission],
     ) -> DisagreementDiff:
         """Compare independent mind submissions against the sealed L0 draft."""
+        valid, reasons = self.verify_zero_leakage(seal, submissions, ())
+        if not valid:
+            raise SealLeakError("; ".join(reasons))
+        return self._validated_diff(seal, submissions)
+
+    @staticmethod
+    def _validated_diff(
+        seal: SealedDraft,
+        submissions: Sequence[MindSubmission],
+    ) -> DisagreementDiff:
         from .event_replay import globs_overlap
 
         n = len(submissions)
@@ -367,10 +434,6 @@ class BlindDecompProtocol:
         abandoned: list[str] = []
 
         for l0_lane in seal.lanes:
-            if n == 0:
-                abandoned.append(l0_lane.lane_id)
-                continue
-
             l0_objective = l0_lane.objective.strip()
             l0_globs = _normalize_globs(l0_lane.owned_globs)
 
@@ -451,11 +514,7 @@ class BlindDecompProtocol:
                         row[m2] = len(set1 & set2) / len(union)
             agreement_matrix[m1] = row
 
-        total_l0 = len(seal.lanes)
-        if total_l0 == 0:
-            ratio = 0.0
-        else:
-            ratio = (len(redirected) + len(abandoned)) / total_l0
+        ratio = (len(redirected) + len(abandoned)) / len(seal.lanes)
 
         return DisagreementDiff(
             kept_lanes=tuple(kept),
@@ -506,7 +565,7 @@ class BlindDecompProtocol:
                 participating_minds=participating_minds,
             )
 
-        diff = self.compute_disagreement_diff(seal, submissions)
+        diff = self._validated_diff(seal, submissions)
         return BlindDecompReport(
             draft_id=seal.draft_id,
             valid=True,

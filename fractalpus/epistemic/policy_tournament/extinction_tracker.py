@@ -4,7 +4,7 @@ Evaluates active and extinct beliefs imported from graveyard scar records,
 enforcing a strict safety invariant: a belief is never marked ``compost_now``
 solely because it has been idle (``firing_count == 0``). Composting requires
 either verified causal assumption expiry or completed safe randomized exposure
-trials showing zero hits.
+trials showing zero hits. Active protections veto both paths.
 """
 from __future__ import annotations
 
@@ -50,11 +50,24 @@ def _nonneg_int(value: Any) -> int:
         return 0
 
 
+def _require_nonnegative(name: str, value: float) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{name} must be finite and nonnegative")
+
+
 def _first_parsed_utc(scar: Mapping[str, Any], keys: Sequence[str]) -> float | None:
     for key in keys:
-        parsed = _parse_iso_utc_s(scar.get(key))
-        if parsed is not None:
-            return parsed
+        if scar.get(key) is None:
+            continue
+        parsed = _parse_iso_utc_s(scar[key])
+        if parsed is None:
+            raise ValueError(f"Malformed {key} timestamp")
+        return parsed
     return None
 
 
@@ -81,6 +94,25 @@ class BeliefRecord:
     tags: tuple[str, ...] = ()
     owned_globs: tuple[str, ...] = ()
     e_value: float = 1.0
+
+    def __post_init__(self) -> None:
+        _require_nonnegative("created_at_s", self.created_at_s)
+        _require_nonnegative("maintenance_cost_s", self.maintenance_cost_s)
+        for name in (
+            "firing_count", "prevented_incidents", "false_positive_blocks",
+            "override_count", "exposure_trials", "exposure_hits",
+        ):
+            count = getattr(self, name)
+            if type(count) is not int or count < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        previous = self.created_at_s
+        for name in ("assumption_expired_at_s", "extinct_at_s"):
+            timestamp = getattr(self, name)
+            if timestamp is not None:
+                _require_nonnegative(name, timestamp)
+                if timestamp < previous:
+                    raise ValueError(f"{name} violates creation, expiry, extinction order")
+                previous = timestamp
 
     @classmethod
     def from_scar_dict(
@@ -111,18 +143,14 @@ class BeliefRecord:
         false_positive_blocks = _nonneg_int(scar.get("false_positive_blocks"))
         override_count = _nonneg_int(scar.get("override_count"))
 
+        invalid_at = _first_parsed_utc(scar, ("invalid_at",))
         resolved_expired_at_s = assumption_expired_at_s
         if resolved_expired_at_s is None:
-            has_invalid_at = bool(str(scar.get("invalid_at") or "").strip())
-            is_expired_state = (
-                antibody_state in _EXPIRED_ANTIBODY_STATES
-                or scar.get("quarantined") is True
-                or has_invalid_at
-            )
-            if is_expired_state:
-                resolved_expired_at_s = _first_parsed_utc(
-                    scar, ("invalid_at", "valid_to", "expires_utc")
-                )
+            resolved_expired_at_s = invalid_at
+        if resolved_expired_at_s is None and (
+            antibody_state in _EXPIRED_ANTIBODY_STATES or scar.get("quarantined") is True
+        ):
+            resolved_expired_at_s = _first_parsed_utc(scar, ("valid_to", "expires_utc"))
 
         assumption_expiry_reason = (
             str(scar.get("expiry_condition") or scar.get("reason") or "").strip()
@@ -170,6 +198,8 @@ class CompostDecision:
     exposure_trials: int
     exposure_hits: int
     priority_score: float
+    right_censored_age_s: float | None = None
+    verified_exposure_trials: int = 0
 
 
 @dataclass(frozen=True)
@@ -193,7 +223,12 @@ class ExtinctionReport:
 
 
 class BeliefExtinctionTracker:
-    """Tracks assumption expiry, exposure evidence, and belief composting decisions."""
+    """Track exposure evidence within one tracker lifetime.
+
+    A selection authorizes one trial per selected snapshot until the next draw.
+    Imported counters and ad hoc observations still carry protective evidence,
+    but cannot establish randomized zero-hit evidence.
+    """
 
     def __init__(
         self,
@@ -204,11 +239,34 @@ class BeliefExtinctionTracker:
         maintenance_cost_per_s: float = 0.01,
         idle_suspect_after_s: float = _SECONDS_PER_DAY,
     ) -> None:
+        if type(min_exposure_trials) is not int or min_exposure_trials < 1:
+            raise ValueError("min_exposure_trials must be a positive integer")
+        _require_nonnegative("incident_value_weight", incident_value_weight)
+        _require_nonnegative("false_positive_cost_weight", false_positive_cost_weight)
+        _require_nonnegative("maintenance_cost_per_s", maintenance_cost_per_s)
+        _require_nonnegative("idle_suspect_after_s", idle_suspect_after_s)
         self.min_exposure_trials = min_exposure_trials
         self.incident_value_weight = incident_value_weight
         self.false_positive_cost_weight = false_positive_cost_weight
         self.maintenance_cost_per_s = maintenance_cost_per_s
         self.idle_suspect_after_s = idle_suspect_after_s
+        self._pending: dict[str, BeliefRecord] = {}
+        self._verified: dict[str, tuple[BeliefRecord, int]] = {}
+
+    def _verified_count(self, belief: BeliefRecord) -> int:
+        entry = self._verified.get(belief.belief_id)
+        return entry[1] if entry and entry[0] is belief else 0
+
+    def _stale_trial_history(self, belief: BeliefRecord) -> bool:
+        entry = self._verified.get(belief.belief_id)
+        if entry is None:
+            return False
+        latest, _ = entry
+        return (
+            belief.exposure_trials < latest.exposure_trials
+            or belief.exposure_hits < latest.exposure_hits
+            or belief.prevented_incidents < latest.prevented_incidents
+        )
 
     def net_epistemic_value(self, belief: BeliefRecord) -> float:
         """Compute net epistemic value combining prevented incidents and costs."""
@@ -219,63 +277,60 @@ class BeliefExtinctionTracker:
         maintenance = belief.maintenance_cost_s * self.maintenance_cost_per_s
         return benefit - friction - maintenance
 
-    def _compute_extinction_latency_s(
-        self, belief: BeliefRecord, *, now_s: float
-    ) -> float | None:
-        if belief.assumption_expired_at_s is None:
-            return None
-        end_s = belief.extinct_at_s if belief.extinct_at_s is not None else now_s
-        if end_s >= belief.assumption_expired_at_s:
-            return end_s - belief.assumption_expired_at_s
-        return None
+    @staticmethod
+    def _check_snapshot(beliefs: Sequence[BeliefRecord], now_s: float | None) -> None:
+        seen = set()
+        for belief in beliefs:
+            if belief.belief_id in seen:
+                raise ValueError(f"Duplicate belief_id: {belief.belief_id}")
+            seen.add(belief.belief_id)
+            if now_s is not None:
+                if belief.created_at_s > now_s:
+                    raise ValueError("created_at_s cannot be in the future")
+                if belief.extinct_at_s is not None and belief.extinct_at_s > now_s:
+                    raise ValueError("extinct_at_s cannot be in the future")
 
     def _decide(self, belief: BeliefRecord, *, now_s: float) -> CompostDecision:
         value = self.net_epistemic_value(belief)
-        latency_s = self._compute_extinction_latency_s(belief, now_s=now_s)
-        causal_assumption_expired = (
-            belief.assumption_expired_at_s is not None
-            and belief.assumption_expired_at_s <= now_s
-        )
-        exposure_confirmed_dead = (
-            belief.exposure_trials >= self.min_exposure_trials
-            and belief.exposure_hits == 0
-        )
-        age_s = max(0.0, now_s - belief.created_at_s)
+        expired = belief.assumption_expired_at_s
+        causal_assumption_expired = expired is not None and expired <= now_s
+        latency_s = censored_age_s = None
+        if causal_assumption_expired:
+            if belief.extinct_at_s is None:
+                censored_age_s = now_s - expired
+            else:
+                latency_s = belief.extinct_at_s - expired
+        verified_trials = self._verified_count(belief)
+        age_s = now_s - belief.created_at_s
         maintenance_drag = belief.maintenance_cost_s * self.maintenance_cost_per_s
 
         if belief.extinct_at_s is not None:
             action = "already_extinct"
             rationale = "belief already marked extinct"
             priority_score = 0.0
+        elif self._stale_trial_history(belief):
+            action = "keep"
+            rationale = "outdated exposure history cannot establish safe composting"
+            priority_score = 0.0
+        elif belief.exposure_hits or belief.prevented_incidents or value > 0:
+            action = "keep"
+            rationale = "active protective evidence vetoes composting"
+            priority_score = max(1.0, 100.0 - max(0.0, value))
         elif causal_assumption_expired:
             action = "compost_now"
             reason = belief.assumption_expiry_reason or "assumption expired"
             rationale = f"verified causal assumption expiry: {reason}"
-            latency_days = (latency_s or 0.0) / _SECONDS_PER_DAY
+            latency_days = (censored_age_s or 0.0) / _SECONDS_PER_DAY
             priority_score = (
                 1100.0 + max(0.0, -value) + maintenance_drag + latency_days
             )
-        elif exposure_confirmed_dead:
+        elif verified_trials >= self.min_exposure_trials:
             action = "compost_now"
             rationale = (
                 f"randomized exposure confirmed zero hits across "
-                f"{belief.exposure_trials} trials"
+                f"{verified_trials} trials"
             )
             priority_score = 1000.0 + max(0.0, -value) + maintenance_drag
-        elif belief.exposure_hits > 0 or belief.prevented_incidents > 0:
-            if value < 0:
-                action = "schedule_randomized_exposure"
-                rationale = (
-                    "net-negative epistemic value with prior hits; "
-                    "requires exposure or expiry gate before composting"
-                )
-                priority_score = (
-                    500.0 + max(0.0, -value) + maintenance_drag + (age_s / _SECONDS_PER_DAY)
-                )
-            else:
-                action = "keep"
-                rationale = "active protective evidence with non-negative epistemic value"
-                priority_score = max(1.0, 100.0 - max(0.0, value))
         elif belief.firing_count == 0 or value < 0:
             action = "schedule_randomized_exposure"
             if belief.firing_count == 0:
@@ -306,6 +361,8 @@ class BeliefExtinctionTracker:
             exposure_trials=belief.exposure_trials,
             exposure_hits=belief.exposure_hits,
             priority_score=priority_score,
+            right_censored_age_s=censored_age_s,
+            verified_exposure_trials=verified_trials,
         )
 
     def evaluate(
@@ -316,6 +373,9 @@ class BeliefExtinctionTracker:
         window_s: float = _SECONDS_PER_DAY * 7.0,
     ) -> ExtinctionReport:
         """Evaluate all beliefs at ``now_s`` and summarize extinction metrics."""
+        _require_nonnegative("now_s", now_s)
+        self._check_snapshot(beliefs, now_s)
+        _require_nonnegative("window_s", window_s)
         if window_s <= 0:
             raise ValueError(f"window_s must be positive (got {window_s!r}).")
 
@@ -387,8 +447,9 @@ class BeliefExtinctionTracker:
         now_s: float | None = None,
     ) -> tuple[BeliefRecord, ...]:
         """Deterministically sample eligible beliefs for safe randomized exposure."""
-        if batch_size <= 0:
-            return ()
+        if now_s is not None:
+            _require_nonnegative("now_s", now_s)
+        self._check_snapshot(beliefs, now_s)
 
         eligible = [
             b
@@ -399,13 +460,17 @@ class BeliefExtinctionTracker:
                 and now_s is not None
                 and b.assumption_expired_at_s <= now_s
             )
-            and b.exposure_trials < self.min_exposure_trials
+            and not self._stale_trial_history(b)
+            and self._verified_count(b) < self.min_exposure_trials
             and b.exposure_hits == 0
+            and b.prevented_incidents == 0
             and (b.firing_count == 0 or self.net_epistemic_value(b) < 0)
         ]
         eligible.sort(key=lambda b: b.belief_id)
         random.Random(seed).shuffle(eligible)
-        return tuple(eligible[:batch_size])
+        batch = tuple(eligible[:max(0, batch_size)])
+        self._pending = {b.belief_id: b for b in batch}
+        return batch
 
     def record_exposure_trial(
         self,
@@ -415,9 +480,22 @@ class BeliefExtinctionTracker:
         prevented_incident: bool = False,
         false_positive_block: bool = False,
     ) -> BeliefRecord:
-        """Return a new ``BeliefRecord`` with one exposure trial recorded."""
-        fired = hit_observed or prevented_incident or false_positive_block
-        return replace(
+        """Record an observation, consuming a matching randomized draw once."""
+        for name, outcome in (
+            ("hit_observed", hit_observed),
+            ("prevented_incident", prevented_incident),
+            ("false_positive_block", false_positive_block),
+        ):
+            if type(outcome) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        stale = self._stale_trial_history(belief)
+        protective = hit_observed or prevented_incident
+        if stale and protective:
+            # Apply late protective evidence to the latest history without
+            # claiming a randomized draw from a different snapshot.
+            belief = self._verified[belief.belief_id][0]
+        fired = protective or false_positive_block
+        updated = replace(
             belief,
             exposure_trials=belief.exposure_trials + 1,
             exposure_hits=belief.exposure_hits + (1 if hit_observed else 0),
@@ -429,6 +507,11 @@ class BeliefExtinctionTracker:
                 belief.false_positive_blocks + (1 if false_positive_block else 0)
             ),
         )
+        if not stale or protective:
+            pending = self._pending.pop(belief.belief_id, None)
+            count = self._verified_count(belief) + int(not stale and pending is belief)
+            self._verified[belief.belief_id] = (updated, count)
+        return updated
 
 
 __all__ = [

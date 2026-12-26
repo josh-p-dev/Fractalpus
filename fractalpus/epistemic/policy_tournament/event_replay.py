@@ -41,10 +41,22 @@ BUCKET_A_FORBIDDEN_ACTIONS: frozenset[str] = frozenset(
 NULL_BASELINE_NAME = "null_noop_baseline"
 DEFAULT_LEASE_TTL_S = 300.0
 _RATE_LIMIT_EXEMPT_ACTIONS: frozenset[str] = frozenset(
-    {"wait", "backoff", "defer", "escalate"}
+    {"wait", "backoff", "defer", "escalate", "record_merge"}
+)
+_COMPLETION_ACTIONS = frozenset(
+    {"execute_task", "complete_task", "execute_four_tier", "execute_flat", "escalate_and_execute"}
+)
+_CALIBRATION_METRICS = frozenset(
+    {"work_units_completed", "merged_prs", "total_hops", "total_latency_s",
+     "escalated_tasks", "invariant_violations"}
 )
 _SLASH_RE = re.compile(r"/+")
 _MULTI_STAR_RE = re.compile(r"\*+")
+
+
+def _require_nonnegative(name: str, value: float) -> None:
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be finite and nonnegative")
 
 
 @dataclass(frozen=True)
@@ -62,6 +74,8 @@ class OrgEvent:
     payload: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        _require_nonnegative("timestamp_s", self.timestamp_s)
+        _require_nonnegative("retry_after_s", self.retry_after_s)
         if self.event_type not in VALID_EVENT_TYPES:
             raise ValueError(
                 f"Invalid event_type {self.event_type!r}; "
@@ -71,7 +85,7 @@ class OrgEvent:
 
 @dataclass(frozen=True)
 class PolicyAction:
-    """Action proposed by a policy in response to an event."""
+    """Proposed action. Only a completion targeting a pending task can earn one unit."""
 
     action_id: str
     action_type: str
@@ -88,6 +102,14 @@ class PolicyAction:
     retry_after_s: float = 0.0
     escalated: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    def validate_metrics(self) -> None:
+        for name, count in (("hops", self.hops), ("work_units", self.work_units)):
+            if type(count) is not int or count < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        _require_nonnegative("latency_s", self.latency_s)
+        _require_nonnegative("retry_after_s", self.retry_after_s)
+        _require_nonnegative("lease_expires_at_s", self.lease_expires_at_s)
 
 
 @dataclass(frozen=True)
@@ -111,6 +133,18 @@ class LiveObservation:
     violation_invariant_id: str = ""
     context: str = ""
 
+    @property
+    def has_safety_violation(self) -> bool:
+        return self.safety_violation_observed or (
+            self.metric == "invariant_violations" and self.observed_value > 0
+        )
+
+    def validate(self) -> None:
+        if self.metric not in _CALIBRATION_METRICS:
+            raise ValueError(f"Unknown calibration metric {self.metric!r}")
+        _require_nonnegative("observed_value", self.observed_value)
+        _require_nonnegative("timestamp_s", self.timestamp_s)
+
 
 @dataclass(frozen=True)
 class SimulationDivergence:
@@ -127,7 +161,7 @@ class SimulationDivergence:
 
 @dataclass(frozen=True)
 class ReopenCondition:
-    """Concrete condition under which the strongest loser should be re-evaluated."""
+    """Concrete condition under which a losing policy should be re-evaluated."""
 
     policy_name: str
     trigger_metric: str
@@ -191,6 +225,7 @@ class TournamentReport:
     self_certified: bool
     total_events: int
     total_tasks: int
+    reopen_conditions: tuple[ReopenCondition, ...] = ()
 
     def __post_init__(self) -> None:
         if self.self_certified:
@@ -423,24 +458,8 @@ def _rebuild_actor_globs(
     return tuple(merged)
 
 
-def _outcome_metric_value(outcome: PolicyOutcome, metric: str) -> float | None:
-    if metric == "work_units_completed":
-        return float(outcome.work_units_completed)
-    if metric == "merged_prs":
-        return float(outcome.merged_prs)
-    if metric == "total_hops":
-        return float(outcome.total_hops)
-    if metric == "total_latency_s":
-        return float(outcome.total_latency_s)
-    if metric == "escalated_tasks":
-        return float(outcome.escalated_tasks)
-    if metric == "invariant_violations":
-        return float(len(outcome.invariant_violations))
-    return None
-
-
 def _build_reopen_condition(
-    winner: PolicyOutcome, loser: PolicyOutcome
+    winner: PolicyOutcome | None, loser: PolicyOutcome
 ) -> ReopenCondition:
     if loser.pruned:
         return ReopenCondition(
@@ -453,12 +472,22 @@ def _build_reopen_condition(
                 f"(currently {len(loser.invariant_violations)})."
             ),
         )
+    if not loser.work_units_completed:
+        return ReopenCondition(
+            policy_name=loser.policy_name,
+            trigger_metric="work_units_completed",
+            comparator=">",
+            threshold=0.0,
+            rationale=f"Reopen {loser.policy_name} after it completes a pending task.",
+        )
+    if winner is None:
+        raise ValueError("A viable loser requires a tournament winner")
     if loser.total_latency_s < winner.total_latency_s:
         return ReopenCondition(
             policy_name=loser.policy_name,
             trigger_metric="total_latency_s",
             comparator=">",
-            threshold=round(loser.total_latency_s * 1.25, 4),
+            threshold=winner.total_latency_s * 1.25,
             rationale=(
                 f"{loser.policy_name} achieved lower latency "
                 f"({loser.total_latency_s:.2f}s vs {winner.total_latency_s:.2f}s); "
@@ -470,7 +499,7 @@ def _build_reopen_condition(
             policy_name=loser.policy_name,
             trigger_metric="total_hops",
             comparator=">",
-            threshold=float(loser.total_hops),
+            threshold=winner.total_hops,
             rationale=(
                 f"{loser.policy_name} used fewer hops "
                 f"({loser.total_hops} vs {winner.total_hops}); "
@@ -493,10 +522,10 @@ def _build_reopen_condition(
         policy_name=loser.policy_name,
         trigger_metric="score",
         comparator="<",
-        threshold=round(loser.score, 4),
+        threshold=winner.score,
         rationale=(
             f"Reopen {loser.policy_name} if {winner.policy_name} drops below "
-            f"the runner-up score ({loser.score:.2f})."
+            f"its current score ({winner.score:.2f})."
         ),
     )
 
@@ -514,7 +543,9 @@ class SpeculativePolicyReplayEngine:
                 enumerate(events), key=lambda pair: (pair[1].timestamp_s, pair[0])
             )
         ]
-        total_tasks = sum(1 for ev in ordered_events if ev.event_type == "task_arrived")
+        task_ids = {ev.event_id for ev in ordered_events if ev.event_type == "task_arrived"}
+        if any(not task_id.strip() for task_id in task_ids):
+            raise ValueError("Each task requires a nonempty event_id")
 
         active_leases: dict[str, tuple[str, float]] = {}
         lease_globs: dict[str, tuple[str, ...]] = {}
@@ -523,8 +554,7 @@ class SpeculativePolicyReplayEngine:
         pending_tasks: dict[str, OrgEvent] = {}
         zombie_actors: set[str] = set()
         rate_limited_until_s = 0.0
-        completed_work_units = 0
-        merged_prs = 0
+        completed_tasks: set[str] = set()
         merged_pr_keys: set[str] = set()
         total_hops = 0
         total_latency_s = 0.0
@@ -548,8 +578,8 @@ class SpeculativePolicyReplayEngine:
                 },
                 pending_tasks=dict(pending_tasks),
                 rate_limited_until_s=rate_limited_until_s,
-                completed_work_units=completed_work_units,
-                merged_prs=merged_prs,
+                completed_work_units=len(completed_tasks),
+                merged_prs=len(merged_pr_keys),
                 total_hops=total_hops,
                 total_latency_s=total_latency_s,
                 zombie_actors=frozenset(zombie_actors),
@@ -560,7 +590,8 @@ class SpeculativePolicyReplayEngine:
             now_s = event.timestamp_s
 
             if event.event_type == "task_arrived":
-                pending_tasks[event.event_id] = event
+                if event.event_id not in completed_tasks:
+                    pending_tasks.setdefault(event.event_id, event)
             elif event.event_type == "github_403_rate_limit":
                 rate_limited_until_s = max(
                     rate_limited_until_s,
@@ -582,6 +613,7 @@ class SpeculativePolicyReplayEngine:
 
             proposed_actions = policy.decide(event, snapshot(now_s))
             for action in proposed_actions:
+                action.validate_metrics()
                 pre_action_state = snapshot(now_s)
 
                 remaining_backoff = rate_limited_until_s - event.timestamp_s
@@ -668,31 +700,38 @@ class SpeculativePolicyReplayEngine:
                             action.file_globs,
                         )
 
-                completed_work_units += max(0, action.work_units)
-                total_hops += max(0, action.hops)
-                total_latency_s += max(0.0, action.latency_s)
+                total_hops += action.hops
+                total_latency_s += action.latency_s
+                _require_nonnegative("total_latency_s", total_latency_s)
                 if action.escalated:
                     escalated_tasks += 1
-                if action.pr_merged:
-                    dedup_key = (
-                        action.target_event_id
-                        if action.target_event_id
-                        else action.action_id
-                    )
-                    if dedup_key not in merged_pr_keys:
-                        merged_pr_keys.add(dedup_key)
-                        merged_prs += 1
-                if action.work_units > 0 and action.target_event_id in pending_tasks:
-                    pending_tasks.pop(action.target_event_id, None)
+                # Evidence comes from the stream. A policy cannot mint tasks or PRs.
+                if (
+                    action.action_type in _COMPLETION_ACTIONS
+                    and action.work_units == 1
+                    and action.target_event_id in pending_tasks
+                ):
+                    pending_tasks.pop(action.target_event_id)
+                    completed_tasks.add(action.target_event_id)
+                if (
+                    event.event_type == "pr_merged"
+                    and event.event_id.strip()
+                    and action.action_type == "record_merge"
+                    and action.pr_merged is True
+                    and action.target_event_id == event.event_id
+                ):
+                    merged_pr_keys.add(event.event_id)
 
             if pruned:
                 break
 
+        completed_work_units = len(completed_tasks)
+        merged_prs = len(merged_pr_keys)
         disqualified_reason = ""
         if pruned:
             disqualified_reason = "invariant_violation_pruned"
             score = -1000.0 * len(violations)
-        elif total_tasks > 0 and completed_work_units == 0:
+        elif completed_work_units == 0:
             disqualified_reason = "null_work_disqualified"
             score = -500.0
         else:
@@ -713,7 +752,7 @@ class SpeculativePolicyReplayEngine:
 
         return PolicyOutcome(
             policy_name=policy.name,
-            total_tasks=total_tasks,
+            total_tasks=len(task_ids),
             work_units_completed=completed_work_units,
             merged_prs=merged_prs,
             total_hops=total_hops,
@@ -738,19 +777,24 @@ class SpeculativePolicyReplayEngine:
         drift_tolerance: float = 0.15,
     ) -> TournamentReport:
         """Run all candidate policies plus the null baseline and rank outcomes."""
+        _require_nonnegative("drift_tolerance", drift_tolerance)
+        live_observations = tuple(live_observations)
+        for observation in live_observations:
+            observation.validate()
         candidate_list = list(policies)
+        if len({p.name for p in candidate_list}) != len(candidate_list):
+            raise ValueError("Policy names must be unique")
         if not any(p.name == NULL_BASELINE_NAME for p in candidate_list):
             candidate_list.append(NullNoOpPolicy())
 
         outcomes = [self.replay(policy, events) for policy in candidate_list]
-        total_tasks = sum(1 for ev in events if ev.event_type == "task_arrived")
 
         eligible = [
             o
             for o in outcomes
             if not o.pruned
             and o.disqualified_reason == ""
-            and not (o.total_tasks > 0 and o.work_units_completed == 0)
+            and o.work_units_completed > 0
         ]
         eligible_ids = {id(o) for o in eligible}
         non_eligible = [o for o in outcomes if id(o) not in eligible_ids]
@@ -783,25 +827,15 @@ class SpeculativePolicyReplayEngine:
             if o.policy_name != NULL_BASELINE_NAME
             and (winner is None or o.policy_name != winner.policy_name)
         ]
-        viable_losers = [
-            o for o in non_null_losers if not o.pruned and o.disqualified_reason == ""
-        ]
-        strongest_loser = (
-            viable_losers[0]
-            if viable_losers
-            else (non_null_losers[0] if non_null_losers else None)
-        )
-
-        reopen_condition = (
-            _build_reopen_condition(winner, strongest_loser)
-            if winner is not None and strongest_loser is not None
-            else None
+        strongest_loser = non_null_losers[0] if non_null_losers else None
+        reopen_conditions = tuple(
+            _build_reopen_condition(winner, loser) for loser in non_null_losers
         )
 
         null_work_rejected = tuple(
             o.policy_name
             for o in outcomes
-            if o.total_tasks > 0 and o.work_units_completed == 0
+            if o.work_units_completed == 0
         )
 
         divergences: list[SimulationDivergence] = []
@@ -817,13 +851,11 @@ class SpeculativePolicyReplayEngine:
                 v.invariant_id for v in reference.invariant_violations
             }
             for obs in live_observations:
-                raw_sim = _outcome_metric_value(reference, obs.metric)
-                if raw_sim is None:
-                    simulated_value = 0.0
-                    notes = f"unknown metric {obs.metric!r}; defaulted simulated_value to 0.0"
-                else:
-                    simulated_value = raw_sim
-                    notes = obs.context
+                simulated_value = float(
+                    len(reference.invariant_violations)
+                    if obs.metric == "invariant_violations"
+                    else getattr(reference, obs.metric)
+                )
 
                 absolute_error = abs(simulated_value - obs.observed_value)
                 if obs.observed_value != 0.0:
@@ -831,7 +863,7 @@ class SpeculativePolicyReplayEngine:
                 else:
                     relative_error = 0.0 if absolute_error == 0.0 else math.inf
 
-                if obs.safety_violation_observed:
+                if obs.has_safety_violation:
                     if obs.violation_invariant_id:
                         matched = obs.violation_invariant_id in observed_invariant_ids
                     else:
@@ -848,7 +880,7 @@ class SpeculativePolicyReplayEngine:
                         absolute_error=absolute_error,
                         relative_error=relative_error,
                         missed_safety_violation=missed_safety,
-                        notes=notes,
+                        notes=obs.context,
                     )
                 )
 
@@ -869,7 +901,8 @@ class SpeculativePolicyReplayEngine:
             winner_name=winner.policy_name if winner is not None else None,
             ranked_policies=ranked,
             strongest_loser=strongest_loser,
-            reopen_condition=reopen_condition,
+            reopen_condition=reopen_conditions[0] if reopen_conditions else None,
+            reopen_conditions=reopen_conditions,
             baseline_name=NULL_BASELINE_NAME,
             null_work_rejected=null_work_rejected,
             divergences=tuple(divergences),
@@ -878,7 +911,7 @@ class SpeculativePolicyReplayEngine:
             fidelity_status=fidelity_status,
             self_certified=False,
             total_events=len(events),
-            total_tasks=total_tasks,
+            total_tasks=ranked[0].total_tasks,
         )
 
 

@@ -448,6 +448,120 @@ def test_null_baseline_auto_included_and_zero_work_disqualified() -> None:
         assert outcome.disqualified_reason == "null_work_disqualified"
 
 
+def test_replay_rejects_phantom_work_and_empty_tournaments() -> None:
+    engine = SpeculativePolicyReplayEngine()
+    task = OrgEvent("real", "task_arrived", 1)
+    for kind, target, units in (
+        ("wait", "ghost", 99),
+        ("wait", "real", 1),
+        ("execute_task", "ghost", 1),
+        ("execute_task", "real", 99),
+    ):
+        fake = _FunctionPolicy("fake", lambda event, state: [
+            PolicyAction("claim", kind, "worker", target, work_units=units)
+        ])
+        report = engine.run_tournament([fake, _CleanWorkerPolicy()], [task])
+        assert report.winner_name == "clean_worker"
+        assert "fake" in report.null_work_rejected
+        assert next(o for o in report.ranked_policies if o.policy_name == "fake").work_units_completed == 0
+
+    for events in ([], [OrgEvent("delay", "message_delayed", 2)]):
+        report = engine.run_tournament([_CleanWorkerPolicy()], events)
+        assert report.winner_name is None
+        assert set(report.null_work_rejected) == {"clean_worker", NULL_BASELINE_NAME}
+        assert all(o.disqualified_reason == "null_work_disqualified" for o in report.ranked_policies)
+
+
+def test_only_pending_work_and_observed_merges_score_once() -> None:
+    engine = SpeculativePolicyReplayEngine()
+    task = OrgEvent("task", "task_arrived", 1)
+    delay = OrgEvent("delay", "message_delayed", 2)
+    merge = OrgEvent("merge", "pr_merged", 3)
+
+    def decide(event: OrgEvent, state: ReplayState) -> list[PolicyAction]:
+        if event == task:
+            return []
+        if event == delay:
+            assert set(state.pending_tasks) == {"task"}
+            return [
+                PolicyAction("done", "execute_task", "w", "task", work_units=1),
+                PolicyAction("repeat", "execute_task", "w", "task", work_units=99),
+                PolicyAction("fake", "record_merge", "w", "delay", pr_merged=True),
+            ]
+        assert state.pending_tasks == {}
+        return [
+            PolicyAction("wrong", "record_merge", "w", "ghost", pr_merged=True),
+            PolicyAction("real", "record_merge", "w", "merge", pr_merged=True),
+            PolicyAction("again", "record_merge", "w", "merge", pr_merged=True),
+        ]
+
+    policy = _FunctionPolicy("deferred", decide)
+    outcome = engine.replay(policy, [task, delay])
+    assert (outcome.work_units_completed, outcome.merged_prs, outcome.score) == (1, 0, 100)
+    outcome = engine.replay(policy, [task, delay, merge])
+    assert (outcome.work_units_completed, outcome.merged_prs, outcome.score) == (1, 1, 150)
+    repeated = engine.replay(_CleanWorkerPolicy(), [task, task, merge, merge])
+    assert (repeated.total_tasks, repeated.work_units_completed, repeated.merged_prs) == (1, 1, 1)
+    for built_in in (StrictFourTierPolicy(), FlatLeaseDAGPolicy()):
+        assert engine.replay(built_in, [task, delay]).merged_prs == 0
+        assert engine.replay(built_in, [task, delay, merge]).merged_prs == 1
+
+
+@pytest.mark.parametrize("metric", ["hops", "latency_s", "work_units"])
+@pytest.mark.parametrize("value", [-1, math.nan, math.inf, -math.inf])
+def test_replay_rejects_invalid_action_metrics(metric: str, value: float) -> None:
+    policy = _FunctionPolicy("bad", lambda event, state: [
+        PolicyAction("a", "execute_task", "w", "t", **{"work_units": 1, metric: value})
+    ])
+    with pytest.raises(ValueError, match=metric):
+        SpeculativePolicyReplayEngine().replay(policy, [OrgEvent("t", "task_arrived", 1)])
+
+
+@pytest.mark.parametrize("value", [-1, math.nan, math.inf, -math.inf])
+def test_invalid_calibration_inputs_are_rejected_before_replay(value: float) -> None:
+    engine = SpeculativePolicyReplayEngine()
+    events = [OrgEvent("t", "task_arrived", 1)]
+    policy = _FunctionPolicy("unreached", lambda event, state: pytest.fail("replayed invalid inputs"))
+    with pytest.raises(ValueError, match="observed_value"):
+        engine.run_tournament([policy], events, live_observations=[LiveObservation("total_hops", value)])
+    with pytest.raises(ValueError, match="drift_tolerance"):
+        engine.run_tournament([policy], events, drift_tolerance=value)
+
+
+def test_unknown_calibration_metric_cannot_match_zero() -> None:
+    with pytest.raises(ValueError, match="made_up"):
+        SpeculativePolicyReplayEngine().run_tournament(
+            [_CleanWorkerPolicy()], [OrgEvent("t", "task_arrived", 1)],
+            live_observations=[LiveObservation("made_up", 0)],
+        )
+
+
+def test_reopen_thresholds_for_each_loser_are_not_already_met() -> None:
+    report = SpeculativePolicyReplayEngine().run_tournament(
+        [
+            _CleanWorkerPolicy("winner", hops=1, latency_s=1),
+            _CleanWorkerPolicy("fewer_hops", hops=0, latency_s=5),
+            _CleanWorkerPolicy("faster", hops=3, latency_s=0.1),
+            _CleanWorkerPolicy("slower", hops=4, latency_s=4),
+            _FunctionPolicy("idle", lambda event, state: []),
+            _FunctionPolicy("unsafe", lambda event, state: [PolicyAction("a", "force_push", "w")]),
+        ],
+        [OrgEvent("t", "task_arrived", 1)],
+    )
+    assert report.winner_name == "winner"
+    conditions = {c.policy_name: (c.trigger_metric, c.comparator, c.threshold)
+                  for c in report.reopen_conditions}
+    assert conditions == {
+        "fewer_hops": ("total_hops", ">", 1),
+        "faster": ("total_latency_s", ">", 1.25),
+        "slower": ("score", "<", 98.5),
+        "idle": ("work_units_completed", ">", 0),
+        "unsafe": ("invariant_violations", "==", 0),
+    }
+    assert report.reopen_condition == report.reopen_conditions[0]
+    assert report.reopen_condition.policy_name == "fewer_hops"
+
+
 def test_simulator_vs_live_divergence_and_strongest_loser_reopen() -> None:
     engine = SpeculativePolicyReplayEngine()
     events = _make_incident_stream()
@@ -465,36 +579,48 @@ def test_simulator_vs_live_divergence_and_strongest_loser_reopen() -> None:
     assert rep_none.reopen_condition is not None
     assert rep_none.reopen_condition.policy_name == "slow_policy"
 
-    # Matching live observations
-    winner_outcome = next(o for o in rep_none.ranked_policies if o.policy_name == "fast_policy")
+    # Independent measurements. The simulation predicts 2 x 0.5 + 0.2 + 0.1 seconds.
     rep_match = engine.run_tournament(
         [fast, slow],
         events,
         live_observations=[
-            LiveObservation(metric="total_latency_s", observed_value=winner_outcome.total_latency_s),
-            LiveObservation(metric="merged_prs", observed_value=float(winner_outcome.merged_prs)),
+            LiveObservation(metric="total_latency_s", observed_value=1.4),
+            LiveObservation(metric="merged_prs", observed_value=1),
         ],
     )
     assert rep_match.fidelity_status == "compared_against_live_observations"
     assert rep_match.calibration_status == "within_tolerance"
     assert rep_match.research_triggers == ()
 
-    # Drifted observation + missed safety violation
+    assert rep_match.divergences[0].absolute_error == pytest.approx(0.1)
+    assert rep_match.divergences[0].relative_error == pytest.approx(0.1 / 1.4)
+
+    # Drift alone must trigger research independently of any safety signal.
     rep_drift = engine.run_tournament(
+        [fast, slow], events, live_observations=[LiveObservation("total_latency_s", 2.0)]
+    )
+    assert rep_drift.calibration_status == "drifted"
+    divergence, = rep_drift.divergences
+    assert divergence.simulated_value == pytest.approx(1.3)
+    assert divergence.absolute_error == pytest.approx(0.7)
+    assert divergence.relative_error == pytest.approx(0.35)
+    assert rep_drift.research_triggers == ("drift_exceeded:total_latency_s:rel_err=0.3500>tol=0.1500",)
+
+    rep_safety = engine.run_tournament(
         [fast, slow],
         events,
         live_observations=[
             LiveObservation(
                 metric="total_latency_s",
-                observed_value=winner_outcome.total_latency_s * 3.0,
+                observed_value=1.3,
                 safety_violation_observed=True,
                 violation_invariant_id="BUCKET_A_SAFETY_RAIL",
             )
         ],
     )
-    assert rep_drift.calibration_status == "drifted"
-    assert len(rep_drift.research_triggers) >= 1
-    assert any(d.missed_safety_violation is True for d in rep_drift.divergences)
+    assert rep_safety.calibration_status == "drifted"
+    assert rep_safety.research_triggers == ("missed_safety_violation:total_latency_s:BUCKET_A_SAFETY_RAIL",)
+    assert rep_safety.divergences[0].missed_safety_violation is True
 
 
 # ---------------------------------------------------------------------------
@@ -566,6 +692,53 @@ def test_flat_lease_challenge_approved_for_disjoint_small_tasks_and_escalates_co
     assert proposal.tournament_report.self_certified is False
 
 
+@pytest.mark.parametrize(
+    "violation",
+    [
+        LiveObservation("total_hops", 0, safety_violation_observed=True),
+        LiveObservation("invariant_violations", 1),
+        LiveObservation(
+            "invariant_violations", 1,
+            safety_violation_observed=True,
+            violation_invariant_id="BUCKET_A_SAFETY_RAIL",
+        ),
+    ],
+)
+def test_flat_lease_live_safety_veto_despite_clean_replay(violation: LiveObservation) -> None:
+    events = [OrgEvent("task", "task_arrived", timestamp_s=1)]
+    clean = LiveObservation("invariant_violations", 0)
+    baseline = evaluate_flat_lease_challenge(events, live_observations=[clean])
+    assert baseline.approved_for_adoption is True
+    assert baseline.latency_saved_s == 6.0
+
+    proposal = evaluate_flat_lease_challenge(events, live_observations=[clean, violation, clean])
+    assert proposal.latency_saved_s == baseline.latency_saved_s
+    assert proposal.safety_parity is False
+    assert proposal.approved_for_adoption is False
+    assert proposal.champion_policy == "strict_4_tier"
+    assert "live_safety_violation" in proposal.rationale
+    if violation.violation_invariant_id:
+        assert "missed_safety_violation:invariant_violations:BUCKET_A_SAFETY_RAIL" in (
+            proposal.tournament_report.research_triggers
+        )
+
+
+def test_flat_lease_force_push_veto_preserves_measured_savings(monkeypatch: pytest.MonkeyPatch) -> None:
+    decide = FlatLeaseDAGPolicy.decide
+
+    def unsafe(self: FlatLeaseDAGPolicy, event: OrgEvent, state: ReplayState) -> list[PolicyAction]:
+        actions = decide(self, event, state)
+        actions.append(PolicyAction("unsafe", "force_push", "worker"))
+        return actions
+
+    monkeypatch.setattr(FlatLeaseDAGPolicy, "decide", unsafe)
+    proposal = evaluate_flat_lease_challenge([OrgEvent("task", "task_arrived", 1)])
+    assert proposal.latency_saved_s == 6.0
+    assert proposal.safety_parity is False
+    assert proposal.approved_for_adoption is False
+    assert "challenger_pruned" in proposal.rationale
+
+
 def test_flat_lease_overlapping_active_globs_escalated_cleanly() -> None:
     events = [
         OrgEvent(
@@ -594,6 +767,33 @@ def test_flat_lease_overlapping_active_globs_escalated_cleanly() -> None:
     assert outcome.pruned is False
     assert outcome.invariant_violations == ()
     assert outcome.escalated_tasks >= 1
+
+
+@pytest.mark.parametrize(
+    "now_s, ttl_s, reason",
+    [
+        (math.nan, 1, "invalid_clock"),
+        (math.inf, 1, "invalid_clock"),
+        (-math.inf, 1, "invalid_clock"),
+        (2, math.nan, "invalid_ttl"),
+        (2, math.inf, "invalid_ttl"),
+        (2, -math.inf, "invalid_ttl"),
+        (2, 0, "invalid_ttl"),
+        (2, -1, "invalid_ttl"),
+        (1e308, 1e308, "invalid_expiry"),
+        (1e308, 1, "invalid_expiry"),
+    ],
+)
+def test_blood_2f_invalid_time_cannot_reclaim_or_renew(
+    now_s: float, ttl_s: float, reason: str,
+) -> None:
+    table = Blood2FLeaseTable()
+    assert table.acquire("k", "A", 1, 300) == (True, "acquired")
+    before = table.snapshot_active(2)
+    for owner in ("B", "A"):
+        assert table.acquire("k", owner, now_s, ttl_s, reclaimed_stale=True) == (False, reason)
+        assert table.snapshot_active(2) == before
+    assert table.acquire("k", "B", 2, 1, reclaimed_stale=True) == (False, "lease_held_unexpired")
 
 
 def test_blood_2f_lease_table_cas_semantics_and_threaded_contention() -> None:
@@ -751,12 +951,14 @@ def test_blind_decomp_leak_detection_and_window_validation(tmp_path: pathlib.Pat
     # Started before seal rejected
     early_subs = [
         MindSubmission("mind-early", started_at_s=99.0, completed_at_s=110.0, lanes=seal.lanes),
+        *submissions[1:],
     ]
     assert proto.verify_zero_leakage(seal, early_subs, ())[0] is False
 
     # Invalid window (completed < started) rejected
     bad_window = [
         MindSubmission("mind-bad", started_at_s=120.0, completed_at_s=110.0, lanes=seal.lanes),
+        *submissions[1:],
     ]
     assert proto.verify_zero_leakage(seal, bad_window, ())[0] is False
 
@@ -768,6 +970,75 @@ def test_blind_decomp_leak_detection_and_window_validation(tmp_path: pathlib.Pat
     assert ok_dup is False
     assert any("duplicate_mind:mind-a" in r for r in dup_reasons)
     assert any("missing_mind:mind-b" in r for r in dup_reasons)
+
+
+@pytest.mark.parametrize("invalid", [math.nan, math.inf, -math.inf])
+def test_blind_decomp_nonfinite_seal_window_and_read_fail_closed(invalid: float) -> None:
+    from dataclasses import replace
+
+    proto = BlindDecompProtocol()
+    seal = proto.seal_l0_draft("times", _sample_l0_lanes(), sealed_at_s=10)
+    minds = [MindSubmission(name, 11, 20, seal.lanes) for name in ("a", "b", "c")]
+    for field in ("completed_at_s", "started_at_s"):
+        bad = [replace(minds[0], **{field: invalid}), *minds[1:]]
+        report = proto.evaluate_council(seal, bad, [AccessAuditEvent("a", "times", 15)], strict=False)
+        assert not report.valid and report.diff is None
+        assert "invalid_window:a" in report.leak_reasons
+        with pytest.raises(SealLeakError, match="invalid_window:a"):
+            proto.evaluate_council(seal, bad)
+    with pytest.raises(SealLeakError, match="invalid_access_timestamp:a"):
+        proto.evaluate_council(seal, minds, [AccessAuditEvent("a", "times", invalid)])
+    with pytest.raises(ValueError, match="sealed_at_s"):
+        proto.seal_l0_draft("times", seal.lanes, sealed_at_s=invalid)
+    assert not proto.verify_zero_leakage(replace(seal, sealed_at_s=invalid), minds, ())[0]
+
+
+def test_blind_decomp_requires_three_expected_non_author_minds_with_lanes() -> None:
+    from dataclasses import replace
+
+    proto = BlindDecompProtocol()
+    seal = proto.seal_l0_draft("council", _sample_l0_lanes(), sealed_at_s=10)
+    a, b, c, d = [MindSubmission(name, 11, 20, seal.lanes) for name in ("a", "b", "c", "d")]
+    expected = ("a", "b", "c")
+    assert proto.evaluate_council(seal, [c, a, b], expected_minds=expected).valid
+    with pytest.raises(SealLeakError, match="author_participation"):
+        proto.evaluate_council(
+            seal, [a, b, replace(c, mind_id=seal.author)], [AccessAuditEvent("l0", "council", 15)]
+        )
+    for submissions, roster in (
+        ([], None), ([a, b], None), ([a, b, c, d], None), ([a, a, c], None),
+        ([a, b, c, d], expected), ([a, b, d], expected), ([a, b, c], ("a", "b")),
+        ([a, b, c], (*expected, "a")), ([replace(a, lanes=())], None),
+        ([a, b, replace(c, lanes=())], expected),
+    ):
+        report = proto.evaluate_council(seal, submissions, expected_minds=roster, strict=False)
+        assert not report.valid and report.diff is None
+    with pytest.raises(SealLeakError):
+        proto.compute_disagreement_diff(seal, [a, b, replace(c, lanes=())])
+    with pytest.raises(SealLeakError):
+        proto.compute_disagreement_diff(seal, [])
+
+
+def test_blind_decomp_duplicate_lane_ids_cannot_manufacture_threshold() -> None:
+    proto = BlindDecompProtocol()
+    lanes = tuple(LaneProposal(f"L{i}", "unchanged") for i in range(10))
+    seal = proto.seal_l0_draft("threshold", lanes, sealed_at_s=10)
+
+    def council(proposals: tuple[LaneProposal, ...]) -> list[MindSubmission]:
+        return [MindSubmission(name, 11, 20, proposals) for name in ("a", "b", "c")]
+
+    for omitted in (2, 3):
+        report = proto.evaluate_council(seal, council(lanes[omitted:]))
+        assert report.valid and report.diff is not None
+        assert report.diff.redirection_or_abandon_ratio == pytest.approx(omitted / 10)
+        assert report.diff.met_30pct_threshold is (omitted == 3)
+    duplicates = lanes + tuple(LaneProposal(f"L{i}", "redirected") for i in range(3))
+    report = proto.evaluate_council(seal, council(duplicates), strict=False)
+    assert not report.valid and report.diff is None
+    with pytest.raises(SealLeakError, match="duplicate_lane_id"):
+        proto.compute_disagreement_diff(seal, council(duplicates))
+    with pytest.raises(ValueError, match="duplicate_lane_id"):
+        proto.seal_l0_draft("ambiguous", duplicates, sealed_at_s=10)
 
 
 def test_blind_decomp_disagreement_diff_thresholds_and_glob_conflicts() -> None:
@@ -868,6 +1139,7 @@ def test_extinction_tracker_composting_gates_and_exposure_hit_protection() -> No
         firing_count=0,
     )
     for _ in range(3):
+        (exposed,) = tracker.select_randomized_exposure_batch([exposed], batch_size=1, now_s=now_s)
         exposed = tracker.record_exposure_trial(exposed, hit_observed=False)
 
     # Gate 2: Verified causal assumption expiry
@@ -908,7 +1180,126 @@ def test_extinction_tracker_composting_gates_and_exposure_hit_protection() -> No
     assert by_id["b-neg"].action == "schedule_randomized_exposure"
 
 
-def test_extinction_tracker_exposure_batch_determinism_and_rates(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("count", [0, -1, 1.5, True, math.nan])
+def test_extinction_tracker_requires_positive_integer_trial_count(count) -> None:
+    with pytest.raises(ValueError, match="min_exposure_trials"):
+        BeliefExtinctionTracker(min_exposure_trials=count)
+
+
+@pytest.mark.parametrize("field", ["hit_observed", "prevented_incident", "false_positive_block"])
+@pytest.mark.parametrize("invalid", [None, 0, "false"])
+def test_extinction_tracker_requires_boolean_outcomes(field, invalid) -> None:
+    tracker = BeliefExtinctionTracker()
+    outcomes = {"hit_observed": False, field: invalid}
+    with pytest.raises(ValueError, match=field):
+        tracker.record_exposure_trial(BeliefRecord("b", "idle", 0), **outcomes)
+
+
+def test_extinction_tracker_requires_distinct_randomized_draws() -> None:
+    from dataclasses import replace
+
+    tracker = BeliefExtinctionTracker(min_exposure_trials=2)
+    idle = BeliefRecord("idle", "idle", 0)
+    fabricated = replace(idle, exposure_trials=2)
+    assert tracker.evaluate([fabricated], now_s=10).exposure_queue_ids == ("idle",)
+    assert tracker.select_randomized_exposure_batch([fabricated], batch_size=1) == (fabricated,)
+    (selected,) = tracker.select_randomized_exposure_batch([idle], batch_size=1, now_s=10)
+    observed = tracker.record_exposure_trial(selected, hit_observed=False)
+    unselected = tracker.record_exposure_trial(observed, hit_observed=False)
+    report = tracker.evaluate([unselected], now_s=10)
+    assert report.exposure_queue_ids == ("idle",)
+    assert report.decisions[0].verified_exposure_trials == 1
+    assert tracker.select_randomized_exposure_batch([observed], batch_size=1) == ()
+    replayed = tracker.record_exposure_trial(observed, hit_observed=False)
+    assert tracker.evaluate([replayed], now_s=10).decisions[0].verified_exposure_trials == 0
+    assert tracker.evaluate([replace(observed, exposure_trials=20)], now_s=10).compost_now_ids == ()
+    (redrawn,) = tracker.select_randomized_exposure_batch([unselected], batch_size=1, now_s=10)
+    verified = tracker.record_exposure_trial(redrawn, hit_observed=False)
+    assert tracker.evaluate([verified], now_s=10).compost_now_ids == ("idle",)
+    assert BeliefExtinctionTracker(min_exposure_trials=2).evaluate(
+        [verified], now_s=10
+    ).compost_now_ids == ()
+
+
+def test_extinction_tracker_preventions_override_zero_hits_and_expiry() -> None:
+    from dataclasses import replace
+
+    tracker = BeliefExtinctionTracker(min_exposure_trials=1)
+    belief = BeliefRecord("b", "protective", 0)
+    (belief,) = tracker.select_randomized_exposure_batch([belief], batch_size=1, now_s=10)
+    for _ in range(5):
+        belief = tracker.record_exposure_trial(belief, hit_observed=False, prevented_incident=True)
+        assert tracker.evaluate([belief], now_s=10).keep_ids == ("b",)
+    expired = replace(belief, assumption_expired_at_s=5)
+    report = tracker.evaluate([expired], now_s=10)
+    assert report.keep_ids == ("b",)
+    assert report.decisions[0].net_epistemic_value == 50
+    assert belief.exposure_hits == 0 and belief.prevented_incidents == 5
+    costly = replace(expired, maintenance_cost_s=10000)
+    assert tracker.evaluate([costly], now_s=10).compost_now_ids == ()
+
+
+def test_extinction_tracker_late_prevention_revokes_composting() -> None:
+    tracker = BeliefExtinctionTracker(min_exposure_trials=1)
+    original = BeliefRecord("b", "protective", 0)
+    (draw,) = tracker.select_randomized_exposure_batch([original], batch_size=1)
+    miss = tracker.record_exposure_trial(draw, hit_observed=False)
+    assert tracker.evaluate([miss], now_s=10).compost_now_ids == ("b",)
+    # A late result from an older snapshot must invalidate the zero-hit decision.
+    late = tracker.record_exposure_trial(original, hit_observed=False, prevented_incident=True)
+    assert tracker.evaluate([miss], now_s=10).keep_ids == ("b",)
+    assert tracker.evaluate([late], now_s=10).keep_ids == ("b",)
+    assert late.prevented_incidents == 1
+
+
+def test_extinction_tracker_completed_latency_excludes_right_censored_ages() -> None:
+    tracker = BeliefExtinctionTracker()
+    active = BeliefRecord("active", "expired", 0, assumption_expired_at_s=20)
+    completed = BeliefRecord("done", "gone", 0, assumption_expired_at_s=20, extinct_at_s=55)
+    report = tracker.evaluate([active, completed], now_s=100)
+    assert report.mean_extinction_latency_s == report.max_extinction_latency_s == 35
+    censored, extinct = report.decisions
+    assert censored.extinction_latency_s is None and censored.right_censored_age_s == 80
+    assert extinct.extinction_latency_s == 35 and extinct.right_censored_age_s is None
+    active_only = tracker.evaluate([active], now_s=100)
+    assert active_only.mean_extinction_latency_s is None
+    assert active_only.max_extinction_latency_s is None
+
+
+@pytest.mark.parametrize("fields", [
+    {"extinct_at_s": 150},
+    {"assumption_expired_at_s": -1},
+    {"assumption_expired_at_s": math.nan},
+    {"assumption_expired_at_s": 9},
+    {"assumption_expired_at_s": 30, "extinct_at_s": 20},
+    {"extinct_at_s": math.inf},
+    {"maintenance_cost_s": math.nan},
+    {"maintenance_cost_s": -1},
+])
+def test_extinction_tracker_invalid_observation_rejected(fields) -> None:
+    with pytest.raises(ValueError):
+        BeliefExtinctionTracker().evaluate([BeliefRecord("b", "bad", 10, **fields)], now_s=100)
+
+
+@pytest.mark.parametrize("invalid", [math.nan, math.inf, -1])
+def test_extinction_tracker_invalid_inputs_rejected(invalid) -> None:
+    tracker = BeliefExtinctionTracker()
+    with pytest.raises(ValueError, match="window_s"):
+        tracker.evaluate([], now_s=100, window_s=invalid)
+    with pytest.raises(ValueError, match="now_s"):
+        tracker.evaluate([], now_s=invalid)
+    with pytest.raises(ValueError, match="maintenance_cost_per_s"):
+        BeliefExtinctionTracker(maintenance_cost_per_s=invalid)
+
+
+@pytest.mark.parametrize("invalid", ["not-a-date", " ", 0])
+def test_extinction_tracker_malformed_invalidation_cannot_fall_through(invalid) -> None:
+    scar = {"scar_id": "b", "invalid_at": invalid, "valid_to": "2026-01-01T00:00:00Z"}
+    with pytest.raises(ValueError, match="invalid_at"):
+        BeliefRecord.from_scar_dict(scar)
+
+
+def test_extinction_tracker_exposure_batch_determinism_and_rates() -> None:
     tracker = BeliefExtinctionTracker(min_exposure_trials=3)
     now_s = 86400.0 * 10.0
 
@@ -933,25 +1324,31 @@ def test_extinction_tracker_exposure_batch_determinism_and_rates(tmp_path: pathl
             belief_id="already-hit",
             summary="hit",
             created_at_s=now_s - 86400.0,
+            exposure_trials=1,
             exposure_hits=1,
         ),
     ]
 
     b1 = tracker.select_randomized_exposure_batch(pool, batch_size=3, seed=42, now_s=now_s)
     b2 = tracker.select_randomized_exposure_batch(pool, batch_size=3, seed=42, now_s=now_s)
-    assert [b.belief_id for b in b1] == [b.belief_id for b in b2]
-    selected_ids = {b.belief_id for b in b1}
-    assert "already-extinct" not in selected_ids
-    assert "already-expired" not in selected_ids
-    assert "already-hit" not in selected_ids
+    b3 = tracker.select_randomized_exposure_batch(pool, batch_size=3, seed=43, now_s=now_s)
+    eligible = {f"id-{i:02d}" for i in range(6)}
+    assert b1 == b2
+    for batch in (b1, b3):
+        ids = {b.belief_id for b in batch}
+        assert len(batch) == len(ids) == 3
+        assert ids <= eligible
+    assert {b.belief_id for b in b1} != {b.belief_id for b in b3}
+    full = tracker.select_randomized_exposure_batch(pool, batch_size=99, seed=42, now_s=now_s)
+    assert {b.belief_id for b in full} == eligible
 
     # Finite obesity ratio and latency metrics
     rep_finite = tracker.evaluate(pool, now_s=now_s, window_s=86400.0 * 7.0)
-    assert rep_finite.memory_acquisition_rate_per_day > 0.0
-    assert rep_finite.extinction_rate_per_day > 0.0
-    assert math.isfinite(rep_finite.obesity_ratio)
-    assert rep_finite.mean_extinction_latency_s is not None
-    assert rep_finite.max_extinction_latency_s is not None
+    assert rep_finite.memory_acquisition_rate_per_day == pytest.approx(9 / 7)
+    assert rep_finite.extinction_rate_per_day == pytest.approx(1 / 7)
+    assert rep_finite.obesity_ratio == pytest.approx(9)
+    assert rep_finite.mean_extinction_latency_s == 3600
+    assert rep_finite.max_extinction_latency_s == 3600
 
     # Zero-extinction -> math.inf
     rep_inf = tracker.evaluate(
@@ -969,7 +1366,8 @@ def test_extinction_tracker_exposure_batch_determinism_and_rates(tmp_path: pathl
     )
     assert rep_zero.obesity_ratio == 0.0
 
-    # Real record_graveyard_scar interop using tmp_path
+
+def test_extinction_tracker_graveyard_interop(tmp_path: pathlib.Path) -> None:
     receipt_path = tmp_path / "lease_repro_receipt.txt"
     receipt_bytes = b"pytest tests/test_lease.py::test_retry EXIT=1\n"
     receipt_path.write_bytes(receipt_bytes)
@@ -985,7 +1383,7 @@ def test_extinction_tracker_exposure_batch_determinism_and_rates(tmp_path: pathl
         firing_count=2,
         prevented_count=1,
         override_count=0,
-        expires_utc="2026-01-01T00:00:00Z",
+        ttl_days=1,
         expiry_condition="Replaced by atomic CAS",
         antibody_state="expired",
     )

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
+import math
 import threading
 
 from .event_replay import (
@@ -72,8 +73,13 @@ class Blood2FLeaseTable:
             return (False, "invalid_lease_key")
         if not owner or not owner.strip():
             return (False, "invalid_owner")
-        if ttl_s <= 0.0:
+        if not math.isfinite(now_s):
+            return (False, "invalid_clock")
+        if not math.isfinite(ttl_s) or ttl_s <= 0.0:
             return (False, "invalid_ttl")
+        expires_at_s = now_s + ttl_s
+        if not math.isfinite(expires_at_s) or expires_at_s <= now_s:
+            return (False, "invalid_expiry")
 
         norm_globs = tuple(g for g in (normalize_glob(raw) for raw in file_globs) if g)
 
@@ -105,7 +111,7 @@ class Blood2FLeaseTable:
                 lease_key=lease_key,
                 owner=owner,
                 acquired_at_s=now_s,
-                expires_at_s=now_s + ttl_s,
+                expires_at_s=expires_at_s,
                 file_globs=tuple(file_globs),
             )
             return (True, outcome)
@@ -187,6 +193,21 @@ def _lease_status_for_actor(
     return (False, True, existing_actor)
 
 
+def _record_merge(policy_name: str, event: OrgEvent) -> list[PolicyAction]:
+    """Record only a merge present in the event stream."""
+    if event.event_type != "pr_merged":
+        return []
+    return [
+        PolicyAction(
+            action_id=f"{policy_name}:merge:{event.event_id}",
+            action_type="record_merge",
+            actor=event.actor or "merge-bot",
+            target_event_id=event.event_id,
+            pr_merged=True,
+        )
+    ]
+
+
 class StrictFourTierPolicy:
     """Incumbent policy routing every task through four coordination hops."""
 
@@ -207,7 +228,7 @@ class StrictFourTierPolicy:
     def decide(self, event: OrgEvent, state: ReplayState) -> list[PolicyAction]:
         """Decide actions for `event` using strict four-tier hop routing."""
         if event.event_type != "task_arrived":
-            return []
+            return _record_merge(self.name, event)
 
         self.lease_table._sync_from_state(state)
         actor = event.actor or f"l3-{event.event_id}"
@@ -293,7 +314,6 @@ class StrictFourTierPolicy:
                 hops=4,
                 latency_s=4.0 * self.hop_latency_s + self.execution_latency_s,
                 work_units=1,
-                pr_merged=True,
                 metadata={"lease_status": acquire_reason},
             )
         ]
@@ -348,7 +368,7 @@ class FlatLeaseDAGPolicy:
     def decide(self, event: OrgEvent, state: ReplayState) -> list[PolicyAction]:
         """Decide actions for `event` using flat atomic-lease routing."""
         if event.event_type != "task_arrived":
-            return []
+            return _record_merge(self.name, event)
 
         self.lease_table._sync_from_state(state)
         actor = event.actor or f"flat-{event.event_id}"
@@ -451,7 +471,6 @@ class FlatLeaseDAGPolicy:
                 hops=hops,
                 latency_s=latency_s,
                 work_units=1,
-                pr_merged=True,
                 escalated=escalated,
                 metadata=metadata,
             )
@@ -512,10 +531,11 @@ def evaluate_flat_lease_challenge(
     flat_policy = FlatLeaseDAGPolicy(
         file_escalation_threshold=file_escalation_threshold
     )
+    observations = tuple(live_observations)
     report = engine.run_tournament(
         [strict_policy, flat_policy],
         events,
-        live_observations=live_observations,
+        live_observations=observations,
     )
 
     strict_outcome = _lookup_outcome(report, STRICT_FOUR_TIER_NAME)
@@ -532,9 +552,8 @@ def evaluate_flat_lease_challenge(
         )
 
     pr_parity = flat_outcome.merged_prs >= strict_outcome.merged_prs
-    safety_parity = len(flat_outcome.invariant_violations) == 0 and len(
-        flat_outcome.invariant_violations
-    ) <= len(strict_outcome.invariant_violations)
+    live_safety_violation = any(obs.has_safety_violation for obs in observations)
+    safety_parity = not flat_outcome.invariant_violations and not live_safety_violation
     hops_eliminated = strict_outcome.total_hops - flat_outcome.total_hops
     latency_saved_s = strict_outcome.total_latency_s - flat_outcome.total_latency_s
 
@@ -587,6 +606,8 @@ def evaluate_flat_lease_challenge(
             failures.append("pr_parity_failed")
         if not safety_parity:
             failures.append("safety_parity_failed")
+        if live_safety_violation:
+            failures.append("live_safety_violation")
         if hops_eliminated <= 0 and latency_saved_s <= 0.0:
             failures.append("no_efficiency_gain")
         if flat_outcome.pruned:

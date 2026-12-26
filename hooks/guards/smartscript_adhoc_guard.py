@@ -1,0 +1,376 @@
+"""Self-registering PreToolUse guard cell for SmartScript ad-hoc shell interception.
+
+Bridges `fractalpus.smartscripts.adhoc_interceptor` into
+`hooks/fractal_topology_guard.py` -> `hooks/pre_tool_use_dispatcher.py` via
+`hooks/guards` auto-discovery, with `<2ms` overhead and strict fail-open
+semantics.
+
+Pure Python 3.10+ stdlib only. Zero eager heavy imports. LF line endings.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_HOOKS_DIR = Path(__file__).resolve().parent.parent
+
+_COMMAND_TOOLS: frozenset[str] = frozenset({
+    "run_command",
+    "bash",
+    "shell",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "execute_command",
+    "exec_command",
+    "terminal",
+})
+
+_EXTRA_HANDLER_COMMAND_TOOLS: frozenset[str] = frozenset({
+    "pwsh",
+    "execute_command",
+})
+
+_COMMAND_ARG_KEYS: tuple[str, ...] = (
+    "CommandLine",
+    "command",
+    "cmd",
+    "command_line",
+    "script",
+)
+
+_WS_ROOT_KEYS: tuple[str, ...] = (
+    "cwd",
+    "workspace",
+    "workspace_root",
+    "workspaceRoot",
+    "workingDirectory",
+    "working_directory",
+)
+
+_INTERCEPTOR_MOD: Any = None
+_HOOK_ENVELOPE_MOD: Any = None
+
+
+def _get_hook_envelope() -> Any:
+    """Lazily load `hooks/_hook_envelope.py` under both package and standalone execution."""
+    global _HOOK_ENVELOPE_MOD
+    if _HOOK_ENVELOPE_MOD is not None:
+        return _HOOK_ENVELOPE_MOD
+    if __package__:
+        try:
+            from ._context import _hook_envelope as env_mod
+
+            _HOOK_ENVELOPE_MOD = env_mod
+            return env_mod
+        except Exception:
+            pass
+    existing = sys.modules.get("_hook_envelope")
+    if existing is not None:
+        _HOOK_ENVELOPE_MOD = existing
+        return existing
+    path = _HOOKS_DIR / "_hook_envelope.py"
+    spec = importlib.util.spec_from_file_location("_hook_envelope", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load _hook_envelope from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_hook_envelope"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("_hook_envelope", None)
+        raise
+    _HOOK_ENVELOPE_MOD = mod
+    return mod
+
+
+def _get_interceptor() -> Any:
+    """Lazily load and cache `fractalpus.smartscripts.adhoc_interceptor`."""
+    global _INTERCEPTOR_MOD
+    if _INTERCEPTOR_MOD is not None:
+        return _INTERCEPTOR_MOD
+    mod_name = "fractalpus.smartscripts.adhoc_interceptor"
+    try:
+        mod = importlib.import_module(mod_name)
+        _INTERCEPTOR_MOD = mod
+        return mod
+    except Exception:
+        pass
+
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        _INTERCEPTOR_MOD = existing
+        return existing
+
+    path = _REPO_ROOT / "fractalpus" / "smartscripts" / "adhoc_interceptor.py"
+    if not path.is_file():
+        raise ImportError(f"Cannot locate {mod_name} at {path}")
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {mod_name} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    _INTERCEPTOR_MOD = mod
+    return mod
+
+
+def _normalize_tool_base(tool_name: Any) -> str:
+    norm = str(tool_name or "").strip().lower()
+    return norm.rsplit(":", 1)[-1].rsplit("/", 1)[-1]
+
+
+def _is_command_tool_name(tool_name: Any) -> bool:
+    return _normalize_tool_base(tool_name) in _COMMAND_TOOLS
+
+
+def _extract_cmd_text(args: Any) -> str:
+    if not isinstance(args, dict):
+        return ""
+    for key in _COMMAND_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+        if isinstance(val, list) and val:
+            return " ".join(str(x) for x in val if isinstance(x, (str, int, float)))
+    return ""
+
+
+def _resolve_ws_root(payload: dict[str, Any], tool_args: dict[str, Any] | None = None) -> Path:
+    """Resolve workspace root from payload fields, tool_input.cwd, or Path.cwd()."""
+    for key in _WS_ROOT_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return Path(val.strip())
+
+    for list_key in ("workspacePaths", "workspace_paths", "workspace_roots"):
+        vals = payload.get(list_key)
+        if isinstance(vals, list) and vals:
+            first = vals[0]
+            if isinstance(first, str) and first.strip():
+                return Path(first.strip())
+
+    if isinstance(tool_args, dict):
+        for key in ("cwd", "workingDirectory", "working_directory"):
+            val = tool_args.get(key)
+            if isinstance(val, str) and val.strip():
+                return Path(val.strip())
+
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_input, dict):
+        val = tool_input.get("cwd")
+        if isinstance(val, str) and val.strip():
+            return Path(val.strip())
+
+    return Path.cwd()
+
+
+def _extract_tool_and_harness(payload: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
+    """Extract `(tool_name, tool_args, harness_str)` cleanly in package or standalone mode."""
+    if __package__:
+        try:
+            from ._context import _extract_tool_info
+
+            name, args, harness_str = _extract_tool_info(payload)
+            return (name or "", args if isinstance(args, dict) else {}, harness_str)
+        except Exception:
+            pass
+
+    env = _get_hook_envelope()
+    event = env.parse_hook_event(payload)
+    if isinstance(payload.get("toolCall"), dict):
+        harness_str = "antigravity"
+    elif event.harness in (env.Harness.CODEX, env.Harness.CLAUDE_CODE):
+        harness_str = event.harness.value
+    elif "tool_name" in payload or "tool" in payload:
+        harness_str = "codex_or_generic"
+    else:
+        harness_str = "antigravity"
+
+    args = event.tool_input if isinstance(event.tool_input, dict) else {}
+    if not args and isinstance(payload.get("input"), dict) and payload["input"]:
+        args = payload["input"]
+    return (event.tool_name or "", args, harness_str)
+
+
+def _format_allow(harness_str: str) -> dict[str, Any]:
+    env = _get_hook_envelope()
+    target = _coerce_harness_enum(env, harness_str)
+    return env.format_hook_response(
+        decision="allow",
+        harness=target,
+        event_type=env.EventType.PRE_TOOL_USE,
+    )
+
+
+def _format_deny(reason: str, harness_str: str) -> dict[str, Any]:
+    if __package__:
+        try:
+            from ._responses import _deny_response
+
+            return _deny_response(reason, harness_str)
+        except Exception:
+            pass
+    env = _get_hook_envelope()
+    target = _coerce_harness_enum(env, harness_str)
+    return env.format_hook_response(
+        decision="deny",
+        reason=reason,
+        harness=target,
+        event_type=env.EventType.PRE_TOOL_USE,
+    )
+
+
+def _format_advisory(reason: str, harness_str: str) -> dict[str, Any]:
+    env = _get_hook_envelope()
+    if __package__:
+        try:
+            from ._responses import _advisory_response
+
+            return _advisory_response(
+                reason,
+                harness_str,
+                event_type=env.EventType.PRE_TOOL_USE,
+            )
+        except Exception:
+            pass
+    target = _coerce_harness_enum(env, harness_str)
+    return env.format_hook_response(
+        decision="allow",
+        harness=target,
+        event_type=env.EventType.PRE_TOOL_USE,
+        additional_context=reason,
+        system_message=reason,
+    )
+
+
+def _coerce_harness_enum(env: Any, harness_str: str) -> Any:
+    if harness_str == "antigravity":
+        return env.Harness.ANTIGRAVITY
+    if harness_str == env.Harness.CLAUDE_CODE.value:
+        return env.Harness.CLAUDE_CODE
+    return env.Harness.CODEX
+
+
+def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
+    """Standalone PreToolUse entrypoint for SmartScript ad-hoc shell interception."""
+    harness_str = "antigravity"
+    try:
+        if not isinstance(payload, dict):
+            return _format_allow(harness_str)
+
+        tool_name, tool_args, harness_str = _extract_tool_and_harness(payload)
+        if not _is_command_tool_name(tool_name):
+            return _format_allow(harness_str)
+
+        cmd_text = _extract_cmd_text(tool_args)
+        if not cmd_text.strip():
+            return _format_allow(harness_str)
+
+        ws_root = _resolve_ws_root(payload, tool_args)
+        if not ((ws_root / ".ops").is_dir() or (ws_root / "fractalpus.config.json").is_file()):
+            return _format_allow(harness_str)
+
+        interceptor = _get_interceptor()
+        decision = interceptor.evaluate_shell_command(
+            cmd_text,
+            ws_root=ws_root,
+            payload=payload,
+        )
+        action = str(getattr(decision, "action", "allow") or "allow").strip().lower()
+        reason = str(getattr(decision, "reason", "") or "").strip()
+
+        if action == "deny":
+            return _format_deny(reason, harness_str)
+        if action == "advisory":
+            return _format_advisory(reason, harness_str)
+        return _format_allow(harness_str)
+    except Exception:
+        try:
+            return _format_allow(harness_str)
+        except Exception:
+            return {"decision": "allow"}
+
+
+def _handle_pre_tool_use(ctx: Any) -> dict[str, Any] | None:
+    """Registered PreToolUse guard cell handler (returns None to pass through)."""
+    try:
+        is_cmd = bool(getattr(ctx, "is_cmd", False))
+        tool_base = _normalize_tool_base(getattr(ctx, "tool_name", ""))
+        if not is_cmd and tool_base not in _EXTRA_HANDLER_COMMAND_TOOLS:
+            return None
+
+        cmd_text = str(getattr(ctx, "cmd_text", "") or "") if is_cmd else ""
+        if not cmd_text.strip():
+            cmd_text = _extract_cmd_text(getattr(ctx, "args", {}))
+        if not cmd_text.strip():
+            return None
+
+        ws_root = getattr(ctx, "ws_root", None)
+        if ws_root is None:
+            return None
+        ws_path = ws_root if isinstance(ws_root, Path) else Path(str(ws_root))
+        if not (ws_path / ".ops").is_dir():
+            return None
+
+        interceptor = _get_interceptor()
+        decision = interceptor.evaluate_shell_command(
+            cmd_text,
+            ws_root=ws_path,
+            payload=getattr(ctx, "payload", None),
+        )
+        action = str(getattr(decision, "action", "allow") or "allow").strip().lower()
+        if action == "allow":
+            return None
+
+        reason = str(getattr(decision, "reason", "") or "").strip()
+        raw_harness = getattr(ctx, "harness", "antigravity")
+        harness_str = raw_harness.value if hasattr(raw_harness, "value") else str(raw_harness)
+
+        if action == "deny":
+            return _format_deny(reason, harness_str)
+        if action == "advisory":
+            return _format_advisory(reason, harness_str)
+        return None
+    except Exception:
+        return None
+
+
+if __package__:
+    try:
+        from . import register_guard as _register_guard
+
+        _register_guard(
+            priority=45,
+            phases=("PreToolUse",),
+            name="smartscript_adhoc_guard",
+        )(_handle_pre_tool_use)
+    except Exception:
+        pass
+
+
+def _main() -> int:
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            payload = {}
+    except Exception:
+        payload = {}
+    result = evaluate_pre_tool_use(payload)
+    sys.stdout.write(json.dumps(result) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

@@ -850,9 +850,9 @@ def test_extinction_tracker_47_zero_firing_scars_never_pruned_on_idle_time() -> 
     ]
     report = tracker.evaluate(scars, now_s=86400.0 * 365.0)
 
-    assert report.total_beliefs == 47
+    assert report.total_beliefs == len(scars)
     assert report.compost_now_ids == ()
-    assert len(report.exposure_queue_ids) == 47
+    assert set(report.exposure_queue_ids) == {b.belief_id for b in scars}
     assert all(d.action == "schedule_randomized_exposure" for d in report.decisions)
 
 

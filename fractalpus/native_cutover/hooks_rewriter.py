@@ -1,0 +1,358 @@
+"""Atomic, shell-safe rewriter and detector for Fractalpus ``hooks.json``.
+
+Pure Python 3.10+ stdlib module with zero external or sibling dependencies.
+Supports rewriting the three native-eligible hook sections while leaving
+``fractalpus-session-mission`` and all unrelated configuration untouched.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any, Mapping
+
+NATIVE_HOOK_SECTIONS: dict[str, tuple[str, str]] = {
+    "fractalpus-pre-tool-use": ("pre-tool-use", "./hooks/pre_tool_use_dispatcher.py"),
+    "fractalpus-post-tool-use": ("post-tool-use", "./hooks/post_tool_use_dispatcher.py"),
+    "fractalpus-pre-invocation": ("pre-invocation", "./hooks/pre_invocation_dispatcher.py"),
+}
+
+VALID_HOOK_MODES = frozenset({"native_direct", "native_shim", "python_fallback"})
+VALID_HOOK_SUBCOMMANDS = frozenset({"pre-tool-use", "post-tool-use", "pre-invocation", "safety"})
+
+_PYTHON_DISPATCHERS: dict[str, str] = {
+    "pre-tool-use": "./hooks/pre_tool_use_dispatcher.py",
+    "post-tool-use": "./hooks/post_tool_use_dispatcher.py",
+    "pre-invocation": "./hooks/pre_invocation_dispatcher.py",
+    "safety": "./hooks/guard_universal_safety.py",
+}
+
+_PYTHON_FALLBACK_MARKERS: tuple[str, ...] = tuple(
+    sorted({Path(rel).name for rel in _PYTHON_DISPATCHERS.values()})
+)
+
+_FORBIDDEN_SHELL_CHARS = frozenset(
+    {";", "|", "&", "`", "$", "\n", "\r", "\x00", "<", ">", "(", ")", '"', "'"}
+)
+
+
+@dataclass(frozen=True)
+class HooksRewriteResult:
+    """Summary returned by :func:`rewrite_hooks_json`."""
+
+    ok: bool
+    mode: str
+    hooks_json_path: str
+    commands_rewritten: int
+    native_binary_path: str | None = None
+    backup_path: str | None = None
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this result to a JSON-compatible dictionary."""
+        return {
+            "ok": self.ok,
+            "mode": self.mode,
+            "hooks_json_path": self.hooks_json_path,
+            "commands_rewritten": self.commands_rewritten,
+            "native_binary_path": self.native_binary_path,
+            "backup_path": self.backup_path,
+            "reason": self.reason,
+        }
+
+
+def _validate_shell_safe(value: str, *, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if not value or not value.strip():
+        raise ValueError(f"{label} must not be empty or whitespace")
+    for ch in value:
+        if ch in _FORBIDDEN_SHELL_CHARS:
+            raise ValueError(f"{label} contains forbidden shell metacharacter: {ch!r}")
+    return value.strip()
+
+
+def _validate_subcommand(subcommand: str) -> str:
+    cleaned = _validate_shell_safe(subcommand, label="subcommand")
+    if cleaned not in VALID_HOOK_SUBCOMMANDS:
+        raise ValueError(
+            f"Unsupported hook subcommand {cleaned!r}; expected one of {sorted(VALID_HOOK_SUBCOMMANDS)}"
+        )
+    return cleaned
+
+
+def _quote_if_whitespace(token: str) -> str:
+    if any(ch.isspace() for ch in token):
+        return f'"{token}"'
+    return token
+
+
+def format_native_hook_command(native_hooks_exe: Path | str, subcommand: str) -> str:
+    """Format a direct native hook executable command string."""
+    raw_exe = str(native_hooks_exe) if isinstance(native_hooks_exe, Path) else native_hooks_exe
+    exe = _validate_shell_safe(raw_exe, label="native_hooks_exe")
+    cmd = _validate_subcommand(subcommand)
+    return f"{_quote_if_whitespace(exe)} {cmd}"
+
+
+def format_shim_hook_command(
+    subcommand: str,
+    *,
+    shim_relpath: str = "./hooks/native_hook_shim.py",
+    python_exe: str = "python",
+) -> str:
+    """Format a Python shim hook command string."""
+    cmd = _validate_subcommand(subcommand)
+    py = _validate_shell_safe(python_exe, label="python_exe")
+    shim = _validate_shell_safe(shim_relpath, label="shim_relpath")
+    return f"{_quote_if_whitespace(py)} {_quote_if_whitespace(shim)} {cmd}"
+
+
+def format_python_hook_command(subcommand: str, *, python_exe: str = "python") -> str:
+    """Format a Python fallback dispatcher hook command string."""
+    cmd = _validate_subcommand(subcommand)
+    py = _validate_shell_safe(python_exe, label="python_exe")
+    dispatcher = _PYTHON_DISPATCHERS[cmd]
+    return f"{_quote_if_whitespace(py)} {_quote_if_whitespace(dispatcher)}"
+
+
+def _command_for_mode(
+    subcommand: str,
+    *,
+    mode: str,
+    native_hooks_exe: Path | str | None,
+    python_exe: str,
+) -> str:
+    if mode == "native_direct":
+        if native_hooks_exe is None:
+            raise ValueError("native_hooks_exe is required when mode is 'native_direct'")
+        return format_native_hook_command(native_hooks_exe, subcommand)
+    if mode == "native_shim":
+        return format_shim_hook_command(subcommand, python_exe=python_exe)
+    if mode == "python_fallback":
+        return format_python_hook_command(subcommand, python_exe=python_exe)
+    raise ValueError(f"Unsupported hook mode {mode!r}; expected one of {sorted(VALID_HOOK_MODES)}")
+
+
+def _iter_section_command_entries(section_obj: Mapping[str, Any]) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for value in section_obj.values():
+        if not isinstance(value, list):
+            continue
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "command" and "command" in item:
+                entries.append(item)
+            nested_hooks = item.get("hooks")
+            if isinstance(nested_hooks, list):
+                for hook in nested_hooks:
+                    if isinstance(hook, dict) and hook.get("type") == "command" and "command" in hook:
+                        entries.append(hook)
+    return entries
+
+
+def _render_hooks_config_with_count(
+    base_config: Mapping[str, Any],
+    *,
+    mode: str,
+    native_hooks_exe: Path | str | None = None,
+    python_exe: str = "python",
+) -> tuple[dict[str, Any], int]:
+    if mode not in VALID_HOOK_MODES:
+        raise ValueError(f"Unsupported hook mode {mode!r}; expected one of {sorted(VALID_HOOK_MODES)}")
+
+    # Fail closed on missing/unsafe arguments even if base_config lacks target sections.
+    _command_for_mode(
+        "pre-tool-use",
+        mode=mode,
+        native_hooks_exe=native_hooks_exe,
+        python_exe=python_exe,
+    )
+
+    rendered: dict[str, Any] = copy.deepcopy(dict(base_config))
+    commands_rewritten = 0
+
+    for section_name, (subcommand, _fallback) in NATIVE_HOOK_SECTIONS.items():
+        section_obj = rendered.get(section_name)
+        if not isinstance(section_obj, dict):
+            continue
+        new_command = _command_for_mode(
+            subcommand,
+            mode=mode,
+            native_hooks_exe=native_hooks_exe,
+            python_exe=python_exe,
+        )
+        for entry in _iter_section_command_entries(section_obj):
+            entry["command"] = new_command
+            commands_rewritten += 1
+
+    return rendered, commands_rewritten
+
+
+def render_hooks_config(
+    base_config: Mapping[str, Any],
+    *,
+    mode: str,
+    native_hooks_exe: Path | str | None = None,
+    python_exe: str = "python",
+) -> dict[str, Any]:
+    """Return a deep copy of ``base_config`` rewritten for ``mode``.
+
+    Leaves ``fractalpus-session-mission`` and all unrelated keys, matchers,
+    and timeouts untouched.
+    """
+    rendered, _count = _render_hooks_config_with_count(
+        base_config,
+        mode=mode,
+        native_hooks_exe=native_hooks_exe,
+        python_exe=python_exe,
+    )
+    return rendered
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _atomic_write_text_lf(path: Path, text: str) -> None:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    _atomic_write_bytes(path, normalized.encode("utf-8"))
+
+
+def rewrite_hooks_json(
+    hooks_json_path: Path | str,
+    *,
+    mode: str,
+    native_hooks_exe: Path | str | None = None,
+    template_path: Path | str | None = None,
+    python_exe: str = "python",
+    backup_path: Path | str | None = None,
+) -> HooksRewriteResult:
+    """Atomically rewrite ``hooks_json_path`` for the requested hook ``mode``."""
+    target = Path(hooks_json_path)
+    source = Path(template_path) if template_path is not None else target
+
+    base_config = json.loads(source.read_text(encoding="utf-8"))
+    if not isinstance(base_config, Mapping):
+        raise ValueError(f"Expected JSON object in {source}")
+
+    rendered, commands_rewritten = _render_hooks_config_with_count(
+        base_config,
+        mode=mode,
+        native_hooks_exe=native_hooks_exe,
+        python_exe=python_exe,
+    )
+
+    if backup_path is not None and target.exists():
+        _atomic_write_bytes(Path(backup_path), target.read_bytes())
+
+    formatted = json.dumps(rendered, indent=2) + "\n"
+    _atomic_write_text_lf(target, formatted)
+
+    return HooksRewriteResult(
+        ok=True,
+        mode=mode,
+        hooks_json_path=str(target),
+        commands_rewritten=commands_rewritten,
+        native_binary_path=str(native_hooks_exe) if native_hooks_exe is not None else None,
+        backup_path=str(backup_path) if backup_path is not None else None,
+        reason="ok",
+    )
+
+
+def _extract_executable(command: str) -> str:
+    stripped = command.lstrip()
+    if not stripped:
+        return ""
+    if stripped.startswith('"'):
+        end_quote = stripped.find('"', 1)
+        if end_quote != -1:
+            return stripped[1:end_quote]
+        return stripped[1:]
+    return stripped.split(None, 1)[0]
+
+
+def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
+    """Inspect ``hooks_json_path`` and classify the active hook execution mode."""
+    path = Path(hooks_json_path)
+    if not path.exists():
+        return {
+            "mode": "missing",
+            "commands_by_section": {},
+            "native_binary_paths": [],
+        }
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping):
+        return {
+            "mode": "mixed",
+            "commands_by_section": {},
+            "native_binary_paths": [],
+        }
+
+    commands_by_section: dict[str, list[str]] = {}
+    modes_seen: set[str] = set()
+    native_binary_paths: list[str] = []
+    seen_binaries: set[str] = set()
+
+    for section_name in NATIVE_HOOK_SECTIONS:
+        section_obj = data.get(section_name)
+        if not isinstance(section_obj, dict):
+            continue
+        section_cmds: list[str] = []
+        for entry in _iter_section_command_entries(section_obj):
+            cmd = entry.get("command")
+            if not isinstance(cmd, str):
+                continue
+            section_cmds.append(cmd)
+            if "native_hook_shim.py" in cmd:
+                modes_seen.add("native_shim")
+            elif any(marker in cmd for marker in _PYTHON_FALLBACK_MARKERS):
+                modes_seen.add("python_fallback")
+            else:
+                modes_seen.add("native_direct")
+                binary = _extract_executable(cmd)
+                if binary and binary not in seen_binaries:
+                    seen_binaries.add(binary)
+                    native_binary_paths.append(binary)
+        if section_cmds:
+            commands_by_section[section_name] = section_cmds
+
+    if not modes_seen:
+        mode = "missing"
+    elif len(modes_seen) == 1:
+        mode = next(iter(modes_seen))
+    else:
+        mode = "mixed"
+
+    return {
+        "mode": mode,
+        "commands_by_section": commands_by_section,
+        "native_binary_paths": native_binary_paths,
+    }

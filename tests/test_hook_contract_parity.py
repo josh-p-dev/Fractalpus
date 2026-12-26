@@ -42,7 +42,12 @@ DISPATCHER_HOOKS: frozenset[str] = frozenset(
     }
 )
 REQUIRED_HOOKS_JSON_SCRIPTS: frozenset[str] = frozenset({"session_start.py"}) | DISPATCHER_HOOKS
-DELEGATED_HOOKS: frozenset[str] = frozenset({"tool_output_spooled_filter.py"})
+DELEGATED_HOOKS: frozenset[str] = frozenset(
+    {
+        "native_hook_shim.py",
+        "tool_output_spooled_filter.py",
+    }
+)
 DISALLOWED_STANDALONE_HOOKS: frozenset[str] = frozenset(
     {
         "tool_output_spooled_filter.py",

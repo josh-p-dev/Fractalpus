@@ -1,0 +1,610 @@
+name: Native Blood Release Matrix
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional SemVer tag to build and publish (e.g., v3.9.1). Defaults to current ref."
+        required: false
+        type: string
+      publish_release:
+        description: "Publish built native binaries and manifests to the GitHub Release."
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-native-matrix:
+    name: Build Native Blood (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-latest
+            exe_ext: ".exe"
+            blood_bin_rel: "bin/blood.exe"
+            archive_name: "blood-0.0.23-windows-x86_64.zip"
+            blood_sha256: "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc"
+          - platform: macos-arm64
+            os: macos-latest
+            exe_ext: ""
+            blood_bin_rel: "blood"
+            archive_name: "blood-0.0.23-macos-arm64.tar.gz"
+            blood_sha256: "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355"
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            exe_ext: ""
+            blood_bin_rel: "blood"
+            archive_name: "blood-0.0.23-linux-x86_64.tar.gz"
+            blood_sha256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Preflight ABI & Clang (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vcRuntime = Join-Path $env:SystemRoot "System32\VCRUNTIME140.dll"
+          if (-not (Test-Path -LiteralPath $vcRuntime -PathType Leaf)) {
+            Write-Error "Missing required Windows runtime ABI library: $vcRuntime"
+            exit 1
+          }
+          clang --version
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Preflight Clang (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang --version
+
+      - name: Preflight Clang (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Download & SHA-256-verify pinned Blood v0.0.23
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive_name }}
+          BLOOD_BIN_REL: ${{ matrix.blood_bin_rel }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+          BLOOD_VERSION: "v0.0.23"
+        run: |
+          set -euo pipefail
+          if [ -f "fractalpus-native/toolchain/bootstrap_blood.py" ]; then
+            python -B fractalpus-native/toolchain/bootstrap_blood.py
+          else
+            python -B - "$ARCHIVE_NAME" "$BLOOD_SHA256" "$BLOOD_BIN_REL" "$BLOOD_VERSION" "$GITHUB_ENV" <<'PY'
+          import hashlib
+          import hmac
+          import pathlib
+          import stat
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import urllib.request
+          import zipfile
+
+          archive_name, raw_sha, blood_bin_rel, version, github_env = sys.argv[1:6]
+          expected_sha = raw_sha.strip().lower()
+          url = f"https://github.com/anomalyco/blood/releases/download/{version}/{archive_name}"
+
+          tool_dir = pathlib.Path(tempfile.mkdtemp(prefix="blood-v0.0.23-")).resolve()
+          archive_path = tool_dir / archive_name
+          extract_dir = tool_dir / "extracted"
+          extract_dir.mkdir(parents=True, exist_ok=True)
+          extract_root = extract_dir.resolve()
+
+          print(f"Downloading {url}")
+          req = urllib.request.Request(url, headers={"User-Agent": "fractalpus-release-matrix"})
+          with urllib.request.urlopen(req, timeout=180) as resp, open(archive_path, "wb") as out:
+              hasher = hashlib.sha256()
+              while True:
+                  chunk = resp.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  hasher.update(chunk)
+                  out.write(chunk)
+
+          actual_sha = hasher.hexdigest().lower()
+          if not hmac.compare_digest(actual_sha, expected_sha):
+              raise SystemExit(
+                  f"SHA-256 mismatch for {archive_name}: expected {expected_sha}, got {actual_sha}"
+              )
+          print(f"Verified SHA-256 for {archive_name}: {actual_sha}")
+
+          def ensure_safe_member(raw_name: str) -> pathlib.Path:
+              normalized = raw_name.replace("\\", "/")
+              if not normalized or normalized.startswith("/") or normalized.startswith("\\"):
+                  raise SystemExit(f"Unsafe absolute archive path rejected: {raw_name!r}")
+              pure = pathlib.PurePosixPath(normalized)
+              if pure.is_absolute() or ".." in pure.parts:
+                  raise SystemExit(f"Unsafe archive path traversal rejected: {raw_name!r}")
+              if len(pure.parts) > 0 and ":" in pure.parts[0]:
+                  raise SystemExit(f"Unsafe drive-qualified archive path rejected: {raw_name!r}")
+              dest = (extract_root / pathlib.Path(*pure.parts)).resolve()
+              try:
+                  dest.relative_to(extract_root)
+              except ValueError as exc:
+                  raise SystemExit(f"Archive path escapes extraction root: {raw_name!r}") from exc
+              return dest
+
+          if archive_name.endswith(".zip"):
+              with zipfile.ZipFile(archive_path, "r") as zf:
+                  for info in zf.infolist():
+                      mode = info.external_attr >> 16
+                      if stat.S_ISLNK(mode):
+                          raise SystemExit(f"Symlink entry rejected in zip archive: {info.filename!r}")
+                      dest = ensure_safe_member(info.filename)
+                      if info.is_dir():
+                          dest.mkdir(parents=True, exist_ok=True)
+                      else:
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                              while True:
+                                  buf = src.read(65536)
+                                  if not buf:
+                                      break
+                                  dst.write(buf)
+          elif archive_name.endswith(".tar.gz"):
+              with tarfile.open(archive_path, "r:gz") as tf:
+                  for member in tf.getmembers():
+                      if member.issym() or member.islnk():
+                          raise SystemExit(f"Link entry rejected in tar archive: {member.name!r}")
+                      if not (member.isfile() or member.isdir()):
+                          raise SystemExit(f"Unsupported special entry rejected in tar archive: {member.name!r}")
+                      dest = ensure_safe_member(member.name)
+                      if member.isdir():
+                          dest.mkdir(parents=True, exist_ok=True)
+                      else:
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          src = tf.extractfile(member)
+                          if src is None:
+                              raise SystemExit(f"Failed to read tar member: {member.name!r}")
+                          with src, open(dest, "wb") as dst:
+                              while True:
+                                  buf = src.read(65536)
+                                  if not buf:
+                                      break
+                                  dst.write(buf)
+          else:
+              raise SystemExit(f"Unsupported archive format: {archive_name}")
+
+          candidate = (extract_root / pathlib.Path(*pathlib.PurePosixPath(blood_bin_rel).parts)).resolve()
+          if not candidate.is_file():
+              target_names = {"blood.exe", "blood"}
+              matches = [
+                  p for p in sorted(extract_root.rglob("*"))
+                  if p.is_file() and p.name.lower() in target_names
+              ]
+              if not matches:
+                  raise SystemExit(f"Could not locate Blood binary ({blood_bin_rel}) in extracted archive")
+              candidate = matches[0].resolve()
+
+          if sys.platform != "win32":
+              candidate.chmod(candidate.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+          ver = subprocess.run([str(candidate), "--version"], check=True, capture_output=True, text=True)
+          print(f"Blood version: {ver.stdout.strip() or ver.stderr.strip()}")
+
+          if not github_env:
+              raise SystemExit("GITHUB_ENV is not set")
+          with open(github_env, "a", encoding="utf-8") as env_file:
+              env_file.write(f"BLOOD_BIN={candidate}\n")
+          PY
+          fi
+
+      - name: Compile native release targets
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          EXE_EXT: ${{ matrix.exe_ext }}
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import tempfile
+
+          blood_bin = os.environ.get("BLOOD_BIN", "").strip()
+          if not blood_bin:
+              raise SystemExit("BLOOD_BIN environment variable is not set")
+          blood_path = pathlib.Path(blood_bin).resolve()
+          if not blood_path.is_file():
+              raise SystemExit(f"BLOOD_BIN does not exist: {blood_path}")
+
+          platform = os.environ["PLATFORM"]
+          exe_ext = os.environ["EXE_EXT"]
+          repo_root = pathlib.Path.cwd().resolve()
+          dist_dir = (repo_root / "dist-native").resolve()
+          dist_dir.mkdir(parents=True, exist_ok=True)
+
+          targets = [
+              ("fractalpus-native/hooks", f"fractalpus-hooks-{platform}{exe_ext}"),
+              ("fractalpus-native/bus_comms", f"fractalpus-bus-comms-{platform}{exe_ext}"),
+              ("fractalpus-native/autopilot", f"fractalpus-autopilot-{platform}{exe_ext}"),
+          ]
+
+          for rel_dir, out_name in targets:
+              target_dir = (repo_root / rel_dir).resolve()
+              if not target_dir.is_dir():
+                  raise SystemExit(f"Target directory not found: {target_dir}")
+              out_path = (dist_dir / out_name).resolve()
+              tmp_db = tempfile.mkdtemp(prefix="blood-db-")
+              try:
+                  cmd = [
+                      str(blood_path),
+                      "build",
+                      "--release",
+                      "--opt",
+                      "2",
+                      "--db",
+                      tmp_db,
+                      "-o",
+                      str(out_path),
+                  ]
+                  print(f"Building {out_name} in {target_dir}")
+                  subprocess.run(cmd, cwd=str(target_dir), check=True)
+              finally:
+                  subprocess.run(
+                      [str(blood_path), "cache", "prune", "--db", tmp_db],
+                      cwd=str(target_dir),
+                      check=False,
+                  )
+                  shutil.rmtree(tmp_db, ignore_errors=True)
+
+              if not out_path.is_file() or out_path.stat().st_size == 0:
+                  raise SystemExit(f"Expected built binary missing or empty: {out_path}")
+              print(f"Built {out_path.name} ({out_path.stat().st_size} bytes)")
+          PY
+
+      - name: Smoke-test built native binaries
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          EXE_EXT: ${{ matrix.exe_ext }}
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+
+          platform = os.environ["PLATFORM"]
+          exe_ext = os.environ["EXE_EXT"]
+          dist_dir = (pathlib.Path.cwd() / "dist-native").resolve()
+
+          hooks_bin = dist_dir / f"fractalpus-hooks-{platform}{exe_ext}"
+          bus_bin = dist_dir / f"fractalpus-bus-comms-{platform}{exe_ext}"
+          autopilot_bin = dist_dir / f"fractalpus-autopilot-{platform}{exe_ext}"
+
+          def run_checked(cmd: list[str], stdin_data: str | None = None) -> str:
+              proc = subprocess.run(
+                  cmd,
+                  input=stdin_data,
+                  capture_output=True,
+                  text=True,
+                  timeout=60,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(
+                      f"Command failed (exit {proc.returncode}): {cmd}\n"
+                      f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+                  )
+              return proc.stdout.strip()
+
+          def parse_json_obj(raw: str, label: str) -> dict:
+              try:
+                  data = json.loads(raw)
+              except json.JSONDecodeError as exc:
+                  raise SystemExit(f"Invalid JSON from {label}: {exc}\nraw: {raw!r}") from exc
+              if not isinstance(data, dict):
+                  raise SystemExit(f"Expected JSON object from {label}, got {type(data).__name__}: {raw!r}")
+              return data
+
+          def extract_decision_tokens(payload: dict) -> list[str]:
+              tokens: list[str] = []
+              for key in ("decision", "permissionDecision"):
+                  val = payload.get(key)
+                  if isinstance(val, str):
+                      tokens.append(val.lower())
+              hso = payload.get("hookSpecificOutput")
+              if isinstance(hso, dict):
+                  for key in ("decision", "permissionDecision"):
+                      val = hso.get(key)
+                      if isinstance(val, str):
+                          tokens.append(val.lower())
+              return tokens
+
+          # hooks --version
+          hooks_ver = run_checked([str(hooks_bin), "--version"])
+          if not hooks_ver:
+              raise SystemExit("hooks --version produced empty stdout")
+          print(f"hooks --version: {hooks_ver}")
+
+          # hooks safety (benign)
+          benign_input = json.dumps({"tool_name": "run_command", "tool_input": {"command": "git status"}})
+          benign_raw = run_checked([str(hooks_bin), "safety"], stdin_data=benign_input)
+          benign_json = parse_json_obj(benign_raw, "hooks safety (benign)")
+          benign_tokens = extract_decision_tokens(benign_json)
+          if any(t in ("deny", "block") for t in benign_tokens) or '"deny"' in json.dumps(benign_json).lower():
+              raise SystemExit(f"hooks safety unexpectedly denied benign command: {benign_json}")
+          print(f"hooks safety (benign) OK: {benign_json}")
+
+          # hooks safety (unsafe)
+          unsafe_input = json.dumps(
+              {"tool_name": "run_command", "tool_input": {"command": "git " + "push --" + "force origin main"}}
+          )
+          unsafe_raw = run_checked([str(hooks_bin), "safety"], stdin_data=unsafe_input)
+          unsafe_json = parse_json_obj(unsafe_raw, "hooks safety (unsafe)")
+          unsafe_tokens = extract_decision_tokens(unsafe_json)
+          unsafe_serialized = json.dumps(unsafe_json).lower()
+          if not (
+              any(t in ("deny", "block") for t in unsafe_tokens)
+              or "deny" in unsafe_serialized
+              or "block" in unsafe_serialized
+          ):
+              raise SystemExit(f"hooks safety failed to deny unsafe command: {unsafe_json}")
+          print(f"hooks safety (unsafe) OK: {unsafe_json}")
+
+          # bus_comms --version
+          bus_ver = run_checked([str(bus_bin), "--version"])
+          if not bus_ver:
+              raise SystemExit("bus_comms --version produced empty stdout")
+          print(f"bus_comms --version: {bus_ver}")
+
+          # bus_comms health
+          bus_health_raw = run_checked([str(bus_bin), "health"])
+          bus_health = parse_json_obj(bus_health_raw, "bus_comms health")
+          if bus_health.get("ok") is not True:
+              raise SystemExit(f"bus_comms health returned ok != true: {bus_health}")
+          print(f"bus_comms health OK: {bus_health}")
+
+          # autopilot version
+          autopilot_raw = run_checked([str(autopilot_bin), "version"])
+          autopilot_json = parse_json_obj(autopilot_raw, "autopilot version")
+          if autopilot_json.get("ok") is not True:
+              raise SystemExit(f"autopilot version returned ok != true: {autopilot_json}")
+          print(f"autopilot version OK: {autopilot_json}")
+          PY
+
+      - name: Upload per-platform native artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fractalpus-native-${{ matrix.platform }}
+          path: dist-native/*
+          if-no-files-found: error
+
+  package-and-attest:
+    name: Package & Attest Native Release Matrix
+    needs:
+      - build-native-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve release version, tag, and commit SHA
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import os
+          import pathlib
+          import tomllib
+
+          raw_tag = (os.environ.get("INPUT_TAG") or os.environ.get("REF_NAME") or "").strip()
+          commit_sha = (os.environ.get("COMMIT_SHA") or "").strip()
+
+          if raw_tag.startswith("v") and len(raw_tag) > 1:
+              version = raw_tag[1:]
+              release_tag = raw_tag
+          else:
+              pyproject_path = pathlib.Path("pyproject.toml")
+              if not pyproject_path.is_file():
+                  raise SystemExit("Cannot determine release version: non-v tag ref and pyproject.toml missing")
+              data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+              version = str(data.get("project", {}).get("version", "")).strip()
+              if not version:
+                  raise SystemExit("pyproject.toml missing project.version")
+              release_tag = raw_tag or f"v{version}"
+
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          if not github_output:
+              raise SystemExit("GITHUB_OUTPUT is not set")
+          with open(github_output, "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"release_tag={release_tag}\n")
+              fh.write(f"commit_sha={commit_sha}\n")
+          print(f"Resolved version={version} release_tag={release_tag} commit_sha={commit_sha}")
+          PY
+
+      - name: Download all platform native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fractalpus-native-*
+          merge-multiple: true
+          path: dist-native
+
+      - name: Emit SHA-256 sums and native release manifest
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          python -B -m fractalpus.native_cutover.manifest \
+            --dist-dir dist-native \
+            --version "$VERSION" \
+            --commit-sha "$COMMIT_SHA" \
+            --require-all \
+            --json
+
+      - name: Verify native release manifest fail-closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m fractalpus.native_cutover.manifest \
+            --dist-dir dist-native \
+            --verify-only \
+            --json
+
+      - name: Upload packaged native release matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: fractalpus-native-release-matrix
+          path: dist-native/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Native Blood Release Assets
+    needs:
+      - package-and-attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.publish_release == true
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged native release matrix
+        uses: actions/download-artifact@v4
+        with:
+          name: fractalpus-native-release-matrix
+          path: dist-native
+
+      - name: Re-verify fractalpus-native-SHA256SUMS.txt fail-closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import hashlib
+          import hmac
+          import pathlib
+
+          dist_dir = pathlib.Path("dist-native").resolve()
+          sums_path = dist_dir / "fractalpus-native-SHA256SUMS.txt"
+          if not sums_path.is_file():
+              raise SystemExit(f"Missing checksum file: {sums_path}")
+
+          expected: dict[str, str] = {}
+          for line_no, raw_line in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), start=1):
+              line = raw_line.strip()
+              if not line:
+                  continue
+              parts = line.split()
+              if len(parts) < 2:
+                  raise SystemExit(f"Malformed checksum line {line_no}: {raw_line!r}")
+              digest = parts[0].lower()
+              rel_name = parts[-1].lstrip("*")
+              if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                  raise SystemExit(f"Invalid SHA-256 digest on line {line_no}: {digest!r}")
+              if "/" in rel_name or "\\" in rel_name or ".." in rel_name:
+                  raise SystemExit(f"Unsafe filename in checksum file on line {line_no}: {rel_name!r}")
+              expected[rel_name] = digest
+
+          if not expected:
+              raise SystemExit("fractalpus-native-SHA256SUMS.txt contains no entries")
+
+          for name, want_sha in sorted(expected.items()):
+              target = (dist_dir / name).resolve()
+              try:
+                  target.relative_to(dist_dir)
+              except ValueError as exc:
+                  raise SystemExit(f"Checksum entry escapes dist-native: {name!r}") from exc
+              if not target.is_file():
+                  raise SystemExit(f"Checksum-listed file missing: {target}")
+              hasher = hashlib.sha256()
+              with open(target, "rb") as fh:
+                  while True:
+                      chunk = fh.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      hasher.update(chunk)
+              got_sha = hasher.hexdigest().lower()
+              if not hmac.compare_digest(got_sha, want_sha):
+                  raise SystemExit(f"SHA-256 mismatch for {name}: expected {want_sha}, got {got_sha}")
+
+          ignored = {"fractalpus-native-SHA256SUMS.txt", "fractalpus-native-manifest.json"}
+          binaries = sorted(
+              p.name for p in dist_dir.iterdir() if p.is_file() and p.name not in ignored
+          )
+          missing_from_sums = [name for name in binaries if name not in expected]
+          if missing_from_sums:
+              raise SystemExit(
+                  f"Files present in dist-native missing from SHA256SUMS: {missing_from_sums}"
+              )
+
+          print(f"Verified {len(expected)} checksum entries covering {len(binaries)} release binaries.")
+          PY
+
+      - name: Upload native release assets to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "RELEASE_TAG is empty" >&2
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist-native/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist-native/* \
+              --title "Fractalpus $RELEASE_TAG" \
+              --generate-notes
+          fi

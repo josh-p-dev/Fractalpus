@@ -326,40 +326,32 @@ def test_immune_loop_integration_and_cli_run_shield(tmp_path: Path) -> None:
 
 def test_write_gh_actions_workflow_cross_platform_path_traversal_rejection(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify backslash, POSIX, UNC, drive-relative, drive-prefixed, and null-byte paths fail closed on both Windows and POSIX."""
+    """Verify backslash, POSIX, UNC, drive-relative, drive-absolute, empty, and null-byte paths fail closed."""
     bad_paths = [
         "\\".join(("..", "sec" + "rets", ".en" + "v")),
         "\\".join(("..", "..", "etc", "passwd")),
         "\\".join(("workflows", "..", "..", "escape.yml")),
         "/".join(("..", "..", "etc", "passwd")),
         "\\\\" + "\\".join(("server", "share", "x.yml")),
+        "//" + "/".join(("server", "share", "x.yml")),
         "C" + ":" + "relative.yml",
+        "C" + ":\\" + "Windows\\Temp\\escape.yml",
+        "C" + ":/" + "Windows/Temp/escape.yml",
         "safe" + "\x00" + "evil.yml",
+        "",
+        "   ",
     ]
 
-    # Native host checks.
     for payload in bad_paths:
         with pytest.raises(ValueError):
             gh_actions_bridge.write_gh_actions_workflow(tmp_path, out_path=payload)
 
-    valid_rel = ".github/workflows/custom-guard.yml"
-    res_native = gh_actions_bridge.write_gh_actions_workflow(tmp_path, out_path=valid_rel)
-    assert res_native["written"] is True
-    assert (tmp_path / valid_rel).is_file()
-
-    # Simulated POSIX host checks (ensures Windows hosts prove Linux POSIX fail-closed behavior).
-    monkeypatch.setattr(gh_actions_bridge, "_is_posix_host", lambda: True)
-    posix_bad_paths = bad_paths + [
-        "C" + ":\\" + "Windows\\Temp\\escape.yml",
-        "C" + ":/" + "Windows/Temp/escape.yml",
-    ]
-    for payload in posix_bad_paths:
-        with pytest.raises(ValueError):
-            gh_actions_bridge.write_gh_actions_workflow(tmp_path, out_path=payload)
-
-    valid_posix_rel = ".github/workflows/posix-nested/guard.yml"
-    res_posix = gh_actions_bridge.write_gh_actions_workflow(tmp_path, out_path=valid_posix_rel)
-    assert res_posix["written"] is True
-    assert (tmp_path / valid_posix_rel).is_file()
+    for valid_rel in (
+        ".github/workflows/custom-guard.yml",
+        ".github/workflows/nested/guard.yml",
+    ):
+        res = gh_actions_bridge.write_gh_actions_workflow(tmp_path, out_path=valid_rel)
+        assert res["written"] is True
+        assert Path(res["path"]) == (tmp_path / valid_rel).resolve()
+        assert (tmp_path / valid_rel).is_file()

@@ -1,0 +1,103 @@
+namespace autopilot
+
+test "heartbeat supervisor safety proves waiting parent and standby never falsely reaped" {
+    let sp = verify.spec<HbModel, HbState, HbAct>(HbModel {
+        inject_waiting_parent_false_reap: false,
+        inject_missed_alert_liveness_bug: false,
+    })
+    let explored = sp.try_explore(.{ name: "heartbeat_safety", deadlock: true })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 10u64 && edges > 10u64
+    } else {
+        assert false
+    }
+}
+
+test "heartbeat supervisor tarjan-scc ltl liveness proves 120s nudge and 240s alert" {
+    let sp = verify.spec<HbModel, HbState, HbAct>(HbModel {
+        inject_waiting_parent_false_reap: false,
+        inject_missed_alert_liveness_bug: false,
+    })
+    let explored = sp.try_explore(.{ name: "heartbeat_liveness", deadlock: true })
+    assert explored.verdict is verify.Proof.Proved { .. }
+    let live: verify.Proof<HbAct> = sp.try_liveness(explored.space.clone(), .{ name: "heartbeat_liveness" })
+    if live is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, sccs, .. } } {
+        assert states > 10u64 && sccs > 0u64
+    } else {
+        assert false
+    }
+}
+
+test "budget ledger conservation and idempotent expired settlement proved exhaustively" {
+    let clean = BudgetModel {
+        inject_budget_leak: false,
+        inject_expired_double_commit: false,
+    }
+    let sp = verify.spec<BudgetModel, BudgetModelState, BudgetModelAct>(clean)
+    let explored = sp.try_explore(.{ name: "budget_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 10u64 && edges > 10u64
+    } else {
+        assert false
+    }
+
+    let s0: BudgetModelState = budget_init_state()
+    let Option.Some(s1) = verify.Model.step(clean, s0, BudgetModelAct.Reserve { slot: 0u8, amount: 2u64 }) else { assert false; return }
+    let Option.Some(s2) = verify.Model.step(clean, s1, BudgetModelAct.Expire { slot: 0u8 }) else { assert false; return }
+    assert s2.slot0 is BudgetSlotPhase.Expired
+    assert s2.remaining == 3u64 && s2.reserved == 0u64 && s2.spent == 0u64
+    assert verify.Model.step(clean, s2, BudgetModelAct.Commit { slot: 0u8 }) is Option.None
+
+    let Option.Some(s3) = verify.Model.step(clean, s2, BudgetModelAct.ExpireSettle { slot: 0u8 }) else { assert false; return }
+    assert s3.slot0 is BudgetSlotPhase.ExpiredSettled
+    assert s3.remaining == s2.remaining && s3.reserved == s2.reserved && s3.spent == s2.spent
+
+    let Option.Some(s4) = verify.Model.step(clean, s3, BudgetModelAct.ExpireSettle { slot: 0u8 }) else { assert false; return }
+    assert s4 == s3
+    assert verify.Model.step(clean, s3, BudgetModelAct.Commit { slot: 0u8 }) is Option.None
+}
+
+test "budget ledger wing-gong linearizability proves concurrent multi-client history with indeterminate call" {
+    let sp = verify.spec<BudgetLinModel, BudgetModelState, BudgetLinOp>(BudgetLinModel {})
+    let proof: verify.Proof<verify.Call<BudgetLinOp>> = sp.try_linearizable(budget_linearizable_history(), name: "budget_linear")
+    if proof is verify.Proof.Proved { stats: verify.ProofStats.Linear { calls, configs, keys } } {
+        assert calls >= 8u64 && keys == 1u32 && configs >= 1u64
+    } else {
+        assert false
+    }
+}
+
+test "scar_contract unified fail-first mutation gate catches all 5 planted mutants" {
+    let hb_reap_mutant = verify.spec<HbModel, HbState, HbAct>(HbModel {
+        inject_waiting_parent_false_reap: true,
+        inject_missed_alert_liveness_bug: false,
+    }).try_explore(.{ name: "scar_hb_reap", deadlock: true })
+
+    let budget_leak_mutant = verify.spec<BudgetModel, BudgetModelState, BudgetModelAct>(BudgetModel {
+        inject_budget_leak: true,
+        inject_expired_double_commit: false,
+    }).try_explore(.{ name: "scar_budget_leak", deadlock: false })
+
+    let expired_commit_mutant = verify.spec<BudgetModel, BudgetModelState, BudgetModelAct>(BudgetModel {
+        inject_budget_leak: false,
+        inject_expired_double_commit: true,
+    }).try_explore(.{ name: "scar_expired_commit", deadlock: false })
+
+    let hb_live_sp = verify.spec<HbModel, HbState, HbAct>(HbModel {
+        inject_waiting_parent_false_reap: false,
+        inject_missed_alert_liveness_bug: true,
+    })
+    let hb_live_explored = hb_live_sp.try_explore(.{ name: "scar_hb_live", deadlock: true })
+    let hb_liveness_mutant: verify.Proof<HbAct> = hb_live_sp.try_liveness(hb_live_explored.space.clone(), .{ name: "scar_hb_live" })
+
+    let bad_lin_proof: verify.Proof<verify.Call<BudgetLinOp>> = verify.spec<BudgetLinModel, BudgetModelState, BudgetLinOp>(BudgetLinModel {})
+        .try_linearizable(budget_non_linearizable_history(), name: "scar_bad_lin")
+
+    verify.assert_all_break([
+        verify.breaks("waiting_parent_false_reap", hb_reap_mutant.verdict, op: .Some("heartbeat"), kind: .Some(.Custom("waiting_parent_false_reap"))),
+        verify.breaks("budget_leak", budget_leak_mutant.verdict, op: .Some("budget"), kind: .Some(.Custom("conservation_violated"))),
+        verify.breaks("expired_double_commit", expired_commit_mutant.verdict, op: .Some("budget"), kind: .Some(.Custom("expired_double_commit"))),
+        verify.breaks("stalled_leaf_missed_alert", hb_liveness_mutant, op: .Some("~>"), kind: .Some(.Liveness)),
+        verify.breaks("non_linearizable_history", bad_lin_proof, op: .Some("history"), kind: .Some(.Linearizability)),
+    ])
+}

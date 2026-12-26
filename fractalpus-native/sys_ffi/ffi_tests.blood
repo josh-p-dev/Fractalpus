@@ -6,13 +6,10 @@ priv fn str_with_nul() -> str {
     b.to_str() ?? ""
 }
 
-priv fn wait_for_non_empty_file(path: str, max_attempts: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn wait_for_published_file(path: str, max_attempts: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     for _ in 0..max_attempts {
         if std.sys.Fs.exists(path) ?? false {
-            let text = std.sys.Fs.read_text(path) ?? ""
-            if !text.is_empty() {
-                return text
-            }
+            return std.sys.Fs.read_text(path)?
         }
         std.time.sleep(std.time.millis(50))
     }
@@ -144,56 +141,436 @@ test "live_disk_free_bytes" {
 @target(os: "windows")
 test "live_spawn_breakaway_windows" {
     provide { RawSys, DetachedProcess.Live, std.sys.Host } {
+        // Controlled child probe modes launched by the Windows Job/Handle driver below.
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(mode) {
+            let probe_cwd = std.sys.Env.var("FP_SYS_FFI_PROBE_CWD") ?? "."
+            let probe_out = std.sys.Env.var("FP_SYS_FFI_PROBE_OUT") ?? ""
+            assert !probe_out.is_empty()
+            if mode == "deny_job" {
+                // Controlled denying Job Object (LimitFlags == 0, no BREAKAWAY_OK):
+                // MUST fail loudly with ERROR_ACCESS_DENIED (5), never silently retry.
+                let denied = try spawn_breakaway("ping.exe", ["-n", "1", "127.0.0.1"], probe_cwd)
+                assert denied is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 5 })
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("DENIED:5"))?
+                return
+            }
+            if mode == "allow_job_sentinel" {
+                // Controlled permissive Job Object (JOB_OBJECT_LIMIT_BREAKAWAY_OK) while
+                // holding a proven-inheritable (bInheritHandle == TRUE) exclusive file handle.
+                let pid = spawn_breakaway("ping.exe", ["-n", "30", "127.0.0.1"], probe_cwd)?
+                assert pid > 0
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("$pid"))?
+                return
+            }
+            fail SysFfiError.InvalidInput("unknown FP_SYS_FFI_PROBE_MODE: $mode")
+        }
+
         let td = std.r#test.TempDir.with_prefix("sys_ffi_win")?
         defer std.r#test.TempDir.close(move td)?
         let sub_dir = td.join("work_cwd")?
         std.sys.Fs.create_dir(sub_dir)?
+
+        // 1. Controlled denying Job Object (LimitFlags == 0 -> MUST fail ERROR_ACCESS_DENIED == 5)
+        //    AND outer breakaway capability probe -> if outer Job allows breakaway, MUST pass
+        //    controlled permissive Job (JOB_OBJECT_LIMIT_BREAKAWAY_OK, IsProcessInJob == false) +
+        //    proven-inheritable (HANDLE_FLAG_INHERIT) exclusive file handle sentinel + atomic
+        //    argv/cwd report. If outer harness Job (e.g. Blood v0.0.23 win_process.blood 0x2000
+        //    KILL_ON_JOB_CLOSE-only job) denies breakaway, direct spawn_breakaway MUST fail with 5.
+        let deny_out = td.join("deny_probe.txt")?
+        let allow_out = td.join("allow_probe.txt")?
+        let mode_out = td.join("outer_mode.txt")?
+        let sentinel_path = td.join("inheritable_sentinel.lock")?
+        let driver_path = td.join("win_job_driver.ps1")?
+        let driver_src = """
+param(
+    [string]$$WorkDir,
+    [string]$$DenyOut,
+    [string]$$AllowOut,
+    [string]$$ModeOut,
+    [string]$$SentinelPath
+)
+$$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class FpWinJobDriver {
+    public const uint JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800;
+    public const uint CREATE_SUSPENDED = 0x00000004;
+    public const uint CREATE_BREAKAWAY_FROM_JOB = 0x01000000;
+    public const uint CREATE_NO_WINDOW = 0x08000000;
+    public const uint HANDLE_FLAG_INHERIT = 0x00000001;
+    public const uint GENERIC_READ = 0x80000000;
+    public const uint GENERIC_WRITE = 0x40000000;
+    public const uint CREATE_ALWAYS = 2;
+    public const uint OPEN_EXISTING = 3;
+    public const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+    public const uint PROCESS_TERMINATE = 0x0001;
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint STILL_ACTIVE = 259;
+    public const uint ERROR_ACCESS_DENIED = 5;
+    public const uint ERROR_SHARING_VIOLATION = 32;
+    public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SECURITY_ATTRIBUTES {
+        public uint nLength;
+        public IntPtr lpSecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool bInheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFOW {
+        public uint cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public uint dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public ushort wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public uint dwProcessId;
+        public uint dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsProcessInJob(IntPtr ProcessHandle, IntPtr JobHandle, [MarshalAs(UnmanagedType.Bool)] out bool Result);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CreateProcessW(
+        string lpApplicationName,
+        System.Text.StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFOW lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint ResumeThread(IntPtr hThread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        ref SECURITY_ATTRIBUTES lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetHandleInformation(IntPtr hObject, out uint lpdwFlags);
+
+    private static IntPtr CreateConfiguredJob(uint limitFlags) {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) throw new InvalidOperationException("CreateJobObjectW failed: " + Marshal.GetLastWin32Error());
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = limitFlags;
+        if (!SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)))) {
+            int err = Marshal.GetLastWin32Error();
+            CloseHandle(job);
+            throw new InvalidOperationException("SetInformationJobObject failed: " + err);
+        }
+        return job;
+    }
+
+    public static bool OuterAllowsBreakaway() {
+        var si = new STARTUPINFOW();
+        si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+        PROCESS_INFORMATION pi;
+        var cmd = new System.Text.StringBuilder("cmd.exe /c exit 0");
+        if (!CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, false, CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, IntPtr.Zero, null, ref si, out pi)) {
+            int err = Marshal.GetLastWin32Error();
+            if (err == ERROR_ACCESS_DENIED) return false;
+            throw new InvalidOperationException("Outer breakaway probe failed unexpectedly: " + err);
+        }
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+
+    public static void RunDenyProbe(string exePath, string cmdLine, string workDir, string denyOut) {
+        IntPtr hJob = CreateConfiguredJob(0);
+        var si = new STARTUPINFOW();
+        si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+        PROCESS_INFORMATION pi;
+        try {
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_MODE", "deny_job");
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_CWD", workDir);
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_OUT", denyOut);
+            var cmdBuf = new System.Text.StringBuilder(cmdLine);
+            if (!CreateProcessW(exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero, false, CREATE_SUSPENDED | CREATE_NO_WINDOW, IntPtr.Zero, workDir, ref si, out pi)) {
+                throw new InvalidOperationException("CreateProcessW(deny) failed: " + Marshal.GetLastWin32Error());
+            }
+            try {
+                if (!AssignProcessToJobObject(hJob, pi.hProcess)) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("AssignProcessToJobObject(deny) failed: " + err);
+                }
+                if (ResumeThread(pi.hThread) == 0xFFFFFFFF) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("ResumeThread(deny) failed: " + err);
+                }
+                if (WaitForSingleObject(pi.hProcess, 30000) != 0) {
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("deny_job child timed out");
+                }
+                uint ec;
+                if (!GetExitCodeProcess(pi.hProcess, out ec) || ec != 0) {
+                    throw new InvalidOperationException("deny_job child exited with " + ec);
+                }
+            } finally {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        } finally {
+            CloseHandle(hJob);
+        }
+    }
+
+    public static void RunAllowAndSentinelProbe(string exePath, string cmdLine, string workDir, string allowOut, string sentinelPath) {
+        IntPtr hJob = CreateConfiguredJob(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        var sa = new SECURITY_ATTRIBUTES();
+        sa.nLength = (uint)Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+        sa.lpSecurityDescriptor = IntPtr.Zero;
+        sa.bInheritHandle = true;
+        IntPtr hSentinel = CreateFileW(sentinelPath, GENERIC_READ | GENERIC_WRITE, 0, ref sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        if (hSentinel == INVALID_HANDLE_VALUE) {
+            CloseHandle(hJob);
+            throw new InvalidOperationException("CreateFileW(sentinel) failed: " + Marshal.GetLastWin32Error());
+        }
+        IntPtr hGrand = IntPtr.Zero;
+        try {
+            uint hflags;
+            if (!GetHandleInformation(hSentinel, out hflags) || (hflags & HANDLE_FLAG_INHERIT) == 0) {
+                throw new InvalidOperationException("sentinel handle is not marked HANDLE_FLAG_INHERIT");
+            }
+            IntPtr hConflict = CreateFileW(sentinelPath, GENERIC_READ, 0, ref sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (hConflict != INVALID_HANDLE_VALUE) {
+                CloseHandle(hConflict);
+                throw new InvalidOperationException("sentinel lock was not exclusive before spawn");
+            }
+            int conflictErr = Marshal.GetLastWin32Error();
+            if (conflictErr != ERROR_SHARING_VIOLATION) {
+                throw new InvalidOperationException("unexpected sentinel conflict error: " + conflictErr);
+            }
+
+            var si = new STARTUPINFOW();
+            si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+            PROCESS_INFORMATION pi;
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_MODE", "allow_job_sentinel");
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_CWD", workDir);
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_OUT", allowOut);
+            var cmdBuf = new System.Text.StringBuilder(cmdLine);
+            if (!CreateProcessW(exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero, true, CREATE_SUSPENDED | CREATE_NO_WINDOW, IntPtr.Zero, workDir, ref si, out pi)) {
+                throw new InvalidOperationException("CreateProcessW(allow) failed: " + Marshal.GetLastWin32Error());
+            }
+            try {
+                if (!AssignProcessToJobObject(hJob, pi.hProcess)) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("AssignProcessToJobObject(allow) failed: " + err);
+                }
+                if (ResumeThread(pi.hThread) == 0xFFFFFFFF) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("ResumeThread(allow) failed: " + err);
+                }
+                CloseHandle(hSentinel);
+                hSentinel = INVALID_HANDLE_VALUE;
+                if (WaitForSingleObject(pi.hProcess, 30000) != 0) {
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("allow_job_sentinel child timed out");
+                }
+                uint ec;
+                if (!GetExitCodeProcess(pi.hProcess, out ec) || ec != 0) {
+                    throw new InvalidOperationException("allow_job_sentinel child exited with " + ec);
+                }
+            } finally {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+
+            uint gpid = uint.Parse(File.ReadAllText(allowOut).Trim());
+            hGrand = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, gpid);
+            if (hGrand == IntPtr.Zero) {
+                throw new InvalidOperationException("OpenProcess(grandchild) failed: " + Marshal.GetLastWin32Error());
+            }
+            uint grandEc;
+            if (!GetExitCodeProcess(hGrand, out grandEc) || grandEc != STILL_ACTIVE) {
+                throw new InvalidOperationException("detached grandchild not alive (exit=" + grandEc + ")");
+            }
+            bool inAllowJob;
+            if (!IsProcessInJob(hGrand, hJob, out inAllowJob)) {
+                throw new InvalidOperationException("IsProcessInJob(grandchild) failed: " + Marshal.GetLastWin32Error());
+            }
+            if (inAllowJob) {
+                throw new InvalidOperationException("detached grandchild failed to break away from controlled permissive job");
+            }
+            var saNoInherit = new SECURITY_ATTRIBUTES();
+            saNoInherit.nLength = (uint)Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+            saNoInherit.lpSecurityDescriptor = IntPtr.Zero;
+            saNoInherit.bInheritHandle = false;
+            IntPtr hRelock = CreateFileW(sentinelPath, GENERIC_READ | GENERIC_WRITE, 0, ref saNoInherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (hRelock == INVALID_HANDLE_VALUE) {
+                throw new InvalidOperationException("sentinel handle leaked to detached grandchild (err=" + Marshal.GetLastWin32Error() + ")");
+            }
+            CloseHandle(hRelock);
+        } finally {
+            if (hGrand != IntPtr.Zero) {
+                TerminateProcess(hGrand, 0);
+                CloseHandle(hGrand);
+            }
+            if (hSentinel != INVALID_HANDLE_VALUE) {
+                CloseHandle(hSentinel);
+            }
+            CloseHandle(hJob);
+        }
+    }
+}
+'@
+$$me = Get-CimInstance Win32_Process -Filter "ProcessId=$$PID"
+$$parent = Get-CimInstance Win32_Process -Filter "ProcessId=$$($$me.ParentProcessId)"
+if (-not $$parent -or -not $$parent.ExecutablePath) { throw "Unable to locate parent Blood test executable" }
+$$exe = $$parent.ExecutablePath
+$$cmdLine = if ($$parent.CommandLine) { $$parent.CommandLine } else { '"' + $$exe + '"' }
+[FpWinJobDriver]::RunDenyProbe($$exe, $$cmdLine, $$WorkDir, $$DenyOut)
+if ([FpWinJobDriver]::OuterAllowsBreakaway()) {
+    [FpWinJobDriver]::RunAllowAndSentinelProbe($$exe, $$cmdLine, $$WorkDir, $$AllowOut, $$SentinelPath)
+    [System.IO.File]::WriteAllText("$$ModeOut.tmp", "ALLOWED")
+} else {
+    [System.IO.File]::WriteAllText("$$ModeOut.tmp", "OUTER_DENIED")
+}
+[System.IO.File]::Move("$$ModeOut.tmp", $$ModeOut)
+"""
+        std.sys.write_text(driver_path, driver_src)?
+        let cmd = std.sys.command("powershell.exe")
+        cmd.args.push("-NoProfile")
+        cmd.args.push("-ExecutionPolicy")
+        cmd.args.push("Bypass")
+        cmd.args.push("-File")
+        cmd.args.push(driver_path)
+        cmd.args.push("-WorkDir")
+        cmd.args.push(sub_dir.clone())
+        cmd.args.push("-DenyOut")
+        cmd.args.push(deny_out.clone())
+        cmd.args.push("-AllowOut")
+        cmd.args.push(allow_out.clone())
+        cmd.args.push("-ModeOut")
+        cmd.args.push(mode_out.clone())
+        cmd.args.push("-SentinelPath")
+        cmd.args.push(sentinel_path)
+        let _ = std.sys.Process.run(cmd)?
+        assert (std.sys.Fs.read_text(deny_out)?).trim() == "DENIED:5"
+
+        let outer_mode = (std.sys.Fs.read_text(mode_out)?).trim()
         let report_path = td.join("report.txt")?
         let script_path = td.join("report.ps1")?
-        let script_src = "param([string]$$out, [string]$$a1, [string]$$a2)\n$$cwd = (Get-Location).Path\n[System.IO.File]::WriteAllText($$out, \"$$cwd`n$$a1`n$$a2\")\n"
+        let script_src = "param([string]$$out, [string]$$a1, [string]$$a2)\n$$cwd = (Get-Location).Path\n$$tmp = \"$$out.tmp\"\n[System.IO.File]::WriteAllText($$tmp, \"$$cwd`n$$a1`n$$a2\")\n[System.IO.File]::Move($$tmp, $$out)\n"
         std.sys.write_text(script_path, script_src)?
 
-        // Reporting child: verifies argv preservation with spaces & quotes + cwd correctness,
-        // OR if the test runner's Job Object denies breakaway, verifies P1 #2 (fails loudly with
-        // ERROR_ACCESS_DENIED == 5 instead of silently retrying without CREATE_BREAKAWAY_FROM_JOB).
-        let pid_rep_res = try spawn_breakaway(
-            "powershell.exe",
-            ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, report_path.clone(), "hello world", "quote\"arg"],
-            sub_dir,
-        )
-        match pid_rep_res {
-            .Ok(pid_rep) => {
-                assert pid_rep > 0
-                let report = wait_for_non_empty_file(report_path, 200)?
-                let lines = report.lines()
-                assert lines.len() >= 3
-                assert lines[0].ends_with("work_cwd")
-                assert lines[1] == "hello world"
-                assert lines[2] == "quote\"arg"
-
-                // Handle-isolation sentinel: hold an exclusive lock on a file, spawn detached child,
-                // release lock in parent while child is still alive, and verify file can be re-locked.
-                let sentinel_path = td.join("handle_sentinel.lock")?
-                std.sys.write_text(sentinel_path, "parent")?
-                let lock = std.sys.Fs.lock_path(sentinel_path, .Exclusive)?
-                let pid_res = try spawn_breakaway("ping.exe", ["-n", "30", "127.0.0.1"], sub_dir)
-                std.sys.Fs.Lock.release(move lock)
-                let pid = pid_res?
-                assert pid > 0
-                std.sys.Process.kill(pid.to_u64(), 0)?
-                // If child inherited the lock handle, re-acquiring exclusive lock would fail.
-                let lock2 = std.sys.Fs.lock_path(sentinel_path, .Exclusive)?
-                std.sys.Fs.Lock.release(move lock2)
-                std.sys.Process.kill(pid.to_u64(), 9)?
-            }
-            .Err(SysFfiError.OsError { op, code }) => {
-                assert op == "spawn_breakaway"
-                // ERROR_ACCESS_DENIED (5): host Job Object denies CREATE_BREAKAWAY_FROM_JOB.
-                assert code == 5
-            }
-            .Err(other) => {
-                fail other
-            }
+        if outer_mode == "ALLOWED" {
+            let allow_pid_txt = (std.sys.Fs.read_text(allow_out)?).trim()
+            assert std.num.parse_u64(allow_pid_txt)? > 0
+            // Atomic report child: MUST succeed when outer Job allows breakaway.
+            let pid_rep = spawn_breakaway(
+                "powershell.exe",
+                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, report_path.clone(), "hello world", "quote\"arg"],
+                sub_dir,
+            )?
+            assert pid_rep > 0
+            let report = wait_for_published_file(report_path, 200)?
+            let lines = report.lines()
+            assert lines.len() == 3
+            assert lines[0].ends_with("work_cwd")
+            assert lines[1] == "hello world"
+            assert lines[2] == "quote\"arg"
+        } else {
+            assert outer_mode == "OUTER_DENIED"
+            // Outer harness Job denies breakaway: spawn_breakaway MUST fail with ERROR_ACCESS_DENIED (5).
+            let denied_direct = try spawn_breakaway(
+                "powershell.exe",
+                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, report_path, "hello world", "quote\"arg"],
+                sub_dir,
+            )
+            assert denied_direct is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 5 })
         }
 
         // Oversized command line (> 32,766 UTF-16 units) rejected cleanly before CreateProcessW
@@ -215,26 +592,127 @@ test "live_spawn_breakaway_windows" {
 @target(os: "linux")
 test "live_spawn_breakaway_linux" {
     provide { RawSys, DetachedProcess.Live, std.sys.Host } {
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(mode) {
+            assert mode == "posix_fd_sentinel"
+            let probe_cwd = std.sys.Env.var("FP_SYS_FFI_PROBE_CWD") ?? "."
+            let report_path = std.sys.Env.var("FP_SYS_FFI_PROBE_REPORT") ?? ""
+            let probe_out = std.sys.Env.var("FP_SYS_FFI_PROBE_OUT") ?? ""
+            let high_fd = std.sys.Env.var("FP_SYS_FFI_PROBE_HIGH_FD") ?? ""
+            assert !report_path.is_empty() && !probe_out.is_empty()
+            let sh_cmd = "extra=\"\"; for p in /proc/$$$$/fd/*; do [ -e \"$$p\" ] || continue; n=$${p##*/}; case \"$$n\" in 0|1|2) ;; *) extra=\"$${extra}$${n},\" ;; esac; done; fd9=CLOSED; if (true >&9) 2>/dev/null; then fd9=OPEN; fi; fdhi=CLOSED; if [ -n \"$$4\" ] && [ -e \"/proc/$$$$/fd/$$4\" ]; then fdhi=OPEN; fi; printf '%s\\n%s\\n%s\\nfd9=%s\\nfdhi=%s\\nextra=%s\\n' \"$$(pwd)\" \"$$2\" \"$$3\" \"$$fd9\" \"$$fdhi\" \"$$extra\" > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
+            let pid_rep = spawn_breakaway(
+                "/bin/sh",
+                ["-c", sh_cmd, "_", report_path.clone(), "hello world", "quote\"arg", high_fd],
+                probe_cwd,
+            )?
+            assert pid_rep > 0
+            let report = wait_for_published_file(report_path, 200)?
+            let lines = report.lines()
+            assert lines.len() == 6
+            assert lines[0].ends_with("work_cwd")
+            assert lines[1] == "hello world"
+            assert lines[2] == "quote\"arg"
+            assert lines[3] == "fd9=CLOSED"
+            assert lines[4] == "fdhi=CLOSED"
+            assert lines[5] == "extra="
+            std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("OK"))?
+            return
+        }
+
         let td = std.r#test.TempDir.with_prefix("sys_ffi_linux")?
         defer std.r#test.TempDir.close(move td)?
         let sub_dir = td.join("work_cwd")?
         std.sys.Fs.create_dir(sub_dir)?
         let report_path = td.join("report.txt")?
+        let probe_out = td.join("probe_ok.txt")?
+        let sentinel_path = td.join("inheritable_fd.sentinel")?
+        let self_exe = std.sys.Process.self_path()?
+        assert !self_exe.is_empty()
 
-        // Reporting child: verifies cwd, argv with spaces & quotes, and fd isolation (no fds > 2 inherited)
-        let sh_cmd = "printf '%s\\n%s\\n%s\\n' \"$$(pwd)\" \"$$2\" \"$$3\" > \"$$1\"; ls /proc/$$$$/fd | wc -l >> \"$$1\""
-        let pid_rep = spawn_breakaway(
-            "/bin/sh",
-            ["-c", sh_cmd, "_", report_path.clone(), "hello world", "quote\"arg"],
-            sub_dir,
-        )?
-        assert pid_rep > 0
-        let report = wait_for_non_empty_file(report_path, 200)?
-        let lines = report.lines()
-        assert lines.len() >= 3
-        assert lines[0].ends_with("work_cwd")
-        assert lines[1] == "hello world"
-        assert lines[2] == "quote\"arg"
+        // Launch child test binary with proven-inheritable FD 9 (and FD 66000 > 65535 & > soft
+        // RLIMIT_NOFILE when hard RLIMIT_NOFILE allows) and verify grandchild closes all fds > 2.
+        let driver_path = td.join("linux_fd_driver.sh")?
+        let driver_src = """
+#!/bin/sh
+set -eu
+exe="$$1"
+workdir="$$2"
+report="$$3"
+out="$$4"
+sentinel="$$5"
+shift 5
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 - "$$exe" "$$workdir" "$$report" "$$out" "$$sentinel" $${1+"$$@"} <<'PY'
+import os, resource, subprocess, sys
+
+exe, workdir, report, out, sentinel = sys.argv[1:6]
+argv = [exe] + sys.argv[6:]
+
+raw_fd = os.open(sentinel, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+os.dup2(raw_fd, 9)
+if raw_fd != 9:
+    os.close(raw_fd)
+os.set_inheritable(9, True)
+
+# Control check: normal child MUST inherit FD 9 before spawn_breakaway runs.
+subprocess.run(["/bin/sh", "-c", "(true >&9) 2>/dev/null"], check=True, close_fds=False)
+
+high_fd = ""
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+if hard == resource.RLIM_INFINITY or hard >= 66010:
+    if soft < 66010:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (66010, hard))
+    os.dup2(9, 66000)
+    os.set_inheritable(66000, True)
+    # Lower soft limit below 66000 so sentinel sits above both 65535 and rlim_cur.
+    low_soft = min(soft, 1024)
+    if low_soft >= 64:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (low_soft, hard))
+    subprocess.run(["/bin/sh", "-c", "[ -e /proc/$$$$/fd/66000 ]"], check=True, close_fds=False)
+    high_fd = "66000"
+
+env = os.environ.copy()
+env["FP_SYS_FFI_PROBE_MODE"] = "posix_fd_sentinel"
+env["FP_SYS_FFI_PROBE_CWD"] = workdir
+env["FP_SYS_FFI_PROBE_REPORT"] = report
+env["FP_SYS_FFI_PROBE_OUT"] = out
+env["FP_SYS_FFI_PROBE_HIGH_FD"] = high_fd
+os.execve(exe, argv, env)
+PY
+fi
+exec 9>"$$sentinel"
+/bin/sh -c '(true >&9) 2>/dev/null'
+export FP_SYS_FFI_PROBE_MODE=posix_fd_sentinel
+export FP_SYS_FFI_PROBE_CWD="$$workdir"
+export FP_SYS_FFI_PROBE_REPORT="$$report"
+export FP_SYS_FFI_PROBE_OUT="$$out"
+export FP_SYS_FFI_PROBE_HIGH_FD=""
+exec "$$exe" $${1+"$$@"}
+"""
+        std.sys.write_text(driver_path, driver_src)?
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args.push(driver_path)
+        cmd.args.push(self_exe)
+        cmd.args.push(sub_dir.clone())
+        cmd.args.push(report_path)
+        cmd.args.push(probe_out.clone())
+        cmd.args.push(sentinel_path)
+        let orig_args = std.os.args()
+        for i in 0..orig_args.len() {
+            cmd.args.push(orig_args[i].clone())
+        }
+        let _ = std.sys.Process.run(cmd)?
+        assert (std.sys.Fs.read_text(probe_out)?).trim() == "OK"
+
+        // Direct execve without implicit /bin/sh fallback: executable text lacking #! fails ENOEXEC (8).
+        let no_shebang = td.join("no_shebang_script")?
+        std.sys.write_text(no_shebang, "echo should_not_run\n")?
+        let chmod_cmd = std.sys.command("/bin/chmod")
+        chmod_cmd.args.push("+x")
+        chmod_cmd.args.push(no_shebang.clone())
+        let _ = std.sys.Process.run(chmod_cmd)?
+        let enoexec_res = try spawn_breakaway(no_shebang, [], sub_dir)
+        assert enoexec_res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 8 })
 
         // Long-lived detached child + liveness + cleanup
         let pid = spawn_breakaway("sleep", ["30"], sub_dir)?
@@ -255,25 +733,83 @@ test "live_spawn_breakaway_linux" {
 @target(os: "macos")
 test "live_spawn_breakaway_macos" {
     provide { RawSys, DetachedProcess.Live, std.sys.Host } {
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(mode) {
+            assert mode == "posix_fd_sentinel"
+            let probe_cwd = std.sys.Env.var("FP_SYS_FFI_PROBE_CWD") ?? "."
+            let report_path = std.sys.Env.var("FP_SYS_FFI_PROBE_REPORT") ?? ""
+            let probe_out = std.sys.Env.var("FP_SYS_FFI_PROBE_OUT") ?? ""
+            assert !report_path.is_empty() && !probe_out.is_empty()
+            let sh_cmd = "extra=\"\"; for p in /dev/fd/*; do n=$${p##*/}; case \"$$n\" in 0|1|2) ;; *[!0-9]*|'') ;; *) if (true >&\"$$n\") 2>/dev/null; then extra=\"$${extra}$${n},\"; fi ;; esac; done; fd9=CLOSED; if (true >&9) 2>/dev/null; then fd9=OPEN; fi; printf '%s\\n%s\\n%s\\nfd9=%s\\nextra=%s\\n' \"$$(pwd)\" \"$$2\" \"$$3\" \"$$fd9\" \"$$extra\" > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
+            let pid_rep = spawn_breakaway(
+                "/bin/sh",
+                ["-c", sh_cmd, "_", report_path.clone(), "hello world", "quote\"arg"],
+                probe_cwd,
+            )?
+            assert pid_rep > 0
+            let report = wait_for_published_file(report_path, 200)?
+            let lines = report.lines()
+            assert lines.len() == 5
+            assert lines[0].ends_with("work_cwd")
+            assert lines[1] == "hello world"
+            assert lines[2] == "quote\"arg"
+            assert lines[3] == "fd9=CLOSED"
+            assert lines[4] == "extra="
+            std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("OK"))?
+            return
+        }
+
         let td = std.r#test.TempDir.with_prefix("sys_ffi_macos")?
         defer std.r#test.TempDir.close(move td)?
         let sub_dir = td.join("work_cwd")?
         std.sys.Fs.create_dir(sub_dir)?
         let report_path = td.join("report.txt")?
+        let probe_out = td.join("probe_ok.txt")?
+        let sentinel_path = td.join("inheritable_fd.sentinel")?
+        let self_exe = std.sys.Process.self_path()?
+        assert !self_exe.is_empty()
 
-        let sh_cmd = "printf '%s\\n%s\\n%s\\n' \"$$(pwd)\" \"$$2\" \"$$3\" > \"$$1\""
-        let pid_rep = spawn_breakaway(
-            "/bin/sh",
-            ["-c", sh_cmd, "_", report_path.clone(), "hello world", "quote\"arg"],
-            sub_dir,
-        )?
-        assert pid_rep > 0
-        let report = wait_for_non_empty_file(report_path, 200)?
-        let lines = report.lines()
-        assert lines.len() >= 3
-        assert lines[0].ends_with("work_cwd")
-        assert lines[1] == "hello world"
-        assert lines[2] == "quote\"arg"
+        let driver_path = td.join("macos_fd_driver.sh")?
+        let driver_src = """
+#!/bin/sh
+set -eu
+exe="$$1"
+workdir="$$2"
+report="$$3"
+out="$$4"
+sentinel="$$5"
+shift 5
+exec 9>"$$sentinel"
+/bin/sh -c '(true >&9) 2>/dev/null'
+export FP_SYS_FFI_PROBE_MODE=posix_fd_sentinel
+export FP_SYS_FFI_PROBE_CWD="$$workdir"
+export FP_SYS_FFI_PROBE_REPORT="$$report"
+export FP_SYS_FFI_PROBE_OUT="$$out"
+exec "$$exe" $${1+"$$@"}
+"""
+        std.sys.write_text(driver_path, driver_src)?
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args.push(driver_path)
+        cmd.args.push(self_exe)
+        cmd.args.push(sub_dir.clone())
+        cmd.args.push(report_path)
+        cmd.args.push(probe_out.clone())
+        cmd.args.push(sentinel_path)
+        let orig_args = std.os.args()
+        for i in 0..orig_args.len() {
+            cmd.args.push(orig_args[i].clone())
+        }
+        let _ = std.sys.Process.run(cmd)?
+        assert (std.sys.Fs.read_text(probe_out)?).trim() == "OK"
+
+        // Direct execve without implicit /bin/sh fallback: executable text lacking #! fails ENOEXEC (8).
+        let no_shebang = td.join("no_shebang_script")?
+        std.sys.write_text(no_shebang, "echo should_not_run\n")?
+        let chmod_cmd = std.sys.command("/bin/chmod")
+        chmod_cmd.args.push("+x")
+        chmod_cmd.args.push(no_shebang.clone())
+        let _ = std.sys.Process.run(chmod_cmd)?
+        let enoexec_res = try spawn_breakaway(no_shebang, [], sub_dir)
+        assert enoexec_res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 8 })
 
         let pid = spawn_breakaway("sleep", ["30"], sub_dir)?
         assert pid > 0

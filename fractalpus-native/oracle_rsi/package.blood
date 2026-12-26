@@ -1,0 +1,8 @@
+Package {
+    name: "oracle_rsi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+    caps: [.Env, .Fs, .Stdio]
+}

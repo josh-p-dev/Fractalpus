@@ -1,13 +1,4 @@
-"""Fast (<10ms) pure-stdlib edit reflex orchestrating three guard organs.
-
-Organs invoked per edit/diff:
-1. ``oss_shield`` (plus Bucket-A secrets & forbidden-path rules — blocking)
-2. ``elegance_gate`` (AST elegance & god-file drift — advisory)
-3. ``anti_sandbag_auditor`` (read-only invented-cap & hard-cap slop — advisory)
-
-Every organ emits honest ``invoked`` + ``effective`` receipts to the
-capability ledger via ``fractalpus.octopus_reflexes.ledger``.
-"""
+"""Full-content Bucket-A checks before edits, advisory analyzers after edits."""
 
 from __future__ import annotations
 
@@ -18,8 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from fractalpus import anti_sandbag_auditor, elegance_gate, oss_shield
+from fractalpus import oss_shield
 from fractalpus.octopus_reflexes.ledger import emit_organ_receipt
+from fractalpus.octopus_reflexes.paths import diff_paths, repo_path
 
 __all__ = [
     "FastReflexResult",
@@ -27,46 +19,51 @@ __all__ = [
 ]
 
 _GOD_FILE_LINE_THRESHOLD = 600
-_DIFF_PATH_RE = re.compile(r"^(?:\+\+\+ b/|diff --git a/\S+ b/)(.+)$", re.MULTILINE)
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
-_BUCKET_A_SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+_BUCKET_A_SECRET_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
     (
-        "SEC-GHP",
+        "SEC-GHP", "ghp_",
         re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
         "GitHub personal access token detected (Bucket A).",
     ),
     (
-        "SEC-GHPAT",
+        "SEC-GHPAT", "github_pat_",
         re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
         "GitHub fine-grained PAT detected (Bucket A).",
     ),
     (
-        "SEC-SK",
+        "SEC-SK", "sk-",
         re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
         "API secret key (sk-*) detected (Bucket A).",
     ),
     (
-        "SEC-AIZA",
+        "SEC-AIZA", "AIza",
         re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"),
         "Google API key (AIza*) detected (Bucket A).",
     ),
     (
-        "SEC-AKIA",
+        "SEC-AKIA", "AKIA",
         re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
         "AWS access key ID (AKIA*) detected (Bucket A).",
     ),
     (
-        "SEC-XOX",
+        "SEC-XOX", "xox",
         re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
         "Slack token (xox*-*) detected (Bucket A).",
     ),
     (
-        "SEC-PRIVKEY",
+        "SEC-PRIVKEY", "-----BEGIN ",
         re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
         "Private key block detected (Bucket A).",
     ),
 )
+
+# Treat literal shell redirects as names only. Never open a redirect target.
+_REDIRECT_RE = re.compile(
+    r""">[>|&]?\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|<>()'"]+))"""
+)
+
 
 _FORBIDDEN_ENV_TEMPLATES: frozenset[str] = frozenset(
     {".env.example", ".env.template", ".env.sample", ".env.dist"}
@@ -107,6 +104,7 @@ class FastReflexResult:
     advisories: list[str]
     block_reasons: list[str]
     ledger_events: list[dict[str, Any]]
+    ledger_warnings: list[str]
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the reflex result to a JSON-safe dictionary."""
@@ -120,23 +118,12 @@ class FastReflexResult:
             "advisories": list(self.advisories),
             "block_reasons": list(self.block_reasons),
             "ledger_events": list(self.ledger_events),
+            "ledger_warnings": list(self.ledger_warnings),
         }
 
 
-def _norm_rel(raw: str | Path, root: Path) -> str:
-    text = str(raw).replace("\\", "/")
-    p = Path(raw)
-    if p.is_absolute():
-        try:
-            text = p.resolve().relative_to(root.resolve()).as_posix()
-        except ValueError:
-            text = p.as_posix()
-    while text.startswith("./"):
-        text = text[2:]
-    return text.lstrip("/")
-
-
 def _is_forbidden_path(rel_path: str) -> bool:
+    """Classify edit paths and literal shell redirection destinations."""
     name = PurePosixPath(rel_path.replace("\\", "/")).name.lower()
     if not name:
         return False
@@ -145,20 +132,6 @@ def _is_forbidden_path(rel_path: str) -> bool:
     if name == ".env" or (name.startswith(".env.") and name not in _FORBIDDEN_ENV_TEMPLATES):
         return True
     return name.endswith(_FORBIDDEN_SUFFIXES)
-
-
-def _extract_diff_paths(diff_text: str) -> list[str]:
-    paths: list[str] = []
-    seen: set[str] = set()
-    for match in _DIFF_PATH_RE.finditer(diff_text):
-        candidate = match.group(1).strip()
-        if candidate == "/dev/null" or not candidate:
-            continue
-        norm = candidate.replace("\\", "/").lstrip("/")
-        if norm not in seen:
-            seen.add(norm)
-            paths.append(norm)
-    return paths
 
 
 def _extract_added_lines(diff_text: str) -> list[tuple[str, int, str]]:
@@ -191,8 +164,15 @@ def _extract_added_lines(diff_text: str) -> list[tuple[str, int, str]]:
 
 def _scan_bucket_a_secrets(text: str, source: str) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
+    # Every match requires its literal prefix. Skip line splitting and regex
+    # work for absent families, without truncating or sampling the input.
+    rules = [rule for rule in _BUCKET_A_SECRET_RULES if rule[1] in text]
+    if not rules:
+        return []
     for idx, line in enumerate(text.splitlines(), start=1):
-        for rule_id, pattern, msg in _BUCKET_A_SECRET_RULES:
+        for rule_id, prefix, pattern, msg in rules:
+            if prefix not in line:
+                continue
             if pattern.search(line):
                 hits.append(
                     {
@@ -210,26 +190,26 @@ def _scan_bucket_a_secrets(text: str, source: str) -> list[dict[str, Any]]:
 
 def _run_oss_shield_organ(
     *,
-    root: Path,
     norm_paths: list[str],
     diff_text: str | None,
     contents: dict[str, str],
-) -> tuple[dict[str, Any], list[str], float, int]:
+    command: str | None,
+) -> tuple[dict[str, Any], list[str]]:
     t0 = time.perf_counter()
     findings: list[dict[str, Any]] = []
     sensitive_paths: list[str] = []
     block_reasons: list[str] = []
 
     if norm_paths:
-        # Avoid re-reading files already supplied in memory.
-        disk_needed = any(p not in contents for p in norm_paths)
-        path_findings, path_sensitive = oss_shield.scan_paths(
-            norm_paths, repo_root=root if disk_needed else None
-        )
+        path_findings, path_sensitive = oss_shield.scan_paths(norm_paths)
         findings.extend(f.to_dict() for f in path_findings)
         sensitive_paths.extend(path_sensitive)
 
-    for rel in norm_paths:
+    redirects = [
+        next(group for group in match.groups() if group)
+        for match in _REDIRECT_RE.finditer(command or "")
+    ]
+    for rel in [*norm_paths, *redirects]:
         if _is_forbidden_path(rel):
             msg = f"Bucket-A forbidden path touched: {rel}"
             findings.append(
@@ -248,21 +228,13 @@ def _run_oss_shield_organ(
         diff_findings, diff_sensitive = oss_shield.scan_diff(diff_text)
         findings.extend(f.to_dict() for f in diff_findings)
         sensitive_paths.extend(diff_sensitive)
-        added_lines = _extract_added_lines(diff_text)
-        for src, line_no, added in added_lines:
-            for rule_id, pattern, msg in _BUCKET_A_SECRET_RULES:
-                if pattern.search(added):
-                    findings.append(
-                        {
-                            "category": "bucket_a_secret",
-                            "rule_id": rule_id,
-                            "severity": "BLOCK",
-                            "source": src,
-                            "line": line_no,
-                            "excerpt": "[REDACTED_SECRET_MATCH]",
-                            "message": msg,
-                        }
-                    )
+        for src, line_no, added in _extract_added_lines(diff_text):
+            for hit in _scan_bucket_a_secrets(added, src):
+                findings.append({**hit, "line": line_no})
+
+    if command:
+        findings.extend(f.to_dict() for f in oss_shield.scan_text(command, source="command"))
+        findings.extend(_scan_bucket_a_secrets(command, "command"))
 
     for rel, text in contents.items():
         text_findings = oss_shield.scan_text(text, source=rel, allow_leading_bom=True)
@@ -286,29 +258,14 @@ def _run_oss_shield_organ(
         "findings": findings,
         "elapsed_ms": round(elapsed_ms, 3),
     }
-    return report, block_reasons, elapsed_ms, len(norm_paths)
+    return report, block_reasons
 
 
-def _run_elegance_organ(
-    *,
-    root: Path,
-    norm_paths: list[str],
-    contents: dict[str, str],
-) -> tuple[dict[str, Any], list[str], float, int]:
+def _run_elegance_organ(contents: dict[str, str]) -> tuple[dict[str, Any], list[str]]:
+    from fractalpus import elegance_gate
+
     t0 = time.perf_counter()
-    py_sources: dict[str, str] = {}
-    for rel, text in contents.items():
-        if rel.endswith(".py"):
-            py_sources[rel] = text
-    for rel in norm_paths:
-        if rel.endswith(".py") and rel not in py_sources:
-            candidate = root / rel
-            if candidate.is_file():
-                try:
-                    py_sources[rel] = candidate.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-
+    py_sources = {rel: text for rel, text in contents.items() if rel.endswith(".py")}
     reports: list[dict[str, Any]] = []
     advisories: list[str] = []
     total_p1 = 0
@@ -345,10 +302,12 @@ def _run_elegance_organ(
         "reports": reports,
         "elapsed_ms": round(elapsed_ms, 3),
     }
-    return summary, advisories, elapsed_ms, len(py_sources)
+    return summary, advisories
 
 
 def _scan_text_for_caps(text: str, source: str) -> list[dict[str, Any]]:
+    from fractalpus import anti_sandbag_auditor
+
     hits: list[dict[str, Any]] = []
     for idx, line in enumerate(text.splitlines(), start=1):
         if _NEGATION_RE.search(line):
@@ -370,10 +329,12 @@ def _scan_text_for_caps(text: str, source: str) -> list[dict[str, Any]]:
 def _run_anti_sandbag_organ(
     *,
     root: Path,
-    norm_paths: list[str],
+    disk_targets: list[Path],
     diff_text: str | None,
     contents: dict[str, str],
-) -> tuple[dict[str, Any], list[str], float, int]:
+) -> tuple[dict[str, Any], list[str]]:
+    from fractalpus import anti_sandbag_auditor
+
     t0 = time.perf_counter()
     findings: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, int, str]] = set()
@@ -387,17 +348,21 @@ def _run_anti_sandbag_organ(
     # Read-only public API invocation on in-memory Python content.
     for rel, text in contents.items():
         if rel.endswith(".py"):
-            for ev in anti_sandbag_auditor.extract_hard_cap_ast_evidence(text, path=rel):
-                _add(
-                    {
-                        "detector": anti_sandbag_auditor.DETECTOR_INVENTED_PARALLEL_CAP,
+            for detector, extract in (
+                (anti_sandbag_auditor.DETECTOR_INVENTED_PARALLEL_CAP,
+                 anti_sandbag_auditor.extract_hard_cap_ast_evidence),
+                (anti_sandbag_auditor.DETECTOR_TDD_THEATER,
+                 anti_sandbag_auditor.extract_tdd_theater_ast_evidence),
+            ):
+                for ev in extract(text, path=rel):
+                    _add({
+                        "detector": detector,
                         "severity": "p1",
-                        "path": ev.get("path", rel),
-                        "line": ev.get("line", 0),
-                        "evidence": str(ev.get("snippet", ""))[:160],
-                        "message": f"AST hard-cap evidence ({ev.get('pattern_kind', 'hard_cap')}).",
-                    }
-                )
+                        "path": rel,
+                        "line": ev["line"],
+                        "evidence": ev["snippet"][:160],
+                        "message": f"AST evidence ({ev['kind']}).",
+                    })
         for hit in _scan_text_for_caps(text, rel):
             _add(hit)
 
@@ -417,15 +382,12 @@ def _run_anti_sandbag_organ(
                     }
                 )
 
-    # Read-only public API invocation on existing disk targets.
-    disk_targets = [root / rel for rel in norm_paths if (root / rel).is_file()]
     if disk_targets:
+        # This analyzer also reads the repository topology configuration.
+        repo_path(root, "fractalpus.config.json")
+        repo_path(root, ".ops/fractalpus.json")
         for sf in anti_sandbag_auditor.detect_invented_parallel_caps(root, target_paths=disk_targets):
             _add(sf.to_dict())
-        py_targets = [p for p in disk_targets if p.suffix == ".py"]
-        if py_targets:
-            for sf in anti_sandbag_auditor.scan_python_for_hard_cap_slop(root, target_paths=py_targets):
-                _add(sf.to_dict())
 
     advisories = [
         f"anti_sandbag_auditor [{f.get('detector', 'CAP')}] {f.get('path', '')}:{f.get('line', 0)}: {f.get('message', '')}"
@@ -433,13 +395,13 @@ def _run_anti_sandbag_organ(
     ]
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     summary = {
-        "files_checked": len(norm_paths),
+        "files_checked": len(contents),
         "findings_count": len(findings),
         "violations_caught": len(findings),
         "findings": findings,
         "elapsed_ms": round(elapsed_ms, 3),
     }
-    return summary, advisories, elapsed_ms, len(norm_paths)
+    return summary, advisories
 
 
 def run_fast_edit_reflex(
@@ -450,99 +412,94 @@ def run_fast_edit_reflex(
     file_contents: dict[str, str] | None = None,
     ledger_path: Path | str | None = None,
     execution_id: str | None = None,
+    command: str | None = None,
+    pre_tool_use: bool = False,
 ) -> FastReflexResult:
-    """Run the fast edit reflex across oss_shield, elegance_gate, and anti_sandbag_auditor."""
+    """Run mandatory checks. Explicit scans and PostToolUse also run full advisories."""
     t_total = time.perf_counter()
-    root = Path(repo_root)
+    root = Path(repo_root).resolve()
     exec_id = execution_id or uuid.uuid4().hex
-    target_ledger = Path(ledger_path) if ledger_path is not None else (root / ".ops" / "capability_ledger.jsonl")
+    target_ledger = repo_path(root, ledger_path or ".ops/capability_ledger.jsonl")
 
+    # Resolve all inputs before reading any of them. Check both ends of an
+    # in-repo link so neither an alias nor its target can hide a forbidden name.
+    supplied = file_contents or {}
+    targets = {
+        raw: repo_path(root, raw)
+        for raw in dict.fromkeys([*(changed_files or ()), *supplied, *diff_paths(diff_text or "")])
+    }
+    paths = dict.fromkeys(path.relative_to(root).as_posix() for path in targets.values())
+    for raw in targets:
+        if _is_forbidden_path(str(raw)):
+            paths[str(raw)] = None
     contents: dict[str, str] = {}
-    if file_contents:
-        for k, v in file_contents.items():
-            contents[_norm_rel(k, root)] = v
+    for raw, text in supplied.items():
+        rel = targets[raw].relative_to(root).as_posix()
+        if rel in contents:
+            raise ValueError(f"Conflicting file contents for {rel}")
+        contents[rel] = text
 
-    norm_paths: list[str] = []
-    seen_paths: set[str] = set()
-    for candidate in [
-        *(_norm_rel(p, root) for p in (changed_files or ())),
-        *contents.keys(),
-        *(_extract_diff_paths(diff_text) if diff_text else ()),
-    ]:
-        if candidate and candidate not in seen_paths:
-            seen_paths.add(candidate)
-            norm_paths.append(candidate)
+    disk_targets: list[Path] = []
+    if not pre_tool_use:
+        for target in targets.values():
+            rel = target.relative_to(root).as_posix()
+            if rel not in contents and target.is_file() and not _is_forbidden_path(rel):
+                contents[rel] = target.read_text(encoding="utf-8", errors="replace")
+                disk_targets.append(target)
 
-    oss_report, block_reasons, oss_ms, oss_files = _run_oss_shield_organ(
-        root=root,
-        norm_paths=norm_paths,
-        diff_text=diff_text,
-        contents=contents,
+    oss_report, block_reasons = _run_oss_shield_organ(
+        norm_paths=list(paths), diff_text=diff_text, contents=contents, command=command,
     )
-    elegance_report, elegance_advisories, elegance_ms, elegance_files = _run_elegance_organ(
-        root=root,
-        norm_paths=norm_paths,
-        contents=contents,
-    )
-    sandbag_report, sandbag_advisories, sandbag_ms, sandbag_files = _run_anti_sandbag_organ(
-        root=root,
-        norm_paths=norm_paths,
-        diff_text=diff_text,
-        contents=contents,
-    )
+    oss_report["files_checked"] = len(contents)
+    blocked = bool(block_reasons)
+    advisories: list[str] = []
+    reports = {"oss_shield": oss_report}
+    elegance_report = {"files_checked": 0, "deferred": pre_tool_use and not blocked}
+    sandbag_report = dict(elegance_report)
+    if pre_tool_use:
+        if not blocked and any(path.endswith(".py") for path in paths):
+            advisories.append("Python quality analysis deferred to PostToolUse.")
+    else:
+        elegance_report, elegance_advisories = _run_elegance_organ(contents)
+        sandbag_report, sandbag_advisories = _run_anti_sandbag_organ(
+            root=root, disk_targets=disk_targets, diff_text=diff_text, contents=contents,
+        )
+        advisories.extend(elegance_advisories)
+        advisories.extend(sandbag_advisories)
+        reports.update(elegance_gate=elegance_report, anti_sandbag_auditor=sandbag_report)
 
     ledger_events: list[dict[str, Any]] = []
-    for organ, elapsed, detail in (
-        (
-            "oss_shield",
-            oss_ms,
-            {
-                "violations_caught": oss_report["violations_caught"],
-                "findings_count": oss_report["findings_count"],
-                "files_checked": oss_files,
-                "blocked": oss_report["blocked"],
-            },
-        ),
-        (
-            "elegance_gate",
-            elegance_ms,
-            {
-                "findings_count": elegance_report["findings_count"],
-                "p1_count": elegance_report["p1_count"],
-                "p2_count": elegance_report["p2_count"],
-                "files_checked": elegance_files,
-            },
-        ),
-        (
-            "anti_sandbag_auditor",
-            sandbag_ms,
-            {
-                "violations_caught": sandbag_report["violations_caught"],
-                "findings_count": sandbag_report["findings_count"],
-                "files_checked": sandbag_files,
-            },
-        ),
-    ):
+    ledger_warnings: list[str] = []
+    # Path-only, command-only, and README-only inputs do not earn code coverage.
+    has_source = any(Path(rel).stem.casefold() != "readme" for rel in contents)
+    for organ, report in reports.items():
+        detail = {
+            key: report[key]
+            for key in ("findings_count", "files_checked", "violations_caught", "blocked", "p1_count", "p2_count")
+            if key in report
+        }
         receipt = emit_organ_receipt(
             target_ledger,
             organ=organ,
             execution_id=exec_id,
-            elapsed_ms=elapsed,
-            effective=True,
+            elapsed_ms=report["elapsed_ms"],
+            effective=has_source and report["files_checked"] > 0,
             detail=detail,
         )
-        ledger_events.extend(receipt["events"])
+        if receipt["ok"]:
+            ledger_events.extend(receipt["events"])
+        else:
+            ledger_warnings.append(f"{organ}: {receipt['warning']}")
 
-    blocked = bool(block_reasons)
-    total_ms = round((time.perf_counter() - t_total) * 1000.0, 3)
     return FastReflexResult(
         passed=not blocked,
         blocked=blocked,
-        elapsed_ms=total_ms,
+        elapsed_ms=round((time.perf_counter() - t_total) * 1000.0, 3),
         oss_shield=oss_report,
         elegance_gate=elegance_report,
         anti_sandbag=sandbag_report,
-        advisories=[*elegance_advisories, *sandbag_advisories],
+        advisories=advisories,
         block_reasons=block_reasons,
         ledger_events=ledger_events,
+        ledger_warnings=ledger_warnings,
     )

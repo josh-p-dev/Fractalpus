@@ -42,6 +42,7 @@ from fractalpus.holdout_gate import (
     load_holdout_pack_readonly,
     sanitize_tasks_for_candidate,
 )
+from fractalpus.octopus_reflexes.paths import diff_paths, evidence_paths, repo_path
 from fractalpus.proof_carrying_capsules import (
     ProofCarryingCapsule,
     _canonical_capsule_id,
@@ -124,31 +125,6 @@ def _is_finite_number(value: Any) -> bool:
         and isinstance(value, (int, float))
         and math.isfinite(float(value))
     )
-
-
-def _normalize_rel_paths(
-    repo_root: Path,
-    changed_files: Sequence[str | Path] | None,
-) -> list[str]:
-    if not changed_files:
-        return []
-    root_resolved = repo_root.resolve(strict=False)
-    normalized: list[str] = []
-    for item in changed_files:
-        raw = str(item).strip()
-        if not raw:
-            continue
-        p = Path(raw)
-        if p.is_absolute():
-            try:
-                rel = p.resolve(strict=False).relative_to(root_resolved)
-                normalized.append(rel.as_posix())
-                continue
-            except ValueError:
-                normalized.append(p.name)
-                continue
-        normalized.append(raw.replace("\\", "/"))
-    return normalized
 
 
 def _extract_added_diff_lines(diff_text: str | None) -> list[str]:
@@ -344,7 +320,7 @@ def _run_holdout_organ(
     if holdout_samples is not None:
         holdout_tasks = [dict(s) for s in holdout_samples if isinstance(s, Mapping)]
     else:
-        default_pack = repo_root / DEFAULT_HOLDOUT_PACK_PATH
+        default_pack = repo_path(repo_root, DEFAULT_HOLDOUT_PACK_PATH)
         if default_pack.is_file():
             try:
                 loaded_tasks, _sha = load_holdout_pack_readonly(default_pack)
@@ -512,18 +488,18 @@ def _verify_single_claim(
         if ev_key not in evidence_artifacts:
             return (False, f"{claim_id}:missing_evidence:{ev_key}")
         ev_val = evidence_artifacts[ev_key]
+        evidence_file = None
+        if isinstance(ev_val, Mapping) and "path" in ev_val:
+            evidence_file = repo_path(repo_root, ev_val["path"])
+            if not evidence_file.is_file():
+                return (False, f"{claim_id}:missing_evidence:{ev_key}")
         expected_sha = claim.get("expected_sha256") or claim.get("sha256")
         if expected_sha is not None:
             exp_hex = str(expected_sha).strip().lower()
-            actual_hex: str | None = None
-            if isinstance(ev_val, str):
-                candidate_path = Path(ev_val)
-                if not candidate_path.is_absolute():
-                    candidate_path = repo_root / candidate_path
-                if candidate_path.is_file():
-                    actual_hex = _sha256_file(candidate_path)
-                else:
-                    actual_hex = hashlib.sha256(ev_val.encode("utf-8")).hexdigest()
+            if evidence_file is not None:
+                actual_hex = _sha256_file(evidence_file)
+            elif isinstance(ev_val, str):
+                actual_hex = hashlib.sha256(ev_val.encode("utf-8")).hexdigest()
             elif isinstance(ev_val, (bytes, bytearray)):
                 actual_hex = hashlib.sha256(bytes(ev_val)).hexdigest()
             else:
@@ -643,29 +619,36 @@ def _build_capsule_summary_primitives(
     ]
 
 
+def _bundle_bytes(payload: dict[str, Any]) -> bytes:
+    """The single on-disk encoding minted by this reflex, including its final LF."""
+    return (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode("utf-8")
+
+
 def verify_proof_capsule_bundle(
     *,
     capsule_path: Path | str | None = None,
     capsule_payload: dict[str, Any] | None = None,
+    expected_file_sha256: str | None = None,
     ledger_path: Path | str | None = None,
     execution_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify a SHA-256 content-addressed proof capsule bundle (fail-closed).
 
-    Detects any 1-byte tamper in the serialized file, canonical body,
-    ``proof_certificate``, ``primitives``, ``leakage_attestation_digest``, or
-    recorded ``capsule_id``.
+    Check this reflex's unsigned envelope and exact on-disk encoding. Supply the
+    mint receipt's ``bundle_file_sha256`` to also pin the file to a specific mint.
     """
     t0 = time.perf_counter_ns()
     exec_id = execution_id or uuid.uuid4().hex
     errors: list[str] = []
     file_sha256: str | None = None
+    raw_bytes: bytes | None = None
     data: dict[str, Any] | None = None
 
     if capsule_path is None and capsule_payload is None:
         errors.append("missing_capsule_input")
         result = {
             "valid": False,
+            "verified": False,
             "passed": False,
             "capsule_id": "",
             "capsule_sha256": "",
@@ -688,7 +671,7 @@ def verify_proof_capsule_bundle(
                         errors.append("capsule_json_not_object")
                     else:
                         data = parsed
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                except (OSError, ValueError, RecursionError) as exc:
                     errors.append(f"capsule_read_or_parse_error:{type(exc).__name__}")
         elif isinstance(capsule_payload, Mapping):
             data = dict(capsule_payload)
@@ -700,40 +683,32 @@ def verify_proof_capsule_bundle(
         expected_sha256 = ""
 
         if data is not None:
-            required_keys = (
-                "schema_version",
-                "capsule_id",
-                "publisher_id",
-                "created_utc",
-                "expiry_utc",
-                "proof_certificate",
-            )
-            for key in required_keys:
-                if key not in data:
-                    errors.append(f"missing_required_field:{key}")
+            try:
+                capsule = ProofCarryingCapsule.from_dict(data)
+                canonical = capsule.to_dict()
+                # from_dict tolerates missing/extra fields. The body hash also
+                # excludes signature, which this reflex always mints as null.
+                if data != canonical or capsule.signature is not None:
+                    errors.append("unexpected_capsule_fields")
+                capsule_id = capsule.capsule_id
+                capsule_sha256 = capsule_id.removeprefix("sha256:")
+                expected_id = _canonical_capsule_id(capsule.canonical_body())
+                expected_sha256 = expected_id.removeprefix("sha256:")
+                if capsule_id != expected_id:
+                    errors.append("capsule_digest_mismatch")
+                if raw_bytes is not None and raw_bytes != _bundle_bytes(canonical):
+                    errors.append("noncanonical_capsule_bytes")
+            except (KeyError, TypeError, ValueError, RecursionError) as exc:
+                errors.append(f"malformed_capsule:{type(exc).__name__}")
 
-            if not errors:
-                try:
-                    capsule = ProofCarryingCapsule.from_dict(data)
-                except Exception as exc:
-                    errors.append(f"malformed_capsule:{type(exc).__name__}")
-                else:
-                    capsule_id = capsule.capsule_id
-                    capsule_sha256 = capsule_id.removeprefix("sha256:")
-                    expected_id = _canonical_capsule_id(capsule.canonical_body())
-                    expected_sha256 = expected_id.removeprefix("sha256:")
-                    if capsule_id != expected_id:
-                        errors.append("capsule_digest_mismatch")
-
-                    # Check optional explicit digest aliases if present in payload.
-                    for alias in ("canonical_sha256", "bundle_sha256"):
-                        if alias in data and str(data[alias]).strip().lower() != expected_sha256.lower():
-                            errors.append(f"{alias}_mismatch")
+        if expected_file_sha256 is not None and file_sha256 != expected_file_sha256:
+            errors.append("mint_receipt_digest_mismatch")
 
         valid = len(errors) == 0
         reason = "verified" if valid else errors[0]
         result = {
             "valid": valid,
+            "verified": valid,
             "passed": valid,
             "capsule_id": capsule_id,
             "capsule_sha256": capsule_sha256,
@@ -778,10 +753,16 @@ def run_pre_pr_proof_reflex(
 ) -> ProofReflexResult:
     """Run all 5 pre-PR proof & assurance organs and emit honest capability-ledger events."""
     t_start = time.perf_counter_ns()
-    root = Path(repo_root)
-    resolved_ledger = Path(ledger_path) if ledger_path is not None else (root / _DEFAULT_LEDGER_REL)
+    root = Path(repo_root).resolve()
+    resolved_ledger = repo_path(root, ledger_path or _DEFAULT_LEDGER_REL)
+    out_dir = repo_path(root, capsule_out_dir or _DEFAULT_CAPSULE_DIR_REL)
     exec_id = execution_id or uuid.uuid4().hex
-    rel_paths = _normalize_rel_paths(root, changed_files)
+    for target in evidence_paths(evidence_artifacts):
+        repo_path(root, target)
+    rel_paths = list(dict.fromkeys(
+        repo_path(root, item).relative_to(root).as_posix()
+        for item in [*(changed_files or []), *diff_paths(diff_text or "")]
+    ))
     ledger_events: list[dict[str, Any]] = []
     failures: list[str] = []
 
@@ -929,16 +910,15 @@ def run_pre_pr_proof_reflex(
     capsule_dict = capsule.to_dict()
     capsule_sha256 = capsule.capsule_id.removeprefix("sha256:")
 
-    out_dir = Path(capsule_out_dir) if capsule_out_dir is not None else (root / _DEFAULT_CAPSULE_DIR_REL)
+    out_path = repo_path(root, out_dir / _sanitize_filename(capsule.capsule_id))
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / _sanitize_filename(capsule.capsule_id)
-    out_bytes = (
-        json.dumps(capsule_dict, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-    ).encode("utf-8")
+    out_bytes = _bundle_bytes(capsule_dict)
     out_path.write_bytes(out_bytes)
     bundle_file_sha256 = hashlib.sha256(out_bytes).hexdigest()
 
-    verify_res = verify_proof_capsule_bundle(capsule_path=out_path)
+    verify_res = verify_proof_capsule_bundle(
+        capsule_path=out_path, expected_file_sha256=bundle_file_sha256
+    )
     if not verify_res["valid"]:
         failures.append(f"proof_carrying_capsules:{verify_res['reason']}")
 

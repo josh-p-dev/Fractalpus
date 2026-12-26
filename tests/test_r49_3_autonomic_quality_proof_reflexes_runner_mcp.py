@@ -15,6 +15,7 @@ Covers:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -32,7 +33,7 @@ from fractalpus.mcp_server.octopus_quality_tools import (
     unregister_octopus_quality_tools,
 )
 from fractalpus.mcp_server.server import MCPServer
-from fractalpus.mcp_server.tools import _TOOL_REGISTRY
+from fractalpus.mcp_server.tools import MCPToolError, _TOOL_REGISTRY
 from fractalpus.octopus_reflexes.ledger import summarize_organ_ledger
 
 EXPECTED_TOOL_NAMES = (
@@ -366,7 +367,10 @@ def test_mcp_verify_proof_capsule_and_security_guards(
             "method": "tools/call",
             "params": {
                 "name": "octopus_verify_proof_capsule",
-                "arguments": {"capsule_path": rel_capsule_path},
+                "arguments": {
+                    "capsule_path": rel_capsule_path,
+                    "expected_file_sha256": proof_res.proof_capsule["bundle_file_sha256"],
+                },
             },
         }
     )
@@ -375,6 +379,13 @@ def test_mcp_verify_proof_capsule_and_security_guards(
     assert is_err is False
     assert verify_path_out["valid"] is True
     assert verify_path_out["passed"] is True
+    mismatched = call_octopus_quality_tool(
+        "octopus_verify_proof_capsule",
+        {"capsule_path": rel_capsule_path, "expected_file_sha256": "0" * 64},
+        repo_root=tmp_path,
+    )
+    assert mismatched["verified"] is False
+    assert "mint_receipt_digest_mismatch" in mismatched["errors"]
 
     # Valid via inline capsule_payload
     resp_inline = server.handle_message(
@@ -559,6 +570,53 @@ def test_mcp_octopus_causal_replay_and_validation(
         repo_root=tmp_path,
     )
     assert direct_out["captured"] is True
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+@pytest.mark.parametrize("source", ["changed", "contents", "diff", "file", "legacy"])
+def test_mcp_rejects_derived_path_escape_before_any_receipts(
+    tmp_path: Path, absolute: bool, source: str,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_bytes(b"outside = 1\n")
+    target = str(outside) if absolute else "../outside.py"
+    arguments = {
+        "changed": {"changed_files": [target]},
+        "contents": {"file_contents": {target: "inside = 1"}},
+        "diff": {"diff_text": f"--- /dev/null\n+++ b/{target}\n+outside = 1\n"},
+        "file": {"evidence_artifacts": {"log": {"path": target}}},
+        "legacy": {"evidence_artifacts": {"log": target}},
+    }
+    with pytest.raises(MCPToolError, match="repository"):
+        call_octopus_quality_tool(
+            "octopus_quality_reflex",
+            {
+                "mode": "full",
+                "claims": [{"evidence_key": "log", "sha256": hashlib.sha256(outside.read_bytes()).hexdigest()}],
+                **arguments[source],
+            },
+            repo_root=root,
+        )
+    assert list(root.iterdir()) == []
+
+
+def test_mcp_inline_evidence_and_file_reference_are_distinct(tmp_path: Path) -> None:
+    (tmp_path / "log.txt").write_bytes(b"real log")
+    result = call_octopus_quality_tool(
+        "octopus_quality_reflex",
+        {
+            "mode": "proof",
+            "claims": [
+                {"evidence_key": "text", "sha256": hashlib.sha256(b"log.txt").hexdigest()},
+                {"evidence_key": "file", "sha256": hashlib.sha256(b"real log").hexdigest()},
+            ],
+            "evidence_artifacts": {"text": "log.txt", "file": {"path": "log.txt"}},
+        },
+        repo_root=tmp_path,
+    )
+    assert result["proof_verifier"]["passed"] is True
 
 
 def test_lazy_exports_from_octopus_reflexes() -> None:

@@ -20,6 +20,7 @@ from fractalpus.octopus_reflexes.immune_reflex import (
     run_failure_immune_reflex,
 )
 from fractalpus.octopus_reflexes.ledger import summarize_organ_ledger
+from fractalpus.octopus_reflexes.paths import repo_path
 from fractalpus.octopus_reflexes.proof_reflex import (
     ProofReflexResult,
     run_pre_pr_proof_reflex,
@@ -58,12 +59,8 @@ class OctopusReflexRunner:
         *,
         ledger_path: Path | str | None = None,
     ) -> None:
-        self.repo_root = Path(repo_root)
-        self.ledger_path = (
-            Path(ledger_path)
-            if ledger_path is not None
-            else (self.repo_root / ".ops" / "capability_ledger.jsonl")
-        )
+        self.repo_root = Path(repo_root).resolve()
+        self.ledger_path = repo_path(self.repo_root, ledger_path or ".ops/capability_ledger.jsonl")
 
     def run_fast_edit(
         self,
@@ -114,12 +111,14 @@ class OctopusReflexRunner:
         *,
         capsule_path: Path | str | None = None,
         capsule_payload: dict[str, Any] | None = None,
+        expected_file_sha256: str | None = None,
         execution_id: str | None = None,
     ) -> dict[str, Any]:
-        """Verify a proof capsule bundle against this runner's ledger."""
+        """Check canonical encoding and optionally the original mint receipt."""
         return verify_proof_capsule_bundle(
-            capsule_path=capsule_path,
+            capsule_path=repo_path(self.repo_root, capsule_path) if capsule_path is not None else None,
             capsule_payload=capsule_payload,
+            expected_file_sha256=expected_file_sha256,
             ledger_path=self.ledger_path,
             execution_id=execution_id,
         )

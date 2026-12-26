@@ -298,7 +298,7 @@ def test_proof_verifier_passes_valid_claim_and_rejects_bad_claims(tmp_path: Path
                 "must_exclude_zero": True,
             }
         ],
-        evidence_artifacts={"test_log": "evidence.txt"},
+        evidence_artifacts={"test_log": {"path": "evidence.txt"}},
     )
     assert valid_res.passed is True
     assert valid_res.proof_verifier["passed"] is True
@@ -361,8 +361,10 @@ def test_proof_capsule_mint_verify_and_tamper_rejection(tmp_path: Path) -> None:
     # Clean verification succeeds
     ok = verify_proof_capsule_bundle(capsule_path=cap_path)
     assert ok["valid"] is True
+    assert ok["verified"] is True
     assert ok["passed"] is True
     assert ok["capsule_sha256"] == res.capsule_sha256
+    assert ok["file_sha256"] == res.proof_capsule["bundle_file_sha256"]
     assert ok["errors"] == []
 
     # 1-byte mutation in saved capsule file deterministically fails verification
@@ -389,6 +391,46 @@ def test_proof_capsule_mint_verify_and_tamper_rejection(tmp_path: Path) -> None:
     assert bad_payload["passed"] is False
     assert bad_payload["reason"] == "capsule_digest_mismatch"
     assert "capsule_digest_mismatch" in bad_payload["errors"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "reason"),
+    [
+        (b"}\n", b"} ", "noncanonical_capsule_bytes"),
+        (b'"signature"', b'"signaturx"', "unexpected_capsule_fields"),
+    ],
+)
+def test_capsule_rejects_one_byte_change_outside_hashed_body(
+    tmp_path: Path, old: bytes, new: bytes, reason: str
+) -> None:
+    minted = run_pre_pr_proof_reflex(repo_root=tmp_path, holdout_samples=_clean_holdout_samples())
+    path = Path(minted.capsule_path)
+    original = path.read_bytes()
+    index = original.rindex(old)
+    mutated = original[:index] + new + original[index + len(old):]
+    assert sum(a != b for a, b in zip(original, mutated, strict=True)) == 1
+    path.write_bytes(mutated)
+    result = verify_proof_capsule_bundle(capsule_path=path)
+    assert result["verified"] is False
+    assert result["valid"] is False
+    assert result["reason"] == reason
+    assert result["file_sha256"] != minted.proof_capsule["bundle_file_sha256"]
+
+
+def test_capsule_rejects_extra_fields_and_replacement_mint(tmp_path: Path) -> None:
+    first = run_pre_pr_proof_reflex(repo_root=tmp_path, execution_id="first")
+    second = run_pre_pr_proof_reflex(repo_root=tmp_path, execution_id="second")
+    payload = first.proof_capsule["payload"]
+    for extra in ({"unexpected": 1}, {"signature": {"unverified": True}}):
+        result = verify_proof_capsule_bundle(capsule_payload={**payload, **extra})
+        assert result["verified"] is False
+        assert result["reason"] == "unexpected_capsule_fields"
+    replacement = verify_proof_capsule_bundle(
+        capsule_path=second.capsule_path,
+        expected_file_sha256=first.proof_capsule["bundle_file_sha256"],
+    )
+    assert replacement["verified"] is False
+    assert replacement["reason"] == "mint_receipt_digest_mismatch"
 
 
 # ---------------------------------------------------------------------------

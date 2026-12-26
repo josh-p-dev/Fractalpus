@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 import json
 from pathlib import Path
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -198,7 +199,8 @@ def test_elegance_gate_emits_non_blocking_advisory_on_bloat(tmp_path: Path) -> N
         }
     )
     assert guard_out["decision"] == "allow"
-    assert guard_out["advisory"].strip() != ""
+    assert guard_out["reflex"]["elegance_gate"]["deferred"] is True
+    assert "PostToolUse" in guard_out["advisory"]
 
 
 def test_anti_sandbag_auditor_detects_invented_caps(tmp_path: Path) -> None:
@@ -292,33 +294,74 @@ def test_eval_firewall_advisory_is_non_blocking_allow(tmp_path: Path) -> None:
     )
 
 
-def test_hot_path_latency_budget_under_50ms(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    ledger = repo / ".ops" / "capability_ledger.jsonl"
-    code = "def greet(name: str) -> str:\n    return f'hello {name}'\n"
+def test_hot_path_latency_budget_under_10ms(tmp_path: Path) -> None:
+    # Include real scanner code (including every literal token prefix), file
+    # resolution, hook extraction and actual on-disk receipt persistence.
+    source = Path(__file__).resolve().parents[1] / "fractalpus/octopus_reflexes/fast_reflex.py"
+    code = source.read_text(encoding="utf-8") + "\n" + _bloated_python_source()
+    assert len(code.splitlines()) >= 500
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {"file_path": "src/fast_reflex.py", "content": code},
+        "cwd": str(tmp_path),
+    }
+    evaluate = octopus_quality_reflex_guard.evaluate_pre_tool_use
+    assert evaluate(payload)["decision"] == "allow"
+    timings, scans = [], []
+    for _ in range(40):
+        start = time.perf_counter()
+        res = evaluate(payload)
+        timings.append((time.perf_counter() - start) * 1000)
+        assert res["decision"] == "allow"
+        assert res["reflex"]["ledger_warnings"] == []
+        assert res["reflex"]["anti_sandbag"]["deferred"] is True
+        scans.append(res["reflex"]["oss_shield"]["elapsed_ms"])
+    assert statistics.median(timings) < 10
+    assert sorted(timings)[37] < 10, timings  # nearest-rank p95
+    assert sorted(scans)[37] < 5, scans
 
-    # Warm-up call
-    run_fast_edit_reflex(
-        repo_root=repo,
-        changed_files=["src/greet.py"],
-        file_contents={"src/greet.py": code},
-        ledger_path=ledger,
-        execution_id="exec-warmup",
+    payload["tool_input"]["content"] += f'TOKEN = "{_fake_github_token()}"'
+    assert evaluate(payload)["decision"] == "block"
+
+
+@pytest.mark.parametrize("files", [{}, {"README.md": "Project docs"}])
+def test_no_effective_credit_for_empty_or_readme_only(tmp_path: Path, files: dict[str, str]) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    result = run_fast_edit_reflex(repo_root=tmp_path, file_contents=files, ledger_path=ledger)
+    assert result.elegance_gate["files_checked"] == 0
+    summary = summarize_organ_ledger(ledger)
+    assert summary["elegance_gate"] == {"invoked": 1, "effective": 0}
+    assert all(counts["effective"] == 0 for counts in summary.values())
+
+
+def test_unread_files_do_not_earn_credit_and_ledger_failures_surface(tmp_path: Path) -> None:
+    result = run_fast_edit_reflex(repo_root=tmp_path, changed_files=["missing.py"])
+    assert result.ledger_events
+    assert all(event["state"] == "invoked" for event in result.ledger_events)
+    assert result.anti_sandbag["files_checked"] == 0
+
+    failed = run_fast_edit_reflex(
+        repo_root=tmp_path, ledger_path=tmp_path, file_contents={"add.py": "x = 1"}
     )
+    assert failed.passed and failed.elegance_gate["files_checked"] == 1
+    assert failed.ledger_events == []
+    assert any("elegance_gate: ledger_write_failed" in w for w in failed.to_dict()["ledger_warnings"])
 
-    t0 = time.perf_counter()
-    res = run_fast_edit_reflex(
-        repo_root=repo,
-        changed_files=["src/greet.py"],
-        file_contents={"src/greet.py": code},
-        ledger_path=ledger,
-        execution_id="exec-timed",
+
+@pytest.mark.parametrize("on_disk", [False, True])
+def test_advisory_reports_tdd_theater_alongside_caps(tmp_path: Path, on_disk: bool) -> None:
+    source = "MAX_WORKERS = 4\ndef test_rows():\n    assert len(rows) == 9\n"
+    path = "test_example.py"
+    if on_disk:
+        (tmp_path / path).write_text(source, encoding="utf-8")
+    result = run_fast_edit_reflex(
+        repo_root=tmp_path, changed_files=[path], file_contents=None if on_disk else {path: source}
     )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-    assert res.passed is True
-    assert elapsed_ms < 50.0, f"Warm fast reflex took {elapsed_ms:.2f}ms (budget < 50ms)"
+    assert result.passed
+    findings = {(item["detector"], item["line"]) for item in result.anti_sandbag["findings"]}
+    assert ("TDD_THEATER", 3) in findings
+    assert ("INVENTED_PARALLEL_CAP", 1) in findings
+    assert any("hardcoded_count_assertion" in message for message in result.advisories)
 
 
 def test_ledger_receipt_schema_summary_and_fail_soft_directory_path(tmp_path: Path) -> None:

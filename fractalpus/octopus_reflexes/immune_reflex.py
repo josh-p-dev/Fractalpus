@@ -21,6 +21,7 @@ from fractalpus.causal_replay import (
     ExecutionDAG,
     sanitize_text,
 )
+from fractalpus.octopus_reflexes.paths import repo_path
 from fractalpus.smartscripts.recorder import (
     PROVENANCE_LIVE,
     emit_capability_ledger_event,
@@ -107,16 +108,8 @@ def _sanitize_value(value: Any, root_variants: Sequence[str] = ()) -> Any:
 
 
 def _sanitize_changed_file(item: str | Path, repo_root: Path, root_variants: Sequence[str]) -> str:
-    raw = str(item)
-    try:
-        candidate = Path(raw)
-        if candidate.is_absolute():
-            rel = candidate.resolve().relative_to(repo_root.resolve())
-            return _sanitize_str(rel.as_posix(), root_variants)
-    except (OSError, ValueError):
-        pass
-    normalized = raw.replace("\\", "/")
-    return _sanitize_str(normalized, root_variants)
+    rel = repo_path(repo_root, item).relative_to(repo_root)
+    return _sanitize_str(rel.as_posix(), root_variants)
 
 
 def _is_trace_event_failure(event: Mapping[str, Any]) -> bool:
@@ -535,7 +528,8 @@ def run_failure_immune_reflex(
 ) -> ImmuneReflexResult:
     """Capture, sanitize, causally analyze, bundle, and ledger-log a failure."""
     start_ns = time.perf_counter_ns()
-    root_path = Path(repo_root)
+    root_path = Path(repo_root).resolve()
+    ledger_target = repo_path(root_path, ledger_path or ".ops/capability_ledger.jsonl")
     root_variants = _repo_root_variants(root_path)
 
     sanitized_source = _sanitize_str(failure_source, root_variants)
@@ -628,13 +622,8 @@ def run_failure_immune_reflex(
         "reproduced": reproduced,
     }
 
-    base_out = (
-        Path(replay_out_dir)
-        if replay_out_dir is not None
-        else root_path / ".ops" / "causal_replays"
-    )
-    bundle_dir = base_out / replay_id
-    bundle_dir.mkdir(parents=True, exist_ok=True)
+    base_out = repo_path(root_path, replay_out_dir or ".ops/causal_replays")
+    bundle_dir = repo_path(root_path, base_out / replay_id)
 
     failure_context_payload: dict[str, Any] = {
         "schema_version": "1.0",
@@ -665,10 +654,15 @@ def run_failure_immune_reflex(
         "triage_summary.md": triage_md,
     }
 
+    outputs = {
+        name: repo_path(root_path, bundle_dir / name)
+        for name in (*artifact_contents, "manifest.json")
+    }
+    bundle_dir.mkdir(parents=True, exist_ok=True)
     artifact_hashes: dict[str, str] = {}
     for filename, content in sorted(artifact_contents.items()):
         encoded = content.encode("utf-8")
-        (bundle_dir / filename).write_bytes(encoded)
+        outputs[filename].write_bytes(encoded)
         artifact_hashes[filename] = _sha256_bytes(encoded)
 
     bundle_sha256 = _sha256_text(
@@ -683,7 +677,7 @@ def run_failure_immune_reflex(
     manifest_bytes = (
         json.dumps(manifest_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     ).encode("utf-8")
-    (bundle_dir / "manifest.json").write_bytes(manifest_bytes)
+    outputs["manifest.json"].write_bytes(manifest_bytes)
 
     elapsed_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 3)
     tokens_saved_est = max(
@@ -697,11 +691,6 @@ def run_failure_immune_reflex(
         ),
     )
 
-    ledger_target = (
-        Path(ledger_path)
-        if ledger_path is not None
-        else root_path / ".ops" / "capability_ledger.jsonl"
-    )
     exec_id = (
         str(execution_id)
         if execution_id is not None

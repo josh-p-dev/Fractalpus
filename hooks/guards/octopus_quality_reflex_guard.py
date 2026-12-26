@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
 from . import GuardContext, register_guard
+from ._context import _extract_command_text, _extract_target_paths, _extract_written_text, _is_command_tool
 from ._responses import _deny_response
 
 # Pre-compiled pure-stdlib eval firewall contamination patterns (<1ms scan).
@@ -72,15 +74,6 @@ _CONTENT_KEYS: tuple[str, ...] = (
     "text",
 )
 
-_COMMAND_KEYS: tuple[str, ...] = (
-    "command",
-    "CommandLine",
-    "command_line",
-    "commandLine",
-    "cmd",
-)
-
-
 def _get_first_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str:
     for key in keys:
         val = mapping.get(key)
@@ -90,18 +83,14 @@ def _get_first_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str:
 
 
 def _extract_tool_args(payload: dict[str, Any]) -> dict[str, Any]:
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict) and isinstance(tool_call.get("args"), dict):
+        return tool_call["args"]
     for key in ("tool_input", "toolInput", "args", "arguments", "input"):
         candidate = payload.get(key)
         if isinstance(candidate, dict):
             return candidate
     return {}
-
-
-def _extract_tool_name(payload: dict[str, Any]) -> str:
-    raw = payload.get("tool_name")
-    if not isinstance(raw, str) or not raw:
-        raw = payload.get("toolName")
-    return raw.strip() if isinstance(raw, str) else ""
 
 
 def _extract_repo_root(payload: dict[str, Any], tool_args: dict[str, Any]) -> Path:
@@ -139,7 +128,7 @@ def _collect_text_snippets(tool_args: dict[str, Any]) -> list[str]:
             snippets.append(val)
 
     # Support multi_replace_file_content / MultiEdit chunk lists.
-    for list_key in ("ReplacementChunks", "replacement_chunks", "edits"):
+    for list_key in ("ReplacementChunks", "replacement_chunks", "edits", "Edits"):
         chunks = tool_args.get(list_key)
         if isinstance(chunks, list):
             for chunk in chunks:
@@ -150,9 +139,6 @@ def _collect_text_snippets(tool_args: dict[str, Any]) -> list[str]:
                     if isinstance(val, str) and val:
                         snippets.append(val)
 
-    cmd = _get_first_str(tool_args, _COMMAND_KEYS)
-    if cmd:
-        snippets.append(cmd)
     return snippets
 
 
@@ -178,25 +164,15 @@ def _extract_targets_and_contents(
                 if isinstance(item, str) and item and item not in changed_files:
                     changed_files.append(item)
 
-    snippets = _collect_text_snippets(tool_args)
-    if not snippets:
-        for key in _CONTENT_KEYS:
-            val = payload.get(key)
-            if isinstance(val, str) and val:
-                snippets.append(val)
-        cmd = _get_first_str(payload, _COMMAND_KEYS)
-        if cmd:
-            snippets.append(cmd)
-
+    snippets = _collect_text_snippets(tool_args) or _collect_text_snippets(payload)
     joined_content = "\n".join(snippets)
-    if target_path and joined_content:
-        file_contents[target_path] = joined_content
+    if joined_content:
+        file_contents[target_path or "inline"] = joined_content
 
     raw_diff = _get_first_str(tool_args, ("diff_text", "diffText")) or _get_first_str(
         payload, ("diff_text", "diffText")
     )
-    diff_text = raw_diff or joined_content
-    return changed_files, file_contents, diff_text
+    return changed_files, file_contents, raw_diff
 
 
 def _check_eval_firewall(
@@ -222,119 +198,6 @@ def _check_eval_firewall(
                 f"eval_firewall: contamination marker(s) detected: {', '.join(matched_markers)}"
             )
     return advisories
-
-
-def _normalize_str_list(raw: Any) -> list[str]:
-    if isinstance(raw, (list, tuple)):
-        return [str(item).strip() for item in raw if str(item).strip()]
-    if isinstance(raw, str) and raw.strip():
-        return [raw.strip()]
-    return []
-
-
-def _extract_gate_advisories(reflex_obj: Any, reflex_dict: dict[str, Any]) -> list[str]:
-    """Collect deduplicated advisories from FastReflexResult and its gate dicts."""
-    collected: list[str] = []
-
-    def _add(msg: str) -> None:
-        cleaned = msg.strip()
-        if cleaned and cleaned not in collected:
-            collected.append(cleaned)
-
-    for item in _normalize_str_list(getattr(reflex_obj, "advisories", None)):
-        _add(item)
-    for item in _normalize_str_list(reflex_dict.get("advisories")):
-        _add(item)
-
-    for gate_key in ("elegance_gate", "anti_sandbag"):
-        gate_val = getattr(reflex_obj, gate_key, None)
-        if gate_val is None:
-            gate_val = reflex_dict.get(gate_key)
-        if isinstance(gate_val, dict):
-            for adv_key in ("advisories", "warnings", "findings", "reasons"):
-                for item in _normalize_str_list(gate_val.get(adv_key)):
-                    _add(f"{gate_key}: {item}")
-        elif gate_val is not None:
-            for adv_key in ("advisories", "warnings", "findings", "reasons"):
-                for item in _normalize_str_list(getattr(gate_val, adv_key, None)):
-                    _add(f"{gate_key}: {item}")
-    return collected
-
-
-def _extract_block_reasons(reflex_obj: Any, reflex_dict: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Return `(is_blocked, block_reasons)` from a FastReflexResult."""
-    blocked = bool(getattr(reflex_obj, "blocked", reflex_dict.get("blocked", False)))
-    reasons: list[str] = []
-
-    for item in _normalize_str_list(getattr(reflex_obj, "block_reasons", None)):
-        if item not in reasons:
-            reasons.append(item)
-    for item in _normalize_str_list(reflex_dict.get("block_reasons")):
-        if item not in reasons:
-            reasons.append(item)
-
-    oss_val = getattr(reflex_obj, "oss_shield", None)
-    if oss_val is None:
-        oss_val = reflex_dict.get("oss_shield")
-    if isinstance(oss_val, dict):
-        if oss_val.get("blocked"):
-            blocked = True
-        for key in ("block_reasons", "reasons", "violations"):
-            for item in _normalize_str_list(oss_val.get(key)):
-                if item not in reasons:
-                    reasons.append(item)
-    elif oss_val is not None and getattr(oss_val, "blocked", False):
-        blocked = True
-        for key in ("block_reasons", "reasons", "violations"):
-            for item in _normalize_str_list(getattr(oss_val, key, None)):
-                if item not in reasons:
-                    reasons.append(item)
-
-    if reasons:
-        blocked = True
-    return blocked, reasons
-
-
-def _invoke_fast_edit_reflex(
-    *,
-    repo_root: Path,
-    changed_files: list[str],
-    diff_text: str,
-    file_contents: dict[str, str],
-    ledger_path: str | None,
-    execution_id: str | None,
-) -> tuple[Any | None, dict[str, Any]]:
-    """Lazily import and call `run_fast_edit_reflex`, keeping module import side-effect free."""
-    try:
-        from fractalpus.octopus_reflexes.fast_reflex import run_fast_edit_reflex
-    except ImportError as exc:
-        return None, {"available": False, "error": f"ImportError: {exc}"}
-
-    kwargs: dict[str, Any] = {
-        "repo_root": repo_root,
-        "changed_files": changed_files or None,
-        "diff_text": diff_text or None,
-        "file_contents": file_contents or None,
-        "ledger_path": ledger_path,
-        "execution_id": execution_id,
-    }
-    result = run_fast_edit_reflex(**kwargs)
-    to_dict = getattr(result, "to_dict", None)
-    if callable(to_dict):
-        reflex_dict = to_dict()
-        if not isinstance(reflex_dict, dict):
-            reflex_dict = {"raw": reflex_dict}
-    elif isinstance(result, dict):
-        reflex_dict = dict(result)
-    else:
-        reflex_dict = {
-            "passed": bool(getattr(result, "passed", True)),
-            "blocked": bool(getattr(result, "blocked", False)),
-            "elapsed_ms": float(getattr(result, "elapsed_ms", 0.0)),
-            "block_reasons": _normalize_str_list(getattr(result, "block_reasons", None)),
-            "advisories": _normalize_str_list(getattr(result, "advisories", None)),
-        }
-    return result, reflex_dict
 
 
 def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
@@ -366,37 +229,60 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     execution_id = _extract_execution_id(payload, tool_args)
     changed_files, file_contents, diff_text = _extract_targets_and_contents(payload, tool_args)
 
-    eval_advisories = _check_eval_firewall(changed_files, diff_text)
+    command = (
+        _extract_command_text(tool_args) or _get_first_str(tool_args, ("commandLine",))
+        or _extract_command_text(payload) or _get_first_str(payload, ("commandLine",))
+    )
+    tool_call = payload.get("toolCall")
+    name = _get_first_str(payload, ("tool_name", "toolName", "tool"))
+    if isinstance(tool_call, dict):
+        name = _get_first_str(tool_call, ("name",)) or name
+    if not command and (_is_command_tool(name) or name.lower() == "execute_command"):
+        command = _get_first_str(payload, ("tool_input", "toolInput", "input", "args"))
+    if name.lower() == "apply_patch":
+        changed_files.extend(_extract_target_paths("apply_patch", tool_args))
+        file_contents = {"inline": _extract_written_text("apply_patch", tool_args)}
 
-    if not changed_files and not file_contents and not diff_text:
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    if not (changed_files or file_contents or diff_text or command):
         return {
             "decision": "allow",
             "reason": "",
-            "advisory": "; ".join(eval_advisories),
+            "advisory": "",
             "reflex": {"skipped": True, "reason": "no_tool_content"},
-            "elapsed_ms": elapsed_ms,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         }
 
-    reflex_obj, reflex_dict = _invoke_fast_edit_reflex(
-        repo_root=repo_root,
-        changed_files=changed_files,
-        diff_text=diff_text,
-        file_contents=file_contents,
-        ledger_path=ledger_path,
-        execution_id=execution_id,
+    try:
+        from fractalpus.octopus_reflexes.fast_reflex import run_fast_edit_reflex
+
+        result = run_fast_edit_reflex(
+            repo_root=repo_root,
+            changed_files=changed_files,
+            diff_text=diff_text or None,
+            file_contents=file_contents,
+            command=command or None,
+            ledger_path=ledger_path,
+            execution_id=execution_id,
+            pre_tool_use=True,
+        )
+        reflex_dict = result.to_dict()
+        blocked = result.blocked or not result.passed or result.oss_shield["blocked"]
+        block_reasons = result.block_reasons
+        advisories = [*result.advisories, *result.ledger_warnings]
+    except Exception as exc:
+        # The scanner may have failed on secret input. Never echo the exception text.
+        return {
+            "decision": "block",
+            "reason": f"Mandatory Bucket-A scan failed ({type(exc).__name__}).",
+            "advisory": "",
+            "reflex": {"blocked": True, "error": type(exc).__name__},
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    eval_advisories = _check_eval_firewall(
+        changed_files, "\n".join(filter(None, (diff_text, command, *file_contents.values())))
     )
-
-    blocked = False
-    block_reasons: list[str] = []
-    advisories: list[str] = list(eval_advisories)
-
-    if reflex_obj is not None:
-        blocked, block_reasons = _extract_block_reasons(reflex_obj, reflex_dict)
-        for item in _extract_gate_advisories(reflex_obj, reflex_dict):
-            if item not in advisories:
-                advisories.append(item)
-
+    advisories.extend(eval_advisories)
     if eval_advisories:
         reflex_dict = dict(reflex_dict)
         reflex_dict["eval_firewall"] = {"advisories": list(eval_advisories)}
@@ -419,15 +305,20 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 def check_octopus_quality_reflex(ctx: GuardContext) -> dict[str, Any] | None:
     """Registered PreToolUse guard cell.
 
-    Blocks ONLY on genuine Bucket-A `oss_shield` violations returned by
+    Blocks on Bucket-A violations or failure of the mandatory scanner in
     `evaluate_pre_tool_use`. Returns `None` on allow/advisory so existing
     topology guard self-tests and non-blocking flows are undisturbed.
     """
     if not ctx.is_direct_edit and not ctx.is_cmd:
         tool_name = (ctx.tool_name or "").strip().lower()
-        if tool_name not in _EDIT_TOOL_NAMES:
+        if tool_name not in _EDIT_TOOL_NAMES and tool_name != "execute_command":
             return None
-    result = evaluate_pre_tool_use(ctx.payload)
+    payload = {**ctx.payload, "tool_name": ctx.tool_name}
+    if ctx.args:
+        payload["tool_input"] = ctx.args
+    result = evaluate_pre_tool_use(payload)
+    for message in result["reflex"].get("ledger_warnings", ()):
+        print(f"[octopus_quality_reflex] {message}", file=sys.stderr)
     if result.get("decision") == "block":
         reason = result.get("reason") or "Octopus quality reflex blocked this tool call."
         return _deny_response(
@@ -437,7 +328,31 @@ def check_octopus_quality_reflex(ctx: GuardContext) -> dict[str, Any] | None:
     return None
 
 
+def report_post_edit_advisories(
+    payload: dict[str, Any], tool_name: str, tool_args: dict[str, Any]
+) -> None:
+    """Analyze the saved sources, never a partial replacement snippet."""
+    targets = _extract_target_paths(tool_name, tool_args)
+    if not targets:
+        target = _get_first_str(tool_args, _PATH_KEYS)
+        targets = [target] if target else []
+    if not targets:
+        return
+    from fractalpus.octopus_reflexes.fast_reflex import run_fast_edit_reflex
+
+    result = run_fast_edit_reflex(
+        repo_root=_extract_repo_root(payload, tool_args),
+        changed_files=targets,
+        ledger_path=_extract_ledger_path(payload, tool_args),
+        execution_id=_extract_execution_id(payload, tool_args),
+        pre_tool_use=False,
+    )
+    for message in (*result.advisories, *result.ledger_warnings):
+        print(f"[post_tool_use] {message}", file=sys.stderr)
+
+
 __all__ = [
     "check_octopus_quality_reflex",
     "evaluate_pre_tool_use",
+    "report_post_edit_advisories",
 ]

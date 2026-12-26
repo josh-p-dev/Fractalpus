@@ -239,4 +239,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # Direct script launches must find the bundled scanner before an older wheel.
+    if (_REPO_ROOT / "fractalpus" / "octopus_reflexes").is_dir():
+        sys.path.insert(0, str(_REPO_ROOT))
     main()

@@ -219,9 +219,18 @@ def _handle_octopus_quality_reflex(
     execution_id = _validate_optional_str(args, "execution_id")
 
     OctopusReflexRunner, summarize_organ_ledger = _load_reflex_deps()
-    runner = OctopusReflexRunner(root, ledger_path=resolved_ledger)
 
     try:
+        from fractalpus.octopus_reflexes.paths import diff_paths, evidence_paths, repo_path
+
+        # Preflight the entire request before full mode can emit even fast receipts.
+        for target in (
+            *(changed_files or []), *(file_contents or {}),
+            *diff_paths(diff_text or ""), *evidence_paths(evidence_artifacts),
+        ):
+            repo_path(root, target)
+            validate_safe_repo_path(target, root, allow_none=False)
+        runner = OctopusReflexRunner(root, ledger_path=resolved_ledger)
         if mode == "fast":
             res = runner.run_fast_edit(
                 changed_files=changed_files,
@@ -288,6 +297,7 @@ def _handle_octopus_verify_proof_capsule(
     resolved_ledger = _validate_optional_repo_path(args, "ledger_path", root)
     resolved_capsule_path = _validate_optional_repo_path(args, "capsule_path", root)
     capsule_payload = _validate_optional_dict(args, "capsule_payload")
+    expected_file_sha256 = _validate_optional_str(args, "expected_file_sha256")
     execution_id = _validate_optional_str(args, "execution_id")
 
     if resolved_capsule_path is None and capsule_payload is None:
@@ -296,12 +306,13 @@ def _handle_octopus_verify_proof_capsule(
         )
 
     OctopusReflexRunner, summarize_organ_ledger = _load_reflex_deps()
-    runner = OctopusReflexRunner(root, ledger_path=resolved_ledger)
 
     try:
+        runner = OctopusReflexRunner(root, ledger_path=resolved_ledger)
         res_dict = runner.verify_proof_capsule(
             capsule_path=resolved_capsule_path,
             capsule_payload=capsule_payload,
+            expected_file_sha256=expected_file_sha256,
             execution_id=execution_id,
         )
     except ValueError as exc:
@@ -332,9 +343,9 @@ def _handle_octopus_causal_replay(
     execution_id = _validate_optional_str(args, "execution_id")
 
     OctopusReflexRunner, summarize_organ_ledger = _load_reflex_deps()
-    runner = OctopusReflexRunner(root, ledger_path=resolved_ledger)
 
     try:
+        runner = OctopusReflexRunner(root, ledger_path=resolved_ledger)
         res = runner.run_failure_immune(
             failure_source=failure_source,
             command=command,
@@ -401,7 +412,10 @@ _OCTOPUS_QUALITY_REFLEX_SPEC = MCPToolSpec(
             },
             "evidence_artifacts": {
                 "type": "object",
-                "description": "Optional evidence artifact map for proof verification.",
+                "description": (
+                    'Evidence by key. Strings are inline text. Use {"path":"logs/test.txt"} '
+                    'for repository files.'
+                ),
             },
             "capsule_out_dir": {
                 "type": "string",
@@ -469,6 +483,10 @@ _OCTOPUS_VERIFY_PROOF_CAPSULE_SPEC = MCPToolSpec(
             "capsule_payload": {
                 "type": "object",
                 "description": "Inline proof capsule JSON payload object.",
+            },
+            "expected_file_sha256": {
+                "type": "string",
+                "description": "For capsule_path, pin the file to a trusted mint receipt's bundle_file_sha256.",
             },
             "ledger_path": {
                 "type": "string",

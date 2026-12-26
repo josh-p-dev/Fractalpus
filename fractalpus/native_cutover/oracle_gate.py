@@ -48,6 +48,7 @@ __all__ = (
     "compile_native_target",
     "BloodHooksParetoAdapter",
     "BloodBusCommsParetoAdapter",
+    "BloodStatusParetoAdapter",
     "BloodAutopilotParetoAdapter",
     "inspect_autopilot_formal_proofs",
     "TargetGateReport",
@@ -959,6 +960,35 @@ class BloodBusCommsParetoAdapter:
         )
 
 
+class BloodStatusParetoAdapter(BloodBusCommsParetoAdapter):
+    """NativeParetoOracle adapter for unified Blood ``fractalpus-native status --json``."""
+
+    name: str = "status"
+    thresholds: GateThresholds = GateThresholds(
+        max_median_ms=50.0,
+        min_parity_rate=1.0,
+        e_value_threshold=DEFAULT_E_VALUE_THRESHOLD,
+        warmup_runs=1,
+        measured_runs=6,
+    )
+
+    def build_candidate_cmd(
+        self, candidate_exe: Path | str, workdir: Path, vector: ParityVector
+    ) -> list[str]:
+        del vector
+        return build_domain_argv(
+            candidate_exe,
+            "status",
+            [
+                "--json",
+                "--repo",
+                str(workdir),
+                "--shifts-dir",
+                str(Path(workdir) / ".ops" / "shifts"),
+            ],
+        )
+
+
 # ---------------------------------------------------------------------------
 # Adapter 3: BloodAutopilotParetoAdapter + formal proof inspection
 # ---------------------------------------------------------------------------
@@ -1570,13 +1600,14 @@ class OracleCutoverGate:
         self._adapters: dict[str, NativeSubsystemSpec] = {
             "hooks": BloodHooksParetoAdapter(),
             "bus_comms": BloodBusCommsParetoAdapter(),
+            "status": BloodStatusParetoAdapter(),
             "autopilot": BloodAutopilotParetoAdapter(),
         }
 
     def get_adapter(self, target: str) -> NativeSubsystemSpec:
         if target not in self._adapters:
             raise KeyError(
-                f"Unknown native target {target!r}; available: {', '.join(NATIVE_TARGETS)}"
+                f"Unknown native target {target!r}; available: {', '.join(self._adapters)}"
             )
         return self._adapters[target]
 

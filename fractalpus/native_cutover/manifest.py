@@ -76,10 +76,13 @@ DOMAIN_SUBCOMMAND_MAP: dict[str, str] = {
     "kernel": "kernel",
 }
 
+DEFAULT_MIN_EXPECTED_VECTORS: int = 4
+
 MIN_EXPECTED_VECTORS: dict[str, int] = {
     "hooks": 128,
     "bus_comms": 4,
     "bus-comms": 4,
+    "status": 4,
     "autopilot": 3,
 }
 
@@ -134,6 +137,13 @@ def build_domain_argv(
     return [str(binary_path), *args_list]
 
 
+def _canonical_target_identity(name: str) -> str:
+    key = name.strip().lower()
+    if key in DOMAIN_SUBCOMMAND_MAP:
+        return DOMAIN_SUBCOMMAND_MAP[key]
+    return key.replace("_", "-")
+
+
 def validate_oracle_target_report(
     targets_map: Mapping[str, Any],
     *,
@@ -174,6 +184,19 @@ def validate_oracle_target_report(
     if not isinstance(report, Mapping):
         return (False, f"oracle_report_invalid:{domain}", False)
 
+    # Enforce embedded target/domain identity matches the requested domain.
+    raw_embedded_target = report.get("target")
+    if raw_embedded_target is None:
+        raw_embedded_target = report.get("domain")
+    if not isinstance(raw_embedded_target, str) or not raw_embedded_target.strip():
+        return (False, f"missing_embedded_target_identity:{domain}", False)
+    if _canonical_target_identity(raw_embedded_target) != _canonical_target_identity(domain):
+        return (
+            False,
+            f"target_identity_mismatch:{domain}:{raw_embedded_target.strip()}",
+            False,
+        )
+
     if report.get("promoted") is not True:
         return (False, f"oracle_not_promoted:{domain}", False)
 
@@ -197,26 +220,59 @@ def validate_oracle_target_report(
     if float(raw_parity_rate) != 1.0:
         return (False, f"oracle_parity_below_100pct:{domain}", False)
 
-    raw_vectors = report.get("vectors_evaluated")
-    if raw_vectors is None:
-        raw_vectors = report.get("parity_total")
-    if isinstance(raw_vectors, bool) or not isinstance(raw_vectors, int) or raw_vectors <= 0:
-        return (False, f"oracle_invalid_vectors:{domain}", False)
-    vectors_evaluated = raw_vectors
+    if "parity_exact_match" in report and report["parity_exact_match"] is not True:
+        return (False, f"oracle_parity_not_exact:{domain}", False)
 
-    if report.get("partial_coverage") is True or report.get("limit") is not None:
+    has_vectors = "vectors_evaluated" in report and report["vectors_evaluated"] is not None
+    has_parity_total = "parity_total" in report and report["parity_total"] is not None
+    if not has_vectors and not has_parity_total:
+        return (False, f"oracle_invalid_vectors:{domain}", False)
+
+    raw_vectors = report.get("vectors_evaluated") if has_vectors else None
+    raw_parity_total = report.get("parity_total") if has_parity_total else None
+    if has_vectors and (
+        isinstance(raw_vectors, bool) or not isinstance(raw_vectors, int) or raw_vectors <= 0
+    ):
+        return (False, f"oracle_invalid_vectors:{domain}", False)
+    if has_parity_total and (
+        isinstance(raw_parity_total, bool)
+        or not isinstance(raw_parity_total, int)
+        or raw_parity_total <= 0
+    ):
+        return (False, f"oracle_invalid_parity_total:{domain}", False)
+    if has_vectors and has_parity_total and raw_vectors != raw_parity_total:
+        return (
+            False,
+            f"oracle_parity_count_mismatch:{domain}:vectors_vs_parity_total",
+            False,
+        )
+
+    vectors_evaluated = int(raw_vectors if has_vectors else raw_parity_total)
+    parity_total = int(raw_parity_total if has_parity_total else raw_vectors)
+
+    if (
+        ("partial_coverage" in report and report["partial_coverage"] is not False)
+        or report.get("limit") is not None
+    ):
         return (False, f"oracle_partial_coverage:{domain}:flagged", False)
 
     dom_lower = domain.strip().lower()
     min_required = MIN_EXPECTED_VECTORS.get(
         dom_lower,
-        MIN_EXPECTED_VECTORS.get(dom_lower.replace("-", "_"), 1),
+        MIN_EXPECTED_VECTORS.get(
+            dom_lower.replace("-", "_"),
+            MIN_EXPECTED_VECTORS.get(
+                dom_lower.replace("_", "-"),
+                DEFAULT_MIN_EXPECTED_VECTORS,
+            ),
+        ),
     )
     for exp_key in ("expected_vectors", "total_vectors"):
         expected = report.get(exp_key)
         if expected is not None:
-            if not isinstance(expected, bool) and isinstance(expected, int) and expected > 0:
-                min_required = max(min_required, expected)
+            if isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0:
+                return (False, f"oracle_invalid_{exp_key}:{domain}", False)
+            min_required = max(min_required, expected)
     if vectors_evaluated < min_required:
         return (
             False,
@@ -224,13 +280,28 @@ def validate_oracle_target_report(
             False,
         )
 
-    if "passed_vectors" in report and report["passed_vectors"] is not None:
+    has_passed_vectors = "passed_vectors" in report and report["passed_vectors"] is not None
+    has_parity_passed = "parity_passed" in report and report["parity_passed"] is not None
+    if not has_passed_vectors and not has_parity_passed:
+        return (False, f"oracle_missing_passed_count:{domain}", False)
+
+    if has_passed_vectors:
         pv = report["passed_vectors"]
-        if isinstance(pv, bool) or not isinstance(pv, int) or pv != vectors_evaluated:
+        if (
+            isinstance(pv, bool)
+            or not isinstance(pv, int)
+            or pv != vectors_evaluated
+            or pv != parity_total
+        ):
             return (False, f"oracle_parity_count_mismatch:{domain}:passed_vectors", False)
-    if "parity_passed" in report and report["parity_passed"] is not None:
+    if has_parity_passed:
         pp = report["parity_passed"]
-        if isinstance(pp, bool) or not isinstance(pp, int) or pp != vectors_evaluated:
+        if (
+            isinstance(pp, bool)
+            or not isinstance(pp, int)
+            or pp != vectors_evaluated
+            or pp != parity_total
+        ):
             return (False, f"oracle_parity_count_mismatch:{domain}:parity_passed", False)
     if "parity_mismatches" in report and report["parity_mismatches"] is not None:
         pm = report["parity_mismatches"]

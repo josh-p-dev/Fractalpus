@@ -59,6 +59,7 @@ from fractalpus.native_cutover.oracle_gate import (
     BloodAutopilotParetoAdapter,
     BloodBusCommsParetoAdapter,
     BloodHooksParetoAdapter,
+    BloodStatusParetoAdapter,
     OracleCutoverGate,
     compile_native_target,
     discover_blood_compiler,
@@ -787,81 +788,287 @@ def test_p0_2_unified_first_status_and_build_domain_argv(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# 6. P0-3: Cross-domain argv rejection, cwd binding, and status_reader wiring
+# 6. P0-3: Real status oracle -> promote -> status_reader end-to-end dispatch
 # ---------------------------------------------------------------------------
 
 
 def test_p0_3_cross_domain_argv_rejected_cwd_and_status_reader(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    unified_exe = _make_host_magic_stub(tmp_path / "fractalpus-native.exe")
+    if not REAL_UNIFIED_EXE.is_file():
+        pytest.skip(f"Real unified Blood binary unavailable at {REAL_UNIFIED_EXE}")
+
+    # Cross-domain argv injection MUST be rejected before any native spawn.
     with pytest.raises(ValueError, match="cross_domain_argv_rejected"):
-        build_domain_argv(unified_exe, "status", ["memory", "decay"])
+        build_domain_argv(REAL_UNIFIED_EXE, "status", ["memory", "decay"])
 
-    ops_dir = tmp_path / ".ops"
-    ops_dir.mkdir(parents=True, exist_ok=True)
-    verdict_path = ops_dir / "native_cutover_verdict.json"
-    ledger_path = ops_dir / "capability_ledger.jsonl"
-    cb_path = ops_dir / "native_circuit_breaker.json"
-    exe_sha = sha256_file(unified_exe)
-    _write_verified_verdict(
-        tmp_path,
-        verdict_path,
-        {"status": _target_report("status", exe_sha, parity_passed=4, parity_total=4)},
-        promoted=True,
-    )
+    # Status adapter is genuinely registered in OracleCutoverGate.
+    gate = OracleCutoverGate(tmp_path)
+    status_adapter = gate.get_adapter("status")
+    assert isinstance(status_adapter, BloodStatusParetoAdapter)
 
-    dispatcher = NativeHotPathDispatcher(
-        tmp_path,
-        install_root=tmp_path / "bin",
-        breaker_path=cb_path,
-        verdict_path=verdict_path,
-        ledger_path=ledger_path,
-    )
-    monkeypatch.setattr(
-        dispatcher.installer,
-        "resolve_verified_binary",
-        lambda target, version=None: (unified_exe, _fake_verify_result(unified_exe, ok=True)),
-    )
-
-    calls: list[dict[str, Any]] = []
-
-    def _spy_run(cmd: Any, **kwargs: Any) -> Any:
-        calls.append({"cmd": cmd, "cwd": kwargs.get("cwd")})
-        return subprocess.CompletedProcess(cmd, 0, stdout=b'{"schema_version":"status_view.v1"}', stderr=b"")
-
-    monkeypatch.setattr(subprocess, "run", _spy_run)
-
-    # Cross-domain argv injection MUST NOT launch native binary
-    cross = dispatcher.dispatch("status", ["memory", "decay"], fallback_fn=lambda: {"py": "safe"})
-    assert cross.used_native is False
-    assert cross.fallback_used is True
-    assert "cross_domain_argv_rejected" in cross.reason
-    assert calls == []
-
-    # Valid dispatch passes cwd=str(self.repo_root)
-    dispatcher.dispatch("status", ["--json"], fallback_fn=lambda: {"py": "fb"})
-    assert len(calls) == 1
-    assert calls[0]["cwd"] == str(tmp_path.resolve())
-    assert calls[0]["cmd"][:2] == [str(unified_exe), "status"]
-
-    # status_reader CLI main() routes through NativeCutoverManager.dispatch_hot_path("status", ...)
+    repo_dir = tmp_path / "repo"
+    ops_dir = repo_dir / ".ops"
+    shifts_dir = ops_dir / "shifts"
+    shifts_dir.mkdir(parents=True, exist_ok=True)
     (ops_dir / "MISSION.json").write_text(
-        json.dumps({"schema_version": "1.0", "title": "Test", "state": "active", "objective": "Test"}),
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "title": "Real Status Oracle Mission",
+                "state": "active",
+                "objective": "Verify real oracle -> promote -> status_reader dispatch.",
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
-    dispatched_calls: list[tuple[str, list[str]]] = []
+    (ops_dir / "CURRENT.md").write_text("# Current State\nP0-3 real e2e\n", encoding="utf-8")
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"schema_version": "1.0", "mode": "adaptive"}, indent=2),
+        encoding="utf-8",
+    )
+    (shifts_dir / "lane-01.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "shift_id": "lane-01",
+                "lane": "lane-01",
+                "status": "working",
+                "model": "gemini-helium-medium",
+                "cost_usd": 0.01,
+                "ts_utc": "2026-12-26T00:01:00Z",
+                "summary": "Real parity lane",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
-    def _fake_dispatch_hot_path(self: Any, domain: str, argv: Any, **kwargs: Any) -> Any:
-        dispatched_calls.append((domain, list(argv)))
-        return dataclasses.make_dataclass("R", [("value", Any)])(value=kwargs["fallback_fn"]())
+    # 1. Cleanly install the real compiled unified binary into a temp install_root.
+    dist_dir = tmp_path / "dist"
+    install_root = tmp_path / "bin"
+    _stage_dist_binary(dist_dir, REAL_UNIFIED_EXE, UNIFIED_BINARY_TARGET, "1.0.0")
+    manager = NativeCutoverManager(repo_dir, install_root=install_root)
+    install_res = manager.installer.install_from_dist(
+        dist_dir,
+        "1.0.0",
+        targets=(UNIFIED_BINARY_TARGET,),
+    )
+    assert install_res.ok is True, f"install_from_dist failed: {install_res.reason}"
+    installed_exe = Path(install_res.installed_binaries[UNIFIED_BINARY_TARGET])
+    real_sha = sha256_file(installed_exe)
 
-    monkeypatch.setattr(NativeCutoverManager, "dispatch_hot_path", _fake_dispatch_hot_path)
+    # 2. Run REAL NativeParetoOracle evaluation for "status" (ZERO mocks!).
+    summary = manager.evaluate_oracle(
+        binaries={"status": installed_exe},
+        release_tag="r53-2-p0-3",
+        commit_sha="local",
+    )
+    assert summary.promoted is True, f"Status oracle rejected: {summary.reasons} / {summary.targets}"
+    assert "status" in summary.targets
+    st_report = summary.targets["status"]
+    assert st_report.target == "status"
+    assert st_report.promoted is True
+    assert st_report.expected_vectors == 4
+    assert st_report.parity_total >= 4
+    assert st_report.parity_passed == st_report.parity_total
+    assert st_report.parity_mismatches == 0
+    assert st_report.partial_coverage is False
+    assert st_report.parity_exact_match is True
+    assert st_report.parity_rate == 1.0
+    assert st_report.e_value >= 20.0
+    assert summary.binary_hashes["status"] == real_sha
+    assert manager.verdict_path.is_file()
+
+    # 3. Invoke REAL status_reader.main(...) with zero mocking of subprocess/resolution/dispatch.
+    expected_view = status_reader.read_status(repo_dir, shifts_dir=shifts_dir)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN_DIR", str(install_root))
     monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
-    rc = status_reader.main(["--repo", str(tmp_path), "--json"])
-    assert rc == 0
-    assert len(dispatched_calls) == 1
-    assert dispatched_calls[0][0] == "status"
+    capsys.readouterr()
+    rc = status_reader.main(
+        ["--json", "--repo", str(repo_dir), "--shifts-dir", str(shifts_dir)]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, f"status_reader.main failed: stderr={captured.err!r}"
+    actual_view = json.loads(captured.out)
+    assert actual_view["schema_version"] == expected_view["schema_version"]
+    assert actual_view["exit_code"] == expected_view["exit_code"]
+    assert actual_view["mission"]["title"] == expected_view["mission"]["title"]
+    assert actual_view["mission"]["state"] == expected_view["mission"]["state"]
+    assert actual_view["progress"] == expected_view["progress"]
+    assert len(actual_view["lanes"]) == len(expected_view["lanes"])
+
+    # 4. Capability ledger MUST record a real native_blood_status effective event with real SHA-256.
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    assert ledger_path.is_file(), "Expected capability_ledger.jsonl to be written"
+    records = [
+        json.loads(line)
+        for line in ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    effective_status = [
+        r
+        for r in records
+        if r.get("capability_id") == "native_blood_status"
+        and r.get("state") == "effective"
+    ]
+    assert effective_status, f"Missing native_blood_status effective event in {records}"
+    assert effective_status[-1]["detail"]["binary_sha256"] == real_sha
+
+
+def test_p0_4_rekeyed_one_vector_and_mismatched_parity_total_rejected() -> None:
+    sha = "a" * 64
+    hooks_one_vec = _target_report("hooks", sha, parity_passed=1, parity_total=1, parity_rate=1.0)
+    for dom in UNIFIED_CRATE_DOMAINS:
+        ok, reason, _ = validate_oracle_target_report(
+            {dom: hooks_one_vec},
+            domain=dom,
+            actual_sha256=sha,
+            e_value_threshold=20.0,
+        )
+        assert ok is False, f"Re-keyed 1-vector hooks report accepted for {dom}: {reason}"
+
+    # 128 evaluated / 128 passed / parity_total=1 MUST be rejected.
+    mismatched_total = {
+        "target": "hooks",
+        "promoted": True,
+        "e_value": 64.0,
+        "parity_rate": 1.0,
+        "parity_exact_match": True,
+        "vectors_evaluated": 128,
+        "parity_passed": 128,
+        "passed_vectors": 128,
+        "parity_total": 1,
+        "parity_mismatches": 0,
+        "binary_sha256": sha,
+    }
+    ok, reason, _ = validate_oracle_target_report(
+        {"hooks": mismatched_total},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and "parity_count_mismatch" in reason
+
+    # Missing embedded target identity MUST be rejected.
+    no_target = {
+        "promoted": True,
+        "e_value": 64.0,
+        "parity_rate": 1.0,
+        "vectors_evaluated": 128,
+        "parity_passed": 128,
+        "parity_total": 128,
+        "binary_sha256": sha,
+    }
+    ok, reason, _ = validate_oracle_target_report(
+        {"hooks": no_target},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and reason.startswith("missing_embedded_target_identity:")
+
+
+def test_p0_6_concurrent_two_process_half_open_mutual_exclusion(tmp_path: Path) -> None:
+    breaker_path = tmp_path / "shared_breaker.json"
+    breaker_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "failure_threshold": 3,
+                "cooldown_seconds": 1.0,
+                "corrupt_state_file": False,
+                "targets": {
+                    "hooks": {
+                        "target": "hooks",
+                        "state": "OPEN",
+                        "failure_count": 3,
+                        "last_failure_epoch": 1.0,
+                        "last_failure_reason": "test_open",
+                        "opened_at_epoch": 1.0,
+                        "last_success_epoch": None,
+                        "immediate_open": True,
+                        "probe_in_flight": False,
+                        "cooldown_seconds": 1.0,
+                        "cooldown_until": "2000-01-01T00:00:00Z",
+                    }
+                },
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ready_cb = tmp_path / "ready_cb"
+    ready_shim = tmp_path / "ready_shim"
+    go_flag = tmp_path / "go"
+
+    cb_worker = (
+        "import json, sys, time; from pathlib import Path; "
+        f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
+        "from fractalpus.native_cutover.circuit_breaker import NativeCircuitBreaker; "
+        f"bp = Path({str(breaker_path)!r}); "
+        f"Path({str(ready_cb)!r}).write_text('1'); "
+        f"go = Path({str(go_flag)!r}); "
+        "t0 = time.monotonic()\n"
+        "while not go.exists() and time.monotonic() - t0 < 10.0: time.sleep(0.001)\n"
+        "allowed = NativeCircuitBreaker(bp, cooldown_seconds=1.0).allow_native('hooks'); "
+        "print(json.dumps({'caller': 'cb', 'allowed': bool(allowed)}))"
+    )
+    shim_worker = (
+        "import importlib.util, json, sys, time; from pathlib import Path; "
+        f"spec = importlib.util.spec_from_file_location('shim_mod', {str(SHIM_PATH)!r}); "
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+        f"bp = Path({str(breaker_path)!r}); "
+        f"Path({str(ready_shim)!r}).write_text('1'); "
+        f"go = Path({str(go_flag)!r}); "
+        "t0 = time.monotonic()\n"
+        "while not go.exists() and time.monotonic() - t0 < 10.0: time.sleep(0.001)\n"
+        "allowed, reason, acquired, prev = mod._acquire_breaker_slot(bp); "
+        "print(json.dumps({'caller': 'shim', 'allowed': bool(allowed), 'acquired': bool(acquired), 'reason': reason, 'prev': prev}))"
+    )
+
+    p1 = subprocess.Popen(
+        [sys.executable, "-B", "-c", cb_worker],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [sys.executable, "-I", "-S", "-B", "-c", shim_worker],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        import time
+
+        deadline = time.monotonic() + 10.0
+        while not (ready_cb.exists() and ready_shim.exists()):
+            assert time.monotonic() < deadline, "Workers failed to reach start barrier"
+            time.sleep(0.005)
+        go_flag.write_text("go", encoding="utf-8")
+        out1, err1 = p1.communicate(timeout=15)
+        out2, err2 = p2.communicate(timeout=15)
+    finally:
+        for proc in (p1, p2):
+            if proc.poll() is None:
+                proc.kill()
+
+    assert p1.returncode == 0, f"cb_worker failed: {err1}"
+    assert p2.returncode == 0, f"shim_worker failed: {err2}"
+    r1 = json.loads(out1.strip())
+    r2 = json.loads(out2.strip())
+    winners = sum(1 for r in (r1, r2) if r["allowed"] is True)
+    assert winners == 1, f"Expected exact mutual exclusion (winners==1), got r1={r1}, r2={r2}"
+    final_state = json.loads(breaker_path.read_text(encoding="utf-8"))
+    assert final_state["targets"]["hooks"]["state"] == "HALF_OPEN"
+    assert final_state["targets"]["hooks"]["probe_in_flight"] is True
+    assert not Path(f"{breaker_path}.lock").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -885,6 +1092,7 @@ def test_p0_4_partial_cross_domain_and_nested_deny_normalization(tmp_path: Path)
     ok, reason, _ = validate_oracle_target_report(
         {
             "oracle": {
+                "target": "oracle",
                 "promoted": True,
                 "e_value": 50.0,
                 "parity_rate": 1.0,
@@ -904,6 +1112,7 @@ def test_p0_4_partial_cross_domain_and_nested_deny_normalization(tmp_path: Path)
     ok, reason, _ = validate_oracle_target_report(
         {
             "oracle": {
+                "target": "oracle",
                 "promoted": True,
                 "e_value": 50.0,
                 "parity_rate": 1.0,
@@ -933,6 +1142,7 @@ def test_p0_4_partial_cross_domain_and_nested_deny_normalization(tmp_path: Path)
     ok, reason, _ = validate_oracle_target_report(
         {
             "hooks": {
+                "target": "hooks",
                 "promoted": True,
                 "e_value": 50.0,
                 "parity_rate": 1.0,
@@ -1474,8 +1684,25 @@ with tempfile.TemporaryDirectory() as td:
             check=False,
         )
 
-    good_crates = [{"crate": f"c{i}", "passed": True} for i in range(14)]
-    dup_crates = [{"crate": "dup", "passed": True} for _ in range(14)]
+    expected_crates = [
+        "kernel",
+        "hooks",
+        "bus_comms",
+        "autopilot",
+        "smartscripts",
+        "architect",
+        "memory",
+        "mcp",
+        "oracle_rsi",
+        "board_ship",
+        "octopus_brain",
+        "quality_gates",
+        "wire_mesh",
+        "cli",
+    ]
+    good_crates = [{"crate": name, "passed": True} for name in expected_crates]
+    invented_crates = [{"crate": f"invented_{i}", "passed": True} for i in range(14)]
+    dup_crates = [{"crate": "kernel", "passed": True} for _ in range(14)]
     base = {
         "version": json.dumps({"ok": True, "unified": True}),
         "self-test": json.dumps({"ok": True, "passed": 14, "total": 14, "crates": good_crates}),
@@ -1498,6 +1725,60 @@ with tempfile.TemporaryDirectory() as td:
         ).returncode
         != 0
     )
+    assert (
+        _run_smoke(
+            {
+                **base,
+                "self-test": json.dumps({"ok": True, "passed": 14, "total": 14, "crates": invented_crates}),
+            }
+        ).returncode
+        != 0
+    )
+    assert _run_smoke({**base, "benign": json.dumps({"ok": False})}).returncode != 0
+    assert _run_smoke({**base, "benign": json.dumps({"error": "boom"})}).returncode != 0
+
+    if REAL_UNIFIED_EXE.is_file():
+        real_version = subprocess.run(
+            [str(REAL_UNIFIED_EXE), "version", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        ).stdout
+        real_self_test = subprocess.run(
+            [str(REAL_UNIFIED_EXE), "self-test", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout
+        real_benign = subprocess.run(
+            [str(REAL_UNIFIED_EXE), "hooks", "safety"],
+            input=json.dumps({"tool_name": "run_command", "tool_input": {"command": "git status"}}),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        ).stdout
+        real_unsafe = subprocess.run(
+            [str(REAL_UNIFIED_EXE), "hooks", "safety"],
+            input=json.dumps(
+                {"tool_name": "run_command", "tool_input": {"command": "git push --force origin main"}}
+            ),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        ).stdout
+        real_res = _run_smoke(
+            {
+                "version": real_version,
+                "self-test": real_self_test,
+                "benign": real_benign,
+                "unsafe": real_unsafe,
+            }
+        )
+        assert real_res.returncode == 0, f"Real binary failed release smoke: {real_res.stderr}"
 
 
 # ---------------------------------------------------------------------------

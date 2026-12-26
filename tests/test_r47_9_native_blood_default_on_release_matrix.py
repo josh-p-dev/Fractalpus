@@ -935,16 +935,23 @@ class _ReportObj:
 def _valid_oracle_report(
     sha256: str,
     *,
+    target: str = "hooks",
     vectors: int = 128,
     **overrides: Any,
 ) -> dict[str, Any]:
     base: dict[str, Any] = {
+        "target": target,
         "promoted": True,
         "e_value": 25.0,
         "parity_rate": 1.0,
+        "parity_exact_match": True,
         "vectors_evaluated": vectors,
+        "parity_total": vectors,
         "passed_vectors": vectors,
+        "parity_passed": vectors,
         "parity_mismatches": 0,
+        "partial_coverage": False,
+        "limit": None,
         "binary_sha256": sha256,
     }
     base.update(overrides)
@@ -954,24 +961,27 @@ def _valid_oracle_report(
 def test_validate_oracle_target_report_exact_identity_and_coverage() -> None:
     from fractalpus.native_cutover.manifest import (
         MIN_EXPECTED_VECTORS,
+        UNIFIED_CRATE_DOMAINS,
         validate_oracle_target_report,
     )
 
     sha = "a" * 64
     assert MIN_EXPECTED_VECTORS["hooks"] == 128
+    assert MIN_EXPECTED_VECTORS["status"] == 4
 
     # Valid dict report.
     ok, reason, trip = validate_oracle_target_report(
-        {"hooks": _valid_oracle_report(sha, vectors=128)},
+        {"hooks": _valid_oracle_report(sha, target="hooks", vectors=128)},
         domain="hooks",
         actual_sha256=sha.upper(),
         e_value_threshold=20.0,
     )
     assert (ok, reason, trip) == (True, "ok", False)
 
-    # Valid .to_dict() object report and parity_total fallback.
+    # Valid .to_dict() object report and parity_total fallback (bus_comms <-> bus-comms).
     obj_report = _ReportObj(
         {
+            "target": "bus_comms",
             "promoted": True,
             "e_value": 20.0,
             "parity_rate": 1.0,
@@ -991,7 +1001,7 @@ def test_validate_oracle_target_report_exact_identity_and_coverage() -> None:
 
     # Exact domain identity: single "native" bucket must NOT authorize non-native domains.
     ok, reason, trip = validate_oracle_target_report(
-        {"native": _valid_oracle_report(sha, vectors=128)},
+        {"native": _valid_oracle_report(sha, target="native", vectors=128)},
         domain="hooks",
         actual_sha256=sha,
         e_value_threshold=20.0,
@@ -1000,6 +1010,48 @@ def test_validate_oracle_target_report_exact_identity_and_coverage() -> None:
     assert ok is False
     assert trip is False
     assert "missing" in reason
+
+    # Missing embedded target identity rejected.
+    no_embedded = _valid_oracle_report(sha, target="hooks", vectors=128)
+    no_embedded.pop("target")
+    ok, reason, trip = validate_oracle_target_report(
+        {"hooks": no_embedded},
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+    assert reason.startswith("missing_embedded_target_identity:")
+
+    # Re-keyed 1-vector hooks report rejected across ALL 14 unified crate domains.
+    rekeyed_one_vec = _valid_oracle_report(sha, target="hooks", vectors=1)
+    for dom in UNIFIED_CRATE_DOMAINS:
+        ok, reason, trip = validate_oracle_target_report(
+            {dom: rekeyed_one_vec},
+            domain=dom,
+            actual_sha256=sha,
+            e_value_threshold=20.0,
+        )
+        assert ok is False and trip is False, f"Accepted re-keyed 1-vector report under {dom}: {reason}"
+
+    # 128 evaluated / 128 passed / parity_total=1 MUST be rejected.
+    ok, reason, trip = validate_oracle_target_report(
+        {
+            "hooks": _valid_oracle_report(
+                sha,
+                target="hooks",
+                vectors=128,
+                parity_passed=128,
+                passed_vectors=128,
+                parity_total=1,
+            )
+        },
+        domain="hooks",
+        actual_sha256=sha,
+        e_value_threshold=20.0,
+    )
+    assert ok is False and trip is False
+    assert "parity_count_mismatch" in reason
 
     # promoted is not True.
     ok, reason, trip = validate_oracle_target_report(
@@ -1150,8 +1202,26 @@ def _run_release_smoke_stub(responses: dict[tuple[str, ...], dict[str, Any]]) ->
     exec(compile(smoke_src, "release.yml::smoke", "exec"), ns)
 
 
+_EXPECTED_RELEASE_CRATES: tuple[str, ...] = (
+    "kernel",
+    "hooks",
+    "bus_comms",
+    "autopilot",
+    "smartscripts",
+    "architect",
+    "memory",
+    "mcp",
+    "oracle_rsi",
+    "board_ship",
+    "octopus_brain",
+    "quality_gates",
+    "wire_mesh",
+    "cli",
+)
+
+
 def _valid_14_crates_dicts(*, name_key: str = "crate", status_key: str = "passed") -> list[dict[str, Any]]:
-    return [{name_key: f"crate-{i:02d}", status_key: True} for i in range(14)]
+    return [{name_key: name, status_key: True} for name in _EXPECTED_RELEASE_CRATES]
 
 
 def test_p1_11_release_smoke_script_strict_validation() -> None:
@@ -1226,14 +1296,14 @@ def test_p1_11_release_smoke_script_strict_validation() -> None:
         {"hookSpecificOutput": {"permissionDecision": "block"}},
     )
 
-    # Valid run with 14 unique non-empty crate strings.
+    # Valid run with 14 unique canonical crate strings.
     _exec_with(
         {"ok": True, "unified": True},
         {
             "ok": True,
             "passed": 14,
             "total": 14,
-            "crates": [f"crate-{i:02d}" for i in range(14)],
+            "crates": list(_EXPECTED_RELEASE_CRATES),
         },
         {"decision": "allow"},
         {"decision": "block"},
@@ -1271,7 +1341,7 @@ def test_p1_11_release_smoke_script_strict_validation() -> None:
 
     # Reject duplicate crate names.
     dup_crates = _valid_14_crates_dicts()
-    dup_crates[-1] = {"crate": "crate-00", "passed": True}
+    dup_crates[-1] = {"crate": "kernel", "passed": True}
     with pytest.raises(SystemExit):
         _exec_with(
             {"ok": True, "unified": True},
@@ -1280,9 +1350,19 @@ def test_p1_11_release_smoke_script_strict_validation() -> None:
             {"decision": "deny"},
         )
 
+    # Reject 14 invented crate IDs.
+    invented_crates = [{"crate": f"invented_{i:02d}", "passed": True} for i in range(14)]
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            {"ok": True, "passed": 14, "total": 14, "crates": invented_crates},
+            {"decision": "allow"},
+            {"decision": "deny"},
+        )
+
     # Reject failing crate entry.
     fail_crates = _valid_14_crates_dicts()
-    fail_crates[5] = {"crate": "crate-05", "passed": False}
+    fail_crates[5] = {"crate": _EXPECTED_RELEASE_CRATES[5], "passed": False}
     with pytest.raises(SystemExit):
         _exec_with(
             {"ok": True, "unified": True},
@@ -1300,6 +1380,22 @@ def test_p1_11_release_smoke_script_strict_validation() -> None:
             {"decision": "allow", "reason": "nothing blocked"},
         )
 
+    # Reject benign command returning ok=false or error.
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            base_responses[("self-test", "--json")],
+            {"ok": False},
+            {"decision": "deny"},
+        )
+    with pytest.raises(SystemExit):
+        _exec_with(
+            {"ok": True, "unified": True},
+            base_responses[("self-test", "--json")],
+            {"error": "hook crashed"},
+            {"decision": "deny"},
+        )
+
     # Reject benign command denied via exact decision field.
     with pytest.raises(SystemExit):
         _exec_with(
@@ -1308,6 +1404,53 @@ def test_p1_11_release_smoke_script_strict_validation() -> None:
             {"decision": "deny"},
             {"decision": "deny"},
         )
+
+    # Verify extracted release.yml smoke validator accepts REAL compiled binary output when present.
+    real_exe = Path("C:/Fractalpus-ops-fast/blood_db_r53_2/fractalpus-native.exe")
+    if real_exe.is_file():
+        import subprocess as _subprocess
+
+        real_ver = json.loads(
+            _subprocess.run(
+                [str(real_exe), "version", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            ).stdout
+        )
+        real_st = json.loads(
+            _subprocess.run(
+                [str(real_exe), "self-test", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            ).stdout
+        )
+        real_benign = json.loads(
+            _subprocess.run(
+                [str(real_exe), "hooks", "safety"],
+                input=json.dumps({"tool_name": "run_command", "tool_input": {"command": "git status"}}),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            ).stdout
+        )
+        real_unsafe = json.loads(
+            _subprocess.run(
+                [str(real_exe), "hooks", "safety"],
+                input=json.dumps(
+                    {"tool_name": "run_command", "tool_input": {"command": "git push --force origin main"}}
+                ),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            ).stdout
+        )
+        _exec_with(real_ver, real_st, real_benign, real_unsafe)
 
 
 @pytest.mark.parametrize("plat", SUPPORTED_PLATFORMS)

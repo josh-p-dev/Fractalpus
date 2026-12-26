@@ -1698,3 +1698,87 @@ def test_p0_7_red_zone_staleness_overrides_native_allow(
     assert effective[0]["provenance"]["staleness_denied"] is True
     assert effective[0]["detail"]["staleness_denied"] is True
 
+
+def test_p0_6_concurrent_two_process_half_open_acquisition(tmp_path: Path) -> None:
+    """P0-6: Two synchronized OS processes racing on an expired OPEN breaker yield winners == 1."""
+    breaker_path = tmp_path / "race_breaker.json"
+    breaker_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "failure_threshold": 3,
+                "cooldown_seconds": 1.0,
+                "corrupt_state_file": False,
+                "targets": {
+                    "hooks": {
+                        "target": "hooks",
+                        "state": "OPEN",
+                        "failure_count": 3,
+                        "last_failure_epoch": 1.0,
+                        "last_failure_reason": "race_test",
+                        "opened_at_epoch": 1.0,
+                        "last_success_epoch": None,
+                        "immediate_open": True,
+                        "probe_in_flight": False,
+                        "cooldown_seconds": 1.0,
+                        "cooldown_until": "2000-01-01T00:00:00Z",
+                    }
+                },
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ready_files = [tmp_path / "ready_0", tmp_path / "ready_1"]
+    go_file = tmp_path / "go"
+    procs: list[subprocess.Popen[str]] = []
+    for idx, rf in enumerate(ready_files):
+        code = (
+            "import importlib.util, json, time; from pathlib import Path; "
+            f"spec = importlib.util.spec_from_file_location('shim_mod', {str(SHIM_SCRIPT)!r}); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            f"Path({str(rf)!r}).write_text('1'); "
+            f"go = Path({str(go_file)!r}); "
+            "deadline = time.monotonic() + 10.0\n"
+            "while not go.exists() and time.monotonic() < deadline: time.sleep(0.001)\n"
+            f"allow, reason, acquired, prev = mod._acquire_breaker_slot(Path({str(breaker_path)!r})); "
+            f"print(json.dumps({{'idx': {idx}, 'allow': allow, 'acquired': acquired, 'reason': reason, 'prev': prev}}))"
+        )
+        procs.append(
+            subprocess.Popen(
+                [sys.executable, "-I", "-S", "-B", "-c", code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+
+    try:
+        deadline = time.monotonic() + 10.0
+        while not all(rf.exists() for rf in ready_files):
+            assert time.monotonic() < deadline, "Subprocesses did not reach barrier"
+            time.sleep(0.005)
+        go_file.write_text("go", encoding="utf-8")
+        outputs = [p.communicate(timeout=15) for p in procs]
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+
+    results = []
+    for p, (out, err) in zip(procs, outputs):
+        assert p.returncode == 0, f"Worker failed: {err}"
+        results.append(json.loads(out.strip()))
+
+    winners = sum(1 for r in results if r["allow"] is True and r["acquired"] is True)
+    assert winners == 1, f"Expected exact HALF_OPEN mutual exclusion (winners==1), got {results}"
+    losers = [r for r in results if r["allow"] is False]
+    assert len(losers) == 1
+    assert losers[0]["reason"] in {"half_open_probe_in_flight", "circuit_open"}
+    final_state = json.loads(breaker_path.read_text(encoding="utf-8"))
+    assert final_state["targets"]["hooks"]["state"] == "HALF_OPEN"
+    assert final_state["targets"]["hooks"]["probe_in_flight"] is True
+    assert not Path(f"{breaker_path}.lock").exists()
+

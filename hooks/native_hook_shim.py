@@ -19,6 +19,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
@@ -441,82 +442,142 @@ def _persist_breaker_probe_state(
     _atomic_write_json(breaker_path, updated)
 
 
+_BREAKER_LOCK_TIMEOUT_S = 2.0
+_BREAKER_LOCK_STALE_S = 15.0
+
+
+def _acquire_breaker_lock(
+    breaker_path: Path,
+    *,
+    timeout_s: float = _BREAKER_LOCK_TIMEOUT_S,
+    stale_s: float = _BREAKER_LOCK_STALE_S,
+) -> Path | None:
+    lock_path = Path(f"{breaker_path}.lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    deadline = time.monotonic() + timeout_s
+    token = f"{os.getpid()}:{time.time():.6f}\n".encode("utf-8")
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except (FileExistsError, PermissionError):
+            try:
+                st = lock_path.stat()
+                if (time.time() - st.st_mtime) > stale_s:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(random.uniform(0.002, 0.010))
+        except OSError:
+            return None
+        else:
+            try:
+                os.write(fd, token)
+            finally:
+                os.close(fd)
+            return lock_path
+
+
+def _release_breaker_lock(lock_path: Path | None) -> None:
+    if lock_path is None:
+        return
+    try:
+        lock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _acquire_breaker_slot(breaker_path: Path) -> tuple[bool, str | None, bool, str | None]:
     """Check breaker state and atomically acquire a HALF_OPEN probe slot if due.
 
     Returns (allow_native, fallback_reason, acquired_probe, previous_state).
     """
-    data, err = _load_breaker_state(breaker_path)
-    if err is not None:
-        return False, err, False, None
-    if data is None:
-        return True, None, False, "CLOSED"
+    lock_path = _acquire_breaker_lock(breaker_path)
+    if lock_path is None:
+        return False, "breaker_lock_timeout", False, None
+    try:
+        data, err = _load_breaker_state(breaker_path)
+        if err is not None:
+            return False, err, False, None
+        if data is None:
+            return True, None, False, "CLOSED"
 
-    now = datetime.now(timezone.utc)
-    now_epoch = now.timestamp()
-    raw_default_cd = data.get("cooldown_seconds", _DEFAULT_COOLDOWN_SECONDS)
-    default_cooldown = (
-        float(raw_default_cd)
-        if _is_valid_finite_number(raw_default_cd) and float(raw_default_cd) >= 0.0
-        else float(_DEFAULT_COOLDOWN_SECONDS)
-    )
+        now = datetime.now(timezone.utc)
+        now_epoch = now.timestamp()
+        raw_default_cd = data.get("cooldown_seconds", _DEFAULT_COOLDOWN_SECONDS)
+        default_cooldown = (
+            float(raw_default_cd)
+            if _is_valid_finite_number(raw_default_cd) and float(raw_default_cd) >= 0.0
+            else float(_DEFAULT_COOLDOWN_SECONDS)
+        )
 
-    targets = data.get("targets")
-    hooks_entry = targets.get(_TARGET_NAME) if isinstance(targets, dict) else None
-    entry = hooks_entry if isinstance(hooks_entry, dict) else data
+        targets = data.get("targets")
+        hooks_entry = targets.get(_TARGET_NAME) if isinstance(targets, dict) else None
+        entry = hooks_entry if isinstance(hooks_entry, dict) else data
 
-    state = str(entry.get("state") or "CLOSED")
-    probe_in_flight = bool(entry.get("probe_in_flight", False))
+        state = str(entry.get("state") or "CLOSED")
+        probe_in_flight = bool(entry.get("probe_in_flight", False))
 
-    if state == "CLOSED":
-        return True, None, False, "CLOSED"
+        if state == "CLOSED":
+            return True, None, False, "CLOSED"
 
-    if state == "HALF_OPEN":
-        if probe_in_flight:
-            return False, "half_open_probe_in_flight", False, "HALF_OPEN"
-        try:
-            _persist_breaker_probe_state(
-                breaker_path,
-                data,
-                state="HALF_OPEN",
-                probe_in_flight=True,
-            )
-        except OSError as exc:
-            _log_stderr(f"breaker probe persist failed: {type(exc).__name__}: {exc}")
-            return False, "breaker_write_error", False, "HALF_OPEN"
-        return True, None, True, "HALF_OPEN"
+        if state == "HALF_OPEN":
+            if probe_in_flight:
+                return False, "half_open_probe_in_flight", False, "HALF_OPEN"
+            try:
+                _persist_breaker_probe_state(
+                    breaker_path,
+                    data,
+                    state="HALF_OPEN",
+                    probe_in_flight=True,
+                )
+            except OSError as exc:
+                _log_stderr(f"breaker probe persist failed: {type(exc).__name__}: {exc}")
+                return False, "breaker_write_error", False, "HALF_OPEN"
+            return True, None, True, "HALF_OPEN"
 
-    if state == "OPEN":
-        if probe_in_flight:
-            return False, "circuit_open", False, "OPEN"
-        expired = False
-        cooldown_until = _parse_iso_timestamp(entry.get("cooldown_until"))
-        if cooldown_until is not None:
-            expired = now >= cooldown_until
-        else:
-            opened_at_epoch = entry.get("opened_at_epoch")
-            if _is_valid_finite_number(opened_at_epoch):
-                entry_cd = entry.get("cooldown_seconds", default_cooldown)
-                if _is_valid_finite_number(entry_cd) and float(entry_cd) >= 0.0:
-                    expired = now_epoch >= (float(opened_at_epoch) + float(entry_cd))
-        if not expired:
-            return False, "circuit_open", False, "OPEN"
-        try:
-            _persist_breaker_probe_state(
-                breaker_path,
-                data,
-                state="HALF_OPEN",
-                probe_in_flight=True,
-            )
-        except OSError as exc:
-            _log_stderr(f"breaker half-open persist failed: {type(exc).__name__}: {exc}")
-            return False, "breaker_write_error", False, "OPEN"
-        return True, None, True, "OPEN"
+        if state == "OPEN":
+            if probe_in_flight:
+                return False, "circuit_open", False, "OPEN"
+            expired = False
+            cooldown_until = _parse_iso_timestamp(entry.get("cooldown_until"))
+            if cooldown_until is not None:
+                expired = now >= cooldown_until
+            else:
+                opened_at_epoch = entry.get("opened_at_epoch")
+                if _is_valid_finite_number(opened_at_epoch):
+                    entry_cd = entry.get("cooldown_seconds", default_cooldown)
+                    if _is_valid_finite_number(entry_cd) and float(entry_cd) >= 0.0:
+                        expired = now_epoch >= (float(opened_at_epoch) + float(entry_cd))
+            if not expired:
+                return False, "circuit_open", False, "OPEN"
+            try:
+                _persist_breaker_probe_state(
+                    breaker_path,
+                    data,
+                    state="HALF_OPEN",
+                    probe_in_flight=True,
+                )
+            except OSError as exc:
+                _log_stderr(f"breaker half-open persist failed: {type(exc).__name__}: {exc}")
+                return False, "breaker_write_error", False, "OPEN"
+            return True, None, True, "OPEN"
 
-    return False, "breaker_corrupt", False, None
+        return False, "breaker_corrupt", False, None
+    finally:
+        _release_breaker_lock(lock_path)
 
 
 def _record_breaker_success(breaker_path: Path) -> None:
+    lock_path = _acquire_breaker_lock(breaker_path)
+    if lock_path is None:
+        _log_stderr("breaker success record skipped: lock timeout")
+        return
     try:
         existing, err = _load_breaker_state(breaker_path)
         if err is not None or existing is None:
@@ -578,9 +639,11 @@ def _record_breaker_success(breaker_path: Path) -> None:
         _atomic_write_json(breaker_path, updated)
     except Exception as exc:
         _log_stderr(f"breaker success record failed: {type(exc).__name__}: {exc}")
+    finally:
+        _release_breaker_lock(lock_path)
 
 
-def _trip_breaker_open(
+def _trip_breaker_open_unlocked(
     breaker_path: Path,
     *,
     reason: str,
@@ -650,7 +713,35 @@ def _trip_breaker_open(
         _log_stderr(f"breaker write failed: {type(exc).__name__}: {exc}")
 
 
+def _trip_breaker_open(
+    breaker_path: Path,
+    *,
+    reason: str,
+    consecutive_failures: int = _MAX_CONSECUTIVE_FAILURES,
+    cooldown_seconds: int = _DEFAULT_COOLDOWN_SECONDS,
+    immediate_open: bool = True,
+) -> None:
+    lock_path = _acquire_breaker_lock(breaker_path)
+    if lock_path is None:
+        _log_stderr("breaker trip skipped: lock timeout")
+        return
+    try:
+        _trip_breaker_open_unlocked(
+            breaker_path,
+            reason=reason,
+            consecutive_failures=consecutive_failures,
+            cooldown_seconds=cooldown_seconds,
+            immediate_open=immediate_open,
+        )
+    finally:
+        _release_breaker_lock(lock_path)
+
+
 def _record_breaker_failure(breaker_path: Path, *, reason: str) -> None:
+    lock_path = _acquire_breaker_lock(breaker_path)
+    if lock_path is None:
+        _log_stderr("breaker failure record skipped: lock timeout")
+        return
     try:
         existing = _read_json_dict(breaker_path) or {}
         targets = existing.get("targets")
@@ -667,7 +758,7 @@ def _record_breaker_failure(breaker_path: Path, *, reason: str) -> None:
         failures = prev_failures + 1
 
         if previous_state == "HALF_OPEN" or failures >= _MAX_CONSECUTIVE_FAILURES:
-            _trip_breaker_open(
+            _trip_breaker_open_unlocked(
                 breaker_path,
                 reason=reason,
                 consecutive_failures=failures,
@@ -721,6 +812,8 @@ def _record_breaker_failure(breaker_path: Path, *, reason: str) -> None:
         _atomic_write_json(breaker_path, updated)
     except Exception as exc:
         _log_stderr(f"breaker failure record failed: {type(exc).__name__}: {exc}")
+    finally:
+        _release_breaker_lock(lock_path)
 
 
 def _append_ledger_events(

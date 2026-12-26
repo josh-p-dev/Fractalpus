@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import tempfile
 import time
 from collections.abc import Callable, Mapping
@@ -12,6 +13,54 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
+_BREAKER_LOCK_TIMEOUT_S = 2.0
+_BREAKER_LOCK_STALE_S = 15.0
+
+
+def _acquire_breaker_lock(
+    breaker_path: Path,
+    *,
+    timeout_s: float = _BREAKER_LOCK_TIMEOUT_S,
+    stale_s: float = _BREAKER_LOCK_STALE_S,
+) -> Path | None:
+    lock_path = Path(f"{breaker_path}.lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    deadline = time.monotonic() + timeout_s
+    token = f"{os.getpid()}:{time.time():.6f}\n".encode("utf-8")
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except (FileExistsError, PermissionError):
+            try:
+                st = lock_path.stat()
+                if (time.time() - st.st_mtime) > stale_s:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(random.uniform(0.002, 0.010))
+        except OSError:
+            return None
+        else:
+            try:
+                os.write(fd, token)
+            finally:
+                os.close(fd)
+            return lock_path
+
+
+def _release_breaker_lock(lock_path: Path | None) -> None:
+    if lock_path is None:
+        return
+    try:
+        lock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 class CircuitState(str, Enum):
@@ -231,54 +280,7 @@ class NativeCircuitBreaker:
                 except OSError:
                     pass
 
-    def allow_native(self, target: str) -> bool:
-        targets, corrupt = self._load_targets()
-        if corrupt:
-            return False
-
-        state = targets.get(target)
-        if state is None or state.state == CircuitState.CLOSED:
-            return True
-
-        now = self._now()
-        if state.state == CircuitState.OPEN:
-            if (
-                state.opened_at_epoch is not None
-                and (now - state.opened_at_epoch) >= self.cooldown_seconds
-                and not state.probe_in_flight
-            ):
-                state.state = CircuitState.HALF_OPEN
-                state.probe_in_flight = True
-                targets[target] = state
-                self._persist(targets)
-                return True
-            return False
-
-        if state.state == CircuitState.HALF_OPEN:
-            if not state.probe_in_flight:
-                state.probe_in_flight = True
-                targets[target] = state
-                self._persist(targets)
-                return True
-            return False
-
-        return False
-
-    def record_success(self, target: str) -> TargetBreakerState:
-        targets, _ = self._load_targets()
-        now = self._now()
-        state = targets.get(target, TargetBreakerState(target=target))
-        state.state = CircuitState.CLOSED
-        state.failure_count = 0
-        state.opened_at_epoch = None
-        state.immediate_open = False
-        state.probe_in_flight = False
-        state.last_success_epoch = now
-        targets[target] = state
-        self._persist(targets)
-        return state
-
-    def record_failure(
+    def _record_failure_unlocked(
         self,
         target: str,
         reason: str = "",
@@ -307,19 +309,117 @@ class NativeCircuitBreaker:
         self._persist(targets)
         return state
 
+    def allow_native(self, target: str) -> bool:
+        lock_path = _acquire_breaker_lock(self.state_path)
+        if lock_path is None:
+            return False
+        try:
+            targets, corrupt = self._load_targets()
+            if corrupt:
+                return False
+
+            state = targets.get(target)
+            if state is None or state.state == CircuitState.CLOSED:
+                return True
+
+            now = self._now()
+            if state.state == CircuitState.OPEN:
+                if (
+                    state.opened_at_epoch is not None
+                    and (now - state.opened_at_epoch) >= self.cooldown_seconds
+                    and not state.probe_in_flight
+                ):
+                    state.state = CircuitState.HALF_OPEN
+                    state.probe_in_flight = True
+                    targets[target] = state
+                    self._persist(targets)
+                    return True
+                return False
+
+            if state.state == CircuitState.HALF_OPEN:
+                if not state.probe_in_flight:
+                    state.probe_in_flight = True
+                    targets[target] = state
+                    self._persist(targets)
+                    return True
+                return False
+
+            return False
+        finally:
+            _release_breaker_lock(lock_path)
+
+    def record_success(self, target: str) -> TargetBreakerState:
+        lock_path = _acquire_breaker_lock(self.state_path)
+        if lock_path is None:
+            return self.get_state(target)
+        try:
+            targets, _ = self._load_targets()
+            now = self._now()
+            state = targets.get(target, TargetBreakerState(target=target))
+            state.state = CircuitState.CLOSED
+            state.failure_count = 0
+            state.opened_at_epoch = None
+            state.immediate_open = False
+            state.probe_in_flight = False
+            state.last_success_epoch = now
+            targets[target] = state
+            self._persist(targets)
+            return state
+        finally:
+            _release_breaker_lock(lock_path)
+
+    def record_failure(
+        self,
+        target: str,
+        reason: str = "",
+        *,
+        immediate_open: bool = False,
+    ) -> TargetBreakerState:
+        lock_path = _acquire_breaker_lock(self.state_path)
+        if lock_path is None:
+            return TargetBreakerState(
+                target=target,
+                state=CircuitState.OPEN,
+                last_failure_reason="breaker_lock_timeout",
+                immediate_open=True,
+            )
+        try:
+            return self._record_failure_unlocked(
+                target, reason, immediate_open=immediate_open
+            )
+        finally:
+            _release_breaker_lock(lock_path)
+
     def trip_open(self, target: str, reason: str) -> TargetBreakerState:
-        return self.record_failure(target, reason, immediate_open=True)
+        lock_path = _acquire_breaker_lock(self.state_path)
+        if lock_path is None:
+            return TargetBreakerState(
+                target=target,
+                state=CircuitState.OPEN,
+                last_failure_reason="breaker_lock_timeout",
+                immediate_open=True,
+            )
+        try:
+            return self._record_failure_unlocked(target, reason, immediate_open=True)
+        finally:
+            _release_breaker_lock(lock_path)
 
     def reset(self, target: str | None = None) -> None:
-        if target is None:
-            self._persist({})
+        lock_path = _acquire_breaker_lock(self.state_path)
+        if lock_path is None:
             return
+        try:
+            if target is None:
+                self._persist({})
+                return
 
-        targets, corrupt = self._load_targets()
-        if corrupt:
-            targets = {}
-        targets[target] = TargetBreakerState(target=target)
-        self._persist(targets)
+            targets, corrupt = self._load_targets()
+            if corrupt:
+                targets = {}
+            targets[target] = TargetBreakerState(target=target)
+            self._persist(targets)
+        finally:
+            _release_breaker_lock(lock_path)
 
     def get_state(self, target: str) -> TargetBreakerState:
         targets, corrupt = self._load_targets()

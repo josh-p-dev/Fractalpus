@@ -588,10 +588,36 @@ jobs:
               raise SystemExit(
                   f"self-test --json expected 14 unique passing crates, got {len(seen_crates)}: {self_test_json}"
               )
+          EXPECTED_CRATES = frozenset(
+              {
+                  "kernel",
+                  "hooks",
+                  "bus_comms",
+                  "autopilot",
+                  "smartscripts",
+                  "architect",
+                  "memory",
+                  "mcp",
+                  "oracle_rsi",
+                  "board_ship",
+                  "octopus_brain",
+                  "quality_gates",
+                  "wire_mesh",
+                  "cli",
+              }
+          )
+          if seen_crates != EXPECTED_CRATES:
+              missing = sorted(EXPECTED_CRATES - seen_crates)
+              unexpected = sorted(seen_crates - EXPECTED_CRATES)
+              raise SystemExit(
+                  f"self-test --json crate identity mismatch: missing={missing}, unexpected={unexpected}, got={sorted(seen_crates)}"
+              )
           print(f"self-test --json OK: {self_test_json}")
 
           benign_input = json.dumps({"tool_name": "run_command", "tool_input": {"command": "git status"}})
           benign_json = run_checked([str(out_path), "hooks", "safety"], stdin_data=benign_input)
+          if benign_json.get("ok") is False or bool(benign_json.get("error")):
+              raise SystemExit(f"hooks safety returned error for benign command: {benign_json}")
           benign_tokens = extract_decision_tokens(benign_json)
           if any(t in ("deny", "block") for t in benign_tokens):
               raise SystemExit(f"hooks safety unexpectedly denied benign command: {benign_json}")

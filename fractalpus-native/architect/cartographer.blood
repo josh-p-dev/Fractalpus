@@ -6,7 +6,7 @@
 /// and guarantees strict UTF-8-safe, valid-JSON `<= 4096`-byte budgets.
 namespace architect
 
-pub const C5_TABLET_SCHEMA_VERSION: str = "c5.arrival_tablet.v1"
+pub const C5_TABLET_SCHEMA_VERSION: str = "c5.arrival_tablet.v2"
 pub const DEFAULT_MAX_TABLET_BYTES: u64 = 4096u64
 pub const HARD_MAX_TABLET_BYTES: u64 = 4096u64
 pub const MIN_JSON_TABLET_BYTES: u64 = 96u64
@@ -182,11 +182,10 @@ pub fn validate_budget(max_bytes: u64, emit_json: bool) -> bool {
 
 priv fn cart_is_sensitive_name(name: str) -> bool {
     let low = ascii_lower(name)
-    if low == ".env"
-        || (low.starts_with(".env.")
-            && low != ".env.example"
-            && low != ".env.sample"
-            && low != ".env.template") {
+    if low.starts_with(".env")
+        && low != ".env.example"
+        && low != ".env.sample"
+        && low != ".env.template" {
         return true
     }
     if low == ".ssh"
@@ -217,6 +216,10 @@ priv fn cart_is_sensitive_name(name: str) -> bool {
         return true
     }
     false
+}
+
+priv fn cart_is_sensitive_dir_name(name: str) -> bool {
+    ascii_lower(name).starts_with(".env") || cart_is_sensitive_name(name)
 }
 
 priv fn cart_is_sensitive_path(path: str) -> bool {
@@ -302,16 +305,60 @@ priv fn cart_safe_meta(s: str) -> str {
     clean
 }
 
-priv fn cart_sanitize_cmd(cmd: CommandSpec) -> CommandSpec {
+priv fn cart_is_safe_cmd_cwd(raw_subdir: str) -> bool {
+    if raw_subdir.is_empty() || raw_subdir == "." {
+        return true
+    }
+    let cleaned = cart_sanitize_control(raw_subdir)
+    if cleaned != raw_subdir {
+        return false
+    }
+    if cleaned.is_empty()
+        || cleaned == ".."
+        || cleaned.starts_with("/")
+        || cleaned.starts_with("\\") {
+        return false
+    }
+    if !validate_safe_path(cleaned) {
+        return false
+    }
+    if cart_is_sensitive_path(cleaned) {
+        return false
+    }
+    true
+}
+
+priv fn cart_sanitize_cmd(cmd: CommandSpec) -> Option<CommandSpec> {
     let safe_argv: Vec<str> = []
     for i in 0u64..cmd.argv.len() {
         safe_argv.push(cart_safe_meta(cmd.argv[i]))
     }
-    CommandSpec {
-        cwd: cart_safe_meta(cmd.cwd),
+    let clean_cwd = cart_sanitize_control(cmd.cwd)
+    let safe_cwd = if cmd.cwd == "." {
+        "."
+    } else if cart_is_sensitive_path(clean_cwd) {
+        "[redacted]"
+    } else if !cart_is_safe_cmd_cwd(cmd.cwd) {
+        return .None
+    } else {
+        clean_cwd
+    }
+    .Some(CommandSpec {
+        cwd: safe_cwd,
         argv: safe_argv,
         confidence: cart_safe_meta(cmd.confidence),
+    })
+}
+
+priv fn cart_sanitize_cmd_vec(cmds: Vec<CommandSpec>) -> Vec<CommandSpec> {
+    let out: Vec<CommandSpec> = []
+    for i in 0u64..cmds.len() {
+        match cart_sanitize_cmd(cmds[i]) {
+            .Some(c) => out.push(c),
+            .None => (),
+        }
     }
+    out
 }
 
 priv fn cart_sanitize_tablet(mut t: C5ArrivalTablet) {
@@ -322,14 +369,10 @@ priv fn cart_sanitize_tablet(mut t: C5ArrivalTablet) {
     for s in mut t.stacks {
         s = cart_safe_meta(s)
     }
-    for c in mut t.build_commands {
-        c = cart_sanitize_cmd(c)
-    }
-    for c in mut t.test_commands {
-        c = cart_sanitize_cmd(c)
-    }
+    t.build_commands = cart_sanitize_cmd_vec(t.build_commands)
+    t.test_commands = cart_sanitize_cmd_vec(t.test_commands)
     t.recommended_verify_cmd = match t.recommended_verify_cmd {
-        .Some(cmd) => .Some(cart_sanitize_cmd(cmd)),
+        .Some(cmd) => cart_sanitize_cmd(cmd),
         .None => .None,
     }
     for ep in mut t.entrypoints {
@@ -415,6 +458,31 @@ priv fn cart_is_binary_bytes(data: [u8]) -> bool {
     false
 }
 
+priv fn cart_list_bounded(
+    path: str,
+    mut incomplete: bool,
+) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    // Note: std.sys.Fs in Blood v0.0.23 exposes only whole-directory `list`.
+    // Sort deterministically BEFORE applying CART_MAX_DIR_ENTRIES so oversized
+    // directory truncation is 100% deterministic across filesystem providers.
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            incomplete = true
+            return .None
+        },
+    }
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        a.name.cmp(b.name)
+    })
+    if entries.len() > CART_MAX_DIR_ENTRIES {
+        incomplete = true
+        entries.truncate(CART_MAX_DIR_ENTRIES)
+    }
+    .Some(entries)
+}
+
 priv fn cart_read_text_bounded(
     path: str,
     mut total_input_bytes: u64,
@@ -426,21 +494,19 @@ priv fn cart_read_text_bounded(
     }
     let remaining = CART_MAX_TOTAL_INPUT_BYTES - total_input_bytes
     let per_cap = CART_MAX_MANIFEST_BYTES + 1u64
-    let read_cap = if per_cap < remaining { per_cap } else { remaining }
+    let rem_probe = remaining + 1u64
+    let read_cap = if per_cap < rem_probe { per_cap } else { rem_probe }
     let raw = try {
-        std.sys.Fs.read_regular_bounded(path, read_cap)?
+        std.sys.Fs.read_regular_bounded_nofollow(path, read_cap)?
     } catch {
         std.sys.IoError { .. } => {
             incomplete = true
             return .None
         },
     }
-    total_input_bytes = total_input_bytes + raw.len()
-    if raw.len() > CART_MAX_MANIFEST_BYTES {
-        incomplete = true
-        return .None
-    }
-    if remaining < per_cap && raw.len() == remaining {
+    let charged = if raw.len() > remaining { remaining } else { raw.len() }
+    total_input_bytes = total_input_bytes + charged
+    if raw.len() > CART_MAX_MANIFEST_BYTES || raw.len() > remaining {
         incomplete = true
         return .None
     }
@@ -541,6 +607,11 @@ priv fn cart_index_add_bounded(
         .Some(v) => v,
         .None => [],
     }
+    for i in 0u64..existing.len() {
+        if existing[i] == rel {
+            return
+        }
+    }
     if existing.len() >= CART_MAX_MODULE_CANDIDATES {
         incomplete = true
         return
@@ -604,17 +675,18 @@ priv fn cart_bounded_scan(
     for i in 0u64..root_entries.len() {
         let entry: view std.sys.DirEntry = root_entries[i]
         let name = entry.name.clone()
-        if cart_is_sensitive_name(name) { continue }
         let abs_child = std.path.join(root, name)
         if entry.kind is .Dir {
-            if is_skip_dir(name) || cart_is_excluded_test_dir(name) { continue }
+            if cart_is_sensitive_dir_name(name) || is_skip_dir(name) || cart_is_excluded_test_dir(name) {
+                continue
+            }
             if dirs_visited + stack.len() >= CART_MAX_DIRS_VISITED {
                 incomplete = true
             } else {
                 stack.push(WalkItem { abs_dir: abs_child, rel_prefix: name })
             }
         } else if entry.kind is .File {
-            if is_test_file(name) { continue }
+            if cart_is_sensitive_name(name) || is_test_file(name) { continue }
             let lang = cart_lang_for_ext(file_ext_lower(name))
             if lang.is_empty() { continue }
             if source_files.len() >= CART_MAX_FILES_DISCOVERED {
@@ -638,38 +710,28 @@ priv fn cart_bounded_scan(
         stack.truncate(last_idx)
         dirs_visited = dirs_visited + 1u64
 
-        let entries: Vec<std.sys.DirEntry> = try {
-            std.sys.Fs.list(item.abs_dir)?
-        } catch {
-            std.sys.IoError { .. } => {
-                incomplete = true
-                continue
-            },
+        let entries = match cart_list_bounded(item.abs_dir, mut incomplete) {
+            .Some(e) => e,
+            .None => continue,
         }
-        if entries.len() > CART_MAX_DIR_ENTRIES {
-            incomplete = true
-            entries.truncate(CART_MAX_DIR_ENTRIES)
-        }
-        entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
-            a.name.cmp(b.name)
-        })
 
         for i in 0u64..entries.len() {
             let entry: view std.sys.DirEntry = entries[i]
             let name = entry.name.clone()
-            if cart_is_sensitive_name(name) { continue }
             let abs_child = std.path.join(item.abs_dir, name)
             let rel_posix = "${item.rel_prefix}/$name"
 
             if entry.kind is .Dir {
-                if is_skip_dir(name) || cart_is_excluded_test_dir(name) { continue }
+                if cart_is_sensitive_dir_name(name) || is_skip_dir(name) || cart_is_excluded_test_dir(name) {
+                    continue
+                }
                 if dirs_visited + stack.len() >= CART_MAX_DIRS_VISITED {
                     incomplete = true
                 } else {
                     stack.push(WalkItem { abs_dir: abs_child, rel_prefix: rel_posix })
                 }
             } else if entry.kind is .File {
-                if is_test_file(name) { continue }
+                if cart_is_sensitive_name(name) || is_test_file(name) { continue }
                 let lang = cart_lang_for_ext(file_ext_lower(name))
                 if lang.is_empty() { continue }
                 if source_files.len() >= CART_MAX_FILES_DISCOVERED {
@@ -705,22 +767,24 @@ priv fn cart_bounded_scan(
         }
         let remaining = CART_MAX_TOTAL_INPUT_BYTES - total_input_bytes
         let per_cap = CART_MAX_FILE_BYTES + 1u64
-        let read_cap = if per_cap < remaining { per_cap } else { remaining }
+        let rem_probe = remaining + 1u64
+        let read_cap = if per_cap < rem_probe { per_cap } else { rem_probe }
         let sf: view SourceFile = source_files[i]
         let raw_bytes = try {
-            std.sys.Fs.read_regular_bounded(sf.abs_path, read_cap)?
+            std.sys.Fs.read_regular_bounded_nofollow(sf.abs_path, read_cap)?
         } catch {
             std.sys.IoError { .. } => {
                 incomplete = true
                 continue
             },
         }
-        total_input_bytes = total_input_bytes + raw_bytes.len()
+        let charged = if raw_bytes.len() > remaining { remaining } else { raw_bytes.len() }
+        total_input_bytes = total_input_bytes + charged
         if raw_bytes.len() > CART_MAX_FILE_BYTES {
             incomplete = true
             continue
         }
-        if remaining < per_cap && raw_bytes.len() == remaining {
+        if raw_bytes.len() > remaining {
             incomplete = true
             break
         }
@@ -1025,16 +1089,23 @@ priv fn cart_detect_node_pm(entries: Vec<std.sys.DirEntry>) -> str {
     }
 }
 
-priv fn cart_make_cmd(subdir: str, argv: Vec<str>, confidence: str) -> CommandSpec {
-    let cwd = if subdir.is_empty() { "." } else { cart_sanitize_control(subdir) }
-    CommandSpec { cwd, argv: argv.clone(), confidence: confidence.clone() }
+priv fn cart_make_cmd(subdir: str, argv: Vec<str>, confidence: str) -> Option<CommandSpec> {
+    if !cart_is_safe_cmd_cwd(subdir) {
+        return .None
+    }
+    let cwd = if subdir.is_empty() { "." } else { subdir.clone() }
+    .Some(CommandSpec { cwd, argv: argv.clone(), confidence: confidence.clone() })
 }
 
 priv fn cart_push_unique_cmd(
     mut cmds: Vec<CommandSpec>,
     mut seen: std.SecureMap<str, bool>,
-    cmd: CommandSpec,
+    cmd_opt: Option<CommandSpec>,
 ) {
+    let cmd = match cmd_opt {
+        .Some(c) => c,
+        .None => return,
+    }
     let key_b = std.bytes.Bytes.new()
     key_b.push_str(cmd.cwd)
     key_b.push_byte(31u8)
@@ -1048,6 +1119,34 @@ priv fn cart_push_unique_cmd(
     }
     seen.insert(key, true)
     cmds.push(cmd.clone())
+}
+
+priv fn cart_confidence_rank(conf: str) -> u64 {
+    if conf == "high" {
+        3u64
+    } else if conf == "medium" {
+        2u64
+    } else if conf == "low" {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+priv fn cart_pick_best_cmd(cmds: Vec<CommandSpec>) -> Option<CommandSpec> {
+    if cmds.is_empty() {
+        return .None
+    }
+    let best_idx: u64 = 0u64
+    let best_rank = cart_confidence_rank(cmds[0u64].confidence)
+    for i in 1u64..cmds.len() {
+        let r = cart_confidence_rank(cmds[i].confidence)
+        if r > best_rank {
+            best_rank = r
+            best_idx = i
+        }
+    }
+    .Some(cmds[best_idx].clone())
 }
 
 priv fn cart_json_has_nonempty_str(obj: view std.json.Value, field: str) -> bool {
@@ -1146,14 +1245,35 @@ priv fn cart_inspect_pyproject(
         .Some(t) => t,
         .None => return,
     }
-    if text.contains("[tool.pytest") {
+    let lines = split_lines_vec(text)
+    let has_pytest_section = false
+    let has_pytest_mention = false
+    let has_ruff_section = false
+    let has_ruff_mention = false
+    for i in 0u64..lines.len() {
+        let trimmed = strip_ws(lines[i])
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        if trimmed.starts_with("[tool.pytest") {
+            has_pytest_section = true
+        } else if trimmed.contains("pytest") {
+            has_pytest_mention = true
+        }
+        if trimmed.starts_with("[tool.ruff") {
+            has_ruff_section = true
+        } else if trimmed.contains("ruff") {
+            has_ruff_mention = true
+        }
+    }
+    if has_pytest_section {
         cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["pytest"], "high"))
-    } else if text.contains("pytest") {
+    } else if has_pytest_mention {
         cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["pytest"], "low"))
     }
-    if text.contains("[tool.ruff") {
+    if has_ruff_section {
         cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["ruff", "check", "."], "high"))
-    } else if text.contains("ruff") {
+    } else if has_ruff_mention {
         cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["ruff", "check", "."], "low"))
     }
 }
@@ -1205,6 +1325,7 @@ priv fn cart_handle_manifest_file(
         cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["blood", "test"], "high"))
     } else if base_name == "CMakeLists.txt" {
         push_unique_str(mut stacks, mut seen_stacks, "c_cpp")
+        cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["cmake", "-S", ".", "-B", "build"], "high"))
         cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["cmake", "--build", "build"], "high"))
         cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["ctest", "--test-dir", "build"], "high"))
     } else if base_name == "Makefile" {
@@ -1243,9 +1364,9 @@ priv fn cart_discover_manifests(
     for i in 0u64..root_entries.len() {
         let entry: view std.sys.DirEntry = root_entries[i]
         let name = entry.name.clone()
-        if cart_is_sensitive_name(name) { continue }
         let abs_child = std.path.join(root, name)
         if entry.kind is .File {
+            if cart_is_sensitive_name(name) { continue }
             cart_handle_manifest_file(
                 root_entries,
                 "",
@@ -1267,20 +1388,10 @@ priv fn cart_discover_manifests(
                 root_has_test_file = true
             }
         } else if entry.kind is .Dir {
+            if cart_is_sensitive_dir_name(name) { continue }
             if name == ".github" {
                 // Verify `workflows` is a real .Dir (no-follow symlink) before listing.
-                let gh_entries: Vec<std.sys.DirEntry> = try {
-                    std.sys.Fs.list(abs_child)?
-                } catch {
-                    std.sys.IoError { .. } => {
-                        incomplete = true
-                        []
-                    },
-                }
-                if gh_entries.len() > CART_MAX_DIR_ENTRIES {
-                    incomplete = true
-                    gh_entries.truncate(CART_MAX_DIR_ENTRIES)
-                }
+                let gh_entries = cart_list_bounded(abs_child, mut incomplete) ?? []
                 let has_wf_dir = for gi in 0u64..gh_entries.len() {
                     if gh_entries[gi].name == "workflows" && gh_entries[gi].kind is .Dir {
                         break true
@@ -1290,50 +1401,25 @@ priv fn cart_discover_manifests(
                 }
                 if has_wf_dir {
                     let wf_dir = std.path.join(abs_child, "workflows")
-                    let wf_entries: Vec<std.sys.DirEntry> = try {
-                        std.sys.Fs.list(wf_dir)?
-                    } catch {
-                        std.sys.IoError { .. } => {
-                            incomplete = true
-                            []
-                        },
-                    }
-                    if wf_entries.len() > CART_MAX_DIR_ENTRIES {
-                        incomplete = true
-                        wf_entries.truncate(CART_MAX_DIR_ENTRIES)
-                    }
-                    wf_entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
-                        a.name.cmp(b.name)
-                    })
+                    let wf_entries = cart_list_bounded(wf_dir, mut incomplete) ?? []
                     let wf_added: u64 = 0u64
                     for wi in 0u64..wf_entries.len() {
-                        if wf_added >= 4u64 { break }
                         let wfe: view std.sys.DirEntry = wf_entries[wi]
                         if !(wfe.kind is .File) { continue }
                         let wn = wfe.name.clone()
                         if cart_is_sensitive_name(wn) { continue }
                         if wn.ends_with(".yml") || wn.ends_with(".yaml") {
+                            if wf_added >= 4u64 {
+                                incomplete = true
+                                break
+                            }
                             push_unique_str(mut landmarks, mut seen_landmarks, cart_sanitize_control(".github/workflows/$wn"))
                             wf_added = wf_added + 1u64
                         }
                     }
                 }
             } else if name == ".ops" {
-                let ops_entries: Vec<std.sys.DirEntry> = try {
-                    std.sys.Fs.list(abs_child)?
-                } catch {
-                    std.sys.IoError { .. } => {
-                        incomplete = true
-                        []
-                    },
-                }
-                if ops_entries.len() > CART_MAX_DIR_ENTRIES {
-                    incomplete = true
-                    ops_entries.truncate(CART_MAX_DIR_ENTRIES)
-                }
-                ops_entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
-                    a.name.cmp(b.name)
-                })
+                let ops_entries = cart_list_bounded(abs_child, mut incomplete) ?? []
                 for oi in 0u64..ops_entries.len() {
                     let oe: view std.sys.DirEntry = ops_entries[oi]
                     if !(oe.kind is .File) { continue }
@@ -1358,29 +1444,18 @@ priv fn cart_discover_manifests(
     for ci in 0u64..child_dirs.len() {
         let dir_name = child_dirs[ci].clone()
         let sub_abs = std.path.join(root, dir_name)
-        let sub_entries: Vec<std.sys.DirEntry> = try {
-            std.sys.Fs.list(sub_abs)?
-        } catch {
-            std.sys.IoError { .. } => {
-                incomplete = true
-                continue
-            },
+        let sub_entries = match cart_list_bounded(sub_abs, mut incomplete) {
+            .Some(e) => e,
+            .None => continue,
         }
-        if sub_entries.len() > CART_MAX_DIR_ENTRIES {
-            incomplete = true
-            sub_entries.truncate(CART_MAX_DIR_ENTRIES)
-        }
-        sub_entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
-            a.name.cmp(b.name)
-        })
         let sub_has_inline_tests = false
         for si in 0u64..sub_entries.len() {
             let se: view std.sys.DirEntry = sub_entries[si]
             let sname = se.name.clone()
-            if cart_is_sensitive_name(sname) { continue }
             let srel = "$dir_name/$sname"
             let sabs = std.path.join(sub_abs, sname)
             if se.kind is .File {
+                if cart_is_sensitive_name(sname) { continue }
                 cart_handle_manifest_file(
                     sub_entries,
                     dir_name,
@@ -1401,7 +1476,7 @@ priv fn cart_discover_manifests(
                 if is_test_file(sname) {
                     sub_has_inline_tests = true
                 }
-            } else if se.kind is .Dir && cart_is_excluded_test_dir(sname) {
+            } else if se.kind is .Dir && !cart_is_sensitive_dir_name(sname) && cart_is_excluded_test_dir(sname) {
                 push_unique_str(mut test_roots, mut seen_test_roots, cart_sanitize_control(srel))
             }
         }
@@ -1680,21 +1755,11 @@ pub fn cartograph_directory(
     }
 
     // Fail fast on missing/inaccessible root BEFORE any discovery or rendering!
-    let root_entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(root)?
-    } catch {
-        std.sys.IoError { .. } => {
-            fail .IoFailure { message: "failed to list root directory" }
-        },
-    }
     let root_incomplete = false
-    if root_entries.len() > CART_MAX_DIR_ENTRIES {
-        root_incomplete = true
-        root_entries.truncate(CART_MAX_DIR_ENTRIES)
+    let root_entries = match cart_list_bounded(root, mut root_incomplete) {
+        .Some(e) => e,
+        .None => fail .IoFailure { message: "failed to list root directory" },
     }
-    root_entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
-        a.name.cmp(b.name)
-    })
 
     let total_input_bytes: u64 = 0u64
     let scan_res = try {
@@ -1727,16 +1792,16 @@ pub fn cartograph_directory(
         push_unique_str(mut stacks, mut seen_stacks, scan_res.languages[i].language)
     }
 
-    let recommended: Option<CommandSpec> = if !disc.test_commands.is_empty() {
-        .Some(disc.test_commands[0u64].clone())
-    } else if !disc.build_commands.is_empty() {
-        .Some(disc.build_commands[0u64].clone())
-    } else {
-        .Some(CommandSpec {
-            cwd: ".",
-            argv: ["fractalpus-architect", "scan", "."],
-            confidence: "fallback",
-        })
+    let recommended: Option<CommandSpec> = match cart_pick_best_cmd(disc.test_commands) {
+        .Some(c) => .Some(c),
+        .None => match cart_pick_best_cmd(disc.build_commands) {
+            .Some(c) => .Some(c),
+            .None => .Some(CommandSpec {
+                cwd: ".",
+                argv: ["fractalpus-architect", "scan", "."],
+                confidence: "fallback",
+            }),
+        },
     }
 
     let ep_res = cart_build_entrypoints(scan_res.records)
@@ -1995,9 +2060,9 @@ pub fn render_tablet_json(tablet: C5ArrivalTablet, max_bytes: u64) -> str fails 
 
     // Schema-preserving compact fallback preserving incomplete_scan (81-82 bytes <= MIN_JSON_TABLET_BYTES = 96).
     if t.incomplete_scan {
-        "{\"schema_version\":\"c5.arrival_tablet.v1\",\"incomplete_scan\":true,\"truncated\":true}"
+        "{\"schema_version\":\"c5.arrival_tablet.v2\",\"incomplete_scan\":true,\"truncated\":true}"
     } else {
-        "{\"schema_version\":\"c5.arrival_tablet.v1\",\"incomplete_scan\":false,\"truncated\":true}"
+        "{\"schema_version\":\"c5.arrival_tablet.v2\",\"incomplete_scan\":false,\"truncated\":true}"
     }
 }
 

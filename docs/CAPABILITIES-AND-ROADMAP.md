@@ -1,11 +1,11 @@
-# Fractalpus Capabilities & Roadmap (v3.9.3)
+# Fractalpus Capabilities & Roadmap (v3.9.4)
 
-> **Single Source of Truth** for what is **Live Today in v3.9.3** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
+> **Single Source of Truth** for what is **Live Today in v3.9.4** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
 ---
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live Today (v3.9.3)
+## Live Today (v3.9.4)
 
 | Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |
 | :--- | :--- | :--- | :--- |
@@ -29,7 +29,7 @@
 
 ## Planned Roadmap
 
-Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v3.9.3` capabilities:
+Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v3.9.4` capabilities:
 
 - **`v4.0.0` — Autonomous Multi-Repo Federation**: Autonomous multi-repo fleet federation, opt-in federated knowledge tablets, cross-repo merge-train orchestration, and self-verifying release pipelines.
 

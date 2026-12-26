@@ -366,12 +366,20 @@ priv struct ApLooParsedRow {
     loss_when_removed: f64,
     safety_critical: bool,
     is_non_live: bool,
+    is_dogfood: bool,
+    has_measured_benefit_obj: bool,
+    has_mb_saved_ms: bool,
+    mb_saved_ms: f64,
+    has_mb_tokens_saved: bool,
+    mb_tokens_saved: i64,
+    has_mb_positive: bool,
     error_msg: str,
 }
 
 @derive(Copy)
 priv struct ApLooExecSeen {
     counted_invoked: bool,
+    invoked_val: u64,
     counted_effective: bool,
     effective_val: u64,
     has_saved_ms: bool,
@@ -690,16 +698,154 @@ priv fn ap_loo_parse_f64_strict(mut sc: ApLooScanner) -> Option<f64> needs {} {
     .Some(ap_loo_norm_f64(v))
 }
 
-priv fn ap_loo_parse_i64_strict(mut sc: ApLooScanner) -> Option<i64> needs {} {
-    let .Some(tok) = ap_loo_scan_num_token(mut sc) else {
+priv fn ap_loo_parse_exact_integral_i64_str(tok: str) -> Option<i64> needs {} {
+    let n: u64 = tok.len()
+    if n == 0u64 {
         return .None
     }
+    let has_dec_or_exp: bool = for i: u64 in 0u64..n {
+        let b: u8 = tok.byte(i)
+        if b == 46u8 || b == 101u8 || b == 69u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_dec_or_exp {
+        return try {
+            .Some(std.num.parse_i64(tok)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    let pos: u64 = 0u64
+    let neg: bool = false
+    if tok.byte(pos) == 45u8 {
+        neg = true
+        pos += 1u64
+    }
+    let digits: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let int_count: u64 = 0u64
+    while pos < n {
+        let b: u8 = tok.byte(pos)
+        if b >= 48u8 && b <= 57u8 {
+            digits.push_byte(b)
+            int_count += 1u64
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if int_count == 0u64 {
+        return .None
+    }
+    let frac_count: u64 = 0u64
+    if pos < n && tok.byte(pos) == 46u8 {
+        pos += 1u64
+        while pos < n {
+            let b: u8 = tok.byte(pos)
+            if b >= 48u8 && b <= 57u8 {
+                digits.push_byte(b)
+                frac_count += 1u64
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if frac_count == 0u64 {
+            return .None
+        }
+    }
+    let exp_val: i64 = 0i64
+    if pos < n && (tok.byte(pos) == 101u8 || tok.byte(pos) == 69u8) {
+        pos += 1u64
+        let exp_neg: bool = false
+        if pos < n && (tok.byte(pos) == 43u8 || tok.byte(pos) == 45u8) {
+            exp_neg = tok.byte(pos) == 45u8
+            pos += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while pos < n {
+            let b: u8 = tok.byte(pos)
+            if b >= 48u8 && b <= 57u8 {
+                if exp_val < 1000000i64 {
+                    exp_val = exp_val * 10i64 + (b - 48u8).to_i64()
+                }
+                exp_digits += 1u64
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if exp_digits == 0u64 {
+            return .None
+        }
+        if exp_neg {
+            exp_val = -exp_val
+        }
+    }
+    if pos != n {
+        return .None
+    }
+    let dstr: str = digits.to_str() ?? ""
+    let dlen: u64 = dstr.len()
+    let first_nz: u64 = 0u64
+    while first_nz < dlen && dstr.byte(first_nz) == 48u8 {
+        first_nz += 1u64
+    }
+    if first_nz == dlen {
+        return .Some(0i64)
+    }
+    let shift: i64 = exp_val - frac_count.to_i64()
+    let sig_len: u64 = dlen - first_nz
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    if neg {
+        out.push_byte(45u8)
+    }
+    if shift < 0i64 {
+        let trim: u64 = (-shift).to_u64()
+        if trim >= sig_len {
+            return .None
+        }
+        let cut: u64 = dlen - trim
+        for j: u64 in cut..dlen {
+            if dstr.byte(j) != 48u8 {
+                return .None
+            }
+        }
+        if cut - first_nz > 19u64 {
+            return .None
+        }
+        for j: u64 in first_nz..cut {
+            out.push_byte(dstr.byte(j))
+        }
+    } else {
+        let zeros: u64 = shift.to_u64()
+        if sig_len > 19u64 || zeros > 19u64 || sig_len + zeros > 19u64 {
+            return .None
+        }
+        for j: u64 in first_nz..dlen {
+            out.push_byte(dstr.byte(j))
+        }
+        for _z: u64 in 0u64..zeros {
+            out.push_byte(48u8)
+        }
+    }
+    let int_text: str = out.to_str() ?? ""
     try {
-        .Some(std.num.parse_i64(tok)?)
+        .Some(std.num.parse_i64(int_text)?)
     } catch {
         std.Malformed { .. } => .None,
         std.Overflow { .. } => .None,
     }
+}
+
+priv fn ap_loo_parse_i64_strict(mut sc: ApLooScanner) -> Option<i64> needs {} {
+    let .Some(tok) = ap_loo_scan_num_token(mut sc) else {
+        return .None
+    }
+    ap_loo_parse_exact_integral_i64_str(tok)
 }
 
 priv fn ap_loo_parse_u64_strict(mut sc: ApLooScanner) -> Option<u64> needs {} {
@@ -827,6 +973,7 @@ priv fn ap_loo_parse_fields(
     mut row: ApLooParsedRow,
     depth: u64,
     in_provenance: bool,
+    in_measured_benefit: bool,
 ) -> bool needs {} {
     if depth > AP_LOO_MAX_JSON_DEPTH {
         return false
@@ -853,8 +1000,14 @@ priv fn ap_loo_parse_fields(
                 if ap_loo_scan_str(mut sc).is_none() {
                     return false
                 }
-            } else if !ap_loo_parse_fields(mut sc, mut row, depth + 1u64, false) {
-                return false
+            } else {
+                let child_mb: bool = in_measured_benefit || key == "measured_benefit"
+                if key == "measured_benefit" {
+                    row.has_measured_benefit_obj = true
+                }
+                if !ap_loo_parse_fields(mut sc, mut row, depth + 1u64, false, child_mb) {
+                    return false
+                }
             }
         } else if key == "organ_id" || key == "capability_id" || key == "organ" {
             if ap_loo_scan_match_lit(mut sc, "null") {
@@ -901,11 +1054,12 @@ priv fn ap_loo_parse_fields(
                         row.state = tr.clone()
                     } else if key == "state" {
                         let is_lifecycle: bool = tr == "invoked" || tr == "executed" || tr == "effective"
-                        if row.state.is_empty() {
+                        if is_lifecycle {
+                            if !row.state.is_empty() && row.state != tr {
+                                row.error_msg = "malformed ledger line: conflicting state/status"
+                                return false
+                            }
                             row.state = tr.clone()
-                        } else if is_lifecycle && row.state != tr {
-                            row.error_msg = "malformed ledger line: conflicting state/status"
-                            return false
                         }
                     }
                     // Nested detail.status (e.g. sleep_engine stage status "ok") is stage metadata, not root lifecycle state.
@@ -1149,12 +1303,24 @@ priv fn ap_loo_parse_fields(
                 let .Some(v) = ap_loo_parse_f64_strict(mut sc) else {
                     return false
                 }
-                if row.has_saved_ms && row.saved_ms != v {
-                    row.error_msg = "malformed ledger line: conflicting saved_ms alias"
-                    return false
+                if in_measured_benefit {
+                    if row.has_mb_saved_ms && row.mb_saved_ms != v {
+                        row.error_msg = "malformed ledger line: conflicting saved_ms alias"
+                        return false
+                    }
+                    row.mb_saved_ms = v
+                    row.has_mb_saved_ms = true
+                    if v > 0.0 {
+                        row.has_mb_positive = true
+                    }
+                } else {
+                    if row.has_saved_ms && row.saved_ms != v {
+                        row.error_msg = "malformed ledger line: conflicting saved_ms alias"
+                        return false
+                    }
+                    row.saved_ms = v
+                    row.has_saved_ms = true
                 }
-                row.saved_ms = v
-                row.has_saved_ms = true
             }
         } else if key == "tokens_saved" || key == "saved_tokens" || key == "tokens_saved_est" {
             if ap_loo_scan_match_lit(mut sc, "null") {
@@ -1163,12 +1329,46 @@ priv fn ap_loo_parse_fields(
                 let .Some(v) = ap_loo_parse_i64_strict(mut sc) else {
                     return false
                 }
-                if row.has_tokens_saved && row.tokens_saved != v {
-                    row.error_msg = "malformed ledger line: conflicting tokens_saved alias"
+                if in_measured_benefit {
+                    if row.has_mb_tokens_saved && row.mb_tokens_saved != v {
+                        row.error_msg = "malformed ledger line: conflicting tokens_saved alias"
+                        return false
+                    }
+                    row.mb_tokens_saved = v
+                    row.has_mb_tokens_saved = true
+                    if v > 0i64 {
+                        row.has_mb_positive = true
+                    }
+                } else {
+                    if row.has_tokens_saved && row.tokens_saved != v {
+                        row.error_msg = "malformed ledger line: conflicting tokens_saved alias"
+                        return false
+                    }
+                    row.tokens_saved = v
+                    row.has_tokens_saved = true
+                }
+            }
+        } else if in_measured_benefit && (key == "usd_saved" || key == "cost_saved_usd" || key == "saved_usd" || key == "cost_usd_saved") {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_f64_strict(mut sc) else {
                     return false
                 }
-                row.tokens_saved = v
-                row.has_tokens_saved = true
+                if v > 0.0 {
+                    row.has_mb_positive = true
+                }
+            }
+        } else if key == "dogfood" {
+            if ap_loo_scan_match_lit(mut sc, "null") {
+                // ignore null
+            } else {
+                let .Some(v) = ap_loo_parse_bool_strict(mut sc) else {
+                    return false
+                }
+                if v {
+                    row.is_dogfood = true
+                }
             }
         } else if key == "loo_loss_delta" {
             if ap_loo_scan_match_lit(mut sc, "null") {
@@ -1291,7 +1491,7 @@ priv fn ap_loo_parse_fields(
                 if !tr.is_empty() && !ap_loo_is_live_provenance(tr) {
                     row.is_non_live = true
                 }
-            } else if !ap_loo_parse_fields(mut sc, mut row, depth + 1u64, true) {
+            } else if !ap_loo_parse_fields(mut sc, mut row, depth + 1u64, true, false) {
                 return false
             }
         } else if key == "execution_mode" {
@@ -1363,6 +1563,13 @@ priv fn ap_loo_parse_line(trimmed: str) -> ApLooParsedRow needs {} {
         loss_when_removed: 0.0,
         safety_critical: false,
         is_non_live: false,
+        is_dogfood: false,
+        has_measured_benefit_obj: false,
+        has_mb_saved_ms: false,
+        mb_saved_ms: 0.0,
+        has_mb_tokens_saved: false,
+        mb_tokens_saved: 0i64,
+        has_mb_positive: false,
         error_msg: "",
     }
     if !trimmed.starts_with("{") {
@@ -1370,7 +1577,7 @@ priv fn ap_loo_parse_line(trimmed: str) -> ApLooParsedRow needs {} {
         return row
     }
     let sc: ApLooScanner = ap_loo_scan_new(trimmed)
-    if !ap_loo_parse_fields(mut sc, mut row, 0u64, false) {
+    if !ap_loo_parse_fields(mut sc, mut row, 0u64, false, false) {
         if row.error_msg.is_empty() {
             row.error_msg = "malformed ledger line: invalid JSON, numeric value, or nesting depth"
         }
@@ -1380,6 +1587,37 @@ priv fn ap_loo_parse_line(trimmed: str) -> ApLooParsedRow needs {} {
     if sc.pos != sc.src.len() {
         row.error_msg = "malformed ledger line: trailing garbage after JSON object"
         return row
+    }
+    // Reconcile measured_benefit vs outer savings (dogfood requires measured_benefit per effective_work.py).
+    if row.has_measured_benefit_obj {
+        if row.is_dogfood {
+            row.has_saved_ms = row.has_mb_saved_ms
+            row.saved_ms = row.mb_saved_ms
+            row.has_tokens_saved = row.has_mb_tokens_saved
+            row.tokens_saved = row.mb_tokens_saved
+        } else {
+            if row.has_mb_saved_ms {
+                if row.has_saved_ms && row.saved_ms != row.mb_saved_ms {
+                    row.error_msg = "malformed ledger line: conflicting saved_ms alias"
+                    return row
+                }
+                row.has_saved_ms = true
+                row.saved_ms = row.mb_saved_ms
+            }
+            if row.has_mb_tokens_saved {
+                if row.has_tokens_saved && row.tokens_saved != row.mb_tokens_saved {
+                    row.error_msg = "malformed ledger line: conflicting tokens_saved alias"
+                    return row
+                }
+                row.has_tokens_saved = true
+                row.tokens_saved = row.mb_tokens_saved
+            }
+        }
+    } else if row.is_dogfood {
+        row.has_saved_ms = false
+        row.saved_ms = 0.0
+        row.has_tokens_saved = false
+        row.tokens_saved = 0i64
     }
     if row.organ_id.is_empty() {
         row.error_msg = "malformed ledger line: missing organ_id"
@@ -1605,10 +1843,12 @@ pub fn ap_loo_score_ledger_jsonl(
             0u64
         }
 
+        let is_unmeasured_dogfood: bool = rec.is_dogfood && !rec.has_mb_positive
+
         let genuine_eff_inc: u64 = 0u64
         let fake_eff_inc: u64 = 0u64
         if claimed_eff > 0u64 {
-            if is_fake_eff || rec.is_non_live {
+            if is_fake_eff || is_unmeasured_dogfood || rec.is_non_live {
                 fake_eff_inc = claimed_eff
                 total_fake_effective_rejected = ap_loo_sat_add_u64(total_fake_effective_rejected, fake_eff_inc)
             } else {
@@ -1648,10 +1888,11 @@ pub fn ap_loo_score_ledger_jsonl(
             let ek: str = ap_loo_wave_key(rec.organ_id, dedup_id)
             match execs_seen.index_of_str_opt(ek) {
                 .None => {
-                    let counted_inv: bool = !rec.has_invoked && invoked_inc > 0u64
+                    let counted_inv: bool = invoked_inc > 0u64
                     let counted_eff: bool = genuine_eff_inc > 0u64
                     let es: ApLooExecSeen = ApLooExecSeen {
                         counted_invoked: counted_inv,
+                        invoked_val: invoked_inc,
                         counted_effective: counted_eff,
                         effective_val: genuine_eff_inc,
                         has_saved_ms: rec.has_saved_ms,
@@ -1663,11 +1904,14 @@ pub fn ap_loo_score_ledger_jsonl(
                 },
                 .Some(eidx) => {
                     let evals: [ApLooExecSeen] = execs_seen.values_view_mut()
-                    if !rec.has_invoked && invoked_inc > 0u64 {
-                        if evals[eidx].counted_invoked {
+                    if invoked_inc > 0u64 {
+                        if !evals[eidx].counted_invoked {
+                            evals[eidx].counted_invoked = true
+                            evals[eidx].invoked_val = invoked_inc
+                        } else if evals[eidx].invoked_val == invoked_inc || !rec.has_invoked {
                             invoked_inc = 0u64
                         } else {
-                            evals[eidx].counted_invoked = true
+                            return ap_loo_error_json("conflicting invoked count for same execution_id")
                         }
                     }
                     if genuine_eff_inc > 0u64 {
@@ -1821,11 +2065,19 @@ pub fn ap_loo_score_ledger_jsonl(
                 vals[oidx].net_tokens_saved = next_tok_saved
                 if rec.has_loo_loss_delta {
                     let norm_loo: f64 = ap_loo_norm_f64(rec.loo_loss_delta)
-                    if vals[oidx].has_loo_loss_delta && vals[oidx].loo_loss_delta != norm_loo {
-                        return ap_loo_error_json("conflicting loo_loss_delta across measurements for organ")
+                    if vals[oidx].has_loo_loss_delta {
+                        let diff: f64 = vals[oidx].loo_loss_delta - norm_loo
+                        let abs_diff: f64 = if diff < 0.0 { -diff } else { diff }
+                        if !std.f64.is_finite(diff) || abs_diff > 1e-6 {
+                            return ap_loo_error_json("conflicting loo_loss_delta across measurements for organ")
+                        }
+                        if norm_loo > vals[oidx].loo_loss_delta {
+                            vals[oidx].loo_loss_delta = norm_loo
+                        }
+                    } else {
+                        vals[oidx].loo_loss_delta = norm_loo
+                        vals[oidx].has_loo_loss_delta = true
                     }
-                    vals[oidx].loo_loss_delta = norm_loo
-                    vals[oidx].has_loo_loss_delta = true
                 }
                 if rec.has_loss_when_present {
                     let norm_lwp: f64 = ap_loo_norm_f64(rec.loss_when_present)
@@ -1861,6 +2113,29 @@ pub fn ap_loo_score_ledger_jsonl(
     let total_tokens_reclaimed: u64 = 0u64
 
     let vals_ro: [ApLooOrgan] = organs.values_view()
+    // Propagate safety-critical protection across canonical file paths so no file
+    // can appear simultaneously in `protected` and `deletions` under two organ_ids.
+    let protected_paths: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    for k: u64 in 0u64..organ_keys.len() {
+        let oid_p: str = organ_keys[k].clone()
+        match organs.index_of_str_opt(oid_p) {
+            .None => {},
+            .Some(idx_p) => {
+                let st_p: view ApLooOrgan = vals_ro[idx_p]
+                if st_p.safety_critical || ap_loo_is_safety_critical_path(st_p.path) {
+                    if !st_p.path.is_empty() {
+                        match ap_loo_canonicalize_path(st_p.path) {
+                            .Some(cp) => {
+                                protected_paths.insert(move cp, 1u64)
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            },
+        }
+    }
+
     for k: u64 in 0u64..organ_keys.len() {
         let oid: str = organ_keys[k].clone()
         match organs.index_of_str_opt(oid) {
@@ -1917,7 +2192,15 @@ pub fn ap_loo_score_ledger_jsonl(
                 }
                 baseline_tokens = next_base_tok
 
-                let is_prot: bool = st.safety_critical || ap_loo_is_safety_critical_path(st.path)
+                let path_prot_shared: bool = if !st.path.is_empty() {
+                    match ap_loo_canonicalize_path(st.path) {
+                        .Some(cp) => protected_paths.index_of_str_opt(cp).is_some(),
+                        .None => true,
+                    }
+                } else {
+                    false
+                }
+                let is_prot: bool = st.safety_critical || ap_loo_is_safety_critical_path(st.path) || path_prot_shared
                 let action: str = ""
                 let delete_allowed: bool = false
                 let reason: str = ""

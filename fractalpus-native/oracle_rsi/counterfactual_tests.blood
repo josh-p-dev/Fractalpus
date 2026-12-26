@@ -1321,6 +1321,36 @@ test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, 
         let r_cn_ok = evaluate_counterfactual_json(cross_num_ok)
         assert cf_contains(r_cn_ok, "\"ok\":true")
         assert cf_contains(r_cn_ok, "\"effective_accepted\":1")
+
+        // Pass-5 P1 #2: Mesh production shape provenance.{kind,detail} rejects zero-finding inflation and counts kind="organ".
+        let mesh_fake = "{\"evidence_tier\":\"Paired\",\"candidate_digest\":\"c1\",\"baseline_digest\":\"b1\",\"hypothesis_id\":\"h1\",\"diff_text\":\"-let x = 1\\n+let x = 2\",\"provenance_source\":\"live_execution\",\"ledger_events\":[{\"state\":\"effective\",\"provenance\":{\"kind\":\"organ\",\"detail\":{\"files_checked\":5,\"findings\":0}}}]}"
+        let r_mf = evaluate_counterfactual_json(mesh_fake)
+        assert cf_contains(r_mf, "\"ok\":false")
+        assert cf_contains(r_mf, "\"reject_reason\":\"fake_effective_inflation\"")
+        assert cf_contains(r_mf, "\"effective_accepted\":0")
+        assert cf_contains(r_mf, "\"fake_effective_rejected\":1")
+
+        let mesh_rep_opt = audit_capability_ledger_jsonl("{\"state\":\"effective\",\"provenance\":{\"kind\":\"organ\",\"detail\":{\"files_checked\":5,\"findings\":0}}}\n")
+        assert mesh_rep_opt.is_some()
+        if mesh_rep_opt is .Some(mrep) {
+            assert mrep.effective_accepted == 0u64
+            assert mrep.fake_effective_rejected == 1u64
+            assert mrep.kind_counts.get_view_str("organ") is .Some(_)
+        }
+
+        // Pass-5 P1 #4: Exact integral float tokens_saved:10.0 accepted; fractional 10.5 rejected; unmeasured dogfood ignored.
+        let int_float_sav = evaluate_savings_json("[{\"detail\":{\"dogfood\":true,\"measured_benefit\":{\"tokens_saved\":10.0}}}]")
+        assert int_float_sav.net_positive
+        assert int_float_sav.net_tokens_saved == 10i64
+
+        let frac_sav = evaluate_savings_json("[{\"tokens_saved\":10.5}]")
+        assert !frac_sav.net_positive
+        assert frac_sav.non_finite_rejected == 1u64
+
+        let unmeas_df_sav = evaluate_savings_json("[{\"detail\":{\"dogfood\":true,\"saved_ms\":250}},{\"saved_ms\":-50}]")
+        assert !unmeas_df_sav.net_positive
+        assert cf_approx_eq(unmeas_df_sav.net_saved_ms, -50.0, 1e-9)
+        assert unmeas_df_sav.reject_reason == "negative_net_savings_ms"
     }
 
     // Pass-4 P1 #6: Operator-adjacent inline block comment (return x/*note*/+1;) normalizes to return x+1; (null/comment diff).
@@ -1337,4 +1367,17 @@ test "Shift-Left Pass-2 P1 #4-#6 and P2 #7: USD aliases, nested fake-effective, 
     // Pass-4 P2 #8: Block-comment state resets per hunk so an unclosed opener in hunk 1 never masks an executable change in hunk 2.
     let c_disjoint_hunks = "--- a/fast.c\n+++ b/fast.c\n@@ -1,3 +1,3 @@\n ${bo}\n- * old header\n+ * new header\n@@ -50,2 +50,2 @@\n-return 1;\n+return 2;\n"
     assert !is_null_or_comment_diff(c_disjoint_hunks)
+
+    // Pass-5 P1 #5: Rust lifetimes ('static, 'a, 'b) are NOT char literals; trailing comment-only edits are rejected while real char literal edits are accepted.
+    let rs_lifetime_comment = "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,1 +1,1 @@\n-const MSG: &'static str = \"ok\"; // old\n+const MSG: &'static str = \"ok\"; // faster\n"
+    assert is_null_or_comment_diff(rs_lifetime_comment)
+
+    let rs_multi_lifetime = "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,1 +1,1 @@\n-fn pick<'a, 'b>(x: &'a str, y: &'b str) -> &'a str { x } // old\n+fn pick<'a, 'b>(x: &'a str, y: &'b str) -> &'a str { x } // faster\n"
+    assert is_null_or_comment_diff(rs_multi_lifetime)
+
+    let rs_raw_lifetime = "-const MSG: &'static str = \"ok\"; // old\n+const MSG: &'static str = \"ok\"; // faster\n"
+    assert is_null_or_comment_diff(rs_raw_lifetime)
+
+    let rs_char_change = "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,1 +1,1 @@\n-let c: char = '/';\n+let c: char = '#';\n"
+    assert !is_null_or_comment_diff(rs_char_change)
 }

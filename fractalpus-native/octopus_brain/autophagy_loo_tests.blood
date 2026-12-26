@@ -1017,5 +1017,90 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         assert r_rep.contains("\"ok\":true")
         assert r_rep.contains("\"invoked\":1")
         assert r_rep.contains("\"genuine_effective\":1")
+
+        // Shift-Left Pass-5 P1 #1: Protection propagates across canonical paths (two organ_ids sharing same file NEVER produce contradictory PROTECT + DELETE in either order).
+        let shared_path_a: [str] = [
+            "{\"organ_id\":\"prot_alias\",\"path\":\"fractalpus/experimental/shared_x.py\",\"safety_critical\":true,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"del_alias\",\"path\":\"./fractalpus/experimental\\\\shared_x.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_spa = ap_loo_score_ledger_jsonl(shared_path_a, 0.001, 3u64)?
+        assert r_spa.contains("\"ok\":true")
+        assert r_spa.contains("\"deletion_count\":0")
+        assert r_spa.contains("\"protected_count\":2")
+        assert !r_spa.contains("\"action\":\"DELETE\"")
+
+        let shared_path_b: [str] = [
+            "{\"organ_id\":\"del_alias\",\"path\":\"./fractalpus/experimental\\\\shared_x.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"prot_alias\",\"path\":\"fractalpus/experimental/shared_x.py\",\"safety_critical\":true,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+        ]
+        let r_spb = ap_loo_score_ledger_jsonl(shared_path_b, 0.001, 3u64)?
+        assert r_spb.contains("\"ok\":true")
+        assert r_spb.contains("\"deletion_count\":0")
+        assert r_spb.contains("\"protected_count\":2")
+        assert !r_spb.contains("\"action\":\"DELETE\"")
+
+        // Shift-Left Pass-5 P1 #3 & P1 #4: Unmeasured dogfood estimates cannot prevent DELETE; measured dogfood with integral float tokens_saved:10.0 earns KEEP_EFFECTIVE; fractional 10.5 rejected.
+        let unmeas_dogfood: [str] = [
+            "{\"organ_id\":\"df_unmeas\",\"path\":\"fractalpus/experimental/df_u.py\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"saved_ms\":250,\"tokens_saved\":800}}"
+        ]
+        let r_dfu = ap_loo_score_ledger_jsonl(unmeas_dogfood, 0.001, 3u64)?
+        assert r_dfu.contains("\"ok\":true")
+        assert r_dfu.contains("\"genuine_effective\":0")
+        assert r_dfu.contains("\"fake_effective_rejected\":1")
+        assert r_dfu.contains("\"net_saved_ms\":0")
+        assert r_dfu.contains("\"net_tokens_saved\":0")
+        assert r_dfu.contains("\"action\":\"DELETE\"")
+        assert r_dfu.contains("\"deletion_count\":1")
+
+        let meas_dogfood_float: [str] = [
+            "{\"organ_id\":\"df_meas\",\"path\":\"fractalpus/experimental/df_m.py\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"saved_ms\":250,\"measured_benefit\":{\"tokens_saved\":10.0}}}"
+        ]
+        let r_dfm = ap_loo_score_ledger_jsonl(meas_dogfood_float, 0.001, 3u64)?
+        assert r_dfm.contains("\"ok\":true")
+        assert r_dfm.contains("\"genuine_effective\":1")
+        assert r_dfm.contains("\"fake_effective_rejected\":0")
+        assert r_dfm.contains("\"net_saved_ms\":0")
+        assert r_dfm.contains("\"net_tokens_saved\":10")
+        assert r_dfm.contains("\"action\":\"KEEP_EFFECTIVE\"")
+        assert r_dfm.contains("\"deletion_count\":0")
+
+        let frac_tokens: [str] = [
+            "{\"organ_id\":\"frac_tok\",\"path\":\"fractalpus/experimental/ft.py\",\"state\":\"effective\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0,\"tokens_saved\":10.5}"
+        ]
+        let r_ft = ap_loo_score_ledger_jsonl(frac_tokens, 0.001, 3u64)?
+        assert r_ft.contains("\"ok\":false")
+
+        // Shift-Left Pass-5 P2 #6: Explicit invoked:true replays on same execution_id deduplicate (1, not 2).
+        let replay_inv_bool: [str] = [
+            "{\"organ_id\":\"rep_inv\",\"path\":\"fractalpus/experimental/ri.py\",\"invoked\":true,\"execution_id\":\"e-inv\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"rep_inv\",\"path\":\"fractalpus/experimental/ri.py\",\"invoked\":true,\"execution_id\":\"e-inv\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
+        ]
+        let r_ri = ap_loo_score_ledger_jsonl(replay_inv_bool, 0.001, 3u64)?
+        assert r_ri.contains("\"ok\":true")
+        assert r_ri.contains("\"invoked\":1")
+
+        // Shift-Left Pass-5 P2 #7: Distributed derived 0.4 - 0.1 and explicit 0.3 agree within 1e-6 tolerance.
+        let dist_tol_rows: [str] = [
+            "{\"organ_id\":\"dt_org\",\"path\":\"fractalpus/experimental/dt.py\",\"effective\":0,\"tokens\":100,\"wave_count\":4,\"loss_when_present\":0.1,\"loss_when_removed\":0.4}",
+            "{\"organ_id\":\"dt_org\",\"path\":\"fractalpus/experimental/dt.py\",\"effective\":0,\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.3}"
+        ]
+        let r_dt = ap_loo_score_ledger_jsonl(dist_tol_rows, 0.001, 3u64)?
+        assert r_dt.contains("\"ok\":true")
+        assert r_dt.contains("\"action\":\"KEEP_MDL_NEUTRAL\"")
+
+        // Shift-Left Pass-5 P2 #8: Nested non-lifecycle detail.state:"ok" ignored in BOTH JSON key orders.
+        let key_ord_a: [str] = [
+            "{\"organ_id\":\"ko_a\",\"path\":\"fractalpus/experimental/koa.py\",\"detail\":{\"state\":\"ok\"},\"state\":\"effective\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
+        ]
+        let r_koa = ap_loo_score_ledger_jsonl(key_ord_a, 0.001, 3u64)?
+        assert r_koa.contains("\"ok\":true")
+        assert r_koa.contains("\"genuine_effective\":1")
+
+        let key_ord_b: [str] = [
+            "{\"organ_id\":\"ko_b\",\"path\":\"fractalpus/experimental/kob.py\",\"state\":\"effective\",\"detail\":{\"state\":\"ok\"},\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
+        ]
+        let r_kob = ap_loo_score_ledger_jsonl(key_ord_b, 0.001, 3u64)?
+        assert r_kob.contains("\"ok\":true")
+        assert r_kob.contains("\"genuine_effective\":1")
     }
 }

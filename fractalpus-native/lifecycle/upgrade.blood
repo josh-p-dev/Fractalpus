@@ -496,7 +496,7 @@ priv fn ensure_prev_dir_safe(prev_dir: str) needs { std.sys.Fs } fails { Lifecyc
 
 /// Ensures the `fractalpus[.exe]` alias points to `fractalpus-native[.exe]`.
 priv fn update_binary_alias(plan: ActivationPlan) needs { std.sys.Fs, std.sys.Process } fails { LifecycleError } {
-    if std.path.host_flavor() is .Posix {
+    if plan.target.os != "windows" {
         let tmp_link = "${plan.alias_bin}.tmp.${plan.nonce}"
         let _rm = best_effort_remove(tmp_link)
         try {
@@ -591,20 +591,67 @@ priv fn run_upgrade_activation_locked(
         }
     }
 
-    // Step 10: Snapshot previous known-good binary + alias + POSIX mode (strict stat error propagation).
+    // Reject directory-valued binary or alias paths before snapshotting or mutating anything.
+    let live_is_dir = try {
+        let st = std.sys.Fs.stat(plan.live_bin)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                false
+            } else {
+                fail .IoError { path: ep, msg: "failed to inspect existing live binary ($kind)" }
+            }
+        },
+    }
+    if live_is_dir {
+        fail .IoError {
+            path: plan.live_bin.clone(),
+            msg: "refusing to overwrite directory-valued binary path",
+        }
+    }
+    let alias_is_dir = try {
+        let st = std.sys.Fs.stat(plan.alias_bin)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                false
+            } else {
+                fail .IoError { path: ep, msg: "failed to inspect existing alias path ($kind)" }
+            }
+        },
+    }
+    if alias_is_dir {
+        fail .IoError {
+            path: plan.alias_bin.clone(),
+            msg: "refusing to overwrite directory-valued alias path",
+        }
+    }
+
+    // Step 10: Snapshot previous known-good binary + alias + symlink identity + POSIX mode.
     let had_prev = path_exists_strict(plan.live_bin)?
+    let prev_bin_symlink_target = ""
     let prev_mode: u16 = 493u16
     if had_prev {
-        let st = try {
-            std.sys.Fs.stat(plan.live_bin)?
+        let lst = try {
+            std.sys.Fs.lstat(plan.live_bin)?
         } catch {
-            std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to stat existing live binary ($kind)" },
-        }
-        if st.mode != 0u16 {
-            prev_mode = st.mode
+            std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to lstat existing live binary ($kind)" },
         }
         ensure_prev_dir_safe(prev_dir)?
-        copy_snapshot(plan.live_bin, prev_bin)?
+        if lst.kind == std.sys.FileKind.Symlink {
+            prev_bin_symlink_target = try {
+                std.sys.Fs.read_link(plan.live_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing live binary symlink ($kind)" },
+            }
+        } else {
+            if lst.mode != 0u16 {
+                prev_mode = lst.mode
+            }
+            copy_snapshot(plan.live_bin, prev_bin)?
+        }
     }
 
     let had_prev_alias = path_exists_strict(plan.alias_bin)?
@@ -735,34 +782,50 @@ priv fn run_upgrade_activation_locked(
         }
 
         if had_prev {
-            write_atomic_from_file(prev_bin, plan.live_bin) catch {
-                e => fail .RollbackFailed {
-                    msg: "post-swap verification failed and restore from ${prev_bin} to ${plan.live_bin} failed: ${format_upgrade_error(e)}",
-                },
-            }
-            apply_posix_mode(plan.live_bin, prev_mode) catch {
-                e => fail .RollbackFailed {
-                    msg: "restored ${plan.live_bin} but failed to restore POSIX permissions: ${format_upgrade_error(e)}",
-                },
-            }
-            // Verify restored live_bin bytes match prev_bin snapshot byte-for-byte.
-            let expected_bytes = try {
-                std.sys.Fs.read(prev_bin)?
-            } catch {
-                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                    msg: "failed to read snapshot ${ep} for rollback verification ($kind)",
-                },
-            }
-            let actual_bytes = try {
-                std.sys.Fs.read(plan.live_bin)?
-            } catch {
-                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                    msg: "failed to read restored ${ep} for rollback verification ($kind)",
-                },
-            }
-            if !bytes_equal_exact(expected_bytes, actual_bytes) {
-                fail .RollbackFailed {
-                    msg: "restored binary ${plan.live_bin} failed byte-for-byte verification against ${prev_bin}",
+            if !prev_bin_symlink_target.is_empty() {
+                let tmp_bin_link = "${plan.live_bin}.rb.${plan.nonce}"
+                let _rm_l = best_effort_remove(tmp_bin_link)
+                try {
+                    std.sys.Fs.symlink(prev_bin_symlink_target, tmp_bin_link)?
+                    std.sys.Fs.rename(tmp_bin_link, plan.live_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        let _rm_l2 = best_effort_remove(tmp_bin_link)
+                        fail .RollbackFailed {
+                            msg: "post-swap verification failed and symlink restore of ${ep} -> ${prev_bin_symlink_target} failed ($kind)",
+                        }
+                    },
+                }
+            } else {
+                write_atomic_from_file(prev_bin, plan.live_bin) catch {
+                    e => fail .RollbackFailed {
+                        msg: "post-swap verification failed and restore from ${prev_bin} to ${plan.live_bin} failed: ${format_upgrade_error(e)}",
+                    },
+                }
+                apply_posix_mode(plan.live_bin, prev_mode) catch {
+                    e => fail .RollbackFailed {
+                        msg: "restored ${plan.live_bin} but failed to restore POSIX permissions: ${format_upgrade_error(e)}",
+                    },
+                }
+                // Verify restored live_bin bytes match prev_bin snapshot byte-for-byte.
+                let expected_bytes = try {
+                    std.sys.Fs.read(prev_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                        msg: "failed to read snapshot ${ep} for rollback verification ($kind)",
+                    },
+                }
+                let actual_bytes = try {
+                    std.sys.Fs.read(plan.live_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                        msg: "failed to read restored ${ep} for rollback verification ($kind)",
+                    },
+                }
+                if !bytes_equal_exact(expected_bytes, actual_bytes) {
+                    fail .RollbackFailed {
+                        msg: "restored binary ${plan.live_bin} failed byte-for-byte verification against ${prev_bin}",
+                    }
                 }
             }
         }

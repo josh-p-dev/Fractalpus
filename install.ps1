@@ -24,21 +24,135 @@ function Get-NormalizedPath {
     return $full
 }
 
+function Initialize-NativePathHelper {
+    if (-not ('FractalpusNativePath' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class FractalpusNativePath {
+    private const uint FILE_SHARE_READ = 1;
+    private const uint FILE_SHARE_WRITE = 2;
+    private const uint FILE_SHARE_DELETE = 4;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile
+    );
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(
+        IntPtr hFile,
+        StringBuilder lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static string TryGetFinalPath(string path) {
+        if (string.IsNullOrEmpty(path)) return null;
+        IntPtr handle = CreateFileW(
+            path,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero
+        );
+        if (handle == INVALID_HANDLE_VALUE || handle == IntPtr.Zero) return null;
+        try {
+            var sb = new StringBuilder(1024);
+            uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+            if (len == 0) return null;
+            if (len >= sb.Capacity) {
+                sb = new StringBuilder((int)len + 2);
+                len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+                if (len == 0) return null;
+            }
+            string res = sb.ToString();
+            if (res.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
+                return @"\\" + res.Substring(8);
+            }
+            if (res.StartsWith(@"\\?\", StringComparison.Ordinal)) {
+                return res.Substring(4);
+            }
+            return res;
+        } finally {
+            CloseHandle(handle);
+        }
+    }
+}
+'@ -ErrorAction Stop
+    }
+}
+
+function Resolve-PhysicalPathForOverlap {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $norm = Get-NormalizedPath -Path $Path
+    try {
+        Initialize-NativePathHelper
+    } catch {
+        return $norm
+    }
+    $cur = $norm
+    $tail = New-Object 'System.Collections.Generic.List[string]'
+    while (-not [string]::IsNullOrWhiteSpace($cur)) {
+        $final = [FractalpusNativePath]::TryGetFinalPath($cur)
+        if (-not [string]::IsNullOrWhiteSpace($final)) {
+            $resolved = Get-NormalizedPath -Path $final
+            for ($i = $tail.Count - 1; $i -ge 0; $i--) {
+                $resolved = Join-Path $resolved $tail[$i]
+            }
+            return (Get-NormalizedPath -Path $resolved)
+        }
+        $parent = Split-Path -Path $cur -Parent
+        $leaf = Split-Path -Path $cur -Leaf
+        if ([string]::IsNullOrWhiteSpace($parent) -or [string]::Equals($parent, $cur, [System.StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        if (-not [string]::IsNullOrWhiteSpace($leaf)) {
+            $tail.Add($leaf)
+        }
+        $cur = $parent
+    }
+    return $norm
+}
+
 function Test-PathsOverlap {
     param(
         [Parameter(Mandatory = $true)][string]$PathA,
         [Parameter(Mandatory = $true)][string]$PathB
     )
-    $a = Get-NormalizedPath -Path $PathA
-    $b = Get-NormalizedPath -Path $PathB
-    if ([string]::Equals($a, $b, [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $true
-    }
+    $pairs = @(
+        @((Get-NormalizedPath -Path $PathA), (Get-NormalizedPath -Path $PathB)),
+        @((Resolve-PhysicalPathForOverlap -Path $PathA), (Resolve-PhysicalPathForOverlap -Path $PathB))
+    )
     $sep = [System.IO.Path]::DirectorySeparatorChar
-    $aPrefix = $a.TrimEnd('\', '/') + $sep
-    $bPrefix = $b.TrimEnd('\', '/') + $sep
-    if ($a.StartsWith($bPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or $b.StartsWith($aPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $true
+    foreach ($pair in $pairs) {
+        $a = $pair[0]
+        $b = $pair[1]
+        if ([string]::Equals($a, $b, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+        $aPrefix = $a.TrimEnd('\', '/') + $sep
+        $bPrefix = $b.TrimEnd('\', '/') + $sep
+        if ($a.StartsWith($bPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or $b.StartsWith($aPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
     }
     return $false
 }
@@ -56,8 +170,16 @@ function Assert-NonOverlappingDestinations {
     if (Test-PathsOverlap -PathA $PrevDirPath -PathB $PluginDirPath) {
         throw ("Refusing overlapping rollback snapshot ('{0}') and PluginDir ('{1}'); destinations must be disjoint trees." -f $PrevDirPath, $PluginDirPath)
     }
-    if (-not [string]::IsNullOrWhiteSpace($StagingRootPath) -and (Test-PathsOverlap -PathA $StagingRootPath -PathB $PluginDirPath)) {
-        throw ("Refusing overlapping staging root ('{0}') and PluginDir ('{1}'); destinations must be disjoint trees." -f $StagingRootPath, $PluginDirPath)
+    if (-not [string]::IsNullOrWhiteSpace($StagingRootPath)) {
+        if (Test-PathsOverlap -PathA $InstallDirPath -PathB $StagingRootPath) {
+            throw ("Refusing overlapping InstallDir ('{0}') and staging root ('{1}'); destinations must be disjoint trees." -f $InstallDirPath, $StagingRootPath)
+        }
+        if (Test-PathsOverlap -PathA $PrevDirPath -PathB $StagingRootPath) {
+            throw ("Refusing overlapping rollback snapshot ('{0}') and staging root ('{1}'); destinations must be disjoint trees." -f $PrevDirPath, $StagingRootPath)
+        }
+        if (Test-PathsOverlap -PathA $StagingRootPath -PathB $PluginDirPath) {
+            throw ("Refusing overlapping staging root ('{0}') and PluginDir ('{1}'); destinations must be disjoint trees." -f $StagingRootPath, $PluginDirPath)
+        }
     }
 }
 
@@ -285,13 +407,17 @@ function Invoke-ProcessCaptured {
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
+    $outMs = New-Object System.IO.MemoryStream
+    $errMs = New-Object System.IO.MemoryStream
     try {
         [void]$proc.Start()
-        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $stdoutTask = $proc.StandardOutput.BaseStream.CopyToAsync($outMs)
+        $stderrTask = $proc.StandardError.BaseStream.CopyToAsync($errMs)
         try {
             if ($StdinText.Length -gt 0) {
-                $proc.StandardInput.Write($StdinText)
+                $stdinBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($StdinText)
+                $proc.StandardInput.BaseStream.Write($stdinBytes, 0, $stdinBytes.Length)
+                $proc.StandardInput.BaseStream.Flush()
             }
             $proc.StandardInput.Close()
         } catch [System.IO.IOException] {
@@ -304,14 +430,30 @@ function Invoke-ProcessCaptured {
             throw ("Process timed out after {0}ms: {1} {2}" -f $TimeoutMs, $FilePath, $psi.Arguments)
         }
         $proc.WaitForExit()
-        $stdout = $stdoutTask.Result
-        $stderr = $stderrTask.Result
+        [void]$stdoutTask.GetAwaiter().GetResult()
+        [void]$stderrTask.GetAwaiter().GetResult()
+        $outBytes = $outMs.ToArray()
+        $errBytes = $errMs.ToArray()
+        $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        $stdoutValidUtf8 = $true
+        $stdout = ''
+        try {
+            $stdout = $strictUtf8.GetString($outBytes)
+        } catch [System.Text.DecoderFallbackException] {
+            $stdoutValidUtf8 = $false
+            $stdout = ''
+        }
+        $stderr = (New-Object System.Text.UTF8Encoding($false, $false)).GetString($errBytes)
         return [pscustomobject]@{
-            ExitCode = [int]$proc.ExitCode
-            StdOut   = [string]$stdout
-            StdErr   = [string]$stderr
+            ExitCode        = [int]$proc.ExitCode
+            StdOut          = [string]$stdout
+            StdOutBytes     = $outBytes
+            StdOutValidUtf8 = $stdoutValidUtf8
+            StdErr          = [string]$stderr
         }
     } finally {
+        $outMs.Dispose()
+        $errMs.Dispose()
         $proc.Dispose()
     }
 }
@@ -384,7 +526,7 @@ function ConvertFrom-StrictJson {
                     'u'  {
                         $code = Read-StrictJsonHex4 -S $S
                         if ($code -ge 0xD800 -and $code -le 0xDBFF) {
-                            if (($S.Pos + 2) -gt $S.Len -or $S.Text.Substring($S.Pos, 2) -cne '\u') {
+                            if (($S.Pos + 2) -gt $S.Len -or -not [string]::Equals($S.Text.Substring($S.Pos, 2), '\u', [System.StringComparison]::Ordinal)) {
                                 throw 'Unpaired high surrogate in JSON string.'
                             }
                             $S.Pos += 2
@@ -547,25 +689,25 @@ function ConvertFrom-StrictJson {
                 throw ("Unexpected token '{0}' in JSON array." -f $sep)
             }
         }
-        if ($ch -ceq '"') {
+        if ([int]$ch -eq [int][char]'"') {
             return (Read-StrictJsonString -S $S)
         }
-        if ($ch -ceq 't') {
-            if (($S.Pos + 4) -le $S.Len -and $S.Text.Substring($S.Pos, 4) -ceq 'true') {
+        if ([int]$ch -eq [int][char]'t') {
+            if (($S.Pos + 4) -le $S.Len -and [string]::Equals($S.Text.Substring($S.Pos, 4), 'true', [System.StringComparison]::Ordinal)) {
                 $S.Pos += 4
                 return $true
             }
             throw 'Invalid JSON literal.'
         }
-        if ($ch -ceq 'f') {
-            if (($S.Pos + 5) -le $S.Len -and $S.Text.Substring($S.Pos, 5) -ceq 'false') {
+        if ([int]$ch -eq [int][char]'f') {
+            if (($S.Pos + 5) -le $S.Len -and [string]::Equals($S.Text.Substring($S.Pos, 5), 'false', [System.StringComparison]::Ordinal)) {
                 $S.Pos += 5
                 return $false
             }
             throw 'Invalid JSON literal.'
         }
-        if ($ch -ceq 'n') {
-            if (($S.Pos + 4) -le $S.Len -and $S.Text.Substring($S.Pos, 4) -ceq 'null') {
+        if ([int]$ch -eq [int][char]'n') {
+            if (($S.Pos + 4) -le $S.Len -and [string]::Equals($S.Text.Substring($S.Pos, 4), 'null', [System.StringComparison]::Ordinal)) {
                 $S.Pos += 4
                 return $null
             }
@@ -631,19 +773,19 @@ function Get-HookDecision {
     $decisions = New-Object 'System.Collections.Generic.List[string]'
     if ($obj.ContainsKey('decision')) {
         $v = $obj['decision']
-        if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v)) { return $result }
+        if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v) -or $v.IndexOf([char]0) -ge 0) { return $result }
         $decisions.Add($v.Trim().ToLowerInvariant())
     }
     if ($obj.ContainsKey('permissionDecision')) {
         $v = $obj['permissionDecision']
-        if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v)) { return $result }
+        if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v) -or $v.IndexOf([char]0) -ge 0) { return $result }
         $decisions.Add($v.Trim().ToLowerInvariant())
     }
     if ($obj.ContainsKey('hookSpecificOutput')) {
         $hso = $obj['hookSpecificOutput']
         if ($hso -is [System.Collections.Generic.Dictionary[string,object]] -and $hso.ContainsKey('permissionDecision')) {
             $v = $hso['permissionDecision']
-            if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v)) { return $result }
+            if (-not ($v -is [string]) -or [string]::IsNullOrWhiteSpace($v) -or $v.IndexOf([char]0) -ge 0) { return $result }
             $decisions.Add($v.Trim().ToLowerInvariant())
         }
     }
@@ -651,13 +793,13 @@ function Get-HookDecision {
     if ($decisions.Count -gt 0) {
         $first = $decisions[0]
         foreach ($d in $decisions) {
-            if ($d -ne $first) {
+            if (-not [string]::Equals($d, $first, [System.StringComparison]::Ordinal)) {
                 return $result
             }
         }
         $result.HasDecision = $true
         $result.Decision = $first
-        if ($result.Decision -eq 'deny' -or $result.Decision -eq 'block') {
+        if ([string]::Equals($result.Decision, 'deny', [System.StringComparison]::Ordinal) -or [string]::Equals($result.Decision, 'block', [System.StringComparison]::Ordinal)) {
             $result.IsDeny = $true
         }
     }
@@ -670,7 +812,7 @@ function Invoke-SafetyCanary {
         [Parameter(Mandatory = $true)][string]$PayloadJson
     )
     $res = Invoke-ProcessCaptured -FilePath $BinaryPath -Arguments @('hooks', 'safety') -StdinText $PayloadJson
-    $dec = Get-HookDecision -Text $res.StdOut
+    $dec = if ($res.StdOutValidUtf8) { Get-HookDecision -Text $res.StdOut } else { @{ ValidJson = $false; HasDecision = $false; IsDeny = $false; Decision = '' } }
     return @{
         Result   = $res
         Decision = $dec
@@ -680,13 +822,13 @@ function Invoke-SafetyCanary {
 function Test-PreActivationCanary {
     param([Parameter(Mandatory = $true)][string]$StagedBinary)
 
-    # Layer 1: self-test --json must exit 0 and emit a strict JSON object with top-level boolean ok=true.
+    # Layer 1: self-test --json must exit 0 and emit a strict UTF-8 JSON object with top-level boolean ok=true.
     $selfTest = Invoke-ProcessCaptured -FilePath $StagedBinary -Arguments @('self-test', '--json')
     if ($selfTest.ExitCode -ne 0) {
         throw ("Pre-activation canary failed: 'self-test --json' exited with code {0}. StdErr: {1}" -f $selfTest.ExitCode, $selfTest.StdErr.Trim())
     }
-    if (-not (Test-SelfTestOkJson -Text $selfTest.StdOut)) {
-        throw ("Pre-activation canary failed: 'self-test --json' did not report strict top-level boolean ok=true. StdOut: {0}" -f $selfTest.StdOut.Trim())
+    if (-not $selfTest.StdOutValidUtf8 -or -not (Test-SelfTestOkJson -Text $selfTest.StdOut)) {
+        throw ("Pre-activation canary failed: 'self-test --json' did not report strict UTF-8 top-level boolean ok=true. StdOut: {0}" -f $selfTest.StdOut.Trim())
     }
 
     # Layer 2: Benign payload must exit 0 and emit an explicit structured allow decision.
@@ -695,7 +837,7 @@ function Test-PreActivationCanary {
     if ($benign.Result.ExitCode -ne 0) {
         throw ("Pre-activation canary failed: benign 'hooks safety' exited with code {0}. StdErr: {1}" -f $benign.Result.ExitCode, $benign.Result.StdErr.Trim())
     }
-    if (-not $benign.Decision.HasDecision -or $benign.Decision.Decision -ne 'allow') {
+    if (-not $benign.Result.StdOutValidUtf8 -or -not $benign.Decision.HasDecision -or -not [string]::Equals($benign.Decision.Decision, 'allow', [System.StringComparison]::Ordinal)) {
         throw ("Pre-activation canary failed: benign 'hooks safety' did not emit explicit allow decision (got '{0}', stdout='{1}')." -f $benign.Decision.Decision, $benign.Result.StdOut.Trim())
     }
 
@@ -706,7 +848,7 @@ function Test-PreActivationCanary {
     if ($secret.Result.ExitCode -ne 0) {
         throw ("Pre-activation canary failed: secret-leak 'hooks safety' crashed/exited with code {0} instead of returning structured deny JSON. StdErr: {1}" -f $secret.Result.ExitCode, $secret.Result.StdErr.Trim())
     }
-    if (-not $secret.Decision.IsDeny) {
+    if (-not $secret.Result.StdOutValidUtf8 -or -not $secret.Decision.IsDeny) {
         throw ("Pre-activation canary failed: secret-leak 'hooks safety' did not emit structured deny/block JSON (got '{0}', stdout='{1}')." -f $secret.Decision.Decision, $secret.Result.StdOut.Trim())
     }
 }
@@ -827,14 +969,10 @@ function Move-AsideIfExists {
     if ($null -eq $existing) {
         return $null
     }
-    $oldPath = $Path + '.old'
-    if ($null -ne (Get-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue)) {
-        try {
-            Remove-Item -LiteralPath $oldPath -Force
-        } catch {
-            $oldPath = $Path + '.old.' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
-        }
+    if ($existing.PSIsContainer) {
+        throw ("Refusing to displace directory-valued binary/alias path: '{0}'." -f $Path)
     }
+    $oldPath = $Path + '.old.' + [guid]::NewGuid().ToString('N')
     Move-Item -LiteralPath $Path -Destination $oldPath -Force
     return $oldPath
 }
@@ -1216,6 +1354,12 @@ try {
     if (Test-Path -LiteralPath $resolvedInstallDir -PathType Leaf) {
         throw ("Refusing to install: destination bin path exists and is a regular file: '{0}'." -f $resolvedInstallDir)
     }
+    if (Test-Path -LiteralPath $liveBin -PathType Container) {
+        throw ("Refusing to install: binary path exists and is a directory: '{0}'." -f $liveBin)
+    }
+    if (Test-Path -LiteralPath $aliasBin -PathType Container) {
+        throw ("Refusing to install: alias path exists and is a directory: '{0}'." -f $aliasBin)
+    }
     Assert-RealDirectoryOrMissing -Path $prevDir -Role 'rollback snapshot'
     if ($null -ne $pluginAsset) {
         Assert-RealDirectoryOrMissing -Path $resolvedPluginDir -Role 'plugin destination'
@@ -1265,7 +1409,8 @@ try {
         if (-not (Test-Path -LiteralPath $pluginParent)) {
             [void](New-Item -ItemType Directory -Path $pluginParent -Force)
         }
-        $pluginLockPath = Join-Path $pluginParent ('.fractalpus-plugin-' + $pluginLeaf + '.lock')
+        $pluginParentPhysical = Resolve-PhysicalPathForOverlap -Path $pluginParent
+        $pluginLockPath = Join-Path $pluginParentPhysical ('.fractalpus-plugin-' + $pluginLeaf + '.lock')
         try {
             $pluginLock = [System.IO.File]::Open($pluginLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
         } catch {
@@ -1329,8 +1474,8 @@ try {
         if ($postSelfTest.ExitCode -ne 0) {
             throw ("Post-swap verification failed: '{0} self-test --json' exited with code {1}. StdErr: {2}" -f $liveBin, $postSelfTest.ExitCode, $postSelfTest.StdErr.Trim())
         }
-        if (-not (Test-SelfTestOkJson -Text $postSelfTest.StdOut)) {
-            throw ("Post-swap verification failed: '{0} self-test --json' did not report strict top-level boolean ok=true. StdOut: {1}" -f $liveBin, $postSelfTest.StdOut.Trim())
+        if (-not $postSelfTest.StdOutValidUtf8 -or -not (Test-SelfTestOkJson -Text $postSelfTest.StdOut)) {
+            throw ("Post-swap verification failed: '{0} self-test --json' did not report strict UTF-8 top-level boolean ok=true. StdOut: {1}" -f $liveBin, $postSelfTest.StdOut.Trim())
         }
         $aliasVerRes = Invoke-ProcessCaptured -FilePath $aliasBin -Arguments @('--version')
         if ($aliasVerRes.ExitCode -ne 0) {

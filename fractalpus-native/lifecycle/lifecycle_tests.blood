@@ -924,7 +924,16 @@ test "hook_validator_rejects_echo_and_normalizes_versions" {
         let py_ver_on_python = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"python -3.12 pre_tool_use_dispatcher.py\"}]}}"
         assert validate_hooks_json_wiring(py_ver_on_python) == HooksWiringStatus.Unwired
 
-        let real_py = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"python -B -I hooks/pre_tool_use_dispatcher.py\"}]}}"
+        let bad_x_opt = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"python -X utf8=bad pre_tool_use_dispatcher.py\"}]}}"
+        assert validate_hooks_json_wiring(bad_x_opt) == HooksWiringStatus.Unwired
+
+        let glued_quote_py = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"python \\\"-I\\\"pre_tool_use_dispatcher.py\"}]}}"
+        assert validate_hooks_json_wiring(glued_quote_py) == HooksWiringStatus.Unwired
+
+        let unclosed_quote_py = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"python \\\"hooks/pre_tool_use_dispatcher.py\"}]}}"
+        assert validate_hooks_json_wiring(unclosed_quote_py) == HooksWiringStatus.Unwired
+
+        let real_py = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"python \\\"-B\\\" -I \\\"hooks/pre_tool_use_dispatcher.py\\\"\"}]}}"
         assert validate_hooks_json_wiring(real_py) == HooksWiringStatus.Wired
 
         let real_py_launcher = "{\"fractalpus-pre-tool-use\":{\"enabled\":true,\"PreToolUse\":[{\"type\":\"command\",\"command\":\"py -3.12 -IB -X utf8 hooks/pre_tool_use_dispatcher.py\"}]}}"
@@ -1062,6 +1071,31 @@ test "canary_parsers_fail_closed_on_duplicates_escapes_malformed_and_conflicts" 
         // Unanimous agreeing fields succeed.
         assert parse_hook_decision_json("{\"decision\":\"deny\",\"permissionDecision\":\"deny\",\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}") == "deny"
         assert parse_hook_decision_json("{\"decision\":\"allow\",\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}") == "allow"
+
+        // Raw byte canary parsers reject invalid UTF-8 (0xFF, overlong, raw surrogate) and NUL bytes.
+        let bad_utf8 = std.bytes.Bytes.new()
+        bad_utf8.push_str("{\"ok\":true,\"s\":\"")
+        bad_utf8.push_byte(255u8)
+        bad_utf8.push_str("\"}")
+        assert !parse_self_test_ok_json_bytes(bad_utf8.view_of())
+        assert !is_valid_json_object_bytes(bad_utf8.view_of())
+
+        let bad_dec_utf8 = std.bytes.Bytes.new()
+        bad_dec_utf8.push_str("{\"decision\":\"deny\",\"s\":\"")
+        bad_dec_utf8.push_byte(255u8)
+        bad_dec_utf8.push_str("\"}")
+        assert parse_hook_decision_json_bytes(bad_dec_utf8.view_of()) == ""
+
+        let nul_bytes = std.bytes.Bytes.new()
+        nul_bytes.push_str("{\"ok\":tr")
+        nul_bytes.push_byte(0u8)
+        nul_bytes.push_str("ue}")
+        assert !parse_self_test_ok_json_bytes(nul_bytes.view_of())
+
+        let good_bytes = std.bytes.of_str("{\"ok\":true,\"s\":\"valid\"}")
+        assert parse_self_test_ok_json_bytes(good_bytes.view_of())
+        let good_dec_bytes = std.bytes.of_str("{\"decision\":\"allow\"}")
+        assert parse_hook_decision_json_bytes(good_dec_bytes.view_of()) == "allow"
     }
 }
 
@@ -1262,10 +1296,11 @@ test "doctor_linked_worktree_inherits_primary_repo_policy_layers" {
         })
         assert rep_pass.ok
 
-        // Submodule (.git/modules/sub without commondir) must NOT inherit primary repo policy.
-        std.sys.Fs.make_dir_all("primary_repo/.git/modules/sub1")?
+        // Submodule under linked worktree (.git/worktrees/wt1/modules/sub1 without commondir)
+        // must NOT inherit primary repo policy (matches scripts/config_loader.py:717-721).
+        std.sys.Fs.make_dir_all("primary_repo/.git/worktrees/wt1/modules/sub1")?
         t_seed_healthy_repo("sub_repo")?
-        t_write_text("sub_repo/.git", "gitdir: ../primary_repo/.git/modules/sub1\n")?
+        t_write_text("sub_repo/.git", "gitdir: ../primary_repo/.git/worktrees/wt1/modules/sub1\n")?
         t_write_text(
             "sub_repo/fractalpus.config.json",
             "{\"models\":{\"l0\":\"gemini-4-neon-xhigh\",\"l1\":\"gemini-4-neon-high\"},\"banned_models\":{\"universal_substrings\":[\"claude\"],\"child_only_substrings\":[\"carbon\"],\"allow_overrides\":[\"gemini-4-neon-high\"]}}\n",
@@ -1288,7 +1323,7 @@ test "doctor_linked_worktree_inherits_primary_repo_policy_layers" {
 }
 
 // ============================================================================
-// 20. POSIX symlink .prev_known_good refusal & POSIX alias rollback restoration
+// 20. POSIX symlink .prev_known_good refusal, symlink alias activation & symlink rollback
 // ============================================================================
 
 test "upgrade_posix_refuses_symlink_prev_and_restores_alias_on_rollback" {
@@ -1309,29 +1344,30 @@ test "upgrade_posix_refuses_symlink_prev_and_restores_alias_on_rollback" {
         t_write_text("unrelated_target/keep.txt", "KEEP_SAFE")?
         t_write_text("install_dir/fractalpus-native", "LIVE_LINUX_V1")?
         t_write_text("install_dir/fractalpus", "LEGACY_ALIAS_V1")?
-        std.sys.Fs.symlink("unrelated_target", "install_dir/.prev_known_good")?
+        // Relative symlink inside install_dir pointing directly at sibling unrelated_target.
+        std.sys.Fs.symlink("../unrelated_target", "install_dir/.prev_known_good")?
 
-        // Symlink .prev_known_good must fail closed without touching symlink target or live binary.
+        // Symlink .prev_known_good must fail closed with the exact snapshot refusal error.
         provide {
             PlatformProvider.Fixed(linux_target.clone()),
             ExternalHttps.Mock(https_map.clone()),
             TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
             CanaryRunner.Fixed(true, empty_fails, true, "v0.1.0"),
         } {
-            let blocked_sym = try {
+            let blocked_msg = try {
                 let _r = run_upgrade(t_upgrade_opts(false, false))?
-                false
+                ""
             } catch {
-                LifecycleError.IoError { .. } => true,
+                LifecycleError.IoError { msg, .. } => msg,
                 LifecycleError.CryptoError { .. }
                 | LifecycleError.NetworkError { .. }
                 | LifecycleError.IntegrityMismatch { .. }
                 | LifecycleError.CanaryFailed { .. }
                 | LifecycleError.RollbackFailed { .. }
                 | LifecycleError.InvalidArgs { .. }
-                | LifecycleError.ConfigError { .. } => false,
+                | LifecycleError.ConfigError { .. } => "WRONG_ERR",
             }
-            assert blocked_sym
+            assert blocked_msg.contains("non-directory rollback snapshot")
         }
         assert t_read_text("unrelated_target/keep.txt")? == "KEEP_SAFE"
         assert t_read_text("install_dir/fractalpus-native")? == "LIVE_LINUX_V1"
@@ -1339,8 +1375,8 @@ test "upgrade_posix_refuses_symlink_prev_and_restores_alias_on_rollback" {
         // Remove symlink and force post-swap verification failure -> rollback MUST restore BOTH binary and legacy alias!
         std.sys.Fs.remove("install_dir/.prev_known_good")?
         provide {
-            PlatformProvider.Fixed(linux_target),
-            ExternalHttps.Mock(https_map),
+            PlatformProvider.Fixed(linux_target.clone()),
+            ExternalHttps.Mock(https_map.clone()),
             TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
             CanaryRunner.Fixed(true, empty_fails, false, "v0.1.0"),
         } {
@@ -1350,5 +1386,38 @@ test "upgrade_posix_refuses_symlink_prev_and_restores_alias_on_rollback" {
         }
         assert t_read_text("install_dir/fractalpus-native")? == "LIVE_LINUX_V1"
         assert t_read_text("install_dir/fractalpus")? == "LEGACY_ALIAS_V1"
+
+        // Successful POSIX upgrade MUST create real symlink alias fractalpus -> fractalpus-native!
+        provide {
+            PlatformProvider.Fixed(linux_target.clone()),
+            ExternalHttps.Mock(https_map.clone()),
+            TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
+            CanaryRunner.Fixed(true, empty_fails, true, "v0.1.0"),
+        } {
+            let rep_ok = run_upgrade(t_upgrade_opts(false, false))?
+            assert rep_ok.ok
+            assert rep_ok.swapped
+        }
+        assert std.sys.Fs.lstat("install_dir/fractalpus")?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link("install_dir/fractalpus")? == "fractalpus-native"
+
+        // Symlinked canonical binary MUST preserve its symlink identity across forced rollback!
+        t_write_text("install_dir/fractalpus-native.v1-real", "REAL_V1_TARGET")?
+        std.sys.Fs.remove("install_dir/fractalpus-native")?
+        std.sys.Fs.symlink("fractalpus-native.v1-real", "install_dir/fractalpus-native")?
+        provide {
+            PlatformProvider.Fixed(linux_target),
+            ExternalHttps.Mock(https_map),
+            TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
+            CanaryRunner.Fixed(true, empty_fails, false, "v0.1.0"),
+        } {
+            let rep_sym_rb = run_upgrade(t_upgrade_opts(false, false))?
+            assert !rep_sym_rb.ok
+            assert rep_sym_rb.rolled_back
+        }
+        assert std.sys.Fs.lstat("install_dir/fractalpus-native")?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link("install_dir/fractalpus-native")? == "fractalpus-native.v1-real"
+        assert std.sys.Fs.lstat("install_dir/fractalpus")?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link("install_dir/fractalpus")? == "fractalpus-native"
     }
 }

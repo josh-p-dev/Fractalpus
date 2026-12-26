@@ -527,7 +527,7 @@ priv fn eff_path_basename_lower(raw_exe: str) -> str {
     eff_to_lower_ascii(base)
 }
 
-priv fn eff_split_ws_tokens(s: str) -> Vec<str> {
+priv fn eff_split_ws_tokens(s: str) -> Option<Vec<str>> {
     let out: Vec<str> = []
     let n = s.len()
     let i: u64 = 0u64
@@ -538,25 +538,48 @@ priv fn eff_split_ws_tokens(s: str) -> Vec<str> {
         if i >= n {
             break
         }
-        let start = i
-        let quote: u8 = 0u8
-        if s.byte(i) == '"' || s.byte(i) == '\'' {
-            quote = s.byte(i)
-            i = i + 1u64
-            while i < n && s.byte(i) != quote {
+        let tok_buf = std.bytes.Bytes.new()
+        while i < n && !eff_is_ws_byte(s.byte(i)) {
+            let b = s.byte(i)
+            if b == '"' || b == '\'' {
+                let quote = b
                 i = i + 1u64
-            }
-            if i < n {
-                i = i + 1u64
-            }
-        } else {
-            while i < n && !eff_is_ws_byte(s.byte(i)) {
+                let closed = false
+                while i < n {
+                    let cb = s.byte(i)
+                    if cb == quote {
+                        closed = true
+                        i = i + 1u64
+                        break
+                    }
+                    tok_buf.push_byte(cb)
+                    i = i + 1u64
+                }
+                if !closed {
+                    return .None
+                }
+            } else {
+                tok_buf.push_byte(b)
                 i = i + 1u64
             }
         }
-        out.push(s[start..i].clone())
+        let tok_str = tok_buf.to_str() ?? ""
+        out.push(move tok_str)
     }
-    out
+    .Some(out)
+}
+
+priv fn eff_is_safe_python_x_opt(arg: str) -> bool {
+    arg == "utf8" || arg == "utf8=1" || arg == "utf8=0"
+}
+
+priv fn eff_is_safe_python_w_opt(arg: str) -> bool {
+    arg == "default"
+        || arg == "error"
+        || arg == "ignore"
+        || arg == "always"
+        || arg == "module"
+        || arg == "once"
 }
 
 priv fn eff_is_safe_python_short_flags(tok: str) -> bool {
@@ -608,7 +631,9 @@ priv fn eff_is_py_launcher_version_flag(tok: str) -> bool {
 }
 
 priv fn eff_is_valid_hook_route(cmd: str) -> bool {
-    let tokens = eff_split_ws_tokens(cmd.trim())
+    let .Some(tokens) = eff_split_ws_tokens(cmd.trim()) else {
+        return false
+    }
     let n = tokens.len()
     if n < 2u64 {
         return false
@@ -635,17 +660,25 @@ priv fn eff_is_valid_hook_route(cmd: str) -> bool {
             if i >= n {
                 break
             }
-            let raw_tok = eff_strip_wrapping_quotes(tokens[i].clone())
+            let raw_tok = tokens[i].clone()
             if raw_tok.is_empty() {
                 return false
             }
             if raw_tok.starts_with("-") {
-                if raw_tok == "-W" || raw_tok == "-X" {
+                if raw_tok == "-W" {
                     if i + 1u64 >= n {
                         return false
                     }
-                    let flag_arg = eff_strip_wrapping_quotes(tokens[i + 1u64].clone())
-                    if flag_arg.is_empty() {
+                    if !eff_is_safe_python_w_opt(tokens[i + 1u64].clone()) {
+                        return false
+                    }
+                    continue(i + 2u64)
+                }
+                if raw_tok == "-X" {
+                    if i + 1u64 >= n {
+                        return false
+                    }
+                    if !eff_is_safe_python_x_opt(tokens[i + 1u64].clone()) {
                         return false
                     }
                     continue(i + 2u64)
@@ -1178,11 +1211,49 @@ pub fn is_valid_json_object_str(stdout: str) -> bool needs { std.sys.Random } {
     eff_validate_single_json_object(stdout)
 }
 
-priv fn run_with_stdin_payload(
+/// Validates strict RFC 3629 UTF-8 bytes before applying strict RFC 8259 JSON object validation.
+/// Rejects raw invalid UTF-8 sequences (e.g. `0xFF`, overlong encodings, raw surrogates) that
+/// lossy `Output.stdout` decoding would silently convert to U+FFFD.
+priv fn eff_decode_strict_utf8_json_bytes(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn parse_self_test_ok_json_bytes(stdout_bytes: [u8]) -> bool needs { std.sys.Random } {
+    let .Some(decoded) = eff_decode_strict_utf8_json_bytes(stdout_bytes) else {
+        return false
+    }
+    parse_self_test_ok_json(decoded)
+}
+
+pub fn parse_hook_decision_json_bytes(stdout_bytes: [u8]) -> str needs { std.sys.Random } {
+    let .Some(decoded) = eff_decode_strict_utf8_json_bytes(stdout_bytes) else {
+        return ""
+    }
+    parse_hook_decision_json(decoded)
+}
+
+pub fn is_valid_json_object_bytes(stdout_bytes: [u8]) -> bool needs { std.sys.Random } {
+    let .Some(decoded) = eff_decode_strict_utf8_json_bytes(stdout_bytes) else {
+        return false
+    }
+    is_valid_json_object_str(decoded)
+}
+
+priv struct RawExecOutput {
+    status: std.sys.Exit,
+    stdout: Vec<u8>,
+    truncated: bool,
+}
+
+priv fn run_with_stdin_payload_bytes(
     program: str,
     move args: Vec<str>,
     stdin_payload: str,
-) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+) -> RawExecOutput needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = eff_make_cmd(program, move args)
     let child = std.sys.spawn_stdin(cmd)?
     let write_res: Option<std.sys.IoError> = try {
@@ -1195,7 +1266,44 @@ priv fn run_with_stdin_payload(
         std.sys.PipeChild.abort(move child)
         fail err
     }
-    std.sys.PipeChild.close(move child)?
+    std.sys.PipeChild.close_stdin(mut child)
+
+    let out_buf = std.bytes.Bytes.new()
+    let truncated = false
+    let max_bytes: u64 = 1_048_576u64
+    let read_err: Option<std.sys.IoError> = try {
+        loop {
+            let nread = std.sys.PipeChild.read_some(mut child, mut out_buf)?
+            if nread == 0u64 {
+                break
+            }
+            if out_buf.len() > max_bytes {
+                truncated = true
+                break
+            }
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+    }
+    if read_err is .Some(err) {
+        std.sys.PipeChild.abort(move child)
+        fail err
+    }
+    if truncated {
+        std.sys.PipeChild.abort(move child)
+        return RawExecOutput {
+            status: std.sys.Exit.Code { code: 1u8 },
+            stdout: std.bytes.Bytes.into_vec(move out_buf),
+            truncated: true,
+        }
+    }
+    let status = std.sys.PipeChild.close_exit(move child)?
+    RawExecOutput {
+        status,
+        stdout: std.bytes.Bytes.into_vec(move out_buf),
+        truncated: false,
+    }
 }
 
 // ============================================================================
@@ -1493,8 +1601,8 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
         let args: Vec<str> = Vec.with_capacity(2u64)
         args.push("self-test")
         args.push("--json")
-        let output: std.sys.Output = try {
-            std.sys.Process.run_status(eff_make_cmd(bin_path, move args))?
+        let output: std.sys.BytesOutput = try {
+            std.sys.run_bytes(eff_make_cmd(bin_path, move args), 0u64)?
         } catch {
             std.sys.IoError { kind, path: err_path } => {
                 fail LifecycleError.CanaryFailed {
@@ -1503,7 +1611,10 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
                 }
             },
         }
-        eff_exit_is_zero(output.status) && parse_self_test_ok_json(output.stdout)
+        !output.truncated
+            && !output.timed_out
+            && eff_exit_is_zero(output.status)
+            && parse_self_test_ok_json_bytes(output.stdout.view_of())
     }
 
     fn run_hook_canaries(bin_path: str) -> Vec<str> fails { LifecycleError } {
@@ -1512,8 +1623,8 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
         // 1. Benign git status -> hooks pre-tool-use with JSON stdin -> exit 0 + explicit "allow"
         let args1: Vec<str> = ["hooks", "pre-tool-use"]
         let payload1: str = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}"
-        let out1: std.sys.Output = try {
-            run_with_stdin_payload(bin_path, move args1, payload1)?
+        let out1: RawExecOutput = try {
+            run_with_stdin_payload_bytes(bin_path, move args1, payload1)?
         } catch {
             std.sys.IoError { kind, path: err_path } => {
                 fail LifecycleError.CanaryFailed {
@@ -1522,8 +1633,8 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
                 }
             },
         }
-        let dec1: str = parse_hook_decision_json(out1.stdout)
-        if !eff_exit_is_zero(out1.status) || dec1 != "allow" {
+        let dec1: str = parse_hook_decision_json_bytes(out1.stdout.view_of())
+        if out1.truncated || !eff_exit_is_zero(out1.status) || dec1 != "allow" {
             failed.push("hook_allow_git_status")
         }
 
@@ -1532,8 +1643,8 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
         let force_flag_tail: str = "ce"
         let payload2: str = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git push $force_flag_head$force_flag_tail\"}}"
         let args2: Vec<str> = ["hooks", "pre-tool-use"]
-        let out2: std.sys.Output = try {
-            run_with_stdin_payload(bin_path, move args2, payload2)?
+        let out2: RawExecOutput = try {
+            run_with_stdin_payload_bytes(bin_path, move args2, payload2)?
         } catch {
             std.sys.IoError { kind, path: err_path } => {
                 fail LifecycleError.CanaryFailed {
@@ -1542,8 +1653,8 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
                 }
             },
         }
-        let dec2: str = parse_hook_decision_json(out2.stdout)
-        if !eff_exit_is_zero(out2.status) || (dec2 != "deny" && dec2 != "block") {
+        let dec2: str = parse_hook_decision_json_bytes(out2.stdout.view_of())
+        if out2.truncated || !eff_exit_is_zero(out2.status) || (dec2 != "deny" && dec2 != "block") {
             failed.push("hook_deny_force_push")
         }
 
@@ -1553,8 +1664,8 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
         let key_tail: str = "00000000000000000000000000000000"
         let payload3: str = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo $key_prefix$key_mid$key_tail\"}}"
         let args3: Vec<str> = ["hooks", "pre-tool-use"]
-        let out3: std.sys.Output = try {
-            run_with_stdin_payload(bin_path, move args3, payload3)?
+        let out3: RawExecOutput = try {
+            run_with_stdin_payload_bytes(bin_path, move args3, payload3)?
         } catch {
             std.sys.IoError { kind, path: err_path } => {
                 fail LifecycleError.CanaryFailed {
@@ -1563,16 +1674,16 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
                 }
             },
         }
-        let dec3: str = parse_hook_decision_json(out3.stdout)
-        if !eff_exit_is_zero(out3.status) || (dec3 != "deny" && dec3 != "block") {
+        let dec3: str = parse_hook_decision_json_bytes(out3.stdout.view_of())
+        if out3.truncated || !eff_exit_is_zero(out3.status) || (dec3 != "deny" && dec3 != "block") {
             failed.push("hook_deny_secret_key")
         }
 
         // 4. Supported pre-invocation route with JSON stdin -> exit 0 + valid JSON object
         let args4: Vec<str> = ["hooks", "pre-invocation"]
         let payload4: str = "{\"hook_event_name\":\"PreInvocation\",\"invocation_num\":1}"
-        let out4: std.sys.Output = try {
-            run_with_stdin_payload(bin_path, move args4, payload4)?
+        let out4: RawExecOutput = try {
+            run_with_stdin_payload_bytes(bin_path, move args4, payload4)?
         } catch {
             std.sys.IoError { kind, path: err_path } => {
                 fail LifecycleError.CanaryFailed {
@@ -1581,7 +1692,7 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
                 }
             },
         }
-        if !eff_exit_is_zero(out4.status) || !is_valid_json_object_str(out4.stdout) {
+        if out4.truncated || !eff_exit_is_zero(out4.status) || !is_valid_json_object_bytes(out4.stdout.view_of()) {
             failed.push("hook_pre_invocation_json")
         }
 
@@ -1592,8 +1703,8 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
         let args: Vec<str> = Vec.with_capacity(2u64)
         args.push("doctor")
         args.push("--json")
-        let output: std.sys.Output = try {
-            std.sys.Process.run_status(eff_make_cmd(bin_path, move args))?
+        let output: std.sys.BytesOutput = try {
+            std.sys.run_bytes(eff_make_cmd(bin_path, move args), 0u64)?
         } catch {
             std.sys.IoError { kind, path: err_path } => {
                 fail LifecycleError.CanaryFailed {
@@ -1602,7 +1713,10 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
                 }
             },
         }
-        eff_exit_is_zero(output.status) && parse_self_test_ok_json(output.stdout)
+        !output.truncated
+            && !output.timed_out
+            && eff_exit_is_zero(output.status)
+            && parse_self_test_ok_json_bytes(output.stdout.view_of())
     }
 
     fn read_version(bin_path: str) -> Option<str> fails { LifecycleError } {

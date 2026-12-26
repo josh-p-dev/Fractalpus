@@ -18,6 +18,8 @@ PLUGIN_LOCK_FILE=""
 PLUGIN_LOCK_HELD=0
 ROLLBACK_ARMED=0
 HAD_PREV_BIN=0
+HAD_PREV_BIN_TYPE="none"
+HAD_PREV_BIN_TARGET=""
 HAD_PREV_ALIAS_TYPE="none"
 HAD_PREV_ALIAS_TARGET=""
 HAD_PREV_PLUGIN=0
@@ -61,21 +63,26 @@ require_value() {
     esac
 }
 
-normalize_lexical_path() {
+canonicalize_parent_preserve_leaf() {
     local raw="$1"
-    local rest=""
+    local cur="" rest="" seg=""
+    local segs=()
+    local count=0 idx=0 next=""
     if [ -z "$raw" ]; then
         printf ''
         return 0
     fi
     case "$raw" in
-        /*) rest="$raw" ;;
-        *)  rest="$(pwd -P)/${raw}" ;;
+        /*)
+            cur="/"
+            rest="${raw#/}"
+            ;;
+        *)
+            cur="$(pwd -P)"
+            rest="$raw"
+            ;;
     esac
-    local stack=()
-    local depth=0
-    local seg
-    rest="${rest#/}"
+    # Collect non-empty, non-'.' segments left-to-right.
     while [ -n "$rest" ]; do
         case "$rest" in
             */*)
@@ -91,56 +98,63 @@ normalize_lexical_path() {
             ""|.)
                 continue
                 ;;
-            ..)
-                if [ "$depth" -gt 0 ]; then
-                    depth=$((depth - 1))
-                    unset "stack[$depth]"
-                fi
-                ;;
             *)
-                stack[$depth]="$seg"
-                depth=$((depth + 1))
+                segs[$count]="$seg"
+                count=$((count + 1))
                 ;;
         esac
     done
-    if [ "$depth" -eq 0 ]; then
-        printf '/'
-    else
-        local out="" idx=0
-        while [ "$idx" -lt "$depth" ]; do
-            out="${out}/${stack[$idx]}"
-            idx=$((idx + 1))
-        done
-        printf '%s' "$out"
-    fi
-}
-
-canonicalize_parent_preserve_leaf() {
-    local lex
-    lex="$(normalize_lexical_path "$1")"
-    if [ -z "$lex" ] || [ "$lex" = "/" ]; then
-        printf '%s' "$lex"
+    if [ "$count" -eq 0 ]; then
+        printf '%s' "$cur"
         return 0
     fi
-    local parent leaf anc tail anc_real
-    parent="$(dirname "$lex")"
-    leaf="$(basename "$lex")"
-    anc="$parent"
-    tail="$leaf"
-    while [ ! -d "$anc" ] && [ "$anc" != "/" ]; do
-        tail="$(basename "$anc")/${tail}"
-        anc="$(dirname "$anc")"
+    # Walk segments left-to-right, resolving existing parent directories physically BEFORE
+    # collapsing '..' (never collapsing '..' lexically across intermediate symlinks), while
+    # preserving the terminal non-'..' leaf un-dereferenced so [ -L "$PLUGIN_DIR" ] works.
+    local cur_is_real_dir=1
+    idx=0
+    while [ "$idx" -lt "$count" ]; do
+        seg="${segs[$idx]}"
+        if [ "$idx" -eq $((count - 1)) ] && [ "$seg" != ".." ]; then
+            if [ "$cur" = "/" ]; then
+                cur="/${seg}"
+            else
+                cur="${cur}/${seg}"
+            fi
+            break
+        fi
+        if [ "$seg" = ".." ]; then
+            if [ "$cur_is_real_dir" -ne 1 ]; then
+                die "Refusing ambiguous path containing '..' through non-existent directory '${cur}' in '${raw}'."
+            fi
+            if [ -d "$cur" ]; then
+                cur="$(cd -P "$cur" && pwd -P)" \
+                    || die "Failed to physically resolve directory '${cur}' in '${raw}'."
+            fi
+            cur="$(dirname "$cur")"
+            if [ -d "$cur" ]; then
+                cur="$(cd -P "$cur" && pwd -P)" \
+                    || die "Failed to physically resolve parent directory '${cur}' in '${raw}'."
+                cur_is_real_dir=1
+            fi
+        else
+            if [ "$cur" = "/" ]; then
+                next="/${seg}"
+            else
+                next="${cur}/${seg}"
+            fi
+            if [ -d "$next" ]; then
+                cur="$(cd -P "$next" && pwd -P)" \
+                    || die "Failed to physically resolve directory '${next}' in '${raw}'."
+                cur_is_real_dir=1
+            else
+                cur="$next"
+                cur_is_real_dir=0
+            fi
+        fi
+        idx=$((idx + 1))
     done
-    if [ -d "$anc" ]; then
-        anc_real="$(cd -P "$anc" 2>/dev/null && pwd -P)" || anc_real="$anc"
-    else
-        anc_real="$anc"
-    fi
-    if [ "$anc_real" = "/" ]; then
-        printf '/%s' "$tail"
-    else
-        printf '%s/%s' "$anc_real" "$tail"
-    fi
+    printf '%s' "$cur"
 }
 
 paths_overlap() {
@@ -160,22 +174,115 @@ paths_overlap() {
     return 1
 }
 
+fs_is_case_insensitive() {
+    local dir="$1"
+    local base flipped test_path uname_s
+    uname_s="$(uname -s 2>/dev/null || true)"
+    case "$uname_s" in
+        Darwin|MINGW*|MSYS*|CYGWIN*)
+            return 0
+            ;;
+    esac
+    base="$(basename "$dir")"
+    flipped="$(printf '%s' "$base" | tr '[:lower:][:upper:]' '[:upper:][:lower:]')"
+    if [ "$flipped" != "$base" ]; then
+        test_path="$(dirname "$dir")/${flipped}"
+        if [ "$dir" -ef "$test_path" ]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+physical_paths_overlap() {
+    local pa="$1"
+    local pb="$2"
+    local ex_a="$pa" tail_a="" ex_b="$pb" tail_b=""
+    local anc=""
+
+    if paths_overlap "$pa" "$pb"; then
+        return 0
+    fi
+
+    # Find deepest existing ancestor + non-existing tail for both paths.
+    while [ ! -e "$ex_a" ] && [ ! -L "$ex_a" ] && [ "$ex_a" != "/" ]; do
+        if [ -z "$tail_a" ]; then
+            tail_a="$(basename "$ex_a")"
+        else
+            tail_a="$(basename "$ex_a")/${tail_a}"
+        fi
+        ex_a="$(dirname "$ex_a")"
+    done
+    while [ ! -e "$ex_b" ] && [ ! -L "$ex_b" ] && [ "$ex_b" != "/" ]; do
+        if [ -z "$tail_b" ]; then
+            tail_b="$(basename "$ex_b")"
+        else
+            tail_b="$(basename "$ex_b")/${tail_b}"
+        fi
+        ex_b="$(dirname "$ex_b")"
+    done
+
+    # Check if ex_b is physically identical to ex_a or any ancestor of ex_a (when pb has no non-existing tail).
+    if [ -z "$tail_b" ]; then
+        anc="$ex_a"
+        while :; do
+            if [ "$anc" -ef "$ex_b" ]; then
+                return 0
+            fi
+            [ "$anc" = "/" ] && break
+            anc="$(dirname "$anc")"
+        done
+    fi
+
+    # Symmetric check: ex_a is physically identical to ex_b or any ancestor of ex_b (when pa has no non-existing tail).
+    if [ -z "$tail_a" ]; then
+        anc="$ex_b"
+        while :; do
+            if [ "$anc" -ef "$ex_a" ]; then
+                return 0
+            fi
+            [ "$anc" = "/" ] && break
+            anc="$(dirname "$anc")"
+        done
+    fi
+
+    # If both share the same physical deepest existing ancestor, compare tails (case-insensitively on case-insensitive FS).
+    if [ "$ex_a" -ef "$ex_b" ]; then
+        if [ -z "$tail_a" ] || [ -z "$tail_b" ]; then
+            return 0
+        fi
+        if paths_overlap "/${tail_a}" "/${tail_b}"; then
+            return 0
+        fi
+        if fs_is_case_insensitive "$ex_a"; then
+            local la lb
+            la="$(printf '%s' "$tail_a" | tr '[:upper:]' '[:lower:]')"
+            lb="$(printf '%s' "$tail_b" | tr '[:upper:]' '[:lower:]')"
+            if paths_overlap "/${la}" "/${lb}"; then
+                return 0
+            fi
+        fi
+    fi
+
+    return 1
+}
+
 validate_non_overlapping_destinations() {
-    local inst_real="" plug_real=""
-    if paths_overlap "$INSTALL_DIR" "$PLUGIN_DIR"; then
+    if physical_paths_overlap "$INSTALL_DIR" "$PLUGIN_DIR"; then
         die "Refusing overlapping --install-dir ('${INSTALL_DIR}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
     fi
-    if paths_overlap "$PREV_DIR" "$PLUGIN_DIR"; then
+    if physical_paths_overlap "$PREV_DIR" "$PLUGIN_DIR"; then
         die "Refusing overlapping rollback snapshot ('${PREV_DIR}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
     fi
-    if [ -n "${STAGING_PARENT:-}" ] && paths_overlap "$STAGING_PARENT" "$PLUGIN_DIR"; then
-        die "Refusing overlapping staging directory ('${STAGING_PARENT}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
-    fi
-    if [ -d "$INSTALL_DIR" ] && [ -d "$PLUGIN_DIR" ]; then
-        inst_real="$(cd -P "$INSTALL_DIR" 2>/dev/null && pwd -P)" || inst_real="$INSTALL_DIR"
-        plug_real="$(cd -P "$PLUGIN_DIR" 2>/dev/null && pwd -P)" || plug_real="$PLUGIN_DIR"
-        if paths_overlap "$inst_real" "$plug_real"; then
-            die "Refusing overlapping physical --install-dir ('${inst_real}') and --plugin-dir ('${plug_real}'); destinations must be disjoint trees."
+    if [ -n "${STAGING_PARENT:-}" ]; then
+        if physical_paths_overlap "$INSTALL_DIR" "$STAGING_PARENT"; then
+            die "Refusing overlapping --install-dir ('${INSTALL_DIR}') and staging directory ('${STAGING_PARENT}'); destinations must be disjoint trees."
+        fi
+        if physical_paths_overlap "$PREV_DIR" "$STAGING_PARENT"; then
+            die "Refusing overlapping rollback snapshot ('${PREV_DIR}') and staging directory ('${STAGING_PARENT}'); destinations must be disjoint trees."
+        fi
+        if physical_paths_overlap "$STAGING_PARENT" "$PLUGIN_DIR"; then
+            die "Refusing overlapping staging directory ('${STAGING_PARENT}') and --plugin-dir ('${PLUGIN_DIR}'); destinations must be disjoint trees."
         fi
     fi
 }
@@ -496,7 +603,8 @@ run_json_canary_awk() {
             return acc
         }
         function encode_cp(cp,    b1, b2, b3, b4) {
-            if (cp == 0) return "\001NUL\001"
+            if (cp == 0) return "\0010"
+            if (cp == 1) return "\0011"
             if (cp < 128) return sprintf("%c", cp)
             if (cp < 2048) {
                 b1 = 192 + int(cp / 64)
@@ -1016,6 +1124,21 @@ validate_prev_dir_safe() {
     fi
 }
 
+replace_symlink_atomic() {
+    local target="$1"
+    local dest="$2"
+    local tmp="${dest}.tmp.$$"
+    rm -f "$tmp"
+    ln -s "$target" "$tmp" || return 1
+    if [ -L "$dest" ]; then
+        rm -f "$dest" || { rm -f "$tmp"; return 1; }
+    elif [ -d "$dest" ]; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+}
+
 snapshot_prev_known_good() {
     local include_plugin="${1:-0}"
     local prev_new="${STAGING_DIR}/prev_new"
@@ -1024,16 +1147,32 @@ snapshot_prev_known_good() {
     local alias_bin="${INSTALL_DIR}/fractalpus"
 
     validate_prev_dir_safe
+    if [ -d "$native_bin" ]; then
+        die "Refusing installation: binary path '${native_bin}' resolves to a directory."
+    fi
+    if [ -d "$alias_bin" ]; then
+        die "Refusing installation: alias path '${alias_bin}' resolves to a directory."
+    fi
 
     mkdir -p "$prev_new"
     HAD_PREV_BIN=0
+    HAD_PREV_BIN_TYPE="none"
+    HAD_PREV_BIN_TARGET=""
     HAD_PREV_ALIAS_TYPE="none"
     HAD_PREV_ALIAS_TARGET=""
     HAD_PREV_PLUGIN=0
 
-    if [ -f "$native_bin" ]; then
+    if [ -L "$native_bin" ]; then
+        HAD_PREV_BIN_TARGET="$(readlink "$native_bin")" \
+            || die "Failed to read existing native binary symlink target."
+        printf '%s' "$HAD_PREV_BIN_TARGET" > "${prev_new}/fractalpus-native.symlink_target" \
+            || die "Failed to record existing native binary symlink target in .prev_known_good."
+        HAD_PREV_BIN_TYPE="symlink"
+        HAD_PREV_BIN=1
+    elif [ -f "$native_bin" ]; then
         cp -p "$native_bin" "${prev_new}/fractalpus-native" \
             || die "Failed to snapshot existing binary into .prev_known_good."
+        HAD_PREV_BIN_TYPE="file"
         HAD_PREV_BIN=1
     fi
 
@@ -1082,21 +1221,40 @@ restore_from_prev() {
     local native_bin="${INSTALL_DIR}/fractalpus-native"
     local alias_bin="${INSTALL_DIR}/fractalpus"
 
-    if [ "$HAD_PREV_BIN" -eq 1 ] && [ -f "${PREV_DIR}/fractalpus-native" ]; then
-        mkdir -p "$INSTALL_DIR"
-        cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
-            && mv -f "${native_bin}.rollback.$$" "$native_bin"
-    elif [ "$HAD_PREV_BIN" -eq 0 ]; then
-        rm -f "$native_bin"
-    fi
+    case "$HAD_PREV_BIN_TYPE" in
+        symlink)
+            mkdir -p "$INSTALL_DIR"
+            if [ -n "$HAD_PREV_BIN_TARGET" ]; then
+                replace_symlink_atomic "$HAD_PREV_BIN_TARGET" "$native_bin"
+            elif [ -f "${PREV_DIR}/fractalpus-native.symlink_target" ]; then
+                replace_symlink_atomic "$(cat "${PREV_DIR}/fractalpus-native.symlink_target")" "$native_bin"
+            fi
+            ;;
+        file)
+            if [ -f "${PREV_DIR}/fractalpus-native" ]; then
+                mkdir -p "$INSTALL_DIR"
+                cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
+                    && mv -f "${native_bin}.rollback.$$" "$native_bin"
+            fi
+            ;;
+        none|*)
+            if [ "$HAD_PREV_BIN" -eq 1 ] && [ -f "${PREV_DIR}/fractalpus-native" ]; then
+                mkdir -p "$INSTALL_DIR"
+                cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
+                    && mv -f "${native_bin}.rollback.$$" "$native_bin"
+            elif [ "$HAD_PREV_BIN" -eq 0 ]; then
+                rm -f "$native_bin"
+            fi
+            ;;
+    esac
 
     case "$HAD_PREV_ALIAS_TYPE" in
         symlink)
             mkdir -p "$INSTALL_DIR"
             if [ -n "$HAD_PREV_ALIAS_TARGET" ]; then
-                ln -sf "$HAD_PREV_ALIAS_TARGET" "$alias_bin"
+                replace_symlink_atomic "$HAD_PREV_ALIAS_TARGET" "$alias_bin"
             elif [ -f "${PREV_DIR}/fractalpus.symlink_target" ]; then
-                ln -sf "$(cat "${PREV_DIR}/fractalpus.symlink_target")" "$alias_bin"
+                replace_symlink_atomic "$(cat "${PREV_DIR}/fractalpus.symlink_target")" "$alias_bin"
             fi
             ;;
         file)
@@ -1188,7 +1346,7 @@ acquire_install_lock() {
         LOCK_HELD=1
         return 0
     fi
-    exec 9>&- 2>/dev/null || true
+    { exec 9>&-; } 2>/dev/null || true
     die "Another Fractalpus installation/upgrade holds the exclusive lock at ${LOCK_FILE}."
 }
 
@@ -1213,17 +1371,17 @@ acquire_plugin_lock() {
         PLUGIN_LOCK_HELD=1
         return 0
     fi
-    exec 8>&- 2>/dev/null || true
+    { exec 8>&-; } 2>/dev/null || true
     die "Another Fractalpus installation holds the exclusive plugin lock at ${PLUGIN_LOCK_FILE}."
 }
 
 release_install_lock() {
     if [ "${PLUGIN_LOCK_HELD:-0}" -eq 1 ]; then
-        exec 8>&- 2>/dev/null || true
+        { exec 8>&-; } 2>/dev/null || true
         PLUGIN_LOCK_HELD=0
     fi
     if [ "${LOCK_HELD:-0}" -eq 1 ]; then
-        exec 9>&- 2>/dev/null || true
+        { exec 9>&-; } 2>/dev/null || true
         LOCK_HELD=0
     fi
 }
@@ -1449,9 +1607,15 @@ main() {
     PLUGIN_MUTATED=0
     ROLLBACK_ARMED=1
     mkdir -p "$INSTALL_DIR"
+    if [ -d "$native_bin" ]; then
+        die "Refusing installation: binary path '${native_bin}' resolves to a directory."
+    fi
+    if [ -d "$alias_bin" ]; then
+        die "Refusing installation: alias path '${alias_bin}' resolves to a directory."
+    fi
     mv -f "$staged_bin" "$native_bin" \
         || die "Failed to move staged binary into ${native_bin}."
-    ln -sf "fractalpus-native" "$alias_bin" \
+    replace_symlink_atomic "fractalpus-native" "$alias_bin" \
         || die "Failed to create symlink ${alias_bin} -> fractalpus-native."
 
     if [ -n "$staged_plugin" ]; then

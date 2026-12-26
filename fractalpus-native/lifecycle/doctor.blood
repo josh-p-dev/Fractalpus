@@ -688,31 +688,19 @@ priv fn doc_resolve_primary_repo_root(repo_root: str) -> Option<str> needs { std
         doc_normalize_path_lexical(std.path.join(norm_repo, doc_normalize_slashes(raw_gitdir)))
     }
 
-    let common_git_dir = ""
     let commondir_file = doc_normalize_path_lexical(std.path.join(gitdir_path, "commondir"))
-    if doc_is_file(commondir_file) {
-        if doc_read_text_opt(commondir_file) is .Some(cd_raw) {
-            let cd_text = doc_strip_utf8_bom(cd_raw).trim()
-            if !cd_text.is_empty() {
-                common_git_dir = if doc_is_abs_path(cd_text) {
-                    doc_normalize_path_lexical(cd_text)
-                } else {
-                    doc_normalize_path_lexical(std.path.join(gitdir_path, doc_normalize_slashes(cd_text)))
-                }
-            }
-        }
+    if !doc_is_file(commondir_file) {
+        return .None
+    }
+    let .Some(cd_raw) = doc_read_text_opt(commondir_file) else { return .None }
+    let cd_text = doc_strip_utf8_bom(cd_raw).trim()
+    if cd_text.is_empty() {
+        return .None
+    }
+    let common_git_dir = if doc_is_abs_path(cd_text) {
+        doc_normalize_path_lexical(cd_text)
     } else {
-        // Fallback when commondir file is absent: recognize standard `<primary>/.git/worktrees/<name>`
-        // layout only (never submodules under `/.git/modules/`).
-        let wt_marker = "/.git/worktrees/"
-        let wt_pos: Option<u64> = try {
-            .Some(gitdir_path.find(wt_marker)?)
-        } catch {
-            NotFound { .. } => .None,
-        }
-        if wt_pos is .Some(idx) {
-            common_git_dir = doc_normalize_path_lexical("${gitdir_path[0..idx]}/.git")
-        }
+        doc_normalize_path_lexical(std.path.join(gitdir_path, doc_normalize_slashes(cd_text)))
     }
 
     if common_git_dir.is_empty() {

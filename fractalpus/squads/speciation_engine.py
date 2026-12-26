@@ -43,17 +43,25 @@ from fractalpus.specialization.policy import (
     is_model_or_tier_banned,
     load_banned_models_from_config,
 )
+from fractalpus.squads.catalog import (
+    SPECIATED_SQUAD_CATALOG,
+    list_speciated_squads,
+    match_lane_to_speciated_squad,
+)
 from fractalpus.topology_ledger import canonical_json_sha256
 
 __all__ = [
     "JevClusteringReceipt",
+    "SPECIATED_SQUAD_CATALOG",
     "SpeciationAction",
     "SpeciationEngine",
     "SpeciationReport",
     "SquadFitnessMetrics",
     "StackTelemetry",
     "cluster_domains_with_jev",
+    "list_speciated_squads",
     "load_repo_outcomes",
+    "match_lane_to_speciated_squad",
     "resolve_squad_for_task",
     "run_speciation_cycle",
     "scan_repo_stack_telemetry",
@@ -101,6 +109,9 @@ _EXT_TO_LANGUAGE: dict[str, str] = {
     ".sh": "shell",
     ".ps1": "powershell",
     ".sql": "sql",
+    ".gd": "gdscript",
+    ".tscn": "gdscript",
+    ".blood": "blood",
 }
 
 _KNOWN_MANIFESTS: frozenset[str] = frozenset(
@@ -113,6 +124,8 @@ _KNOWN_MANIFESTS: frozenset[str] = frozenset(
         "tsconfig.json",
         "go.mod",
         "Dockerfile",
+        "project.godot",
+        "package.blood",
     }
 )
 
@@ -155,6 +168,21 @@ _SECURITY_TOKENS: tuple[str, ...] = (
     "rbac",
     "jwt",
     "secret",
+)
+_GODOT_TOKENS: tuple[str, ...] = (
+    "godot",
+    "gdscript",
+    "tscn",
+    "tres",
+    "project.godot",
+    "scenes",
+    "autoload",
+)
+_BLOOD_TOKENS: tuple[str, ...] = (
+    "blood",
+    "package.blood",
+    "blood_native",
+    "blood-native",
 )
 _GENERIC_DIRS: frozenset[str] = frozenset(
     {
@@ -492,6 +520,24 @@ def scan_repo_stack_telemetry(repo_root: str | Path) -> StackTelemetry:
                     signals_set.add("security")
                     domain_files_mut.setdefault("_security", []).append(rel_path)
 
+                # Godot / GDScript signals
+                if (
+                    ext in (".gd", ".tscn", ".tres")
+                    or fname == "project.godot"
+                    or _file_has_signal_token(rel_lower, _GODOT_TOKENS)
+                ):
+                    signals_set.add("godot_gdscript")
+                    domain_files_mut.setdefault("_godot", []).append(rel_path)
+
+                # Blood native signals
+                if (
+                    ext == ".blood"
+                    or fname == "package.blood"
+                    or _file_has_signal_token(rel_lower, _BLOOD_TOKENS)
+                ):
+                    signals_set.add("blood_native")
+                    domain_files_mut.setdefault("_blood", []).append(rel_path)
+
     detected_domains_list: list[str] = []
     domain_files_final: dict[str, tuple[str, ...]] = {}
 
@@ -517,6 +563,16 @@ def scan_repo_stack_telemetry(repo_root: str | Path) -> StackTelemetry:
     if sec_files:
         detected_domains_list.append("security-redteam-squad")
         domain_files_final["security-redteam-squad"] = tuple(sorted(dict.fromkeys(sec_files)))
+
+    godot_files = domain_files_mut.get("_godot", [])
+    if godot_files:
+        detected_domains_list.append("godot-gdscript-squad")
+        domain_files_final["godot-gdscript-squad"] = tuple(sorted(dict.fromkeys(godot_files)))
+
+    blood_files = domain_files_mut.get("_blood", [])
+    if blood_files:
+        detected_domains_list.append("blood-native-squad")
+        domain_files_final["blood-native-squad"] = tuple(sorted(dict.fromkeys(blood_files)))
 
     # Organic subsystem squads for every distinct subsystem cluster discovered.
     # No artificial cap on discovered domains.
@@ -807,17 +863,21 @@ def cluster_domains_with_jev(
 
 def _is_glob_broader(glob_a: str, glob_b: str) -> bool:
     """Return True if ``glob_a`` strictly covers ``glob_b`` as a broader directory/glob ancestor."""
-    a = _normalize_rel_path(glob_a).lower().rstrip("/")
-    b = _normalize_rel_path(glob_b).lower().rstrip("/")
+    raw_a = re.sub(r"/+", "/", _normalize_rel_path(str(glob_a or "").strip()))
+    raw_b = re.sub(r"/+", "/", _normalize_rel_path(str(glob_b or "").strip()))
+    a = raw_a.lower().rstrip("/")
+    b = raw_b.lower().rstrip("/")
     if not a or not b or a == b:
         return False
+    if a == "**":
+        return b != "**"
     if a.endswith("/**"):
         a_pref = a[:-3].rstrip("/")
         if b == a_pref or b.startswith(a_pref + "/"):
             if b.endswith("/**") and len(b[:-3].rstrip("/")) <= len(a_pref):
                 return False
             return True
-    if glob_a.rstrip().endswith("/") and b.startswith(a + "/"):
+    if raw_a.endswith("/") and b.startswith(a + "/"):
         return True
     return False
 
@@ -827,7 +887,7 @@ def _canonicalize_disjoint_globs(globs: Sequence[str]) -> tuple[str, ...]:
     cleaned: list[str] = []
     seen_lower: set[str] = set()
     for raw_g in globs:
-        norm = _normalize_rel_path(raw_g)
+        norm = re.sub(r"/+", "/", _normalize_rel_path(str(raw_g or "").strip()))
         if not norm:
             continue
         key = norm.lower()
@@ -861,14 +921,15 @@ def _derive_disjoint_builder_globs(
 ) -> list[tuple[str, tuple[str, ...]]]:
     """Partition domain files into strictly disjoint horizontal builder slices."""
     if explicit_globs:
-        clean = [g for g in (_normalize_rel_path(x) for x in explicit_globs) if g]
-        if len(clean) == 1:
-            return [("builder-core", (clean[0],))]
-        slices: list[tuple[str, tuple[str, ...]]] = []
-        for idx, glob_pat in enumerate(clean):
-            slug = _slugify(Path(glob_pat.rstrip("/*")).name or f"slice-{idx + 1}")
-            slices.append((f"builder-{slug}-{idx + 1}", (glob_pat,)))
-        return slices
+        clean = list(_canonicalize_disjoint_globs(explicit_globs))
+        if clean:
+            if len(clean) == 1:
+                return [("builder-core", (clean[0],))]
+            slices: list[tuple[str, tuple[str, ...]]] = []
+            for idx, glob_pat in enumerate(clean):
+                slug = _slugify(Path(glob_pat.rstrip("/*")).name or f"slice-{idx + 1}")
+                slices.append((f"builder-{slug}-{idx + 1}", (glob_pat,)))
+            return slices
 
     base_slug = _slugify(squad_id.removesuffix("-squad"))
     return partition_files_into_disjoint_globs(
@@ -988,7 +1049,16 @@ class SpeciationEngine:
         ]
 
         for suffix, globs in builder_slices:
-            globs_desc = ", ".join(g.replace("/**", " directory") for g in globs)
+            globs_desc = ", ".join(
+                g.replace("/**", " directory")
+                if ("*" not in g.replace("/**", "") and "?" not in g)
+                else (
+                    f"{Path(g.rstrip('/')).parent.as_posix()} files"
+                    if "/" in g and Path(g.rstrip("/")).parent.as_posix() != "."
+                    else "assigned files"
+                )
+                for g in globs
+            )
             members_list.append(
                 SquadMemberV1(
                     slot_suffix=suffix,

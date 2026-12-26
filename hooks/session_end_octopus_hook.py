@@ -295,15 +295,26 @@ def _atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
                 pass
 
 
-def _append_jsonl_locked(path: Path, record: dict[str, Any], lock_timeout_s: float = 0.05) -> None:
-    """Append a single JSON line with LF newline under local file lock (no fsync stall)."""
+def _append_jsonl_batch_locked(
+    path: Path,
+    records: list[dict[str, Any]],
+    lock_timeout_s: float = 0.05,
+) -> None:
+    """Append one or more JSON lines with LF newlines under a single local file lock (no fsync stall)."""
+    if not records:
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.parent / f".{path.name}.lock"
-    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    payload = b"".join((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8") for rec in records)
     with _fallback_file_lock(lock_path, timeout_s=lock_timeout_s):
         with open(path, "ab") as fh:
-            fh.write(line)
+            fh.write(payload)
             fh.flush()
+
+
+def _append_jsonl_locked(path: Path, record: dict[str, Any], lock_timeout_s: float = 0.05) -> None:
+    """Append a single JSON line with LF newline under local file lock (no fsync stall)."""
+    _append_jsonl_batch_locked(path, [record], lock_timeout_s=lock_timeout_s)
 
 
 def _emit_response(payload: dict[str, Any]) -> None:
@@ -588,6 +599,8 @@ def _phase_trajectory_compression(
 
     tier_a_promoted = 0
     tier_b_queued = 0
+    promotion_receipts: list[dict[str, Any]] = []
+    pending_records: list[dict[str, Any]] = []
 
     for pattern, count in repeated[:_MAX_PROMOTIONS_PER_RUN]:
         if _budget_exceeded(deadline):
@@ -631,7 +644,7 @@ def _phase_trajectory_compression(
                 "rollback": rollback,
                 "ts_utc": now_iso,
             }
-            _append_jsonl_locked(promotions_path, receipt, lock_timeout_s=0.04)
+            promotion_receipts.append(receipt)
             seen_promoted.add(slug)
             seen_promoted.add(fp)
             tier_a_promoted += 1
@@ -650,9 +663,14 @@ def _phase_trajectory_compression(
                 "fingerprint": fp,
                 "ts_utc": now_iso,
             }
-            _append_jsonl_locked(pending_path, pending_rec, lock_timeout_s=0.04)
+            pending_records.append(pending_rec)
             seen_pending.add(fp)
             tier_b_queued += 1
+
+    if promotion_receipts:
+        _append_jsonl_batch_locked(promotions_path, promotion_receipts, lock_timeout_s=0.04)
+    if pending_records:
+        _append_jsonl_batch_locked(pending_path, pending_records, lock_timeout_s=0.04)
 
     brain_count = _try_octopus_brain(ops_dir, commands, deadline)
     return (brain_count + tier_a_promoted, tier_b_queued, len(repeated))
@@ -744,6 +762,7 @@ def _phase_scar_harvest(
             existing_fps.add(fp)
 
     harvested = 0
+    new_scars: list[dict[str, Any]] = []
     for source, raw_text in candidates:
         if harvested >= _MAX_SCARS_PER_RUN or _budget_exceeded(deadline):
             break
@@ -763,9 +782,11 @@ def _phase_scar_harvest(
             "event_type": event_type,
             "ts_utc": now_iso,
         }
-        _append_jsonl_locked(graveyard_path, scar_rec, lock_timeout_s=0.04)
+        new_scars.append(scar_rec)
         existing_fps.add(fp)
         harvested += 1
+    if new_scars:
+        _append_jsonl_batch_locked(graveyard_path, new_scars, lock_timeout_s=0.04)
     return harvested
 
 

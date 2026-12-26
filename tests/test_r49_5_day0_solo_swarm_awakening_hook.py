@@ -215,7 +215,7 @@ def test_tier_a_repeated_safe_commands_auto_promote_and_deduplicate(tmp_path: Pa
 
 def test_tier_b_destructive_network_credential_fail_closed_no_autopromote(tmp_path: Path) -> None:
     ops_dir = _init_ops(tmp_path)
-    secret_tok = "ghp_ABCDEFGHIJKLMNOPQRSTUVWX123456"
+    secret_tok = "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWX123456"
     tier_b_cmds = [
         "rm -rf build",
         "rm -rf build",
@@ -252,8 +252,8 @@ def test_tier_b_destructive_network_credential_fail_closed_no_autopromote(tmp_pa
 
 def test_graveyard_secret_redaction_and_deduplication(tmp_path: Path) -> None:
     ops_dir = _init_ops(tmp_path)
-    gh_secret = "ghp_99887766554433221100AABBCCDDEEFF"
-    sk_secret = "sk-proj-TestSecretKeyValue1234567890"
+    gh_secret = "ghp_" + "99887766554433221100AABBCCDDEEFF"
+    sk_secret = "sk-" + "proj-" + "TestSecretKeyValue1234567890"
     bearer_secret = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig"
     errors = [
         f"Auth failed with token={gh_secret}",

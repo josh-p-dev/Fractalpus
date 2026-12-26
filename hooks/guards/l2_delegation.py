@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any
@@ -11,6 +10,7 @@ from . import GuardContext, register_guard
 from ._context import (
     _ALLOWED_COORDINATOR_SUBAGENT_TYPES,
     _extract_subagent_type,
+    _get_config_loader,
     _is_command_tool,
     _is_invoke_subagent,
     _is_swarm_add,
@@ -20,8 +20,8 @@ from ._paths import (
     _classify_concern_bucket,
     _is_critical_governance_path,
     _matches_any_glob,
+    _norm_path_key,
     _path_is_within,
-    _resolve_allowed_coordinator_dirs,
     _resolve_target_path,
     _strip_extended_length_prefix,
     is_allowed_coordinator_path,
@@ -45,6 +45,7 @@ from .topology_ceiling import (
     _is_strict_org_bus_law,
 )
 
+_ALLOWED_COORDINATOR_RUNTIME_LEVELS: frozenset[str] = frozenset({"L1", "L2"})
 _L2_RUNTIME_CLOSEOUT_BASENAMES: frozenset[str] = frozenset({
     "deliverable.md",
     "done.json",
@@ -52,6 +53,9 @@ _L2_RUNTIME_CLOSEOUT_BASENAMES: frozenset[str] = frozenset({
     "shift_handoff.json",
 })
 _L2_RUNTIME_BRIEF_SUFFIX = "_brief.md"
+_RUNTIME_DOC_EXTENSIONS: frozenset[str] = frozenset({".md", ".json", ".txt", ".yaml", ".yml"})
+_RUNTIME_RUN_EXTENSIONS: frozenset[str] = frozenset({".md", ".json", ".jsonl", ".txt", ".yaml", ".yml"})
+_RUNTIME_LEASE_EXTENSIONS: frozenset[str] = frozenset({".claim", ".json", ".lock"})
 
 
 def _is_l2_closeout_artifact_name(filename: str) -> bool:
@@ -62,63 +66,294 @@ def _is_l2_closeout_artifact_name(filename: str) -> bool:
     return low.endswith(_L2_RUNTIME_BRIEF_SUFFIX) and len(low) > len(_L2_RUNTIME_BRIEF_SUFFIX)
 
 
-def _resolve_worktree_ops_runtime_dir(ws_root: Path | None) -> Path | None:
-    """Resolve ``paths.ops_runtime_dir`` from the main repo when ``ws_root`` is a git worktree."""
+def _is_lexical_within(raw_path: Path, base: Path) -> bool:
+    """Return True if ``raw_path`` lexically equals or lies inside ``base`` without resolving symlinks."""
+    try:
+        r = os.path.normcase(os.path.normpath(str(raw_path)))
+        b = os.path.normcase(os.path.normpath(str(base)))
+    except (OSError, ValueError):
+        return False
+    b_prefix = b.rstrip("\\/") + os.sep
+    return r == b or r.startswith(b_prefix)
+
+
+def _relative_parts_within(resolved: Path, root: Path) -> list[str] | None:
+    """Return case-safe relative path segments when ``resolved`` lies strictly inside ``root``."""
+    if not _path_is_within(resolved, root):
+        return None
+    res_norm = os.path.normcase(os.path.normpath(str(resolved)))
+    root_norm = os.path.normcase(os.path.normpath(str(root)))
+    if res_norm == root_norm:
+        return None
+    rel_str = res_norm[len(root_norm.rstrip("\\/")) + 1 :]
+    parts = [p for p in rel_str.replace("\\", "/").split("/") if p]
+    return parts if parts else None
+
+
+def _find_git_root(ws_root: Path) -> Path | None:
+    """Return the nearest ancestor of ``ws_root`` containing a ``.git`` entry."""
+    try:
+        cur = ws_root.resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+    for anc in (cur, *cur.parents):
+        dot_git = anc / ".git"
+        if dot_git.exists() or dot_git.is_symlink():
+            return anc
+    return None
+
+
+def _resolve_validated_worktree_primary_repo(git_root: Path | None) -> Path | None:
+    """Return the primary repo root iff ``git_root`` is a verified linked git worktree.
+
+    Verifies:
+    1. ``<git_root>/.git`` is a regular file (not a dir or symlink) with a single ``gitdir:`` line.
+    2. ``gitdir`` resolves to an existing directory directly under ``<common_git_dir>/worktrees/``.
+    3. ``<gitdir>/commondir`` has a single line resolving to an existing ``.git`` directory whose
+       parent is a distinct primary repository with a ``.git`` directory.
+    4. ``<gitdir>/gitdir`` backlink has a single line resolving back to ``<git_root>/.git``.
+    """
+    if git_root is None:
+        return None
+    try:
+        canon_root = git_root.resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+    dot_git = canon_root / ".git"
+    if dot_git.is_symlink() or not dot_git.is_file() or dot_git.is_dir():
+        return None
+    try:
+        raw_text = dot_git.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return None
+    non_empty_lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if len(non_empty_lines) != 1 or not non_empty_lines[0].lower().startswith("gitdir:"):
+        return None
+    raw_gitdir = non_empty_lines[0].split(":", 1)[1].strip()
+    if not raw_gitdir:
+        return None
+    gitdir_path = _resolve_target_path(raw_gitdir, canon_root)
+    if gitdir_path is None or not gitdir_path.is_dir():
+        return None
+
+    commondir_file = gitdir_path / "commondir"
+    if commondir_file.is_symlink() or not commondir_file.is_file():
+        return None
+    try:
+        commondir_raw = commondir_file.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return None
+    commondir_lines = [line.strip() for line in commondir_raw.splitlines() if line.strip()]
+    if len(commondir_lines) != 1:
+        return None
+    common_git_dir = _resolve_target_path(commondir_lines[0], gitdir_path)
+    if common_git_dir is None or not common_git_dir.is_dir() or common_git_dir.name != ".git":
+        return None
+    primary_root = common_git_dir.parent
+    if _norm_path_key(primary_root) == _norm_path_key(canon_root) or not (primary_root / ".git").is_dir():
+        return None
+
+    if _norm_path_key(gitdir_path.parent) != _norm_path_key(common_git_dir / "worktrees"):
+        return None
+
+    backlink_file = gitdir_path / "gitdir"
+    if backlink_file.is_symlink() or not backlink_file.is_file():
+        return None
+    try:
+        backlink_raw = backlink_file.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return None
+    backlink_lines = [line.strip() for line in backlink_raw.splitlines() if line.strip()]
+    if len(backlink_lines) != 1:
+        return None
+    backlink_target = _resolve_target_path(backlink_lines[0], gitdir_path)
+    if backlink_target is None or _norm_path_key(backlink_target) != _norm_path_key(dot_git):
+        return None
+
+    return primary_root
+
+
+def _is_valid_runtime_root(
+    candidate: Path,
+    ws_root: Path | None,
+    *,
+    airgap_mode: bool = False,
+) -> bool:
+    """Return True iff ``candidate`` is a canonical, non-broad runtime root."""
+    import tempfile
+
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, ValueError):
+        return False
+    if resolved.parent == resolved:
+        return False
+    try:
+        home_resolved = Path.home().resolve(strict=False)
+        if _norm_path_key(resolved) == _norm_path_key(home_resolved):
+            return False
+    except (OSError, RuntimeError, ValueError):
+        pass
+    try:
+        tmp_resolved = Path(tempfile.gettempdir()).resolve(strict=False)
+        if _norm_path_key(resolved) == _norm_path_key(tmp_resolved):
+            return False
+    except (OSError, ValueError):
+        pass
+    if airgap_mode:
+        if ws_root is None or not _path_is_within(resolved, ws_root):
+            return False
+    if ws_root is not None:
+        if _path_is_within(ws_root, resolved):
+            return False
+        if _path_is_within(resolved, ws_root):
+            try:
+                canon_ws = ws_root.resolve(strict=False)
+            except (OSError, ValueError):
+                return False
+            ops_dir = canon_ws / ".ops"
+            if ops_dir.is_symlink():
+                return False
+            try:
+                ops_resolved = ops_dir.resolve(strict=False)
+            except (OSError, ValueError):
+                return False
+            if os.path.normcase(os.path.normpath(str(ops_resolved))) != os.path.normcase(
+                os.path.normpath(str(ops_dir))
+            ):
+                return False
+            if not _path_is_within(resolved, ops_resolved):
+                return False
+    return True
+
+
+def _resolve_trusted_coordinator_dirs(
+    payload: dict[str, Any],
+    ws_root: Path | None,
+) -> list[Path]:
+    """Resolve trusted runtime roots via config_loader with strict worktree & airgap validation."""
     if ws_root is None:
-        return None
-    git_pointer = ws_root / ".git"
-    if not git_pointer.is_file():
-        return None
-    try:
-        raw = git_pointer.read_text(encoding="utf-8", errors="ignore").strip()
-    except OSError:
-        return None
-    if not raw.lower().startswith("gitdir:"):
-        return None
-    gitdir_str = raw.split(":", 1)[1].strip()
-    if not gitdir_str:
-        return None
-    gitdir = _resolve_target_path(gitdir_str, ws_root)
-    if gitdir is None:
-        return None
-    # Typical git worktree pointer: <main_repo>/.git/worktrees/<slot>
-    main_repo: Path | None = None
-    for parent in (gitdir, *gitdir.parents):
-        if parent.name == ".git":
-            main_repo = parent.parent
-            break
-    if main_repo is None:
-        return None
-    cfg_path = main_repo / ".ops" / "fractalpus.json"
-    if not cfg_path.is_file():
-        return None
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    paths_cfg = data.get("paths")
-    if not isinstance(paths_cfg, dict):
-        return None
-    raw_dir = paths_cfg.get("ops_runtime_dir")
-    if not isinstance(raw_dir, str) or not raw_dir.strip():
-        return None
-    return _resolve_target_path(raw_dir, main_repo)
+        return []
+    inherit_wt = True
+    git_root = _find_git_root(ws_root)
+    if git_root is not None:
+        dot_git = git_root / ".git"
+        is_git_pointer = dot_git.is_symlink() or (dot_git.is_file() and not dot_git.is_dir())
+        if is_git_pointer and _resolve_validated_worktree_primary_repo(git_root) is None:
+            # Malformed or unverified .git pointer: disable primary-repo worktree inheritance.
+            inherit_wt = False
 
+    try:
+        cfg_loader = _get_config_loader()
+        cfg = cfg_loader.load_config(cwd=str(ws_root), inherit_worktree_config=inherit_wt)
+        airgap_mode = bool(cfg_loader.is_airgap_mode(cfg))
+        paths = cfg_loader.resolve_paths(cwd=str(ws_root), cfg=cfg)
+    except Exception:
+        return []
+    if not isinstance(paths, dict):
+        return []
 
-def _is_in_antigravity_brain_scratch(resolved: Path) -> bool:
-    """Return True if ``resolved`` lies under ``.gemini/antigravity/brain/<cid>/scratch/**``."""
-    parts = [part.lower() for part in resolved.parts]
-    # Need at least: ..., ".gemini", "antigravity", "brain", "<cid>", "scratch", "<file>"
-    for idx in range(len(parts) - 5):
-        if (
-            parts[idx] == ".gemini"
-            and parts[idx + 1] == "antigravity"
-            and parts[idx + 2] == "brain"
-            and parts[idx + 3] not in ("", ".", "..")
-            and parts[idx + 4] == "scratch"
+    try:
+        canon_ws = ws_root.resolve(strict=False)
+    except (OSError, ValueError):
+        canon_ws = ws_root
+
+    trusted: list[Path] = []
+    for key in ("ops_runtime_dir", "shifts_dir"):
+        raw = paths.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        cleaned = _strip_extended_length_prefix(raw).strip()
+        raw_p = Path(cleaned)
+        lexical_abs = raw_p if raw_p.is_absolute() else (canon_ws / raw_p)
+        resolved = _resolve_target_path(cleaned, ws_root)
+        if resolved is None:
+            continue
+        # Reject workspace-relative or workspace-.ops paths that escape via symlink/junction.
+        if (_is_lexical_within(lexical_abs, ws_root) or _is_lexical_within(lexical_abs, canon_ws)) and not _path_is_within(
+            resolved, ws_root
         ):
+            continue
+        if _is_valid_runtime_root(resolved, ws_root, airgap_mode=airgap_mode):
+            trusted.append(resolved)
+    return trusted
+
+
+def _resolve_antigravity_brain_root() -> Path | None:
+    """Return the canonical Antigravity brain root (``~/.gemini/antigravity/brain``)."""
+    try:
+        return (Path.home() / ".gemini" / "antigravity" / "brain").resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _is_in_antigravity_brain_scratch(resolved: Path, ws_root: Path | None) -> bool:
+    """Return True iff ``resolved`` lies under ``<brain_root>/<cid>/scratch/<file...>``."""
+    brain_root = _resolve_antigravity_brain_root()
+    if brain_root is None or brain_root.parent == brain_root:
+        return False
+    if ws_root is not None and _path_is_within(ws_root, brain_root):
+        return False
+    rel_parts = _relative_parts_within(resolved, brain_root)
+    if rel_parts is None or len(rel_parts) < 3:
+        return False
+    cid, subdir = rel_parts[0], rel_parts[1]
+    if cid in ("", ".", "..") or subdir != "scratch":
+        return False
+    return True
+
+
+def _is_in_safe_repo_ops_briefs(resolved: Path, ws_root: Path) -> bool:
+    """Return True iff ``resolved`` is canonically inside a real (non-symlinked) ``<ws_root>/.ops/briefs/``."""
+    try:
+        canon_ws = ws_root.resolve(strict=False)
+    except (OSError, ValueError):
+        return False
+    ops_dir = canon_ws / ".ops"
+    briefs_dir = ops_dir / "briefs"
+    if ops_dir.is_symlink() or briefs_dir.is_symlink():
+        return False
+    try:
+        ops_resolved = ops_dir.resolve(strict=False)
+        briefs_resolved = briefs_dir.resolve(strict=False)
+    except (OSError, ValueError):
+        return False
+    if os.path.normcase(os.path.normpath(str(ops_resolved))) != os.path.normcase(
+        os.path.normpath(str(ops_dir))
+    ):
+        return False
+    if os.path.normcase(os.path.normpath(str(briefs_resolved))) != os.path.normcase(
+        os.path.normpath(str(briefs_dir))
+    ):
+        return False
+    if _norm_path_key(resolved) == _norm_path_key(briefs_resolved):
+        return False
+    return _path_is_within(resolved, briefs_resolved) and resolved.suffix.lower() in _RUNTIME_DOC_EXTENSIONS
+
+
+def _is_allowed_l0_runtime_lease(
+    path_str: str,
+    ws_root: Path | None,
+    allowed_dirs: list[Path],
+    *,
+    level: str,
+) -> bool:
+    """Allow L0 coordinators to write claim leases inside explicitly trusted runtime roots."""
+    if str(level or "").strip().upper() != "L0":
+        return False
+    resolved = _resolve_target_path(path_str, ws_root)
+    if resolved is None:
+        return False
+    if ws_root is not None and _path_is_within(resolved, ws_root):
+        return False
+    if resolved.suffix.lower() not in _RUNTIME_LEASE_EXTENSIONS:
+        return False
+    for runtime_dir in allowed_dirs:
+        if not _is_valid_runtime_root(runtime_dir, ws_root):
+            continue
+        canon_rt = runtime_dir.resolve(strict=False)
+        rel_parts = _relative_parts_within(resolved, canon_rt)
+        if rel_parts is not None and len(rel_parts) >= 2 and rel_parts[0] in ("leases", "cos_pr_leases"):
             return True
     return False
 
@@ -127,57 +362,51 @@ def _is_allowed_coordinator_runtime_artifact(
     path_str: str,
     ws_root: Path | None,
     allowed_dirs: list[Path],
+    *,
+    level: str,
 ) -> bool:
-    """Allow L1/L2 coordinators to write briefs, scratch, and closeout artifacts in ops runtime dirs.
+    """Allow L1/L2 coordinators to write briefs, scratch, and closeout artifacts in trusted roots.
 
-    Allowed targets:
-    - In-repo ``.ops/briefs/**``
-    - ``.gemini/antigravity/brain/<cid>/scratch/**`` (outside ``ws_root``)
-    - Configured ``<ops_runtime_dir>/briefs/**`` and ``<ops_runtime_dir>/runs/**``
-    - Configured ``<ops_runtime_dir>/{deliverable.md,DONE.json,SHIFT_HANDOFF.{md,json},*_brief.md}``
-    - External ``*/runs/<slot>/**/{deliverable.md,DONE.json,SHIFT_HANDOFF.{md,json},*_brief.md}``
-    - External ``*/briefs/**/*.{md,json}``
+    Allowed targets (strictly for ``level in ("L1", "L2")``):
+    - In-repo non-symlinked ``.ops/briefs/**/*.{md,json,txt,yaml,yml}``
+    - Canonical ``~/.gemini/antigravity/brain/<cid>/scratch/**`` (outside ``ws_root``)
+    - Explicitly trusted runtime roots from ``allowed_dirs``:
+      - ``<runtime_dir>/briefs/**/*.{md,json,txt,yaml,yml}``
+      - ``<runtime_dir>/runs/**/*.{md,json,jsonl,txt,yaml,yml}``
+      - ``<runtime_dir>/{leases,cos_pr_leases}/**/*.{claim,json,lock}``
+      - ``<runtime_dir>/{deliverable.md,DONE.json,SHIFT_HANDOFF.{md,json},*_brief.md}``
 
-    Repo source, test, and config files inside ``ws_root`` remain strictly blocked.
+    Arbitrary source/code files, unconfigured external paths, and non-L1/L2 levels are denied.
     """
+    if str(level or "").strip().upper() not in _ALLOWED_COORDINATOR_RUNTIME_LEVELS:
+        return False
     resolved = _resolve_target_path(path_str, ws_root)
     if resolved is None:
         return False
     if ws_root is not None and _path_is_within(resolved, ws_root):
-        return _path_is_within(resolved, ws_root / ".ops" / "briefs")
+        return _is_in_safe_repo_ops_briefs(resolved, ws_root)
 
-    if _is_in_antigravity_brain_scratch(resolved):
+    if _is_in_antigravity_brain_scratch(resolved, ws_root):
         return True
 
-    extra_dirs: list[Path] = list(allowed_dirs)
-    env_runtime = os.environ.get("FRACTALPUS_OPS_RUNTIME_DIR", "").strip()
-    if env_runtime:
-        env_resolved = _resolve_target_path(env_runtime, ws_root)
-        if env_resolved is not None and env_resolved.parent != env_resolved:
-            extra_dirs.append(env_resolved)
-    wt_runtime = _resolve_worktree_ops_runtime_dir(ws_root)
-    if wt_runtime is not None and wt_runtime.parent != wt_runtime:
-        extra_dirs.append(wt_runtime)
-
-    for runtime_dir in extra_dirs:
-        if ws_root is not None and _path_is_within(ws_root, runtime_dir):
+    suffix = resolved.suffix.lower()
+    for runtime_dir in allowed_dirs:
+        if not _is_valid_runtime_root(runtime_dir, ws_root):
             continue
-        if _path_is_within(resolved, runtime_dir / "briefs") or _path_is_within(
-            resolved, runtime_dir / "runs"
-        ):
+        canon_rt = runtime_dir.resolve(strict=False)
+        rel_parts = _relative_parts_within(resolved, canon_rt)
+        if rel_parts is None:
+            continue
+        top = rel_parts[0]
+        if len(rel_parts) == 1 and _is_l2_closeout_artifact_name(resolved.name):
             return True
-        if _path_is_within(resolved, runtime_dir) and _is_l2_closeout_artifact_name(resolved.name):
-            return True
-
-    # External slot closeout pattern: <external>/runs/<slot>/.../<closeout_artifact>
-    ancestor_parts = [part.lower() for part in resolved.parts[:-2]]
-    if "runs" in ancestor_parts and _is_l2_closeout_artifact_name(resolved.name):
-        return True
-
-    # External brief pattern: <external>/briefs/.../*.{md,json}
-    brief_ancestors = [part.lower() for part in resolved.parts[:-1]]
-    if "briefs" in brief_ancestors and resolved.name.lower().endswith((".md", ".json")):
-        return True
+        if len(rel_parts) >= 2:
+            if top == "briefs" and suffix in _RUNTIME_DOC_EXTENSIONS:
+                return True
+            if top == "runs" and suffix in _RUNTIME_RUN_EXTENSIONS:
+                return True
+            if top in ("leases", "cos_pr_leases") and suffix in _RUNTIME_LEASE_EXTENSIONS:
+                return True
 
     return False
 
@@ -227,7 +456,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
 
     if is_direct_edit and level in ctx.forbid_edit_levels:
         allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
-        allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
+        allowed_dirs = _resolve_trusted_coordinator_dirs(payload, ws_root)
         if not extracted_targets:
             msg = build_guard_message(
                 level, "direct_edit", f"{tool_name} (missing target path)", topo
@@ -241,9 +470,11 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             if l1_is_sniper:
                 l1_product_targets: list[str] = []
                 for target in extracted_targets:
-                    if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
+                    if is_allowed_coordinator_path(target, allowed_globs, ws_root):
                         continue
-                    if _is_allowed_coordinator_runtime_artifact(target, ws_root, allowed_dirs):
+                    if _is_allowed_coordinator_runtime_artifact(
+                        target, ws_root, allowed_dirs, level=level
+                    ):
                         continue
                     cands = _candidate_paths(target, ws_root)
                     norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
@@ -296,9 +527,11 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                 allowed_sniper_globs = sniper_files
             product_targets: list[str] = []
             for target in extracted_targets:
-                if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
+                if is_allowed_coordinator_path(target, allowed_globs, ws_root):
                     continue
-                if _is_allowed_coordinator_runtime_artifact(target, ws_root, allowed_dirs):
+                if _is_allowed_coordinator_runtime_artifact(
+                    target, ws_root, allowed_dirs, level=level
+                ):
                     continue
                 cands = _candidate_paths(target, ws_root)
                 norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
@@ -306,6 +539,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                     product_targets.append(norm_target)
             if (
                 allowed_sniper_globs
+                and product_targets
                 and len(product_targets) <= sniper_max_files
                 and all(
                     _matches_any_glob(nt, allowed_sniper_globs, ws_root)
@@ -316,11 +550,13 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                 return _allow_response(harness)
 
         for target in extracted_targets:
-            if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
+            if is_allowed_coordinator_path(target, allowed_globs, ws_root):
                 continue
-            if level in ("L1", "L2") and _is_allowed_coordinator_runtime_artifact(
-                target, ws_root, allowed_dirs
+            if _is_allowed_coordinator_runtime_artifact(
+                target, ws_root, allowed_dirs, level=level
             ):
+                continue
+            if _is_allowed_l0_runtime_lease(target, ws_root, allowed_dirs, level=level):
                 continue
             return _deny_response(build_guard_message(level, "direct_edit", target, topo), harness)
         return _allow_response(harness)
@@ -343,12 +579,9 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             _modify_l2_state(payload, _inc_l3_sub)
         elif is_direct_edit and extracted_targets:
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
-            allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
             l3_product_targets: list[str] = []
             for target in extracted_targets:
-                if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
-                    continue
-                if _is_allowed_coordinator_runtime_artifact(target, ws_root, allowed_dirs):
+                if is_allowed_coordinator_path(target, allowed_globs, ws_root):
                     continue
                 cands = _candidate_paths(target, ws_root)
                 norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
@@ -391,13 +624,15 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             _modify_l2_state(payload, _inc_del)
         elif is_direct_edit and extracted_targets:
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
-            allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
+            allowed_dirs = _resolve_trusted_coordinator_dirs(payload, ws_root)
             soft_limit = int(topo.get("l2_direct_edit_soft_limit", 2))
             product_targets = []
             for target in extracted_targets:
-                if is_allowed_coordinator_path(target, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
+                if is_allowed_coordinator_path(target, allowed_globs, ws_root):
                     continue
-                if _is_allowed_coordinator_runtime_artifact(target, ws_root, allowed_dirs):
+                if _is_allowed_coordinator_runtime_artifact(
+                    target, ws_root, allowed_dirs, level=level
+                ):
                     continue
                 cands = _candidate_paths(target, ws_root)
                 norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()

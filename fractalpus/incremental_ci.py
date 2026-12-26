@@ -83,7 +83,8 @@ DOCS_ASSET_TESTS = (
 )
 DOCS_ASSET_FILES = frozenset({"README.md", "CHANGELOG.md", "llms.txt"})
 DOCS_ASSET_PREFIXES = ("docs/", "assets/")
-NATIVE_BLOOD_PREFIX = "fractalpus-native/"
+NATIVE_BLOOD_DIR = "fractalpus-native"
+NATIVE_BLOOD_PREFIX = f"{NATIVE_BLOOD_DIR}/"
 NATIVE_BLOOD_EXTENSIONS = frozenset({".blood"})
 NATIVE_BLOOD_FFI_EXTENSIONS = frozenset({".c", ".h"})
 NATIVE_BLOOD_FILENAMES = frozenset({
@@ -1054,7 +1055,22 @@ def select_affected_tests(
                 selected_tests.add(t)
                 _add_reason(t, f"asset_rule:fixture:{asset}")
         elif (native_kind := _classify_native_blood_asset(asset)) is not None:
-            for t in _tests_referencing_substring(repo_root, all_tests, (NATIVE_BLOOD_PREFIX,)):
+            native_tests = _tests_referencing_substring(repo_root, all_tests, (NATIVE_BLOOD_DIR,))
+            if not native_tests:
+                return _full_suite_receipt(
+                    norm_changed=norm_changed,
+                    all_tests=all_tests,
+                    reason_tag=f"native_unmatched:{asset}",
+                    rationale=(
+                        f"Fail-closed fallback: no tests reference '{NATIVE_BLOOD_DIR}' "
+                        f"for native asset {asset}."
+                    ),
+                    graph_hash=graph_hash,
+                    cache_key=cache_key,
+                    cache_hit=cache_hit,
+                    deleted_tests=deleted_tests,
+                )
+            for t in native_tests:
                 selected_tests.add(t)
                 _add_reason(t, f"asset_rule:{native_kind}:{asset}")
         else:

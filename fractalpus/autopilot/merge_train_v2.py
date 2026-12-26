@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -90,6 +90,121 @@ def _evaluate_semantic_gate_verdict(res: Any) -> tuple[bool, str]:
     return allowed, "" if allowed else "falsy_verdict"
 
 
+def _to_json_dict(obj: Any) -> dict[str, Any]:
+    """Best-effort conversion of a report/receipt object into a plain dict."""
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return dict(obj)
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        res = obj.to_dict()
+        if isinstance(res, dict):
+            return dict(res)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return dataclasses.asdict(obj)
+    return {"value": repr(obj)}
+
+
+def _interpret_visual_gate_verdict(res: Any) -> tuple[bool, str, dict[str, Any]]:
+    """Interpret a CrucibleReceiptV1-compatible dict, object, or bool verdict."""
+    if isinstance(res, bool):
+        return res, "" if res else "visual_gate_rejected", {"passed": res}
+    if isinstance(res, dict):
+        receipt = dict(res)
+        allowed: bool | None = None
+        for key in ("approved", "passed", "ok"):
+            if key in res and res[key] is not None:
+                allowed = bool(res[key])
+                break
+        if allowed is None and "verdict" in res and res["verdict"] is not None:
+            allowed = str(res["verdict"]).strip().upper() in {"PASS", "PASSED", "APPROVED"}
+        if allowed is None and "status" in res and res["status"] is not None:
+            allowed = str(res["status"]).strip().lower() in {"pass", "passed", "ok", "approved"}
+        if allowed is None:
+            allowed = bool(res)
+        reason = str(
+            res.get("reason")
+            or res.get("detail")
+            or ("" if allowed else res.get("verdict") or res.get("status") or "visual_gate_rejected")
+        )
+        return allowed, reason, receipt
+    receipt = _to_json_dict(res)
+    allowed = None
+    for attr in ("approved", "passed", "ok"):
+        if hasattr(res, attr) and getattr(res, attr) is not None:
+            allowed = bool(getattr(res, attr))
+            break
+    if allowed is None and hasattr(res, "verdict") and getattr(res, "verdict") is not None:
+        allowed = str(getattr(res, "verdict")).strip().upper() in {"PASS", "PASSED", "APPROVED"}
+    if allowed is None and hasattr(res, "status") and getattr(res, "status") is not None:
+        allowed = str(getattr(res, "status")).strip().lower() in {"pass", "passed", "ok", "approved"}
+    if allowed is None:
+        allowed = bool(res)
+    reason = str(
+        getattr(res, "reason", "")
+        or getattr(res, "detail", "")
+        or (
+            ""
+            if allowed
+            else getattr(res, "verdict", "") or getattr(res, "status", "") or "visual_gate_rejected"
+        )
+    )
+    return allowed, reason, receipt
+
+
+def _interpret_conflict_verdict(res: Any) -> tuple[bool, str, dict[str, Any]]:
+    """Interpret a conflict auto-merge resolver verdict."""
+    if isinstance(res, bool):
+        return res, "" if res else "conflict_auto_merge_failed", {"ok": res}
+    if isinstance(res, dict):
+        payload = dict(res)
+        allowed: bool | None = None
+        for key in ("ok", "passed", "approved", "resolved"):
+            if key in res and res[key] is not None:
+                allowed = bool(res[key])
+                break
+        if allowed is None and "verdict" in res and res["verdict"] is not None:
+            allowed = str(res["verdict"]).strip().upper() in {
+                "MERGED_VERIFIED",
+                "PASS",
+                "PASSED",
+                "APPROVED",
+                "RESOLVED",
+            }
+        if allowed is None:
+            allowed = bool(res)
+        reason = str(
+            res.get("error")
+            or res.get("reason")
+            or res.get("detail")
+            or ("" if allowed else res.get("verdict") or "conflict_auto_merge_failed")
+        )
+        return allowed, reason, payload
+    payload = _to_json_dict(res)
+    allowed = None
+    for attr in ("ok", "passed", "approved", "resolved"):
+        if hasattr(res, attr) and getattr(res, attr) is not None:
+            allowed = bool(getattr(res, attr))
+            break
+    if allowed is None and hasattr(res, "verdict") and getattr(res, "verdict") is not None:
+        allowed = str(getattr(res, "verdict")).strip().upper() in {
+            "MERGED_VERIFIED",
+            "PASS",
+            "PASSED",
+            "APPROVED",
+            "RESOLVED",
+        }
+    if allowed is None:
+        allowed = bool(res)
+    reason = str(
+        getattr(res, "error", "")
+        or getattr(res, "reason", "")
+        or getattr(res, "detail", "")
+        or ("" if allowed else getattr(res, "verdict", "") or "conflict_auto_merge_failed")
+    )
+    return allowed, reason, payload
+
+
 def _run_optional_semantic_gate(
     pr_ev: PREligibilityResult,
     repo_dir: Path,
@@ -100,17 +215,20 @@ def _run_optional_semantic_gate(
     except ImportError:
         return True, ""
     try:
-        res = verify_ast_merge(repo_dir, list(pr_ev.files))
-    except TypeError:
         try:
-            res = verify_ast_merge(
-                pr_number=pr_ev.pr_number,
-                head_ref=pr_ev.head_ref,
-                files=list(pr_ev.files),
-                repo_dir=repo_dir,
-            )
+            res = verify_ast_merge(repo_dir, list(pr_ev.files))
         except TypeError:
-            res = verify_ast_merge(pr_ev)
+            try:
+                res = verify_ast_merge(
+                    pr_number=pr_ev.pr_number,
+                    head_ref=pr_ev.head_ref,
+                    files=list(pr_ev.files),
+                    repo_dir=repo_dir,
+                )
+            except TypeError:
+                res = verify_ast_merge(pr_ev)
+    except Exception as exc:
+        return False, f"semantic_gate_exception:{type(exc).__name__}: {exc}"
     return _evaluate_semantic_gate_verdict(res)
 
 
@@ -485,6 +603,554 @@ def normalize_release_version(version: str) -> tuple[str, str]:
 
 
 @dataclass
+class MergeVerifyStageResult:
+    """Structured outcome for a single stage of MergeVerifyPipeline."""
+
+    stage: str
+    passed: bool
+    outcome: str
+    reason: str = ""
+    detail: str = ""
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass
+class MergeVerifyResult:
+    """Aggregated fail-closed verification outcome across MergeVerifyPipeline."""
+
+    approved: bool
+    blocked_stage: str | None
+    reason: str
+    escalation_reason: str
+    stages: dict[str, dict[str, Any]]
+    bon_mav_report: dict[str, Any] | None = None
+    phase4_result: dict[str, Any] | None = None
+    visual_receipt: dict[str, Any] | None = None
+    conflict_resolution: dict[str, Any] | None = None
+    repair_packet: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+class MergeVerifyPipeline:
+    """Composable fail-closed verification pipeline for PR merge admission."""
+
+    def __init__(
+        self,
+        repo_dir: Path | str,
+        *,
+        enable_bon_mav: bool = True,
+        bon_mav_use_jev: bool = False,
+        enable_phase4_gate: bool = True,
+        phase4_run_lint_type: bool = False,
+        phase4_run_cone_tests: bool = False,
+        phase4_include_always_on_invariants: bool = False,
+        enable_conflict_auto_merge: bool = False,
+        conflict_driver: str = "auto",
+        visual_gate_hook: Callable[..., Any] | None = None,
+        diff_provider: Callable[[PREligibilityResult], str] | None = None,
+        bon_mav_verifier: Callable[..., Any] | None = None,
+        phase4_gate_fn: Callable[..., Any] | None = None,
+        conflict_resolver_fn: Callable[..., Any] | None = None,
+        runner: CommandRunner | None = None,
+    ) -> None:
+        self.repo_dir = Path(repo_dir).resolve()
+        self.enable_bon_mav = enable_bon_mav
+        self.bon_mav_use_jev = bon_mav_use_jev
+        self.enable_phase4_gate = enable_phase4_gate
+        self.phase4_run_lint_type = phase4_run_lint_type
+        self.phase4_run_cone_tests = phase4_run_cone_tests
+        self.phase4_include_always_on_invariants = phase4_include_always_on_invariants
+        self.enable_conflict_auto_merge = enable_conflict_auto_merge
+        self.conflict_driver = conflict_driver
+        self.visual_gate_hook = visual_gate_hook
+        self.diff_provider = diff_provider
+        self.bon_mav_verifier = bon_mav_verifier
+        self.phase4_gate_fn = phase4_gate_fn
+        self.conflict_resolver_fn = conflict_resolver_fn
+        self.runner: CommandRunner = runner or _default_runner
+
+    def _obtain_pr_diff(self, pr_ev: PREligibilityResult, diff_text: str | None) -> str:
+        if diff_text is not None:
+            return diff_text
+        if self.diff_provider is not None:
+            return str(self.diff_provider(pr_ev))
+        proc = self.runner(["gh", "pr", "diff", str(pr_ev.pr_number)], cwd=self.repo_dir)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"gh pr diff #{pr_ev.pr_number} failed ({proc.returncode}): {proc.stderr.strip()}"
+            )
+        return proc.stdout or ""
+
+    def _extract_bon_mav_findings(self, report_dict: Mapping[str, Any]) -> list[dict[str, Any]]:
+        findings: list[dict[str, Any]] = []
+        verdicts = report_dict.get("verdicts") or []
+        for v in verdicts:
+            if not isinstance(v, dict) or v.get("passed", True):
+                continue
+            v_findings = v.get("findings") or []
+            if v_findings:
+                for item in v_findings:
+                    if isinstance(item, dict):
+                        findings.append({"aspect": v.get("aspect", ""), **item})
+                    else:
+                        findings.append({"aspect": v.get("aspect", ""), "detail": str(item)})
+            else:
+                findings.append(
+                    {
+                        "aspect": v.get("aspect", ""),
+                        "hard_veto": bool(v.get("hard_veto", False)),
+                        "score": v.get("score"),
+                    }
+                )
+        return findings
+
+    def verify(
+        self,
+        pr_ev: PREligibilityResult,
+        *,
+        diff_text: str | None = None,
+        file_triples: Mapping[str, tuple[str, str, str]] | None = None,
+        is_conflicting: bool = False,
+    ) -> MergeVerifyResult:
+        stages: dict[str, dict[str, Any]] = {}
+        bon_mav_report: dict[str, Any] | None = None
+        phase4_result: dict[str, Any] | None = None
+        visual_receipt: dict[str, Any] | None = None
+        conflict_resolution: dict[str, Any] | None = None
+
+        # Pre-Stage: conflict_auto_merge
+        if is_conflicting and self.enable_conflict_auto_merge:
+            try:
+                if self.conflict_resolver_fn is not None:
+                    try:
+                        c_res = self.conflict_resolver_fn(
+                            pr_ev,
+                            self.repo_dir,
+                            file_triples=file_triples,
+                            driver=self.conflict_driver,
+                        )
+                    except TypeError:
+                        try:
+                            c_res = self.conflict_resolver_fn(pr_ev, self.repo_dir)
+                        except TypeError:
+                            c_res = self.conflict_resolver_fn(pr_ev)
+                else:
+                    from fractalpus.autopilot import phase4_semantic_gate as p4_mod
+
+                    if file_triples:
+                        c_res = p4_mod.run_semistructured_ast_merge(
+                            self.repo_dir,
+                            file_triples,
+                            driver=self.conflict_driver,
+                            run_lint_type=self.phase4_run_lint_type,
+                            run_cone_tests=self.phase4_run_cone_tests,
+                            include_always_on_invariants=self.phase4_include_always_on_invariants,
+                        )
+                    else:
+                        git_resolver = getattr(p4_mod, "resolve_git_conflicts_semantically", None)
+                        if not callable(git_resolver):
+                            raise RuntimeError(
+                                "No file_triples provided and resolve_git_conflicts_semantically is unavailable"
+                            )
+                        try:
+                            c_res = git_resolver(
+                                self.repo_dir,
+                                list(pr_ev.files),
+                                driver=self.conflict_driver,
+                            )
+                        except TypeError:
+                            try:
+                                c_res = git_resolver(self.repo_dir, pr_ev)
+                            except TypeError:
+                                c_res = git_resolver(self.repo_dir)
+
+                c_ok, c_reason, c_payload = _interpret_conflict_verdict(c_res)
+                conflict_resolution = c_payload
+                if not c_ok:
+                    stages["conflict_auto_merge"] = MergeVerifyStageResult(
+                        stage="conflict_auto_merge",
+                        passed=False,
+                        outcome="REJECTED",
+                        reason=c_reason or "conflict_auto_merge_failed",
+                        detail=c_reason,
+                        payload=c_payload,
+                    ).to_dict()
+                    raw_rp = c_payload.get("repair_packet")
+                    repair_packet = (
+                        dict(raw_rp)
+                        if isinstance(raw_rp, dict)
+                        else {
+                            "verdict": "REJECT_ROUTE_TO_REPAIR",
+                            "stage": "conflict_auto_merge",
+                            "pr_number": pr_ev.pr_number,
+                            "error": c_reason or "conflict_auto_merge_failed",
+                            "changed_files": list(pr_ev.files),
+                        }
+                    )
+                    return MergeVerifyResult(
+                        approved=False,
+                        blocked_stage="conflict_auto_merge",
+                        reason=c_reason or "conflict_auto_merge_failed",
+                        escalation_reason="conflict_auto_merge_failed",
+                        stages=stages,
+                        conflict_resolution=conflict_resolution,
+                        repair_packet=repair_packet,
+                    )
+                stages["conflict_auto_merge"] = MergeVerifyStageResult(
+                    stage="conflict_auto_merge",
+                    passed=True,
+                    outcome=str(c_payload.get("verdict") or "MERGED_VERIFIED"),
+                    reason="",
+                    detail="",
+                    payload=c_payload,
+                ).to_dict()
+            except Exception as exc:
+                err_detail = f"{type(exc).__name__}: {exc}"
+                stages["conflict_auto_merge"] = MergeVerifyStageResult(
+                    stage="conflict_auto_merge",
+                    passed=False,
+                    outcome="ERROR",
+                    reason="conflict_auto_merge_failed",
+                    detail=err_detail,
+                ).to_dict()
+                return MergeVerifyResult(
+                    approved=False,
+                    blocked_stage="conflict_auto_merge",
+                    reason=err_detail,
+                    escalation_reason="conflict_auto_merge_failed",
+                    stages=stages,
+                    conflict_resolution=conflict_resolution,
+                    repair_packet={
+                        "verdict": "REJECT_ROUTE_TO_REPAIR",
+                        "stage": "conflict_auto_merge",
+                        "pr_number": pr_ev.pr_number,
+                        "error": err_detail,
+                        "changed_files": list(pr_ev.files),
+                    },
+                )
+
+        # Stage A: BoN-MAV diff verification
+        if self.enable_bon_mav:
+            try:
+                resolved_diff = self._obtain_pr_diff(pr_ev, diff_text)
+            except Exception as exc:
+                err_detail = f"{type(exc).__name__}: {exc}"
+                stages["bon_mav"] = MergeVerifyStageResult(
+                    stage="bon_mav",
+                    passed=False,
+                    outcome="ERROR",
+                    reason="bon_mav_diff_unavailable",
+                    detail=err_detail,
+                ).to_dict()
+                return MergeVerifyResult(
+                    approved=False,
+                    blocked_stage="bon_mav",
+                    reason=err_detail,
+                    escalation_reason="bon_mav_diff_unavailable",
+                    stages=stages,
+                    conflict_resolution=conflict_resolution,
+                    repair_packet={
+                        "verdict": "REJECT_ROUTE_TO_REPAIR",
+                        "stage": "bon_mav",
+                        "pr_number": pr_ev.pr_number,
+                        "error": err_detail,
+                        "changed_files": list(pr_ev.files),
+                    },
+                )
+
+            try:
+                verifier = self.bon_mav_verifier
+                if verifier is None:
+                    from fractalpus.bon_mav.verifier import verify_diff as verifier
+                try:
+                    raw_report = verifier(resolved_diff, use_jev=self.bon_mav_use_jev)
+                except TypeError:
+                    raw_report = verifier(resolved_diff)
+            except Exception as exc:
+                err_detail = f"{type(exc).__name__}: {exc}"
+                stages["bon_mav"] = MergeVerifyStageResult(
+                    stage="bon_mav",
+                    passed=False,
+                    outcome="ERROR",
+                    reason="bon_mav_error",
+                    detail=err_detail,
+                ).to_dict()
+                return MergeVerifyResult(
+                    approved=False,
+                    blocked_stage="bon_mav",
+                    reason=err_detail,
+                    escalation_reason="bon_mav_error",
+                    stages=stages,
+                    conflict_resolution=conflict_resolution,
+                    repair_packet={
+                        "verdict": "REJECT_ROUTE_TO_REPAIR",
+                        "stage": "bon_mav",
+                        "pr_number": pr_ev.pr_number,
+                        "error": err_detail,
+                        "changed_files": list(pr_ev.files),
+                    },
+                )
+
+            if isinstance(raw_report, bool):
+                bon_mav_report = {
+                    "approved": raw_report,
+                    "outcome": "APPROVED" if raw_report else "REJECTED",
+                    "vetoed_by": [],
+                }
+            else:
+                bon_mav_report = _to_json_dict(raw_report)
+
+            outcome = str(bon_mav_report.get("outcome") or "").upper()
+            vetoed_by = list(bon_mav_report.get("vetoed_by") or [])
+            approved_flag = bool(bon_mav_report.get("approved", False))
+            if outcome in {"VETOED", "REJECTED"} or not approved_flag or bool(vetoed_by):
+                is_veto = outcome == "VETOED" or bool(vetoed_by)
+                esc_reason = "bon_mav_vetoed" if is_veto else "bon_mav_rejected"
+                quorum_reason = str(bon_mav_report.get("quorum_reason") or esc_reason)
+                stages["bon_mav"] = MergeVerifyStageResult(
+                    stage="bon_mav",
+                    passed=False,
+                    outcome=outcome or ("VETOED" if is_veto else "REJECTED"),
+                    reason=esc_reason,
+                    detail=quorum_reason,
+                    payload=bon_mav_report,
+                ).to_dict()
+                return MergeVerifyResult(
+                    approved=False,
+                    blocked_stage="bon_mav",
+                    reason=quorum_reason,
+                    escalation_reason=esc_reason,
+                    stages=stages,
+                    bon_mav_report=bon_mav_report,
+                    conflict_resolution=conflict_resolution,
+                    repair_packet={
+                        "verdict": "VETOED" if is_veto else "REJECT_ROUTE_TO_REPAIR",
+                        "stage": "bon_mav",
+                        "pr_number": pr_ev.pr_number,
+                        "outcome": outcome or ("VETOED" if is_veto else "REJECTED"),
+                        "vetoed_by": vetoed_by,
+                        "quorum_reason": quorum_reason,
+                        "findings": self._extract_bon_mav_findings(bon_mav_report),
+                        "changed_files": list(pr_ev.files),
+                    },
+                )
+
+            stages["bon_mav"] = MergeVerifyStageResult(
+                stage="bon_mav",
+                passed=True,
+                outcome=outcome or "APPROVED",
+                reason="",
+                detail=str(bon_mav_report.get("quorum_reason") or ""),
+                payload=bon_mav_report,
+            ).to_dict()
+
+        # Stage B: Phase-4 semantic AST merge gate
+        if self.enable_phase4_gate:
+            try:
+                if self.phase4_gate_fn is not None:
+                    try:
+                        p4_res = self.phase4_gate_fn(self.repo_dir, list(pr_ev.files))
+                    except TypeError:
+                        try:
+                            p4_res = self.phase4_gate_fn(
+                                self.repo_dir,
+                                list(pr_ev.files),
+                                run_lint_type=self.phase4_run_lint_type,
+                                run_cone_tests=self.phase4_run_cone_tests,
+                                include_always_on_invariants=self.phase4_include_always_on_invariants,
+                            )
+                        except TypeError:
+                            try:
+                                p4_res = self.phase4_gate_fn(
+                                    pr_number=pr_ev.pr_number,
+                                    head_ref=pr_ev.head_ref,
+                                    files=list(pr_ev.files),
+                                    repo_dir=self.repo_dir,
+                                )
+                            except TypeError:
+                                p4_res = self.phase4_gate_fn(pr_ev)
+                else:
+                    from fractalpus.autopilot.phase4_semantic_gate import verify_ast_merge
+
+                    p4_res = verify_ast_merge(
+                        self.repo_dir,
+                        list(pr_ev.files),
+                        run_lint_type=self.phase4_run_lint_type,
+                        run_cone_tests=self.phase4_run_cone_tests,
+                        include_always_on_invariants=self.phase4_include_always_on_invariants,
+                    )
+            except Exception as exc:
+                err_detail = f"{type(exc).__name__}: {exc}"
+                stages["phase4_semantic_gate"] = MergeVerifyStageResult(
+                    stage="phase4_semantic_gate",
+                    passed=False,
+                    outcome="ERROR",
+                    reason="semantic_gate_error",
+                    detail=err_detail,
+                ).to_dict()
+                return MergeVerifyResult(
+                    approved=False,
+                    blocked_stage="phase4_semantic_gate",
+                    reason=err_detail,
+                    escalation_reason="semantic_gate_error",
+                    stages=stages,
+                    bon_mav_report=bon_mav_report,
+                    conflict_resolution=conflict_resolution,
+                    repair_packet={
+                        "verdict": "REJECT_ROUTE_TO_REPAIR",
+                        "stage": "phase4_semantic_gate",
+                        "error": err_detail,
+                        "changed_files": list(pr_ev.files),
+                    },
+                )
+
+            p4_ok, p4_reason = _evaluate_semantic_gate_verdict(p4_res)
+            if isinstance(p4_res, bool):
+                phase4_result = {"passed": p4_res, "verdict": "PASS" if p4_res else "REJECT_ROUTE_TO_REPAIR"}
+            else:
+                phase4_result = _to_json_dict(p4_res)
+
+            if not p4_ok:
+                raw_rp = phase4_result.get("repair_packet")
+                repair_packet = (
+                    dict(raw_rp)
+                    if isinstance(raw_rp, dict)
+                    else {
+                        "verdict": "REJECT_ROUTE_TO_REPAIR",
+                        "stage": "phase4_semantic_gate",
+                        "pr_number": pr_ev.pr_number,
+                        "reason": p4_reason or "semantic_gate_rejected",
+                        "changed_files": list(pr_ev.files),
+                    }
+                )
+                stages["phase4_semantic_gate"] = MergeVerifyStageResult(
+                    stage="phase4_semantic_gate",
+                    passed=False,
+                    outcome=str(phase4_result.get("verdict") or "REJECT_ROUTE_TO_REPAIR"),
+                    reason="semantic_gate_rejected",
+                    detail=p4_reason,
+                    payload=phase4_result,
+                ).to_dict()
+                return MergeVerifyResult(
+                    approved=False,
+                    blocked_stage="phase4_semantic_gate",
+                    reason=p4_reason or "semantic_gate_rejected",
+                    escalation_reason="semantic_gate_rejected",
+                    stages=stages,
+                    bon_mav_report=bon_mav_report,
+                    phase4_result=phase4_result,
+                    conflict_resolution=conflict_resolution,
+                    repair_packet=repair_packet,
+                )
+
+            stages["phase4_semantic_gate"] = MergeVerifyStageResult(
+                stage="phase4_semantic_gate",
+                passed=True,
+                outcome=str(phase4_result.get("verdict") or "PASS"),
+                reason="",
+                detail=p4_reason,
+                payload=phase4_result,
+            ).to_dict()
+
+        # Stage C: optional visual PR gate hook
+        if self.visual_gate_hook is not None:
+            try:
+                try:
+                    v_res = self.visual_gate_hook(pr_ev, self.repo_dir)
+                except TypeError:
+                    v_res = self.visual_gate_hook(pr_ev)
+            except Exception as exc:
+                err_detail = f"{type(exc).__name__}: {exc}"
+                stages["visual_pr_gate"] = MergeVerifyStageResult(
+                    stage="visual_pr_gate",
+                    passed=False,
+                    outcome="ERROR",
+                    reason="visual_gate_error",
+                    detail=err_detail,
+                ).to_dict()
+                return MergeVerifyResult(
+                    approved=False,
+                    blocked_stage="visual_pr_gate",
+                    reason=err_detail,
+                    escalation_reason="visual_gate_error",
+                    stages=stages,
+                    bon_mav_report=bon_mav_report,
+                    phase4_result=phase4_result,
+                    conflict_resolution=conflict_resolution,
+                    repair_packet={
+                        "verdict": "REJECT_ROUTE_TO_REPAIR",
+                        "stage": "visual_pr_gate",
+                        "pr_number": pr_ev.pr_number,
+                        "error": err_detail,
+                        "changed_files": list(pr_ev.files),
+                    },
+                )
+
+            v_ok, v_reason, v_receipt = _interpret_visual_gate_verdict(v_res)
+            visual_receipt = v_receipt
+            if not v_ok:
+                raw_rp = v_receipt.get("repair_packet")
+                repair_packet = (
+                    dict(raw_rp)
+                    if isinstance(raw_rp, dict)
+                    else {
+                        "verdict": "REJECT_ROUTE_TO_REPAIR",
+                        "stage": "visual_pr_gate",
+                        "pr_number": pr_ev.pr_number,
+                        "reason": v_reason or "visual_gate_rejected",
+                        "changed_files": list(pr_ev.files),
+                    }
+                )
+                stages["visual_pr_gate"] = MergeVerifyStageResult(
+                    stage="visual_pr_gate",
+                    passed=False,
+                    outcome=str(v_receipt.get("verdict") or "REJECTED"),
+                    reason="visual_gate_rejected",
+                    detail=v_reason,
+                    payload=v_receipt,
+                ).to_dict()
+                return MergeVerifyResult(
+                    approved=False,
+                    blocked_stage="visual_pr_gate",
+                    reason=v_reason or "visual_gate_rejected",
+                    escalation_reason="visual_gate_rejected",
+                    stages=stages,
+                    bon_mav_report=bon_mav_report,
+                    phase4_result=phase4_result,
+                    visual_receipt=visual_receipt,
+                    conflict_resolution=conflict_resolution,
+                    repair_packet=repair_packet,
+                )
+
+            stages["visual_pr_gate"] = MergeVerifyStageResult(
+                stage="visual_pr_gate",
+                passed=True,
+                outcome=str(v_receipt.get("verdict") or "PASS"),
+                reason="",
+                detail=v_reason,
+                payload=v_receipt,
+            ).to_dict()
+
+        return MergeVerifyResult(
+            approved=True,
+            blocked_stage=None,
+            reason="approved",
+            escalation_reason="",
+            stages=stages,
+            bon_mav_report=bon_mav_report,
+            phase4_result=phase4_result,
+            visual_receipt=visual_receipt,
+            conflict_resolution=conflict_resolution,
+            repair_packet=None,
+        )
+
+
+@dataclass
 class MergeCycleResult:
     """Structured receipt for a single MergeTrainDaemonV2 polling cycle."""
 
@@ -516,6 +1182,21 @@ class MergeTrainDaemonV2:
         audit_log_path: Path | None = None,
         escalations_log_path: Path | None = None,
         runner: CommandRunner | None = None,
+        pipeline: MergeVerifyPipeline | None = None,
+        enable_bon_mav: bool = False,
+        bon_mav_use_jev: bool = False,
+        enable_phase4_gate: bool = True,
+        phase4_run_lint_type: bool = False,
+        phase4_run_cone_tests: bool = False,
+        phase4_include_always_on_invariants: bool = False,
+        enable_conflict_auto_merge: bool = False,
+        conflict_driver: str = "auto",
+        visual_gate_hook: Callable[..., Any] | None = None,
+        diff_provider: Callable[[PREligibilityResult], str] | None = None,
+        phase4_gate_fn: Callable[..., Any] | None = None,
+        conflict_resolver_fn: Callable[..., Any] | None = None,
+        emit_comms: bool = True,
+        comms_emitter: Callable[..., Any] | None = None,
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve() if repo_dir is not None else Path.cwd().resolve()
         self.dry_run = dry_run
@@ -525,6 +1206,86 @@ class MergeTrainDaemonV2:
             self.repo_dir / ".ops" / "autopilot" / "escalations.jsonl"
         )
         self.runner: CommandRunner = runner or _default_runner
+        self.emit_comms = emit_comms
+        self.comms_emitter = comms_emitter
+        self.enable_conflict_auto_merge = enable_conflict_auto_merge or (
+            pipeline is not None and pipeline.enable_conflict_auto_merge
+        )
+        self._pipeline_active = bool(
+            pipeline is not None
+            or enable_bon_mav
+            or diff_provider is not None
+            or visual_gate_hook is not None
+            or phase4_gate_fn is not None
+            or enable_conflict_auto_merge
+            or conflict_resolver_fn is not None
+        )
+        self.pipeline: MergeVerifyPipeline | None = (
+            pipeline
+            if pipeline is not None
+            else (
+                MergeVerifyPipeline(
+                    self.repo_dir,
+                    enable_bon_mav=enable_bon_mav,
+                    bon_mav_use_jev=bon_mav_use_jev,
+                    enable_phase4_gate=enable_phase4_gate,
+                    phase4_run_lint_type=phase4_run_lint_type,
+                    phase4_run_cone_tests=phase4_run_cone_tests,
+                    phase4_include_always_on_invariants=phase4_include_always_on_invariants,
+                    enable_conflict_auto_merge=enable_conflict_auto_merge,
+                    conflict_driver=conflict_driver,
+                    visual_gate_hook=visual_gate_hook,
+                    diff_provider=diff_provider,
+                    phase4_gate_fn=phase4_gate_fn,
+                    conflict_resolver_fn=conflict_resolver_fn,
+                    runner=self.runner,
+                )
+                if self._pipeline_active
+                else None
+            )
+        )
+
+    def _emit_comms_event(
+        self,
+        *,
+        to: str,
+        kind: str,
+        message: str,
+        payload: dict[str, Any],
+    ) -> Any:
+        """Fail-open Comms v2 envelope emission; dry_run avoids disk side effects."""
+        if not self.emit_comms:
+            return None
+        if self.dry_run and self.comms_emitter is None:
+            return None
+        try:
+            if self.comms_emitter is not None:
+                try:
+                    return self.comms_emitter(
+                        to=to,
+                        kind=kind,
+                        message=message,
+                        payload=payload,
+                        ops_dir=self.repo_dir / ".ops",
+                    )
+                except TypeError:
+                    return self.comms_emitter(
+                        to=to,
+                        kind=kind,
+                        message=message,
+                        payload=payload,
+                    )
+            from fractalpus.comms.router import send_comms_message
+
+            return send_comms_message(
+                to=to,
+                kind=kind,
+                message=message,
+                payload=payload,
+                ops_dir=self.repo_dir / ".ops",
+            )
+        except Exception:
+            return None
 
     def _poll_open_prs(self) -> list[dict[str, Any]]:
         fields = (
@@ -603,10 +1364,66 @@ class MergeTrainDaemonV2:
         forbidden_patterns = _load_repo_forbidden_patterns(self.repo_dir)
 
         eligible: list[PREligibilityResult] = []
+        pre_verified_prs: set[int] = set()
         for pr in open_prs:
             ev = evaluate_pr_eligibility(pr, forbidden_patterns=forbidden_patterns)
             if ev.eligible:
                 eligible.append(ev)
+                continue
+            if (
+                ev.reason == "merge_conflict"
+                and self.enable_conflict_auto_merge
+                and self.pipeline is not None
+            ):
+                verdict = self.pipeline.verify(ev, is_conflicting=True)
+                if verdict.approved:
+                    pre_verified_prs.add(ev.pr_number)
+                    eligible.append(ev)
+                    continue
+                result.skipped_prs.append(
+                    {
+                        "pr_number": ev.pr_number,
+                        "head_ref": ev.head_ref,
+                        "reason": (
+                            f"{verdict.escalation_reason}:{verdict.reason}"
+                            if verdict.reason
+                            else verdict.escalation_reason
+                        ),
+                        "blocked_stage": verdict.blocked_stage,
+                    }
+                )
+                alert = {
+                    "event": "merge_train_escalation",
+                    "timestamp": ts,
+                    "pr_number": ev.pr_number,
+                    "head_ref": ev.head_ref,
+                    "reason": verdict.escalation_reason,
+                    "blocked_stage": verdict.blocked_stage,
+                    "detail": verdict.reason,
+                    "repair_packet": verdict.repair_packet,
+                    "bon_mav_report": verdict.bon_mav_report,
+                    "visual_receipt": verdict.visual_receipt,
+                    "conflict_resolution": verdict.conflict_resolution,
+                    "dry_run": self.dry_run,
+                }
+                result.escalations.append(alert)
+                _append_jsonl(self.escalations_log_path, alert)
+                self._emit_comms_event(
+                    to="#blocker",
+                    kind="BLOCKED",
+                    message=(
+                        f"PR #{ev.pr_number} blocked at {verdict.blocked_stage}: "
+                        f"{verdict.escalation_reason}"
+                    ),
+                    payload={
+                        "pr_number": ev.pr_number,
+                        "head_ref": ev.head_ref,
+                        "blocked_stage": verdict.blocked_stage,
+                        "reason": verdict.escalation_reason,
+                        "detail": verdict.reason,
+                        "repair_packet": verdict.repair_packet,
+                    },
+                )
                 continue
             result.skipped_prs.append(
                 {
@@ -641,31 +1458,92 @@ class MergeTrainDaemonV2:
             )
 
         for pr_ev in selected:
-            gate_ok, gate_reason = _run_optional_semantic_gate(pr_ev, self.repo_dir)
-            if not gate_ok:
-                result.skipped_prs.append(
-                    {
-                        "pr_number": pr_ev.pr_number,
-                        "head_ref": pr_ev.head_ref,
-                        "reason": (
-                            f"semantic_gate_rejected:{gate_reason}"
-                            if gate_reason
-                            else "semantic_gate_rejected"
-                        ),
-                    }
-                )
-                alert = {
-                    "event": "merge_train_escalation",
-                    "timestamp": ts,
-                    "pr_number": pr_ev.pr_number,
-                    "head_ref": pr_ev.head_ref,
-                    "reason": "semantic_gate_rejected",
-                    "detail": gate_reason,
-                    "dry_run": self.dry_run,
-                }
-                result.escalations.append(alert)
-                _append_jsonl(self.escalations_log_path, alert)
-                continue
+            if pr_ev.pr_number not in pre_verified_prs:
+                if self.pipeline is not None:
+                    verdict = self.pipeline.verify(pr_ev)
+                    if not verdict.approved:
+                        result.skipped_prs.append(
+                            {
+                                "pr_number": pr_ev.pr_number,
+                                "head_ref": pr_ev.head_ref,
+                                "reason": (
+                                    f"{verdict.escalation_reason}:{verdict.reason}"
+                                    if verdict.reason
+                                    else verdict.escalation_reason
+                                ),
+                                "blocked_stage": verdict.blocked_stage,
+                            }
+                        )
+                        alert = {
+                            "event": "merge_train_escalation",
+                            "timestamp": ts,
+                            "pr_number": pr_ev.pr_number,
+                            "head_ref": pr_ev.head_ref,
+                            "reason": verdict.escalation_reason,
+                            "blocked_stage": verdict.blocked_stage,
+                            "detail": verdict.reason,
+                            "repair_packet": verdict.repair_packet,
+                            "bon_mav_report": verdict.bon_mav_report,
+                            "visual_receipt": verdict.visual_receipt,
+                            "dry_run": self.dry_run,
+                        }
+                        result.escalations.append(alert)
+                        _append_jsonl(self.escalations_log_path, alert)
+                        self._emit_comms_event(
+                            to="#blocker",
+                            kind="BLOCKED",
+                            message=(
+                                f"PR #{pr_ev.pr_number} blocked at {verdict.blocked_stage}: "
+                                f"{verdict.escalation_reason}"
+                            ),
+                            payload={
+                                "pr_number": pr_ev.pr_number,
+                                "head_ref": pr_ev.head_ref,
+                                "blocked_stage": verdict.blocked_stage,
+                                "reason": verdict.escalation_reason,
+                                "detail": verdict.reason,
+                                "repair_packet": verdict.repair_packet,
+                            },
+                        )
+                        continue
+                else:
+                    gate_ok, gate_reason = _run_optional_semantic_gate(pr_ev, self.repo_dir)
+                    if not gate_ok:
+                        result.skipped_prs.append(
+                            {
+                                "pr_number": pr_ev.pr_number,
+                                "head_ref": pr_ev.head_ref,
+                                "reason": (
+                                    f"semantic_gate_rejected:{gate_reason}"
+                                    if gate_reason
+                                    else "semantic_gate_rejected"
+                                ),
+                            }
+                        )
+                        alert = {
+                            "event": "merge_train_escalation",
+                            "timestamp": ts,
+                            "pr_number": pr_ev.pr_number,
+                            "head_ref": pr_ev.head_ref,
+                            "reason": "semantic_gate_rejected",
+                            "detail": gate_reason,
+                            "dry_run": self.dry_run,
+                        }
+                        result.escalations.append(alert)
+                        _append_jsonl(self.escalations_log_path, alert)
+                        self._emit_comms_event(
+                            to="#blocker",
+                            kind="BLOCKED",
+                            message=f"PR #{pr_ev.pr_number} blocked at phase4_semantic_gate: semantic_gate_rejected",
+                            payload={
+                                "pr_number": pr_ev.pr_number,
+                                "head_ref": pr_ev.head_ref,
+                                "blocked_stage": "phase4_semantic_gate",
+                                "reason": "semantic_gate_rejected",
+                                "detail": gate_reason,
+                            },
+                        )
+                        continue
 
             if self.dry_run:
                 result.planned_prs.append(pr_ev.pr_number)
@@ -692,6 +1570,7 @@ class MergeTrainDaemonV2:
                 continue
 
             result.merged_prs.append(pr_ev.pr_number)
+            merge_sha = _extract_merge_sha(merge_proc.stdout)
 
             pull_proc = self.runner(["git", "pull", "--ff-only", "origin", "main"], cwd=self.repo_dir)
             if pull_proc.returncode != 0:
@@ -706,13 +1585,24 @@ class MergeTrainDaemonV2:
             _record_merkle_pr_merge(
                 self.repo_dir,
                 pr_number=pr_ev.pr_number,
-                merge_sha=_extract_merge_sha(merge_proc.stdout),
+                merge_sha=merge_sha,
                 branch=pr_ev.head_ref,
                 issue_number=linked_issues[0] if linked_issues else None,
                 metadata={
                     "files_count": len(pr_ev.files),
                     "issues_closed": closed_issues,
                     "worktrees_removed_count": len(removed_wts),
+                },
+            )
+            self._emit_comms_event(
+                to="@l0",
+                kind="MERGED",
+                message=f"Merged PR #{pr_ev.pr_number} ({pr_ev.head_ref})",
+                payload={
+                    "pr_number": pr_ev.pr_number,
+                    "head_ref": pr_ev.head_ref,
+                    "merge_sha": merge_sha,
+                    "issues_closed": closed_issues,
                 },
             )
 

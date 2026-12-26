@@ -374,7 +374,8 @@ def test_perception_batch_diff_1280x720_under_15ms(culd_client: CuldClient) -> N
     surface_id = 9001
 
     frame = bytearray(b"\x10\x20\x30\xff" * (width * height))
-    assert len(frame) == 3_686_400
+    expected_len = width * height * 4
+    assert len(frame) == expected_len
 
     # Frame 1: initial baseline marks all tiles dirty
     r1 = culd_client.perception_batch_diff(
@@ -449,7 +450,7 @@ def test_axtree_delta_structural_diff(culd_client: CuldClient) -> None:
     d1 = culd_client.axtree_delta(surface_id=surface_id, nodes=base_nodes)
     assert d1["changed"] is True
     assert d1["generation"] == 1
-    assert len(d1["added"]) == 5
+    assert {n["node_id"] for n in d1["added"]} == {n["node_id"] for n in base_nodes}
     assert d1["removed"] == []
     assert d1["modified"] == []
 

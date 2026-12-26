@@ -45,7 +45,7 @@ from fractalpus.cul.cerebellum_daemon import (
     LiveTrajectoryRecorder,
     SelfHealingReplayRunner,
 )
-from fractalpus.cul.culd_client import CuldClient
+from fractalpus.cul.culd_client import CuldClient, CuldError
 from fractalpus.cul.grounding_cascade import EXECUTION_KIND_LOCAL
 from fractalpus.cul.hdesk_barrier import (
     BarrierCoordinator,
@@ -253,6 +253,10 @@ def _probe_culd_hdesk(
         candidates.append(Path(culd_bin))
     candidates.extend(
         [
+            effective_repo_root / "crates" / "fractalpus-cul" / "target" / "release" / "culd.exe",
+            effective_repo_root / "crates" / "fractalpus-cul" / "target" / "debug" / "culd.exe",
+            effective_repo_root / "crates" / "fractalpus-cul" / "target" / "release" / "culd",
+            effective_repo_root / "crates" / "fractalpus-cul" / "target" / "debug" / "culd",
             effective_repo_root / "target" / "release" / "culd.exe",
             effective_repo_root / "target" / "debug" / "culd.exe",
             effective_repo_root / "target" / "release" / "culd",
@@ -280,34 +284,147 @@ def _probe_culd_hdesk(
     proc: subprocess.Popen[bytes] | None = None
     try:
         proc = subprocess.Popen(
-            [str(resolved_bin), "--listen", f"127.0.0.1:{port}"],
+            [str(resolved_bin), "--bind", f"127.0.0.1:{port}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 3.0
         last_err = ""
+        client: CuldClient | None = None
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 last_err = f"exited_with_code_{proc.returncode}"
                 break
+            candidate_client = CuldClient("127.0.0.1", port, timeout=2.0)
             try:
-                with CuldClient("127.0.0.1", port, timeout=1.0) as client:
-                    reply = client.send_command("PING")
-                    return {
-                        "culd_hdesk_status": "live_verified",
-                        "culd_bin_found": True,
-                        "culd_bin": str(resolved_bin),
-                        "ping_reply": reply.strip(),
-                    }
+                candidate_client.connect()
+                if candidate_client.ping():
+                    client = candidate_client
+                    break
+                candidate_client.close()
             except Exception as exc:
+                candidate_client.close()
                 last_err = str(exc)
                 time.sleep(0.05)
-        return {
-            "culd_hdesk_status": "unavailable_in_env",
-            "culd_bin_found": True,
-            "culd_bin": str(resolved_bin),
-            "detail": last_err or "probe_timeout",
-        }
+
+        if client is None:
+            return {
+                "culd_hdesk_status": "unavailable_in_env",
+                "culd_bin_found": True,
+                "culd_bin": str(resolved_bin),
+                "detail": last_err or "probe_timeout",
+            }
+
+        try:
+            contract = client.tier_contract_info()
+            contract_ok = (
+                int(contract.get("v", 0)) == 1
+                and bool(contract.get("fail_closed")) is True
+            )
+
+            tier_a = client.tier_a_actuate(
+                action="click",
+                target="axis_b",
+                surface="desktop",
+                dry_run=True,
+            )
+            tier_a_ok = bool(tier_a.get("authorized")) is True
+
+            tier_b_fail_closed = False
+            tier_b_error = ""
+            try:
+                client.tier_b_confirm(
+                    action="checkout",
+                    target="https://shop.example/pay",
+                    surface="browser",
+                    reason="axis_b_probe",
+                    human_approved=False,
+                )
+            except CuldError as exc:
+                tier_b_error = str(exc)
+                tier_b_fail_closed = "human_denied" in tier_b_error
+
+            hdesk_created = False
+            hdesk_closed = False
+            desktop_name: str | None = None
+            desktop_windows_count: int | None = None
+            hdesk_detail: str | None = None
+            try:
+                created = client.call_v1(
+                    "desktop_create",
+                    {
+                        "lease_id": "axis-b-m5",
+                        "reason": "m5_axis_b_live",
+                        "ttl_ms": 15000,
+                    },
+                )
+                desktop_name = str(created.get("desktop_name") or "") or None
+                hdesk_created = desktop_name is not None
+                if desktop_name is not None:
+                    try:
+                        win_res = client.call_v1(
+                            "desktop_windows",
+                            {"desktop_name": desktop_name},
+                        )
+                        windows = win_res.get("windows")
+                        desktop_windows_count = len(windows) if isinstance(windows, list) else 0
+                    finally:
+                        client.call_v1(
+                            "desktop_close",
+                            {"desktop_name": desktop_name},
+                        )
+                        hdesk_closed = True
+            except CuldError as exc:
+                hdesk_detail = str(exc)
+
+            pdiff = client.perception_batch_diff(
+                surface_id=9001,
+                width=64,
+                height=64,
+                pixels_rgba=bytes([42] * (64 * 64 * 4)),
+                tile_size=32,
+                max_hamming=4,
+            )
+            perception_ok = bool(pdiff.get("under_15ms_sla")) is True
+
+            axdelta = client.axtree_delta(
+                surface_id=9001,
+                nodes=[{"node_id": "n1", "role": "button", "name": "Run"}],
+            )
+            axtree_ok = bool(axdelta.get("changed")) is True
+
+            all_core_ok = (
+                contract_ok
+                and tier_a_ok
+                and tier_b_fail_closed
+                and perception_ok
+                and axtree_ok
+            )
+            return {
+                "culd_hdesk_status": "live_verified" if all_core_ok else "probe_failed",
+                "culd_bin_found": True,
+                "culd_bin": str(resolved_bin),
+                "ping_ok": True,
+                "tier_contract_ok": contract_ok,
+                "tier_contract_v": contract.get("v"),
+                "tier_contract_fail_closed": contract.get("fail_closed"),
+                "tier_a_authorized": tier_a_ok,
+                "tier_b_fail_closed": tier_b_fail_closed,
+                "tier_b_error": tier_b_error,
+                "hdesk_created": hdesk_created,
+                "desktop_name": desktop_name,
+                "desktop_windows_count": desktop_windows_count,
+                "hdesk_closed": hdesk_closed,
+                "hdesk_detail": hdesk_detail,
+                "perception_under_15ms_sla": perception_ok,
+                "perception_elapsed_ms": pdiff.get("elapsed_ms"),
+                "axtree_delta_changed": axtree_ok,
+            }
+        finally:
+            try:
+                client.shutdown()
+            except Exception:
+                client.close()
     except Exception as exc:
         return {
             "culd_hdesk_status": "unavailable_in_env",
@@ -558,8 +675,9 @@ def _record_three_repeated_flows(
 
 def _verify_demotion_probe(demotion_dir: Path) -> dict[str, Any]:
     demotion_dir.mkdir(parents=True, exist_ok=True)
-    probe_file = demotion_dir / "axis_b_probe.txt"
-    expected_bytes = b"fractalpus-axis-b-demotion-ok\n"
+    expected_text = "fractalpus-axis-b-demotion-ok"
+    expected_bytes = expected_text.encode("utf-8")
+    rel_path = "axis_b_probe.txt"
 
     try:
         from fractalpus.smartscripts import cerebellum_compiler as cc
@@ -574,10 +692,10 @@ def _verify_demotion_probe(demotion_dir: Path) -> dict[str, Any]:
                 step_index=0,
                 modality="desktop",
                 action="type",
-                params={"text": expected_bytes.decode("utf-8"), "path": str(probe_file)},
+                params={"text": expected_text, "path": rel_path},
                 desktop_anchor=DesktopAnchor(
                     process_name="notepad_probe",
-                    window_title_pattern="axis_b_probe.txt",
+                    window_title_pattern=rel_path,
                     uia_name="Editor",
                     uia_control_type="Edit",
                 ),
@@ -588,38 +706,40 @@ def _verify_demotion_probe(demotion_dir: Path) -> dict[str, Any]:
                 step_index=0,
                 modality="fs",
                 action="fs_write",
-                params={"path": str(probe_file), "content": expected_bytes.decode("utf-8")},
+                params={"path": rel_path, "content": expected_text},
             )
         ]
 
-        def _gui_exec(_step: Any, _inputs: Mapping[str, Any]) -> dict[str, Any]:
-            probe_file.write_bytes(expected_bytes)
-            return {"ok": True, "path": str(probe_file)}
-
-        def _demoted_exec(_step: Any, _inputs: Mapping[str, Any]) -> dict[str, Any]:
-            probe_file.write_bytes(expected_bytes)
-            return {"ok": True, "path": str(probe_file)}
-
-        try:
-            eq_receipt = verify_fn(
-                gui_steps,
-                demoted_steps,
-                workspace_dir=demotion_dir,
-                gui_executor=_gui_exec,
-                demoted_executor=_demoted_exec,
-            )
-            eq_ok = bool(
-                getattr(eq_receipt, "equivalent", getattr(eq_receipt, "verified", False))
-            )
-            eq_kind = str(getattr(eq_receipt, "execution_kind", EXECUTION_KIND_LOCAL))
+        def _gui_exec(_step: Any, ws: Path) -> dict[str, Any]:
+            target = ws / rel_path
+            target.write_bytes(expected_bytes)
             return {
-                "passed": eq_ok and eq_kind == EXECUTION_KIND_LOCAL,
-                "mode": "verify_demotion_equivalence",
-                "execution_kind": eq_kind,
-                "equivalent": eq_ok,
+                "exit_code": 0,
+                "ok": True,
+                "path": rel_path,
+                "bytes_written": len(expected_bytes),
+                "sha256": hashlib.sha256(expected_bytes).hexdigest(),
             }
-        except Exception:
-            pass
+
+        eq_receipt = verify_fn(
+            gui_steps,
+            demoted_steps,
+            workspace_dir=demotion_dir,
+            gui_executor=_gui_exec,
+            demoted_executor=None,
+        )
+        eq_ok = bool(getattr(eq_receipt, "equivalent", False))
+        eq_kind = str(getattr(eq_receipt, "execution_kind", EXECUTION_KIND_LOCAL))
+        return {
+            "passed": eq_ok and eq_kind == EXECUTION_KIND_LOCAL,
+            "mode": "verify_demotion_equivalence",
+            "execution_kind": eq_kind,
+            "equivalent": eq_ok,
+            "gui_file_hashes": dict(getattr(eq_receipt, "gui_file_hashes", {})),
+            "demoted_file_hashes": dict(getattr(eq_receipt, "demoted_file_hashes", {})),
+            "mismatches": list(getattr(eq_receipt, "mismatches", [])),
+            "blocked_reasons": list(getattr(eq_receipt, "blocked_reasons", [])),
+        }
 
     # Deterministic local post-state SHA-256 equivalence probe.
     gui_file = demotion_dir / "gui_state.txt"

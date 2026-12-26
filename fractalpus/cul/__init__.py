@@ -130,7 +130,6 @@ from fractalpus.cul.dogfood_redactor import (
     scrub_text,
     strip_forbidden_keys,
 )
-from fractalpus.cul.axis_b_gauntlet import run_axis_b_gauntlet
 from fractalpus.cul.privacy_rail import (
     PrivatePathViolationError,
     is_inside_git_repo_or_worktree,
@@ -256,3 +255,11 @@ __all__ = [
     "validate_private_capture_path",
     "run_axis_b_gauntlet",
 ]
+
+
+def __getattr__(name: str) -> object:
+    if name == "run_axis_b_gauntlet":
+        from fractalpus.cul.axis_b_gauntlet import run_axis_b_gauntlet
+
+        return run_axis_b_gauntlet
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

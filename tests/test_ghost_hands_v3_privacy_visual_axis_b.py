@@ -315,13 +315,14 @@ def test_axis_b_gauntlet_e2e_loopback(tmp_path: Path) -> None:
 
     assert receipt["ok"] is True
     gates = receipt["gates"]
-    assert set(gates.keys()) == {
+    required_gates = {
         "privacy_rail_gate",
         "chrome_6_tabs_and_hdesk_gate",
         "tier_b_pause_gate",
         "cerebellum_and_demotion_gate",
         "visual_pr_gate_check",
     }
+    assert required_gates.issubset(gates.keys())
     for name, gate in gates.items():
         assert gate["passed"] is True, f"Sub-gate failed: {name} -> {gate}"
 

@@ -1,0 +1,1462 @@
+"""Per-cone bi-temporal PPR memory, pheromone, and scar injector (<10ms).
+
+Pure Python 3.10+ stdlib implementation (``python -I`` safe, zero external
+dependencies, zero network or subprocess calls).
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import fnmatch
+import json
+import math
+from pathlib import Path, PurePosixPath
+import re
+import sqlite3
+import threading
+import time
+from typing import Any
+import uuid
+
+from fractalpus.pheromones import PheromoneEntry
+from fractalpus.research.bitemporal_pyramid import (
+    BiTemporalHypergraph,
+    BiTemporalRecord,
+    _parse_timestamp,
+    normalize_bitemporal_record,
+)
+from fractalpus.stigmergic_board.pheromone import Pheromone, normalize_scope
+from fractalpus.stigmergic_board.privacy import sanitize_public_text
+
+__all__ = [
+    "CAPABILITY_ID",
+    "CONE_HEADER",
+    "MAX_CONE_INJECTION_CHARS",
+    "TARGET_LATENCY_MS",
+    "ConeInjectionResult",
+    "extract_owned_globs",
+    "inject_cone_memory",
+    "main",
+]
+
+MAX_CONE_INJECTION_CHARS: int = 600
+TARGET_LATENCY_MS: float = 10.0
+CONE_HEADER: str = "[Cone Memory & Pheromones]"
+CAPABILITY_ID: str = "memory_cone_injector"
+
+_BOARD_SUBDIR = "fractalpus_stigmergy"
+_DB_FILENAME = "board.sqlite3"
+_DEFAULT_JSON_PHEROMONE_DECAY = 0.05
+
+_INACTIVE_STATUS_VALUES: frozenset[str] = frozenset(
+    {"retired", "inactive", "archived", "superseded"}
+)
+_GENERIC_TOKENS: frozenset[str] = frozenset(
+    {
+        "py", "md", "txt", "json", "jsonl", "yaml", "yml", "toml", "cfg", "ini",
+        "ts", "tsx", "js", "jsx", "css", "html", "sh", "ps1", "bat", "sql",
+        "src", "lib", "app", "pkg", "bin", "tests", "test", "spec", "docs",
+        "fractalpus", "scripts", "hooks", "ops", "init", "main", "index",
+        "utils", "util", "common", "core", "base", "helpers", "helper",
+    }
+)
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_SAFE_CID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_GLOB_META_RE = re.compile(r"[*?\[\]]")
+_TOKEN_SPLIT_RE = re.compile(r"[^a-zA-Z0-9]+")
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+_OWNED_GLOBS_LINE_RE = re.compile(r"(?i)^\s*[-*]?\s*owned[_\s-]*globs\s*[:=]\s*(.+?)\s*$")
+_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(.+?)\s*$")
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_FILE_LINE_SUFFIX_RE = re.compile(r":\d+(?::\d+)?$")
+
+_SCAR_KINDS: frozenset[str] = frozenset({"causal_scar", "harvested_scar", "scar"})
+
+# Process-local cache keyed by resolved ops_dir string.
+_CACHE_LOCK = threading.Lock()
+
+
+@dataclass
+class _CachedOpsState:
+    signature: tuple[tuple[str, int, int], ...]
+    hypergraph: BiTemporalHypergraph
+    records_by_id: dict[str, BiTemporalRecord]
+    scar_ids: frozenset[str]
+    json_pheromones: tuple[PheromoneEntry, ...]
+    ppr_cache: dict[tuple[str, str | None, int, int], list[Any]]
+
+
+_OPS_CACHE: dict[str, _CachedOpsState] = {}
+_SQLITE_CACHE: dict[str, tuple[tuple[int, int, int, int], tuple[dict[str, Any], ...]]] = {}
+
+
+@dataclass(frozen=True)
+class ConeInjectionResult:
+    """Result of a per-cone memory, pheromone, and scar injection query."""
+
+    block: str
+    owned_globs: tuple[str, ...]
+    ppr_hits: tuple[dict[str, Any], ...]
+    pheromone_hits: tuple[dict[str, Any], ...]
+    scar_hits: tuple[dict[str, Any], ...]
+    elapsed_ms: float
+    cache_hit: bool
+    ledger_recorded: bool
+    effective: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "block": self.block,
+            "owned_globs": list(self.owned_globs),
+            "ppr_hits": [dict(h) for h in self.ppr_hits],
+            "pheromone_hits": [dict(h) for h in self.pheromone_hits],
+            "scar_hits": [dict(h) for h in self.scar_hits],
+            "elapsed_ms": round(float(self.elapsed_ms), 3),
+            "cache_hit": bool(self.cache_hit),
+            "ledger_recorded": bool(self.ledger_recorded),
+            "effective": bool(self.effective),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Path & Glob Normalization / Extraction
+# ---------------------------------------------------------------------------
+
+
+def _normalize_single_glob(raw: str) -> str | None:
+    """Normalize a candidate repo-relative POSIX glob or reject unsafe paths."""
+    if not raw:
+        return None
+    text = str(raw).strip().strip("`'\"(),;")
+    if not text:
+        return None
+    # Strip trailing prose after whitespace only if the whole string isn't a path
+    if " " in text or "\t" in text:
+        return None
+    # Reject absolute paths (POSIX root, Windows drive, UNC)
+    if text.startswith("/") or text.startswith("\\\\") or _WINDOWS_DRIVE_RE.match(text):
+        return None
+    posix = text.replace("\\", "/")
+    if posix.startswith("//"):
+        return None
+    while posix.startswith("./"):
+        posix = posix[2:]
+    posix = re.sub(r"/{2,}", "/", posix).strip("/")
+    if not posix:
+        return None
+    parts = posix.split("/")
+    if any(part == ".." for part in parts):
+        return None
+    # Collapse redundant "." segments
+    clean_parts = [p for p in parts if p and p != "."]
+    if not clean_parts:
+        return None
+    normalized = "/".join(clean_parts)
+    if normalized.startswith("/") or ".." in PurePosixPath(normalized).parts:
+        return None
+    return normalized
+
+
+def _split_inline_globs(value: str) -> list[str]:
+    """Extract glob candidates from a single line (comma/space/backtick separated)."""
+    code_hits = _INLINE_CODE_RE.findall(value)
+    if code_hits:
+        candidates: list[str] = []
+        for item in code_hits:
+            for part in item.split(","):
+                candidates.append(part.strip())
+        return candidates
+    cleaned = value.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed if isinstance(x, str)]
+        except json.JSONDecodeError:
+            cleaned = cleaned[1:-1]
+    out: list[str] = []
+    for chunk in re.split(r"[,;]+", cleaned):
+        tok = chunk.strip()
+        if not tok:
+            continue
+        if " " in tok:
+            out.extend(tok.split())
+        else:
+            out.append(tok)
+    return out
+
+
+def _extract_globs_from_markdown(text: str) -> list[str]:
+    """Extract globs from ``## ... Owned Globs ...`` sections or ``owned_globs:`` lines."""
+    found: list[str] = []
+    in_owned_section = False
+    section_level = 0
+    for line in text.splitlines():
+        heading = _MD_HEADING_RE.match(line)
+        if heading:
+            level = len(line) - len(line.lstrip("#"))
+            title = heading.group(1).strip().lower()
+            if "owned glob" in title or "owned_glob" in title:
+                in_owned_section = True
+                section_level = level
+                continue
+            if in_owned_section and level <= section_level:
+                in_owned_section = False
+        line_match = _OWNED_GLOBS_LINE_RE.match(line)
+        if line_match:
+            found.extend(_split_inline_globs(line_match.group(1)))
+            continue
+        if in_owned_section:
+            bullet = _BULLET_RE.match(line)
+            if bullet:
+                body = bullet.group(1)
+                code_hits = _INLINE_CODE_RE.findall(body)
+                if code_hits:
+                    found.extend(code_hits)
+                else:
+                    first_tok = body.split()[0] if body.split() else ""
+                    if first_tok:
+                        found.append(first_tok)
+            else:
+                code_hits = _INLINE_CODE_RE.findall(line)
+                if code_hits:
+                    found.extend(code_hits)
+    return found
+
+
+def _safe_cid(cid: str) -> str:
+    return _SAFE_CID_RE.sub("_", cid.strip()).strip("._")
+
+
+def _extract_globs_from_shift_card(
+    repo_root: Path,
+    card_path: Path,
+) -> list[str]:
+    if not card_path.is_file():
+        return []
+    try:
+        data = json.loads(card_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, Mapping):
+        return []
+    found: list[str] = []
+    raw_globs = data.get("owned_globs")
+    if isinstance(raw_globs, str):
+        found.extend(_split_inline_globs(raw_globs))
+    elif isinstance(raw_globs, Sequence):
+        found.extend(str(x) for x in raw_globs if isinstance(x, str))
+
+    brief_ref = data.get("brief_file")
+    if isinstance(brief_ref, str) and brief_ref.strip():
+        brief_candidate = Path(brief_ref.strip())
+        if not brief_candidate.is_absolute():
+            brief_candidate = repo_root / brief_candidate
+        if brief_candidate.is_file():
+            try:
+                brief_text = brief_candidate.read_text(encoding="utf-8", errors="replace")
+                found.extend(_extract_globs_from_markdown(brief_text))
+            except OSError:
+                pass
+    return found
+
+
+def extract_owned_globs(
+    repo_root: str | Path,
+    *,
+    owned_globs: Sequence[str] | str | None = None,
+    conversation_id: str | None = None,
+    shift_card_path: str | Path | None = None,
+    shifts_dir: str | Path | None = None,
+    pcp_context: str = "",
+) -> tuple[str, ...]:
+    """Extract, normalize, and deduplicate repo-relative owned globs."""
+    root = Path(repo_root)
+    raw_candidates: list[str] = []
+
+    if isinstance(owned_globs, str):
+        raw_candidates.extend(_split_inline_globs(owned_globs))
+    elif owned_globs is not None:
+        for item in owned_globs:
+            if isinstance(item, str):
+                raw_candidates.append(item)
+
+    if shift_card_path is not None:
+        raw_candidates.extend(_extract_globs_from_shift_card(root, Path(shift_card_path)))
+    elif conversation_id:
+        safe = _safe_cid(conversation_id)
+        if safe:
+            if shifts_dir is not None:
+                raw_candidates.extend(
+                    _extract_globs_from_shift_card(root, Path(shifts_dir) / f"{safe}.json")
+                )
+            else:
+                raw_candidates.extend(
+                    _extract_globs_from_shift_card(root, root / ".ops" / "shifts" / f"{safe}.json")
+                )
+
+    if pcp_context:
+        raw_candidates.extend(_extract_globs_from_markdown(pcp_context))
+
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for cand in raw_candidates:
+        norm = _normalize_single_glob(cand)
+        if norm is not None and norm not in seen:
+            seen.add(norm)
+            normalized.append(norm)
+    return tuple(normalized)
+
+
+# ---------------------------------------------------------------------------
+# Cone Scope Descriptor & Matching
+# ---------------------------------------------------------------------------
+
+
+def _glob_static_prefix(glob_pat: str) -> str:
+    """Return the static leading path prefix before any glob wildcard."""
+    parts = glob_pat.split("/")
+    static: list[str] = []
+    for part in parts:
+        if _GLOB_META_RE.search(part):
+            break
+        static.append(part)
+    if static:
+        return "/".join(static)
+    return ""
+
+
+def _ancestor_scopes(scope: str) -> list[str]:
+    parts = scope.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
+@dataclass(frozen=True)
+class _ConeProfile:
+    globs: tuple[str, ...]
+    prefixes: tuple[str, ...]
+    ancestor_prefixes: tuple[str, ...]
+    tokens: tuple[str, ...]
+    token_set: frozenset[str]
+    query_text: str
+
+
+def _build_cone_profile(owned_globs: Sequence[str], task_context: str) -> _ConeProfile:
+    prefixes_ordered: list[str] = []
+    prefixes_seen: set[str] = set()
+    ancestors_seen: set[str] = set()
+    ancestors_ordered: list[str] = []
+    all_raw_tokens: list[str] = []
+    specific_tokens: list[str] = []
+    specific_seen: set[str] = set()
+
+    for g in owned_globs:
+        prefix = _glob_static_prefix(g)
+        if prefix and prefix not in prefixes_seen:
+            prefixes_seen.add(prefix)
+            prefixes_ordered.append(prefix)
+            for anc in _ancestor_scopes(prefix):
+                if anc and anc not in ancestors_seen:
+                    ancestors_seen.add(anc)
+                    ancestors_ordered.append(anc)
+        # Also strip trailing file extension for stem matching on exact file globs
+        for part in g.split("/"):
+            if _GLOB_META_RE.search(part):
+                # Keep non-wildcard sub-tokens if meaningful
+                cleaned_part = _GLOB_META_RE.sub(" ", part)
+            else:
+                cleaned_part = part
+            for tok in _TOKEN_SPLIT_RE.split(cleaned_part.lower()):
+                if len(tok) < 2:
+                    continue
+                all_raw_tokens.append(tok)
+                if tok not in _GENERIC_TOKENS and tok not in specific_seen and len(tok) >= 3:
+                    specific_seen.add(tok)
+                    specific_tokens.append(tok)
+
+    # Include non-generic task_context tokens only for query/recall boost
+    task_specific: list[str] = []
+    if task_context:
+        for tok in _TOKEN_SPLIT_RE.split(task_context.lower()):
+            if len(tok) >= 3 and tok not in _GENERIC_TOKENS and tok not in specific_seen:
+                specific_seen.add(tok)
+                task_specific.append(tok)
+
+    chosen_tokens = tuple(specific_tokens) if specific_tokens else tuple(
+        dict.fromkeys(t for t in all_raw_tokens if len(t) >= 3)
+    )
+    query_parts = list(owned_globs) + list(chosen_tokens) + task_specific
+    if task_context and not owned_globs:
+        query_parts.append(task_context)
+
+    return _ConeProfile(
+        globs=tuple(owned_globs),
+        prefixes=tuple(prefixes_ordered),
+        ancestor_prefixes=tuple(ancestors_ordered),
+        tokens=chosen_tokens,
+        token_set=frozenset(chosen_tokens),
+        query_text=" ".join(query_parts),
+    )
+
+
+def _paths_overlap(candidate_raw: str, profile: _ConeProfile) -> bool:
+    """Return True if a declared path/glob/scope overlaps the queried cone."""
+    norm = _FILE_LINE_SUFFIX_RE.sub("", str(candidate_raw).strip().replace("\\", "/"))
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.strip("/")
+    if not norm:
+        return False
+    norm_low = norm.lower()
+    cand_prefix = _glob_static_prefix(norm_low)
+
+    for g in profile.globs:
+        g_low = g.lower()
+        if norm_low == g_low:
+            return True
+        if fnmatch.fnmatchcase(norm_low, g_low) or fnmatch.fnmatchcase(g_low, norm_low):
+            return True
+        g_prefix = _glob_static_prefix(g_low)
+        if g_prefix:
+            if norm_low == g_prefix or norm_low.startswith(g_prefix + "/"):
+                return True
+            if g_prefix.startswith(norm_low + "/"):
+                return True
+        if cand_prefix:
+            if g_low == cand_prefix or g_low.startswith(cand_prefix + "/"):
+                return True
+            if g_prefix and (cand_prefix.startswith(g_prefix + "/") or g_prefix.startswith(cand_prefix + "/")):
+                return True
+
+    for p in profile.prefixes:
+        p_low = p.lower()
+        if norm_low == p_low or norm_low.startswith(p_low + "/") or p_low.startswith(norm_low + "/"):
+            return True
+        if cand_prefix and (
+            cand_prefix == p_low
+            or cand_prefix.startswith(p_low + "/")
+            or p_low.startswith(cand_prefix + "/")
+        ):
+            return True
+    return False
+
+
+def _extract_declared_scopes(payload: Mapping[str, Any]) -> list[str]:
+    """Extract explicit path/glob/scope declarations from a record payload."""
+    declared: list[str] = []
+    for key in ("globs", "owned_globs"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            declared.append(val.strip())
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                if item and str(item).strip():
+                    declared.append(str(item).strip())
+    for key in ("scope", "file_line", "path", "file"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            declared.append(val.strip())
+    return declared
+
+
+def _record_matches_cone(rec: BiTemporalRecord, profile: _ConeProfile) -> bool:
+    """Strictly determine whether *rec* belongs to *profile*'s cone."""
+    if not profile.globs:
+        return True
+
+    declared = _extract_declared_scopes(rec.payload)
+    if declared:
+        return any(_paths_overlap(d, profile) for d in declared)
+
+    # No explicit scope/glob/file_line declared: match against cone prefixes/tokens.
+    haystack_tokens: set[str] = set()
+    for ent in rec.entities:
+        ent_low = ent.lower()
+        if "/" in ent_low and _paths_overlap(ent_low, profile):
+            return True
+        for tok in _TOKEN_SPLIT_RE.split(ent_low):
+            if len(tok) >= 3:
+                haystack_tokens.add(tok)
+    for tag in rec.tags:
+        tag_low = tag.lower()
+        if "/" in tag_low and _paths_overlap(tag_low, profile):
+            return True
+        for tok in _TOKEN_SPLIT_RE.split(tag_low):
+            if len(tok) >= 3:
+                haystack_tokens.add(tok)
+    for tok in _TOKEN_SPLIT_RE.split(rec.summary.lower()):
+        if len(tok) >= 3:
+            haystack_tokens.add(tok)
+
+    if profile.token_set and (profile.token_set & haystack_tokens):
+        return True
+    return False
+
+
+def _pheromone_scope_matches_cone(scope: str, profile: _ConeProfile) -> bool:
+    if not profile.globs:
+        return True
+    return _paths_overlap(scope, profile)
+
+
+def _json_pheromone_matches_cone(entry: PheromoneEntry, profile: _ConeProfile) -> bool:
+    if not profile.globs:
+        return True
+    key_norm = entry.key.replace("\\", "/")
+    if "/" in key_norm and _paths_overlap(key_norm, profile):
+        return True
+    key_tokens = {tok for tok in _TOKEN_SPLIT_RE.split(key_norm.lower()) if len(tok) >= 3}
+    if profile.token_set and (profile.token_set & key_tokens):
+        return True
+    reason_tokens = {tok for tok in _TOKEN_SPLIT_RE.split(entry.reason.lower()) if len(tok) >= 3}
+    if profile.token_set and (profile.token_set & reason_tokens):
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Board Resolution (ZERO subprocess git calls)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_git_common_dir_pure(base: Path) -> Path | None:
+    """Resolve the Git common directory without spawning subprocesses."""
+    resolved = base.resolve()
+    for parent in (resolved, *resolved.parents):
+        dot_git = parent / ".git"
+        try:
+            if dot_git.is_dir():
+                return dot_git.resolve()
+            if dot_git.is_file():
+                content = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                if not content.startswith("gitdir:"):
+                    return None
+                gitdir_raw = content.split(":", 1)[1].strip()
+                if not gitdir_raw:
+                    return None
+                gitdir = Path(gitdir_raw)
+                if not gitdir.is_absolute():
+                    gitdir = (parent / gitdir).resolve()
+                else:
+                    gitdir = gitdir.resolve()
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    common_raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if common_raw:
+                        common = Path(common_raw)
+                        if not common.is_absolute():
+                            return (gitdir / common).resolve()
+                        return common.resolve()
+                return gitdir
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def _resolve_board_db_path(
+    repo_root: Path,
+    ops_dir: Path,
+    board_dir: str | Path | None,
+) -> Path | None:
+    """Resolve ``board.sqlite3`` without touching env vars or global config."""
+    if board_dir is not None:
+        candidate = Path(board_dir) / _DB_FILENAME
+        return candidate if candidate.is_file() else None
+
+    git_common = _resolve_git_common_dir_pure(repo_root)
+    if git_common is not None:
+        candidate = git_common / _BOARD_SUBDIR / _DB_FILENAME
+        if candidate.is_file():
+            return candidate
+
+    fallback = ops_dir / _BOARD_SUBDIR / _DB_FILENAME
+    return fallback if fallback.is_file() else None
+
+
+# ---------------------------------------------------------------------------
+# Eligibility & Bi-Temporal Filtering
+# ---------------------------------------------------------------------------
+
+
+def _is_structurally_eligible(payload: Mapping[str, Any]) -> bool:
+    """Exclude permanently inactive, retired, or unverified-note records."""
+    if payload.get("active") is False:
+        return False
+    for key in ("status", "state", "antibody_state"):
+        val = payload.get(key)
+        if val is not None and str(val).strip().lower() in _INACTIVE_STATUS_VALUES:
+            return False
+    trust_tier = payload.get("trust_tier")
+    if trust_tier is not None and str(trust_tier).strip().lower() == "unverified_note":
+        return False
+    return True
+
+
+def _is_valid_at_time(rec: BiTemporalRecord, eval_ts: float, *, as_of_given: bool) -> bool:
+    """Enforce bi-temporal validity plus optional ``valid_to`` / ``expires_utc``."""
+    payload = rec.payload
+    if not _is_structurally_eligible(payload):
+        return False
+
+    if not as_of_given:
+        if rec.superseded_by:
+            return False
+        if rec.t_invalid is not None:
+            return False
+        if payload.get("invalid_at") not in (None, ""):
+            return False
+    else:
+        valid_ts = _parse_timestamp(rec.t_valid)
+        if valid_ts is not None and eval_ts < valid_ts:
+            return False
+        invalid_ts = _parse_timestamp(rec.t_invalid)
+        if invalid_ts is not None and eval_ts >= invalid_ts:
+            return False
+
+    for exp_key in ("valid_to", "expires_utc"):
+        raw_exp = payload.get(exp_key)
+        if raw_exp not in (None, ""):
+            try:
+                exp_ts = _parse_timestamp(raw_exp)
+            except ValueError:
+                continue
+            if exp_ts is not None and eval_ts >= exp_ts:
+                return False
+
+    return True
+
+
+def _is_scar_record(rec: BiTemporalRecord, scar_ids: frozenset[str]) -> bool:
+    return rec.record_id in scar_ids or rec.kind.lower() in _SCAR_KINDS
+
+
+# ---------------------------------------------------------------------------
+# Cached Loading of Ops Files
+# ---------------------------------------------------------------------------
+
+
+def _stat_sig(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path), st.st_mtime_ns, st.st_size)
+
+
+def _compute_ops_signature(ops_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    sigs: list[tuple[str, int, int]] = []
+    for rel in (
+        Path("research") / "prior_art_pyramid.jsonl",
+        Path("graveyard.jsonl"),
+        Path("causal_graveyard.json"),
+    ):
+        sig = _stat_sig(ops_dir / rel)
+        if sig is not None:
+            sigs.append(sig)
+
+    ph_dir = ops_dir / "pheromones"
+    if ph_dir.is_dir():
+        try:
+            for child in sorted(ph_dir.glob("*.pheromones.json")):
+                sig = _stat_sig(child)
+                if sig is not None:
+                    sigs.append(sig)
+        except OSError:
+            pass
+
+    sigs.sort(key=lambda item: item[0])
+    return tuple(sigs)
+
+
+def _load_ops_state_cached(ops_dir: Path) -> tuple[_CachedOpsState, bool]:
+    cache_key = str(ops_dir.resolve())
+    sig = _compute_ops_signature(ops_dir)
+
+    with _CACHE_LOCK:
+        existing = _OPS_CACHE.get(cache_key)
+        if existing is not None and existing.signature == sig:
+            return existing, True
+
+    graph = BiTemporalHypergraph()
+    records_by_id: dict[str, BiTemporalRecord] = {}
+    scar_ids: set[str] = set()
+
+    def _ingest_dict(raw: Mapping[str, Any], *, force_scar: bool = False) -> None:
+        if not _is_structurally_eligible(raw):
+            return
+        try:
+            rec = normalize_bitemporal_record(raw)
+        except (TypeError, ValueError):
+            return
+        graph.add_record(rec)
+        records_by_id[rec.record_id] = rec
+        if force_scar or rec.kind.lower() in _SCAR_KINDS:
+            scar_ids.add(rec.record_id)
+
+    pyramid_path = ops_dir / "research" / "prior_art_pyramid.jsonl"
+    if pyramid_path.is_file():
+        try:
+            with pyramid_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, Mapping):
+                        _ingest_dict(obj, force_scar=False)
+        except OSError:
+            pass
+
+    graveyard_path = ops_dir / "graveyard.jsonl"
+    if graveyard_path.is_file():
+        try:
+            with graveyard_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, Mapping):
+                        _ingest_dict(obj, force_scar=True)
+        except OSError:
+            pass
+
+    causal_path = ops_dir / "causal_graveyard.json"
+    if causal_path.is_file():
+        try:
+            data = json.loads(causal_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if isinstance(data, Mapping):
+            scars = data.get("scars")
+            if isinstance(scars, list):
+                for item in scars:
+                    if isinstance(item, Mapping):
+                        _ingest_dict(item, force_scar=True)
+
+    json_pheromones: list[PheromoneEntry] = []
+    ph_dir = ops_dir / "pheromones"
+    if ph_dir.is_dir():
+        try:
+            for ph_file in sorted(ph_dir.glob("*.pheromones.json")):
+                try:
+                    raw = json.loads(ph_file.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(raw, Mapping):
+                    continue
+                entries = raw.get("entries")
+                if not isinstance(entries, list):
+                    continue
+                for item in entries:
+                    if not isinstance(item, Mapping):
+                        continue
+                    try:
+                        json_pheromones.append(PheromoneEntry.from_dict(item))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+        except OSError:
+            pass
+
+    new_state = _CachedOpsState(
+        signature=sig,
+        hypergraph=graph,
+        records_by_id=records_by_id,
+        scar_ids=frozenset(scar_ids),
+        json_pheromones=tuple(json_pheromones),
+        ppr_cache={},
+    )
+    with _CACHE_LOCK:
+        _OPS_CACHE[cache_key] = new_state
+    return new_state, False
+
+
+# ---------------------------------------------------------------------------
+# Read-Only SQLite Stigmergic Board Recall
+# ---------------------------------------------------------------------------
+
+
+def _sqlite_db_sig(db_path: Path) -> tuple[int, int, int, int]:
+    try:
+        st_db = db_path.stat()
+        db_m, db_s = st_db.st_mtime_ns, st_db.st_size
+    except OSError:
+        db_m, db_s = 0, 0
+    wal_path = db_path.with_name(db_path.name + "-wal")
+    try:
+        st_wal = wal_path.stat()
+        wal_m, wal_s = st_wal.st_mtime_ns, st_wal.st_size
+    except OSError:
+        wal_m, wal_s = 0, 0
+    return (db_m, db_s, wal_m, wal_s)
+
+
+def _load_sqlite_rows_cached(db_path: Path) -> tuple[dict[str, Any], ...]:
+    """Load sanitized active-candidate rows from ``board.sqlite3`` with WAL-aware caching.
+
+    Always closes the read-only SQLite connection immediately so Windows temp
+    directories and concurrent writers are never blocked.
+    """
+    cache_key = str(db_path.resolve())
+    sig = _sqlite_db_sig(db_path)
+    with _CACHE_LOCK:
+        cached = _SQLITE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    sql = (
+        "SELECT pheromone_id, kind, scope, summary, evidence, author_cid, worktree_id, "
+        "created_at, ttl_seconds, strength, access_count, superseded_by, tags_json "
+        "FROM pheromones WHERE superseded_by IS NULL"
+    )
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.05)
+        conn.row_factory = sqlite3.Row
+        raw_rows = conn.execute(sql).fetchall()
+    except sqlite3.Error:
+        return ()
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    parsed_rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        safe_scope = sanitize_public_text(str(row["scope"] or ""))
+        safe_summary = sanitize_public_text(str(row["summary"] or "")).strip()
+        if not safe_summary:
+            continue
+        raw_evidence = row["evidence"]
+        safe_evidence = sanitize_public_text(str(raw_evidence)) if raw_evidence is not None else None
+        try:
+            raw_tags = json.loads(row["tags_json"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            raw_tags = []
+        safe_tags = tuple(
+            sanitize_public_text(str(t)) for t in raw_tags if t is not None and str(t).strip()
+        )
+        parsed_rows.append(
+            {
+                "pheromone_id": str(row["pheromone_id"]),
+                "kind": str(row["kind"]),
+                "scope": safe_scope,
+                "summary": safe_summary,
+                "evidence": safe_evidence,
+                "author_cid": sanitize_public_text(str(row["author_cid"] or "")),
+                "worktree_id": sanitize_public_text(str(row["worktree_id"] or "")),
+                "created_at": float(row["created_at"]),
+                "ttl_seconds": float(row["ttl_seconds"]),
+                "strength": float(row["strength"]),
+                "access_count": int(row["access_count"]),
+                "superseded_by": row["superseded_by"],
+                "tags": safe_tags,
+            }
+        )
+
+    result = tuple(parsed_rows)
+    with _CACHE_LOCK:
+        _SQLITE_CACHE[cache_key] = (sig, result)
+    return result
+
+
+def _query_sqlite_pheromones(
+    db_path: Path,
+    profile: _ConeProfile,
+    eval_ts: float,
+    *,
+    as_of_given: bool,
+) -> list[dict[str, Any]]:
+    rows = _load_sqlite_rows_cached(db_path)
+    hits: list[dict[str, Any]] = []
+    for row in rows:
+        created_at = row["created_at"]
+        ttl_seconds = row["ttl_seconds"]
+        if (created_at + ttl_seconds) <= eval_ts:
+            continue
+        if as_of_given and created_at > eval_ts:
+            continue
+        safe_scope = row["scope"]
+        if not _pheromone_scope_matches_cone(safe_scope, profile):
+            continue
+        try:
+            ph = Pheromone(
+                pheromone_id=row["pheromone_id"],
+                kind=row["kind"],  # type: ignore[arg-type]
+                scope=safe_scope,
+                summary=row["summary"],
+                evidence=row["evidence"],
+                author_cid=row["author_cid"],
+                worktree_id=row["worktree_id"],
+                created_at=created_at,
+                ttl_seconds=ttl_seconds,
+                strength=row["strength"],
+                access_count=row["access_count"],
+                superseded_by=row["superseded_by"],
+                tags=row["tags"],
+            )
+        except (TypeError, ValueError):
+            continue
+
+        eff = ph.effective_strength(eval_ts)
+        if eff <= 0.0:
+            continue
+        hits.append(
+            {
+                "pheromone_id": ph.pheromone_id,
+                "kind": ph.kind,
+                "scope": ph.scope,
+                "summary": row["summary"],
+                "effective_strength": round(eff, 6),
+                "source": "sqlite_board",
+                "created_at": ph.created_at,
+                "ttl_seconds": ph.ttl_seconds,
+            }
+        )
+    return hits
+
+
+def _query_json_pheromones(
+    entries: tuple[PheromoneEntry, ...],
+    profile: _ConeProfile,
+    eval_ts: float,
+    *,
+    as_of_given: bool,
+) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    for entry in entries:
+        if as_of_given and eval_ts < entry.deposited_at:
+            continue
+        if not _json_pheromone_matches_cone(entry, profile):
+            continue
+        eff = entry.decayed_strength(eval_ts, _DEFAULT_JSON_PHEROMONE_DECAY)
+        if eff <= 0.0:
+            continue
+        safe_scope = sanitize_public_text(entry.key)
+        raw_summary = entry.reason.strip() if entry.reason.strip() else entry.key
+        safe_summary = sanitize_public_text(raw_summary).strip()
+        if not safe_summary:
+            continue
+        hits.append(
+            {
+                "pheromone_id": f"json-{entry.kind}-{safe_scope}",
+                "kind": entry.kind,
+                "scope": safe_scope,
+                "summary": safe_summary,
+                "effective_strength": round(eff, 6),
+                "source": "json_blackboard",
+                "created_at": entry.deposited_at,
+                "ttl_s": entry.ttl_s,
+            }
+        )
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Rendering & Truncation
+# ---------------------------------------------------------------------------
+
+
+def _trim_word_boundary(text: str, limit: int) -> str:
+    """Trim *text* to at most *limit* characters on a word boundary + ``...``."""
+    clean = " ".join(text.split())
+    if len(clean) <= limit:
+        return clean
+    if limit <= 3:
+        return clean[: max(0, limit)]
+    budget = limit - 3
+    cut = clean[:budget]
+    sp = cut.rfind(" ")
+    if sp >= budget // 2:
+        cut = cut[:sp]
+    return cut.rstrip(" ,;:.-") + "..."
+
+
+def _render_cone_block(
+    *,
+    repel_hits: Sequence[dict[str, Any]],
+    scar_hits: Sequence[dict[str, Any]],
+    ppr_hits: Sequence[dict[str, Any]],
+    other_ph_hits: Sequence[dict[str, Any]],
+    max_chars: int,
+) -> str:
+    if max_chars <= 0:
+        return ""
+    if not (repel_hits or scar_hits or ppr_hits or other_ph_hits):
+        return ""
+
+    if max_chars < len(CONE_HEADER):
+        return CONE_HEADER[:max_chars]
+
+    candidates: list[str] = []
+    for h in repel_hits:
+        scope = sanitize_public_text(str(h.get("scope", "")))
+        summary = sanitize_public_text(str(h.get("summary", "")))
+        candidates.append(f"[repel:{scope}] {summary}")
+    for h in scar_hits:
+        rid = sanitize_public_text(str(h.get("record_id", "")))
+        summary = sanitize_public_text(str(h.get("summary", "")))
+        candidates.append(f"[scar:{rid}] {summary}")
+    for h in ppr_hits:
+        rid = sanitize_public_text(str(h.get("record_id", "")))
+        summary = sanitize_public_text(str(h.get("summary", "")))
+        candidates.append(f"[ppr:{rid}] {summary}")
+    for h in other_ph_hits:
+        kind = sanitize_public_text(str(h.get("kind", "attract")))
+        scope = sanitize_public_text(str(h.get("scope", "")))
+        summary = sanitize_public_text(str(h.get("summary", "")))
+        candidates.append(f"[{kind}:{scope}] {summary}")
+
+    lines: list[str] = [CONE_HEADER]
+    used = len(CONE_HEADER)
+    for line in candidates:
+        remaining = max_chars - used - 1  # newline separator
+        if remaining <= 4:
+            break
+        clean_line = " ".join(line.split())
+        if len(clean_line) > remaining:
+            # Preserve the [tag:id] prefix if possible
+            bracket_end = clean_line.find("] ")
+            if bracket_end != -1 and remaining > bracket_end + 6:
+                prefix = clean_line[: bracket_end + 2]
+                body = clean_line[bracket_end + 2 :]
+                clean_line = prefix + _trim_word_boundary(body, remaining - len(prefix))
+            else:
+                clean_line = _trim_word_boundary(clean_line, remaining)
+        lines.append(clean_line)
+        used += 1 + len(clean_line)
+
+    rendered = sanitize_public_text("\n".join(lines))
+    if len(rendered) > max_chars:
+        rendered = _trim_word_boundary(rendered, max_chars)
+    return rendered
+
+
+# ---------------------------------------------------------------------------
+# Capability Ledger Recording
+# ---------------------------------------------------------------------------
+
+
+# Cached validation constants from fractalpus.smartscripts.recorder
+try:
+    from fractalpus.smartscripts.recorder import (
+        CAPABILITY_LEDGER_STATES as _LEDGER_STATES,
+        VALID_PROVENANCES as _VALID_PROVENANCES,
+    )
+except Exception:
+    _LEDGER_STATES = frozenset(
+        {
+            "available",
+            "enabled",
+            "discovered",
+            "selected",
+            "invoked",
+            "executed",
+            "effective",
+            "verified",
+        }
+    )
+    _VALID_PROVENANCES = frozenset({"live_execution", "synthetic_test"})
+
+_KNOWN_LEDGER_PARENTS: set[str] = set()
+
+
+def _emit_ledger_receipt(
+    ledger_path: Path,
+    *,
+    glob_count: int,
+    ppr_count: int,
+    pheromone_count: int,
+    scar_count: int,
+    block_chars: int,
+    elapsed_ms: float,
+    effective: bool,
+    provenance: str,
+) -> bool:
+    if "invoked" not in _LEDGER_STATES or (effective and "effective" not in _LEDGER_STATES):
+        raise ValueError("Required capability ledger states missing from recorder contract")
+    if provenance not in _VALID_PROVENANCES:
+        raise ValueError(
+            f"Invalid provenance {provenance!r}; "
+            f"expected one of {sorted(_VALID_PROVENANCES)}"
+        )
+
+    total_hits = ppr_count + pheromone_count + scar_count
+    invoked_detail = {
+        "glob_count": glob_count,
+        "hit_count": total_hits,
+        "elapsed_ms": round(elapsed_ms, 3),
+    }
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    invoked_id = uuid.uuid4().hex
+    records: list[dict[str, Any]] = [
+        {
+            "schema_version": "1.0",
+            "timestamp_utc": now_iso,
+            "event_id": invoked_id,
+            "execution_id": "",
+            "parent_event_id": None,
+            "capability_id": CAPABILITY_ID,
+            "kind": "memory_organ",
+            "state": "invoked",
+            "provenance": provenance,
+            "detail": invoked_detail,
+        }
+    ]
+    if effective:
+        records.append(
+            {
+                "schema_version": "1.0",
+                "timestamp_utc": now_iso,
+                "event_id": uuid.uuid4().hex,
+                "execution_id": "",
+                "parent_event_id": invoked_id,
+                "capability_id": CAPABILITY_ID,
+                "kind": "memory_organ",
+                "state": "effective",
+                "provenance": provenance,
+                "detail": {
+                    "chars": block_chars,
+                    "ppr_hits": ppr_count,
+                    "pheromone_hits": pheromone_count,
+                    "scar_hits": scar_count,
+                    "elapsed_ms": round(elapsed_ms, 3),
+                },
+            }
+        )
+
+    joined_bytes = (
+        "\n".join(json.dumps(rec, sort_keys=True, ensure_ascii=False, default=str) for rec in records)
+        + "\n"
+    ).encode("utf-8")
+
+    try:
+        parent = ledger_path.parent
+        parent_key = str(parent)
+        if parent_key not in _KNOWN_LEDGER_PARENTS:
+            if not parent.exists():
+                parent.mkdir(parents=True, exist_ok=True)
+            _KNOWN_LEDGER_PARENTS.add(parent_key)
+        try:
+            with open(ledger_path, "ab") as fh:
+                fh.write(joined_bytes)
+                fh.flush()
+        except FileNotFoundError:
+            parent.mkdir(parents=True, exist_ok=True)
+            with open(ledger_path, "ab") as fh:
+                fh.write(joined_bytes)
+                fh.flush()
+        return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Public Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def _scar_display_summary(rec: BiTemporalRecord) -> str:
+    advice = rec.payload.get("antibody_advice") or rec.payload.get("do_instead")
+    if isinstance(advice, str) and advice.strip():
+        return advice.strip()
+    return rec.summary
+
+
+def inject_cone_memory(
+    repo_root: str | Path,
+    *,
+    owned_globs: Sequence[str] | str | None = None,
+    conversation_id: str | None = None,
+    shift_card_path: str | Path | None = None,
+    shifts_dir: str | Path | None = None,
+    pcp_context: str = "",
+    task_context: str = "",
+    max_chars: int = MAX_CONE_INJECTION_CHARS,
+    as_of: str | float | int | None = None,
+    hops: int = 2,
+    top_k: int = 5,
+    ops_dir: str | Path | None = None,
+    board_dir: str | Path | None = None,
+    record_ledger: bool = True,
+    ledger_path: str | Path | None = None,
+    provenance: str = "live_execution",
+) -> ConeInjectionResult:
+    """Query cone-scoped bi-temporal PPR claims, active scars, and pheromones."""
+    t0 = time.perf_counter()
+    root = Path(repo_root)
+    resolved_ops = Path(ops_dir) if ops_dir is not None else root / ".ops"
+
+    norm_globs = extract_owned_globs(
+        root,
+        owned_globs=owned_globs,
+        conversation_id=conversation_id,
+        shift_card_path=shift_card_path,
+        shifts_dir=shifts_dir,
+        pcp_context=pcp_context,
+    )
+
+    if not norm_globs and not str(task_context or "").strip():
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        ledger_ok = False
+        if record_ledger:
+            target_ledger = (
+                Path(ledger_path) if ledger_path is not None else resolved_ops / "capability_ledger.jsonl"
+            )
+            ledger_ok = _emit_ledger_receipt(
+                target_ledger,
+                glob_count=0,
+                ppr_count=0,
+                pheromone_count=0,
+                scar_count=0,
+                block_chars=0,
+                elapsed_ms=elapsed_ms,
+                effective=False,
+                provenance=provenance,
+            )
+        return ConeInjectionResult(
+            block="",
+            owned_globs=(),
+            ppr_hits=(),
+            pheromone_hits=(),
+            scar_hits=(),
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            cache_hit=False,
+            ledger_recorded=ledger_ok,
+            effective=False,
+        )
+
+    as_of_given = as_of is not None
+    if as_of_given:
+        parsed_as_of = _parse_timestamp(as_of)
+        if parsed_as_of is None:
+            raise ValueError(f"Invalid as_of timestamp: {as_of!r}")
+        eval_ts = parsed_as_of
+    else:
+        eval_ts = time.time()
+
+    profile = _build_cone_profile(norm_globs, str(task_context or ""))
+    cached_state, cache_hit = _load_ops_state_cached(resolved_ops)
+
+    # 1. Bi-temporal PPR recall over cached hypergraph
+    ppr_hits: list[dict[str, Any]] = []
+    scar_hits: list[dict[str, Any]] = []
+    if top_k > 0 and profile.query_text.strip() and cached_state.records_by_id:
+        recall_k = max(top_k * 3, 15)
+        norm_hops = max(1, int(hops))
+        ppr_key = (profile.query_text, str(as_of) if as_of_given else None, norm_hops, recall_k)
+        with _CACHE_LOCK:
+            raw_results = cached_state.ppr_cache.get(ppr_key)
+        if raw_results is None:
+            raw_results = cached_state.hypergraph.ppr_recall(
+                profile.query_text,
+                as_of=as_of,
+                hops=norm_hops,
+                top_k=recall_k,
+            )
+            with _CACHE_LOCK:
+                cached_state.ppr_cache[ppr_key] = raw_results
+        for item in raw_results:
+            rec = item.record
+            if not _is_valid_at_time(rec, eval_ts, as_of_given=as_of_given):
+                continue
+            if not _record_matches_cone(rec, profile):
+                continue
+            if _is_scar_record(rec, cached_state.scar_ids):
+                if len(scar_hits) < top_k:
+                    scar_hits.append(
+                        {
+                            "record_id": rec.record_id,
+                            "kind": rec.kind,
+                            "summary": sanitize_public_text(_scar_display_summary(rec)),
+                            "score": round(float(item.score), 6),
+                            "hop_distance": int(item.hop_distance),
+                            "t_valid": rec.t_valid,
+                            "t_invalid": rec.t_invalid,
+                        }
+                    )
+            else:
+                if len(ppr_hits) < top_k:
+                    ppr_hits.append(
+                        {
+                            "record_id": rec.record_id,
+                            "kind": rec.kind,
+                            "summary": sanitize_public_text(rec.summary),
+                            "score": round(float(item.score), 6),
+                            "hop_distance": int(item.hop_distance),
+                            "t_valid": rec.t_valid,
+                            "t_invalid": rec.t_invalid,
+                        }
+                    )
+            if len(ppr_hits) >= top_k and len(scar_hits) >= top_k:
+                break
+
+    # 2. Pheromones from SQLite WAL board (read-only) + JSON blackboard (cached)
+    all_pheromones: list[dict[str, Any]] = []
+    db_path = _resolve_board_db_path(root, resolved_ops, board_dir)
+    if db_path is not None:
+        all_pheromones.extend(
+            _query_sqlite_pheromones(db_path, profile, eval_ts, as_of_given=as_of_given)
+        )
+    if cached_state.json_pheromones:
+        all_pheromones.extend(
+            _query_json_pheromones(
+                cached_state.json_pheromones, profile, eval_ts, as_of_given=as_of_given
+            )
+        )
+
+    repel_hits = sorted(
+        (h for h in all_pheromones if h["kind"] == "repel"),
+        key=lambda h: (-float(h["effective_strength"]), str(h["scope"])),
+    )
+    other_ph_hits = sorted(
+        (h for h in all_pheromones if h["kind"] != "repel"),
+        key=lambda h: (-float(h["effective_strength"]), str(h["scope"])),
+    )
+    ordered_pheromones = (repel_hits + other_ph_hits)[: max(0, int(top_k))]
+    kept_repels = [h for h in ordered_pheromones if h["kind"] == "repel"]
+    kept_others = [h for h in ordered_pheromones if h["kind"] != "repel"]
+
+    # 3. Render compact high-SNR block
+    block = _render_cone_block(
+        repel_hits=kept_repels,
+        scar_hits=scar_hits,
+        ppr_hits=ppr_hits,
+        other_ph_hits=kept_others,
+        max_chars=max(0, int(max_chars)),
+    )
+    effective = bool(block)
+    query_ms = (time.perf_counter() - t0) * 1000.0
+
+    # 4. Capability ledger receipt
+    ledger_ok = False
+    if record_ledger:
+        target_ledger = (
+            Path(ledger_path) if ledger_path is not None else resolved_ops / "capability_ledger.jsonl"
+        )
+        ledger_ok = _emit_ledger_receipt(
+            target_ledger,
+            glob_count=len(norm_globs),
+            ppr_count=len(ppr_hits),
+            pheromone_count=len(ordered_pheromones),
+            scar_count=len(scar_hits),
+            block_chars=len(block),
+            elapsed_ms=query_ms,
+            effective=effective,
+            provenance=provenance,
+        )
+
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    return ConeInjectionResult(
+        block=block,
+        owned_globs=norm_globs,
+        ppr_hits=tuple(ppr_hits),
+        pheromone_hits=tuple(ordered_pheromones),
+        scar_hits=tuple(scar_hits),
+        elapsed_ms=total_ms,
+        cache_hit=cache_hit,
+        ledger_recorded=ledger_ok,
+        effective=effective,
+    )
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    if lo == hi:
+        return sorted_vals[lo]
+    frac = rank - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="fractalpus.memory_cone_injector")
+    parser.add_argument("--repo", default=".", help="Repository root directory")
+    parser.add_argument("--glob", dest="globs", action="append", default=[], help="Owned glob (repeatable)")
+    parser.add_argument("--cid", default=None, help="Conversation / shift ID")
+    parser.add_argument("--max-chars", type=int, default=MAX_CONE_INJECTION_CHARS)
+    parser.add_argument("--as-of", default=None, help="ISO-8601 timestamp or Unix epoch")
+    parser.add_argument("--benchmark", type=int, default=0, help="Run N iterations and report latency stats")
+    parser.add_argument("--no-ledger", action="store_true", help="Disable capability ledger recording")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    record_ledger = not args.no_ledger
+    if args.benchmark and args.benchmark > 0:
+        samples: list[float] = []
+        last_res: ConeInjectionResult | None = None
+        for _ in range(args.benchmark):
+            res = inject_cone_memory(
+                args.repo,
+                owned_globs=args.globs or None,
+                conversation_id=args.cid,
+                max_chars=args.max_chars,
+                as_of=args.as_of,
+                record_ledger=record_ledger,
+            )
+            samples.append(res.elapsed_ms)
+            last_res = res
+        ordered = sorted(samples)
+        median_ms = _percentile(ordered, 50.0)
+        p95_ms = _percentile(ordered, 95.0)
+        report = {
+            "iterations": args.benchmark,
+            "min_ms": round(ordered[0], 3),
+            "median_ms": round(median_ms, 3),
+            "p95_ms": round(p95_ms, 3),
+            "max_ms": round(ordered[-1], 3),
+            "target_latency_ms": TARGET_LATENCY_MS,
+            "passed": p95_ms < TARGET_LATENCY_MS,
+            "effective": bool(last_res.effective) if last_res is not None else False,
+            "cache_hit_last": bool(last_res.cache_hit) if last_res is not None else False,
+        }
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(
+                f"iterations={report['iterations']} min={report['min_ms']}ms "
+                f"median={report['median_ms']}ms p95={report['p95_ms']}ms "
+                f"max={report['max_ms']}ms target={TARGET_LATENCY_MS}ms "
+                f"passed={report['passed']}"
+            )
+        return 0 if report["passed"] else 1
+
+    res = inject_cone_memory(
+        args.repo,
+        owned_globs=args.globs or None,
+        conversation_id=args.cid,
+        max_chars=args.max_chars,
+        as_of=args.as_of,
+        record_ledger=record_ledger,
+    )
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2, sort_keys=True))
+    elif res.block:
+        print(res.block)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

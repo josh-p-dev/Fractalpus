@@ -1,0 +1,297 @@
+/// Zero-mock tests for `smartscripts_miner` (`wal_miner.blood` and `ledger.blood`).
+/// Uses `std.sys.Host` + `std.sys.MemFs` (zero mocks, zero `std.Unsafe`).
+namespace smartscripts_miner
+
+// ============================================================================
+// 1. >=2x Motif Surfacing vs 1x Filtering & Sort Order
+// ============================================================================
+
+test "mine_wal_text filters 1x motifs and sorts >=2x by count desc then tokens_saved_est desc" {
+    provide { std.sys.Random.Fixed } {
+        let lines = ""
+        // Motif A: 3x, 100 tokens each -> tokens_saved_est = 200
+        lines.push("{\"command\":\"git status\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":50,\"tokens\":100}\n")
+        lines.push("{\"command\":\"git status\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":70,\"tokens\":100}\n")
+        lines.push("{\"command\":\"git status\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":60,\"tokens\":100}\n")
+        // Motif B: 2x, 500 tokens each -> tokens_saved_est = 500 (higher saved than C)
+        lines.push("{\"command\":\"cargo test\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":400,\"tokens\":500}\n")
+        lines.push("{\"command\":\"cargo test\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":600,\"tokens\":500}\n")
+        // Motif C: 2x, 120 tokens each -> tokens_saved_est = 120
+        lines.push("{\"command\":\"git diff\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":30,\"tokens\":120}\n")
+        lines.push("{\"command\":\"git diff\",\"tool\":\"shell\",\"status\":\"failed\",\"latency_ms\":40,\"tokens\":120}\n")
+        // Motif D: 1x -> must be filtered out when min_support == 2
+        lines.push("{\"command\":\"echo once_only\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":5,\"tokens\":900}\n")
+
+        let report = mine_wal_text(lines, 2)?
+        assert report.total_lines == 8
+        assert report.parsed_records == 8
+        assert report.extracted_steps == 8
+        assert report.skipped_lines == 0
+        assert report.unique_motifs == 4
+        assert report.min_support == 2
+        assert report.motifs.len() == 3
+
+        // First: count 3 (git status)
+        let m0 = report.motifs[0]
+        assert m0.signature == "git status"
+        assert m0.count == 3
+        assert m0.total_latency_ms == 180
+        assert m0.avg_latency_ms == 60
+        assert m0.total_tokens == 300
+        assert m0.tokens_saved_est == 200
+        assert m0.success_count == 3
+        assert m0.failure_count == 0
+
+        // Second: count 2, tokens_saved_est 500 (cargo test)
+        let m1 = report.motifs[1]
+        assert m1.signature == "cargo test"
+        assert m1.count == 2
+        assert m1.tokens_saved_est == 500
+        assert m1.avg_latency_ms == 500
+
+        // Third: count 2, tokens_saved_est 120 (git diff)
+        let m2 = report.motifs[2]
+        assert m2.signature == "git diff"
+        assert m2.count == 2
+        assert m2.tokens_saved_est == 120
+        assert m2.success_count == 1
+        assert m2.failure_count == 1
+
+        // Canonical JSON encoding contains expected fields
+        let encoded = format_report_json(report)
+        assert encoded.contains("\"unique_motifs\":4")
+        assert encoded.contains("\"git status\"")
+        assert !encoded.contains("echo once_only")
+    }
+}
+
+// ============================================================================
+// 2. Normalization of Volatile Tokens
+// ============================================================================
+
+test "normalize_command collapses UUIDs, numeric run IDs, ISO-8601 timestamps, temp paths, and hex SHAs" {
+    // Numeric run IDs
+    let n1 = normalize_command("gh run view 111")
+    let n2 = normalize_command("gh run view 222")
+    assert n1 == "gh run view <NUM>"
+    assert n2 == "gh run view <NUM>"
+    assert n1 == n2
+
+    // UUIDs
+    let u1 = normalize_command("trace 550e8400-e29b-41d4-a716-446655440000")
+    let u2 = normalize_command("trace 123e4567-e89b-12d3-a456-426614174000")
+    assert u1 == "trace <UUID>"
+    assert u1 == u2
+
+    // ISO-8601 timestamps
+    let t1 = normalize_command("log --since 2026-12-25T10:15:30Z")
+    let t2 = normalize_command("log --since 2026-12-26T04:12:33.123+02:00")
+    assert t1 == "log --since <TS>"
+    assert t1 == t2
+
+    // Temp paths: /tmp/..., C:\Temp\..., C:/Temp/...
+    let p_unix = normalize_command("cat /tmp/run_abc/out.log")
+    let p_win_bs = normalize_command("type C:\\Temp\\job_42\\out.log")
+    let p_win_fs = normalize_command("type C:/Temp/job_99/out.log")
+    assert p_unix == "cat <TMP_PATH>"
+    assert p_win_bs == "type <TMP_PATH>"
+    assert p_win_fs == "type <TMP_PATH>"
+    assert p_win_bs == p_win_fs
+
+    // Hex SHAs
+    let h1 = normalize_command("git show 0123456789abcdef")
+    let h2 = normalize_command("git show a1b2c3d4e5f6a7b8c9d0")
+    assert h1 == "git show <HEX>"
+    assert h1 == h2
+}
+
+test "mine_wal_text merges volatile gh run view IDs into a single >=2x motif" {
+    provide { std.sys.Random.Fixed } {
+        let lines = ""
+        lines.push("{\"command\":\"gh run view 111\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":120,\"tokens\":80}\n")
+        lines.push("{\"command\":\"gh run view 222\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":140,\"tokens\":80}\n")
+
+        let report = mine_wal_text(lines, 2)?
+        assert report.unique_motifs == 1
+        assert report.motifs.len() == 1
+        assert report.motifs[0].signature == "gh run view <NUM>"
+        assert report.motifs[0].count == 2
+        assert report.motifs[0].avg_latency_ms == 130
+        assert report.motifs[0].tokens_saved_est == 80
+    }
+}
+
+// ============================================================================
+// 3. Both Trajectory Schemas (Flat + Nested Trajectory)
+// ============================================================================
+
+test "mine_wal_text supports flat schema and trajectory schema with real step fields" {
+    provide { std.sys.Random.Fixed } {
+        let lines = ""
+        // Flat schema
+        lines.push("{\"command\":\"pytest -q\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":300,\"tokens\":200}\n")
+        // Trajectory schema matching .ops/smartscripts/trajectories.wal.jsonl
+        let traj1 = "{\"workflow_name\":\"ci-check\",\"outcome\":\"succeeded\",\"steps\":["
+        traj1.push("{\"action\":\"shell\",\"params\":{\"argv\":[\"pytest\",\"-q\"]},\"step_kind\":\"command\",\"exit_code\":0,\"latency_ms\":320,\"succeeded\":true,\"tokens_used\":220},")
+        traj1.push("{\"action\":\"assert\",\"step_kind\":\"assertion\",\"exit_code\":0,\"latency_ms\":1,\"succeeded\":true,\"tokens_used\":10},")
+        traj1.push("{\"action\":\"gh\",\"params\":{\"argv\":[\"gh\",\"run\",\"view\",\"555\"]},\"step_kind\":\"command\",\"exit_code\":0,\"latency_ms\":150,\"succeeded\":true,\"tokens_used\":100}")
+        traj1.push("]}\n")
+        let traj2 = "{\"workflow_name\":\"ci-check\",\"outcome\":\"failed\",\"steps\":["
+        traj2.push("{\"action\":\"gh\",\"params\":{\"argv\":[\"gh\",\"run\",\"view\",\"666\"]},\"step_kind\":\"command\",\"exit_code\":1,\"latency_ms\":250,\"succeeded\":false,\"tokens_used\":140}")
+        traj2.push("]}\n")
+        lines.push(traj1)
+        lines.push(traj2)
+
+        let report = mine_wal_text(lines, 2)?
+        assert report.total_lines == 3
+        assert report.parsed_records == 3
+        // Assertion step is skipped -> 1 flat + 2 from traj1 + 1 from traj2 = 4
+        assert report.extracted_steps == 4
+        assert report.skipped_lines == 0
+        assert report.unique_motifs == 2
+        assert report.motifs.len() == 2
+
+        let m_pytest: Option<MotifEntry> = .None
+        let m_gh: Option<MotifEntry> = .None
+        for i in 0..report.motifs.len() {
+            let entry = report.motifs[i]
+            if entry.signature == "pytest -q" {
+                m_pytest = .Some(entry.clone())
+            } else if entry.signature == "gh run view <NUM>" {
+                m_gh = .Some(entry.clone())
+            }
+        }
+        assert m_pytest is .Some(p) && p.count == 2 && p.total_latency_ms == 620 && p.total_tokens == 420 && p.success_count == 2 && p.failure_count == 0
+        assert m_gh is .Some(g) && g.count == 2 && g.total_latency_ms == 400 && g.total_tokens == 240 && g.success_count == 1 && g.failure_count == 1
+    }
+}
+
+// ============================================================================
+// 4. Malformed JSONL Resilience
+// ============================================================================
+
+test "mine_wal_text skips corrupt JSONL line and still mines valid lines" {
+    provide { std.sys.Random.Fixed } {
+        let lines = ""
+        lines.push("{\"command\":\"git status\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":40,\"tokens\":60}\n")
+        lines.push("{\"command\":\"git status\", TRUNCATED\n")
+        lines.push("{\"command\":\"git status\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":60,\"tokens\":60}\n")
+
+        let report = mine_wal_text(lines, 2)?
+        assert report.total_lines == 3
+        assert report.parsed_records == 2
+        assert report.extracted_steps == 2
+        assert report.skipped_lines == 1
+        assert report.motifs.len() == 1
+        assert report.motifs[0].signature == "git status"
+        assert report.motifs[0].count == 2
+    }
+}
+
+// ============================================================================
+// 5. Multi-File Mining via mine_wal_files (MemFs)
+// ============================================================================
+
+test "mine_wal_files aggregates motifs across multiple WAL files in MemFs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let p1 = "/wal/part1.jsonl"
+        let p2 = "/wal/part2.jsonl"
+        let missing = "/wal/does_not_exist.jsonl"
+        std.sys.Fs.make_dir_all("/wal")?
+        std.sys.write_text(
+            p1,
+            "{\"command\":\"gh run view 1001\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":100,\"tokens\":90}\n{\"command\":\"only-in-part1\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":10,\"tokens\":20}\n",
+        )?
+        std.sys.write_text(
+            p2,
+            "{\"command\":\"gh run view 2002\",\"tool\":\"shell\",\"status\":\"ok\",\"latency_ms\":200,\"tokens\":110}\n",
+        )?
+
+        let paths: Vec<str> = Vec.new()
+        paths.push(p1.clone())
+        paths.push(p2)
+        paths.push(missing)
+
+        let report = mine_wal_files(paths, 2)?
+        assert report.total_lines == 3
+        assert report.parsed_records == 3
+        assert report.extracted_steps == 3
+        assert report.skipped_lines == 0
+        assert report.unique_motifs == 2
+        assert report.motifs.len() == 1
+        assert report.motifs[0].signature == "gh run view <NUM>"
+        assert report.motifs[0].count == 2
+        assert report.motifs[0].avg_latency_ms == 150
+        assert report.motifs[0].total_tokens == 200
+
+        // Also verify single-file mine_wal_file
+        let single = mine_wal_file(p1, 1)?
+        assert single.parsed_records == 2
+        assert single.motifs.len() == 2
+    }
+}
+
+// ============================================================================
+// 6. Atomic Ledger Writes & Summarization (MemFs)
+// ============================================================================
+
+test "ledger emits invoked+executed+effective on exit_code 0 and skips effective on non-zero exit" {
+    provide { std.sys.MemFs } {
+        assert is_valid_event("invoked")
+        assert is_valid_event("executed")
+        assert is_valid_event("effective")
+        assert !is_valid_event("unknown")
+
+        let ledger_ok = "/ledger/ok.jsonl"
+        record_smartscript_run(ledger_ok, "smartscripts", "skill_ci", 125, 450, 0, "2026-12-26T04:12:00Z")?
+        let sum_ok = summarize_ledger(ledger_ok)?
+        assert sum_ok.invoked == 1
+        assert sum_ok.executed == 1
+        assert sum_ok.effective == 1
+        assert sum_ok.total_ms == 125
+        assert sum_ok.total_tokens_saved == 450
+        assert sum_ok.skipped_lines == 0
+
+        let ledger_fail = "/ledger/fail.jsonl"
+        record_smartscript_run(ledger_fail, "smartscripts", "skill_ci", 80, 300, 1, "2026-12-26T04:13:00Z")?
+        let sum_fail = summarize_ledger(ledger_fail)?
+        assert sum_fail.invoked == 1
+        assert sum_fail.executed == 1
+        assert sum_fail.effective == 0
+        assert sum_fail.total_ms == 80
+        assert sum_fail.total_tokens_saved == 0
+        assert sum_fail.skipped_lines == 0
+
+        // Direct record_receipt + malformed line resilience
+        let ledger_mixed = "/ledger/mixed.jsonl"
+        record_receipt(ledger_mixed, CapabilityReceipt {
+            organ: "smartscripts",
+            skill_id: "skill_direct",
+            event: "invoked",
+            latency_ms: 0,
+            tokens_saved: 0,
+            exit_code: 0,
+            engine: "blood-native",
+            timestamp_utc: "2026-12-26T04:14:00Z",
+        })?
+        let with_bad = std.sys.Fs.read_text(ledger_mixed)?
+        with_bad.push("{corrupt-json-line\n")
+        std.sys.write_text(ledger_mixed, with_bad)?
+        record_receipt(ledger_mixed, CapabilityReceipt {
+            organ: "smartscripts",
+            skill_id: "skill_direct",
+            event: "executed",
+            latency_ms: 42,
+            tokens_saved: 0,
+            exit_code: 0,
+            engine: "blood-native",
+            timestamp_utc: "2026-12-26T04:15:00Z",
+        })?
+        let sum_mixed = summarize_ledger(ledger_mixed)?
+        assert sum_mixed.invoked == 1
+        assert sum_mixed.executed == 1
+        assert sum_mixed.effective == 0
+        assert sum_mixed.total_ms == 42
+        assert sum_mixed.skipped_lines == 1
+    }
+}

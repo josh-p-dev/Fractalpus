@@ -1,0 +1,10 @@
+Package {
+    name: "smartscripts"
+    version: "0.1.0"
+    entry: "smartscripts.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "smartscripts_packs", source: .Path { path: "packs" }, caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "smartscripts_miner", source: .Path { path: "miner" }, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}

@@ -1,0 +1,285 @@
+namespace fractalpus_mcp_federation
+
+@derive(Copy, Eq, Show)
+pub enum FederationOp {
+    Read,
+    Publish,
+}
+
+@derive(Eq, Show)
+pub struct PeerScope {
+    pub allowed_peers: Vec<str>,
+    pub allow_read: bool,
+    pub allow_publish: bool,
+}
+
+@derive(Eq, Show)
+pub enum ConsentState {
+    Unasked,
+    Granted { scope: PeerScope },
+    Declined,
+}
+
+@derive(Eq, Show)
+pub enum ConsentError {
+    Unasked,
+    Declined,
+    PeerNotAllowed { peer: str },
+    OpNotAllowed { op: FederationOp },
+    Revoked,
+    TokenPeerMismatch { expected: str, actual: str },
+    TokenOpMismatch { expected: FederationOp, actual: FederationOp },
+}
+
+@derive(Eq, Show)
+pub struct AutoConsentPrompt {
+    pub peer: str,
+    pub op: FederationOp,
+    pub headline: str,
+    pub latency_claim: str,
+    pub privacy_guarantee: str,
+}
+
+@derive(Eq, Show)
+pub struct ConsentToken {
+    priv peer: str,
+    priv op: FederationOp,
+    priv granted_epoch: u64,
+}
+
+@derive(Eq, Show)
+pub enum ConsentDecision {
+    Granted { token: ConsentToken },
+    NeedsPrompt { prompt: AutoConsentPrompt },
+    RefusedSilent,
+    OutOfScope { reason: ConsentError },
+}
+
+pub struct FederationCapsule {
+    pub capsule_id: str,
+    pub source_path: str,
+    pub summary: str,
+    pub metadata: std.SecureMap<str, str>,
+}
+
+pub struct PublishedCapsule {
+    pub capsule_id: str,
+    pub target_peer: str,
+    pub redacted_summary: str,
+    pub redacted_metadata: std.SecureMap<str, str>,
+    pub redactions_applied: u64,
+}
+
+@derive(Eq, Show)
+pub struct CapsuleQuery {
+    pub peer: str,
+    pub capsule_id: str,
+    pub authorized: bool,
+}
+
+pub service FederationConsent {
+    fn state() -> ConsentState;
+    fn record_decision(next: ConsentState) -> () fails { ConsentError };
+    fn audit_access(op: str, peer: str, allowed: bool) -> ();
+}
+
+priv fn op_label(op: FederationOp) -> str {
+    match op {
+        .Read => "read",
+        .Publish => "publish",
+    }
+}
+
+priv fn peer_in_scope(scope: PeerScope, peer: str) -> bool {
+    for p in scope.allowed_peers {
+        if p == peer {
+            return true
+        }
+    }
+    false
+}
+
+priv fn op_in_scope(scope: PeerScope, op: FederationOp) -> bool {
+    match op {
+        .Read => scope.allow_read,
+        .Publish => scope.allow_publish,
+    }
+}
+
+priv fn build_auto_prompt(peer: str, op: FederationOp) -> AutoConsentPrompt {
+    AutoConsentPrompt {
+        peer: peer.clone(),
+        op: op,
+        headline: "Enable local zero-trust ProofCarryingCapsule federation?",
+        latency_claim: "Local zero-trust ProofCarryingCapsule sharing runs in <9ms with zero cloud round-trips.",
+        privacy_guarantee: "Strict peer allowlists, mandatory redaction of .env/keys/.ops/captures/**, and instant revocation.",
+    }
+}
+
+priv fn check_live_scope(state: ConsentState, peer: str, op: FederationOp) -> () fails { ConsentError } {
+    match state {
+        .Unasked => fail ConsentError.Unasked,
+        .Declined => fail ConsentError.Declined,
+        .Granted { scope } => {
+            if !peer_in_scope(scope, peer) {
+                fail ConsentError.PeerNotAllowed { peer: peer.clone() }
+            }
+            if !op_in_scope(scope, op) {
+                fail ConsentError.OpNotAllowed { op: op }
+            }
+        },
+    }
+}
+
+pub fn request_consent_token(peer: str, op: FederationOp) -> ConsentDecision needs { FederationConsent } {
+    let st = FederationConsent.state()
+    match st {
+        .Unasked => {
+            FederationConsent.audit_access(op_label(op), peer, false)
+            .NeedsPrompt { prompt: build_auto_prompt(peer, op) }
+        },
+        .Declined => {
+            FederationConsent.audit_access(op_label(op), peer, false)
+            .RefusedSilent
+        },
+        .Granted { scope } => {
+            if !peer_in_scope(scope, peer) {
+                FederationConsent.audit_access(op_label(op), peer, false)
+                .OutOfScope { reason: ConsentError.PeerNotAllowed { peer: peer.clone() } }
+            } else if !op_in_scope(scope, op) {
+                FederationConsent.audit_access(op_label(op), peer, false)
+                .OutOfScope { reason: ConsentError.OpNotAllowed { op: op } }
+            } else {
+                FederationConsent.audit_access(op_label(op), peer, true)
+                .Granted {
+                    token: ConsentToken {
+                        peer: peer.clone(),
+                        op: op,
+                        granted_epoch: 1u64,
+                    },
+                }
+            }
+        },
+    }
+}
+
+pub fn publish_capsule(
+    token: ConsentToken,
+    capsule: FederationCapsule,
+) -> PublishedCapsule needs { FederationConsent } fails { ConsentError, RedactionError } {
+    let st = FederationConsent.state()
+    try {
+        check_live_scope(st, token.peer, .Publish)?
+    } catch {
+        err => {
+            FederationConsent.audit_access("publish", token.peer, false)
+            fail err
+        },
+    }
+    if token.op != .Publish {
+        FederationConsent.audit_access("publish", token.peer, false)
+        fail ConsentError.TokenOpMismatch { expected: .Publish, actual: token.op }
+    }
+    let (red_summary, red_meta, red_count) =
+        redact_capsule_fields(capsule.source_path, capsule.summary, capsule.metadata)?
+    FederationConsent.audit_access("publish", token.peer, true)
+    PublishedCapsule {
+        capsule_id: capsule.capsule_id.clone(),
+        target_peer: token.peer.clone(),
+        redacted_summary: red_summary,
+        redacted_metadata: red_meta,
+        redactions_applied: red_count,
+    }
+}
+
+pub fn read_peer_capsule(
+    token: ConsentToken,
+    peer: str,
+    capsule_id: str,
+) -> CapsuleQuery needs { FederationConsent } fails { ConsentError } {
+    let st = FederationConsent.state()
+    try {
+        check_live_scope(st, peer, .Read)?
+    } catch {
+        err => {
+            FederationConsent.audit_access("read", peer, false)
+            fail err
+        },
+    }
+    if token.op != .Read {
+        FederationConsent.audit_access("read", peer, false)
+        fail ConsentError.TokenOpMismatch { expected: .Read, actual: token.op }
+    }
+    if token.peer != peer {
+        FederationConsent.audit_access("read", peer, false)
+        fail ConsentError.TokenPeerMismatch { expected: token.peer.clone(), actual: peer.clone() }
+    }
+    FederationConsent.audit_access("read", peer, true)
+    CapsuleQuery {
+        peer: peer.clone(),
+        capsule_id: capsule_id.clone(),
+        authorized: true,
+    }
+}
+
+pub layer unasked_layer: FederationConsent {
+    let current: std.sync.Shared<std.sync.Mutex<ConsentState>> =
+        std.sync.Shared.new_mutex<ConsentState>(.Unasked)
+
+    fn state() -> ConsentState {
+        std.sync.Shared.with_mutex<ConsentState, ConsentState>(current, { mut st: ConsentState =>
+            st.clone()
+        })
+    }
+
+    fn record_decision(next: ConsentState) -> () fails { ConsentError } {
+        std.sync.Shared.with_mutex<ConsentState, ()>(current, { mut st: ConsentState =>
+            st = next.clone()
+        })
+    }
+
+    fn audit_access(op: str, peer: str, allowed: bool) -> () {
+        let _ = op
+        let _ = peer
+        let _ = allowed
+    }
+}
+
+pub layer granted_layer(scope: PeerScope): FederationConsent {
+    fn state() -> ConsentState {
+        .Granted { scope: scope.clone() }
+    }
+
+    fn record_decision(next: ConsentState) -> () fails { ConsentError } {
+        let _ = next
+    }
+
+    fn audit_access(op: str, peer: str, allowed: bool) -> () {
+        let _ = op
+        let _ = peer
+        let _ = allowed
+    }
+}
+
+pub layer declined_layer: FederationConsent {
+    let current: std.sync.Shared<std.sync.Mutex<ConsentState>> =
+        std.sync.Shared.new_mutex<ConsentState>(.Declined)
+
+    fn state() -> ConsentState {
+        std.sync.Shared.with_mutex<ConsentState, ConsentState>(current, { mut st: ConsentState =>
+            st.clone()
+        })
+    }
+
+    fn record_decision(next: ConsentState) -> () fails { ConsentError } {
+        std.sync.Shared.with_mutex<ConsentState, ()>(current, { mut st: ConsentState =>
+            st = next.clone()
+        })
+    }
+
+    fn audit_access(op: str, peer: str, allowed: bool) -> () {
+        let _ = op
+        let _ = peer
+        let _ = allowed
+    }
+}

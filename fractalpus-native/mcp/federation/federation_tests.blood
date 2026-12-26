@@ -1,0 +1,330 @@
+namespace fractalpus_mcp_federation
+
+priv fn new_secure_map() -> std.SecureMap<str, str> fails { std.sys.IoError } {
+    provide { std.sys.Random.Fixed } {
+        std.SecureMap.new<str, str>()?
+    }
+}
+
+priv fn make_scope(peers: Vec<str>, allow_read: bool, allow_publish: bool) -> PeerScope {
+    PeerScope {
+        allowed_peers: peers.clone(),
+        allow_read: allow_read,
+        allow_publish: allow_publish,
+    }
+}
+
+priv fn make_capsule(id: str, source_path: str, summary: str, meta: std.SecureMap<str, str>) -> FederationCapsule {
+    FederationCapsule {
+        capsule_id: id.clone(),
+        source_path: source_path.clone(),
+        summary: summary.clone(),
+        metadata: meta.clone(),
+    }
+}
+
+test "unasked_layer returns NeedsPrompt with <9ms ProofCarryingCapsule prompt and never grants token" {
+    provide { unasked_layer } {
+        let dec = request_consent_token("peer-alpha", .Publish)
+        if dec is ConsentDecision.NeedsPrompt { prompt } {
+            assert prompt.peer == "peer-alpha"
+            assert prompt.op == .Publish
+            assert prompt.headline.contains("ProofCarryingCapsule")
+            assert prompt.latency_claim.contains("<9ms")
+            assert prompt.privacy_guarantee.contains(".env")
+        } else {
+            assert false
+        }
+        let dec_read = request_consent_token("peer-alpha", .Read)
+        assert dec_read is ConsentDecision.NeedsPrompt { .. }
+    }
+}
+
+test "declined_layer returns RefusedSilent and never re-prompts" {
+    provide { declined_layer } {
+        let d1 = request_consent_token("peer-alpha", .Read)
+        assert d1 is ConsentDecision.RefusedSilent
+        let d2 = request_consent_token("peer-alpha", .Publish)
+        assert d2 is ConsentDecision.RefusedSilent
+        let d3 = request_consent_token("peer-beta", .Publish)
+        assert d3 is ConsentDecision.RefusedSilent
+    }
+}
+
+test "granted_layer enforces peer allowlist and read/publish flags" {
+    let read_only = make_scope(["peer-alpha"], true, false)
+    provide { granted_layer(read_only) } {
+        let ok_read = request_consent_token("peer-alpha", .Read)
+        assert ok_read is ConsentDecision.Granted { .. }
+
+        let bad_pub = request_consent_token("peer-alpha", .Publish)
+        if bad_pub is ConsentDecision.OutOfScope { reason } {
+            assert reason == ConsentError.OpNotAllowed { op: .Publish }
+        } else {
+            assert false
+        }
+
+        let bad_peer = request_consent_token("peer-evil", .Read)
+        if bad_peer is ConsentDecision.OutOfScope { reason } {
+            assert reason == ConsentError.PeerNotAllowed { peer: "peer-evil" }
+        } else {
+            assert false
+        }
+    }
+
+    let pub_only = make_scope(["peer-beta"], false, true)
+    provide { granted_layer(pub_only) } {
+        let ok_pub = request_consent_token("peer-beta", .Publish)
+        assert ok_pub is ConsentDecision.Granted { .. }
+
+        let bad_read = request_consent_token("peer-beta", .Read)
+        if bad_read is ConsentDecision.OutOfScope { reason } {
+            assert reason == ConsentError.OpNotAllowed { op: .Read }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "revocation blocks previously minted tokens under declined_layer and unasked_layer" {
+    let both = make_scope(["peer-alpha"], true, true)
+    let pub_tok_opt: Option<ConsentToken> = .None
+    let read_tok_opt: Option<ConsentToken> = .None
+
+    provide { granted_layer(both) } {
+        if request_consent_token("peer-alpha", .Publish) is ConsentDecision.Granted { token } {
+            pub_tok_opt = .Some(token)
+        } else {
+            assert false
+        }
+        if request_consent_token("peer-alpha", .Read) is ConsentDecision.Granted { token } {
+            read_tok_opt = .Some(token)
+        } else {
+            assert false
+        }
+    }
+
+    let .Some(pub_tok) = pub_tok_opt else { assert false; return }
+    let .Some(read_tok) = read_tok_opt else { assert false; return }
+
+    // Under declined_layer, both publish and read fail with ConsentError.Declined
+    provide { declined_layer } {
+        let pub_declined = false
+        try {
+            let meta = new_secure_map()?
+            let cap = make_capsule("cap-1", "docs/summary.md", "clean summary", meta)
+            let _ = publish_capsule(pub_tok, cap)?
+        } catch {
+            ConsentError.Declined => { pub_declined = true },
+            _ => { assert false },
+        }
+        assert pub_declined
+
+        let read_declined = false
+        try {
+            let _ = read_peer_capsule(read_tok, "peer-alpha", "cap-1")?
+        } catch {
+            ConsentError.Declined => { read_declined = true },
+            _ => { assert false },
+        }
+        assert read_declined
+    }
+
+    // Under unasked_layer, both publish and read fail with ConsentError.Unasked
+    provide { unasked_layer } {
+        let pub_unasked = false
+        try {
+            let meta = new_secure_map()?
+            let cap = make_capsule("cap-2", "docs/summary.md", "clean summary", meta)
+            let _ = publish_capsule(pub_tok, cap)?
+        } catch {
+            ConsentError.Unasked => { pub_unasked = true },
+            _ => { assert false },
+        }
+        assert pub_unasked
+
+        let read_unasked = false
+        try {
+            let _ = read_peer_capsule(read_tok, "peer-alpha", "cap-2")?
+        } catch {
+            ConsentError.Unasked => { read_unasked = true },
+            _ => { assert false },
+        }
+        assert read_unasked
+    }
+}
+
+test "token op and peer mismatches fail closed" {
+    let scope = make_scope(["peer-alpha", "peer-beta"], true, true)
+    provide { granted_layer(scope) } {
+        let .Granted { token: read_tok } = request_consent_token("peer-alpha", .Read) else {
+            assert false
+            return
+        }
+        let .Granted { token: pub_tok } = request_consent_token("peer-alpha", .Publish) else {
+            assert false
+            return
+        }
+
+        let op_mismatch_pub = false
+        try {
+            let cap = make_capsule("cap-m1", "src/ok.blood", "ok", new_secure_map()?)
+            let _ = publish_capsule(read_tok, cap)?
+        } catch {
+            ConsentError.TokenOpMismatch { expected, actual } => {
+                assert expected == .Publish
+                assert actual == .Read
+                op_mismatch_pub = true
+            },
+            _ => { assert false },
+        }
+        assert op_mismatch_pub
+
+        let op_mismatch_read = false
+        try {
+            let _ = read_peer_capsule(pub_tok, "peer-alpha", "cap-m2")?
+        } catch {
+            ConsentError.TokenOpMismatch { expected, actual } => {
+                assert expected == .Read
+                assert actual == .Publish
+                op_mismatch_read = true
+            },
+            _ => { assert false },
+        }
+        assert op_mismatch_read
+
+        let peer_mismatch = false
+        try {
+            let _ = read_peer_capsule(read_tok, "peer-beta", "cap-m3")?
+        } catch {
+            ConsentError.TokenPeerMismatch { expected, actual } => {
+                assert expected == "peer-alpha"
+                assert actual == "peer-beta"
+                peer_mismatch = true
+            },
+            _ => { assert false },
+        }
+        assert peer_mismatch
+    }
+}
+
+test "redaction rail strips all secret patterns and fails closed on forbidden paths" {
+    let aws_prefix = "AKIA"
+    let aws_body = "IOSFODNN7EXAMPLE"
+    let aws_sample = "aws ${aws_prefix}${aws_body}"
+    let samples: Vec<str> = [
+        "see .env for config",
+        "key sk-ant1234567890",
+        "gh ghp_abcdefghij123456",
+        "google AIzaSyDummyKey999",
+        aws_sample,
+        "Authorization: Bearer supersecretvalue",
+        "url?token=abc123def",
+        "cfg secret=mytopsecret",
+        "login password=hunter2",
+        "header PRIVATE KEY here",
+        "img .ops/captures/frame1.png",
+        "shot foo.cul-capture.png",
+        "vid bar.cul-capture.mp4",
+    ]
+    let needles: Vec<str> = [
+        ".env",
+        "sk-",
+        "ghp_",
+        "AIza",
+        "AKIA",
+        "supersecretvalue",
+        "token=",
+        "secret=",
+        "password=",
+        "PRIVATE KEY",
+        ".ops/captures/",
+        ".cul-capture.png",
+        ".cul-capture.mp4",
+    ]
+    let n = samples.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let res = redact_text(samples[i])
+        assert res.redactions_applied >= 1u64
+        assert res.text.contains("[REDACTED]")
+        assert !res.text.contains(needles[i])
+        continue(i + 1u64)
+    }
+
+    let forbidden_paths: Vec<str> = [
+        ".env",
+        ".env.local",
+        "sub/prod.env",
+        ".ops/captures/screen.png",
+        "C:\\repo\\.ops\\captures\\shot.mp4",
+        "demo.cul-capture.png",
+        "demo.cul-capture.mp4",
+    ]
+    let fn_len = forbidden_paths.len()
+    loop (i: u64 = 0) {
+        if i >= fn_len {
+            break
+        }
+        assert is_forbidden_path(forbidden_paths[i])
+        continue(i + 1u64)
+    }
+
+    assert !is_forbidden_path("fractalpus-native/mcp/federation/consent.blood")
+    assert !is_forbidden_path("docs/architecture.md")
+
+    let scope = make_scope(["peer-alpha"], true, true)
+    provide { granted_layer(scope) } {
+        let .Granted { token } = request_consent_token("peer-alpha", .Publish) else {
+            assert false
+            return
+        }
+
+        // Clean path with secret summary and secret metadata redacts cleanly
+        try {
+            let meta = new_secure_map()?
+            meta.insert("note", "token=xyz987 and AIzaSecretKey")
+            let cap = make_capsule("cap-ok", "docs/report.md", "found sk-live12345 in log", meta)
+            let published = publish_capsule(token, cap)?
+            assert published.capsule_id == "cap-ok"
+            assert published.target_peer == "peer-alpha"
+            assert published.redactions_applied >= 3u64
+            assert !published.redacted_summary.contains("sk-")
+            assert published.redacted_summary.contains("[REDACTED]")
+            let .Some(red_note) = published.redacted_metadata.get_cloned_str("note") else {
+                assert false
+                return
+            }
+            assert !red_note.contains("token=")
+            assert !red_note.contains("AIza")
+        } catch {
+            _ => { assert false },
+        }
+
+        // Forbidden source_path fails closed with RedactionError.ForbiddenSourcePath
+        let bad_src_failed = false
+        try {
+            let bad_cap = make_capsule("cap-bad-src", ".env.production", "harmless", new_secure_map()?)
+            let _ = publish_capsule(token, bad_cap)?
+        } catch {
+            RedactionError.ForbiddenSourcePath { .. } => { bad_src_failed = true },
+            _ => { assert false },
+        }
+        assert bad_src_failed
+
+        // Forbidden metadata key fails closed with RedactionError.ForbiddenMetadataKey
+        let bad_meta_failed = false
+        try {
+            let bad_meta = new_secure_map()?
+            bad_meta.insert(".ops/captures/desktop.png", "should reject")
+            let bad_cap2 = make_capsule("cap-bad-key", "docs/ok.md", "harmless", bad_meta)
+            let _ = publish_capsule(token, bad_cap2)?
+        } catch {
+            RedactionError.ForbiddenMetadataKey { .. } => { bad_meta_failed = true },
+            _ => { assert false },
+        }
+        assert bad_meta_failed
+    }
+}
